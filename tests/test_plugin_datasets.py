@@ -252,7 +252,7 @@ def test_load_dataset_with_progress_handles_corrupt_cache_and_gsm8k_passes_parti
     cache = tmp_path / "broken.jsonl"
     cache.write_text('{"bad": ', encoding="utf-8")
 
-    def bad_load() -> list[object]:
+    def bad_load(*_args: object, **_kwargs: object) -> list[object]:
         raise json.JSONDecodeError("Expecting value", '{"bad": ', 8)
 
     buf = StringIO()

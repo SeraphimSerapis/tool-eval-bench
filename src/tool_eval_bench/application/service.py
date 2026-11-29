@@ -114,6 +114,21 @@ def validate_run_parameters(*, max_turns: int, error_rate: float, alpha: float) 
         raise ValueError(f"alpha must be between 0 and 1, got {alpha!r}")
 
 
+async def _await_shielded_task(task: asyncio.Task[Any]) -> bool:
+    """Wait for a background thread task across caller cancellation."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+        except Exception:
+            if not task.done():
+                raise
+            break
+    return cancelled
+
+
 class BenchmarkService:
     _SENTINEL = object()
 
@@ -410,17 +425,8 @@ class BenchmarkService:
                 allow_running=allow_running_claim,
             )
         )
-        claim_cancelled = False
-        while not claim_task.done():
-            try:
-                await asyncio.shield(claim_task)
-            except asyncio.CancelledError:
-                claim_cancelled = True
-            except BaseException:
-                if not claim_task.done():
-                    raise
-                break
-        claim_exc = claim_task.exception()
+        claim_cancelled = await _await_shielded_task(claim_task)
+        claim_exc = asyncio.CancelledError() if claim_task.cancelled() else claim_task.exception()
         if claim_exc is not None:
             await _cleanup_run_adapters(adapter, turn_reviewer, unmask_logs)
             if claim_cancelled:
@@ -672,17 +678,10 @@ class BenchmarkService:
                     persist=persist_fn,
                 )
             )
-            finalize_cancelled = False
-            while not finalize_task.done():
-                try:
-                    await asyncio.shield(finalize_task)
-                except asyncio.CancelledError:
-                    finalize_cancelled = True
-                except BaseException:
-                    if not finalize_task.done():
-                        raise
-                    break
-            finalize_exc = finalize_task.exception()
+            finalize_cancelled = await _await_shielded_task(finalize_task)
+            finalize_exc = (
+                asyncio.CancelledError() if finalize_task.cancelled() else finalize_task.exception()
+            )
             if finalize_exc is not None:
                 if finalize_cancelled:
                     raise asyncio.CancelledError from finalize_exc

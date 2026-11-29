@@ -1451,28 +1451,29 @@ async def run_all_scenarios(
             done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 idx = task_to_idx[task]
-                try:
-                    task.result()
+                exc: BaseException | None = (
+                    asyncio.CancelledError() if task.cancelled() else task.exception()
+                )
+                if exc is None:
                     continue
-                except BaseException as exc:  # noqa: BLE001 - dispatch by failure class
-                    if isinstance(exc, BaseException) and not isinstance(exc, Exception):
-                        if fatal_base_exc is None:
-                            fatal_base_exc = exc
-                    elif isinstance(exc, _CallbackError):
-                        # The caller's callback failed, not the model; abort sibling tasks.
-                        if callback_error is None:
-                            callback_error = exc
-                    elif ordered_results[idx] is None:
-                        sc = target_scenarios[idx]
-                        logger.error("Scenario %s crashed: %s", sc.id, exc)
-                        ordered_results[idx] = ScenarioResult(
-                            scenario_id=sc.id,
-                            status=ScenarioStatus.FAIL,
-                            points=0,
-                            summary=f"Unhandled error: {exc}",
-                            tool_call_arg_bytes=0,
-                            failure_kind=_classify_runtime_error(exc),
-                        )
+                if not isinstance(exc, Exception):
+                    if fatal_base_exc is None:
+                        fatal_base_exc = exc
+                elif isinstance(exc, _CallbackError):
+                    # The caller's callback failed, not the model; abort sibling tasks.
+                    if callback_error is None:
+                        callback_error = exc
+                elif ordered_results[idx] is None:
+                    sc = target_scenarios[idx]
+                    logger.error("Scenario %s crashed: %s", sc.id, exc)
+                    ordered_results[idx] = ScenarioResult(
+                        scenario_id=sc.id,
+                        status=ScenarioStatus.FAIL,
+                        points=0,
+                        summary=f"Unhandled error: {exc}",
+                        tool_call_arg_bytes=0,
+                        failure_kind=_classify_runtime_error(exc),
+                    )
             if fatal_base_exc is not None or callback_error is not None:
                 for task in pending:
                     task.cancel()
