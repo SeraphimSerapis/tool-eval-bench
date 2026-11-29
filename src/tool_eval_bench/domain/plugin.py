@@ -160,10 +160,9 @@ def strip_thinking(text: str, *, fallback_to_thought: bool = False) -> str | Non
         prefix = cleaned[: open_match.start()]
         if prefix.strip():
             return prefix.rstrip()
-        return "" if fallback_to_thought else None
-
-    if cleaned.strip():
+    elif cleaned.strip():
         return cleaned
+
     if not fallback_to_thought:
         return None
     joined = "\n".join(t for t in thoughts if t.strip())
@@ -187,7 +186,10 @@ def final_answer_text(result: ChatCompletionResult) -> str | None:
       reasoning and stop normally.
     """
     finished = result.finish_reason != "length"
-    if result.content and result.content.strip():
+    has_visible_content = bool(
+        result.content and result.content.strip() and not result.content.startswith("[no content:")
+    )
+    if has_visible_content:
         stripped = strip_thinking(result.content, fallback_to_thought=False)
         if stripped is not None and stripped.strip():
             return stripped

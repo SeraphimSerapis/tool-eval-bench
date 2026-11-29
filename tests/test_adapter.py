@@ -2210,3 +2210,312 @@ def test_repair_streamed_tool_args_edge_cases() -> None:
 
     # Unrepairable incomplete key/value -> returned unchanged.
     assert _repair_streamed_tool_args('{"a": ') == '{"a": '
+
+
+@pytest.mark.asyncio
+async def test_sse_buffer_recovers_solo_dict_after_comma_bracket_or_colon() -> None:
+    from tool_eval_bench.adapters.http_retry import SseDataBuffer
+
+    for broken_prefix in ('{"a": 1,', '{"a": [', '{"a":', '{"items": [1,'):
+        buf = SseDataBuffer()
+        assert buf.push_data(broken_prefix) is None
+        recovered = buf.push_data('{"choices": [{"delta": {"content": "ok"}}]}')
+        assert recovered == {"choices": [{"delta": {"content": "ok"}}]}
+
+    # Malformed indented buffer before comma also recovers an indented solo dict.
+    buf_comma = SseDataBuffer()
+    assert buf_comma.push_data('{"a": 1,') is None
+    assert buf_comma.push_data('  {"ok": 1}') == {"ok": 1}
+
+
+@pytest.mark.asyncio
+async def test_openai_stream_retry_closes_first_stream_and_acquires_plus_extra_params_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    # A4.1a: stream retry exits async with before acquire() & second stream;
+    # non-stream retry also calls acquire().
+    events_log: list[str] = []
+    seen_bodies: list[dict] = []
+
+    class _SeqStreamResp:
+        def __init__(self, status: int, lines: list[str], body: bytes) -> None:
+            self.status_code = status
+            self.headers = {"content-type": "text/event-stream"}
+            self._lines = lines
+            self._body = body
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                req = httpx.Request("POST", "http://localhost:8000/v1/chat/completions")
+                raise httpx.HTTPStatusError(
+                    "bad",
+                    request=req,
+                    response=httpx.Response(self.status_code, content=self._body),
+                )
+
+        async def aread(self) -> bytes:
+            return self._body
+
+        async def aiter_lines(self):
+            for line in self._lines:
+                yield line
+
+    class _SeqStreamClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def post(self, url: str, **kwargs):
+            self.calls += 1
+            seen_bodies.append(dict(kwargs["json"]))
+            if self.calls == 1:
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": {
+                            "message": "Unsupported parameter: max_tokens. Use max_completion_tokens instead."
+                        }
+                    },
+                    request=httpx.Request("POST", url),
+                )
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": "nonstream-ok"}}]},
+                request=httpx.Request("POST", url),
+            )
+
+        def stream(self, method: str, url: str, **kwargs):
+            self.calls += 1
+            call_num = self.calls
+            seen_bodies.append(dict(kwargs["json"]))
+            events_log.append(f"open:{call_num}")
+
+            class _Ctx:
+                async def __aenter__(self):
+                    if call_num == 1:
+                        return _SeqStreamResp(
+                            400,
+                            [],
+                            b'{"error":{"message":"Unsupported parameter: max_tokens; use max_completion_tokens instead"}}',
+                        )
+                    return _SeqStreamResp(
+                        200,
+                        ['data: {"choices":[{"delta":{"content":"stream-ok"}}]}', "data: [DONE]"],
+                        b"",
+                    )
+
+                async def __aexit__(self, *args) -> None:
+                    events_log.append(f"close:{call_num}")
+
+            return _Ctx()
+
+        async def aclose(self) -> None:
+            return None
+
+    adapter = OpenAICompatibleAdapter()
+    seq_client = _SeqStreamClient()
+    monkeypatch.setattr(adapter, "_get_client", lambda: seq_client)
+    orig_acquire = adapter._rate_limits.acquire  # noqa: SLF001
+    acquire_calls = 0
+
+    async def tracked_acquire() -> int:
+        nonlocal acquire_calls
+        acquire_calls += 1
+        events_log.append(f"acquire:{acquire_calls}")
+        return await orig_acquire()
+
+    monkeypatch.setattr(adapter._rate_limits, "acquire", tracked_acquire)  # noqa: SLF001
+
+    stream_res = await adapter.chat_completion(
+        model="m-stream",
+        messages=[{"role": "user", "content": "hi"}],
+        base_url="http://localhost:8000",
+        max_tokens=33,
+        stream=True,
+    )
+    assert stream_res.content == "stream-ok"
+    assert events_log == ["acquire:1", "open:1", "close:1", "acquire:2", "open:2", "close:2"]
+
+    # A4.1b: cached endpoint translates extra_params["max_tokens"] too.
+    cached_client = _SeqStreamClient()
+    cached_client.calls = 1
+    monkeypatch.setattr(adapter, "_get_client", lambda: cached_client)
+    res_extra = await adapter.chat_completion(
+        model="m-stream",
+        messages=[{"role": "user", "content": "hi"}],
+        base_url="http://localhost:8000",
+        extra_params={"max_tokens": 99},
+    )
+    assert res_extra.content == "nonstream-ok"
+    assert seen_bodies[-1]["max_completion_tokens"] == 99
+    assert "max_tokens" not in seen_bodies[-1]
+
+    # Non-stream retry calls acquire() before retrying max_tokens.
+    nonstream_adapter = OpenAICompatibleAdapter()
+    ns_client = _SeqStreamClient()
+    monkeypatch.setattr(nonstream_adapter, "_get_client", lambda: ns_client)
+    ns_acquires = 0
+    ns_orig = nonstream_adapter._rate_limits.acquire  # noqa: SLF001
+
+    async def ns_acquire() -> int:
+        nonlocal ns_acquires
+        ns_acquires += 1
+        return await ns_orig()
+
+    monkeypatch.setattr(nonstream_adapter._rate_limits, "acquire", ns_acquire)  # noqa: SLF001
+    ns_res = await nonstream_adapter.chat_completion(
+        model="m-ns",
+        messages=[{"role": "user", "content": "hi"}],
+        base_url="http://localhost:8000",
+    )
+    assert ns_res.content == "nonstream-ok"
+    assert ns_acquires == 2
+
+    # A4.3: _parse_response checks completion_stream_error even when choices is non-empty.
+    err_with_choices = OpenAICompatibleAdapter._parse_response(  # noqa: SLF001
+        {
+            "choices": [{"message": {"content": "partial"}}],
+            "error": {"message": "bad input", "type": "invalid_request_error"},
+        },
+        1.0,
+    )
+    assert err_with_choices.transport_error_status == 400
+    assert "bad input" in err_with_choices.content
+
+    # A2.2: retries fetch fresh client after aclose() for both OpenAI & SystemOne.
+    from tool_eval_bench.adapters import http_retry
+
+    monkeypatch.setattr(http_retry, "_backoff_delay", lambda *a, **k: 0.0)
+    attempts = 0
+    oa_retry = OpenAICompatibleAdapter(max_retries=1)
+
+    def handler_503(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(503, json={"error": "busy"})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "recovered"}}]})
+
+    c1 = httpx.AsyncClient(transport=httpx.MockTransport(handler_503))
+    c2 = httpx.AsyncClient(transport=httpx.MockTransport(handler_503))
+    oa_retry._client = c1  # noqa: SLF001
+
+    def get_client_oa() -> httpx.AsyncClient:
+        if oa_retry._client is None or oa_retry._client.is_closed:  # noqa: SLF001
+            oa_retry._client = c2  # noqa: SLF001
+        return oa_retry._client  # noqa: SLF001
+
+    monkeypatch.setattr(oa_retry, "_get_client", get_client_oa)
+    orig_backoff = http_retry._backoff_delay
+
+    def close_on_retry(*args):
+        asyncio.get_running_loop().create_task(oa_retry.aclose())
+        return orig_backoff(*args)
+
+    monkeypatch.setattr(http_retry, "_backoff_delay", close_on_retry)
+    recovered = await oa_retry.chat_completion(
+        model="m", messages=[{"role": "user", "content": "hi"}], base_url="http://localhost:8000"
+    )
+    assert recovered.content == "recovered"
+    await oa_retry.aclose()
+
+    sys_attempts = 0
+
+    def sys_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal sys_attempts
+        sys_attempts += 1
+        if sys_attempts == 1:
+            return httpx.Response(503, json={"error": "busy"})
+        return httpx.Response(
+            200, json={"answers": {"go": {"noul": 0.8}}, "usage": {"input_tokens": 5}}
+        )
+
+    sys_adapter = SystemOneAdapter(max_retries=1)
+    s1 = httpx.AsyncClient(transport=httpx.MockTransport(sys_handler))
+    s2 = httpx.AsyncClient(transport=httpx.MockTransport(sys_handler))
+    sys_adapter._client = s1  # noqa: SLF001
+
+    def get_client_sys() -> httpx.AsyncClient:
+        if sys_adapter._client is None or sys_adapter._client.is_closed:  # noqa: SLF001
+            sys_adapter._client = s2  # noqa: SLF001
+        return sys_adapter._client  # noqa: SLF001
+
+    monkeypatch.setattr(sys_adapter, "_get_client", get_client_sys)
+    monkeypatch.setattr(
+        http_retry,
+        "_backoff_delay",
+        lambda *a: (asyncio.get_running_loop().create_task(sys_adapter.aclose()), 0.0)[1],
+    )
+    dec_res = await sys_adapter.decide(
+        model="m",
+        state="ready",
+        questions={"go": YesNoQuestion(instructions="Proceed?")},
+        base_url="http://localhost:8000",
+    )
+    assert dec_res.answers["go"].probability_yes == pytest.approx(0.8)  # type: ignore[union-attr]
+    await sys_adapter.aclose()
+
+
+@pytest.mark.asyncio
+async def test_openai_stream_tool_call_edge_cases_a44() -> None:
+    # A4.4a + A4.4b: out-of-order index with known numeric id routes to original slot without dup.
+    body_known_id = _sse_lines(
+        json.dumps(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 1,
+                                    "id": 101,
+                                    "function": {"name": "get_weather", "arguments": '{"city":'},
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        ),
+        json.dumps(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {"index": 0, "id": 101, "function": {"arguments": '"Paris"}'}}
+                            ]
+                        }
+                    }
+                ]
+            }
+        ),
+        _finish_chunk("tool_calls"),
+    )
+    res_known = await _stream(body_known_id)
+    assert len(res_known.tool_calls) == 1
+    assert res_known.tool_calls[0].id == "101"
+    assert res_known.tool_calls[0].arguments == {"city": "Paris"}
+
+    # A4.4c + A4.4d: synthetic tool_call_1 splits when explicit id+name arrive; missing name -> unknown_tool.
+    body_split_and_default = _sse_lines(
+        _tool_call_chunk(index=0, call_id=None, name="", arguments='{"a": 1}'),
+        _tool_call_chunk(index=0, call_id="c2", name="second_fn", arguments='{"b": 2}'),
+        _finish_chunk("tool_calls"),
+    )
+    res_split = await _stream(body_split_and_default)
+    assert [(c.id, c.name, c.arguments) for c in res_split.tool_calls] == [
+        ("tool_call_1", "unknown_tool", {"a": 1}),
+        ("c2", "second_fn", {"b": 2}),
+    ]
+
+    # A4.4e: abruptly truncated stream (finish_reason=None and no [DONE]) skips repair.
+    abrupt_body = _sse_lines(
+        _tool_call_chunk(call_id="c1", name="get_weather", arguments='{"city": "Par'),
+        done=False,
+    )
+    res_abrupt = await _stream(abrupt_body)
+    assert res_abrupt.finish_reason is None
+    assert res_abrupt.tool_calls[0].arguments_str == '{"city": "Par'
+    assert res_abrupt.tool_calls[0].arguments == {}

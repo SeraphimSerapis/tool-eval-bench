@@ -277,6 +277,38 @@ class TestFinalAnswerText:
                 == literal
             )
 
+    def test_no_content_sentinels_and_closed_then_unclosed_think(self) -> None:
+        from tool_eval_bench.domain.plugin import strip_thinking
+
+        assert (
+            final_answer_text(
+                ChatCompletionResult(
+                    content="[no content: MAX_TOKENS]",
+                    reasoning="partial thought",
+                    finish_reason="length",
+                )
+            )
+            is None
+        )
+        assert (
+            final_answer_text(
+                ChatCompletionResult(
+                    content="[no content: refusal (cyber)]",
+                    finish_reason="refusal",
+                )
+            )
+            == ""
+        )
+
+        mixed = "<think>ans</think>\n<think>unfinished"
+        assert strip_thinking(mixed, fallback_to_thought=False) is None
+        assert strip_thinking(mixed, fallback_to_thought=True) == "ans"
+        assert strip_thinking("<think>  </think><think>unfinished", fallback_to_thought=True) == ""
+        assert final_answer_text(ChatCompletionResult(content=mixed, finish_reason="stop")) == "ans"
+        assert (
+            final_answer_text(ChatCompletionResult(content=mixed, finish_reason="length")) is None
+        )
+
 
 @pytest.mark.asyncio
 class TestTruncatedTurns:

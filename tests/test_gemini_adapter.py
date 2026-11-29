@@ -184,3 +184,121 @@ def test_minimal_request_gemini_without_api_key() -> None:
     assert isinstance(payload["contents"], list)
     first_part: dict[str, Any] = payload["contents"][0]["parts"][0]
     assert first_part["text"] == "Say hello."
+
+
+@pytest.mark.asyncio
+async def test_gemini_usage_merge_args_error_done_and_client_reopen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    # A6.2 + A6.3: merge non-null usageMetadata across chunks, preserve string args,
+    # reset sse_buffer on blank data:, and break on [DONE].
+    sse_body = "\n\n".join(
+        [
+            "data: {",  # stale fragment
+            "data:   ",  # blank data: resets sse_buffer
+            "data: "
+            + json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "functionCall": {
+                                            "name": "lookup",
+                                            "args": '{"city": "Tokyo"}',
+                                        },
+                                        "thoughtSignature": "sig-1",
+                                    }
+                                ]
+                            }
+                        }
+                    ],
+                    "usageMetadata": {"promptTokenCount": 14},
+                }
+            ),
+            "data: "
+            + json.dumps(
+                {
+                    "candidates": [
+                        {"content": {"parts": [{"text": "Done"}]}, "finishReason": "STOP"}
+                    ],
+                    "usageMetadata": {"promptTokenCount": None, "candidatesTokenCount": 6},
+                }
+            ),
+            "data: [DONE]",
+            "data: " + json.dumps({"candidates": [{"content": {"parts": [{"text": "TAIL"}]}}]}),
+        ]
+    )
+    adapter = GeminiAdapter()
+    adapter._client = httpx.AsyncClient(  # noqa: SLF001
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, text=sse_body
+            )
+        )
+    )
+    try:
+        res = await adapter.chat_completion(
+            model="gemini-2.5-flash",
+            messages=[{"role": "user", "content": "hi"}],
+            base_url=GEMINI_URL,
+            stream=True,
+        )
+        assert res.content == "Done"
+        assert res.prompt_tokens == 14
+        assert res.completion_tokens == 6
+        assert res.tool_calls[0].arguments == {"city": "Tokyo"}
+        assert res.tool_calls[0].extra_content == {"thoughtSignature": "sig-1"}
+    finally:
+        await adapter.aclose()
+
+    # A6.3: _parse_response checks error even when candidates is non-empty.
+    err_with_cands = GeminiAdapter._parse_response(  # noqa: SLF001
+        {
+            "candidates": [{"content": {"parts": [{"text": "partial"}]}}],
+            "error": {"code": 503, "message": "overloaded"},
+        },
+        1.0,
+    )
+    assert err_with_cands.transport_error_status == 503
+    assert "overloaded" in err_with_cands.content
+
+    # A2.2: retry fetches fresh client inside attempt() after aclose().
+    gem_retry = GeminiAdapter(max_retries=1)
+    tries = 0
+
+    def handler_503(request: httpx.Request) -> httpx.Response:
+        nonlocal tries
+        tries += 1
+        if tries == 1:
+            return httpx.Response(503, json={"error": {"code": 503, "message": "busy"}})
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}]},
+        )
+
+    c1 = httpx.AsyncClient(transport=httpx.MockTransport(handler_503))
+    c2 = httpx.AsyncClient(transport=httpx.MockTransport(handler_503))
+    gem_retry._client = c1  # noqa: SLF001
+
+    def get_client_gem() -> httpx.AsyncClient:
+        if gem_retry._client is None or gem_retry._client.is_closed:  # noqa: SLF001
+            gem_retry._client = c2  # noqa: SLF001
+        return gem_retry._client  # noqa: SLF001
+
+    monkeypatch.setattr(gem_retry, "_get_client", get_client_gem)
+    monkeypatch.setattr(
+        http_retry,
+        "_backoff_delay",
+        lambda *a: (asyncio.get_running_loop().create_task(gem_retry.aclose()), 0.0)[1],
+    )
+    recovered = await gem_retry.chat_completion(
+        model="gemini-2.5-flash",
+        messages=[{"role": "user", "content": "hi"}],
+        base_url=GEMINI_URL,
+    )
+    assert recovered.content == "ok"
+    await gem_retry.aclose()

@@ -59,11 +59,11 @@ class SystemOneAdapter(OpenAICompatibleAdapter, DecisionBackend):
             headers["Authorization"] = f"Bearer {api_key}"
         headers = self._request_headers(headers, None)
 
-        client = self._get_client()
         req_timeout = httpx.Timeout(timeout_seconds)
 
         async def attempt() -> DecisionResult:
             await self._rate_limits.acquire()
+            client = self._get_client()
             started = time.perf_counter()
             response = await client.post(url, json=payload, headers=headers, timeout=req_timeout)
             elapsed_ms = (time.perf_counter() - started) * 1000
