@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import csv
 import io
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
 from importlib.resources import files
 from typing import Any
 
@@ -556,12 +558,13 @@ def build_starlette_app(
 
     async def run_events_endpoint(request: Request) -> Response:
         run_id = request.path_params.get("run_id", "")
-        if hub.get(run_id) is None:
+        session = hub.get(run_id)
+        if session is None:
             stored = await run_in_threadpool(get_run, run_id, include_traces=False)
             if stored is None:
                 return _error(f"Run '{run_id}' not found", 404)
         return StreamingResponse(
-            stream_run_events(hub, run_id),
+            stream_run_events(hub, run_id, session=session),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
@@ -625,13 +628,26 @@ def build_starlette_app(
             return _error("'run_ids' must be a non-empty list of run IDs", 400)
         if len(run_ids) > _MAX_DELETE_IDS:
             return _error(f"Delete at most {_MAX_DELETE_IDS} runs per request", 400)
-        live = [run_id for run_id in run_ids if (session := hub.get(run_id)) and session.is_live]
-        if live:
+        conflicts = hub.claim_delete(run_ids)
+        if conflicts:
+            if any(hub.is_deleting(rid) for rid in conflicts) and not any(
+                hub.is_resuming(rid) or ((s := hub.get(rid)) is not None and s.is_live)
+                for rid in conflicts
+            ):
+                return _error(
+                    f"Deletion already in progress for: {', '.join(conflicts)}",
+                    409,
+                )
             return _error(
-                f"Stop the run before deleting it: {', '.join(live)} is still running here", 409
+                "Stop the run before deleting it: "
+                f"{', '.join(conflicts)} is still running or resuming here",
+                409,
             )
-        result = await run_in_threadpool(delete_runs, run_ids)
-        hub.forget(*result.deleted, *result.missing)
+        try:
+            result = await run_in_threadpool(delete_runs, run_ids)
+            hub.forget(*result.deleted, *result.missing)
+        finally:
+            hub.release_delete(run_ids)
         return JSONResponse(
             {
                 "deleted": list(result.deleted),
@@ -642,6 +658,25 @@ def build_starlette_app(
                 ],
             }
         )
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: Starlette) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            tasks: list[asyncio.Task[Any]] = []
+            for session in hub.active_sessions():
+                task = session.task
+                if task is not None and not task.done():
+                    session.stopping = True
+                    task.cancel()
+                    tasks.append(task)
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            for session in hub.active_sessions():
+                hub.mark_interrupted(
+                    session.run_id, "server shutting down", persisted=session.persisted
+                )
 
     routes = [
         Route("/", endpoint=index_page, methods=["GET"]),
@@ -663,6 +698,7 @@ def build_starlette_app(
     app = Starlette(
         debug=False,
         routes=routes,
+        lifespan=lifespan,
         # Outermost first: the gate's own 401 and 403 responses get the headers too.
         middleware=[
             Middleware(SecurityHeaders),

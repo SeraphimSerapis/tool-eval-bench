@@ -49,7 +49,8 @@ _LOGIN_PAGE = """<!doctype html>
 <div class="brand-mark" aria-hidden="true">&gt;_</div>
 <h1>Session link required</h1>
 <p>Open the link that <code>tool-eval-bench serve</code> printed in your terminal.
-It carries a token that changes every time the server starts.</p>
+It carries a token that changes every time the server starts. If you restarted
+the server or opened an old link, copy the current session URL from the terminal.</p>
 </div></main></body></html>
 """
 
@@ -200,7 +201,11 @@ class SessionGate:
         if not self._authenticated(headers, _parse_cookies(headers)):
             if path == "/":
                 return HTMLResponse(_LOGIN_PAGE, status_code=401)
-            return JSONResponse({"error": "Authentication required"}, status_code=401)
+            return JSONResponse(
+                {"error": "Authentication required"},
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
 
         if not self._allowed_host(headers):
             return JSONResponse({"error": "Invalid Host header"}, status_code=403)

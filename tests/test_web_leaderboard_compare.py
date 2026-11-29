@@ -700,3 +700,148 @@ async def test_csv_export_neutralizes_formula_injection_in_web_and_cli_without_t
     assert cli_rows["csv-formula-run"]["quantization"] == "'\tAWQ"
     assert cli_rows["csv-clean-run"]["model"] == "qwen2.5-7b"
     assert cli_rows["csv-clean-run"]["final_score"] == "90"
+
+
+def test_compare_and_leaderboard_js_state_guards_via_node() -> None:
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+
+    static_dir = Path(__file__).resolve().parents[1] / "src" / "tool_eval_bench" / "web" / "static"
+    state_url = (static_dir / "state.js").as_uri()
+    compare_url = (static_dir / "compare.js").as_uri()
+    lb_url = (static_dir / "leaderboard.js").as_uri()
+
+    script = f"""
+    function makeEl(tag) {{
+      return {{
+        tagName: tag.toUpperCase(),
+        id: "",
+        className: "",
+        textContent: "",
+        value: "",
+        hidden: false,
+        disabled: false,
+        dataset: {{}},
+        attributes: {{}},
+        children: [],
+        listeners: {{}},
+        style: {{ setProperty(k, v) {{ this[k] = v; }} }},
+        setAttribute(k, v) {{ this.attributes[k] = String(v); if (k === "id") this.id = String(v); }},
+        addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }},
+        appendChild(c) {{ this.children.push(c); return c; }},
+        replaceChildren(...nodes) {{
+          this.children = [];
+          for (const n of nodes) if (n) this.children.push(n);
+        }},
+      }};
+    }}
+    const root = makeEl("div");
+    const cmpWs = makeEl("div"); cmpWs.id = "compare-workspace";
+    const lbWs = makeEl("div"); lbWs.id = "leaderboard-workspace";
+    root.appendChild(cmpWs);
+    root.appendChild(lbWs);
+    function findById(node, id) {{
+      if (node.id === id) return node;
+      for (const c of node.children || []) {{
+        const f = findById(c, id);
+        if (f) return f;
+      }}
+      return null;
+    }}
+    globalThis.Node = Object;
+    globalThis.HTMLElement = Object;
+    globalThis.window = {{ matchMedia: () => ({{ matches: false }}) }};
+    globalThis.requestAnimationFrame = () => {{}};
+    globalThis.document = {{
+      createElement: makeEl,
+      createElementNS: (_ns, tag) => makeEl(tag),
+      createTextNode: (t) => ({{ textContent: String(t), children: [] }}),
+      getElementById: (id) => findById(root, id),
+      querySelectorAll: () => [],
+      scrollingElement: {{ scrollTop: 0 }},
+    }};
+
+    const deferred = [];
+    globalThis.fetch = (url) => new Promise((resolve) => deferred.push({{ url, resolve }}));
+
+    const {{ state }} = await import({json.dumps(state_url)});
+    const cmp = await import({json.dumps(compare_url)});
+    const lb = await import({json.dumps(lb_url)});
+
+    // W6.1 + W6.2: stale compare fetch ignored; fallback <option> added for ID outside 200-run window; empty clears stale state.
+    state.launcherSchema = {{ categories: [{{ id: "A", label: "Cat A" }}] }};
+    state.compareLeftId = "outside-old-run";
+    state.compareRightId = "r-new";
+    const flush = async () => {{
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    }};
+    const c1 = cmp.loadCompareView();
+    const c2 = cmp.loadCompareView();
+    const runReqs = deferred.filter((d) => d.url.startsWith("/api/runs?"));
+    runReqs[1].resolve({{
+      ok: true, status: 200,
+      json: async () => ({{ runs: [{{ run_id: "r-new", model: "qwen", status: "completed", scenario_count: 1, created_at: "2026-10-14T10:00:00Z" }}] }})
+    }});
+    await flush();
+    const cmpReqs = deferred.filter((d) => d.url.startsWith("/api/compare?"));
+    cmpReqs[0].resolve({{
+      ok: true, status: 200,
+      json: async () => ({{
+        run_a: {{ run_id: "outside-old-run", model: "old-qwen", final_score: 80 }},
+        run_b: {{ run_id: "r-new", model: "qwen", final_score: 90 }},
+        summary: {{ improved: 1, regressed: 0, unchanged: 0, total_points_a: 2, total_points_b: 4, total_delta: 2, score_a: 80, score_b: 90, score_delta: 10 }},
+        mcnemar: {{ discordant_pairs: 1, significant: false, p_value: 0.5, chi2: 0.4, a_only_pass: 0, b_only_pass: 1 }},
+        paired_stats: {{ verdict: "inconclusive_noise", shared_count: 1, mean_pct_delta: 10, ci95_low_pct: -5, ci95_high_pct: 25, sign_p_value: 1 }},
+        deltas: [],
+      }})
+    }});
+    await c2;
+    // Now resolve stale first /api/runs response.
+    runReqs[0].resolve({{
+      ok: true, status: 200,
+      json: async () => ({{ runs: [{{ run_id: "stale-run", model: "stale", status: "completed", scenario_count: 1 }}] }})
+    }});
+    await c1;
+    if (state.compareRuns[0]?.run_id !== "r-new") throw new Error("W6.1 failed: stale compare runs overwrote newer");
+    const leftSel = findById(root, "cmp-left-select");
+    if (!leftSel || !leftSel.children.some((o) => o.value === "outside-old-run")) {{
+      throw new Error("W6.2 failed: missing fallback option for ID outside 200-run window");
+    }}
+    // Empty tool runs clears stale comparison and IDs.
+    const c3 = cmp.loadCompareView();
+    deferred.pop().resolve({{ ok: true, status: 200, json: async () => ({{ runs: [] }}) }});
+    await c3;
+    if (state.compareLeftId !== "" || state.compareRightId !== "" || state.lastComparison !== null) {{
+      throw new Error("W6.2 failed: stale compare IDs/comparison not cleared on empty");
+    }}
+
+    // W7.1 + W7.2: leaderboard error preserves #lb-cohort-select and #lb-search-input; stale fetch dropped.
+    const l1 = lb.loadLeaderboardView();
+    const l2 = lb.loadLeaderboardView();
+    const lbReqs = deferred.filter((d) => d.url.startsWith("/api/leaderboard?"));
+    lbReqs[1].resolve({{ ok: false, status: 500, json: async () => ({{ error: "DB busy" }}) }});
+    await l2;
+    const cohortSel = findById(root, "lb-cohort-select");
+    const searchInp = findById(root, "lb-search-input");
+    if (!cohortSel || !searchInp || !findById(root, "lb-results")) {{
+      throw new Error("W7.2 failed: error wiped leaderboard controls");
+    }}
+    lbReqs[0].resolve({{ ok: true, status: 200, json: async () => ({{ rows: [{{ run_id: "stale", model: "stale", cohort_rank: 1, cohort_fingerprint: "fp", cohort_label: "lbl", passes: 1, partials: 0, fails: 0 }}], cohorts: [], categories: [] }}) }});
+    await l1;
+    if (!findById(root, "lb-results").children.length || findById(root, "lb-results").children[0].className !== "empty") {{
+      throw new Error("W7.1 failed: stale leaderboard response overwrote newer error");
+    }}
+    """
+    proc = subprocess.run(  # noqa: S603
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 0, proc.stderr

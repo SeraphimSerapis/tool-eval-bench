@@ -177,11 +177,11 @@ function updateSelectBar() {
   const label = byId("runs-select-count");
   if (label) label.textContent = `${count} selected`;
   const del = byId("runs-delete-selected");
-  if (del) del.disabled = count === 0;
+  if (del) del.disabled = state.deletingRuns || count === 0;
   const all = byId("runs-select-all");
   if (all) {
     all.textContent = count > 0 && count === state.runs.length ? "Clear" : "Select all";
-    all.disabled = state.runs.length === 0;
+    all.disabled = state.deletingRuns || state.runs.length === 0;
   }
 }
 
@@ -241,17 +241,27 @@ function confirmDelete(runs) {
 }
 
 export async function deleteRuns(runs) {
-  if (!runs.length || !(await confirmDelete(runs))) return;
+  if (state.deletingRuns || !runs.length || !(await confirmDelete(runs))) return;
   setRunsStatus("");
+  state.deletingRuns = true;
+  updateSelectBar();
+  const inspectDelBtn = byId("inspect-delete-btn");
+  if (inspectDelBtn) inspectDelBtn.disabled = true;
   let res;
   try {
     res = await postJson("/api/runs/delete", { run_ids: runs.map((r) => r.run_id) });
   } catch (err) {
     setRunsStatus(`Could not delete: ${err.message}`, "error");
     return;
+  } finally {
+    state.deletingRuns = false;
+    updateSelectBar();
+    const curInspectDelBtn = byId("inspect-delete-btn");
+    if (curInspectDelBtn) curInspectDelBtn.disabled = false;
   }
   const gone = new Set([...res.deleted, ...res.missing]);
   if (gone.has(state.selectedRunId)) {
+    state.selectRunSeq += 1;
     state.selectedRunId = null;
     state.selectedRun = null;
     // Clear the deleted run now; loadRunsList then opens the newest one.
@@ -260,17 +270,26 @@ export async function deleteRuns(runs) {
   if (gone.has(state.compareLeftId)) state.compareLeftId = "";
   if (gone.has(state.compareRightId)) state.compareRightId = "";
   if (!state.compareLeftId || !state.compareRightId) state.lastComparison = null;
-  if (gone.has(state.liveRunId)) {
+  const deletedLive = gone.has(state.liveRunId);
+  if (deletedLive) {
     if (state.eventSource) {
-      state.eventSource.close();
+      const oldEs = state.eventSource;
       state.eventSource = null;
+      oldEs.close();
     }
-    state.liveRunId = "";
+    state.liveRunId = null;
+    state.liveRunStatus = null;
+    state.liveModel = null;
+    state.liveReviewer = null;
+    state.liveTotal = 0;
+    state.liveActiveScenarios.clear();
     state.liveActiveScenario = null;
     state.liveTurns = [];
     state.liveResults = [];
+    state.liveManaged = true;
+    state.livePersisted = true;
+    state.liveStoppingRunId = null;
     state.liveNote = null;
-    nav?.onRunsDeleted();
   }
   if (state.selecting) setSelecting(false);
   const runCount = res.deleted.length;
@@ -282,6 +301,7 @@ export async function deleteRuns(runs) {
   }
   setRunsStatus(message, res.reports_kept.length ? "warn" : "");
   await loadRunsList();
+  if (deletedLive || !state.liveRunId) nav?.onRunsDeleted();
 }
 
 export async function selectRun(runId) {
@@ -300,6 +320,9 @@ export async function selectRun(runId) {
     renderInspector({ animate: true });
   } catch (err) {
     if (seq !== state.selectRunSeq) return;
+    state.selectedRunId = null;
+    state.selectedRun = null;
+    renderRunsList();
     setChildren(pane, emptyState("alert", `Could not load run ${runId}`, err.message));
   }
 }
@@ -564,9 +587,31 @@ export function renderInspector(opts = {}) {
       ? h("button", { type: "button", class: "btn btn-primary", id: "inspect-watch-live-btn", onclick: () => nav?.openLiveRun(run.run_id) }, icon("eye"), "Watch live")
       : null,
     run.status === "interrupted"
-      ? h("button", { type: "button", class: "btn btn-primary", id: "inspect-resume-btn", onclick: () => nav?.resumeRun(run.run_id) }, icon("play"), "Resume")
+      ? h(
+          "button",
+          {
+            type: "button",
+            class: "btn btn-primary",
+            id: "inspect-resume-btn",
+            disabled: state.resumingRunId === run.run_id,
+            onclick: () => nav?.resumeRun(run.run_id),
+          },
+          icon("play"),
+          "Resume"
+        )
       : null,
-    h("button", { type: "button", class: "btn btn-danger", id: "inspect-delete-btn", onclick: () => deleteRuns([run]) }, icon("trash"), "Delete"),
+    h(
+      "button",
+      {
+        type: "button",
+        class: "btn btn-danger",
+        id: "inspect-delete-btn",
+        disabled: state.deletingRuns,
+        onclick: () => deleteRuns([run]),
+      },
+      icon("trash"),
+      "Delete"
+    ),
   ];
 
   const hero = h(

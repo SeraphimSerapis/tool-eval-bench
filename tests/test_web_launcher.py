@@ -1347,3 +1347,507 @@ async def test_web_launcher_rejects_scenario_packs_and_unknown_presets(
             resp = await client.post("/api/runs", headers=AUTH_HEADERS, json=full_payload)
             assert resp.status_code == 400
             assert expected_msg in resp.json()["error"]
+
+
+@pytest.mark.asyncio
+async def test_open_service_async_completes_exit_under_repeated_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import contextlib
+    import threading
+
+    from tool_eval_bench.web.launcher import _open_service_async
+
+    exiting = threading.Event()
+    release_exit = threading.Event()
+    closed = False
+
+    @contextlib.contextmanager
+    def _slow_exit(output_dir: str | None = None) -> Any:
+        nonlocal closed
+        try:
+            yield object()
+        finally:
+            exiting.set()
+            release_exit.wait(timeout=5.0)
+            closed = True
+
+    monkeypatch.setattr("tool_eval_bench.web.launcher.open_benchmark_service", _slow_exit)
+    entered_body = asyncio.Event()
+
+    async def _runner() -> None:
+        async with _open_service_async(None):
+            entered_body.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(_runner())
+    await entered_body.wait()
+    task.cancel()
+    await asyncio.to_thread(exiting.wait, 5.0)
+    # Repeated cancellation while cm.__exit__ is running must not abort close().
+    task.cancel()
+    await asyncio.sleep(0)
+    task.cancel()
+    release_exit.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert closed is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_location", ["during_exit", "after_db_commit"])
+async def test_execute_late_cancellation_marks_hub_complete_when_run_completed(
+    launcher_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_location: str,
+) -> None:
+    import contextlib
+    import threading
+
+    from tool_eval_bench.web.launcher import launch_web_run
+    from tool_eval_bench.web.live import LiveRunHub
+
+    exit_started = threading.Event()
+    release_exit = threading.Event()
+    run_committed = asyncio.Event()
+    hub = LiveRunHub()
+    completed_payload = {
+        "run_id": "",
+        "status": "completed",
+        "model": "Qwen/Qwen3-8B",
+        "config": {"model": "Qwen/Qwen3-8B", "backend": "vllm"},
+        "scores": {"final_score": 100, "rating": "★★★★★ Excellent", "scenario_results": []},
+    }
+
+    class _FakeService:
+        async def run_benchmark(self, **kwargs: Any) -> dict[str, Any]:
+            rid = kwargs["resume_run_id"]
+            completed_payload["run_id"] = rid
+            if cancel_location == "after_db_commit":
+                with RunRepository(db_path=launcher_env["db_path"]) as repo:
+                    repo.upsert_scenario_run(completed_payload)
+                run_committed.set()
+                await asyncio.Event().wait()
+            return completed_payload
+
+    @contextlib.contextmanager
+    def _cm(output_dir: str | None = None) -> Any:
+        try:
+            yield _FakeService()
+        finally:
+            if cancel_location == "during_exit":
+                exit_started.set()
+                release_exit.wait(timeout=5.0)
+
+    monkeypatch.setattr("tool_eval_bench.web.launcher.open_benchmark_service", _cm)
+    started = await launch_web_run(hub, _LAUNCH, output_dir=launcher_env["output_dir"])
+    run_id = started["run_id"]
+    session = hub.get(run_id)
+    assert session is not None and session.task is not None
+
+    if cancel_location == "during_exit":
+        await asyncio.to_thread(exit_started.wait, 5.0)
+        session.task.cancel()
+        release_exit.set()
+    else:
+        await run_committed.wait()
+        session.task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await session.task
+
+    assert session.status == "completed"
+    assert session.history[-1]["event"] == "run_complete"
+
+
+@pytest.mark.asyncio
+async def test_delete_and_resume_mutual_exclusion_on_in_flight_requests(
+    launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    _store_run(launcher_env["db_path"], "r-race", status="interrupted")
+    monkeypatch.setattr(
+        "tool_eval_bench.storage.db._default_db_path",
+        lambda: launcher_env["db_path"],
+    )
+    app = create_app(output_dir=launcher_env["output_dir"], token=TEST_TOKEN)
+    hub = app.state.live_hub
+    _use_adapter(monkeypatch, _FakeAdapter())
+
+    # 1. Delete while resume is suspended at resume_state -> 409 and resume still completes.
+    resume_entered = threading.Event()
+    resume_release = threading.Event()
+    orig_resume_state = __import__(
+        "tool_eval_bench.application.run_queries", fromlist=["resume_state"]
+    ).resume_state
+
+    def _gated_resume_state(run_id: str) -> Any:
+        resume_entered.set()
+        resume_release.wait(timeout=5.0)
+        return orig_resume_state(run_id)
+
+    monkeypatch.setattr("tool_eval_bench.web.launcher.resume_state", _gated_resume_state)
+
+    async with web_client(app) as client:
+        resume_task = asyncio.create_task(
+            client.post("/api/runs/r-race/resume", json={"base_url": _BASE_URL})
+        )
+        await asyncio.to_thread(resume_entered.wait, 5.0)
+        assert hub.is_resuming("r-race") is True
+
+        delete_conflict = await client.post("/api/runs/delete", json={"run_ids": ["r-race"]})
+        assert delete_conflict.status_code == 409
+        assert hub.is_resuming("r-race") is True
+
+        resume_release.set()
+        resume_resp = await resume_task
+        assert resume_resp.status_code == 202
+        session = hub.get("r-race")
+        assert session is not None and session.task is not None
+        await session.task
+
+    # 2. Resume while delete is in flight -> 409, and deleting claim releases afterward.
+    _store_run(launcher_env["db_path"], "r-del", status="interrupted")
+    del_entered = threading.Event()
+    del_release = threading.Event()
+    orig_delete = __import__(
+        "tool_eval_bench.application.run_deletion", fromlist=["delete_runs"]
+    ).delete_runs
+
+    def _gated_delete(run_ids: list[str]) -> Any:
+        del_entered.set()
+        del_release.wait(timeout=5.0)
+        return orig_delete(run_ids)
+
+    monkeypatch.setattr("tool_eval_bench.web.app.delete_runs", _gated_delete)
+
+    async with web_client(app) as client:
+        del_task = asyncio.create_task(client.post("/api/runs/delete", json={"run_ids": ["r-del"]}))
+        await asyncio.to_thread(del_entered.wait, 5.0)
+        assert hub.is_deleting("r-del") is True
+
+        resume_conflict = await client.post("/api/runs/r-del/resume", json={"base_url": _BASE_URL})
+        assert resume_conflict.status_code == 409
+
+        del_release.set()
+        del_resp = await del_task
+        assert del_resp.status_code == 200
+        assert hub.is_deleting("r-del") is False
+
+
+@pytest.mark.asyncio
+async def test_concurrent_stop_web_run_cancels_once_and_is_idempotent(
+    launcher_env: dict[str, str],
+) -> None:
+    from tool_eval_bench.web.launcher import RunConflict, stop_web_run
+    from tool_eval_bench.web.live import LiveRunHub
+
+    hub = LiveRunHub()
+    session = hub.register("stop-twice", model="qwen", backend="vllm", total=1)
+    started = asyncio.Event()
+    in_cleanup = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    cancel_count = 0
+
+    async def _cleanup_waiter() -> None:
+        nonlocal cancel_count
+        started.set()
+        while True:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancel_count += 1
+                in_cleanup.set()
+                try:
+                    await release_cleanup.wait()
+                    return
+                except asyncio.CancelledError:
+                    cancel_count += 1
+                    raise
+
+    session.task = asyncio.create_task(_cleanup_waiter())
+    await started.wait()
+
+    stop1 = asyncio.create_task(stop_web_run(hub, "stop-twice"))
+    await in_cleanup.wait()
+    assert session.stopping is True
+
+    stop2 = asyncio.create_task(stop_web_run(hub, "stop-twice"))
+    await asyncio.sleep(0)
+    release_cleanup.set()
+
+    res1, res2 = await asyncio.gather(stop1, stop2)
+    assert cancel_count == 1
+    assert res1 == {"run_id": "stop-twice", "status": "interrupted"}
+    assert res2 == {"run_id": "stop-twice", "status": "interrupted"}
+
+    # Once finished, a subsequent stop still raises RunConflict.
+    with pytest.raises(RunConflict, match="interrupted"):
+        await stop_web_run(hub, "stop-twice")
+
+
+@pytest.mark.asyncio
+async def test_pre_claim_failure_and_non_cancelled_base_exception_mark_session_cleanly(
+    launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tool_eval_bench.web.launcher import launch_web_run
+    from tool_eval_bench.web.live import LiveRunHub
+
+    class _FatalSignal(BaseException):
+        pass
+
+    def _boom(self: Any, *args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("pre-claim error")
+
+    monkeypatch.setattr("tool_eval_bench.application.service.BenchmarkService._adapter_for", _boom)
+    hub = LiveRunHub()
+    started = await launch_web_run(hub, _LAUNCH, output_dir=launcher_env["output_dir"])
+    s1 = hub.get(started["run_id"])
+    assert s1 is not None and s1.task is not None
+    await s1.task
+    assert s1.status == "interrupted"
+    assert s1.history[-1]["persisted"] is False
+
+    def _fatal(self: Any, *args: Any, **kwargs: Any) -> Any:
+        raise _FatalSignal("fatal base error")
+
+    monkeypatch.setattr("tool_eval_bench.application.service.BenchmarkService._adapter_for", _fatal)
+    started2 = await launch_web_run(hub, _LAUNCH, output_dir=launcher_env["output_dir"])
+    s2 = hub.get(started2["run_id"])
+    assert s2 is not None and s2.task is not None
+    with pytest.raises(_FatalSignal):
+        await s2.task
+    assert s2.status == "interrupted"
+    assert s2.is_live is False
+    assert s2.history[-1]["event"] == "run_interrupted"
+    assert s2.history[-1]["persisted"] is False
+
+
+def test_live_js_state_machine_guards_via_node() -> None:
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+
+    static_dir = Path(__file__).resolve().parents[1] / "src" / "tool_eval_bench" / "web" / "static"
+    state_url = (static_dir / "state.js").as_uri()
+    live_url = (static_dir / "live.js").as_uri()
+
+    script = f"""
+    function makeEl(tag) {{
+      const el = {{
+        tagName: tag.toUpperCase(),
+        id: "",
+        className: "",
+        textContent: "",
+        value: "",
+        hidden: false,
+        disabled: false,
+        dataset: {{}},
+        attributes: {{}},
+        children: [],
+        listeners: {{}},
+        validity: {{ badInput: false }},
+        style: {{ setProperty(k, v) {{ this[k] = v; }} }},
+        setAttribute(k, v) {{
+          this.attributes[k] = String(v);
+          if (k === "id") this.id = String(v);
+          if (k === "disabled") this.disabled = true;
+        }},
+        addEventListener(type, fn) {{
+          (this.listeners[type] ||= []).push(fn);
+        }},
+        appendChild(child) {{
+          this.children.push(child);
+          return child;
+        }},
+        replaceChildren(...nodes) {{
+          this.children = [];
+          for (const n of nodes) if (n) this.children.push(n);
+        }},
+        focus() {{}},
+      }};
+      return el;
+    }}
+    const root = makeEl("div");
+    const ws = makeEl("div"); ws.id = "live-workspace";
+    const badge = makeEl("span"); badge.id = "live-active-badge"; badge.hidden = true;
+    root.appendChild(ws);
+    root.appendChild(badge);
+    function findById(node, id) {{
+      if (node.id === id) return node;
+      for (const c of node.children || []) {{
+        const found = findById(c, id);
+        if (found) return found;
+      }}
+      return null;
+    }}
+    globalThis.Node = Object;
+    globalThis.HTMLElement = Object;
+    globalThis.CSS = {{ escape: (s) => s }};
+    globalThis.window = {{ matchMedia: () => ({{ matches: false }}) }};
+    globalThis.requestAnimationFrame = () => {{}};
+    globalThis.document = {{
+      createElement: makeEl,
+      createElementNS: (_ns, tag) => makeEl(tag),
+      createTextNode: (text) => ({{ textContent: String(text), children: [] }}),
+      getElementById: (id) => findById(root, id),
+      querySelectorAll: () => [],
+      scrollingElement: {{ scrollTop: 0 }},
+    }};
+
+    class MockEventSource {{
+      static OPEN = 1;
+      static CLOSED = 2;
+      static instances = [];
+      constructor(url) {{
+        this.url = url;
+        this.readyState = 1;
+        this.listeners = {{}};
+        this.closed = false;
+        MockEventSource.instances.push(this);
+      }}
+      addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }}
+      emit(type, payload) {{
+        for (const fn of this.listeners[type] || []) fn({{ data: JSON.stringify(payload) }});
+      }}
+      triggerError() {{ if (this.onerror) this.onerror(); }}
+      close() {{ this.closed = true; this.readyState = 2; }}
+    }}
+    globalThis.EventSource = MockEventSource;
+
+    const schemaData = {{
+      backends: ["vllm"],
+      wire_formats: ["auto"],
+      presets: [{{ id: "short", label: "Core 15" }}],
+      categories: [{{ id: "A", label: "Cat A", count: 1 }}],
+      defaults: {{ base_url: "http://localhost:8000", model: "qwen", backend: "vllm" }},
+    }};
+
+    let fetchImpl = async () => ({{ ok: false, status: 500, json: async () => ({{ error: "boom" }}) }});
+    globalThis.fetch = (url, opts) => fetchImpl(url, opts);
+
+    const {{ state }} = await import({json.dumps(state_url)});
+    const live = await import({json.dumps(live_url)});
+    let refreshCount = 0;
+    live.initLive({{ switchView() {{}}, openRun() {{}}, refreshRuns() {{ refreshCount++; }} }});
+
+    // W4.1: openLiveRun aborts cleanly when loadLiveView fails.
+    await live.openLiveRun("run-fail-schema");
+    if (MockEventSource.instances.length !== 0 || state.liveRunId !== null) {{
+      throw new Error("W4.1 failed: EventSource opened without schema");
+    }}
+
+    // Succeed schema load now.
+    const deferred = [];
+    fetchImpl = async (url, opts) => {{
+      if (url === "/api/schema") return {{ ok: true, status: 200, json: async () => schemaData }};
+      return new Promise((resolve) => deferred.push({{ url, opts, resolve }}));
+    }};
+    await live.openLiveRun("run-1");
+    if (MockEventSource.instances.length !== 1) throw new Error("Expected first EventSource");
+    const es1 = MockEventSource.instances[0];
+
+    // W4.6 + W2.2a: concurrent scenario_start / scenario_turn / scenario_result isolation.
+    es1.emit("scenario_start", {{ scenario_id: "TC-01", title: "One", category: "A", total: 2 }});
+    es1.emit("scenario_start", {{ scenario_id: "TC-02", title: "Two", category: "A", total: 2 }});
+    es1.emit("scenario_turn", {{ scenario_id: "TC-01", turn: 1, content: "t1-1" }});
+    es1.emit("scenario_turn", {{ scenario_id: "TC-02", turn: 1, content: "t2-1" }});
+    es1.emit("scenario_result", {{
+      scenario_id: "TC-01",
+      result: {{ scenario_id: "TC-01", status: "pass", points: 2, summary: "initial" }},
+    }});
+    if (!state.liveActiveScenarios.has("TC-02") || state.liveActiveScenarios.has("TC-01")) {{
+      throw new Error("W4.6 failed: TC-02 should remain active");
+    }}
+    if (state.liveActiveScenario?.scenario_id !== "TC-02" || state.liveTurns.length !== 1) {{
+      throw new Error("W4.6 failed: liveActiveScenario/liveTurns drifted");
+    }}
+    es1.emit("scenario_result", {{
+      scenario_id: "TC-01",
+      result: {{ scenario_id: "TC-01", status: "pass", points: 2, summary: "audited" }},
+    }});
+    if (state.liveResults.length !== 1 || state.liveResults[0].summary !== "audited") {{
+      throw new Error("W2.2a failed: liveResults did not update in place");
+    }}
+
+    // W4.5 + W4.7: stopLiveRun pins runId across await, disables button, ignores stale stop + superseded ES.
+    const stopBtn = findById(root, "live-stop-btn");
+    stopBtn.listeners.click[0]();
+    if (!stopBtn.disabled) throw new Error("W4.5 failed: stop button not disabled");
+    await live.openLiveRun("run-2");
+    const es2 = MockEventSource.instances[1];
+    // Superseded es1 callbacks must be ignored (W4.7).
+    es1.emit("run_complete", {{}});
+    if (state.liveRunId !== "run-2" || state.liveRunStatus !== "running") {{
+      throw new Error("W4.7 failed: superseded EventSource mutated run-2");
+    }}
+    // Resolve old stop for run-1: must NOT overwrite run-2.
+    deferred.shift().resolve({{ ok: true, status: 200, json: async () => ({{ run_id: "run-1", status: "interrupted" }}) }});
+    await Promise.resolve();
+    await Promise.resolve();
+    if (state.liveRunStatus !== "running" || state.liveRunId !== "run-2") {{
+      throw new Error("W4.5 failed: late stop clobbered run-2");
+    }}
+
+    // W4.4: stream_idle clears running status and hides live badge.
+    es2.emit("stream_idle", {{ message: "idle" }});
+    if (state.liveRunStatus !== "disconnected" || !badge.hidden || findById(root, "live-stop-btn")) {{
+      throw new Error("W4.4 failed: stream_idle left running state");
+    }}
+
+    // W1.5a: persisted === false hides Resume button.
+    await live.openLiveRun("run-3");
+    const es3 = MockEventSource.instances[2];
+    es3.emit("run_interrupted", {{ reason: "failed", persisted: false }});
+    if (state.liveRunStatus !== "interrupted" || findById(root, "live-resume-btn")) {{
+      throw new Error("W1.5a failed: Resume button shown for unpersisted run");
+    }}
+
+    // W4.2: double resume suppresses second call.
+    await live.openLiveRun("run-4");
+    const es4 = MockEventSource.instances[3];
+    es4.emit("run_interrupted", {{ reason: "interrupted", persisted: true }});
+    const flush = async () => {{
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    }};
+    const r1 = live.resumeInterruptedRun("run-4");
+    const r2 = live.resumeInterruptedRun("run-4");
+    await flush();
+    const resumeCalls = deferred.filter((d) => d.url.includes("/resume"));
+    if (resumeCalls.length !== 1) throw new Error("W4.2 failed: expected 1 resume POST, got " + resumeCalls.length);
+    resumeCalls[0].resolve({{ ok: true, status: 202, json: async () => ({{ run_id: "run-4", model: "qwen", total_scenarios: 1 }}) }});
+    await Promise.all([r1, r2]);
+    const es5 = MockEventSource.instances[4];
+    es5.readyState = MockEventSource.CLOSED;
+    es5.triggerError();
+    if (state.liveRunStatus !== "disconnected") throw new Error("W4.4 failed on EventSource.CLOSED");
+
+    // W4.3: probeServer drops out-of-order stale probe response.
+    const probeBtn = findById(root, "probe-server-btn");
+    const p1 = probeBtn.listeners.click[0]();
+    if (!probeBtn.disabled) throw new Error("W4.3 failed: probe btn not disabled");
+    // Simulate URL edit resetting sequence and starting a second probe.
+    const baseInput = findById(root, "launch-base-url");
+    baseInput.value = "http://localhost:9000";
+    baseInput.listeners.input[0]();
+    const p2 = probeBtn.listeners.click[0]();
+    const probeReqs = deferred.filter((d) => d.url === "/api/probe");
+    probeReqs[1].resolve({{ ok: true, status: 200, json: async () => ({{ reachable: true, server_name: "New", models: [{{ id: "new-m" }}] }}) }});
+    await p2;
+    probeReqs[0].resolve({{ ok: true, status: 200, json: async () => ({{ reachable: true, server_name: "Old", models: [{{ id: "old-m" }}] }}) }});
+    await p1;
+    if (state.probedModels[0]?.id !== "new-m") throw new Error("W4.3 failed: stale probe overwrote models");
+    """
+    proc = subprocess.run(  # noqa: S603
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 0, proc.stderr

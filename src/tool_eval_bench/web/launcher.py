@@ -8,9 +8,9 @@ import contextlib
 import logging
 import math
 import os
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Mapping
 from dataclasses import replace
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 
@@ -473,6 +473,34 @@ def _resolve_launcher_scenarios(
     return resolved, None, frozenset()
 
 
+_T = TypeVar("_T")
+
+
+async def _await_uninterrupted(
+    awaitable: Awaitable[_T],
+) -> tuple[_T, asyncio.CancelledError | None]:
+    """Wait for *awaitable* to finish even if repeated cancellations arrive."""
+    task = asyncio.ensure_future(awaitable)
+    cancelled: asyncio.CancelledError | None = None
+    while True:
+        try:
+            result = await asyncio.shield(task)
+            return result, cancelled
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+
+
+async def _safe_get_run(run_id: str) -> dict[str, Any] | None:
+    """Read stored run metadata without letting cancellation abort or exceptions propagate."""
+    try:
+        stored, _ = await _await_uninterrupted(
+            asyncio.to_thread(get_run, run_id, include_traces=False)
+        )
+        return stored
+    except Exception:  # noqa: BLE001
+        return None
+
+
 @contextlib.asynccontextmanager
 async def _open_service_async(output_dir: str | None) -> AsyncIterator[BenchmarkService]:
     """Open and close ``BenchmarkService`` off the event loop.
@@ -488,13 +516,15 @@ async def _open_service_async(output_dir: str | None) -> AsyncIterator[Benchmark
         service = await asyncio.shield(enter_task)
     except BaseException:
         with contextlib.suppress(BaseException):
-            await enter_task
-            await asyncio.to_thread(cm.__exit__, None, None, None)
+            await _await_uninterrupted(enter_task)
+            await _await_uninterrupted(asyncio.to_thread(cm.__exit__, None, None, None))
         raise
     try:
         yield service
     finally:
-        await asyncio.to_thread(cm.__exit__, None, None, None)
+        _, cancelled = await _await_uninterrupted(asyncio.to_thread(cm.__exit__, None, None, None))
+        if cancelled is not None:
+            raise cancelled
 
 
 def _start_task(
@@ -508,22 +538,43 @@ def _start_task(
     callbacks = hub.make_callbacks(session)
 
     async def _execute() -> None:
+        run_data: dict[str, Any] | None = None
         try:
             async with _open_service_async(output_dir) as service:
                 run_data = await service.run_benchmark(**run_kwargs, **callbacks)
         except asyncio.CancelledError:
-            hub.mark_interrupted(run_id, "stopped by user")
+            if run_data is not None:
+                hub.mark_complete(run_id, run_data)
+            else:
+                stored = await _safe_get_run(run_id)
+                if stored is not None and stored.get("status") == "completed":
+                    hub.mark_complete(run_id, stored)
+                else:
+                    hub.mark_interrupted(run_id, "stopped by user", persisted=stored is not None)
             raise
         except Exception as exc:  # noqa: BLE001
+            if run_data is not None:
+                hub.mark_complete(run_id, run_data)
+                return
+            stored = await _safe_get_run(run_id)
+            if stored is not None and stored.get("status") == "completed":
+                hub.mark_complete(run_id, stored)
+                return
             reason = redact_urls(str(exc)) or type(exc).__name__
             logger.warning("Web benchmark run %s failed: %s", run_id, reason)
-            hub.mark_interrupted(run_id, reason)
+            hub.mark_interrupted(run_id, reason, persisted=stored is not None)
             return
         hub.mark_complete(run_id, run_data)
 
     def _on_done(done_task: asyncio.Task[Any]) -> None:
-        if done_task.cancelled() and session.status == "running":
-            hub.mark_interrupted(run_id, "stopped by user")
+        if session.status != "running":
+            return
+        if done_task.cancelled():
+            hub.mark_interrupted(run_id, "stopped by user", persisted=session.persisted)
+            return
+        exc = done_task.exception()
+        reason = redact_urls(str(exc)) or type(exc).__name__ if exc is not None else "interrupted"
+        hub.mark_interrupted(run_id, reason, persisted=session.persisted)
 
     task = asyncio.create_task(_execute(), name=f"web-run-{run_id}")
     task.add_done_callback(_on_done)
@@ -663,6 +714,7 @@ async def launch_web_run(
         total=len(scenarios),
         held_out=held_out,
         reviewer_model=reviewer.model if reviewer is not None else None,
+        persisted=False,
     )
     _start_task(
         hub,
@@ -708,13 +760,19 @@ async def stop_web_run(hub: LiveRunHub, run_id: str) -> dict[str, Any]:
     """
     session = hub.get(run_id)
     if session is not None and session.is_live and session.task is not None:
-        session.task.cancel()
+        if not session.stopping:
+            session.stopping = True
+            session.task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await session.task
         if session.status == "completed":
             raise RunConflict(f"Run '{run_id}' is completed, not running")
         if session.status == "running":
-            hub.mark_interrupted(run_id, "stopped by user")
+            stored = await _safe_get_run(run_id)
+            if stored is not None and stored.get("status") == "completed":
+                hub.mark_complete(run_id, stored)
+                raise RunConflict(f"Run '{run_id}' is completed, not running")
+            hub.mark_interrupted(run_id, "stopped by user", persisted=stored is not None)
         return {"run_id": run_id, "status": RUN_STATUS_INTERRUPTED}
 
     run = await asyncio.to_thread(get_run, run_id, include_traces=False)
@@ -748,6 +806,8 @@ async def resume_web_run(
     session = hub.get(run_id)
     if session is not None and session.is_live:
         raise RunConflict("This run is already running in this server")
+    if hub.is_deleting(run_id):
+        raise RunConflict("This run is currently being deleted")
     if not hub.claim_resume(run_id):
         raise RunConflict("This run is already running in this server")
 

@@ -571,7 +571,10 @@ async def test_tail_stored_run_emits_idle_heartbeat_frames_and_respects_max_poll
         )
     ]
     assert frames[0].startswith("event: run_started")
-    assert frames[1:] == [": keep-alive\n\n", ": keep-alive\n\n"]
+    assert frames[1:3] == [": keep-alive\n\n", ": keep-alive\n\n"]
+    idle_events = _parse_sse_frames(frames[3])
+    assert idle_events[0][0] == "stream_idle"
+    assert "poll limit" in idle_events[0][1]["message"].lower()
 
 
 @pytest.mark.asyncio
@@ -774,3 +777,158 @@ async def test_live_run_hub_offsets_resumed_scenario_indices_and_keeps_zero_base
         ("scenario_result", tc03.id, 2, 4),
         ("scenario_result", tc04.id, 3, 4),
     ]
+
+
+def test_hub_terminal_guards_prevent_overwrite_and_forget_keeps_resuming() -> None:
+    hub = LiveRunHub()
+    s1 = hub.register("done-first", model="m", backend="vllm", total=1)
+    hub.mark_complete("done-first", {"run_id": "done-first", "status": "completed", "scores": {}})
+    history_len = len(s1.history)
+    hub.mark_interrupted("done-first", "late stop")
+    hub.mark_complete("done-first", {"run_id": "done-first", "status": "completed", "scores": {}})
+    assert s1.status == "completed"
+    assert len(s1.history) == history_len
+
+    s2 = hub.register("stopped-first", model="m", backend="vllm", total=1)
+    hub.mark_interrupted("stopped-first", "user stop", persisted=False)
+    history_len2 = len(s2.history)
+    hub.mark_complete(
+        "stopped-first", {"run_id": "stopped-first", "status": "completed", "scores": {}}
+    )
+    hub.mark_interrupted("stopped-first", "second stop")
+    assert s2.status == "interrupted"
+    assert len(s2.history) == history_len2
+    assert s2.history[-1]["persisted"] is False
+
+    assert hub.claim_resume("stopped-first") is True
+    hub.forget("stopped-first")
+    assert hub.get("stopped-first") is None
+    assert hub.is_resuming("stopped-first") is True
+    hub.release_resume("stopped-first")
+    assert hub.is_resuming("stopped-first") is False
+
+
+@pytest.mark.parametrize("terminal_event", ["run_complete", "run_interrupted"])
+def test_publish_evicts_oldest_frame_to_deliver_terminal_event_on_full_queue(
+    terminal_event: str,
+) -> None:
+    import asyncio
+
+    from tool_eval_bench.web.live import MAX_SUBSCRIBER_QUEUE
+
+    hub = LiveRunHub()
+    session = hub.register("run-full-term", model="qwen", backend="vllm", total=1)
+    slow_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=MAX_SUBSCRIBER_QUEUE)
+    session.subscribers.add(slow_q)
+
+    # Fill to capacity (already has run_started? no, registered before subscriber joined).
+    for idx in range(MAX_SUBSCRIBER_QUEUE):
+        session.publish({"event": "scenario_turn", "seq": idx})
+    assert slow_q.full()
+    assert slow_q in session.subscribers
+
+    if terminal_event == "run_complete":
+        hub.mark_complete(
+            "run-full-term", {"run_id": "run-full-term", "status": "completed", "scores": {}}
+        )
+    else:
+        hub.mark_interrupted("run-full-term", "stopped")
+
+    assert slow_q not in session.subscribers
+    drained: list[dict[str, Any]] = []
+    while not slow_q.empty():
+        drained.append(slow_q.get_nowait())
+    assert len(drained) == MAX_SUBSCRIBER_QUEUE
+    assert drained[0]["seq"] == 1
+    assert drained[-1]["event"] == terminal_event
+
+
+@pytest.mark.asyncio
+async def test_tail_stored_run_emits_updated_checkpoint_and_refreshes_progress(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = str(tmp_path / "benchmarks.sqlite")
+    _store(db_path, "cli-audit-update", "running", [])
+    with RunRepository(db_path=db_path) as repo:
+        repo.checkpoint_scenario_result(
+            "cli-audit-update",
+            {"scenario_id": "TC-01", "status": "pass", "points": 2, "summary": "Initial"},
+        )
+
+    poll_count = 0
+    orig_progress = __import__(
+        "tool_eval_bench.application.run_queries", fromlist=["run_progress"]
+    ).run_progress
+
+    def _patched_progress(run_id: str) -> Any:
+        nonlocal poll_count
+        poll_count += 1
+        if poll_count == 2:
+            with RunRepository(db_path=db_path) as repo:
+                repo.checkpoint_scenario_result(
+                    "cli-audit-update",
+                    {
+                        "scenario_id": "TC-01",
+                        "status": "pass",
+                        "points": 2,
+                        "summary": "Initial",
+                        "decision_audit": {"status": "completed", "choice": "allow"},
+                    },
+                )
+        elif poll_count >= 3:
+            with RunRepository(db_path=db_path) as repo:
+                repo.mark_run_status("cli-audit-update", "interrupted")
+        return orig_progress(run_id)
+
+    monkeypatch.setattr(
+        "tool_eval_bench.application.run_queries._repository",
+        lambda: RunRepository(db_path=db_path),
+    )
+    monkeypatch.setattr("tool_eval_bench.web.live.run_progress", _patched_progress)
+
+    frames = [
+        f
+        async for f in stream_run_events(
+            LiveRunHub(), "cli-audit-update", poll_interval=0.0, heartbeat_seconds=60.0
+        )
+    ]
+    events = _parse_sse_frames("".join(frames))
+    results = [payload for ev, payload in events if ev == "scenario_result"]
+    assert len(results) == 2
+    assert results[0]["index"] == 0
+    assert results[1]["index"] == 0
+    assert results[1]["result"]["decision_audit"]["choice"] == "allow"
+    assert events[-1][0] == "run_interrupted"
+
+
+@pytest.mark.asyncio
+async def test_run_events_endpoint_streams_resolved_session_even_if_evicted_before_iteration(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = str(tmp_path / "benchmarks.sqlite")
+    monkeypatch.setattr(
+        "tool_eval_bench.application.run_queries._repository",
+        lambda: RunRepository(db_path=db_path),
+    )
+    app = create_app(token=TEST_TOKEN)
+    hub = app.state.live_hub
+    hub.register("evict-race", model="m", backend="vllm", total=1)
+    hub.mark_interrupted("evict-race", "stopped")
+
+    captured: list[Any] = []
+    orig_stream = stream_run_events
+
+    def _spy_stream(h: LiveRunHub, rid: str, **kwargs: Any) -> Any:
+        captured.append(kwargs.get("session"))
+        # Simulate eviction right after StreamingResponse is constructed.
+        h._sessions.pop(rid, None)
+        return orig_stream(h, rid, **kwargs)
+
+    monkeypatch.setattr("tool_eval_bench.web.app.stream_run_events", _spy_stream)
+
+    async with web_client(app) as client:
+        resp = await client.get("/api/runs/evict-race/events")
+    assert resp.status_code == 200
+    assert captured and captured[0] is not None
+    events = _parse_sse_frames(resp.text)
+    assert [ev for ev, _ in events] == ["run_started", "run_interrupted"]
