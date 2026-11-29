@@ -960,3 +960,59 @@ def test_plugin_lifecycle_and_spec_bench_redact_urls_on_interactive_console_and_
     assert "code[/]" in spec_ok_text
     assert "spec[bold]dir" in spec_ok_text.replace("\n", "")
     assert "cell-secret.internal" not in spec_ok_text
+
+
+@pytest.mark.asyncio
+async def test_benchmark_display_parallel_active_and_context_cleanup() -> None:
+    display = BenchmarkDisplay(
+        model="m",
+        backend="vllm",
+        base_url="http://localhost:8000",
+        scenarios=SCENARIOS[:3],
+    )
+    display.console = Console(file=StringIO(), width=120, no_color=True)
+
+    with pytest.raises(RuntimeError, match="mid-run"):
+        with display:
+            await display.on_scenario_start(SCENARIOS[0], 1, 3)
+            await display.on_scenario_start(SCENARIOS[1], 2, 3)
+            assert (
+                f"2 active: {SCENARIOS[0].id}, {SCENARIOS[1].id}" in display._build_footer().plain
+            )
+            await display.on_scenario_result(
+                SCENARIOS[0],
+                ScenarioResult(
+                    scenario_id=SCENARIOS[0].id,
+                    status=ScenarioStatus.PASS,
+                    points=1,
+                    summary="ok",
+                ),
+                1,
+                3,
+            )
+            assert SCENARIOS[1].id in display._build_footer().plain
+            assert "Waiting" not in display._build_footer().plain
+            display.active_audit = "TC-02 Audit · judge"
+            raise RuntimeError("mid-run")
+
+    assert display._live is None
+    assert display.active_audit is None
+    assert display.active_scenarios == {}
+
+
+def test_plugin_progress_escapes_braces_and_renders_synchronously() -> None:
+    from tool_eval_bench.cli.plugin_progress import PluginProgressDisplay, truncate
+
+    clipped = truncate('{"key": "val"} [bold]tag[/]')
+    assert "{{" in clipped and "}}" in clipped
+
+    buf = StringIO()
+    console = Console(file=buf, width=120, no_color=True)
+    with PluginProgressDisplay(console, total=2) as progress_ui:
+        assert progress_ui._live._refresh_thread is None
+        progress_ui.advance(1, 2, stats="  ✓ 1", detail=f"  [dim]{clipped}[/]")
+        console.print(progress_ui._live.renderable)
+        progress_ui.finish(completed=2, stats="  ✓ 2")
+    rendered = buf.getvalue()
+    assert '{"key": "val"}' in rendered
+    assert "Complete" in rendered

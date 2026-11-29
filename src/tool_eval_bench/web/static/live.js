@@ -1,7 +1,7 @@
 // Run launcher form, server/reviewer probing, and SSE live observer pane.
 
 import { byId, fmtSeconds, h, icon, setChildren, splitModel } from "./dom.js";
-import { ensureSchema, MODEL_CUSTOM, postJson, state } from "./state.js";
+import { AUTH_RELOGIN_HINT, ensureSchema, MODEL_CUSTOM, postJson, state } from "./state.js";
 import { banner, bar, chip, emptyState, legend, ring, stat, tile } from "./components.js";
 
 let nav = null;
@@ -101,6 +101,9 @@ function fillModelPicker(models, preferred = "") {
 }
 
 async function probeServer() {
+  const seq = ++state.probeServerSeq;
+  const btn = byId("probe-server-btn");
+  if (btn) btn.disabled = true;
   const urlInput = byId("launch-base-url");
   setProbeStatus("busy", "Probing server…");
   try {
@@ -109,6 +112,7 @@ async function probeServer() {
       wire_format: byId("launch-wire-format")?.value || "auto",
       api_key: byId("launch-api-key")?.value.trim() || undefined,
     });
+    if (seq !== state.probeServerSeq) return;
     if (!res.reachable) {
       setProbeStatus("error", res.error || "Unreachable");
       return;
@@ -121,7 +125,10 @@ async function probeServer() {
     fillModelPicker(state.probedModels);
     setProbeStatus("ok", `Connected to ${res.server_name || res.backend || "server"} · ${state.probedModels.length} model${state.probedModels.length === 1 ? "" : "s"}`);
   } catch (err) {
+    if (seq !== state.probeServerSeq) return;
     setProbeStatus("error", err.message);
+  } finally {
+    if (seq === state.probeServerSeq && btn) btn.disabled = false;
   }
 }
 
@@ -179,6 +186,8 @@ function forgetReviewerKeyOnNewOrigin() {
 }
 
 async function probeReviewer() {
+  const seq = ++state.probeReviewerSeq;
+  const btn = byId("probe-reviewer-btn");
   const keyInput = byId("launch-reviewer-api-key");
   const cleared = forgetReviewerKeyOnNewOrigin() || keyInput?.dataset.cleared === "1";
   if (keyInput) delete keyInput.dataset.cleared;
@@ -196,6 +205,7 @@ async function probeReviewer() {
     setStatus("error", "Enter the reviewer's Base URL, or the benchmark Base URL to review on that server.");
     return;
   }
+  if (btn) btn.disabled = true;
   setStatus("busy", "Probing reviewer…");
   try {
     // The same rule as a launch: without a key of its own, a reviewer on the
@@ -211,6 +221,7 @@ async function probeReviewer() {
       api_key: sentKey || undefined,
       wire_format: ownUrl ? undefined : byId("launch-wire-format")?.value || "auto",
     });
+    if (seq !== state.probeReviewerSeq) return;
     if (!res.reachable) {
       // The probe never falls back to TOOL_EVAL_API_KEY, which belongs to
       // the benchmarked server; a launch on that server does use it.
@@ -244,7 +255,10 @@ async function probeReviewer() {
     const swap = replaced ? ` · ${replaced} is not listed here, now ${modelInput.value}` : "";
     setStatus("ok", `Reviewer reachable · ${models.length} model${models.length === 1 ? "" : "s"}${swap}${note}`);
   } catch (err) {
+    if (seq !== state.probeReviewerSeq) return;
     setStatus("error", err.message);
+  } finally {
+    if (seq === state.probeReviewerSeq && btn) btn.disabled = false;
   }
 }
 
@@ -294,7 +308,15 @@ function renderLiveWorkspace() {
       h(
         "div",
         { class: "input-row" },
-        input("launch-base-url", { class: "input mono", placeholder: "http://localhost:8000", value: defaults.base_url || "", autocomplete: "off" }),
+        input("launch-base-url", {
+          class: "input mono",
+          placeholder: "http://localhost:8000",
+          value: defaults.base_url || "",
+          autocomplete: "off",
+          oninput: () => {
+            state.probeServerSeq += 1;
+          },
+        }),
         h("button", { type: "button", id: "probe-server-btn", class: "btn", onclick: probeServer }, icon("radio"), "Probe")
       ),
       h("div", { id: "probe-feedback", class: "probe-status", role: "status", text: "Leave empty to auto-discover a local server." })
@@ -568,10 +590,10 @@ export function renderLiveObserverPane() {
 
   const actions = [
     running && state.liveManaged
-      ? h("button", { type: "button", id: "live-stop-btn", class: "btn btn-danger", onclick: stopLiveRun }, icon("stop"), "Stop")
+      ? h("button", { type: "button", id: "live-stop-btn", class: "btn btn-danger", disabled: state.liveStoppingRunId === state.liveRunId, onclick: stopLiveRun }, icon("stop"), "Stop")
       : null,
-    state.liveRunStatus === "interrupted"
-      ? h("button", { type: "button", id: "live-resume-btn", class: "btn btn-primary", onclick: () => resumeInterruptedRun(state.liveRunId) }, icon("play"), "Resume")
+    state.liveRunStatus === "interrupted" && state.livePersisted
+      ? h("button", { type: "button", id: "live-resume-btn", class: "btn btn-primary", disabled: state.resumingRunId === state.liveRunId, onclick: () => resumeInterruptedRun(state.liveRunId) }, icon("play"), "Resume")
       : null,
     state.liveRunStatus === "completed"
       ? h(
@@ -616,27 +638,33 @@ export function renderLiveObserverPane() {
     h("div", { class: "hero-actions" }, actions)
   );
 
-  const active = state.liveActiveScenario;
-  const now = active
-    ? h(
+  const activeEntries = state.liveActiveScenarios.size
+    ? [...state.liveActiveScenarios.values()]
+    : state.liveActiveScenario
+      ? [{ scenario: state.liveActiveScenario, turns: state.liveTurns }]
+      : [];
+  const nowCards = activeEntries.map((entry) => {
+    const active = entry.scenario;
+    const turns = entry.turns || [];
+    return h(
+      "div",
+      { class: "card now-running" },
+      h(
         "div",
-        { class: "card now-running" },
-        h(
-          "div",
-          { class: "now-head" },
-          h("span", { class: "eyebrow" }, "Now running"),
-          h("span", { class: "mono muted", text: active.scenario_id }),
-          h("strong", { text: active.title }),
-          h("span", { class: "chip chip-info", text: `Category ${active.category}` }),
-          h("span", { class: "muted", text: `scenario ${done + 1} of ${total}` })
-        ),
-        state.liveTurns.length
-          ? h("ol", { class: "turns" }, state.liveTurns.map(turnRow))
-          : h("p", { class: "muted", text: "Waiting for the first turn…" })
-      )
-    : null;
+        { class: "now-head" },
+        h("span", { class: "eyebrow" }, "Now running"),
+        h("span", { class: "mono muted", text: active.scenario_id }),
+        h("strong", { text: active.title }),
+        h("span", { class: "chip chip-info", text: `Category ${active.category}` }),
+        h("span", { class: "muted", text: `scenario ${Math.min(done + 1, total)} of ${total}` })
+      ),
+      turns.length
+        ? h("ol", { class: "turns" }, turns.map(turnRow))
+        : h("p", { class: "muted", text: "Waiting for the first turn…" })
+    );
+  });
 
-  const pending = Math.max(0, total - done - (active ? 1 : 0));
+  const pending = Math.max(0, total - done - activeEntries.length);
   const map = h(
     "div",
     { class: "card card-pad section-spacer" },
@@ -645,7 +673,7 @@ export function renderLiveObserverPane() {
       "div",
       { class: "tile-grid", role: "group", "aria-label": "Scenario outcomes so far" },
       results.map((r) => tile(r.held_out ? "held" : r.status, `${r.scenario_id} · ${r.title || ""} · ${r.status}`)),
-      active ? tile("active", `${active.scenario_id} · running`) : null,
+      activeEntries.map((entry) => tile("active", `${entry.scenario.scenario_id} · running`)),
       Array.from({ length: pending }, () => tile("pending", "Not started"))
     ),
     legend()
@@ -696,24 +724,47 @@ export function renderLiveObserverPane() {
       stat("Failed", fails, { cls: "stat-fail", icon: "x" }),
       stat("Remaining", Math.max(0, total - done), { icon: "clock" })
     ),
-    now,
+    nowCards,
     map,
     h("h2", { class: "section-title" }, "Finished scenarios", h("span", { class: "count", text: "newest first" })),
     table
   );
 }
 
+function syncActiveScenario(preferredId) {
+  const entries = [...state.liveActiveScenarios.values()];
+  if (!entries.length) {
+    state.liveActiveScenario = null;
+    state.liveTurns = [];
+    return;
+  }
+  const chosen = (preferredId && state.liveActiveScenarios.get(preferredId)) || entries[entries.length - 1];
+  state.liveActiveScenario = chosen.scenario;
+  state.liveTurns = chosen.turns;
+}
+
 async function stopLiveRun() {
-  if (!state.liveRunId) return;
+  const runId = state.liveRunId;
+  if (!runId || state.liveStoppingRunId === runId) return;
+  state.liveStoppingRunId = runId;
+  const stopBtn = byId("live-stop-btn");
+  if (stopBtn) stopBtn.disabled = true;
   try {
-    await postJson(`/api/runs/${encodeURIComponent(state.liveRunId)}/stop`);
+    await postJson(`/api/runs/${encodeURIComponent(runId)}/stop`);
   } catch (err) {
+    if (state.liveStoppingRunId === runId) state.liveStoppingRunId = null;
+    if (state.liveRunId !== runId) return;
     state.liveNote = `Could not stop the run: ${err.message}`;
     renderLiveObserverPane();
     return;
   }
+  if (state.liveStoppingRunId === runId) state.liveStoppingRunId = null;
+  if (state.liveRunId !== runId) return;
   state.liveRunStatus = "interrupted";
+  state.liveActiveScenarios.clear();
   state.liveActiveScenario = null;
+  state.liveTurns = [];
+  setLiveBadge(false);
   renderLiveObserverPane();
   nav?.refreshRuns();
 }
@@ -725,18 +776,22 @@ export function setLiveBadge(on) {
 
 function connectLiveStream(runId, initialMeta) {
   if (state.eventSource) {
-    state.eventSource.close();
+    const prevEs = state.eventSource;
     state.eventSource = null;
+    prevEs.close();
   }
   state.liveRunId = runId;
   state.liveRunStatus = "running";
   state.liveModel = initialMeta?.model || runId;
   state.liveReviewer = initialMeta?.reviewer || null;
   state.liveTotal = initialMeta?.total || 0;
+  state.liveActiveScenarios.clear();
   state.liveActiveScenario = null;
   state.liveTurns = [];
   state.liveResults = [];
   state.liveManaged = true;
+  state.livePersisted = true;
+  state.liveStoppingRunId = null;
   state.liveNote = null;
   setLiveBadge(true);
   renderLiveObserverPane();
@@ -745,17 +800,22 @@ function connectLiveStream(runId, initialMeta) {
   state.eventSource = es;
 
   const finish = (status, note) => {
+    if (state.eventSource !== es) return;
+    state.eventSource = null;
+    es.close();
     if (status) state.liveRunStatus = status;
+    state.liveActiveScenarios.clear();
     state.liveActiveScenario = null;
+    state.liveTurns = [];
+    state.liveStoppingRunId = null;
     state.liveNote = note || null;
     setLiveBadge(false);
-    es.close();
-    if (state.eventSource === es) state.eventSource = null;
     renderLiveObserverPane();
     nav?.refreshRuns();
   };
 
   es.addEventListener("run_started", (ev) => {
+    if (state.eventSource !== es) return;
     const data = JSON.parse(ev.data);
     state.liveModel = data.model || state.liveModel;
     state.liveReviewer = data.reviewer_model || state.liveReviewer;
@@ -767,35 +827,67 @@ function connectLiveStream(runId, initialMeta) {
   });
 
   es.addEventListener("scenario_start", (ev) => {
+    if (state.eventSource !== es) return;
     const data = JSON.parse(ev.data);
-    state.liveActiveScenario = data;
-    state.liveTurns = [];
+    const sid = data.scenario_id;
+    if (sid) state.liveActiveScenarios.set(sid, { scenario: data, turns: [] });
+    syncActiveScenario(sid);
     state.liveTotal = data.total || state.liveTotal;
     renderLiveObserverPane();
   });
 
   es.addEventListener("scenario_turn", (ev) => {
-    state.liveTurns.push(JSON.parse(ev.data));
+    if (state.eventSource !== es) return;
+    const data = JSON.parse(ev.data);
+    const sid = data.scenario_id;
+    if (sid) {
+      let entry = state.liveActiveScenarios.get(sid);
+      if (!entry) {
+        entry = { scenario: { scenario_id: sid, title: sid, category: "?" }, turns: [] };
+        state.liveActiveScenarios.set(sid, entry);
+      }
+      entry.turns.push(data);
+      syncActiveScenario(state.liveActiveScenario?.scenario_id || sid);
+    } else {
+      state.liveTurns.push(data);
+    }
     renderLiveObserverPane();
   });
 
   es.addEventListener("scenario_result", (ev) => {
+    if (state.eventSource !== es) return;
     const data = JSON.parse(ev.data);
+    const sid = data.scenario_id || data.result?.scenario_id;
     // Preserved results replayed for a resume do not end the active scenario.
-    if (!data.preserved) {
-      state.liveActiveScenario = null;
-      state.liveTurns = [];
+    if (!data.preserved && sid) {
+      state.liveActiveScenarios.delete(sid);
+      syncActiveScenario(
+        state.liveActiveScenario && state.liveActiveScenario.scenario_id !== sid
+          ? state.liveActiveScenario.scenario_id
+          : null
+      );
     }
-    if (data.result && !state.liveResults.some((r) => r.scenario_id === data.result.scenario_id)) {
-      state.liveResults.push(data.preserved ? { ...data.result, preserved: true } : data.result);
+    if (data.result) {
+      const item = data.preserved ? { ...data.result, preserved: true } : data.result;
+      const existingIdx = state.liveResults.findIndex((r) => r.scenario_id === item.scenario_id);
+      if (existingIdx >= 0) {
+        state.liveResults[existingIdx] = item;
+      } else {
+        state.liveResults.push(item);
+      }
     }
     renderLiveObserverPane();
   });
 
-  es.addEventListener("run_complete", () => finish("completed"));
+  es.addEventListener("run_complete", () => {
+    if (state.eventSource !== es) return;
+    finish("completed");
+  });
 
   es.addEventListener("run_interrupted", (ev) => {
+    if (state.eventSource !== es) return;
     const data = JSON.parse(ev.data);
+    if (data.persisted === false) state.livePersisted = false;
     const reason = data.reason && data.reason !== "interrupted" ? data.reason : null;
     finish("interrupted", reason ? `Run stopped: ${reason}` : null);
   });
@@ -803,24 +895,33 @@ function connectLiveStream(runId, initialMeta) {
   // Named stream_error rather than "error", which EventSource reserves for
   // connection failures.
   es.addEventListener("stream_error", (ev) => {
-    finish(null, JSON.parse(ev.data).error || "The live stream reported an error.");
+    if (state.eventSource !== es) return;
+    finish("disconnected", JSON.parse(ev.data).error || "The live stream reported an error.");
   });
 
   es.addEventListener("stream_idle", (ev) => {
-    finish(null, JSON.parse(ev.data).message || "The live stream stopped after a long idle period.");
+    if (state.eventSource !== es) return;
+    finish("disconnected", JSON.parse(ev.data).message || "The live stream stopped after a long idle period.");
   });
 
   // EventSource reconnects on its own after a dropped connection, and the
   // server replays the run's history, so only a permanent failure ends it.
   es.onerror = () => {
+    if (state.eventSource !== es) return;
     if (es.readyState === EventSource.CLOSED) {
-      finish(null, "Live stream closed. Reopen the run to keep watching.");
+      finish(
+        "disconnected",
+        state.authRequired
+          ? `Live stream closed. ${AUTH_RELOGIN_HINT}`
+          : "Live stream closed. If the server restarted, open the new link printed by tool-eval-bench serve, or reopen the run to keep watching."
+      );
     } else {
       state.liveNote = "Connection lost, reconnecting…";
       renderLiveObserverPane();
     }
   };
   es.onopen = () => {
+    if (state.eventSource !== es) return;
     if (state.liveNote === "Connection lost, reconnecting…") {
       state.liveNote = null;
       renderLiveObserverPane();
@@ -829,15 +930,22 @@ function connectLiveStream(runId, initialMeta) {
 }
 
 export async function resumeInterruptedRun(runId) {
-  nav?.switchView("live");
-  // loadLiveView renders the form only once, so values typed earlier are
-  // still there to read.
-  await loadLiveView();
-  const baseUrl = byId("launch-base-url")?.value.trim() || "";
-  const apiKey = byId("launch-api-key")?.value.trim() || "";
-  const wireFormat = byId("launch-wire-format")?.value || "auto";
-  forgetReviewerKeyOnNewOrigin();
+  if (!runId || state.resumingRunId) return;
+  state.resumingRunId = runId;
+  const inspectBtn = byId("inspect-resume-btn");
+  const liveBtn = byId("live-resume-btn");
+  if (inspectBtn) inspectBtn.disabled = true;
+  if (liveBtn) liveBtn.disabled = true;
   try {
+    nav?.switchView("live");
+    // loadLiveView renders the form only once, so values typed earlier are
+    // still there to read.
+    const ready = await loadLiveView();
+    if (!ready) return;
+    const baseUrl = byId("launch-base-url")?.value.trim() || "";
+    const apiKey = byId("launch-api-key")?.value.trim() || "";
+    const wireFormat = byId("launch-wire-format")?.value || "auto";
+    forgetReviewerKeyOnNewOrigin();
     const res = await postJson(`/api/runs/${encodeURIComponent(runId)}/resume`, {
       base_url: baseUrl || undefined,
       api_key: apiKey || undefined,
@@ -846,17 +954,27 @@ export async function resumeInterruptedRun(runId) {
       reviewer_base_url: byId("launch-reviewer-base-url")?.value.trim() || undefined,
       reviewer_api_key: byId("launch-reviewer-api-key")?.value.trim() || undefined,
     });
+    state.resumingRunId = null;
     connectLiveStream(res.run_id, { model: res.model, reviewer: res.reviewer_model, total: res.total_scenarios });
   } catch (err) {
+    state.resumingRunId = null;
     showLaunchError(err.message);
     if (state.liveRunId === runId) {
       state.liveNote = `Could not resume the run: ${err.message}`;
       renderLiveObserverPane();
     }
+  } finally {
+    state.resumingRunId = null;
+    const curInspect = byId("inspect-resume-btn");
+    const curLive = byId("live-resume-btn");
+    if (curInspect) curInspect.disabled = false;
+    if (curLive) curLive.disabled = false;
   }
 }
 
-export function openLiveRun(runId) {
+export async function openLiveRun(runId) {
   nav?.switchView("live");
-  loadLiveView().then(() => connectLiveStream(runId));
+  const ready = await loadLiveView();
+  if (!ready) return;
+  connectLiveStream(runId);
 }

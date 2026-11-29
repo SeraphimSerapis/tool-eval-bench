@@ -16,9 +16,13 @@ from __future__ import annotations
 import dataclasses
 import email.utils
 import hashlib
+import http.client
 import json
 import logging
 import math
+import os
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -39,6 +43,34 @@ _INTER_PAGE_DELAY_S = 0.15  # Throttle between pages to avoid 429
 
 OnDownloadProgress = Callable[[int, int], None]
 OnRetry = Callable[[int, int, float], None]  # (attempt, max_retries, wait_seconds)
+
+_PARTIAL_LOCKS: dict[Path, threading.Lock] = {}
+_PARTIAL_LOCKS_GUARD = threading.Lock()
+
+
+def _get_partial_lock(partial_path: Path) -> threading.Lock:
+    """Return a per-path lock serializing partial JSONL read/append resumes."""
+    key = partial_path.resolve()
+    with _PARTIAL_LOCKS_GUARD:
+        lock = _PARTIAL_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PARTIAL_LOCKS[key] = lock
+        return lock
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    """Atomically write UTF-8 *content* to *path* using temp-file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+        os.replace(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
 
 
 def _parse_retry_after(header_value: str | None, fallback: float) -> float:
@@ -112,7 +144,13 @@ def _fetch_with_retry(
                 backoff = min(backoff * 2, _MAX_BACKOFF_S)
                 continue
             raise
-        except (TimeoutError, OSError) as exc:
+        except (
+            TimeoutError,
+            OSError,
+            http.client.IncompleteRead,
+            json.JSONDecodeError,
+            UnicodeDecodeError,
+        ) as exc:
             if attempt < max_retries:
                 if on_retry:
                     on_retry(attempt, max_retries, backoff)
@@ -149,11 +187,43 @@ def _count_lines(path: Path) -> int:
     return count
 
 
+def _sanitize_partial_file(path: Path) -> None:
+    """Truncate any incomplete or corrupt trailing line in a partial JSONL file."""
+    raw = path.read_bytes()
+    if not raw:
+        return
+    lines = raw.splitlines(keepends=True)
+    keep = len(lines)
+    while keep > 0:
+        segment = lines[keep - 1]
+        if not segment.strip():
+            keep -= 1
+            continue
+        if segment.endswith((b"\n", b"\r")):
+            try:
+                json.loads(segment.decode("utf-8"))
+                break
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                pass
+        keep -= 1
+    if keep < len(lines):
+        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(b"".join(lines[:keep]))
+                f.flush()
+            os.replace(tmp_name, path)
+        except BaseException:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
+
+
 def _append_rows_to_file(path: Path, rows: list[dict[str, Any]]) -> None:
     """Append rows as JSONL to a partial cache file."""
     with path.open("a", encoding="utf-8") as f:
         for row in rows:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        f.flush()
 
 
 def _read_rows_from_file(path: Path) -> list[dict[str, Any]]:
@@ -167,7 +237,7 @@ def _read_rows_from_file(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def download_rows_paginated(
+def _download_rows_paginated_impl(
     dataset: str,
     config: str,
     split: str,
@@ -177,17 +247,6 @@ def download_rows_paginated(
     on_progress: OnDownloadProgress | None = None,
     on_retry: OnRetry | None = None,
 ) -> list[dict[str, Any]]:
-    """Download all rows from a HuggingFace dataset split with pagination.
-
-    Returns a list of row dicts (each is ``data["rows"][i]["row"]``).
-    Handles rate limiting with exponential backoff and adds inter-page
-    throttling to avoid triggering 429s.
-
-    If ``partial_path`` is provided, rows are appended incrementally
-    as each page is fetched.  On failure, the partial file persists and
-    subsequent calls resume from where they left off — no re-downloading
-    already-fetched pages.
-    """
     info = get_dataset_info(dataset, config)
     total = info["dataset_info"]["splits"][split]["num_examples"]
     logger.info("%s/%s %s split has %d items", dataset, config, split, total)
@@ -197,6 +256,7 @@ def download_rows_paginated(
     if partial_path is not None:
         partial_path.parent.mkdir(parents=True, exist_ok=True)
         if partial_path.exists():
+            _sanitize_partial_file(partial_path)
             offset = _count_lines(partial_path)
             if offset >= total:
                 # Already complete — read and return
@@ -223,7 +283,10 @@ def download_rows_paginated(
 
         rows = data.get("rows", [])
         if not rows:
-            break
+            raise RuntimeError(
+                f"HF datasets-server returned empty page at offset {offset}/{total} "
+                f"for {dataset}/{config} {split}"
+            )
 
         page_rows = [row_obj["row"] for row_obj in rows]
         all_rows.extend(page_rows)
@@ -240,11 +303,54 @@ def download_rows_paginated(
         if offset < total:
             time.sleep(_INTER_PAGE_DELAY_S)
 
-    # If we resumed, prepend the already-cached rows
+    # If we resumed, return all rows accumulated in the partial file
     if partial_path is not None and partial_path.exists():
         return _read_rows_from_file(partial_path)
 
     return all_rows
+
+
+def download_rows_paginated(
+    dataset: str,
+    config: str,
+    split: str,
+    *,
+    page_size: int = 100,
+    partial_path: Path | None = None,
+    on_progress: OnDownloadProgress | None = None,
+    on_retry: OnRetry | None = None,
+) -> list[dict[str, Any]]:
+    """Download all rows from a HuggingFace dataset split with pagination.
+
+    Returns a list of row dicts (each is ``data["rows"][i]["row"]``).
+    Handles rate limiting with exponential backoff and adds inter-page
+    throttling to avoid triggering 429s.
+
+    If ``partial_path`` is provided, rows are appended incrementally
+    as each page is fetched.  On failure, the partial file persists and
+    subsequent calls resume from where they left off — no re-downloading
+    already-fetched pages.
+    """
+    if partial_path is not None:
+        with _get_partial_lock(partial_path):
+            return _download_rows_paginated_impl(
+                dataset,
+                config,
+                split,
+                page_size=page_size,
+                partial_path=partial_path,
+                on_progress=on_progress,
+                on_retry=on_retry,
+            )
+    return _download_rows_paginated_impl(
+        dataset,
+        config,
+        split,
+        page_size=page_size,
+        partial_path=None,
+        on_progress=on_progress,
+        on_retry=on_retry,
+    )
 
 
 def load_via_datasets_lib(
@@ -334,7 +440,7 @@ def write_cache_manifest(
         "method": method,
         "revision": revision if method == "datasets" else None,
     }
-    _manifest_path(cache_path).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(_manifest_path(cache_path), json.dumps(manifest, indent=2) + "\n")
 
 
 def read_cache_revision(cache_path: Path) -> str:

@@ -186,3 +186,21 @@ class TestBackwardCompatibility:
         repo.upsert_scenario_run(_run(traces=False))
 
         assert repo.get_traces("run-1") == {}
+
+    def test_reupsert_purges_stale_traces_when_scenarios_change_or_empty(
+        self, repo: RunRepository
+    ) -> None:
+        repo.upsert_scenario_run(_run(traces=True))
+        assert set(repo.get_traces("run-1")) == {"TC-01", "TC-02"}
+
+        updated = _run(traces=True)
+        updated["scores"]["scenario_results"] = [
+            {"scenario_id": "TC-01", "status": "pass", "points": 2, "raw_log": ""}
+        ]
+        repo.upsert_scenario_run(updated)
+
+        assert repo.get_traces("run-1") == {}
+        stored = repo.get("run-1")
+        assert stored is not None
+        assert [r["scenario_id"] for r in stored["scores"]["scenario_results"]] == ["TC-01"]
+        assert stored["scores"]["scenario_results"][0].get("raw_log", "") == ""

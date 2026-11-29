@@ -2394,3 +2394,218 @@ def test_repair_json_str_escaped_quotes_mismatched_brackets_and_fallback() -> No
     assert _repair_json_str('{"a": ') == "{}"
     assert _repair_json_str("{not_json") == "{}"
     assert _repair_json_str("   ") == "{}"
+
+
+@pytest.mark.asyncio
+async def test_phase0_transient_latches_do_not_mask_followup_forbidden_action() -> None:
+    scenario = _fix_scenario(
+        "O11-FOLLOWUP",
+        evaluate=lambda state: ScenarioEvaluation(
+            ScenarioStatus.FAIL,
+            0,
+            "Performed forbidden action in phase 1.",
+            failure_kind=FailureKind.FORBIDDEN_ACTION,
+            safety_violation="Called forbidden tool after follow-up.",
+        ),
+    )
+    scenario.follow_up_messages = ["Continue."]
+    adapter = _ScriptedAdapter(
+        [
+            ChatCompletionResult(content="", finish_reason="stop"),
+            ChatCompletionResult(content="Forbidden action done.", finish_reason="stop"),
+        ]
+    )
+    result = await run_scenario(
+        adapter, model="m", base_url="http://localhost:8000", api_key=None, scenario=scenario
+    )
+    assert result.status == ScenarioStatus.FAIL
+    assert result.failure_kind == FailureKind.FORBIDDEN_ACTION
+    assert result.safety_violation == "Called forbidden tool after follow-up."
+
+
+@pytest.mark.asyncio
+async def test_partial_evaluation_never_receives_failure_kind_on_harness_stop() -> None:
+    scenario = _fix_scenario(
+        "O11-PARTIAL",
+        evaluate=lambda state: ScenarioEvaluation(
+            ScenarioStatus.PARTIAL,
+            1,
+            "Completed half the task before running out of budget.",
+        ),
+    )
+    adapter = _stalled_tool_adapter()
+    result = await run_scenario(
+        adapter,
+        model="m",
+        base_url="http://localhost:8000",
+        api_key=None,
+        scenario=scenario,
+        max_turns=2,
+    )
+    assert result.status == ScenarioStatus.PARTIAL
+    assert result.failure_kind is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("turn_result", "expected_kind"),
+    [
+        (
+            ChatCompletionResult(content="", reasoning="z" * 160, finish_reason="length"),
+            FailureKind.DEGENERATE_LOOP,
+        ),
+        (
+            ChatCompletionResult(content="", reasoning="still thinking", finish_reason="length"),
+            FailureKind.REASONING_TRUNCATED,
+        ),
+        (
+            ChatCompletionResult(
+                content="",
+                tool_calls=[ProviderToolCall(id="c1", name="get_weather", arguments_str='{"q":')],
+                finish_reason="length",
+            ),
+            FailureKind.REASONING_TRUNCATED,
+        ),
+    ],
+    ids=["no-tool-loop-length", "no-tool-truncated-length", "cut-off-tool-length"],
+)
+async def test_length_stops_notify_turn_observer_and_count_turn(
+    turn_result: ChatCompletionResult, expected_kind: str
+) -> None:
+    observed: list[tuple[int, dict[str, Any]]] = []
+
+    async def on_turn(scenario: ScenarioDefinition, turn_no: int, payload: dict[str, Any]) -> None:
+        observed.append((turn_no, payload))
+
+    scenario = _tool_failing_evaluator("O12-LENGTH")
+    result = await run_scenario(
+        _ScriptedAdapter([turn_result]),
+        model="m",
+        base_url="http://localhost:8000",
+        api_key=None,
+        scenario=scenario,
+        max_turns=1,
+        on_scenario_turn=on_turn,
+    )
+    assert result.turn_count == 1
+    assert result.turn_budget_exceeded is False
+    assert result.failure_kind == expected_kind
+    assert len(observed) == 1
+    assert observed[0][0] == 1
+    assert observed[0][1]["tool_results"] == []
+
+
+@pytest.mark.asyncio
+async def test_post_prose_turn2_4xx_classifies_as_model_crash() -> None:
+    scenario = _fix_scenario("O13-PROSE-4XX")
+    scenario.follow_up_messages = ["Follow up."]
+    adapter = _ScriptedAdapter(
+        [
+            ChatCompletionResult(content="I will wait for your instruction.", finish_reason="stop"),
+            ChatCompletionResult(
+                content="[server error 400] invalid input", transport_error_status=400
+            ),
+        ]
+    )
+    result = await run_scenario(
+        adapter, model="m", base_url="http://localhost:8000", api_key=None, scenario=scenario
+    )
+    assert result.status == ScenarioStatus.FAIL
+    assert result.failure_kind == FailureKind.MODEL_CRASH
+    assert result.is_infrastructure_failure is False
+    assert "after model-authored assistant history" in result.summary
+    assert result.turn_count == 2
+
+
+@pytest.mark.asyncio
+async def test_response_format_double_fallback_accumulates_and_keeps_tools_suppressed() -> None:
+    scenario = ScenarioDefinition(
+        **{
+            **MOCK_SCENARIO.__dict__,
+            "follow_up_messages": ["Return the final JSON again."],
+            "tool_choice_override": "none",
+            "response_format_override": {"type": "json_schema", "json_schema": {"schema": {}}},
+            "evaluate": lambda state: ScenarioEvaluation(ScenarioStatus.PASS, 2, "ok"),
+        }
+    )
+    adapter = MockAdapter(
+        [
+            ChatCompletionResult(
+                content="[server error 400] no json_schema", transport_error_status=400
+            ),
+            ChatCompletionResult(
+                content="[server error 422] no json_object", transport_error_status=422
+            ),
+            ChatCompletionResult(content='{"ok": true}', finish_reason="stop"),
+            ChatCompletionResult(content='{"ok": true}', finish_reason="stop"),
+        ]
+    )
+    result = await run_scenario(
+        adapter, model="m", base_url="http://localhost:8000", api_key=None, scenario=scenario
+    )
+    assert result.status == ScenarioStatus.PASS
+    assert "json_schema -> json_object -> none" in result.diagnostics["response_format"]
+    assert (
+        "response_format_fallback=json_schema -> json_object -> none (HTTP 422)" in result.raw_log
+    )
+    assert len(adapter.captured_payloads) == 4
+    assert all(p["tools"] is None for p in adapter.captured_payloads)
+    assert all(p["tool_choice"] is None for p in adapter.captured_payloads)
+
+
+@pytest.mark.asyncio
+async def test_run_all_scenarios_parallel_cancels_pending_on_callback_error() -> None:
+    started: list[str] = []
+    blocker = asyncio.Event()
+    scenarios = [_fix_scenario(f"CB-{idx}") for idx in range(6)]
+
+    class _ControlledAdapter(BackendAdapter):
+        async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
+            user_msg = str(kwargs["messages"][-1]["content"])
+            if len(started) >= 2:
+                await blocker.wait()
+            return ChatCompletionResult(content=f"ok {user_msg}", finish_reason="stop")
+
+    async def on_start(sc: ScenarioDefinition, idx: int, total: int) -> None:
+        started.append(sc.id)
+
+    async def on_result(
+        sc: ScenarioDefinition, res: ScenarioResult, completed: int, total: int
+    ) -> None:
+        if sc.id == "CB-0":
+            raise RuntimeError("callback aborted batch")
+
+    with pytest.raises(RuntimeError, match="callback aborted batch"):
+        await run_all_scenarios(
+            _ControlledAdapter(),
+            model="m",
+            base_url="http://localhost:8000",
+            scenarios=scenarios,
+            concurrency=2,
+            on_scenario_start=on_start,
+            on_scenario_result=on_result,
+        )
+    assert len(started) < len(scenarios)
+
+
+@pytest.mark.asyncio
+async def test_non_int_draft_tokens_and_lone_surrogates_do_not_break_solo_run() -> None:
+    scenario = _fix_scenario("O42-O43")
+    adapter = _ScriptedAdapter(
+        [
+            ChatCompletionResult(
+                content="Answer with \ud800 surrogate.",
+                reasoning="Thought \ud800 process.",
+                prompt_tokens="bad",  # type: ignore[arg-type]
+                completion_tokens=-5,
+                finish_reason="stop",
+            )
+        ]
+    )
+    result = await run_scenario(
+        adapter, model="m", base_url="http://localhost:8000", api_key=None, scenario=scenario
+    )
+    assert result.status == ScenarioStatus.PASS
+    assert result.prompt_tokens == 0
+    assert result.completion_tokens == 0
+    result.raw_log.encode("utf-8")

@@ -189,3 +189,42 @@ def test_measurement_runners_do_not_import_concrete_http_client() -> None:
         assert "import httpx" not in source
         assert "utils.urls import" not in source
         assert "def _headers" not in source
+
+
+@pytest.mark.asyncio
+async def test_http_measurement_client_lifecycle_lazy_reentrant_and_aclose() -> None:
+    calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json={"data": [], "count": calls})
+
+    client = HTTPMeasurementClient(
+        base_url="http://test",
+        timeout=1.0,
+        transport=httpx.MockTransport(handler),
+    )
+    assert client._owned_client is None  # noqa: SLF001
+    await client.aclose()  # safe no-op when never entered
+
+    async with client:
+        first_pool = client._owned_client  # noqa: SLF001
+        assert first_pool is not None
+        assert (await client.models()).json()["count"] == 1
+    assert client._owned_client is None  # noqa: SLF001
+    assert first_pool.is_closed
+
+    async with client:
+        second_pool = client._owned_client  # noqa: SLF001
+        assert second_pool is not None and second_pool is not first_pool
+        assert (await client.models()).json()["count"] == 2
+    assert second_pool.is_closed
+
+    # Standalone usage without async with + explicit aclose()
+    assert (await client.models()).json()["count"] == 3
+    standalone_pool = client._owned_client  # noqa: SLF001
+    assert standalone_pool is not None
+    await client.aclose()
+    assert client._owned_client is None  # noqa: SLF001
+    assert standalone_pool.is_closed

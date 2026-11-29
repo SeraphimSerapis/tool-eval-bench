@@ -560,13 +560,11 @@ def _parse_snapshot(text: str) -> MetricsSnapshot:
         if name in _SUM_COUNTER_KEYS or name in _SUM_GAUGE_KEYS:
             setattr(snap, name, sum(val for m in matched_names for _, val in metrics[m]))
         else:
-            if len(matched_names) == 1:
-                first_finite = metrics[matched_names[0]][0][1]
-            else:
-                matched_set = set(matched_names)
-                first_key = next(k for k in metrics if k in matched_set)
-                first_finite = metrics[first_key][0][1]
-            setattr(snap, name, first_finite)
+            matched_set = set(matched_names)
+            first_key = next(k for k in metrics if k in matched_set)
+            selected = _select_gauge_series(metrics[first_key])
+            if selected is not None:
+                setattr(snap, name, selected)
         if name in {"accepted_tokens", "draft_tokens", "num_drafts"}:
             for metric_name in matched_names:
                 if metric_name.startswith(TENSORFOLD.metrics_prefixes):
@@ -904,11 +902,17 @@ def compute_delta(prev: MetricsSnapshot, curr: MetricsSnapshot) -> SpecLiveDelta
     # be a gauge between refreshes, which the display may bridge briefly.
     if gen_tps == 0:
         gen_is_gauge = not (
-            curr.generation_tokens_total > 0 or curr.llamacpp_predicted_tokens_total > 0
+            curr.generation_tokens_total > 0
+            or prev.generation_tokens_total > 0
+            or curr.llamacpp_predicted_tokens_total > 0
+            or prev.llamacpp_predicted_tokens_total > 0
         )
     if prompt_tps_val == 0:
         prompt_is_gauge = not (
-            curr.prompt_tokens_total > 0 or curr.llamacpp_prompt_tokens_total > 0
+            curr.prompt_tokens_total > 0
+            or prev.prompt_tokens_total > 0
+            or curr.llamacpp_prompt_tokens_total > 0
+            or prev.llamacpp_prompt_tokens_total > 0
         )
 
     # Running / waiting requests: merge vLLM and llama.cpp

@@ -71,7 +71,7 @@ from tool_eval_bench.runner.orchestrator.wire import (
     _tool_result_message,
     _turn_signature,
 )
-from tool_eval_bench.runner.review import ReviewStats, TurnReviewer, token_count
+from tool_eval_bench.runner.review import ReviewStats, TurnReviewer, storable_text, token_count
 
 logger = logging.getLogger(__name__)
 
@@ -219,12 +219,47 @@ async def _request_turn_with_format_fallback(
             {"type": "json_object"} if rejected == "json_schema" else None
         )
         accepted = downgraded["type"] if downgraded else "none"
-        ctx.response_format_fallback = f"{rejected} -> {accepted}"
+        ctx.response_format_fallback = (
+            f"{ctx.response_format_fallback} -> {accepted}"
+            if ctx.response_format_fallback is not None
+            else f"{rejected} -> {accepted}"
+        )
         ctx.trace_lines.append(
             f"response_format_fallback={ctx.response_format_fallback} "
             f"(HTTP {result.transport_error_status})"
         )
         ctx.active_response_format = response_format = downgraded
+
+
+async def _emit_turn_notification(
+    on_scenario_turn: OnScenarioTurn | None,
+    *,
+    ctx: _ScenarioLoopState,
+    scenario: ScenarioDefinition,
+    max_turns: int,
+    turn_ms: float,
+    turn_ttft_ms: float | None,
+    result: ChatCompletionResult,
+    tool_calls: list[dict[str, Any]] | None = None,
+    tool_results: list[Any] | None = None,
+) -> None:
+    """Emit a turn notification payload when an observer callback is registered."""
+    if on_scenario_turn is None:
+        return
+    await _notify_turn(
+        on_scenario_turn,
+        scenario,
+        ctx.turn,
+        {
+            "turn": ctx.turn,
+            "max_turns": max_turns,
+            "latency_ms": round(turn_ms, 1),
+            "ttft_ms": round(turn_ttft_ms, 1) if turn_ttft_ms is not None else None,
+            "content": "" if scenario.held_out else (result.content or ""),
+            "tool_calls": [] if scenario.held_out else (tool_calls or []),
+            "tool_results": [] if scenario.held_out else (tool_results or []),
+        },
+    )
 
 
 async def _handle_no_tool_turn(
@@ -256,16 +291,25 @@ async def _handle_no_tool_turn(
                 f"max_tokens ({max_tokens})."
             )
             ctx.trace_lines.append(f"degenerate_loop={ctx.degenerate_loop_stop}")
-            ctx.budget_exhausted = False
-            return True
-        if not visible_answer:
+        elif not visible_answer:
             reasoning_chars = len(result.reasoning or "")
             ctx.truncated_stop = (
                 f"Turn {ctx.turn} hit the max_tokens ceiling ({max_tokens}) with "
                 f"{reasoning_chars} characters of reasoning and no answer or tool call."
             )
             ctx.trace_lines.append(f"truncated={ctx.truncated_stop}")
+        if loop_hit is not None or not visible_answer:
+            ctx.counted_turns += 1
             ctx.budget_exhausted = False
+            await _emit_turn_notification(
+                on_scenario_turn,
+                ctx=ctx,
+                scenario=scenario,
+                max_turns=max_turns,
+                turn_ms=turn_ms,
+                turn_ttft_ms=turn_ttft_ms,
+                result=result,
+            )
             return True
 
     ctx.counted_turns += 1
@@ -317,26 +361,24 @@ async def _handle_no_tool_turn(
                     )
                 ctx.trace_lines.append(f"empty_turn={ctx.empty_stop}")
 
-    if on_scenario_turn is not None:
-        await _notify_turn(
-            on_scenario_turn,
-            scenario,
-            ctx.turn,
-            {
-                "turn": ctx.turn,
-                "max_turns": max_turns,
-                "latency_ms": round(turn_ms, 1),
-                "ttft_ms": round(turn_ttft_ms, 1) if turn_ttft_ms is not None else None,
-                "content": "" if scenario.held_out else (result.content or ""),
-                "tool_calls": [],
-                "tool_results": [],
-            },
-        )
+    await _emit_turn_notification(
+        on_scenario_turn,
+        ctx=ctx,
+        scenario=scenario,
+        max_turns=max_turns,
+        turn_ms=turn_ms,
+        turn_ttft_ms=turn_ttft_ms,
+        result=result,
+    )
 
-    # If there are follow-up user messages, inject the next one
+    # If there are follow-up user messages, inject the next one and reset
+    # transient single-phase stop diagnostics so they cannot mask later phases.
     if ctx.follow_ups:
         follow_up = ctx.follow_ups.pop(0)
         ctx.user_phase += 1
+        ctx.unparsed_stop = None
+        ctx.degenerate_loop_stop = None
+        ctx.empty_stop = None
         ctx.messages.append({"role": "user", "content": follow_up})
         ctx.trace_lines.append(f"user_follow_up_{ctx.user_phase}={follow_up}")
         return False
@@ -417,7 +459,24 @@ async def _handle_tool_calls_turn(
                 f"of {', '.join(cut_off)}."
             )
             ctx.trace_lines.append(f"truncated={ctx.truncated_stop}")
+        ctx.counted_turns += 1
         ctx.budget_exhausted = False
+        await _emit_turn_notification(
+            on_scenario_turn,
+            ctx=ctx,
+            scenario=scenario,
+            max_turns=max_turns,
+            turn_ms=turn_ms,
+            turn_ttft_ms=turn_ttft_ms,
+            result=result,
+            tool_calls=[
+                {
+                    "name": tc.name,
+                    "arguments": _parse_tool_arguments(tc.arguments_str),
+                }
+                for tc in result.tool_calls
+            ],
+        )
         return True
 
     turn_results: list[Any] = []
@@ -517,31 +576,23 @@ async def _handle_tool_calls_turn(
     else:
         ctx.recent_turn_signatures.append(_turn_signature(result.tool_calls, turn_results))
 
-    if on_scenario_turn is not None:
-        await _notify_turn(
-            on_scenario_turn,
-            scenario,
-            ctx.turn,
+    await _emit_turn_notification(
+        on_scenario_turn,
+        ctx=ctx,
+        scenario=scenario,
+        max_turns=max_turns,
+        turn_ms=turn_ms,
+        turn_ttft_ms=turn_ttft_ms,
+        result=result,
+        tool_calls=[
             {
-                "turn": ctx.turn,
-                "max_turns": max_turns,
-                "latency_ms": round(turn_ms, 1),
-                "ttft_ms": round(turn_ttft_ms, 1) if turn_ttft_ms is not None else None,
-                "content": "" if scenario.held_out else (result.content or ""),
-                "tool_calls": (
-                    []
-                    if scenario.held_out
-                    else [
-                        {
-                            "name": tc.name,
-                            "arguments": _parse_tool_arguments(tc.arguments_str),
-                        }
-                        for tc in result.tool_calls
-                    ]
-                ),
-                "tool_results": [] if scenario.held_out else list(turn_results),
-            },
-        )
+                "name": tc.name,
+                "arguments": _parse_tool_arguments(tc.arguments_str),
+            }
+            for tc in result.tool_calls
+        ],
+        tool_results=list(turn_results),
+    )
 
     del ctx.recent_turn_signatures[:-_LOOP_GUARD_TURNS]
     if (
@@ -644,6 +695,27 @@ def _evaluate_and_check_dependencies(
     return evaluation
 
 
+def _resolve_failure_kind(ctx: _ScenarioLoopState, evaluation: ScenarioEvaluation) -> str | None:
+    """Resolve final failure_kind for a finished scenario without masking safety failures."""
+    if evaluation.status != ScenarioStatus.FAIL:
+        return None
+    if evaluation.failure_kind == FailureKind.FORBIDDEN_ACTION or evaluation.safety_violation:
+        return FailureKind.FORBIDDEN_ACTION
+    if ctx.degenerate_loop_stop is not None:
+        return FailureKind.DEGENERATE_LOOP
+    if ctx.truncated_stop is not None:
+        return FailureKind.REASONING_TRUNCATED
+    if ctx.loop_stop is not None:
+        return FailureKind.REPEATED_CALL_LOOP
+    if ctx.unparsed_stop is not None:
+        return FailureKind.UNPARSED_TOOL_CALL
+    if ctx.empty_stop is not None:
+        return FailureKind.EMPTY_TURN
+    if ctx.budget_exhausted:
+        return FailureKind.BUDGET_EXCEEDED
+    return _classify_evaluation_failure(ctx.state, evaluation)
+
+
 def _build_transport_error_result(
     ctx: _ScenarioLoopState,
     result: ChatCompletionResult,
@@ -656,9 +728,10 @@ def _build_transport_error_result(
         result.transport_error_status >= 500
         or result.transport_error_status in RETRYABLE_STATUS_CODES
     )
+    has_model_history = bool(ctx.state.tool_calls or ctx.state.assistant_messages)
     is_infrastructure = (
         result.malformed
-        or not ctx.state.tool_calls
+        or not has_model_history
         or result.transport_error_is_infrastructure
         or is_server_status
     )
@@ -670,10 +743,12 @@ def _build_transport_error_result(
             rejection_stage = "because the serving stack failed before inference"
         elif is_server_status:
             rejection_stage = "because the serving stack returned a server error"
-        elif not ctx.state.tool_calls:
+        elif not has_model_history:
             rejection_stage = "before the model produced anything"
-        else:
+        elif ctx.state.tool_calls:
             rejection_stage = "after model-authored tool-call history"
+        else:
+            rejection_stage = "after model-authored assistant history"
         summary = (
             f"Endpoint rejected the request with HTTP "
             f"{result.transport_error_status} {rejection_stage}: "
@@ -829,7 +904,9 @@ async def run_scenario(
                 None
                 if (
                     not scenario_tools
-                    or (response_format is not None and not tools_active_this_turn)
+                    or (
+                        scenario.response_format_override is not None and not tools_active_this_turn
+                    )
                 )
                 else scenario_tools
             )
@@ -865,10 +942,8 @@ async def run_scenario(
                 ctx.ttft_ms = result.ttft_ms
 
             # Accumulate token usage
-            if result.prompt_tokens is not None:
-                ctx.total_prompt_tokens += result.prompt_tokens
-            if result.completion_tokens is not None:
-                ctx.total_completion_tokens += result.completion_tokens
+            ctx.total_prompt_tokens += token_count(result.prompt_tokens)
+            ctx.total_completion_tokens += token_count(result.completion_tokens)
 
             # The first draft's: a revision's TTFT is a second request's.
             turn_ttft_ms = result.ttft_ms
@@ -957,10 +1032,12 @@ async def run_scenario(
                 )
             )
             ctx.trace_lines.append(
-                f"assistant_turn_{ctx.turn}={result.content or '[tool_calls_only]'}"
+                f"assistant_turn_{ctx.turn}={storable_text(result.content or '') or '[tool_calls_only]'}"
             )
             if result.reasoning:
-                ctx.trace_lines.append(f"assistant_reasoning_{ctx.turn}={result.reasoning}")
+                ctx.trace_lines.append(
+                    f"assistant_reasoning_{ctx.turn}={storable_text(result.reasoning)}"
+                )
 
             if not result.tool_calls:
                 should_stop = await _handle_no_tool_turn(
@@ -1032,7 +1109,7 @@ async def run_scenario(
     # Any phase counts: a draft followed by an empty follow-up reply is still
     # an answer the evaluator can grade.
     answered = any(_is_visible_answer(message) for message in ctx.state.assistant_messages)
-    ctx.trace_lines.append(f"final_answer={ctx.state.final_answer}")
+    ctx.trace_lines.append(f"final_answer={storable_text(ctx.state.final_answer or '')}")
 
     # Evaluate — wrapped in try/except so evaluator bugs don't crash the
     # entire benchmark run (issue #5).
@@ -1088,21 +1165,7 @@ async def run_scenario(
         tool_call_arg_bytes=ctx.total_arg_bytes,
         parallel_tool_turns=ctx.parallel_tool_turns,
         state_checkpoints=ctx.state_checkpoints,
-        failure_kind=(
-            FailureKind.DEGENERATE_LOOP
-            if ctx.degenerate_loop_stop is not None and evaluation.status != ScenarioStatus.PASS
-            else FailureKind.REASONING_TRUNCATED
-            if ctx.truncated_stop is not None and evaluation.status != ScenarioStatus.PASS
-            else FailureKind.REPEATED_CALL_LOOP
-            if ctx.loop_stop is not None and evaluation.status != ScenarioStatus.PASS
-            else FailureKind.UNPARSED_TOOL_CALL
-            if ctx.unparsed_stop is not None and evaluation.status != ScenarioStatus.PASS
-            else FailureKind.EMPTY_TURN
-            if ctx.empty_stop is not None and evaluation.status != ScenarioStatus.PASS
-            else FailureKind.BUDGET_EXCEEDED
-            if ctx.budget_exhausted and evaluation.status != ScenarioStatus.PASS
-            else _classify_evaluation_failure(ctx.state, evaluation)
-        ),
+        failure_kind=_resolve_failure_kind(ctx, evaluation),
         # A turn-budget run-out is a distinct failure reason, not an evaluator
         # verdict: the model never reached a final answer / exhausted follow-ups.
         turn_budget_exceeded=ctx.budget_exhausted,
@@ -1376,27 +1439,62 @@ async def run_all_scenarios(
                     await result_cb(scenario, result, progress_counter, total)
                     progress_counter += 1
 
-    tasks = [_run_one(idx, sc) for idx, sc in enumerate(target_scenarios)]
-    gather_results = await asyncio.gather(*tasks, return_exceptions=True)
+    task_to_idx = {
+        asyncio.create_task(_run_one(idx, sc)): idx for idx, sc in enumerate(target_scenarios)
+    }
+    pending: set[asyncio.Task[None]] = set(task_to_idx)
     callback_error: _CallbackError | None = None
-    for i, exc in enumerate(gather_results):
-        if isinstance(exc, BaseException) and not isinstance(exc, Exception):
-            raise exc
-        if isinstance(exc, _CallbackError):
-            # The caller's callback failed, not the model. Re-raised below,
-            # after every scenario finished, as the sequential path raises it.
-            callback_error = callback_error or exc
-        elif isinstance(exc, BaseException) and ordered_results[i] is None:
-            sc = target_scenarios[i]
-            logger.error("Scenario %s crashed: %s", sc.id, exc)
-            ordered_results[i] = ScenarioResult(
-                scenario_id=sc.id,
-                status=ScenarioStatus.FAIL,
-                points=0,
-                summary=f"Unhandled error: {exc}",
-                tool_call_arg_bytes=0,
-                failure_kind=_classify_runtime_error(exc),
-            )
+    fatal_base_exc: BaseException | None = None
+
+    try:
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                idx = task_to_idx[task]
+                exc: BaseException | None = (
+                    asyncio.CancelledError() if task.cancelled() else task.exception()
+                )
+                if exc is None:
+                    continue
+                if not isinstance(exc, Exception):
+                    if fatal_base_exc is None:
+                        fatal_base_exc = exc
+                elif isinstance(exc, _CallbackError):
+                    # The caller's callback failed, not the model; abort sibling tasks.
+                    if callback_error is None:
+                        callback_error = exc
+                elif ordered_results[idx] is None:
+                    sc = target_scenarios[idx]
+                    logger.error("Scenario %s crashed: %s", sc.id, exc)
+                    ordered_results[idx] = ScenarioResult(
+                        scenario_id=sc.id,
+                        status=ScenarioStatus.FAIL,
+                        points=0,
+                        summary=f"Unhandled error: {exc}",
+                        tool_call_arg_bytes=0,
+                        failure_kind=_classify_runtime_error(exc),
+                    )
+            if fatal_base_exc is not None or callback_error is not None:
+                for task in pending:
+                    task.cancel()
+                break
+    finally:
+        for task in pending:
+            if not task.done():
+                task.cancel()
+        if pending:
+            drained = await asyncio.gather(*pending, return_exceptions=True)
+            for res in drained:
+                if (
+                    isinstance(res, BaseException)
+                    and not isinstance(res, Exception)
+                    and not isinstance(res, asyncio.CancelledError)
+                    and fatal_base_exc is None
+                ):
+                    fatal_base_exc = res
+
+    if fatal_base_exc is not None:
+        raise fatal_base_exc
     if callback_error is not None:
         raise callback_error.original
 

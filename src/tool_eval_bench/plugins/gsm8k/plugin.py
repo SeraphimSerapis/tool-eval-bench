@@ -191,7 +191,14 @@ class GSM8KPlugin(BenchmarkPlugin):
                     if on_progress:
                         async with progress_lock:
                             progress_counter += 1
-                            await on_progress(progress_counter, total, result)
+                            try:
+                                await on_progress(progress_counter, total, result)
+                            except Exception as exc:
+                                logger.warning(
+                                    "%s progress callback failed: %s",
+                                    self.name,
+                                    redact_urls(str(exc)),
+                                )
 
             tasks = [_run_one(idx, item) for idx, item in enumerate(items)]
             gather_results = await asyncio.gather(*tasks, return_exceptions=True)

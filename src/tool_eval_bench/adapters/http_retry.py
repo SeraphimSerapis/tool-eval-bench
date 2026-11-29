@@ -17,6 +17,7 @@ import math
 import random
 import time
 from collections.abc import Awaitable, Callable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -247,9 +248,9 @@ class SseDataBuffer:
         combined = "\n".join([*self._lines, payload])
         try:
             parsed = json.loads(combined)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
             tail = "".join(self._lines).rstrip()[-1:]
-            if tail not in "[,:":
+            if exc.pos < len(combined) or tail not in "[,:" or not payload[:1].isspace():
                 try:
                     solo = json.loads(payload)
                 except json.JSONDecodeError:
@@ -303,6 +304,10 @@ class RateLimitStatus:
 
 RateLimitObserver = Callable[[RateLimitStatus], None]
 
+_ACQUIRED_GENERATION: ContextVar[tuple[RateLimitCoordinator, int] | None] = ContextVar(
+    "_acquired_generation", default=None
+)
+
 
 class RateLimitCoordinator:
     """Shared rate-limit state for all requests issued by one adapter.
@@ -343,6 +348,11 @@ class RateLimitCoordinator:
         """Current spacing between request starts (0.0 when unthrottled)."""
         return self._min_interval
 
+    @property
+    def generation(self) -> int:
+        """Current rate-limit pressure generation."""
+        return self._pressure_generation
+
     def set_observer(self, observer: RateLimitObserver | None) -> None:
         self._observer = observer
 
@@ -361,7 +371,7 @@ class RateLimitCoordinator:
         except Exception:  # pragma: no cover - display must never break a run
             logger.debug("Rate-limit observer raised", exc_info=True)
 
-    async def acquire(self) -> None:
+    async def acquire(self) -> int:
         """Wait for this request's turn under the current pacing and pause."""
         while True:
             async with self._lock:
@@ -378,8 +388,7 @@ class RateLimitCoordinator:
                         await asyncio.sleep(delay)
                     except BaseException:
                         if (
-                            not self._lock.locked()
-                            and self._pressure_generation == generation
+                            self._pressure_generation == generation
                             and self._next_slot == reserved_next
                         ):
                             self._next_slot = start
@@ -398,33 +407,50 @@ class RateLimitCoordinator:
                         # waiting for the same slot rather than reserving another.
                         delay = start - now
                         continue
-                    return
+                    _ACQUIRED_GENERATION.set((self, generation))
+                    return generation
 
-    async def on_rate_limited(self, delay: float) -> None:
+    async def on_rate_limited(self, delay: float, *, generation: int | None = None) -> None:
         """Record a 429: pause everyone and widen the spacing."""
         async with self._lock:
-            self._pause_until = max(self._pause_until, time.monotonic() + delay)
-            self._next_slot = self._pause_until
-            self._min_interval = min(max(self._min_interval * 2, self._step), self._max_interval)
-            self._pressure_generation += 1
-            self._successes = 0
-            self._retries += 1
-            self._total_wait += delay
-        logger.debug("Rate limited; pacing requests %.2fs apart", self._min_interval)
+            now = time.monotonic()
+            target_pause = now + delay
+            if generation is not None and generation < self._pressure_generation:
+                if target_pause > self._pause_until:
+                    self._total_wait += target_pause - max(now, self._pause_until)
+                    self._pause_until = target_pause
+                self._next_slot = max(self._next_slot, self._pause_until)
+                self._retries += 1
+                interval = self._min_interval
+            else:
+                self._pause_until = max(self._pause_until, target_pause)
+                self._next_slot = self._pause_until
+                self._min_interval = min(
+                    max(self._min_interval * 2, self._step), self._max_interval
+                )
+                self._pressure_generation += 1
+                self._successes = 0
+                self._retries += 1
+                self._total_wait += delay
+                interval = self._min_interval
+        logger.debug("Rate limited; pacing requests %.2fs apart", interval)
         self._notify()
 
-    async def on_success(self) -> None:
+    async def on_success(self, generation: int | None = None) -> None:
         """Record a healthy response, relaxing pacing after a quiet stretch."""
-        if self._min_interval <= 0.0:
-            return
         async with self._lock:
+            if self._min_interval <= 0.0:
+                return
+            if generation is not None and generation != self._pressure_generation:
+                return
             self._successes += 1
             if self._successes < _PACING_DECAY_AFTER_SUCCESSES:
                 return
             self._successes = 0
             relaxed = self._min_interval / 2
             self._min_interval = 0.0 if relaxed < self._step else relaxed
-        logger.debug("Rate limit eased; pacing now %.2fs apart", self._min_interval)
+            interval = self._min_interval
+        logger.debug("Rate limit eased; pacing now %.2fs apart", interval)
         self._notify()
 
 
@@ -490,9 +516,10 @@ class RetryingHTTPAdapter:
 
     async def aclose(self) -> None:
         """Close the underlying HTTP client (releases connections)."""
-        if self._client is not None and not self._client.is_closed:
-            await self._client.aclose()
-            self._client = None
+        client = self._client
+        self._client = None
+        if client is not None and not client.is_closed:
+            await client.aclose()
 
     @property
     def rate_limit_status(self) -> RateLimitStatus:
@@ -502,6 +529,12 @@ class RetryingHTTPAdapter:
     def set_rate_limit_observer(self, observer: RateLimitObserver | None) -> None:
         """Route rate-limit status changes to a progress display."""
         self._rate_limits.set_observer(observer)
+
+    def _resolved_generation(self, pre_generation: int) -> int:
+        acquired = _ACQUIRED_GENERATION.get()
+        if acquired is not None and acquired[0] is self._rate_limits:
+            return acquired[1]
+        return pre_generation
 
     async def _with_retries(
         self,
@@ -529,15 +562,22 @@ class RetryingHTTPAdapter:
         rate_limit_retries = 0
         while True:
             rate_limited = False
+            pre_generation = self._rate_limits.generation
+            token = _ACQUIRED_GENERATION.set(None)
+            generation = pre_generation
             try:
                 result = await attempt()
+                generation = self._resolved_generation(pre_generation)
                 err_status = getattr(result, "transport_error_status", None)
-                if err_status is None or (
-                    err_status < 500 and err_status not in RETRYABLE_STATUS_CODES
+                is_malformed = bool(getattr(result, "malformed", False))
+                if not is_malformed and (
+                    err_status is None
+                    or (err_status < 500 and err_status not in RETRYABLE_STATUS_CODES)
                 ):
-                    await self._rate_limits.on_success()
+                    await self._rate_limits.on_success(generation)
                 return result
             except httpx.HTTPStatusError as exc:
+                generation = self._resolved_generation(pre_generation)
                 # The message quotes the full request URL. Callers keep str(exc)
                 # in traces, reports and stored scores, so redact it in place
                 # before any of the re-raises below; type and response survive.
@@ -574,11 +614,13 @@ class RetryingHTTPAdapter:
                 retry_index += 1
                 attempt_label = (retry_index + 1, budget + 1)
                 reason = type(exc).__name__
+            finally:
+                _ACQUIRED_GENERATION.reset(token)
 
             if rate_limited:
                 # Hold every other in-flight request too, and widen the spacing
                 # between requests so the retry does not walk into the same wall.
-                await self._rate_limits.on_rate_limited(delay)
+                await self._rate_limits.on_rate_limited(delay, generation=generation)
                 # Logged at debug: throttling is surfaced through the progress
                 # display instead, so it does not interleave with result lines.
                 logger.debug(

@@ -1039,7 +1039,9 @@ class TestMetricsUrlOverride:
         client = AsyncMock()
         resp = MagicMock()
         resp.status_code = 200
-        resp.text = "spec_decode_num_accepted_tokens_total 50\n"
+        resp.text = (
+            "spec_decode_num_accepted_tokens_total 50\nspec_decode_num_draft_tokens_total 100\n"
+        )
         client.metrics = AsyncMock(return_value=resp)
 
         info = await detect_spec_decoding(
@@ -1050,3 +1052,79 @@ class TestMetricsUrlOverride:
         assert info.active is True
         assert info.has_prometheus is True
         client.metrics.assert_awaited_once_with(metrics_url="http://vllm:8080/metrics")
+
+
+class TestSpecRegressions:
+    @pytest.mark.asyncio
+    async def test_unprefixed_zero_draft_tokens_is_inactive(self) -> None:
+        client = AsyncMock()
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.text = (
+            "spec_decode_num_accepted_tokens_total 0\nspec_decode_num_draft_tokens_total 0\n"
+        )
+        client.metrics = AsyncMock(return_value=resp)
+        info = await detect_spec_decoding(client, "http://host:8000")
+        assert info.active is False
+
+    def test_pool_spec_samples_preserves_multi_run_failed_counts(self) -> None:
+        f1 = SpecDecodeSample(depth=0, prompt_type="filler", error="boom1")
+        f2 = SpecDecodeSample(depth=0, prompt_type="filler", error="boom2")
+        pooled = pool_spec_samples([f1, f2])
+        assert (pooled.runs, pooled.failed_runs) == (2, 2)
+
+    @pytest.mark.asyncio
+    async def test_run_spec_bench_warns_prometheus_crosstalk_after_cell0_failure(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import logging
+
+        from tool_eval_bench.runner import speculative
+
+        calls = 0
+
+        async def fake_measure(*args: object, **kwargs: object) -> SpecDecodeSample:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return SpecDecodeSample(depth=0, prompt_type="filler", error="boom")
+            return SpecDecodeSample(
+                depth=4096,
+                prompt_type="filler",
+                pp_tps=100.0,
+                tg_tps=50.0,
+                acceptance_rate=0.75,
+                acceptance_source="prometheus",
+            )
+
+        async def fake_calibrate(*args: object, **kwargs: object) -> TokenizerConfig:
+            return TokenizerConfig(has_tokenize_endpoint=False)
+
+        async def fake_detect(*args: object, **kwargs: object) -> SpecDecodeInfo:
+            return SpecDecodeInfo(active=True, has_prometheus=True)
+
+        monkeypatch.setattr(speculative, "measure_spec_single", fake_measure)
+        monkeypatch.setattr(speculative, "calibrate", fake_calibrate)
+        monkeypatch.setattr(speculative, "detect_spec_decoding", fake_detect)
+
+        class _ClientCM:
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                self._inner = MagicAsyncClient()
+
+            async def __aenter__(self) -> MagicAsyncClient:
+                return self._inner
+
+            async def __aexit__(self, *exc: object) -> None:
+                return None
+
+        with caplog.at_level(logging.WARNING, logger="tool_eval_bench.runner.speculative"):
+            samples = await speculative.run_spec_bench(
+                "http://localhost:8000/v1",
+                "m",
+                client_factory=_ClientCM,
+                depths=[0, 4096],
+                prompt_types=["filler"],
+                runs=1,
+            )
+        assert len(samples) == 2
+        assert any("server-wide aggregates" in rec.message for rec in caplog.records)

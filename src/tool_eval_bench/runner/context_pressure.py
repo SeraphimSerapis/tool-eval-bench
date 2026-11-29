@@ -29,6 +29,7 @@ from __future__ import annotations
 import logging
 import random
 import re
+import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -62,6 +63,7 @@ _RESERVED_FOR_SCENARIO = 12000  # tool definitions + system prompt + user messag
 # absorbs char→token estimation error so that
 # ratio=1.0 can still succeed.
 _TOKENS_PER_FILLER_CHUNK = 2048
+_MIN_FILL_TOKENS = 50
 
 
 # ---------------------------------------------------------------------------
@@ -444,7 +446,9 @@ def compute_fill_budget(
     chunk_with_overhead = _TOKENS_PER_FILLER_CHUNK + 20  # chunk + ack
     if fill >= chunk_with_overhead:
         fill = (fill // chunk_with_overhead) * chunk_with_overhead
-    return max(0, fill)
+    if fill < _MIN_FILL_TOKENS:
+        return 0
+    return fill
 
 
 # ---------------------------------------------------------------------------
@@ -482,10 +486,8 @@ def build_pressure_messages(
             When provided (e.g. from ``--seed``), the filler paragraph
             order and noise injection are fully reproducible per
             ``(seed, fill_tokens)`` combination.  When ``None``, uses
-            ``time.time_ns()`` for a unique-per-call sequence.
+            OS entropy (``secrets.token_hex``) for a unique-per-call nonce.
     """
-    import time
-
     fill_tokens = config.fill_tokens
     if fill_tokens <= 0:
         return []
@@ -510,7 +512,7 @@ def build_pressure_messages(
     if seed is not None:
         session_nonce = f"{seed:x}-{fill_tokens:x}"
     else:
-        session_nonce = f"{time.time_ns():x}"
+        session_nonce = secrets.token_hex(8)
 
     messages: list[ChatMessage] = []
     tokens_used = 0
@@ -520,7 +522,7 @@ def build_pressure_messages(
         remaining = fill_tokens - tokens_used
         chunk_size = min(_TOKENS_PER_FILLER_CHUNK, remaining)
 
-        if chunk_size < 50:
+        if chunk_size < _MIN_FILL_TOKENS:
             # Too small for a meaningful chunk — stop
             break
 
@@ -661,7 +663,12 @@ async def calibrate_pressure_messages(
         recounted = await count_messages_tokens(
             messages, base_url, model, api_key, client_factory=client_factory
         )
-        final = recounted if recounted is not None else actual - delta
+        if recounted is None:
+            if on_estimated is not None:
+                on_estimated()
+            final = actual - delta
+        else:
+            final = recounted
         logger.info(
             "Filler calibrated: %d → %d tokens (target %d, %.1f%% accuracy)",
             actual,
@@ -692,7 +699,12 @@ async def calibrate_pressure_messages(
     recounted = await count_messages_tokens(
         messages, base_url, model, api_key, client_factory=client_factory
     )
-    final = recounted if recounted is not None else actual + shortfall
+    if recounted is None:
+        if on_estimated is not None:
+            on_estimated()
+        final = actual + shortfall
+    else:
+        final = recounted
     logger.info(
         "Filler calibrated: %d → %d tokens (target %d, %.1f%% accuracy)",
         actual,
@@ -801,6 +813,11 @@ async def prepare_context_pressure(
     if fill_tokens is not None:
         if fill_tokens < 0:
             raise ValueError(f"--context-fill-tokens must be non-negative, got {fill_tokens:,}.")
+        if 0 < fill_tokens < _MIN_FILL_TOKENS:
+            raise ValueError(
+                f"--context-fill-tokens must be 0 or at least {_MIN_FILL_TOKENS}, "
+                f"got {fill_tokens:,}."
+            )
         available = ctx_size - _RESERVED_FOR_OUTPUT - _RESERVED_FOR_SCENARIO
         if fill_tokens > available:
             raise ValueError(

@@ -177,3 +177,16 @@ def test_fingerprint_ignores_host_facts_outside_the_comparison_keys(
     )
 
     assert persisted[-1]["config"]["config_fingerprint"] == base
+
+
+def test_persist_failure_cleans_up_written_mode_report(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def fail_persist(_run_data: dict[str, Any]) -> None:
+        raise RuntimeError("db unavailable")
+
+    monkeypatch.setattr(run_queries, "persist_run", fail_persist)
+    with pytest.raises(RuntimeError, match="db unavailable"):
+        finalize_mode_run(_run(), _report(), run_context=None, output_dir=str(tmp_path))
+
+    assert list(tmp_path.rglob("*.md")) == []

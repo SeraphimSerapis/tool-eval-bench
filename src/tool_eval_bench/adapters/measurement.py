@@ -86,6 +86,10 @@ class _ConfiguredMeasurementClient:
             headers["Authorization"] = f"Bearer {api_key}"
         return headers
 
+    def _get_http_client(self) -> _HTTPClient:
+        """Return the client used to issue measurement requests."""
+        return self._client
+
     async def tokenize(self, *, model: str, text: str) -> MeasurementResponse:
         """Count tokens server-side, for prompt sizing that matches the model.
 
@@ -94,7 +98,7 @@ class _ConfiguredMeasurementClient:
         """
         return cast(
             MeasurementResponse,
-            await self._client.post(
+            await self._get_http_client().post(
                 root_endpoint_url(self._base_url, "/tokenize"),
                 json={"model": model, "prompt": text},
                 headers=self._json_headers(self._api_key),
@@ -105,7 +109,7 @@ class _ConfiguredMeasurementClient:
         """List the endpoint's models, used for readiness and model detection."""
         return cast(
             MeasurementResponse,
-            await self._client.get(
+            await self._get_http_client().get(
                 models_url(self._base_url), headers=self._json_headers(self._api_key)
             ),
         )
@@ -114,7 +118,7 @@ class _ConfiguredMeasurementClient:
         """Read root-level health with the same authentication as model discovery."""
         return cast(
             MeasurementResponse,
-            await self._client.get(
+            await self._get_http_client().get(
                 root_endpoint_url(self._base_url, "/health"),
                 headers=self._json_headers(self._api_key),
             ),
@@ -127,12 +131,15 @@ class _ConfiguredMeasurementClient:
         that does not export them should not delay the run.
         """
         url, headers = metrics_request_target(self._base_url, metrics_url, self._api_key)
-        return cast(MeasurementResponse, await self._client.get(url, headers=headers, timeout=5.0))
+        return cast(
+            MeasurementResponse,
+            await self._get_http_client().get(url, headers=headers, timeout=5.0),
+        )
 
     async def completion(self, payload: dict[str, Any]) -> MeasurementResponse:
         """Send one non-streaming completion and return the raw response."""
         return _StatusErrorRedactingResponse(
-            await self._client.post(
+            await self._get_http_client().post(
                 self._completion_url,
                 json=payload,
                 headers=self._completion_headers,
@@ -148,7 +155,7 @@ class _ConfiguredMeasurementClient:
         controls when the stream opens and can timestamp each line itself.
         """
         return _redacting_status_errors(
-            self._client.stream(
+            self._get_http_client().stream(
                 "POST", self._completion_url, json=payload, headers=self._completion_headers
             )
         )
@@ -241,35 +248,61 @@ class HTTPMeasurementClient(_ConfiguredMeasurementClient):
         completion_url: str | None = None,
         completion_headers: Mapping[str, str] | None = None,
     ) -> None:
-        """Build a client with its own pool.
+        """Configure a client whose connection pool is created lazily on entry.
 
         Connection limits apply only when both are given; a partial pair would
         silently mix one explicit bound with httpx's default for the other.
         """
-        if max_connections is not None and max_keepalive_connections is not None:
-            limits = httpx.Limits(
-                max_connections=max_connections,
-                max_keepalive_connections=max_keepalive_connections,
-            )
-            client = httpx.AsyncClient(
-                timeout=httpx.Timeout(timeout), limits=limits, transport=transport
-            )
-        else:
-            client = httpx.AsyncClient(timeout=httpx.Timeout(timeout), transport=transport)
         super().__init__(
-            cast(_HTTPClient, client),
+            cast(_HTTPClient, None),
             base_url=base_url,
             api_key=api_key,
             completion_url=completion_url,
             completion_headers=completion_headers,
         )
-        self._owned_client = client
+        self._timeout = timeout
+        self._max_connections = max_connections
+        self._max_keepalive_connections = max_keepalive_connections
+        self._transport = transport
+        self._owned_client: httpx.AsyncClient | None = None
+
+    def _build_client(self) -> httpx.AsyncClient:
+        if self._max_connections is not None and self._max_keepalive_connections is not None:
+            limits = httpx.Limits(
+                max_connections=self._max_connections,
+                max_keepalive_connections=self._max_keepalive_connections,
+            )
+            return httpx.AsyncClient(
+                timeout=httpx.Timeout(self._timeout), limits=limits, transport=self._transport
+            )
+        return httpx.AsyncClient(timeout=httpx.Timeout(self._timeout), transport=self._transport)
+
+    def _get_http_client(self) -> _HTTPClient:
+        if self._owned_client is None or self._owned_client.is_closed:
+            self._owned_client = self._build_client()
+            self._client = cast(_HTTPClient, self._owned_client)
+        return cast(_HTTPClient, self._owned_client)
 
     async def __aenter__(self) -> HTTPMeasurementClient:
         """Open the underlying connection pool."""
-        await self._owned_client.__aenter__()
+        client = (
+            self._build_client()
+            if self._owned_client is None or self._owned_client.is_closed
+            else self._owned_client
+        )
+        await client.__aenter__()
+        self._owned_client = client
+        self._client = cast(_HTTPClient, client)
         return self
+
+    async def aclose(self) -> None:
+        """Close the owned connection pool if one has been created."""
+        client = self._owned_client
+        self._owned_client = None
+        self._client = cast(_HTTPClient, None)
+        if client is not None and not client.is_closed:
+            await client.aclose()
 
     async def __aexit__(self, *args: object) -> None:
         """Close the pool, whether or not the measurement run succeeded."""
-        await self._owned_client.aclose()
+        await self.aclose()

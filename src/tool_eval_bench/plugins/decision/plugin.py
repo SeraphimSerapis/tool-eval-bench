@@ -145,14 +145,36 @@ _Decide = Callable[[DecisionState, Mapping[str, DecisionQuestion]], Awaitable[De
 
 
 async def _gather_all(jobs: list[Awaitable[None]]) -> None:
-    """Await every job and re-raise the first failure.
+    """Run every job and cancel pending work immediately on the first failure.
 
     Each job records its own per-case errors, so anything that escapes is
     either an unsupported endpoint or a bug, and both should stop the run.
     """
-    for outcome in await asyncio.gather(*jobs, return_exceptions=True):
-        if isinstance(outcome, BaseException):
-            raise outcome
+    tasks = [asyncio.ensure_future(job) for job in jobs]
+    pending: set[asyncio.Future[None]] = set(tasks)
+    first_exc: BaseException | None = None
+    try:
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                if task.cancelled():
+                    continue
+                exc = task.exception()
+                if exc is not None and first_exc is None:
+                    first_exc = exc
+            if first_exc is not None:
+                for other in pending:
+                    other.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                pending.clear()
+                raise first_exc
+    except BaseException:
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        raise
 
 
 async def _run_cases(

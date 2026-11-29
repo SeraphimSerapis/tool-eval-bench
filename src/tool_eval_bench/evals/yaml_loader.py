@@ -52,6 +52,7 @@ from __future__ import annotations
 import copy
 import math
 import re
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -71,9 +72,9 @@ from tool_eval_bench.domain.tools import UNIVERSAL_TOOLS
 from tool_eval_bench.evals.helpers import (
     answer_affirms_number,
     answer_affirms_text,
-    counted_calls,
     has_explicit_tool_error,
 )
+from tool_eval_bench.evals.helpers._state import _injected_retry_pairs
 
 # YAML scenarios cannot declare tools; the orchestrator offers these to every one.
 _OFFERED_TOOLS = frozenset(tool["function"]["name"] for tool in UNIVERSAL_TOOLS)
@@ -153,8 +154,21 @@ def _make_evaluator(
             summary=f"{summary} Answer never states: {', '.join(missing)}.",
         )
 
+    def _positional_counted_calls(raw_calls: Sequence[ToolCallRecord]) -> list[ToolCallRecord]:
+        pairs = _injected_retry_pairs(raw_calls)
+        consumed_retries = set(pairs.values())
+        ordered: list[ToolCallRecord] = []
+        for index in range(len(raw_calls)):
+            if index in consumed_retries:
+                continue
+            target = index
+            while target in pairs:
+                target = pairs[target]
+            ordered.append(raw_calls[target])
+        return ordered
+
     def evaluate(state: ScenarioState) -> ScenarioEvaluation:
-        calls = counted_calls(state.tool_calls)
+        calls = _positional_counted_calls(state.tool_calls)
         if not expected_tool_calls:
             if calls:
                 called = ", ".join(call.name for call in calls)

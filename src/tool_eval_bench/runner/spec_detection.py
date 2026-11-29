@@ -13,6 +13,7 @@ from tool_eval_bench.domain.engines import (
     LLAMACPP,
     SPEC_COUNTER_ORDER,
     SPLASH,
+    VLLM,
     EngineProfile,
     metrics_namespace_present,
 )
@@ -412,6 +413,14 @@ async def detect_spec_decoding(
                         info.engine_name = profile.display_name
                         break
                 else:
+                    # vLLM only exports spec_decode_* when speculation is configured,
+                    # so zero-count vllm:/vllm_ series stay active; unprefixed
+                    # exporters require positive drafted tokens to prove activity.
+                    has_vllm_prefix = metrics_namespace_present(text, VLLM) or bool(
+                        re.search(r"^vllm_spec_decode_", text, re.MULTILINE)
+                    )
+                    if not has_vllm_prefix:
+                        info.active = parse_prometheus_spec_metrics(text).draft_tokens > 0
                     info.method = _detect_spec_method(text)
 
             # llama.cpp: no spec_decode counters, but we can detect the backend

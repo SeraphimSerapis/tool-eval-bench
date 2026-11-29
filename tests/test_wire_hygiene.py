@@ -43,10 +43,12 @@ from tool_eval_bench.domain.tools import UNIVERSAL_TOOLS
 from tool_eval_bench.domain.wire_hygiene import (
     UnparsedToolCallMatch,
     advertised_tool_names,
+    detect_special_token_leak,
     detect_unparsed_tool_call,
     dominant_parser_family,
     format_tool_parser_advice,
     infer_parser_family_from_text,
+    strip_closed_think_blocks,
 )
 from tool_eval_bench.evals.scenarios import ALL_SCENARIOS
 from tool_eval_bench.runner.orchestrator import (
@@ -378,12 +380,37 @@ def test_detect_unparsed_tool_call_is_linear_on_repeated_unclosed_tags() -> None
         "<tool_call>abc " * 4000,
         "<tool_calls>abc " * 4000,
         "<think>abc " * 4000,
+        "<think " * 4000,
+        "<think>a</think>" + "<think " * 4000,
     ):
         t0 = time.perf_counter()
         match = detect_unparsed_tool_call(payload, UNIVERSAL_TOOLS)
         elapsed = time.perf_counter() - t0
         assert match is None
         assert elapsed < 0.1
+
+    assert (
+        strip_closed_think_blocks('<THINK mode="fast">{"name":"get_weather"}</THINK>Answer')
+        == "Answer"
+    )
+    assert (
+        detect_unparsed_tool_call(
+            '<think attr="x">{"name": "get_weather", "arguments": {}}</think>Done.',
+            UNIVERSAL_TOOLS,
+        )
+        is None
+    )
+    assert (
+        detect_special_token_leak(
+            '<think mode="fast"><|im_end|></think>Done.',
+            ["<|im_end|>"],
+        )
+        == []
+    )
+    assert detect_special_token_leak(
+        '<think mode="fast">unclosed <|im_end|>',
+        ["<|im_end|>"],
+    ) == ["<|im_end|>"]
 
     nested = '<tool_calls>abc <tool_calls>  <tool_call>{"name": "get_weather"}'
     assert detect_unparsed_tool_call(nested, UNIVERSAL_TOOLS) == UnparsedToolCallMatch(

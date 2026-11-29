@@ -420,7 +420,9 @@ class _Chunks:
         """Merge one chunk; return whether it carried generated output."""
         usage_meta = chunk.get("usageMetadata")
         if isinstance(usage_meta, dict) and usage_meta:
-            self.usage = usage_meta
+            for key, value in usage_meta.items():
+                if value is not None:
+                    self.usage[key] = value
         prompt_feedback = chunk.get("promptFeedback")
         if isinstance(prompt_feedback, dict) and prompt_feedback.get("blockReason"):
             self.block_reason = str(prompt_feedback["blockReason"])
@@ -482,15 +484,21 @@ def _parse_parts(
             continue
         call = part.get("functionCall")
         if isinstance(call, dict):
-            signature = part.get("thoughtSignature")
+            signature = part.get("thoughtSignature") or part.get("thought_signature")
             raw_args = call.get("args")
+            if raw_args is None:
+                args_str = "{}"
+            elif isinstance(raw_args, str):
+                args_str = raw_args or "{}"
+            else:
+                args_str = json.dumps(raw_args)
             tool_calls.append(
                 ProviderToolCall(
                     # Ids are optional in the API; a stable one is assigned once
                     # the whole response (or stream) has been collected.
                     id=str(call.get("id") or ""),
                     name=str(call.get("name") or "unknown_tool"),
-                    arguments_str=json.dumps(raw_args if isinstance(raw_args, dict) else {}),
+                    arguments_str=args_str,
                     extra_content=(
                         {"thoughtSignature": signature}
                         if isinstance(signature, str) and signature
@@ -499,7 +507,7 @@ def _parse_parts(
                 )
             )
             continue
-        sig = part.get("thoughtSignature")
+        sig = part.get("thoughtSignature") or part.get("thought_signature")
         if isinstance(sig, str) and sig:
             part_signature = sig
         text = part.get("text")
@@ -575,11 +583,11 @@ class GeminiAdapter(RetryingHTTPAdapter, BackendAdapter):
         headers = self._request_headers(headers, conversation_id)
 
         url = gemini_generate_url(base_url, model, stream=stream)
-        client = self._get_client()
         req_timeout = httpx.Timeout(timeout_seconds)
 
         async def attempt() -> ChatCompletionResult:
             await self._rate_limits.acquire()
+            client = self._get_client()
             if stream:
                 return await self._stream_request(client, url, payload, headers, req_timeout)
             return await self._non_stream_request(client, url, payload, headers, req_timeout)
@@ -693,11 +701,13 @@ class GeminiAdapter(RetryingHTTPAdapter, BackendAdapter):
                         sse_buffer.reset()
                     continue
                 chunk_str = sse_data.strip()
+                if not chunk_str:
+                    sse_buffer.reset()
+                    continue
                 if chunk_str == "[DONE]":
                     sse_buffer.reset()
                     saw_event = True
-                if not chunk_str or chunk_str == "[DONE]":
-                    continue
+                    break
                 parsed_chunk = sse_buffer.push_data(sse_data)
                 if not isinstance(parsed_chunk, dict):
                     continue
@@ -780,10 +790,10 @@ class GeminiAdapter(RetryingHTTPAdapter, BackendAdapter):
 
     @staticmethod
     def _parse_response(data: dict, elapsed_ms: float) -> ChatCompletionResult:
+        if data.get("error") is not None:
+            return _stream_error_result(data, elapsed_ms, None)
         raw_candidates = data.get("candidates")
         candidates = raw_candidates if isinstance(raw_candidates, list) else []
-        if data.get("error") is not None and not candidates:
-            return _stream_error_result(data, elapsed_ms, None)
 
         parts: list[dict[str, Any]] = []
         first_candidate = candidates[0] if candidates and isinstance(candidates[0], dict) else {}

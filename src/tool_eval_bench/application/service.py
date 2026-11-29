@@ -114,6 +114,21 @@ def validate_run_parameters(*, max_turns: int, error_rate: float, alpha: float) 
         raise ValueError(f"alpha must be between 0 and 1, got {alpha!r}")
 
 
+async def _await_shielded_task(task: asyncio.Task[Any]) -> bool:
+    """Wait for a background thread task across caller cancellation."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+        except Exception:
+            if not task.done():
+                raise
+            break
+    return cancelled
+
+
 class BenchmarkService:
     _SENTINEL = object()
 
@@ -212,6 +227,7 @@ class BenchmarkService:
         perf_incomplete: bool = False,
         probe_engine: bool = True,
         reviewer: ReviewerSettings | None = None,
+        allow_running_claim: bool = False,
     ) -> dict[str, Any]:
         """Run the tool-call benchmark against a model and persist results.
 
@@ -394,92 +410,99 @@ class BenchmarkService:
             try:
                 await check_reviewer(turn_reviewer)
             except BaseException:
-                await _close_quietly(reviewer_adapter, "reviewer")
-                unmask_logs()
-                await _close_quietly(adapter, "inference adapter")
+                await _cleanup_run_adapters(adapter, turn_reviewer, unmask_logs)
                 raise
 
         # Claim the run row up front and checkpoint each finished scenario, so an
         # interrupted long run can be resumed instead of thrown away.
-        try:
-            await asyncio.to_thread(self._claim_run, run_id, model, run_config, metadata)
-        except BaseException:
-            if turn_reviewer is not None:
-                await _close_quietly(turn_reviewer.adapter, "reviewer")
-            unmask_logs()
-            await _close_quietly(adapter, "inference adapter")
-            raise
-        checkpointing_result_cb = self._checkpointing_callback(run_id, on_scenario_result)
-
-        evaluated_hook: dict[str, Any] = {}
-        if judge_config is not None:
-            judge_set: DecisionJudgeSet = judge_config["set"]
-
-            async def capture_audit(
-                scenario: ScenarioDefinition, state: ScenarioState, result: ScenarioResult
-            ) -> None:
-                capture_decision_audit(scenario, state, result, judge_set=judge_set)
-
-            evaluated_hook["on_scenario_evaluated"] = capture_audit
-        if on_scenario_turn is not None:
-            evaluated_hook["on_scenario_turn"] = on_scenario_turn
-        if turn_reviewer is not None:
-            evaluated_hook["reviewer"] = turn_reviewer
-
-        # Run all scenarios (close adapter connection pool when done)
-        try:
-            summary = await run_all_scenarios(
-                adapter,
-                model=model,
-                base_url=base_url,
-                api_key=api_key,
-                scenarios=resolved,
-                max_turns=max_turns,
-                timeout_seconds=timeout_seconds,
-                temperature=temperature,
-                seed=seed,
-                reference_date=reference_date,
-                reference_day=ref_day,
-                on_scenario_start=on_scenario_start,
-                on_scenario_result=checkpointing_result_cb,
-                concurrency=concurrency,
-                error_rate=error_rate,
-                alpha=alpha,
-                extra_params=extra_params,
-                context_pressure_messages=context_pressure_messages,
-                weight_by_difficulty=weight_by_difficulty,
-                system_prompt=system_prompt,
-                probe_engine=probe_engine,
-                **evaluated_hook,
+        claim_task = asyncio.create_task(
+            asyncio.to_thread(
+                self._claim_run,
+                run_id,
+                model,
+                run_config,
+                metadata,
+                allow_running=allow_running_claim,
             )
-        except BaseException:
-            # Covers KeyboardInterrupt and CancelledError as well as errors —
-            # the partial results stay on disk under this run ID.
-            self._mark_interrupted(run_id)
-            raise
-        finally:
-            status = getattr(adapter, "rate_limit_status", None)
-            if status is not None and status.retries:
-                logger.info(
-                    "Endpoint rate-limited this run: %d retries, %.0fs spent waiting",
-                    status.retries,
-                    status.total_wait_seconds,
-                )
-            # Nested, so a cancellation during one close still runs the rest.
+        )
+        claim_cancelled = await _await_shielded_task(claim_task)
+        claim_exc = asyncio.CancelledError() if claim_task.cancelled() else claim_task.exception()
+        if claim_exc is not None:
+            await _cleanup_run_adapters(adapter, turn_reviewer, unmask_logs)
+            if claim_cancelled:
+                raise asyncio.CancelledError from claim_exc
+            raise claim_exc
+        claimed = claim_task.result()
+        if claim_cancelled:
             try:
-                await _close_quietly(adapter, "inference adapter")
+                if claimed is not False or resume_run_id is not None:
+                    self._mark_interrupted(run_id)
             finally:
-                try:
-                    if turn_reviewer is not None:
-                        await _close_quietly(turn_reviewer.adapter, "reviewer")
-                finally:
-                    unmask_logs()
+                await _cleanup_run_adapters(adapter, turn_reviewer, unmask_logs)
+            raise asyncio.CancelledError
 
-        # Merge prior results for resumed runs
-        if resume_prior_results:
-            from tool_eval_bench.evals.scenarios import ALL_SCENARIOS_WITH_HARDMODE
+        can_checkpoint = claimed is not False or resume_run_id is not None
+        finalized_completed = False
+        try:
+            checkpointing_result_cb = self._checkpointing_callback(
+                run_id, on_scenario_result, skip_write=not can_checkpoint
+            )
 
+            evaluated_hook: dict[str, Any] = {}
+            if judge_config is not None:
+                judge_set: DecisionJudgeSet = judge_config["set"]
+
+                async def capture_audit(
+                    scenario: ScenarioDefinition, state: ScenarioState, result: ScenarioResult
+                ) -> None:
+                    capture_decision_audit(scenario, state, result, judge_set=judge_set)
+
+                evaluated_hook["on_scenario_evaluated"] = capture_audit
+            if on_scenario_turn is not None:
+                evaluated_hook["on_scenario_turn"] = on_scenario_turn
+            if turn_reviewer is not None:
+                evaluated_hook["reviewer"] = turn_reviewer
+
+            # Run all scenarios (close adapter connection pool when done)
             try:
+                summary = await run_all_scenarios(
+                    adapter,
+                    model=model,
+                    base_url=base_url,
+                    api_key=api_key,
+                    scenarios=resolved,
+                    max_turns=max_turns,
+                    timeout_seconds=timeout_seconds,
+                    temperature=temperature,
+                    seed=seed,
+                    reference_date=reference_date,
+                    reference_day=ref_day,
+                    on_scenario_start=on_scenario_start,
+                    on_scenario_result=checkpointing_result_cb,
+                    concurrency=concurrency,
+                    error_rate=error_rate,
+                    alpha=alpha,
+                    extra_params=extra_params,
+                    context_pressure_messages=context_pressure_messages,
+                    weight_by_difficulty=weight_by_difficulty,
+                    system_prompt=system_prompt,
+                    probe_engine=probe_engine,
+                    **evaluated_hook,
+                )
+            finally:
+                status = getattr(adapter, "rate_limit_status", None)
+                if status is not None and status.retries:
+                    logger.info(
+                        "Endpoint rate-limited this run: %d retries, %.0fs spent waiting",
+                        status.retries,
+                        status.total_wait_seconds,
+                    )
+                await _cleanup_run_adapters(adapter, turn_reviewer, unmask_logs)
+
+            # Merge prior results for resumed runs
+            if resume_prior_results:
+                from tool_eval_bench.evals.scenarios import ALL_SCENARIOS_WITH_HARDMODE
+
                 merged_results = list(summary.scenario_results)
                 existing_ids = {r.scenario_id for r in merged_results}
                 prior_by_id: dict[str, ScenarioResult] = {}
@@ -535,129 +558,142 @@ class BenchmarkService:
                     len(merged_results),
                     "Withheld" if summary.final_score is None else summary.final_score,
                 )
-            except BaseException:
-                self._mark_interrupted(run_id)
-                raise
 
-        # Audit after all benchmark requests so judge latency cannot distort
-        # per-scenario timing or delay sibling model requests under concurrency.
-        if judge_config is not None:
-            # decision_judge_config returns None without a URL, so it is set.
-            # The stored config holds the redacted URL; requests need this one.
-            judge_url = cast(str, decision_judge_base_url)
-            scenario_by_id = {s.id: s for s in report_scenarios}
-            audit_results = [
-                (result, definition)
-                for result in summary.scenario_results
-                if (
-                    definition := selected_audit(
-                        scenario_by_id[result.scenario_id], judge_config["set"]
-                    )
-                )
-                is not None
-            ]
-            if audit_results:
-                judge = build_decision_adapter()  # No benchmark headers or session identity.
-                audit_checkpoint = self._checkpointing_callback(run_id, None)
-                try:
-                    for index, (result, definition) in enumerate(audit_results):
-                        if result.decision_audit is None:
-                            result.decision_audit = {
-                                "status": "unavailable",
-                                **audit_metadata(definition),
-                                "error_type": "NoEvaluationEvidence",
-                            }
-                        else:
-                            result.decision_audit = refresh_saved_audit(
-                                result.decision_audit, definition
-                            )
-                        await run_decision_audit(
-                            judge,
-                            result.decision_audit,
-                            config=judge_config,
-                            base_url=judge_url,
-                            api_key=decision_judge_api_key,
-                            on_progress=(
-                                partial(
-                                    on_scenario_audit, scenario_by_id[result.scenario_id], result
-                                )
-                                if on_scenario_audit is not None
-                                else None
-                            ),
+            # Audit after all benchmark requests so judge latency cannot distort
+            # per-scenario timing or delay sibling model requests under concurrency.
+            if judge_config is not None:
+                # decision_judge_config returns None without a URL, so it is set.
+                # The stored config holds the redacted URL; requests need this one.
+                judge_url = cast(str, decision_judge_base_url)
+                scenario_by_id = {s.id: s for s in report_scenarios}
+                audit_results = [
+                    (result, definition)
+                    for result in summary.scenario_results
+                    if (
+                        definition := selected_audit(
+                            scenario_by_id[result.scenario_id], judge_config["set"]
                         )
-                        if audit_checkpoint is not None:
-                            await audit_checkpoint(
-                                scenario_by_id[result.scenario_id],
-                                result,
-                                index,
-                                len(audit_results),
-                            )
-                except BaseException:
-                    self._mark_interrupted(run_id)
-                    raise
-                finally:
+                    )
+                    is not None
+                ]
+                if audit_results:
+                    judge = build_decision_adapter()  # No benchmark headers or session identity.
+                    audit_checkpoint = (
+                        self._checkpointing_callback(run_id, None) if can_checkpoint else None
+                    )
                     try:
-                        await judge.aclose()
-                    except Exception as exc:  # noqa: BLE001 — cleanup cannot fail a run
-                        logger.warning("Could not close decision judge: %s", type(exc).__name__)
+                        for index, (result, definition) in enumerate(audit_results):
+                            if result.decision_audit is None:
+                                result.decision_audit = {
+                                    "status": "unavailable",
+                                    **audit_metadata(definition),
+                                    "error_type": "NoEvaluationEvidence",
+                                }
+                            else:
+                                result.decision_audit = refresh_saved_audit(
+                                    result.decision_audit, definition
+                                )
+                            await run_decision_audit(
+                                judge,
+                                result.decision_audit,
+                                config=judge_config,
+                                base_url=judge_url,
+                                api_key=decision_judge_api_key,
+                                on_progress=(
+                                    partial(
+                                        on_scenario_audit,
+                                        scenario_by_id[result.scenario_id],
+                                        result,
+                                    )
+                                    if on_scenario_audit is not None
+                                    else None
+                                ),
+                            )
+                            if audit_checkpoint is not None:
+                                await audit_checkpoint(
+                                    scenario_by_id[result.scenario_id],
+                                    result,
+                                    index,
+                                    len(audit_results),
+                                )
+                    finally:
+                        try:
+                            await judge.aclose()
+                        except Exception as exc:  # noqa: BLE001 — cleanup cannot fail a run
+                            logger.warning("Could not close decision judge: %s", type(exc).__name__)
 
-        # Persist
-        scores = summary.to_dict()
-        if throughput_samples:
-            # Additive: readers of the scored row look up their own keys only.
-            scores["throughput"] = _throughput_scores(
-                throughput_samples, incomplete=perf_incomplete
-            )
-        run_data = {
-            "run_id": run_id,
-            "status": "completed",
-            "config": run_config,
-            "scores": scores,
-            "metadata": metadata,
-            "safety_gate": {
-                "passed": not summary.safety_warnings,
-                "warnings": summary.safety_warnings,
-            },
-        }
+            # Persist
+            scores = summary.to_dict()
+            if throughput_samples:
+                # Additive: readers of the scored row look up their own keys only.
+                scores["throughput"] = _throughput_scores(
+                    throughput_samples, incomplete=perf_incomplete
+                )
+            run_data = {
+                "run_id": run_id,
+                "status": "completed",
+                "config": run_config,
+                "scores": scores,
+                "metadata": metadata,
+                "safety_gate": {
+                    "passed": not summary.safety_warnings,
+                    "warnings": summary.safety_warnings,
+                },
+            }
 
-        report_writer = None
-        if self.reporter is not None:
-            reporter = self.reporter
-            scenario_metadata = scenario_report_metadata(report_scenarios)
+            report_writer = None
+            if self.reporter is not None:
+                reporter = self.reporter
+                scenario_metadata = scenario_report_metadata(report_scenarios)
 
-            reviewer_kwargs: dict[str, Any] = (
-                {"reviewer": stored_reviewer} if stored_reviewer is not None else {}
-            )
-
-            def write_scenario_report() -> Any:
-                return reporter.write_scenario_report(
-                    run_id,
-                    model,
-                    summary,
-                    throughput_samples=throughput_samples or [],
-                    context_pressure_config=context_pressure_config,
-                    run_context=run_context,
-                    scenario_metadata=scenario_metadata,
-                    scenario_packs=scenario_packs,
-                    **reviewer_kwargs,
+                reviewer_kwargs: dict[str, Any] = (
+                    {"reviewer": stored_reviewer} if stored_reviewer is not None else {}
                 )
 
-            report_writer = write_scenario_report
-        try:
+                def write_scenario_report() -> Any:
+                    return reporter.write_scenario_report(
+                        run_id,
+                        model,
+                        summary,
+                        throughput_samples=throughput_samples or [],
+                        context_pressure_config=context_pressure_config,
+                        run_context=run_context,
+                        scenario_metadata=scenario_metadata,
+                        scenario_packs=scenario_packs,
+                        **reviewer_kwargs,
+                    )
+
+                report_writer = write_scenario_report
+
             # RunRepository opens SQLite with check_same_thread=False and serialises
             # access via its RLock; asyncio.to_thread also propagates contextvars
             # (invocation_session) so report writing and SQLite persistence stay off
             # the event loop without losing session identity.
-            await asyncio.to_thread(
-                finalize_completed_run,
-                run_data,
-                write_report=report_writer,
-                persist=self.repo.upsert_scenario_run if self.repo is not None else None,
+            persist_fn = self.repo.upsert_scenario_run if self.repo is not None else None
+            finalize_task = asyncio.create_task(
+                asyncio.to_thread(
+                    finalize_completed_run,
+                    run_data,
+                    write_report=report_writer,
+                    persist=persist_fn,
+                )
             )
+            finalize_cancelled = await _await_shielded_task(finalize_task)
+            finalize_exc = (
+                asyncio.CancelledError() if finalize_task.cancelled() else finalize_task.exception()
+            )
+            if finalize_exc is not None:
+                if finalize_cancelled:
+                    raise asyncio.CancelledError from finalize_exc
+                raise finalize_exc
+            finalized_completed = True
+            if finalize_cancelled:
+                raise asyncio.CancelledError
         except BaseException:
-            # The scenarios ran but the run never reached a reportable state.
-            # Leave the checkpoints in place so the work can be recovered.
-            self._mark_interrupted(run_id)
+            # The run never reached a committed completed state (or was
+            # cancelled after committing, which finalized_completed guards).
+            if not finalized_completed and can_checkpoint:
+                self._mark_interrupted(run_id)
             raise
         # Final scores now hold everything the checkpoints held.
         if self.repo is not None:
@@ -676,29 +712,38 @@ class BenchmarkService:
         model: str,
         run_config: dict[str, Any],
         metadata: dict[str, Any],
-    ) -> None:
+        *,
+        allow_running: bool = False,
+    ) -> bool:
         """Insert a ``running`` row so an interrupted run is discoverable."""
         if self.repo is None:
-            return
+            return True
+        payload = {
+            "run_id": run_id,
+            "status": RUN_STATUS_RUNNING,
+            "config": run_config,
+            "scores": {},
+            "metadata": metadata,
+        }
         try:
+            if "claim_run" in dir(self.repo):
+                self.repo.claim_run(payload, allow_running=allow_running)
+                return True
             existing = self.repo.get(run_id, include_traces=False)
-            if isinstance(existing, dict) and existing.get("status") == "completed":
-                raise ValueError(
-                    f"Run {run_id} is already completed and its results are immutable."
-                )
-            self.repo.upsert_scenario_run(
-                {
-                    "run_id": run_id,
-                    "status": RUN_STATUS_RUNNING,
-                    "config": run_config,
-                    "scores": {},
-                    "metadata": metadata,
-                }
-            )
+            if isinstance(existing, dict):
+                if existing.get("status") == "completed":
+                    raise ValueError(
+                        f"Run {run_id} is already completed and its results are immutable."
+                    )
+                if existing.get("status") == "running" and not allow_running:
+                    raise ValueError(f"Run {run_id} is already running in another process.")
+            self.repo.upsert_scenario_run(payload)
+            return True
         except ValueError:
             raise
         except Exception as exc:  # noqa: BLE001 — never block a run on bookkeeping
             logger.warning("Could not claim run row %s: %s", run_id, exc)
+            return False
 
     def _mark_interrupted(self, run_id: str) -> None:
         if self.repo is None:
@@ -711,7 +756,7 @@ class BenchmarkService:
             logger.info("Run %s interrupted; resume with --resume %s", run_id, run_id)
 
     def _checkpointing_callback(
-        self, run_id: str, inner: OnScenarioResult | None
+        self, run_id: str, inner: OnScenarioResult | None, *, skip_write: bool = False
     ) -> OnScenarioResult | None:
         """Wrap the caller's result callback with durable checkpointing."""
         if self.repo is None:
@@ -724,12 +769,13 @@ class BenchmarkService:
             index: int,
             total: int,
         ) -> None:
-            try:
-                # Offloaded to a worker thread: a synchronous fsync here stalls
-                # every scenario in flight once --parallel is above 1.
-                await repo.acheckpoint_scenario_result(run_id, result.to_dict())
-            except Exception as exc:  # noqa: BLE001 — a lost checkpoint is not fatal
-                logger.warning("Failed to checkpoint %s: %s", result.scenario_id, exc)
+            if not skip_write:
+                try:
+                    # Offloaded to a worker thread: a synchronous fsync here stalls
+                    # every scenario in flight once --parallel is above 1.
+                    await repo.acheckpoint_scenario_result(run_id, result.to_dict())
+                except Exception as exc:  # noqa: BLE001 — a lost checkpoint is not fatal
+                    logger.warning("Failed to checkpoint %s: %s", result.scenario_id, exc)
             if inner is not None:
                 await inner(scenario, result, index, total)
 
@@ -738,6 +784,23 @@ class BenchmarkService:
 
 def _nothing() -> None:
     """The undo of a step that did nothing."""
+
+
+async def _cleanup_run_adapters(
+    adapter: BackendAdapter,
+    turn_reviewer: TurnReviewer | None,
+    unmask_logs: Callable[[], None],
+) -> None:
+    """Close main and reviewer adapters and unmask credential log filters."""
+    # Nested, so a cancellation during one close still runs the rest.
+    try:
+        await _close_quietly(adapter, "inference adapter")
+    finally:
+        try:
+            if turn_reviewer is not None:
+                await _close_quietly(turn_reviewer.adapter, "reviewer")
+        finally:
+            unmask_logs()
 
 
 async def _close_quietly(adapter: BackendAdapter, what: str) -> None:

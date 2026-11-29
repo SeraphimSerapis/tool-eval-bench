@@ -1152,3 +1152,136 @@ async def test_tokenize_failure_falls_back_to_heuristic_filler_for_user_and_dept
     assert [m["role"] for m in messages] == ["system", "user"]
     assert len(messages[0]["content"]) == 60
     assert len(messages[1]["content"]) == 120
+
+
+@pytest.mark.asyncio
+async def test_concurrent_capability_probe_serialized_and_non_token_error_preserved() -> None:
+    from tool_eval_bench.runner.throughput import _stream_one, measure_concurrent
+
+    requests_seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        requests_seen.append(payload)
+        if "return_token_ids" in payload:
+            return httpx.Response(
+                400, json={"error": {"message": "unsupported parameter: return_token_ids"}}
+            )
+        sse = (
+            b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}\n\n'
+            b"data: [DONE]\n\n"
+        )
+        return httpx.Response(200, content=sse, headers={"content-type": "text/event-stream"})
+
+    tok_cfg = TokenizerConfig(has_tokenize_endpoint=False, supports_return_token_ids=None)
+    async with MeasurementTestClient(transport=httpx.MockTransport(handler)) as client:
+        sample = await measure_concurrent(
+            client,
+            "http://localhost:8000/v1",
+            "m",
+            pp=16,
+            tg=2,
+            depth=0,
+            concurrency=4,
+            api_key=None,
+            tok_cfg=tok_cfg,
+        )
+    assert sample.error is None
+    assert tok_cfg.supports_return_token_ids is False
+    # Serialized initial probe + fallback means at most 1 rejected request with return_token_ids.
+    rejected_count = sum(1 for req in requests_seen if "return_token_ids" in req)
+    assert rejected_count == 1
+
+    # R2.5: Each concurrent request received a distinct nonce prefix in its prompt.
+    prompts = [
+        req["messages"][0]["content"] for req in requests_seen if "return_token_ids" not in req
+    ]
+    assert len(prompts) == 4
+    assert len(set(prompts)) == 4
+
+    # R2.2: When capability is already confirmed True, an unrelated 400 (e.g. bad temperature)
+    # must NOT overwrite supports_return_token_ids to False.
+    confirmed_cfg = TokenizerConfig(supports_return_token_ids=True)
+
+    def unrelated_400(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": {"message": "temperature out of range"}})
+
+    async with MeasurementTestClient(transport=httpx.MockTransport(unrelated_400)) as client:
+        err_result = await _stream_one(
+            client,
+            "http://localhost:8000/v1",
+            "m",
+            [{"role": "user", "content": "hi"}],
+            4,
+            None,
+            confirmed_cfg,
+        )
+    assert err_result.error is not None
+    assert confirmed_cfg.supports_return_token_ids is True
+
+
+@pytest.mark.asyncio
+async def test_warmup_persists_strip_sampling_params_and_exact_prompt_bounds_hi() -> None:
+    from tool_eval_bench.runner.throughput import _build_exact_prompt, _stream_one, warmup
+
+    seen_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        seen_payloads.append(payload)
+        if "temperature" in payload:
+            return httpx.Response(400, json={"error": {"message": "unsupported temperature"}})
+        sse = (
+            b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":1}}\n\n'
+            b"data: [DONE]\n\n"
+        )
+        return httpx.Response(200, content=sse, headers={"content-type": "text/event-stream"})
+
+    tok_cfg = TokenizerConfig(has_tokenize_endpoint=False)
+
+    def _factory(*_a: object, **_kw: object) -> MeasurementTestClient:
+        return MeasurementTestClient(transport=httpx.MockTransport(handler))
+
+    elapsed = await warmup(
+        "http://localhost:8000/v1",
+        "m",
+        client_factory=_factory,
+        tok_cfg=tok_cfg,
+    )
+    assert elapsed > 0
+    assert tok_cfg.strip_sampling_params is True
+    seen_payloads.clear()
+    async with MeasurementTestClient(transport=httpx.MockTransport(handler)) as client:
+        await _stream_one(
+            client,
+            "http://localhost:8000/v1",
+            "m",
+            [{"role": "user", "content": "hello"}],
+            4,
+            None,
+            tok_cfg,
+        )
+    assert seen_payloads and "temperature" not in seen_payloads[0]
+
+    # R2.4: Bounded hi + mid-search tokenize failure disables tokenize endpoint.
+    tok_cfg2 = TokenizerConfig(has_tokenize_endpoint=True, chars_per_token=4.0)
+    tok_cfg2.get_filler_pool(200_000)
+    calls = 0
+
+    def tokenize_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        body = json.loads(request.content)
+        assert len(body["content"]) <= 800
+        if calls >= 2:
+            return httpx.Response(503, text="unavailable")
+        return httpx.Response(200, json={"tokens": list(range(len(body["content"]) // 4))})
+
+    async with MeasurementTestClient(transport=httpx.MockTransport(tokenize_handler)) as client:
+        prompt = await _build_exact_prompt(
+            client, "http://localhost:8000", "m", target_tokens=20, api_key=None, tok_cfg=tok_cfg2
+        )
+    assert len(prompt) > 0
+    assert tok_cfg2.has_tokenize_endpoint is False

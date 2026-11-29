@@ -452,3 +452,197 @@ async def test_web_redacts_non_public_scenarios_even_without_pack_attestation(
         events_text = (await client.get(f"/api/runs/{run_id}/events")).text
         assert "Secret" not in events_text
         assert HELD_OUT in events_text
+
+
+@pytest.mark.asyncio
+async def test_app_lifespan_cancels_active_sessions_on_shutdown(seeded_db: str) -> None:
+    import asyncio
+
+    app = create_app(token=TEST_TOKEN)
+    hub = app.state.live_hub
+    session = hub.register("active-shutdown", model="m", backend="vllm", total=1)
+    started = asyncio.Event()
+    cancelled = False
+
+    async def _worker() -> None:
+        nonlocal cancelled
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    session.task = asyncio.create_task(_worker())
+    await started.wait()
+
+    async with app.router.lifespan_context(app):
+        assert session.is_live is True
+
+    assert cancelled is True
+    assert session.task.done()
+    assert session.status == "interrupted"
+
+
+def test_history_js_delete_and_select_guards_via_node() -> None:
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+
+    static_dir = Path(__file__).resolve().parents[1] / "src" / "tool_eval_bench" / "web" / "static"
+    state_url = (static_dir / "state.js").as_uri()
+    history_url = (static_dir / "history.js").as_uri()
+
+    script = f"""
+    function makeEl(tag) {{
+      return {{
+        tagName: tag.toUpperCase(),
+        id: "",
+        className: "",
+        textContent: "",
+        value: "",
+        hidden: false,
+        disabled: false,
+        returnValue: "",
+        scrollTop: 0,
+        dataset: {{}},
+        attributes: {{}},
+        children: [],
+        listeners: {{}},
+        style: {{ setProperty(k, v) {{ this[k] = v; }} }},
+        setAttribute(k, v) {{ this.attributes[k] = String(v); if (k === "id") this.id = String(v); }},
+        addEventListener(type, fn, opts) {{
+          (this.listeners[type] ||= []).push({{ fn, once: opts?.once }});
+        }},
+        appendChild(c) {{ this.children.push(c); return c; }},
+        replaceChildren(...nodes) {{
+          this.children = [];
+          for (const n of nodes) if (n) this.children.push(n);
+        }},
+        showModal() {{
+          this.returnValue = "delete";
+          const list = this.listeners.close || [];
+          this.listeners.close = list.filter((x) => !x.once);
+          for (const item of list) item.fn();
+        }},
+        querySelector() {{ return null; }},
+        closest() {{ return null; }},
+        focus() {{}},
+      }};
+    }}
+    const root = makeEl("div");
+    for (const id of [
+      "runs-list-container", "runs-count", "runs-select-toggle", "runs-select-bar",
+      "runs-select-count", "runs-delete-selected", "runs-select-all", "runs-status",
+      "run-inspector", "delete-dialog", "delete-dialog-title", "delete-dialog-body",
+    ]) {{
+      const el = makeEl(id === "delete-dialog" ? "dialog" : "div");
+      el.id = id;
+      root.appendChild(el);
+    }}
+    function findById(node, id) {{
+      if (node.id === id) return node;
+      for (const c of node.children || []) {{
+        const f = findById(c, id);
+        if (f) return f;
+      }}
+      return null;
+    }}
+    globalThis.Node = Object;
+    globalThis.HTMLElement = Object;
+    globalThis.CSS = {{ escape: (s) => s }};
+    globalThis.window = {{ matchMedia: () => ({{ matches: false }}) }};
+    globalThis.requestAnimationFrame = () => {{}};
+    globalThis.document = {{
+      createElement: makeEl,
+      createElementNS: (_ns, tag) => makeEl(tag),
+      createTextNode: (t) => ({{ textContent: String(t), children: [] }}),
+      getElementById: (id) => findById(root, id),
+      querySelectorAll: () => [],
+      scrollingElement: {{ scrollTop: 0 }},
+    }};
+
+    let storedRuns = [
+      {{ run_id: "r1", model: "qwen", status: "completed", final_score: 90, created_at: "2026-10-14T10:00:00Z" }},
+    ];
+    let pendingSelect = null;
+    let pendingDelete = null;
+    globalThis.fetch = async (url, opts) => {{
+      if (url.startsWith("/api/runs?")) {{
+        return {{ ok: true, status: 200, json: async () => ({{ runs: storedRuns }}) }};
+      }}
+      if (url === "/api/runs/r-missing") {{
+        return {{ ok: false, status: 404, json: async () => ({{ error: "Not found" }}) }};
+      }}
+      if (url === "/api/runs/r1") {{
+        return new Promise((resolve) => {{ pendingSelect = resolve; }});
+      }}
+      if (url === "/api/runs/delete") {{
+        return new Promise((resolve) => {{ pendingDelete = resolve; }});
+      }}
+      throw new Error("Unexpected url " + url);
+    }};
+
+    const {{ state }} = await import({json.dumps(state_url)});
+    const history = await import({json.dumps(history_url)});
+    const events = [];
+    history.initHistory({{
+      switchView() {{}},
+      resumeRun() {{}},
+      openLiveRun() {{}},
+      onRunsDeleted() {{ events.push({{ type: "onRunsDeleted", runsLen: state.runs.length }}); }},
+    }});
+
+    // W5.2: failed selectRun clears selectedRunId and selectedRun.
+    state.selectedRun = {{ run_id: "prev" }};
+    await history.selectRun("r-missing");
+    if (state.selectedRunId !== null || state.selectedRun !== null) {{
+      throw new Error("W5.2 failed: stale selection remained after error");
+    }}
+
+    // W5.1a + W5.1b + W5.1c: in-flight selectRun vs deleteRuns, button disable, and live* cleanup.
+    state.runs = storedRuns;
+    state.liveRunId = "r1";
+    state.liveRunStatus = "running";
+    state.liveModel = "qwen";
+    state.liveReviewer = "critic";
+    state.liveTotal = 10;
+    state.liveManaged = false;
+    state.eventSource = {{ close() {{ events.push({{ type: "esClosed" }}); }} }};
+
+    const selPromise = history.selectRun("r1");
+    const delPromise = history.deleteRuns([{{ run_id: "r1", model: "qwen" }}]);
+    await Promise.resolve();
+    if (!findById(root, "runs-delete-selected").disabled) {{
+      throw new Error("W5.1c failed: delete button not disabled in flight");
+    }}
+    storedRuns = [];
+    pendingDelete({{ ok: true, status: 200, json: async () => ({{ deleted: ["r1"], missing: [], reports_removed: 0, reports_kept: [] }}) }});
+    await delPromise;
+    // Now resolve the stale in-flight selectRun("r1") after deletion.
+    pendingSelect({{ ok: true, status: 200, json: async () => ({{ run_id: "r1", model: "qwen", status: "completed", scores: {{}} }}) }});
+    await selPromise;
+
+    if (state.selectedRun !== null || state.selectedRunId !== null) {{
+      throw new Error("W5.1a failed: deleted run rendered into inspector");
+    }}
+    if (state.liveRunId !== null || state.liveRunStatus !== null || state.liveModel !== null || state.liveReviewer !== null || state.liveTotal !== 0) {{
+      throw new Error("W5.1b failed: live* fields not reset");
+    }}
+    const delEvt = events.find((e) => e.type === "onRunsDeleted");
+    if (!delEvt || delEvt.runsLen !== 0) {{
+      throw new Error("W5.1b failed: onRunsDeleted ran before loadRunsList refreshed state.runs");
+    }}
+    """
+    proc = subprocess.run(  # noqa: S603
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 0, proc.stderr

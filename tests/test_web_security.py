@@ -461,3 +461,60 @@ def test_sanitize_mapping_scrubs_secrets_nested_in_lists() -> None:
             [{"prompt_tokens": 64}],
         ],
     }
+
+
+@pytest.mark.asyncio
+async def test_401_responses_surface_relogin_guidance_and_bearer_challenge(
+    empty_db: str,
+) -> None:
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    app = create_app(token=TEST_TOKEN)
+    async with web_client(app, authenticated=False) as client:
+        api = await client.get("/api/runs")
+        assert api.status_code == 401
+        assert api.json() == {"error": "Authentication required"}
+        assert api.headers["www-authenticate"] == "Bearer"
+
+        index = await client.get("/")
+        assert index.status_code == 401
+        assert "tool-eval-bench serve" in index.text
+        assert "restarted" in index.text
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    state_url = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "tool_eval_bench"
+        / "web"
+        / "static"
+        / "state.js"
+    ).as_uri()
+    script = f"""
+    let nextResp = {{ ok: false, status: 401, json: async () => ({{ error: "Authentication required" }}) }};
+    globalThis.fetch = async () => nextResp;
+    const mod = await import({json.dumps(state_url)});
+    let errMsg = "";
+    try {{
+      await mod.fetchJson("/api/runs");
+    }} catch (err) {{
+      errMsg = err.message;
+    }}
+    if (!mod.state.authRequired) throw new Error("expected authRequired");
+    if (!errMsg.includes("tool-eval-bench serve")) throw new Error("missing hint: " + errMsg);
+    nextResp = {{ ok: true, status: 200, json: async () => ({{ runs: [] }}) }};
+    await mod.fetchJson("/api/runs");
+    if (mod.state.authRequired) throw new Error("expected authRequired cleared");
+    """
+    proc = subprocess.run(  # noqa: S603
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 0, proc.stderr

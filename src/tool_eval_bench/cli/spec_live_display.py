@@ -114,8 +114,8 @@ async def _read_keypress(stop_event: asyncio.Event) -> str | None:
                 future.set_result(ch)
 
         loop.add_reader(fd, _on_readable)
+        stop_task = asyncio.create_task(stop_event.wait())
         try:
-            stop_task = asyncio.create_task(stop_event.wait())
             done, _ = await asyncio.wait(
                 [future, stop_task],
                 return_when=asyncio.FIRST_COMPLETED,
@@ -124,6 +124,9 @@ async def _read_keypress(stop_event: asyncio.Event) -> str | None:
                 return future.result()
             return None
         finally:
+            stop_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await stop_task
             loop.remove_reader(fd)
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
@@ -188,6 +191,15 @@ async def run_spec_live(
     sticky_gen_tps = _StickyGauge()
     sticky_prompt_tps = _StickyGauge()
     sticky_prefix_cache_pct = _StickyGauge()
+
+    # Session offsets carried forward across server restarts so counters remain
+    # cumulative for the monitor session even when server lifetime resets.
+    session_offset_accepted = 0.0
+    session_offset_drafted = 0.0
+    session_offset_drafts = 0.0
+    session_offset_pos_acc: dict[int, float] = {}
+    session_offset_pos_draft: dict[int, float] = {}
+    rebaselined = False
 
     stop_event = asyncio.Event()
     signal_count = 0
@@ -276,6 +288,7 @@ async def run_spec_live(
                     finally:
                         poll_task = None
                     poll_count += 1
+                    had_outage = failed_polls > 0
                     if snap is None:
                         failed_polls += 1
                     else:
@@ -283,6 +296,68 @@ async def run_spec_live(
                         last_scrape_ok = time.time()
 
                     if snap is not None and (snap.has_spec_decode or snap.has_llamacpp_metrics):
+                        # Detect server restart BEFORE clearing prev_snap on long outages so
+                        # pre-restart session totals are preserved across restarts too.
+                        counters_restarted = prev_snap is not None and (
+                            snap.accepted_tokens < prev_snap.accepted_tokens
+                            or snap.draft_tokens < prev_snap.draft_tokens
+                            or snap.num_drafts < prev_snap.num_drafts
+                            or snap.generation_tokens_total < prev_snap.generation_tokens_total
+                            or snap.prompt_tokens_total < prev_snap.prompt_tokens_total
+                            or snap.llamacpp_predicted_tokens_total
+                            < prev_snap.llamacpp_predicted_tokens_total
+                            or snap.llamacpp_prompt_tokens_total
+                            < prev_snap.llamacpp_prompt_tokens_total
+                        )
+                        if counters_restarted and prev_snap is not None:
+                            if baseline_snap is not None:
+                                session_offset_accepted += counter_delta(
+                                    baseline_snap.accepted_tokens, prev_snap.accepted_tokens
+                                )
+                                session_offset_drafted += counter_delta(
+                                    baseline_snap.draft_tokens, prev_snap.draft_tokens
+                                )
+                                session_offset_drafts += counter_delta(
+                                    baseline_snap.num_drafts, prev_snap.num_drafts
+                                )
+                                for pos, count in prev_snap.per_position_counters.items():
+                                    session_offset_pos_acc[pos] = session_offset_pos_acc.get(
+                                        pos, 0.0
+                                    ) + counter_delta(
+                                        baseline_snap.per_position_counters.get(pos, 0.0), count
+                                    )
+                                for pos, count in prev_snap.per_position_drafted_counters.items():
+                                    session_offset_pos_draft[pos] = session_offset_pos_draft.get(
+                                        pos, 0.0
+                                    ) + counter_delta(
+                                        baseline_snap.per_position_drafted_counters.get(pos, 0.0),
+                                        count,
+                                    )
+                            baseline_snap = replace(
+                                snap,
+                                accepted_tokens=0.0,
+                                draft_tokens=0.0,
+                                num_drafts=0.0,
+                                llamacpp_accepted_tokens=0.0,
+                                llamacpp_draft_tokens=0.0,
+                                llamacpp_num_drafts=0.0,
+                                per_position_counters={},
+                                per_position_drafted_counters={},
+                            )
+                            rebaselined = True
+                            sticky_gen_tps = _StickyGauge()
+                            sticky_prompt_tps = _StickyGauge()
+                            sticky_prefix_cache_pct = _StickyGauge()
+
+                        # Outages exceeding the rolling window would inject an oversized
+                        # interval that evicts prior rolling history cleanly if delta runs.
+                        if (
+                            had_outage
+                            and prev_snap is not None
+                            and (snap.timestamp - prev_snap.timestamp) > _ROLLING_WINDOW_S
+                        ):
+                            prev_snap = None
+
                         # Capture baseline on first successful scrape (session-relative counters)
                         if baseline_snap is None:
                             baseline_snap = snap
@@ -298,18 +373,22 @@ async def run_spec_live(
                                 and delta.counter_metrics_available
                                 and snap.has_counter_spec_decode
                             ):
-                                sess_accepted = counter_delta(
+                                sess_accepted = session_offset_accepted + counter_delta(
                                     baseline_snap.accepted_tokens,
                                     snap.accepted_tokens,
                                 )
-                                sess_drafted = counter_delta(
+                                sess_drafted = session_offset_drafted + counter_delta(
                                     baseline_snap.draft_tokens,
                                     snap.draft_tokens,
                                 )
-                                sess_drafts = counter_delta(
+                                sess_drafts = session_offset_drafts + counter_delta(
                                     baseline_snap.num_drafts,
                                     snap.num_drafts,
                                 )
+                                if rebaselined:
+                                    delta.total_accepted = int(sess_accepted)
+                                    delta.total_drafted = int(sess_drafted)
+                                    delta.total_drafts = int(sess_drafts)
 
                                 # Session acceptance rate
                                 if sess_drafted > 0:
@@ -331,33 +410,41 @@ async def run_spec_live(
                                     delta.num_spec_tokens = None
 
                                 # Session per-position rates from counters
-                                if snap.per_position_counters:
-                                    if sess_drafts > 0:
-                                        sess_accepted_pos = {
-                                            pos: counter_delta(
-                                                baseline_snap.per_position_counters.get(pos, 0.0),
-                                                count,
-                                            )
-                                            for pos, count in snap.per_position_counters.items()
-                                        }
-                                        sess_drafted_pos = {
-                                            pos: counter_delta(
-                                                baseline_snap.per_position_drafted_counters.get(
-                                                    pos, 0.0
-                                                ),
-                                                count,
-                                            )
-                                            for pos, count in (
-                                                snap.per_position_drafted_counters.items()
-                                            )
-                                        }
+                                if snap.per_position_counters or session_offset_pos_acc:
+                                    all_acc_pos = set(session_offset_pos_acc) | set(
+                                        snap.per_position_counters
+                                    )
+                                    sess_accepted_pos = {
+                                        pos: session_offset_pos_acc.get(pos, 0.0)
+                                        + counter_delta(
+                                            baseline_snap.per_position_counters.get(pos, 0.0),
+                                            snap.per_position_counters.get(pos, 0.0),
+                                        )
+                                        for pos in all_acc_pos
+                                    }
+                                    all_draft_pos = set(session_offset_pos_draft) | set(
+                                        snap.per_position_drafted_counters
+                                    )
+                                    sess_drafted_pos = {
+                                        pos: session_offset_pos_draft.get(pos, 0.0)
+                                        + counter_delta(
+                                            baseline_snap.per_position_drafted_counters.get(
+                                                pos, 0.0
+                                            ),
+                                            snap.per_position_drafted_counters.get(pos, 0.0),
+                                        )
+                                        for pos in all_draft_pos
+                                    }
+                                    if sess_drafts > 0 or any(
+                                        v > 0 for v in sess_drafted_pos.values()
+                                    ):
                                         delta.per_position_rates = per_position_rates_from_counters(
                                             sess_accepted_pos, sess_drafted_pos, sess_drafts
                                         )
                                     else:
                                         # No new drafts yet — don't show stale all-time rates
                                         delta.per_position_rates = {}
-                                elif sess_drafts == 0:
+                                elif sess_drafts == 0 and not snap.per_position_drafted_counters:
                                     delta.per_position_rates = {}
 
                             # Override spec method from --spec-method CLI flag
@@ -393,9 +480,13 @@ async def run_spec_live(
                                 ),
                             )
                         prev_snap = snap
-                    elif snap is not None and prev_snap is None:
-                        # First scrape, no spec decode counters yet — store for next
-                        prev_snap = snap
+                    elif snap is not None:
+                        # Scrape returned 200 without spec counters yet — anchor both
+                        # baseline and prev so the first spec poll keeps its delta.
+                        if baseline_snap is None:
+                            baseline_snap = snap
+                        if prev_snap is None:
+                            prev_snap = snap
 
                     # Decrement reset flash counter
                     if reset_flash_remaining > 0:
@@ -448,19 +539,34 @@ async def run_spec_live(
                             return False
 
                         def _restore_tty() -> None:
-                            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+                            with contextlib.suppress(termios.error, OSError, ValueError):
+                                termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
                         try:
                             tty.setcbreak(fd)  # cbreak: signals still work
                             tty_restore = _restore_tty
                             _loop = asyncio.get_event_loop()
                             fut: asyncio.Future[None] = _loop.create_future()
+                            reader_removed = False
 
                             def _readable(_evt=reset_event) -> None:  # noqa: B023
-                                if not fut.done():
+                                nonlocal reader_removed
+                                if fut.done():
+                                    return
+                                try:
                                     ch = _sys.stdin.read(1)
-                                    if ch == "\x12":  # Ctrl+R
-                                        _evt.set()
+                                except (OSError, ValueError):
+                                    ch = ""
+                                if ch == "":
+                                    # Stdin hit EOF; detach reader so the event loop
+                                    # does not spin on ready-to-read EOF.
+                                    if not reader_removed:
+                                        reader_removed = True
+                                        with contextlib.suppress(OSError, ValueError):
+                                            _loop.remove_reader(fd)
+                                    return
+                                if ch == "\x12":  # Ctrl+R
+                                    _evt.set()
                                     fut.set_result(None)
 
                             _loop.add_reader(fd, _readable)
@@ -480,14 +586,15 @@ async def run_spec_live(
                                     await stop_task
                                 with contextlib.suppress(asyncio.CancelledError):
                                     await timeout_task
-                                try:
-                                    _loop.remove_reader(fd)
-                                except (OSError, ValueError):
-                                    logger.debug("Failed to remove stdin reader")
+                                if not reader_removed:
+                                    try:
+                                        _loop.remove_reader(fd)
+                                    except (OSError, ValueError):
+                                        logger.debug("Failed to remove stdin reader")
                         finally:
                             try:
                                 _restore_tty()
-                            except (OSError, ValueError):
+                            except (termios.error, OSError, ValueError):
                                 logger.debug("Failed to restore terminal settings")
                             tty_restore = None
                         return True
@@ -497,7 +604,7 @@ async def run_spec_live(
                         waited = await _check_stdin()
                     except Exception:
                         waited = False
-                    if not waited:
+                    if not waited and not stop_event.is_set() and not reset_event.is_set():
                         # Plain wait: no stdin support or stdin is not a TTY.
                         try:
                             await asyncio.wait_for(
@@ -517,8 +624,16 @@ async def run_spec_live(
                         prev_snap = None
                         baseline_snap = None
                         last_delta = None
+                        session_offset_accepted = 0.0
+                        session_offset_drafted = 0.0
+                        session_offset_drafts = 0.0
+                        session_offset_pos_acc.clear()
+                        session_offset_pos_draft.clear()
+                        rebaselined = False
                         start_time = time.time()
                         poll_count = 0
+                        failed_polls = 0
+                        last_scrape_ok = None
                         gen_tps_sum = 0.0
                         gen_tps_count = 0
                         gen_tps_peak = 0.0
@@ -526,6 +641,23 @@ async def run_spec_live(
                         sticky_prompt_tps = _StickyGauge()
                         sticky_prefix_cache_pct = _StickyGauge()
                         reset_flash_remaining = 3  # show banner for 3 poll cycles
+                        live.update(
+                            _build_dashboard(
+                                last_delta,
+                                history,
+                                start_time,
+                                model_name,
+                                shown_endpoint,
+                                poll_count,
+                                baseline_snap,
+                                term_width=console.width,
+                                server_spec_info=server_spec_info,
+                                reset_flash=True,
+                                poll_interval=poll_interval,
+                                failed_polls=failed_polls,
+                                last_scrape_age_s=None,
+                            )
+                        )
     except OSError:
         # On SIGHUP the controlling terminal (PTY) is already gone, so Rich's
         # final ``Live`` refresh writes to a dead fd and raises.  Suppress it

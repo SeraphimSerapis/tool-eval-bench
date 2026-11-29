@@ -7,42 +7,75 @@ import { banner, chip, emptyState, ring, segmented, stat } from "./components.js
 export async function loadCompareView() {
   const workspace = byId("compare-workspace");
   if (!workspace) return;
+  const seq = ++state.compareRequestSeq;
   // Independent of the History filters, which would otherwise decide what
   // the pickers can offer.
   try {
     const data = await fetchJson("/api/runs?limit=200&run_type=tool_eval");
+    if (seq !== state.compareRequestSeq) return;
     state.compareRuns = data.runs || [];
-  } catch (_err) {
-    // Keep whatever list we had; the empty state below covers a first failure.
+  } catch (err) {
+    if (seq !== state.compareRequestSeq) return;
+    // Keep whatever list we had if already populated; show error if empty.
+    if (!state.compareRuns.length) {
+      state.lastComparison = null;
+      setChildren(workspace, emptyState("alert", "Could not load runs to compare", err.message));
+      return;
+    }
   }
   const toolRuns = state.compareRuns.filter((r) => r.scenario_count > 0);
+  if (!toolRuns.length) {
+    state.compareLeftId = "";
+    state.compareRightId = "";
+    state.lastComparison = null;
+    renderCompareView(toolRuns);
+    return;
+  }
   const completed = toolRuns.filter((r) => r.status === "completed");
   if (!state.compareLeftId && completed.length >= 2) state.compareLeftId = completed[1].run_id;
   else if (!state.compareLeftId && completed.length === 1) state.compareLeftId = completed[0].run_id;
   if (!state.compareRightId && completed.length >= 1) state.compareRightId = completed[0].run_id;
 
-  if (state.compareLeftId && state.compareRightId) {
-    try {
-      state.lastComparison = await fetchJson(
-        `/api/compare?left=${encodeURIComponent(state.compareLeftId)}&right=${encodeURIComponent(state.compareRightId)}`
-      );
-    } catch (err) {
-      state.lastComparison = { error: err.message };
-    }
+  if (!state.compareLeftId || !state.compareRightId) {
+    state.lastComparison = null;
+    renderCompareView(toolRuns);
+    return;
+  }
+  try {
+    const comparison = await fetchJson(
+      `/api/compare?left=${encodeURIComponent(state.compareLeftId)}&right=${encodeURIComponent(state.compareRightId)}`
+    );
+    if (seq !== state.compareRequestSeq) return;
+    state.lastComparison = comparison;
+  } catch (err) {
+    if (seq !== state.compareRequestSeq) return;
+    state.lastComparison = { error: err.message };
   }
   renderCompareView(toolRuns);
 }
 
-function runPicker(id, selectedId, toolRuns, onPick) {
+function formatRunOption(r) {
+  const { name } = splitModel(r.model);
+  const score = r.final_score ?? (r.rating === "Withheld" ? "Withheld" : "—");
+  const pair = r.reviewer_model ? ` + reviewer ${r.reviewer_model}` : "";
+  return h("option", { value: r.run_id, text: `${name}${pair} · ${score} · ${relTime(r.created_at)} · ${r.run_id.slice(0, 15)}` });
+}
+
+function runPicker(id, selectedId, toolRuns, onPick, fallbackRun) {
+  const options = toolRuns.map(formatRunOption);
+  if (!selectedId) {
+    options.unshift(h("option", { value: "", text: "Select a run…", disabled: true }));
+  } else if (!toolRuns.some((r) => r.run_id === selectedId)) {
+    const fallback =
+      fallbackRun && fallbackRun.run_id === selectedId
+        ? formatRunOption(fallbackRun)
+        : h("option", { value: selectedId, text: selectedId });
+    options.unshift(fallback);
+  }
   return h(
     "select",
     { id, class: "select", value: selectedId, onchange: (ev) => onPick(ev.target.value) },
-    toolRuns.map((r) => {
-      const { name } = splitModel(r.model);
-      const score = r.final_score ?? (r.rating === "Withheld" ? "Withheld" : "—");
-      const pair = r.reviewer_model ? ` + reviewer ${r.reviewer_model}` : "";
-      return h("option", { value: r.run_id, text: `${name}${pair} · ${score} · ${relTime(r.created_at)} · ${r.run_id.slice(0, 15)}` });
-    })
+    options
   );
 }
 
@@ -65,7 +98,7 @@ function vsCard(side, run, selectId, selectedId, toolRuns, onPick) {
       run && run.reviewer_model
         ? h("span", { class: "eyebrow", text: `+ reviewer ${run.reviewer_model}` })
         : null,
-      runPicker(selectId, selectedId, toolRuns, onPick)
+      runPicker(selectId, selectedId, toolRuns, onPick, run)
     )
   );
 }

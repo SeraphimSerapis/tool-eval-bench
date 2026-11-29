@@ -502,3 +502,163 @@ def test_plugin_runners_complete_cached_lifecycles(
     assert output.count("counted in accuracy; 2/3 answered") == 3
     assert "excluded from accuracy" not in output
     assert all(item["scores"]["completion_rate"] == 66.67 for item in persisted)
+
+
+@pytest.mark.asyncio
+async def test_parallel_plugins_isolate_on_progress_errors_and_cancel_decision_unsupported(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import asyncio
+    import json
+    import logging
+
+    from tests.test_needle import _cases as _needle_cases
+    from tests.test_toolscale import _catalog_data
+    from tests.test_toolscale import _items as _ts_items
+    from tool_eval_bench.domain.decision import DecisionUnsupportedError
+    from tool_eval_bench.plugins.decision.plugin import _run_cases
+    from tool_eval_bench.plugins.decision.typed_decisions import dataset_info
+    from tool_eval_bench.plugins.needle.plugin import NeedlePlugin
+    from tool_eval_bench.plugins.toolscale.catalog import parse_catalog
+    from tool_eval_bench.plugins.toolscale.plugin import ToolscalePlugin
+
+    async def failing_progress(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("progress ui boom at http://user:pw@host:8000/v1")
+
+    async def cancelling_progress(*args: object, **kwargs: object) -> None:
+        raise asyncio.CancelledError
+
+    caplog.set_level(logging.WARNING)
+
+    gsm_items = [
+        GSM8KItem(index=0, question="2+2?", raw_answer="#### 4", ground_truth=4.0),
+        GSM8KItem(index=1, question="3+3?", raw_answer="#### 6", ground_truth=6.0),
+    ]
+    gsm_res = await GSM8KPlugin().run(
+        MockAdapter("#### 4"),
+        model="m",
+        base_url="http://localhost:8000",
+        _preloaded_items=gsm_items,
+        concurrency=2,
+        on_progress=failing_progress,
+    )
+    assert len(gsm_res.item_results) == 2
+
+    mmlu_items = [MMLUItem(0, "q", "anatomy", ["a", "b", "c", "d"], 0)]
+    mmlu_res = await MMLUPlugin().run(
+        MockAdapter("The answer is A."),
+        model="m",
+        base_url="http://localhost:8000",
+        _preloaded_items={"test": mmlu_items, "dev": []},
+        concurrency=2,
+        on_progress=failing_progress,
+    )
+    assert len(mmlu_res.item_results) == 1
+
+    ifeval_items = [IFEvalItem(0, "Write one sentence.", [], [])]
+    ifeval_res = await IFEvalPlugin().run(
+        MockAdapter("Hello."),
+        model="m",
+        base_url="http://localhost:8000",
+        _preloaded_items=ifeval_items,
+        concurrency=2,
+        on_progress=failing_progress,
+    )
+    assert len(ifeval_res.item_results) == 1
+
+    needle_res = await NeedlePlugin().run(
+        MockAdapter("needle"),
+        model="m",
+        base_url="http://localhost:8000",
+        cases=_needle_cases((0.5,)),
+        concurrency=2,
+        on_progress=failing_progress,
+    )
+    assert len(needle_res.item_results) == 1
+
+    ts_catalog = parse_catalog(json.dumps(_catalog_data()).encode(), source="custom")
+    ts_items = _ts_items(ts_catalog, counts=[1], cues=["literal"])[:1]
+    ts_res = await ToolscalePlugin().run(
+        MockAdapter("none"),
+        model="m",
+        base_url="http://localhost:8000",
+        items=ts_items,
+        catalog=ts_catalog,
+        concurrency=2,
+        on_progress=failing_progress,
+    )
+    assert len(ts_res.item_results) == 1
+
+    assert "pw" not in caplog.text
+    assert caplog.text.count("progress callback failed:") == 6
+
+    with pytest.raises(asyncio.CancelledError):
+        await GSM8KPlugin().run(
+            MockAdapter("#### 4"),
+            model="m",
+            base_url="http://localhost:8000",
+            _preloaded_items=gsm_items[:1],
+            concurrency=2,
+            on_progress=cancelling_progress,
+        )
+
+    # R7.7: DecisionUnsupportedError cancels remaining queued tasks immediately.
+    from tests.test_decision_typed import _hand_case
+
+    cases = [_hand_case(f"c{i}", "alpha") for i in range(12)]
+    calls = 0
+
+    async def aborting_decide(*args: object, **kwargs: object) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await asyncio.sleep(0)
+            raise DecisionUnsupportedError("not supported")
+        await asyncio.Event().wait()
+
+    with pytest.raises(DecisionUnsupportedError):
+        await _run_cases(cases, dataset_info(), aborting_decide, concurrency=2, on_progress=None)
+    # Remaining queued cases are cancelled immediately rather than draining all 12.
+    assert calls <= 3
+
+
+def test_plugin_lifecycle_makes_live_transient_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from io import StringIO
+
+    from rich.console import Console
+
+    from tool_eval_bench.cli.plugin_lifecycle import run_plugin_session
+    from tool_eval_bench.cli.plugin_progress import PluginProgressDisplay
+
+    displays: list[PluginProgressDisplay] = []
+    orig_enter = PluginProgressDisplay.__enter__
+
+    def track_enter(self: PluginProgressDisplay) -> PluginProgressDisplay:
+        displays.append(self)
+        return orig_enter(self)
+
+    orig_transient: list[bool] = []
+    buf = StringIO()
+    console = Console(file=buf, width=120, no_color=True)
+
+    async def failing_plugin(on_progress: Any) -> None:
+        await on_progress(1, 3, {"correct": True, "question": "{braces}"})
+        orig_transient.append(displays[-1]._live.transient)
+        raise RuntimeError("abort mid run")
+
+    monkeypatch.setattr(PluginProgressDisplay, "__enter__", track_enter)
+    with pytest.raises(SystemExit):
+        run_plugin_session(
+            console,
+            benchmark_name="GSM8K",
+            adapter=object(),
+            total=3,
+            run_plugin=failing_plugin,
+            format_progress=lambda d, c, info: ("stat", f"detail {d}"),
+            format_finish=lambda r: (3, "done"),
+        )
+
+    assert orig_transient == [False]
+    assert displays[-1]._live.transient is True

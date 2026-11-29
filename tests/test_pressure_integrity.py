@@ -864,3 +864,73 @@ def test_leaderboard_cohort_ignores_the_calibrated_fill() -> None:
     code = {"tool_version": "1.0.0", "git_sha": "abc1234"}
     assert _cohort_fingerprint(base, code) == _cohort_fingerprint(jittered, code)
     assert _cohort_fingerprint(base, code) != _cohort_fingerprint(other_target, code)
+
+
+@pytest.mark.parametrize("failure_stage", ["calibrate", "build_adapter"])
+def test_calibration_or_adapter_error_keeps_completed_levels_and_marks_status(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure_stage: str
+) -> None:
+    from tool_eval_bench.adapters import factory
+    from tool_eval_bench.application import run_queries
+    from tool_eval_bench.cli import pressure
+    from tool_eval_bench.runner import context_pressure, orchestrator
+
+    passing = _summary(_result("TC-01", "pass"))
+    calls = {"calibrate": 0, "adapter": 0}
+
+    async def calibrate(messages: Any, target: int, *args: Any, **kwargs: Any) -> tuple[Any, int]:
+        calls["calibrate"] += 1
+        if failure_stage == "calibrate" and calls["calibrate"] == 2:
+            raise RuntimeError("tokenize endpoint down")
+        return messages, target
+
+    def fake_build_adapter(*args: Any, **kwargs: Any) -> AsyncMock:
+        calls["adapter"] += 1
+        if failure_stage == "build_adapter" and calls["adapter"] == 2:
+            raise RuntimeError("adapter init failed")
+        return AsyncMock()
+
+    persisted: list[dict[str, Any]] = []
+    monkeypatch.setattr(context_pressure, "calibrate_pressure_messages", calibrate)
+    monkeypatch.setattr(orchestrator, "run_all_scenarios", _levels(passing, passing))
+    monkeypatch.setattr(factory, "build_adapter", fake_build_adapter)
+    monkeypatch.setattr(pressure, "resolve_scenarios", lambda _args: [_scenario("TC-01")])
+    monkeypatch.setattr(run_queries, "persist_run", persisted.append)
+
+    args = argparse.Namespace(
+        context_pressure_sweep="0.5-1.0",
+        sweep_steps=3,
+        context_size=65536,
+        seed=None,
+        system_prompt=None,
+        output_dir=str(tmp_path),
+        timeout=60.0,
+    )
+    pressure.run_pressure_sweep(
+        Console(file=io.StringIO(), force_terminal=False, width=200),
+        "m",
+        "m",
+        "vllm",
+        "http://test/v1",
+        None,
+        args,
+    )
+
+    assert len(persisted) == 1
+    run = persisted[0]
+    assert run["status"] == "completed"
+    levels = run["scores"]["level_results"]
+    assert [lv["score_pct"] for lv in levels] == [100.0, None, 100.0]
+    assert "error" in levels[1]
+
+
+def test_all_unscored_pressure_sweep_is_persisted_with_failed_status(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    unscored = _summary(_result("TC-01", "fail", FailureKind.TIMEOUT))
+    persisted, _ = _sweep(
+        monkeypatch, tmp_path, ["TC-01"], _levels(unscored, unscored), sweep_steps=3
+    )
+
+    assert len(persisted) == 1
+    assert persisted[0]["status"] == "failed"

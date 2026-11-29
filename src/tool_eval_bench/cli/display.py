@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 import time
+from types import TracebackType
 from typing import Any
 
 from rich.console import Console
@@ -202,7 +203,7 @@ class BenchmarkDisplay:
 
         # State
         self.results: dict[str, ScenarioResult] = {}
-        self.active_scenario: str | None = None
+        self.active_scenarios: dict[str, ScenarioDefinition | None] = {}
         self.active_audit: str | None = None
         self._audit_heading_printed = False
         self._warned_unparsed_tool_call: bool = False
@@ -211,6 +212,30 @@ class BenchmarkDisplay:
 
         # Live footer (lazy init)
         self._live: Live | None = None
+
+    @property
+    def active_scenario(self) -> str | None:
+        if not self.active_scenarios:
+            return None
+        return next(iter(self.active_scenarios))
+
+    @active_scenario.setter
+    def active_scenario(self, value: str | None) -> None:
+        self.active_scenarios.clear()
+        if value is not None:
+            self.active_scenarios[value] = None
+
+    def __enter__(self) -> BenchmarkDisplay:
+        self.start()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.stop()
 
     def start(self) -> None:
         """Print static header, then start the tiny live progress footer."""
@@ -246,6 +271,8 @@ class BenchmarkDisplay:
         self._live.start()
 
     def stop(self) -> None:
+        self.active_audit = None
+        self.active_scenarios.clear()
         if self._live:
             self._live.stop()
             self._live = None
@@ -253,7 +280,7 @@ class BenchmarkDisplay:
     # -- Event handlers (called by orchestrator) --
 
     async def on_scenario_start(self, scenario: ScenarioDefinition, idx: int, total: int) -> None:
-        self.active_scenario = scenario.id
+        self.active_scenarios[scenario.id] = scenario
         self._refresh_footer()
 
     async def on_scenario_result(
@@ -264,7 +291,7 @@ class BenchmarkDisplay:
         total: int,
     ) -> None:
         self.results[scenario.id] = result
-        self.active_scenario = None
+        self.active_scenarios.pop(scenario.id, None)
 
         # Print result as a permanent line (appears above the Live footer)
         self.console.print(self._format_result_line(scenario, result))
@@ -290,8 +317,12 @@ class BenchmarkDisplay:
     async def on_scenario_audit(
         self, scenario: ScenarioDefinition, result: ScenarioResult, phase: AuditPhase
     ) -> None:
+        if phase != "started":
+            self.active_audit = None
         line = decision_audit_line(scenario.id, result, phase, score_note=False)
         if line is None:
+            if phase != "started":
+                self._refresh_footer()
             return
         if phase == "started":
             # In-flight work belongs in the rewritable footer, not the log.
@@ -299,7 +330,6 @@ class BenchmarkDisplay:
             self.active_audit = " ".join(line.plain.split()[1:])
             self._refresh_footer()
             return
-        self.active_audit = None
         if not self._audit_heading_printed:
             self.console.print(
                 f"\n  [bright_blue]──[/] [bold]{AUDIT_SECTION_TITLE}[/]  [dim]{AUDIT_SECTION_NOTE}[/]"
@@ -404,10 +434,16 @@ class BenchmarkDisplay:
 
         if self.active_audit:
             status = f"[bold cyan]⟳[/] [cyan]{escape(self.active_audit)}[/]"
-        elif self.active_scenario:
-            sc = next((s for s in self.scenarios if s.id == self.active_scenario), None)
-            name = f"{sc.id} {sc.title}" if sc else self.active_scenario
-            status = f"[bold cyan]⟳[/] [bold]{escape(name)}[/]"
+        elif self.active_scenarios:
+            if len(self.active_scenarios) == 1:
+                sid, sc = next(iter(self.active_scenarios.items()))
+                if sc is None:
+                    sc = next((s for s in self.scenarios if s.id == sid), None)
+                name = f"{sc.id} {sc.title}" if sc else sid
+                status = f"[bold cyan]⟳[/] [bold]{escape(name)}[/]"
+            else:
+                ids = ", ".join(escape(sid) for sid in self.active_scenarios)
+                status = f"[bold cyan]⟳[/] [bold]{len(self.active_scenarios)} active: {ids}[/]"
         elif done >= total:
             status = "[bold green]✓ Complete[/]"
         else:

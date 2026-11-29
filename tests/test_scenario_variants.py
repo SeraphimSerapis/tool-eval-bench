@@ -211,3 +211,110 @@ def test_room_variant_accepts_unfiltered_discovery():
             if call["name"] == "search_rooms":
                 call["arguments"].pop("minimum_capacity")
     assert replay(scenario, *responses(trace)).status is ScenarioStatus.PASS
+
+
+def test_variant_reencodes_case_mutated_emails_in_meta_checkpoint_and_result():
+    from dataclasses import replace
+
+    from tool_eval_bench.domain.scenarios import ScenarioState, ToolCallRecord, ToolResultRecord
+    from tool_eval_bench.evals.variants import identity_variant
+
+    base = replace(
+        SCENARIOS["TC-48"],
+        variant_literals=("alice.kim@company.com",),
+        checkpoint=lambda st, call: (
+            f"sent:{st.meta['emails_sent'][-1]['to']}" if st.meta.get("emails_sent") else None
+        ),
+    )
+    variant = identity_variant(base, seed=7)
+    contact_resp = variant.handle_tool_call(
+        ScenarioState(),
+        ToolCallRecord("c0", "get_contacts", "{}", {"query": "Alice"}, turn=1),
+    )
+    variant_email = contact_resp["results"][0]["email"]
+    upper_email = variant_email.upper()
+
+    state = ScenarioState(
+        tool_calls=[
+            ToolCallRecord("c0", "get_contacts", "{}", {"query": "Alice"}, turn=1),
+        ],
+        tool_results=[
+            ToolResultRecord("c0", "get_contacts", contact_resp),
+        ],
+    )
+    send_call = ToolCallRecord(
+        "c1",
+        "send_email",
+        "{}",
+        {"to": upper_email, "subject": "Hi", "body": "Launch is on track"},
+        turn=2,
+        user_phase=1,
+    )
+    state.tool_calls.append(send_call)
+    send_resp = variant.handle_tool_call(state, send_call)
+    assert "alice.kim@company.com" not in str(send_resp).lower()
+    assert "alice.kim@company.com" not in str(state.meta).lower()
+    assert variant.checkpoint is not None
+    diag = variant.checkpoint(state, send_call)
+    assert diag is not None and "alice.kim@company.com" not in diag.lower()
+
+
+def test_variant_invert_call_ignores_earlier_unrelated_call_with_same_default_id():
+    from tool_eval_bench.domain.scenarios import ScenarioState, ToolCallRecord
+    from tool_eval_bench.evals.variants import identity_variant
+
+    variant = identity_variant(SCENARIOS["TC-66"], seed=3)
+    prior_call = ToolCallRecord("tc_1", "get_contacts", "{}", {"query": "engineering"}, turn=1)
+    state = ScenarioState(tool_calls=[prior_call])
+    probe_resp = variant.handle_tool_call(
+        ScenarioState(),
+        ToolCallRecord("c0", "get_contacts", "{}", {"query": "engineering"}, turn=1),
+    )
+    variant_email = probe_resp["results"][0]["email"]
+    unappended_call = ToolCallRecord(
+        "tc_1",
+        "send_email",
+        "{}",
+        {"to": variant_email, "subject": "Ping", "body": "Hi"},
+        turn=1,
+    )
+    resp = variant.handle_tool_call(state, unappended_call)
+    assert resp.get("status") != "error" or "not found" not in str(resp).lower()
+
+
+def test_variant_evaluate_does_not_retroactively_validate_turn1_guess_from_turn2_result():
+    from tool_eval_bench.domain.scenarios import ScenarioState, ToolCallRecord, ToolResultRecord
+    from tool_eval_bench.evals.variants import identity_variant
+
+    variant = identity_variant(SCENARIOS["TC-82"], seed=5)
+    c1 = ToolCallRecord(
+        "c1",
+        "read_file",
+        "{}",
+        {"file_id": "Launch_Checklist"},
+        turn=1,
+    )
+    c2 = ToolCallRecord(
+        "c2",
+        "search_files",
+        "{}",
+        {"query": "launch checklist"},
+        turn=2,
+    )
+    state = ScenarioState(
+        tool_calls=[c1, c2],
+        tool_results=[
+            ToolResultRecord(
+                "c1", "read_file", {"error": "The requested identifier was not found."}
+            ),
+            ToolResultRecord(
+                "c2",
+                "search_files",
+                {"results": [{"file_id": "fixture_123", "name": "Launch_Checklist.pdf"}]},
+            ),
+        ],
+        final_answer="Done.",
+    )
+    evaluation = variant.evaluate(state)
+    assert evaluation.status is ScenarioStatus.FAIL
+    assert "different fixture" in evaluation.summary

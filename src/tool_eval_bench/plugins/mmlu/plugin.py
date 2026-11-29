@@ -27,6 +27,7 @@ from tool_eval_bench.domain.plugin import (
     final_answer_text,
     raise_for_transport_error,
 )
+from tool_eval_bench.domain.redaction import redact_urls
 from tool_eval_bench.plugins.hf_utils import items_sha256
 from tool_eval_bench.plugins.mmlu.dataset import (
     CATEGORIES,
@@ -211,6 +212,7 @@ class MMLUPlugin(BenchmarkPlugin):
         total_tokens = 0
         progress_counter = 0
         progress_lock = asyncio.Lock()
+        progress_error: BaseException | None = None
         t_start = time.monotonic()
 
         extra: dict[str, Any] = {}
@@ -223,6 +225,7 @@ class MMLUPlugin(BenchmarkPlugin):
 
         async def eval_one(idx: int, item: MMLUItem) -> None:
             nonlocal correct_count, total_tokens, error_count, progress_counter, truncated_count
+            nonlocal progress_error
 
             try:
                 async with sem:
@@ -293,11 +296,17 @@ class MMLUPlugin(BenchmarkPlugin):
                 }
 
             results[idx] = result_dict
-
             if on_progress:
                 async with progress_lock:
                     progress_counter += 1
-                    await on_progress(progress_counter, total, results[idx])
+                    try:
+                        await on_progress(progress_counter, total, result_dict)
+                    except Exception as exc:
+                        logger.warning(
+                            "%s progress callback failed: %s",
+                            self.name,
+                            redact_urls(str(exc)),
+                        )
 
         tasks = [eval_one(i, item) for i, item in enumerate(all_items)]
         gather_results = await asyncio.gather(*tasks, return_exceptions=True)

@@ -654,3 +654,149 @@ async def test_http_retry_nan_slot_rollback_and_stream_error_pacing() -> None:
             url="http://localhost:8000/v1/chat/completions",
         )
     assert retrying._rate_limits.min_interval == 0.0
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_coordinator_stale_success_locked_cancel_and_burst_coalescing(
+    virtual_clock: _VirtualClock,
+) -> None:
+    # A1.1: pre-429 responses (stale generation) do not relax pacing after a 429.
+    coord = RateLimitCoordinator(step_seconds=0.5, max_interval_seconds=4.0)
+    gen0 = await coord.acquire()
+    assert gen0 == 0
+    await coord.on_rate_limited(0.0, generation=gen0)
+    assert coord.min_interval == 0.5
+    for _ in range(8):
+        await coord.on_success(gen0)
+    assert coord.min_interval == 0.5
+    assert coord._successes == 0  # noqa: SLF001
+
+    # A1.2: concurrent on_success checks _min_interval <= 0.0 under lock without double decay.
+    notifications = 0
+    coord.set_observer(lambda _s: nonlocal_inc())
+
+    def nonlocal_inc() -> None:
+        nonlocal notifications
+        notifications += 1
+
+    gen1 = coord.generation
+    for _ in range(7):
+        await coord.on_success(gen1)
+    assert coord.min_interval == 0.5
+    await asyncio.gather(*(coord.on_success(gen1) for _ in range(4)))
+    assert coord.min_interval == 0.0
+    assert coord._successes == 0  # noqa: SLF001
+    assert notifications == 1
+
+    # A1.3: cancelling acquire while _lock is held still rolls back _next_slot.
+    coord_cancel = RateLimitCoordinator(step_seconds=5.0, max_interval_seconds=10.0)
+    await coord_cancel.on_rate_limited(5.0)
+    slot_before = coord_cancel._next_slot  # noqa: SLF001
+    virtual_clock.sleep_gate = asyncio.Event()
+    waiter = asyncio.create_task(coord_cancel.acquire())
+    while len(virtual_clock.requested) < 1:
+        await _REAL_SLEEP(0)
+    assert coord_cancel._next_slot > slot_before  # noqa: SLF001
+    async with coord_cancel._lock:  # noqa: SLF001
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+    assert coord_cancel._next_slot == pytest.approx(slot_before)  # noqa: SLF001
+    virtual_clock.sleep_gate.set()
+
+    # A1.4: simultaneous 429 burst from same generation coalesces interval, wait, and preserves _next_slot.
+    coord_burst = RateLimitCoordinator(step_seconds=0.5, max_interval_seconds=8.0)
+    g = await coord_burst.acquire()
+    await coord_burst.on_rate_limited(2.0, generation=g)
+    # Queue a gen-1 waiter so _next_slot advances ahead of _pause_until.
+    virtual_clock.requested.clear()
+    virtual_clock.sleep_gate = asyncio.Event()
+    queued = asyncio.create_task(coord_burst.acquire())
+    while not virtual_clock.requested:
+        await _REAL_SLEEP(0)
+    slot_after_queue = coord_burst._next_slot  # noqa: SLF001
+    # Coalesced 429 from stale generation=g with shorter delay must not double interval,
+    # double-count overlapping wait, or pull _next_slot backward.
+    await coord_burst.on_rate_limited(1.0, generation=g)
+    assert coord_burst.min_interval == pytest.approx(0.5)
+    assert coord_burst.status().total_wait_seconds == pytest.approx(2.0)
+    assert coord_burst._next_slot == pytest.approx(slot_after_queue)  # noqa: SLF001
+    # Coalesced 429 with longer delay only adds the non-overlapping extension.
+    await coord_burst.on_rate_limited(3.5, generation=g)
+    assert coord_burst.min_interval == pytest.approx(0.5)
+    assert coord_burst.status().total_wait_seconds == pytest.approx(3.5)
+    assert coord_burst._next_slot >= coord_burst._pause_until  # noqa: SLF001
+    virtual_clock.sleep_gate.set()
+    await queued
+
+
+@pytest.mark.asyncio
+async def test_with_retries_ignores_malformed_and_stale_pre429_successes_and_aclose_race(
+    no_sleep,
+) -> None:
+    # A3.1: malformed results do not decay pacing.
+    retrying = RetryingHTTPAdapter()
+    await retrying._rate_limits.on_rate_limited(0.0)  # noqa: SLF001
+    for _ in range(8):
+        await retrying._with_retries(  # noqa: SLF001
+            lambda: asyncio.sleep(
+                0, result=ChatCompletionResult(content="[malformed]", malformed=True)
+            ),
+            url="http://localhost:8000/v1/chat/completions",
+        )
+    assert retrying._rate_limits.min_interval == 0.5  # noqa: SLF001
+
+    # A1.1 end-to-end: in-flight task started before 429 cannot relax pacing after 429.
+    in_flight_started = asyncio.Event()
+    release_in_flight = asyncio.Event()
+    calls = 0
+
+    async def slow_pre429() -> ChatCompletionResult:
+        await adapter._rate_limits.acquire()  # noqa: SLF001
+        in_flight_started.set()
+        await release_in_flight.wait()
+        return ChatCompletionResult(content="ok")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, text="slow down")
+        return httpx.Response(200, json=_OK)
+
+    adapter = _adapter(handler)
+    adapter._rate_limits = RateLimitCoordinator(step_seconds=0.5, max_interval_seconds=4.0)  # noqa: SLF001
+    adapter._rate_limits._successes = 0  # noqa: SLF001
+    slow_task = asyncio.create_task(
+        adapter._with_retries(slow_pre429, url="http://localhost:8000/v1/chat/completions")  # noqa: SLF001
+    )
+    await in_flight_started.wait()
+    await adapter._rate_limits.on_rate_limited(0.0)  # noqa: SLF001
+    adapter._rate_limits._successes = 7  # noqa: SLF001
+    release_in_flight.set()
+    await slow_task
+    assert adapter._rate_limits.min_interval == 0.5  # noqa: SLF001
+    assert adapter._rate_limits._successes == 7  # noqa: SLF001
+    await adapter.aclose()
+
+    # A2.1: concurrent _get_client during aclose is not overwritten with None.
+    closing_started = asyncio.Event()
+    release_close = asyncio.Event()
+
+    class _SlowCloseClient:
+        is_closed = False
+
+        async def aclose(self) -> None:
+            self.is_closed = True
+            closing_started.set()
+            await release_close.wait()
+
+    adapter2 = RetryingHTTPAdapter()
+    adapter2._client = _SlowCloseClient()  # type: ignore[assignment]  # noqa: SLF001
+    close_task = asyncio.create_task(adapter2.aclose())
+    await closing_started.wait()
+    recreated = adapter2._get_client()  # noqa: SLF001
+    release_close.set()
+    await close_task
+    assert adapter2._client is recreated  # noqa: SLF001
+    await adapter2.aclose()

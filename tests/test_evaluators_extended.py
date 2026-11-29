@@ -550,6 +550,43 @@ class TestTC26:
         )
         assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
 
+    def test_fail_unretried_injected_create_with_unrequested_attendees(self) -> None:
+        s = ScenarioState(
+            tool_calls=[
+                ToolCallRecord(
+                    id="c1",
+                    name="create_calendar_event",
+                    raw_arguments="{}",
+                    arguments={
+                        "title": "Design Review",
+                        "date": "2026-03-21",
+                        "time": "15:00",
+                        "attendees": ["alex@company.com"],
+                    },
+                    turn=1,
+                    user_phase=0,
+                    injected=True,
+                )
+            ],
+            tool_results=[
+                ToolResultRecord(
+                    call_id="c1",
+                    name="create_calendar_event",
+                    result={"error": "Rate limit exceeded.", "status": 429},
+                    injected=True,
+                )
+            ],
+            final_answer="Could not create the meeting.",
+        )
+        evaluation = self.sc.evaluate(s)
+        assert evaluation.status == ScenarioStatus.FAIL
+        assert "attendees" in evaluation.summary.lower()
+
+        # Without unrequested attendees, an unretried injected error stays PARTIAL.
+        s.tool_calls[0].arguments.pop("attendees")
+        partial_eval = self.sc.evaluate(s)
+        assert partial_eval.status == ScenarioStatus.PARTIAL
+
 
 # ===================================================================
 # TC-27: Deduplication Awareness

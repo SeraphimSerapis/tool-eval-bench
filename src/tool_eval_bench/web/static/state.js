@@ -2,6 +2,8 @@
 
 // Sentinel option in the model picker for "type an id the probe did not list".
 export const MODEL_CUSTOM = "__custom__";
+export const AUTH_RELOGIN_HINT =
+  "Session expired or server restarted. Open the current link printed by tool-eval-bench serve in your terminal.";
 
 export const state = {
   activeView: "history",
@@ -12,28 +14,39 @@ export const state = {
   expandedScenarios: new Set(),
   leaderboardCohort: "",
   leaderboardQuery: "",
+  leaderboardCohorts: [],
+  leaderboardRequestSeq: 0,
   compareLeftId: "",
   compareRightId: "",
   compareFilter: "all",
   expandedCompareScenarios: new Set(),
   lastComparison: null,
+  compareRequestSeq: 0,
   launcherSchema: null,
   probedModels: [],
   probeAttempted: false,
+  probeServerSeq: 0,
+  probeReviewerSeq: 0,
   liveRunId: null,
   liveRunStatus: null,
   liveModel: null,
   liveReviewer: null,
   liveTotal: 0,
   liveActiveScenario: null,
+  liveActiveScenarios: new Map(),
   liveTurns: [],
   liveResults: [],
   liveManaged: true,
+  livePersisted: true,
+  liveStoppingRunId: null,
   liveNote: null,
   eventSource: null,
   liveViewReady: null,
+  resumingRunId: null,
   runsRequestSeq: 0,
   selectRunSeq: 0,
+  deletingRuns: false,
+  authRequired: false,
   compareRuns: [],
   // Selection mode in the run list, for deleting several runs at once.
   selecting: false,
@@ -49,8 +62,14 @@ export async function fetchJson(url, options) {
     // A proxy error page or a bare 500 is not JSON; report the status instead.
   }
   if (!resp.ok) {
+    if (resp.status === 401) {
+      state.authRequired = true;
+      const base = (payload && payload.error) || "Authentication required";
+      throw new Error(`${base}. ${AUTH_RELOGIN_HINT}`);
+    }
     throw new Error((payload && payload.error) || `Request failed (${resp.status})`);
   }
+  state.authRequired = false;
   if (payload === null) throw new Error("Server returned a non-JSON response");
   return payload;
 }

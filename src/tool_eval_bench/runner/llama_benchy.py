@@ -25,8 +25,9 @@ import math
 import os
 import shlex
 import shutil
+import signal
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -186,6 +187,11 @@ def _extra_args_set_return_token_ids(extra_args: list[str] | None) -> bool:
     return any("return_token_ids" in arg for arg in extra_args or ())
 
 
+def _has_flag(extra_args: Sequence[str] | None, flag: str) -> bool:
+    """Return whether *extra_args* already passes *flag* as ``--flag`` or ``--flag=…``."""
+    return bool(extra_args and any(arg == flag or arg.startswith(f"{flag}=") for arg in extra_args))
+
+
 def _needs_cache_prompt(extra_args: list[str] | None, enable_prefix_caching: bool = False) -> bool:
     """Report whether ``--enable-prefix-caching`` needs ``cache_prompt=true`` added.
 
@@ -196,7 +202,7 @@ def _needs_cache_prompt(extra_args: list[str] | None, enable_prefix_caching: boo
     ``--benchy-args`` passes the flag.
     """
     args = extra_args or ()
-    enabled = enable_prefix_caching or "--enable-prefix-caching" in args
+    enabled = enable_prefix_caching or _has_flag(args, "--enable-prefix-caching")
     return enabled and not any("cache_prompt" in arg for arg in args)
 
 
@@ -262,10 +268,7 @@ def _build_command(
     # llama-benchy 0.4.x only reads endpoint credentials from --api-key.
     # Respect an explicit pass-through value so existing --benchy-args
     # workarounds do not produce duplicate options.
-    extra_args_have_api_key = bool(
-        extra_args and any(arg == "--api-key" or arg.startswith("--api-key=") for arg in extra_args)
-    )
-    if api_key and not extra_args_have_api_key:
+    if api_key and not _has_flag(extra_args, "--api-key"):
         cmd.extend(["--api-key", api_key])
 
     # Tokenizer: when the API model name is an alias (e.g. "Qwen3.6-35B")
@@ -318,7 +321,7 @@ def _build_command(
         cmd.extend(["--extra-body", "cache_prompt=true"])
     # A flag repeated through --benchy-args is harmless to llama-benchy's
     # store_true, but one copy keeps the logged command readable.
-    if enable_prefix_caching and "--enable-prefix-caching" not in (extra_args or ()):
+    if enable_prefix_caching and not _has_flag(extra_args, "--enable-prefix-caching"):
         cmd.append("--enable-prefix-caching")
 
     # JSON output
@@ -329,7 +332,7 @@ def _build_command(
     # Structured progress events (JSONL on stdout).  Requires llama-benchy >=0.4.0,
     # which is the current minimum.  If the user already specified --emit-progress
     # in extra_args, respect their choice.
-    if not (extra_args and "--emit-progress" in extra_args):
+    if not _has_flag(extra_args, "--emit-progress"):
         cmd.extend(["--emit-progress", "-"])
 
     # Pass-through extra args
@@ -741,13 +744,15 @@ async def run_llama_benchy(
             stderr=asyncio.subprocess.PIPE,
             env=env,
             limit=_PIPE_LINE_LIMIT,
+            start_new_session=(os.name == "posix"),
         )
 
         # With --emit-progress -, llama-benchy writes JSONL progress events to
         # stdout and regular output to stderr.  Read both concurrently to avoid
         # pipe-buffer deadlock.
         stderr, stdout = proc.stderr, proc.stdout
-        output_lines: list[str] = []
+        stderr_lines: list[str] = []
+        stdout_lines: list[str] = []
         request_cells: dict[int, tuple[int, int, int, int]] = {}
         cell_errors: dict[tuple[int, int, int, int], list[str]] = {}
         cell_tokens: dict[tuple[int, int, int, int], list[int]] = {}
@@ -763,7 +768,7 @@ async def run_llama_benchy(
                 return
             async for raw_line in stderr:
                 line = raw_line.decode("utf-8", errors="replace").rstrip()
-                output_lines.append(line)
+                stderr_lines.append(line)
                 if on_output and not any(s in line for s in _SUPPRESS):
                     on_output(line)
 
@@ -783,14 +788,21 @@ async def run_llama_benchy(
                     # with every metric empty.  A line that parses as JSON but
                     # is not an object (``123``) is not an event either.
                     if line:
-                        output_lines.append(line)
+                        stdout_lines.append(line)
                     continue
                 event_type = event.get("type")
                 request_id = event.get("request_id")
                 if event_type == "request_start" and request_id is not None:
                     request_cells[int(request_id)] = _progress_cell_key(event)
-                elif event_type == "request_end" and request_id is not None:
-                    cell = request_cells.pop(int(request_id), None)
+                elif event_type == "request_end":
+                    cell = (
+                        request_cells.pop(int(request_id), None) if request_id is not None else None
+                    )
+                    if cell is None and any(
+                        key in event
+                        for key in ("prompt_size", "response_size", "context_size", "concurrency")
+                    ):
+                        cell = _progress_cell_key(event)
                     error = event.get("error")
                     total_tokens = event.get("total_tokens")
                     if cell is not None and isinstance(error, str) and error:
@@ -804,7 +816,15 @@ async def run_llama_benchy(
                 if on_progress:
                     on_progress(event)
 
-        await asyncio.gather(_read_stderr(), _read_stdout())
+        stderr_task = asyncio.create_task(_read_stderr())
+        stdout_task = asyncio.create_task(_read_stdout())
+        try:
+            await asyncio.gather(stderr_task, stdout_task)
+        finally:
+            for task in (stderr_task, stdout_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(stderr_task, stdout_task, return_exceptions=True)
 
         returncode = await proc.wait()
 
@@ -816,7 +836,7 @@ async def run_llama_benchy(
                 "out of memory",
                 "Cannot allocate memory",
             )
-            tail = output_lines[-30:] if output_lines else []
+            tail = stderr_lines[-30:] + stdout_lines[-30:]
             is_oom = returncode in (-9, 137) or any(
                 marker in line for line in tail for marker in _OOM_MARKERS
             )
@@ -833,7 +853,6 @@ async def run_llama_benchy(
             # (HF_HUB_OFFLINE=1, set above) neither the model tokenizer nor
             # the gpt2 fallback can be fetched when the HuggingFace cache is
             # empty — transformers raises this OSError.
-            tail = output_lines[-30:] if output_lines else []
             is_offline_tokenizer = any(
                 "couldn't find them in the cached files" in line for line in tail
             ) or any("Error loading tokenizer" in line for line in tail)
@@ -862,7 +881,7 @@ async def run_llama_benchy(
                     "  - Or fetch just the tokenizer once with network access:\n"
                     '      hf download <org>/<model> --include "tokenizer*" "*config.json"'
                 )
-            output_text = "\n".join(output_lines[-20:])  # last 20 lines
+            output_text = "\n".join([*stderr_lines[-20:], *stdout_lines[-20:]])
             raise RuntimeError(f"llama-benchy exited with code {returncode}:\n{output_text}")
 
         # Parse the JSON output file
@@ -892,20 +911,30 @@ async def run_llama_benchy(
             raise RuntimeError(
                 "llama-benchy produced no usable throughput metrics — "
                 "every benchmark request failed.\n"
-                f"{_failure_hint(output_lines)}"
+                f"{_failure_hint(stdout_lines + stderr_lines)}"
             )
         return result
 
     finally:
-        # A reader error or cancellation can leave the child running.
-        if proc is not None and proc.returncode is None:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-            await proc.wait()
-        # Clean up temp file
         try:
-            Path(output_file).unlink(missing_ok=True)
-        except Exception:
-            logger.debug("Failed to clean up temp file %s", output_file)
+            # A reader error or cancellation can leave the child (and any uvx
+            # grandchild in its session) running.
+            if proc is not None and proc.returncode is None:
+                try:
+                    pid = getattr(proc, "pid", None)
+                    if os.name == "posix" and isinstance(pid, int):
+                        try:
+                            os.killpg(pid, signal.SIGKILL)
+                        except OSError:
+                            proc.kill()
+                    else:
+                        proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+        finally:
+            # Clean up temp file even if wait() is interrupted or cancelled.
+            try:
+                Path(output_file).unlink(missing_ok=True)
+            except Exception:
+                logger.debug("Failed to clean up temp file %s", output_file)

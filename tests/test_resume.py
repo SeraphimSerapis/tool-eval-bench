@@ -119,3 +119,79 @@ def test_prior_results_for_resume_prefers_final_scores_over_checkpoints() -> Non
 
     # Without checkpoints, only scored results with scenario_id are returned.
     assert [r["scenario_id"] for r in prior_results_for_resume(prev_run, [])] == ["TC-01"]
+
+
+@pytest.mark.parametrize("run_type", ["perf", "spec-bench", "context-pressure"])
+def test_cli_load_resumable_rejects_non_tool_eval_runs(
+    monkeypatch: pytest.MonkeyPatch, run_type: str
+) -> None:
+    import argparse
+    import io
+    import json
+
+    from rich.console import Console
+
+    from tool_eval_bench.application import run_queries
+    from tool_eval_bench.cli.headless import HeadlessConsole
+    from tool_eval_bench.cli.resume_mode import _load_resumable
+
+    monkeypatch.setattr(
+        run_queries,
+        "resume_state",
+        lambda _rid: ({"run_id": "m-1", "status": "failed", "run_type": run_type}, []),
+    )
+    args = argparse.Namespace(resume="m-1")
+    out = io.StringIO()
+    with pytest.raises(SystemExit) as exc_info:
+        _load_resumable(args, Console(file=out, width=200))
+    assert exc_info.value.code == 1
+    assert "only tool_eval runs can be resumed" in out.getvalue()
+
+    err = io.StringIO()
+    monkeypatch.setattr("sys.stderr", err)
+    with pytest.raises(SystemExit) as exc_json:
+        _load_resumable(args, HeadlessConsole())
+    assert exc_json.value.code == 1
+    event = json.loads(err.getvalue().splitlines()[-1])
+    assert event["error"] == "run_failed"
+    assert "only tool_eval runs can be resumed" in event["message"]
+
+
+@pytest.mark.parametrize(("status", "expected_allow"), [("interrupted", False), ("running", True)])
+def test_cli_plan_resume_sets_allow_running_claim_by_prior_status(
+    monkeypatch: pytest.MonkeyPatch, status: str, expected_allow: bool
+) -> None:
+    import io
+
+    from rich.console import Console
+
+    from tool_eval_bench.application import run_queries
+    from tool_eval_bench.cli.legacy_parser import make_parser
+    from tool_eval_bench.cli.resume_mode import _plan_resume
+    from tool_eval_bench.cli.session_setup import _Target
+
+    stored = _stored_run()
+    stored["status"] = status
+    monkeypatch.setattr(run_queries, "resume_state", lambda _rid: (stored, []))
+
+    args = make_parser().parse_args(
+        ["--model", "m", "--backend", "vllm", "--base-url", _URL, "--scenarios", "TC-01", "TC-02"]
+    )
+    args.resume = "r-status"
+    target = _Target(
+        args=args,
+        parser=make_parser(),
+        console=Console(file=io.StringIO(), width=200),
+        model="m",
+        display_name="m",
+        backend="vllm",
+        base_url=_URL,
+        display_url=_URL,
+        api_key=None,
+        wire_format="openai",
+        extra_params={},
+        run_context=None,
+    )
+    _plan_resume(target, None)
+    assert args._resume_allow_running_claim is expected_allow
+    assert args._resume_planned is True

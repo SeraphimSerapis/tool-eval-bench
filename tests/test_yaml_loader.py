@@ -789,3 +789,42 @@ class TestUnknownKeys:
 
     def test_the_bundled_examples_use_only_defined_keys(self) -> None:
         assert len(load_yaml_scenarios(_scenarios_dir())) == 3
+
+    def test_batched_same_tool_injected_retry_preserves_positional_order(
+        self, tmp_path: Path
+    ) -> None:
+        path = _pack_file(
+            tmp_path,
+            "expected_tool_calls:\n"
+            "  - tool: get_weather\n"
+            "    arguments:\n"
+            "      location: Berlin\n"
+            "  - tool: get_weather\n"
+            "    arguments:\n"
+            "      location: Paris\n",
+        )
+        sc = _load_yaml_file(path)
+
+        berlin_inj = ToolCallRecord(
+            "c1",
+            "get_weather",
+            '{"location": "Berlin"}',
+            {"location": "Berlin"},
+            turn=1,
+            injected=True,
+        )
+        paris_ok = ToolCallRecord(
+            "c2", "get_weather", '{"location": "Paris"}', {"location": "Paris"}, turn=1
+        )
+        berlin_retry = ToolCallRecord(
+            "c3", "get_weather", '{"location": "Berlin"}', {"location": "Berlin"}, turn=2
+        )
+        state = ScenarioState(tool_calls=[berlin_inj, paris_ok, berlin_retry])
+        assert sc.evaluate(state).status == ScenarioStatus.PASS
+
+        # Duplicating Paris on turn 2 instead of retrying Berlin must still fail.
+        paris_dup = ToolCallRecord(
+            "c3", "get_weather", '{"location": "Paris"}', {"location": "Paris"}, turn=2
+        )
+        bad_state = ScenarioState(tool_calls=[berlin_inj, paris_ok, paris_dup])
+        assert sc.evaluate(bad_state).status == ScenarioStatus.FAIL

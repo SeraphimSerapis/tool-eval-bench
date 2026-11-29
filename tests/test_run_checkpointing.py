@@ -134,6 +134,116 @@ class TestCheckpointStorage:
         """Concurrent runs share one DB file; a locked write should wait, not fail."""
         assert repo._conn.execute("PRAGMA busy_timeout").fetchone()[0] > 0
 
+    def test_mark_run_status_never_downgrades_completed_to_interrupted(
+        self, repo: RunRepository
+    ) -> None:
+        repo.upsert_scenario_run(
+            {
+                "run_id": "R-done",
+                "status": RUN_STATUS_COMPLETED,
+                "config": {"model": "m"},
+                "scores": {"final_score": 88},
+            }
+        )
+        repo.mark_run_status("R-done", RUN_STATUS_INTERRUPTED)
+
+        stored = repo.get("R-done")
+        assert stored is not None
+        assert stored["status"] == RUN_STATUS_COMPLETED
+
+    def test_upsert_completed_atomically_clears_checkpoints(self, repo: RunRepository) -> None:
+        repo.claim_run(
+            {"run_id": "R-atomic", "config": {"model": "m"}, "scores": {}, "metadata": {}}
+        )
+        repo.checkpoint_scenario_result("R-atomic", {"scenario_id": "TC-01", "status": "pass"})
+        assert len(repo.get_checkpoints("R-atomic")) == 1
+
+        repo.upsert_scenario_run(
+            {
+                "run_id": "R-atomic",
+                "status": RUN_STATUS_COMPLETED,
+                "config": {"model": "m"},
+                "scores": {"final_score": 100, "scenario_results": []},
+                "metadata": {},
+            }
+        )
+        assert repo.get_checkpoints("R-atomic") == []
+
+    def test_claim_run_guards_statuses_and_preserves_prior_scores_and_report(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = str(tmp_path / "claim.sqlite")
+        with open_repository(db_path=db_path) as repo1, open_repository(db_path=db_path) as repo2:
+            repo1.upsert_scenario_run(
+                {
+                    "run_id": "R-resume",
+                    "status": RUN_STATUS_INTERRUPTED,
+                    "config": {"model": "m"},
+                    "scores": {
+                        "scenario_results": [
+                            {"scenario_id": "TC-01", "status": "pass", "points": 2}
+                        ]
+                    },
+                    "report_path": "runs/2026/10/R-resume.md",
+                }
+            )
+            repo1.claim_run(
+                {"run_id": "R-resume", "config": {"model": "m"}, "scores": {}, "metadata": {}}
+            )
+            # Second concurrent opener must not reclaim the active running row.
+            with pytest.raises(ValueError, match="already running"):
+                repo2.claim_run(
+                    {"run_id": "R-resume", "config": {"model": "m"}, "scores": {}, "metadata": {}}
+                )
+
+            stored = repo1.get("R-resume", include_traces=False)
+            assert stored is not None
+            assert stored["status"] == RUN_STATUS_RUNNING
+            assert stored["scores"]["scenario_results"][0]["scenario_id"] == "TC-01"
+            assert stored["report_path"] == "runs/2026/10/R-resume.md"
+
+            # Explicit allow_running=True succeeds; completed runs stay immutable.
+            repo1.claim_run(
+                {"run_id": "R-resume", "config": {"model": "m"}, "scores": {}, "metadata": {}},
+                allow_running=True,
+            )
+            repo1.upsert_scenario_run(
+                {
+                    "run_id": "R-resume",
+                    "status": RUN_STATUS_COMPLETED,
+                    "config": {"model": "m"},
+                    "scores": {"final_score": 100},
+                }
+            )
+            with pytest.raises(ValueError, match="already completed"):
+                repo2.claim_run(
+                    {"run_id": "R-resume", "config": {"model": "m"}, "scores": {}, "metadata": {}},
+                    allow_running=True,
+                )
+
+    def test_get_with_checkpoints_and_run_queries_read_single_snapshot(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tool_eval_bench.application import run_queries
+
+        db_path = str(tmp_path / "snap.sqlite")
+        with open_repository(db_path=db_path) as repo:
+            repo.claim_run(
+                {"run_id": "R-snap", "config": {"model": "m"}, "scores": {}, "metadata": {}}
+            )
+            repo.checkpoint_scenario_result("R-snap", {"scenario_id": "TC-01", "status": "pass"})
+            pair = repo.get_with_checkpoints("R-snap", include_traces=False)
+            assert pair is not None
+            assert pair[0]["status"] == RUN_STATUS_RUNNING
+            assert [cp["scenario_id"] for cp in pair[1]] == ["TC-01"]
+
+        monkeypatch.setattr(run_queries, "_repository", lambda: open_repository(db_path=db_path))
+        resumed = run_queries.resume_state("R-snap")
+        progressed = run_queries.run_progress("R-snap")
+        assert resumed is not None and progressed is not None
+        assert [cp["scenario_id"] for cp in resumed[1]] == ["TC-01"]
+        assert [cp["scenario_id"] for cp in progressed[1]] == ["TC-01"]
+
 
 class TestResumeResultSelection:
     def test_completed_run_uses_its_final_scores(self) -> None:

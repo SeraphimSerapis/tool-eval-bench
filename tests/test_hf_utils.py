@@ -437,7 +437,9 @@ def test_get_dataset_info_fetches_info_endpoint(monkeypatch: pytest.MonkeyPatch)
     assert info["dataset_info"]["splits"]["test"]["num_examples"] == 1319
 
 
-def test_download_rows_paginated_breaks_on_empty_page(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_download_rows_paginated_raises_on_empty_page_before_total(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from tool_eval_bench.plugins import hf_utils
 
     monkeypatch.setattr(hf_utils.time, "sleep", lambda _s: None)
@@ -460,6 +462,108 @@ def test_download_rows_paginated_breaks_on_empty_page(monkeypatch: pytest.Monkey
     )
     monkeypatch.setattr(hf_utils, "_fetch_with_retry", fake_fetch)
 
-    rows = hf_utils.download_rows_paginated("ds", "cfg", "test", page_size=2)
-    assert rows == [{"q": "a"}, {"q": "b"}]
+    with pytest.raises(RuntimeError, match="empty page"):
+        hf_utils.download_rows_paginated("ds", "cfg", "test", page_size=2)
     assert calls == 2
+
+
+def test_partial_resume_truncates_incomplete_trailing_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tool_eval_bench.plugins import hf_utils
+
+    monkeypatch.setattr(hf_utils.time, "sleep", lambda _s: None)
+    partial = tmp_path / "test.partial.jsonl"
+    partial.write_text('{"q": "row0"}\n{"q": "trun', encoding="utf-8")
+
+    monkeypatch.setattr(
+        hf_utils,
+        "get_dataset_info",
+        lambda ds, cfg: {"dataset_info": {"splits": {"test": {"num_examples": 2}}}},
+    )
+    seen_urls: list[str] = []
+
+    def fake_fetch(url: str, *, on_retry: object = None) -> dict[str, object]:
+        seen_urls.append(url)
+        return {"rows": [{"row_idx": 1, "row": {"q": "row1"}}]}
+
+    monkeypatch.setattr(hf_utils, "_fetch_with_retry", fake_fetch)
+    rows = hf_utils.download_rows_paginated("ds", "cfg", "test", page_size=1, partial_path=partial)
+    assert rows == [{"q": "row0"}, {"q": "row1"}]
+    assert len(seen_urls) == 1 and "offset=1&length=1" in seen_urls[0]
+
+
+def test_fetch_with_retry_retries_incomplete_read_and_json_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.client
+
+    from tool_eval_bench.plugins import hf_utils
+
+    monkeypatch.setattr(hf_utils.time, "sleep", lambda _s: None)
+    attempts = 0
+
+    class _FakeResp:
+        def __init__(self, body: bytes, *, raise_incomplete: bool = False) -> None:
+            self._body = body
+            self._raise_incomplete = raise_incomplete
+
+        def read(self) -> bytes:
+            if self._raise_incomplete:
+                raise http.client.IncompleteRead(b"{partial", expected=10)
+            return self._body
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def fake_urlopen(url: str, timeout: int | None = None) -> _FakeResp:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return _FakeResp(b"", raise_incomplete=True)
+        if attempts == 2:
+            return _FakeResp(b'{"broken": ')
+        return _FakeResp(b'{"rows": [{"row": {"q": "ok"}}]}')
+
+    monkeypatch.setattr(hf_utils.urllib.request, "urlopen", fake_urlopen)
+    data = hf_utils._fetch_with_retry("https://example.test/rows", max_retries=4)
+    assert data == {"rows": [{"row": {"q": "ok"}}]}
+    assert attempts == 3
+
+
+def test_download_rows_paginated_serializes_concurrent_partial_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tool_eval_bench.plugins import hf_utils
+
+    monkeypatch.setattr(hf_utils.time, "sleep", lambda _s: None)
+    partial = tmp_path / "shared.partial.jsonl"
+    monkeypatch.setattr(
+        hf_utils,
+        "get_dataset_info",
+        lambda ds, cfg: {"dataset_info": {"splits": {"test": {"num_examples": 2}}}},
+    )
+
+    def fake_fetch(url: str, *, on_retry: object = None) -> dict[str, object]:
+        if "offset=0" in url:
+            return {"rows": [{"row_idx": 0, "row": {"q": "r0"}}]}
+        return {"rows": [{"row_idx": 1, "row": {"q": "r1"}}]}
+
+    monkeypatch.setattr(hf_utils, "_fetch_with_retry", fake_fetch)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(
+            hf_utils.download_rows_paginated, "ds", "cfg", "test", page_size=1, partial_path=partial
+        )
+        f2 = pool.submit(
+            hf_utils.download_rows_paginated, "ds", "cfg", "test", page_size=1, partial_path=partial
+        )
+        r1 = f1.result()
+        r2 = f2.result()
+    assert r1 == [{"q": "r0"}, {"q": "r1"}]
+    assert r2 == [{"q": "r0"}, {"q": "r1"}]

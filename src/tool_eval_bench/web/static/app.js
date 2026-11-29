@@ -91,9 +91,10 @@ function boot() {
   byId("history-status-filter")?.addEventListener("change", loadRunsList);
   byId("runs-select-toggle")?.addEventListener("click", () => setSelecting(!state.selecting));
   byId("runs-select-all")?.addEventListener("click", toggleSelectAll);
-  byId("runs-delete-selected")?.addEventListener("click", () =>
-    deleteRuns(state.runs.filter((r) => state.deleteSelection.has(r.run_id)))
-  );
+  byId("runs-delete-selected")?.addEventListener("click", () => {
+    if (state.deletingRuns) return;
+    deleteRuns(state.runs.filter((r) => state.deleteSelection.has(r.run_id)));
+  });
   byId("history-type-filter")?.addEventListener("change", loadRunsList);
   renderInspector();
   loadRunsList();

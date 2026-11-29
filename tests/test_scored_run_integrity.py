@@ -322,3 +322,123 @@ async def test_a_later_trial_of_a_resumed_run_is_a_new_run(
     assert second["run_id"] != run_id and second["status"] == "completed"
     assert [s.id for s in later.scenarios] == ["S-1", "S-2"]
     assert later.resume_prior_results is None and later.resume_scenarios is None
+
+
+def test_perf_with_valid_resume_preserves_samples_and_plans_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+
+    from tool_eval_bench.application.run_config import RunSettings, build_run_config
+    from tool_eval_bench.cli import dispatch, plugin_runners
+    from tool_eval_bench.runner.throughput import ThroughputSample
+    from tool_eval_bench.utils import metadata
+
+    scenarios = [s for s in ALL_SCENARIOS if s.id in {"TC-01", "TC-02"}]
+    run_id = "2026-10-26T13-30-22.083000Z_perfres"
+    config = build_run_config(
+        RunSettings(
+            model="m",
+            backend="vllm",
+            base_url="http://localhost:8000",
+            temperature=0.0,
+            timeout_seconds=120.0,
+            max_turns=8,
+            seed=None,
+            reference_date=None,
+            concurrency=1,
+            error_rate=0.0,
+            alpha=0.7,
+            extra_params=None,
+            context_pressure_config=None,
+            weight_by_difficulty=False,
+        ),
+        scenarios=scenarios,
+        metadata={},
+    )
+    db_path = str(tmp_path / "bench.sqlite")
+    with RunRepository(db_path=db_path) as repo:
+        repo.claim_run({"run_id": run_id, "config": config, "scores": {}, "metadata": {}})
+        repo.checkpoint_scenario_result(
+            run_id,
+            {
+                "scenario_id": "TC-01",
+                "status": "pass",
+                "points": 2,
+                "summary": "ok",
+                "raw_log": "trace",
+            },
+        )
+        repo.mark_run_status(run_id, RUN_STATUS_INTERRUPTED)
+
+    async def no_context(**kwargs: Any) -> None:
+        return None
+
+    benchy_calls: list[Any] = []
+
+    def fake_benchy(*args: Any, **kwargs: Any) -> list[ThroughputSample]:
+        benchy_calls.append((args, kwargs))
+        return [ThroughputSample(pp_tokens=512, tg_tokens=128, pp_tps=4000.0, tg_tps=90.0)]
+
+    plan_calls = {"count": 0}
+    real_plan = dispatch._plan_resume
+
+    def counting_plan(target: Any, pressure: Any) -> None:
+        plan_calls["count"] += 1
+        real_plan(target, pressure)
+
+    monkeypatch.setattr("tool_eval_bench.storage.db._default_db_path", lambda: db_path)
+    monkeypatch.setattr(dispatch, "_load_dotenv", lambda: None)
+    monkeypatch.setattr(dispatch, "_preflight_model_check", lambda *a, **k: None)
+    monkeypatch.setattr(metadata, "collect_run_context", no_context)
+    monkeypatch.setattr(plugin_runners, "run_selected_plugins", lambda *a, **k: False)
+    monkeypatch.setattr(dispatch, "_run_llama_benchy", fake_benchy)
+    monkeypatch.setattr(dispatch, "_plan_resume", counting_plan)
+
+    calls: list[dict[str, Any]] = []
+
+    class _Service:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def run_benchmark(self, **kwargs: Any) -> dict[str, Any]:
+            calls.append(kwargs)
+            return {
+                "run_id": run_id,
+                "status": "completed",
+                "scores": {"final_score": 100, "rating": "Good", "scenario_results": []},
+            }
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(dispatch, "BenchmarkService", _Service)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "tool-eval-bench",
+            "resume",
+            run_id,
+            "--model",
+            "m",
+            "--backend",
+            "vllm",
+            "--base-url",
+            "http://localhost:8000",
+            "--scenarios",
+            "TC-01",
+            "TC-02",
+            "--perf",
+            "--no-warmup",
+            "--no-live",
+        ],
+    )
+    dispatch.main()
+
+    assert plan_calls["count"] == 1
+    assert len(benchy_calls) == 1
+    assert len(calls) == 1
+    assert [s.id for s in calls[0]["scenarios"]] == ["TC-02"]
+    assert len(calls[0]["throughput_samples"]) == 1
+    assert calls[0].get("allow_running_claim") is None

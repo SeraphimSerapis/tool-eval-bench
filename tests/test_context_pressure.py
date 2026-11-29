@@ -1718,3 +1718,56 @@ async def test_context_pressure_zero_available_and_negative_fill_tokens() -> Non
             client_factory=HTTPMeasurementClient,
             fill_tokens=-5,
         )
+
+    # R3.1: positive fill_tokens below 50 is rejected consistently instead of running 0 filler.
+    assert compute_fill_budget(32768, 0.0005) == 0
+    with pytest.raises(ValueError, match="at least 50"):
+        await prepare_context_pressure(
+            "http://localhost:8000",
+            "m",
+            None,
+            0.5,
+            context_size_override=32768,
+            client_factory=HTTPMeasurementClient,
+            fill_tokens=30,
+        )
+
+
+@pytest.mark.asyncio
+async def test_calibrate_invokes_on_estimated_when_recount_fails_and_nonce_varies() -> None:
+    from tool_eval_bench.adapters.measurement import HTTPMeasurementClient
+    from tool_eval_bench.runner.context_pressure import calibrate_pressure_messages
+
+    # R3.3: Unseeded build_pressure_messages produces distinct nonces.
+    cfg = ContextPressureConfig(ratio=0.5, context_size=8192, fill_tokens=100)
+    msgs_a = build_pressure_messages(cfg)
+    msgs_b = build_pressure_messages(cfg)
+    assert msgs_a != msgs_b
+
+    # R3.2: on_estimated() is called when post-adjustment recount returns None.
+    est_calls = 0
+
+    def on_est() -> None:
+        nonlocal est_calls
+        est_calls += 1
+
+    call_count = 0
+
+    async def fake_count(*args: Any, **kwargs: Any) -> int | None:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return 250  # far above target 100 -> triggers trim
+        return None  # recount after trim fails
+
+    with patch("tool_eval_bench.runner.context_pressure.count_messages_tokens", fake_count):
+        await calibrate_pressure_messages(
+            msgs_a,
+            cfg.fill_tokens,
+            "http://localhost:8000",
+            "m",
+            None,
+            client_factory=HTTPMeasurementClient,
+            on_estimated=on_est,
+        )
+    assert est_calls == 1

@@ -14,6 +14,7 @@ export function initLeaderboard(navApi) {
 export async function loadLeaderboardView() {
   const workspace = byId("leaderboard-workspace");
   if (!workspace) return;
+  const seq = ++state.leaderboardRequestSeq;
   const params = new URLSearchParams({ limit: "200" });
   if (state.leaderboardCohort) params.set("cohort", state.leaderboardCohort);
   if (state.leaderboardQuery) params.set("q", state.leaderboardQuery);
@@ -22,9 +23,12 @@ export async function loadLeaderboardView() {
       fetchJson(`/api/leaderboard?${params.toString()}`),
       ensureSchema().catch(() => null),
     ]);
+    if (seq !== state.leaderboardRequestSeq) return;
+    state.leaderboardCohorts = data.cohorts || state.leaderboardCohorts;
     renderLeaderboardView(data, schema);
   } catch (err) {
-    setChildren(workspace, emptyState("alert", "Could not load the leaderboard", err.message));
+    if (seq !== state.leaderboardRequestSeq) return;
+    renderLeaderboardError(err.message);
   }
 }
 
@@ -82,6 +86,86 @@ function leaderboardRow(row, categories) {
   );
 }
 
+function ensureLeaderboardShell(workspace, cohorts) {
+  let results = byId("lb-results");
+  let cohortSelect = byId("lb-cohort-select");
+  if (!results || !cohortSelect) {
+    const head = h(
+      "div",
+      { class: "page-head" },
+      h(
+        "div",
+        {},
+        h("h1", { class: "page-title", text: "Leaderboard" }),
+        h("p", { class: "page-sub", text: "Runs rank only against others with the same benchmark conditions. Each cohort below is one comparable set." })
+      ),
+      h(
+        "div",
+        { class: "topbar-actions" },
+        h("a", { class: "btn", href: "/api/export?format=csv", download: "tool-eval-leaderboard.csv" }, icon("download"), "CSV"),
+        h("a", { class: "btn", href: "/api/export?format=json", download: "tool-eval-leaderboard.json" }, icon("download"), "JSON")
+      )
+    );
+
+    cohortSelect = h("select", {
+      id: "lb-cohort-select",
+      class: "select",
+      onchange: (ev) => {
+        state.leaderboardCohort = ev.target.value;
+        loadLeaderboardView();
+      },
+    });
+
+    const toolbar = h(
+      "div",
+      { class: "toolbar" },
+      h("label", { class: "visually-hidden", for: "lb-cohort-select", text: "Cohort" }),
+      cohortSelect,
+      h(
+        "div",
+        { class: "input-with-icon grow" },
+        icon("search"),
+        h("label", { class: "visually-hidden", for: "lb-search-input", text: "Filter models" }),
+        h("input", {
+          type: "search",
+          id: "lb-search-input",
+          class: "input",
+          placeholder: "Filter models",
+          value: state.leaderboardQuery,
+          oninput: (ev) => {
+            state.leaderboardQuery = ev.target.value;
+            clearTimeout(leaderboardDebounce);
+            leaderboardDebounce = setTimeout(() => {
+              loadLeaderboardView();
+            }, 250);
+          },
+        })
+      )
+    );
+
+    results = h("div", { id: "lb-results" });
+    setChildren(workspace, head, toolbar, results);
+  }
+
+  const options = [
+    h("option", { value: "", text: `All cohorts (${cohorts.length})` }),
+    ...cohorts.map((c) => h("option", { value: c.cohort_fingerprint, text: `${c.cohort_label} · ${c.count}` })),
+  ];
+  if (state.leaderboardCohort && !cohorts.some((c) => c.cohort_fingerprint === state.leaderboardCohort)) {
+    options.push(h("option", { value: state.leaderboardCohort, text: state.leaderboardCohort }));
+  }
+  cohortSelect.replaceChildren(...options);
+  cohortSelect.value = state.leaderboardCohort;
+  return results;
+}
+
+function renderLeaderboardError(message) {
+  const workspace = byId("leaderboard-workspace");
+  if (!workspace) return;
+  const results = ensureLeaderboardShell(workspace, state.leaderboardCohorts || []);
+  setChildren(results, emptyState("alert", "Could not load the leaderboard", message));
+}
+
 export function renderLeaderboardView(data, schema) {
   const workspace = byId("leaderboard-workspace");
   if (!workspace) return;
@@ -89,74 +173,11 @@ export function renderLeaderboardView(data, schema) {
   const cohorts = data.cohorts || [];
   const categories = data.categories || [];
   const labels = Object.fromEntries((schema?.categories || []).map((c) => [c.id, c.label]));
-
-  const head = h(
-    "div",
-    { class: "page-head" },
-    h(
-      "div",
-      {},
-      h("h1", { class: "page-title", text: "Leaderboard" }),
-      h("p", { class: "page-sub", text: "Runs rank only against others with the same benchmark conditions. Each cohort below is one comparable set." })
-    ),
-    h(
-      "div",
-      { class: "topbar-actions" },
-      h("a", { class: "btn", href: "/api/export?format=csv", download: "tool-eval-leaderboard.csv" }, icon("download"), "CSV"),
-      h("a", { class: "btn", href: "/api/export?format=json", download: "tool-eval-leaderboard.json" }, icon("download"), "JSON")
-    )
-  );
-
-  const toolbar = h(
-    "div",
-    { class: "toolbar" },
-    h("label", { class: "visually-hidden", for: "lb-cohort-select", text: "Cohort" }),
-    h(
-      "select",
-      {
-        id: "lb-cohort-select",
-        class: "select",
-        value: state.leaderboardCohort,
-        onchange: (ev) => {
-          state.leaderboardCohort = ev.target.value;
-          loadLeaderboardView();
-        },
-      },
-      h("option", { value: "", text: `All cohorts (${cohorts.length})` }),
-      cohorts.map((c) => h("option", { value: c.cohort_fingerprint, text: `${c.cohort_label} · ${c.count}` }))
-    ),
-    h(
-      "div",
-      { class: "input-with-icon grow" },
-      icon("search"),
-      h("label", { class: "visually-hidden", for: "lb-search-input", text: "Filter models" }),
-      h("input", {
-        type: "search",
-        id: "lb-search-input",
-        class: "input",
-        placeholder: "Filter models",
-        value: state.leaderboardQuery,
-        oninput: (ev) => {
-          state.leaderboardQuery = ev.target.value;
-          clearTimeout(leaderboardDebounce);
-          leaderboardDebounce = setTimeout(async () => {
-            await loadLeaderboardView();
-            const input = byId("lb-search-input");
-            if (input) {
-              input.focus();
-              input.setSelectionRange(input.value.length, input.value.length);
-            }
-          }, 250);
-        },
-      })
-    )
-  );
+  const results = ensureLeaderboardShell(workspace, cohorts);
 
   if (!rows.length) {
     setChildren(
-      workspace,
-      head,
-      toolbar,
+      results,
       emptyState("trophy", "No ranked runs yet", "Completed tool-call runs that finished every scenario appear here.")
     );
     return;
@@ -210,5 +231,5 @@ export function renderLeaderboardView(data, schema) {
     ? h("div", { class: "cat-legend" }, categories.map((cat) => h("span", {}, h("b", { text: cat }), ` ${labels[cat] || ""}`)))
     : null;
 
-  setChildren(workspace, head, toolbar, ...tables, catLegend);
+  setChildren(results, ...tables, catLegend);
 }

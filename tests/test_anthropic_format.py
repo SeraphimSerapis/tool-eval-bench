@@ -1192,3 +1192,195 @@ async def test_anthropic_stream_sse_edge_cases() -> None:
                 assert res.tool_calls[0].arguments_str == "[1, 2]"
         finally:
             await adapter.aclose()
+
+
+@pytest.mark.asyncio
+async def test_anthropic_stream_null_deltas_usage_reuse_done_and_retry_client_lifecycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A5.2 + A5.3 + A5.4: None fields/deltas, positive input_tokens preservation,
+    # pre-populated input with empty partial_json, reused block index clearing stale fragments,
+    # blank data: buffer reset, and break on [DONE].
+    sse_lines = [
+        'data: {"type":"message_start","message":{"usage":{"input_tokens":42}}}',
+        "data: {",  # broken partial
+        "data:   ",  # blank data: line must reset sse_buffer
+        'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":null}}',
+        'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":null}}',
+        'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}',
+        'data: {"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":null,"signature":null}}',
+        'data: {"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":null}}',
+        'data: {"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"plan"}}',
+        'data: {"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":null}}',
+        'data: {"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":"sig"}}',
+        # Reused index 2: un-stopped tool_use followed by text block at same index 2.
+        'data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"old","name":"old","input":{}}}',
+        'data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\\"stale\\":1}"}}',
+        'data: {"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}',
+        'data: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"!"}}',
+        # Pre-populated input must survive empty partial_json == "".
+        'data: {"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"t3","name":"lookup","input":{"k":"v"}}}',
+        'data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":""}}',
+        'data: {"type":"content_block_stop","index":3}',
+        'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":0,"output_tokens":7}}',
+        "data: [DONE]",
+        # Anything after [DONE] must be ignored because [DONE] breaks the loop.
+        'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"AFTER"}}',
+    ]
+    res = await AnthropicAdapter()._stream_request(  # type: ignore[arg-type]  # noqa: SLF001
+        _StreamClient(sse_lines), "http://x", {}, {}
+    )
+    assert res.content == "Hi!"
+    assert res.reasoning == "plan"
+    assert res.prompt_tokens == 42
+    assert res.completion_tokens == 7
+    assert [(c.id, c.name, c.arguments) for c in res.tool_calls] == [("t3", "lookup", {"k": "v"})]
+    assert res.message_extra_content == {
+        "anthropic": {
+            "thinking_blocks": [{"type": "thinking", "thinking": "plan", "signature": "sig"}]
+        }
+    }
+
+    # A5.1: stream retry exits async with before acquire() & second stream; non-stream calls acquire().
+    events_log: list[str] = []
+
+    class _StreamRetryResp:
+        def __init__(self, status: int, lines: list[str], body: bytes) -> None:
+            self.status_code = status
+            self.headers = {"content-type": "text/event-stream"}
+            self._lines = lines
+            self._body = body
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                req = httpx.Request("POST", ZEN_URL)
+                raise httpx.HTTPStatusError(
+                    "bad",
+                    request=req,
+                    response=httpx.Response(self.status_code, content=self._body),
+                )
+
+        async def aread(self) -> bytes:
+            return self._body
+
+        async def aiter_lines(self):
+            for line in self._lines:
+                yield line
+
+    class _RetryClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def post(self, url: str, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                return httpx.Response(
+                    400,
+                    json={"error": {"message": "temperature is not supported"}},
+                    request=httpx.Request("POST", url),
+                )
+            return httpx.Response(
+                200,
+                json={"content": [{"type": "text", "text": "ns-ok"}], "stop_reason": "end_turn"},
+                request=httpx.Request("POST", url),
+            )
+
+        def stream(self, method: str, url: str, **kwargs):
+            self.calls += 1
+            call_num = self.calls
+            events_log.append(f"open:{call_num}")
+
+            class _Ctx:
+                async def __aenter__(self):
+                    if call_num == 1:
+                        return _StreamRetryResp(
+                            400, [], b'{"error":{"message":"temperature is not supported"}}'
+                        )
+                    return _StreamRetryResp(
+                        200,
+                        _events(
+                            {
+                                "type": "content_block_delta",
+                                "index": 0,
+                                "delta": {"type": "text_delta", "text": "stream-ok"},
+                            },
+                            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+                        ),
+                        b"",
+                    )
+
+                async def __aexit__(self, *args) -> None:
+                    events_log.append(f"close:{call_num}")
+
+            return _Ctx()
+
+    anth_stream = AnthropicAdapter()
+    monkeypatch.setattr(anth_stream, "_get_client", lambda: _RetryClient())
+    orig_acq = anth_stream._rate_limits.acquire  # noqa: SLF001
+    acq_n = 0
+
+    async def tracked_acq() -> int:
+        nonlocal acq_n
+        acq_n += 1
+        events_log.append(f"acquire:{acq_n}")
+        return await orig_acq()
+
+    monkeypatch.setattr(anth_stream._rate_limits, "acquire", tracked_acq)  # noqa: SLF001
+    s_res = await anth_stream.chat_completion(
+        model="claude", messages=[{"role": "user", "content": "hi"}], base_url=ZEN_URL, stream=True
+    )
+    assert s_res.content == "stream-ok"
+    assert events_log == ["acquire:1", "open:1", "close:1", "acquire:2", "open:2", "close:2"]
+
+    anth_ns = AnthropicAdapter()
+    monkeypatch.setattr(anth_ns, "_get_client", lambda: _RetryClient())
+    ns_acq_n = 0
+    ns_orig_acq = anth_ns._rate_limits.acquire  # noqa: SLF001
+
+    async def ns_tracked_acq() -> int:
+        nonlocal ns_acq_n
+        ns_acq_n += 1
+        return await ns_orig_acq()
+
+    monkeypatch.setattr(anth_ns._rate_limits, "acquire", ns_tracked_acq)  # noqa: SLF001
+    ns_res = await anth_ns.chat_completion(
+        model="claude", messages=[{"role": "user", "content": "hi"}], base_url=ZEN_URL, stream=False
+    )
+    assert ns_res.content == "ns-ok"
+    assert ns_acq_n == 2
+
+    # A2.2: retries recreate closed client inside attempt().
+    from tool_eval_bench.adapters import http_retry
+
+    anth_retry = AnthropicAdapter(max_retries=1)
+    tries = 0
+
+    def handler_503(request: httpx.Request) -> httpx.Response:
+        nonlocal tries
+        tries += 1
+        if tries == 1:
+            return httpx.Response(503, json={"error": {"type": "overloaded_error"}})
+        return httpx.Response(
+            200, json={"content": [{"type": "text", "text": "reopened"}], "stop_reason": "end_turn"}
+        )
+
+    c1 = httpx.AsyncClient(transport=httpx.MockTransport(handler_503))
+    c2 = httpx.AsyncClient(transport=httpx.MockTransport(handler_503))
+    anth_retry._client = c1  # noqa: SLF001
+
+    def get_client_anth() -> httpx.AsyncClient:
+        if anth_retry._client is None or anth_retry._client.is_closed:  # noqa: SLF001
+            anth_retry._client = c2  # noqa: SLF001
+        return anth_retry._client  # noqa: SLF001
+
+    monkeypatch.setattr(anth_retry, "_get_client", get_client_anth)
+    monkeypatch.setattr(
+        http_retry,
+        "_backoff_delay",
+        lambda *a: (asyncio.get_running_loop().create_task(anth_retry.aclose()), 0.0)[1],
+    )
+    reopened = await anth_retry.chat_completion(
+        model="claude", messages=[{"role": "user", "content": "hi"}], base_url=ZEN_URL
+    )
+    assert reopened.content == "reopened"
+    await anth_retry.aclose()

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -14,6 +14,7 @@ from tool_eval_bench.domain.scenarios import (
     Category,
     ScenarioDefinition,
     ScenarioEvaluation,
+    ScenarioResult,
     ScenarioStatus,
 )
 from tool_eval_bench.storage.db import RunRepository
@@ -236,3 +237,219 @@ async def test_run_benchmark_survives_db_errors_on_checkpoint_clear_and_interrup
             )
 
     assert any("Could not mark run" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_run_benchmark_allow_running_claim_controls_running_resume(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from tool_eval_bench.application import service as service_module
+    from tool_eval_bench.runner.orchestrator import score_results
+
+    scenario = _dummy_scenario("CUSTOM-RUN")
+    result = ScenarioResult(
+        scenario_id=scenario.id, status=ScenarioStatus.PASS, points=2, summary="ok"
+    )
+    summary = score_results([result], [scenario])
+    monkeypatch.setattr(service_module, "run_all_scenarios", AsyncMock(return_value=summary))
+
+    with RunRepository(db_path=str(tmp_path / "running.sqlite")) as repo:
+        repo.claim_run(
+            {
+                "run_id": "active-run",
+                "config": {"model": "test-model"},
+                "scores": {},
+                "metadata": {},
+            }
+        )
+        service = BenchmarkService(repo=repo, reporter=None)
+        monkeypatch.setattr(service, "_adapter_for", lambda *_a, **_k: _TrackingAdapter())
+
+        with pytest.raises(ValueError, match="already running"):
+            await service.run_benchmark(
+                model="test-model",
+                backend="vllm",
+                base_url="http://localhost:8000",
+                scenarios=[scenario],
+                resume_run_id="active-run",
+                probe_engine=False,
+            )
+
+        completed = await service.run_benchmark(
+            model="test-model",
+            backend="vllm",
+            base_url="http://localhost:8000",
+            scenarios=[scenario],
+            resume_run_id="active-run",
+            allow_running_claim=True,
+            probe_engine=False,
+        )
+        assert completed["status"] == "completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commit_before_cancel", [True, False])
+async def test_run_benchmark_late_cancel_around_finalization(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, commit_before_cancel: bool
+) -> None:
+    import asyncio
+    import threading
+
+    from tool_eval_bench.application import service as service_module
+    from tool_eval_bench.runner.orchestrator import score_results
+
+    scenario = _dummy_scenario("CUSTOM-FIN")
+    result = ScenarioResult(
+        scenario_id=scenario.id, status=ScenarioStatus.PASS, points=2, summary="ok"
+    )
+    summary = score_results([result], [scenario])
+    monkeypatch.setattr(service_module, "run_all_scenarios", AsyncMock(return_value=summary))
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def gated_finalize(
+        run_data: dict[str, Any], *, write_report: Any, persist: Any
+    ) -> dict[str, Any]:
+        entered.set()
+        release.wait(timeout=2.0)
+        if not commit_before_cancel:
+            raise OSError("disk full during late cancel")
+        if persist is not None:
+            persist(run_data)
+        return run_data
+
+    monkeypatch.setattr(service_module, "finalize_completed_run", gated_finalize)
+
+    with RunRepository(db_path=str(tmp_path / "late-cancel.sqlite")) as repo:
+        service = BenchmarkService(repo=repo, reporter=None)
+        monkeypatch.setattr(service, "_adapter_for", lambda *_a, **_k: _TrackingAdapter())
+
+        task = asyncio.create_task(
+            service.run_benchmark(
+                model="test-model",
+                backend="vllm",
+                base_url="http://localhost:8000",
+                scenarios=[scenario],
+                resume_run_id="late-cancel-run",
+                probe_engine=False,
+            )
+        )
+        await asyncio.to_thread(entered.wait, 2.0)
+        task.cancel()
+        release.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        stored = repo.get("late-cancel-run", include_traces=False)
+        assert stored is not None
+        expected_status = "completed" if commit_before_cancel else "interrupted"
+        assert stored["status"] == expected_status
+
+
+@pytest.mark.asyncio
+async def test_run_benchmark_cancel_during_claim_marks_interrupted_and_closes_adapters(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    import asyncio
+    import threading
+
+    scenario = _dummy_scenario("CUSTOM-CLAIM-CANCEL")
+    adapter = _TrackingAdapter()
+    entered = threading.Event()
+    release = threading.Event()
+
+    with RunRepository(db_path=str(tmp_path / "claim-cancel.sqlite")) as repo:
+        orig_claim = repo.claim_run
+
+        def slow_claim(run_data: dict[str, Any], *, allow_running: bool = False) -> None:
+            orig_claim(run_data, allow_running=allow_running)
+            entered.set()
+            release.wait(timeout=2.0)
+
+        monkeypatch.setattr(repo, "claim_run", slow_claim)
+        service = BenchmarkService(repo=repo, reporter=None)
+        monkeypatch.setattr(service, "_adapter_for", lambda *_a, **_k: adapter)
+
+        task = asyncio.create_task(
+            service.run_benchmark(
+                model="test-model",
+                backend="vllm",
+                base_url="http://localhost:8000",
+                scenarios=[scenario],
+                resume_run_id="claim-cancel-run",
+                probe_engine=False,
+            )
+        )
+        await asyncio.to_thread(entered.wait, 2.0)
+        task.cancel()
+        release.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        stored = repo.get("claim-cancel-run", include_traces=False)
+        assert stored is not None
+        assert stored["status"] == "interrupted"
+        assert adapter.closed is True
+
+
+@pytest.mark.asyncio
+async def test_run_benchmark_unguarded_post_claim_errors_mark_interrupted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from tool_eval_bench.application import service as service_module
+    from tool_eval_bench.runner.orchestrator import score_results
+
+    scenario = _dummy_scenario("TC-01")
+    result = ScenarioResult(scenario_id="TC-01", status=ScenarioStatus.PASS, points=2, summary="ok")
+    summary = score_results([result], [scenario])
+    monkeypatch.setattr(service_module, "run_all_scenarios", AsyncMock(return_value=summary))
+
+    with RunRepository(db_path=str(tmp_path / "post-claim.sqlite")) as repo:
+        service = BenchmarkService(repo=repo, reporter=None)
+        monkeypatch.setattr(service, "_adapter_for", lambda *_a, **_k: _TrackingAdapter())
+
+        # Failure in build_decision_adapter (after scenarios, before audit loop try).
+        monkeypatch.setattr(
+            service_module,
+            "selected_audit",
+            lambda _sc, _set: object(),
+        )
+        monkeypatch.setattr(
+            service_module,
+            "build_decision_adapter",
+            MagicMock(side_effect=RuntimeError("judge builder exploded")),
+        )
+        with pytest.raises(RuntimeError, match="judge builder exploded"):
+            await service.run_benchmark(
+                model="test-model",
+                backend="vllm",
+                base_url="http://localhost:8000",
+                scenarios=[scenario],
+                decision_judge_base_url="http://judge.local:8002",
+                decision_judge_model="judge-model",
+                resume_run_id="post-claim-judge-fail",
+                probe_engine=False,
+            )
+        stored = repo.get("post-claim-judge-fail", include_traces=False)
+        assert stored is not None and stored["status"] == "interrupted"
+
+        # Failure during summary/report preparation before finalization.
+        monkeypatch.setattr(
+            summary,
+            "to_dict",
+            MagicMock(side_effect=RuntimeError("summary prep exploded")),
+        )
+        with pytest.raises(RuntimeError, match="summary prep exploded"):
+            await service.run_benchmark(
+                model="test-model",
+                backend="vllm",
+                base_url="http://localhost:8000",
+                scenarios=[scenario],
+                resume_run_id="post-claim-prep-fail",
+                probe_engine=False,
+            )
+        stored_prep = repo.get("post-claim-prep-fail", include_traces=False)
+        assert stored_prep is not None and stored_prep["status"] == "interrupted"

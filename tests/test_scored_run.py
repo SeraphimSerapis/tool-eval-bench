@@ -24,6 +24,7 @@ RUNNER_OWNED = {
     "on_scenario_turn",
     "rate_limit_observer",
     "throughput_samples",
+    "allow_running_claim",
 }
 JUDGE_KWARGS = {
     "decision_judge_base_url",

@@ -232,3 +232,76 @@ async def test_sighup_suppresses_terminal_summary(monkeypatch):
 
     await asyncio.wait_for(task, timeout=1.0)
     assert prints == [], "SIGHUP path must not print a summary to a dead terminal"
+
+
+@requires_termios
+@pytest.mark.asyncio
+async def test_stdin_eof_removes_reader_non_ctrl_r_drains_and_read_keypress_cancels_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import termios
+    import tty
+
+    class _SeqStdin:
+        def __init__(self, chars: list[str]) -> None:
+            self._chars = list(chars)
+
+        def fileno(self) -> int:
+            return 0
+
+        def read(self, count: int) -> str:
+            return self._chars.pop(0) if self._chars else ""
+
+    monkeypatch.setattr(termios, "tcgetattr", lambda fd: [])
+    monkeypatch.setattr(termios, "tcsetattr", lambda fd, when, old: None)
+    monkeypatch.setattr(tty, "setraw", lambda fd: None)
+    monkeypatch.setattr(tty, "setcbreak", lambda fd: None)
+
+    loop = asyncio.get_running_loop()
+
+    # 1. _read_keypress cancels stop_task cleanly when key arrives first.
+    monkeypatch.setattr(sys, "stdin", _SeqStdin(["q"]))
+    monkeypatch.setattr(loop, "add_reader", lambda fd, fn, *a: fn(*a))
+    monkeypatch.setattr(loop, "remove_reader", lambda fd: True)
+    created_tasks: list[asyncio.Task[Any]] = []
+    orig_create_task = asyncio.create_task
+
+    def track_create_task(coro: Any, *a: Any, **kw: Any) -> asyncio.Task[Any]:
+        t = orig_create_task(coro, *a, **kw)
+        created_tasks.append(t)
+        return t
+
+    monkeypatch.setattr(display.asyncio, "create_task", track_create_task)
+    key = await display._read_keypress(asyncio.Event())
+    assert key == "q"
+    assert created_tasks and created_tasks[-1].cancelled()
+
+    # 2. run_spec_live removes reader on EOF ("") and ignores non-Ctrl+R key without spinning.
+    handlers, _ = install_spec_live_harness(monkeypatch)
+    monkeypatch.setattr(sys, "stdin", _SeqStdin(["a", ""]))
+    removed_readers: list[int] = []
+
+    def add_reader_seq(fd: int, fn: Any, *a: Any) -> None:
+        fn(*a)
+        fn(*a)
+
+    monkeypatch.setattr(loop, "add_reader", add_reader_seq)
+    monkeypatch.setattr(loop, "remove_reader", lambda fd: removed_readers.append(fd) or True)
+
+    scrapes = 0
+
+    async def scrape_once(*args: Any, **kwargs: Any) -> None:
+        nonlocal scrapes
+        scrapes += 1
+        if scrapes >= 2:
+            handlers[signal.SIGINT]()
+        return None
+
+    monkeypatch.setattr(display, "scrape_snapshot", scrape_once)
+    await asyncio.wait_for(
+        display.run_spec_live("http://127.0.0.1:8000/v1", poll_interval=0.01),
+        timeout=2.0,
+    )
+    assert scrapes == 2
+    assert 0 in removed_readers

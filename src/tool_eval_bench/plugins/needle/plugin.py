@@ -21,6 +21,7 @@ from tool_eval_bench.domain.plugin import (
     final_answer_text,
     raise_for_transport_error,
 )
+from tool_eval_bench.domain.redaction import redact_urls
 from tool_eval_bench.plugins.needle.haystack import (
     NeedleCase,
     build_needle_messages,
@@ -175,7 +176,7 @@ class NeedlePlugin(BenchmarkPlugin):
             if found:
                 retrieved += 1
 
-            results[idx] = {
+            result_dict: dict[str, Any] = {
                 "cell_id": case.cell_id,
                 "context_tokens": case.context_tokens,
                 "depth_percent": case.depth_percent,
@@ -187,10 +188,18 @@ class NeedlePlugin(BenchmarkPlugin):
                 "model_response": content[:500],
             }
 
+            results[idx] = result_dict
             if on_progress:
                 async with progress_lock:
                     progress_counter += 1
-                    await on_progress(progress_counter, total, results[idx])
+                    try:
+                        await on_progress(progress_counter, total, result_dict)
+                    except Exception as exc:
+                        logger.warning(
+                            "%s progress callback failed: %s",
+                            self.name,
+                            redact_urls(str(exc)),
+                        )
 
         tasks = [eval_one(i, case) for i, case in enumerate(cases)]
         gather_results = await asyncio.gather(*tasks, return_exceptions=True)

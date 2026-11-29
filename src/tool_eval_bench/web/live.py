@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
@@ -64,6 +64,8 @@ class LiveRunSession:
     history: list[dict[str, Any]] = field(default_factory=list)
     subscribers: set[asyncio.Queue[dict[str, Any]]] = field(default_factory=set)
     task: asyncio.Task[Any] | None = None
+    stopping: bool = False
+    persisted: bool = True
 
     @property
     def is_live(self) -> bool:
@@ -84,21 +86,31 @@ class LiveRunSession:
                 )
             ]
         self.history.append(event)
+        is_terminal = event.get("event") in TERMINAL_EVENTS
         for queue in list(self.subscribers):
             try:
                 queue.put_nowait(event)
             except asyncio.QueueFull:
                 self.subscribers.discard(queue)
-                with suppress(asyncio.QueueEmpty):
-                    queue.get_nowait()
-                with suppress(asyncio.QueueFull):
-                    queue.put_nowait(
-                        {
-                            "event": "stream_error",
-                            "run_id": self.run_id,
-                            "error": "Subscriber fell behind; reconnect to resync",
-                        }
-                    )
+                if is_terminal:
+                    while queue.full():
+                        try:
+                            queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                    with suppress(asyncio.QueueFull):
+                        queue.put_nowait(event)
+                else:
+                    with suppress(asyncio.QueueEmpty):
+                        queue.get_nowait()
+                    with suppress(asyncio.QueueFull):
+                        queue.put_nowait(
+                            {
+                                "event": "stream_error",
+                                "run_id": self.run_id,
+                                "error": "Subscriber fell behind; reconnect to resync",
+                            }
+                        )
 
 
 class LiveRunHub:
@@ -107,10 +119,17 @@ class LiveRunHub:
     def __init__(self, *, max_finished: int = MAX_FINISHED_SESSIONS) -> None:
         self._sessions: dict[str, LiveRunSession] = {}
         self._resuming: set[str] = set()
+        self._deleting: set[str] = set()
         self._max_finished = max_finished
 
     def get(self, run_id: str) -> LiveRunSession | None:
         return self._sessions.get(run_id)
+
+    def is_resuming(self, run_id: str) -> bool:
+        return run_id in self._resuming
+
+    def is_deleting(self, run_id: str) -> bool:
+        return run_id in self._deleting
 
     def claim_resume(self, run_id: str) -> bool:
         """Atomically mark ``run_id`` as resuming; return False if already claimed."""
@@ -122,13 +141,33 @@ class LiveRunHub:
     def release_resume(self, run_id: str) -> None:
         self._resuming.discard(run_id)
 
+    def claim_delete(self, run_ids: Iterable[str]) -> list[str]:
+        """Mark *run_ids* as deleting unless any are live, resuming, or already deleting."""
+        unique_ids = list(dict.fromkeys(run_ids))
+        conflicts: list[str] = []
+        for run_id in unique_ids:
+            session = self._sessions.get(run_id)
+            if (
+                (session is not None and session.is_live)
+                or run_id in self._resuming
+                or run_id in self._deleting
+            ):
+                conflicts.append(run_id)
+        if conflicts:
+            return conflicts
+        self._deleting.update(unique_ids)
+        return []
+
+    def release_delete(self, run_ids: Iterable[str]) -> None:
+        for run_id in run_ids:
+            self._deleting.discard(run_id)
+
     def active_sessions(self) -> list[LiveRunSession]:
         return [s for s in self._sessions.values() if s.status == "running"]
 
     def forget(self, *run_ids: str) -> None:
         """Drop finished sessions when runs are deleted from storage."""
         for run_id in run_ids:
-            self._resuming.discard(run_id)
             session = self._sessions.get(run_id)
             if session is not None and not session.is_live:
                 del self._sessions[run_id]
@@ -143,6 +182,7 @@ class LiveRunHub:
         held_out: frozenset[str] = frozenset(),
         preserved: list[dict[str, Any]] | None = None,
         reviewer_model: str | None = None,
+        persisted: bool = True,
     ) -> LiveRunSession:
         """Start a session; ``preserved`` holds sanitized results a resume keeps.
 
@@ -158,6 +198,7 @@ class LiveRunHub:
             held_out=held_out,
             index_offset=len(preserved_list),
             reviewer_model=reviewer_model,
+            persisted=persisted,
         )
         # Re-registering (a resume) moves the run to the newest position.
         self._sessions.pop(run_id, None)
@@ -288,7 +329,7 @@ class LiveRunHub:
 
     def mark_complete(self, run_id: str, run_data: Mapping[str, Any]) -> None:
         session = self._sessions.get(run_id)
-        if session is None:
+        if session is None or session.status != "running":
             return
         session.status = "completed"
         sanitized = sanitize_run_for_web(run_data, include_traces=False)
@@ -305,9 +346,11 @@ class LiveRunHub:
         )
         self._evict_finished()
 
-    def mark_interrupted(self, run_id: str, reason: str = "interrupted") -> None:
+    def mark_interrupted(
+        self, run_id: str, reason: str = "interrupted", *, persisted: bool = True
+    ) -> None:
         session = self._sessions.get(run_id)
-        if session is None:
+        if session is None or session.status != "running":
             return
         session.status = "interrupted"
         session.publish(
@@ -316,6 +359,7 @@ class LiveRunHub:
                 "run_id": run_id,
                 # Exception text from httpx quotes the full request URL.
                 "reason": redact_urls(reason),
+                "persisted": persisted,
             }
         )
         self._evict_finished()
@@ -325,15 +369,16 @@ async def stream_run_events(
     hub: LiveRunHub,
     run_id: str,
     *,
+    session: LiveRunSession | None = None,
     poll_interval: float = 1.0,
     heartbeat_seconds: float = HEARTBEAT_SECONDS,
     idle_timeout: float = IDLE_TIMEOUT_SECONDS,
     max_polls: int | None = None,
 ) -> AsyncIterator[str]:
     """Yield SSE frames for *run_id* from the in-memory hub or SQLite checkpoints."""
-    session = hub.get(run_id)
-    if session is not None:
-        async for frame in _stream_session(session, heartbeat_seconds):
+    resolved = session if session is not None else hub.get(run_id)
+    if resolved is not None:
+        async for frame in _stream_session(resolved, heartbeat_seconds):
             yield frame
         return
     async for frame in _tail_stored_run(
@@ -369,6 +414,10 @@ async def _stream_session(session: LiveRunSession, heartbeat_seconds: float) -> 
         session.subscribers.discard(queue)
 
 
+def _checkpoint_signature(result: Mapping[str, Any]) -> str:
+    return json.dumps(dict(result), sort_keys=True, default=str)
+
+
 async def _tail_stored_run(
     run_id: str,
     *,
@@ -378,7 +427,8 @@ async def _tail_stored_run(
     max_polls: int | None,
 ) -> AsyncIterator[str]:
     """Follow a run another process is writing, through its SQLite checkpoints."""
-    seen_scenarios: set[str] = set()
+    seen_checkpoints: dict[str, str] = {}
+    scenario_indices: dict[str, int] = {}
     sent_header = False
     polls = 0
     last_progress = last_frame = time.monotonic()
@@ -422,9 +472,14 @@ async def _tail_stored_run(
 
         for cp in checkpoints:
             sid = str(cp.get("scenario_id") or "")
-            if not sid or sid in seen_scenarios:
+            if not sid:
                 continue
-            seen_scenarios.add(sid)
+            sanitized = sanitize_result(cp, held_out)
+            sig = _checkpoint_signature(sanitized)
+            if seen_checkpoints.get(sid) == sig:
+                continue
+            seen_checkpoints[sid] = sig
+            idx = scenario_indices.setdefault(sid, len(scenario_indices))
             last_progress = last_frame = time.monotonic()
             yield format_sse(
                 "scenario_result",
@@ -432,9 +487,9 @@ async def _tail_stored_run(
                     "event": "scenario_result",
                     "run_id": run_id,
                     "scenario_id": sid,
-                    "index": len(seen_scenarios) - 1,
+                    "index": idx,
                     "total": total,
-                    "result": sanitize_result(cp, held_out),
+                    "result": sanitized,
                 },
             )
 
@@ -443,19 +498,24 @@ async def _tail_stored_run(
             results = sanitized_run.get("scores", {}).get("scenario_results", [])
             for sr in results:
                 sid = str(sr.get("scenario_id") or "")
-                if sid and sid not in seen_scenarios:
-                    seen_scenarios.add(sid)
-                    yield format_sse(
-                        "scenario_result",
-                        {
-                            "event": "scenario_result",
-                            "run_id": run_id,
-                            "scenario_id": sid,
-                            "index": len(seen_scenarios) - 1,
-                            "total": total or len(results),
-                            "result": sr,
-                        },
-                    )
+                if not sid:
+                    continue
+                sig = _checkpoint_signature(sr)
+                if seen_checkpoints.get(sid) == sig:
+                    continue
+                seen_checkpoints[sid] = sig
+                idx = scenario_indices.setdefault(sid, len(scenario_indices))
+                yield format_sse(
+                    "scenario_result",
+                    {
+                        "event": "scenario_result",
+                        "run_id": run_id,
+                        "scenario_id": sid,
+                        "index": idx,
+                        "total": total or len(results),
+                        "result": sr,
+                    },
+                )
             yield format_sse(
                 "run_complete",
                 {
@@ -498,5 +558,13 @@ async def _tail_stored_run(
 
         polls += 1
         if max_polls is not None and polls >= max_polls:
+            yield format_sse(
+                "stream_idle",
+                {
+                    "event": "stream_idle",
+                    "run_id": run_id,
+                    "message": "Stream poll limit reached. Reconnect to keep watching.",
+                },
+            )
             return
         await asyncio.sleep(poll_interval)

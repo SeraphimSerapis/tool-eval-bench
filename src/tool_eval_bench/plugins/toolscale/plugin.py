@@ -193,7 +193,7 @@ class ToolscalePlugin(BenchmarkPlugin):
                 # it says whether the endpoint timed out, refused, or rejected.
                 error = redact_urls(f"{type(exc).__name__}: {exc}")[:200]
 
-            results[idx] = row(
+            item_row = row(
                 item,
                 outcome,
                 picked,
@@ -202,10 +202,18 @@ class ToolscalePlugin(BenchmarkPlugin):
                 reply=reply,
                 error=error,
             )
+            results[idx] = item_row
             if on_progress:
                 async with progress_lock:
                     progress_counter += 1
-                    await on_progress(progress_counter, total, results[idx])
+                    try:
+                        await on_progress(progress_counter, total, item_row)
+                    except Exception as exc:
+                        logger.warning(
+                            "%s progress callback failed: %s",
+                            self.name,
+                            redact_urls(str(exc)),
+                        )
 
         gathered = await asyncio.gather(
             *(eval_one(i, item) for i, item in enumerate(items)), return_exceptions=True

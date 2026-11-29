@@ -585,6 +585,7 @@ def _prepare_context_pressure(
     from rich.progress import BarColumn, Progress, TextColumn
 
     from tool_eval_bench.runner.context_pressure import (
+        _MIN_FILL_TOKENS,
         _RESERVED_FOR_OUTPUT,
         _RESERVED_FOR_SCENARIO,
         build_pressure_messages,
@@ -609,21 +610,28 @@ def _prepare_context_pressure(
                 fill_tokens=fill_tokens_requested,
             )
         )
-        if ratio > 0 and pressure_cfg.fill_tokens == 0:
-            # A light ratio may legitimately give a small fill; none at all
-            # means the window cannot hold the reserve or the ratio rounds to
-            # nothing, and the run would be stored as pressured while the
-            # model saw no filler.
+        if (ratio > 0 or (fill_tokens_requested or 0) > 0) and (
+            pressure_cfg.fill_tokens < _MIN_FILL_TOKENS
+        ):
+            if pressure_cfg.fill_tokens == 0:
+                # A light ratio may legitimately give a small fill; none at all
+                # means the window cannot hold the reserve or the ratio rounds to
+                # nothing, and the run would be stored as pressured while the
+                # model saw no filler.
+                raise ValueError(
+                    f"--context-pressure {ratio:g} gives no filler in a "
+                    f"{pressure_cfg.detected_context:,}-token context window: "
+                    f"{_RESERVED_FOR_OUTPUT + _RESERVED_FOR_SCENARIO:,} tokens are reserved for "
+                    "output and the scenario, so either the window is too small or the ratio "
+                    "too low. Check --context-size; on llama.cpp the window is per slot (-c "
+                    "divided by --parallel)."
+                )
             raise ValueError(
-                f"--context-pressure {ratio:g} gives no filler in a "
-                f"{pressure_cfg.detected_context:,}-token context window: "
-                f"{_RESERVED_FOR_OUTPUT + _RESERVED_FOR_SCENARIO:,} tokens are reserved for "
-                "output and the scenario, so either the window is too small or the ratio "
-                "too low. Check --context-size; on llama.cpp the window is per slot (-c "
-                "divided by --parallel)."
+                f"Context fill of {pressure_cfg.fill_tokens:,} tokens is below the minimum "
+                f"chunk size ({_MIN_FILL_TOKENS} tokens) and would inject no filler."
             )
 
-        if not args.json and pressure_cfg.fill_tokens > 0:
+        if not args.json and pressure_cfg.fill_tokens >= _MIN_FILL_TOKENS:
             with Progress(
                 TextColumn("  [bold cyan]⚡ Filling context[/]"),
                 BarColumn(bar_width=40),
@@ -713,7 +721,7 @@ def _prepare_context_pressure(
         # Scaled from the target, not the calibrated count: the timeout is
         # persisted, fingerprinted, and checked on resume, and unseeded
         # filler calibrates to a slightly different count every run.
-        if pressure_cfg.fill_tokens > 0:
+        if pressure_cfg.fill_tokens >= _MIN_FILL_TOKENS:
             fill_scaling = pressure_cfg.fill_tokens / 50_000 * 60.0
             scaled_timeout = max(args.timeout, 120.0 + fill_scaling)
             if scaled_timeout > args.timeout:

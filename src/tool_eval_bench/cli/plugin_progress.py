@@ -72,10 +72,10 @@ def status_icon(item_info: dict[str, Any], *, key: str = "correct") -> str:
 
 
 def truncate(text: str | None, limit: int = 90) -> str:
-    """Flatten, clip, and Rich-escape an item's prompt so it fits one status line."""
+    """Flatten, clip, and Rich/format-escape an item's prompt for one status line."""
     flat = (text or "").replace("\n", " ").strip()
     clipped = flat[: limit - 3] + "…" if len(flat) > limit else flat
-    return escape(clipped)
+    return escape(clipped).replace("{", "{{").replace("}", "}}")
 
 
 def tally_line(
@@ -133,7 +133,7 @@ class PluginProgressDisplay:
         self._detail_text = TextColumn("")
         self._detail_progress = Progress(self._detail_text, console=console)
         self._group = Group(self.progress, self._stats_progress, self._detail_progress)
-        self._live = Live(self._group, console=console, refresh_per_second=4)
+        self._live = Live(self._group, console=console, auto_refresh=False)
         self._task: Any = None
 
     def __enter__(self) -> PluginProgressDisplay:
@@ -166,12 +166,14 @@ class PluginProgressDisplay:
         self._stats_text.text_format = stats
         self._detail_text.text_format = detail
         self.progress.update(self._task, completed=current, total=total)
+        self._live.refresh()
 
     def finish(self, *, completed: int, stats: str, description: str = "[green]✓ Complete") -> None:
         """Show the final counts and mark the bar complete."""
         self.progress.update(self._task, completed=completed, description=description)
         self._stats_text.text_format = stats
         self._detail_text.text_format = ""
+        self._live.refresh()
 
 
 def final_tally_line(

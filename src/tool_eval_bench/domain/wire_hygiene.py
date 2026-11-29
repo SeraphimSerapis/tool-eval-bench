@@ -301,18 +301,36 @@ def _detect_raw_json_call(text: str, advertised_names: set[str]) -> str | None:
 def strip_closed_think_blocks(text: str) -> str:
     """Remove closed <think>...</think> blocks in one linear pass."""
     lower = text.lower()
-    open_idx = lower.find("<think>")
-    if open_idx == -1:
+    if "</think>" not in lower:
         return text
     out: list[str] = []
     cursor = 0
-    while open_idx != -1:
-        close_idx = lower.find("</think>", open_idx + 7)
+    search_from = 0
+    text_len = len(text)
+    while search_from < text_len:
+        open_idx = lower.find("<think", search_from)
+        if open_idx == -1:
+            break
+        after = open_idx + 6
+        if after >= text_len:
+            break
+        next_ch = text[after]
+        if next_ch == ">":
+            tag_end = after + 1
+        elif next_ch.isspace():
+            gt = text.find(">", after + 1)
+            if gt == -1:
+                break
+            tag_end = gt + 1
+        else:
+            search_from = after
+            continue
+        close_idx = lower.find("</think>", tag_end)
         if close_idx == -1:
             break
         out.append(text[cursor:open_idx])
         cursor = close_idx + 8
-        open_idx = lower.find("<think>", cursor)
+        search_from = cursor
     if cursor == 0:
         return text
     out.append(text[cursor:])
