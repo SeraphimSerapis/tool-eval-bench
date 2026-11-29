@@ -1515,10 +1515,10 @@ async def test_delete_and_resume_mutual_exclusion_on_in_flight_requests(
         "tool_eval_bench.application.run_deletion", fromlist=["delete_runs"]
     ).delete_runs
 
-    def _gated_delete(run_ids: list[str]) -> Any:
+    def _gated_delete(run_ids: list[str], **kwargs: Any) -> Any:
         del_entered.set()
         del_release.wait(timeout=5.0)
-        return orig_delete(run_ids)
+        return orig_delete(run_ids, **kwargs)
 
     monkeypatch.setattr("tool_eval_bench.web.app.delete_runs", _gated_delete)
 

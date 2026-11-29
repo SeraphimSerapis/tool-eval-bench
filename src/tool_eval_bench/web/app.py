@@ -8,6 +8,7 @@ import csv
 import io
 import json
 from collections.abc import AsyncIterator, Iterable, Mapping
+from functools import partial
 from importlib.resources import files
 from typing import Any
 
@@ -25,7 +26,7 @@ from tool_eval_bench.application.leaderboard import (
     extract_leaderboard_rows,
     shorten_model_name,
 )
-from tool_eval_bench.application.run_deletion import delete_runs
+from tool_eval_bench.application.run_deletion import ActiveRunDeletionError, delete_runs
 from tool_eval_bench.application.run_queries import (
     get_run,
     recent_runs,
@@ -644,7 +645,15 @@ def build_starlette_app(
                 409,
             )
         try:
-            result = await run_in_threadpool(delete_runs, run_ids)
+            try:
+                result = await run_in_threadpool(
+                    partial(delete_runs, run_ids, allow_running=False, output_dir=output_dir)
+                )
+            except ActiveRunDeletionError as exc:
+                return _error(
+                    f"Cannot delete run(s) still marked running: {', '.join(exc.run_ids)}",
+                    409,
+                )
             hub.forget(*result.deleted, *result.missing)
         finally:
             hub.release_delete(run_ids)

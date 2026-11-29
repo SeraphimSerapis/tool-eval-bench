@@ -21,6 +21,7 @@ from tool_eval_bench.domain.plugin import (
     final_answer_text,
     raise_for_transport_error,
 )
+from tool_eval_bench.domain.redaction import redact_urls
 from tool_eval_bench.plugins.needle.haystack import (
     NeedleCase,
     build_needle_messages,
@@ -99,7 +100,6 @@ class NeedlePlugin(BenchmarkPlugin):
         total_tokens = 0
         progress_counter = 0
         progress_lock = asyncio.Lock()
-        progress_error: BaseException | None = None
         t_start = time.monotonic()
 
         extra: dict[str, Any] = {}
@@ -110,7 +110,6 @@ class NeedlePlugin(BenchmarkPlugin):
 
         async def eval_one(idx: int, case: NeedleCase) -> None:
             nonlocal retrieved, total_tokens, error_count, truncated_count, progress_counter
-            nonlocal progress_error
 
             # Vary the haystack per cell so two cells never share a prefix the
             # server could serve from cache instead of actually reading.
@@ -189,25 +188,24 @@ class NeedlePlugin(BenchmarkPlugin):
                 "model_response": content[:500],
             }
 
+            results[idx] = result_dict
             if on_progress:
                 async with progress_lock:
                     progress_counter += 1
                     try:
                         await on_progress(progress_counter, total, result_dict)
-                    except BaseException as exc:
-                        if progress_error is None:
-                            progress_error = exc
-                        raise
-
-            results[idx] = result_dict
+                    except Exception as exc:
+                        logger.warning(
+                            "%s progress callback failed: %s",
+                            self.name,
+                            redact_urls(str(exc)),
+                        )
 
         tasks = [eval_one(i, case) for i, case in enumerate(cases)]
         gather_results = await asyncio.gather(*tasks, return_exceptions=True)
         for outcome in gather_results:
             if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
                 raise outcome
-        if progress_error is not None:
-            raise progress_error
         for i, exc in enumerate(gather_results):
             if isinstance(exc, BaseException):
                 logger.error("Needle cell %s crashed: %s", cases[i].cell_id, exc)

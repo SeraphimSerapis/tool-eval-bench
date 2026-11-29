@@ -129,7 +129,6 @@ class ToolscalePlugin(BenchmarkPlugin):
         total_tokens = 0
         progress_counter = 0
         progress_lock = asyncio.Lock()
-        progress_error: BaseException | None = None
         t_start = time.monotonic()
 
         def row(item: ToolscaleItem, outcome: str, picked: str | None, **extra_fields: Any) -> dict:
@@ -154,7 +153,7 @@ class ToolscalePlugin(BenchmarkPlugin):
             }
 
         async def eval_one(idx: int, item: ToolscaleItem) -> None:
-            nonlocal total_tokens, progress_counter, progress_error
+            nonlocal total_tokens, progress_counter
             prompt_tokens: int | None = None
             arguments: str | None = None
             reply: str | None = None
@@ -203,17 +202,18 @@ class ToolscalePlugin(BenchmarkPlugin):
                 reply=reply,
                 error=error,
             )
+            results[idx] = item_row
             if on_progress:
                 async with progress_lock:
                     progress_counter += 1
                     try:
                         await on_progress(progress_counter, total, item_row)
-                    except BaseException as exc:
-                        if progress_error is None:
-                            progress_error = exc
-                        raise
-
-            results[idx] = item_row
+                    except Exception as exc:
+                        logger.warning(
+                            "%s progress callback failed: %s",
+                            self.name,
+                            redact_urls(str(exc)),
+                        )
 
         gathered = await asyncio.gather(
             *(eval_one(i, item) for i, item in enumerate(items)), return_exceptions=True
@@ -221,8 +221,6 @@ class ToolscalePlugin(BenchmarkPlugin):
         for outcome in gathered:
             if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
                 raise outcome
-        if progress_error is not None:
-            raise progress_error
         for i, exc in enumerate(gathered):
             if isinstance(exc, BaseException):
                 logger.error("Toolscale item %s crashed: %s", _log_id(items[i], catalog), exc)

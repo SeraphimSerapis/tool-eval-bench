@@ -440,6 +440,36 @@ class TestNeedlePlugin:
         assert "**Truncated**: 1." in report
         assert "*(truncated)*" in report
 
+    async def test_gemini_no_content_max_tokens_sentinel_triggers_retry_and_truncation(
+        self,
+    ) -> None:
+        case = _case(context_tokens=1024, depth_percent=0.5, answer="K7QM-2XPD-9WLR")
+        seen_budgets: list[int] = []
+
+        class _GeminiTruncatedAdapter:
+            async def chat_completion(self, **kwargs: Any) -> _StubResponse:
+                seen_budgets.append(kwargs["max_tokens"])
+                resp = _StubResponse("[no content: MAX_TOKENS]")
+                resp.reasoning = "Thinking through context..."
+                resp.finish_reason = "length"
+                resp.prompt_tokens = 1200
+                resp.completion_tokens = kwargs["max_tokens"]
+                return resp
+
+        result = await NeedlePlugin().run(
+            _GeminiTruncatedAdapter(),
+            model="gemini-2.5-flash",
+            base_url="http://x",
+            cases=[case],
+            context_size=8192,
+        )
+        assert seen_budgets == [256, 2048]
+        assert result.score == 0.0
+        assert result.details["truncated"] == 1
+        assert result.details["cells"] == [
+            {"context_tokens": 1024, "depth_percent": 0.5, "found": False, "truncated": True}
+        ]
+
     async def test_cell_crash_in_gather_is_accounted_as_error(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

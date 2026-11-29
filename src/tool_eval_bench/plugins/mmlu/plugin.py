@@ -27,6 +27,7 @@ from tool_eval_bench.domain.plugin import (
     final_answer_text,
     raise_for_transport_error,
 )
+from tool_eval_bench.domain.redaction import redact_urls
 from tool_eval_bench.plugins.hf_utils import items_sha256
 from tool_eval_bench.plugins.mmlu.dataset import (
     CATEGORIES,
@@ -294,25 +295,24 @@ class MMLUPlugin(BenchmarkPlugin):
                     "model_response": content[:1000],
                 }
 
+            results[idx] = result_dict
             if on_progress:
                 async with progress_lock:
                     progress_counter += 1
                     try:
                         await on_progress(progress_counter, total, result_dict)
-                    except BaseException as exc:
-                        if progress_error is None:
-                            progress_error = exc
-                        raise
-
-            results[idx] = result_dict
+                    except Exception as exc:
+                        logger.warning(
+                            "%s progress callback failed: %s",
+                            self.name,
+                            redact_urls(str(exc)),
+                        )
 
         tasks = [eval_one(i, item) for i, item in enumerate(all_items)]
         gather_results = await asyncio.gather(*tasks, return_exceptions=True)
         for outcome in gather_results:
             if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
                 raise outcome
-        if progress_error is not None:
-            raise progress_error
         for i, exc in enumerate(gather_results):
             if isinstance(exc, BaseException):
                 logger.error("MMLU question %d crashed: %s", i, exc)

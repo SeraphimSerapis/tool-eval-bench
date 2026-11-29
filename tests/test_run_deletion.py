@@ -338,6 +338,21 @@ class TestWebEndpoint:
             assert repo.get(PARTIAL) is not None
 
     @pytest.mark.asyncio
+    async def test_refuses_cross_process_running_row_without_deleting_sibling(
+        self, workdir: Path
+    ) -> None:
+        _store(PARTIAL, status="running")
+        _store(KEEP, status="completed")
+        app = create_app(token=TEST_TOKEN)
+        async with web_client(app) as client:
+            resp = await client.post("/api/runs/delete", json={"run_ids": [KEEP, PARTIAL]})
+        assert resp.status_code == 409
+        assert PARTIAL in resp.json()["error"]
+        with RunRepository() as repo:
+            assert repo.get(PARTIAL) is not None
+            assert repo.get(KEEP) is not None
+
+    @pytest.mark.asyncio
     async def test_cross_site_and_non_json_requests_delete_nothing(self, workdir: Path) -> None:
         _store(KEEP)
         app = create_app(token=TEST_TOKEN)
