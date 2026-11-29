@@ -640,6 +640,157 @@ class TestRunLoop:
         assert any("CONFIDENT MISTAKE" in _frame_text(f) for f in _CapturingLive.frames)
 
 
+class TestDecisionLiveRegressions:
+    def test_parse_server_load_labels_and_non_finite_guard(self) -> None:
+        text = (
+            'llamacpp:requests_processing{slot="0"} 3\n'
+            'llamacpp:requests_deferred{slot="0"} 1\n'
+            'llamacpp:n_busy_slots_per_decode{slot="0"} 2\n'
+            'llamacpp:prompt_tokens_total{slot="0"} NaN\n'
+            'llamacpp:prompt_tokens_total{slot="0"} inf\n'
+            'llamacpp:n_decode_total{slot="0"} 120\n'
+        )
+        load = live.parse_server_load(text)
+        assert load is not None
+        assert load.processing == 3
+        assert load.deferred == 1
+        assert load.busy_slots == 2
+        assert load.prompt_tokens == 0
+        assert load.decodes == 120
+
+    @pytest.mark.asyncio
+    async def test_wait_detaches_reader_on_stdin_eof(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        try:
+            import termios
+            import tty
+        except ImportError:
+            pytest.skip("termios required")
+
+        monkeypatch.setattr(display.sys.stdin, "isatty", lambda: True)
+        monkeypatch.setattr(display.sys.stdin, "fileno", lambda: 0)
+        monkeypatch.setattr(display.sys.stdin, "read", lambda n=1: "")
+        monkeypatch.setattr(termios, "tcgetattr", lambda fd: [])
+        monkeypatch.setattr(termios, "tcsetattr", lambda fd, when, old: None)
+        monkeypatch.setattr(tty, "setcbreak", lambda fd: None)
+
+        loop = asyncio.get_running_loop()
+        removed_fds: list[int] = []
+        callbacks: list[Any] = []
+        monkeypatch.setattr(loop, "add_reader", lambda fd, fn, *a: (callbacks.append(fn), fn(*a)))
+        monkeypatch.setattr(loop, "remove_reader", lambda fd: removed_fds.append(fd) or True)
+
+        stop = asyncio.Event()
+        assert await display._wait(stop, 0.01) is False
+        assert removed_fds == [0]
+
+    @pytest.mark.asyncio
+    async def test_stop_during_probe_and_scrape_awaits_cleanup_before_aclose(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from io import StringIO
+
+        from rich.console import Console
+
+        from tests.test_decision_typed import FakeTypedBackend, load_cases
+
+        events: list[str] = []
+        scrape_started = asyncio.Event()
+        handlers: dict[signal.Signals, Any] = {}
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(
+            loop, "add_signal_handler", lambda sig, fn, *a: handlers.__setitem__(sig, fn)
+        )
+        monkeypatch.setattr(loop, "remove_signal_handler", lambda sig: True)
+        monkeypatch.setattr(display, "Console", lambda *a, **k: Console(file=StringIO(), width=140))
+        monkeypatch.setattr(display, "Live", _CapturingLive)
+
+        class _TrackedBackend(FakeTypedBackend):
+            async def aclose(self) -> None:
+                events.append("aclose")
+
+        async def slow_scrape(*args: Any, **kwargs: Any) -> None:
+            scrape_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                events.append("scrape_cancelled")
+                raise
+
+        monkeypatch.setattr(display, "scrape_server_load", slow_scrape)
+        monkeypatch.setattr(
+            display, "build_decision_adapter", lambda **_kw: _TrackedBackend(load_cases())
+        )
+
+        task = asyncio.create_task(
+            display.run_decision_live("http://h:1", model="laya", interval=1.0)
+        )
+        await asyncio.wait_for(scrape_started.wait(), timeout=2.0)
+        handlers[signal.SIGINT]()
+        await asyncio.wait_for(task, timeout=2.0)
+        assert events == ["scrape_cancelled", "aclose"]
+
+    @pytest.mark.asyncio
+    async def test_preloop_failure_counts_toward_unreachable_and_ctrl_r_clears_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1 pre-loop failure + 2 loop failures == 3 (reaches _UNREACHABLE_AFTER immediately).
+        from io import StringIO
+
+        from rich.console import Console
+
+        from tests.test_decision_typed import FakeTypedBackend, load_cases
+
+        class _FlakyBackend(FakeTypedBackend):
+            def __init__(self) -> None:
+                super().__init__(load_cases())
+
+            async def decide(self, **kwargs: Any) -> Any:
+                if self.calls < 3:
+                    self.calls += 1
+                    raise TimeoutError("down")
+                self.calls += 1
+                return await super().decide(**kwargs)
+
+        handlers: dict[signal.Signals, Any] = {}
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(
+            loop, "add_signal_handler", lambda sig, fn, *a: handlers.__setitem__(sig, fn)
+        )
+        monkeypatch.setattr(loop, "remove_signal_handler", lambda sig: True)
+        monkeypatch.setattr(display, "Console", lambda *a, **k: Console(file=StringIO(), width=140))
+        monkeypatch.setattr(display, "Live", _CapturingLive)
+        monkeypatch.setattr(display, "build_decision_adapter", lambda **_kw: _FlakyBackend())
+
+        waits = 0
+
+        async def fake_wait(stop: asyncio.Event, timeout: float) -> bool:
+            nonlocal waits
+            waits += 1
+            if waits == 2:
+                return True  # Ctrl+R after reaching 3 failures (1 pre-loop + 2 loop)
+            if waits >= 3:
+                handlers[signal.SIGINT]()
+            return False
+
+        async def no_load(*args: Any, **kwargs: Any) -> None:
+            return None
+
+        monkeypatch.setattr(display, "_wait", fake_wait)
+        monkeypatch.setattr(display, "scrape_server_load", no_load)
+        await asyncio.wait_for(
+            display.run_decision_live("http://h:1", model="laya", interval=0.0), timeout=2.0
+        )
+
+        # Frame index 2 (1 pre-loop failure + 2 loop failures == 3) already shows unreachable.
+        assert "model unreachable" in _frame_text(_CapturingLive.frames[2])
+        # Frame immediately triggered on Ctrl+R resets unreachable and shows reset flash.
+        reset_frames = [
+            _frame_text(f) for f in _CapturingLive.frames if "session reset" in _frame_text(f)
+        ]
+        assert reset_frames
+        assert "model unreachable" not in reset_frames[0]
+
+
 def _frame_text(frame: Any) -> str:
     buffer = StringIO()
     Console(file=buffer, width=120).print(frame)

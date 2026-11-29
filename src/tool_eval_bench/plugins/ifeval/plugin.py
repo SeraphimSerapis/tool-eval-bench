@@ -103,6 +103,7 @@ class IFEvalPlugin(BenchmarkPlugin):
         total_tokens = 0
         progress_counter = 0
         progress_lock = asyncio.Lock()
+        progress_error: BaseException | None = None
         t_start = time.monotonic()
 
         extra: dict[str, Any] = {}
@@ -113,7 +114,7 @@ class IFEvalPlugin(BenchmarkPlugin):
 
         async def eval_one(idx: int, item: IFEvalItem) -> None:
             nonlocal prompts_passed, instructions_passed, instructions_total
-            nonlocal total_tokens, error_count, progress_counter, truncated_count
+            nonlocal total_tokens, error_count, progress_counter, truncated_count, progress_error
 
             messages: list[ChatMessage] = [
                 {"role": "user", "content": item.prompt},
@@ -158,7 +159,7 @@ class IFEvalPlugin(BenchmarkPlugin):
                 # The budget ran out mid-reasoning: no response to check, so
                 # every instruction counts as failed.
                 truncated_count += 1
-                results[idx] = {
+                result_dict: dict[str, Any] = {
                     "key": item.key,
                     "prompt": item.prompt[:200],
                     "prompt_pass": False,
@@ -185,7 +186,7 @@ class IFEvalPlugin(BenchmarkPlugin):
                 instructions_passed += result.instructions_passed
                 instructions_total += result.instructions_total
 
-                results[idx] = {
+                result_dict = {
                     "key": item.key,
                     "prompt": item.prompt[:200],
                     "prompt_pass": result.prompt_pass,
@@ -205,13 +206,22 @@ class IFEvalPlugin(BenchmarkPlugin):
             if on_progress:
                 async with progress_lock:
                     progress_counter += 1
-                    await on_progress(progress_counter, total, results[idx])
+                    try:
+                        await on_progress(progress_counter, total, result_dict)
+                    except BaseException as exc:
+                        if progress_error is None:
+                            progress_error = exc
+                        raise
+
+            results[idx] = result_dict
 
         tasks = [eval_one(i, item) for i, item in enumerate(all_items)]
         gather_results = await asyncio.gather(*tasks, return_exceptions=True)
         for outcome in gather_results:
             if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
                 raise outcome
+        if progress_error is not None:
+            raise progress_error
         for i, exc in enumerate(gather_results):
             if isinstance(exc, BaseException):
                 logger.error("IFEval prompt %d crashed: %s", i, exc)

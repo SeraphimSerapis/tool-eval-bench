@@ -8,6 +8,7 @@ calls its items, and whether a partial download can be resumed.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -52,7 +53,18 @@ def load_dataset_with_progress(
     safe_cache_note = escape(cache_note)
     if cache_path.exists():
         console.print(f"  [dim]Loading {safe_name} from cache…[/]", end=" ")
-        items = load()
+        try:
+            items = load()
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            if isinstance(console, HeadlessConsole):
+                emit_run_failed(f"Failed to load {name} dataset cache: {exc}")
+                return None
+            console.print(
+                f"\n  [bold red]✗[/] Failed to load cached {safe_name} dataset: "
+                f"{escape(str(exc))}\n"
+                f"  [dim]Remove or repair {safe_cache_note} and retry.[/]"
+            )
+            return None
         console.print(f"[bold green]✓[/] [dim]{len(items)} {safe_noun}[/]")
         return items
 

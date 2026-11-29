@@ -507,3 +507,149 @@ async def test_the_header_endpoint_honours_redact_url(monitor, redact: bool) -> 
     assert shown == {not redact}
     if redact:
         assert all("http://***:8000/metrics" in _render(frame) for frame in frames)
+
+
+@pytest.mark.asyncio
+async def test_poll1_without_spec_preserves_poll2_session_delta_and_restart_offsets(
+    monitor,
+) -> None:
+    # R4.6: Poll 1 has no spec decode metrics -> baseline_snap still anchors at 0.
+    empty_snap = MetricsSnapshot(timestamp=1000.0)
+    pre_restart_1 = _vllm(1001.0, accepted=40, drafted=80, gen_tps=50.0)
+    pre_restart_2 = _vllm(1002.0, accepted=100, drafted=200, gen_tps=60.0)
+    # R4.5: Server restarts (counters drop below prev_snap) -> session totals keep 100/200 + 20/40.
+    post_restart = _vllm(1003.0, accepted=20, drafted=40, gen_tps=0.0)
+
+    frames, output = await monitor([empty_snap, pre_restart_1, pre_restart_2, post_restart])
+    assert "Session tokens:  120 accepted  / 240 drafted" in output
+    # R4.9: Sticky gauge was cleared on restart so 0.0 gen_tps after restart does not hold 60.0.
+    final_frame_text = _render(frames[-1])
+    assert "120" in final_frame_text and "240" in final_frame_text
+    assert "60.0 tok/s" not in final_frame_text
+
+
+@pytest.mark.asyncio
+async def test_outage_longer_than_rolling_window_preserves_prior_rolling_history(monitor) -> None:
+    # R4.7: Failed poll + gap > _ROLLING_WINDOW_S resets prev_snap so rolling window stays intact.
+    s1 = _vllm(1000.0, accepted=0, drafted=0, gen_tps=10.0)
+    s2 = _vllm(1002.0, accepted=40, drafted=50, gen_tps=20.0)
+    # Failed poll followed by > 30s recovery -> should not erase prior rolling delta.
+    s3 = _vllm(1050.0, accepted=80, drafted=100, gen_tps=30.0)
+    frames, _ = await monitor([s1, s2, None, s3])
+    # Frame right after s3 recovery (before next delta) still retains s2 rolling AR (80.0%).
+    assert "80.0%" in _render(frames[-1])
+
+
+@pytest.mark.asyncio
+async def test_flare_per_position_rates_kept_when_sess_drafts_zero(monitor) -> None:
+    # R4.8: Flare reports per_position_drafted_counters without incrementing num_drafts.
+    f0 = MetricsSnapshot(
+        timestamp=1000.0,
+        flare_spec_metrics_present=True,
+        spec_backend="flare",
+        accepted_tokens=0.0,
+        draft_tokens=0.0,
+        num_drafts=0.0,
+        per_position_counters={0: 0.0},
+        per_position_drafted_counters={0: 0.0},
+    )
+    f1 = MetricsSnapshot(
+        timestamp=1001.0,
+        flare_spec_metrics_present=True,
+        spec_backend="flare",
+        accepted_tokens=90.0,
+        draft_tokens=100.0,
+        num_drafts=0.0,
+        per_position_counters={0: 90.0},
+        per_position_drafted_counters={0: 100.0},
+        per_position_rates={0: 0.9},
+    )
+    frames, _ = await monitor([f0, f1])
+    assert "90%" in _render(frames[-1]) or "0.9" in _render(frames[-1])
+
+
+@requires_termios
+@pytest.mark.asyncio
+async def test_ctrl_r_resets_failed_polls_and_renders_before_scraping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # R4.10: Ctrl+R clears failed_polls & updates Live immediately BEFORE next scrape.
+    import sys
+    import termios
+    import tty
+
+    monkeypatch.setattr(sys, "stdin", _FakeStdin())
+    monkeypatch.setattr(termios, "tcgetattr", lambda fd: [])
+    monkeypatch.setattr(termios, "tcsetattr", lambda fd, when, old: None)
+    monkeypatch.setattr(tty, "setcbreak", lambda fd: None)
+
+    handlers: dict[signal.Signals, Callable[[], None]] = {}
+    frames: list[Any] = []
+
+    class _RecordingLive:
+        def __init__(self, renderable: Any, *args: Any, **kwargs: Any) -> None:
+            frames.append(("init", renderable))
+
+        def __enter__(self) -> _RecordingLive:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def update(self, renderable: Any) -> None:
+            frames.append(("update", renderable))
+
+    monkeypatch.setattr(display, "Console", lambda *a, **k: Console(file=StringIO(), width=120))
+    monkeypatch.setattr(display, "Live", _RecordingLive)
+
+    async def no_probe(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(display, "probe_server_spec_info", no_probe)
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(
+        loop, "add_signal_handler", lambda sig, fn, *a: handlers.__setitem__(sig, lambda: fn(*a))
+    )
+    monkeypatch.setattr(loop, "remove_signal_handler", lambda sig: True)
+
+    waits = 0
+    scrapes = 0
+    seen_reset_frame_before_poll4 = False
+    saw_failed_before_reset = False
+
+    async def scrape(*args: Any, **kwargs: Any) -> MetricsSnapshot | None:
+        nonlocal scrapes, seen_reset_frame_before_poll4, saw_failed_before_reset
+        scrapes += 1
+        if scrapes == 1:
+            return _vllm(1000.0, accepted=10, drafted=20, gen_tps=40.0)
+        if scrapes == 2:
+            return _vllm(1001.0, accepted=30, drafted=60, gen_tps=50.0)
+        if scrapes == 4:
+            # Frame right before reset (index -2) showed failed poll; frame from
+            # Ctrl+R update (index -1) cleared failed_polls and reset poll count to 0.
+            prev_rendered = _render(frames[-2][1])
+            reset_rendered = _render(frames[-1][1])
+            saw_failed_before_reset = "1 failed polls" in prev_rendered
+            seen_reset_frame_before_poll4 = (
+                "failed polls" not in reset_rendered and "📡 0" in reset_rendered
+            )
+            handlers[signal.SIGINT]()
+            return None
+        return None  # failed poll on scrape 3 so failed_polls == 1 before Ctrl+R
+
+    def add_reader(fd: int, fn: Any, *args: Any) -> None:
+        nonlocal waits
+        waits += 1
+        if waits == 3:
+            fn(*args)
+
+    monkeypatch.setattr(loop, "add_reader", add_reader)
+    monkeypatch.setattr(loop, "remove_reader", lambda fd: True)
+
+    monkeypatch.setattr(display, "scrape_snapshot", scrape)
+    await asyncio.wait_for(
+        display.run_spec_live("http://127.0.0.1:8000/v1", poll_interval=0.001),
+        timeout=5.0,
+    )
+    assert saw_failed_before_reset is True
+    assert seen_reset_frame_before_poll4 is True

@@ -275,7 +275,7 @@ def test_a_run_stopped_midway_stores_the_finished_cells_as_failed(
     assert code == 1
     [listed] = run_queries.recent_runs()
     assert listed["status"] == "failed"
-    assert listed["scores"]["samples"] == 1 and listed["scores"]["failed"] == 0
+    assert listed["scores"]["samples"] == 1 and listed["scores"]["failed"] == 5
     [report] = (tmp_path / "runs").rglob("*.md")
     assert "The run stopped before every cell ran." in report.read_text(encoding="utf-8")
 

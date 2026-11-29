@@ -2206,3 +2206,27 @@ class TestScrapeAndProbeGaps:
         snap = _parse_snapshot(body)
         assert snap.gpu_cache_usage == pytest.approx(0.25)
         assert snap.kv_cache_usage is None
+
+    def test_selects_rank_zero_non_sum_gauge_and_clears_gen_is_gauge_on_restart(self):
+        # Non-rank-0 comes first in scrape text, rank-0 must still win.
+        text = (
+            'vllm:avg_generation_throughput_toks_per_s{engine="1"} 999.0\n'
+            'vllm:avg_generation_throughput_toks_per_s{engine="0"} 42.5\n'
+            'vllm:kv_cache_usage_perc{engine="1"} 0.90\n'
+            'vllm:kv_cache_usage_perc{engine="0"} 0.25\n'
+        )
+        snap = _parse_snapshot(text)
+        assert snap.generation_tps == pytest.approx(42.5)
+        assert snap.kv_cache_usage == pytest.approx(0.25)
+
+        # After a server restart (generation_tokens_total drops from 500 -> 0),
+        # gen_tps == 0 must NOT stay marked as a gauge (R4.9).
+        before = MetricsSnapshot(
+            timestamp=100.0, generation_tokens_total=500.0, generation_tps=80.0
+        )
+        restarted = MetricsSnapshot(
+            timestamp=101.0, generation_tokens_total=0.0, generation_tps=0.0
+        )
+        delta = compute_delta(before, restarted)
+        assert delta.generation_tps == 0.0
+        assert delta.generation_tps_is_gauge is False

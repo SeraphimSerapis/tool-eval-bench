@@ -14,7 +14,8 @@ import logging
 import signal
 import sys
 import time
-from typing import Any
+from collections.abc import Awaitable
+from typing import Any, TypeVar
 
 import httpx
 from rich.console import Console, Group, RenderableType
@@ -324,19 +325,66 @@ async def _wait(stop: asyncio.Event, timeout: float) -> bool:
             tty.setcbreak(fd)
 
             def on_key() -> None:
-                if sys.stdin.read(1) == "\x12":  # Ctrl+R
+                nonlocal reader_added
+                try:
+                    ch = sys.stdin.read(1)
+                except (OSError, ValueError):
+                    ch = ""
+                if ch == "":
+                    if reader_added and fd is not None:
+                        reader_added = False
+                        with contextlib.suppress(OSError, ValueError):
+                            loop.remove_reader(fd)
+                    return
+                if ch == "\x12":  # Ctrl+R
                     reset.set()
 
             loop.add_reader(fd, on_key)
             reader_added = True
-        with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(stop.wait(), timeout=timeout)
+            stop_task = asyncio.create_task(stop.wait())
+            reset_task = asyncio.create_task(reset.wait())
+            try:
+                await asyncio.wait(
+                    {stop_task, reset_task},
+                    timeout=timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                stop_task.cancel()
+                reset_task.cancel()
+                await asyncio.gather(stop_task, reset_task, return_exceptions=True)
+        else:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop.wait(), timeout=timeout)
     finally:
         if reader_added and fd is not None:
-            loop.remove_reader(fd)
+            with contextlib.suppress(OSError, ValueError):
+                loop.remove_reader(fd)
         if fd is not None and old is not None and termios is not None:
-            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+            with contextlib.suppress(termios.error, OSError, ValueError):
+                termios.tcsetattr(fd, termios.TCSADRAIN, old)
     return reset.is_set()
+
+
+_T = TypeVar("_T")
+
+
+async def _await_or_stop(coro: Awaitable[_T], stop: asyncio.Event) -> tuple[bool, _T | None]:
+    """Run *coro* until completion or *stop*; always cancel and await cleanup."""
+    task: asyncio.Task[_T] = asyncio.ensure_future(coro)
+    stopper = asyncio.create_task(stop.wait())
+    try:
+        done, _ = await asyncio.wait({task, stopper}, return_when=asyncio.FIRST_COMPLETED)
+        if task in done and not stop.is_set():
+            return True, task.result()
+        task.cancel()
+        return False, None
+    except BaseException:
+        task.cancel()
+        raise
+    finally:
+        stopper.cancel()
+        await asyncio.gather(task, stopper, return_exceptions=True)
 
 
 async def run_decision_live(
@@ -366,6 +414,7 @@ async def run_decision_live(
 
     stats = LiveStats()
     trend = LoadTrend()
+    consecutive_failures = 0
     # A first probe outside the alternate screen surfaces an unsupported
     # endpoint as a normal error instead of an empty dashboard.
     try:
@@ -384,6 +433,7 @@ async def run_decision_live(
         raise
     except Exception as exc:
         logger.debug("First probe failed: %s", exc)
+        consecutive_failures += 1
         stats.record_error(f"{type(exc).__name__}: {exc}")
 
     # Handlers go in only after the first probe, so a Ctrl+C during it takes the
@@ -402,7 +452,6 @@ async def run_decision_live(
     tick = 0
     flash: str | None = None
     flash_left = 0
-    consecutive_failures = 0
 
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
@@ -413,6 +462,7 @@ async def run_decision_live(
                     model_name=model,
                     url=shown_url,
                     tick=tick,
+                    unreachable=consecutive_failures >= _UNREACHABLE_AFTER,
                     attribution=attribution,
                 ),
                 console=console,
@@ -421,32 +471,26 @@ async def run_decision_live(
             ) as live:
                 while not stop.is_set():
                     case = next(cases)
-                    probe = asyncio.create_task(
-                        probe_once(
-                            adapter,
-                            case,
-                            model=model,
-                            base_url=base_url,
-                            api_key=api_key,
-                            timeout_seconds=timeout_seconds,
-                        )
-                    )
-                    stopper = asyncio.create_task(stop.wait())
-                    done, _ = await asyncio.wait(
-                        {probe, stopper}, return_when=asyncio.FIRST_COMPLETED
-                    )
-                    stopper.cancel()
-                    if probe not in done:
-                        probe.cancel()
-                        break
                     try:
-                        outcome = probe.result()
+                        ok, outcome = await _await_or_stop(
+                            probe_once(
+                                adapter,
+                                case,
+                                model=model,
+                                base_url=base_url,
+                                api_key=api_key,
+                                timeout_seconds=timeout_seconds,
+                            ),
+                            stop,
+                        )
                     except DecisionUnsupportedError:
                         raise
                     except Exception as exc:
                         consecutive_failures += 1
                         stats.record_error(f"{type(exc).__name__}: {exc}")
                     else:
+                        if not ok or outcome is None:
+                            break
                         consecutive_failures = 0
                         stats.record(outcome)
                         mistakes = [d for d in outcome.decisions if d.confident_mistake]
@@ -458,7 +502,12 @@ async def run_decision_live(
                             )
                             flash_left = _FLASH_TICKS
 
-                    load = await scrape_server_load(client, scrape_url, scrape_headers)
+                    ok_load, load = await _await_or_stop(
+                        scrape_server_load(client, scrape_url, scrape_headers),
+                        stop,
+                    )
+                    if not ok_load:
+                        break
                     if load is not None:
                         trend.update(load)
 
@@ -483,7 +532,20 @@ async def run_decision_live(
                     if await _wait(stop, interval):
                         stats.reset()
                         trend = LoadTrend()
+                        consecutive_failures = 0
                         flash, flash_left = "↺ session reset", _FLASH_TICKS
+                        live.update(
+                            build_dashboard(
+                                stats,
+                                trend,
+                                model_name=model,
+                                url=shown_url,
+                                tick=tick,
+                                flash=flash,
+                                unreachable=False,
+                                attribution=attribution,
+                            )
+                        )
     finally:
         for sig in attached:
             loop.remove_signal_handler(sig)

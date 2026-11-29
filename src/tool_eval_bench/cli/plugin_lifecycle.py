@@ -69,6 +69,7 @@ def run_plugin_session(
         try:
             resolved_total = total() if callable(total) else total
             with PluginProgressDisplay(console, total=resolved_total) as display:
+                completed_ok = False
 
                 async def on_progress(
                     current: int, prog_total: int, item_info: dict[str, Any]
@@ -80,10 +81,15 @@ def run_plugin_session(
                     stats, detail = format_progress(display, current, item_info)
                     display.advance(current, prog_total, stats=stats, detail=detail)
 
-                result = await run_plugin(on_progress)
-                result_holder.append(result)
-                completed, final_stats = format_finish(result)
-                display.finish(completed=completed, stats=final_stats)
+                try:
+                    result = await run_plugin(on_progress)
+                    result_holder.append(result)
+                    completed, final_stats = format_finish(result)
+                    display.finish(completed=completed, stats=final_stats)
+                    completed_ok = True
+                finally:
+                    if not completed_ok:
+                        display._live.transient = True
         finally:
             if hasattr(adapter, "aclose"):
                 await adapter.aclose()

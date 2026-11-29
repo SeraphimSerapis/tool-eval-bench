@@ -172,9 +172,10 @@ class GSM8KPlugin(BenchmarkPlugin):
             ordered: list[dict[str, Any] | None] = [None] * total
             progress_counter = 0
             progress_lock = asyncio.Lock()
+            progress_error: BaseException | None = None
 
             async def _run_one(idx: int, item: GSM8KItem) -> None:
-                nonlocal progress_counter
+                nonlocal progress_counter, progress_error
                 async with sem:
                     result = await self._evaluate_one(
                         adapter,
@@ -187,17 +188,24 @@ class GSM8KPlugin(BenchmarkPlugin):
                         n_shots=n_shots,
                         extra_params=extra or None,
                     )
-                    ordered[idx] = result
                     if on_progress:
                         async with progress_lock:
                             progress_counter += 1
-                            await on_progress(progress_counter, total, result)
+                            try:
+                                await on_progress(progress_counter, total, result)
+                            except BaseException as exc:
+                                if progress_error is None:
+                                    progress_error = exc
+                                raise
+                    ordered[idx] = result
 
             tasks = [_run_one(idx, item) for idx, item in enumerate(items)]
             gather_results = await asyncio.gather(*tasks, return_exceptions=True)
             for outcome in gather_results:
                 if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
                     raise outcome
+            if progress_error is not None:
+                raise progress_error
             for i, exc in enumerate(gather_results):
                 if isinstance(exc, BaseException):
                     logger.error("GSM8K question %d crashed: %s", i, exc)

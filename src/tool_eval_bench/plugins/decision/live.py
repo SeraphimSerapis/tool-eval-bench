@@ -258,12 +258,15 @@ def parse_server_load(text: str, *, at: float | None = None) -> ServerLoad | Non
     """Parse a Prometheus scrape, or return None when it is not llama.cpp's."""
     values: dict[str, float] = {}
     for key, name in _LOAD_METRICS.items():
-        match = re.search(rf"^{re.escape(name)}[ \t]+(\S+)", text, re.MULTILINE)
-        if match:
+        pattern = rf"^{re.escape(name)}(?:\{{[^}}]*\}})?[ \t]+(\S+)"
+        for match in re.finditer(pattern, text, re.MULTILINE):
             try:
-                values[key] = float(match.group(1))
+                val = float(match.group(1))
             except ValueError:
                 continue
+            if math.isfinite(val):
+                values[key] = val
+                break
     if "decodes" not in values:
         return None
     return ServerLoad(

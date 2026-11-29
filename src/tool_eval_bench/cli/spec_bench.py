@@ -232,7 +232,9 @@ def run_spec_bench(
         run marks the whole run failed, as does a run that stopped early.
         """
         ok = [s for s in completed if not s.error]
-        failed_count = len(completed) - len(ok)
+        total_cells = len(depths) * len(prompt_types)
+        remaining = max(0, total_cells - len(completed)) if stopped_early else 0
+        failed_count = (len(completed) - len(ok)) + remaining
         run = ModeRun(
             run_type="spec-bench",
             config=_spec_bench_config(

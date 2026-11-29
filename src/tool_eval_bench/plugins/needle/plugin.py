@@ -99,6 +99,7 @@ class NeedlePlugin(BenchmarkPlugin):
         total_tokens = 0
         progress_counter = 0
         progress_lock = asyncio.Lock()
+        progress_error: BaseException | None = None
         t_start = time.monotonic()
 
         extra: dict[str, Any] = {}
@@ -109,6 +110,7 @@ class NeedlePlugin(BenchmarkPlugin):
 
         async def eval_one(idx: int, case: NeedleCase) -> None:
             nonlocal retrieved, total_tokens, error_count, truncated_count, progress_counter
+            nonlocal progress_error
 
             # Vary the haystack per cell so two cells never share a prefix the
             # server could serve from cache instead of actually reading.
@@ -175,7 +177,7 @@ class NeedlePlugin(BenchmarkPlugin):
             if found:
                 retrieved += 1
 
-            results[idx] = {
+            result_dict: dict[str, Any] = {
                 "cell_id": case.cell_id,
                 "context_tokens": case.context_tokens,
                 "depth_percent": case.depth_percent,
@@ -190,13 +192,22 @@ class NeedlePlugin(BenchmarkPlugin):
             if on_progress:
                 async with progress_lock:
                     progress_counter += 1
-                    await on_progress(progress_counter, total, results[idx])
+                    try:
+                        await on_progress(progress_counter, total, result_dict)
+                    except BaseException as exc:
+                        if progress_error is None:
+                            progress_error = exc
+                        raise
+
+            results[idx] = result_dict
 
         tasks = [eval_one(i, case) for i, case in enumerate(cases)]
         gather_results = await asyncio.gather(*tasks, return_exceptions=True)
         for outcome in gather_results:
             if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
                 raise outcome
+        if progress_error is not None:
+            raise progress_error
         for i, exc in enumerate(gather_results):
             if isinstance(exc, BaseException):
                 logger.error("Needle cell %s crashed: %s", cases[i].cell_id, exc)

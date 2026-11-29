@@ -1061,3 +1061,16 @@ def test_first_pass_interrupt_under_perf_still_exits_without_scenarios(
 
     assert exited.value.code == 1
     assert persisted == []
+
+
+def test_failed_cell_count_preserves_distinct_label_pp_when_pp_tokens_zero() -> None:
+    from tool_eval_bench.runner.perf_presets import failed_cell_count
+
+    samples = [
+        _sample(pp_tokens=0, requested_pp=512, error="failed"),
+        _sample(pp_tokens=0, requested_pp=1024, error="failed"),
+        # Prefix-caching rows share pp_tokens > 0 and collapse to one cell.
+        _sample(pp_tokens=2048, requested_pp=0, depth=4096, error="failed"),
+        _sample(pp_tokens=2048, requested_pp=2048, depth=4096, error="failed"),
+    ]
+    assert failed_cell_count(samples) == 3

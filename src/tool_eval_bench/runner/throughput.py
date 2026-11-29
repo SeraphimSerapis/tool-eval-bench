@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import secrets
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -79,6 +80,17 @@ class TokenizerConfig:
     # OpenAI-compatible servers reject unknown request fields with 400/422.
     # ``None`` means capability is unknown and the field is probed once.
     supports_return_token_ids: bool | None = None
+    strip_sampling_params: bool = False
+    _capability_probed: bool = field(default=False, init=False, repr=False, compare=False)
+    _capability_lock: asyncio.Lock | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def capability_lock(self) -> asyncio.Lock:
+        """Return the per-config lock serializing initial capability probing."""
+        if self._capability_lock is None:
+            self._capability_lock = asyncio.Lock()
+        return self._capability_lock
 
     def get_filler_pool(self, min_chars: int) -> str:
         """Return a cached filler text pool of at least min_chars length."""
@@ -131,22 +143,29 @@ async def _build_exact_prompt(
     """
     if not tok_cfg.has_tokenize_endpoint:
         return _build_filler_heuristic(target_tokens, tok_cfg)
+    if target_tokens <= 0:
+        return ""
 
     # Start with a rough estimate
     target_chars = int(target_tokens * tok_cfg.chars_per_token)
 
     # Get cached filler pool (at least 2× target to allow binary search)
-    pool = tok_cfg.get_filler_pool(target_chars * 2)
+    search_cap = max(target_chars * 2, 1)
+    pool = tok_cfg.get_filler_pool(search_cap)
 
-    # Binary search for the right character count
-    lo, hi = 0, len(pool)
+    # Binary search for the right character count, capped to 2x target so a
+    # previously grown pool from a deep context cell does not coarsen steps.
+    lo, hi = 1, min(len(pool), search_cap)
     best_text = pool[:target_chars]
 
     for _ in range(12):  # max 12 iterations for convergence
+        if lo > hi:
+            break
         mid = (lo + hi) // 2
         candidate = pool[:mid]
         count = await _tokenize_text(client, base_url, model, candidate, api_key)
         if count is None:
+            tok_cfg.has_tokenize_endpoint = False
             return _build_filler_heuristic(target_tokens, tok_cfg)
 
         if count == target_tokens:
@@ -211,19 +230,31 @@ async def calibrate(
 
     # Fallback: send a real request and read usage.prompt_tokens
     logger.info("/tokenize not available, falling back to probe request calibration")
-    payload = {
+    payload: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": probe_text}],
         cfg.output_token_field: 1,
-        "temperature": 0.0,
     }
+    if not cfg.strip_sampling_params:
+        payload["temperature"] = 0.0
     try:
         measurement = client
-        resp = await measurement.completion(payload)
-        retry_payload = max_tokens_retry_payload(payload, resp.status_code, resp.text)
-        if retry_payload is not None:
-            cfg.output_token_field = "max_completion_tokens"
-            resp = await measurement.completion(retry_payload)
+        for _ in range(3):
+            resp = await measurement.completion(payload)
+            if resp.status_code not in _REJECTION_STATUS_CODES:
+                break
+            if (
+                retry_payload := max_tokens_retry_payload(payload, resp.status_code, resp.text)
+            ) is not None:
+                cfg.output_token_field = "max_completion_tokens"
+                payload = retry_payload
+            elif (
+                retry_payload := sampling_retry_payload(payload, resp.status_code, resp.text)
+            ) is not None:
+                cfg.strip_sampling_params = True
+                payload = retry_payload
+            else:
+                break
         resp.raise_for_status()
         data = resp.json()
         usage = data.get("usage") if isinstance(data, dict) else None
@@ -520,9 +551,10 @@ async def warmup(
                 {"role": "user", "content": "Say hello."},
             ],
             "max_tokens": WARMUP_MAX_TOKENS,
-            "temperature": 0.0,
             **WARMUP_EXTRA_PARAMS,
         }
+        if not (tok_cfg is not None and tok_cfg.strip_sampling_params):
+            payload["temperature"] = 0.0
     else:
         completion_url, payload, completion_headers = request
 
@@ -551,6 +583,8 @@ async def warmup(
             elif (
                 retry_payload := sampling_retry_payload(payload, resp.status_code, resp.text)
             ) is not None:
+                if tok_cfg is not None:
+                    tok_cfg.strip_sampling_params = True
                 logger.debug("Warm-up rejected sampling parameters; retrying without them")
             else:
                 retry_payload = _without_optional_hints(payload)
@@ -624,6 +658,34 @@ async def _completion_lines(response: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 
+_TOKEN_IDS_REJECTION_MARKERS = (
+    "unknown field",
+    "unknown parameter",
+    "unknown name",
+    "unsupported parameter",
+    "unsupported field",
+    "unrecognized",
+    "extra inputs",
+    "extra_forbidden",
+    "additional properties",
+    "unexpected keyword",
+)
+
+
+def _is_return_token_ids_rejection(
+    status_code: int, response_text: str, *, allow_generic: bool
+) -> tuple[bool, bool]:
+    """Return ``(should_retry, explicit_mention)`` for a ``return_token_ids`` 4xx."""
+    if status_code not in _REJECTION_STATUS_CODES:
+        return False, False
+    text = response_text.lower()
+    if "return_token_ids" in text:
+        return True, True
+    if allow_generic and any(marker in text for marker in _TOKEN_IDS_REJECTION_MARKERS):
+        return True, False
+    return False, False
+
+
 async def _stream_one(
     client: MeasurementClient,
     base_url: str,
@@ -659,24 +721,6 @@ async def _stream_one(
     falls back to ``end_of_stream - first_usable_time``, ensuring a non-zero
     measurement even when the server flushes everything in one burst.
     """
-    include_token_ids = (
-        _include_token_ids
-        if _include_token_ids is not None
-        else tok_cfg is None or tok_cfg.supports_return_token_ids is not False
-    )
-    payload = {
-        "model": model,
-        "messages": messages,
-        (tok_cfg.output_token_field if tok_cfg else "max_tokens"): tg,
-        "temperature": temperature,
-        "stream": True,
-        "stream_options": {"include_usage": True},
-    }
-    if include_token_ids:
-        # Request token IDs for accurate MTP counting.  This is a vLLM/SGLang
-        # extension, so strict OpenAI-compatible servers may reject it.
-        payload["return_token_ids"] = True
-
     sample = ThroughputSample()
     t0 = time.perf_counter()
     first_usable_time: float | None = None
@@ -690,190 +734,259 @@ async def _stream_one(
     mtp_detected = False
 
     measurement = client
-    try:
-        async with measurement.stream_completion(payload) as response:
-            if response.status_code >= 400:
-                # Read the error body while the stream is open. Leaving the
-                # ``async with`` closes it, and the retry checks below need
-                # the body text.
-                await response.aread()
-            response.raise_for_status()
-            sample.server_header = response.headers.get("server")
+    probe_lock: asyncio.Lock | None = None
+    if tok_cfg is not None and (
+        not tok_cfg._capability_probed
+        or (_include_token_ids is None and tok_cfg.supports_return_token_ids is None)
+    ):
+        probe_lock = tok_cfg.capability_lock()
+        await probe_lock.acquire()
+        if tok_cfg._capability_probed and (
+            _include_token_ids is not None or tok_cfg.supports_return_token_ids is not None
+        ):
+            probe_lock.release()
+            probe_lock = None
 
-            pending_data: list[str] = []
-            async for raw_line in _completion_lines(response):
-                data_payload = _sse_payload(raw_line)
-                if data_payload is None:
-                    if raw_line == "" or raw_line.startswith(("event:", "id:", "retry:")):
-                        pending_data.clear()
-                    continue
-                data_str = data_payload.strip()
-                if data_str == "[DONE]":
-                    pending_data.clear()
-                    end_of_stream_time = time.perf_counter()
+    include_token_ids_override = _include_token_ids
+    stripped_token_ids = False
+    explicit_token_ids_rejection = False
+    try:
+        for _attempt in range(4):
+            include_token_ids = (
+                include_token_ids_override
+                if include_token_ids_override is not None
+                else tok_cfg is None or tok_cfg.supports_return_token_ids is not False
+            )
+            payload: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                (tok_cfg.output_token_field if tok_cfg else "max_tokens"): tg,
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            }
+            if not (tok_cfg is not None and tok_cfg.strip_sampling_params):
+                payload["temperature"] = temperature
+            if include_token_ids:
+                # Request token IDs for accurate MTP counting.  This is a vLLM/SGLang
+                # extension, so strict OpenAI-compatible servers may reject it.
+                payload["return_token_ids"] = True
+
+            t0 = time.perf_counter()
+            first_usable_time = None
+            first_content_time = None
+            last_content_time = t0
+            end_of_stream_time = t0
+            stream_token_count = 0
+            server_completion_tokens = 0
+            prompt_tokens = 0
+            token_timestamps = []
+            mtp_detected = False
+
+            try:
+                async with measurement.stream_completion(payload) as response:
+                    if response.status_code >= 400:
+                        # Read the error body while the stream is open. Leaving the
+                        # ``async with`` closes it, and the retry checks below need
+                        # the body text.
+                        await response.aread()
+                    response.raise_for_status()
+                    if tok_cfg is not None:
+                        tok_cfg._capability_probed = True
+                        if stripped_token_ids:
+                            tok_cfg.supports_return_token_ids = False
+                        elif include_token_ids and tok_cfg.supports_return_token_ids is None:
+                            tok_cfg.supports_return_token_ids = True
+                    if probe_lock is not None:
+                        probe_lock.release()
+                        probe_lock = None
+
+                    sample.server_header = response.headers.get("server")
+
+                    pending_data: list[str] = []
+                    async for raw_line in _completion_lines(response):
+                        data_payload = _sse_payload(raw_line)
+                        if data_payload is None:
+                            if raw_line == "" or raw_line.startswith(("event:", "id:", "retry:")):
+                                pending_data.clear()
+                            continue
+                        data_str = data_payload.strip()
+                        if data_str == "[DONE]":
+                            pending_data.clear()
+                            end_of_stream_time = time.perf_counter()
+                            break
+
+                        if not pending_data:
+                            try:
+                                chunk = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                if data_str.startswith("{"):
+                                    pending_data.append(data_payload)
+                                continue
+                        else:
+                            combined = "\n".join([*pending_data, data_payload])
+                            try:
+                                chunk = json.loads(combined)
+                                pending_data.clear()
+                            except json.JSONDecodeError:
+                                pending_data.append(data_payload)
+                                continue
+
+                        if not isinstance(chunk, dict):
+                            continue
+
+                        error = completion_stream_error(chunk)
+                        if error is not None:
+                            status, message = error
+                            return ThroughputSample(
+                                error=f"[server error {status}] {message}",
+                                total_ms=(time.perf_counter() - t0) * 1000,
+                            )
+
+                        # Check for usage in final chunk
+                        usage = chunk.get("usage")
+                        if isinstance(usage, dict):
+                            raw_pt = usage.get("prompt_tokens")
+                            if isinstance(raw_pt, int) and raw_pt >= 0:
+                                prompt_tokens = raw_pt
+                            raw_ct = usage.get("completion_tokens")
+                            if isinstance(raw_ct, int) and raw_ct > 0:
+                                server_completion_tokens = raw_ct
+
+                        # vLLM per-request spec decode metrics ride on the same
+                        # final chunk as usage, and only when include_usage is set.
+                        metrics = chunk.get("metrics")
+                        if isinstance(metrics, dict):
+                            spec_metrics = metrics.get("speculative_decoding")
+                            if isinstance(spec_metrics, dict):
+                                sample.spec_decode_metrics = spec_metrics
+                            # Splash puts its request-local counts in the same
+                            # metrics object, under its own key.
+                            splash_metrics = metrics.get("speculation")
+                            if isinstance(splash_metrics, dict):
+                                sample.splash_spec_metrics = splash_metrics
+
+                        # MLX carries speculative counters separately; CUDA puts
+                        # engine stats in tensorfold. Neither exposes spec-step counts.
+                        tensorfold = chunk.get("speculative", chunk.get("tensorfold"))
+                        if isinstance(tensorfold, dict):
+                            sample.tensorfold_spec_metrics = tensorfold
+
+                        # llama.cpp embeds speculative decoding stats in timings
+                        timings = chunk.get("timings")
+                        if timings and isinstance(timings, dict):
+                            sample.timings_present = True
+                            dn = timings.get("draft_n")
+                            dna = timings.get("draft_n_accepted")
+                            if dn is not None:
+                                sample.draft_n = int(dn)
+                            if dna is not None:
+                                sample.draft_n_accepted = int(dna)
+
+                        choices = chunk.get("choices")
+                        if (
+                            not isinstance(choices, list)
+                            or not choices
+                            or not isinstance(choices[0], dict)
+                        ):
+                            continue
+
+                        # Some OpenAI-compatible endpoints accept ``stream=true``
+                        # but return a normal JSON completion. Treat its ``message``
+                        # as one generated event instead of scoring zero tokens.
+                        raw_delta = choices[0].get("delta") or choices[0].get("message")
+                        delta = raw_delta if isinstance(raw_delta, dict) else {}
+                        content = delta.get("content")
+                        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                        tool_delta = delta.get("tool_calls")
+                        generated_text = content or reasoning
+                        if first_usable_time is None and (generated_text or tool_delta):
+                            first_usable_time = time.perf_counter()
+                        if generated_text:
+                            now = time.perf_counter()
+                            if first_content_time is None:
+                                first_content_time = now
+                            last_content_time = now
+
+                            # Count actual tokens in this chunk (MTP-aware)
+                            chunk_tokens = _count_chunk_tokens(choices, generated_text)
+                            stream_token_count += chunk_tokens
+
+                            if chunk_tokens > 1:
+                                mtp_detected = True
+
+                            # Build per-token timestamps.
+                            # Single-token chunks get the chunk arrival time directly.
+                            # Multi-token chunks (MTP) get interpolated timestamps
+                            # spread evenly across the time window since the last
+                            # recorded timestamp.
+                            if chunk_tokens == 1:
+                                token_timestamps.append(now)
+                            else:
+                                prev_ts = (
+                                    token_timestamps[-1]
+                                    if token_timestamps
+                                    else (first_content_time or t0)
+                                )
+                                time_window = now - prev_ts
+                                for i in range(chunk_tokens):
+                                    ts = prev_ts + (time_window * (i + 1) / chunk_tokens)
+                                    token_timestamps.append(ts)
+
+                    # If [DONE] was never received (unusual), use last timestamp
+                    if end_of_stream_time == t0:
+                        end_of_stream_time = time.perf_counter()
                     break
 
-                if not pending_data:
-                    try:
-                        chunk = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        if data_str.startswith("{"):
-                            pending_data.append(data_payload)
-                        continue
-                else:
-                    combined = "\n".join([*pending_data, data_payload])
-                    try:
-                        chunk = json.loads(combined)
-                        pending_data.clear()
-                    except json.JSONDecodeError:
-                        pending_data.append(data_payload)
-                        continue
-
-                if not isinstance(chunk, dict):
+            except Exception as exc:
+                # The measurement port deliberately does not expose a concrete HTTP
+                # exception type. Adapters may surface native errors that carry a
+                # response with the standard status/body facts below.
+                error_response: Any = getattr(exc, "response", None)
+                if error_response is None:
+                    elapsed = (time.perf_counter() - t0) * 1000
+                    return ThroughputSample(error=str(exc), total_ms=elapsed)
+                await error_response.aread()
+                retry_payload = max_tokens_retry_payload(
+                    payload, error_response.status_code, error_response.text
+                )
+                if retry_payload is not None:
+                    if tok_cfg is None:
+                        tok_cfg = TokenizerConfig()
+                    tok_cfg.output_token_field = "max_completion_tokens"
                     continue
-
-                error = completion_stream_error(chunk)
-                if error is not None:
-                    status, message = error
-                    return ThroughputSample(
-                        error=f"[server error {status}] {message}",
-                        total_ms=(time.perf_counter() - t0) * 1000,
-                    )
-
-                # Check for usage in final chunk
-                usage = chunk.get("usage")
-                if isinstance(usage, dict):
-                    raw_pt = usage.get("prompt_tokens")
-                    if isinstance(raw_pt, int) and raw_pt >= 0:
-                        prompt_tokens = raw_pt
-                    raw_ct = usage.get("completion_tokens")
-                    if isinstance(raw_ct, int) and raw_ct > 0:
-                        server_completion_tokens = raw_ct
-
-                # vLLM per-request spec decode metrics ride on the same
-                # final chunk as usage, and only when include_usage is set.
-                metrics = chunk.get("metrics")
-                if isinstance(metrics, dict):
-                    spec_metrics = metrics.get("speculative_decoding")
-                    if isinstance(spec_metrics, dict):
-                        sample.spec_decode_metrics = spec_metrics
-                    # Splash puts its request-local counts in the same
-                    # metrics object, under its own key.
-                    splash_metrics = metrics.get("speculation")
-                    if isinstance(splash_metrics, dict):
-                        sample.splash_spec_metrics = splash_metrics
-
-                # MLX carries speculative counters separately; CUDA puts
-                # engine stats in tensorfold. Neither exposes spec-step counts.
-                tensorfold = chunk.get("speculative", chunk.get("tensorfold"))
-                if isinstance(tensorfold, dict):
-                    sample.tensorfold_spec_metrics = tensorfold
-
-                # llama.cpp embeds speculative decoding stats in timings
-                timings = chunk.get("timings")
-                if timings and isinstance(timings, dict):
-                    sample.timings_present = True
-                    dn = timings.get("draft_n")
-                    dna = timings.get("draft_n_accepted")
-                    if dn is not None:
-                        sample.draft_n = int(dn)
-                    if dna is not None:
-                        sample.draft_n_accepted = int(dna)
-
-                choices = chunk.get("choices")
-                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-                    continue
-
-                # Some OpenAI-compatible endpoints accept ``stream=true``
-                # but return a normal JSON completion. Treat its ``message``
-                # as one generated event instead of scoring zero tokens.
-                raw_delta = choices[0].get("delta") or choices[0].get("message")
-                delta = raw_delta if isinstance(raw_delta, dict) else {}
-                content = delta.get("content")
-                reasoning = delta.get("reasoning_content") or delta.get("reasoning")
-                tool_delta = delta.get("tool_calls")
-                generated_text = content or reasoning
-                if first_usable_time is None and (generated_text or tool_delta):
-                    first_usable_time = time.perf_counter()
-                if generated_text:
-                    now = time.perf_counter()
-                    if first_content_time is None:
-                        first_content_time = now
-                    last_content_time = now
-
-                    # Count actual tokens in this chunk (MTP-aware)
-                    chunk_tokens = _count_chunk_tokens(choices, generated_text)
-                    stream_token_count += chunk_tokens
-
-                    if chunk_tokens > 1:
-                        mtp_detected = True
-
-                    # Build per-token timestamps.
-                    # Single-token chunks get the chunk arrival time directly.
-                    # Multi-token chunks (MTP) get interpolated timestamps
-                    # spread evenly across the time window since the last
-                    # recorded timestamp.
-                    if chunk_tokens == 1:
-                        token_timestamps.append(now)
+                sampling_retry = sampling_retry_payload(
+                    payload, error_response.status_code, error_response.text
+                )
+                if sampling_retry is not None:
+                    if tok_cfg is not None:
+                        tok_cfg.strip_sampling_params = True
                     else:
-                        prev_ts = (
-                            token_timestamps[-1] if token_timestamps else (first_content_time or t0)
-                        )
-                        time_window = now - prev_ts
-                        for i in range(chunk_tokens):
-                            ts = prev_ts + (time_window * (i + 1) / chunk_tokens)
-                            token_timestamps.append(ts)
-
-            # If [DONE] was never received (unusual), use last timestamp
-            if end_of_stream_time == t0:
-                end_of_stream_time = time.perf_counter()
-
-    except Exception as exc:
-        # The measurement port deliberately does not expose a concrete HTTP
-        # exception type. Adapters may surface native errors that carry a
-        # response with the standard status/body facts below.
-        error_response: Any = getattr(exc, "response", None)
-        if error_response is None:
-            elapsed = (time.perf_counter() - t0) * 1000
-            return ThroughputSample(error=str(exc), total_ms=elapsed)
-        await error_response.aread()
-        retry_payload = max_tokens_retry_payload(
-            payload, error_response.status_code, error_response.text
-        )
-        if retry_payload is not None:
-            retry_cfg = tok_cfg if tok_cfg is not None else TokenizerConfig()
-            retry_cfg.output_token_field = "max_completion_tokens"
-            return await _stream_one(
-                client,
-                base_url,
-                model,
-                messages,
-                tg,
-                api_key,
-                retry_cfg,
-                _include_token_ids=_include_token_ids,
-                temperature=temperature,
-            )
-        # ``return_token_ids`` is not part of the OpenAI API contract.  Probe
-        # it once, then remember the endpoint cannot accept it for this run.
-        # Retry the same request without the extension on strict 4xx responses,
-        # even when the server's error body does not name the rejected field.
-        if include_token_ids and error_response.status_code in _REJECTION_STATUS_CODES:
-            if tok_cfg is not None:
-                tok_cfg.supports_return_token_ids = False
-            return await _stream_one(
-                client,
-                base_url,
-                model,
-                messages,
-                tg,
-                api_key,
-                tok_cfg,
-                temperature=temperature,
-                _include_token_ids=False,
-            )
-        elapsed = (time.perf_counter() - t0) * 1000
-        return ThroughputSample(error=str(exc), total_ms=elapsed)
+                        tok_cfg = TokenizerConfig(strip_sampling_params=True)
+                    continue
+                allow_generic = tok_cfg is None or tok_cfg.supports_return_token_ids is None
+                should_retry_token_ids, explicit = (
+                    _is_return_token_ids_rejection(
+                        error_response.status_code,
+                        error_response.text,
+                        allow_generic=allow_generic,
+                    )
+                    if include_token_ids
+                    else (False, False)
+                )
+                if should_retry_token_ids:
+                    include_token_ids_override = False
+                    stripped_token_ids = True
+                    explicit_token_ids_rejection = explicit_token_ids_rejection or explicit
+                    if explicit and tok_cfg is not None:
+                        tok_cfg.supports_return_token_ids = False
+                    continue
+                if stripped_token_ids and tok_cfg is not None and explicit_token_ids_rejection:
+                    tok_cfg.supports_return_token_ids = False
+                elapsed = (time.perf_counter() - t0) * 1000
+                return ThroughputSample(error=str(exc), total_ms=elapsed)
+    finally:
+        if probe_lock is not None and probe_lock.locked():
+            probe_lock.release()
     total_ms = (time.perf_counter() - t0) * 1000
 
     # Log MTP detection once per run (via tok_cfg to avoid module-level state)
@@ -982,6 +1095,20 @@ async def _build_messages(
     return messages
 
 
+def _with_request_nonce(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return a copy of *messages* with a unique per-request prefix nonce.
+
+    Throughput sweeps repeat identical prompts across runs and concurrency
+    slots; prefixing a fresh token-0 nonce prevents server prefix-cache hits
+    from under-reporting ``ttft_ms`` and over-reporting ``pp_tps``.
+    """
+    nonce = secrets.token_hex(6)
+    copied = [dict(msg) for msg in messages]
+    if copied:
+        copied[0]["content"] = f"[ref:{nonce}] {copied[0].get('content', '')}"
+    return copied
+
+
 async def measure_single(
     client: MeasurementClient,
     base_url: str,
@@ -995,7 +1122,9 @@ async def measure_single(
 ) -> ThroughputSample:
     """Measure throughput for a single configuration point."""
     tok_cfg = tok_cfg or TokenizerConfig()
-    messages = await _build_messages(client, base_url, model, pp, depth, api_key, tok_cfg)
+    messages = _with_request_nonce(
+        await _build_messages(client, base_url, model, pp, depth, api_key, tok_cfg)
+    )
     sample = await _stream_one(client, base_url, model, messages, tg, api_key, tok_cfg)
     sample.depth = depth
     sample.concurrency = 1
@@ -1030,13 +1159,22 @@ async def measure_concurrent(
             tok_cfg=tok_cfg,
         )
 
-    # Build shared messages (exact token count)
-    messages = await _build_messages(client, base_url, model, pp, depth, api_key, tok_cfg)
+    # Build base messages (exact token count), then vary per-request prefix
+    # nonce so concurrent slots do not share a KV prefix cache.
+    base_messages = await _build_messages(client, base_url, model, pp, depth, api_key, tok_cfg)
 
     # Launch N requests in parallel
     t0 = time.perf_counter()
     tasks = [
-        _stream_one(client, base_url, model, messages, tg, api_key, tok_cfg)
+        _stream_one(
+            client,
+            base_url,
+            model,
+            _with_request_nonce(base_messages),
+            tg,
+            api_key,
+            tok_cfg,
+        )
         for _ in range(concurrency)
     ]
     raw_results = await asyncio.gather(*tasks, return_exceptions=True)

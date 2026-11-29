@@ -234,3 +234,55 @@ def test_ifeval_and_mmlu_load_dataset_uses_cache_or_download(
     monkeypatch.setattr(mmlu, "_download_dataset", lambda **kwargs: ([mm_item], "test"))
     assert mmlu.load_dataset(force_download=True) == [mm_item]
     assert mmlu.load_dataset() == [mm_item]
+
+
+def test_load_dataset_with_progress_handles_corrupt_cache_and_gsm8k_passes_partial_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import argparse
+    import json
+    from io import StringIO
+
+    from rich.console import Console
+
+    from tool_eval_bench.cli import plugin_accuracy
+    from tool_eval_bench.cli.plugin_datasets import load_dataset_with_progress
+
+    # R6.2: corrupt cache JSONDecodeError is reported cleanly instead of crashing.
+    cache = tmp_path / "broken.jsonl"
+    cache.write_text('{"bad": ', encoding="utf-8")
+
+    def bad_load() -> list[object]:
+        raise json.JSONDecodeError("Expecting value", '{"bad": ', 8)
+
+    buf = StringIO()
+    out = load_dataset_with_progress(
+        Console(file=buf, width=120, no_color=True),
+        name="GSM8K",
+        noun="questions",
+        cache_path=cache,
+        load=bad_load,
+        cache_note="data/gsm8k/test.jsonl",
+    )
+    assert out is None
+    assert "Failed to load cached GSM8K dataset" in buf.getvalue()
+
+    # R6.5: run_gsm8k_benchmark forwards partial_path for resume UI support.
+    seen_kwargs: dict[str, object] = {}
+
+    def fake_loader(*args: object, **kwargs: object) -> None:
+        seen_kwargs.update(kwargs)
+        return None
+
+    args = argparse.Namespace(gsm8k_shots=0, gsm8k_limit=1, gsm8k_shuffle=False, parallel=1)
+    with pytest.raises(SystemExit):
+        plugin_accuracy.run_gsm8k_benchmark(
+            Console(file=StringIO(), width=120),
+            "m",
+            "m",
+            "http://localhost:8000",
+            None,
+            args,
+            load_dataset_fn=fake_loader,
+        )
+    assert seen_kwargs["partial_path"] == Path("data") / "gsm8k" / "test.partial.jsonl"

@@ -2195,3 +2195,220 @@ class TestLongOutputLines:
             await run_llama_benchy("http://localhost:8888/v1", "test-model")
         assert proc.killed
         assert proc.returncode is not None, "the killed child is reaped"
+
+
+class TestBenchyRegressions:
+    def test_flag_prefixes_and_skip_warmup(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("tool_eval_bench.runner.llama_benchy._find_llama_benchy", lambda: "lb")
+        cmd = _build_command(
+            "http://h/v1",
+            "m",
+            api_key="sk-1",
+            skip_warmup=True,
+            enable_prefix_caching=True,
+            extra_args=[
+                "--api-key=sk-user",
+                "--enable-prefix-caching=true",
+                "--emit-progress=false",
+            ],
+        )
+        assert "--no-warmup" in cmd
+        assert "--api-key" not in cmd
+        assert "--enable-prefix-caching" not in cmd
+        assert "--emit-progress" not in cmd
+        assert "--enable-prefix-caching" in _build_command(
+            "http://h/v1", "m", enable_prefix_caching=True
+        )
+
+    async def test_stdout_error_survives_stderr_burst_and_orphan_request_end(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tool_eval_bench.runner import llama_benchy
+
+        monkeypatch.setattr(llama_benchy, "_find_llama_benchy", lambda: "lb")
+        captured = _capture_output_file(monkeypatch)
+        payload = {
+            "benchmarks": [
+                {
+                    "concurrency": 1,
+                    "context_size": 0,
+                    "prompt_size": 64,
+                    "response_size": 8,
+                    "pp_throughput": {"mean": 0.0},
+                    "tg_throughput": {"mean": 0.0},
+                }
+            ]
+        }
+        orphan_end = json.dumps(
+            {
+                "type": "request_end",
+                "prompt_size": 64,
+                "response_size": 8,
+                "context_size": 0,
+                "concurrency": 1,
+                "error": "orphan 422",
+            }
+        )
+        proc = _MockProcess(
+            stdout_lines=["", "HTTP 422: unprocessable", orphan_end],
+            stderr_lines=[f"stderr noise {i}" for i in range(250)],
+            returncode=0,
+            write_json=payload,
+        )
+
+        async def mock_create(*args: object, **kwargs: object) -> _MockProcess:
+            proc._output_file = captured[-1]
+            return proc
+
+        monkeypatch.setattr(llama_benchy.asyncio, "create_subprocess_exec", mock_create)
+        with pytest.raises(RuntimeError, match="HTTP 422: unprocessable"):
+            await llama_benchy.run_llama_benchy("http://localhost:8888/v1", "m")
+
+        # Partial run with None stderr + orphan request_end attaches cell error to failed cell
+        partial_payload = {
+            "benchmarks": [
+                {
+                    "concurrency": 1,
+                    "context_size": 0,
+                    "prompt_size": 64,
+                    "response_size": 8,
+                    "pp_throughput": {"mean": 0.0},
+                    "tg_throughput": {"mean": 0.0},
+                },
+                {
+                    "concurrency": 1,
+                    "context_size": 0,
+                    "prompt_size": 128,
+                    "response_size": 8,
+                    "pp_throughput": {"mean": 100.0},
+                    "tg_throughput": {"mean": 50.0},
+                },
+            ]
+        }
+        proc2 = _MockProcess(returncode=0, write_json=partial_payload)
+        proc2.stderr = None  # type: ignore[assignment]
+        proc2.stdout = _MockStream([orphan_end, ""])
+
+        async def mock_create2(*args: object, **kwargs: object) -> _MockProcess:
+            proc2._output_file = captured[-1]
+            return proc2
+
+        monkeypatch.setattr(llama_benchy.asyncio, "create_subprocess_exec", mock_create2)
+        res = await llama_benchy.run_llama_benchy("http://localhost:8888/v1", "m")
+        assert res.samples[0].error == "pp64 tg8 @ d0 c1: orphan 422"
+
+        proc3 = _MockProcess(
+            returncode=0,
+            write_json={
+                "benchmarks": [
+                    {
+                        "concurrency": 1,
+                        "context_size": 0,
+                        "prompt_size": 64,
+                        "response_size": 8,
+                        "pp_throughput": {"mean": 100.0},
+                        "tg_throughput": {"mean": 50.0},
+                    }
+                ]
+            },
+        )
+        proc3.stderr = None  # type: ignore[assignment]
+        proc3.stdout = None  # type: ignore[assignment]
+
+        async def mock_create3(*args: object, **kwargs: object) -> _MockProcess:
+            proc3._output_file = captured[-1]
+            return proc3
+
+        monkeypatch.setattr(llama_benchy.asyncio, "create_subprocess_exec", mock_create3)
+        res3 = await llama_benchy.run_llama_benchy("http://localhost:8888/v1", "m")
+        assert len(res3.samples) == 1
+
+    async def test_sibling_cancel_killpg_and_temp_cleanup_on_wait_cancel(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import asyncio
+        import os
+
+        from tool_eval_bench.runner import llama_benchy
+
+        monkeypatch.setattr(llama_benchy, "_find_llama_benchy", lambda: "lb")
+        captured = _capture_output_file(monkeypatch)
+        sibling_cancelled = False
+
+        class _SlowStream:
+            def __aiter__(self) -> _SlowStream:
+                return self
+
+            async def __anext__(self) -> bytes:
+                nonlocal sibling_cancelled
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    sibling_cancelled = True
+                    raise
+                raise StopAsyncIteration
+
+        class _FailStream:
+            def __aiter__(self) -> _FailStream:
+                return self
+
+            async def __anext__(self) -> bytes:
+                await asyncio.sleep(0)
+                raise ValueError("reader exploded")
+
+        killpg_calls: list[int] = []
+        monkeypatch.setattr(
+            llama_benchy.os,
+            "killpg",
+            lambda pid, sig: (
+                killpg_calls.append(pid),
+                (_ for _ in ()).throw(OSError("perm")),
+            ),
+            raising=False,
+        )
+        seen_kwargs: dict[str, object] = {}
+
+        class _GroupProc(_MockProcess):
+            pid = 4242
+
+            async def wait(self) -> int:
+                raise asyncio.CancelledError
+
+        proc = _GroupProc()
+        proc.stdout = _SlowStream()  # type: ignore[assignment]
+        proc.stderr = _FailStream()  # type: ignore[assignment]
+
+        async def mock_create(*args: object, **kwargs: object) -> _GroupProc:
+            seen_kwargs.update(kwargs)
+            return proc
+
+        monkeypatch.setattr(llama_benchy.asyncio, "create_subprocess_exec", mock_create)
+        with pytest.raises(asyncio.CancelledError):
+            await llama_benchy.run_llama_benchy("http://localhost:8888/v1", "m")
+
+        assert sibling_cancelled
+        if os.name == "posix":
+            assert seen_kwargs.get("start_new_session") is True
+            assert killpg_calls == [4242]
+        assert proc.killed
+        assert not Path(captured[-1]).exists()
+
+        # Also cover ProcessLookupError and unlink failure tolerance
+        class _GoneProc(_MockProcess):
+            def kill(self) -> None:
+                raise ProcessLookupError
+
+        proc_gone = _GoneProc()
+        proc_gone.stderr = _FailStream()  # type: ignore[assignment]
+        monkeypatch.setattr(
+            llama_benchy.Path,
+            "unlink",
+            lambda self, missing_ok=False: (_ for _ in ()).throw(PermissionError("busy")),
+        )
+
+        async def mock_create_gone(*args: object, **kwargs: object) -> _GoneProc:
+            return proc_gone
+
+        monkeypatch.setattr(llama_benchy.asyncio, "create_subprocess_exec", mock_create_gone)
+        with pytest.raises(ValueError, match="reader exploded"):
+            await llama_benchy.run_llama_benchy("http://localhost:8888/v1", "m")

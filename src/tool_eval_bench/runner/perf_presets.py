@@ -212,7 +212,12 @@ def failed_cell_count(samples: Iterable[ThroughputSample]) -> int:
     """
     return len(
         {
-            (sample.pp_tokens, sample.tg_tokens, sample.depth, sample.concurrency)
+            (
+                sample.pp_tokens or sample.label_pp,
+                sample.tg_tokens,
+                sample.depth or sample.label_depth,
+                sample.concurrency,
+            )
             for sample in samples
             if sample.error
         }

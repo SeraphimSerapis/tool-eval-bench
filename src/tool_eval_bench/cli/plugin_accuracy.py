@@ -94,6 +94,7 @@ def run_gsm8k_benchmark(
         cache_path=_find_cache_file(),
         load=load_dataset,
         cache_note="data/gsm8k/test.jsonl",
+        partial_path=Path("data") / "gsm8k" / "test.partial.jsonl",
     )
     if dataset_items is None:
         sys.exit(1)

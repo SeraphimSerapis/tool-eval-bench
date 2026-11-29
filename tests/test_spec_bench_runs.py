@@ -117,7 +117,10 @@ def test_pooling_drops_failed_runs_and_keeps_a_lone_failure() -> None:
     assert (survivor.runs, survivor.failed_runs) == (1, 1)
     assert survivor.effective_tg_tps == ok.effective_tg_tps
     assert ok.failed_runs == 0, "pooling must not mutate the measured run"
-    assert pool_spec_samples([failed]) is failed
+    lone_failed = pool_spec_samples([failed])
+    assert lone_failed is not failed
+    assert lone_failed.error == "boom"
+    assert (lone_failed.runs, lone_failed.failed_runs) == (1, 1)
     assert pool_spec_samples([ok]) is ok
 
 

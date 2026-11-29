@@ -129,6 +129,7 @@ class ToolscalePlugin(BenchmarkPlugin):
         total_tokens = 0
         progress_counter = 0
         progress_lock = asyncio.Lock()
+        progress_error: BaseException | None = None
         t_start = time.monotonic()
 
         def row(item: ToolscaleItem, outcome: str, picked: str | None, **extra_fields: Any) -> dict:
@@ -153,7 +154,7 @@ class ToolscalePlugin(BenchmarkPlugin):
             }
 
         async def eval_one(idx: int, item: ToolscaleItem) -> None:
-            nonlocal total_tokens, progress_counter
+            nonlocal total_tokens, progress_counter, progress_error
             prompt_tokens: int | None = None
             arguments: str | None = None
             reply: str | None = None
@@ -193,7 +194,7 @@ class ToolscalePlugin(BenchmarkPlugin):
                 # it says whether the endpoint timed out, refused, or rejected.
                 error = redact_urls(f"{type(exc).__name__}: {exc}")[:200]
 
-            results[idx] = row(
+            item_row = row(
                 item,
                 outcome,
                 picked,
@@ -205,7 +206,14 @@ class ToolscalePlugin(BenchmarkPlugin):
             if on_progress:
                 async with progress_lock:
                     progress_counter += 1
-                    await on_progress(progress_counter, total, results[idx])
+                    try:
+                        await on_progress(progress_counter, total, item_row)
+                    except BaseException as exc:
+                        if progress_error is None:
+                            progress_error = exc
+                        raise
+
+            results[idx] = item_row
 
         gathered = await asyncio.gather(
             *(eval_one(i, item) for i, item in enumerate(items)), return_exceptions=True
@@ -213,6 +221,8 @@ class ToolscalePlugin(BenchmarkPlugin):
         for outcome in gathered:
             if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
                 raise outcome
+        if progress_error is not None:
+            raise progress_error
         for i, exc in enumerate(gathered):
             if isinstance(exc, BaseException):
                 logger.error("Toolscale item %s crashed: %s", _log_id(items[i], catalog), exc)

@@ -459,7 +459,7 @@ def pool_spec_samples(samples: list[SpecDecodeSample]) -> SpecDecodeSample:
         return SpecDecodeSample(error="no samples", runs=0)
     ok = [s for s in samples if s.error is None]
     if not ok:
-        return samples[0]
+        return replace(samples[0], runs=len(samples), failed_runs=len(samples))
     failed = len(samples) - len(ok)
     if len(ok) == 1:
         return replace(ok[0], failed_runs=failed) if failed else ok[0]
@@ -832,6 +832,7 @@ async def run_spec_bench(
         combos = [(d, pt) for d in depths for pt in prompt_types]
         total = len(combos)
         samples: list[SpecDecodeSample] = []
+        logged_acceptance_source = False
 
         for idx, (depth, prompt_type) in enumerate(combos):
             cell: list[SpecDecodeSample] = []
@@ -864,15 +865,17 @@ async def run_spec_bench(
             samples.append(spec_sample)
 
             # The source is only known once a response has come back, so the
-            # cross-talk caveat waits for the first sample instead of firing
-            # on every server that happens to expose /metrics.
-            if idx == 0 and spec_sample.acceptance_source == "response":
+            # cross-talk caveat waits for the first cell with a source instead
+            # of firing on every server that happens to expose /metrics.
+            if not logged_acceptance_source and spec_sample.acceptance_source == "response":
+                logged_acceptance_source = True
                 logger.info(
                     "Server returns per-request spec decode metrics in the response body. "
                     "Prometheus deltas are not needed, so concurrent traffic does not "
                     "affect these measurements.",
                 )
-            elif idx == 0 and spec_sample.acceptance_source == "prometheus":
+            elif not logged_acceptance_source and spec_sample.acceptance_source == "prometheus":
+                logged_acceptance_source = True
                 logger.warning(
                     "Prometheus /metrics acceptance-rate counters are server-wide aggregates. "
                     "If other models are serving concurrent traffic on this endpoint, "
