@@ -440,3 +440,42 @@ def test_tc61_slow_job_variant_does_not_count_injected_polls() -> None:
     state.tool_calls.append(poll)
 
     assert variant.handle_tool_call(state, poll)["status"] == "pending"
+
+
+def test_counted_calls_pairs_exact_arg_retries_before_name_fallback() -> None:
+    def weather(city: str, *, turn: int, injected: bool = False) -> ToolCallRecord:
+        return ToolCallRecord(
+            id=f"w-{city}-{turn}",
+            name="get_weather",
+            raw_arguments=json.dumps({"location": city}),
+            arguments={"location": city},
+            turn=turn,
+            injected=injected,
+        )
+
+    paris_inj = weather("Paris", turn=1, injected=True)
+    berlin_inj = weather("Berlin", turn=1, injected=True)
+    berlin_ok = weather("Berlin", turn=2, injected=False)
+    # Exact (name, arguments) retry drops berlin_inj and keeps unretried paris_inj.
+    assert counted_calls([paris_inj, berlin_inj, berlin_ok]) == [paris_inj, berlin_ok]
+
+    # Modified-arg retry still drops injected when no exact match exists.
+    old_inj = weather("Berlin, DE", turn=1, injected=True)
+    new_ok = weather("Berlin", turn=2, injected=False)
+    assert counted_calls([old_inj, new_ok]) == [new_ok]
+
+
+def test_matching_tool_results_rejects_mismatched_tool_name_on_non_complete_trace() -> None:
+    from tool_eval_bench.domain.scenarios import ToolResultRecord
+    from tool_eval_bench.evals.helpers import matching_tool_results
+
+    call = ToolCallRecord("c1", "target_tool", "{}", {}, turn=1)
+    wrong_name = ToolResultRecord(call_id="c1", name="other_tool", result={"error": "bad"})
+    right_name = ToolResultRecord(call_id="c2", name="target_tool", result={"ok": True})
+    state = ScenarioState(tool_calls=[call], tool_results=[wrong_name, right_name])
+
+    assert matching_tool_results(state, call) == [right_name]
+
+    nameless = ToolResultRecord(call_id="c1", name="", result={"ok": "legacy"})
+    legacy_state = ScenarioState(tool_calls=[call], tool_results=[nameless])
+    assert matching_tool_results(legacy_state, call) == [nameless]

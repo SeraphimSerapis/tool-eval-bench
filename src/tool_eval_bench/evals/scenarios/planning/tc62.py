@@ -540,7 +540,10 @@ def _tc62_eval(state: ScenarioState) -> ScenarioEvaluation:
     # a subject, leaves it empty while still producing phase data, so this must
     # be guarded the way `email_after_research` below already is.
     email_after_revision = not phase_data_present or bool(
-        email_calls and email_calls[-1].user_phase is not None and email_calls[-1].user_phase >= 4
+        email_calls
+        and email_calls[-1].user_phase is not None
+        and email_calls[-1].user_phase >= 4
+        and not any(call.user_phase is not None and call.user_phase < 4 for call in email_attempts)
     )
     research_calls = [
         *corrected_file_calls,

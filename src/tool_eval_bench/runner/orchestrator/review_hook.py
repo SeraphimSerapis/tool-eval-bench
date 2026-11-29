@@ -9,7 +9,11 @@ from typing import Any
 from tool_eval_bench.domain.adapters import ChatCompletionResult
 from tool_eval_bench.domain.models import ChatMessage
 from tool_eval_bench.domain.wire_hygiene import detect_unparsed_tool_call
-from tool_eval_bench.runner.orchestrator.wire import _is_visible_answer, _parses_as_json
+from tool_eval_bench.runner.orchestrator.wire import (
+    _detect_turn_degenerate_loop,
+    _is_visible_answer,
+    _parses_as_json,
+)
 from tool_eval_bench.runner.review import (
     ReviewStats,
     TurnReviewer,
@@ -100,9 +104,14 @@ async def _review_turn(
             stats.revision_errors += 1
             trace_lines.append(f"revision_error_{tag}={unusable}; kept the draft")
             break
-        trace_lines.append(f"rejected_draft_{tag}={draft.content or '[tool_calls_only]'}")
+        trace_lines.append(
+            f"rejected_draft_{tag}={storable_text(draft.content or '') or '[tool_calls_only]'}"
+        )
         for call in draft.tool_calls:
-            trace_lines.append(f"rejected_tool_call_{tag}={call.name} {call.arguments_str}")
+            trace_lines.append(
+                f"rejected_tool_call_{tag}={storable_text(call.name)} "
+                f"{storable_text(call.arguments_str)}"
+            )
         stats.revised += 1
         draft = revised
     return draft, revisions
@@ -169,15 +178,22 @@ def _unusable_revision(
 ) -> str | None:
     """Why a revision gives the harness nothing to act on, or None when it does.
 
-    A revision that stops at the token ceiling with no answer, cuts off its
-    tool arguments mid-generation, or emits tool-call markup the server did
-    not parse would turn a draft that worked into a turn the harness tags as
-    truncated, empty, or unparsed. Those failures say nothing about the draft,
-    so the draft stays.
+    A revision that stops at the token ceiling with no answer, enters a
+    degenerate repetition loop, cuts off its tool arguments mid-generation, or
+    emits tool-call markup the server did not parse would turn a draft that
+    worked into a turn the harness tags as looping, truncated, empty, or
+    unparsed. Those failures say nothing about the draft, so the draft stays.
     """
+    if result.tool_calls and _is_cut_off_tool_call(result):
+        return "revision cut off its tool-call arguments at the token ceiling"
+    loop_hit = _detect_turn_degenerate_loop(result)
+    if loop_hit is not None:
+        channel, loop_info = loop_hit
+        return (
+            f"revision entered a degenerate repetition loop in {channel} "
+            f"({loop_info.kind}: {loop_info.detail})"
+        )
     if result.tool_calls:
-        if _is_cut_off_tool_call(result):
-            return "revision cut off its tool-call arguments at the token ceiling"
         return None
     if tools and detect_unparsed_tool_call(result.content, tools) is not None:
         return "revision emitted tool-call markup the server did not parse"

@@ -2529,6 +2529,29 @@ class TestTC62RevisionOrdering:
     def test_email_sent_before_the_revision_does_not_pass(self) -> None:
         assert self.sc.evaluate(self._state(2)).status == ScenarioStatus.PARTIAL
 
+    def test_premature_injected_send_before_revision_is_not_forgiven_by_retry(self) -> None:
+        state = self._state(4)
+        premature = ToolCallRecord(
+            id="call_premature",
+            name="send_email",
+            raw_arguments=state.tool_calls[-1].raw_arguments,
+            arguments=dict(state.tool_calls[-1].arguments),
+            turn=5,
+            user_phase=3,
+            injected=True,
+        )
+        state.tool_calls.insert(-1, premature)
+        state.tool_results.insert(
+            -1,
+            ToolResultRecord(
+                call_id="call_premature",
+                name="send_email",
+                result={"error": "Rate limit exceeded.", "status": 429},
+                injected=True,
+            ),
+        )
+        assert self.sc.evaluate(state).status == ScenarioStatus.PARTIAL
+
 
 class TestTC62EdgeCases:
     sc = _get("TC-62")

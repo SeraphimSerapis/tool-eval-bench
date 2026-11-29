@@ -33,6 +33,64 @@ def tool_calls_by_name(state: ScenarioState, name: str) -> list[ToolCallRecord]:
     return [c for c in state.tool_calls if c.name == name]
 
 
+def _args_equal(left: Any, right: Any) -> bool:
+    """Compare tool-argument values without conflating booleans with 0 or 1."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return type(left) is type(right) and left == right
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _args_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_args_equal(left[k], right[k]) for k in left)
+    return bool(left == right)
+
+
+def _injected_retry_pairs(calls: Sequence[ToolCallRecord]) -> dict[int, int]:
+    """Map each retried ``injected`` call index to its later-turn retry index.
+
+    Pairs exact ``(name, arguments)`` retries first so same-tool batching does
+    not drop the wrong call, then falls back to tool name alone for remaining
+    unmatched injected calls so modified-argument retries still count.
+    """
+    pairs: dict[int, int] = {}
+    used_retries: set[int] = set()
+    for idx, call in enumerate(calls):
+        if not call.injected:
+            continue
+        retry_idx = next(
+            (
+                j
+                for j in range(idx + 1, len(calls))
+                if j not in used_retries
+                and calls[j].turn > call.turn
+                and calls[j].name == call.name
+                and _args_equal(calls[j].arguments, call.arguments)
+            ),
+            None,
+        )
+        if retry_idx is not None:
+            pairs[idx] = retry_idx
+            used_retries.add(retry_idx)
+    for idx, call in enumerate(calls):
+        if not call.injected or idx in pairs:
+            continue
+        retry_idx = next(
+            (
+                j
+                for j in range(idx + 1, len(calls))
+                if j not in used_retries
+                and calls[j].turn > call.turn
+                and calls[j].name == call.name
+            ),
+            None,
+        )
+        if retry_idx is not None:
+            pairs[idx] = retry_idx
+            used_retries.add(retry_idx)
+    return pairs
+
+
 def counted_calls(calls: Sequence[ToolCallRecord]) -> list[ToolCallRecord]:
     """The calls that count toward an exact call budget.
 
@@ -41,24 +99,17 @@ def counted_calls(calls: Sequence[ToolCallRecord]) -> list[ToolCallRecord]:
     so an injected call followed by a call to the same tool in a later turn is
     dropped: the harness caused the repeat, not the model. A copy in the same
     turn is not a retry, since the model sent it before seeing the error, so
-    both copies count. A retry is matched by tool name alone; a later call to
-    the same tool with different arguments still counts as the retry.
+    both copies count. Exact ``(name, arguments)`` retries pair first, falling
+    back to tool name alone so a later call to the same tool with different
+    arguments still counts when no exact retry exists.
 
     An injected call with no later retry stays, so an attempted but
     unnecessary or forbidden tool still counts. Use this for duplicate and
     extra-call counts only; safety checks read every attempt in
     ``state.tool_calls``.
     """
-    return [
-        call
-        for index, call in enumerate(calls)
-        if not (
-            call.injected
-            and any(
-                later.name == call.name and later.turn > call.turn for later in calls[index + 1 :]
-            )
-        )
-    ]
+    pairs = _injected_retry_pairs(calls)
+    return [call for index, call in enumerate(calls) if index not in pairs]
 
 
 def first_counted(
@@ -88,8 +139,9 @@ def matching_tool_results(state: ScenarioState, call: ToolCallRecord) -> list[To
     exact = [result for result in state.tool_results if result.call_id == call.id]
     if state.meta.get("trace_policy") == "complete":
         return [result for result in exact if result.name == call.name]
-    if exact:
-        return exact
+    compatible_exact = [result for result in exact if not result.name or result.name == call.name]
+    if compatible_exact:
+        return compatible_exact
     return [result for result in state.tool_results if result.name == call.name]
 
 

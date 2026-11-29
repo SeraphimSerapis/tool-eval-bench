@@ -551,6 +551,44 @@ async def test_an_unusable_revision_keeps_the_working_draft(revision: Any, reaso
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("revision", "channel"),
+    [
+        (_result("ab" * 60, finish_reason="length", completion_tokens=900), "content"),
+        (
+            _result(
+                "22C in Berlin.",
+                reasoning="wait " * 60,
+                finish_reason="length",
+                completion_tokens=900,
+            ),
+            "reasoning",
+        ),
+        (_result(calls=[PARIS], reasoning="wait " * 60, finish_reason="tool_calls"), "reasoning"),
+    ],
+    ids=["length-content-loop", "length-reasoning-loop-with-answer", "tool-calls-reasoning-loop"],
+)
+async def test_degenerate_loop_revision_keeps_the_working_draft(
+    revision: ChatCompletionResult, channel: str
+) -> None:
+    main = ScriptedAdapter(
+        [_result(calls=[BERLIN], completion_tokens=10), revision, _result("22C in Berlin.")]
+    )
+    reviewer = ScriptedAdapter([_verdict("revise", "Add units.")])
+
+    result = await _run(main, reviewer, settings=_resolved(scope="tools"))
+
+    assert result.status == ScenarioStatus.PASS, result.summary
+    assert result.tool_calls_made == ["get_weather(location=Berlin)"]
+    assert (result.review["revision_errors"], result.review["revised"]) == (1, 0)
+    assert f"revision_error_1.1=revision entered a degenerate repetition loop in {channel}" in (
+        result.raw_log
+    )
+    assert "; kept the draft" in result.raw_log
+    assert "rejected_" not in result.raw_log
+
+
+@pytest.mark.asyncio
 async def test_a_revision_that_cannot_be_inspected_keeps_the_draft(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -820,6 +858,31 @@ async def test_an_unencodable_revision_is_stored_and_replayed_safely(
     result.raw_log.encode("utf-8")
     # Any request after the revision replays it; it must encode.
     json.dumps(main.requests[-1]["messages"], ensure_ascii=False).encode("utf-8")
+
+
+@pytest.mark.asyncio
+async def test_unencodable_draft_surrogates_are_sanitized_in_trace_lines() -> None:
+    rejected_draft = ChatCompletionResult(
+        content="Draft \ud800 reply.",
+        reasoning="Draft \ud800 thought.",
+        tool_calls=[
+            ProviderToolCall(
+                id="c1",
+                name="get_weather",
+                arguments_str='{"location": "Paris\ud800"}',
+            )
+        ],
+        finish_reason="tool_calls",
+    )
+    main = ScriptedAdapter([rejected_draft, _result(calls=[BERLIN]), _result("22C in Berlin.")])
+    reviewer = ScriptedAdapter([_verdict("revise", "Use Berlin."), _verdict("approve")])
+
+    result = await _run(main, reviewer)
+
+    assert result.status == ScenarioStatus.PASS
+    assert "rejected_draft_1.1=Draft ? reply." in result.raw_log
+    assert 'rejected_tool_call_1.1=get_weather {"location": "Paris?"}' in result.raw_log
+    result.raw_log.encode("utf-8")
 
 
 # ---------------------------------------------------------------------------

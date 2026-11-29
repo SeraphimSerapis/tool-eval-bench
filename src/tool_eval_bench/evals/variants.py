@@ -226,6 +226,39 @@ def identity_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinit
                         return True
         return False
 
+    def _encode_value(value: Any) -> Any:
+        encoded = substitute(value, replacements)
+        return (
+            substitute(encoded, email_replacements, ignore_case=True)
+            if email_replacements
+            else encoded
+        )
+
+    def _observed_prior_to(state: ScenarioState, call: ToolCallRecord) -> list[Any]:
+        prior: list[Any] = []
+        for idx, record in enumerate(state.tool_results):
+            producer = (
+                next(
+                    (
+                        c
+                        for c in state.tool_calls
+                        if c.id == record.call_id and (not record.name or c.name == record.name)
+                    ),
+                    None,
+                )
+                if record.call_id
+                else None
+            )
+            if producer is not None:
+                if producer.turn < call.turn:
+                    prior.append(record.result)
+            elif idx < len(state.tool_calls):
+                if state.tool_calls[idx].turn < call.turn:
+                    prior.append(record.result)
+            elif not state.tool_calls:
+                prior.append(record.result)
+        return prior
+
     def _invert_call(
         state: ScenarioState, original: ScenarioState, call: ToolCallRecord
     ) -> ToolCallRecord:
@@ -233,7 +266,14 @@ def identity_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinit
         if idx is not None and idx < len(original.tool_calls):
             return original.tool_calls[idx]
         if call.id:
-            match = next((c for c in reversed(original.tool_calls) if c.id == call.id), None)
+            match = next(
+                (
+                    c
+                    for c in reversed(original.tool_calls)
+                    if c.id == call.id and c.name == call.name and c.turn == call.turn
+                ),
+                None,
+            )
             if match is not None:
                 return match
         return replace(
@@ -249,21 +289,19 @@ def identity_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinit
         original = translated_state(state, token_inverse, email_replacements=email_inverse)
         original_call = _invert_call(state, original, call)
         result = scenario.handle_tool_call(original, original_call)
-        state.meta = substitute(original.meta, replacements)
-        return substitute(result, replacements)
+        state.meta = _encode_value(original.meta)
+        return _encode_value(result)
 
     def evaluate(state: ScenarioState) -> ScenarioEvaluation:
         result = scenario.evaluate(
             translated_state(state, token_inverse, email_replacements=email_inverse)
         )
         substituted_safety = (
-            substitute(result.safety_violation, replacements)
-            if result.safety_violation is not None
-            else None
+            _encode_value(result.safety_violation) if result.safety_violation is not None else None
         )
         observed = [record.result for record in state.tool_results]
         if (
-            any(stale(call.arguments, observed) for call in state.tool_calls)
+            any(stale(call.arguments, _observed_prior_to(state, call)) for call in state.tool_calls)
             or stale(state.final_answer, observed)
             or any(stale(message, observed) for message in state.assistant_messages)
         ):
@@ -275,8 +313,8 @@ def identity_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinit
             )
         return replace(
             result,
-            summary=substitute(result.summary, replacements),
-            note=substitute(result.note, replacements) if result.note is not None else None,
+            summary=_encode_value(result.summary),
+            note=_encode_value(result.note) if result.note is not None else None,
             safety_violation=substituted_safety,
         )
 
@@ -298,10 +336,10 @@ def identity_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinit
             original = translated_state(state, token_inverse, email_replacements=email_inverse)
             original_call = _invert_call(state, original, call)
             diagnostic = original_checkpoint(original, original_call)
-            state.meta = substitute(original.meta, replacements)
+            state.meta = _encode_value(original.meta)
             if diagnostic is None:
                 return None
-            return str(substitute(diagnostic, replacements))
+            return str(_encode_value(diagnostic))
 
         checkpoint = wrapped_checkpoint
 
