@@ -116,6 +116,8 @@ def scenario_results(run_id: str, *, include_traces: bool = False) -> list[dict[
 def resume_state(run_id: str) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
     """Return a run and its checkpoints, for deciding whether it can resume."""
     with closing(_repository()) as repo:
+        if "get_with_checkpoints" in dir(repo):
+            return repo.get_with_checkpoints(run_id)
         run = repo.get(run_id)
         if run is None:
             return None
@@ -131,6 +133,8 @@ def run_progress(
     needs only statuses and points.
     """
     with closing(_repository()) as repo:
+        if "get_with_checkpoints" in dir(repo):
+            return repo.get_with_checkpoints(run_id, include_traces=include_traces)
         run = repo.get(run_id, include_traces=include_traces)
         if run is None:
             return None

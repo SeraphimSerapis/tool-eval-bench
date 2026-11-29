@@ -37,3 +37,22 @@ def test_finalization_does_not_persist_when_report_fails() -> None:
     with pytest.raises(OSError, match="disk full"):
         finalize_completed_run({}, write_report=fail_report, persist=persist)
     assert persisted is False
+
+
+def test_finalization_unlinks_written_report_when_persist_fails(tmp_path: Path) -> None:
+    report = tmp_path / "runs" / "2026" / "11" / "r1.md"
+    run_data: dict[str, str] = {"run_id": "r1", "status": "completed"}
+
+    def write_report() -> Path:
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text("# report\n", encoding="utf-8")
+        return report
+
+    def fail_persist(_data: dict[str, object]) -> None:
+        raise RuntimeError("sqlite commit failed")
+
+    with pytest.raises(RuntimeError, match="sqlite commit failed"):
+        finalize_completed_run(run_data, write_report=write_report, persist=fail_persist)
+
+    assert not report.exists()
+    assert "report_path" not in run_data

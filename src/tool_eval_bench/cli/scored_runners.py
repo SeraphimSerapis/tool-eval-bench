@@ -9,7 +9,7 @@ import sqlite3
 import sys
 import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from rich.console import Console
 from rich.markup import escape
@@ -355,6 +355,26 @@ def _close_service(service: Any) -> None:
         repo_close()
 
 
+def _report_json_exception(
+    exc: Exception,
+    *,
+    json_file: str | None,
+    emit_json: Callable[..., None] = _emit_json_output,
+) -> NoReturn:
+    """Emit the ``--json`` error envelope and ``run_failed`` event, then exit 1."""
+    # Shareable output like a report, so a quoted request URL is redacted.
+    message = _redact_urls(str(exc))
+    # The error envelope predates run_failed and stays for consumers that
+    # read it; the event is what the documented error contract promises,
+    # so it is emitted even when the envelope cannot be written.
+    try:
+        emit_json({"error": message}, json_file=json_file, failed=True)
+    except Exception as write_exc:
+        message = f"{message} (and the --json-file could not be written: {write_exc})"
+    emit_run_failed(message)
+    sys.exit(1)
+
+
 def _run_scored_mode(
     target: _Target,
     throughput_samples: list[ThroughputSample],
@@ -370,19 +390,26 @@ def _run_scored_mode(
     """Run the tool-call scenarios through the live, JSON, or plain runner."""
     args, console = target.args, target.console
     rep_cls = reporter_cls if reporter_cls is not None else MarkdownReporter
-    service = service_cls(
-        reporter=rep_cls(root=args.output_dir),
-    )
     plan_resume = plan_resume_fn if plan_resume_fn is not None else _plan_resume
     live_runner = run_live_fn if run_live_fn is not None else _run_with_live_display
     json_runner = run_json_fn if run_json_fn is not None else _run_json
     plain_runner = run_plain_fn if run_plain_fn is not None else _run_plain
+    service: Any = None
     try:
+        try:
+            service = service_cls(
+                reporter=rep_cls(root=args.output_dir),
+            )
+            if not getattr(args, "_resume_planned", False):
+                plan_resume(target, pressure)
+            _resolve_diff_target(args)
+        except Exception as exc:
+            if args.json:
+                _report_json_exception(exc, json_file=getattr(args, "json_file", None))
+            raise
+
         use_live = not args.json and not args.no_live
         trials = max(1, args.trials)
-
-        plan_resume(target, pressure)
-        _resolve_diff_target(args)
 
         if trials > 1 and not args.json:
             console.print(f"[dim]  Running {trials} trials for statistical measurement…[/]\n")
@@ -441,7 +468,8 @@ def _run_scored_mode(
                 wire_format=target.wire_format,
             )
     finally:
-        _close_service(service)
+        if service is not None:
+            _close_service(service)
 
 
 def _run_with_live_display(
@@ -499,9 +527,13 @@ def _run_with_live_display(
             callbacks["on_scenario_start"] = display.on_scenario_start
             callbacks["on_scenario_result"] = display.on_scenario_result
             callbacks["rate_limit_observer"] = display.on_rate_limit
+        extra_kwargs: dict[str, Any] = {}
+        if request.resume_run_id and getattr(args, "_resume_allow_running_claim", False):
+            extra_kwargs["allow_running_claim"] = True
         return await service.run_benchmark(
             **request.service_kwargs(),
             throughput_samples=throughput_samples or [],
+            **extra_kwargs,
             **callbacks,
         )
 
@@ -632,28 +664,34 @@ def _run_json(
 ) -> None:
     """Run and output raw JSON (with optional JSONL progress on stderr)."""
     trials = max(1, args.trials)
-    resolved = _execution_scenarios(args, resolve_scenarios_fn=resolve_scenarios_fn)
-    pack_attest = pack_attestations_fn if pack_attestations_fn is not None else _pack_attestations
     emit_json = emit_json_output_fn if emit_json_output_fn is not None else _emit_json_output
-    agg_fn = aggregate_trials_fn if aggregate_trials_fn is not None else _aggregate_trials
     json_file = getattr(args, "json_file", None)
-    held_out = _held_out_ids(args)
-    on_start = (
-        _stderr_progress_start_unredacted
-        if getattr(args, "include_held_out", False)
-        else _stderr_progress_start
-    )
 
     async def run(request: ScoredRun) -> dict:
+        extra_kwargs: dict[str, Any] = {}
+        if request.resume_run_id and getattr(args, "_resume_allow_running_claim", False):
+            extra_kwargs["allow_running_claim"] = True
         return await service.run_benchmark(
             **request.service_kwargs(),
             throughput_samples=throughput_samples or [],
             on_scenario_start=on_start,
             on_scenario_result=_stderr_progress_result,
             on_scenario_audit=_stderr_progress_audit,
+            **extra_kwargs,
         )
 
     try:
+        resolved = _execution_scenarios(args, resolve_scenarios_fn=resolve_scenarios_fn)
+        pack_attest = (
+            pack_attestations_fn if pack_attestations_fn is not None else _pack_attestations
+        )
+        agg_fn = aggregate_trials_fn if aggregate_trials_fn is not None else _aggregate_trials
+        held_out = _held_out_ids(args)
+        on_start = (
+            _stderr_progress_start_unredacted
+            if getattr(args, "include_held_out", False)
+            else _stderr_progress_start
+        )
         request = ScoredRun.from_args(
             args,
             model=model,
@@ -676,17 +714,7 @@ def _run_json(
         emit_run_failed("interrupted")
         sys.exit(1)
     except Exception as exc:
-        # Shareable output like a report, so a quoted request URL is redacted.
-        message = _redact_urls(str(exc))
-        # The error envelope predates run_failed and stays for consumers that
-        # read it; the event is what the documented error contract promises,
-        # so it is emitted even when the envelope cannot be written.
-        try:
-            emit_json({"error": message}, json_file=json_file, failed=True)
-        except Exception as write_exc:
-            message = f"{message} (and the --json-file could not be written: {write_exc})"
-        emit_run_failed(message)
-        sys.exit(1)
+        _report_json_exception(exc, json_file=json_file, emit_json=emit_json)
 
     if trials == 1:
         emit_json(_redact_run(results[0], held_out), json_file=json_file)
@@ -755,9 +783,13 @@ def _run_plain(
         elif show:
             callbacks["on_scenario_start"] = _plain_on_start
             callbacks["on_scenario_result"] = _plain_on_result
+        extra_kwargs: dict[str, Any] = {}
+        if request.resume_run_id and getattr(args, "_resume_allow_running_claim", False):
+            extra_kwargs["allow_running_claim"] = True
         return await service.run_benchmark(
             **request.service_kwargs(),
             throughput_samples=throughput_samples or [],
+            **extra_kwargs,
             **callbacks,
         )
 

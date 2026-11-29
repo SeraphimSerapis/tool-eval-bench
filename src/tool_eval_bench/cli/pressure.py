@@ -198,53 +198,55 @@ def run_pressure_sweep(
 
             import asyncio as _aio
 
-            estimated: list[bool] = []
-            _loop = _aio.new_event_loop()
-            try:
-                pressure_messages, actual_fill = _loop.run_until_complete(
-                    calibrate_pressure_messages(
-                        pressure_messages,
-                        fill_tokens,
-                        base_url,
-                        model,
-                        api_key,
-                        client_factory=HTTPMeasurementClient,
-                        seed=level_seed,
-                        on_estimated=functools.partial(estimated.append, True),
-                    )
-                )
-            finally:
-                _loop.close()
-
-            n_msg_pairs = len(pressure_messages) // 2
-            cal_delta = actual_fill - fill_tokens
-            logger.info(
-                "Sweep %d/%d: ratio=%.4f fill_target=%d actual=%d delta=%+d msg_pairs=%d",
-                level_idx + 1,
-                len(levels),
-                ratio,
-                fill_tokens,
-                actual_fill,
-                cal_delta,
-                n_msg_pairs,
-            )
-
-            base_timeout = getattr(args, "timeout", 60.0)
-            fill_scaling = max(0, fill_tokens / 50_000) * 60.0
-            effective_timeout = max(base_timeout, 120.0 + fill_scaling)
-
             pct_done = (level_idx + 1) / len(levels)
             bar_filled = int(pct_done * 20)
             bar = "█" * bar_filled + "░" * (20 - bar_filled)
-            console.print(
-                f"  [bold cyan]⚡[/] Sweep {level_idx + 1}/{len(levels)}: "
-                f"[bold]{ratio:>4.0%}[/] pressure  {bar}  ",
-                end="",
-            )
-
-            adapter = build_adapter(base_url, **adapter_options(args))
-
+            progress_printed = False
+            estimated: list[bool] = []
             try:
+                _loop = _aio.new_event_loop()
+                try:
+                    pressure_messages, actual_fill = _loop.run_until_complete(
+                        calibrate_pressure_messages(
+                            pressure_messages,
+                            fill_tokens,
+                            base_url,
+                            model,
+                            api_key,
+                            client_factory=HTTPMeasurementClient,
+                            seed=level_seed,
+                            on_estimated=functools.partial(estimated.append, True),
+                        )
+                    )
+                finally:
+                    _loop.close()
+
+                n_msg_pairs = len(pressure_messages) // 2
+                cal_delta = actual_fill - fill_tokens
+                logger.info(
+                    "Sweep %d/%d: ratio=%.4f fill_target=%d actual=%d delta=%+d msg_pairs=%d",
+                    level_idx + 1,
+                    len(levels),
+                    ratio,
+                    fill_tokens,
+                    actual_fill,
+                    cal_delta,
+                    n_msg_pairs,
+                )
+
+                base_timeout = getattr(args, "timeout", 60.0)
+                fill_scaling = max(0, fill_tokens / 50_000) * 60.0
+                effective_timeout = max(base_timeout, 120.0 + fill_scaling)
+
+                console.print(
+                    f"  [bold cyan]⚡[/] Sweep {level_idx + 1}/{len(levels)}: "
+                    f"[bold]{ratio:>4.0%}[/] pressure  {bar}  ",
+                    end="",
+                )
+                progress_printed = True
+
+                adapter = build_adapter(base_url, **adapter_options(args))
+
                 summary = asyncio.run(
                     _run_pressure_level(
                         adapter,
@@ -290,6 +292,12 @@ def run_pressure_sweep(
                     "excluded_scenarios": [sid for sid in scenario_ids if sid in excluded],
                 }
             except Exception as exc:
+                if not progress_printed:
+                    console.print(
+                        f"  [bold cyan]⚡[/] Sweep {level_idx + 1}/{len(levels)}: "
+                        f"[bold]{ratio:>4.0%}[/] pressure  {bar}  ",
+                        end="",
+                    )
                 # The whole level failed before any scenario could be scored:
                 # an infrastructure failure, not evidence about the model.
                 error = redact_urls(str(exc))
@@ -486,8 +494,10 @@ def run_pressure_sweep(
     pack_attestations = [pack.to_dict() for pack in resolve_packs(args)] or None
     if pack_attestations is not None:
         sweep_fields["scenario_packs"] = pack_attestations
-    # Status stays "completed" even when interrupted: history and resume treat
-    # any other status as a resumable scored run.
+    # Interrupted sweeps keep "completed" when at least one level was scored
+    # (history and resume filter on run_type == "tool_eval"), while a sweep
+    # whose attempted levels all went unscored is marked "failed".
+    has_scored_level = any(lr["score_pct"] is not None for lr in level_results)
     run = ModeRun(
         run_type="context-pressure",
         config=sweep_fields,
@@ -501,7 +511,7 @@ def run_pressure_sweep(
             "first_degradation": first_degradation,
             "level_results": level_results,
         },
-        status="completed",
+        status="completed" if has_scored_level else "failed",
     )
     finalized = finalize_mode_run(
         run,

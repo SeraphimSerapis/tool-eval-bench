@@ -123,3 +123,40 @@ async def test_concurrent_async_checkpoints_and_main_thread_writes_do_not_race(
             ),
         )
         assert len(repo.get_checkpoints("r1")) == 25
+
+
+@pytest.mark.asyncio
+async def test_close_while_checkpoint_in_flight_does_not_leak_or_corrupt(tmp_path) -> None:
+    import sqlite3
+
+    repo = open_repository(db_path=str(tmp_path / "close-race.sqlite"))
+    await repo.acheckpoint_scenario_result("r1", {"scenario_id": "TC-01", "status": "pass"})
+
+    entered = threading.Event()
+    release = threading.Event()
+    orig_checkpoint = repo.checkpoint_scenario_result
+
+    def blocking_checkpoint(run_id: str, result: dict) -> None:
+        entered.set()
+        release.wait(timeout=2.0)
+        orig_checkpoint(run_id, result)
+
+    repo.checkpoint_scenario_result = blocking_checkpoint  # type: ignore[method-assign]
+    pending = asyncio.create_task(
+        repo.acheckpoint_scenario_result("r1", {"scenario_id": "TC-02", "status": "pass"})
+    )
+    await asyncio.to_thread(entered.wait, 2.0)
+
+    close_task = asyncio.create_task(asyncio.to_thread(repo.close))
+    deadline = time.monotonic() + 2.0
+    while not repo._closed:
+        assert time.monotonic() < deadline, "close() never entered shutdown"
+        await asyncio.sleep(0.001)
+    release.set()
+    await close_task
+
+    with pytest.raises(sqlite3.ProgrammingError):
+        await pending
+    with pytest.raises(sqlite3.ProgrammingError):
+        await repo.acheckpoint_scenario_result("r1", {"scenario_id": "TC-03", "status": "pass"})
+    assert repo._writer is None

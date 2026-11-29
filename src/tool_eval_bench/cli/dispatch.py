@@ -800,6 +800,13 @@ def _run_session(
         return
 
     target = _ready_target(target, endpoint.probe_headers)
+    pressure: _PressureFill | None = None
+    if args.resume and _scored_run_follows(args):
+        # Validate resume config before running --perf so a mismatch does not
+        # discard completed throughput samples.
+        pressure = _prepare_context_pressure(target)
+        _plan_resume(target, pressure)
+        args._resume_planned = True
     throughput_samples, finished = _run_throughput_mode(target)
     if finished:
         return
@@ -815,7 +822,8 @@ def _run_session(
         _exit_if_throughput_failed(target, perf_failed_count)
         return
 
-    pressure = _prepare_context_pressure(target)
+    if pressure is None:
+        pressure = _prepare_context_pressure(target)
     if _scored_run_follows(args):
         # Combined plugin flags (--gsm8k, --mmlu, --ifeval, --needle,
         # --toolscale, --decision-bench) run after the tool-call scenarios, as

@@ -23,10 +23,10 @@ _SCHEMA_VERSION = 6
 # runs against different endpoints share one database file).
 _BUSY_TIMEOUT_MS = 10_000
 
-# The journal-mode switch ignores the busy timeout, so it gets its own bounded
-# retry: about one second in total.
-_WAL_RETRY_ATTEMPTS = 50
+# The journal-mode switch ignores the busy timeout, so it gets its own retry
+# budget aligned with ``_BUSY_TIMEOUT_MS``.
 _WAL_RETRY_DELAY_S = 0.02
+_WAL_RETRY_ATTEMPTS = int((_BUSY_TIMEOUT_MS / 1000.0) / _WAL_RETRY_DELAY_S)
 
 
 def _default_db_path() -> str:
@@ -199,6 +199,15 @@ class DeletedRunRow(NamedTuple):
     report_shared: bool
 
 
+class ActiveRunDeletionError(RuntimeError):
+    """Raised when ``delete_runs(..., allow_running=False)`` hits active runs."""
+
+    def __init__(self, run_ids: Sequence[str]) -> None:
+        self.run_ids: tuple[str, ...] = tuple(run_ids)
+        joined = ", ".join(self.run_ids)
+        super().__init__(f"Cannot delete active running run(s): {joined}")
+
+
 def _run_from_row(row: tuple[Any, ...]) -> dict[str, Any]:
     """Map a ``_SELECT_RUNS`` row to the dict every read method returns."""
     return {
@@ -230,17 +239,44 @@ class RunRepository:
         # write on a worker thread instead of stalling the event loop.  That is
         # only safe while access stays serialised, which ``_write_lock`` and the
         # single-worker executor below guarantee.
-        self._conn: sqlite3.Connection = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn: sqlite3.Connection | None = sqlite3.connect(
+            self.db_path, check_same_thread=False
+        )
         self._write_lock = threading.RLock()
+        self._close_lock = threading.RLock()
         self._writer: ThreadPoolExecutor | None = None
+        self._closed = False
         try:
             self._conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
             # WAL mode: crash-safe and allows concurrent reads during active runs
             self._enable_wal()
             self._init_db()
         except BaseException:
-            self._conn.close()
+            self._closed = True
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
             raise
+
+    def _require_conn(self) -> sqlite3.Connection:
+        """Return the open SQLite connection or raise ``sqlite3.ProgrammingError``."""
+        if self._closed or self._conn is None:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        return self._conn
+
+    @contextmanager
+    def _read_snapshot(self) -> Iterator[sqlite3.Connection]:
+        """Hold one consistent WAL read snapshot across multiple SELECTs."""
+        with self._write_lock:
+            conn = self._require_conn()
+            started = not conn.in_transaction
+            if started:
+                conn.execute("BEGIN")
+            try:
+                yield conn
+            finally:
+                if started and conn.in_transaction:
+                    conn.rollback()
 
     def _enable_wal(self) -> None:
         """Switch to WAL, retrying while another process holds the lock.
@@ -250,9 +286,10 @@ class RunRepository:
         "database is locked" from all but one.  WAL persists once set, so this
         only matters on the first open.
         """
+        conn = self._require_conn()
         for attempt in range(_WAL_RETRY_ATTEMPTS):
             try:
-                self._conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA journal_mode=WAL")
                 return
             except sqlite3.OperationalError as exc:
                 if "locked" not in str(exc) or attempt == _WAL_RETRY_ATTEMPTS - 1:
@@ -261,15 +298,20 @@ class RunRepository:
 
     def close(self) -> None:
         """Close the underlying SQLite connection and any writer thread."""
-        writer = self._writer
-        try:
-            if writer is not None:
-                self._writer = None
-                writer.shutdown(wait=True)
-        finally:
+        with self._close_lock:
             with self._write_lock:
-                if self._conn:
-                    self._conn.close()
+                self._closed = True
+                writer = self._writer
+                self._writer = None
+            try:
+                if writer is not None:
+                    writer.shutdown(wait=True)
+            finally:
+                with self._write_lock:
+                    conn = self._conn
+                    self._conn = None
+                    if conn is not None:
+                        conn.close()
 
     def __enter__(self) -> "RunRepository":
         return self
@@ -284,9 +326,10 @@ class RunRepository:
             logging.getLogger(__name__).debug("Error closing DB connection in __del__")
 
     def _init_db(self) -> None:
-        if int(self._conn.execute("PRAGMA user_version").fetchone()[0]) >= _SCHEMA_VERSION:
+        conn = self._require_conn()
+        if int(conn.execute("PRAGMA user_version").fetchone()[0]) >= _SCHEMA_VERSION:
             return
-        with self._conn as conn:
+        with conn:
             # Take the write lock before reading the schema version, so two
             # processes opening an old database at once cannot both decide to
             # run the same ALTER TABLE.  The context manager commits.
@@ -375,11 +418,49 @@ class RunRepository:
             if version != int(conn.execute("PRAGMA user_version").fetchone()[0]):
                 conn.execute(f"PRAGMA user_version = {version}")
 
+    def _prepare_run_row(
+        self, run_data: dict[str, Any], *, status_override: str | None = None
+    ) -> tuple[tuple[Any, ...], dict[str, str], bool, bool]:
+        """Build the column tuple and externalized traces for a run write."""
+        raw_config = run_data.get("config")
+        config_dict = raw_config if isinstance(raw_config, dict) else {}
+        raw_scores = run_data.get("scores")
+        scores_is_null = "scores" in run_data and raw_scores is None
+        has_scenario_results = isinstance(raw_scores, dict) and "scenario_results" in raw_scores
+        scores, traces = (
+            ({}, {})
+            if scores_is_null
+            else _split_traces(raw_scores if isinstance(raw_scores, dict) else {})
+        )
+        raw_metadata = run_data.get("metadata")
+        metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
+        session_id = normalize_session_id(metadata.get("session_id")) or current_session_id()
+        model_name = config_dict.get("model") or run_data.get("model") or "unknown"
+        scores_json = None if scores_is_null else _json_dumps(scores)
+        metadata_json = _json_dumps(raw_metadata if raw_metadata is not None else {})
+        now = datetime.now(timezone.utc).isoformat()
+        status = (
+            status_override if status_override is not None else run_data.get("status", "completed")
+        )
+        row = (
+            run_data["run_id"],
+            now,
+            status,
+            str(model_name),
+            _json_dumps(config_dict),
+            scores_json,
+            metadata_json,
+            run_data.get("run_type", "tool_eval"),
+            run_data.get("report_path"),
+            session_id,
+        )
+        return row, traces, scores_is_null, has_scenario_results
+
     def upsert_scenario_run(self, run_data: dict[str, Any]) -> None:
         """Persist a scenario-based benchmark run.
 
-        Uses INSERT OR REPLACE so that resumed runs can update their
-        original row.  New runs should generally produce unique IDs
+        Uses INSERT ... ON CONFLICT DO UPDATE so that resumed runs can update
+        their original row.  New runs should generally produce unique IDs
         (microsecond timestamp + random nonce) so collisions don't occur.
 
         Traces are stored in ``scenario_traces`` rather than inside
@@ -395,74 +476,116 @@ class RunRepository:
         so resuming a CLI run through the Python API, which sets no session,
         does not drop the run out of its session.
         """
-        raw_config = run_data.get("config")
-        config_dict = raw_config if isinstance(raw_config, dict) else {}
-        raw_scores = run_data.get("scores")
-        scores_is_null = "scores" in run_data and raw_scores is None
-        scores, traces = (
-            ({}, {})
-            if scores_is_null
-            else _split_traces(raw_scores if isinstance(raw_scores, dict) else {})
-        )
-        raw_metadata = run_data.get("metadata")
-        metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
-        session_id = normalize_session_id(metadata.get("session_id")) or current_session_id()
-        model_name = config_dict.get("model") or run_data.get("model") or "unknown"
-        scores_json = None if scores_is_null else _json_dumps(scores)
-        metadata_json = _json_dumps(raw_metadata if raw_metadata is not None else {})
-        with self._write_lock, self._conn as conn:
-            now = datetime.now(timezone.utc).isoformat()
-            conn.execute(
-                """
-                INSERT INTO scenario_runs(
-                    run_id, created_at, status, model, config_json,
-                    scores_json, metadata_json, run_type, report_path, session_id
+        row_values, traces, scores_is_null, has_scenario_results = self._prepare_run_row(run_data)
+        run_id = row_values[0]
+        status = row_values[2]
+        with self._write_lock:
+            with self._require_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    INSERT INTO scenario_runs(
+                        run_id, created_at, status, model, config_json,
+                        scores_json, metadata_json, run_type, report_path, session_id
+                    )
+                    VALUES(?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(run_id) DO UPDATE SET
+                      created_at=excluded.created_at,
+                      status=excluded.status,
+                      model=excluded.model,
+                      config_json=excluded.config_json,
+                      scores_json=excluded.scores_json,
+                      metadata_json=excluded.metadata_json,
+                      run_type=excluded.run_type,
+                      report_path=excluded.report_path,
+                      session_id=COALESCE(excluded.session_id, scenario_runs.session_id)
+                    """,
+                    row_values,
                 )
-                VALUES(?,?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(run_id) DO UPDATE SET
-                  created_at=excluded.created_at,
-                  status=excluded.status,
-                  model=excluded.model,
-                  config_json=excluded.config_json,
-                  scores_json=excluded.scores_json,
-                  metadata_json=excluded.metadata_json,
-                  run_type=excluded.run_type,
-                  report_path=excluded.report_path,
-                  session_id=COALESCE(excluded.session_id, scenario_runs.session_id)
-                """,
-                (
-                    run_data["run_id"],
-                    now,
-                    run_data.get("status", "completed"),
-                    str(model_name),
-                    _json_dumps(config_dict),
-                    scores_json,
-                    metadata_json,
-                    run_data.get("run_type", "tool_eval"),
-                    run_data.get("report_path"),
-                    session_id,
-                ),
-            )
-            conn.executemany(
-                """
-                INSERT INTO scenario_traces(run_id, scenario_id, raw_log)
-                VALUES(?,?,?)
-                ON CONFLICT(run_id, scenario_id) DO UPDATE SET raw_log=excluded.raw_log
-                """,
-                [
-                    (run_data["run_id"], scenario_id, raw_log)
-                    for scenario_id, raw_log in traces.items()
-                ],
-            )
+                if not scores_is_null and has_scenario_results:
+                    conn.execute("DELETE FROM scenario_traces WHERE run_id=?", (run_id,))
+                if traces:
+                    conn.executemany(
+                        """
+                        INSERT INTO scenario_traces(run_id, scenario_id, raw_log)
+                        VALUES(?,?,?)
+                        ON CONFLICT(run_id, scenario_id) DO UPDATE SET raw_log=excluded.raw_log
+                        """,
+                        [(run_id, scenario_id, raw_log) for scenario_id, raw_log in traces.items()],
+                    )
+                if status == "completed":
+                    conn.execute("DELETE FROM run_checkpoints WHERE run_id=?", (run_id,))
+
+    def claim_run(self, run_data: dict[str, Any], *, allow_running: bool = False) -> None:
+        """Atomically claim *run_id* in ``running`` state for execution or resume.
+
+        Guards status transitions under ``BEGIN IMMEDIATE`` so concurrent
+        openers cannot claim the same row, refuses to overwrite ``completed``
+        (or ``running`` unless *allow_running* is true), and preserves prior
+        non-empty ``scores_json`` and ``report_path`` on resume.
+        """
+        run_id = str(run_data["run_id"])
+        row_values, _, _, _ = self._prepare_run_row(run_data, status_override="running")
+        with self._write_lock:
+            with self._require_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                existing = conn.execute(
+                    "SELECT status, scores_json, report_path FROM scenario_runs WHERE run_id=?",
+                    (run_id,),
+                ).fetchone()
+                if existing is not None:
+                    existing_status = existing[0]
+                    if existing_status == "completed":
+                        raise ValueError(
+                            f"Run {run_id} is already completed and its results are immutable."
+                        )
+                    if existing_status == "running" and not allow_running:
+                        raise ValueError(f"Run {run_id} is already running in another process.")
+                conn.execute(
+                    """
+                    INSERT INTO scenario_runs(
+                        run_id, created_at, status, model, config_json,
+                        scores_json, metadata_json, run_type, report_path, session_id
+                    )
+                    VALUES(?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(run_id) DO UPDATE SET
+                      created_at=excluded.created_at,
+                      status='running',
+                      model=excluded.model,
+                      config_json=excluded.config_json,
+                      scores_json=CASE
+                        WHEN scenario_runs.scores_json IS NOT NULL
+                          AND scenario_runs.scores_json != ''
+                          AND scenario_runs.scores_json != '{}'
+                        THEN scenario_runs.scores_json
+                        ELSE excluded.scores_json
+                      END,
+                      metadata_json=excluded.metadata_json,
+                      run_type=excluded.run_type,
+                      report_path=COALESCE(scenario_runs.report_path, excluded.report_path),
+                      session_id=COALESCE(excluded.session_id, scenario_runs.session_id)
+                    """,
+                    row_values,
+                )
 
     def mark_run_status(self, run_id: str, status: str) -> None:
         """Update only the status of an existing run row.
 
         Used to flip a checkpointed run to ``interrupted`` without rewriting
-        scores that were never computed.
+        scores that were never computed. A committed ``completed`` row is
+        immutable and is never reverted to ``interrupted``.
         """
-        with self._write_lock, self._conn as conn:
-            conn.execute("UPDATE scenario_runs SET status=? WHERE run_id=?", (status, run_id))
+        with self._write_lock:
+            with self._require_conn() as conn:
+                if status == "interrupted":
+                    conn.execute(
+                        "UPDATE scenario_runs SET status=? WHERE run_id=? AND status != 'completed'",
+                        (status, run_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE scenario_runs SET status=? WHERE run_id=?", (status, run_id)
+                    )
 
     def checkpoint_scenario_result(self, run_id: str, result: dict[str, Any]) -> None:
         """Durably record one finished scenario mid-run.
@@ -475,22 +598,23 @@ class RunRepository:
             return
         # Held across the write because the async path runs this on a worker
         # thread while the main thread may also be using the connection.
-        with self._write_lock, self._conn as conn:
-            conn.execute(
-                """
-                INSERT INTO run_checkpoints(run_id, scenario_id, created_at, result_json)
-                VALUES(?,?,?,?)
-                ON CONFLICT(run_id, scenario_id) DO UPDATE SET
-                  created_at=excluded.created_at,
-                  result_json=excluded.result_json
-                """,
-                (
-                    run_id,
-                    scenario_id,
-                    datetime.now(timezone.utc).isoformat(),
-                    _json_dumps(result),
-                ),
-            )
+        with self._write_lock:
+            with self._require_conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO run_checkpoints(run_id, scenario_id, created_at, result_json)
+                    VALUES(?,?,?,?)
+                    ON CONFLICT(run_id, scenario_id) DO UPDATE SET
+                      created_at=excluded.created_at,
+                      result_json=excluded.result_json
+                    """,
+                    (
+                        run_id,
+                        scenario_id,
+                        datetime.now(timezone.utc).isoformat(),
+                        _json_dumps(result),
+                    ),
+                )
 
     async def acheckpoint_scenario_result(self, run_id: str, result: dict[str, Any]) -> None:
         """Checkpoint a result without blocking the event loop.
@@ -502,17 +626,20 @@ class RunRepository:
         runs on one dedicated thread, so writes stay ordered.
         """
         loop = asyncio.get_running_loop()
-        if self._writer is None:
-            self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="run-repo-write")
-        await loop.run_in_executor(self._writer, self.checkpoint_scenario_result, run_id, result)
+        with self._write_lock:
+            if self._closed or self._conn is None:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            if self._writer is None:
+                self._writer = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="run-repo-write"
+                )
+            future = loop.run_in_executor(
+                self._writer, self.checkpoint_scenario_result, run_id, result
+            )
+        await future
 
-    def get_checkpoints(self, run_id: str) -> List[dict[str, Any]]:
-        """Return checkpointed scenario results for a run, oldest first."""
-        with self._write_lock, self._conn as conn:
-            rows = conn.execute(
-                "SELECT result_json FROM run_checkpoints WHERE run_id=? ORDER BY created_at",
-                (run_id,),
-            ).fetchall()
+    @staticmethod
+    def _decode_checkpoints(run_id: str, rows: Sequence[tuple[Any, ...]]) -> List[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         for (payload,) in rows:
             try:
@@ -523,12 +650,27 @@ class RunRepository:
                 )
         return results
 
+    def get_checkpoints(self, run_id: str) -> List[dict[str, Any]]:
+        """Return checkpointed scenario results for a run, oldest first."""
+        with self._read_snapshot() as conn:
+            rows = conn.execute(
+                "SELECT result_json FROM run_checkpoints WHERE run_id=? ORDER BY created_at",
+                (run_id,),
+            ).fetchall()
+        return self._decode_checkpoints(run_id, rows)
+
     def clear_checkpoints(self, run_id: str) -> None:
         """Drop checkpoints once the run's final scores are persisted."""
-        with self._write_lock, self._conn as conn:
-            conn.execute("DELETE FROM run_checkpoints WHERE run_id=?", (run_id,))
+        with self._write_lock:
+            with self._require_conn() as conn:
+                conn.execute("DELETE FROM run_checkpoints WHERE run_id=?", (run_id,))
 
-    def delete_runs(self, run_ids: Collection[str]) -> List[DeletedRunRow]:
+    def delete_runs(
+        self,
+        run_ids: Collection[str],
+        *,
+        allow_running: bool = True,
+    ) -> List[DeletedRunRow]:
         """Delete runs with their traces and checkpoints, in one transaction.
 
         Returns one row per run that existed, in the order given. The tables
@@ -536,37 +678,75 @@ class RunRepository:
         run row still loses any orphaned traces or checkpoints. ``report_shared``
         is true when a run that survives the delete stores the same report path,
         so the caller can leave that file in place.
+
+        When *allow_running* is false, refuses with
+        :class:`ActiveRunDeletionError` before modifying any row if any target
+        run currently has ``status = 'running'``.
         """
+        unique_ids = list(dict.fromkeys(run_ids))
+        if not unique_ids:
+            return []
         removed: list[tuple[str, str | None]] = []
-        with self._write_lock, self._conn as conn:
-            for run_id in dict.fromkeys(run_ids):
-                row = conn.execute(
-                    "SELECT report_path FROM scenario_runs WHERE run_id=?", (run_id,)
-                ).fetchone()
-                conn.execute("DELETE FROM scenario_runs WHERE run_id=?", (run_id,))
-                conn.execute("DELETE FROM scenario_traces WHERE run_id=?", (run_id,))
-                conn.execute("DELETE FROM run_checkpoints WHERE run_id=?", (run_id,))
-                if row is not None:
-                    removed.append((run_id, row[0]))
-            deleted: list[DeletedRunRow] = []
-            for run_id, report_path in removed:
-                shared = bool(report_path) and (
-                    conn.execute(
-                        "SELECT 1 FROM scenario_runs WHERE report_path=? LIMIT 1", (report_path,)
+        with self._write_lock:
+            with self._require_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if not allow_running:
+                    running_set: set[str] = set()
+                    for offset in range(0, len(unique_ids), _SQLITE_IN_CHUNK_SIZE):
+                        chunk = unique_ids[offset : offset + _SQLITE_IN_CHUNK_SIZE]
+                        placeholders = ", ".join("?" * len(chunk))
+                        query = "SELECT run_id FROM scenario_runs"
+                        query += f" WHERE run_id IN ({placeholders}) AND status = 'running'"
+                        running_rows = conn.execute(query, chunk).fetchall()
+                        running_set.update(str(r[0]) for r in running_rows)
+                    if running_set:
+                        ordered_running = [rid for rid in unique_ids if rid in running_set]
+                        raise ActiveRunDeletionError(ordered_running)
+                for run_id in unique_ids:
+                    row = conn.execute(
+                        "SELECT report_path FROM scenario_runs WHERE run_id=?", (run_id,)
                     ).fetchone()
-                    is not None
-                )
-                deleted.append(DeletedRunRow(run_id, report_path, shared))
+                    conn.execute("DELETE FROM scenario_runs WHERE run_id=?", (run_id,))
+                    conn.execute("DELETE FROM scenario_traces WHERE run_id=?", (run_id,))
+                    conn.execute("DELETE FROM run_checkpoints WHERE run_id=?", (run_id,))
+                    if row is not None:
+                        removed.append((run_id, row[0]))
+                deleted: list[DeletedRunRow] = []
+                for run_id, report_path in removed:
+                    shared = bool(report_path) and (
+                        conn.execute(
+                            "SELECT 1 FROM scenario_runs WHERE report_path=? LIMIT 1",
+                            (report_path,),
+                        ).fetchone()
+                        is not None
+                    )
+                    deleted.append(DeletedRunRow(run_id, report_path, shared))
         return deleted
 
     def get_traces(self, run_id: str) -> dict[str, str]:
         """Return externalized traces for a run, keyed by scenario ID."""
-        with self._write_lock, self._conn as conn:
+        with self._read_snapshot() as conn:
             rows = conn.execute(
                 "SELECT scenario_id, raw_log FROM scenario_traces WHERE run_id=?",
                 (run_id,),
             ).fetchall()
         return {scenario_id: raw_log for scenario_id, raw_log in rows}
+
+    def _get_in_snapshot(
+        self, conn: sqlite3.Connection, run_id: str, *, include_traces: bool = True
+    ) -> dict[str, Any] | None:
+        row = conn.execute(_SELECT_RUNS + " WHERE run_id=?", (run_id,)).fetchone()
+        if not row:
+            return None
+        run = _run_from_row(row)
+        if include_traces:
+            trace_rows = conn.execute(
+                "SELECT scenario_id, raw_log FROM scenario_traces WHERE run_id=?",
+                (run_id,),
+            ).fetchall()
+            traces = {scenario_id: raw_log for scenario_id, raw_log in trace_rows}
+            run["scores"] = _merge_traces(run["scores"], traces)
+        return run
 
     def get(self, run_id: str, *, include_traces: bool = True) -> dict | None:
         """Retrieve a single run by ID, with traces rehydrated by default.
@@ -574,18 +754,22 @@ class RunRepository:
         Resume and comparison need the traces; pass ``include_traces=False`` to
         skip the second query when only scores are wanted.
         """
-        with self._write_lock:
-            with self._conn as conn:
-                row = conn.execute(
-                    _SELECT_RUNS + " WHERE run_id=?",
-                    (run_id,),
-                ).fetchone()
-            if not row:
+        with self._read_snapshot() as conn:
+            return self._get_in_snapshot(conn, run_id, include_traces=include_traces)
+
+    def get_with_checkpoints(
+        self, run_id: str, *, include_traces: bool = True
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+        """Retrieve a run and its checkpoints from one consistent WAL read snapshot."""
+        with self._read_snapshot() as conn:
+            run = self._get_in_snapshot(conn, run_id, include_traces=include_traces)
+            if run is None:
                 return None
-            run = _run_from_row(row)
-            if include_traces:
-                run["scores"] = _merge_traces(run["scores"], self.get_traces(run_id))
-            return run
+            rows = conn.execute(
+                "SELECT result_json FROM run_checkpoints WHERE run_id=? ORDER BY created_at",
+                (run_id,),
+            ).fetchall()
+            return run, self._decode_checkpoints(run_id, rows)
 
     def get_many(
         self,
@@ -598,7 +782,7 @@ class RunRepository:
         if not unique_ids:
             return {}
         runs: dict[str, dict[str, Any]] = {}
-        with self._write_lock, self._conn as conn:
+        with self._read_snapshot() as conn:
             for offset in range(0, len(unique_ids), _SQLITE_IN_CHUNK_SIZE):
                 chunk = unique_ids[offset : offset + _SQLITE_IN_CHUNK_SIZE]
                 placeholders = ", ".join("?" * len(chunk))
@@ -667,7 +851,7 @@ class RunRepository:
         query += " ORDER BY created_at DESC LIMIT ?"
         params.append(limit)
 
-        with self._write_lock, self._conn as conn:
+        with self._read_snapshot() as conn:
             rows = conn.execute(query, params).fetchall()
         return [_run_from_row(r) for r in rows]
 
@@ -689,11 +873,11 @@ class RunRepository:
         if conditions:
             query += " WHERE " + " AND ".join(conditions)
         query += " ORDER BY created_at DESC LIMIT 1"
-        with self._write_lock, self._conn as conn:
+        with self._read_snapshot() as conn:
             row = conn.execute(query, params).fetchone()
-        if not row:
-            return None
-        return self.get(str(row[0]))
+            if not row:
+                return None
+            return self._get_in_snapshot(conn, str(row[0]))
 
     def list_summaries(
         self,
@@ -727,7 +911,7 @@ class RunRepository:
             query += " AND (model = ? OR substr(model, -length(?) - 1) = '/' || ?)"
             params.extend((model, model, model))
         query += " ORDER BY created_at DESC, rowid DESC"
-        with self._write_lock, self._conn as conn:
+        with self._read_snapshot() as conn:
             rows = conn.execute(query, params).fetchall()
         return [
             {
@@ -748,7 +932,7 @@ class RunRepository:
         share a timestamp keep insertion order, so a session's runs read in the
         order the invocation wrote them.
         """
-        with self._write_lock, self._conn as conn:
+        with self._read_snapshot() as conn:
             rows = conn.execute(
                 _SELECT_RUNS + " WHERE session_id = ? ORDER BY created_at, rowid",
                 (session_id,),
@@ -788,7 +972,7 @@ class RunRepository:
                 query += f" AND {column} IN ({', '.join('?' * len(ordered))})"
                 params.extend(ordered)
         query += " ORDER BY created_at DESC, rowid DESC LIMIT 1"
-        with self._write_lock, self._conn as conn:
+        with self._read_snapshot() as conn:
             row = conn.execute(query, params).fetchone()
         return str(row[0]) if row else None
 
@@ -807,7 +991,7 @@ class RunRepository:
         prefix = prefix.strip().lower()
         if not prefix:
             return None
-        with self._write_lock, self._conn as conn:
+        with self._read_snapshot() as conn:
             if conn.execute(
                 "SELECT 1 FROM scenario_runs WHERE session_id = ? LIMIT 1", (prefix,)
             ).fetchone():

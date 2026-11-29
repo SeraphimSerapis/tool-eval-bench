@@ -612,3 +612,52 @@ def test_exit_invalid_arguments_redacts_and_exits_two(capsys: pytest.CaptureFixt
     event = json.loads(line)
     assert event["error"] == "invalid_arguments"
     assert "hunter2" not in event["message"]
+
+
+def test_db_init_failure_under_json_emits_run_failed_event(cli: Cli) -> None:
+    import sqlite3
+
+    from tool_eval_bench.cli import dispatch
+
+    def broken_service(**_kwargs: Any) -> Any:
+        raise sqlite3.OperationalError(f"cannot open DB near {SECRET_URL}")
+
+    cli.monkeypatch.setattr(dispatch, "BenchmarkService", broken_service)
+
+    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--json")
+
+    assert outcome.code == 1
+    events, envelope = _contract(outcome.out, outcome.err)
+    assert envelope is not None and "error" in envelope
+    assert events[-1]["error"] == "run_failed"
+    assert "cannot open DB" in events[-1]["message"]
+    assert "hunter2" not in outcome.err
+    assert "hunter2" not in outcome.out
+
+
+def test_perf_resume_mismatch_aborts_before_running_perf(cli: Cli) -> None:
+    from tests.test_cli_dispatch_golden import _FakeRepository
+
+    _FakeRepository.stored = {
+        "status": "interrupted",
+        "run_type": "tool_eval",
+        "config": {"model": "other-model", "backend": "vllm"},
+        "scores": {},
+    }
+    benchy_calls: list[Any] = []
+    _patch_everywhere(
+        cli.monkeypatch,
+        "tool_eval_bench.cli.perf",
+        "run_llama_benchy",
+        lambda *a, **k: benchy_calls.append((a, k)) or [_sample()],
+    )
+
+    outcome = cli.run(
+        "resume", "r-mismatch", *CONNECTION, "--scenarios", "TC-01", "--perf", "--json"
+    )
+
+    assert outcome.code == 1
+    assert benchy_calls == []
+    events, _ = _contract(outcome.out, outcome.err)
+    assert events[-1]["error"] == "run_failed"
+    assert "configuration mismatch" in events[-1]["message"]

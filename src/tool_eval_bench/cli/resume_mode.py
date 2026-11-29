@@ -117,6 +117,14 @@ def _load_resumable(
             "  [dim]Completed scenario outcomes are immutable. Start a fresh run to retry.[/]\n",
         )
         sys.exit(1)
+    run_type = prev_run.get("run_type", "tool_eval")
+    if run_type != "tool_eval":
+        report_run_failed(
+            console,
+            "\n  [bold red]✗ Resume aborted: only tool_eval runs can be resumed[/]\n"
+            f"  [dim]Run '{escape(str(args.resume))}' has run_type '{escape(str(run_type))}'.[/]\n",
+        )
+        sys.exit(1)
     return prev_run, prev_checkpoints
 
 
@@ -162,6 +170,7 @@ def _plan_resume(
     resume_scenarios: list[ScenarioDefinition] | None = None
     if args.resume:
         prev_run, prev_checkpoints = _load_resumable(args, console)
+        args._resume_allow_running_claim = prev_run.get("status") == "running"
 
         # Resolve before changing args.scenarios.  These definitions are needed
         # to rescore checkpointed Hard Mode and held-out-pack results.
@@ -246,8 +255,10 @@ def _plan_resume(
         args._resume_run_id = args.resume
     else:
         args._resume_run_id = None
+        args._resume_allow_running_claim = False
     # Store prior results on args for service merge
     args._resume_prior_results = resume_prior_results
     args._resume_scenarios = resume_scenarios
     if not hasattr(args, "_resume_remaining_scenarios"):
         args._resume_remaining_scenarios = None
+    args._resume_planned = True

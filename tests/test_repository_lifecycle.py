@@ -105,6 +105,8 @@ def test_close_still_closes_connection_when_writer_shutdown_fails(tmp_path) -> N
     from tool_eval_bench.storage.db import RunRepository
 
     repo = RunRepository(str(tmp_path / "writer-fail.sqlite"))
+    conn = repo._conn
+    assert conn is not None
     failing_writer = MagicMock()
     failing_writer.shutdown.side_effect = RuntimeError("shutdown failed")
     repo._writer = failing_writer
@@ -113,8 +115,11 @@ def test_close_still_closes_connection_when_writer_shutdown_fails(tmp_path) -> N
         repo.close()
 
     assert repo._writer is None
+    assert repo._conn is None
     with pytest.raises(sqlite3.ProgrammingError):
-        repo._conn.execute("SELECT 1")
+        conn.execute("SELECT 1")
+    with pytest.raises(sqlite3.ProgrammingError):
+        repo.get("missing")
 
 
 def test_persist_run_closes_repository_on_exit(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -123,11 +128,11 @@ def test_persist_run_closes_repository_on_exit(tmp_path, monkeypatch: pytest.Mon
     from tool_eval_bench.application import run_queries
     from tool_eval_bench.storage.db import RunRepository
 
-    opened: list[RunRepository] = []
+    opened: list[tuple[RunRepository, sqlite3.Connection | None]] = []
 
     def make_repo() -> RunRepository:
         repo = RunRepository(str(tmp_path / "persist.sqlite"))
-        opened.append(repo)
+        opened.append((repo, repo._conn))
         return repo
 
     monkeypatch.setattr(run_queries, "_repository", make_repo)
@@ -137,8 +142,11 @@ def test_persist_run_closes_repository_on_exit(tmp_path, monkeypatch: pytest.Mon
     )
 
     assert len(opened) == 1
+    repo, conn = opened[0]
+    assert repo._conn is None
+    assert conn is not None
     with pytest.raises(sqlite3.ProgrammingError):
-        opened[0]._conn.execute("SELECT 1")
+        conn.execute("SELECT 1")
 
 
 def test_context_manager_closes_connection_on_exit(tmp_path) -> None:
@@ -257,3 +265,25 @@ class TestRunRepositoryExtended:
         assert [
             w for w in recwarn if issubclass(w.category, pytest.PytestUnraisableExceptionWarning)
         ] == []
+
+
+def test_wal_retry_budget_matches_busy_timeout() -> None:
+    from tool_eval_bench.storage import db as db_mod
+
+    assert db_mod._WAL_RETRY_ATTEMPTS * db_mod._WAL_RETRY_DELAY_S == pytest.approx(
+        db_mod._BUSY_TIMEOUT_MS / 1000.0
+    )
+
+
+def test_operations_after_close_fail_fast_with_programming_error(tmp_path) -> None:
+    import sqlite3
+
+    from tool_eval_bench.storage.db import RunRepository
+
+    repo = RunRepository(str(tmp_path / "closed.sqlite"))
+    repo.close()
+
+    with pytest.raises(sqlite3.ProgrammingError):
+        repo.upsert_scenario_run({"run_id": "r1", "config": {}, "scores": {}})
+    with pytest.raises(sqlite3.ProgrammingError):
+        repo.checkpoint_scenario_result("r1", {"scenario_id": "TC-01"})

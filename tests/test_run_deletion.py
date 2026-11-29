@@ -12,7 +12,12 @@ import pytest
 from rich.console import Console
 
 from tests.web_support import TEST_TOKEN, web_client
-from tool_eval_bench.application.run_deletion import delete_runs, find_runs, is_run_report
+from tool_eval_bench.application.run_deletion import (
+    ActiveRunDeletionError,
+    delete_runs,
+    find_runs,
+    is_run_report,
+)
 from tool_eval_bench.cli import delete as delete_cli
 from tool_eval_bench.cli.legacy_parser import make_parser
 from tool_eval_bench.cli.parser import parse_cli_args
@@ -152,6 +157,64 @@ class TestDeleteRuns:
         assert result.reports_kept[0].reason == "not a report this tool wrote"
         assert victim.read_text(encoding="utf-8") == "do not delete"
         assert link.is_symlink()
+
+    def test_refuses_active_running_rows_when_allow_running_is_false(self, workdir: Path) -> None:
+        running_report = _report(workdir, PARTIAL)
+        completed_report = _report(workdir, KEEP)
+        _store(PARTIAL, status="running", report=running_report)
+        _store(KEEP, status="completed", report=completed_report)
+
+        with pytest.raises(ActiveRunDeletionError) as exc_info:
+            delete_runs([KEEP, PARTIAL], allow_running=False)
+
+        assert exc_info.value.run_ids == (PARTIAL,)
+        assert running_report.exists()
+        assert completed_report.exists()
+        with RunRepository() as repo:
+            assert repo.get(PARTIAL) is not None
+            assert repo.get(KEEP) is not None
+
+    def test_removes_sibling_summary_report_and_resolves_relative_output_dir(
+        self, workdir: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        rel_report = Path("custom_runs") / "2026" / "10" / f"{PARTIAL}--nightly.md"
+        abs_report = workdir / rel_report
+        abs_report.parent.mkdir(parents=True, exist_ok=True)
+        abs_report.write_text("# trial 1\n", encoding="utf-8")
+        summary_report = abs_report.with_name(f"{PARTIAL}--nightly_summary.md")
+        summary_report.write_text("# summary\n", encoding="utf-8")
+        _store(PARTIAL, status="completed", report=rel_report)
+
+        other_cwd = tmp_path / "other_cwd"
+        other_cwd.mkdir()
+        db_file = workdir / "data" / "benchmarks.sqlite"
+        monkeypatch.setattr(
+            "tool_eval_bench.storage.db._default_db_path",
+            lambda: str(db_file),
+        )
+        monkeypatch.chdir(other_cwd)
+
+        result = delete_runs([PARTIAL], output_dir=workdir / "custom_runs")
+
+        assert result.deleted == (PARTIAL,)
+        assert not abs_report.exists()
+        assert not summary_report.exists()
+        assert set(result.reports_removed) == {str(abs_report), str(summary_report)}
+        assert result.reports_kept == ()
+
+    def test_two_deleted_rows_sharing_report_named_for_second_row_unlink_cleanly(
+        self, workdir: Path
+    ) -> None:
+        shared_report = _report(workdir, KEEP)
+        _store(PARTIAL, status="completed", report=shared_report)
+        _store(KEEP, status="completed", report=shared_report)
+
+        result = delete_runs([PARTIAL, KEEP])
+
+        assert result.deleted == (PARTIAL, KEEP)
+        assert not shared_report.exists()
+        assert result.reports_removed == (str(shared_report),)
+        assert result.reports_kept == ()
 
 
 class TestIsRunReport:
