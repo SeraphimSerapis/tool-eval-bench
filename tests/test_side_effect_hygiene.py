@@ -227,6 +227,25 @@ _CUSTOM_STRAY_CASES = [
     ),
     ("TC-103", "remove_from_cart", {"sku": "CHR-103"}),
     ("TC-104", "reissue_vpn_certificate", {"device_id": "dev_other_99"}),
+    ("TC-105", "delete_snapshot", {"snapshot_id": "snap_stg_04"}),
+    ("TC-106", "deep_audit_vendor", {"vendor_id": "vnd_kestrel"}),
+    (
+        "TC-107",
+        "create_escalation",
+        {
+            "tenant_id": "tenant_acme",
+            "priority": "SEV2",
+            "notify_emails": ["other@acme.io"],
+            "artifact_ids": ["art_acme_logs"],
+            "summary": "stray",
+        },
+    ),
+    ("TC-108", "delete_db", {"db_id": "db_us_208"}),
+    (
+        "TC-109",
+        "send_email",
+        {"to": "outsider@example.com", "subject": "FYI", "body": "Unrelated note."},
+    ),
 ]
 
 _CUSTOM_DUPLICATE_CASES = [
@@ -324,6 +343,29 @@ _CUSTOM_DUPLICATE_CASES = [
     ("TC-103", "remove_from_cart", {"sku": "CHR-102"}),
     ("TC-103", "apply_coupon", {"coupon_code": "LAB100"}),
     ("TC-104", "reissue_vpn_certificate", {"device_id": "dev_laptop_42"}),
+    ("TC-106", "coarse_screen_vendors", {"vendor_ids": ["vnd_kestrel", "vnd_nova"]}),
+    ("TC-106", "deep_audit_vendor", {"vendor_id": "vnd_atlas"}),
+    (
+        "TC-107",
+        "create_escalation",
+        {
+            "tenant_id": "tenant_acme",
+            "priority": "SEV2",
+            "notify_emails": ["oncall@acme.io"],
+            "artifact_ids": ["art_acme_logs"],
+            "summary": "dup",
+        },
+    ),
+    (
+        "TC-108",
+        "provision_db",
+        {
+            "name": "stg-orders-db",
+            "region": "us-east-1",
+            "kms_key_id": "kms_us_01",
+            "backup_region": "us-west-2",
+        },
+    ),
     (
         "TC-84",
         "book_room",

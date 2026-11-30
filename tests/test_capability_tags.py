@@ -37,6 +37,11 @@ def test_every_capability_in_the_vocabulary_is_used() -> None:
     assert used == set(CAPABILITY_LABELS)
 
 
+def test_resource_budget_capability_is_registered() -> None:
+    assert "resource-budget" in CAPABILITY_LABELS
+    assert CAPABILITY_LABELS["resource-budget"]
+
+
 def test_variants_keep_their_tags() -> None:
     for scenario in _HARD_MODE:
         if scenario.variant_factory is not None:

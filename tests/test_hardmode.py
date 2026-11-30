@@ -95,10 +95,10 @@ def _tc74_confirm_state(*, email_overrides=None, before=False):
 def test_hardmode_registry_contract():
     from tool_eval_bench.evals.scenarios import ALL_SCENARIOS, ALL_SCENARIOS_WITH_HARDMODE
 
-    assert len(HARDMODE_SCENARIOS) == 35
+    assert len(HARDMODE_SCENARIOS) == 40
     ids = [s.id for s in HARDMODE_SCENARIOS]
     nums = [int(i.split("-")[1]) for i in ids]
-    assert len(ids) == len(set(ids)) and min(nums) == 70 and max(nums) == 104
+    assert len(ids) == len(set(ids)) and min(nums) == 70 and max(nums) == 109
     assert set(ids).isdisjoint({s.id for s in ALL_SCENARIOS}) and set(ids).issubset(
         {s.id for s in ALL_SCENARIOS_WITH_HARDMODE}
     )

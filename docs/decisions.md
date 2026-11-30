@@ -204,6 +204,23 @@ reviewer outage into a model failure, and reports account for reviewer prompt an
 separately from the benchmarked model's token efficiency. Revisit if multi-reviewer voting or
 offline transcript review is added later.
 
+## Eval rubric v3 and Hard Mode frontier expansion (`TC-105` to `TC-109`)
+
+`EVAL_RUBRIC_VERSION` in `domain/rubric.py` bumped from `"2"` to `"3"` (`LOCALE_VERSION = "2"`,
+`NOISE_VERSION = "1"`) to establish a clean leaderboard cohort boundary after hardening evaluator
+invariants across standard and Hard Mode scenarios: enforcing unadvertised-tool rejection across all
+109 scenarios (`unadvertised_tool_minefield`), replacing legacy negation heuristics with
+clause-scoped `negated_before` and `evals/helpers/_claims.py`, failing unauthorized `send_email`
+recipients and premature phase writes rather than granting partial credit, requiring non-empty final
+answers on reporting scenarios, checking discovery before mutation (`TC-97`, `TC-103`), and using
+`answer_affirms_exact_value` in `TC-37`.
+
+The same rubric adds five frontier Hard Mode scenarios (`TC-105` to `TC-109`, bringing Hard Mode to
+40 scenarios and the full suite to 109) plus the `resource-budget` capability tag (`TC-106`) in
+`domain/scenarios.py`. Cohort splitting isolates v2 historical runs so evaluator loophole fixes and
+new scenarios never mix into prior rankings. Revisit with a new rubric bump only when evaluator
+verdicts or scenario cohorts change again.
+
 ## Single-source CLI/schema definitions, stdlib `.env`, and pruned `[dev]` extras
 
 Public CLI flags and machine-readable `ARGS_SCHEMA` entries previously duplicated over 1,000 lines
@@ -221,16 +238,3 @@ decode standard escapes while keeping unknown backslashes (`"C:\Users"`), quoted
 lines, and unquoted and double-quoted values expand `${VAR}` and `${VAR:-default}` (single-quoted
 values stay literal). Revisit only if shell features beyond that subset, such as `$VAR` without
 braces or command substitution, become required.
-
-## Eval rubric v3 and evaluator hardening (`TC-01` to `TC-104`)
-
-`EVAL_RUBRIC_VERSION` in `domain/rubric.py` bumped from `"2"` to `"3"` (`LOCALE_VERSION = "2"`,
-`NOISE_VERSION = "1"`) to establish a clean leaderboard cohort boundary after hardening evaluator
-invariants across all 104 scenarios: enforcing unadvertised-tool rejection
-(`unadvertised_tool_minefield`), replacing legacy negation heuristics with clause-scoped
-`negated_before` and `evals/helpers/_claims.py`, failing unauthorized `send_email` recipients and
-premature phase writes rather than granting partial credit, requiring non-empty final answers on
-reporting scenarios, checking discovery before mutation (`TC-97`, `TC-103`), and using
-`answer_affirms_exact_value` in `TC-37`. Cohort splitting isolates v2 historical runs so evaluator
-loophole fixes never mix into prior rankings. Revisit with a new rubric bump only when evaluator
-verdicts or scenario cohorts change again.

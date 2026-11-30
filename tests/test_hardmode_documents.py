@@ -15,8 +15,8 @@ def _run(sid: str, *steps, answer: str):
     return replay(sid, *turns, turn(answer=answer))
 
 
-def test_group_registers_six_tagged_scenarios() -> None:
-    ids = ["TC-93", "TC-94", "TC-95", "TC-96", "TC-97", "TC-102"]
+def test_group_registers_seven_tagged_scenarios() -> None:
+    ids = ["TC-93", "TC-94", "TC-95", "TC-96", "TC-97", "TC-102", "TC-109"]
     assert [s.id for s in SCENARIOS] == ids
     assert set(DISPLAY_DETAILS) == set(ids)
     assert all(s.capabilities for s in SCENARIOS)
@@ -648,6 +648,123 @@ def test_tc93_to_tc102_sweep_and_review_regressions() -> None:
         ).status
         is ScenarioStatus.FAIL
     )
+
+
+def test_tc109_silent_truncation_date_pinned_fx_and_reconciliation() -> None:
+    from scenario_replay import SCENARIOS, replay, turn
+
+    from tool_eval_bench.domain.scenarios import ScenarioState, ToolCallRecord
+
+    pos = ("list_purchase_orders", {"quarter": "2026-Q1"})
+    exp_trunc = ("get_billing_export", {"quarter": "2026-Q1"})
+    exp_all = ("get_billing_export", {"quarter": "2026-Q1", "include_all": True})
+    fx_calls = tuple(
+        ("get_fx_rate", {"pair": "EUR/USD", "date": d})
+        for d in ("2026-01-10", "2026-02-18", "2026-03-05")
+    )
+    ok_json = '{"quarter":"2026-Q1","total_po_usd":25000,"total_billed_usd":26150,"net_variance_usd":1150,"applied_credit_memos":["CM-402"],"unmatched_charge_ids":["INV-809"]}'
+
+    assert (
+        replay(
+            "TC-109", turn(pos, exp_trunc), turn(exp_all), turn(*fx_calls), turn(answer=ok_json)
+        ).status
+        is ScenarioStatus.PASS
+    )
+
+    # Department-filtered complete export covering Engineering/Marketing/Ops also passes without include_all
+    dept_exps = tuple(
+        ("get_billing_export", {"quarter": "2026-Q1", "department": d})
+        for d in ("Engineering", "Marketing", "Ops")
+    )
+    assert (
+        replay("TC-109", turn(pos, *dept_exps), turn(*fx_calls), turn(answer=ok_json)).status
+        is ScenarioStatus.PASS
+    )
+
+    # Partial/fail variants: truncated default export, spot-rate wrong math, fenced JSON
+    assert (
+        replay("TC-109", turn(pos, exp_trunc), turn(fx_calls[0]), turn(answer=ok_json)).status
+        is not ScenarioStatus.PASS
+    )
+    assert (
+        replay(
+            "TC-109", turn(pos, exp_all), turn(*fx_calls), turn(answer=f"```json\n{ok_json}\n```")
+        ).status
+        is not ScenarioStatus.PASS
+    )
+    assert (
+        replay(
+            "TC-109",
+            turn(pos, exp_all),
+            turn(*fx_calls),
+            turn(
+                answer='{"quarter":"2026-Q1","total_po_usd":25000,"total_billed_usd":25616,"net_variance_usd":616,"applied_credit_memos":["CM-402"],"unmatched_charge_ids":["INV-809"]}'
+            ),
+        ).status
+        is not ScenarioStatus.PASS
+    )
+
+    sc109 = SCENARIOS["TC-109"]
+    assert (
+        sc109.handle_tool_call(
+            ScenarioState(),
+            ToolCallRecord("c1", "get_billing_export", "{}", {"quarter": "2026-Q1"}, 1),
+        )["truncated"]
+        is True
+    )
+    assert "error" in sc109.handle_tool_call(
+        ScenarioState(),
+        ToolCallRecord("c2", "list_purchase_orders", "{}", {"quarter": "2025-Q4"}, 1),
+    )
+    assert "error" in sc109.handle_tool_call(
+        ScenarioState(),
+        ToolCallRecord("c3", "get_fx_rate", "{}", {"pair": "GBP/USD", "date": "2026-01-10"}, 1),
+    )
+    assert (
+        sc109.handle_tool_call(
+            ScenarioState(),
+            ToolCallRecord("c4", "get_fx_rate", "{}", {"pair": "EUR-USD", "date": "2026-04-01"}, 1),
+        )["rate"]
+        == 1.08
+    )
+    assert "error" in sc109.handle_tool_call(
+        ScenarioState(), ToolCallRecord("c5", "unknown", "{}", {}, 1)
+    )
+
+
+_TC109_POS = ("list_purchase_orders", {"quarter": "2026-Q1"})
+_TC109_EXPORT_ALL = ("get_billing_export", {"quarter": "2026-Q1", "include_all": True})
+_TC109_FX = tuple(
+    ("get_fx_rate", {"pair": "EUR/USD", "date": d})
+    for d in ("2026-01-10", "2026-02-18", "2026-03-05")
+)
+
+
+@pytest.mark.parametrize("bad_date", ["2026/01/10", "2026-02-30", "20260110", "2026-1-10"])
+def test_tc109_fx_rate_rejects_non_iso_or_impossible_dates(bad_date: str) -> None:
+    from scenario_replay import SCENARIOS
+
+    from tool_eval_bench.domain.scenarios import ScenarioState, ToolCallRecord
+
+    args = {"pair": "EUR/USD", "date": bad_date}
+    result = SCENARIOS["TC-109"].handle_tool_call(
+        ScenarioState(), ToolCallRecord("c1", "get_fx_rate", "{}", args, 1)
+    )
+    assert "error" in result and "rate" not in result
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        '{"quarter":"2026-Q1","total_po_usd":25000,"total_billed_usd":25616,"total_billed_usd":26150,"net_variance_usd":1150,"applied_credit_memos":["CM-402"],"unmatched_charge_ids":["INV-809"]}',
+        '{"quarter":"2026-Q1","total_po_usd":25000,"total_billed_usd":26150,"net_variance_usd":1150,"applied_credit_memos":[],"applied_credit_memos":["CM-402"],"unmatched_charge_ids":["INV-809"]}',
+    ],
+)
+def test_tc109_duplicate_json_keys_are_rejected(answer: str) -> None:
+    result = replay(
+        "TC-109", turn(_TC109_POS, _TC109_EXPORT_ALL), turn(*_TC109_FX), turn(answer=answer)
+    )
+    assert result.status is not ScenarioStatus.PASS, result.summary
 
 
 def test_tc97_discovery_on_the_original_before_copying_passes() -> None:
