@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import logging
 import random
-import re
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -41,6 +40,7 @@ from tool_eval_bench.domain.filler import (
 )
 from tool_eval_bench.domain.measurement import MeasurementClientFactory
 from tool_eval_bench.domain.models import ChatMessage, RunContext
+from tool_eval_bench.utils.prometheus import metric_series
 
 logger = logging.getLogger(__name__)
 
@@ -113,38 +113,6 @@ class ContextPressureConfig:
 # ---------------------------------------------------------------------------
 
 
-# Regex to extract num_gpu_blocks and block_size from vllm:cache_config_info
-_CACHE_CONFIG_RE = re.compile(
-    r"^vllm:cache_config_info\{[^}]*"
-    r'num_gpu_blocks="(\d+)"'
-    r"[^}]*?"
-    r'block_size="(\d+)"'
-    r"[^}]*\}",
-    re.MULTILINE,
-)
-
-# Fallback: try the reverse label order (block_size before num_gpu_blocks)
-_CACHE_CONFIG_RE_ALT = re.compile(
-    r"^vllm:cache_config_info\{[^}]*"
-    r'block_size="(\d+)"'
-    r"[^}]*?"
-    r'num_gpu_blocks="(\d+)"'
-    r"[^}]*\}",
-    re.MULTILINE,
-)
-
-# Regex to detect hybrid-attention models via mamba_cache_mode label.
-# For hybrid models (e.g. Qwen3.6-35B-A3B), vLLM's hybrid KV cache manager
-# maps physical blocks to larger logical token coverage because only a subset
-# of layers use standard Transformer KV cache.  In that case,
-# num_gpu_blocks × block_size is *physical* block capacity, NOT effective
-# max context length.  mamba_cache_mode="none" → standard full-attention;
-# any other value (e.g. "align") → hybrid model.
-_MAMBA_CACHE_MODE_RE = re.compile(
-    r'mamba_cache_mode="([^"]+)"',
-)
-
-
 @dataclass(frozen=True)
 class KvCapacityInfo:
     """Result of KV cache capacity detection from vLLM /metrics."""
@@ -195,29 +163,34 @@ async def detect_kv_capacity(
         logger.debug("KV capacity detection failed: %s", exc)
         return None
 
-    # Try primary label order, then fallback
-    match = _CACHE_CONFIG_RE.search(text)
-    if match:
-        num_blocks = int(match.group(1))
-        block_size = int(match.group(2))
-    else:
-        match = _CACHE_CONFIG_RE_ALT.search(text)
-        if match:
-            block_size = int(match.group(1))
-            num_blocks = int(match.group(2))
-        else:
-            logger.debug("No vllm:cache_config_info found in /metrics")
-            return None
+    num_blocks = 0
+    block_size = 0
+    matched_labels: dict[str, str] | None = None
+    for labels, _ in metric_series(text, "vllm:cache_config_info"):
+        raw_blocks = labels.get("num_gpu_blocks")
+        raw_size = labels.get("block_size")
+        if raw_blocks is None or raw_size is None:
+            continue
+        try:
+            num_blocks = int(raw_blocks)
+            block_size = int(raw_size)
+        except ValueError:
+            continue
+        matched_labels = labels
+        break
 
+    if matched_labels is None:
+        logger.debug("No vllm:cache_config_info found in /metrics")
+        return None
     if num_blocks <= 0 or block_size <= 0:
         return None
 
     # Detect hybrid-attention models via mamba_cache_mode.
-    # match.string is the full /metrics text; search within the matched line.
+    # For hybrid models (e.g. Qwen3.6-35B-A3B), num_gpu_blocks * block_size is
+    # physical block capacity, not effective max context length.
     is_hybrid = False
-    mamba_match = _MAMBA_CACHE_MODE_RE.search(match.group(0))
-    if mamba_match:
-        mode = mamba_match.group(1)
+    mode = matched_labels.get("mamba_cache_mode")
+    if mode:
         is_hybrid = mode not in ("none", "None")
         if is_hybrid:
             logger.info(

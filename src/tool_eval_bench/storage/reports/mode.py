@@ -15,14 +15,13 @@ CLI parameter table.  A mode puts the parameters it really used in its header.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 
 from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.storage.reports._common import (
     _render_engine_context,
     markdown_label,
-    report_filename,
+    report_output_path,
     tool_version_line,
 )
 
@@ -50,10 +49,7 @@ def write_mode_report(
     run_context: RunContext | None,
 ) -> Path:
     """Write a mode report under ``root/YYYY/MM`` and return its path."""
-    now = datetime.now(timezone.utc)
-    folder = root / f"{now.year:04d}" / f"{now.month:02d}"
-    folder.mkdir(parents=True, exist_ok=True)
-    path = folder / report_filename(run_id, report.label)
+    path, now = report_output_path(root, run_id, report.label)
     lines = [
         f"# {report.title} — {report.display_name}",
         "",
@@ -61,8 +57,8 @@ def write_mode_report(
         f"- **Date**: `{now.isoformat()}`",
         f"- **Mode**: {report.mode}",
     ]
-    if run_context is not None:
-        lines.append(tool_version_line(run_context))
+    if version_line := tool_version_line(run_context):
+        lines.append(version_line)
     if report.label:
         lines.append(f"- **Label**: {markdown_label(report.label)}")
     lines.extend(report.header)

@@ -924,7 +924,7 @@ async def test_run_events_endpoint_streams_resolved_session_even_if_evicted_befo
         h._sessions.pop(rid, None)
         return orig_stream(h, rid, **kwargs)
 
-    monkeypatch.setattr("tool_eval_bench.web.app.stream_run_events", _spy_stream)
+    monkeypatch.setattr("tool_eval_bench.web.routes.stream_run_events", _spy_stream)
 
     async with web_client(app) as client:
         resp = await client.get("/api/runs/evict-race/events")

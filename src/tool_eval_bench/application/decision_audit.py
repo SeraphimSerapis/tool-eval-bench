@@ -7,7 +7,8 @@ import json
 import logging
 import math
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
+from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -22,6 +23,7 @@ from tool_eval_bench.domain.decision import (
 from tool_eval_bench.domain.scenarios import (
     AnswerAuditDefinition,
     AuditPhase,
+    OnScenarioAudit,
     ScenarioDefinition,
     ScenarioResult,
     ScenarioState,
@@ -289,3 +291,64 @@ async def run_decision_audit(
         audit["elapsed_ms"] = (time.perf_counter() - started) * 1000
         if request_started and audit["status"] != "pending":
             await notify("completed")
+
+
+async def run_post_run_audits(
+    summary: Any,
+    report_scenarios: Sequence[ScenarioDefinition],
+    judge_config: dict[str, Any],
+    *,
+    judge_url: str,
+    decision_judge_api_key: str | None,
+    on_scenario_audit: OnScenarioAudit | None,
+    audit_checkpoint: Callable[[ScenarioDefinition, ScenarioResult, int, int], Awaitable[None]]
+    | None,
+    selected_audit_fn: Callable[
+        [ScenarioDefinition, DecisionJudgeSet], AnswerAuditDefinition | None
+    ],
+    build_adapter_fn: Callable[[], Any],
+    run_audit_fn: Callable[..., Awaitable[None]] = run_decision_audit,
+) -> None:
+    """Audit pending scenarios after benchmark execution finishes."""
+    scenario_by_id = {s.id: s for s in report_scenarios}
+    audit_results = [
+        (result, definition)
+        for result in summary.scenario_results
+        if (
+            definition := selected_audit_fn(scenario_by_id[result.scenario_id], judge_config["set"])
+        )
+        is not None
+    ]
+    if not audit_results:
+        return
+    judge = build_adapter_fn()
+    try:
+        for index, (result, definition) in enumerate(audit_results):
+            if result.decision_audit is None:
+                result.decision_audit = {
+                    "status": "unavailable",
+                    **audit_metadata(definition),
+                    "error_type": "NoEvaluationEvidence",
+                }
+            else:
+                result.decision_audit = refresh_saved_audit(result.decision_audit, definition)
+            scenario = scenario_by_id[result.scenario_id]
+            await run_audit_fn(
+                judge,
+                result.decision_audit,
+                config=judge_config,
+                base_url=judge_url,
+                api_key=decision_judge_api_key,
+                on_progress=(
+                    partial(on_scenario_audit, scenario, result)
+                    if on_scenario_audit is not None
+                    else None
+                ),
+            )
+            if audit_checkpoint is not None:
+                await audit_checkpoint(scenario, result, index, len(audit_results))
+    finally:
+        try:
+            await judge.aclose()
+        except Exception as exc:  # noqa: BLE001 — cleanup cannot fail a run
+            logger.warning("Could not close decision judge: %s", type(exc).__name__)

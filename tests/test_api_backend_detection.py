@@ -248,7 +248,7 @@ def _cli_metadata(
     base_url: tuple[str, ...] = ("--base-url", "http://test"),
 ) -> dict[str, Any]:
     """Run the CLI's own detection and context collection, then stop."""
-    from tool_eval_bench.cli import dispatch
+    from tool_eval_bench.cli import dispatch, helpers, perf_mode, session_setup
 
     captured: list[Any] = []
 
@@ -258,9 +258,9 @@ def _cli_metadata(
 
     for name in ("TOOL_EVAL_BACKEND", "TOOL_EVAL_PROVIDER", "TOOL_EVAL_API_KEY"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(dispatch, "_load_dotenv", lambda: None)
-    monkeypatch.setattr(dispatch, "_check_endpoint_ready", lambda *a, **k: None)
-    monkeypatch.setattr(dispatch, "_run_throughput_mode", stop)
+    monkeypatch.setattr(helpers, "load_dotenv_file", lambda: None)
+    monkeypatch.setattr(session_setup, "_check_endpoint_ready", lambda *a, **k: None)
+    monkeypatch.setattr(perf_mode, "_run_throughput_mode", stop)
     argv = ["tool-eval-bench", "--model", "m", *base_url]
     monkeypatch.setattr(sys, "argv", [*argv, "--scenarios", "TC-01", "--json", *extra])
 
@@ -358,11 +358,39 @@ def test_explicit_unknown_is_kept_by_the_cli_but_detected_by_the_api(monkeypatch
 def test_cli_keeps_a_discovered_label_only_when_the_probe_is_inconclusive(
     monkeypatch, server, backend
 ):
-    from tool_eval_bench.cli import dispatch
+    from tool_eval_bench.cli import server as server_cli
 
     serve(monkeypatch, SERVERS[server] if server else {})
     for name in ("TOOL_EVAL_BASE_URL", "TOOL_EVAL_HOST"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(dispatch, "_discover_server", lambda **k: ("http://test", "sglang"))
+    monkeypatch.setattr(server_cli, "discover_server", lambda **k: ("http://test", "sglang"))
 
     assert _cli_metadata(monkeypatch, [], base_url=())["backend"] == backend
+
+
+@pytest.mark.parametrize(
+    ("port", "expected_origin"),
+    [("8123", "http://gpu-box:8123"), (None, "http://gpu-box")],
+    ids=["host-and-port", "host-only"],
+)
+def test_cli_builds_the_endpoint_from_tool_eval_host_and_port(
+    monkeypatch: pytest.MonkeyPatch, port: str | None, expected_origin: str
+) -> None:
+    from tool_eval_bench.cli import server as server_cli
+
+    requests = serve(monkeypatch, SERVERS["vllm"])
+    monkeypatch.delenv("TOOL_EVAL_BASE_URL", raising=False)
+    monkeypatch.setenv("TOOL_EVAL_HOST", "gpu-box")
+    if port is None:
+        monkeypatch.delenv("TOOL_EVAL_PORT", raising=False)
+    else:
+        monkeypatch.setenv("TOOL_EVAL_PORT", port)
+
+    def no_scan(**_kwargs: Any) -> None:
+        raise AssertionError("TOOL_EVAL_HOST must skip the localhost scan")
+
+    monkeypatch.setattr(server_cli, "discover_server", no_scan)
+
+    assert _cli_metadata(monkeypatch, [], base_url=())["backend"] == "vllm"
+    assert requests
+    assert {f"{r.url.scheme}://{r.url.netloc.decode()}" for r in requests} == {expected_origin}

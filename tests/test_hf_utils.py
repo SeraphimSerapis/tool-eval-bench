@@ -567,3 +567,213 @@ def test_download_rows_paginated_serializes_concurrent_partial_writes(
         r2 = f2.result()
     assert r1 == [{"q": "r0"}, {"q": "r1"}]
     assert r2 == [{"q": "r0"}, {"q": "r1"}]
+
+
+def test_load_hf_dataset_direct_spec_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import dataclass
+
+    from tool_eval_bench.plugins import hf_utils
+
+    @dataclass
+    class _Row:
+        val: int
+
+    spec = hf_utils.HFDatasetSpec(
+        label="Sample",
+        dataset="org/sample",
+        config="default",
+        revision="rev1",
+        default_split="test",
+        item_to_row=lambda it: {"val": it.val},
+        row_to_item=lambda row: _Row(val=row["val"]),
+        rows_to_items=lambda rows: [_Row(val=int(r["val"])) for r in rows],
+    )
+    cache_path = tmp_path / "sample.jsonl"
+    partial_path = tmp_path / "sample.partial.jsonl"
+    partial_path.write_text("partial", encoding="utf-8")
+
+    monkeypatch.setattr(hf_utils, "load_via_datasets_lib", lambda *a, **k: [{"val": "7"}])
+    loaded = hf_utils.load_hf_dataset(
+        spec, cache_path=cache_path, partial_path=partial_path, force_download=True
+    )
+    assert loaded == [_Row(val=7)]
+    assert not partial_path.exists()
+    assert hf_utils.read_cache_revision(cache_path) == "rev1"
+    assert hf_utils.load_hf_dataset(spec, cache_path=cache_path, partial_path=partial_path) == [
+        _Row(val=7)
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Retry ladder and Retry-After handling (folded from test_hf_retry.py)
+# ---------------------------------------------------------------------------
+
+_RETRY_URL = "https://datasets-server.huggingface.co/rows?dataset=test"
+
+
+class _RetryBody:
+    """Stands in for the file-like object `urlopen` returns."""
+
+    def __init__(self, payload: dict[str, object]) -> None:
+        import json
+
+        self._raw = json.dumps(payload).encode()
+
+    def read(self) -> bytes:
+        return self._raw
+
+    def __enter__(self) -> _RetryBody:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+def _retry_http_error(code: int, *, retry_after: str | None = None):
+    import urllib.error
+    from email.message import Message
+
+    headers = Message()
+    if retry_after is not None:
+        headers["Retry-After"] = retry_after
+    return urllib.error.HTTPError(_RETRY_URL, code, "boom", headers, None)
+
+
+@pytest.fixture
+def retry_urlopen(monkeypatch: pytest.MonkeyPatch):
+    """Script `urlopen` outcomes in order and record every sleep."""
+    from tool_eval_bench.plugins import hf_utils
+
+    slept: list[float] = []
+    monkeypatch.setattr(hf_utils.time, "sleep", slept.append)
+
+    def script(outcomes: list[object]) -> list[float]:
+        remaining = list(outcomes)
+
+        def fake(url: str, timeout: int | None = None) -> object:
+            outcome = remaining.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            assert isinstance(outcome, dict)
+            return _RetryBody(outcome)
+
+        monkeypatch.setattr(hf_utils.urllib.request, "urlopen", fake)
+        return slept
+
+    return script
+
+
+def test_a_first_try_success_does_not_sleep(retry_urlopen) -> None:
+    from tool_eval_bench.plugins import hf_utils
+
+    slept = retry_urlopen([{"rows": []}])
+    assert hf_utils._fetch_with_retry(_RETRY_URL) == {"rows": []}
+    assert slept == []
+
+
+def test_a_429_is_retried_and_then_succeeds(retry_urlopen) -> None:
+    from tool_eval_bench.plugins import hf_utils
+
+    slept = retry_urlopen([_retry_http_error(429), {"ok": True}])
+    assert hf_utils._fetch_with_retry(_RETRY_URL) == {"ok": True}
+    assert slept == [2.0]
+
+
+def test_retry_after_overrides_the_backoff(retry_urlopen) -> None:
+    from tool_eval_bench.plugins import hf_utils
+
+    slept = retry_urlopen([_retry_http_error(429, retry_after="7"), {"ok": True}])
+    hf_utils._fetch_with_retry(_RETRY_URL)
+    assert slept == [7.0]
+
+
+def test_backoff_doubles_and_is_capped(retry_urlopen) -> None:
+    from tool_eval_bench.plugins import hf_utils
+
+    slept = retry_urlopen([_retry_http_error(429)] * 4 + [{"ok": True}])
+    hf_utils._fetch_with_retry(_RETRY_URL, max_retries=8)
+    assert slept == [2.0, 4.0, 8.0, 16.0]
+    assert max(slept) <= hf_utils._MAX_BACKOFF_S
+
+
+def test_a_server_error_is_retried(retry_urlopen) -> None:
+    from tool_eval_bench.plugins import hf_utils
+
+    slept = retry_urlopen([_retry_http_error(503), {"ok": True}])
+    assert hf_utils._fetch_with_retry(_RETRY_URL) == {"ok": True}
+    assert slept == [2.0]
+
+
+def test_a_client_error_is_not_retried(retry_urlopen) -> None:
+    import urllib.error
+
+    from tool_eval_bench.plugins import hf_utils
+
+    slept = retry_urlopen([_retry_http_error(404)])
+    with pytest.raises(urllib.error.HTTPError):
+        hf_utils._fetch_with_retry(_RETRY_URL)
+    assert slept == []
+
+
+def test_a_network_error_is_retried(retry_urlopen) -> None:
+    from tool_eval_bench.plugins import hf_utils
+
+    slept = retry_urlopen([TimeoutError("timed out"), {"ok": True}])
+    assert hf_utils._fetch_with_retry(_RETRY_URL) == {"ok": True}
+    assert slept == [2.0]
+
+
+def test_exhausting_the_retries_raises_the_last_error(retry_urlopen) -> None:
+    import urllib.error
+
+    from tool_eval_bench.plugins import hf_utils
+
+    retry_urlopen([_retry_http_error(429)] * 3)
+    with pytest.raises(urllib.error.HTTPError) as caught:
+        hf_utils._fetch_with_retry(_RETRY_URL, max_retries=3)
+    assert caught.value.code == 429
+
+
+def test_the_caller_is_told_about_every_retry(retry_urlopen) -> None:
+    from tool_eval_bench.plugins import hf_utils
+
+    retry_urlopen(
+        [
+            _retry_http_error(429, retry_after="3"),
+            _retry_http_error(500),
+            OSError("reset"),
+            {"ok": True},
+        ]
+    )
+    seen: list[tuple[int, int, float]] = []
+    hf_utils._fetch_with_retry(_RETRY_URL, max_retries=6, on_retry=lambda *args: seen.append(args))
+    assert [attempt for attempt, _, _ in seen] == [1, 2, 3]
+    assert [wait for _, _, wait in seen] == [3.0, 4.0, 8.0]
+    assert {total for _, total, _ in seen} == {6}
+
+
+def test_retry_after_handles_floats_clamping_http_dates_and_bad_headers(retry_urlopen) -> None:
+    import email.utils
+    from datetime import datetime, timedelta, timezone
+
+    from tool_eval_bench.plugins import hf_utils
+
+    future = email.utils.format_datetime(
+        datetime.now(timezone.utc) + timedelta(seconds=10), usegmt=True
+    )
+    slept = retry_urlopen(
+        [
+            _retry_http_error(429, retry_after="4.5"),
+            _retry_http_error(429, retry_after="9999"),
+            _retry_http_error(429, retry_after="not-a-date"),
+            _retry_http_error(429, retry_after=future),
+            {"ok": True},
+        ]
+    )
+    assert hf_utils._fetch_with_retry(_RETRY_URL, max_retries=8) == {"ok": True}
+    assert slept[0] == pytest.approx(4.5)
+    assert slept[1] == hf_utils._MAX_BACKOFF_S
+    assert slept[2] == 8.0
+    assert 5.0 <= slept[3] <= 15.0

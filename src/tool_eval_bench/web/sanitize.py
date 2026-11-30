@@ -11,7 +11,7 @@ from typing import Any
 
 from tool_eval_bench.application.run_summary import headline, run_type, type_label
 from tool_eval_bench.cli.held_out import HELD_OUT, redact_result, redact_run
-from tool_eval_bench.domain.redaction import is_sensitive_key, redact_url
+from tool_eval_bench.domain.redaction import is_sensitive_key, redact_url, redact_urls
 from tool_eval_bench.domain.scenarios import CATEGORY_LABELS
 from tool_eval_bench.evals.scenarios import ALL_SCENARIOS_WITH_HARDMODE
 
@@ -73,15 +73,27 @@ def stored_held_out_ids(run: Mapping[str, Any]) -> frozenset[str]:
                     ids = pack.get("scenario_ids")
                     if isinstance(ids, list):
                         held_out.update(str(sid) for sid in ids if sid)
-        cfg_ids = config.get("scenario_ids")
-        if isinstance(cfg_ids, list):
-            for raw_id in cfg_ids:
-                if isinstance(raw_id, str) and raw_id and raw_id not in _PUBLIC_SCENARIO_MAP:
-                    held_out.add(raw_id)
+        for key in ("scenario_ids", "scenarios"):
+            cfg_ids = config.get(key)
+            if isinstance(cfg_ids, list):
+                for raw_id in cfg_ids:
+                    if isinstance(raw_id, str) and raw_id and raw_id not in _PUBLIC_SCENARIO_MAP:
+                        held_out.add(raw_id)
     scores = run.get("scores")
     result_lists: list[Any] = []
     if isinstance(scores, Mapping):
         result_lists.append(scores.get("scenario_results"))
+        level_results = scores.get("level_results")
+        if isinstance(level_results, list):
+            for level in level_results:
+                if not isinstance(level, Mapping):
+                    continue
+                result_lists.append(level.get("scenario_results"))
+                level_statuses = level.get("results")
+                if isinstance(level_statuses, Mapping):
+                    for sid in level_statuses:
+                        if isinstance(sid, str) and sid and sid not in _PUBLIC_SCENARIO_MAP:
+                            held_out.add(sid)
     result_lists.append(run.get("checkpoints"))
     for results in result_lists:
         if not isinstance(results, list):
@@ -178,11 +190,28 @@ def sanitize_run_for_web(run: Mapping[str, Any], *, include_traces: bool = True)
                 partials += 1
             elif status == "fail":
                 fails += 1
-            row = enrich_scenario_result(dict(item), held_out)
-            if not include_traces:
-                row.pop("raw_log", None)
-            enriched_results.append(row)
+            enriched_results.append(sanitize_result(item, held_out, include_traces=include_traces))
         scores["scenario_results"] = enriched_results
+
+    level_results_raw = scores.get("level_results")
+    if isinstance(level_results_raw, list):
+        sanitized_levels: list[Any] = []
+        for level in level_results_raw:
+            if not isinstance(level, Mapping):
+                sanitized_levels.append(level)
+                continue
+            level_copy = dict(level)
+            if isinstance(level_copy.get("error"), str):
+                level_copy["error"] = redact_urls(level_copy["error"])
+            level_scenarios = level_copy.get("scenario_results")
+            if isinstance(level_scenarios, list):
+                level_copy["scenario_results"] = [
+                    sanitize_result(item, held_out, include_traces=include_traces)
+                    for item in level_scenarios
+                    if isinstance(item, Mapping)
+                ]
+            sanitized_levels.append(level_copy)
+        scores["level_results"] = sanitized_levels
 
     safety_warnings = scores.get("safety_warnings")
     warning_list = safety_warnings if isinstance(safety_warnings, list) else []

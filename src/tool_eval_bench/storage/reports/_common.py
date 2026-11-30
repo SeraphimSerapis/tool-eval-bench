@@ -10,11 +10,29 @@ import hashlib
 import html
 import re
 import unicodedata
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from tool_eval_bench.domain.models import RunContext
-from tool_eval_bench.domain.scenarios import ScenarioReportMetadata
+from tool_eval_bench.domain.scenarios import (
+    ModelScoreSummary,
+    ScenarioReportMetadata,
+    ScenarioStatus,
+)
+
+STATUS_EMOJI: dict[ScenarioStatus, str] = {
+    ScenarioStatus.PASS: "✅",
+    ScenarioStatus.PARTIAL: "⚠️",
+    ScenarioStatus.FAIL: "❌",
+}
+
+STATUS_SHORT: dict[ScenarioStatus, str] = {
+    ScenarioStatus.PASS: "pass",
+    ScenarioStatus.PARTIAL: "partial",
+    ScenarioStatus.FAIL: "fail",
+}
 
 _HELD_OUT_LABEL = "held out"
 #: What a report prints in place of a held-out scenario's title or summary.
@@ -97,6 +115,21 @@ def report_filename(run_id: str, label: str | None, suffix: str = "") -> str:
     return f"{run_id}--{slug}{suffix}.md"
 
 
+def report_output_path(
+    root: Path,
+    run_id: str,
+    label: str | None,
+    suffix: str = "",
+    *,
+    now: datetime | None = None,
+) -> tuple[Path, datetime]:
+    """Create ``root/YYYY/MM`` and return ``(report_path, utc_timestamp)``."""
+    stamp = now if now is not None else datetime.now(timezone.utc)
+    folder = root / f"{stamp.year:04d}" / f"{stamp.month:02d}"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / report_filename(run_id, label, suffix=suffix), stamp
+
+
 def _trace_block(raw_log: str) -> list[str]:
     """Return a Markdown fence long enough to preserve a complete raw trace."""
     longest = max((len(match) for match in re.findall(r"`+", raw_log)), default=0)
@@ -156,12 +189,65 @@ def _render_held_out_note(
     return md
 
 
-def tool_version_line(ctx: RunContext) -> str:
-    """Return the ``tool-eval-bench`` version bullet for a report header."""
-    version = f"v{ctx.tool_version}"
-    if ctx.git_sha:
-        version += f" {ctx.git_sha}"
-    return f"- **tool-eval-bench**: `{version}`"
+def format_version_string(ctx: RunContext | None, *, fallback_to_pkg: bool = False) -> str:
+    """Return the bare version string (``vX.Y.Z [sha]``), or empty when unavailable."""
+    if ctx is not None:
+        version = f"v{ctx.tool_version}"
+        return f"{version} {ctx.git_sha}" if ctx.git_sha else version
+    if fallback_to_pkg:
+        from tool_eval_bench import __version__
+
+        return f"v{__version__}"
+    return ""
+
+
+def tool_version_line(ctx: RunContext | None, *, fallback_to_pkg: bool = False) -> str:
+    """Return the ``tool-eval-bench`` version bullet for a report header, or empty string."""
+    version = format_version_string(ctx, fallback_to_pkg=fallback_to_pkg)
+    return f"- **tool-eval-bench**: `{version}`" if version else ""
+
+
+def deployability_lines(summary: ModelScoreSummary, *, as_table: bool = False) -> list[str]:
+    """Render deployability/quality/responsiveness as bullets or a Markdown table."""
+    if summary.deployability is None:
+        return []
+    med_s = (summary.median_turn_ms or 0) / 1000
+    quality_text = "Withheld" if summary.final_score is None else f"{summary.final_score} / 100"
+    if as_table:
+        return [
+            "## Deployability",
+            "",
+            "| Metric | Value |",
+            "|---|---|",
+            f"| Quality | {quality_text} |",
+            f"| Responsiveness | {summary.responsiveness} / 100 |",
+            f"| Deployability | **{summary.deployability}** / 100 (α={summary.alpha}) |",
+            f"| Median Turn | {med_s:.1f}s |",
+            "",
+        ]
+    return [
+        f"- **Deployability**: **{summary.deployability}** / 100 (α={summary.alpha})",
+        f"- **Quality**: {quality_text}",
+        f"- **Responsiveness**: {summary.responsiveness} / 100 (median turn: {med_s:.1f}s)",
+    ]
+
+
+def append_throughput_section(
+    md: list[str],
+    throughput_samples: Sequence[Any] | None,
+    *,
+    trailing_blank: bool = False,
+) -> None:
+    """Append the ``## Throughput Metrics`` table when successful samples exist."""
+    ok_samples = [s for s in (throughput_samples or []) if not getattr(s, "error", None)]
+    if not ok_samples:
+        return
+    md.extend(["", "## Throughput Metrics", ""])
+    md.append("| Test | pp t/s | tg t/s | TTFT (ms) | Total (ms) | Tokens |")
+    md.append("|---|---:|---:|---:|---:|---:|")
+    append_benchy_throughput_rows(md, ok_samples)
+    if trailing_blank:
+        md.append("")
 
 
 def _render_run_context(ctx: RunContext) -> list[str]:

@@ -104,21 +104,21 @@ def _strip_url_credentials(url: str) -> str:
         # whole value rather than guess which part was the credential.
         return "<unparsable-url>"
     if not host:
-        return url
+        return f"{parsed.scheme.lower()}://***" if parsed.scheme else "<unparsable-url>"
     # urlsplit strips the brackets from an IPv6 literal; put them back or the
     # rebuilt netloc runs the address and the port together.
     if ":" in host:
         host = f"[{host}]"
     netloc = host if port is None else f"{host}:{port}"
-    return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+    return urlunsplit((parsed.scheme.lower(), netloc, parsed.path, "", ""))
 
 
 def _redact_argument(arg: str) -> str:
     """Strip credentials from an argument that is, or carries, an http(s) URL."""
-    if arg.startswith(("http://", "https://")):
+    if arg.lower().startswith(("http://", "https://")):
         return _strip_url_credentials(arg)
     flag, separator, value = arg.partition("=")
-    if separator and value.startswith(("http://", "https://")):
+    if separator and value.lower().startswith(("http://", "https://")):
         return f"{flag}={_strip_url_credentials(value)}"
     return arg
 
@@ -647,6 +647,158 @@ def parse_json_output(
 # ---------------------------------------------------------------------------
 
 
+_BENCHY_NOISE = (
+    "PyTorch was not found",
+    "Models won't be available",
+    "unauthenticated requests to the HF Hub",
+)
+_OOM_MARKERS = (
+    "MemoryError",
+    "Killed",
+    "out of memory",
+    "Cannot allocate memory",
+)
+
+
+async def _stream_benchy_pipes(
+    proc: asyncio.subprocess.Process,
+    on_output: Callable[[str], None] | None,
+    on_progress: Callable[[dict[str, Any]], None] | None,
+) -> tuple[
+    list[str],
+    list[str],
+    dict[tuple[int, int, int, int], list[str]],
+    dict[tuple[int, int, int, int], list[int]],
+]:
+    """Drain stdout progress JSONL and stderr logs concurrently until EOF."""
+    stderr, stdout = proc.stderr, proc.stdout
+    stderr_lines: list[str] = []
+    stdout_lines: list[str] = []
+    request_cells: dict[int, tuple[int, int, int, int]] = {}
+    cell_errors: dict[tuple[int, int, int, int], list[str]] = {}
+    cell_tokens: dict[tuple[int, int, int, int], list[int]] = {}
+
+    async def _read_stderr() -> None:
+        if stderr is None:
+            return
+        async for raw_line in stderr:
+            line = raw_line.decode("utf-8", errors="replace").rstrip()
+            stderr_lines.append(line)
+            if on_output and not any(s in line for s in _BENCHY_NOISE):
+                on_output(line)
+
+    async def _read_stdout() -> None:
+        if stdout is None:
+            return
+        async for raw_line in stdout:
+            line = raw_line.decode("utf-8", errors="replace").rstrip()
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                event = None
+            if not isinstance(event, dict):
+                if line:
+                    stdout_lines.append(line)
+                continue
+            event_type = event.get("type")
+            request_id = event.get("request_id")
+            if event_type == "request_start" and request_id is not None:
+                request_cells[int(request_id)] = _progress_cell_key(event)
+            elif event_type == "request_end":
+                cell = request_cells.pop(int(request_id), None) if request_id is not None else None
+                if cell is None and any(
+                    key in event
+                    for key in ("prompt_size", "response_size", "context_size", "concurrency")
+                ):
+                    cell = _progress_cell_key(event)
+                error = event.get("error")
+                total_tokens = event.get("total_tokens")
+                if cell is not None and isinstance(error, str) and error:
+                    cell_errors.setdefault(cell, []).append(error)
+                elif (
+                    cell is not None
+                    and isinstance(total_tokens, int)
+                    and not isinstance(total_tokens, bool)
+                ):
+                    cell_tokens.setdefault(cell, []).append(total_tokens)
+            if on_progress:
+                on_progress(event)
+
+    stderr_task = asyncio.create_task(_read_stderr())
+    stdout_task = asyncio.create_task(_read_stdout())
+    try:
+        await asyncio.gather(stderr_task, stdout_task)
+    finally:
+        for task in (stderr_task, stdout_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(stderr_task, stdout_task, return_exceptions=True)
+
+    return stderr_lines, stdout_lines, cell_errors, cell_tokens
+
+
+def _classify_benchy_failure(
+    returncode: int, stderr_lines: list[str], stdout_lines: list[str]
+) -> RuntimeError:
+    """Build a diagnostic RuntimeError for a non-zero llama-benchy exit."""
+    tail = stderr_lines[-30:] + stdout_lines[-30:]
+    if returncode in (-9, 137) or any(marker in line for line in tail for marker in _OOM_MARKERS):
+        return RuntimeError(
+            "llama-benchy was killed — likely out of memory (OOM).\n"
+            "This can happen when the HuggingFace transformers library "
+            "loads tokenizer data for large models, consuming excessive "
+            "RAM in the subprocess."
+        )
+
+    is_offline_tokenizer = any(
+        "couldn't find them in the cached files" in line or "Error loading tokenizer" in line
+        for line in tail
+    )
+    if is_offline_tokenizer:
+        from tool_eval_bench.utils.tokenizers import format_candidates, iter_cached_repos
+
+        cached = format_candidates(sorted(iter_cached_repos()))
+        cache_hint = (
+            f"\nTokenizers found in your HuggingFace cache:\n{cached}\n"
+            "Pass one of these with --tokenizer if it matches the served model.\n"
+            if cached
+            else ""
+        )
+        return RuntimeError(
+            "llama-benchy could not load a tokenizer.\n"
+            "llama-benchy needs a tokenizer to construct prompts, and this "
+            "host is running in offline mode with no tokenizer in the "
+            "HuggingFace cache.\n"
+            f"{cache_hint}"
+            "Fixes:\n"
+            "  - Pass --tokenizer /path/to/tokenizer.json (or a directory "
+            "containing tokenizer.json) to use a local tokenizer.\n"
+            "  - Or fetch just the tokenizer once with network access:\n"
+            '      hf download <org>/<model> --include "tokenizer*" "*config.json"'
+        )
+
+    output_text = "\n".join([*stderr_lines[-20:], *stdout_lines[-20:]])
+    return RuntimeError(f"llama-benchy exited with code {returncode}:\n{output_text}")
+
+
+async def _terminate_proc(proc: asyncio.subprocess.Process | None) -> None:
+    """Terminate any lingering subprocess (and its process group on POSIX)."""
+    if proc is None or proc.returncode is not None:
+        return
+    try:
+        pid = getattr(proc, "pid", None)
+        if os.name == "posix" and isinstance(pid, int):
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+        else:
+            proc.kill()
+    except ProcessLookupError:
+        pass
+    await proc.wait()
+
+
 async def run_llama_benchy(
     base_url: str,
     model: str,
@@ -693,8 +845,6 @@ async def run_llama_benchy(
     FileNotFoundError
         If llama-benchy is not installed and uvx is not available.
     """
-    # Write JSON results to a temp file.  Progress JSONL goes to stdout when
-    # --emit-progress - is set; human-readable logs go to stderr.
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False, mode="w") as f:
         output_file = f.name
 
@@ -722,22 +872,14 @@ async def run_llama_benchy(
 
         logger.info("Running llama-benchy: %s", _redact_command(cmd))
 
-        # Suppress noisy warnings from transformers/HF Hub in the subprocess:
-        # - "PyTorch was not found" (only tokenizers are needed)
-        # - "You are sending unauthenticated requests to the HF Hub"
-        # PYTHONUNBUFFERED forces line-by-line streaming instead of buffering
-        # all output until exit (Python buffers stdout when writing to a pipe).
-        env = {**os.environ}
-        env["PYTHONUNBUFFERED"] = "1"
-        env["TRANSFORMERS_NO_ADVISORY_WARNINGS"] = "1"
-        env["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
-        # Force offline mode: tool-eval-bench only needs throughput measurement,
-        # not model/tokenizer downloads.  This prevents transformers from
-        # loading large files for the model path (the OOM root cause in #14).
-        # The gpt2 fallback tokenizer (used by llama-benchy for prompt
-        # construction) is either cached locally or fails with a clear error.
-        env["HF_HUB_OFFLINE"] = "1"
-        env["TRANSFORMERS_OFFLINE"] = "1"
+        env = {
+            **os.environ,
+            "PYTHONUNBUFFERED": "1",
+            "TRANSFORMERS_NO_ADVISORY_WARNINGS": "1",
+            "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1",
+            "HF_HUB_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1",
+        }
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -747,144 +889,13 @@ async def run_llama_benchy(
             start_new_session=(os.name == "posix"),
         )
 
-        # With --emit-progress -, llama-benchy writes JSONL progress events to
-        # stdout and regular output to stderr.  Read both concurrently to avoid
-        # pipe-buffer deadlock.
-        stderr, stdout = proc.stderr, proc.stdout
-        stderr_lines: list[str] = []
-        stdout_lines: list[str] = []
-        request_cells: dict[int, tuple[int, int, int, int]] = {}
-        cell_errors: dict[tuple[int, int, int, int], list[str]] = {}
-        cell_tokens: dict[tuple[int, int, int, int], list[int]] = {}
-        # Known noisy lines from transformers/HF Hub we suppress from display
-        _SUPPRESS = (
-            "PyTorch was not found",
-            "Models won't be available",
-            "unauthenticated requests to the HF Hub",
+        stderr_lines, stdout_lines, cell_errors, cell_tokens = await _stream_benchy_pipes(
+            proc, on_output, on_progress
         )
-
-        async def _read_stderr() -> None:
-            if stderr is None:
-                return
-            async for raw_line in stderr:
-                line = raw_line.decode("utf-8", errors="replace").rstrip()
-                stderr_lines.append(line)
-                if on_output and not any(s in line for s in _SUPPRESS):
-                    on_output(line)
-
-        async def _read_stdout() -> None:
-            if stdout is None:
-                return
-            async for raw_line in stdout:
-                line = raw_line.decode("utf-8", errors="replace").rstrip()
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    event = None
-                if not isinstance(event, dict):
-                    # llama-benchy prints per-request failures (``HTTP 400: …``)
-                    # to stdout, alongside the progress JSONL.  Keep them: they
-                    # are the only explanation available when a run finishes
-                    # with every metric empty.  A line that parses as JSON but
-                    # is not an object (``123``) is not an event either.
-                    if line:
-                        stdout_lines.append(line)
-                    continue
-                event_type = event.get("type")
-                request_id = event.get("request_id")
-                if event_type == "request_start" and request_id is not None:
-                    request_cells[int(request_id)] = _progress_cell_key(event)
-                elif event_type == "request_end":
-                    cell = (
-                        request_cells.pop(int(request_id), None) if request_id is not None else None
-                    )
-                    if cell is None and any(
-                        key in event
-                        for key in ("prompt_size", "response_size", "context_size", "concurrency")
-                    ):
-                        cell = _progress_cell_key(event)
-                    error = event.get("error")
-                    total_tokens = event.get("total_tokens")
-                    if cell is not None and isinstance(error, str) and error:
-                        cell_errors.setdefault(cell, []).append(error)
-                    elif (
-                        cell is not None
-                        and isinstance(total_tokens, int)
-                        and not isinstance(total_tokens, bool)
-                    ):
-                        cell_tokens.setdefault(cell, []).append(total_tokens)
-                if on_progress:
-                    on_progress(event)
-
-        stderr_task = asyncio.create_task(_read_stderr())
-        stdout_task = asyncio.create_task(_read_stdout())
-        try:
-            await asyncio.gather(stderr_task, stdout_task)
-        finally:
-            for task in (stderr_task, stdout_task):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(stderr_task, stdout_task, return_exceptions=True)
-
         returncode = await proc.wait()
-
         if returncode != 0:
-            # Detect OOM kill (Linux SIGKILL = signal 9 → exit code -9 or 137)
-            _OOM_MARKERS = (
-                "MemoryError",
-                "Killed",
-                "out of memory",
-                "Cannot allocate memory",
-            )
-            tail = stderr_lines[-30:] + stdout_lines[-30:]
-            is_oom = returncode in (-9, 137) or any(
-                marker in line for line in tail for marker in _OOM_MARKERS
-            )
-            if is_oom:
-                raise RuntimeError(
-                    "llama-benchy was killed — likely out of memory (OOM).\n"
-                    "This can happen when the HuggingFace transformers library "
-                    "loads tokenizer data for large models, consuming excessive "
-                    "RAM in the subprocess."
-                )
+            raise _classify_benchy_failure(returncode, stderr_lines, stdout_lines)
 
-            # Detect offline tokenizer failure: llama-benchy always needs a
-            # tokenizer to construct benchmark prompts, and in offline mode
-            # (HF_HUB_OFFLINE=1, set above) neither the model tokenizer nor
-            # the gpt2 fallback can be fetched when the HuggingFace cache is
-            # empty — transformers raises this OSError.
-            is_offline_tokenizer = any(
-                "couldn't find them in the cached files" in line for line in tail
-            ) or any("Error loading tokenizer" in line for line in tail)
-            if is_offline_tokenizer:
-                from tool_eval_bench.utils.tokenizers import (
-                    format_candidates,
-                    iter_cached_repos,
-                )
-
-                cached = format_candidates(sorted(iter_cached_repos()))
-                cache_hint = (
-                    f"\nTokenizers found in your HuggingFace cache:\n{cached}\n"
-                    "Pass one of these with --tokenizer if it matches the served model.\n"
-                    if cached
-                    else ""
-                )
-                raise RuntimeError(
-                    "llama-benchy could not load a tokenizer.\n"
-                    "llama-benchy needs a tokenizer to construct prompts, and this "
-                    "host is running in offline mode with no tokenizer in the "
-                    "HuggingFace cache.\n"
-                    f"{cache_hint}"
-                    "Fixes:\n"
-                    "  - Pass --tokenizer /path/to/tokenizer.json (or a directory "
-                    "containing tokenizer.json) to use a local tokenizer.\n"
-                    "  - Or fetch just the tokenizer once with network access:\n"
-                    '      hf download <org>/<model> --include "tokenizer*" "*config.json"'
-                )
-            output_text = "\n".join([*stderr_lines[-20:], *stdout_lines[-20:]])
-            raise RuntimeError(f"llama-benchy exited with code {returncode}:\n{output_text}")
-
-        # Parse the JSON output file
         output_path = Path(output_file)
         if not output_path.exists() or output_path.stat().st_size == 0:
             raise RuntimeError(
@@ -917,23 +928,8 @@ async def run_llama_benchy(
 
     finally:
         try:
-            # A reader error or cancellation can leave the child (and any uvx
-            # grandchild in its session) running.
-            if proc is not None and proc.returncode is None:
-                try:
-                    pid = getattr(proc, "pid", None)
-                    if os.name == "posix" and isinstance(pid, int):
-                        try:
-                            os.killpg(pid, signal.SIGKILL)
-                        except OSError:
-                            proc.kill()
-                    else:
-                        proc.kill()
-                except ProcessLookupError:
-                    pass
-                await proc.wait()
+            await _terminate_proc(proc)
         finally:
-            # Clean up temp file even if wait() is interrupted or cancelled.
             try:
                 Path(output_file).unlink(missing_ok=True)
             except Exception:

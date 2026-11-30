@@ -230,3 +230,16 @@ def test_perf_preset_never_blocks_a_resume() -> None:
     del stored["perf_preset"]
     del stored["perf_passes"]
     assert resume_mismatches(stored, _build(FULL)) == []
+
+
+def test_cohort_config_sorts_scenario_ids_to_match_config_fingerprint() -> None:
+    from tool_eval_bench.utils.fingerprint import comparison_fingerprint
+
+    a = build_run_config(FULL, scenarios=[_scenario("TC-02"), _scenario("TC-01")], metadata={})
+    b = build_run_config(FULL, scenarios=[_scenario("TC-01"), _scenario("TC-02")], metadata={})
+
+    assert a[CONFIG_FINGERPRINT_KEY] == b[CONFIG_FINGERPRINT_KEY]
+    assert comparison_fingerprint(cohort_config(a), {}) == comparison_fingerprint(
+        cohort_config(b), {}
+    )
+    assert cohort_config(a) == cohort_config(b)

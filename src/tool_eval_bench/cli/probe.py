@@ -6,8 +6,8 @@ import argparse
 import asyncio
 import json
 import sys
-from collections.abc import Callable, Mapping
-from typing import Any
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any, NoReturn, TypeVar
 
 from rich.console import Console
 from rich.markup import escape
@@ -15,15 +15,13 @@ from rich.markup import escape
 from tool_eval_bench.adapters.factory import build_adapter
 from tool_eval_bench.adapters.requests import minimal_request
 from tool_eval_bench.cli.helpers import emit_headless_error
+from tool_eval_bench.cli.helpers import redact_url as _redact_url
 from tool_eval_bench.domain.adapters import BackendAdapter
 from tool_eval_bench.domain.errors import CONNECTION_FAILED, INVALID_RESPONSE, MODEL_NOT_AVAILABLE
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS
 from tool_eval_bench.domain.wire_hygiene import format_tool_parser_advice
 from tool_eval_bench.runner.orchestrator import ToolCallWireProbe, probe_tool_call_parsing
-from tool_eval_bench.runner.template_probe import (
-    ChatTemplateProbe,
-    probe_chat_template_fidelity,
-)
+from tool_eval_bench.runner.template_probe import ChatTemplateProbe, probe_chat_template_fidelity
 from tool_eval_bench.utils.openai_compat import (
     max_tokens_retry_payload,
     output_token_limit_reached,
@@ -31,6 +29,33 @@ from tool_eval_bench.utils.openai_compat import (
 )
 from tool_eval_bench.utils.tokenizers import extract_special_tokens, resolve_tokenizer
 from tool_eval_bench.utils.urls import redact_urls
+
+_T = TypeVar("_T")
+
+
+def _emit_probe_event(event: dict[str, Any]) -> None:
+    sys.stderr.write(json.dumps(event) + "\n")
+    sys.stderr.flush()
+
+
+def _fail_preflight(
+    console: Console,
+    *,
+    headless: bool,
+    error_code: str,
+    headless_msg: str,
+    exit_code: int,
+    heading: str,
+    lines: tuple[tuple[str, str], ...],
+    redact: bool,
+) -> NoReturn:
+    if headless:
+        emit_headless_error(error_code, headless_msg, exit_code=exit_code)
+    console.print(heading)
+    for text, style in lines:
+        shown = redact_urls(text) if redact else text
+        console.print(f"[{style}]{escape(shown)}[/]" if style else shown)
+    sys.exit(exit_code)
 
 
 def _is_json_object(response: Any) -> bool:
@@ -55,17 +80,12 @@ def preflight_model_check(
     headers: Mapping[str, str] | None = None,
     display_url: str | None = None,
 ) -> None:
-    """Verify that a listed model can serve a minimal completion.
-
-    ``extra_params`` and ``timeout_seconds`` mirror the options used by the
-    benchmark requests so backend-specific configuration cannot make this
-    gate reject an otherwise usable endpoint.  Console lines show
-    *display_url* (the ``--redact-url`` form) when given.
-    """
+    """Verify that a listed model can serve a minimal completion."""
     import httpx
 
     show_url = display_url or base_url
-    url, payload, headers = minimal_request(
+    redact = show_url != base_url
+    url, payload, req_headers = minimal_request(
         base_url,
         model,
         api_key,
@@ -78,13 +98,15 @@ def preflight_model_check(
 
     async def check() -> httpx.Response:
         async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-            response = await client.post(url, json=payload, headers=headers)
-            retry_payload = max_tokens_retry_payload(
-                payload, response.status_code, response.text
-            ) or sampling_retry_payload(payload, response.status_code, response.text)
-            if retry_payload is not None:
-                response = await client.post(url, json=retry_payload, headers=headers)
-            return response
+            resp = await client.post(url, json=payload, headers=req_headers)
+            retry = max_tokens_retry_payload(
+                payload, resp.status_code, resp.text
+            ) or sampling_retry_payload(payload, resp.status_code, resp.text)
+            return (
+                await client.post(url, json=retry, headers=req_headers)
+                if retry is not None
+                else resp
+            )
 
     try:
         response = asyncio.run(check())
@@ -92,64 +114,70 @@ def preflight_model_check(
             response.status_code, response.text
         ):
             body = response.text[:300].strip()
-            if headless:
-                emit_headless_error(
-                    MODEL_NOT_AVAILABLE,
+            _fail_preflight(
+                console,
+                headless=headless,
+                error_code=MODEL_NOT_AVAILABLE,
+                headless_msg=(
                     f"Model '{model}' is listed in /v1/models but returned "
-                    f"HTTP {response.status_code} on a test request: {body}",
-                    exit_code=3,
-                )
-            if show_url != base_url:
-                body = redact_urls(body)
-            console.print("[bold red]✗ Model not available[/]")
-            console.print(
-                f"[red]Model '{escape(model)}' is listed in /v1/models but returned "
-                f"HTTP {response.status_code} on a test request.[/]"
+                    f"HTTP {response.status_code} on a test request: {body}"
+                ),
+                exit_code=3,
+                heading="[bold red]✗ Model not available[/]",
+                lines=(
+                    (
+                        f"Model '{model}' is listed in /v1/models but returned HTTP {response.status_code} on a test request.",
+                        "red",
+                    ),
+                    (f"  {body}", "dim"),
+                    (
+                        "\n[yellow]The server lists this model but cannot serve it. Check server logs for model loading errors.[/]",
+                        "",
+                    ),
+                ),
+                redact=redact,
             )
-            console.print(f"[dim]  {escape(body)}[/]")
-            console.print(
-                "\n[yellow]The server lists this model but cannot serve it. "
-                "Check server logs for model loading errors.[/]"
-            )
-            sys.exit(3)
         if response.status_code < 400 and not _is_json_object(response):
-            # An HTML page from a proxy or a misrouted path answers 200 too;
-            # passing it would start a run whose every request fails to parse.
+            # Reject non-JSON 200 replies (e.g. proxy HTML) before running scenarios.
             content_type = response.headers.get("Content-Type", "unknown")
             message = (
                 f"Pre-flight request for model '{model}' returned a body that is not a JSON "
                 f"object (HTTP {response.status_code}, Content-Type: {content_type}). "
                 f"Body snippet: {response.text[:200]!r}"
             )
-            if headless:
-                emit_headless_error(INVALID_RESPONSE, message, exit_code=2)
-            if show_url != base_url:
-                message = redact_urls(message)
-            console.print("[bold red]✗ Invalid response[/]")
-            console.print(f"[red]{escape(message)}[/]")
-            sys.exit(2)
-    except httpx.ConnectError:
-        if headless:
-            emit_headless_error(
-                CONNECTION_FAILED,
-                f"Could not connect to {base_url} for pre-flight check.",
+            _fail_preflight(
+                console,
+                headless=headless,
+                error_code=INVALID_RESPONSE,
+                headless_msg=message,
                 exit_code=2,
+                heading="[bold red]✗ Invalid response[/]",
+                lines=((message, "red"),),
+                redact=redact,
             )
-        console.print(f"[bold red]✗ Cannot connect to {escape(show_url)}[/]")
-        sys.exit(2)
+    except httpx.ConnectError:
+        _fail_preflight(
+            console,
+            headless=headless,
+            error_code=CONNECTION_FAILED,
+            headless_msg=f"Could not connect to {base_url} for pre-flight check.",
+            exit_code=2,
+            heading=f"[bold red]✗ Cannot connect to {escape(show_url)}[/]",
+            lines=(),
+            redact=False,
+        )
     except Exception as exc:
         detail = str(exc).strip() or type(exc).__name__
-        if headless:
-            emit_headless_error(
-                MODEL_NOT_AVAILABLE,
-                f"Pre-flight check failed with unexpected error: {detail}",
-                exit_code=3,
-            )
-        if show_url != base_url:
-            # httpx quotes the request URL in its messages.
-            detail = redact_urls(detail)
-        console.print(f"[bold red]✗ Pre-flight check failed:[/] {escape(detail)}")
-        sys.exit(3)
+        _fail_preflight(
+            console,
+            headless=headless,
+            error_code=MODEL_NOT_AVAILABLE,
+            headless_msg=f"Pre-flight check failed with unexpected error: {detail}",
+            exit_code=3,
+            heading=f"[bold red]✗ Pre-flight check failed:[/] {escape(redact_urls(detail) if redact else detail)}",
+            lines=(),
+            redact=False,
+        )
 
 
 def warmup_server(
@@ -164,17 +192,9 @@ def warmup_server(
     headers: Mapping[str, str] | None = None,
     display_url: str | None = None,
 ) -> None:
-    """Prime the model server before measuring benchmark behavior.
-
-    A failure message is redacted when *display_url* (the ``--redact-url``
-    form) differs from *base_url*, as in :func:`preflight_model_check`.
-    """
+    """Prime the model server before measuring benchmark behavior."""
     from tool_eval_bench.adapters.measurement import HTTPMeasurementClient
-    from tool_eval_bench.runner.throughput import (
-        WARMUP_EXTRA_PARAMS,
-        WARMUP_MAX_TOKENS,
-        warmup,
-    )
+    from tool_eval_bench.runner.throughput import WARMUP_EXTRA_PARAMS, WARMUP_MAX_TOKENS, warmup
 
     warmup_params = dict(extra_params or {})
     warmup_params.setdefault("chat_template_kwargs", WARMUP_EXTRA_PARAMS["chat_template_kwargs"])
@@ -188,13 +208,12 @@ def warmup_server(
         extra_params=warmup_params,
         headers=headers,
     )
-
     with console.status(
         "[dim]  Warming up server… (first request may be slow with speculative decoding)[/]",
         spinner="dots",
     ):
         try:
-            milliseconds = asyncio.run(
+            ms = asyncio.run(
                 warmup(
                     base_url,
                     model,
@@ -204,24 +223,42 @@ def warmup_server(
                     request=request,
                 )
             )
-            if milliseconds > 10_000:
-                console.print(
-                    f"  [bold green]✓[/] Warm-up complete [dim]({milliseconds:.0f} ms — "
-                    "JIT/CUDA graph compilation on first request)[/]"
-                )
-            else:
-                console.print(
-                    f"  [bold green]✓[/] Warm-up complete [dim]({milliseconds:.0f} ms)[/]"
-                )
+            suffix = " — JIT/CUDA graph compilation on first request" if ms > 10_000 else ""
+            console.print(f"  [bold green]✓[/] Warm-up complete [dim]({ms:.0f} ms{suffix})[/]")
         except Exception as exc:
             message = str(exc) or type(exc).__name__
-            response = getattr(exc, "response", None)
-            body = getattr(response, "text", "").strip()
+            body = getattr(getattr(exc, "response", None), "text", "").strip()
             if body and body not in message:
                 message = f"{message}: {body[:300]}"
             if display_url is not None and display_url != base_url:
                 message = redact_urls(message)
             console.print(f"  [bold yellow]⚠[/] Warm-up failed [dim]({escape(message)})[/]")
+
+
+def _with_probe_adapter(
+    *,
+    base_url: str,
+    wire_format: str,
+    headers: Mapping[str, str] | None,
+    adapter: BackendAdapter | None,
+    run_check: Callable[[BackendAdapter], Awaitable[_T]],
+) -> _T:
+    """Run an async probe against *adapter*, closing an owned adapter cleanly."""
+
+    async def _run() -> _T:
+        owned = adapter is None
+        active = (
+            adapter
+            if adapter is not None
+            else build_adapter(base_url, wire_format=wire_format, default_headers=headers)
+        )
+        try:
+            return await run_check(active)
+        finally:
+            if owned and (aclose := getattr(active, "aclose", None)) is not None:
+                await aclose()
+
+    return asyncio.run(_run())
 
 
 def check_tool_call_wire_parsing(
@@ -243,45 +280,28 @@ def check_tool_call_wire_parsing(
 ) -> ToolCallWireProbe:
     """Verify that the endpoint parses a simple tool call into structured tool_calls."""
     show_url = display_url or base_url
-
-    async def _check() -> ToolCallWireProbe:
-        owned = adapter is None
-        active_adapter = (
-            adapter
-            if adapter is not None
-            else build_adapter(
-                base_url,
-                wire_format=wire_format,
-                default_headers=headers,
-            )
-        )
-        try:
-            return await probe_tool_call_parsing(
-                active_adapter,
-                model=model,
-                base_url=base_url,
-                api_key=api_key,
-                timeout_seconds=timeout_seconds,
-                extra_params=extra_params,
-            )
-        finally:
-            if owned:
-                aclose = getattr(active_adapter, "aclose", None)
-                if aclose is not None:
-                    await aclose()
-
-    probe = asyncio.run(_check())
+    probe = _with_probe_adapter(
+        base_url=base_url,
+        wire_format=wire_format,
+        headers=headers,
+        adapter=adapter,
+        run_check=lambda active: probe_tool_call_parsing(
+            active,
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            timeout_seconds=timeout_seconds,
+            extra_params=extra_params,
+        ),
+    )
     ok = probe.parsed and probe.arguments_intact
     advice = (
         None
         if ok
         else format_tool_parser_advice(
-            backend=backend,
-            engine_name=engine_name,
-            parser_family=probe.parser_family,
+            backend=backend, engine_name=engine_name, parser_family=probe.parser_family
         )
     )
-
     if headless:
         event: dict[str, Any] = {
             "event": "tool_call_probe",
@@ -290,35 +310,31 @@ def check_tool_call_wire_parsing(
             "arguments_intact": probe.arguments_intact,
             "detail": redact_urls(probe.detail),
         }
-        if probe.unparsed_marker is not None:
-            event["unparsed_marker"] = probe.unparsed_marker
-        if probe.parser_family is not None:
-            event["parser_family"] = probe.parser_family
-        if advice is not None:
-            event["advice"] = advice
-        sys.stderr.write(json.dumps(event) + "\n")
-        sys.stderr.flush()
+        for key, val in (
+            ("unparsed_marker", probe.unparsed_marker),
+            ("parser_family", probe.parser_family),
+            ("advice", advice),
+        ):
+            if val is not None:
+                event[key] = val
+        _emit_probe_event(event)
     elif ok:
         console.print(
-            "  [bold green]✓[/] Tool-call wire parsing verified: "
-            "structured tool_calls arrived with intact arguments"
+            "  [bold green]✓[/] Tool-call wire parsing verified: structured tool_calls arrived with intact arguments"
         )
-    elif probe.unparsed_marker is not None:
-        console.print(
-            f"  [bold yellow]⚠[/] [yellow]Unparsed tool-call output detected: endpoint emitted "
-            f"{escape(probe.unparsed_marker)} in content instead of tool_calls.[/]"
-        )
-        if advice is not None:
-            console.print(f"  [yellow]  {escape(advice)}[/]")
     else:
-        shown_detail = redact_urls(probe.detail) if show_url != base_url else probe.detail
-        console.print(
-            f"  [bold yellow]⚠[/] [yellow]Tool-call wire check did not confirm structured "
-            f"tool_calls: {escape(shown_detail)}[/]"
-        )
+        if probe.unparsed_marker is not None:
+            console.print(
+                f"  [bold yellow]⚠[/] [yellow]Unparsed tool-call output detected: endpoint emitted "
+                f"{escape(probe.unparsed_marker)} in content instead of tool_calls.[/]"
+            )
+        else:
+            detail = redact_urls(probe.detail) if show_url != base_url else probe.detail
+            console.print(
+                f"  [bold yellow]⚠[/] [yellow]Tool-call wire check did not confirm structured tool_calls: {escape(detail)}[/]"
+            )
         if advice is not None:
             console.print(f"  [yellow]  {escape(advice)}[/]")
-
     if exit_on_failure and not ok:
         sys.exit(1)
     return probe
@@ -335,26 +351,21 @@ def _template_probe_advice(
         return None
     if probe.parser_family is not None:
         return format_tool_parser_advice(
-            backend=backend,
-            engine_name=engine_name,
-            parser_family=probe.parser_family,
+            backend=backend, engine_name=engine_name, parser_family=probe.parser_family
         )
-    if probe.diagnosis == "tool_replay_template_error":
-        return (
+    return {
+        "tool_replay_template_error": (
             "Inspect the server chat template (--chat-template on vLLM/SGLang or "
             "--jinja on llama.cpp); tool-response messages were not preserved."
-        )
-    if probe.diagnosis == "multi_turn_template_error":
-        return (
-            "Inspect the server chat template; multi-turn user/assistant history was "
-            "dropped or mangled."
-        )
-    if probe.diagnosis == "template_token_leak":
-        return (
+        ),
+        "multi_turn_template_error": (
+            "Inspect the server chat template; multi-turn user/assistant history was dropped or mangled."
+        ),
+        "template_token_leak": (
             "Check stop tokens and chat-template or reasoning-parser settings on the "
             "serving stack; special control tokens leaked into visible output."
-        )
-    return None
+        ),
+    }.get(probe.diagnosis)
 
 
 def check_chat_template_fidelity(
@@ -381,38 +392,23 @@ def check_chat_template_fidelity(
     special_tokens = (
         extract_special_tokens(resolution.path) if resolution.path is not None else frozenset()
     )
-
-    async def _check() -> ChatTemplateProbe:
-        owned = adapter is None
-        active_adapter = (
-            adapter
-            if adapter is not None
-            else build_adapter(
-                base_url,
-                wire_format=wire_format,
-                default_headers=headers,
-            )
-        )
-        try:
-            return await probe_chat_template_fidelity(
-                active_adapter,
-                model=model,
-                base_url=base_url,
-                api_key=api_key,
-                timeout_seconds=timeout_seconds,
-                extra_params=extra_params,
-                special_tokens=special_tokens,
-            )
-        finally:
-            if owned:
-                aclose = getattr(active_adapter, "aclose", None)
-                if aclose is not None:
-                    await aclose()
-
-    probe = asyncio.run(_check())
+    probe = _with_probe_adapter(
+        base_url=base_url,
+        wire_format=wire_format,
+        headers=headers,
+        adapter=adapter,
+        run_check=lambda active: probe_chat_template_fidelity(
+            active,
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            timeout_seconds=timeout_seconds,
+            extra_params=extra_params,
+            special_tokens=special_tokens,
+        ),
+    )
     advice = _template_probe_advice(probe, backend=backend, engine_name=engine_name)
     redact = show_url != base_url
-
     if headless:
         event: dict[str, Any] = {
             "event": "template_probe",
@@ -431,36 +427,28 @@ def check_chat_template_fidelity(
                 for check in probe.checks
             ],
         }
-        if probe.diagnoses:
-            event["diagnoses"] = list(probe.diagnoses)
-        if probe.leaked_tokens:
-            event["leaked_tokens"] = list(probe.leaked_tokens)
-        if probe.unparsed_marker is not None:
-            event["unparsed_marker"] = probe.unparsed_marker
-        if probe.parser_family is not None:
-            event["parser_family"] = probe.parser_family
-        if advice is not None:
-            event["advice"] = advice
-        sys.stderr.write(json.dumps(event) + "\n")
-        sys.stderr.flush()
-    elif probe.passed:
-        console.print(
-            "  [bold green]✓[/] Chat-template fidelity verified: "
-            "tool replay, multi-turn history, and token hygiene passed"
-        )
-        if probe.tokenizer_tokens_checked > 0:
-            console.print(
-                f"  [dim]  Checked {probe.tokenizer_tokens_checked} tokenizer control "
-                f"token(s) ({escape(resolution.source)})[/]"
-            )
-        for check in probe.checks:
-            console.print(f"    [green]✓[/] {escape(check.name)}: [dim]{escape(check.detail)}[/]")
+        for key, val in (
+            ("diagnoses", list(probe.diagnoses) if probe.diagnoses else None),
+            ("leaked_tokens", list(probe.leaked_tokens) if probe.leaked_tokens else None),
+            ("unparsed_marker", probe.unparsed_marker),
+            ("parser_family", probe.parser_family),
+            ("advice", advice),
+        ):
+            if val is not None:
+                event[key] = val
+        _emit_probe_event(event)
     else:
-        shown_detail = redact_urls(probe.detail) if redact else probe.detail
-        console.print(
-            f"  [bold yellow]⚠[/] [yellow]Chat-template fidelity check failed "
-            f"({escape(probe.diagnosis)}): {escape(shown_detail)}[/]"
-        )
+        if probe.passed:
+            console.print(
+                "  [bold green]✓[/] Chat-template fidelity verified: "
+                "tool replay, multi-turn history, and token hygiene passed"
+            )
+        else:
+            detail = redact_urls(probe.detail) if redact else probe.detail
+            console.print(
+                f"  [bold yellow]⚠[/] [yellow]Chat-template fidelity check failed "
+                f"({escape(probe.diagnosis)}): {escape(detail)}[/]"
+            )
         if probe.tokenizer_tokens_checked > 0:
             console.print(
                 f"  [dim]  Checked {probe.tokenizer_tokens_checked} tokenizer control "
@@ -470,12 +458,49 @@ def check_chat_template_fidelity(
             mark = "[green]✓[/]" if check.passed else "[red]✗[/]"
             check_detail = redact_urls(check.detail) if redact else check.detail
             console.print(f"    {mark} {escape(check.name)}: [dim]{escape(check_detail)}[/]")
-        if advice is not None:
+        if not probe.passed and advice is not None:
             console.print(f"  [yellow]  {escape(advice)}[/]")
-
     if exit_on_failure and not probe.passed:
         sys.exit(1)
     return probe
+
+
+def _fail_probe(
+    console: Console, *, headless: bool, check_tools: bool, check_template: bool
+) -> NoReturn:
+    """Emit structured or Rich unresolved-model failures for extended probes and exit 1."""
+    if headless:
+        detail = "No model could be resolved from --model or /v1/models."
+        if check_tools:
+            _emit_probe_event(
+                {
+                    "event": "tool_call_probe",
+                    "status": "failed",
+                    "parsed": False,
+                    "arguments_intact": False,
+                    "detail": detail,
+                }
+            )
+        if check_template:
+            _emit_probe_event(
+                {
+                    "event": "template_probe",
+                    "status": "failed",
+                    "passed": False,
+                    "diagnosis": "model_or_endpoint_failure",
+                    "detail": detail,
+                }
+            )
+    else:
+        for enabled, label in (
+            (check_tools, "tool-call wire parsing"),
+            (check_template, "chat-template fidelity"),
+        ):
+            if enabled:
+                console.print(
+                    f"  [bold red]✗[/] [red]Cannot verify {label}: pass --model or ensure /v1/models lists at least one model.[/]"
+                )
+    sys.exit(1)
 
 
 def run_probe_mode(
@@ -484,124 +509,68 @@ def run_probe_mode(
     endpoint: Any,
     *,
     parser: argparse.ArgumentParser | None = None,
-    probe_server_fn: Callable[..., None],
-    build_extra_params_fn: Callable[[argparse.Namespace, argparse.ArgumentParser], dict[str, Any]],
-    asyncio_mod: Any = None,
-    check_tool_call_fn: Callable[..., ToolCallWireProbe] | None = None,
-    check_template_fn: Callable[..., ChatTemplateProbe] | None = None,
 ) -> None:
     """``--probe``: check server reachability and optional tool/template fidelity."""
+    from tool_eval_bench.cli import arg_validation as _arg_validation
     from tool_eval_bench.cli import model_probe as _model_probe
     from tool_eval_bench.cli.legacy_parser import _make_parser
-    from tool_eval_bench.cli.resolve import redact_url as _redact_url
 
     display_url = _redact_url(endpoint.base_url) if args.redact_url else endpoint.base_url
     check_tools = bool(getattr(args, "check_tools", False))
     check_template = bool(getattr(args, "check_template", False))
+    probe_target = {
+        "display_url": display_url,
+        "headless": args.json,
+        "wire_format": endpoint.wire_format,
+        "headers": endpoint.probe_headers,
+    }
     if not (check_tools or check_template):
-        probe_server_fn(
-            console,
-            endpoint.base_url,
-            endpoint.api_key,
-            display_url=display_url,
-            headless=args.json,
-            wire_format=endpoint.wire_format,
-            headers=endpoint.probe_headers,
-        )
+        _model_probe._probe_server(console, endpoint.base_url, endpoint.api_key, **probe_target)
         return
-
-    prior_asyncio = _model_probe.asyncio
-    _model_probe.asyncio = asyncio_mod if asyncio_mod is not None else asyncio
-    try:
-        model_ids = _model_probe.probe_server_models(
-            console,
-            endpoint.base_url,
-            endpoint.api_key,
-            display_url=display_url,
-            headless=args.json,
-            wire_format=endpoint.wire_format,
-            headers=endpoint.probe_headers,
-        )
-    finally:
-        _model_probe.asyncio = prior_asyncio
-
+    model_ids = _model_probe.probe_server_models(
+        console, endpoint.base_url, endpoint.api_key, **probe_target
+    )
     resolved_model = args.model or endpoint.model or (model_ids[0] if model_ids else None)
-    if not resolved_model:
-        if args.json:
-            if check_tools:
-                tool_event = {
-                    "event": "tool_call_probe",
-                    "status": "failed",
-                    "parsed": False,
-                    "arguments_intact": False,
-                    "detail": "No model could be resolved from --model or /v1/models.",
-                }
-                sys.stderr.write(json.dumps(tool_event) + "\n")
-            if check_template:
-                template_event = {
-                    "event": "template_probe",
-                    "status": "failed",
-                    "passed": False,
-                    "diagnosis": "model_or_endpoint_failure",
-                    "detail": "No model could be resolved from --model or /v1/models.",
-                }
-                sys.stderr.write(json.dumps(template_event) + "\n")
-            sys.stderr.flush()
-        else:
-            if check_tools:
-                console.print(
-                    "  [bold red]✗[/] [red]Cannot verify tool-call wire parsing: "
-                    "pass --model or ensure /v1/models lists at least one model.[/]"
-                )
-            if check_template:
-                console.print(
-                    "  [bold red]✗[/] [red]Cannot verify chat-template fidelity: "
-                    "pass --model or ensure /v1/models lists at least one model.[/]"
-                )
-        sys.exit(1)
+    if not isinstance(resolved_model, str) or not resolved_model:
+        _fail_probe(
+            console,
+            headless=bool(args.json),
+            check_tools=check_tools,
+            check_template=check_template,
+        )
 
-    active_parser = parser if parser is not None else _make_parser()
-    extra_params = build_extra_params_fn(args, active_parser)
-    tool_checker = (
-        check_tool_call_fn if check_tool_call_fn is not None else check_tool_call_wire_parsing
+    extra_params = _arg_validation._build_extra_params(
+        args, parser if parser is not None else _make_parser()
     )
-    template_checker = (
-        check_template_fn if check_template_fn is not None else check_chat_template_fidelity
-    )
+    common = {
+        "backend": endpoint.backend,
+        "headless": bool(args.json),
+        "timeout_seconds": args.timeout,
+        "extra_params": extra_params or None,
+        "wire_format": endpoint.wire_format,
+        "headers": endpoint.probe_headers,
+        "display_url": display_url,
+    }
     failed = False
     if check_tools:
-        tool_probe = tool_checker(
+        tp = check_tool_call_wire_parsing(
             console,
             endpoint.base_url,
             resolved_model,
             endpoint.api_key,
-            backend=endpoint.backend,
-            headless=bool(args.json),
-            timeout_seconds=args.timeout,
-            extra_params=extra_params or None,
-            wire_format=endpoint.wire_format,
-            headers=endpoint.probe_headers,
-            display_url=display_url,
             exit_on_failure=not check_template,
+            **common,
         )
-        if not (tool_probe.parsed and tool_probe.arguments_intact):
-            failed = True
+        failed = failed or not (tp.parsed and tp.arguments_intact)
     if check_template:
-        template_probe = template_checker(
+        tpl = check_chat_template_fidelity(
             console,
             endpoint.base_url,
             resolved_model,
             endpoint.api_key,
-            backend=endpoint.backend,
-            headless=bool(args.json),
-            timeout_seconds=args.timeout,
-            extra_params=extra_params or None,
-            wire_format=endpoint.wire_format,
-            headers=endpoint.probe_headers,
-            display_url=display_url,
             tokenizer=getattr(args, "tokenizer", None),
             exit_on_failure=not check_tools,
+            **common,
         )
-        if not template_probe.passed:
-            failed = True
+        failed = failed or not tpl.passed
     sys.exit(1 if failed else 0)

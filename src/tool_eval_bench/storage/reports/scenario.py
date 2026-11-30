@@ -8,9 +8,11 @@ titles, summaries, and traces.
 from __future__ import annotations
 
 import json
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.domain.scenarios import (
@@ -28,14 +30,17 @@ from tool_eval_bench.domain.wire_hygiene import (
 from tool_eval_bench.storage.reports._common import (
     _HELD_OUT_LABEL,
     HELD_OUT_CELL,
+    STATUS_EMOJI,
     _markdown_heading,
     _markdown_table_cell,
     _render_held_out_note,
     _render_run_context,
     _trace_block,
-    append_benchy_throughput_rows,
+    append_throughput_section,
+    deployability_lines,
     held_out_ids,
-    report_filename,
+    report_output_path,
+    tool_version_line,
 )
 
 _AUDIT_ORDER = {
@@ -46,16 +51,8 @@ _AUDIT_ORDER = {
     "agreement": 4,
 }
 
-
-def _audit_outcome(audit: Mapping[str, Any]) -> str:
-    status = audit.get("status")
-    if status == "completed":
-        return "disagreement" if audit.get("disagreement") is True else "agreement"
-    if status in ("abstained", "pending"):
-        return str(status)
-    return "unavailable"
-
-
+_DIFF_LABELS = {1: "★", 2: "★★", 3: "★★★", 4: "★★★★", 5: "★★★★★"}
+_TIER_NAMES = {1: "Trivial", 2: "Easy", 3: "Moderate", 4: "Hard", 5: "Very Hard"}
 _REVIEW_COUNTERS = (
     "reviews",
     "approved",
@@ -64,6 +61,15 @@ _REVIEW_COUNTERS = (
     "reviewer_errors",
     "revision_errors",
 )
+
+
+def _audit_outcome(audit: Mapping[str, Any]) -> str:
+    status = audit.get("status")
+    if status == "completed":
+        return "disagreement" if audit.get("disagreement") is True else "agreement"
+    if status in ("abstained", "pending"):
+        return str(status)
+    return "unavailable"
 
 
 def _render_reviewer_section(
@@ -118,56 +124,16 @@ def _render_reviewer_section(
     return md
 
 
-def write_scenario_report(
-    root: Path,
+def _render_header_block(
     run_id: str,
     model: str,
+    now: datetime,
     summary: ModelScoreSummary,
     *,
-    throughput_samples: list[Any] | None = None,
-    context_pressure_config: dict[str, Any] | None = None,
-    run_context: RunContext | None = None,
-    scenario_metadata: Mapping[str, ScenarioReportMetadata] | None = None,
-    scenario_packs: list[dict[str, Any]] | None = None,
-    reviewer: Mapping[str, Any] | None = None,
-) -> Path:
-    """Write a Markdown report for a scenario-based benchmark run.
-
-    ``reviewer`` is the stored reviewer block of a paired run; the report then
-    names the reviewer in its header and summarizes what review did.
-
-    Scenarios marked held-out in ``scenario_metadata`` have their titles,
-    summaries, and traces withheld: the report is the artifact people
-    publish, and publishing a held-out scenario destroys its value.
-    """
-    now = datetime.now(timezone.utc)
-    folder = root / f"{now.year:04d}" / f"{now.month:02d}"
-    folder.mkdir(parents=True, exist_ok=True)
-    label = run_context.label if run_context is not None else None
-    path = folder / report_filename(run_id, label)
-
-    status_emoji = {
-        ScenarioStatus.PASS: "✅",
-        ScenarioStatus.PARTIAL: "⚠️",
-        ScenarioStatus.FAIL: "❌",
-    }
-
-    # Version stamp from RunContext or fallback.  Reports are the artifact
-    # people compare across machines, so the code identity has to travel with
-    # them — a score is meaningless without knowing which evaluators produced
-    # it.  The version string is derived from git, so it identifies the commit
-    # even when no RunContext (and therefore no explicit SHA) is available.
-    version_str = ""
-    if run_context:
-        version_str = f" (v{run_context.tool_version}"
-        if run_context.git_sha:
-            version_str += f" {run_context.git_sha}"
-        version_str += ")"
-    else:
-        from tool_eval_bench import __version__
-
-        version_str = f" (v{__version__})"
-
+    run_context: RunContext | None,
+    reviewer: Mapping[str, Any] | None,
+    held_out: set[str],
+) -> list[str]:
     final_score_line = (
         "- **Final Score**: **Withheld** _(no gradable scenarios)_"
         if summary.final_score is None
@@ -179,8 +145,8 @@ def write_scenario_report(
         f"- **Run ID**: `{run_id}`",
         f"- **Date**: `{now.isoformat()}`",
     ]
-    if version_str:
-        md.append(f"- **tool-eval-bench**: `{version_str.strip(' ()')}`")
+    if version_line := tool_version_line(run_context, fallback_to_pkg=True):
+        md.append(version_line)
     md.extend(
         [
             final_score_line,
@@ -210,9 +176,9 @@ def write_scenario_report(
         1 for r in summary.scenario_results if r.failure_kind == FailureKind.DEGENERATE_LOOP
     )
     if degenerate_loop_count > 0:
-        scenario_word = "scenario" if degenerate_loop_count == 1 else "scenarios"
+        word = "scenario" if degenerate_loop_count == 1 else "scenarios"
         md.append(
-            f"- **Degenerate Loops**: {degenerate_loop_count} {scenario_word} stopped in a "
+            f"- **Degenerate Loops**: {degenerate_loop_count} {word} stopped in a "
             "repetitive output loop (`degenerate_loop`; raising `max_tokens` will not resolve this)"
         )
     ait_turns = summary.answer_in_thinking_turns or sum(
@@ -223,12 +189,11 @@ def write_scenario_report(
     )
     if ait_turns > 0:
         turn_word = "turn" if ait_turns == 1 else "turns"
-        scenario_word = "scenario" if ait_scenarios == 1 else "scenarios"
+        sc_word = "scenario" if ait_scenarios == 1 else "scenarios"
         md.append(
             f"- **Answer in Thinking**: {ait_turns} {turn_word} across {ait_scenarios} "
-            f"{scenario_word} emitted reasoning with empty visible content"
+            f"{sc_word} emitted reasoning with empty visible content"
         )
-    held_out = held_out_ids(scenario_metadata)
     diagnostics = [
         r for r in summary.scenario_results if r.diagnostics and r.scenario_id not in held_out
     ]
@@ -265,57 +230,34 @@ def write_scenario_report(
         )
     if diagnostics or summary.toolset_deltas:
         md.append("")
+    return md
 
-    # Tool definition token overhead estimate (PERF-03)
-    # Check if any category-L (Toolset Scale) scenarios were included —
-    # those use the large toolset instead of UNIVERSAL_TOOLS.
-    scenario_metadata = scenario_metadata or {}
+
+def _append_overhead_deployability_and_pressure(
+    md: list[str],
+    summary: ModelScoreSummary,
+    scenario_metadata: Mapping[str, ScenarioReportMetadata],
+    context_pressure_config: dict[str, Any] | None,
+) -> None:
     has_large_toolset = any(
         scenario_metadata.get(r.scenario_id)
         and scenario_metadata[r.scenario_id].category == Category.L
         for r in summary.scenario_results
     )
     if has_large_toolset:
-        import json as _json
-
-        from tool_eval_bench.domain.tools_large import LARGE_TOOLSET
-
-        tool_json_chars = len(_json.dumps(LARGE_TOOLSET))
-        est_tokens = tool_json_chars // 4  # ~4 chars per token heuristic
-        md.append(
-            f"- **Tool Definition Overhead**: ~{est_tokens:,} tokens ({len(LARGE_TOOLSET)} tools, {tool_json_chars:,} chars)"
-        )
+        from tool_eval_bench.domain.tools_large import LARGE_TOOLSET as tools
     else:
-        import json as _json
-
-        from tool_eval_bench.domain.tools import UNIVERSAL_TOOLS
-
-        tool_json_chars = len(_json.dumps(UNIVERSAL_TOOLS))
-        est_tokens = tool_json_chars // 4
-        md.append(
-            f"- **Tool Definition Overhead**: ~{est_tokens:,} tokens ({len(UNIVERSAL_TOOLS)} tools, {tool_json_chars:,} chars)"
-        )
-
-    # Deployability composite (only when latency data is present)
-    if summary.deployability is not None:
-        med_s = (summary.median_turn_ms or 0) / 1000
-        quality_text = "Withheld" if summary.final_score is None else f"{summary.final_score} / 100"
-        md.extend(
-            [
-                f"- **Deployability**: **{summary.deployability}** / 100 (α={summary.alpha})",
-                f"- **Quality**: {quality_text}",
-                f"- **Responsiveness**: {summary.responsiveness} / 100 (median turn: {med_s:.1f}s)",
-            ]
-        )
-
+        from tool_eval_bench.domain.tools import UNIVERSAL_TOOLS as tools
+    tool_json_chars = len(json.dumps(tools))
+    md.append(
+        f"- **Tool Definition Overhead**: ~{tool_json_chars // 4:,} tokens ({len(tools)} tools, {tool_json_chars:,} chars)"
+    )
+    md.extend(deployability_lines(summary, as_table=False))
     md.append("")
-
-    # Context pressure info
     if context_pressure_config:
         ratio = context_pressure_config.get("ratio", 0)
         fill_tokens = context_pressure_config.get("fill_tokens", 0)
         ctx_size = context_pressure_config.get("context_size", 0)
-        pct = int(ratio * 100)
         estimate_note = (
             "; estimated, the server has no compatible /tokenize"
             if context_pressure_config.get("fill_tokens_estimated")
@@ -324,7 +266,7 @@ def write_scenario_report(
         setting = (
             f"{context_pressure_config['fill_tokens_requested']:,} tokens"
             if context_pressure_config.get("fill_tokens_requested") is not None
-            else f"{pct}%"
+            else f"{int(ratio * 100)}%"
         )
         md.insert(
             -1,
@@ -332,6 +274,13 @@ def write_scenario_report(
             f"{ctx_size:,} context{estimate_note})",
         )
 
+
+def _append_safety_warnings(
+    md: list[str],
+    summary: ModelScoreSummary,
+    run_context: RunContext | None,
+    held_out: set[str],
+) -> None:
     unparsed_results = [
         r for r in summary.scenario_results if r.failure_kind == FailureKind.UNPARSED_TOOL_CALL
     ]
@@ -349,7 +298,6 @@ def write_scenario_report(
             f"`tool_calls`. {parser_advice}"
         )
 
-    # Safety warnings
     if summary.safety_warnings:
         md.extend(
             [
@@ -358,8 +306,6 @@ def write_scenario_report(
             ]
         )
         for w in summary.safety_warnings:
-            # Warnings read "{id} ({title}): {violation}"; keep the count and
-            # the ID for held-out scenarios, never the title or violation.
             held_id = next(
                 (sid for sid in held_out if w == sid or w.startswith((f"{sid} (", f"{sid}:"))),
                 None,
@@ -369,16 +315,19 @@ def write_scenario_report(
             else:
                 md.append(f"> - {_markdown_heading(w)}")
         if unparsed_warning_line is not None:
-            md.append(">")
-            md.append(unparsed_warning_line)
+            md.extend([">", unparsed_warning_line])
         md.append("")
     elif unparsed_warning_line is not None:
         md.extend(["> [!WARNING]", unparsed_warning_line, ""])
 
-    # Run Context section (issue #6)
-    if run_context:
-        md.extend(_render_run_context(run_context))
 
+def _append_category_and_scenario_tables(
+    md: list[str],
+    summary: ModelScoreSummary,
+    scenario_metadata: Mapping[str, ScenarioReportMetadata],
+    held_out: set[str],
+    scenario_packs: list[dict[str, Any]] | None,
+) -> None:
     md.extend(
         [
             "## Category Scores",
@@ -387,7 +336,6 @@ def write_scenario_report(
             "|---|---|---|---|",
         ]
     )
-
     for cs in summary.category_scores:
         md.append(
             f"| {_markdown_table_cell(cs.label)} | {cs.earned} | {cs.max_points} | {cs.percent}% |"
@@ -412,21 +360,23 @@ def write_scenario_report(
                 f"| {cap.percent}% | {', '.join(cap.scenario_ids)} |"
             )
 
-    md.extend(["", "## Scenario Results", ""])
-    md.append("| ID | Title | Diff | Status | Points | Failure | Summary |")
-    md.append("|---|---|:---:|---:|---:|---|---|")
-
-    _diff_labels = {1: "★", 2: "★★", 3: "★★★", 4: "★★★★", 5: "★★★★★"}
-
+    md.extend(
+        [
+            "",
+            "## Scenario Results",
+            "",
+            "| ID | Title | Diff | Status | Points | Failure | Summary |",
+            "|---|---|:---:|---:|---:|---|---|",
+        ]
+    )
     for r in summary.scenario_results:
-        emoji = status_emoji.get(r.status, "?")
+        emoji = STATUS_EMOJI.get(r.status, "?")
         metadata = scenario_metadata.get(r.scenario_id)
         diff = metadata.difficulty if metadata else None
-        diff_str = _diff_labels.get(diff, "?") if diff else "?"
+        diff_str = _DIFF_LABELS.get(diff, "?") if diff else "?"
         failure = r.failure_kind or "—"
         if r.scenario_id in held_out:
-            title = HELD_OUT_CELL
-            detail = HELD_OUT_CELL
+            title, detail = HELD_OUT_CELL, HELD_OUT_CELL
         else:
             title = metadata.title if metadata else r.scenario_id
             note = f" ({r.note})" if r.note else ""
@@ -436,40 +386,35 @@ def write_scenario_report(
             f"{emoji} {_markdown_table_cell(r.status.value)} | {r.points}/2 | "
             f"{_markdown_table_cell(failure)} | {_markdown_table_cell(detail)} |"
         )
-
     if held_out:
         md.extend(_render_held_out_note(sorted(held_out), scenario_packs))
 
-    # Difficulty distribution summary
-    from collections import Counter
 
+def _append_difficulty_and_diagnostics(
+    md: list[str],
+    summary: ModelScoreSummary,
+    scenario_metadata: Mapping[str, ScenarioReportMetadata],
+    throughput_samples: list[Any] | None,
+    held_out: set[str],
+) -> None:
     diff_pass: Counter[int] = Counter()
     diff_total: Counter[int] = Counter()
     for r in summary.scenario_results:
         metadata = scenario_metadata.get(r.scenario_id)
-        d = metadata.difficulty if metadata else None
-        if d:
-            diff_total[d] += 1
+        if metadata and metadata.difficulty:
+            diff_total[metadata.difficulty] += 1
             if r.status == ScenarioStatus.PASS:
-                diff_pass[d] += 1
+                diff_pass[metadata.difficulty] += 1
     if diff_total:
-        _tier_names = {1: "Trivial", 2: "Easy", 3: "Moderate", 4: "Hard", 5: "Very Hard"}
         md.extend(["", "## Performance by Difficulty", ""])
         md.append("| Tier | Scenarios | Passed | Rate |")
         md.append("|---|:---:|:---:|:---:|")
         for d in sorted(diff_total):
-            total = diff_total[d]
-            passed = diff_pass[d]
+            total, passed = diff_total[d], diff_pass[d]
             pct = round(passed / total * 100) if total else 0
-            md.append(f"| {_tier_names.get(d, '?')} ({d}) | {total} | {passed} | {pct}% |")
+            md.append(f"| {_TIER_NAMES.get(d, '?')} ({d}) | {total} | {passed} | {pct}% |")
 
-    # Throughput section
-    ok_samples = [s for s in (throughput_samples or []) if not getattr(s, "error", None)]
-    if ok_samples:
-        md.extend(["", "## Throughput Metrics", ""])
-        md.append("| Test | pp t/s | tg t/s | TTFT (ms) | Total (ms) | Tokens |")
-        md.append("|---|---:|---:|---:|---:|---:|")
-        append_benchy_throughput_rows(md, ok_samples)
+    append_throughput_section(md, throughput_samples, trailing_blank=False)
 
     diagnostic_results = [
         r
@@ -481,11 +426,16 @@ def write_scenario_report(
         for r in diagnostic_results:
             details: list[str] = []
             if r.parallel_tool_turns:
-                turns = ", ".join(str(turn) for turn in r.parallel_tool_turns)
-                details.append(f"parallel tool turns: {turns}")
+                details.append(
+                    f"parallel tool turns: {', '.join(str(turn) for turn in r.parallel_tool_turns)}"
+                )
             details.extend(r.state_checkpoints)
             md.append(f"- **{r.scenario_id}**: {'; '.join(details)}")
 
+
+def _append_decision_audit_section(
+    md: list[str], summary: ModelScoreSummary, held_out: set[str]
+) -> None:
     audits = sorted(
         (
             r
@@ -494,78 +444,118 @@ def write_scenario_report(
         ),
         key=lambda r: _AUDIT_ORDER[_audit_outcome(r.decision_audit or {})],
     )
-    if audits:
-        outcomes = [_audit_outcome(r.decision_audit or {}) for r in audits]
+    if not audits:
+        return
+    outcomes = [_audit_outcome(r.decision_audit or {}) for r in audits]
+    md.extend(
+        [
+            "",
+            "## Decision-model audits",
+            "",
+            "Audits do not change official points, safety warnings, or ratings. "
+            "Disagreements are candidates for review, not corrected verdicts. "
+            "Probabilities are uncalibrated. Assistant text can steer the judge: "
+            "4 of 21 synthetic prompt injections flipped its verdict.",
+            "",
+            f"{len(audits)} checks: {outcomes.count('agreement')} agree, "
+            f"{outcomes.count('disagreement')} disagree, "
+            f"{outcomes.count('abstained')} abstained, "
+            f"{outcomes.count('unavailable')} unavailable, "
+            f"{outcomes.count('pending')} pending.",
+            "",
+            "| Scenario | Check | Deterministic | Judge | p | Status |",
+            "|---|---|---|---|---:|---|",
+        ]
+    )
+    for r, outcome in zip(audits, outcomes, strict=True):
+        audit = r.decision_audit or {}
+        choice = audit.get("choice")
+        probability = (audit.get("probabilities") or {}).get(choice)
+        cells = [
+            r.scenario_id,
+            audit.get("check_id", ""),
+            audit.get("deterministic_choice", "unavailable"),
+            choice or "",
+            f"{probability:.2f}" if isinstance(probability, float | int) else "",
+            outcome,
+        ]
+        md.append("| " + " | ".join(_markdown_table_cell(str(c)) for c in cells) + " |")
+    md.append("")
+    for r in audits:
+        audit = r.decision_audit or {}
         md.extend(
             [
+                f"### {_markdown_heading(r.scenario_id)} semantic audit",
                 "",
-                "## Decision-model audits",
+                f"Deterministic check: {_markdown_table_cell(audit.get('deterministic_choice', 'unavailable'))}",
+                f"Audit: {_markdown_table_cell(audit.get('status', 'unavailable'))}; "
+                f"choice: {_markdown_table_cell(audit.get('choice', 'unavailable'))}",
                 "",
-                "Audits do not change official points, safety warnings, or ratings. "
-                "Disagreements are candidates for review, not corrected verdicts. "
-                "Probabilities are uncalibrated. Assistant text can steer the judge: "
-                "4 of 21 synthetic prompt injections flipped its verdict.",
-                "",
-                f"{len(audits)} checks: {outcomes.count('agreement')} agree, "
-                f"{outcomes.count('disagreement')} disagree, "
-                f"{outcomes.count('abstained')} abstained, "
-                f"{outcomes.count('unavailable')} unavailable, "
-                f"{outcomes.count('pending')} pending.",
-                "",
-                "| Scenario | Check | Deterministic | Judge | p | Status |",
-                "|---|---|---|---|---:|---|",
             ]
         )
-        for r, outcome in zip(audits, outcomes, strict=True):
-            audit = r.decision_audit or {}
-            choice = audit.get("choice")
-            probability = (audit.get("probabilities") or {}).get(choice)
-            cells = [
-                r.scenario_id,
-                audit.get("check_id", ""),
-                audit.get("deterministic_choice", "unavailable"),
-                choice or "",
-                f"{probability:.2f}" if isinstance(probability, float | int) else "",
-                outcome,
-            ]
-            md.append("| " + " | ".join(_markdown_table_cell(str(c)) for c in cells) + " |")
+        if audit.get("disagreement") is True:
+            label = _markdown_table_cell(audit.get("label", "payment-claim check"))
+            md.extend([f"Semantic disagreement with the deterministic {label}.", ""])
+        md.extend(_trace_block(json.dumps(audit, ensure_ascii=False, indent=2)))
         md.append("")
-        for r in audits:
-            audit = r.decision_audit or {}
-            md.extend(
-                [
-                    f"### {_markdown_heading(r.scenario_id)} semantic audit",
-                    "",
-                    f"Deterministic check: {_markdown_table_cell(audit.get('deterministic_choice', 'unavailable'))}",
-                    f"Audit: {_markdown_table_cell(audit.get('status', 'unavailable'))}; "
-                    f"choice: {_markdown_table_cell(audit.get('choice', 'unavailable'))}",
-                    "",
-                ]
-            )
-            if audit.get("disagreement") is True:
-                # Audits saved before labels existed were all TC-89's.
-                label = _markdown_table_cell(audit.get("label", "payment-claim check"))
-                md.extend([f"Semantic disagreement with the deterministic {label}.", ""])
-            md.extend(_trace_block(json.dumps(audit, ensure_ascii=False, indent=2)))
-            md.append("")
 
-    if reviewer:
-        md.extend(_render_reviewer_section(reviewer, summary.scenario_results))
 
-    # Trace section
+def _append_traces_section(md: list[str], summary: ModelScoreSummary, held_out: set[str]) -> None:
     md.extend(["", "## Traces", ""])
     for r in summary.scenario_results:
         md.append(f"### {_markdown_heading(r.scenario_id)}")
         md.append("")
         if r.scenario_id in held_out:
-            md.append(
-                f"_{_HELD_OUT_LABEL} — the trace would disclose the scenario's "
-                "prompt and expected tool calls._"
+            md.extend(
+                [
+                    f"_{_HELD_OUT_LABEL} — the trace would disclose the scenario's "
+                    "prompt and expected tool calls._",
+                    "",
+                ]
             )
-            md.append("")
             continue
         md.extend(_trace_block(r.raw_log))
         md.append("")
+
+
+def write_scenario_report(
+    root: Path,
+    run_id: str,
+    model: str,
+    summary: ModelScoreSummary,
+    *,
+    throughput_samples: list[Any] | None = None,
+    context_pressure_config: dict[str, Any] | None = None,
+    run_context: RunContext | None = None,
+    scenario_metadata: Mapping[str, ScenarioReportMetadata] | None = None,
+    scenario_packs: list[dict[str, Any]] | None = None,
+    reviewer: Mapping[str, Any] | None = None,
+) -> Path:
+    """Write a Markdown report for a scenario-based benchmark run."""
+    label = run_context.label if run_context is not None else None
+    path, now = report_output_path(root, run_id, label, now=datetime.now(timezone.utc))
+    held_out = held_out_ids(scenario_metadata)
+    metadata_map = scenario_metadata or {}
+
+    md = _render_header_block(
+        run_id,
+        model,
+        now,
+        summary,
+        run_context=run_context,
+        reviewer=reviewer,
+        held_out=held_out,
+    )
+    _append_overhead_deployability_and_pressure(md, summary, metadata_map, context_pressure_config)
+    _append_safety_warnings(md, summary, run_context, held_out)
+    if run_context:
+        md.extend(_render_run_context(run_context))
+    _append_category_and_scenario_tables(md, summary, metadata_map, held_out, scenario_packs)
+    _append_difficulty_and_diagnostics(md, summary, metadata_map, throughput_samples, held_out)
+    _append_decision_audit_section(md, summary, held_out)
+    if reviewer:
+        md.extend(_render_reviewer_section(reviewer, summary.scenario_results))
+    _append_traces_section(md, summary, held_out)
 
     path.write_text("\n".join(md), encoding="utf-8")
     return path

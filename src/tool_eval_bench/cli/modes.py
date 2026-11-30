@@ -45,6 +45,15 @@ def sends_system_prompt(args: argparse.Namespace) -> bool:
     return not any(getattr(args, f"{stem}_only") for stem in PLUGIN_FLAG_STEMS.values())
 
 
+def scored_run_follows(args: argparse.Namespace) -> bool:
+    """Whether a scored tool-call run follows the throughput sweep in ``_run_cli``.
+
+    A context-pressure sweep runs scenarios but stores its own runs, so it does
+    not carry ``--perf`` samples.
+    """
+    return sends_system_prompt(args) and args.context_pressure_sweep is None
+
+
 def _selected_plugin_flags(args: argparse.Namespace) -> list[str]:
     flags: list[str] = []
     for stem in PLUGIN_FLAG_STEMS.values():

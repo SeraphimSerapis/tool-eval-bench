@@ -1,19 +1,21 @@
-"""IFEval dataset loader — download, cache, and parse from HuggingFace API.
-
-Downloads the ``train`` split (only split) of ``google/IFEval`` via the
-HuggingFace Datasets Server REST API.  Cached to ``data/ifeval/prompts.jsonl``.
-"""
+"""IFEval dataset loader: download, cache, and parse from HuggingFace API."""
 
 from __future__ import annotations
 
-import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from tool_eval_bench.plugins.hf_utils import read_cache_revision, write_cache_manifest
+from tool_eval_bench.plugins.hf_utils import (
+    HFDatasetSpec,
+    download_hf_dataset,
+    load_hf_dataset,
+    load_jsonl_items,
+    read_cache_revision,
+    save_jsonl_items,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -22,8 +24,6 @@ _DATASET = "google/IFEval"
 _CONFIG = "default"
 _SPLIT = "train"
 _PAGE_SIZE = 100
-# Commit of the HuggingFace dataset repository that ``datasets`` downloads are
-# pinned to.  The REST fallback cannot be pinned (see ``hf_utils``).
 _REVISION = "966cd89545d6b6acfd7638bc708b98261ca58e84"
 
 _CACHE_DIR = Path("data") / "ifeval"
@@ -53,88 +53,68 @@ def _find_cache_file() -> Path:
     return _CACHE_FILE
 
 
+def _item_to_row(item: IFEvalItem) -> dict[str, Any]:
+    return {
+        "key": item.key,
+        "prompt": item.prompt,
+        "instruction_id_list": item.instruction_id_list,
+        "kwargs": item.kwargs,
+    }
+
+
+def _row_to_item(row: dict[str, Any]) -> IFEvalItem:
+    return IFEvalItem(
+        key=row["key"],
+        prompt=row["prompt"],
+        instruction_id_list=row["instruction_id_list"],
+        kwargs=row["kwargs"],
+    )
+
+
+def _rows_to_items(rows: list[dict[str, Any]]) -> list[IFEvalItem]:
+    """Convert raw row dicts to IFEvalItem objects."""
+    return [
+        IFEvalItem(
+            key=int(row["key"]),
+            prompt=row["prompt"],
+            instruction_id_list=list(row["instruction_id_list"]),
+            kwargs=list(row["kwargs"]),
+        )
+        for row in rows
+    ]
+
+
+_SPEC = HFDatasetSpec(
+    label="IFEval",
+    dataset=_DATASET,
+    config=_CONFIG,
+    revision=_REVISION,
+    default_split=_SPLIT,
+    item_to_row=_item_to_row,
+    row_to_item=_row_to_item,
+    rows_to_items=_rows_to_items,
+    page_size=_PAGE_SIZE,
+)
+
+
 def _save_to_cache(path: Path, items: list[IFEvalItem]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
-        for item in items:
-            row = {
-                "key": item.key,
-                "prompt": item.prompt,
-                "instruction_id_list": item.instruction_id_list,
-                "kwargs": item.kwargs,
-            }
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
-    logger.info("Cached %d IFEval items to %s", len(items), path)
+    save_jsonl_items(path, items, _item_to_row)
 
 
 def _load_from_cache(path: Path) -> list[IFEvalItem]:
-    items: list[IFEvalItem] = []
-    with path.open(encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            row = json.loads(line)
-            items.append(
-                IFEvalItem(
-                    key=row["key"],
-                    prompt=row["prompt"],
-                    instruction_id_list=row["instruction_id_list"],
-                    kwargs=row["kwargs"],
-                )
-            )
-    return items
-
-
-def _rows_to_items(rows: list[dict]) -> list[IFEvalItem]:
-    """Convert raw row dicts to IFEvalItem objects."""
-    items: list[IFEvalItem] = []
-    for row in rows:
-        items.append(
-            IFEvalItem(
-                key=int(row["key"]),
-                prompt=row["prompt"],
-                instruction_id_list=list(row["instruction_id_list"]),
-                kwargs=list(row["kwargs"]),
-            )
-        )
-    return items
+    return load_jsonl_items(path, _row_to_item)
 
 
 def _download_dataset(
     on_progress: OnDownloadProgress | None = None,
 ) -> tuple[list[IFEvalItem], str]:
-    """Download from HuggingFace — tries ``datasets`` lib first, REST API fallback.
-
-    Returns ``(items, method)`` where method is ``"datasets"`` or ``"rest_api"``.
-    """
-    from tool_eval_bench.plugins.hf_utils import (
-        download_rows_paginated,
-        load_via_datasets_lib,
-    )
-
-    # Fast path: datasets library (no rate limits)
-    rows = load_via_datasets_lib(
-        _DATASET,
-        _CONFIG,
-        _SPLIT,
-        revision=_REVISION,
+    """Download from HuggingFace via ``datasets`` lib first, REST API fallback."""
+    return download_hf_dataset(
+        _SPEC,
+        partial_path=_CACHE_DIR / "prompts.partial.jsonl",
         on_progress=on_progress,
+        rows_converter=_rows_to_items,
     )
-    if rows is not None:
-        return _rows_to_items(rows), "datasets"
-
-    # Fallback: REST API with resume support
-    partial_path = _CACHE_DIR / "prompts.partial.jsonl"
-    rows = download_rows_paginated(
-        _DATASET,
-        _CONFIG,
-        _SPLIT,
-        page_size=_PAGE_SIZE,
-        partial_path=partial_path,
-        on_progress=on_progress,
-    )
-    return _rows_to_items(rows), "rest_api"
 
 
 def load_dataset(
@@ -143,30 +123,16 @@ def load_dataset(
     on_progress: OnDownloadProgress | None = None,
 ) -> list[IFEvalItem]:
     """Load IFEval items, downloading and caching if needed."""
-    cache_path = _find_cache_file()
-
-    if cache_path.exists() and not force_download:
-        logger.info("Loading IFEval from cache: %s", cache_path)
-        return _load_from_cache(cache_path)
-
-    logger.info("Downloading IFEval from HuggingFace…")
-    items, method = _download_dataset(on_progress=on_progress)
-    logger.info("Downloaded %d items via %s", len(items), method)
-
-    # Save to final cache and clean up any partial file
-    _save_to_cache(cache_path, items)
-    write_cache_manifest(
-        cache_path,
-        dataset=_DATASET,
-        config=_CONFIG,
-        split=_SPLIT,
-        method=method,
-        revision=_REVISION,
+    return load_hf_dataset(
+        _SPEC,
+        cache_path=_find_cache_file(),
+        partial_path=_CACHE_DIR / "prompts.partial.jsonl",
+        force_download=force_download,
+        on_progress=on_progress,
+        download_fn=_download_dataset,
+        load_fn=_load_from_cache,
+        save_fn=_save_to_cache,
     )
-    partial_path = _CACHE_DIR / "prompts.partial.jsonl"
-    partial_path.unlink(missing_ok=True)
-
-    return items
 
 
 def dataset_revision() -> str:

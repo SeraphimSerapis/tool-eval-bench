@@ -298,9 +298,17 @@ def _detect_raw_json_call(text: str, advertised_names: set[str]) -> str | None:
     return None
 
 
+# Fold ASCII A-Z only so every index in the folded string matches ``text`` 1:1
+# (str.lower() expands characters like U+0130 'İ' -> 'i\u0307', shifting slices).
+_ASCII_LOWER_TABLE = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "abcdefghijklmnopqrstuvwxyz",
+)
+
+
 def strip_closed_think_blocks(text: str) -> str:
     """Remove closed <think>...</think> blocks in one linear pass."""
-    lower = text.lower()
+    lower = text.translate(_ASCII_LOWER_TABLE)
     if "</think>" not in lower:
         return text
     out: list[str] = []

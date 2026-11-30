@@ -2,7 +2,7 @@
 
 import { byId, fmtTokens, h, heatClass, icon, setChildren, tierFor } from "./dom.js";
 import { ensureSchema, fetchJson, state } from "./state.js";
-import { bar, emptyState, modelBlock, ppfBar } from "./components.js";
+import { bar, emptyState, modelBlock, ppfBar, renderTable } from "./components.js";
 
 let nav = null;
 let leaderboardDebounce = null;
@@ -189,6 +189,20 @@ export function renderLeaderboardView(data, schema) {
     groups.get(row.cohort_fingerprint).push(row);
   }
 
+  const headers = [
+    { text: "#", cls: "sticky-col sticky-rank" },
+    { text: "Model", cls: "sticky-col sticky-model" },
+    { text: "Score", cls: "col-score" },
+    { text: "P/Pt/F", cls: "col-ppf" },
+    ...categories.map((cat) => ({
+      cls: "heat-col",
+      title: labels[cat] || cat,
+      content: h("abbr", { title: labels[cat] || cat, text: cat }),
+    })),
+    { text: "Tokens", cls: "num" },
+    { text: "Runs", cls: "num" },
+  ];
+
   const tables = [...groups.values()].map((group) =>
     h(
       "section",
@@ -200,30 +214,7 @@ export function renderLeaderboardView(data, schema) {
         h("h2", { text: group[0].cohort_label }),
         h("span", { class: "chip chip-plain", text: `${group.length} model${group.length === 1 ? "" : "s"}` })
       ),
-      h(
-        "div",
-        { class: "table-wrap" },
-        h(
-          "table",
-          { class: "table" },
-          h(
-            "thead",
-            {},
-            h(
-              "tr",
-              {},
-              h("th", { scope: "col", class: "sticky-col sticky-rank", text: "#" }),
-              h("th", { scope: "col", class: "sticky-col sticky-model", text: "Model" }),
-              h("th", { scope: "col", class: "col-score", text: "Score" }),
-              h("th", { scope: "col", class: "col-ppf", text: "P/Pt/F" }),
-              categories.map((cat) => h("th", { scope: "col", class: "heat-col", title: labels[cat] || cat }, h("abbr", { title: labels[cat] || cat, text: cat }))),
-              h("th", { scope: "col", class: "num", text: "Tokens" }),
-              h("th", { scope: "col", class: "num", text: "Runs" })
-            )
-          ),
-          h("tbody", {}, group.map((row) => leaderboardRow(row, categories)))
-        )
-      )
+      renderTable(headers, group.map((row) => leaderboardRow(row, categories)))
     )
   );
 

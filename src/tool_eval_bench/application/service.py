@@ -1,17 +1,11 @@
-"""Benchmark runner service — orchestrates scenario-based tool-call evaluation.
-
-This replaces the old throughput-focused runner with the new multi-turn
-scenario benchmark system.
-"""
+"""Benchmark runner service — orchestrates scenario-based tool-call evaluation."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from datetime import datetime
-from functools import partial
 from typing import Any, cast
 
 import httpx
@@ -21,15 +15,20 @@ from tool_eval_bench.adapters.openai_compat import RateLimitObserver
 from tool_eval_bench.adapters.wire_format import resolve_wire_format
 from tool_eval_bench.application.decision_audit import (
     DecisionJudgeSet,
-    audit_metadata,
     capture_decision_audit,
     decision_judge_config,
-    refresh_saved_audit,
     run_decision_audit,
+    run_post_run_audits,
     selected_audit,
     with_selected_checks,
 )
-from tool_eval_bench.application.finalization import finalize_completed_run
+from tool_eval_bench.application.finalization import (
+    build_completed_run_data,
+    build_scenario_report_writer,
+    finalize_completed_run,
+    throughput_scores,
+)
+from tool_eval_bench.application.resume import merge_resumed_results
 from tool_eval_bench.application.reviewer import (
     benchmark_credentials,
     check_reviewer,
@@ -38,7 +37,12 @@ from tool_eval_bench.application.reviewer import (
     resolve_reviewer,
     reviewer_config,
 )
-from tool_eval_bench.application.run_config import RunSettings, build_run_config
+from tool_eval_bench.application.run_config import (
+    RunSettings,
+    build_run_config,
+    parse_reference_date,
+    validate_run_parameters,
+)
 from tool_eval_bench.domain.adapters import BackendAdapter
 from tool_eval_bench.domain.engines import ACCEPTED_BACKEND_LABELS, BACKEND_LABELS
 from tool_eval_bench.domain.models import (
@@ -57,64 +61,30 @@ from tool_eval_bench.domain.scenarios import (
     ScenarioDefinition,
     ScenarioResult,
     ScenarioState,
-    scenario_report_metadata,
 )
-from tool_eval_bench.evals.scenarios import ALL_SCENARIOS
-from tool_eval_bench.runner.orchestrator import run_all_scenarios, score_results
-from tool_eval_bench.runner.perf_presets import failed_cell_count
+from tool_eval_bench.evals.scenarios import ALL_SCENARIOS, ALL_SCENARIOS_WITH_HARDMODE
+from tool_eval_bench.evals.variants import prepare_scenarios
+from tool_eval_bench.runner.orchestrator import run_all_scenarios
 from tool_eval_bench.runner.review import TurnReviewer
-from tool_eval_bench.runner.throughput import ThroughputSample
-from tool_eval_bench.storage.db import (
-    RunRepository,
-)
+from tool_eval_bench.storage.db import RunRepository
 from tool_eval_bench.storage.reports import MarkdownReporter
 from tool_eval_bench.utils.ids import build_run_id
 from tool_eval_bench.utils.system_prompt import normalize_system_prompt
 
 logger = logging.getLogger(__name__)
 
-
-def _throughput_scores(
-    samples: Sequence[ThroughputSample], *, incomplete: bool = False
-) -> dict[str, Any]:
-    """The throughput measurements a scored ``--perf`` run stores beside its score.
-
-    The same shape as a ``--perf-only`` row: ``samples`` counts every result
-    row, ``results`` holds the successful ones, and ``failed`` counts the grid
-    cells (depth x concurrency) without a usable sample. A failed cell is only
-    counted, because its error text can quote the server URL. ``incomplete``
-    is present, and True, when a planned throughput pass did not finish.
-    """
-    ok = [sample for sample in samples if not sample.error]
-    scores: dict[str, Any] = {
-        "samples": len(samples),
-        "failed": failed_cell_count(samples),
-        "results": [sample.to_result() for sample in ok],
-    }
-    if incomplete:
-        scores["incomplete"] = True
-    return scores
-
-
 _SUPPORTED_BACKENDS = ACCEPTED_BACKEND_LABELS
+_throughput_scores = throughput_scores
+
+__all__ = [
+    "BenchmarkService",
+    "await_shielded_task",
+    "open_benchmark_service",
+    "validate_run_parameters",
+]
 
 
-def validate_run_parameters(*, max_turns: int, error_rate: float, alpha: float) -> None:
-    """Reject run settings that would complete with impossible numbers.
-
-    ``max_turns < 1`` grades a placeholder answer without asking the model,
-    ``error_rate`` is a probability, and ``alpha`` outside [0, 1] puts
-    deployability outside 0-100. Written as ``0 <= x <= 1`` so NaN fails too.
-    """
-    if max_turns < 1:
-        raise ValueError(f"max_turns must be at least 1, got {max_turns!r}")
-    if not (0.0 <= error_rate <= 1.0):
-        raise ValueError(f"error_rate must be between 0 and 1, got {error_rate!r}")
-    if not (0.0 <= alpha <= 1.0):
-        raise ValueError(f"alpha must be between 0 and 1, got {alpha!r}")
-
-
-async def _await_shielded_task(task: asyncio.Task[Any]) -> bool:
+async def await_shielded_task(task: asyncio.Task[Any]) -> bool:
     """Wait for a background thread task across caller cancellation."""
     cancelled = False
     while not task.done():
@@ -129,6 +99,56 @@ async def _await_shielded_task(task: asyncio.Task[Any]) -> bool:
     return cancelled
 
 
+_await_shielded_task = await_shielded_task
+
+
+def _resolve_scenarios(
+    scenarios: list[ScenarioDefinition] | None,
+    scenario_ids: list[str] | None,
+    *,
+    variant_seed: int | None,
+    locale: str | None,
+    resume_run_id: str | None,
+    resume_prior_results: list[dict[str, Any]] | None,
+    resume_scenarios: list[ScenarioDefinition] | None,
+) -> tuple[list[ScenarioDefinition], list[ScenarioDefinition] | None]:
+    if scenarios is not None:
+        resolved = scenarios
+    elif scenario_ids:
+        requested = set(scenario_ids)
+        resolved = [s for s in ALL_SCENARIOS_WITH_HARDMODE if s.id in requested]
+        missing = requested - {s.id for s in resolved}
+        if missing:
+            raise ValueError(f"Unknown scenario IDs: {', '.join(sorted(missing))}")
+    else:
+        resolved = ALL_SCENARIOS
+    if not resolved and not (resume_run_id is not None and resume_prior_results):
+        raise ValueError("No scenarios to run")
+    before_locale = resolved
+    resolved = prepare_scenarios(resolved, variant_seed=variant_seed, locale=locale)
+    if locale is not None and before_locale and not resolved:
+        raise ValueError(f"None of the selected scenarios support --locale {locale}.")
+    prepared_resume = (
+        prepare_scenarios(resume_scenarios, variant_seed=variant_seed, locale=locale)
+        if resume_scenarios is not None
+        else None
+    )
+    return resolved, prepared_resume
+
+
+async def _run_shielded_thread(
+    func: Callable[..., Any], *args: Any, **kwargs: Any
+) -> tuple[Any, bool]:
+    task = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
+    cancelled = await await_shielded_task(task)
+    exc = asyncio.CancelledError() if task.cancelled() else task.exception()
+    if exc is not None:
+        if cancelled:
+            raise asyncio.CancelledError from exc
+        raise exc
+    return task.result(), cancelled
+
+
 class BenchmarkService:
     _SENTINEL = object()
 
@@ -137,9 +157,6 @@ class BenchmarkService:
         repo: RunRepository | None | object = _SENTINEL,
         reporter: MarkdownReporter | None | object = _SENTINEL,
     ) -> None:
-        # Distinguish "not provided" (create defaults) from "explicitly None"
-        # (skip persistence).  The previous ``repo or RunRepository()`` pattern
-        # silently defeated ``persist=False`` by replacing None with a default.
         self.repo: RunRepository | None = (
             RunRepository() if repo is self._SENTINEL else cast(RunRepository | None, repo)
         )
@@ -159,14 +176,6 @@ class BenchmarkService:
         session_header: str | None = None,
         max_concurrency: int | None = None,
     ) -> BackendAdapter:
-        """Return the adapter for a backend label and endpoint.
-
-        ``backend`` is a reporting label (vllm, litellm, …); the request format
-        follows the endpoint itself, detected from ``base_url`` unless
-        ``wire_format`` names one explicitly.  ``extra_headers`` ride on every
-        request; ``session_header`` names the header that carries the
-        per-conversation id.
-        """
         backend_l = backend.lower()
         if backend_l not in _SUPPORTED_BACKENDS:
             raise ValueError(
@@ -229,26 +238,7 @@ class BenchmarkService:
         reviewer: ReviewerSettings | None = None,
         allow_running_claim: bool = False,
     ) -> dict[str, Any]:
-        """Run the tool-call benchmark against a model and persist results.
-
-        When ``resume_run_id`` is set, the run reuses the original run ID.
-        When ``resume_prior_results`` is provided (a list of scenario result
-        dicts from a previous run), those results are merged into the final
-        summary so the stored run contains the complete result set.
-        ``resume_scenarios`` retains definitions that are not in the rerun
-        subset, including held-out pack and Hard Mode scenarios.
-        ``perf_preset`` names the throughput plan that produced
-        ``throughput_samples`` (``short``, ``long``, or ``custom``) and
-        ``perf_passes`` lists its passes; both are stored only when samples
-        are attached. ``perf_incomplete`` marks a plan with a pass that did not
-        finish. Throughput never changes the scored status: a failed cell or
-        an unfinished pass is recorded under ``scores["throughput"]``.
-        ``probe_engine=False`` skips the required-tool diagnostic probe and
-        the legacy engine metadata probe when no run context was supplied.
-        ``reviewer`` pairs the model with a second model that reviews each turn
-        in its scope before the harness acts on it; unset fields inherit from
-        this run (see :class:`~tool_eval_bench.domain.review.ReviewerSettings`).
-        """
+        """Run the tool-call benchmark against a model and persist results."""
         validate_run_parameters(max_turns=max_turns, error_rate=error_rate, alpha=alpha)
         resolved_reviewer = (
             resolve_reviewer(
@@ -284,51 +274,21 @@ class BenchmarkService:
             if setter is not None:
                 setter(rate_limit_observer)
 
-        # Compute reference day name from date if provided
-        ref_day: str | None = None
-        if reference_date:
-            try:
-                ref_day = datetime.strptime(reference_date, "%Y-%m-%d").strftime("%A")
-            except ValueError:
-                raise ValueError(
-                    f"Invalid --reference-date '{reference_date}'. "
-                    f"Expected format: YYYY-MM-DD (e.g. 2026-03-20)"
-                ) from None
-
-        # The same canonical text is persisted, fingerprinted, and sent, whether it
-        # arrived from the CLI (already normalized, so this is a no-op) or the API.
+        ref_day = parse_reference_date(reference_date)
         if system_prompt is not None:
             system_prompt = normalize_system_prompt(system_prompt)
 
-        # Resolve scenarios: explicit list > ID filter > base default
-        if scenarios is not None:
-            resolved = scenarios
-        elif scenario_ids:
-            requested = set(scenario_ids)
-            resolved = [s for s in ALL_SCENARIOS if s.id in requested]
-            missing = requested - {s.id for s in resolved}
-            if missing:
-                raise ValueError(f"Unknown scenario IDs: {', '.join(sorted(missing))}")
-        else:
-            resolved = ALL_SCENARIOS
-        # A completed run with nothing in it would be stored and ranked as a
-        # real score of 0.  A resume may legitimately have nothing left to run
-        # only when preserved prior results already cover the protocol.
-        if not resolved and not (resume_run_id is not None and resume_prior_results):
-            raise ValueError("No scenarios to run")
-        from tool_eval_bench.evals.variants import prepare_scenarios
-
-        before_locale = resolved
-        resolved = prepare_scenarios(resolved, variant_seed=variant_seed, locale=locale)
-        if locale is not None and before_locale and not resolved:
-            raise ValueError(f"None of the selected scenarios support --locale {locale}.")
-        if resume_scenarios is not None:
-            resume_scenarios = prepare_scenarios(
-                resume_scenarios, variant_seed=variant_seed, locale=locale
-            )
+        resolved, resume_scenarios = _resolve_scenarios(
+            scenarios,
+            scenario_ids,
+            variant_seed=variant_seed,
+            locale=locale,
+            resume_run_id=resume_run_id,
+            resume_prior_results=resume_prior_results,
+            resume_scenarios=resume_scenarios,
+        )
         report_scenarios = resolved
 
-        # Build metadata from RunContext (preferred) or legacy probe
         if run_context:
             metadata = run_context.to_dict()
         elif probe_engine:
@@ -336,10 +296,6 @@ class BenchmarkService:
         else:
             metadata = {}
 
-        # Resume executes only the unresolved subset, but the durable run
-        # configuration must keep the original complete protocol.  Otherwise a
-        # second interruption would overwrite its scenario identity and make a
-        # later resume appear incompatible.
         config_scenarios = resume_scenarios or resolved
         if resolved_reviewer is not None:
             reject_held_out([*config_scenarios, *resolved])
@@ -348,8 +304,6 @@ class BenchmarkService:
         )
         if judge_config is not None:
             judge_config = with_selected_checks(judge_config, config_scenarios)
-        # Captured once: the resume path below rebuilds the config against a
-        # different scenario list, and the fingerprint must not otherwise move.
         settings = RunSettings(
             model=model,
             backend=backend,
@@ -378,43 +332,19 @@ class BenchmarkService:
             perf_preset=stored_perf_preset,
             perf_passes=stored_perf_passes,
         )
-
-        # Build run ID (reuse original for resumed runs)
         run_id = resume_run_id or build_run_id(run_config)
 
-        turn_reviewer: TurnReviewer | None = None
-        unmask_logs: Callable[[], None] = _nothing
-        # A resume whose scenarios all finished only merges stored results:
-        # no request reaches the reviewer, so it need not be reachable.
-        if resolved_reviewer is not None and resolved:
-            # Checked before the run row exists, so a misconfigured reviewer
-            # leaves nothing behind to resume.
-            unmask_logs = mask_credentials_in_adapter_logs(
-                resolved_reviewer, api_key=api_key, headers=extra_headers
-            )
-            reviewer_adapter = build_adapter(
-                resolved_reviewer.base_url or base_url,
-                wire_format=resolved_reviewer.wire_format,
-                default_headers=resolved_reviewer.extra_headers,
-                session_header=resolved_reviewer.session_header,
-                max_concurrency=concurrency,
-            )
-            turn_reviewer = TurnReviewer(
-                reviewer_adapter,
-                resolved_reviewer,
-                benchmark_wire_format=resolve_wire_format(wire_format, base_url),
-                benchmark_secrets=benchmark_credentials(
-                    base_url, api_key=api_key, headers=extra_headers
-                ),
-            )
-            try:
-                await check_reviewer(turn_reviewer)
-            except BaseException:
-                await _cleanup_run_adapters(adapter, turn_reviewer, unmask_logs)
-                raise
+        turn_reviewer, unmask_logs = await _prepare_reviewer(
+            resolved_reviewer,
+            resolved=resolved,
+            base_url=base_url,
+            api_key=api_key,
+            wire_format=wire_format,
+            extra_headers=extra_headers,
+            concurrency=concurrency,
+            adapter=adapter,
+        )
 
-        # Claim the run row up front and checkpoint each finished scenario, so an
-        # interrupted long run can be resumed instead of thrown away.
         claim_task = asyncio.create_task(
             asyncio.to_thread(
                 self._claim_run,
@@ -425,7 +355,7 @@ class BenchmarkService:
                 allow_running=allow_running_claim,
             )
         )
-        claim_cancelled = await _await_shielded_task(claim_task)
+        claim_cancelled = await await_shielded_task(claim_task)
         claim_exc = asyncio.CancelledError() if claim_task.cancelled() else claim_task.exception()
         if claim_exc is not None:
             await _cleanup_run_adapters(adapter, turn_reviewer, unmask_logs)
@@ -447,7 +377,6 @@ class BenchmarkService:
             checkpointing_result_cb = self._checkpointing_callback(
                 run_id, on_scenario_result, skip_write=not can_checkpoint
             )
-
             evaluated_hook: dict[str, Any] = {}
             if judge_config is not None:
                 judge_set: DecisionJudgeSet = judge_config["set"]
@@ -463,7 +392,6 @@ class BenchmarkService:
             if turn_reviewer is not None:
                 evaluated_hook["reviewer"] = turn_reviewer
 
-            # Run all scenarios (close adapter connection pool when done)
             try:
                 summary = await run_all_scenarios(
                     adapter,
@@ -499,209 +427,79 @@ class BenchmarkService:
                     )
                 await _cleanup_run_adapters(adapter, turn_reviewer, unmask_logs)
 
-            # Merge prior results for resumed runs
             if resume_prior_results:
-                from tool_eval_bench.evals.scenarios import ALL_SCENARIOS_WITH_HARDMODE
-
-                merged_results = list(summary.scenario_results)
-                existing_ids = {r.scenario_id for r in merged_results}
-                prior_by_id: dict[str, ScenarioResult] = {}
-                for pr in resume_prior_results:
-                    sid = pr.get("scenario_id")
-                    if sid and sid not in existing_ids:
-                        prior_by_id[str(sid)] = ScenarioResult.from_dict(pr)
-                merged_results.extend(prior_by_id.values())
-                # The registry is only a fallback for callers that omit
-                # resume_scenarios. It ranks below the run's own definitions and
-                # gets the run's variants, or preserved outcomes would be recorded
-                # as unvarianted and move the run's fingerprint.
-                registry = prepare_scenarios(
-                    ALL_SCENARIOS_WITH_HARDMODE, variant_seed=variant_seed, locale=locale
-                )
-                scenario_by_id = {
-                    s.id: s for s in [*registry, *(resume_scenarios or []), *resolved]
-                }
-                missing_ids = {r.scenario_id for r in merged_results} - scenario_by_id.keys()
-                if missing_ids:
-                    raise ValueError(
-                        "Cannot resume unknown scenarios: " + ", ".join(sorted(missing_ids))
-                    )
-                result_by_id = {r.scenario_id: r for r in merged_results}
-                ordered_ids = list(
-                    dict.fromkeys(
-                        s.id
-                        for s in [*(resume_scenarios or []), *registry, *resolved]
-                        if s.id in result_by_id
-                    )
-                )
-                merged_results = [result_by_id[scenario_id] for scenario_id in ordered_ids]
-                merged_scenarios = [scenario_by_id[scenario_id] for scenario_id in ordered_ids]
-                report_scenarios = merged_scenarios
-                summary = score_results(
-                    merged_results,
-                    merged_scenarios,
+                summary, report_scenarios, run_config = merge_resumed_results(
+                    summary,
+                    resolved,
+                    resume_prior_results,
+                    resume_scenarios=resume_scenarios,
+                    variant_seed=variant_seed,
+                    locale=locale,
                     alpha=alpha,
                     weight_by_difficulty=weight_by_difficulty,
-                )
-                run_config = build_run_config(
-                    settings,
-                    scenarios=merged_scenarios,
+                    settings=settings,
                     metadata=metadata,
                     scenario_packs=scenario_packs,
-                    perf_preset=stored_perf_preset,
-                    perf_passes=stored_perf_passes,
-                )
-                logger.info(
-                    "Resume merge: %d prior + %d new = %d total scenarios (score: %s)",
-                    len(merged_results) - len(existing_ids),
-                    len(existing_ids),
-                    len(merged_results),
-                    "Withheld" if summary.final_score is None else summary.final_score,
+                    stored_perf_preset=stored_perf_preset,
+                    stored_perf_passes=stored_perf_passes,
                 )
 
-            # Audit after all benchmark requests so judge latency cannot distort
-            # per-scenario timing or delay sibling model requests under concurrency.
             if judge_config is not None:
-                # decision_judge_config returns None without a URL, so it is set.
-                # The stored config holds the redacted URL; requests need this one.
-                judge_url = cast(str, decision_judge_base_url)
-                scenario_by_id = {s.id: s for s in report_scenarios}
-                audit_results = [
-                    (result, definition)
-                    for result in summary.scenario_results
-                    if (
-                        definition := selected_audit(
-                            scenario_by_id[result.scenario_id], judge_config["set"]
-                        )
-                    )
-                    is not None
-                ]
-                if audit_results:
-                    judge = build_decision_adapter()  # No benchmark headers or session identity.
-                    audit_checkpoint = (
+                await run_post_run_audits(
+                    summary,
+                    report_scenarios,
+                    judge_config,
+                    judge_url=cast(str, decision_judge_base_url),
+                    decision_judge_api_key=decision_judge_api_key,
+                    on_scenario_audit=on_scenario_audit,
+                    audit_checkpoint=(
                         self._checkpointing_callback(run_id, None) if can_checkpoint else None
-                    )
-                    try:
-                        for index, (result, definition) in enumerate(audit_results):
-                            if result.decision_audit is None:
-                                result.decision_audit = {
-                                    "status": "unavailable",
-                                    **audit_metadata(definition),
-                                    "error_type": "NoEvaluationEvidence",
-                                }
-                            else:
-                                result.decision_audit = refresh_saved_audit(
-                                    result.decision_audit, definition
-                                )
-                            await run_decision_audit(
-                                judge,
-                                result.decision_audit,
-                                config=judge_config,
-                                base_url=judge_url,
-                                api_key=decision_judge_api_key,
-                                on_progress=(
-                                    partial(
-                                        on_scenario_audit,
-                                        scenario_by_id[result.scenario_id],
-                                        result,
-                                    )
-                                    if on_scenario_audit is not None
-                                    else None
-                                ),
-                            )
-                            if audit_checkpoint is not None:
-                                await audit_checkpoint(
-                                    scenario_by_id[result.scenario_id],
-                                    result,
-                                    index,
-                                    len(audit_results),
-                                )
-                    finally:
-                        try:
-                            await judge.aclose()
-                        except Exception as exc:  # noqa: BLE001 — cleanup cannot fail a run
-                            logger.warning("Could not close decision judge: %s", type(exc).__name__)
-
-            # Persist
-            scores = summary.to_dict()
-            if throughput_samples:
-                # Additive: readers of the scored row look up their own keys only.
-                scores["throughput"] = _throughput_scores(
-                    throughput_samples, incomplete=perf_incomplete
-                )
-            run_data = {
-                "run_id": run_id,
-                "status": "completed",
-                "config": run_config,
-                "scores": scores,
-                "metadata": metadata,
-                "safety_gate": {
-                    "passed": not summary.safety_warnings,
-                    "warnings": summary.safety_warnings,
-                },
-            }
-
-            report_writer = None
-            if self.reporter is not None:
-                reporter = self.reporter
-                scenario_metadata = scenario_report_metadata(report_scenarios)
-
-                reviewer_kwargs: dict[str, Any] = (
-                    {"reviewer": stored_reviewer} if stored_reviewer is not None else {}
+                    ),
+                    selected_audit_fn=selected_audit,
+                    build_adapter_fn=build_decision_adapter,
+                    run_audit_fn=run_decision_audit,
                 )
 
-                def write_scenario_report() -> Any:
-                    return reporter.write_scenario_report(
-                        run_id,
-                        model,
-                        summary,
-                        throughput_samples=throughput_samples or [],
-                        context_pressure_config=context_pressure_config,
-                        run_context=run_context,
-                        scenario_metadata=scenario_metadata,
-                        scenario_packs=scenario_packs,
-                        **reviewer_kwargs,
-                    )
-
-                report_writer = write_scenario_report
-
-            # RunRepository opens SQLite with check_same_thread=False and serialises
-            # access via its RLock; asyncio.to_thread also propagates contextvars
-            # (invocation_session) so report writing and SQLite persistence stay off
-            # the event loop without losing session identity.
+            run_data = build_completed_run_data(
+                run_id,
+                run_config,
+                summary,
+                metadata,
+                throughput_samples=throughput_samples,
+                perf_incomplete=perf_incomplete,
+            )
+            report_writer = build_scenario_report_writer(
+                self.reporter,
+                run_id=run_id,
+                model=model,
+                summary=summary,
+                report_scenarios=report_scenarios,
+                throughput_samples=throughput_samples,
+                context_pressure_config=context_pressure_config,
+                run_context=run_context,
+                scenario_packs=scenario_packs,
+                stored_reviewer=stored_reviewer,
+            )
             persist_fn = self.repo.upsert_scenario_run if self.repo is not None else None
-            finalize_task = asyncio.create_task(
-                asyncio.to_thread(
-                    finalize_completed_run,
-                    run_data,
-                    write_report=report_writer,
-                    persist=persist_fn,
-                )
+            _, finalize_cancelled = await _run_shielded_thread(
+                finalize_completed_run,
+                run_data,
+                write_report=report_writer,
+                persist=persist_fn,
             )
-            finalize_cancelled = await _await_shielded_task(finalize_task)
-            finalize_exc = (
-                asyncio.CancelledError() if finalize_task.cancelled() else finalize_task.exception()
-            )
-            if finalize_exc is not None:
-                if finalize_cancelled:
-                    raise asyncio.CancelledError from finalize_exc
-                raise finalize_exc
             finalized_completed = True
             if finalize_cancelled:
                 raise asyncio.CancelledError
         except BaseException:
-            # The run never reached a committed completed state (or was
-            # cancelled after committing, which finalized_completed guards).
             if not finalized_completed and can_checkpoint:
                 self._mark_interrupted(run_id)
             raise
-        # Final scores now hold everything the checkpoints held.
+
         if self.repo is not None:
             try:
                 await asyncio.to_thread(self.repo.clear_checkpoints, run_id)
             except Exception as exc:  # noqa: BLE001 — cleanup must not fail a good run
                 logger.warning("Failed to clear checkpoints for run %s: %s", run_id, exc)
-
         return run_data
 
     # -- Crash-resilience helpers ------------------------------------------
@@ -771,8 +569,6 @@ class BenchmarkService:
         ) -> None:
             if not skip_write:
                 try:
-                    # Offloaded to a worker thread: a synchronous fsync here stalls
-                    # every scenario in flight once --parallel is above 1.
                     await repo.acheckpoint_scenario_result(run_id, result.to_dict())
                 except Exception as exc:  # noqa: BLE001 — a lost checkpoint is not fatal
                     logger.warning("Failed to checkpoint %s: %s", result.scenario_id, exc)
@@ -786,13 +582,49 @@ def _nothing() -> None:
     """The undo of a step that did nothing."""
 
 
+async def _prepare_reviewer(
+    resolved_reviewer: Any,
+    *,
+    resolved: list[ScenarioDefinition],
+    base_url: str,
+    api_key: str | None,
+    wire_format: str | None,
+    extra_headers: Mapping[str, str] | None,
+    concurrency: int,
+    adapter: BackendAdapter,
+) -> tuple[TurnReviewer | None, Callable[[], None]]:
+    if resolved_reviewer is None or not resolved:
+        return None, _nothing
+    unmask_logs = mask_credentials_in_adapter_logs(
+        resolved_reviewer, api_key=api_key, headers=extra_headers
+    )
+    reviewer_adapter = build_adapter(
+        resolved_reviewer.base_url or base_url,
+        wire_format=resolved_reviewer.wire_format,
+        default_headers=resolved_reviewer.extra_headers,
+        session_header=resolved_reviewer.session_header,
+        max_concurrency=concurrency,
+    )
+    turn_reviewer = TurnReviewer(
+        reviewer_adapter,
+        resolved_reviewer,
+        benchmark_wire_format=resolve_wire_format(wire_format, base_url),
+        benchmark_secrets=benchmark_credentials(base_url, api_key=api_key, headers=extra_headers),
+    )
+    try:
+        await check_reviewer(turn_reviewer)
+    except BaseException:
+        await _cleanup_run_adapters(adapter, turn_reviewer, unmask_logs)
+        raise
+    return turn_reviewer, unmask_logs
+
+
 async def _cleanup_run_adapters(
     adapter: BackendAdapter,
     turn_reviewer: TurnReviewer | None,
     unmask_logs: Callable[[], None],
 ) -> None:
     """Close main and reviewer adapters and unmask credential log filters."""
-    # Nested, so a cancellation during one close still runs the rest.
     try:
         await _close_quietly(adapter, "inference adapter")
     finally:
@@ -833,11 +665,6 @@ async def _collect_metadata_safe(
 
 @contextmanager
 def open_benchmark_service(output_dir: str | None = None) -> Iterator[BenchmarkService]:
-    """Yield a persisting service whose SQLite connection closes on exit.
-
-    The CLI runs one benchmark per process and lets exit release the
-    connection. A long-lived caller such as the web server runs many, so it
-    opens the service per run through this instead.
-    """
+    """Yield a persisting service whose SQLite connection closes on exit."""
     with RunRepository() as repo:
         yield BenchmarkService(repo=repo, reporter=MarkdownReporter(root=output_dir))

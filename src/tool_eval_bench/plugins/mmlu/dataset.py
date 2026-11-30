@@ -1,23 +1,21 @@
-"""MMLU dataset loader — download, cache, and parse from HuggingFace API.
-
-Downloads the test split of ``cais/mmlu`` (all config) via the HuggingFace
-Datasets Server REST API (no ``datasets`` library required).  Results
-are cached locally under ``data/mmlu/test.jsonl``.
-
-Also downloads the ``dev`` split (5 examples per subject) for few-shot
-prompting, cached to ``data/mmlu/dev.jsonl``.
-"""
+"""MMLU dataset loader: download, cache, and parse from HuggingFace API."""
 
 from __future__ import annotations
 
-import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from tool_eval_bench.plugins.hf_utils import read_cache_revision, write_cache_manifest
+from tool_eval_bench.plugins.hf_utils import (
+    HFDatasetSpec,
+    download_hf_dataset,
+    load_hf_dataset,
+    load_jsonl_items,
+    read_cache_revision,
+    save_jsonl_items,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -25,8 +23,6 @@ _HF_API_BASE = "https://datasets-server.huggingface.co/rows"
 _DATASET = "cais/mmlu"
 _CONFIG = "all"
 _PAGE_SIZE = 100
-# Commit of the HuggingFace dataset repository that ``datasets`` downloads are
-# pinned to.  The REST fallback cannot be pinned (see ``hf_utils``).
 _REVISION = "c30699e8356da336a370243923dbaf21066bb9fe"
 
 _CACHE_DIR = Path("data") / "mmlu"
@@ -35,9 +31,8 @@ _CACHE_DEV = _CACHE_DIR / "dev.jsonl"
 
 OnDownloadProgress = Callable[[int, int], None]
 
-# 57 MMLU subjects → 4 categories
+# 57 MMLU subjects -> 4 categories
 SUBJECT_CATEGORIES: dict[str, str] = {
-    # STEM
     "abstract_algebra": "STEM",
     "anatomy": "STEM",
     "astronomy": "STEM",
@@ -57,7 +52,6 @@ SUBJECT_CATEGORIES: dict[str, str] = {
     "high_school_physics": "STEM",
     "high_school_statistics": "STEM",
     "machine_learning": "STEM",
-    # Humanities
     "formal_logic": "Humanities",
     "high_school_european_history": "Humanities",
     "high_school_us_history": "Humanities",
@@ -71,7 +65,6 @@ SUBJECT_CATEGORIES: dict[str, str] = {
     "prehistory": "Humanities",
     "professional_law": "Humanities",
     "world_religions": "Humanities",
-    # Social Sciences
     "econometrics": "Social Sciences",
     "high_school_geography": "Social Sciences",
     "high_school_government_and_politics": "Social Sciences",
@@ -84,7 +77,6 @@ SUBJECT_CATEGORIES: dict[str, str] = {
     "security_studies": "Social Sciences",
     "sociology": "Social Sciences",
     "us_foreign_policy": "Social Sciences",
-    # Other
     "business_ethics": "Other",
     "clinical_knowledge": "Other",
     "college_medicine": "Other",
@@ -110,8 +102,8 @@ class MMLUItem:
     index: int
     question: str
     subject: str
-    choices: list[str]  # Always 4 items
-    answer: int  # 0-3 (index into choices)
+    choices: list[str]
+    answer: int
 
     @property
     def answer_letter(self) -> str:
@@ -136,92 +128,73 @@ def _find_cache_file(split: str = "test") -> Path:
     return _CACHE_TEST if split == "test" else _CACHE_DEV
 
 
+def _item_to_row(item: MMLUItem) -> dict[str, Any]:
+    return {
+        "index": item.index,
+        "question": item.question,
+        "subject": item.subject,
+        "choices": item.choices,
+        "answer": item.answer,
+    }
+
+
+def _row_to_item(row: dict[str, Any]) -> MMLUItem:
+    return MMLUItem(
+        index=row["index"],
+        question=row["question"],
+        subject=row["subject"],
+        choices=row["choices"],
+        answer=row["answer"],
+    )
+
+
+def _rows_to_items(rows: list[dict[str, Any]]) -> list[MMLUItem]:
+    """Convert raw row dicts to MMLUItem objects."""
+    return [
+        MMLUItem(
+            index=i,
+            question=row["question"],
+            subject=row["subject"],
+            choices=list(row["choices"]),
+            answer=int(row["answer"]),
+        )
+        for i, row in enumerate(rows)
+    ]
+
+
+_SPEC = HFDatasetSpec(
+    label="MMLU",
+    dataset=_DATASET,
+    config=_CONFIG,
+    revision=_REVISION,
+    default_split="test",
+    item_to_row=_item_to_row,
+    row_to_item=_row_to_item,
+    rows_to_items=_rows_to_items,
+    page_size=_PAGE_SIZE,
+)
+
+
 def _save_to_cache(path: Path, items: list[MMLUItem]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
-        for item in items:
-            row = {
-                "index": item.index,
-                "question": item.question,
-                "subject": item.subject,
-                "choices": item.choices,
-                "answer": item.answer,
-            }
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
-    logger.info("Cached %d MMLU items to %s", len(items), path)
+    save_jsonl_items(path, items, _item_to_row)
 
 
 def _load_from_cache(path: Path) -> list[MMLUItem]:
-    items: list[MMLUItem] = []
-    with path.open(encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            row = json.loads(line)
-            items.append(
-                MMLUItem(
-                    index=row["index"],
-                    question=row["question"],
-                    subject=row["subject"],
-                    choices=row["choices"],
-                    answer=row["answer"],
-                )
-            )
-    return items
-
-
-def _rows_to_items(rows: list[dict]) -> list[MMLUItem]:
-    """Convert raw row dicts to MMLUItem objects."""
-    items: list[MMLUItem] = []
-    for row in rows:
-        items.append(
-            MMLUItem(
-                index=len(items),
-                question=row["question"],
-                subject=row["subject"],
-                choices=list(row["choices"]),
-                answer=int(row["answer"]),
-            )
-        )
-    return items
+    return load_jsonl_items(path, _row_to_item)
 
 
 def _download_dataset(
     split: str = "test",
     on_progress: OnDownloadProgress | None = None,
 ) -> tuple[list[MMLUItem], str]:
-    """Download from HuggingFace — tries ``datasets`` lib first, REST API fallback.
-
-    Returns ``(items, method)`` where method is ``"datasets"`` or ``"rest_api"``.
-    """
-    from tool_eval_bench.plugins.hf_utils import (
-        download_rows_paginated,
-        load_via_datasets_lib,
-    )
-
-    # Fast path: datasets library (no rate limits)
-    rows = load_via_datasets_lib(
-        _DATASET,
-        _CONFIG,
-        split,
-        revision=_REVISION,
+    """Download from HuggingFace via ``datasets`` lib first, REST API fallback."""
+    return download_hf_dataset(
+        _SPEC,
+        split=split,
+        partial_path=_CACHE_DIR / f"{split}.partial.jsonl",
         on_progress=on_progress,
+        rows_converter=_rows_to_items,
     )
-    if rows is not None:
-        return _rows_to_items(rows), "datasets"
-
-    # Fallback: REST API with resume support
-    partial_path = _CACHE_DIR / f"{split}.partial.jsonl"
-    rows = download_rows_paginated(
-        _DATASET,
-        _CONFIG,
-        split,
-        page_size=_PAGE_SIZE,
-        partial_path=partial_path,
-        on_progress=on_progress,
-    )
-    return _rows_to_items(rows), "rest_api"
 
 
 def load_dataset(
@@ -231,30 +204,19 @@ def load_dataset(
     on_progress: OnDownloadProgress | None = None,
 ) -> list[MMLUItem]:
     """Load MMLU items, downloading and caching if needed."""
-    cache_path = _find_cache_file(split)
-
-    if cache_path.exists() and not force_download:
-        logger.info("Loading MMLU %s from cache: %s", split, cache_path)
-        return _load_from_cache(cache_path)
-
-    logger.info("Downloading MMLU %s split from HuggingFace…", split)
-    items, method = _download_dataset(split=split, on_progress=on_progress)
-    logger.info("Downloaded %d items via %s", len(items), method)
-
-    # Save to final cache and clean up any partial file
-    _save_to_cache(cache_path, items)
-    write_cache_manifest(
-        cache_path,
-        dataset=_DATASET,
-        config=_CONFIG,
+    return load_hf_dataset(
+        _SPEC,
+        cache_path=_find_cache_file(split),
+        partial_path=_CACHE_DIR / f"{split}.partial.jsonl",
         split=split,
-        method=method,
-        revision=_REVISION,
+        force_download=force_download,
+        on_progress=on_progress,
+        download_fn=lambda on_progress=None: _download_dataset(
+            split=split, on_progress=on_progress
+        ),
+        load_fn=_load_from_cache,
+        save_fn=_save_to_cache,
     )
-    partial_path = _CACHE_DIR / f"{split}.partial.jsonl"
-    partial_path.unlink(missing_ok=True)
-
-    return items
 
 
 def dataset_revision() -> str:

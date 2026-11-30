@@ -8,7 +8,6 @@ from typing import Any
 
 from rich.console import Console
 from rich.markup import escape
-from rich.panel import Panel
 from rich.table import Table
 
 from tool_eval_bench.cli.headless import report_run_failed
@@ -16,6 +15,8 @@ from tool_eval_bench.cli.plugin_lifecycle import (
     ProgressCallback,
     finalize_plugin_run,
     items_per_minute,
+    print_plugin_banner,
+    print_plugin_outcome,
     run_plugin_session,
 )
 from tool_eval_bench.cli.plugin_progress import (
@@ -105,18 +106,17 @@ def run_decision_benchmark(
         report_run_failed(console, f"\n[bold red]Decision error:[/] {escape(str(exc))}")
         sys.exit(1)
     parallel = args.parallel
-    parallel_label = f" · parallel {parallel}" if parallel > 1 else ""
-
-    console.print()
-    console.print(
-        Panel(
-            f"[bold]{display_name}[/]\n"
-            f"[dim]Typed Decisions {info.split} split · every question of a case in one "
-            f"request · single forward pass{parallel_label}[/]\n"
-            f"[dim]{escape(info.attribution)}[/]",
-            title="[bold]⚖️  Decision Models — /v1/systemone[/]",
-            border_style="bright_cyan",
-        )
+    print_plugin_banner(
+        console,
+        title="⚖️  Decision Models — /v1/systemone",
+        border_style="bright_cyan",
+        display_name=display_name,
+        subtitle=(
+            f"Typed Decisions {info.split} split · every question of a case in one "
+            "request · single forward pass"
+        ),
+        parallel=parallel,
+        extra_line=escape(info.attribution),
     )
 
     plugin = DecisionPlugin()
@@ -197,15 +197,15 @@ def run_decision_benchmark(
         f"ECE {cal['ece']:.3f} · {cal['high_confidence_errors']} confident disagreement(s)"
     )
     errs = details.get("errors", 0)
-    if errs > 0:
-        console.print(f"  [bold yellow]⚠ {errs} decision errors[/] (counted as misses)")
-    console.print(f"  [bold]Rating:[/] {result.rating}")
-    lat = details["latency_ms"]
-    console.print(
-        f"  [dim]p50 {lat['p50']:.1f} ms · p95 {lat['p95']:.1f} ms per request · "
-        f"Duration: {result.duration_seconds:.1f}s · Input tokens: {result.total_tokens:,}[/]"
+    print_plugin_outcome(
+        console,
+        result,
+        error_line=f"{errs} decision errors (counted as misses)" if errs > 0 else None,
+        after_rating=(f"  [dim]{escape(attribution_line(details))}[/]",),
+        usage_label="Input tokens",
     )
-    console.print(f"  [dim]{escape(attribution_line(details))}[/]")
+    lat = details["latency_ms"]
+    console.print(f"  [dim]p50 {lat['p50']:.1f} ms · p95 {lat['p95']:.1f} ms per request[/]")
 
     finalize_plugin_run(
         console,

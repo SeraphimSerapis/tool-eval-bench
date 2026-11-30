@@ -104,11 +104,11 @@ async def test_cross_origin_page_cannot_make_the_server_send_the_env_key(
     monkeypatch.setenv("TOOL_EVAL_API_KEY", "sk-env-sentinel")
     sent: list[dict[str, Any]] = []
 
-    async def _record(url: str, endpoint: str, headers: Any, fmt: str) -> Any:
-        sent.append(dict(headers))
+    async def _record(url: str, api_key: str | None = None, **kwargs: Any) -> Any:
+        sent.append({"url": url, "api_key": api_key, **kwargs})
         return {"data": []}
 
-    monkeypatch.setattr("tool_eval_bench.web.launcher._fetch_models_json", _record)
+    monkeypatch.setattr("tool_eval_bench.web.probe.fetch_models_json", _record)
     app = create_app(token=TEST_TOKEN)
     rebinding = {"Origin": "http://attacker.example:8080", "Host": "attacker.example:8080"}
     transport = httpx.ASGITransport(app=app)
@@ -463,6 +463,46 @@ def test_sanitize_mapping_scrubs_secrets_nested_in_lists() -> None:
     }
 
 
+def test_held_out_detection_skips_malformed_rows_and_unknown_rows_get_neutral_defaults() -> None:
+    from tool_eval_bench.web.sanitize import enrich_scenario_result, stored_held_out_ids
+
+    run = {
+        "scores": {
+            "scenario_results": "not-a-list",
+            "level_results": [
+                {
+                    "scenario_results": [
+                        None,
+                        "TC-03",
+                        {"scenario_id": ""},
+                        {"scenario_id": "TC-01"},
+                        {"scenario_id": "PACK-1"},
+                        {"scenario_id": "TC-02", "held_out": True},
+                    ]
+                }
+            ],
+        },
+        "checkpoints": None,
+    }
+    assert stored_held_out_ids(run) == frozenset({"PACK-1", "TC-02"})
+
+    neutral = {
+        "category": "?",
+        "category_label": "Unknown",
+        "difficulty": None,
+        "safety_critical": False,
+        "held_out": False,
+    }
+    assert enrich_scenario_result({"status": "pass"}, frozenset()) == {
+        "status": "pass",
+        "title": "",
+        **neutral,
+    }
+    # Rows with no scenario ID keep their own fields; defaults never overwrite them.
+    kept = enrich_scenario_result({"scenario_id": "", "title": "kept"}, frozenset())
+    assert kept == {"scenario_id": "", "title": "kept", **neutral}
+
+
 @pytest.mark.asyncio
 async def test_401_responses_surface_relogin_guidance_and_bearer_challenge(
     empty_db: str,
@@ -518,3 +558,126 @@ async def test_401_responses_surface_relogin_guidance_and_bearer_challenge(
         encoding="utf-8",
     )
     assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("env_url", "redact", "expected"),
+    [
+        (
+            "https://user:s3cret@api.example.com:8443/v1?api_key=sk-query&tenant=ai#frag",
+            False,
+            "https://api.example.com:8443/v1",
+        ),
+        ("http://token@[::1]:8000/v1?key=secret", False, "http://[::1]:8000/v1"),
+        ("ftp://user:pw@api.example.com/v1", False, ""),
+        ("http://secret@[::1", False, ""),
+        ("https://user:s3cret@api.example.com:8443/v1?api_key=sk-query", True, ""),
+    ],
+)
+async def test_schema_strips_url_credentials_and_honors_redact_url(
+    empty_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    env_url: str,
+    redact: bool,
+    expected: str,
+) -> None:
+    monkeypatch.setenv("TOOL_EVAL_BASE_URL", env_url)
+    app = create_app(token=TEST_TOKEN, redact_url=redact)
+    async with web_client(app) as client:
+        resp = await client.get("/api/schema")
+    assert resp.status_code == 200
+    assert resp.json()["defaults"]["base_url"] == expected
+    assert "s3cret" not in resp.text
+    assert "sk-query" not in resp.text
+
+
+@pytest.mark.asyncio
+async def test_context_pressure_level_results_redact_held_out_and_strip_traces(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from tool_eval_bench.cli.held_out import HELD_OUT
+
+    db_path = str(tmp_path / "benchmarks.sqlite")
+    with RunRepository(db_path=db_path) as repo:
+        repo.upsert_scenario_run(
+            {
+                "run_id": "cp-held-out-1",
+                "run_type": "context-pressure",
+                "status": "completed",
+                "config": {
+                    "model": "qwen",
+                    "base_url": "http://user:pw@gpu.internal:8000/v1?key=leak",
+                    "scenarios": ["TC-01", "PACK-99"],
+                },
+                "metadata": {"model": "qwen"},
+                "scores": {
+                    "levels": 1,
+                    "breaking_point": None,
+                    "level_results": [
+                        {
+                            "ratio": 0.5,
+                            "fill_tokens": 4000,
+                            "score_pct": 50.0,
+                            "pass_count": 1,
+                            "error": "http://user:pw@gpu.internal:8000 failed",
+                            "results": {"TC-01": "pass", "PACK-99": "fail"},
+                            "scenario_results": [
+                                {
+                                    "scenario_id": "TC-01",
+                                    "status": "pass",
+                                    "points": 2,
+                                    "summary": "Public weather summary",
+                                    "raw_log": "PUBLIC TRACE CONTENT",
+                                },
+                                {
+                                    "scenario_id": "PACK-99",
+                                    "status": "fail",
+                                    "points": 0,
+                                    "summary": "Secret pack summary",
+                                    "safety_violation": "Secret safety rule",
+                                    "raw_log": "SECRET PACK TRACE",
+                                    "tool_calls_made": ["secret_tool(arg=1)"],
+                                    "expected_behavior": "Secret expected behavior",
+                                    "note": "Secret note",
+                                },
+                            ],
+                        }
+                    ],
+                },
+            }
+        )
+    monkeypatch.setattr(
+        "tool_eval_bench.application.run_queries._repository",
+        lambda: RunRepository(db_path=db_path),
+    )
+
+    app = create_app(token=TEST_TOKEN)
+    async with web_client(app) as client:
+        listed = await client.get("/api/runs")
+        assert listed.status_code == 200
+        list_text = json.dumps(listed.json())
+        assert "Secret" not in list_text
+        assert "SECRET PACK TRACE" not in list_text
+        assert "PUBLIC TRACE CONTENT" not in list_text
+        assert "gpu.internal" not in list_text
+        list_levels = listed.json()["runs"][0]["scores"]["level_results"][0]["scenario_results"]
+        assert all("raw_log" not in sr for sr in list_levels)
+        by_id_list = {sr["scenario_id"]: sr for sr in list_levels}
+        assert by_id_list["PACK-99"]["title"] == HELD_OUT
+        assert by_id_list["PACK-99"]["summary"] == HELD_OUT
+        assert by_id_list["PACK-99"]["tool_calls_made"] == []
+
+        detail = await client.get("/api/runs/cp-held-out-1")
+        assert detail.status_code == 200
+        detail_text = json.dumps(detail.json())
+        assert "Secret" not in detail_text
+        assert "SECRET PACK TRACE" not in detail_text
+        assert "gpu.internal" not in detail_text
+        detail_levels = detail.json()["scores"]["level_results"][0]["scenario_results"]
+        by_id_detail = {sr["scenario_id"]: sr for sr in detail_levels}
+        assert by_id_detail["TC-01"]["raw_log"] == "PUBLIC TRACE CONTENT"
+        assert by_id_detail["PACK-99"]["raw_log"] == HELD_OUT
+        assert by_id_detail["PACK-99"]["safety_violation"] == HELD_OUT

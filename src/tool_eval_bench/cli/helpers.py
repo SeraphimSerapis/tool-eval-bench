@@ -9,11 +9,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
+import os
+import re
 import sys
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from dotenv import find_dotenv, load_dotenv
+if TYPE_CHECKING:
+    from rich.console import Console
 
 # Re-exported: the fingerprint now lives in utils, and CLI callers still import
 # it from here.
@@ -23,6 +28,8 @@ from tool_eval_bench.utils.fingerprint import (
 from tool_eval_bench.utils.system_prompt import MAX_SYSTEM_PROMPT_BYTES, normalize_system_prompt
 from tool_eval_bench.utils.urls import redact_url as _redact_url
 from tool_eval_bench.utils.urls import redact_urls as _redact_urls
+
+logger = logging.getLogger(__name__)
 
 
 def read_prompt_option(
@@ -64,9 +71,138 @@ def read_prompt_option(
     return prompt
 
 
+# Escape handling mirrors python-dotenv: double quotes decode the standard
+# backslash escapes and keep any other backslash literally (``"C:\Users"``
+# stays as written); single quotes only unescape ``\'`` and ``\\``.
+_DOTENV_ESCAPE_VALUES = {
+    "\\": "\\",
+    "'": "'",
+    '"': '"',
+    "a": "\a",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+}
+_DOTENV_ESCAPES = {
+    '"': re.compile(r"\\([\\'\"abfnrtv])"),
+    "'": re.compile(r"\\([\\'])"),
+}
+_DOTENV_VARIABLE = re.compile(r"\$\{(?P<name>[^}:]*)(?::-(?P<default>[^}]*))?\}")
+
+
+def _dotenv_closing_quote(text: str, quote: str) -> int:
+    """Return the index of the first unescaped *quote* in *text*, or -1."""
+    idx = 0
+    while idx < len(text):
+        ch = text[idx]
+        if ch == "\\":
+            idx += 2
+            continue
+        if ch == quote:
+            return idx
+        idx += 1
+    return -1
+
+
+def _dotenv_unquoted(raw: str) -> str:
+    val = raw.strip()
+    if val.startswith("#"):
+        # ``KEY= #note`` is an empty value plus a comment; ``KEY=#abc`` is "#abc".
+        return "" if raw[:1].isspace() else val
+    for idx, ch in enumerate(val):
+        if ch == "#" and idx > 0 and val[idx - 1].isspace():
+            return val[:idx].rstrip()
+    return val
+
+
+def _parse_dotenv(text: str) -> dict[str, str]:
+    """Parse ``.env`` text into an ordered mapping where the last assignment wins.
+
+    Unquoted and double-quoted values expand ``${VAR}`` and ``${VAR:-default}``
+    like python-dotenv with ``override=False``: an exported variable wins over an
+    earlier ``.env`` entry, since that is the value the process will actually
+    see; an unset name without a default expands to an empty string. Quoted
+    values may span lines; a quote that never closes skips only its own line.
+    """
+    parsed: dict[str, str] = {}
+
+    def expand(match: re.Match[str]) -> str:
+        name = match.group("name")
+        if name in os.environ:
+            return os.environ[name]
+        if name in parsed:
+            return parsed[name]
+        return match.group("default") or ""
+
+    lines = text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        lineno = idx + 1
+        line = lines[idx].lstrip()
+        idx += 1
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith(("export ", "export\t")):
+            line = line[len("export") :].lstrip()
+        if "=" not in line:
+            continue
+        key, raw = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        value_text = raw.lstrip()
+        quote = value_text[:1]
+        if quote in _DOTENV_ESCAPES:
+            body = value_text[1:]
+            end = _dotenv_closing_quote(body, quote)
+            next_idx = idx
+            while end < 0 and next_idx < len(lines):
+                body += "\n" + lines[next_idx]
+                next_idx += 1
+                end = _dotenv_closing_quote(body, quote)
+            if end < 0:
+                logger.warning(".env line %d: unterminated quote for %s; skipped", lineno, key)
+                continue
+            idx = next_idx
+            value = _DOTENV_ESCAPES[quote].sub(
+                lambda m: _DOTENV_ESCAPE_VALUES[m.group(1)], body[:end]
+            )
+            if quote == "'":
+                parsed[key] = value
+                continue
+        else:
+            value = _dotenv_unquoted(raw)
+        parsed[key] = _DOTENV_VARIABLE.sub(expand, value)
+    return parsed
+
+
 def load_dotenv_file() -> None:
-    """Prefer a cwd/parent .env, then the legacy lookup; keep existing env vars."""
-    load_dotenv(find_dotenv(usecwd=True) or find_dotenv(), override=False)
+    """Prefer a cwd/parent .env, then the module's parents; keep existing env vars."""
+    if os.environ.get("PYTHON_DOTENV_DISABLED", "").casefold() in {"1", "true", "t", "yes", "y"}:
+        return
+    starts: list[Path] = []
+    try:
+        starts.append(Path.cwd())
+    except OSError:
+        pass
+    starts.append(Path(__file__).resolve().parent)
+    env_path = next(
+        (
+            candidate
+            for start in starts
+            for directory in (start, *start.parents)
+            if (candidate := directory / ".env").is_file()
+        ),
+        None,
+    )
+    if env_path is None:
+        return
+    text = env_path.read_text(encoding="utf-8-sig", errors="replace")
+    for key, value in _parse_dotenv(text).items():
+        os.environ.setdefault(key, value)
 
 
 def redact_url(url: str) -> str:
@@ -193,3 +329,64 @@ def adapter_options(args: Any) -> dict[str, Any]:
         "default_headers": getattr(args, "_request_headers", None),
         "session_header": getattr(args, "_session_header", None),
     }
+
+
+def scaled_timeout_for_tokens(base_timeout: float, tokens: int) -> float:
+    """Scale per-request timeout for large prompt fills (60s per 50K tokens above 120s)."""
+    return max(base_timeout, 120.0 + max(0, tokens) / 50_000 * 60.0)
+
+
+def detect_effective_context_size(
+    console: Console,
+    base_url: str,
+    model: str,
+    api_key: str | None,
+    args: Any,
+    *,
+    run_context: Any = None,
+    missing_error: str,
+    report_hybrid: bool = False,
+) -> int | None:
+    """Resolve ``--context-size`` or auto-detect window capped by KV capacity."""
+    import asyncio
+
+    from tool_eval_bench.adapters.measurement import HTTPMeasurementClient
+    from tool_eval_bench.cli.headless import report_run_failed
+    from tool_eval_bench.runner import context_pressure as _cp
+
+    if getattr(args, "context_size", None):
+        return int(args.context_size)
+
+    context_size = asyncio.run(
+        _cp.detect_context_size(
+            base_url,
+            model,
+            api_key,
+            client_factory=HTTPMeasurementClient,
+            reported_context=_cp.reported_context_window(run_context),
+        )
+    )
+    if context_size is None:
+        report_run_failed(console, missing_error)
+        return None
+
+    kv_info = asyncio.run(
+        _cp.detect_kv_capacity(
+            base_url,
+            api_key,
+            metrics_url=getattr(args, "metrics_url", None),
+            client_factory=HTTPMeasurementClient,
+        )
+    )
+    if kv_info is not None and kv_info.is_hybrid:
+        if report_hybrid:
+            console.print(
+                f"  [dim]ℹ Hybrid model detected — trusting max_model_len ({context_size:,} tokens)[/]"
+            )
+    elif kv_info is not None and kv_info.capacity < context_size:
+        console.print(
+            f"  [dim]⚠ KV cache capacity ({kv_info.capacity:,} tokens) < "
+            f"max_model_len ({context_size:,}) — capping[/]"
+        )
+        context_size = kv_info.capacity
+    return context_size

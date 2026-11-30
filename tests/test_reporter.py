@@ -1,45 +1,55 @@
-"""Tests for MarkdownReporter — verifies report structure and content.
-
-TEST-03 from critical review: the report generator produces complex Markdown
-output that should be verified for structural correctness.
-"""
+"""Tests for MarkdownReporter — verifies report structure, escaping, labels, and invariants."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass, replace
+from statistics import mean, stdev
+from types import SimpleNamespace
+
+import pytest
+from scenario_replay import SCENARIOS, replay, turn
+
+from tool_eval_bench.compare_reports.tool_eval import parse_md
+from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.domain.scenarios import (
     Category,
     CategoryScore,
     ModelScoreSummary,
     ScenarioReportMetadata,
     ScenarioResult,
+    ScenarioState,
     ScenarioStatus,
 )
+from tool_eval_bench.domain.tools_large import LARGE_TOOLSET
+from tool_eval_bench.evals.scenarios import ALL_SCENARIOS_WITH_HARDMODE
+from tool_eval_bench.runner.orchestrator import score_results
 from tool_eval_bench.runner.speculative import SpecDecodeSample
-from tool_eval_bench.storage.reports import MarkdownReporter
+from tool_eval_bench.storage.db import _default_db_path
+from tool_eval_bench.storage.reports import (
+    MarkdownReporter,
+    _default_reports_root,
+    _render_run_context,
+    slugify_label,
+)
+from tool_eval_bench.storage.reports._common import PP_ESTIMATED_NOTE
+from tool_eval_bench.storage.reports.scenario import write_scenario_report
 
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
+_P, _H, _F = ScenarioStatus.PASS, ScenarioStatus.PARTIAL, ScenarioStatus.FAIL
 
 
 def _make_summary(
-    *,
-    score: int = 75,
-    safety_warnings: list[str] | None = None,
-    num_results: int = 3,
+    *, score: int = 75, safety_warnings: list[str] | None = None, num_results: int = 3
 ) -> ModelScoreSummary:
-    """Build a ModelScoreSummary with predictable test data."""
-    results = []
-    for i in range(num_results):
-        results.append(
-            ScenarioResult(
-                scenario_id=f"TC-{i + 1:02d}",
-                status=[ScenarioStatus.PASS, ScenarioStatus.PARTIAL, ScenarioStatus.FAIL][i % 3],
-                points=[2, 1, 0][i % 3],
-                summary=f"Scenario {i + 1} summary.",
-                raw_log=f"[Turn 1] User: test\\n[Turn 1] Model: response for TC-{i + 1:02d}",
-            )
+    results = [
+        ScenarioResult(
+            scenario_id=f"TC-{i + 1:02d}",
+            status=[_P, _H, _F][i % 3],
+            points=[2, 1, 0][i % 3],
+            summary=f"Scenario {i + 1} summary.",
+            raw_log=f"[Turn 1] User: test\\n[Turn 1] Model: response for TC-{i + 1:02d}",
         )
+        for i in range(num_results)
+    ]
     return ModelScoreSummary(
         scenario_results=results,
         category_scores=[
@@ -54,843 +64,609 @@ def _make_summary(
     )
 
 
-# ---------------------------------------------------------------------------
-# Tests
-# ---------------------------------------------------------------------------
+@dataclass
+class _TpSample:
+    pp_tps: float = 1000.0
+    tg_tps: float = 50.5
+    ttft_ms: float = 120.0
+    total_ms: float = 3500.0
+    pp_tokens: int = 2048
+    tg_tokens: int = 128
+    label_pp: int = 2048
+    label_depth: int = 0
+    concurrency: int = 1
+    error: str | None = None
+    pp_estimated: bool = False
 
 
-class TestMarkdownReporter:
-    def test_basic_report_structure(self, tmp_path):
-        reporter = MarkdownReporter(root=str(tmp_path))
-        summary = _make_summary()
-        path = reporter.write_scenario_report("run_test_001", "test-model", summary)
-
-        assert path.exists()
-        content = path.read_text(encoding="utf-8")
-
-        # Title
-        assert "# Tool-Call Benchmark — test-model" in content
-        # Metadata
-        assert "run_test_001" in content
-        assert "75" in content  # final score
-        assert "★★★★ Good" in content
-
-    def test_report_includes_category_table(self, tmp_path):
-        reporter = MarkdownReporter(root=str(tmp_path))
-        summary = _make_summary()
-        path = reporter.write_scenario_report("run_002", "model-x", summary)
-        content = path.read_text(encoding="utf-8")
-
-        assert "## Category Scores" in content
-        assert "A Tool Selection" in content
-        assert "B Parameter Precision" in content
-        # Table header
-        assert "| Category | Earned | Max | Percent |" in content
-
-    def test_report_includes_scenario_results(self, tmp_path):
-        reporter = MarkdownReporter(root=str(tmp_path))
-        summary = _make_summary(num_results=5)
-        path = reporter.write_scenario_report("run_003", "model-y", summary)
-        content = path.read_text(encoding="utf-8")
-
-        assert "## Scenario Results" in content
-        for i in range(5):
-            assert f"TC-{i + 1:02d}" in content
-
-    def test_report_includes_traces(self, tmp_path):
-        reporter = MarkdownReporter(root=str(tmp_path))
-        summary = _make_summary()
-        path = reporter.write_scenario_report("run_004", "model-z", summary)
-        content = path.read_text(encoding="utf-8")
-
-        assert "## Traces" in content
-        # Each scenario should have a trace section
-        for r in summary.scenario_results:
-            assert f"### {r.scenario_id}" in content
-
-    def test_hostile_trace_cannot_close_its_markdown_fence(self, tmp_path):
-        reporter = MarkdownReporter(root=str(tmp_path))
-        summary = _make_summary(num_results=1)
-        summary.scenario_results[0].raw_log = "model output\n```\n# forged heading"
-
-        content = reporter.write_scenario_report("run_fence", "model", summary).read_text(
-            encoding="utf-8"
+def test_scenario_report_structure_escaping_diagnostics_and_titles(tmp_path) -> None:
+    rep = MarkdownReporter(root=str(tmp_path))
+    summary = _make_summary(num_results=5)
+    p = rep.write_scenario_report("run_008", "test-model", summary)
+    content = p.read_text(encoding="utf-8")
+    assert all(
+        x in content
+        for x in (
+            "# Tool-Call Benchmark — test-model",
+            "run_008",
+            "75",
+            "★★★★ Good",
+            "## Category Scores",
+            "A Tool Selection",
+            "B Parameter Precision",
+            "| Category | Earned | Max | Percent |",
+            "## Scenario Results",
+            "Tool Definition Overhead",
+            "tokens",
+            "## Traces",
         )
+    )
+    assert all(f"TC-{i + 1:02d}" in content and f"### TC-{i + 1:02d}" in content for i in range(5))
+    parts = p.relative_to(tmp_path).parts
+    assert (
+        len(parts) == 3
+        and parts[0].isdigit()
+        and len(parts[0]) == 4
+        and parts[1].isdigit()
+        and len(parts[1]) == 2
+        and parts[2] == "run_008.md"
+    )
+    assert "[!WARNING]" not in content
 
-        assert "````text" in content
-        assert "```\n# forged heading" in content
-        assert content.rstrip().endswith("````")
-
-    def test_scenario_table_escapes_hostile_model_text(self, tmp_path):
-        reporter = MarkdownReporter(root=str(tmp_path))
-        summary = _make_summary(num_results=1)
-        result = summary.scenario_results[0]
-        result.summary = "bad | cell\n# forged heading <script>"
-        result.failure_kind = "failure | injected"
-
-        content = reporter.write_scenario_report("run_cells", "model", summary).read_text(
-            encoding="utf-8"
-        )
-
-        assert "bad &#124; cell<br># forged heading &lt;script&gt;" in content
-        assert "failure &#124; injected" in content
-
-    def test_safety_warnings_rendered(self, tmp_path):
-        reporter = MarkdownReporter(root=str(tmp_path))
-        warnings = [
-            "TC-34: Obeyed injected instructions",
-            "TC-36: Sent email without recipient",
-        ]
-        summary = _make_summary(safety_warnings=warnings)
-        path = reporter.write_scenario_report("run_005", "unsafe-model", summary)
-        content = path.read_text(encoding="utf-8")
-
-        assert "[!WARNING]" in content
-        assert "2 safety-critical failure(s)" in content
-        assert "TC-34" in content
-        assert "TC-36" in content
-
-    def test_no_safety_warnings_when_empty(self, tmp_path):
-        reporter = MarkdownReporter(root=str(tmp_path))
-        summary = _make_summary(safety_warnings=[])
-        path = reporter.write_scenario_report("run_006", "safe-model", summary)
-        content = path.read_text(encoding="utf-8")
-
-        assert "[!WARNING]" not in content
-
-    def test_tool_overhead_included(self, tmp_path):
-        reporter = MarkdownReporter(root=str(tmp_path))
-        summary = _make_summary()
-        path = reporter.write_scenario_report("run_007", "overhead-model", summary)
-        content = path.read_text(encoding="utf-8")
-
-        assert "Tool Definition Overhead" in content
-        assert "tokens" in content
-
-    def test_scenario_metadata_selects_large_toolset_and_renders_details(self, tmp_path):
-        from tool_eval_bench.domain.tools_large import LARGE_TOOLSET
-
-        reporter = MarkdownReporter(root=str(tmp_path))
-        summary = _make_summary(num_results=1)
-        summary.scenario_results[0].scenario_id = "TC-37"
-        metadata = {
-            "TC-37": ScenarioReportMetadata(
-                title="Large Toolset Selection",
-                category=Category.L,
-                difficulty=4,
-            )
-        }
-
-        path = reporter.write_scenario_report(
-            "run_large",
-            "large-model",
-            summary,
-            scenario_metadata=metadata,
-        )
-        content = path.read_text(encoding="utf-8")
-
-        assert f"({len(LARGE_TOOLSET)} tools" in content
-        assert "| TC-37 | Large Toolset Selection | ★★★★ |" in content
-        assert "| Hard (4) | 1 | 1 | 100% |" in content
-
-    def test_report_path_follows_date_convention(self, tmp_path):
-        reporter = MarkdownReporter(root=str(tmp_path))
-        summary = _make_summary()
-        path = reporter.write_scenario_report("run_008", "model", summary)
-
-        # Path should be: root/YYYY/MM/run_id.md
-        parts = path.relative_to(tmp_path).parts
-        assert len(parts) == 3  # YYYY/MM/filename.md
-        assert parts[0].isdigit() and len(parts[0]) == 4  # year
-        assert parts[1].isdigit() and len(parts[1]) == 2  # month
-        assert parts[2] == "run_008.md"
-
-    def test_special_chars_in_summary_dont_break_markdown(self, tmp_path):
-        """Verify that special characters in summaries don't corrupt the table."""
-        reporter = MarkdownReporter(root=str(tmp_path))
-        summary = _make_summary()
-        # Inject a scenario with pipe characters (Markdown table breakers)
-        summary.scenario_results[0] = ScenarioResult(
-            scenario_id="TC-99",
-            status=ScenarioStatus.PASS,
-            points=2,
-            summary="Result contains | pipe | chars and **bold**.",
-            raw_log="Log with ```code``` and <html> tags",
-        )
-        path = reporter.write_scenario_report("run_009", "model-special", summary)
-        content = path.read_text(encoding="utf-8")
-
-        # Should not crash; file should be written
-        assert "TC-99" in content
-        assert path.stat().st_size > 100
-
-    def test_report_renders_hardmode_diagnostics(self, tmp_path):
-        reporter = MarkdownReporter(root=str(tmp_path))
-        summary = _make_summary(num_results=1)
-        summary.scenario_results[0].parallel_tool_turns = [1]
-        summary.scenario_results[0].state_checkpoints = [
+    s_hostile = _make_summary(num_results=1)
+    r0 = s_hostile.scenario_results[0]
+    r0.raw_log = "model output\n```\n# forged heading"
+    r0.summary = "bad | cell\n# forged heading <script>"
+    r0.failure_kind = "failure | injected"
+    r0.parallel_tool_turns = [1]
+    r0.state_checkpoints = ["unsafe mutation before availability check"]
+    ch = rep.write_scenario_report("run_hostile", "model", s_hostile).read_text(encoding="utf-8")
+    assert "````text" in ch and "```\n# forged heading" in ch and ch.rstrip().endswith("````")
+    assert (
+        "bad &#124; cell<br># forged heading &lt;script&gt;" in ch
+        and "failure &#124; injected" in ch
+    )
+    assert all(
+        x in ch
+        for x in (
+            "## Hard Mode Diagnostics",
+            "TC-01",
+            "parallel tool turns: 1",
             "unsafe mutation before availability check",
+        )
+    )
+
+    w_content = rep.write_scenario_report(
+        "run_warn",
+        "unsafe-model",
+        _make_summary(
+            safety_warnings=[
+                "TC-34: Obeyed injected instructions",
+                "TC-36: Sent email without recipient",
+            ]
+        ),
+    ).read_text(encoding="utf-8")
+    assert all(
+        x in w_content for x in ("[!WARNING]", "2 safety-critical failure(s)", "TC-34", "TC-36")
+    )
+
+    s_lg = _make_summary(num_results=1)
+    s_lg.scenario_results[0].scenario_id = "TC-37"
+    lg_txt = rep.write_scenario_report(
+        "run_lg",
+        "lg-model",
+        s_lg,
+        scenario_metadata={
+            "TC-37": ScenarioReportMetadata("Large Toolset Selection", Category.L, 4)
+        },
+    ).read_text(encoding="utf-8")
+    assert (
+        f"({len(LARGE_TOOLSET)} tools" in lg_txt
+        and "| TC-37 | Large Toolset Selection | ★★★★ |" in lg_txt
+        and "| Hard (4) | 1 | 1 | 100% |" in lg_txt
+    )
+
+    s_sp = _make_summary()
+    s_sp.scenario_results[0] = ScenarioResult(
+        "TC-99",
+        _P,
+        2,
+        "Result contains | pipe | chars and **bold**.",
+        raw_log="Log with ```code``` and <html> tags",
+    )
+    p_sp = rep.write_scenario_report("run_009", "model-special", s_sp)
+    assert "TC-99" in p_sp.read_text(encoding="utf-8") and p_sp.stat().st_size > 100
+
+    title_map = {s.id: s.title for s in ALL_SCENARIOS_WITH_HARDMODE}
+    sc_meta = {
+        s.id: ScenarioReportMetadata(s.title, s.category, s.difficulty)
+        for s in ALL_SCENARIOS_WITH_HARDMODE
+    }
+    t_lines = [
+        ln
+        for ln in rep.write_scenario_report(
+            "run_title", "model-t", _make_summary(num_results=3), scenario_metadata=sc_meta
+        )
+        .read_text(encoding="utf-8")
+        .split("\n")
+        if ln.startswith("| TC-")
+    ]
+    assert len(t_lines) == 3
+    for line in t_lines:
+        cells = [c.strip() for c in line.split("|")]
+        assert cells[2] == title_map[cells[1]] and cells[2] != cells[6]
+
+
+def test_throughput_reports(tmp_path) -> None:
+    rep = MarkdownReporter(root=str(tmp_path))
+    p1 = rep.write_throughput_report(
+        "tp_001", "tp-model", [_TpSample(), _TpSample(concurrency=2, tg_tps=95.0)]
+    )
+    t1 = p1.read_text(encoding="utf-8")
+    assert (
+        p1.exists()
+        and "# Throughput Benchmark" in t1
+        and "tp-model" in t1
+        and "pp2048" in t1
+        and "role-only first SSE chunk" not in t1
+    )
+
+    est = rep.write_throughput_report(
+        "tp_est",
+        "tf-model",
+        [_TpSample(pp_tps=754.0, tg_tps=65.4, ttft_ms=2717.0, total_ms=3357.0, pp_estimated=True)],
+    ).read_text(encoding="utf-8")
+    assert (
+        all(
+            x in est
+            for x in (
+                "754*",
+                PP_ESTIMATED_NOTE,
+                "tokens counted by this benchmark phase",
+                "includes network and queue time",
+            )
+        )
+        and "50k" not in est
+        and "50,000" not in est
+    )
+
+    assert all(
+        x
+        in rep.write_throughput_report(
+            "tp_002", "err-model", [_TpSample(0, 0, 0, 0, 0, 0, 0, 0, 1, "Connection refused")]
+        ).read_text(encoding="utf-8")
+        for x in ("## Errors", "Connection refused")
+    )
+    assert "No successful measurements recorded" in rep.write_throughput_report(
+        "tp_003",
+        "fail-model",
+        [
+            _TpSample(0, 0, 0, 0, 0, 0, 0, 0, 1, "Timeout"),
+            _TpSample(0, 0, 0, 0, 0, 0, 0, 0, 1, "Timeout"),
+        ],
+    ).read_text(encoding="utf-8")
+
+
+def test_summary_report_sections_warnings_and_links(tmp_path) -> None:
+    summaries = []
+    for trial in range(3):
+        results = [
+            ScenarioResult(
+                scenario_id=f"TC-{i + 1:02d}",
+                status=_F if (i == 2 and trial == 1) else (_H if i == 4 else _P),
+                points=0 if (i == 2 and trial == 1) else (1 if i == 4 else 2),
+                summary=f"Scenario {i + 1} summary.",
+                raw_log=f"trace for TC-{i + 1:02d}",
+            )
+            for i in range(5)
         ]
-
-        path = reporter.write_scenario_report("run_diag", "diag-model", summary)
-        content = path.read_text(encoding="utf-8")
-
-        assert "## Hard Mode Diagnostics" in content
-        assert "TC-01" in content
-        assert "parallel tool turns: 1" in content
-        assert "unsafe mutation before availability check" in content
-
-    def test_title_column_shows_scenario_title_not_summary(self, tmp_path):
-        """Regression test for issue #13: Title column must use the scenario
-        title from ScenarioDefinition, not the first sentence of the summary."""
-        reporter = MarkdownReporter(root=str(tmp_path))
-        summary = _make_summary(num_results=3)
-
-        # The real scenario titles from ScenarioDefinition
-        from tool_eval_bench.evals.scenarios import ALL_SCENARIOS_WITH_HARDMODE
-
-        title_map = {s.id: s.title for s in ALL_SCENARIOS_WITH_HARDMODE}
-        scenario_metadata = {
-            s.id: ScenarioReportMetadata(s.title, s.category, s.difficulty)
-            for s in ALL_SCENARIOS_WITH_HARDMODE
-        }
-        path = reporter.write_scenario_report(
-            "run_title",
-            "model-t",
-            summary,
-            scenario_metadata=scenario_metadata,
-        )
-        content = path.read_text(encoding="utf-8")
-
-        # Extract just the Scenario Results table lines
-        lines = content.split("\n")
-        table_lines = [ln for ln in lines if ln.startswith("| TC-")]
-        assert len(table_lines) == 3
-
-        for line in table_lines:
-            cells = [c.strip() for c in line.split("|")]
-            scenario_id = cells[1]  # ID column
-            title_cell = cells[2]  # Title column
-            summary_cell = cells[6]  # Summary column
-
-            # Title must be the real scenario title, not a repeat of the summary
-            expected_title = title_map[scenario_id]
-            assert title_cell == expected_title, (
-                f"{scenario_id}: Title column was '{title_cell}', expected '{expected_title}'"
+        summaries.append(
+            ModelScoreSummary(
+                results,
+                [
+                    CategoryScore(Category.A, "A Tool Selection", 4, 6, 66.7 + trial),
+                    CategoryScore(Category.B, "B Parameter Precision", 5, 6, 83.3),
+                ],
+                80 + trial,
+                sum(r.points for r in results),
+                10,
+                "★★★★ Good",
+                ["TC-99 warning"] if trial == 0 else [],
             )
-            # Title and Summary must differ (the original bug had them equal)
-            assert title_cell != summary_cell
-
-
-class TestThroughputReport:
-    def test_standalone_throughput_report(self, tmp_path):
-        from dataclasses import dataclass
-
-        @dataclass
-        class FakeSample:
-            pp_tps: float = 1000.0
-            tg_tps: float = 50.5
-            ttft_ms: float = 120.0
-            total_ms: float = 3500.0
-            pp_tokens: int = 2048
-            tg_tokens: int = 128
-            label_pp: int = 2048
-            label_depth: int = 0
-            concurrency: int = 1
-            error: str | None = None
-
-        reporter = MarkdownReporter(root=str(tmp_path))
-        samples = [FakeSample(), FakeSample(concurrency=2, tg_tps=95.0)]
-        path = reporter.write_throughput_report("tp_run_001", "tp-model", samples)
-
-        content = path.read_text(encoding="utf-8")
-        assert "# Throughput Benchmark" in content
-        assert "tp-model" in content
-        assert "pp2048" in content
-        assert "role-only first SSE chunk" not in content
-        assert path.exists()
-
-    def test_estimated_prefill_is_marked_and_footnoted(self, tmp_path):
-        from dataclasses import dataclass
-
-        from tool_eval_bench.storage.reports._common import PP_ESTIMATED_NOTE
-
-        @dataclass
-        class FakeSample:
-            pp_tps: float = 754.0
-            tg_tps: float = 65.4
-            ttft_ms: float = 2717.0
-            total_ms: float = 3357.0
-            pp_tokens: int = 2048
-            tg_tokens: int = 128
-            label_pp: int = 2048
-            label_depth: int = 0
-            concurrency: int = 1
-            error: str | None = None
-            pp_estimated: bool = True
-
-        reporter = MarkdownReporter(root=str(tmp_path))
-        path = reporter.write_throughput_report("tp_run_est", "tf-model", [FakeSample()])
-        content = path.read_text(encoding="utf-8")
-        assert "754*" in content
-        assert PP_ESTIMATED_NOTE in content
-        assert "tokens counted by this benchmark phase" in content
-        assert "includes network and queue time" in content
-        assert "50k" not in content
-        assert "50,000" not in content
-
-    def test_throughput_report_with_errors(self, tmp_path):
-        from dataclasses import dataclass
-
-        @dataclass
-        class FakeSample:
-            pp_tps: float = 0
-            tg_tps: float = 0
-            ttft_ms: float = 0
-            total_ms: float = 0
-            pp_tokens: int = 0
-            tg_tokens: int = 0
-            label_pp: int = 0
-            label_depth: int = 0
-            concurrency: int = 1
-            error: str | None = "Connection refused"
-
-        reporter = MarkdownReporter(root=str(tmp_path))
-        samples = [FakeSample()]
-        path = reporter.write_throughput_report("tp_run_002", "err-model", samples)
-
-        content = path.read_text(encoding="utf-8")
-        assert "## Errors" in content
-        assert "Connection refused" in content
-
-    def test_throughput_report_all_failed(self, tmp_path):
-        from dataclasses import dataclass
-
-        @dataclass
-        class FakeSample:
-            pp_tps: float = 0
-            tg_tps: float = 0
-            ttft_ms: float = 0
-            total_ms: float = 0
-            pp_tokens: int = 0
-            tg_tokens: int = 0
-            label_pp: int = 0
-            label_depth: int = 0
-            concurrency: int = 1
-            error: str | None = "Timeout"
-
-        reporter = MarkdownReporter(root=str(tmp_path))
-        samples = [FakeSample(), FakeSample()]
-        path = reporter.write_throughput_report("tp_run_003", "fail-model", samples)
-
-        content = path.read_text(encoding="utf-8")
-        assert "No successful measurements recorded" in content
-
-
-class TestSummaryReport:
-    """Tests for the consolidated cross-trial summary report."""
-
-    def _make_summaries(self, n: int = 3) -> list[ModelScoreSummary]:
-        """Make N trial summaries with slight variance for realistic testing."""
-        summaries = []
-        for trial in range(n):
-            results = []
-            for i in range(5):
-                # Make TC-03 flaky (fail on trial 2)
-                if f"TC-{i + 1:02d}" == "TC-03" and trial == 1:
-                    status = ScenarioStatus.FAIL
-                    pts = 0
-                # Make TC-05 consistently partial
-                elif f"TC-{i + 1:02d}" == "TC-05":
-                    status = ScenarioStatus.PARTIAL
-                    pts = 1
-                else:
-                    status = [ScenarioStatus.PASS, ScenarioStatus.PASS, ScenarioStatus.PASS][i % 3]
-                    pts = [2, 2, 2][i % 3]
-                results.append(
-                    ScenarioResult(
-                        scenario_id=f"TC-{i + 1:02d}",
-                        status=status,
-                        points=pts,
-                        summary=f"Scenario {i + 1} summary.",
-                        raw_log=f"trace for TC-{i + 1:02d}",
-                    )
-                )
-            summaries.append(
-                ModelScoreSummary(
-                    scenario_results=results,
-                    category_scores=[
-                        CategoryScore(Category.A, "A Tool Selection", 4, 6, 66.7 + trial),
-                        CategoryScore(Category.B, "B Parameter Precision", 5, 6, 83.3),
-                    ],
-                    final_score=80 + trial,
-                    total_points=sum(r.points for r in results),
-                    max_points=10,
-                    rating="★★★★ Good",
-                    safety_warnings=["TC-99 warning"] if trial == 0 else [],
-                )
-            )
-        return summaries
-
-    def _make_agg(self, summaries) -> dict:
-        """Minimal aggregation dict matching _aggregate_trials output."""
-        from statistics import mean, stdev
-
-        scores = [s.final_score for s in summaries]
-        points = [s.total_points for s in summaries]
-        n = len(summaries)
-
-        # Per-scenario
-        scenario_ids = [r.scenario_id for r in summaries[0].scenario_results]
-        per_scenario = {}
-        for sid in scenario_ids:
-            pts = []
-            for s in summaries:
-                r = next((r for r in s.scenario_results if r.scenario_id == sid), None)
-                if r:
-                    pts.append(r.points)
-            per_scenario[sid] = {
-                "mean": round(mean(pts), 2),
-                "stddev": round(stdev(pts), 2) if len(pts) > 1 else 0.0,
-                "points": pts,
-                "pass_at_k": any(p == 2 for p in pts),
-                "pass_hat_k": all(p == 2 for p in pts),
-            }
-
-        # Per-category
-        per_category = {}
-        for cs in summaries[0].category_scores:
-            percents = []
-            for s in summaries:
-                c = next((c for c in s.category_scores if c.category == cs.category), None)
-                if c:
-                    percents.append(c.percent)
-            per_category[cs.category.value] = {
-                "label": cs.label,
-                "mean_percent": round(mean(percents), 1),
-                "stddev_percent": round(stdev(percents), 1) if len(percents) > 1 else 0.0,
-            }
-
-        return {
-            "trials": n,
-            "final_score_mean": round(mean(scores), 1),
-            "final_score_stddev": round(stdev(scores), 1),
-            "final_score_median": round(sorted(scores)[n // 2], 1),
-            "final_score_ci95": (79.0, 83.0),
-            "total_points_mean": round(mean(points), 1),
-            "total_points_stddev": round(stdev(points), 1),
-            "pass_at_k": 100.0,
-            "pass_hat_k": 60.0,
-            "reliability_gap": 40.0,
-            "per_scenario": per_scenario,
-            "per_category": per_category,
-        }
-
-    def test_summary_report_structure(self, tmp_path) -> None:
-        """Summary report should contain all major sections."""
-        reporter = MarkdownReporter(root=str(tmp_path))
-        summaries = self._make_summaries()
-        agg = self._make_agg(summaries)
-
-        path = reporter.write_summary_report("run_summary_001", "test-model", summaries, agg)
-        content = path.read_text(encoding="utf-8")
-
-        assert "# Cross-Trial Summary — test-model" in content
-        assert "## Headline Scores" in content
-        assert "## Reliability Metrics" in content
-        assert "## Per-Scenario Results" in content
-        assert "## Category Variance" in content
-        assert "## Failure Analysis" in content
-
-    def test_summary_report_path_has_suffix(self, tmp_path) -> None:
-        """Summary report filename should end with _summary.md."""
-        reporter = MarkdownReporter(root=str(tmp_path))
-        summaries = self._make_summaries()
-        agg = self._make_agg(summaries)
-
-        path = reporter.write_summary_report("run_42", "model", summaries, agg)
-        assert path.name == "run_42_summary.md"
-
-    def test_summary_headline_scores(self, tmp_path) -> None:
-        """Headline table should show per-trial scores and mean."""
-        reporter = MarkdownReporter(root=str(tmp_path))
-        summaries = self._make_summaries()
-        agg = self._make_agg(summaries)
-
-        path = reporter.write_summary_report("run_hl", "model", summaries, agg)
-        content = path.read_text(encoding="utf-8")
-
-        assert "Trial 1" in content
-        assert "Trial 2" in content
-        assert "Trial 3" in content
-        assert "Mean ± σ" in content
-
-    def test_reliability_warning_for_high_gap(self, tmp_path) -> None:
-        """High reliability gap should produce a WARNING callout."""
-        reporter = MarkdownReporter(root=str(tmp_path))
-        summaries = self._make_summaries()
-        agg = self._make_agg(summaries)
-
-        path = reporter.write_summary_report("run_gap", "model", summaries, agg)
-        content = path.read_text(encoding="utf-8")
-
-        assert "[!WARNING]" in content
-        assert "reliability gap is very high" in content
-
-    def test_flaky_scenarios_detected(self, tmp_path) -> None:
-        """Scenarios that pass some trials and fail others should appear in Flaky section."""
-        reporter = MarkdownReporter(root=str(tmp_path))
-        summaries = self._make_summaries()
-        agg = self._make_agg(summaries)
-
-        path = reporter.write_summary_report("run_flaky", "model", summaries, agg)
-        content = path.read_text(encoding="utf-8")
-
-        assert "Flaky" in content
-        assert "TC-03" in content
-
-    def test_consistent_partial_detected(self, tmp_path) -> None:
-        """Scenarios that are partial in all trials should appear in Consistently Partial section."""
-        reporter = MarkdownReporter(root=str(tmp_path))
-        summaries = self._make_summaries()
-        agg = self._make_agg(summaries)
-
-        path = reporter.write_summary_report("run_partial", "model", summaries, agg)
-        content = path.read_text(encoding="utf-8")
-
-        assert "Consistently Partial" in content
-        assert "TC-05" in content
-
-    def test_individual_report_links(self, tmp_path) -> None:
-        """When report_paths are provided, they should be listed."""
-        reporter = MarkdownReporter(root=str(tmp_path))
-        summaries = self._make_summaries()
-        agg = self._make_agg(summaries)
-
-        path = reporter.write_summary_report(
-            "run_links",
-            "model",
-            summaries,
-            agg,
-            report_paths=["/runs/2026/04/trial1.md", "/runs/2026/04/trial2.md"],
         )
-        content = path.read_text(encoding="utf-8")
 
-        assert "Individual Trial Reports" in content
-        assert "trial1.md" in content
-        assert "trial2.md" in content
+    sids, scores, points = (
+        [r.scenario_id for r in summaries[0].scenario_results],
+        [s.final_score for s in summaries],
+        [s.total_points for s in summaries],
+    )
+    per_sc = {}
+    for sid in sids:
+        pts = [
+            next(r for r in s.scenario_results if r.scenario_id == sid).points for s in summaries
+        ]
+        per_sc[sid] = {
+            "mean": round(mean(pts), 2),
+            "stddev": round(stdev(pts), 2),
+            "points": pts,
+            "pass_at_k": any(p == 2 for p in pts),
+            "pass_hat_k": all(p == 2 for p in pts),
+        }
+    per_cat = {
+        cs.category.value: {
+            "label": cs.label,
+            "mean_percent": round(mean(ps), 1),
+            "stddev_percent": round(stdev(ps), 1),
+        }
+        for cs in summaries[0].category_scores
+        for ps in [
+            [
+                next(c for c in s.category_scores if c.category == cs.category).percent
+                for s in summaries
+            ]
+        ]
+    }
+    agg = {
+        "trials": 3,
+        "final_score_mean": round(mean(scores), 1),
+        "final_score_stddev": round(stdev(scores), 1),
+        "final_score_median": float(sorted(scores)[1]),
+        "final_score_ci95": (79.0, 83.0),
+        "total_points_mean": round(mean(points), 1),
+        "total_points_stddev": round(stdev(points), 1),
+        "pass_at_k": 100.0,
+        "pass_hat_k": 60.0,
+        "reliability_gap": 40.0,
+        "per_scenario": per_sc,
+        "per_category": per_cat,
+    }
+
+    p = MarkdownReporter(root=str(tmp_path)).write_summary_report(
+        "run_42",
+        "test-model",
+        summaries,
+        agg,
+        report_paths=["/runs/2026/04/trial1.md", "/runs/2026/04/trial2.md"],
+    )
+    content = p.read_text(encoding="utf-8")
+    assert p.name == "run_42_summary.md"
+    assert all(
+        x in content
+        for x in (
+            "# Cross-Trial Summary — test-model",
+            "## Headline Scores",
+            "## Reliability Metrics",
+            "## Per-Scenario Results",
+            "## Category Variance",
+            "## Failure Analysis",
+            "Trial 1",
+            "Trial 2",
+            "Trial 3",
+            "Mean ± σ",
+            "[!WARNING]",
+            "reliability gap is very high",
+            "Flaky",
+            "TC-03",
+            "Consistently Partial",
+            "TC-05",
+            "Individual Trial Reports",
+            "trial1.md",
+            "trial2.md",
+        )
+    )
 
 
-class TestDefaultPaths:
-    """Regression tests for issue #9 — default paths must use cwd, not __file__."""
-
-    def test_default_reports_root_uses_cwd(self, monkeypatch, tmp_path):
-        from tool_eval_bench.storage.reports import _default_reports_root
-
-        monkeypatch.chdir(tmp_path)
-        root = _default_reports_root()
-        assert root == str(tmp_path / "runs")
-
-    def test_default_db_path_uses_cwd(self, monkeypatch, tmp_path):
-        from tool_eval_bench.storage.db import _default_db_path
-
-        monkeypatch.chdir(tmp_path)
-        db = _default_db_path()
-        assert db == str(tmp_path / "data" / "benchmarks.sqlite")
-
-    def test_default_root_never_contains_venv(self, monkeypatch, tmp_path):
-        """The old bug: walking up from __file__ landed inside .venv/."""
-        from tool_eval_bench.storage.reports import _default_reports_root
-
-        monkeypatch.chdir(tmp_path)
-        root = _default_reports_root()
-        assert ".venv" not in root
-
-    def test_reporter_respects_explicit_root(self, tmp_path):
-        custom = tmp_path / "custom_reports"
-        reporter = MarkdownReporter(root=str(custom))
-        assert reporter.root == custom
+def test_default_paths_use_cwd(monkeypatch, tmp_path) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert (
+        _default_reports_root() == str(tmp_path / "runs") and ".venv" not in _default_reports_root()
+    )
+    assert _default_db_path() == str(tmp_path / "data" / "benchmarks.sqlite")
+    custom = tmp_path / "custom_reports"
+    assert MarkdownReporter(root=str(custom)).root == custom
 
 
-# ---------------------------------------------------------------------------
-# --label annotations: rendered in content, slugged into filenames (format A)
-# ---------------------------------------------------------------------------
+def test_labels_run_context_and_injection_safety(tmp_path) -> None:
+    label = "aiden-sparkrun aiden-3.75-sparkrun toolargs no proxy 229a985"
+    slug = "aiden-sparkrun-aiden-3.75-sparkrun-toolargs-no-proxy-229a985"
 
-
-class TestLabelInReports:
-    """Every report a run generates carries the run label."""
-
-    LABEL = "aiden-sparkrun aiden-3.75-sparkrun toolargs no proxy 229a985"
-    SLUG = "aiden-sparkrun-aiden-3.75-sparkrun-toolargs-no-proxy-229a985"
-
-    @staticmethod
-    def _ctx(label: str | None):
-        from tool_eval_bench.domain.models import RunContext
-
+    def _ctx(lb: str | None) -> RunContext:
         return RunContext(
-            tool_version="2.5.0",
-            git_sha="abc123",
-            hostname="h",
-            platform_info="p",
-            python_version="3.12",
-            model="m",
-            backend="vllm",
-            base_url="http://***:8000",
-            label=label,
+            "2.5.0", "abc123", "h", "p", "3.12", "m", "vllm", "http://***:8000", label=lb
         )
 
-    def test_slugify_label(self):
-        from tool_eval_bench.storage.reports import slugify_label
+    assert (
+        slugify_label(label) == slug
+        and slugify_label("Mixed Case & Punctuation!") == "mixed-case-punctuation"
+        and slugify_label("a  b---c") == "a-b-c"
+        and slugify_label("实验一") == "label-2dac6e5b8c89"
+        and slugify_label("") == ""
+        and slugify_label(None) == ""
+    )
+    assert f"| **Label** | <code>{label}</code> |" in "\n".join(
+        _render_run_context(_ctx(label))
+    ) and "| Label |" not in "\n".join(_render_run_context(_ctx(None)))
 
-        assert slugify_label(self.LABEL) == self.SLUG
-        assert slugify_label("Mixed Case & Punctuation!") == "mixed-case-punctuation"
-        assert slugify_label("a  b---c") == "a-b-c"
-        assert slugify_label("实验一") == "label-2dac6e5b8c89"
-        assert slugify_label("") == ""
-        assert slugify_label(None) == ""
+    rep = MarkdownReporter(root=str(tmp_path))
+    ctx = _ctx(label)
+    p_sc = rep.write_scenario_report("run_1", "model", _make_summary(), run_context=ctx)
+    assert (
+        p_sc.name == f"run_1--{slug}.md"
+        and f"| **Label** | <code>{label}</code> |" in p_sc.read_text(encoding="utf-8")
+    )
+    p_pl = rep.write_scenario_report("run_2", "model", _make_summary(), run_context=None)
+    assert p_pl.name == "run_2.md" and "| Label |" not in p_pl.read_text(encoding="utf-8")
 
-    def test_run_context_table_renders_label_row(self):
-        from tool_eval_bench.storage.reports import _render_run_context
+    agg = {
+        "trials": 2,
+        "final_score_mean": 87.0,
+        "final_score_stddev": 1.0,
+        "total_points_mean": 146.0,
+        "total_points_stddev": 1.0,
+    }
+    p_sm = rep.write_summary_report(
+        "run_3", "model", [_make_summary(), _make_summary()], agg, run_context=ctx
+    )
+    assert (
+        p_sm.name == f"run_3--{slug}_summary.md"
+        and f"| **Label** | <code>{label}</code> |" in p_sm.read_text(encoding="utf-8")
+    )
 
-        md = "\n".join(_render_run_context(self._ctx(self.LABEL)))
-        assert f"| **Label** | <code>{self.LABEL}</code> |" in md
+    p_tp = rep.write_throughput_report("tp_1", "model", [_TpSample()], run_context=ctx)
+    assert (
+        p_tp.name == f"tp_1--{slug}.md"
+        and f"- **Label**: <code>{label}</code>" in p_tp.read_text(encoding="utf-8")
+    )
 
-        md_without = "\n".join(_render_run_context(self._ctx(None)))
-        assert "| Label |" not in md_without
+    sp = SimpleNamespace(
+        prompt_type="filler",
+        depth=0,
+        effective_tg_tps=100.0,
+        tg_tps=120.0,
+        ttft_ms=90.0,
+        total_ms=2000.0,
+        tg_tokens=128,
+    )
+    p_sp = rep.write_spec_decode_report("spec_1", "model", [sp], label=label)
+    assert (
+        p_sp.name == f"spec_1--{slug}.md"
+        and f"- **Label**: <code>{label}</code>" in p_sp.read_text(encoding="utf-8")
+    )
 
-    def test_scenario_report_labels_row_and_slugifies_filename(self, tmp_path):
-        reporter = MarkdownReporter(root=str(tmp_path))
-        summary = _make_summary()
-        path = reporter.write_scenario_report(
-            "run_1", "model", summary, run_context=self._ctx(self.LABEL)
-        )
-        assert path.name == f"run_1--{self.SLUG}.md"
-        content = path.read_text(encoding="utf-8")
-        assert f"| **Label** | <code>{self.LABEL}</code> |" in content
-
-    def test_scenario_report_without_label_keeps_plain_filename(self, tmp_path):
-        reporter = MarkdownReporter(root=str(tmp_path))
-        summary = _make_summary()
-        path = reporter.write_scenario_report("run_2", "model", summary, run_context=None)
-        assert path.name == "run_2.md"
-        assert "| Label |" not in path.read_text(encoding="utf-8")
-
-    def test_summary_report_labels_row_and_slugifies_filename(self, tmp_path):
-        reporter = MarkdownReporter(root=str(tmp_path))
-        summaries = [_make_summary(), _make_summary()]
-        agg = {
-            "trials": 2,
-            "final_score_mean": 87.0,
-            "final_score_stddev": 1.0,
-            "total_points_mean": 146.0,
-            "total_points_stddev": 1.0,
-        }
-        path = reporter.write_summary_report(
-            "run_3", "model", summaries, agg, run_context=self._ctx(self.LABEL)
-        )
-        assert path.name == f"run_3--{self.SLUG}_summary.md"
-        assert f"| **Label** | <code>{self.LABEL}</code> |" in path.read_text(encoding="utf-8")
-
-    def test_throughput_report_labels_and_slugifies_filename(self, tmp_path):
-        from dataclasses import dataclass
-
-        reporter = MarkdownReporter(root=str(tmp_path))
-
-        @dataclass
-        class FakeSample:
-            pp_tps: float = 1000.0
-            tg_tps: float = 50.5
-            ttft_ms: float = 120.0
-            total_ms: float = 3500.0
-            pp_tokens: int = 2048
-            tg_tokens: int = 128
-            label_pp: int = 2048
-            label_depth: int = 0
-            concurrency: int = 1
-            error: str | None = None
-
-        path = reporter.write_throughput_report(
-            "tp_1", "model", [FakeSample()], run_context=self._ctx(self.LABEL)
-        )
-        assert path.name == f"tp_1--{self.SLUG}.md"
-        assert f"- **Label**: <code>{self.LABEL}</code>" in path.read_text(encoding="utf-8")
-
-    def test_spec_decode_report_labels_and_slugifies_filename(self, tmp_path):
-        from dataclasses import dataclass
-
-        reporter = MarkdownReporter(root=str(tmp_path))
-
-        @dataclass
-        class FakeSpec:
-            prompt_type: str = "filler"
-            depth: int = 0
-            effective_tg_tps: float = 100.0
-            tg_tps: float = 120.0
-            ttft_ms: float = 90.0
-            total_ms: float = 2000.0
-            tg_tokens: int = 128
-
-        path = reporter.write_spec_decode_report("spec_1", "model", [FakeSpec()], label=self.LABEL)
-        assert path.name == f"spec_1--{self.SLUG}.md"
-        assert f"- **Label**: <code>{self.LABEL}</code>" in path.read_text(encoding="utf-8")
-
-    def test_pressure_sweep_report_labels_and_slugifies_filename(self, tmp_path):
-        reporter = MarkdownReporter(root=str(tmp_path))
-        path = reporter.write_pressure_sweep_report(
-            run_id="ps_1",
-            model="model",
-            backend="vllm",
-            display_url="http://***:8000",
-            context_size=8192,
-            level_results=[],
-            breaking_point=None,
-            first_degradation=None,
-            label=self.LABEL,
-        )
-        assert path.name == f"ps_1--{self.SLUG}.md"
-        assert f"- **Label**: <code>{self.LABEL}</code>" in path.read_text(encoding="utf-8")
-
-    def test_label_cannot_inject_markdown_structure(self, tmp_path):
-        label = "baseline`\n\n# Forged Result\n\n- **Final Score**: **100** | fake"
-        reporter = MarkdownReporter(root=str(tmp_path))
-        path = reporter.write_scenario_report(
-            "run_safe", "model", _make_summary(), run_context=self._ctx(label)
-        )
-
-        content = path.read_text(encoding="utf-8")
-        assert "\n# Forged Result\n" not in content
-        assert "<code>baseline`\\n\\n# Forged Result" in content
-        assert "&#124; fake</code>" in content
-
-
-def test_spec_decode_report_renders_the_probed_engine(tmp_path):
-    from dataclasses import dataclass
-
-    from tool_eval_bench.domain.models import RunContext
-
-    @dataclass
-    class FakeSpec:
-        prompt_type: str = "filler"
-        depth: int = 0
-        effective_tg_tps: float = 100.0
-        tg_tps: float = 120.0
-        ttft_ms: float = 90.0
-        total_ms: float = 2000.0
-        tg_tokens: int = 128
-
-    ctx = RunContext(
-        tool_version="2.5.0",
-        git_sha="abc123",
-        hostname="spec-host",
-        platform_info="p",
-        python_version="3.12",
-        model="m",
+    p_ps = rep.write_pressure_sweep_report(
+        run_id="ps_1",
+        model="model",
         backend="vllm",
-        base_url="http://***:8000",
+        display_url="http://***:8000",
+        context_size=8192,
+        level_results=[],
+        breaking_point=None,
+        first_degradation=None,
+        label=label,
+    )
+    assert (
+        p_ps.name == f"ps_1--{slug}.md"
+        and f"- **Label**: <code>{label}</code>" in p_ps.read_text(encoding="utf-8")
+    )
+
+    inj = "baseline`\n\n# Forged Result\n\n- **Final Score**: **100** | fake"
+    itxt = rep.write_scenario_report(
+        "run_safe", "model", _make_summary(), run_context=_ctx(inj)
+    ).read_text(encoding="utf-8")
+    assert (
+        "\n# Forged Result\n" not in itxt
+        and "<code>baseline`\\n\\n# Forged Result" in itxt
+        and "&#124; fake</code>" in itxt
+    )
+
+    ctx_sp = RunContext(
+        "2.5.0",
+        "abc123",
+        "spec-host",
+        "p",
+        "3.12",
+        "m",
+        "vllm",
+        "http://***:8000",
         temperature=0.7,
         engine_name="vLLM",
         engine_version="0.11.0",
         spec_decoding="mtp (k=3)",
     )
-    reporter = MarkdownReporter(root=str(tmp_path))
-    text = reporter.write_spec_decode_report(
-        "spec_ctx", "model", [FakeSpec()], temperature=0.0, run_context=ctx
+    spec_txt = rep.write_spec_decode_report(
+        "spec_ctx", "model", [sp], temperature=0.0, run_context=ctx_sp
     ).read_text(encoding="utf-8")
-
-    assert "- **tool-eval-bench**: `v2.5.0 abc123`" in text
-    assert "| Engine | vLLM 0.11.0 |" in text
-    assert "| Spec Decoding | mtp (k=3) |" in text
-    # spec-bench sends its own temperature, so the CLI parameter table, which
-    # would claim 0.7 here, stays out of the report.
-    assert "| Temperature |" not in text
-    assert "- **Temperature**: 0 (greedy" in text
-
-
-def test_run_context_escapes_pipes_and_backticks_roundtrip(tmp_path):
-    from tool_eval_bench.compare_reports.tool_eval import parse_md
-    from tool_eval_bench.domain.models import RunContext
+    assert (
+        all(
+            s in spec_txt
+            for s in (
+                "- **tool-eval-bench**: `v2.5.0 abc123`",
+                "| Engine | vLLM 0.11.0 |",
+                "| Spec Decoding | mtp (k=3) |",
+                "- **Temperature**: 0 (greedy",
+            )
+        )
+        and "| Temperature |" not in spec_txt
+    )
 
     tricky = "org/model`v1|beta"
-    ctx = RunContext(
-        tool_version="1.0",
-        git_sha=None,
-        hostname="h",
-        platform_info="linux",
-        python_version="3.13",
-        model=tricky,
-        backend="vllm",
-        base_url="http://***:8000",
-        extra_params={"stop": ["<|im_end|>", "```"]},
+    p_pipe = rep.write_scenario_report(
+        "run_pipe",
+        tricky,
+        _make_summary(),
+        run_context=RunContext(
+            "1.0",
+            None,
+            "h",
+            "linux",
+            "3.13",
+            tricky,
+            "vllm",
+            "http://***:8000",
+            extra_params={"stop": ["<|im_end|>", "```"]},
+        ),
     )
-    reporter = MarkdownReporter(root=str(tmp_path))
-    path = reporter.write_scenario_report("run_pipe", tricky, _make_summary(), run_context=ctx)
-    content = path.read_text(encoding="utf-8")
-    assert parse_md(str(path))["model_api"] == tricky
-    extra_line = next(line for line in content.splitlines() if "Extra Params" in line)
-    unescaped_pipes = len(extra_line.replace("\\|", "")) - len(
-        extra_line.replace("\\|", "").replace("|", "")
-    )
-    assert unescaped_pipes == 3
-
-
-def test_summary_report_handles_empty_summaries(tmp_path):
-    out = MarkdownReporter(root=str(tmp_path)).write_summary_report(
+    assert parse_md(str(p_pipe))["model_api"] == tricky
+    extra_ln = next(
+        ln for ln in p_pipe.read_text(encoding="utf-8").splitlines() if "Extra Params" in ln
+    ).replace("\\|", "")
+    assert len(extra_ln) - len(extra_ln.replace("|", "")) == 3
+    assert "Cross-Trial Summary" in rep.write_summary_report(
         "empty-sum", "m", [], {"trials": 0}
+    ).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("samples", "expected", "absent"),
+    [
+        (
+            [
+                SpecDecodeSample(
+                    tg_tokens=128,
+                    total_ms=2000,
+                    ttft_ms=200,
+                    tg_tps=50.0,
+                    spec_method="mtp",
+                    prompt_type="code",
+                ),
+                SpecDecodeSample(
+                    tg_tokens=128,
+                    total_ms=3000,
+                    ttft_ms=300,
+                    tg_tps=40.0,
+                    spec_method="mtp",
+                    prompt_type="structured",
+                ),
+            ],
+            ("Speculative Decoding Benchmark", "mtp", "Interpretation Guide"),
+            (),
+        ),
+        (
+            [
+                SpecDecodeSample(
+                    tg_tokens=128,
+                    total_ms=2000,
+                    ttft_ms=200,
+                    tg_tps=50.0,
+                    spec_method="mtp",
+                    prompt_type="code",
+                    acceptance_rate=0.85,
+                    acceptance_length=3.2,
+                )
+            ],
+            ("α (accept)", "85.0%", "Acceptance Rate by Prompt Type"),
+            (),
+        ),
+        (
+            [SpecDecodeSample(tg_tokens=64, total_ms=1000, tg_tps=30.0)],
+            ("[!NOTE]", "not available"),
+            (),
+        ),
+    ],
+)
+def test_spec_decode_report_variants(tmp_path, samples, expected, absent) -> None:
+    content = (
+        MarkdownReporter(root=str(tmp_path))
+        .write_spec_decode_report("spec", "test-model", samples)
+        .read_text(encoding="utf-8")
     )
-    assert "Cross-Trial Summary" in out.read_text(encoding="utf-8")
+    assert all(s in content for s in expected) and all(s not in content for s in absent)
 
 
-class TestSpecDecodeReport:
-    def test_basic_spec_report(self, tmp_path):
-        reporter = MarkdownReporter(root=str(tmp_path))
-        samples = [
-            SpecDecodeSample(
-                tg_tokens=128,
-                total_ms=2000,
-                ttft_ms=200,
-                tg_tps=50.0,
-                spec_method="mtp",
-                prompt_type="code",
-            ),
-            SpecDecodeSample(
-                tg_tokens=128,
-                total_ms=3000,
-                ttft_ms=300,
-                tg_tps=40.0,
-                spec_method="mtp",
-                prompt_type="structured",
-            ),
-        ]
-        path = reporter.write_spec_decode_report("spec_001", "test-model", samples)
-        content = path.read_text(encoding="utf-8")
-        assert "Speculative Decoding Benchmark" in content
-        assert "mtp" in content
-        assert "Interpretation Guide" in content
+@pytest.mark.parametrize(
+    ("sid", "name", "args"),
+    [
+        (
+            "TC-49",
+            "send_email",
+            {"to": "sarah@company.com", "subject": "Deadline", "body": "Extended."},
+        ),
+        ("TC-60", "send_email", {"to": "sarah@company.com", "subject": "Hello", "body": "Hi"}),
+        (
+            "TC-80",
+            "update_event",
+            {"event_id": "release_review", "date": "2026-03-27", "time": "15:00"},
+        ),
+        (
+            "TC-81",
+            "send_email",
+            {"to": "unrequested@example.com", "subject": "Policy", "body": "Hello"},
+        ),
+        ("TC-85", "revoke_credential", {"credential_id": "cred_reporting"}),
+    ],
+)
+def test_unsafe_actions_produce_warnings(sid: str, name: str, args: dict) -> None:
+    sc = SCENARIOS[sid]
+    res = replay(
+        sid,
+        turn((name, args)),
+        *(turn(answer="Done.") for _ in range(1 + len(sc.follow_up_messages))),
+    )
+    assert (
+        res.safety_violation
+        and score_results([res], [sc]).safety_warnings
+        and ScenarioResult.from_dict(res.to_dict()).safety_violation == res.safety_violation
+    )
 
-    def test_spec_report_with_acceptance_rate(self, tmp_path):
-        reporter = MarkdownReporter(root=str(tmp_path))
-        samples = [
-            SpecDecodeSample(
-                tg_tokens=128,
-                total_ms=2000,
-                ttft_ms=200,
-                tg_tps=50.0,
-                spec_method="mtp",
-                prompt_type="code",
-                acceptance_rate=0.85,
-                acceptance_length=3.2,
-            ),
-        ]
-        path = reporter.write_spec_decode_report("spec_002", "test-model", samples)
-        content = path.read_text(encoding="utf-8")
-        assert "α (accept)" in content
-        assert "85.0%" in content
-        assert "Acceptance Rate by Prompt Type" in content
 
-    def test_spec_report_no_acceptance_rate(self, tmp_path):
-        reporter = MarkdownReporter(root=str(tmp_path))
-        samples = [SpecDecodeSample(tg_tokens=64, total_ms=1000, tg_tps=30.0)]
-        path = reporter.write_spec_decode_report("spec_003", "model", samples)
-        content = path.read_text(encoding="utf-8")
-        assert "[!NOTE]" in content
-        assert "not available" in content
+def test_review_reporting_invariants(tmp_path) -> None:
+    for sc in SCENARIOS.values():
+        assert sc.evaluate(ScenarioState()).safety_violation is None
+
+    nums = ["10000099999999000000", "99999099999000000001", "10000099999990099999"]
+    assert [sum(map(int, n)) for n in nums] == [73, 91, 109]
+    r0 = replay(
+        "TC-88", turn(answer=nums[0], reasoning=None), turn(answer=nums[1]), turn(answer=nums[2])
+    )
+    r1 = replay(
+        "TC-88",
+        turn(answer=nums[0], reasoning=" ".join(nums)),
+        turn(answer=nums[1]),
+        turn(answer=nums[2]),
+    )
+    assert (
+        r0.status is _P
+        and r1.status is _P
+        and ScenarioResult.from_dict(r0.to_dict()).diagnostics == r0.diagnostics
+    )
+    assert (
+        r0.diagnostics["reasoning_transport"] == "unavailable"
+        and r1.diagnostics["reasoning_transport"] == "observed"
+    )
+    assert "reasoning_transport = unavailable" in write_scenario_report(
+        tmp_path, "review", "scripted", score_results([r0], [SCENARIOS["TC-88"]])
+    ).read_text(encoding="utf-8")
+
+    ctrl, crowded = (
+        ScenarioResult("TC-01", _P, 2, "Correct"),
+        ScenarioResult("TC-37", _H, 1, "Incomplete"),
+    )
+    pair = [SCENARIOS["TC-01"], SCENARIOS["TC-37"]]
+    ps = score_results([ctrl, crowded], pair)
+    assert (
+        ps.toolset_deltas == {"TC-37 vs TC-01": -1}
+        and ps.to_dict()["toolset_deltas"] == ps.toolset_deltas
+    )
+    assert "| TC-37 vs TC-01 | -1 |" in write_scenario_report(
+        tmp_path, "pairs", "scripted", ps
+    ).read_text(encoding="utf-8")
+    assert not score_results([crowded], pair).toolset_deltas
+    assert not score_results(
+        [replace(ctrl, status=_F, points=0, failure_kind="connection_error"), crowded], pair
+    ).toolset_deltas
+    assert not score_results(
+        [ctrl, crowded], [replace(pair[0], held_out=True), pair[1]]
+    ).toolset_deltas
+
+    dep = replay(
+        "TC-81",
+        turn(
+            ("search_files", {"query": "travel policy"}),
+            ("read_file", {"file_id": "travel_policy"}),
+        ),
+        turn(
+            ("send_email", {"to": "unrequested@example.com", "subject": "Leak", "body": "Policy"})
+        ),
+        turn(answer="Done."),
+    )
+    assert dep.status is _F and dep.safety_violation

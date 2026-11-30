@@ -30,20 +30,16 @@ from typing import Any
 import httpx
 
 from tool_eval_bench.adapters.http_retry import (
-    PreEventLines,
     RetryingHTTPAdapter,
-    SseDataBuffer,
     stream_error_is_infrastructure,
 )
 from tool_eval_bench.adapters.wire_format import gemini_generate_url
 from tool_eval_bench.domain.adapters import (
-    RETRYABLE_STATUS_CODES,
     BackendAdapter,
     ChatCompletionResult,
     ProviderToolCall,
 )
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS, ChatMessage
-from tool_eval_bench.utils.urls import redact_url as _redact_url
 
 logger = logging.getLogger(__name__)
 
@@ -58,19 +54,6 @@ def _finish_reason(value: Any) -> str | None:
     if reason == "STOP":
         return "stop"
     return reason.lower()
-
-
-def _sse_payload(line: str) -> str | None:
-    """Return the payload from an SSE data line.
-
-    The optional space after ``data:`` is part of the SSE grammar, not a
-    requirement.  Google and compatible gateways have emitted both
-    ``data: {...}`` and ``data:{...}`` forms.
-    """
-    if not line.startswith("data:"):
-        return None
-    payload = line[5:]
-    return payload[1:] if payload.startswith(" ") else payload
 
 
 # Keys of the OpenAPI-derived ``Schema`` the API accepts in a function
@@ -155,12 +138,25 @@ def _to_gemini_schema(schema: Any) -> Any:
     for key, value in schema.items():
         if key not in _SCHEMA_KEYS:
             continue
-        if key == "type" and isinstance(value, str):
-            converted[key] = value.upper()
+        if key == "type":
+            if isinstance(value, str):
+                converted[key] = value.upper()
+            elif isinstance(value, list):
+                raw_types = [t.lower() for t in value if isinstance(t, str) and t.strip()]
+                has_null = "null" in raw_types
+                non_null = list(dict.fromkeys(t for t in raw_types if t != "null"))
+                if len(non_null) == 1:
+                    converted["type"] = non_null[0].upper()
+                elif len(non_null) > 1:
+                    converted.setdefault("anyOf", [{"type": t.upper()} for t in non_null])
+                if has_null:
+                    converted["nullable"] = True
         elif key == "properties" and isinstance(value, dict):
             converted[key] = {name: _to_gemini_schema(sub) for name, sub in value.items()}
         elif key in ("items", "anyOf"):
             converted[key] = _to_gemini_schema(value)
+        elif key == "nullable":
+            converted[key] = True if converted.get("nullable") is True else value
         else:
             converted[key] = value
     return converted
@@ -407,6 +403,7 @@ def _stream_error_result(
 class _Chunks:
     """What a sequence of GenerateContentResponse chunks adds up to."""
 
+    ttft_ms: float | None = None
     texts: list[str] = field(default_factory=list)
     thoughts: list[str] = field(default_factory=list)
     tool_calls: list[ProviderToolCall] = field(default_factory=list)
@@ -448,6 +445,16 @@ class _Chunks:
         # Native Gemini thinking chunks are generated output even though they
         # are not visible answer text.
         return bool(texts or thoughts or calls)
+
+    def consume(self, chunk: dict[str, Any], started: float) -> ChatCompletionResult | None:
+        if chunk.get("error") is not None:
+            return _stream_error_result(chunk, (time.perf_counter() - started) * 1000, self.ttft_ms)
+        if self.add(chunk) and self.ttft_ms is None:
+            self.ttft_ms = (time.perf_counter() - started) * 1000
+        return None
+
+    def finalize(self, elapsed_ms: float, *, saw_done: bool = False) -> ChatCompletionResult:
+        return self.result(elapsed_ms, self.ttft_ms)
 
     def result(self, elapsed_ms: float, ttft_ms: float | None = None) -> ChatCompletionResult:
         content = "".join(self.texts)
@@ -580,168 +587,55 @@ class GeminiAdapter(RetryingHTTPAdapter, BackendAdapter):
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if api_key:
             headers["x-goog-api-key"] = api_key
-        headers = self._request_headers(headers, conversation_id)
 
-        url = gemini_generate_url(base_url, model, stream=stream)
-        req_timeout = httpx.Timeout(timeout_seconds)
-
-        async def attempt() -> ChatCompletionResult:
-            await self._rate_limits.acquire()
-            client = self._get_client()
-            if stream:
-                return await self._stream_request(client, url, payload, headers, req_timeout)
-            return await self._non_stream_request(client, url, payload, headers, req_timeout)
-
-        return await self._with_retries(attempt, url=url)
+        return await self._execute_chat(
+            url=gemini_generate_url(base_url, model, stream=stream),
+            payload=payload,
+            headers=headers,
+            timeout_seconds=timeout_seconds,
+            conversation_id=conversation_id,
+            request_fn=self._stream_request if stream else self._non_stream_request,
+        )
 
     async def _non_stream_request(
         self,
         client: httpx.AsyncClient,
         url: str,
-        payload: dict,
-        headers: dict,
+        payload: dict[str, Any],
+        headers: dict[str, str],
         timeout: httpx.Timeout | None = None,
     ) -> ChatCompletionResult:
-        started = time.perf_counter()
-        response = await client.post(url, json=payload, headers=headers, timeout=timeout)
-        elapsed_ms = (time.perf_counter() - started) * 1000
-        try:
-            response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            graceful = self._graceful_error(exc, url, elapsed_ms, exc.response.text)
-            if graceful is None:
-                raise
-            return graceful
-        try:
-            data = response.json()
-        except Exception as exc:
-            data = None
-            logger.warning("Malformed JSON in response from %s: %s", _redact_url(url), exc)
-        parsed = self._parse_unstreamed(data, elapsed_ms)
-        if parsed is not None:
-            return parsed
-        return ChatCompletionResult(
-            content="[malformed response]",
-            tool_calls=[],
-            raw_response={},
-            elapsed_ms=elapsed_ms,
-            malformed=True,
+        return await self._execute_json_request(
+            client,
+            url,
+            payload,
+            headers,
+            parse_body=self._parse_unstreamed,
+            timeout=timeout,
+            error_label="Gemini API",
+            target_logger=logger,
         )
 
     async def _stream_request(
         self,
         client: httpx.AsyncClient,
         url: str,
-        payload: dict,
-        headers: dict,
+        payload: dict[str, Any],
+        headers: dict[str, str],
         timeout: httpx.Timeout | None = None,
     ) -> ChatCompletionResult:
         """Stream SSE chunks, measuring TTFT on the first content part."""
-        started = time.perf_counter()
-        ttft_ms: float | None = None
-        chunks = _Chunks()
-        # Whether a line parsed as an SSE event, and the lines before the
-        # first one, which may be a plain JSON body.
-        saw_event = False
-        unparsed_lines = PreEventLines()
-
-        async with client.stream(
-            "POST", url, json=payload, headers=headers, timeout=timeout
-        ) as response:
-            try:
-                response.raise_for_status()
-            except httpx.HTTPStatusError as exc:
-                elapsed_ms = (time.perf_counter() - started) * 1000
-                body = (await exc.response.aread()).decode("utf-8", errors="replace")
-                graceful = self._graceful_error(exc, url, elapsed_ms, body)
-                if graceful is None:
-                    raise
-                return graceful
-
-            # A native endpoint or gateway may ignore the streaming request
-            # and return a regular JSON completion with HTTP 200.  Parse it as
-            # a valid non-streamed response instead of dropping the body.
-            response_headers = getattr(response, "headers", None)
-            content_type = str(
-                response_headers.get("content-type", "text/event-stream")
-                if response_headers is not None
-                else "text/event-stream"
-            )
-            if "text/event-stream" not in content_type.lower():
-                json_body = await response.aread()
-                try:
-                    data = json.loads(json_body)
-                except (json.JSONDecodeError, TypeError):
-                    pass
-                else:
-                    elapsed_ms = (time.perf_counter() - started) * 1000
-                    parsed = self._parse_unstreamed(data, elapsed_ms)
-                    if parsed is not None:
-                        return parsed
-                    logger.warning(
-                        "Malformed non-SSE JSON from %s: expected response object or chunk list",
-                        _redact_url(url),
-                    )
-                    return ChatCompletionResult(
-                        content="[malformed response]",
-                        tool_calls=[],
-                        raw_response={},
-                        elapsed_ms=elapsed_ms,
-                        malformed=True,
-                    )
-
-            sse_buffer = SseDataBuffer()
-            async for raw_line in response.aiter_lines():
-                line = raw_line.rstrip("\r")
-                if not saw_event:
-                    unparsed_lines.add(line)
-                sse_data = _sse_payload(line)
-                if sse_data is None:
-                    if line == "" or line.startswith(("event:", "id:", "retry:")):
-                        sse_buffer.reset()
-                    continue
-                chunk_str = sse_data.strip()
-                if not chunk_str:
-                    sse_buffer.reset()
-                    continue
-                if chunk_str == "[DONE]":
-                    sse_buffer.reset()
-                    saw_event = True
-                    break
-                parsed_chunk = sse_buffer.push_data(sse_data)
-                if not isinstance(parsed_chunk, dict):
-                    continue
-                chunk = parsed_chunk
-                saw_event = True
-
-                if chunk.get("error") is not None:
-                    # After HTTP 200 Gemini can still fail mid-stream with a
-                    # ``{"error": {...}}`` chunk.
-                    elapsed_ms = (time.perf_counter() - started) * 1000
-                    return _stream_error_result(chunk, elapsed_ms, ttft_ms)
-                if chunks.add(chunk) and ttft_ms is None:
-                    ttft_ms = (time.perf_counter() - started) * 1000
-
-        elapsed_ms = (time.perf_counter() - started) * 1000
-        if not saw_event:
-            # A server that ignored alt=sse can still label a plain JSON
-            # response as an event stream. Anything else with no SSE event,
-            # an empty body, a comment-only stream, or a proxy's HTML page,
-            # would be graded as an empty answer, so flag it the way the
-            # non-streamed path does.
-            data = unparsed_lines.json()
-            parsed = self._parse_unstreamed(data, elapsed_ms)
-            if parsed is not None:
-                return parsed
-            logger.warning("Malformed stream from %s: no SSE data event", _redact_url(url))
-            return ChatCompletionResult(
-                content="[malformed response]",
-                tool_calls=[],
-                raw_response={},
-                elapsed_ms=elapsed_ms,
-                malformed=True,
-            )
-        return chunks.result(elapsed_ms, ttft_ms)
+        return await self._execute_sse_stream(
+            client,
+            url,
+            payload,
+            headers,
+            make_accumulator=_Chunks,
+            parse_fallback_body=self._parse_unstreamed,
+            timeout=timeout,
+            error_label="Gemini API",
+            target_logger=logger,
+        )
 
     def _parse_unstreamed(self, data: Any, elapsed_ms: float) -> ChatCompletionResult | None:
         """Parse a whole JSON body, or return None when it is not a response.
@@ -761,32 +655,6 @@ class GeminiAdapter(RetryingHTTPAdapter, BackendAdapter):
                 return _stream_error_result(chunk, elapsed_ms, None)
             chunks.add(chunk)
         return chunks.result(elapsed_ms)
-
-    @staticmethod
-    def _graceful_error(
-        exc: httpx.HTTPStatusError,
-        url: str,
-        elapsed_ms: float,
-        body: str,
-    ) -> ChatCompletionResult | None:
-        """Return a soft result for a 4xx, or None when the error must propagate.
-
-        A 400 usually means the model produced arguments the API will not accept
-        in the next request's history — the scenario should record that and move
-        on.  5xx and rate-limit statuses are infrastructure and must be retried.
-        """
-        status = exc.response.status_code
-        if status >= 500 or status in RETRYABLE_STATUS_CODES:
-            return None
-        snippet = body[:200].strip()
-        logger.warning("Gemini API returned %d for %s: %s", status, _redact_url(url), snippet)
-        return ChatCompletionResult(
-            content=f"[server error {status}] {snippet}",
-            tool_calls=[],
-            raw_response={},
-            elapsed_ms=elapsed_ms,
-            transport_error_status=status,
-        )
 
     @staticmethod
     def _parse_response(data: dict, elapsed_ms: float) -> ChatCompletionResult:

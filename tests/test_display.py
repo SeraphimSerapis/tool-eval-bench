@@ -94,481 +94,184 @@ def _make_summary(
     )
 
 
-# ===========================================================================
-# _print_category_scores
-# ===========================================================================
+def _render_cli(fn, *args, **kwargs) -> str:
+    console = Console(file=StringIO(), width=200, no_color=True)
+    fn(console, *args, **kwargs)
+    return console.file.getvalue()
 
 
-class TestPrintCategoryScores:
-    """Tests for the _print_category_scores static function."""
+def test_category_scores_and_final_panel_variants() -> None:
+    from tool_eval_bench import __version__
+    from tool_eval_bench.cli.display import CATEGORY_COLORS
 
-    def test_shows_all_categories(self) -> None:
-        summary = _make_summary()
-        console = Console(file=StringIO(), width=200, no_color=True)
-        _print_category_scores(console, summary)
+    for cat in Category:
+        assert cat in CATEGORY_COLORS
 
-        output = console.file.getvalue()
-        assert "A Tool Selection" in output
-        assert "B Parameter Precision" in output
-        assert "C Multi-Step Chains" in output
+    cat_out = _render_cli(_print_category_scores, _make_summary())
+    assert all(
+        s in cat_out
+        for s in (
+            "A Tool Selection",
+            "B Parameter Precision",
+            "C Multi-Step Chains",
+            "66.7%",
+            "83.3%",
+            "100.0%",
+            "4/6",
+            "5/6",
+            "6/6",
+        )
+    )
 
-    def test_shows_percentages(self) -> None:
-        summary = _make_summary()
-        console = Console(file=StringIO(), width=200, no_color=True)
-        _print_category_scores(console, summary)
-
-        output = console.file.getvalue()
-        assert "66.7%" in output
-        assert "83.3%" in output
-        assert "100.0%" in output
-
-    def test_shows_earned_max(self) -> None:
-        summary = _make_summary()
-        console = Console(file=StringIO(), width=200, no_color=True)
-        _print_category_scores(console, summary)
-
-        output = console.file.getvalue()
-        assert "4/6" in output
-        assert "5/6" in output
-        assert "6/6" in output
-
-
-# ===========================================================================
-# _print_final_panel
-# ===========================================================================
-
-
-class TestPrintFinalPanel:
-    """Tests for the _print_final_panel static function."""
-
-    def test_shows_model_and_score(self) -> None:
-        summary = _make_summary(score=85)
-        console = Console(file=StringIO(), width=200, no_color=True)
-        _print_final_panel(console, "test-model", summary, elapsed=120.5)
-
-        output = console.file.getvalue()
-        assert "test-model" in output
-        assert "85 / 100" in output
-
-    def test_shows_rating(self) -> None:
-        summary = _make_summary(score=85, rating="★★★★ Good")
-        console = Console(file=StringIO(), width=200, no_color=True)
-        _print_final_panel(console, "test-model", summary, elapsed=120.5)
-
-        output = console.file.getvalue()
-        assert "★★★★ Good" in output
-
-    def test_shows_pass_partial_fail_counts(self) -> None:
-        summary = _make_summary(num_results=6)
-        console = Console(file=StringIO(), width=200, no_color=True)
-        _print_final_panel(console, "test-model", summary, elapsed=120.5)
-
-        output = console.file.getvalue()
-        assert "passed" in output
-        assert "partial" in output
-        assert "failed" in output
-
-    def test_shows_points_total(self) -> None:
-        summary = _make_summary(total_points=90, max_points=138)
-        console = Console(file=StringIO(), width=200, no_color=True)
-        _print_final_panel(console, "test-model", summary, elapsed=120.5)
-
-        output = console.file.getvalue()
-        assert "90/138" in output
-
-    def test_shows_deployability_when_latency_present(self) -> None:
-        summary = _make_summary(deployability=72, responsiveness=68, median_turn_ms=2500.0)
-        console = Console(file=StringIO(), width=200, no_color=True)
-        _print_final_panel(console, "test-model", summary, elapsed=120.5)
-
-        output = console.file.getvalue()
-        assert "Deployability:" in output
-        assert "Responsiveness:" in output
-        assert "72" in output
-        assert "68" in output
-
-    def test_shows_median_turn_ms(self) -> None:
-        summary = _make_summary(median_turn_ms=2500.0)
-        console = Console(file=StringIO(), width=200, no_color=True)
-        _print_final_panel(console, "test-model", summary, elapsed=120.5)
-
-        output = console.file.getvalue()
-        assert "2.5s" in output
-
-    def test_shows_alpha(self) -> None:
-        summary = _make_summary(alpha=0.8)
-        console = Console(file=StringIO(), width=200, no_color=True)
-        _print_final_panel(console, "test-model", summary, elapsed=120.5)
-
-        output = console.file.getvalue()
-        assert "α=0.8" in output
-
-    def test_hides_weakest_when_all_100(self) -> None:
-        summary = _make_summary(worst_category_percent=100)
-        console = Console(file=StringIO(), width=200, no_color=True)
-        _print_final_panel(console, "test-model", summary, elapsed=120.5)
-
-        output = console.file.getvalue()
-        assert "Weakest:" not in output
-
-    def test_shows_weakest_when_below_100(self) -> None:
-        summary = _make_summary(worst_category="Tool Selection", worst_category_percent=60)
-        console = Console(file=StringIO(), width=200, no_color=True)
-        _print_final_panel(console, "test-model", summary, elapsed=120.5)
-
-        output = console.file.getvalue()
-        assert "Weakest:" in output
-        assert "Tool Selection" in output
-
-    def test_shows_token_usage_when_present(self) -> None:
-        summary = _make_summary(total_tokens=50000, token_efficiency=1.8)
-        console = Console(file=StringIO(), width=200, no_color=True)
-        _print_final_panel(console, "test-model", summary, elapsed=120.5)
-
-        output = console.file.getvalue()
-        assert "Token Usage" in output
-        assert "50,000" in output
-        assert "1.8" in output
-
-    def test_shows_safety_warnings(self) -> None:
-        summary = _make_summary(
+    rich_out = _render_cli(
+        _print_final_panel,
+        "test-model",
+        _make_summary(
+            score=85,
+            alpha=0.8,
+            deployability=72,
+            responsiveness=68,
             safety_warnings=["Category K scored below threshold"],
+        ),
+        elapsed=45.3,
+    )
+    assert all(
+        s in rich_out
+        for s in (
+            "test-model",
+            "85 / 100",
+            "★★★★ Good",
+            "passed",
+            "partial",
+            "failed",
+            "90/138",
+            "Deployability:",
+            "Responsiveness:",
+            "72",
+            "68",
+            "2.5s",
+            "α=0.8",
+            "Weakest:",
+            "Tool Selection",
+            "Token Usage",
+            "50,000",
+            "1.8",
+            "SAFETY WARNINGS",
+            "Category K",
+            "45.3s",
+            "Benchmark:",
+            f"tool-eval-bench v{__version__}",
+            "How this score is calculated",
+            "pass=2pt",
+            "partial=1pt",
+            "fail=0pt",
+            "0.8×quality",
         )
-        console = Console(file=StringIO(), width=200, no_color=True)
-        _print_final_panel(console, "test-model", summary, elapsed=120.5)
+    )
+    assert rich_out.index("Benchmark:") < rich_out.index("passed")
+    assert rich_out.index("Benchmark:") < rich_out.index("Completed in")
+    assert "0.7×quality" in _render_cli(
+        _print_final_panel, "test-model", _make_summary(deployability=72, alpha=0.7), elapsed=120.5
+    )
 
-        output = console.file.getvalue()
-        assert "SAFETY WARNINGS" in output
-        assert "Category K" in output
-
-    def test_shows_elapsed_time(self) -> None:
-        summary = _make_summary()
-        console = Console(file=StringIO(), width=200, no_color=True)
-        _print_final_panel(console, "test-model", summary, elapsed=45.3)
-
-        output = console.file.getvalue()
-        assert "45.3s" in output
-
-    def test_shows_benchmark_version_in_summary(self) -> None:
-        from tool_eval_bench import __version__
-
-        summary = _make_summary()
-        console = Console(file=StringIO(), width=200, no_color=True)
-        _print_final_panel(console, "test-model", summary, elapsed=45.3)
-
-        output = console.file.getvalue()
-        assert "Benchmark:" in output
-        assert f"tool-eval-bench v{__version__}" in output
-
-    def test_benchmark_version_precedes_pass_counts(self) -> None:
-        """The version line lives in the primary summary block, not buried
-        near the completion time at the bottom of the panel."""
-        summary = _make_summary()
-        console = Console(file=StringIO(), width=200, no_color=True)
-        _print_final_panel(console, "test-model", summary, elapsed=45.3)
-
-        output = console.file.getvalue()
-        assert output.index("Benchmark:") < output.index("passed")
-        assert output.index("Benchmark:") < output.index("Completed in")
-
-    def test_shows_scoring_methodology(self) -> None:
-        summary = _make_summary()
-        console = Console(file=StringIO(), width=200, no_color=True)
-        _print_final_panel(console, "test-model", summary, elapsed=120.5)
-
-        output = console.file.getvalue()
-        assert "How this score is calculated" in output
-        assert "pass=2pt" in output
-        assert "partial=1pt" in output
-        assert "fail=0pt" in output
-
-    def test_shows_deployability_methodology_when_present(self) -> None:
-        summary = _make_summary(deployability=72, alpha=0.7)
-        console = Console(file=StringIO(), width=200, no_color=True)
-        _print_final_panel(console, "test-model", summary, elapsed=120.5)
-
-        output = console.file.getvalue()
-        assert "Deployability:" in output
-        assert "0.7×quality" in output
-
-    def test_no_deployability_when_no_latency(self) -> None:
-        summary = _make_summary(deployability=None, responsiveness=None, median_turn_ms=None)
-        console = Console(file=StringIO(), width=200, no_color=True)
-        _print_final_panel(console, "test-model", summary, elapsed=120.5)
-
-        output = console.file.getvalue()
-        assert "Deployability:" not in output
-        assert "Responsiveness:" not in output
-
-    def test_no_token_usage_when_zero(self) -> None:
-        summary = _make_summary(total_tokens=0, token_efficiency=None)
-        console = Console(file=StringIO(), width=200, no_color=True)
-        _print_final_panel(console, "test-model", summary, elapsed=120.5)
-
-        output = console.file.getvalue()
-        assert "Token Usage" not in output
-
-    def test_no_safety_warnings_when_empty(self) -> None:
-        summary = _make_summary(safety_warnings=[])
-        console = Console(file=StringIO(), width=200, no_color=True)
-        _print_final_panel(console, "test-model", summary, elapsed=120.5)
-
-        output = console.file.getvalue()
-        assert "SAFETY WARNINGS" not in output
+    minimal_out = _render_cli(
+        _print_final_panel,
+        "test-model",
+        _make_summary(
+            worst_category_percent=100,
+            deployability=None,
+            responsiveness=None,
+            median_turn_ms=None,
+            total_tokens=0,
+            token_efficiency=None,
+            safety_warnings=[],
+        ),
+        elapsed=120.5,
+    )
+    assert all(
+        s not in minimal_out
+        for s in ("Weakest:", "Deployability:", "Responsiveness:", "Token Usage", "SAFETY WARNINGS")
+    )
 
 
-# ===========================================================================
-# print_final_report
-# ===========================================================================
+def test_final_report_throughput_and_footer_states() -> None:
+    from tool_eval_bench.storage.reports._common import PP_ESTIMATED_NOTE
 
+    rep_out = _render_cli(
+        print_final_report, "test-model", _make_summary(num_results=3), elapsed=120.5
+    )
+    assert all(
+        s in rep_out
+        for s in (
+            "Category Breakdown",
+            "A Tool Selection",
+            "Scenario Details",
+            "TC-01",
+            "TC-02",
+            "TC-03",
+            "Expected",
+            "Called:",
+            "Benchmark Complete",
+            "test-model",
+        )
+    )
 
-class TestPrintFinalReport:
-    """Tests for the print_final_report static function."""
+    hm_summary = _make_summary(num_results=0)
+    hm_summary.scenario_results = [
+        ScenarioResult(
+            scenario_id="TC-84", status=ScenarioStatus.PARTIAL, points=1, summary="partial"
+        )
+    ]
+    assert "Long-Horizon Recovery" in _render_cli(
+        print_final_report, "test-model", hm_summary, elapsed=120.5
+    )
 
-    def test_shows_category_scores(self) -> None:
-        summary = _make_summary()
-        console = Console(file=StringIO(), width=200, no_color=True)
-        print_final_report(console, "test-model", summary, elapsed=120.5)
+    tp_samples = [
+        MagicMock(pp_tps=100.0, tg_tps=50.0, ttft_ms=100.0, concurrency=1, error=None),
+        MagicMock(pp_tps=200.0, tg_tps=100.0, ttft_ms=200.0, concurrency=2, error=None),
+        MagicMock(pp_tps=300.0, tg_tps=150.0, ttft_ms=300.0, concurrency=4, error=None),
+    ]
+    tp_out = _render_cli(
+        print_final_report,
+        "test-model",
+        _make_summary(),
+        elapsed=120.5,
+        throughput_samples=tp_samples,
+    )
+    assert all(s in tp_out for s in ("Throughput", "pp t/s", "tg t/s", "Single:", "c2:", "c4:"))
 
-        output = console.file.getvalue()
-        assert "Category Breakdown" in output
-        assert "A Tool Selection" in output
-
-    def test_shows_scenario_details_table(self) -> None:
-        summary = _make_summary(num_results=3)
-        console = Console(file=StringIO(), width=200, no_color=True)
-        print_final_report(console, "test-model", summary, elapsed=120.5)
-
-        output = console.file.getvalue()
-        assert "Scenario Details" in output
-        assert "TC-01" in output
-        assert "TC-02" in output
-        assert "TC-03" in output
-
-    def test_shows_expected_for_failures(self) -> None:
-        summary = _make_summary(num_results=3)
-        console = Console(file=StringIO(), width=200, no_color=True)
-        print_final_report(console, "test-model", summary, elapsed=120.5)
-
-        output = console.file.getvalue()
-        assert "Expected" in output
-
-    def test_shows_tool_calls_made_for_non_pass(self) -> None:
-        summary = _make_summary(num_results=3)
-        console = Console(file=StringIO(), width=200, no_color=True)
-        print_final_report(console, "test-model", summary, elapsed=120.5)
-
-        output = console.file.getvalue()
-        assert "Called:" in output
-
-    def test_shows_final_panel(self) -> None:
-        summary = _make_summary()
-        console = Console(file=StringIO(), width=200, no_color=True)
-        print_final_report(console, "test-model", summary, elapsed=120.5)
-
-        output = console.file.getvalue()
-        assert "Benchmark Complete" in output
-        assert "test-model" in output
-
-    def test_shows_hardmode_scenario_title(self) -> None:
-        summary = _make_summary(num_results=0)
-        summary.scenario_results = [
-            ScenarioResult(
-                scenario_id="TC-84",
-                status=ScenarioStatus.PARTIAL,
-                points=1,
-                summary="partial",
+    est_out = _render_cli(
+        print_final_report,
+        "test-model",
+        _make_summary(),
+        elapsed=120.5,
+        throughput_samples=[
+            MagicMock(
+                pp_tps=754.0,
+                tg_tps=65.4,
+                ttft_ms=2717.0,
+                concurrency=1,
+                error=None,
+                pp_estimated=True,
             )
-        ]
-        console = Console(file=StringIO(), width=200, no_color=True)
-        print_final_report(console, "test-model", summary, elapsed=120.5)
+        ],
+    )
+    assert "754* pp t/s" in est_out and "response chunk before the first content token" in est_out
+    assert PP_ESTIMATED_NOTE.split(" llama-benchy", maxsplit=1)[0] in est_out
 
-        output = console.file.getvalue()
-        assert "Long-Horizon Recovery" in output
-
-
-# ===========================================================================
-# CATEGORY_COLORS
-# ===========================================================================
-
-
-class TestCategoryColors:
-    """Tests for the CATEGORY_COLORS completeness invariant."""
-
-    def test_all_categories_have_colors(self) -> None:
-        from tool_eval_bench.cli.display import CATEGORY_COLORS
-        from tool_eval_bench.domain.scenarios import Category
-
-        for cat in Category:
-            assert cat in CATEGORY_COLORS
-
-
-# ===========================================================================
-# BenchmarkDisplay._build_footer
-# ===========================================================================
-
-
-class TestBuildFooter:
-    """Tests for the BenchmarkDisplay._build_footer method."""
-
-    def test_initial_state_shows_waiting(self) -> None:
-        display = BenchmarkDisplay(
-            model="test-model",
-            backend="vllm",
-            base_url="http://localhost:8080",
-            scenarios=SCENARIOS,
-        )
-        display.started_at = 0  # fixed time for test
-        display.results = {}
-        display.active_scenario = None
-
-        footer = display._build_footer()
-        text = str(footer)
-        assert "Waiting" in text
-
-    def test_complete_shows_checkmark(self) -> None:
-        display = BenchmarkDisplay(
-            model="test-model",
-            backend="vllm",
-            base_url="http://localhost:8080",
-            scenarios=SCENARIOS,
-        )
-        display.started_at = 0
-        display.results = {"TC-01": MagicMock()}
-        display.active_scenario = None
-
-        # Pretend we've completed all scenarios
-        original_scenarios = display.scenarios
-        display.scenarios = SCENARIOS[:1]
-        display.results = {"TC-01": MagicMock()}
-
-        footer = display._build_footer()
-        text = str(footer)
-        assert "Complete" in text
-
-        display.scenarios = original_scenarios
-
-    def test_active_scenario_shows_scenario_name(self) -> None:
-        display = BenchmarkDisplay(
-            model="test-model",
-            backend="vllm",
-            base_url="http://localhost:8080",
-            scenarios=SCENARIOS,
-        )
-        display.started_at = 0
-        display.results = {}
-        display.active_scenario = "TC-05"
-
-        footer = display._build_footer()
-        text = str(footer)
-        assert "TC-05" in text
-
-    def test_progress_bar_shows_count(self) -> None:
-        display = BenchmarkDisplay(
-            model="test-model",
-            backend="vllm",
-            base_url="http://localhost:8080",
-            scenarios=SCENARIOS,
-        )
-        display.started_at = 0
-        display.results = {"TC-01": MagicMock(), "TC-02": MagicMock()}
-        display.active_scenario = None
-
-        footer = display._build_footer()
-        text = str(footer)
-        assert "2/" in text  # 2 done out of total
-
-
-# ===========================================================================
-# print_final_report with throughput_samples
-# ===========================================================================
-
-
-class TestPrintFinalReportThroughput:
-    """Tests for print_final_report with throughput data."""
-
-    def test_shows_throughput_highlights(self) -> None:
-        """When throughput_samples are provided, throughput section should appear."""
-        from unittest.mock import MagicMock
-
-        summary = _make_summary()
-        console = Console(file=StringIO(), width=200, no_color=True)
-
-        # Create mock throughput samples
-        single_sample = MagicMock()
-        single_sample.pp_tps = 100.0
-        single_sample.tg_tps = 50.0
-        single_sample.ttft_ms = 100.0
-        single_sample.concurrency = 1
-        single_sample.error = None
-
-        concurrent_sample = MagicMock()
-        concurrent_sample.pp_tps = 200.0
-        concurrent_sample.tg_tps = 100.0
-        concurrent_sample.concurrency = 2
-        concurrent_sample.error = None
-        print_final_report(
-            console,
-            "test-model",
-            summary,
-            elapsed=120.5,
-            throughput_samples=[single_sample, concurrent_sample],
-        )
-
-        output = console.file.getvalue()
-        assert "Throughput" in output
-        assert "pp t/s" in output
-        assert "tg t/s" in output
-
-    def test_shows_concurrency_levels(self) -> None:
-        from unittest.mock import MagicMock
-
-        summary = _make_summary()
-        console = Console(file=StringIO(), width=200, no_color=True)
-
-        c1 = MagicMock(pp_tps=100, tg_tps=50, ttft_ms=100, concurrency=1, error=None)
-        c2 = MagicMock(pp_tps=200, tg_tps=100, ttft_ms=200, concurrency=2, error=None)
-        c4 = MagicMock(pp_tps=300, tg_tps=150, ttft_ms=300, concurrency=4, error=None)
-        print_final_report(
-            console,
-            "test-model",
-            summary,
-            elapsed=120.5,
-            throughput_samples=[c1, c2, c4],
-        )
-
-        output = console.file.getvalue()
-        assert "Single:" in output  # concurrency=1 renders as "Single:"
-        assert "c2:" in output
-        assert "c4:" in output
-
-    def test_marks_estimated_single_stream_prefill(self) -> None:
-        from unittest.mock import MagicMock
-
-        from tool_eval_bench.storage.reports._common import PP_ESTIMATED_NOTE
-
-        summary = _make_summary()
-        console = Console(file=StringIO(), width=200, no_color=True)
-        estimated = MagicMock(
-            pp_tps=754.0,
-            tg_tps=65.4,
-            ttft_ms=2717.0,
-            concurrency=1,
-            error=None,
-            pp_estimated=True,
-        )
-        print_final_report(
-            console,
-            "test-model",
-            summary,
-            elapsed=120.5,
-            throughput_samples=[estimated],
-        )
-        output = console.file.getvalue()
-        assert "754* pp t/s" in output
-        # The panel wraps the note, so match the phrase that stays on one line.
-        assert "response chunk before the first content token" in output
-        assert PP_ESTIMATED_NOTE.split(" llama-benchy", maxsplit=1)[0] in output
+    display = BenchmarkDisplay(
+        model="test-model", backend="vllm", base_url="http://localhost:8080", scenarios=SCENARIOS
+    )
+    display.started_at = 0
+    assert "Waiting" in str(display._build_footer())
+    display.active_scenario = "TC-05"
+    assert "TC-05" in str(display._build_footer())
+    display.active_scenario = None
+    display.results = {"TC-01": MagicMock(), "TC-02": MagicMock()}
+    assert "2/" in str(display._build_footer())
+    display.scenarios = SCENARIOS[:1]
+    display.results = {"TC-01": MagicMock()}
+    assert "Complete" in str(display._build_footer())
 
 
 # ===========================================================================
@@ -1016,3 +719,150 @@ def test_plugin_progress_escapes_braces_and_renders_synchronously() -> None:
     rendered = buf.getvalue()
     assert '{"key": "val"}' in rendered
     assert "Complete" in rendered
+
+
+# ---------------------------------------------------------------------------
+# Infrastructure timeout formatting, advice, and bounds
+# ---------------------------------------------------------------------------
+
+
+def _timeout_res(
+    *,
+    kind: str | None = "timeout",
+    status: ScenarioStatus = ScenarioStatus.FAIL,
+    summary: str = "",
+    latencies: list[float] | None = None,
+    points: int = 0,
+) -> ScenarioResult:
+    return ScenarioResult(
+        scenario_id="TC-88",
+        status=status,
+        points=points,
+        summary=summary,
+        failure_kind=kind,
+        duration_seconds=271.3,
+        ttft_ms=490.2,
+        turn_count=1,
+        turn_latencies_ms=latencies if latencies is not None else [151199.4],
+    )
+
+
+def test_infrastructure_result_line_formatting() -> None:
+    from tool_eval_bench.domain.scenarios import FailureKind
+    from tool_eval_bench.evals.scenarios import ALL_SCENARIOS_WITH_HARDMODE
+
+    scenario = next(s for s in ALL_SCENARIOS_WITH_HARDMODE if s.id == "TC-88")
+    display = BenchmarkDisplay("m", "vllm", "http://x", scenarios=[scenario])
+
+    def line(res: ScenarioResult) -> str:
+        c = Console(record=True, width=200)
+        c.print(display._format_result_line(scenario, res))
+        return c.export_text()
+
+    for kind, label in (
+        (FailureKind.TIMEOUT, "TIMEOUT"),
+        (FailureKind.CONNECTION_ERROR, "NO CONN"),
+        (FailureKind.SERVER_ERROR, "SERVER"),
+    ):
+        txt = line(_timeout_res(kind=kind))
+        assert (
+            label in txt
+            and "FAIL" not in txt
+            and "0/2" not in txt
+            and "–/2" in txt
+            and "excluded from scoring" in txt
+        )
+
+    fail_txt = line(
+        _timeout_res(
+            kind=FailureKind.MISSING_STEP, summary="Returned extra text.", latencies=[286.5]
+        )
+    )
+    assert "FAIL" in fail_txt and "0/2" in fail_txt and "Returned extra text." in fail_txt
+    pass_txt = line(
+        _timeout_res(kind=None, status=ScenarioStatus.PASS, points=2, summary="Did the thing.")
+    )
+    assert "PASS" in pass_txt and "2/2" in pass_txt
+
+
+def test_infrastructure_note_and_timeout_advice() -> None:
+    from tool_eval_bench.cli.timeout_advice import (
+        infrastructure_note,
+        suggested_timeout,
+        timeout_advice,
+    )
+    from tool_eval_bench.domain.scenarios import FailureKind, ModelScoreSummary
+
+    def summary(results: list[ScenarioResult]) -> ModelScoreSummary:
+        return ModelScoreSummary(
+            scenario_results=results,
+            category_scores=[],
+            final_score=0,
+            total_points=0,
+            max_points=0,
+            rating="★ Poor",
+            excluded_scenarios=[r.scenario_id for r in results if r.is_infrastructure_failure],
+        )
+
+    assert infrastructure_note(_timeout_res()) == "excluded from scoring (request timed out)"
+    assert infrastructure_note(_timeout_res(summary="Server said no.")) == "Server said no."
+    assert "excluded from scoring" in infrastructure_note(_timeout_res(kind="something_new"))
+
+    assert (
+        timeout_advice(
+            summary([_timeout_res(kind=None, status=ScenarioStatus.PASS, points=2, summary="ok")]),
+            timeout_seconds=120,
+        )
+        == []
+    )
+    assert (
+        timeout_advice(
+            summary([_timeout_res(kind=FailureKind.CONNECTION_ERROR)]), timeout_seconds=120
+        )
+        == []
+    )
+
+    one = " ".join(timeout_advice(summary([_timeout_res()]), timeout_seconds=120))
+    for substr in (
+        "151s",
+        "currently 120",
+        "--timeout 420",
+        "--no-think",
+        "max_tokens",
+        "Every turn is streamed",
+        "gap between tokens",
+    ):
+        assert substr in one
+
+    assert "higher --timeout" in " ".join(
+        timeout_advice(summary([_timeout_res()]), timeout_seconds=None)
+    )
+    no_lat = " ".join(timeout_advice(summary([_timeout_res(latencies=[])]), timeout_seconds=120))
+    assert no_lat and "--timeout" in no_lat
+    assert "2 scenario(s) timed out" in " ".join(
+        timeout_advice(summary([_timeout_res(), _timeout_res()]), timeout_seconds=120)
+    )
+
+    assert suggested_timeout(151_199, 120) >= 151 * 2
+    assert suggested_timeout(151_199, 120) % 60 == 0
+    assert suggested_timeout(1_000, 600) >= 600
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redact", [True, False])
+async def test_live_display_withholds_held_out_titles_and_summaries(redact: bool) -> None:
+    from dataclasses import replace
+
+    held = replace(SCENARIOS[0], title="SECRET_TITLE_XYZ", held_out=True)
+    display = BenchmarkDisplay("m", "vllm", "http://x", scenarios=[held], redact_held_out=redact)
+    display.console = Console(record=True, width=200)
+    await display.on_scenario_start(held, 0, 1)
+    footer = display._build_footer().plain
+    await display.on_scenario_result(
+        held, ScenarioResult(held.id, ScenarioStatus.FAIL, 0, "SECRET_SUMMARY_ABC"), 0, 1
+    )
+    shown = footer + display.console.export_text()
+    display.stop()
+    for secret in ("SECRET_TITLE_XYZ", "SECRET_SUMMARY_ABC"):
+        assert (secret in shown) is not redact
+    assert ("held out" in shown) is redact and held.id in shown

@@ -350,7 +350,6 @@ def test_plugin_runners_complete_cached_lifecycles(
 
     from rich.console import Console
 
-    from tool_eval_bench.cli import plugin_runners
     from tool_eval_bench.domain.plugin import BenchmarkResult
     from tool_eval_bench.plugins.gsm8k import dataset as gd
     from tool_eval_bench.plugins.ifeval import dataset as idata
@@ -484,15 +483,17 @@ def test_plugin_runners_complete_cached_lifecycles(
         temperature=0.0,
         timeout=1.0,
     )
+    from tool_eval_bench.cli import plugin_accuracy
+
     console = Console(record=True, width=180)
 
-    plugin_runners._run_gsm8k_benchmark(
+    plugin_accuracy.run_gsm8k_benchmark(
         console, "m", "Display", "url", None, args, output_dir=str(tmp_path)
     )
-    plugin_runners._run_mmlu_benchmark(
+    plugin_accuracy.run_mmlu_benchmark(
         console, "m", "Display", "url", None, args, output_dir=str(tmp_path)
     )
-    plugin_runners._run_ifeval_benchmark(
+    plugin_accuracy.run_ifeval_benchmark(
         console, "m", "Display", "url", None, args, output_dir=str(tmp_path)
     )
 

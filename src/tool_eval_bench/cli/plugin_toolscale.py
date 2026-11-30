@@ -9,14 +9,16 @@ from typing import Any
 
 from rich.console import Console
 from rich.markup import escape
-from rich.panel import Panel
 from rich.table import Table
 
 from tool_eval_bench.cli.headless import report_run_failed
+from tool_eval_bench.cli.helpers import scaled_timeout_for_tokens
 from tool_eval_bench.cli.plugin_lifecycle import (
     ProgressCallback,
     finalize_plugin_run,
     items_per_minute,
+    print_plugin_banner,
+    print_plugin_outcome,
     run_plugin_session,
 )
 from tool_eval_bench.cli.plugin_progress import (
@@ -45,7 +47,7 @@ _TOOLSCALE_EFFECTS = (
 
 def toolscale_timeout(requested: float, largest_count: int) -> float:
     """The per-request timeout, stretched so a long tool list can prefill."""
-    return max(requested, 120.0 + largest_count * _TOKENS_PER_TOOL_ESTIMATE / 50_000 * 60.0)
+    return scaled_timeout_for_tokens(requested, largest_count * _TOKENS_PER_TOOL_ESTIMATE)
 
 
 def _toolscale_list(value: str, flag: str) -> list[str]:
@@ -158,7 +160,7 @@ def run_toolscale_benchmark(
     extra_params: dict[str, Any] | None = None,
     output_dir: str | None = None,
     run_context: RunContext | None = None,
-    openai_tool_cap: int = OPENAI_TOOL_CAP,
+    openai_tool_cap: int | None = None,
 ) -> None:
     """Run the tool-count x similarity selection sweep and display the grid."""
     from tool_eval_bench.adapters.factory import build_adapter
@@ -209,11 +211,12 @@ def run_toolscale_benchmark(
                 "ambiguous. Run lint_catalog() on the file to see them.[/]"
             )
 
+    cap = OPENAI_TOOL_CAP if openai_tool_cap is None else openai_tool_cap
     counts = sorted({item.count for item in items})
-    if counts[-1] > openai_tool_cap:
+    if counts[-1] > cap:
         console.print(
             f"  [yellow]⚠ N up to {counts[-1]}: some providers cap tools per request "
-            f"(OpenAI: {openai_tool_cap}). A rejected request is recorded as an error, "
+            f"(OpenAI: {cap}). A rejected request is recorded as an error, "
             "not a wrong pick. Local OpenAI-compatible servers have no tool cap.[/]"
         )
     levels = [
@@ -235,20 +238,19 @@ def run_toolscale_benchmark(
         )
     targets = len({item.target_rank for item in items})
     parallel = args.parallel
-    parallel_label = f" · parallel {parallel}" if parallel > 1 else ""
-    console.print()
-    console.print(
-        Panel(
-            f"[bold]{display_name}[/]\n"
-            f"[dim]N = {', '.join(map(str, counts))} × {', '.join(levels)} × "
+    print_plugin_banner(
+        console,
+        title="🧰 Toolscale — Tool Count × Similarity",
+        border_style="bright_blue",
+        display_name=display_name,
+        subtitle=(
+            f"N = {', '.join(map(str, counts))} × {', '.join(levels)} × "
             f"{', '.join(cues)} cue · {', '.join(densities)} fillers · "
             f"{', '.join(described)} descriptions · {targets} targets · "
-            f"{trials} trial(s) = "
-            f"{len(items)} requests · "
-            f"catalog v{catalog.version} ({catalog.source}){parallel_label}[/]",
-            title="[bold]🧰 Toolscale — Tool Count × Similarity[/]",
-            border_style="bright_blue",
-        )
+            f"{trials} trial(s) = {len(items)} requests · "
+            f"catalog v{catalog.version} ({catalog.source})"
+        ),
+        parallel=parallel,
     )
 
     plugin = ToolscalePlugin()
@@ -344,13 +346,12 @@ def run_toolscale_benchmark(
             f"  [bold]Control (N=1, {cue}):[/] {control['accuracy']:.1f}% "
             f"({control['correct']}/{control['items']})"
         )
-    console.print(f"  [dim]Combined accuracy (stored score): {details['accuracy']:.1f}%[/]")
     errs = details.get("errors", 0)
-    if errs > 0:
-        console.print(f"  [bold yellow]⚠ {errs} errors[/] (counted as misses)")
-    console.print(f"  [bold]Rating:[/] {result.rating}")
-    console.print(
-        f"  [dim]Duration: {result.duration_seconds:.1f}s · Tokens: {result.total_tokens:,}[/]"
+    print_plugin_outcome(
+        console,
+        result,
+        error_line=f"{errs} errors (counted as misses)" if errs > 0 else None,
+        before_rating=(f"  [dim]Combined accuracy (stored score): {details['accuracy']:.1f}%[/]",),
     )
 
     finalize_plugin_run(

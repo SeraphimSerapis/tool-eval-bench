@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from io import StringIO
 from pathlib import Path
+from typing import Any
 
 import pytest
 from rich.console import Console
@@ -286,3 +287,211 @@ def test_load_dataset_with_progress_handles_corrupt_cache_and_gsm8k_passes_parti
             load_dataset_fn=fake_loader,
         )
     assert seen_kwargs["partial_path"] == Path("data") / "gsm8k" / "test.partial.jsonl"
+
+
+# ---------------------------------------------------------------------------
+# Offload downloads off the event loop (folded from test_plugin_dataset_offload.py)
+# ---------------------------------------------------------------------------
+
+
+class _OffloadStop(Exception):
+    pass
+
+
+class _OffloadUnusedAdapter:
+    pass
+
+
+def _instantiate_plugin(module: Any) -> Any:
+    from tool_eval_bench.domain.plugin import BenchmarkPlugin
+
+    for value in vars(module).values():
+        if isinstance(value, type) and issubclass(value, BenchmarkPlugin):
+            if value is not BenchmarkPlugin:
+                return value()
+    raise AssertionError(f"no plugin class in {module.__name__}")
+
+
+def _offload_plugin_params():
+    from tool_eval_bench.plugins.gsm8k import plugin as gsm8k_plugin
+    from tool_eval_bench.plugins.ifeval import plugin as ifeval_plugin
+    from tool_eval_bench.plugins.mmlu import plugin as mmlu_plugin
+
+    return [
+        pytest.param(gsm8k_plugin, "gsm8k", id="gsm8k"),
+        pytest.param(mmlu_plugin, "mmlu", id="mmlu"),
+        pytest.param(ifeval_plugin, "ifeval", id="ifeval"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("module", "name"), _offload_plugin_params())
+async def test_the_loader_runs_off_the_event_loop(
+    module: Any, name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    loader_threads: list[int] = []
+
+    def record(*args: object, **kwargs: object) -> list:
+        loader_threads.append(threading.get_ident())
+        raise _OffloadStop
+
+    monkeypatch.setattr(module, "load_dataset", record)
+    plugin = _instantiate_plugin(module)
+    with pytest.raises(_OffloadStop):
+        await plugin.run(_OffloadUnusedAdapter(), model="m", base_url="http://localhost:1")
+
+    assert loader_threads, "the loader was never called"
+    assert loader_threads[0] != threading.get_ident(), (
+        f"{name} loaded its dataset on the event loop's thread"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("module", "name"), _offload_plugin_params())
+async def test_a_slow_download_does_not_stall_other_tasks(
+    module: Any, name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import threading
+
+    loader_started = threading.Event()
+    release_loader = threading.Event()
+    ticker_ran_while_blocked = False
+    loading_done = False
+
+    def slow(*args: object, **kwargs: object) -> list:
+        loader_started.set()
+        if not release_loader.wait(timeout=2.0):
+            raise AssertionError(f"{name} blocked the event loop; ticker never ran")
+        raise _OffloadStop
+
+    monkeypatch.setattr(module, "load_dataset", slow)
+    plugin = _instantiate_plugin(module)
+
+    async def loading() -> None:
+        nonlocal loading_done
+        try:
+            with pytest.raises(_OffloadStop):
+                await plugin.run(_OffloadUnusedAdapter(), model="m", base_url="http://localhost:1")
+        finally:
+            loading_done = True
+
+    async def ticker() -> None:
+        nonlocal ticker_ran_while_blocked
+        while not loader_started.is_set() and not loading_done:
+            await asyncio.sleep(0)
+        if loader_started.is_set():
+            ticker_ran_while_blocked = True
+            release_loader.set()
+
+    await asyncio.gather(loading(), ticker())
+    assert ticker_ran_while_blocked, f"{name} blocked the event loop during dataset download"
+
+
+# ---------------------------------------------------------------------------
+# GSM8K dataset loader, cache, and prompts
+# ---------------------------------------------------------------------------
+
+
+def test_gsm8k_ground_truth_cache_and_prompts(tmp_path: Path) -> None:
+
+    from tool_eval_bench.plugins.gsm8k.dataset import (
+        GSM8KItem,
+        _extract_ground_truth,
+        _load_from_cache,
+        _save_to_cache,
+    )
+    from tool_eval_bench.plugins.gsm8k.prompts import (
+        FEW_SHOT_EXAMPLES,
+        SYSTEM_PROMPT,
+        build_messages,
+    )
+
+    assert _extract_ground_truth("Some steps\n#### 18") == 18.0
+    assert _extract_ground_truth("Work...\n#### 70,000") == 70_000.0
+    assert _extract_ground_truth("Loss\n#### -5") == -5.0
+    assert _extract_ground_truth("Result\n#### 3.14") == pytest.approx(3.14)
+    for bad in ("No marker here", ""):
+        with pytest.raises(ValueError, match="No #### pattern"):
+            _extract_ground_truth(bad)
+
+    items = [
+        GSM8KItem(index=0, question="Q1?", raw_answer="A1\n#### 5", ground_truth=5.0),
+        GSM8KItem(index=1, question="Q2?", raw_answer="A2\n#### 10", ground_truth=10.0),
+        GSM8KItem(
+            index=2, question="Q3 with émojis 🎉?", raw_answer="A3\n#### 42", ground_truth=42.0
+        ),
+    ]
+    assert items[0].to_dict() == {"index": 0, "question": "Q1?", "ground_truth": 5.0}
+    cache_file = tmp_path / "test.jsonl"
+    _save_to_cache(cache_file, items)
+    assert len(cache_file.read_text(encoding="utf-8").strip().split("\n")) == 3
+    loaded = _load_from_cache(cache_file)
+    assert len(loaded) == 3 and loaded[2].question == "Q3 with émojis 🎉?"
+
+    sparse = tmp_path / "sparse.jsonl"
+    sparse.write_text(
+        '{"index":0,"question":"Q","raw_answer":"A\\n#### 1","ground_truth":1}\n\n'
+        '{"index":1,"question":"Q2","raw_answer":"A\\n#### 2","ground_truth":2}\n\n',
+        encoding="utf-8",
+    )
+    assert len(_load_from_cache(sparse)) == 2
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("", encoding="utf-8")
+    assert _load_from_cache(empty) == []
+
+    assert "math" in SYSTEM_PROMPT.lower()
+    assert len(FEW_SHOT_EXAMPLES) == 8 and all("####" in ex["answer"] for ex in FEW_SHOT_EXAMPLES)
+    assert len(build_messages("What is 2+2?", n_shots=0)) == 2
+    assert len(build_messages("Q?", n_shots=3)) == 8
+    msgs_8 = build_messages("What is 2+2?", n_shots=8)
+    assert len(msgs_8) == 18 and len(build_messages("Q?", n_shots=100)) == 18
+    assert all(
+        msgs_8[i]["role"] == "user" and msgs_8[i + 1]["role"] == "assistant"
+        for i in range(1, 17, 2)
+    )
+    with pytest.raises(ValueError, match="n_shots"):
+        build_messages("Q?", n_shots=-1)
+
+
+def test_gsm8k_rest_download_and_load_dataset(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from tool_eval_bench.plugins import hf_utils
+    from tool_eval_bench.plugins.gsm8k import dataset as gsm
+
+    items = gsm._rows_to_items(
+        [{"question": "q", "answer": "work #### 1,200"}, {"question": "bad", "answer": "no marker"}]
+    )
+    assert len(items) == 1 and items[0].ground_truth == 1200.0
+
+    cache = tmp_path / "gsm8k" / "test.jsonl"
+    partial = tmp_path / "gsm8k" / "test.partial.jsonl"
+    monkeypatch.setattr(gsm, "_CACHE_DIR", cache.parent)
+    monkeypatch.setattr(gsm, "_CACHE_FILE", cache)
+    monkeypatch.setattr(gsm, "_find_cache_file", lambda: cache)
+    monkeypatch.setattr(hf_utils, "load_via_datasets_lib", lambda *a, **k: None)
+    monkeypatch.setattr(
+        hf_utils,
+        "get_dataset_info",
+        lambda dataset, config: {"dataset_info": {"splits": {"test": {"num_examples": 2}}}},
+    )
+    monkeypatch.setattr(
+        hf_utils,
+        "_fetch_with_retry",
+        lambda url, **kw: {
+            "rows": [
+                {"row_idx": 0, "row": {"question": "q", "answer": "work #### 2"}},
+                {"row_idx": 1, "row": {"question": "bad", "answer": "none"}},
+            ]
+        },
+    )
+
+    progress: list[tuple[int, int]] = []
+    downloaded, method = gsm._download_dataset(on_progress=lambda a, b: progress.append((a, b)))
+    assert method == "rest_api" and len(downloaded) == 1 and downloaded[0].ground_truth == 2
+    assert progress == [(2, 2)] and partial.exists()
+    assert gsm.load_dataset(force_download=True)[0].ground_truth == 2
+    assert not partial.exists() and gsm.load_dataset()[0].ground_truth == 2

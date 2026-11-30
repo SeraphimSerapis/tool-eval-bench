@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import math
 import re
 import time
 from dataclasses import dataclass
@@ -18,6 +17,14 @@ from tool_eval_bench.domain.engines import (
     metrics_namespace_present,
 )
 from tool_eval_bench.domain.measurement import MeasurementClient
+from tool_eval_bench.utils.prometheus import (
+    PrometheusMetrics,
+    parse_labels,
+    parse_prometheus_metrics,
+    sum_metric_values,
+)
+
+_parse_labels = parse_labels
 
 logger = logging.getLogger(__name__)
 
@@ -52,101 +59,94 @@ class SpecDecodeCounters:
         return None
 
 
-# Regex patterns for Prometheus counter lines
-# Note: vLLM includes labels like {engine="0",model_name="..."} between the
-# metric name and the value.  The (?:\{[^}]*\})? group handles this optional
-# label block so we match both bare and labelled counter lines.
-# Prometheus numeric value — handles plain and scientific notation (1.378e+06)
-_NUM = r"(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"
+def _counter_names(
+    prefixes: tuple[str, ...],
+    stem: str,
+    suffixes: tuple[str, ...] = ("", "_total"),
+) -> tuple[str, ...]:
+    return tuple(f"{prefix}{stem}{suffix}" for prefix in prefixes for suffix in suffixes)
 
-_PROM_PATTERNS = {
-    # vLLM metrics (both prefix variants) and current llama.cpp counters.
-    "accepted_tokens": re.compile(
-        rf"^(?:vllm[:_]|llamacpp:|tensorfold:)?spec_decode_num_accepted_tokens(?:_total)?(?:\{{[^}}]*\}})?\s+{_NUM}",
-        re.MULTILINE,
-    ),
-    "draft_tokens": re.compile(
-        rf"^(?:vllm[:_]|llamacpp:|tensorfold:)?spec_decode_num_draft_tokens(?:_total)?(?:\{{[^}}]*\}})?\s+{_NUM}",
-        re.MULTILINE,
-    ),
-    "num_drafts": re.compile(
-        rf"^(?:vllm[:_]|llamacpp:|tensorfold:)?spec_decode_num_drafts(?:_total)?(?:\{{[^}}]*\}})?\s+{_NUM}",
-        re.MULTILINE,
-    ),
+
+_STANDARD_SPEC_PREFIXES = ("", "vllm:", "vllm_", "llamacpp:", "tensorfold:")
+
+_PROM_METRIC_NAMES: dict[str, tuple[str, ...]] = {
+    # vLLM metrics (both prefix variants) and current llama.cpp / TensorFold counters.
+    "accepted_tokens": _counter_names(_STANDARD_SPEC_PREFIXES, "spec_decode_num_accepted_tokens"),
+    "draft_tokens": _counter_names(_STANDARD_SPEC_PREFIXES, "spec_decode_num_draft_tokens"),
+    "num_drafts": _counter_names(_STANDARD_SPEC_PREFIXES, "spec_decode_num_drafts"),
 }
 
 # Flare exposes cumulative speculative counters under its own ``flare_``
 # namespace rather than the ``spec_decode_`` naming family.
-_FLARE_PROM_PATTERNS = {
-    "accepted_tokens": re.compile(
-        rf"^flare_accepted_draft_tokens_total(?:\{{[^}}]*\}})?\s+{_NUM}",
-        re.MULTILINE,
-    ),
-    "draft_tokens": re.compile(
-        rf"^flare_verification_draft_tokens_total(?:\{{[^}}]*\}})?\s+{_NUM}",
-        re.MULTILINE,
-    ),
-    "num_drafts": re.compile(
-        rf"^flare_draft_request_rounds_total(?:\{{[^}}]*\}})?\s+{_NUM}",
-        re.MULTILINE,
-    ),
+_FLARE_PROM_METRIC_NAMES: dict[str, tuple[str, ...]] = {
+    "accepted_tokens": ("flare_accepted_draft_tokens_total",),
+    "draft_tokens": ("flare_verification_draft_tokens_total",),
+    "num_drafts": ("flare_draft_request_rounds_total",),
 }
-
 
 # Splash renders its lifetime decode-batch draft counters under ``splash_``
 # (server/metrics.py PROMETHEUS_SERIES). It exports no draft-cycle counter, so
 # a Splash scrape never carries ``num_drafts``.
-_SPLASH_PROM_PATTERNS = {
-    "accepted_tokens": re.compile(
-        rf"^splash_accepted_draft_tokens_total(?:\{{[^}}]*\}})?\s+{_NUM}",
-        re.MULTILINE,
-    ),
-    "draft_tokens": re.compile(
-        rf"^splash_drafted_tokens_total(?:\{{[^}}]*\}})?\s+{_NUM}",
-        re.MULTILINE,
-    ),
+_SPLASH_PROM_METRIC_NAMES: dict[str, tuple[str, ...]] = {
+    "accepted_tokens": ("splash_accepted_draft_tokens_total",),
+    "draft_tokens": ("splash_drafted_tokens_total",),
 }
 
 # Engines whose speculative counters carry their own names instead of the
 # ``spec_decode_`` family, in the order a mixed scrape is read.
-_NAMESPACED_SPEC_PATTERNS: tuple[tuple[EngineProfile, dict[str, re.Pattern[str]]], ...] = (
-    (FLARE, _FLARE_PROM_PATTERNS),
-    (SPLASH, _SPLASH_PROM_PATTERNS),
+_NAMESPACED_SPEC_METRICS: tuple[tuple[EngineProfile, dict[str, tuple[str, ...]]], ...] = (
+    (FLARE, _FLARE_PROM_METRIC_NAMES),
+    (SPLASH, _SPLASH_PROM_METRIC_NAMES),
 )
 
 
-def _has_namespaced_spec_counters(text: str, profile: EngineProfile | None = None) -> bool:
+def _sum_non_negative(metrics: PrometheusMetrics, names: tuple[str, ...]) -> float | None:
+    filtered = {
+        name: [(labels, val) for labels, val in metrics[name] if val >= 0]
+        for name in names
+        if name in metrics
+    }
+    return sum_metric_values(filtered, names)
+
+
+def _has_namespaced_spec_counters(
+    text: str,
+    profile: EngineProfile | None = None,
+    *,
+    parsed: PrometheusMetrics | None = None,
+) -> bool:
     """Whether *text* holds a finite counter sample of an engine-named family.
 
     *profile* restricts the check to that engine's family; ``None`` checks all.
     Finite, as ``parse_prometheus_spec_metrics`` reads them, so detection never
     names a family whose only samples the parser discards.
     """
+    metrics = parse_prometheus_metrics(text) if parsed is None else parsed
     return any(
-        metrics_namespace_present(text, owner) and _parse_counter_family(text, patterns)[1]
-        for owner, patterns in _NAMESPACED_SPEC_PATTERNS
+        metrics_namespace_present(text, owner) and _parse_counter_family(metrics, names)[1]
+        for owner, names in _NAMESPACED_SPEC_METRICS
         if profile is None or owner is profile
     )
 
 
 def _parse_counter_family(
-    text: str, patterns: dict[str, re.Pattern[str]]
+    metrics: PrometheusMetrics, metric_names: dict[str, tuple[str, ...]]
 ) -> tuple[SpecDecodeCounters, bool]:
     counters = SpecDecodeCounters(timestamp=time.time(), has_num_drafts=False)
     matched = False
-    for field_name, pattern in patterns.items():
-        finite = [
-            val for match in pattern.finditer(text) if math.isfinite(val := float(match.group(1)))
-        ]
-        if finite:
+    for field_name, names in metric_names.items():
+        total = _sum_non_negative(metrics, names)
+        if total is not None:
             matched = True
-            setattr(counters, field_name, sum(finite))
+            setattr(counters, field_name, total)
             if field_name == "num_drafts":
                 counters.has_num_drafts = True
     return counters, matched
 
 
-def parse_prometheus_spec_metrics(text: str) -> SpecDecodeCounters:
+def parse_prometheus_spec_metrics(
+    text: str, *, parsed: PrometheusMetrics | None = None
+) -> SpecDecodeCounters:
     """Parse speculative decoding counters from Prometheus text format.
 
     Works with vLLM, llama.cpp, TensorFold, Strata (``spec_decode_``
@@ -154,12 +154,13 @@ def parse_prometheus_spec_metrics(text: str) -> SpecDecodeCounters:
     draft counters, without a step count). Only one counter family is summed
     so a mixed scrape never double-counts.
     """
-    counters, matched = _parse_counter_family(text, _PROM_PATTERNS)
+    metrics = parse_prometheus_metrics(text) if parsed is None else parsed
+    counters, matched = _parse_counter_family(metrics, _PROM_METRIC_NAMES)
     if matched:
         return counters
-    for owner, patterns in _NAMESPACED_SPEC_PATTERNS:
+    for owner, names in _NAMESPACED_SPEC_METRICS:
         if metrics_namespace_present(text, owner):
-            owned, owned_matched = _parse_counter_family(text, patterns)
+            owned, owned_matched = _parse_counter_family(metrics, names)
             if owned_matched:
                 return owned
     return counters
@@ -191,32 +192,17 @@ _SUPPORTED_SPEC_METHODS = frozenset(
     }
 )
 
-# `[^"]` also matches a backslash, so `(?:\\.|[^"])*` gave the engine two ways
-# to consume every escape and exponential backtracking to work through on a
-# label that never closes its quote. Excluding the backslash from the negated
-# class leaves exactly one parse. Metrics text comes off the wire from whatever
-# server the run points at, so this is reachable input.
-_LABEL_PATTERN = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)="((?:[^"\\]|\\.)*)"')
-
-_LABELLED_SAMPLE = re.compile(
-    r"^(?P<name>[A-Za-z_:][A-Za-z0-9_:]*)\{(?P<labels>[^}]*)\}",
-    re.MULTILINE,
-)
-
 # ``method`` is generic enough to mean something else on an unrelated metric,
 # so it only counts on a speculative series. The longer names are unambiguous.
 _SPEC_SERIES_METHOD_LABELS = ("spec_method", "speculative_method", "method")
 _ANY_SERIES_METHOD_LABELS = ("spec_method", "speculative_method")
-
-
-def _parse_labels(raw_labels: str | None) -> dict[str, str]:
-    """Parse the simple quoted labels emitted by Prometheus text format."""
-    if not raw_labels:
-        return {}
-    return {
-        name: value.replace(r"\"", '"').replace(r"\\", "\\")
-        for name, value in _LABEL_PATTERN.findall(raw_labels)
+_FLARE_SPEC_METRICS = frozenset(
+    {
+        "flare_accepted_draft_tokens_total",
+        "flare_verification_draft_tokens_total",
+        "flare_draft_request_rounds_total",
     }
+)
 
 
 def _canonical_spec_method(value: str) -> str | None:
@@ -259,7 +245,12 @@ def canonical_spec_method_hint(value: str) -> str | None:
     return _canonical_spec_method(value) or value
 
 
-def _detect_spec_method(text: str, profile: EngineProfile | None = None) -> str:
+def _detect_spec_method(
+    text: str,
+    profile: EngineProfile | None = None,
+    *,
+    parsed: PrometheusMetrics | None = None,
+) -> str:
     """Detect a method only when a sample carries an explicit method label.
 
     No vLLM, SGLang, or llama.cpp exporter puts a method label on its
@@ -271,35 +262,31 @@ def _detect_spec_method(text: str, profile: EngineProfile | None = None) -> str:
     When no label names a method, *profile*'s ``fixed_spec_method`` does.
     Detection and spec-live both resolve through here so they cannot disagree.
     """
-    method = _labelled_spec_method(text)
+    metrics = parse_prometheus_metrics(text) if parsed is None else parsed
+    method = _labelled_spec_method(metrics)
     if method == "unknown" and profile is not None and profile.fixed_spec_method:
         return profile.fixed_spec_method
     return method
 
 
-def _labelled_spec_method(text: str) -> str:
-    for match in _LABELLED_SAMPLE.finditer(text):
-        name = match.group("name").lower()
+def _labelled_spec_method(metrics: PrometheusMetrics) -> str:
+    for raw_name, samples in metrics.items():
+        name = raw_name.lower()
         is_spec_series = (
             "spec_decode" in name
             or name.startswith("sglang:spec_")
             or name.startswith("flare_speculative_")
-            or name
-            in {
-                "flare_accepted_draft_tokens_total",
-                "flare_verification_draft_tokens_total",
-                "flare_draft_request_rounds_total",
-            }
+            or name in _FLARE_SPEC_METRICS
         )
         label_names = _SPEC_SERIES_METHOD_LABELS if is_spec_series else _ANY_SERIES_METHOD_LABELS
-        labels = _parse_labels(match.group("labels"))
-        for label_name in label_names:
-            value = labels.get(label_name)
-            if value is None:
-                continue
-            method = _canonical_spec_method(value)
-            if method is not None:
-                return method
+        for labels, _ in samples:
+            for label_name in label_names:
+                value = labels.get(label_name)
+                if value is None:
+                    continue
+                method = _canonical_spec_method(value)
+                if method is not None:
+                    return method
     return "unknown"
 
 
@@ -379,9 +366,10 @@ async def detect_spec_decoding(
         resp = await measurement.metrics(metrics_url=metrics_url)
         if resp.status_code == 200:
             text = resp.text
+            parsed = parse_prometheus_metrics(text)
 
             # vLLM, Flare, Splash, and compatible exporters: look for spec counters.
-            if "spec_decode" in text or _has_namespaced_spec_counters(text):
+            if "spec_decode" in text or _has_namespaced_spec_counters(text, parsed=parsed):
                 info.active = True
                 info.has_prometheus = True
                 info.detail = "Detected via Prometheus /metrics (spec_decode counters present)"
@@ -392,23 +380,29 @@ async def detect_spec_decoding(
                 # as model_name="acme/strata:7b" does not name the engine.
                 # Every engine in SPEC_COUNTER_ORDER renders its counters
                 # whether or not it drafts, so only drafted tokens prove activity.
-                _, has_standard_counters = _parse_counter_family(text, _PROM_PATTERNS)
-                namespaced = {owner for owner, _ in _NAMESPACED_SPEC_PATTERNS}
+                _, has_standard_counters = _parse_counter_family(parsed, _PROM_METRIC_NAMES)
+                namespaced = {owner for owner, _ in _NAMESPACED_SPEC_METRICS}
                 # parse_prometheus_spec_metrics reads an engine-named family only
                 # when no spec_decode_ family is present. The rules applied here
                 # must belong to the family it reads, so a load-only namespace
                 # (llamacpp:, strata:) never claims another engine's counters.
-                reads_namespaced = not has_standard_counters and _has_namespaced_spec_counters(text)
+                reads_namespaced = not has_standard_counters and _has_namespaced_spec_counters(
+                    text, parsed=parsed
+                )
                 for profile in SPEC_COUNTER_ORDER:
                     if profile in namespaced:
-                        if not reads_namespaced or not _has_namespaced_spec_counters(text, profile):
+                        if not reads_namespaced or not _has_namespaced_spec_counters(
+                            text, profile, parsed=parsed
+                        ):
                             continue
                     elif reads_namespaced:
                         continue
                     if metrics_namespace_present(text, profile):
-                        info.active = parse_prometheus_spec_metrics(text).draft_tokens > 0
+                        info.active = (
+                            parse_prometheus_spec_metrics(text, parsed=parsed).draft_tokens > 0
+                        )
                         info.has_per_request_timings = profile.absent_draft_n_is_zero
-                        info.method = _detect_spec_method(text, profile)
+                        info.method = _detect_spec_method(text, profile, parsed=parsed)
                         info.detail = profile.spec_counter_detail or info.detail
                         info.engine_name = profile.display_name
                         break
@@ -416,12 +410,16 @@ async def detect_spec_decoding(
                     # vLLM only exports spec_decode_* when speculation is configured,
                     # so zero-count vllm:/vllm_ series stay active; unprefixed
                     # exporters require positive drafted tokens to prove activity.
+                    # Scan the raw text: the parser drops NaN samples, so a
+                    # vllm_ family whose values are all NaN has no parsed name.
                     has_vllm_prefix = metrics_namespace_present(text, VLLM) or bool(
                         re.search(r"^vllm_spec_decode_", text, re.MULTILINE)
                     )
                     if not has_vllm_prefix:
-                        info.active = parse_prometheus_spec_metrics(text).draft_tokens > 0
-                    info.method = _detect_spec_method(text)
+                        info.active = (
+                            parse_prometheus_spec_metrics(text, parsed=parsed).draft_tokens > 0
+                        )
+                    info.method = _detect_spec_method(text, parsed=parsed)
 
             # llama.cpp: no spec_decode counters, but we can detect the backend
             # and know that draft stats will come from per-request timings.

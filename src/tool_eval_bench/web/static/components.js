@@ -123,6 +123,10 @@ export function banner(kind, iconName, ...content) {
   );
 }
 
+export function spacedBanner(kind, iconName, ...content) {
+  return h("div", { class: "section-spacer" }, banner(kind, iconName, ...content));
+}
+
 export function segmented(options, current, onPick, label) {
   return h(
     "div",
@@ -171,6 +175,37 @@ export function modelBlock(model, cls) {
     org ? h("span", { class: cls === "run-model" ? "run-org" : "org", text: org }) : null,
     h("span", { class: cls === "run-model" ? "run-name" : "name", text: name })
   );
+}
+
+export function disclosureCell(label, open, onToggle) {
+  return h(
+    "td",
+    {},
+    h(
+      "button",
+      { type: "button", class: "disclosure", "aria-expanded": String(open), onclick: onToggle },
+      icon("chevron"),
+      h("span", { class: "mono muted", text: label })
+    )
+  );
+}
+
+export function renderTable(headers, bodyRows, opts = {}) {
+  const ths = headers.map((col) => {
+    if (typeof col === "string") return h("th", { scope: "col", text: col });
+    const { cls, title, content, text, label } = col;
+    return h(
+      "th",
+      { scope: "col", class: cls || null, title: title || null, text: content ? null : (text ?? label) },
+      content || null
+    );
+  });
+  const rows = bodyRows.length
+    ? bodyRows
+    : opts.emptyText
+      ? [h("tr", {}, h("td", { colspan: headers.length, class: "muted", text: opts.emptyText }))]
+      : [];
+  return h("div", { class: "table-wrap" }, h("table", { class: "table" }, h("thead", {}, h("tr", {}, ths)), h("tbody", {}, rows)));
 }
 
 export function preserveScroll(container, render) {

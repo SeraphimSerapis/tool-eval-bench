@@ -1,21 +1,47 @@
-"""Tests for the web UI schema, endpoint probe, run launcher, stop, and resume endpoints."""
+"""Tests for the web UI schema, endpoint probe, launcher, stop, and resume endpoints."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
+import logging
+import re
+import shutil
+import socket
+import subprocess
+import threading
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+from rich.console import Console
 
-from tests.web_support import TEST_TOKEN, web_client
+import tool_eval_bench.web as web
+from tests.web_support import AUTH_HEADERS, TEST_TOKEN, web_client
+from tool_eval_bench.application.reviewer import resolve_reviewer, reviewer_config
 from tool_eval_bench.application.run_config import RunSettings, build_run_config
+from tool_eval_bench.application.run_context import BackendDetection
 from tool_eval_bench.application.run_queries import get_run
+from tool_eval_bench.cli.server import DISCOVERY_PORTS
 from tool_eval_bench.domain.adapters import ChatCompletionResult
+from tool_eval_bench.domain.review import ReviewerSettings
 from tool_eval_bench.evals.scenarios import ALL_SCENARIOS
 from tool_eval_bench.storage.db import RunRepository
 from tool_eval_bench.web import create_app
-from tool_eval_bench.web.launcher import _fetch_models_json
+from tool_eval_bench.web.launcher import (
+    RunConflict,
+    _integer,
+    _number,
+    _open_service_async,
+    _resolve_launcher_scenarios,
+    launch_web_run,
+    probe_endpoint_models,
+    resume_web_run,
+    stop_web_run,
+)
+from tool_eval_bench.web.live import LiveRunHub, _tail_stored_run
 
 _BASE_URL = "http://localhost:8000"
 _LAUNCH = {
@@ -25,6 +51,16 @@ _LAUNCH = {
     "preset": "custom",
     "scenarios": ["TC-01", "TC-02"],
 }
+_PAIRED = {
+    **_LAUNCH,
+    "api_key": "main-key",
+    "reviewer_base_url": "http://critic.test:8001",
+    "reviewer_model": "critic",
+    "reviewer_scope": "final",
+    "reviewer_max_rounds": 2,
+    "reviewer_temperature": 0.1,
+}
+_STATIC_DIR = Path(__file__).resolve().parents[1] / "src" / "tool_eval_bench" / "web" / "static"
 
 
 def _answer() -> ChatCompletionResult:
@@ -39,10 +75,9 @@ def _answer() -> ChatCompletionResult:
 
 class _FakeAdapter:
     def __init__(self, delay_s: float = 0.0) -> None:
-        self.delay_s = delay_s
-        self.calls = 0
+        self.delay_s, self.calls = delay_s, 0
 
-    async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
+    async def chat_completion(self, **_: Any) -> ChatCompletionResult:
         self.calls += 1
         if self.delay_s > 0:
             await asyncio.sleep(self.delay_s)
@@ -53,54 +88,51 @@ class _FakeAdapter:
 
 
 class _StallAfterFirst(_FakeAdapter):
-    """Answers the first request, then hangs until the run is cancelled."""
-
-    async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
+    async def chat_completion(self, **_: Any) -> ChatCompletionResult:
         self.calls += 1
         if self.calls > 1:
             await asyncio.Event().wait()
         return _answer()
 
 
+class _ApprovingReviewer:
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+
+    async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
+        self.requests.append(kwargs)
+        return ChatCompletionResult(content='{"verdict": "approve", "feedback": ""}')
+
+    async def aclose(self) -> None:
+        pass
+
+
 def _use_adapter(monkeypatch: pytest.MonkeyPatch, adapter: Any) -> None:
     monkeypatch.setattr(
         "tool_eval_bench.application.service.BenchmarkService._adapter_for",
-        lambda self, *args, **kwargs: adapter,
+        lambda self, *a, **k: adapter,
     )
 
 
-@pytest.mark.asyncio
-async def test_web_model_fallback_preserves_query_parameters(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    requested: list[httpx.URL] = []
+def _use_reviewer(monkeypatch: pytest.MonkeyPatch) -> _ApprovingReviewer:
+    rev = _ApprovingReviewer()
+    monkeypatch.setattr("tool_eval_bench.application.service.build_adapter", lambda *a, **k: rev)
+    return rev
 
-    def respond(request: httpx.Request) -> httpx.Response:
-        requested.append(request.url)
-        status = 404 if request.url.path == "/proxy/v1/models" else 200
-        return httpx.Response(status, request=request, json={"data": []})
 
-    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-    monkeypatch.setattr("tool_eval_bench.web.launcher.httpx.AsyncClient", lambda **kwargs: client)
-    try:
-        body = await _fetch_models_json(
-            "https://proxy.example/proxy/v1?tenant=research",
-            "https://proxy.example/proxy/v1/models?tenant=research",
-            {},
-            "openai",
-        )
-    finally:
-        await client.aclose()
+def _app(env: dict[str, str], **kw: Any) -> Any:
+    return create_app(output_dir=env["output_dir"], token=TEST_TOKEN, **kw)
 
-    assert body == {"data": []}
-    assert [(url.path, url.query) for url in requested] == [
-        ("/proxy/v1/models", b"tenant=research"),
-        ("/proxy/models", b"tenant=research"),
-    ]
+
+async def _await_session(app: Any, run_id: str) -> Any:
+    sess = app.state.live_hub.get(run_id)
+    assert sess is not None and sess.task is not None
+    await sess.task
+    return sess
 
 
 @pytest.fixture()
-def launcher_env(tmp_path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+def launcher_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     db_path = str(tmp_path / "benchmarks.sqlite")
     out_dir = str(tmp_path / "runs")
     monkeypatch.setattr(
@@ -108,9 +140,6 @@ def launcher_env(tmp_path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
         lambda: RunRepository(db_path=db_path),
     )
 
-    # Web-launched runs open their own repository through open_benchmark_service.
-    # A subclass rather than a lambda: the service also uses the name in type
-    # expressions evaluated at runtime.
     class _TempRepository(RunRepository):
         def __init__(self, db_path: str | None = None) -> None:
             super().__init__(db_path=db_path or temp_db)
@@ -123,7 +152,6 @@ def launcher_env(tmp_path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
 
 
 def _store_run(db_path: str, run_id: str, *, status: str, **overrides: Any) -> None:
-    """Persist a run whose config the current schema built, as a CLI run would."""
     scenarios = [s for s in ALL_SCENARIOS if s.id in {"TC-01", "TC-02"}]
     values: dict[str, Any] = {
         "model": "Qwen/Qwen3-8B",
@@ -166,12 +194,42 @@ async def _wait_for(predicate: Any, *, timeout: float = 5.0) -> None:
 
 
 @pytest.mark.asyncio
-async def test_schema_and_probe_endpoints(
-    launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+async def test_web_model_fallback_preserves_query_parameters(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    app = create_app(output_dir=launcher_env["output_dir"], token=TEST_TOKEN)
+    from tool_eval_bench.web.probe import probe_endpoint_models as probe_models
 
-    async def _fake_fetch_models(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    requested: list[httpx.URL] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requested.append(request.url)
+        return httpx.Response(
+            404 if request.url.path == "/proxy/v1/models" else 200,
+            request=request,
+            json={"data": []},
+        )
+
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "tool_eval_bench.utils.model_discovery.httpx.AsyncClient",
+        lambda **kw: real_async_client(transport=httpx.MockTransport(respond)),
+    )
+    res = await probe_models(
+        base_url="https://proxy.example/proxy/v1?tenant=research", wire_format="openai"
+    )
+    assert res["reachable"] is True and [(u.path, u.query) for u in requested[:2]] == [
+        ("/proxy/v1/models", b"tenant=research"),
+        ("/proxy/models", b"tenant=research"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_schema_probe_and_discovery_contracts(
+    launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    app = _app(launcher_env)
+
+    async def _fake_fetch(*_a: Any, **_k: Any) -> dict[str, Any]:
         return {
             "data": [
                 {"id": "qwen3-8b", "root": "Qwen/Qwen3-8B-FP8"},
@@ -180,113 +238,229 @@ async def test_schema_and_probe_endpoints(
             ]
         }
 
-    monkeypatch.setattr("tool_eval_bench.web.launcher._fetch_models_json", _fake_fetch_models)
-
+    monkeypatch.setattr("tool_eval_bench.web.probe.fetch_models_json", _fake_fetch)
     async with web_client(app) as client:
-        schema_resp = await client.get("/api/schema")
-        assert schema_resp.status_code == 200
-        schema_data = schema_resp.json()
-        assert any(p["id"] == "short" and p["count"] == 15 for p in schema_data["presets"])
-        assert any(p["id"] == "standard" and p["count"] == 69 for p in schema_data["presets"])
-        assert any(p["id"] == "hardmode" and p["count"] == 104 for p in schema_data["presets"])
-        assert len(schema_data["categories"]) == 16
+        sd = (await client.get("/api/schema")).json()
+        assert any(p["id"] == "short" and p["count"] == 15 for p in sd["presets"])
+        assert any(p["id"] == "standard" and p["count"] == 69 for p in sd["presets"])
+        assert (
+            any(p["id"] == "hardmode" and p["count"] == 104 for p in sd["presets"])
+            and len(sd["categories"]) == 16
+        )
 
-        probe_resp = await client.post("/api/probe", json={"base_url": _BASE_URL})
-        assert probe_resp.status_code == 200
-        probe_data = probe_resp.json()
-        assert probe_data["reachable"] is True
-        assert probe_data["resolved_base_url"] == _BASE_URL
-        assert probe_data["models"] == [
+        pr = await client.post("/api/probe", json={"base_url": _BASE_URL})
+        assert (
+            pr.status_code == 200
+            and pr.json()["reachable"] is True
+            and pr.json()["resolved_base_url"] == _BASE_URL
+        )
+        assert pr.json()["models"] == [
             {"id": "qwen3-8b", "display_name": "qwen3-8b"},
             {"id": "qwen3-8b:fast", "display_name": "qwen3-8b:fast"},
             {"id": "llama3-70b", "display_name": "llama3-70b"},
         ]
-
-        # The probe used to be a GET, which a cross-site <img> could trigger.
         assert (await client.get("/api/probe")).status_code == 405
 
-
-@pytest.mark.asyncio
-async def test_probe_redacts_urls_in_errors_and_withholds_them_when_redacting(
-    launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
-) -> None:
     secret_url = "http://gpu-7.internal.example:8000/v1?key=sk-leak"
 
-    async def _failing_fetch(*args: Any, **kwargs: Any) -> Any:
+    async def _fail_fetch(*_a: Any, **_k: Any) -> Any:
         raise httpx.ConnectError(f"Connection refused for url '{secret_url}/models'")
 
-    monkeypatch.setattr("tool_eval_bench.web.launcher._fetch_models_json", _failing_fetch)
-    app = create_app(token=TEST_TOKEN, redact_url=True)
-    async with web_client(app) as client:
+    monkeypatch.setattr("tool_eval_bench.web.probe.fetch_models_json", _fail_fetch)
+    async with web_client(create_app(token=TEST_TOKEN, redact_url=True)) as client:
         resp = await client.post("/api/probe", json={"base_url": secret_url})
     body = resp.json()
-    assert body["reachable"] is False
-    assert "gpu-7.internal.example" not in resp.text
-    assert "sk-leak" not in resp.text
-    assert "resolved_base_url" not in body
+    assert (
+        body["reachable"] is False
+        and "gpu-7.internal.example" not in resp.text
+        and "sk-leak" not in resp.text
+        and "resolved_base_url" not in body
+    )
+
+    probed_urls: list[str] = []
+
+    async def fake_fetch(url: str, api_key: str | None = None, **_: Any) -> Any:
+        probed_urls.append(url)
+        return {"data": ["skip-me", {"id": ""}, {"id": "discovered-model"}]}
+
+    monkeypatch.setattr("tool_eval_bench.web.probe.fetch_models_json", fake_fetch)
+    monkeypatch.setenv("TOOL_EVAL_BASE_URL", "http://127.0.0.1:8123")
+    env_res = await probe_endpoint_models(base_url=None)
+    assert env_res["reachable"] is True and env_res["resolved_base_url"] == "http://127.0.0.1:8123"
+    assert env_res["models"] == [{"id": "discovered-model", "display_name": "discovered-model"}]
+
+    monkeypatch.delenv("TOOL_EVAL_BASE_URL", raising=False)
+
+    async def fake_disc() -> tuple[str, str, str]:
+        return ("http://127.0.0.1:8000", "vllm", "vLLM")
+
+    monkeypatch.setattr("tool_eval_bench.web.probe._discover_async", fake_disc)
+    assert (await probe_endpoint_models(base_url=None))[
+        "resolved_base_url"
+    ] == "http://127.0.0.1:8000"
+
+    async def fake_none() -> None:
+        return None
+
+    monkeypatch.setattr("tool_eval_bench.web.probe._discover_async", fake_none)
+    async with web_client(app) as client:
+        ep = await client.post(
+            "/api/probe", content=b"", headers={"Content-Type": "application/json"}
+        )
+    assert (
+        ep.status_code == 200
+        and ep.json()["reachable"] is False
+        and "No inference server found" in ep.json()["error"]
+    )
+
+    # Reviewer probes never leak main env keys or URL tokens, and validate URLs
+    monkeypatch.setenv("TOOL_EVAL_API_KEY", "main-env-key")
+    seen_keys: list[str | None] = []
+
+    async def rev_fetch(_u: str, api_key: str | None = None, **_: Any) -> Any:
+        seen_keys.append(api_key)
+        return {"data": [{"id": "critic"}]}
+
+    monkeypatch.setattr("tool_eval_bench.web.probe.fetch_models_json", rev_fetch)
+    found = await probe_endpoint_models(base_url="http://critic.test:8001", reviewer=True)
+    missing = await probe_endpoint_models(base_url=None, reviewer=True)
+    assert [m["id"] for m in found["models"]] == ["critic"] and "main-env-key" not in str(seen_keys)
+    assert missing["reachable"] is False and "reviewer" in missing["error"]
+
+    bad_url = "https://critic.example/route/PATHTOKEN88/v1?key=QUERYTOKEN88"
+
+    async def fail_tok(base: str, api_key: str | None = None, **_: Any) -> Any:
+        logging.getLogger("httpx").info("HTTP Request: GET %s/models", base)
+        raise httpx.ConnectError(f"cannot reach {base}/models")
+
+    monkeypatch.setattr("tool_eval_bench.web.probe.fetch_models_json", fail_tok)
+    with caplog.at_level("INFO"):
+        tok_res = await probe_endpoint_models(base_url=bad_url, reviewer=True)
+    for tok in ("PATHTOKEN88", "QUERYTOKEN88"):
+        assert tok not in caplog.text and tok not in str(tok_res)
+    assert (
+        tok_res["reachable"] is False
+        and tok_res["base_url"] == "https://***"
+        and not any(logging.getLogger("httpx").filters)
+    )
+
+    mal = await probe_endpoint_models(base_url="http://[::1", reviewer=True)
+    assert mal == {
+        "reachable": False,
+        "error": "The reviewer Base URL is not a valid http(s) URL.",
+        "models": [],
+    }
 
 
 @pytest.mark.asyncio
-async def test_model_picker_uses_a_select_instead_of_a_datalist(
-    launcher_env: dict[str, str],
+async def test_sanitized_env_prefill_dispatches_to_the_raw_env_url(
+    launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A datalist filters its options by the input's value, hiding probed models.
+    raw_env = "http://user:pw-SECRET@gpu.test:8000/v1?key=sk-QUERY"
+    monkeypatch.setenv("TOOL_EVAL_BASE_URL", raw_env)
+    probed: list[str] = []
 
-    The launcher bound the model input to a <datalist> and auto-filled the
-    first probed model, so browsers filtered every other entry out of the list
-    and the models looked unselectable. The picker must stay a <select> fed by
-    /api/probe, with the free-text field only behind the custom entry.
-    """
-    app = create_app(output_dir=launcher_env["output_dir"], token=TEST_TOKEN)
+    async def fetch(url: str, api_key: str | None = None, **_: Any) -> Any:
+        probed.append(url)
+        return {"data": [{"id": "m"}]}
+
+    async def detect(*_a: Any, **_k: Any) -> Any:
+        return BackendDetection(backend="vllm", server_name=None)
+
+    monkeypatch.setattr("tool_eval_bench.web.probe.fetch_models_json", fetch)
+    monkeypatch.setattr("tool_eval_bench.web.probe.identify_backend", detect)
+    adapter_urls: list[str] = []
+
+    def adapter_for(_self: Any, _backend: str, base_url: str = "", *_a: Any, **_k: Any) -> Any:
+        adapter_urls.append(base_url)
+        return _FakeAdapter()
+
+    monkeypatch.setattr(
+        "tool_eval_bench.application.service.BenchmarkService._adapter_for", adapter_for
+    )
+    app = _app(launcher_env)
     async with web_client(app) as client:
-        script = (await client.get("/static/live.js")).text
-    assert "launch-model-select" in script
-    assert "probed-models-datalist" not in script
+        prefill = (await client.get("/api/schema")).json()["defaults"]["base_url"]
+        assert prefill == "http://gpu.test:8000/v1"
+        probe = await client.post("/api/probe", json={"base_url": prefill})
+        other = await client.post("/api/probe", json={"base_url": "http://gpu.test:8000/v2"})
+        launch = await client.post("/api/runs", json={**_LAUNCH, "base_url": prefill})
+        assert launch.status_code == 202
+        await _await_session(app, launch.json()["run_id"])
+    assert probed == [raw_env, "http://gpu.test:8000/v2"] and adapter_urls == [raw_env]
+    assert probe.json()["base_url"] == prefill and "SECRET" not in probe.text
+    assert other.json()["base_url"] == "http://gpu.test:8000/v2"
+
+
+def test_launcher_static_js_wiring_guards() -> None:
+    ljs = (_STATIC_DIR / "launcher.js").read_text(encoding="utf-8")
+    lb_js = (_STATIC_DIR / "leaderboard.js").read_text(encoding="utf-8")
+    rr_js = (_STATIC_DIR / "runs_rail.js").read_text(encoding="utf-8")
+
+    assert "launch-model-select" in ljs and "probed-models-datalist" not in ljs
+    assert 'numField("Seed", "launch-seed"' in ljs and "function readSeedField(" in ljs
+    submit = ljs.split("async function submitLaunch(", maxsplit=1)[1].split("\n}\n", maxsplit=1)[0]
+    assert "seed: seed.value" in submit and "runId" not in submit
+
+    assert (
+        "onchange: forgetReviewerKeyOnNewOrigin" in ljs
+        and "oninput: bindReviewerKeyToOrigin" in ljs
+    )
+    eff = ljs.split("function effectiveReviewerOrigin(", maxsplit=1)[1].split("\n}\n", maxsplit=1)[
+        0
+    ]
+    assert 'byId("launch-base-url")' in eff
+    probe = ljs.split("async function probeReviewer(", maxsplit=1)[1].split("\n}\n", maxsplit=1)[0]
+    assert "ownKey || (sameOrigin ? runKey" in probe
+    assert 'wire_format: ownUrl ? undefined : byId("launch-wire-format")' in probe
+    assert (
+        "!models.some((m) => m.id === current)" in probe
+        and "modelInput.value = models[0].id;" in probe
+        and "is not listed here, now" in probe
+    )
+    assert "row.reviewer_model ? h(" in lb_js
+    for fn in ("function bindReviewerKeyToOrigin(", "function forgetReviewerKeyOnNewOrigin("):
+        assert (
+            "effectiveReviewerOrigin()"
+            in ljs.split(fn, maxsplit=1)[1].split("\n}\n", maxsplit=1)[0]
+        )
+    for fn in (
+        "async function probeReviewer(",
+        "function readReviewerFields(",
+        "async function resumeInterruptedRun(",
+    ):
+        assert (
+            "forgetReviewerKeyOnNewOrigin()"
+            in ljs.split(fn, maxsplit=1)[1].split("\n}\n", maxsplit=1)[0]
+        )
+
+    assert all(
+        tok in ljs
+        for tok in (
+            "function readNumericField(",
+            "el.validity?.badInput",
+            "Number.isFinite(num)",
+            "Could not resume the run:",
+        )
+    )
+    assert "gone.has(state.liveRunId)" in rr_js and "resetLiveState()" in rr_js
 
 
 @pytest.mark.asyncio
-async def test_launcher_form_exposes_the_seed_field(launcher_env: dict[str, str]) -> None:
-    """The Launch & Live form omitted the sampling seed the launcher accepts."""
-    app = create_app(output_dir=launcher_env["output_dir"], token=TEST_TOKEN)
-    async with web_client(app) as client:
-        script = (await client.get("/static/live.js")).text
-    assert 'input("launch-seed"' in script
-    assert "function readSeedField(" in script
-    submit_block = script.split("async function submitLaunch(", maxsplit=1)[1].split(
-        "function turnRow(", maxsplit=1
-    )[0]
-    assert "seed: seed.value" in submit_block
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("seed", "expected"),
-    [
-        (None, None),  # no seed key at all
-        ("", None),  # cleared field
-        (0, 0),  # 0 is a seed, not "unset"
-        (1234, 1234),
-    ],
-)
+@pytest.mark.parametrize(("seed", "expected"), [(None, None), ("", None), (0, 0), (1234, 1234)])
 async def test_launch_stores_the_requested_seed(
-    launcher_env: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch,
-    seed: Any,
-    expected: int | None,
+    launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch, seed: Any, expected: int | None
 ) -> None:
     _use_adapter(monkeypatch, _FakeAdapter())
-    app = create_app(output_dir=launcher_env["output_dir"], token=TEST_TOKEN)
+    app = _app(launcher_env)
     payload = dict(_LAUNCH) if seed is None else {**_LAUNCH, "seed": seed}
     async with web_client(app) as client:
         resp = await client.post("/api/runs", json=payload)
         assert resp.status_code == 202
         run_id = resp.json()["run_id"]
-        session = app.state.live_hub.get(run_id)
-        assert session is not None and session.task is not None
-        await session.task
+        await _await_session(app, run_id)
     stored = await asyncio.to_thread(get_run, run_id, include_traces=False)
-    assert stored is not None
-    assert stored["config"]["seed"] == expected
+    assert stored is not None and stored["config"]["seed"] == expected
 
 
 @pytest.mark.asyncio
@@ -294,41 +468,35 @@ async def test_launch_run_executes_and_persists_results(
     launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _use_adapter(monkeypatch, _FakeAdapter())
-    app = create_app(output_dir=launcher_env["output_dir"], token=TEST_TOKEN)
+    app = _app(launcher_env)
     async with web_client(app) as client:
-        bad_resp = await client.post("/api/runs", json={"model": "m"})
-        assert bad_resp.status_code == 400
-
-        launch_resp = await client.post("/api/runs", json={**_LAUNCH, "label": "web-smoke"})
-        assert launch_resp.status_code == 202
-        started = launch_resp.json()
+        assert (await client.post("/api/runs", json={"model": "m"})).status_code == 400
+        lr = await client.post("/api/runs", json={**_LAUNCH, "label": "web-smoke"})
+        assert lr.status_code == 202
+        started = lr.json()
         run_id = started["run_id"]
         assert started["total_scenarios"] == 2
-
-        session = app.state.live_hub.get(run_id)
-        assert session is not None and session.task is not None
-        await session.task
-
-        run_resp = await client.get(f"/api/runs/{run_id}")
-        assert run_resp.status_code == 200
-        run_data = run_resp.json()
-        assert run_data["status"] == "completed"
-        assert run_data["label"] == "web-smoke"
-        assert len(run_data["scores"]["scenario_results"]) == 2
+        await _await_session(app, run_id)
+        rd = (await client.get(f"/api/runs/{run_id}")).json()
+        assert (
+            rd["status"] == "completed"
+            and rd["label"] == "web-smoke"
+            and len(rd["scores"]["scenario_results"]) == 2
+        )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [
-        ("temperature", None, None),  # null falls back to the default
+        ("temperature", None, None),
         ("temperature", "warm", "temperature must be a number"),
         ("temperature", -0.5, "temperature must be at least 0"),
         ("timeout_seconds", 0, "timeout_seconds must be greater than 0"),
         ("max_turns", 2.5, "max_turns must be a whole number"),
         ("concurrency", 0, "concurrency must be at least 1"),
         ("concurrency", 33, "concurrency must be at most 32"),
-        ("concurrency", 32, None),  # upper bound is inclusive
+        ("concurrency", 32, None),
         ("seed", [1], "seed must be a number"),
         ("seed", 2.5, "seed must be a whole number"),
         ("temperature", "nan", "temperature must be finite"),
@@ -342,35 +510,47 @@ async def test_launch_rejects_malformed_numbers_with_400(
     message: str | None,
 ) -> None:
     _use_adapter(monkeypatch, _FakeAdapter())
-    app = create_app(output_dir=launcher_env["output_dir"], token=TEST_TOKEN)
+    app = _app(launcher_env)
     async with web_client(app) as client:
         resp = await client.post("/api/runs", json={**_LAUNCH, field: value})
         if message is None:
             assert resp.status_code == 202
-            await app.state.live_hub.get(resp.json()["run_id"]).task
+            await _await_session(app, resp.json()["run_id"])
         else:
-            assert resp.status_code == 400
-            assert message in resp.json()["error"]
+            assert resp.status_code == 400 and message in resp.json()["error"]
+
+
+def test_numeric_defaults_have_the_declared_types() -> None:
+    assert type(_number({}, "temperature", 0)) is float
+    assert type(_integer({}, "max_turns", 8, minimum=1)) is int
+    assert _integer({"max_turns": ""}, "max_turns", 8) == 8
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["system_prompt", "label", "api_key"])
+async def test_launch_rejects_non_string_optional_text_fields(
+    launcher_env: dict[str, str], field: str
+) -> None:
+    async with web_client(_app(launcher_env)) as client:
+        resp = await client.post("/api/runs", json={**_LAUNCH, field: 123})
+    assert resp.status_code == 400 and f"{field} must be a string" in resp.json()["error"]
 
 
 @pytest.mark.asyncio
 async def test_run_failure_reason_is_redacted(
     launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def _boom(self: Any, *args: Any, **kwargs: Any) -> Any:
+    def _boom(*_a: Any, **_k: Any) -> Any:
         raise RuntimeError("upstream refused http://gpu-7.internal.example:8000/v1?key=sk-leak")
 
     monkeypatch.setattr("tool_eval_bench.application.service.BenchmarkService._adapter_for", _boom)
-    app = create_app(output_dir=launcher_env["output_dir"], token=TEST_TOKEN)
+    app = _app(launcher_env)
     async with web_client(app) as client:
         resp = await client.post("/api/runs", json=_LAUNCH)
-        session = app.state.live_hub.get(resp.json()["run_id"])
-        await session.task
-    final = session.history[-1]
-    assert final["event"] == "run_interrupted"
-    assert "upstream refused" in final["reason"]
-    assert "gpu-7.internal.example" not in final["reason"]
-    assert "sk-leak" not in final["reason"]
+        sess = await _await_session(app, resp.json()["run_id"])
+    final = sess.history[-1]
+    assert final["event"] == "run_interrupted" and "upstream refused" in final["reason"]
+    assert "gpu-7.internal.example" not in final["reason"] and "sk-leak" not in final["reason"]
 
 
 @pytest.mark.asyncio
@@ -379,101 +559,79 @@ async def test_stop_keeps_real_checkpoints_and_resume_replays_them(
 ) -> None:
     stalling = _StallAfterFirst()
     _use_adapter(monkeypatch, stalling)
-    app = create_app(output_dir=launcher_env["output_dir"], token=TEST_TOKEN)
+    app = _app(launcher_env)
     async with web_client(app) as client:
         run_id = (await client.post("/api/runs", json=_LAUNCH)).json()["run_id"]
-        session = app.state.live_hub.get(run_id)
-
-        # TC-01 finishes and is checkpointed; TC-02 hangs mid-request.
+        sess = app.state.live_hub.get(run_id)
         await _wait_for(
             lambda: (
-                any(e["event"] == "scenario_result" for e in session.history)
-                and stalling.calls >= 2
+                any(e["event"] == "scenario_result" for e in sess.history) and stalling.calls >= 2
             )
         )
-        stop_resp = await client.post(f"/api/runs/{run_id}/stop", json={})
-        assert stop_resp.status_code == 200
-        assert stop_resp.json()["status"] == "interrupted"
-
+        sr = await client.post(f"/api/runs/{run_id}/stop", json={})
+        assert sr.status_code == 200 and sr.json()["status"] == "interrupted"
         with RunRepository(db_path=launcher_env["db_path"]) as repo:
-            assert repo.get(run_id)["status"] == "interrupted"
-            assert [cp["scenario_id"] for cp in repo.get_checkpoints(run_id)] == ["TC-01"]
+            assert repo.get(run_id)["status"] == "interrupted" and [
+                cp["scenario_id"] for cp in repo.get_checkpoints(run_id)
+            ] == ["TC-01"]
 
-        # Stopping twice is a conflict, not a silent rewrite.
         assert (await client.post(f"/api/runs/{run_id}/stop", json={})).status_code == 409
-
-        # The stored URL is redacted, so resume needs the endpoint again.
         assert (await client.post(f"/api/runs/{run_id}/resume", json={})).status_code == 400
 
         fast = _FakeAdapter()
         _use_adapter(monkeypatch, fast)
-        resume_resp = await client.post(f"/api/runs/{run_id}/resume", json={"base_url": _BASE_URL})
-        assert resume_resp.status_code == 202
-        resumed = resume_resp.json()
-        assert resumed["preserved_scenarios"] == 1
-        assert resumed["remaining_scenarios"] == 1
-
-        resumed_session = app.state.live_hub.get(run_id)
-        preserved = [e for e in resumed_session.history if e.get("preserved")]
-        assert [e["scenario_id"] for e in preserved] == ["TC-01"]
-        assert "raw_log" not in preserved[0]["result"]
-
-        # A second resume while the first is running is refused.
-        again = await client.post(f"/api/runs/{run_id}/resume", json={"base_url": _BASE_URL})
-        assert again.status_code == 409
-
-        await resumed_session.task
-        assert fast.calls == 1
-        final_run = (await client.get(f"/api/runs/{run_id}")).json()
-        assert final_run["status"] == "completed"
-        assert [r["scenario_id"] for r in final_run["scores"]["scenario_results"]] == [
-            "TC-01",
-            "TC-02",
-        ]
-
-        # Completed runs can neither be stopped nor resumed.
-        assert (await client.post(f"/api/runs/{run_id}/stop", json={})).status_code == 409
-        completed_resume = await client.post(
-            f"/api/runs/{run_id}/resume", json={"base_url": _BASE_URL}
+        rr = await client.post(f"/api/runs/{run_id}/resume", json={"base_url": _BASE_URL})
+        assert (
+            rr.status_code == 202
+            and rr.json()["preserved_scenarios"] == 1
+            and rr.json()["remaining_scenarios"] == 1
         )
-        assert completed_resume.status_code == 409
+        rs = app.state.live_hub.get(run_id)
+        preserved = [e for e in rs.history if e.get("preserved")]
+        assert [e["scenario_id"] for e in preserved] == ["TC-01"] and "raw_log" not in preserved[0][
+            "result"
+        ]
+        assert (
+            await client.post(f"/api/runs/{run_id}/resume", json={"base_url": _BASE_URL})
+        ).status_code == 409
+
+        await rs.task
+        assert fast.calls == 1
+        fr = (await client.get(f"/api/runs/{run_id}")).json()
+        assert fr["status"] == "completed" and [
+            r["scenario_id"] for r in fr["scores"]["scenario_results"]
+        ] == ["TC-01", "TC-02"]
+        assert (await client.post(f"/api/runs/{run_id}/stop", json={})).status_code == 409
+        assert (
+            await client.post(f"/api/runs/{run_id}/resume", json={"base_url": _BASE_URL})
+        ).status_code == 409
         with RunRepository(db_path=launcher_env["db_path"]) as repo:
             assert repo.get(run_id)["status"] == "completed"
 
 
 @pytest.mark.asyncio
-async def test_stop_refuses_runs_owned_by_another_process(
-    launcher_env: dict[str, str],
-) -> None:
-    _store_run(launcher_env["db_path"], "cli-running", status="running")
-    app = create_app(token=TEST_TOKEN)
-    async with web_client(app) as client:
-        resp = await client.post("/api/runs/cli-running/stop", json={})
-        assert resp.status_code == 409
-        assert "another process" in resp.json()["error"]
-        assert (await client.post("/api/runs/nope/stop", json={})).status_code == 404
-    with RunRepository(db_path=launcher_env["db_path"]) as repo:
-        assert repo.get("cli-running")["status"] == "running"
-
-
-@pytest.mark.asyncio
-async def test_resume_refuses_running_rows_and_mismatched_endpoints(
+async def test_stop_and_resume_process_ownership_and_endpoint_guards(
     launcher_env: dict[str, str],
 ) -> None:
     _store_run(launcher_env["db_path"], "cli-running", status="running")
     _store_run(launcher_env["db_path"], "cli-stopped", status="interrupted")
     app = create_app(token=TEST_TOKEN)
     async with web_client(app) as client:
-        running = await client.post("/api/runs/cli-running/resume", json={"base_url": _BASE_URL})
-        assert running.status_code == 409
-        assert "tool-eval-bench resume cli-running" in running.json()["error"]
-
-        moved = await client.post(
+        sr = await client.post("/api/runs/cli-running/stop", json={})
+        assert sr.status_code == 409 and "another process" in sr.json()["error"]
+        assert (await client.post("/api/runs/nope/stop", json={})).status_code == 404
+        rr = await client.post("/api/runs/cli-running/resume", json={"base_url": _BASE_URL})
+        assert rr.status_code == 409 and "tool-eval-bench resume cli-running" in rr.json()["error"]
+        mv = await client.post(
             "/api/runs/cli-stopped/resume", json={"base_url": "http://other-host:9000"}
         )
-        assert moved.status_code == 400
-        assert "endpoint_id" in moved.json()["error"]
-        assert app.state.live_hub.get("cli-stopped") is None
+        assert (
+            mv.status_code == 400
+            and "endpoint_id" in mv.json()["error"]
+            and app.state.live_hub.get("cli-stopped") is None
+        )
+    with RunRepository(db_path=launcher_env["db_path"]) as repo:
+        assert repo.get("cli-running")["status"] == "running"
 
 
 @pytest.mark.asyncio
@@ -491,76 +649,11 @@ async def test_resume_refuses_conditions_only_the_cli_can_rebuild(
     launcher_env: dict[str, str], overrides: dict[str, Any], named: str
 ) -> None:
     _store_run(launcher_env["db_path"], "cli-special", status="interrupted", **overrides)
-    app = create_app(token=TEST_TOKEN)
-    async with web_client(app) as client:
+    async with web_client(create_app(token=TEST_TOKEN)) as client:
         resp = await client.post("/api/runs/cli-special/resume", json={"base_url": _BASE_URL})
-    assert resp.status_code == 400
-    assert named in resp.json()["error"]
-    assert "CLI" in resp.json()["error"]
-
-
-def test_numeric_defaults_have_the_declared_types() -> None:
-    """Omitted fields fall back to defaults of the declared type.
-
-    _number once returned an int default as-is, and _integer then called
-    int.is_integer(), which only exists from Python 3.12. Checking the types
-    catches that on every interpreter, not only on 3.11.
-    """
-    from tool_eval_bench.web.launcher import _integer, _number
-
-    assert type(_number({}, "temperature", 0)) is float
-    assert type(_integer({}, "max_turns", 8, minimum=1)) is int
-    assert _integer({"max_turns": ""}, "max_turns", 8) == 8
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("field", ["system_prompt", "label", "api_key"])
-async def test_launch_rejects_non_string_optional_text_fields(
-    launcher_env: dict[str, str], field: str
-) -> None:
-    app = create_app(output_dir=launcher_env["output_dir"], token=TEST_TOKEN)
-    async with web_client(app) as client:
-        resp = await client.post("/api/runs", json={**_LAUNCH, field: 123})
-    assert resp.status_code == 400
-    assert f"{field} must be a string" in resp.json()["error"]
-
-
-# ---------------------------------------------------------------------------
-# Reviewer
-# ---------------------------------------------------------------------------
-
-
-class _ApprovingReviewer:
-    """A reviewer endpoint that approves everything and records its requests."""
-
-    def __init__(self) -> None:
-        self.requests: list[dict[str, Any]] = []
-
-    async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
-        self.requests.append(kwargs)
-        return ChatCompletionResult(content='{"verdict": "approve", "feedback": ""}')
-
-    async def aclose(self) -> None:
-        pass
-
-
-def _use_reviewer(monkeypatch: pytest.MonkeyPatch) -> _ApprovingReviewer:
-    reviewer = _ApprovingReviewer()
-    monkeypatch.setattr(
-        "tool_eval_bench.application.service.build_adapter", lambda *a, **k: reviewer
+    assert (
+        resp.status_code == 400 and named in resp.json()["error"] and "CLI" in resp.json()["error"]
     )
-    return reviewer
-
-
-_PAIRED = {
-    **_LAUNCH,
-    "api_key": "main-key",
-    "reviewer_base_url": "http://critic.test:8001",
-    "reviewer_model": "critic",
-    "reviewer_scope": "final",
-    "reviewer_max_rounds": 2,
-    "reviewer_temperature": 0.1,
-}
 
 
 @pytest.mark.asyncio
@@ -569,28 +662,26 @@ async def test_launch_with_a_reviewer_runs_and_stores_the_pair(
 ) -> None:
     _use_adapter(monkeypatch, _FakeAdapter())
     reviewer = _use_reviewer(monkeypatch)
-    app = create_app(output_dir=launcher_env["output_dir"], token=TEST_TOKEN)
+    app = _app(launcher_env)
     async with web_client(app) as client:
         resp = await client.post("/api/runs", json={**_PAIRED, "reviewer_api_key": "critic-key"})
         assert resp.status_code == 202, resp.text
         body = resp.json()
-        session = app.state.live_hub.get(body["run_id"])
-        assert session is not None and session.task is not None
-        assert session.reviewer_model == "critic"
-        await session.task
+        sess = await _await_session(app, body["run_id"])
+        assert sess.reviewer_model == "critic"
     assert body["reviewer_model"] == "critic"
     stored = await asyncio.to_thread(get_run, body["run_id"], include_traces=False)
     assert stored is not None and stored["status"] == "completed"
-    block = stored["config"]["reviewer"]
-    assert (block["model"], block["scope"], block["max_rounds"], block["temperature"]) == (
+    blk = stored["config"]["reviewer"]
+    assert (blk["model"], blk["scope"], blk["max_rounds"], blk["temperature"]) == (
         "critic",
         "final",
         2,
         0.1,
     )
-    # The startup review, then one review per final reply.
-    assert len(reviewer.requests) >= 2
-    assert {request["api_key"] for request in reviewer.requests} == {"critic-key"}
+    assert len(reviewer.requests) >= 2 and {r["api_key"] for r in reviewer.requests} == {
+        "critic-key"
+    }
     assert stored["scores"]["scenario_results"][0]["review"]["reviews"] >= 1
 
 
@@ -608,15 +699,12 @@ async def test_the_run_key_reaches_a_web_reviewer_on_the_same_server_only(
 ) -> None:
     _use_adapter(monkeypatch, _FakeAdapter())
     reviewer = _use_reviewer(monkeypatch)
-    payload = {**_PAIRED, "reviewer_base_url": reviewer_url}
-    app = create_app(output_dir=launcher_env["output_dir"], token=TEST_TOKEN)
+    app = _app(launcher_env)
     async with web_client(app) as client:
-        resp = await client.post("/api/runs", json=payload)
+        resp = await client.post("/api/runs", json={**_PAIRED, "reviewer_base_url": reviewer_url})
         assert resp.status_code == 202, resp.text
-        session = app.state.live_hub.get(resp.json()["run_id"])
-        assert session is not None and session.task is not None
-        await session.task
-    assert {request["api_key"] for request in reviewer.requests} == {expected_key}
+        await _await_session(app, resp.json()["run_id"])
+    assert {r["api_key"] for r in reviewer.requests} == {expected_key}
 
 
 @pytest.mark.asyncio
@@ -637,45 +725,17 @@ async def test_launch_rejects_bad_reviewer_fields_with_400(
     message: str,
 ) -> None:
     _use_adapter(monkeypatch, _FakeAdapter())
-    app = create_app(output_dir=launcher_env["output_dir"], token=TEST_TOKEN)
-    payload = {key: value for key, value in {**_PAIRED, **extra}.items() if value is not None}
+    app = _app(launcher_env)
+    payload = {k: v for k, v in {**_PAIRED, **extra}.items() if v is not None}
     async with web_client(app) as client:
         resp = await client.post("/api/runs", json=payload)
-    assert resp.status_code == 400
-    assert message in resp.text
-    assert not app.state.live_hub._sessions  # nothing was registered
+    assert resp.status_code == 400 and message in resp.text and not app.state.live_hub._sessions
 
 
 @pytest.mark.asyncio
-async def test_a_reviewer_probe_never_sends_the_run_key(
+async def test_resume_a_reviewed_run_and_stored_stream_metadata(
     launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from tool_eval_bench.web.launcher import probe_endpoint_models
-
-    monkeypatch.setenv("TOOL_EVAL_API_KEY", "main-env-key")
-    seen: list[dict[str, str]] = []
-
-    async def fake_fetch(url: str, endpoint: str, headers: dict[str, str], fmt: str) -> Any:
-        seen.append(dict(headers))
-        return {"data": [{"id": "critic"}]}
-
-    monkeypatch.setattr("tool_eval_bench.web.launcher._fetch_models_json", fake_fetch)
-
-    found = await probe_endpoint_models(base_url="http://critic.test:8001", reviewer=True)
-    missing = await probe_endpoint_models(base_url=None, reviewer=True)
-
-    assert [m["id"] for m in found["models"]] == ["critic"]
-    assert "main-env-key" not in str(seen)
-    assert missing["reachable"] is False and "reviewer" in missing["error"]
-
-
-@pytest.mark.asyncio
-async def test_resume_a_reviewed_run_from_the_web(
-    launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from tool_eval_bench.application.reviewer import resolve_reviewer, reviewer_config
-    from tool_eval_bench.domain.review import ReviewerSettings
-
     block = reviewer_config(
         resolve_reviewer(
             ReviewerSettings(model="critic", base_url="http://critic.test:8001"),
@@ -693,7 +753,7 @@ async def test_resume_a_reviewed_run_from_the_web(
     _store_run(launcher_env["db_path"], "run-paired", status="interrupted", reviewer=block)
     _use_adapter(monkeypatch, _FakeAdapter())
     reviewer = _use_reviewer(monkeypatch)
-    app = create_app(output_dir=launcher_env["output_dir"], token=TEST_TOKEN)
+    app = _app(launcher_env)
     async with web_client(app) as client:
         refused = await client.post("/api/runs/run-paired/resume", json={"base_url": _BASE_URL})
         resumed = await client.post(
@@ -705,22 +765,19 @@ async def test_resume_a_reviewed_run_from_the_web(
             },
         )
         assert resumed.status_code == 202, resumed.text
-        session = app.state.live_hub.get("run-paired")
-        assert session is not None and session.task is not None
-        await session.task
-    assert refused.status_code == 400 and "reviewer" in refused.text
-    assert resumed.json()["reviewer_model"] == "critic"
-    assert {request["api_key"] for request in reviewer.requests} == {"critic-key"}
+        await _await_session(app, "run-paired")
+    assert (
+        refused.status_code == 400
+        and "reviewer" in refused.text
+        and resumed.json()["reviewer_model"] == "critic"
+    )
+    assert {r["api_key"] for r in reviewer.requests} == {"critic-key"}
     stored = await asyncio.to_thread(get_run, "run-paired", include_traces=False)
-    assert stored is not None and stored["status"] == "completed"
-    assert stored["config"]["reviewer"]["model"] == "critic"
-
-
-@pytest.mark.asyncio
-async def test_the_stored_run_stream_names_the_reviewer(
-    launcher_env: dict[str, str],
-) -> None:
-    from tool_eval_bench.web.live import _tail_stored_run
+    assert (
+        stored is not None
+        and stored["status"] == "completed"
+        and stored["config"]["reviewer"]["model"] == "critic"
+    )
 
     _store_run(
         launcher_env["db_path"],
@@ -737,158 +794,16 @@ async def test_the_stored_run_stream_names_the_reviewer(
     assert first is not None and '"reviewer_model": "critic"' in first
 
 
-def test_the_launcher_page_never_carries_a_reviewer_key_to_another_server() -> None:
-    """Static guard: the key is cleared when the reviewer URL changes origin.
-
-    The browser behaviour was checked live; this pins the wiring so a refactor
-    cannot drop the check from probe, launch, or resume.
-    """
-    from pathlib import Path
-
-    static_dir = Path(__file__).resolve().parents[1] / "src" / "tool_eval_bench" / "web" / "static"
-    live_js = (static_dir / "live.js").read_text(encoding="utf-8")
-    leaderboard_js = (static_dir / "leaderboard.js").read_text(encoding="utf-8")
-
-    assert "onchange: forgetReviewerKeyOnNewOrigin" in live_js
-    assert "oninput: bindReviewerKeyToOrigin" in live_js
-    # A blank reviewer URL means the benchmarked server, so the binding uses
-    # the effective URL, falling back to the benchmark Base URL.
-    effective = live_js.split("function effectiveReviewerOrigin(", maxsplit=1)[1].split(
-        "\n}\n", maxsplit=1
-    )[0]
-    assert 'byId("launch-base-url")' in effective
-    # The reviewer probe sends the run's key only to the run's own origin.
-    probe = live_js.split("async function probeReviewer(", maxsplit=1)[1].split(
-        "\n}\n", maxsplit=1
-    )[0]
-    assert "ownKey || (sameOrigin ? runKey" in probe
-    # A blank reviewer URL probes the benchmark server with its wire format.
-    assert 'wire_format: ownUrl ? undefined : byId("launch-wire-format")' in probe
-    # A model the probed server does not list belonged to the previous server:
-    # the first listed model replaces it, and the status names the swap.
-    assert "!models.some((m) => m.id === current)" in probe
-    assert "modelInput.value = models[0].id;" in probe
-    assert "is not listed here, now" in probe
-    # Leaderboard rows name the reviewer of a paired score.
-    assert "row.reviewer_model ? h(" in leaderboard_js
-    for function in ("function bindReviewerKeyToOrigin(", "function forgetReviewerKeyOnNewOrigin("):
-        body = live_js.split(function, maxsplit=1)[1].split("\n}\n", maxsplit=1)[0]
-        assert "effectiveReviewerOrigin()" in body, function
-    for function in (
-        "async function probeReviewer(",
-        "function readReviewerFields(",
-        "async function resumeInterruptedRun(",
-    ):
-        body = live_js.split(function, maxsplit=1)[1].split("\n}\n", maxsplit=1)[0]
-        assert "forgetReviewerKeyOnNewOrigin()" in body, function
-
-
 @pytest.mark.asyncio
-async def test_a_reviewer_probe_keeps_url_credentials_out_of_logs_and_answers(
-    launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    import logging
-
-    from tool_eval_bench.web.launcher import probe_endpoint_models
-
-    url = "https://critic.example/route/PATHTOKEN88/v1?key=QUERYTOKEN88"
-
-    async def failing_fetch(base: str, endpoint: str, headers: dict[str, str], fmt: str) -> Any:
-        logging.getLogger("httpx").info("HTTP Request: GET %s", endpoint)
-        raise httpx.ConnectError(f"cannot reach {endpoint}")
-
-    monkeypatch.setattr("tool_eval_bench.web.launcher._fetch_models_json", failing_fetch)
-
-    with caplog.at_level("INFO"):
-        result = await probe_endpoint_models(base_url=url, reviewer=True)
-
-    for token in ("PATHTOKEN88", "QUERYTOKEN88"):
-        assert token not in caplog.text
-        assert token not in str(result)
-    assert result["reachable"] is False
-    assert result["base_url"] == "https://***"
-    # The filter is gone once the probe returns.
-    assert not any(logging.getLogger("httpx").filters)
-
-
-@pytest.mark.asyncio
-async def test_a_reviewer_probe_answers_a_malformed_url_without_raising(
-    launcher_env: dict[str, str],
-) -> None:
-    from tool_eval_bench.web.launcher import probe_endpoint_models
-
-    result = await probe_endpoint_models(base_url="http://[::1", reviewer=True)
-
-    assert result == {
-        "reachable": False,
-        "error": "The reviewer Base URL is not a valid http(s) URL.",
-        "models": [],
-    }
-
-
-@pytest.mark.asyncio
-async def test_probe_endpoint_models_env_and_auto_discovery_fallbacks(
+async def test_stop_web_run_races_and_idempotency(
     launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from tool_eval_bench.web.launcher import probe_endpoint_models
-
-    probed_urls: list[str] = []
-
-    async def fake_fetch(url: str, endpoint: str, headers: dict[str, str], fmt: str) -> Any:
-        probed_urls.append(url)
-        return {"data": ["skip-me", {"id": ""}, {"id": "discovered-model"}]}
-
-    monkeypatch.setattr("tool_eval_bench.web.launcher._fetch_models_json", fake_fetch)
-
-    # 1. TOOL_EVAL_BASE_URL fallback when base_url is omitted.
-    monkeypatch.setenv("TOOL_EVAL_BASE_URL", "http://127.0.0.1:8123")
-    env_res = await probe_endpoint_models(base_url=None)
-    assert env_res["reachable"] is True
-    assert env_res["resolved_base_url"] == "http://127.0.0.1:8123"
-    assert env_res["models"] == [{"id": "discovered-model", "display_name": "discovered-model"}]
-
-    # 2. Local auto-discovery fallback when neither base_url nor env var is set.
-    monkeypatch.delenv("TOOL_EVAL_BASE_URL", raising=False)
-
-    async def fake_discover_found() -> tuple[str, str, str]:
-        return ("http://127.0.0.1:8000", "vllm", "vLLM")
-
-    monkeypatch.setattr("tool_eval_bench.web.launcher._discover_async", fake_discover_found)
-    auto_res = await probe_endpoint_models(base_url=None)
-    assert auto_res["reachable"] is True
-    assert auto_res["resolved_base_url"] == "http://127.0.0.1:8000"
-
-    # 3. Empty JSON body on POST /api/probe falls through to discovery; None -> unreachable.
-    async def fake_discover_none() -> None:
-        return None
-
-    monkeypatch.setattr("tool_eval_bench.web.launcher._discover_async", fake_discover_none)
-    app = create_app(output_dir=launcher_env["output_dir"], token=TEST_TOKEN)
-    async with web_client(app) as client:
-        empty_probe = await client.post(
-            "/api/probe", content=b"", headers={"Content-Type": "application/json"}
-        )
-    assert empty_probe.status_code == 200
-    assert empty_probe.json()["reachable"] is False
-    assert "No inference server found" in empty_probe.json()["error"]
-
-
-@pytest.mark.asyncio
-async def test_stop_web_run_handles_completed_race_running_after_cancel_and_taskless_session(
-    launcher_env: dict[str, str],
-) -> None:
-    from tool_eval_bench.web.launcher import RunConflict, stop_web_run
-    from tool_eval_bench.web.live import LiveRunHub
-
     hub = LiveRunHub()
-
-    # Taskless session absent from storage raises RunConflict with session status.
     taskless = hub.register("taskless-done", model="m", backend="vllm", total=1)
     taskless.status = "completed"
     with pytest.raises(RunConflict, match="is completed, not running"):
         await stop_web_run(hub, "taskless-done")
 
-    # Live task that ignores cancel and finishes with status="completed" raises RunConflict.
     raced = hub.register("race-complete", model="m", backend="vllm", total=1)
     started = asyncio.Event()
 
@@ -898,15 +813,23 @@ async def test_stop_web_run_handles_completed_race_running_after_cancel_and_task
             await asyncio.Event().wait()
         except asyncio.CancelledError:
             raced.status = "completed"
-            return
 
     raced.task = asyncio.create_task(_finish_on_cancel())
     await started.wait()
     with pytest.raises(RunConflict, match="is completed, not running"):
         await stop_web_run(hub, "race-complete")
 
-    # Live task that exits on cancel without updating session.status gets marked interrupted.
-    still_running = hub.register("cancel-no-hook", model="m", backend="vllm", total=1)
+    clean_race = hub.register("race-done", model="qwen", backend="vllm", total=1)
+
+    async def finish_cleanly() -> None:
+        clean_race.status = "completed"
+
+    clean_race.task = asyncio.create_task(finish_cleanly())
+    await clean_race.task
+    with pytest.raises(RunConflict, match="completed"):
+        await stop_web_run(hub, "race-done")
+
+    no_hook = hub.register("cancel-no-hook", model="m", backend="vllm", total=1)
     started2 = asyncio.Event()
 
     async def _swallow_cancel() -> None:
@@ -916,28 +839,63 @@ async def test_stop_web_run_handles_completed_race_running_after_cancel_and_task
         except asyncio.CancelledError:
             return
 
-    still_running.task = asyncio.create_task(_swallow_cancel())
+    no_hook.task = asyncio.create_task(_swallow_cancel())
     await started2.wait()
-    stopped = await stop_web_run(hub, "cancel-no-hook")
-    assert stopped == {"run_id": "cancel-no-hook", "status": "interrupted"}
-    assert still_running.status == "interrupted"
+    assert await stop_web_run(hub, "cancel-no-hook") == {
+        "run_id": "cancel-no-hook",
+        "status": "interrupted",
+    }
+    assert no_hook.status == "interrupted"
+
+    _use_adapter(monkeypatch, _StallAfterFirst())
+    started_run = await launch_web_run(
+        hub, {**_LAUNCH, "model": "qwen"}, output_dir=launcher_env["output_dir"]
+    )
+    rid = started_run["run_id"]
+    assert await stop_web_run(hub, rid) == {"run_id": rid, "status": "interrupted"}
+    assert hub.get(rid).status == "interrupted"
+    with pytest.raises(RunConflict, match="interrupted"):
+        await stop_web_run(hub, rid)
+
+    # Concurrent stop cancels once and is idempotent.
+    sess2 = hub.register("stop-twice", model="qwen", backend="vllm", total=1)
+    s2, in_c, rel_c, cancels = asyncio.Event(), asyncio.Event(), asyncio.Event(), 0
+
+    async def _cleanup_waiter() -> None:
+        nonlocal cancels
+        s2.set()
+        while True:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancels += 1
+                in_c.set()
+                try:
+                    await rel_c.wait()
+                    return
+                except asyncio.CancelledError:
+                    cancels += 1
+                    raise
+
+    sess2.task = asyncio.create_task(_cleanup_waiter())
+    await s2.wait()
+    st1 = asyncio.create_task(stop_web_run(hub, "stop-twice"))
+    await in_c.wait()
+    assert sess2.stopping is True
+    st2 = asyncio.create_task(stop_web_run(hub, "stop-twice"))
+    await asyncio.sleep(0)
+    rel_c.set()
+    r1, r2 = await asyncio.gather(st1, st2)
+    assert cancels == 1 and r1 == r2 == {"run_id": "stop-twice", "status": "interrupted"}
+    with pytest.raises(RunConflict, match="interrupted"):
+        await stop_web_run(hub, "stop-twice")
 
 
 @pytest.mark.asyncio
 async def test_resume_web_run_guards_and_prior_session_id_inheritance(
     launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from tool_eval_bench.web.launcher import (
-        RunConflict,
-        _resolve_launcher_scenarios,
-        launch_web_run,
-        resume_web_run,
-    )
-    from tool_eval_bench.web.live import LiveRunHub
-
-    app = create_app(output_dir=launcher_env["output_dir"], token=TEST_TOKEN)
-
-    # Missing model rejected cleanly; comma-separated scenarios and empty filters validated.
+    app = _app(launcher_env)
     with pytest.raises(ValueError, match="model is required"):
         await launch_web_run(
             LiveRunHub(), {"base_url": _BASE_URL}, output_dir=launcher_env["output_dir"]
@@ -947,7 +905,6 @@ async def test_resume_web_run_guards_and_prior_session_id_inheritance(
     with pytest.raises(ValueError, match="No scenarios matched"):
         _resolve_launcher_scenarios({"preset": "custom", "categories": ["ZZ"]})
 
-    # Seed non-interrupted, non-tool_eval, and session-tagged interrupted runs.
     _store_run(launcher_env["db_path"], "run-completed", status="completed")
     with RunRepository(db_path=launcher_env["db_path"]) as repo:
         repo.upsert_scenario_run(
@@ -969,22 +926,18 @@ async def test_resume_web_run_guards_and_prior_session_id_inheritance(
         repo.upsert_scenario_run(row)
 
     async with web_client(app) as client:
-        # Missing run -> 404
         assert (
             await client.post("/api/runs/does-not-exist/resume", json={"base_url": _BASE_URL})
         ).status_code == 404
-        # Non-interrupted run in DB (no live session in hub) -> 409
-        non_int = await client.post("/api/runs/run-completed/resume", json={"base_url": _BASE_URL})
-        assert non_int.status_code == 409
-        assert "Only interrupted runs can be resumed" in non_int.json()["error"]
-        # Non-tool_eval interrupted run -> 400
-        non_tool = await client.post(
+        ni = await client.post("/api/runs/run-completed/resume", json={"base_url": _BASE_URL})
+        assert (
+            ni.status_code == 409 and "Only interrupted runs can be resumed" in ni.json()["error"]
+        )
+        nt = await client.post(
             "/api/runs/run-perf-interrupted/resume", json={"base_url": _BASE_URL}
         )
-        assert non_tool.status_code == 400
-        assert "Only tool_eval runs can be resumed" in non_tool.json()["error"]
+        assert nt.status_code == 400 and "Only tool_eval runs can be resumed" in nt.json()["error"]
 
-    # Already-live session raises RunConflict before touching storage.
     hub = LiveRunHub()
     live = hub.register("already-live", model="m", backend="vllm", total=1)
     live.task = asyncio.create_task(asyncio.sleep(10))
@@ -996,35 +949,27 @@ async def test_resume_web_run_guards_and_prior_session_id_inheritance(
         with pytest.raises(asyncio.CancelledError):
             await live.task
 
-    # Resuming a run with a prior session_id preserves it on the stored row.
     _use_adapter(monkeypatch, _FakeAdapter())
     async with web_client(app) as client:
         resumed = await client.post(
             "/api/runs/run-with-session/resume", json={"base_url": _BASE_URL}
         )
         assert resumed.status_code == 202, resumed.text
-        session = app.state.live_hub.get("run-with-session")
-        assert session is not None and session.task is not None
-        await session.task
-
+        await _await_session(app, "run-with-session")
     stored = await asyncio.to_thread(get_run, "run-with-session", include_traces=False)
-    assert stored is not None
-    assert stored["status"] == "completed"
-    assert stored["session_id"] == "sess-inherited-42"
+    assert (
+        stored is not None
+        and stored["status"] == "completed"
+        and stored["session_id"] == "sess-inherited-42"
+    )
 
 
 @pytest.mark.asyncio
-async def test_open_service_async_closes_connection_when_cancelled_during_open(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_open_service_async_cancellation_and_late_completion_guards(
+    launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import contextlib
-    import threading
-
-    from tool_eval_bench.web.launcher import _open_service_async
-
-    entered = threading.Event()
-    release = threading.Event()
-    closed = False
+    # 1. Cancel during __enter__ still closes context cleanly.
+    entered, release, closed = threading.Event(), threading.Event(), False
 
     @contextlib.contextmanager
     def _slow_open(output_dir: str | None = None) -> Any:
@@ -1037,381 +982,69 @@ async def test_open_service_async_closes_connection_when_cancelled_during_open(
             closed = True
 
     monkeypatch.setattr("tool_eval_bench.web.launcher.open_benchmark_service", _slow_open)
-
-    async def _runner() -> None:
-        async with _open_service_async(None):
-            pass
-
-    task = asyncio.create_task(_runner())
+    t1 = asyncio.create_task(_consume_open())
     await asyncio.to_thread(entered.wait, 5.0)
-    task.cancel()
+    t1.cancel()
     release.set()
     with pytest.raises(asyncio.CancelledError):
-        await task
+        await t1
     assert closed is True
 
-
-@pytest.mark.asyncio
-async def test_delete_runs_forgets_cached_live_session_but_keeps_running_one(
-    launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from tool_eval_bench.web.live import LiveRunHub
-
-    monkeypatch.setattr(
-        "tool_eval_bench.storage.db._default_db_path",
-        lambda: launcher_env["db_path"],
+    # 2. Repeated cancellation while __exit__ is running does not abort close().
+    exiting, rel_exit, closed2, entered_body = (
+        threading.Event(),
+        threading.Event(),
+        False,
+        asyncio.Event(),
     )
-    _use_adapter(monkeypatch, _FakeAdapter())
-    app = create_app(output_dir=launcher_env["output_dir"], token=TEST_TOKEN)
-    async with web_client(app) as client:
-        started = (
-            await client.post(
-                "/api/runs",
-                json={
-                    "base_url": _BASE_URL,
-                    "model": "qwen",
-                    "backend": "vllm",
-                    "preset": "custom",
-                    "scenarios": ["TC-01"],
-                },
-            )
-        ).json()
-        run_id = started["run_id"]
-        session = app.state.live_hub.get(run_id)
-        assert session is not None and session.task is not None
-        await session.task
-
-        assert (await client.get(f"/api/runs/{run_id}/events")).status_code == 200
-
-        deleted = await client.post("/api/runs/delete", json={"run_ids": [run_id]})
-        assert deleted.status_code == 200
-        assert deleted.json()["deleted"] == [run_id]
-
-        assert app.state.live_hub.get(run_id) is None
-        assert (await client.get(f"/api/runs/{run_id}/events")).status_code == 404
-
-    hub = LiveRunHub()
-    live_session = hub.register("still-running", model="qwen", backend="vllm", total=1)
-    live_session.task = asyncio.create_task(asyncio.sleep(10))
-    try:
-        hub.forget("still-running")
-        assert hub.get("still-running") is live_session
-    finally:
-        live_session.task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await live_session.task
-
-
-@pytest.mark.asyncio
-async def test_stop_web_run_immediately_after_launch_marks_session_interrupted(
-    launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from tool_eval_bench.web.launcher import RunConflict, launch_web_run, stop_web_run
-    from tool_eval_bench.web.live import LiveRunHub
-
-    _use_adapter(monkeypatch, _StallAfterFirst())
-    hub = LiveRunHub()
-    started = await launch_web_run(
-        hub,
-        {
-            "base_url": _BASE_URL,
-            "model": "qwen",
-            "backend": "vllm",
-            "preset": "custom",
-            "scenarios": ["TC-01", "TC-02"],
-        },
-        output_dir=launcher_env["output_dir"],
-    )
-    run_id = started["run_id"]
-    stopped = await stop_web_run(hub, run_id)
-    assert stopped == {"run_id": run_id, "status": "interrupted"}
-    session = hub.get(run_id)
-    assert session is not None and session.status == "interrupted"
-
-    with pytest.raises(RunConflict, match="interrupted"):
-        await stop_web_run(hub, run_id)
-
-
-@pytest.mark.asyncio
-async def test_stop_web_run_raises_conflict_when_task_completes_during_cancel(
-    launcher_env: dict[str, str],
-) -> None:
-    from tool_eval_bench.web.launcher import RunConflict, stop_web_run
-    from tool_eval_bench.web.live import LiveRunHub
-
-    hub = LiveRunHub()
-    session = hub.register("race-done", model="qwen", backend="vllm", total=1)
-
-    async def finish_cleanly() -> None:
-        session.status = "completed"
-
-    session.task = asyncio.create_task(finish_cleanly())
-    await session.task
-    with pytest.raises(RunConflict, match="completed"):
-        await stop_web_run(hub, "race-done")
-
-
-@pytest.mark.asyncio
-async def test_concurrent_resume_requests_allow_only_one_and_preserve_label_and_session(
-    launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from tool_eval_bench.web.launcher import (
-        RunConflict,
-        launch_web_run,
-        resume_web_run,
-        stop_web_run,
-    )
-    from tool_eval_bench.web.live import LiveRunHub
-
-    stalling = _StallAfterFirst()
-    _use_adapter(monkeypatch, stalling)
-    hub = LiveRunHub()
-    started = await launch_web_run(
-        hub,
-        {
-            "base_url": _BASE_URL,
-            "model": "qwen",
-            "backend": "vllm",
-            "preset": "custom",
-            "scenarios": ["TC-01", "TC-02"],
-            "label": "canary-label",
-        },
-        output_dir=launcher_env["output_dir"],
-    )
-    run_id = started["run_id"]
-    session = hub.get(run_id)
-    assert session is not None
-    await _wait_for(lambda: stalling.calls >= 2)
-
-    await stop_web_run(hub, run_id)
-    with RunRepository(db_path=launcher_env["db_path"]) as repo:
-        row = repo.get(run_id)
-        assert row is not None
-        assert row["metadata"]["label"] == "canary-label"
-
-    _use_adapter(monkeypatch, _FakeAdapter(delay_s=0.02))
-    outcomes = await asyncio.gather(
-        resume_web_run(
-            hub,
-            run_id,
-            {"base_url": _BASE_URL},
-            output_dir=launcher_env["output_dir"],
-        ),
-        resume_web_run(
-            hub,
-            run_id,
-            {"base_url": _BASE_URL},
-            output_dir=launcher_env["output_dir"],
-        ),
-        return_exceptions=True,
-    )
-    successes = [o for o in outcomes if isinstance(o, dict)]
-    conflicts = [o for o in outcomes if isinstance(o, RunConflict)]
-    assert len(successes) == 1
-    assert len(conflicts) == 1
-
-    resumed_session = hub.get(run_id)
-    assert resumed_session is not None and resumed_session.task is not None
-    await resumed_session.task
-
-    with RunRepository(db_path=launcher_env["db_path"]) as repo:
-        completed = repo.get(run_id)
-        assert completed is not None
-        assert completed["status"] == "completed"
-        assert completed["metadata"]["label"] == "canary-label"
-
-
-@pytest.mark.asyncio
-async def test_web_launcher_rejects_non_http_urls_and_unknown_backends(
-    launcher_env: dict[str, str],
-) -> None:
-    from tool_eval_bench.web.launcher import (
-        launch_web_run,
-        probe_endpoint_models,
-        resume_web_run,
-    )
-    from tool_eval_bench.web.live import LiveRunHub
-
-    hub = LiveRunHub()
-    probe_res = await probe_endpoint_models(base_url="file:///etc/passwd")
-    assert probe_res["reachable"] is False
-    assert "must use http or https" in probe_res["error"]
-
-    with pytest.raises(ValueError, match="base_url must use http or https"):
-        await launch_web_run(
-            hub,
-            {"base_url": "ftp://localhost:8000", "model": "qwen", "scenarios": ["TC-01"]},
-            output_dir=launcher_env["output_dir"],
-        )
-
-    with pytest.raises(ValueError, match="Unsupported backend"):
-        await launch_web_run(
-            hub,
-            {
-                "base_url": _BASE_URL,
-                "model": "qwen",
-                "backend": "not-a-backend",
-                "scenarios": ["TC-01"],
-            },
-            output_dir=launcher_env["output_dir"],
-        )
-
-    with RunRepository(db_path=launcher_env["db_path"]) as repo:
-        repo.upsert_scenario_run(
-            {
-                "run_id": "interrupted-url-test",
-                "run_type": "tool_eval",
-                "status": "interrupted",
-                "config": {
-                    "model": "qwen",
-                    "backend": "vllm",
-                    "base_url": "http://***:8000",
-                    "scenario_ids": ["TC-01"],
-                },
-                "metadata": {"model": "qwen"},
-                "scores": {},
-            }
-        )
-    with pytest.raises(ValueError, match="base_url must use http or https"):
-        await resume_web_run(
-            hub,
-            "interrupted-url-test",
-            {"base_url": "file:///tmp/socket"},
-            output_dir=launcher_env["output_dir"],
-        )
-
-
-def test_app_js_numeric_validation_and_live_state_cleanup_guards() -> None:
-    from pathlib import Path
-
-    static_dir = Path(__file__).resolve().parents[1] / "src" / "tool_eval_bench" / "web" / "static"
-    live_js = (static_dir / "live.js").read_text(encoding="utf-8")
-    history_js = (static_dir / "history.js").read_text(encoding="utf-8")
-
-    assert "function readNumericField(" in live_js
-    assert "el.validity?.badInput" in live_js
-    assert "Number.isFinite(num)" in live_js
-    assert "gone.has(state.liveRunId)" in history_js
-    assert "Could not resume the run:" in live_js
-    submit_block = live_js.split("async function submitLaunch(", maxsplit=1)[1].split(
-        "function turnRow(", maxsplit=1
-    )[0]
-    assert "runId" not in submit_block
-
-
-@pytest.mark.asyncio
-async def test_web_launcher_rejects_scenario_packs_and_unknown_presets(
-    launcher_env: dict[str, str],
-) -> None:
-    from tests.web_support import AUTH_HEADERS
-    from tool_eval_bench.web.launcher import _resolve_launcher_scenarios, launch_web_run
-    from tool_eval_bench.web.live import LiveRunHub
-
-    # Positive preset coverage.
-    short_default, packs, held = _resolve_launcher_scenarios({})
-    assert len(short_default) == 15 and packs is None and held == frozenset()
-    short_empty, _, _ = _resolve_launcher_scenarios({"preset": ""})
-    assert len(short_empty) == 15
-    standard, _, _ = _resolve_launcher_scenarios({"preset": "standard"})
-    assert len(standard) == 69
-    hardmode, _, _ = _resolve_launcher_scenarios({"preset": "hardmode"})
-    assert len(hardmode) == 104
-    hardmode_only, _, _ = _resolve_launcher_scenarios({"preset": "hardmode_only"})
-    assert len(hardmode_only) == 35
-    custom_one, _, _ = _resolve_launcher_scenarios({"preset": "custom", "scenarios": ["TC-01"]})
-    assert [s.id for s in custom_one] == ["TC-01"]
-
-    # Negative coverage via both direct launcher call and HTTP POST /api/runs.
-    hub = LiveRunHub()
-    app = create_app(token=TEST_TOKEN, output_dir=launcher_env["output_dir"])
-    bad_payloads: list[tuple[dict[str, Any], str]] = [
-        ({"scenario_pack": "/etc"}, "Held-out scenario packs are only supported from the CLI"),
-        ({"scenario_pack": None}, "Held-out scenario packs are only supported from the CLI"),
-        ({"pack_only": True}, "Held-out scenario packs are only supported from the CLI"),
-        ({"pack_only": False}, "Held-out scenario packs are only supported from the CLI"),
-        ({"preset": "everything"}, "Unsupported preset"),
-        ({"preset": "   "}, "Unsupported preset"),
-        ({"preset": 123}, "Unsupported preset"),
-    ]
-    async with web_client(app) as client:
-        for extra, expected_msg in bad_payloads:
-            full_payload: dict[str, Any] = {
-                "base_url": _BASE_URL,
-                "model": "qwen",
-                "backend": "vllm",
-                **extra,
-            }
-            with pytest.raises(ValueError, match=expected_msg):
-                await launch_web_run(hub, full_payload, output_dir=launcher_env["output_dir"])
-
-            resp = await client.post("/api/runs", headers=AUTH_HEADERS, json=full_payload)
-            assert resp.status_code == 400
-            assert expected_msg in resp.json()["error"]
-
-
-@pytest.mark.asyncio
-async def test_open_service_async_completes_exit_under_repeated_cancellation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import contextlib
-    import threading
-
-    from tool_eval_bench.web.launcher import _open_service_async
-
-    exiting = threading.Event()
-    release_exit = threading.Event()
-    closed = False
 
     @contextlib.contextmanager
     def _slow_exit(output_dir: str | None = None) -> Any:
-        nonlocal closed
+        nonlocal closed2
         try:
             yield object()
         finally:
             exiting.set()
-            release_exit.wait(timeout=5.0)
-            closed = True
+            rel_exit.wait(timeout=5.0)
+            closed2 = True
 
     monkeypatch.setattr("tool_eval_bench.web.launcher.open_benchmark_service", _slow_exit)
-    entered_body = asyncio.Event()
 
-    async def _runner() -> None:
+    async def _hold() -> None:
         async with _open_service_async(None):
             entered_body.set()
             await asyncio.Event().wait()
 
-    task = asyncio.create_task(_runner())
+    t2 = asyncio.create_task(_hold())
     await entered_body.wait()
-    task.cancel()
+    t2.cancel()
     await asyncio.to_thread(exiting.wait, 5.0)
-    # Repeated cancellation while cm.__exit__ is running must not abort close().
-    task.cancel()
+    t2.cancel()
     await asyncio.sleep(0)
-    task.cancel()
-    release_exit.set()
+    t2.cancel()
+    rel_exit.set()
     with pytest.raises(asyncio.CancelledError):
-        await task
-    assert closed is True
+        await t2
+    assert closed2 is True
+
+
+async def _consume_open() -> None:
+    async with _open_service_async(None):
+        pass
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_location", ["during_exit", "after_db_commit"])
 async def test_execute_late_cancellation_marks_hub_complete_when_run_completed(
-    launcher_env: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch,
-    cancel_location: str,
+    launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch, cancel_location: str
 ) -> None:
-    import contextlib
-    import threading
-
-    from tool_eval_bench.web.launcher import launch_web_run
-    from tool_eval_bench.web.live import LiveRunHub
-
-    exit_started = threading.Event()
-    release_exit = threading.Event()
-    run_committed = asyncio.Event()
+    exit_started, release_exit, run_committed = (
+        threading.Event(),
+        threading.Event(),
+        asyncio.Event(),
+    )
     hub = LiveRunHub()
-    completed_payload = {
+    payload = {
         "run_id": "",
         "status": "completed",
         "model": "Qwen/Qwen3-8B",
@@ -1421,14 +1054,13 @@ async def test_execute_late_cancellation_marks_hub_complete_when_run_completed(
 
     class _FakeService:
         async def run_benchmark(self, **kwargs: Any) -> dict[str, Any]:
-            rid = kwargs["resume_run_id"]
-            completed_payload["run_id"] = rid
+            payload["run_id"] = kwargs["resume_run_id"]
             if cancel_location == "after_db_commit":
                 with RunRepository(db_path=launcher_env["db_path"]) as repo:
-                    repo.upsert_scenario_run(completed_payload)
+                    repo.upsert_scenario_run(payload)
                 run_committed.set()
                 await asyncio.Event().wait()
-            return completed_payload
+            return payload
 
     @contextlib.contextmanager
     def _cm(output_dir: str | None = None) -> Any:
@@ -1441,408 +1073,352 @@ async def test_execute_late_cancellation_marks_hub_complete_when_run_completed(
 
     monkeypatch.setattr("tool_eval_bench.web.launcher.open_benchmark_service", _cm)
     started = await launch_web_run(hub, _LAUNCH, output_dir=launcher_env["output_dir"])
-    run_id = started["run_id"]
-    session = hub.get(run_id)
-    assert session is not None and session.task is not None
-
+    sess = hub.get(started["run_id"])
+    assert sess is not None and sess.task is not None
     if cancel_location == "during_exit":
         await asyncio.to_thread(exit_started.wait, 5.0)
-        session.task.cancel()
+        sess.task.cancel()
         release_exit.set()
     else:
         await run_committed.wait()
-        session.task.cancel()
-
+        sess.task.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await session.task
-
-    assert session.status == "completed"
-    assert session.history[-1]["event"] == "run_complete"
+        await sess.task
+    assert sess.status == "completed" and sess.history[-1]["event"] == "run_complete"
 
 
 @pytest.mark.asyncio
-async def test_delete_and_resume_mutual_exclusion_on_in_flight_requests(
+async def test_delete_runs_hub_eviction_and_resume_mutual_exclusion(
     launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import threading
-
-    _store_run(launcher_env["db_path"], "r-race", status="interrupted")
     monkeypatch.setattr(
-        "tool_eval_bench.storage.db._default_db_path",
-        lambda: launcher_env["db_path"],
+        "tool_eval_bench.storage.db._default_db_path", lambda: launcher_env["db_path"]
     )
-    app = create_app(output_dir=launcher_env["output_dir"], token=TEST_TOKEN)
-    hub = app.state.live_hub
     _use_adapter(monkeypatch, _FakeAdapter())
+    app = _app(launcher_env)
+    async with web_client(app) as client:
+        rid = (await client.post("/api/runs", json={**_LAUNCH, "scenarios": ["TC-01"]})).json()[
+            "run_id"
+        ]
+        await _await_session(app, rid)
+        assert (await client.get(f"/api/runs/{rid}/events")).status_code == 200
+        deleted = await client.post("/api/runs/delete", json={"run_ids": [rid]})
+        assert deleted.status_code == 200 and deleted.json()["deleted"] == [rid]
+        assert (
+            app.state.live_hub.get(rid) is None
+            and (await client.get(f"/api/runs/{rid}/events")).status_code == 404
+        )
 
-    # 1. Delete while resume is suspended at resume_state -> 409 and resume still completes.
-    resume_entered = threading.Event()
-    resume_release = threading.Event()
-    orig_resume_state = __import__(
+    hub_l = LiveRunHub()
+    live_sess = hub_l.register("still-running", model="qwen", backend="vllm", total=1)
+    live_sess.task = asyncio.create_task(asyncio.sleep(10))
+    try:
+        hub_l.forget("still-running")
+        assert hub_l.get("still-running") is live_sess
+    finally:
+        live_sess.task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await live_sess.task
+
+    # Mutual exclusion between delete and resume
+    _store_run(launcher_env["db_path"], "r-race", status="interrupted")
+    hub = app.state.live_hub
+    res_ent, res_rel = threading.Event(), threading.Event()
+    orig_rs = __import__(
         "tool_eval_bench.application.run_queries", fromlist=["resume_state"]
     ).resume_state
 
-    def _gated_resume_state(run_id: str) -> Any:
-        resume_entered.set()
-        resume_release.wait(timeout=5.0)
-        return orig_resume_state(run_id)
+    def _gated_rs(run_id: str) -> Any:
+        res_ent.set()
+        res_rel.wait(timeout=5.0)
+        return orig_rs(run_id)
 
-    monkeypatch.setattr("tool_eval_bench.web.launcher.resume_state", _gated_resume_state)
-
+    monkeypatch.setattr("tool_eval_bench.web.launcher.resume_state", _gated_rs)
     async with web_client(app) as client:
-        resume_task = asyncio.create_task(
+        rt = asyncio.create_task(
             client.post("/api/runs/r-race/resume", json={"base_url": _BASE_URL})
         )
-        await asyncio.to_thread(resume_entered.wait, 5.0)
-        assert hub.is_resuming("r-race") is True
+        await asyncio.to_thread(res_ent.wait, 5.0)
+        assert (
+            hub.is_resuming("r-race") is True
+            and (await client.post("/api/runs/delete", json={"run_ids": ["r-race"]})).status_code
+            == 409
+        )
+        res_rel.set()
+        assert (await rt).status_code == 202
+        await _await_session(app, "r-race")
 
-        delete_conflict = await client.post("/api/runs/delete", json={"run_ids": ["r-race"]})
-        assert delete_conflict.status_code == 409
-        assert hub.is_resuming("r-race") is True
-
-        resume_release.set()
-        resume_resp = await resume_task
-        assert resume_resp.status_code == 202
-        session = hub.get("r-race")
-        assert session is not None and session.task is not None
-        await session.task
-
-    # 2. Resume while delete is in flight -> 409, and deleting claim releases afterward.
     _store_run(launcher_env["db_path"], "r-del", status="interrupted")
-    del_entered = threading.Event()
-    del_release = threading.Event()
-    orig_delete = __import__(
+    del_ent, del_rel = threading.Event(), threading.Event()
+    orig_del = __import__(
         "tool_eval_bench.application.run_deletion", fromlist=["delete_runs"]
     ).delete_runs
 
-    def _gated_delete(run_ids: list[str], **kwargs: Any) -> Any:
-        del_entered.set()
-        del_release.wait(timeout=5.0)
-        return orig_delete(run_ids, **kwargs)
+    def _gated_del(run_ids: list[str], **kw: Any) -> Any:
+        del_ent.set()
+        del_rel.wait(timeout=5.0)
+        return orig_del(run_ids, **kw)
 
-    monkeypatch.setattr("tool_eval_bench.web.app.delete_runs", _gated_delete)
-
+    monkeypatch.setattr("tool_eval_bench.web.routes.delete_runs", _gated_del)
     async with web_client(app) as client:
-        del_task = asyncio.create_task(client.post("/api/runs/delete", json={"run_ids": ["r-del"]}))
-        await asyncio.to_thread(del_entered.wait, 5.0)
-        assert hub.is_deleting("r-del") is True
-
-        resume_conflict = await client.post("/api/runs/r-del/resume", json={"base_url": _BASE_URL})
-        assert resume_conflict.status_code == 409
-
-        del_release.set()
-        del_resp = await del_task
-        assert del_resp.status_code == 200
-        assert hub.is_deleting("r-del") is False
+        dt = asyncio.create_task(client.post("/api/runs/delete", json={"run_ids": ["r-del"]}))
+        await asyncio.to_thread(del_ent.wait, 5.0)
+        assert (
+            hub.is_deleting("r-del") is True
+            and (
+                await client.post("/api/runs/r-del/resume", json={"base_url": _BASE_URL})
+            ).status_code
+            == 409
+        )
+        del_rel.set()
+        assert (await dt).status_code == 200 and hub.is_deleting("r-del") is False
 
 
 @pytest.mark.asyncio
-async def test_concurrent_stop_web_run_cancels_once_and_is_idempotent(
+async def test_concurrent_resume_requests_allow_only_one_and_preserve_label_and_session(
+    launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stalling = _StallAfterFirst()
+    _use_adapter(monkeypatch, stalling)
+    hub = LiveRunHub()
+    started = await launch_web_run(
+        hub, {**_LAUNCH, "label": "canary-label"}, output_dir=launcher_env["output_dir"]
+    )
+    rid = started["run_id"]
+    await _wait_for(lambda: stalling.calls >= 2)
+    await stop_web_run(hub, rid)
+    with RunRepository(db_path=launcher_env["db_path"]) as repo:
+        assert repo.get(rid)["metadata"]["label"] == "canary-label"
+
+    _use_adapter(monkeypatch, _FakeAdapter(delay_s=0.02))
+    outcomes = await asyncio.gather(
+        resume_web_run(hub, rid, {"base_url": _BASE_URL}, output_dir=launcher_env["output_dir"]),
+        resume_web_run(hub, rid, {"base_url": _BASE_URL}, output_dir=launcher_env["output_dir"]),
+        return_exceptions=True,
+    )
+    assert (
+        len([o for o in outcomes if isinstance(o, dict)]) == 1
+        and len([o for o in outcomes if isinstance(o, RunConflict)]) == 1
+    )
+    await hub.get(rid).task
+    with RunRepository(db_path=launcher_env["db_path"]) as repo:
+        done = repo.get(rid)
+        assert (
+            done is not None
+            and done["status"] == "completed"
+            and done["metadata"]["label"] == "canary-label"
+        )
+
+
+@pytest.mark.asyncio
+async def test_web_launcher_rejects_non_http_urls_unknown_backends_packs_and_presets(
     launcher_env: dict[str, str],
 ) -> None:
-    from tool_eval_bench.web.launcher import RunConflict, stop_web_run
-    from tool_eval_bench.web.live import LiveRunHub
-
     hub = LiveRunHub()
-    session = hub.register("stop-twice", model="qwen", backend="vllm", total=1)
-    started = asyncio.Event()
-    in_cleanup = asyncio.Event()
-    release_cleanup = asyncio.Event()
-    cancel_count = 0
+    pr = await probe_endpoint_models(base_url="file:///etc/passwd")
+    assert pr["reachable"] is False and "must use http or https" in pr["error"]
+    with pytest.raises(ValueError, match="base_url must use http or https"):
+        await launch_web_run(
+            hub,
+            {"base_url": "ftp://localhost:8000", "model": "qwen", "scenarios": ["TC-01"]},
+            output_dir=launcher_env["output_dir"],
+        )
+    with pytest.raises(ValueError, match="Unsupported backend"):
+        await launch_web_run(
+            hub,
+            {
+                "base_url": _BASE_URL,
+                "model": "qwen",
+                "backend": "not-a-backend",
+                "scenarios": ["TC-01"],
+            },
+            output_dir=launcher_env["output_dir"],
+        )
 
-    async def _cleanup_waiter() -> None:
-        nonlocal cancel_count
-        started.set()
-        while True:
-            try:
-                await asyncio.Event().wait()
-            except asyncio.CancelledError:
-                cancel_count += 1
-                in_cleanup.set()
-                try:
-                    await release_cleanup.wait()
-                    return
-                except asyncio.CancelledError:
-                    cancel_count += 1
-                    raise
+    _store_run(
+        launcher_env["db_path"],
+        "interrupted-url-test",
+        status="interrupted",
+        base_url="http://***:8000",
+    )
+    with pytest.raises(ValueError, match="base_url must use http or https"):
+        await resume_web_run(
+            hub,
+            "interrupted-url-test",
+            {"base_url": "file:///tmp/socket"},
+            output_dir=launcher_env["output_dir"],
+        )
 
-    session.task = asyncio.create_task(_cleanup_waiter())
-    await started.wait()
+    for preset_arg, exp_len in (
+        ({}, 15),
+        ({"preset": ""}, 15),
+        ({"preset": "standard"}, 69),
+        ({"preset": "hardmode"}, 104),
+        ({"preset": "hardmode_only"}, 35),
+    ):
+        scs, packs, held = _resolve_launcher_scenarios(preset_arg)
+        assert len(scs) == exp_len and packs is None and held == frozenset()
+    assert [
+        s.id for s in _resolve_launcher_scenarios({"preset": "custom", "scenarios": ["TC-01"]})[0]
+    ] == ["TC-01"]
 
-    stop1 = asyncio.create_task(stop_web_run(hub, "stop-twice"))
-    await in_cleanup.wait()
-    assert session.stopping is True
-
-    stop2 = asyncio.create_task(stop_web_run(hub, "stop-twice"))
-    await asyncio.sleep(0)
-    release_cleanup.set()
-
-    res1, res2 = await asyncio.gather(stop1, stop2)
-    assert cancel_count == 1
-    assert res1 == {"run_id": "stop-twice", "status": "interrupted"}
-    assert res2 == {"run_id": "stop-twice", "status": "interrupted"}
-
-    # Once finished, a subsequent stop still raises RunConflict.
-    with pytest.raises(RunConflict, match="interrupted"):
-        await stop_web_run(hub, "stop-twice")
+    bad = [
+        ({"scenario_pack": "/etc"}, "Held-out scenario packs are only supported from the CLI"),
+        ({"scenario_pack": None}, "Held-out scenario packs are only supported from the CLI"),
+        ({"pack_only": True}, "Held-out scenario packs are only supported from the CLI"),
+        ({"pack_only": False}, "Held-out scenario packs are only supported from the CLI"),
+        ({"preset": "everything"}, "Unsupported preset"),
+        ({"preset": "   "}, "Unsupported preset"),
+        ({"preset": 123}, "Unsupported preset"),
+    ]
+    async with web_client(
+        create_app(token=TEST_TOKEN, output_dir=launcher_env["output_dir"])
+    ) as client:
+        for extra, msg in bad:
+            pl: dict[str, Any] = {
+                "base_url": _BASE_URL,
+                "model": "qwen",
+                "backend": "vllm",
+                **extra,
+            }
+            with pytest.raises(ValueError, match=msg):
+                await launch_web_run(hub, pl, output_dir=launcher_env["output_dir"])
+            resp = await client.post("/api/runs", headers=AUTH_HEADERS, json=pl)
+            assert resp.status_code == 400 and msg in resp.json()["error"]
 
 
 @pytest.mark.asyncio
 async def test_pre_claim_failure_and_non_cancelled_base_exception_mark_session_cleanly(
     launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from tool_eval_bench.web.launcher import launch_web_run
-    from tool_eval_bench.web.live import LiveRunHub
-
     class _FatalSignal(BaseException):
         pass
 
-    def _boom(self: Any, *args: Any, **kwargs: Any) -> Any:
+    def _boom(*_a: Any, **_k: Any) -> Any:
         raise RuntimeError("pre-claim error")
 
-    monkeypatch.setattr("tool_eval_bench.application.service.BenchmarkService._adapter_for", _boom)
-    hub = LiveRunHub()
-    started = await launch_web_run(hub, _LAUNCH, output_dir=launcher_env["output_dir"])
-    s1 = hub.get(started["run_id"])
-    assert s1 is not None and s1.task is not None
-    await s1.task
-    assert s1.status == "interrupted"
-    assert s1.history[-1]["persisted"] is False
-
-    def _fatal(self: Any, *args: Any, **kwargs: Any) -> Any:
+    def _fatal(*_a: Any, **_k: Any) -> Any:
         raise _FatalSignal("fatal base error")
 
+    hub = LiveRunHub()
+    monkeypatch.setattr("tool_eval_bench.application.service.BenchmarkService._adapter_for", _boom)
+    s1 = hub.get(
+        (await launch_web_run(hub, _LAUNCH, output_dir=launcher_env["output_dir"]))["run_id"]
+    )
+    assert s1 is not None and s1.task is not None
+    await s1.task
+    assert s1.status == "interrupted" and s1.history[-1]["persisted"] is False
+
     monkeypatch.setattr("tool_eval_bench.application.service.BenchmarkService._adapter_for", _fatal)
-    started2 = await launch_web_run(hub, _LAUNCH, output_dir=launcher_env["output_dir"])
-    s2 = hub.get(started2["run_id"])
+    s2 = hub.get(
+        (await launch_web_run(hub, _LAUNCH, output_dir=launcher_env["output_dir"]))["run_id"]
+    )
     assert s2 is not None and s2.task is not None
     with pytest.raises(_FatalSignal):
         await s2.task
-    assert s2.status == "interrupted"
-    assert s2.is_live is False
-    assert s2.history[-1]["event"] == "run_interrupted"
-    assert s2.history[-1]["persisted"] is False
+    assert (
+        s2.status == "interrupted"
+        and s2.is_live is False
+        and s2.history[-1]["event"] == "run_interrupted"
+        and s2.history[-1]["persisted"] is False
+    )
 
 
 def test_live_js_state_machine_guards_via_node() -> None:
-    import json
-    import shutil
-    import subprocess
-    from pathlib import Path
-
     node = shutil.which("node")
     if node is None:
         pytest.skip("node not installed")
-
-    static_dir = Path(__file__).resolve().parents[1] / "src" / "tool_eval_bench" / "web" / "static"
-    state_url = (static_dir / "state.js").as_uri()
-    live_url = (static_dir / "live.js").as_uri()
-
+    state_url, live_url, launcher_url = (
+        (_STATIC_DIR / f).as_uri() for f in ("state.js", "live.js", "launcher.js")
+    )
     script = f"""
     function makeEl(tag) {{
-      const el = {{
-        tagName: tag.toUpperCase(),
-        id: "",
-        className: "",
-        textContent: "",
-        value: "",
-        hidden: false,
-        disabled: false,
-        dataset: {{}},
-        attributes: {{}},
-        children: [],
-        listeners: {{}},
-        validity: {{ badInput: false }},
+      return {{
+        tagName: tag.toUpperCase(), id: "", className: "", textContent: "", value: "", hidden: false, disabled: false,
+        dataset: {{}}, attributes: {{}}, children: [], listeners: {{}}, validity: {{ badInput: false }},
         style: {{ setProperty(k, v) {{ this[k] = v; }} }},
-        setAttribute(k, v) {{
-          this.attributes[k] = String(v);
-          if (k === "id") this.id = String(v);
-          if (k === "disabled") this.disabled = true;
-        }},
-        addEventListener(type, fn) {{
-          (this.listeners[type] ||= []).push(fn);
-        }},
-        appendChild(child) {{
-          this.children.push(child);
-          return child;
-        }},
-        replaceChildren(...nodes) {{
-          this.children = [];
-          for (const n of nodes) if (n) this.children.push(n);
-        }},
+        setAttribute(k, v) {{ this.attributes[k] = String(v); if (k === "id") this.id = String(v); if (k === "disabled") this.disabled = true; }},
+        addEventListener(t, fn) {{ (this.listeners[t] ||= []).push(fn); }},
+        appendChild(c) {{ this.children.push(c); return c; }},
+        replaceChildren(...nodes) {{ this.children = nodes.filter(Boolean); }},
         focus() {{}},
       }};
-      return el;
     }}
-    const root = makeEl("div");
-    const ws = makeEl("div"); ws.id = "live-workspace";
-    const badge = makeEl("span"); badge.id = "live-active-badge"; badge.hidden = true;
-    root.appendChild(ws);
-    root.appendChild(badge);
-    function findById(node, id) {{
-      if (node.id === id) return node;
-      for (const c of node.children || []) {{
-        const found = findById(c, id);
-        if (found) return found;
-      }}
-      return null;
-    }}
-    globalThis.Node = Object;
-    globalThis.HTMLElement = Object;
-    globalThis.CSS = {{ escape: (s) => s }};
-    globalThis.window = {{ matchMedia: () => ({{ matches: false }}) }};
-    globalThis.requestAnimationFrame = () => {{}};
-    globalThis.document = {{
-      createElement: makeEl,
-      createElementNS: (_ns, tag) => makeEl(tag),
-      createTextNode: (text) => ({{ textContent: String(text), children: [] }}),
-      getElementById: (id) => findById(root, id),
-      querySelectorAll: () => [],
-      scrollingElement: {{ scrollTop: 0 }},
-    }};
-
+    const root = makeEl("div"), ws = makeEl("div"), badge = makeEl("span");
+    ws.id = "live-workspace"; badge.id = "live-active-badge"; badge.hidden = true;
+    root.appendChild(ws); root.appendChild(badge);
+    const findById = (n, id) => n.id === id ? n : (n.children || []).reduce((a, c) => a || findById(c, id), null);
+    globalThis.Node = Object; globalThis.HTMLElement = Object; globalThis.CSS = {{ escape: (s) => s }};
+    globalThis.window = {{ matchMedia: () => ({{ matches: false }}) }}; globalThis.requestAnimationFrame = () => {{}};
+    globalThis.document = {{ createElement: makeEl, createElementNS: (_n, t) => makeEl(t), createTextNode: (t) => ({{ textContent: String(t), children: [] }}), getElementById: (id) => findById(root, id), querySelectorAll: () => [], scrollingElement: {{ scrollTop: 0 }} }};
     class MockEventSource {{
-      static OPEN = 1;
-      static CLOSED = 2;
-      static instances = [];
-      constructor(url) {{
-        this.url = url;
-        this.readyState = 1;
-        this.listeners = {{}};
-        this.closed = false;
-        MockEventSource.instances.push(this);
-      }}
-      addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }}
-      emit(type, payload) {{
-        for (const fn of this.listeners[type] || []) fn({{ data: JSON.stringify(payload) }});
-      }}
+      static OPEN = 1; static CLOSED = 2; static instances = [];
+      constructor(url) {{ this.url = url; this.readyState = 1; this.listeners = {{}}; this.closed = false; MockEventSource.instances.push(this); }}
+      addEventListener(t, fn) {{ (this.listeners[t] ||= []).push(fn); }}
+      emit(t, p) {{ for (const fn of this.listeners[t] || []) fn({{ data: JSON.stringify(p) }}); }}
       triggerError() {{ if (this.onerror) this.onerror(); }}
       close() {{ this.closed = true; this.readyState = 2; }}
     }}
     globalThis.EventSource = MockEventSource;
-
-    const schemaData = {{
-      backends: ["vllm"],
-      wire_formats: ["auto"],
-      presets: [{{ id: "short", label: "Core 15" }}],
-      categories: [{{ id: "A", label: "Cat A", count: 1 }}],
-      defaults: {{ base_url: "http://localhost:8000", model: "qwen", backend: "vllm" }},
-    }};
-
+    const schemaData = {{ backends: ["vllm"], wire_formats: ["auto"], presets: [{{ id: "short", label: "Core 15" }}], categories: [{{ id: "A", label: "Cat A", count: 1 }}], defaults: {{ base_url: "http://localhost:8000", model: "qwen", backend: "vllm" }} }};
     let fetchImpl = async () => ({{ ok: false, status: 500, json: async () => ({{ error: "boom" }}) }});
-    globalThis.fetch = (url, opts) => fetchImpl(url, opts);
-
+    globalThis.fetch = (u, o) => fetchImpl(u, o);
     const {{ state }} = await import({json.dumps(state_url)});
     const live = await import({json.dumps(live_url)});
+    const launcher = await import({json.dumps(launcher_url)});
     let refreshCount = 0;
-    live.initLive({{ switchView() {{}}, openRun() {{}}, refreshRuns() {{ refreshCount++; }} }});
-
-    // W4.1: openLiveRun aborts cleanly when loadLiveView fails.
-    await live.openLiveRun("run-fail-schema");
-    if (MockEventSource.instances.length !== 0 || state.liveRunId !== null) {{
-      throw new Error("W4.1 failed: EventSource opened without schema");
-    }}
-
-    // Succeed schema load now.
+    const navApi = {{ switchView() {{}}, openRun() {{}}, resumeRun: launcher.resumeInterruptedRun, refreshRuns() {{ refreshCount++; }} }};
+    live.initLive(navApi); launcher.initLauncher(navApi);
+    await launcher.openLiveRun("run-fail-schema");
+    if (MockEventSource.instances.length !== 0 || state.liveRunId !== null) throw new Error("W4.1 failed");
     const deferred = [];
-    fetchImpl = async (url, opts) => {{
-      if (url === "/api/schema") return {{ ok: true, status: 200, json: async () => schemaData }};
-      return new Promise((resolve) => deferred.push({{ url, opts, resolve }}));
-    }};
-    await live.openLiveRun("run-1");
+    fetchImpl = async (u, o) => u === "/api/schema" ? ({{ ok: true, status: 200, json: async () => schemaData }}) : new Promise((resolve) => deferred.push({{ url: u, opts: o, resolve }}));
+    await launcher.openLiveRun("run-1");
     if (MockEventSource.instances.length !== 1) throw new Error("Expected first EventSource");
     const es1 = MockEventSource.instances[0];
-
-    // W4.6 + W2.2a: concurrent scenario_start / scenario_turn / scenario_result isolation.
     es1.emit("scenario_start", {{ scenario_id: "TC-01", title: "One", category: "A", total: 2 }});
     es1.emit("scenario_start", {{ scenario_id: "TC-02", title: "Two", category: "A", total: 2 }});
     es1.emit("scenario_turn", {{ scenario_id: "TC-01", turn: 1, content: "t1-1" }});
     es1.emit("scenario_turn", {{ scenario_id: "TC-02", turn: 1, content: "t2-1" }});
-    es1.emit("scenario_result", {{
-      scenario_id: "TC-01",
-      result: {{ scenario_id: "TC-01", status: "pass", points: 2, summary: "initial" }},
-    }});
-    if (!state.liveActiveScenarios.has("TC-02") || state.liveActiveScenarios.has("TC-01")) {{
-      throw new Error("W4.6 failed: TC-02 should remain active");
-    }}
-    if (state.liveActiveScenario?.scenario_id !== "TC-02" || state.liveTurns.length !== 1) {{
-      throw new Error("W4.6 failed: liveActiveScenario/liveTurns drifted");
-    }}
-    es1.emit("scenario_result", {{
-      scenario_id: "TC-01",
-      result: {{ scenario_id: "TC-01", status: "pass", points: 2, summary: "audited" }},
-    }});
-    if (state.liveResults.length !== 1 || state.liveResults[0].summary !== "audited") {{
-      throw new Error("W2.2a failed: liveResults did not update in place");
-    }}
-
-    // W4.5 + W4.7: stopLiveRun pins runId across await, disables button, ignores stale stop + superseded ES.
+    es1.emit("scenario_result", {{ scenario_id: "TC-01", result: {{ scenario_id: "TC-01", status: "pass", points: 2, summary: "initial" }} }});
+    if (!state.liveActiveScenarios.has("TC-02") || state.liveActiveScenarios.has("TC-01")) throw new Error("W4.6 active mismatch");
+    if (state.liveActiveScenario?.scenario_id !== "TC-02" || state.liveTurns.length !== 1) throw new Error("W4.6 drift");
+    es1.emit("scenario_result", {{ scenario_id: "TC-01", result: {{ scenario_id: "TC-01", status: "pass", points: 2, summary: "audited" }} }});
+    if (state.liveResults.length !== 1 || state.liveResults[0].summary !== "audited") throw new Error("W2.2a failed");
     const stopBtn = findById(root, "live-stop-btn");
     stopBtn.listeners.click[0]();
-    if (!stopBtn.disabled) throw new Error("W4.5 failed: stop button not disabled");
-    await live.openLiveRun("run-2");
+    if (!stopBtn.disabled) throw new Error("W4.5 failed: not disabled");
+    await launcher.openLiveRun("run-2");
     const es2 = MockEventSource.instances[1];
-    // Superseded es1 callbacks must be ignored (W4.7).
     es1.emit("run_complete", {{}});
-    if (state.liveRunId !== "run-2" || state.liveRunStatus !== "running") {{
-      throw new Error("W4.7 failed: superseded EventSource mutated run-2");
-    }}
-    // Resolve old stop for run-1: must NOT overwrite run-2.
+    if (state.liveRunId !== "run-2" || state.liveRunStatus !== "running") throw new Error("W4.7 failed");
     deferred.shift().resolve({{ ok: true, status: 200, json: async () => ({{ run_id: "run-1", status: "interrupted" }}) }});
-    await Promise.resolve();
-    await Promise.resolve();
-    if (state.liveRunStatus !== "running" || state.liveRunId !== "run-2") {{
-      throw new Error("W4.5 failed: late stop clobbered run-2");
-    }}
-
-    // W4.4: stream_idle clears running status and hides live badge.
+    await Promise.resolve(); await Promise.resolve();
+    if (state.liveRunStatus !== "running" || state.liveRunId !== "run-2") throw new Error("W4.5 failed: clobbered");
     es2.emit("stream_idle", {{ message: "idle" }});
-    if (state.liveRunStatus !== "disconnected" || !badge.hidden || findById(root, "live-stop-btn")) {{
-      throw new Error("W4.4 failed: stream_idle left running state");
-    }}
-
-    // W1.5a: persisted === false hides Resume button.
-    await live.openLiveRun("run-3");
-    const es3 = MockEventSource.instances[2];
-    es3.emit("run_interrupted", {{ reason: "failed", persisted: false }});
-    if (state.liveRunStatus !== "interrupted" || findById(root, "live-resume-btn")) {{
-      throw new Error("W1.5a failed: Resume button shown for unpersisted run");
-    }}
-
-    // W4.2: double resume suppresses second call.
-    await live.openLiveRun("run-4");
-    const es4 = MockEventSource.instances[3];
-    es4.emit("run_interrupted", {{ reason: "interrupted", persisted: true }});
-    const flush = async () => {{
-      for (let i = 0; i < 8; i++) await Promise.resolve();
-    }};
-    const r1 = live.resumeInterruptedRun("run-4");
-    const r2 = live.resumeInterruptedRun("run-4");
-    await flush();
-    const resumeCalls = deferred.filter((d) => d.url.includes("/resume"));
-    if (resumeCalls.length !== 1) throw new Error("W4.2 failed: expected 1 resume POST, got " + resumeCalls.length);
-    resumeCalls[0].resolve({{ ok: true, status: 202, json: async () => ({{ run_id: "run-4", model: "qwen", total_scenarios: 1 }}) }});
+    if (state.liveRunStatus !== "disconnected" || !badge.hidden || findById(root, "live-stop-btn")) throw new Error("W4.4 failed");
+    await launcher.openLiveRun("run-3");
+    MockEventSource.instances[2].emit("run_interrupted", {{ reason: "failed", persisted: false }});
+    if (state.liveRunStatus !== "interrupted" || findById(root, "live-resume-btn")) throw new Error("W1.5a failed");
+    await launcher.openLiveRun("run-4");
+    MockEventSource.instances[3].emit("run_interrupted", {{ reason: "interrupted", persisted: true }});
+    const r1 = launcher.resumeInterruptedRun("run-4"), r2 = launcher.resumeInterruptedRun("run-4");
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    const rc = deferred.filter((d) => d.url.includes("/resume"));
+    if (rc.length !== 1) throw new Error("W4.2 failed: " + rc.length);
+    rc[0].resolve({{ ok: true, status: 202, json: async () => ({{ run_id: "run-4", model: "qwen", total_scenarios: 1 }}) }});
     await Promise.all([r1, r2]);
-    const es5 = MockEventSource.instances[4];
-    es5.readyState = MockEventSource.CLOSED;
-    es5.triggerError();
-    if (state.liveRunStatus !== "disconnected") throw new Error("W4.4 failed on EventSource.CLOSED");
-
-    // W4.3: probeServer drops out-of-order stale probe response.
+    const es5 = MockEventSource.instances[4]; es5.readyState = MockEventSource.CLOSED; es5.triggerError();
+    if (state.liveRunStatus !== "disconnected") throw new Error("W4.4 CLOSED failed");
     const probeBtn = findById(root, "probe-server-btn");
     const p1 = probeBtn.listeners.click[0]();
-    if (!probeBtn.disabled) throw new Error("W4.3 failed: probe btn not disabled");
-    // Simulate URL edit resetting sequence and starting a second probe.
-    const baseInput = findById(root, "launch-base-url");
-    baseInput.value = "http://localhost:9000";
-    baseInput.listeners.input[0]();
+    if (!probeBtn.disabled) throw new Error("W4.3 failed");
+    const baseInput = findById(root, "launch-base-url"); baseInput.value = "http://localhost:9000"; baseInput.listeners.input[0]();
     const p2 = probeBtn.listeners.click[0]();
-    const probeReqs = deferred.filter((d) => d.url === "/api/probe");
-    probeReqs[1].resolve({{ ok: true, status: 200, json: async () => ({{ reachable: true, server_name: "New", models: [{{ id: "new-m" }}] }}) }});
-    await p2;
-    probeReqs[0].resolve({{ ok: true, status: 200, json: async () => ({{ reachable: true, server_name: "Old", models: [{{ id: "old-m" }}] }}) }});
-    await p1;
-    if (state.probedModels[0]?.id !== "new-m") throw new Error("W4.3 failed: stale probe overwrote models");
+    const pr = deferred.filter((d) => d.url === "/api/probe");
+    pr[1].resolve({{ ok: true, status: 200, json: async () => ({{ reachable: true, server_name: "New", models: [{{ id: "new-m" }}] }}) }}); await p2;
+    pr[0].resolve({{ ok: true, status: 200, json: async () => ({{ reachable: true, server_name: "Old", models: [{{ id: "old-m" }}] }}) }}); await p1;
+    if (state.probedModels[0]?.id !== "new-m") throw new Error("W4.3 stale probe overwrote");
     """
     proc = subprocess.run(  # noqa: S603
         [node, "--input-type=module", "-e", script],
@@ -1851,3 +1427,103 @@ def test_live_js_state_machine_guards_via_node() -> None:
         encoding="utf-8",
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_web_server_binding_fallback_and_display(monkeypatch: pytest.MonkeyPatch) -> None:
+    started: list[dict[str, Any]] = []
+
+    class _StubUvicorn:
+        class Config:
+            def __init__(self, app: Any, *, log_level: str) -> None:
+                self.app, self.log_level = app, log_level
+
+        class Server:
+            def __init__(self, config: Any) -> None:
+                self.config = config
+
+            def run(self, sockets: list[socket.socket]) -> None:
+                started.append(
+                    {"port": sockets[0].getsockname()[1], "token": self.config.app.state.token}
+                )
+
+    def link_port(output: str) -> int:
+        m = re.search(r"http://localhost:(\d+)/\?token=", output)
+        assert m, output
+        return int(m.group(1))
+
+    monkeypatch.setattr(web, "_require_web_dependencies", lambda: (object(), _StubUvicorn))
+    holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    holder.bind(("127.0.0.1", 0))
+    holder.listen(1)
+    try:
+        busy = holder.getsockname()[1]
+        with monkeypatch.context() as mp:
+            mp.setattr(web, "DEFAULT_WEB_PORT", busy)
+            c1 = Console(record=True, width=300)
+            web.run_web_server(c1, host="127.0.0.1", port=None)
+            out1 = c1.export_text()
+            assert (
+                busy < started[-1]["port"] < busy + 10
+                and f"Port {busy} is busy, using {started[-1]['port']}." in out1
+            )
+            assert (
+                link_port(out1) == started[-1]["port"] and f"token={started[-1]['token']}" in out1
+            )
+
+        started.clear()
+        c_explicit = Console(record=True, width=300)
+        with pytest.raises(SystemExit) as exc_info:
+            web.run_web_server(c_explicit, host="127.0.0.1", port=busy)
+        assert exc_info.value.code == 1 and started == []
+        out_explicit = c_explicit.export_text()
+        assert f"Could not listen on 127.0.0.1 port {busy}" in out_explicit
+        assert "--serve-port 0" in out_explicit
+        # The failure path must never print a sign-in link carrying the token.
+        assert "token=" not in out_explicit
+    finally:
+        holder.close()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            web, "_bind", lambda h, p: (_ for _ in ()).throw(OSError(98, "Address already in use"))
+        )
+        c_busy = Console(record=True, width=300)
+        with pytest.raises(SystemExit):
+            web.run_web_server(c_busy, host="127.0.0.1", port=None)
+        assert (
+            f"any port from {web.DEFAULT_WEB_PORT} to {web.DEFAULT_WEB_PORT + 9}"
+            in c_busy.export_text()
+            and started == []
+        )
+
+    c_zero = Console(record=True, width=300)
+    web.run_web_server(c_zero, host="127.0.0.1", port=0)
+    assert started[-1]["port"] > 0 and link_port(c_zero.export_text()) == started[-1]["port"]
+    assert "is busy" not in c_zero.export_text() and "non-loopback" not in c_zero.export_text()
+
+    real_bind = web.bind_web_socket
+    with monkeypatch.context() as mp:
+        mp.setattr(web, "bind_web_socket", lambda h, p: real_bind("127.0.0.1", 0))
+        c_ext = Console(record=True, width=400)
+        web.run_web_server(c_ext, host="192.0.2.10", port=9000)
+        ext_out = c_ext.export_text()
+        assert (
+            "non-loopback address 192.0.2.10" in ext_out
+            and "API keys" in ext_out
+            and re.search(r"http://192\.0\.2\.10:\d+/\?token=", ext_out)
+        )
+        c_loc = Console(record=True, width=300)
+        web.run_web_server(c_loc, host="LOCALHOST", port=0)
+        assert "non-loopback" not in c_loc.export_text()
+
+    for host, shown in (
+        ("127.0.0.1", "localhost"),
+        ("::1", "[::1]"),
+        ("[::1]", "[::1]"),
+        ("192.0.2.10", "192.0.2.10"),
+    ):
+        assert web._display_host(host) == shown
+    assert not (
+        set(range(web.DEFAULT_WEB_PORT, web.DEFAULT_WEB_PORT + 10))
+        & {p for p, _, _ in DISCOVERY_PORTS}
+    )

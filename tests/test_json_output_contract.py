@@ -17,14 +17,22 @@ import pytest
 from rich.console import Console
 
 from tests import test_cli_dispatch_golden as _golden
-from tests.test_cli_dispatch_golden import CONNECTION, Cli, _patch_everywhere
-from tests.test_mode_run_golden import (
+from tests._mode_harness import (
     SWEEP_FLAGS,
-    _gsm8k,
-    _offline_datasets,  # noqa: F401  (fixture)
-    _patch_sweep,
-    _spec_samples,
 )
+from tests._mode_harness import (
+    offline_datasets as _offline_datasets,  # noqa: F401  (fixture)
+)
+from tests._mode_harness import (
+    patch_gsm8k as _gsm8k,
+)
+from tests._mode_harness import (
+    patch_sweep as _patch_sweep,
+)
+from tests._mode_harness import (
+    spec_samples as _spec_samples,
+)
+from tests.test_cli_dispatch_golden import CONNECTION, Cli, _patch_everywhere
 from tool_eval_bench.cli.headless import (
     HeadlessConsole,
     _JsonLinesLogHandler,
@@ -462,6 +470,11 @@ def test_interactive_monitors_reject_json(cli: Cli, monitor: str) -> None:
             id="backend-kwargs",
         ),
         pytest.param(
+            [*CONNECTION, "--backend-kwargs", "{not json"],
+            "--backend-kwargs is not valid JSON",
+            id="backend-kwargs-invalid-json",
+        ),
+        pytest.param(
             [*CONNECTION, "--system-prompt", "a", "--system-prompt-file", "p.txt"],
             "--system-prompt and --system-prompt-file are mutually exclusive",
             id="system-prompt",
@@ -511,12 +524,12 @@ def test_a_held_out_pack_cannot_join_a_pressure_sweep(cli: Cli, command: list[st
     pack = _write_pack(cli.tmp_path / "pack", "HO-1")
     _patch_sweep(cli.monkeypatch)
 
-    from tool_eval_bench.cli import dispatch
+    from tool_eval_bench.cli import session_setup
 
     def no_endpoint(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("the refusal must come before any endpoint is contacted")
 
-    cli.monkeypatch.setattr(dispatch, "_resolve_endpoint", no_endpoint)
+    cli.monkeypatch.setattr(session_setup, "_resolve_endpoint", no_endpoint)
 
     outcome = cli.run(
         *command,
@@ -617,12 +630,12 @@ def test_exit_invalid_arguments_redacts_and_exits_two(capsys: pytest.CaptureFixt
 def test_db_init_failure_under_json_emits_run_failed_event(cli: Cli) -> None:
     import sqlite3
 
-    from tool_eval_bench.cli import dispatch
+    from tool_eval_bench.application import service as service_module
 
     def broken_service(**_kwargs: Any) -> Any:
         raise sqlite3.OperationalError(f"cannot open DB near {SECRET_URL}")
 
-    cli.monkeypatch.setattr(dispatch, "BenchmarkService", broken_service)
+    cli.monkeypatch.setattr(service_module, "BenchmarkService", broken_service)
 
     outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--json")
 

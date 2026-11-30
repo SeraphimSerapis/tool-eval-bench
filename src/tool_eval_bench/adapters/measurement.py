@@ -96,32 +96,29 @@ class _ConfiguredMeasurementClient:
         ``/tokenize`` sits at the server root rather than under ``/v1``, so a
         base URL ending in ``/v1`` has it stripped.
         """
-        return cast(
-            MeasurementResponse,
+        return _StatusErrorRedactingResponse(
             await self._get_http_client().post(
                 root_endpoint_url(self._base_url, "/tokenize"),
                 json={"model": model, "prompt": text},
                 headers=self._json_headers(self._api_key),
-            ),
+            )
         )
 
     async def models(self) -> MeasurementResponse:
         """List the endpoint's models, used for readiness and model detection."""
-        return cast(
-            MeasurementResponse,
+        return _StatusErrorRedactingResponse(
             await self._get_http_client().get(
                 models_url(self._base_url), headers=self._json_headers(self._api_key)
-            ),
+            )
         )
 
     async def health(self) -> MeasurementResponse:
         """Read root-level health with the same authentication as model discovery."""
-        return cast(
-            MeasurementResponse,
+        return _StatusErrorRedactingResponse(
             await self._get_http_client().get(
                 root_endpoint_url(self._base_url, "/health"),
                 headers=self._json_headers(self._api_key),
-            ),
+            )
         )
 
     async def metrics(self, *, metrics_url: str | None = None) -> MeasurementResponse:
@@ -131,9 +128,8 @@ class _ConfiguredMeasurementClient:
         that does not export them should not delay the run.
         """
         url, headers = metrics_request_target(self._base_url, metrics_url, self._api_key)
-        return cast(
-            MeasurementResponse,
-            await self._get_http_client().get(url, headers=headers, timeout=5.0),
+        return _StatusErrorRedactingResponse(
+            await self._get_http_client().get(url, headers=headers, timeout=5.0)
         )
 
     async def completion(self, payload: dict[str, Any]) -> MeasurementResponse:
@@ -218,7 +214,7 @@ async def _redacting_status_errors(
     """Redact the request URL from a status error the caller raises inside the stream."""
     try:
         async with stream as response:
-            yield cast(MeasurementResponse, response)
+            yield _StatusErrorRedactingResponse(response)
     except httpx.HTTPStatusError as exc:
         _redact_status_error(exc)
         raise

@@ -17,7 +17,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, List, NamedTuple
 
-_SCHEMA_VERSION = 6
+from tool_eval_bench.storage._migrations import SCHEMA_VERSION, add_column, init_db
+
+_SCHEMA_VERSION = SCHEMA_VERSION
+_add_column = add_column
 
 # Wait rather than fail when another process holds the write lock (concurrent
 # runs against different endpoints share one database file).
@@ -44,10 +47,6 @@ def _json_field(column: str, key: str) -> str:
     return f"json_extract(CASE WHEN json_valid({column}) THEN {column} END, '$.{key}')"
 
 
-# The CLI invocation's session id, for rows whose metadata carries none. A run
-# whose RunContext could not be built stores no metadata, and would otherwise
-# drop out of its session, so a bare ``card`` would pick the previous session.
-# Unset outside a CLI invocation, so the Python API stores no session.
 _invocation_session: ContextVar[str | None] = ContextVar(
     "tool_eval_bench_invocation_session", default=None
 )
@@ -77,11 +76,7 @@ def normalize_session_id(value: object) -> str | None:
 
 
 def _sanitize_for_json(value: Any) -> Any:
-    """Replace non-finite floats with ``None`` so stored JSON stays RFC 8259 valid.
-
-    SQLite's ``json_valid()`` rejects ``NaN`` and ``Infinity`` tokens, which
-    would silently blank out ``_json_field`` search predicates on the whole blob.
-    """
+    """Replace non-finite floats with ``None`` so stored JSON stays RFC 8259 valid."""
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, dict):
@@ -100,11 +95,7 @@ def _json_dumps(value: Any) -> str:
 
 
 def _split_traces(scores: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
-    """Return *scores* with per-scenario traces removed, plus the traces.
-
-    The caller's dict is left untouched — it is also handed to the report writer
-    and returned to the CLI, both of which still expect full traces.
-    """
+    """Return *scores* with per-scenario traces removed, plus the traces."""
     results = scores.get("scenario_results")
     if not isinstance(results, list):
         return scores, {}
@@ -139,34 +130,64 @@ def _merge_traces(scores: dict[str, Any] | None, traces: dict[str, str]) -> dict
     return {**scores, "scenario_results": merged}
 
 
-def _add_column(conn: sqlite3.Connection, ddl: str) -> None:
-    """Run an ``ADD COLUMN`` migration, tolerating a column that already exists.
-
-    The migration runs under ``BEGIN IMMEDIATE``, so this should not trigger;
-    it keeps a racing opener from aborting a run if the lock is ever bypassed.
-    """
-    try:
-        conn.execute(ddl)
-    except sqlite3.OperationalError as exc:
-        if "duplicate column name" not in str(exc):
-            raise
-
-
-#: Shortest session prefix ``resolve_session_prefix`` accepts.  Session ids are
-#: 32 hex characters, so six already leave 16 million possibilities.
+#: Shortest session prefix ``resolve_session_prefix`` accepts.
 SESSION_PREFIX_MIN_LENGTH = 6
 
 # SQLite limits bound parameters per statement (999 on older builds).
 _SQLITE_IN_CHUNK_SIZE = 500
 
 
-def _prefix_upper_bound(prefix: str) -> str | None:
-    """Smallest UTF-8-encodable string strictly above every string with *prefix*.
+def _fetch_chunked_in(
+    conn: sqlite3.Connection,
+    sql_template: str,
+    ids: Sequence[str],
+) -> list[tuple[Any, ...]]:
+    """Execute *sql_template* (containing ``{placeholders}``) in safe ``IN`` chunks."""
+    rows: list[tuple[Any, ...]] = []
+    for offset in range(0, len(ids), _SQLITE_IN_CHUNK_SIZE):
+        chunk = ids[offset : offset + _SQLITE_IN_CHUNK_SIZE]
+        placeholders = ", ".join("?" * len(chunk))
+        rows.extend(conn.execute(sql_template.format(placeholders=placeholders), chunk).fetchall())
+    return rows
 
-    Returns ``None`` when every character in *prefix* is the maximum Unicode
-    scalar value (``U+10FFFF``), in which case ``session_id >= prefix`` alone
-    is exact.
-    """
+
+def _build_equality_filters(
+    model: str | None, run_type: str | None, status: str | None
+) -> tuple[list[str], list[Any]]:
+    conditions: list[str] = []
+    params: list[Any] = []
+    for column, value in (("model", model), ("run_type", run_type), ("status", status)):
+        if value:
+            conditions.append(f"{column} = ?")
+            params.append(value)
+    return conditions, params
+
+
+def _append_trailing_model_filter(
+    conditions: list[str], params: list[Any], model: str | None
+) -> None:
+    if not model:
+        return
+    # substr rather than LIKE: LIKE folds ASCII case and would need wildcards escaped.
+    conditions.append("(model = ? OR substr(model, -length(?) - 1) = '/' || ?)")
+    params.extend((model, model, model))
+
+
+def _append_in_filter(
+    conditions: list[str],
+    params: list[Any],
+    column: str,
+    values: Collection[str] | None,
+) -> None:
+    if values is None:
+        return
+    ordered = sorted(set(values))
+    conditions.append(f"{column} IN ({', '.join('?' * len(ordered))})")
+    params.extend(ordered)
+
+
+def _prefix_upper_bound(prefix: str) -> str | None:
+    """Smallest UTF-8-encodable string strictly above every string with *prefix*."""
     chars = list(prefix)
     while chars:
         code = ord(chars[-1])
@@ -225,20 +246,11 @@ def _run_from_row(row: tuple[Any, ...]) -> dict[str, Any]:
 
 
 class RunRepository:
-    """Handles SQLite persistence for scenario-based benchmark runs.
-
-    Keeps a single persistent connection for the repository's lifetime,
-    avoiding per-operation connection overhead.  Call ``close()`` explicitly
-    when done, or rely on ``__del__`` for cleanup.
-    """
+    """Handles SQLite persistence for scenario-based benchmark runs."""
 
     def __init__(self, db_path: str | None = None) -> None:
         self.db_path = Path(db_path or _default_db_path())
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        # ``check_same_thread=False`` lets ``acheckpoint_scenario_result`` run a
-        # write on a worker thread instead of stalling the event loop.  That is
-        # only safe while access stays serialised, which ``_write_lock`` and the
-        # single-worker executor below guarantee.
         self._conn: sqlite3.Connection | None = sqlite3.connect(
             self.db_path, check_same_thread=False
         )
@@ -248,7 +260,6 @@ class RunRepository:
         self._closed = False
         try:
             self._conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
-            # WAL mode: crash-safe and allows concurrent reads during active runs
             self._enable_wal()
             self._init_db()
         except BaseException:
@@ -279,13 +290,7 @@ class RunRepository:
                     conn.rollback()
 
     def _enable_wal(self) -> None:
-        """Switch to WAL, retrying while another process holds the lock.
-
-        SQLite does not apply the busy handler to a journal-mode change, so
-        several processes opening a new database at once get an immediate
-        "database is locked" from all but one.  WAL persists once set, so this
-        only matters on the first open.
-        """
+        """Switch to WAL, retrying while another process holds the lock."""
         conn = self._require_conn()
         for attempt in range(_WAL_RETRY_ATTEMPTS):
             try:
@@ -313,110 +318,20 @@ class RunRepository:
                     if conn is not None:
                         conn.close()
 
-    def __enter__(self) -> "RunRepository":
+    def __enter__(self) -> RunRepository:
         return self
 
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-    def __del__(self) -> None:  # safety net
+    def __del__(self) -> None:
         try:
             self.close()
         except (sqlite3.Error, AttributeError):
             logging.getLogger(__name__).debug("Error closing DB connection in __del__")
 
     def _init_db(self) -> None:
-        conn = self._require_conn()
-        if int(conn.execute("PRAGMA user_version").fetchone()[0]) >= _SCHEMA_VERSION:
-            return
-        with conn:
-            # Take the write lock before reading the schema version, so two
-            # processes opening an old database at once cannot both decide to
-            # run the same ALTER TABLE.  The context manager commits.
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS scenario_runs (
-                  run_id TEXT PRIMARY KEY,
-                  created_at TEXT NOT NULL,
-                  status TEXT NOT NULL,
-                  model TEXT NOT NULL,
-                  config_json TEXT NOT NULL,
-                  scores_json TEXT,
-                  metadata_json TEXT,
-                  run_type TEXT NOT NULL DEFAULT 'tool_eval',
-                  report_path TEXT,
-                  session_id TEXT
-                )
-                """
-            )
-            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-            columns = {
-                row[1] for row in conn.execute("PRAGMA table_info(scenario_runs)").fetchall()
-            }
-            if version < 1:
-                if "run_type" not in columns:
-                    _add_column(
-                        conn,
-                        "ALTER TABLE scenario_runs ADD COLUMN run_type TEXT NOT NULL DEFAULT 'tool_eval'",
-                    )
-                version = 1
-            if version < 2:
-                if "report_path" not in columns:
-                    _add_column(conn, "ALTER TABLE scenario_runs ADD COLUMN report_path TEXT")
-                version = 2
-            if version < 3:
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS run_checkpoints (
-                      run_id TEXT NOT NULL,
-                      scenario_id TEXT NOT NULL,
-                      created_at TEXT NOT NULL,
-                      result_json TEXT NOT NULL,
-                      PRIMARY KEY (run_id, scenario_id)
-                    )
-                    """
-                )
-                version = 3
-            if version < 4:
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS scenario_traces (
-                      run_id TEXT NOT NULL,
-                      scenario_id TEXT NOT NULL,
-                      raw_log TEXT NOT NULL,
-                      PRIMARY KEY (run_id, scenario_id)
-                    )
-                    """
-                )
-                version = 4
-            if version < 5:
-                # Groups every row one CLI invocation wrote, so ``card`` can
-                # find them without guessing from timestamps. Older rows stay
-                # NULL: they predate the grouping and cannot be reconstructed.
-                if "session_id" not in columns:
-                    _add_column(conn, "ALTER TABLE scenario_runs ADD COLUMN session_id TEXT")
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_scenario_runs_session_id "
-                    "ON scenario_runs(session_id)"
-                )
-                version = 5
-            if version < 6:
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_scenario_runs_type_status_created "
-                    "ON scenario_runs(run_type, status, created_at DESC)"
-                )
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_scenario_runs_created_at "
-                    "ON scenario_runs(created_at DESC)"
-                )
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_scenario_runs_report_path "
-                    "ON scenario_runs(report_path) WHERE report_path IS NOT NULL"
-                )
-                version = 6
-            if version != int(conn.execute("PRAGMA user_version").fetchone()[0]):
-                conn.execute(f"PRAGMA user_version = {version}")
+        init_db(self._require_conn())
 
     def _prepare_run_row(
         self, run_data: dict[str, Any], *, status_override: str | None = None
@@ -456,25 +371,12 @@ class RunRepository:
         )
         return row, traces, scores_is_null, has_scenario_results
 
-    def upsert_scenario_run(self, run_data: dict[str, Any]) -> None:
+    def upsert_scenario_run(self, run_data: dict[str, Any], *, force: bool = False) -> None:
         """Persist a scenario-based benchmark run.
 
-        Uses INSERT ... ON CONFLICT DO UPDATE so that resumed runs can update
-        their original row.  New runs should generally produce unique IDs
-        (microsecond timestamp + random nonce) so collisions don't occur.
-
-        Traces are stored in ``scenario_traces`` rather than inside
-        ``scores_json``: they dominate the blob (a 69-scenario run's traces run
-        to megabytes) and every ``list()`` for ``history`` or ``leaderboard``
-        would otherwise deserialize all of them just to read a score.
-
-        ``session_id`` is read from ``run_data["metadata"]`` rather than passed
-        separately: every persist path already stores ``RunContext.to_dict()``
-        there, so each one is tagged without its own plumbing.  When the
-        metadata has none, the enclosing ``invocation_session`` supplies it.  A
-        blank id is stored as NULL.  A write with neither keeps the stored id,
-        so resuming a CLI run through the Python API, which sets no session,
-        does not drop the run out of its session.
+        Guards an already-``completed`` row from being downgraded to a non-completed
+        status unless ``force=True``. Explicit ``completed -> completed`` updates
+        remain allowed.
         """
         row_values, traces, scores_is_null, has_scenario_results = self._prepare_run_row(run_data)
         run_id = row_values[0]
@@ -482,6 +384,15 @@ class RunRepository:
         with self._write_lock:
             with self._require_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                if status != "completed" and not force:
+                    existing = conn.execute(
+                        "SELECT status FROM scenario_runs WHERE run_id=?",
+                        (run_id,),
+                    ).fetchone()
+                    if existing is not None and existing[0] == "completed":
+                        raise ValueError(
+                            f"Run {run_id} is already completed and its results cannot be downgraded to {status!r}."
+                        )
                 conn.execute(
                     """
                     INSERT INTO scenario_runs(
@@ -517,13 +428,7 @@ class RunRepository:
                     conn.execute("DELETE FROM run_checkpoints WHERE run_id=?", (run_id,))
 
     def claim_run(self, run_data: dict[str, Any], *, allow_running: bool = False) -> None:
-        """Atomically claim *run_id* in ``running`` state for execution or resume.
-
-        Guards status transitions under ``BEGIN IMMEDIATE`` so concurrent
-        openers cannot claim the same row, refuses to overwrite ``completed``
-        (or ``running`` unless *allow_running* is true), and preserves prior
-        non-empty ``scores_json`` and ``report_path`` on resume.
-        """
+        """Atomically claim *run_id* in ``running`` state for execution or resume."""
         run_id = str(run_data["run_id"])
         row_values, _, _, _ = self._prepare_run_row(run_data, status_override="running")
         with self._write_lock:
@@ -569,35 +474,19 @@ class RunRepository:
                 )
 
     def mark_run_status(self, run_id: str, status: str) -> None:
-        """Update only the status of an existing run row.
-
-        Used to flip a checkpointed run to ``interrupted`` without rewriting
-        scores that were never computed. A committed ``completed`` row is
-        immutable and is never reverted to ``interrupted``.
-        """
+        """Update status of a non-completed run row; completed rows stay immutable."""
         with self._write_lock:
             with self._require_conn() as conn:
-                if status == "interrupted":
-                    conn.execute(
-                        "UPDATE scenario_runs SET status=? WHERE run_id=? AND status != 'completed'",
-                        (status, run_id),
-                    )
-                else:
-                    conn.execute(
-                        "UPDATE scenario_runs SET status=? WHERE run_id=?", (status, run_id)
-                    )
+                conn.execute(
+                    "UPDATE scenario_runs SET status=? WHERE run_id=? AND status != 'completed'",
+                    (status, run_id),
+                )
 
     def checkpoint_scenario_result(self, run_id: str, result: dict[str, Any]) -> None:
-        """Durably record one finished scenario mid-run.
-
-        Idempotent per (run_id, scenario_id) so a re-run of the same scenario
-        within a trial overwrites rather than duplicates.
-        """
+        """Durably record one finished scenario mid-run."""
         scenario_id = result.get("scenario_id")
         if not scenario_id:
             return
-        # Held across the write because the async path runs this on a worker
-        # thread while the main thread may also be using the connection.
         with self._write_lock:
             with self._require_conn() as conn:
                 conn.execute(
@@ -617,14 +506,7 @@ class RunRepository:
                 )
 
     async def acheckpoint_scenario_result(self, run_id: str, result: dict[str, Any]) -> None:
-        """Checkpoint a result without blocking the event loop.
-
-        ``checkpoint_scenario_result`` is a synchronous INSERT that fsyncs.  At
-        ``--parallel 1`` that is invisible, but with several scenarios in flight
-        it stalls every pending HTTP request for the duration of the commit, and
-        a contended write can hold the loop for the full busy timeout.  The work
-        runs on one dedicated thread, so writes stay ordered.
-        """
+        """Checkpoint a result without blocking the event loop."""
         loop = asyncio.get_running_loop()
         with self._write_lock:
             if self._closed or self._conn is None:
@@ -671,18 +553,7 @@ class RunRepository:
         *,
         allow_running: bool = True,
     ) -> List[DeletedRunRow]:
-        """Delete runs with their traces and checkpoints, in one transaction.
-
-        Returns one row per run that existed, in the order given. The tables
-        have no foreign keys, so every table is cleared by hand; an id with no
-        run row still loses any orphaned traces or checkpoints. ``report_shared``
-        is true when a run that survives the delete stores the same report path,
-        so the caller can leave that file in place.
-
-        When *allow_running* is false, refuses with
-        :class:`ActiveRunDeletionError` before modifying any row if any target
-        run currently has ``status = 'running'``.
-        """
+        """Delete runs with their traces and checkpoints, in one transaction."""
         unique_ids = list(dict.fromkeys(run_ids))
         if not unique_ids:
             return []
@@ -691,17 +562,16 @@ class RunRepository:
             with self._require_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 if not allow_running:
-                    running_set: set[str] = set()
-                    for offset in range(0, len(unique_ids), _SQLITE_IN_CHUNK_SIZE):
-                        chunk = unique_ids[offset : offset + _SQLITE_IN_CHUNK_SIZE]
-                        placeholders = ", ".join("?" * len(chunk))
-                        query = "SELECT run_id FROM scenario_runs"
-                        query += f" WHERE run_id IN ({placeholders}) AND status = 'running'"
-                        running_rows = conn.execute(query, chunk).fetchall()
-                        running_set.update(str(r[0]) for r in running_rows)
+                    running_rows = _fetch_chunked_in(
+                        conn,
+                        "SELECT run_id FROM scenario_runs WHERE run_id IN ({placeholders}) AND status = 'running'",
+                        unique_ids,
+                    )
+                    running_set = {str(r[0]) for r in running_rows}
                     if running_set:
-                        ordered_running = [rid for rid in unique_ids if rid in running_set]
-                        raise ActiveRunDeletionError(ordered_running)
+                        raise ActiveRunDeletionError(
+                            [rid for rid in unique_ids if rid in running_set]
+                        )
                 for run_id in unique_ids:
                     row = conn.execute(
                         "SELECT report_path FROM scenario_runs WHERE run_id=?", (run_id,)
@@ -749,11 +619,7 @@ class RunRepository:
         return run
 
     def get(self, run_id: str, *, include_traces: bool = True) -> dict | None:
-        """Retrieve a single run by ID, with traces rehydrated by default.
-
-        Resume and comparison need the traces; pass ``include_traces=False`` to
-        skip the second query when only scores are wanted.
-        """
+        """Retrieve a single run by ID, with traces rehydrated by default."""
         with self._read_snapshot() as conn:
             return self._get_in_snapshot(conn, run_id, include_traces=include_traces)
 
@@ -783,24 +649,18 @@ class RunRepository:
             return {}
         runs: dict[str, dict[str, Any]] = {}
         with self._read_snapshot() as conn:
-            for offset in range(0, len(unique_ids), _SQLITE_IN_CHUNK_SIZE):
-                chunk = unique_ids[offset : offset + _SQLITE_IN_CHUNK_SIZE]
-                placeholders = ", ".join("?" * len(chunk))
-                query = f"{_SELECT_RUNS} WHERE run_id IN ({placeholders})"
-                rows = conn.execute(query, chunk).fetchall()
-                for row in rows:
-                    runs[str(row[0])] = _run_from_row(row)
+            for row in _fetch_chunked_in(
+                conn, f"{_SELECT_RUNS} WHERE run_id IN ({{placeholders}})", unique_ids
+            ):
+                runs[str(row[0])] = _run_from_row(row)
             if include_traces and runs:
-                found_ids = list(runs)
                 traces_by_run: dict[str, dict[str, str]] = {}
-                for offset in range(0, len(found_ids), _SQLITE_IN_CHUNK_SIZE):
-                    chunk = found_ids[offset : offset + _SQLITE_IN_CHUNK_SIZE]
-                    placeholders = ", ".join("?" * len(chunk))
-                    trace_query = "SELECT run_id, scenario_id, raw_log FROM scenario_traces"
-                    trace_query += f" WHERE run_id IN ({placeholders})"
-                    trace_rows = conn.execute(trace_query, chunk).fetchall()
-                    for rid, scenario_id, raw_log in trace_rows:
-                        traces_by_run.setdefault(str(rid), {})[str(scenario_id)] = str(raw_log)
+                for rid, scenario_id, raw_log in _fetch_chunked_in(
+                    conn,
+                    "SELECT run_id, scenario_id, raw_log FROM scenario_traces WHERE run_id IN ({placeholders})",
+                    list(runs),
+                ):
+                    traces_by_run.setdefault(str(rid), {})[str(scenario_id)] = str(raw_log)
                 for rid, traces in traces_by_run.items():
                     runs[rid]["scores"] = _merge_traces(runs[rid]["scores"], traces)
         return runs
@@ -814,24 +674,9 @@ class RunRepository:
         status: str | None = None,
         search: str | None = None,
     ) -> List[dict[str, Any]]:
-        """List recent runs, optionally filtered by model, run type, status, and search text.
-
-        ``search`` is a case-insensitive substring match on the run id, model,
-        run label, and backend, applied before ``limit``.
-
-        Scenario results come back without ``raw_log``; listing is used by
-        ``history``, ``leaderboard``, and ``export``, none of which read traces.
-        Use ``get()`` when a full run is needed.
-        """
-        query = _SELECT_RUNS
-        conditions: list[str] = []
-        params: list[str | int] = []
-        for column, value in (("model", model), ("run_type", run_type), ("status", status)):
-            if value:
-                conditions.append(f"{column} = ?")
-                params.append(value)
+        """List recent runs, optionally filtered by model, run type, status, and search text."""
+        conditions, params = _build_equality_filters(model, run_type, status)
         if search:
-            # instr() rather than LIKE, so % and _ in the search text match literally.
             needle = search.lower()
             searched = (
                 "run_id",
@@ -846,11 +691,9 @@ class RunRepository:
                 + ")"
             )
             params.extend([needle] * len(searched))
-        if conditions:
-            query += " WHERE " + " AND ".join(conditions)
-        query += " ORDER BY created_at DESC LIMIT ?"
+        where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+        query = f"{_SELECT_RUNS}{where} ORDER BY created_at DESC LIMIT ?"
         params.append(limit)
-
         with self._read_snapshot() as conn:
             rows = conn.execute(query, params).fetchall()
         return [_run_from_row(r) for r in rows]
@@ -863,21 +706,14 @@ class RunRepository:
         status: str | None = None,
     ) -> dict | None:
         """Get the most recent run, optionally narrowed by model, run type, and status."""
+        conditions, params = _build_equality_filters(model, run_type, status)
         query = "SELECT run_id FROM scenario_runs"
-        conditions: list[str] = []
-        params: list[str] = []
-        for column, value in (("model", model), ("run_type", run_type), ("status", status)):
-            if value:
-                conditions.append(f"{column} = ?")
-                params.append(value)
         if conditions:
             query += " WHERE " + " AND ".join(conditions)
         query += " ORDER BY created_at DESC LIMIT 1"
         with self._read_snapshot() as conn:
             row = conn.execute(query, params).fetchone()
-            if not row:
-                return None
-            return self._get_in_snapshot(conn, str(row[0]))
+            return self._get_in_snapshot(conn, str(row[0])) if row else None
 
     def list_summaries(
         self,
@@ -886,30 +722,21 @@ class RunRepository:
         before: str | None = None,
         model: str | None = None,
     ) -> List[dict[str, Any]]:
-        """Return identifying fields of every matching run, newest first, without scores.
-
-        ``before`` is an ISO date or timestamp; a run matches when its stored
-        UTC ``created_at`` sorts before it, so ``2026-10-01`` keeps that whole
-        day.  ``model`` matches as in :meth:`latest_session_id`.  ``None`` skips
-        a filter and an empty ``statuses`` matches nothing.  There is no limit:
-        a bulk delete must see every match, not the newest page of them.
-        """
+        """Return identifying fields of every matching run, newest first, without scores."""
         if statuses is not None and not statuses:
             return []
         label = _json_field("metadata_json", "label")
-        query = "SELECT run_id, created_at, status, model, run_type, " + label
-        query += " FROM scenario_runs WHERE 1=1"
-        params: list[str] = []
-        if statuses is not None:
-            ordered = sorted(set(statuses))
-            query += f" AND status IN ({', '.join('?' * len(ordered))})"
-            params.extend(ordered)
+        conditions: list[str] = []
+        params: list[Any] = []
+        _append_in_filter(conditions, params, "status", statuses)
         if before:
-            query += " AND created_at < ?"
+            conditions.append("created_at < ?")
             params.append(before)
-        if model:
-            query += " AND (model = ? OR substr(model, -length(?) - 1) = '/' || ?)"
-            params.extend((model, model, model))
+        _append_trailing_model_filter(conditions, params, model)
+        query = "SELECT run_id, created_at, status, model, run_type, " + label
+        query += " FROM scenario_runs"
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
         query += " ORDER BY created_at DESC, rowid DESC"
         with self._read_snapshot() as conn:
             rows = conn.execute(query, params).fetchall()
@@ -926,12 +753,7 @@ class RunRepository:
         ]
 
     def list_session(self, session_id: str) -> List[dict[str, Any]]:
-        """Return every run tagged with *session_id*, oldest first, without traces.
-
-        Each dict has the ``get()`` shape, ``session_id`` included.  Rows that
-        share a timestamp keep insertion order, so a session's runs read in the
-        order the invocation wrote them.
-        """
+        """Return every run tagged with *session_id*, oldest first, without traces."""
         with self._read_snapshot() as conn:
             rows = conn.execute(
                 _SELECT_RUNS + " WHERE session_id = ? ORDER BY created_at, rowid",
@@ -946,48 +768,23 @@ class RunRepository:
         run_types: Collection[str] | None = None,
         statuses: Collection[str] | None = None,
     ) -> str | None:
-        """Return the session of the newest run that has one and matches every filter.
-
-        A session qualifies when at least one of its rows matches all given
-        filters; the newest such row decides which session wins.  ``model``
-        matches the stored ``model`` column exactly, or as its trailing path
-        segments: ``Qwen3-32B`` matches ``Qwen/Qwen3-32B`` and
-        ``/models/Qwen3-32B`` but not ``MyQwen3-32B``.  Both comparisons are
-        case-sensitive.  ``None`` skips a filter, and an empty collection
-        matches nothing.  Rows written before schema v5 have no session id and
-        are skipped.
-        """
+        """Return the session of the newest run that has one and matches every filter."""
         if (run_types is not None and not run_types) or (statuses is not None and not statuses):
             return None
-        query = "SELECT session_id FROM scenario_runs WHERE session_id IS NOT NULL"
-        params: list[str] = []
-        if model:
-            # substr rather than LIKE: LIKE folds ASCII case and would need
-            # its wildcards escaped in the model name.
-            query += " AND (model = ? OR substr(model, -length(?) - 1) = '/' || ?)"
-            params.extend((model, model, model))
-        for column, values in (("run_type", run_types), ("status", statuses)):
-            if values is not None:
-                ordered = sorted(set(values))
-                query += f" AND {column} IN ({', '.join('?' * len(ordered))})"
-                params.extend(ordered)
+        conditions = ["session_id IS NOT NULL"]
+        params: list[Any] = []
+        _append_trailing_model_filter(conditions, params, model)
+        _append_in_filter(conditions, params, "run_type", run_types)
+        _append_in_filter(conditions, params, "status", statuses)
+        query = "SELECT session_id FROM scenario_runs"
+        query += " WHERE " + " AND ".join(conditions)
         query += " ORDER BY created_at DESC, rowid DESC LIMIT 1"
         with self._read_snapshot() as conn:
             row = conn.execute(query, params).fetchone()
         return str(row[0]) if row else None
 
     def resolve_session_prefix(self, prefix: str) -> str | None:
-        """Resolve a full session id or a unique prefix of it.
-
-        The input is stripped and lowercased first: the CLI's ids are lowercase
-        hex, and a prefix copied from a terminal may carry spaces.  An exact id
-        always resolves.  Otherwise the prefix needs at least
-        ``SESSION_PREFIX_MIN_LENGTH`` characters, so a short typo cannot pick a
-        session at random.  Returns ``None`` when nothing matches.
-
-        Raises:
-            ValueError: when the prefix matches more than one session.
-        """
+        """Resolve a full session id or a unique prefix of it."""
         prefix = prefix.strip().lower()
         if not prefix:
             return None
@@ -998,8 +795,6 @@ class RunRepository:
                 return prefix
             if len(prefix) < SESSION_PREFIX_MIN_LENGTH:
                 return None
-            # Bounded range seek on idx_scenario_runs_session_id avoids both
-            # LIKE wildcard escaping and full-index substr() scans.
             upper = _prefix_upper_bound(prefix)
             if upper is not None:
                 rows = conn.execute(
@@ -1026,13 +821,7 @@ class RunRepository:
     def get_scenario_results(
         self, run_id: str, *, include_traces: bool = True
     ) -> List[dict[str, Any]] | None:
-        """Extract per-scenario results from a stored run.
-
-        Traces are rehydrated by default.  A 69-scenario run's traces come to
-        megabytes, so callers that only read scores (the run diff, for one)
-        should pass ``include_traces=False`` and skip both the second query and
-        the merge that rebuilds every result dict.
-        """
+        """Extract per-scenario results from a stored run."""
         run = self.get(run_id, include_traces=include_traces)
         if not run or not run.get("scores"):
             return None

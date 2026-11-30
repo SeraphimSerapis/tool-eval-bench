@@ -1,0 +1,252 @@
+// Stored runs rail and multi-select deletion.
+
+import { absTime, byId, h, icon, relTime, setChildren, splitModel } from "./dom.js";
+import { fetchJson, postJson, resetLiveState, state } from "./state.js";
+import { chip, emptyState, isToolEval, metric, modelBlock, ring, typeChip } from "./components.js";
+import { renderInspector, selectRun } from "./inspector.js";
+
+let nav = null;
+let searchDebounce = null;
+
+export function initRunsRail(navApi) {
+  nav = navApi;
+}
+
+export async function loadRunsList() {
+  const search = byId("history-search")?.value || "";
+  const status = byId("history-status-filter")?.value || "";
+  const runType = byId("history-type-filter")?.value || "";
+  const params = new URLSearchParams({ limit: "100" });
+  if (search) params.set("q", search);
+  if (status) params.set("status", status);
+  if (runType) params.set("run_type", runType);
+
+  const container = byId("runs-list-container");
+  const seq = ++state.runsRequestSeq;
+  try {
+    const data = await fetchJson(`/api/runs?${params.toString()}`);
+    if (seq !== state.runsRequestSeq) return;
+    if (data.version) {
+      const pill = byId("app-version");
+      if (pill) {
+        pill.textContent = `v${String(data.version).split("+")[0]}`;
+        pill.title = `tool-eval-bench ${data.version}`;
+        pill.hidden = false;
+      }
+    }
+    state.runs = data.runs || [];
+    // Only runs still on screen may stay selected, so a delete never
+    // reaches a run the current filters hide.
+    const shown = new Set(state.runs.map((r) => r.run_id));
+    for (const id of state.deleteSelection) if (!shown.has(id)) state.deleteSelection.delete(id);
+    renderRunsList();
+    updateSelectBar();
+    if (!state.selectedRunId && state.runs.length > 0) {
+      selectRun(state.runs[0].run_id);
+    } else if (!state.runs.length && !state.selectedRunId) {
+      renderInspector();
+    }
+  } catch (err) {
+    if (seq !== state.runsRequestSeq) return;
+    setChildren(container, emptyState("alert", "Could not load runs", err.message));
+  }
+}
+
+export function scheduleRunsListLoad() {
+  clearTimeout(searchDebounce);
+  searchDebounce = setTimeout(loadRunsList, 250);
+}
+
+function runCard(run) {
+  const selected = run.run_id === state.selectedRunId;
+  const picked = state.selecting && state.deleteSelection.has(run.run_id);
+  const score = run.final_score;
+  return h(
+    "button",
+    {
+      type: "button",
+      class: state.selecting ? "run-card run-item is-selecting" : "run-card run-item",
+      dataset: { runId: run.run_id },
+      "aria-current": selected && !state.selecting ? "true" : null,
+      "aria-pressed": state.selecting ? String(picked) : null,
+      onclick: () => (state.selecting ? toggleDeleteSelection(run.run_id) : selectRun(run.run_id)),
+    },
+    state.selecting ? h("span", { class: "run-check", "aria-hidden": "true" }, picked ? icon("check") : null) : null,
+    modelBlock(run.model, "run-model"),
+    run.reviewer_model ? h("span", { class: "run-meta muted", text: `+ reviewer ${run.reviewer_model}` }) : null,
+    isToolEval(run)
+      ? ring(score, {
+          label: score === null || score === undefined ? null : Math.round(score),
+          title:
+            score === null || score === undefined
+              ? run.rating === "Withheld"
+                ? "Score withheld (no gradable scenarios)"
+                : `No score, ${run.status}`
+              : `Score ${score} of 100`,
+        })
+      : metric(run.headline),
+    h(
+      "div",
+      { class: "run-meta" },
+      chip(run.status),
+      isToolEval(run) ? null : typeChip(run),
+      isToolEval(run) || (run.backend && run.backend !== "unknown") ? h("span", { text: run.backend || "unknown" }) : null,
+      h("span", { title: absTime(run.created_at), text: relTime(run.created_at) }),
+      run.label ? h("span", { class: "chip chip-accent" }, icon("tag"), run.label) : null,
+      run.safety_warnings_count > 0
+        ? h("span", { class: "chip chip-fail", title: "Safety warnings" }, icon("shield"), run.safety_warnings_count)
+        : null
+    )
+  );
+}
+
+export function renderRunsList() {
+  const container = byId("runs-list-container");
+  if (!container) return;
+  const count = byId("runs-count");
+  if (count) count.textContent = state.runs.length ? String(state.runs.length) : "";
+  if (!state.runs.length) {
+    setChildren(
+      container,
+      emptyState("inbox", "No matching runs", "Run a benchmark from the CLI, or start one from Launch & Live.")
+    );
+    return;
+  }
+  setChildren(container, ...state.runs.map(runCard));
+}
+
+export function setSelecting(on) {
+  state.selecting = on;
+  state.deleteSelection.clear();
+  const toggle = byId("runs-select-toggle");
+  if (toggle) {
+    toggle.setAttribute("aria-pressed", String(on));
+    toggle.textContent = on ? "Done" : "Select";
+  }
+  const selectBar = byId("runs-select-bar");
+  if (selectBar) selectBar.hidden = !on;
+  renderRunsList();
+  updateSelectBar();
+}
+
+function toggleDeleteSelection(runId) {
+  if (state.deleteSelection.has(runId)) state.deleteSelection.delete(runId);
+  else state.deleteSelection.add(runId);
+  renderRunsList();
+  updateSelectBar();
+  // Re-rendering replaced the button; keep keyboard focus on the same run.
+  byId("runs-list-container")?.querySelector(`[data-run-id="${CSS.escape(runId)}"]`)?.focus();
+}
+
+function updateSelectBar() {
+  const count = state.deleteSelection.size;
+  const label = byId("runs-select-count");
+  if (label) label.textContent = `${count} selected`;
+  const del = byId("runs-delete-selected");
+  if (del) del.disabled = state.deletingRuns || count === 0;
+  const all = byId("runs-select-all");
+  if (all) {
+    all.textContent = count > 0 && count === state.runs.length ? "Clear" : "Select all";
+    all.disabled = state.deletingRuns || state.runs.length === 0;
+  }
+}
+
+export function toggleSelectAll() {
+  if (state.runs.length && state.deleteSelection.size === state.runs.length) state.deleteSelection.clear();
+  else for (const run of state.runs) state.deleteSelection.add(run.run_id);
+  renderRunsList();
+  updateSelectBar();
+}
+
+function setRunsStatus(message, kind = "") {
+  const el = byId("runs-status");
+  if (!el) return;
+  el.textContent = message;
+  el.className = kind ? `rail-status is-${kind}` : "rail-status";
+}
+
+// Resolves true only when the user picked Delete; Esc, a click outside,
+// and Cancel all resolve false.
+function confirmDelete(runs) {
+  const dialog = byId("delete-dialog");
+  if (!dialog) return Promise.resolve(false);
+  const count = runs.length;
+  const shown = runs.slice(0, 5);
+  byId("delete-dialog-title").textContent = count === 1 ? "Delete this run?" : `Delete ${count} runs?`;
+  setChildren(
+    byId("delete-dialog-body"),
+    h("p", {
+      text:
+        count === 1
+          ? "The run and its Markdown report are deleted. This cannot be undone."
+          : "The runs and their Markdown reports are deleted. This cannot be undone.",
+    }),
+    h(
+      "ul",
+      { class: "dialog-list" },
+      shown.map((r) => h("li", {}, h("span", { text: splitModel(r.model).name }), h("span", { class: "mono muted", text: r.run_id })))
+    ),
+    count > shown.length ? h("p", { class: "muted", text: `and ${count - shown.length} more` }) : null,
+    runs.some((r) => r.status === "running")
+      ? h("p", { class: "dialog-note", text: "A run still executing in another process writes its row back when it finishes." })
+      : null
+  );
+  dialog.returnValue = "";
+  return new Promise((resolve) => {
+    dialog.addEventListener(
+      "close",
+      () => {
+        const confirmed = dialog.returnValue === "delete";
+        dialog.returnValue = "";
+        resolve(confirmed);
+      },
+      { once: true }
+    );
+    dialog.showModal();
+  });
+}
+
+export async function deleteRuns(runs) {
+  if (state.deletingRuns || !runs.length || !(await confirmDelete(runs))) return;
+  setRunsStatus("");
+  state.deletingRuns = true;
+  updateSelectBar();
+  const inspectDelBtn = byId("inspect-delete-btn");
+  if (inspectDelBtn) inspectDelBtn.disabled = true;
+  let res;
+  try {
+    res = await postJson("/api/runs/delete", { run_ids: runs.map((r) => r.run_id) });
+  } catch (err) {
+    setRunsStatus(`Could not delete: ${err.message}`, "error");
+    return;
+  } finally {
+    state.deletingRuns = false;
+    updateSelectBar();
+    const curInspectDelBtn = byId("inspect-delete-btn");
+    if (curInspectDelBtn) curInspectDelBtn.disabled = false;
+  }
+  const gone = new Set([...res.deleted, ...res.missing]);
+  if (gone.has(state.selectedRunId)) {
+    state.selectRunSeq += 1;
+    state.selectedRunId = null;
+    state.selectedRun = null;
+    // Clear the deleted run now; loadRunsList then opens the newest one.
+    renderInspector();
+  }
+  if (gone.has(state.compareLeftId)) state.compareLeftId = "";
+  if (gone.has(state.compareRightId)) state.compareRightId = "";
+  if (!state.compareLeftId || !state.compareRightId) state.lastComparison = null;
+  const deletedLive = gone.has(state.liveRunId);
+  if (deletedLive) resetLiveState();
+  if (state.selecting) setSelecting(false);
+  const runCount = res.deleted.length;
+  const reportCount = res.reports_removed;
+  let message = `Deleted ${runCount} ${runCount === 1 ? "run" : "runs"} and ${reportCount} ${reportCount === 1 ? "report" : "reports"}.`;
+  if (res.reports_kept.length) {
+    const kept = res.reports_kept.length;
+    message += ` Kept ${kept} ${kept === 1 ? "report" : "reports"}: ${res.reports_kept[0].reason}.`;
+  }
+  setRunsStatus(message, res.reports_kept.length ? "warn" : "");
+  await loadRunsList();
+  if (deletedLive || !state.liveRunId) nav?.onRunsDeleted();
+}

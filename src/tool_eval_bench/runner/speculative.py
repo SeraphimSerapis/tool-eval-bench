@@ -117,7 +117,7 @@ def parse_per_request_spec_metrics(raw: object) -> PerRequestSpecMetrics | None:
     drafted = _non_negative_int(raw.get("num_draft_tokens"))
     accepted = _non_negative_int(raw.get("num_accepted_draft_tokens"))
     steps = _non_negative_int(raw.get("num_spec_steps"))
-    if drafted is None or accepted is None or steps is None:
+    if drafted is None or accepted is None or steps is None or accepted > drafted:
         return None
     per_step_accepted = _int_list(raw.get("per_step_accepted"))
     per_step_drafted = _int_list(raw.get("per_step_drafted"))
@@ -125,6 +125,10 @@ def parse_per_request_spec_metrics(raw: object) -> PerRequestSpecMetrics | None:
         per_step_accepted is None
         or per_step_drafted is None
         or len(per_step_accepted) != len(per_step_drafted)
+        or any(
+            a < 0 or d < 0 or a > d
+            for a, d in zip(per_step_accepted, per_step_drafted, strict=True)
+        )
     ):
         per_step_accepted = per_step_drafted = None
     return PerRequestSpecMetrics(

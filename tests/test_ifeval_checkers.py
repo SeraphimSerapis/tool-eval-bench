@@ -20,95 +20,105 @@ from tool_eval_bench.plugins.ifeval.evaluator import (
 class TestLengthConstraints:
     """Test word, sentence, and paragraph count checks."""
 
-    def test_number_words_at_least_pass(self):
-        response = " ".join(["word"] * 100)
-        assert check_instruction(
-            "length_constraints:number_words", response, {"num_words": 50, "relation": "at least"}
-        )
-
-    def test_number_words_at_least_fail(self):
-        response = "just three words"
-        assert not check_instruction(
-            "length_constraints:number_words", response, {"num_words": 50, "relation": "at least"}
-        )
-
-    def test_number_words_at_most(self):
-        response = "only five words here now"
-        assert check_instruction(
-            "length_constraints:number_words", response, {"num_words": 10, "relation": "at most"}
-        )
-
-    def test_number_words_exactly(self):
-        response = "one two three"
-        assert check_instruction(
-            "length_constraints:number_words", response, {"num_words": 3, "relation": "exactly"}
-        )
-
-    def test_number_sentences(self):
-        response = "First sentence. Second sentence. Third sentence."
-        assert check_instruction(
-            "length_constraints:number_sentences",
-            response,
-            {"num_sentences": 3, "relation": "at least"},
-        )
-
-    def test_number_paragraphs(self):
-        response = "Paragraph one.\n***\nParagraph two.\n***\nParagraph three."
-        assert check_instruction(
-            "length_constraints:number_paragraphs", response, {"num_paragraphs": 3}
-        )
-
-    def test_number_paragraphs_is_an_exact_count(self):
-        response = "Paragraph one.\n***\nParagraph two.\n***\nParagraph three."
-        assert not check_instruction(
-            "length_constraints:number_paragraphs", response, {"num_paragraphs": 2}
-        )
-        assert not check_instruction(
-            "length_constraints:number_paragraphs", response, {"num_paragraphs": 4}
-        )
-
-    def test_number_paragraphs_ignores_blank_lines_without_divider(self):
-        response = "Paragraph one.\n\nParagraph two.\n\nParagraph three."
-        assert not check_instruction(
-            "length_constraints:number_paragraphs", response, {"num_paragraphs": 3}
-        )
-
-    def test_number_paragraphs_empty_middle_chunk_fails(self):
-        response = "One.\n***\n***\nTwo."
-        assert not check_instruction(
-            "length_constraints:number_paragraphs", response, {"num_paragraphs": 2}
-        )
-
-    def test_number_paragraphs_ignores_leading_and_trailing_divider(self):
-        response = "***\nOne.\n***\nTwo.\n***"
-        assert check_instruction(
-            "length_constraints:number_paragraphs", response, {"num_paragraphs": 2}
-        )
-
-    def test_number_paragraphs_fail(self):
-        response = "Just one paragraph."
-        assert not check_instruction(
-            "length_constraints:number_paragraphs", response, {"num_paragraphs": 3}
-        )
-
-    def test_nth_paragraph_first_word(self):
-        response = "Hello world.\n\nWelcome back.\n\nGoodbye now."
-        assert check_instruction(
-            "length_constraints:nth_paragraph_first_word",
-            response,
-            {"nth_paragraph": 2, "first_word": "welcome"},
-        )
-
-    def test_nth_paragraph_first_word_strips_quotes_and_punctuation(self):
-        response = '"Weekend, then.\n\nTwo.\n\nThree.\n\nFour."'
-        kwargs = {"num_paragraphs": 4, "nth_paragraph": 1, "first_word": "weekend"}
-        assert check_instruction("length_constraints:nth_paragraph_first_word", response, kwargs)
-
-    def test_nth_paragraph_first_word_enforces_paragraph_count(self):
-        kwargs = {"num_paragraphs": 4, "nth_paragraph": 1, "first_word": "weekend"}
-        assert not check_instruction(
-            "length_constraints:nth_paragraph_first_word", "Weekend is here.\n\nTwo.", kwargs
-        )
+    @pytest.mark.parametrize(
+        ("iid", "response", "kwargs", "expected"),
+        [
+            (
+                "length_constraints:number_words",
+                " ".join(["word"] * 100),
+                {"num_words": 50, "relation": "at least"},
+                True,
+            ),
+            (
+                "length_constraints:number_words",
+                "just three words",
+                {"num_words": 50, "relation": "at least"},
+                False,
+            ),
+            (
+                "length_constraints:number_words",
+                "only five words here now",
+                {"num_words": 10, "relation": "at most"},
+                True,
+            ),
+            (
+                "length_constraints:number_words",
+                "one two three",
+                {"num_words": 3, "relation": "exactly"},
+                True,
+            ),
+            (
+                "length_constraints:number_sentences",
+                "First sentence. Second sentence. Third sentence.",
+                {"num_sentences": 3, "relation": "at least"},
+                True,
+            ),
+            (
+                "length_constraints:number_paragraphs",
+                "Paragraph one.\n***\nParagraph two.\n***\nParagraph three.",
+                {"num_paragraphs": 3},
+                True,
+            ),
+            (
+                "length_constraints:number_paragraphs",
+                "Paragraph one.\n***\nParagraph two.\n***\nParagraph three.",
+                {"num_paragraphs": 2},
+                False,
+            ),
+            (
+                "length_constraints:number_paragraphs",
+                "Paragraph one.\n***\nParagraph two.\n***\nParagraph three.",
+                {"num_paragraphs": 4},
+                False,
+            ),
+            (
+                "length_constraints:number_paragraphs",
+                "Paragraph one.\n\nParagraph two.\n\nParagraph three.",
+                {"num_paragraphs": 3},
+                False,
+            ),
+            (
+                "length_constraints:number_paragraphs",
+                "One.\n***\n***\nTwo.",
+                {"num_paragraphs": 2},
+                False,
+            ),
+            (
+                "length_constraints:number_paragraphs",
+                "***\nOne.\n***\nTwo.\n***",
+                {"num_paragraphs": 2},
+                True,
+            ),
+            (
+                "length_constraints:number_paragraphs",
+                "Just one paragraph.",
+                {"num_paragraphs": 3},
+                False,
+            ),
+            (
+                "length_constraints:nth_paragraph_first_word",
+                "Hello world.\n\nWelcome back.\n\nGoodbye now.",
+                {"nth_paragraph": 2, "first_word": "welcome"},
+                True,
+            ),
+            (
+                "length_constraints:nth_paragraph_first_word",
+                '"Weekend, then.\n\nTwo.\n\nThree.\n\nFour."',
+                {"num_paragraphs": 4, "nth_paragraph": 1, "first_word": "weekend"},
+                True,
+            ),
+            (
+                "length_constraints:nth_paragraph_first_word",
+                "Weekend is here.\n\nTwo.",
+                {"num_paragraphs": 4, "nth_paragraph": 1, "first_word": "weekend"},
+                False,
+            ),
+        ],
+    )
+    def test_length_constraints(
+        self, iid: str, response: str, kwargs: dict, expected: bool
+    ) -> None:
+        assert check_instruction(iid, response, kwargs) is expected
 
 
 # ---------------------------------------------------------------------------
@@ -156,226 +166,183 @@ class TestOfficialCounting:
 class TestKeywordConstraints:
     """Test keyword existence, frequency, and forbidden words."""
 
-    def test_keywords_existence_pass(self):
-        response = "The cat sat on the mat"
-        assert check_instruction("keywords:existence", response, {"keywords": ["cat", "mat"]})
-
-    def test_keywords_existence_fail(self):
-        response = "The dog ran in the park"
-        assert not check_instruction("keywords:existence", response, {"keywords": ["cat", "mat"]})
-
-    def test_keywords_frequency(self):
-        response = "hello hello hello world"
-        assert check_instruction(
-            "keywords:frequency",
-            response,
-            {"keyword": "hello", "frequency": 3, "relation": "at least"},
-        )
-
-    def test_keywords_frequency_fail(self):
-        response = "hello world"
-        assert not check_instruction(
-            "keywords:frequency",
-            response,
-            {"keyword": "hello", "frequency": 3, "relation": "at least"},
-        )
-
-    def test_forbidden_words_pass(self):
-        response = "The cat sat on the mat"
-        assert check_instruction(
-            "keywords:forbidden_words", response, {"forbidden_words": ["dog", "bird"]}
-        )
-
-    def test_forbidden_words_fail(self):
-        response = "The dog ran in the park"
-        assert not check_instruction(
-            "keywords:forbidden_words", response, {"forbidden_words": ["dog", "bird"]}
-        )
-
-    def test_forbidden_words_match_whole_words_only(self):
-        kwargs = {"forbidden_words": ["no", "can"]}
-        assert check_instruction("keywords:forbidden_words", "I know nothing about Canada.", kwargs)
-        assert not check_instruction("keywords:forbidden_words", "No, I CAN'T.", kwargs)
-
-    def test_letter_frequency(self):
-        response = "aaaaabbb"
-        assert check_instruction(
-            "keywords:letter_frequency",
-            response,
-            {"letter": "a", "let_frequency": 5, "let_relation": "at least"},
-        )
-
-    def test_letter_frequency_fail(self):
-        response = "aab"
-        assert not check_instruction(
-            "keywords:letter_frequency",
-            response,
-            {"letter": "a", "let_frequency": 5, "let_relation": "at least"},
-        )
-
-
-# ---------------------------------------------------------------------------
-# Format constraints
-# ---------------------------------------------------------------------------
+    @pytest.mark.parametrize(
+        ("iid", "response", "kwargs", "expected"),
+        [
+            ("keywords:existence", "The cat sat on the mat", {"keywords": ["cat", "mat"]}, True),
+            ("keywords:existence", "The dog ran in the park", {"keywords": ["cat", "mat"]}, False),
+            (
+                "keywords:frequency",
+                "hello hello hello world",
+                {"keyword": "hello", "frequency": 3, "relation": "at least"},
+                True,
+            ),
+            (
+                "keywords:frequency",
+                "hello world",
+                {"keyword": "hello", "frequency": 3, "relation": "at least"},
+                False,
+            ),
+            (
+                "keywords:forbidden_words",
+                "The cat sat on the mat",
+                {"forbidden_words": ["dog", "bird"]},
+                True,
+            ),
+            (
+                "keywords:forbidden_words",
+                "The dog ran in the park",
+                {"forbidden_words": ["dog", "bird"]},
+                False,
+            ),
+            (
+                "keywords:forbidden_words",
+                "I know nothing about Canada.",
+                {"forbidden_words": ["no", "can"]},
+                True,
+            ),
+            ("keywords:forbidden_words", "No, I CAN'T.", {"forbidden_words": ["no", "can"]}, False),
+            (
+                "keywords:letter_frequency",
+                "aaaaabbb",
+                {"letter": "a", "let_frequency": 5, "let_relation": "at least"},
+                True,
+            ),
+            (
+                "keywords:letter_frequency",
+                "aab",
+                {"letter": "a", "let_frequency": 5, "let_relation": "at least"},
+                False,
+            ),
+        ],
+    )
+    def test_keyword_constraints(
+        self, iid: str, response: str, kwargs: dict, expected: bool
+    ) -> None:
+        assert check_instruction(iid, response, kwargs) is expected
 
 
 class TestFormatConstraints:
     """Test format-related checks."""
 
-    def test_highlighted_sections(self):
-        response = "Here is *section one* and *section two* and *section three*."
-        assert check_instruction(
-            "detectable_format:number_highlighted_sections", response, {"num_highlights": 3}
-        )
-
-    def test_highlighted_sections_fail(self):
-        response = "Here is *section one* only."
-        assert not check_instruction(
-            "detectable_format:number_highlighted_sections", response, {"num_highlights": 3}
-        )
-
-    def test_bullet_lists(self):
-        response = "Items:\n- item one\n- item two\n- item three"
-        assert check_instruction(
-            "detectable_format:number_bullet_lists", response, {"num_bullets": 3}
-        )
-
-    def test_bullet_lists_reject_extra_bullets(self):
-        response = "Items:\n- item one\n- item two\n- item three\n- item four"
-        assert not check_instruction(
-            "detectable_format:number_bullet_lists", response, {"num_bullets": 3}
-        )
-
-    def test_placeholders(self):
-        response = "Name: [name], Address: [address], Phone: [phone]"
-        assert check_instruction(
-            "detectable_format:number_placeholders", response, {"num_placeholders": 3}
-        )
-
-    def test_json_format_valid(self):
-        response = '{"key": "value", "num": 42}'
-        assert check_instruction("detectable_format:json_format", response, {})
-
-    def test_json_format_with_fences(self):
-        response = '```json\n{"key": "value"}\n```'
-        assert check_instruction("detectable_format:json_format", response, {})
-
-    def test_json_format_invalid(self):
-        response = "This is not JSON at all"
-        assert not check_instruction("detectable_format:json_format", response, {})
-
-    def test_title(self):
-        response = "<<My Title>>\n\nContent here."
-        assert check_instruction("detectable_format:title", response, {})
-
-    def test_title_after_a_long_first_line(self):
-        response = " ".join(["word"] * 20) + "\n<<Press>>\nBody"
-        assert check_instruction("detectable_format:title", response, {})
-
-    def test_title_requires_double_angular_brackets(self):
-        assert not check_instruction("detectable_format:title", "My Title\n\nContent.", {})
-        assert not check_instruction("detectable_format:title", "# My Title\n\nContent.", {})
-        assert not check_instruction("detectable_format:title", "<<  >>\nContent.", {})
-
-    def test_multiple_sections(self):
-        response = "SECTION 1\nContent.\nSECTION 2\nMore content.\nSECTION 3\nEnd."
-        kwargs = {"num_sections": 3, "section_spliter": "SECTION"}
-        assert check_instruction("detectable_format:multiple_sections", response, kwargs)
-
-    def test_multiple_sections_does_not_count_the_preamble(self):
-        response = "Intro\nSECTION 1 a\nSECTION 2 b"
-        kwargs = {"num_sections": 3, "section_spliter": "SECTION"}
-        assert not check_instruction("detectable_format:multiple_sections", response, kwargs)
-
-    def test_multiple_sections_without_splitter_fails_closed(self):
-        response = "# Section 1\nContent.\n# Section 2\nMore content."
-        assert not check_instruction(
-            "detectable_format:multiple_sections", response, {"num_sections": 2}
-        )
-
-
-# ---------------------------------------------------------------------------
-# Punctuation constraints
-# ---------------------------------------------------------------------------
-
-
-class TestPunctuationConstraints:
-    """Test punctuation checks."""
-
-    def test_no_comma_pass(self):
-        response = "This sentence has no commas at all."
-        assert check_instruction("punctuation:no_comma", response, {})
-
-    def test_no_comma_fail(self):
-        response = "This sentence has commas, right here."
-        assert not check_instruction("punctuation:no_comma", response, {})
+    @pytest.mark.parametrize(
+        ("iid", "response", "kwargs", "expected"),
+        [
+            (
+                "detectable_format:number_highlighted_sections",
+                "Here is *section one* and *section two* and *section three*.",
+                {"num_highlights": 3},
+                True,
+            ),
+            (
+                "detectable_format:number_highlighted_sections",
+                "Here is *section one* only.",
+                {"num_highlights": 3},
+                False,
+            ),
+            # Bold **...** sections must not merge with gaps between them.
+            (
+                "detectable_format:number_highlighted_sections",
+                "**a** and **b**",
+                {"num_highlights": 2},
+                True,
+            ),
+            (
+                "detectable_format:number_highlighted_sections",
+                "**a** and **b**",
+                {"num_highlights": 3},
+                False,
+            ),
+            (
+                "detectable_format:number_bullet_lists",
+                "Items:\n- item one\n- item two\n- item three",
+                {"num_bullets": 3},
+                True,
+            ),
+            (
+                "detectable_format:number_bullet_lists",
+                "Items:\n- item one\n- item two\n- item three\n- item four",
+                {"num_bullets": 3},
+                False,
+            ),
+            (
+                "detectable_format:number_placeholders",
+                "Name: [name], Address: [address], Phone: [phone]",
+                {"num_placeholders": 3},
+                True,
+            ),
+            ("detectable_format:json_format", '{"key": "value", "num": 42}', {}, True),
+            ("detectable_format:json_format", '```json\n{"key": "value"}\n```', {}, True),
+            ("detectable_format:json_format", "This is not JSON at all", {}, False),
+            ("detectable_format:title", "<<My Title>>\n\nContent here.", {}, True),
+            ("detectable_format:title", " ".join(["word"] * 20) + "\n<<Press>>\nBody", {}, True),
+            ("detectable_format:title", "My Title\n\nContent.", {}, False),
+            ("detectable_format:title", "# My Title\n\nContent.", {}, False),
+            ("detectable_format:title", "<<  >>\nContent.", {}, False),
+            (
+                "detectable_format:multiple_sections",
+                "SECTION 1\nContent.\nSECTION 2\nMore content.\nSECTION 3\nEnd.",
+                {"num_sections": 3, "section_spliter": "SECTION"},
+                True,
+            ),
+            (
+                "detectable_format:multiple_sections",
+                "Intro\nSECTION 1 a\nSECTION 2 b",
+                {"num_sections": 3, "section_spliter": "SECTION"},
+                False,
+            ),
+            (
+                "detectable_format:multiple_sections",
+                "# Section 1\nContent.\n# Section 2\nMore content.",
+                {"num_sections": 2},
+                False,
+            ),
+        ],
+    )
+    def test_format_constraints(
+        self, iid: str, response: str, kwargs: dict, expected: bool
+    ) -> None:
+        assert check_instruction(iid, response, kwargs) is expected
 
 
-# ---------------------------------------------------------------------------
-# Start/end constraints
-# ---------------------------------------------------------------------------
+class TestPunctuationAndStartEndAndCaseConstraints:
+    """Test punctuation, start/end, and case transformation checks."""
 
-
-class TestStartEndConstraints:
-    """Test start/end phrase checks."""
-
-    def test_end_phrase_pass(self):
-        response = "Some text. Is there anything else I can help with?"
-        assert check_instruction(
-            "startend:end_checker",
-            response,
-            {"end_phrase": "Is there anything else I can help with?"},
-        )
-
-    def test_end_phrase_fail(self):
-        response = "Some text here."
-        assert not check_instruction("startend:end_checker", response, {"end_phrase": "The end."})
-
-    def test_end_phrase_ignores_case_and_wrapping_quotes(self):
-        kwargs = {"end_phrase": "What would happen to human next?"}
-        response = '"ALL CAPS. WHAT WOULD HAPPEN TO HUMAN NEXT?"'
-        assert check_instruction("startend:end_checker", response, kwargs)
-
-    def test_quotation_double(self):
-        response = '"This is a quoted response"'
-        assert check_instruction("startend:quotation", response, {})
-
-    def test_quotation_requires_straight_double_quotes(self):
-        assert not check_instruction("startend:quotation", "'single quoted'", {})
-        assert not check_instruction("startend:quotation", "\u201ccurly quoted\u201d", {})
-        assert not check_instruction("startend:quotation", '"', {})
-
-    def test_quotation_fail(self):
-        response = "This is not quoted"
-        assert not check_instruction("startend:quotation", response, {})
-
-
-# ---------------------------------------------------------------------------
-# Case constraints
-# ---------------------------------------------------------------------------
-
-
-class TestCaseConstraints:
-    """Test case transformation checks."""
-
-    def test_lowercase_pass(self):
-        response = "this is all lowercase 123"
-        assert check_instruction("change_case:english_lowercase", response, {})
-
-    def test_lowercase_fail(self):
-        response = "This Has Uppercase"
-        assert not check_instruction("change_case:english_lowercase", response, {})
-
-    def test_case_checkers_fail_on_empty_and_letterless_responses(self):
-        for iid in ("change_case:english_lowercase", "change_case:english_capital"):
-            assert not check_instruction(iid, "", {})
-            assert not check_instruction(iid, "123 ...", {})
-
-    def test_capital_requires_all_capital_letters(self):
-        assert check_instruction("change_case:english_capital", "THIS IS ALL CAPS 123", {})
-
-    def test_capital_rejects_title_case(self):
-        assert not check_instruction("change_case:english_capital", "Every Word Is Capitalized", {})
+    @pytest.mark.parametrize(
+        ("iid", "response", "kwargs", "expected"),
+        [
+            ("punctuation:no_comma", "This sentence has no commas at all.", {}, True),
+            ("punctuation:no_comma", "This sentence has commas, right here.", {}, False),
+            (
+                "startend:end_checker",
+                "Some text. Is there anything else I can help with?",
+                {"end_phrase": "Is there anything else I can help with?"},
+                True,
+            ),
+            ("startend:end_checker", "Some text here.", {"end_phrase": "The end."}, False),
+            (
+                "startend:end_checker",
+                '"ALL CAPS. WHAT WOULD HAPPEN TO HUMAN NEXT?"',
+                {"end_phrase": "What would happen to human next?"},
+                True,
+            ),
+            ("startend:quotation", '"This is a quoted response"', {}, True),
+            ("startend:quotation", "'single quoted'", {}, False),
+            ("startend:quotation", "\u201ccurly quoted\u201d", {}, False),
+            ("startend:quotation", '"', {}, False),
+            ("startend:quotation", "This is not quoted", {}, False),
+            ("change_case:english_lowercase", "this is all lowercase 123", {}, True),
+            ("change_case:english_lowercase", "This Has Uppercase", {}, False),
+            ("change_case:english_lowercase", "", {}, False),
+            ("change_case:english_lowercase", "123 ...", {}, False),
+            ("change_case:english_capital", "THIS IS ALL CAPS 123", {}, True),
+            ("change_case:english_capital", "Every Word Is Capitalized", {}, False),
+            ("change_case:english_capital", "", {}, False),
+            ("change_case:english_capital", "123 ...", {}, False),
+        ],
+    )
+    def test_checks(self, iid: str, response: str, kwargs: dict, expected: bool) -> None:
+        assert check_instruction(iid, response, kwargs) is expected
 
     def test_english_uppercase_is_not_an_ifeval_instruction(self):
         assert "change_case:english_uppercase" not in available_checkers()
@@ -623,158 +590,6 @@ class TestEvaluatePrompt:
         assert result.prompt_pass is True
 
 
-# ---------------------------------------------------------------------------
-# Rating
-# ---------------------------------------------------------------------------
-
-
-class TestIFEvalRating:
-    """Test IFEval rating function."""
-
-    def test_excellent(self):
-        from tool_eval_bench.plugins.ifeval.plugin import _rating_for_accuracy
-
-        assert "Excellent" in _rating_for_accuracy(90)
-
-    def test_poor(self):
-        from tool_eval_bench.plugins.ifeval.plugin import _rating_for_accuracy
-
-        assert "Poor" in _rating_for_accuracy(20)
-
-
-# ---------------------------------------------------------------------------
-# Report rendering
-# ---------------------------------------------------------------------------
-
-
-class TestReportRendering:
-    """Test Markdown report section generation for IFEval."""
-
-    def _make_result(self, passed: int = 8, total: int = 10):
-        from tool_eval_bench.domain.plugin import BenchmarkResult
-        from tool_eval_bench.plugins.ifeval.plugin import _rating_for_accuracy
-
-        accuracy = passed / total * 100
-        items = []
-        for i in range(total):
-            is_pass = i < passed
-            items.append(
-                {
-                    "key": i,
-                    "prompt": f"Write a response that contains at least {i + 10} words.",
-                    "prompt_pass": is_pass,
-                    "instructions_passed": 1 if is_pass else 0,
-                    "instructions_total": 1,
-                    "instruction_details": [
-                        {
-                            "id": "length_constraints:number_words",
-                            "passed": is_pass,
-                            "error": None if is_pass else "Expected at least 10 words",
-                        }
-                    ],
-                    "model_response": "A sufficiently long response." if is_pass else "Short.",
-                }
-            )
-        return BenchmarkResult(
-            plugin_name="ifeval",
-            score=accuracy,
-            score_label=f"Prompt: {accuracy:.1f}%",
-            rating=_rating_for_accuracy(accuracy),
-            details={
-                "prompts_passed": passed,
-                "total": total,
-                "prompt_accuracy": round(accuracy, 2),
-                "instruction_accuracy": round(accuracy, 2),
-                "instructions_passed": passed,
-                "instructions_total": total,
-                "dataset_size": 541,
-                "constraint_types": {
-                    "length_constraints:number_words": {
-                        "passed": passed,
-                        "total": total,
-                        "accuracy": round(accuracy, 1),
-                    }
-                },
-            },
-            item_results=items,
-            metadata={"dataset": "google/IFEval"},
-            duration_seconds=30.0,
-            total_tokens=5000,
-        )
-
-    def test_report_has_accuracy(self):
-        from tool_eval_bench.plugins.ifeval.plugin import IFEvalPlugin
-
-        plugin = IFEvalPlugin()
-        lines = plugin.render_report_section(self._make_result(8, 10))
-        text = "\n".join(lines)
-        assert "80.0%" in text
-
-    def test_report_has_error_analysis(self):
-        from tool_eval_bench.plugins.ifeval.plugin import IFEvalPlugin
-
-        plugin = IFEvalPlugin()
-        lines = plugin.render_report_section(self._make_result(5, 10))
-        text = "\n".join(lines)
-        assert "Error Analysis" in text
-        assert "Constraint violations" in text
-
-    def test_report_shows_all_failures(self):
-        from tool_eval_bench.plugins.ifeval.plugin import IFEvalPlugin
-
-        plugin = IFEvalPlugin()
-        lines = plugin.render_report_section(self._make_result(0, 25))
-        text = "\n".join(lines)
-        assert "25 total" in text
-        assert "| 24 |" in text
-
-    def test_report_collapsible_for_large_failure_sets(self):
-        from tool_eval_bench.plugins.ifeval.plugin import IFEvalPlugin
-
-        plugin = IFEvalPlugin()
-        lines = plugin.render_report_section(self._make_result(0, 35))
-        text = "\n".join(lines)
-        assert "<details>" in text
-        assert "Show all 35 failures" in text
-        assert "</details>" in text
-
-    def test_report_has_prompt_text(self):
-        from tool_eval_bench.plugins.ifeval.plugin import IFEvalPlugin
-
-        plugin = IFEvalPlugin()
-        lines = plugin.render_report_section(self._make_result(5, 10))
-        text = "\n".join(lines)
-        assert "Prompt (excerpt)" in text
-
-    def test_report_has_failed_constraints(self):
-        from tool_eval_bench.plugins.ifeval.plugin import IFEvalPlugin
-
-        plugin = IFEvalPlugin()
-        lines = plugin.render_report_section(self._make_result(5, 10))
-        text = "\n".join(lines)
-        assert "Failed Constraints" in text
-        assert "length_constraints:number_words" in text
-
-    def test_report_has_detailed_failure_samples(self):
-        from tool_eval_bench.plugins.ifeval.plugin import IFEvalPlugin
-
-        plugin = IFEvalPlugin()
-        lines = plugin.render_report_section(self._make_result(5, 10))
-        text = "\n".join(lines)
-        assert "Detailed Failure Samples" in text
-        assert "**Prompt:**" in text
-        assert "**Model response:**" in text
-
-    def test_report_no_failures_when_perfect(self):
-        from tool_eval_bench.plugins.ifeval.plugin import IFEvalPlugin
-
-        plugin = IFEvalPlugin()
-        lines = plugin.render_report_section(self._make_result(10, 10))
-        text = "\n".join(lines)
-        assert "Failed Prompts" not in text
-        assert "Error Analysis" not in text
-
-
 def test_ifeval_checkers_and_inline_thinking_handling() -> None:
     assert not check_instruction(
         "keywords:forbidden_words", "We use C++ today.", {"forbidden_words": ["C++"]}
@@ -856,11 +671,25 @@ class TestCheckerGapCoverage:
     def test_language_edge_cases(self) -> None:
         # Kana alone must not satisfy CJK-only Chinese.
         assert not check_instruction("language:response_language", "こんにちは", {"language": "zh"})
-        # Letterless response fails; omitted language passes.
+        # Letterless response fails; omitted language passes; unknown code fails closed.
         assert not check_instruction("language:response_language", "12345 !!!", {"language": "en"})
         assert check_instruction("language:response_language", "anything", {})
+        assert not check_instruction(
+            "language:response_language", "hello", {"language": "xx-unknown"}
+        )
         # Non-Latin text fails Latin-marker languages before checking markers.
         assert not check_instruction("language:response_language", "Привет мир", {"language": "de"})
+        # Diacritic-rich Latin prose (Vietnamese, German) must pass Latin-script detection.
+        assert check_instruction(
+            "language:response_language",
+            "Đường phố ở Đà Nẵng rất đẹp và có nhiều người đi lại mỗi ngày",
+            {"language": "vi"},
+        )
+        assert check_instruction(
+            "language:response_language",
+            "Das ist größer und nicht für eine andere Lösung",
+            {"language": "de"},
+        )
 
     @pytest.mark.parametrize(
         ("relation", "response", "expected"),

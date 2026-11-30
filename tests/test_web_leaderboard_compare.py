@@ -845,3 +845,65 @@ def test_compare_and_leaderboard_js_state_guards_via_node() -> None:
         encoding="utf-8",
     )
     assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.asyncio
+async def test_compare_excludes_infrastructure_failures_from_summary_and_deltas(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = str(tmp_path / "benchmarks.sqlite")
+    with RunRepository(db_path=db_path) as repo:
+        repo.upsert_scenario_run(
+            _make_completed_run(
+                "cmp-infra-a",
+                model="Qwen/Qwen3-8B",
+                final_score=50,
+                fingerprint="fp-infra",
+                results=[
+                    {"scenario_id": "TC-01", "status": "fail", "points": 0},
+                    {
+                        "scenario_id": "TC-02",
+                        "status": "fail",
+                        "points": 0,
+                        "failure_kind": "timeout",
+                    },
+                    {"scenario_id": "TC-03", "status": "pass", "points": 2},
+                ],
+            )
+        )
+        repo.upsert_scenario_run(
+            _make_completed_run(
+                "cmp-infra-b",
+                model="Qwen/Qwen3-8B",
+                final_score=100,
+                fingerprint="fp-infra",
+                results=[
+                    {"scenario_id": "TC-01", "status": "pass", "points": 2},
+                    {"scenario_id": "TC-02", "status": "pass", "points": 2},
+                    {"scenario_id": "TC-03", "status": "pass", "points": 2},
+                ],
+            )
+        )
+    monkeypatch.setattr(
+        "tool_eval_bench.application.run_queries._repository",
+        lambda: RunRepository(db_path=db_path),
+    )
+
+    app = create_app(token=TEST_TOKEN)
+    async with web_client(app) as client:
+        resp = await client.get(
+            "/api/compare", params={"left": "cmp-infra-a", "right": "cmp-infra-b"}
+        )
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["summary"]["improved"] == 1
+    assert payload["summary"]["regressed"] == 0
+    assert payload["summary"]["unchanged"] == 1
+    assert payload["summary"]["excluded"] == 1
+    assert payload["paired_stats"]["shared_count"] == 2
+    assert payload["paired_stats"]["infra_excluded_ids"] == ["TC-02"]
+    assert payload["mcnemar"]["discordant_pairs"] == 1
+    by_id = {d["scenario_id"]: d for d in payload["deltas"]}
+    assert by_id["TC-02"]["outcome"] == "excluded"
+    assert by_id["TC-02"]["points_delta"] is None
+    assert by_id["TC-02"]["duration_delta"] is None

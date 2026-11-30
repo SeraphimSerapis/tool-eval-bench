@@ -284,7 +284,8 @@ def _scored_pressure_run(
 
     Returns the keyword arguments the benchmark service received.
     """
-    from tool_eval_bench.cli import dispatch, plugin_runners
+    from tool_eval_bench.application import service as service_mod
+    from tool_eval_bench.cli import dispatch, helpers, plugin_runners, probe
     from tool_eval_bench.runner import context_pressure
     from tool_eval_bench.runner.context_pressure import ContextPressureConfig
     from tool_eval_bench.utils import metadata
@@ -309,13 +310,13 @@ def _scored_pressure_run(
             calls.append(kwargs)
             return {"run_id": "r", "scores": {"scenario_results": []}}
 
-    monkeypatch.setattr(dispatch, "_load_dotenv", lambda: None)
-    monkeypatch.setattr(dispatch, "_preflight_model_check", lambda *a, **k: None)
+    monkeypatch.setattr(helpers, "load_dotenv_file", lambda: None)
+    monkeypatch.setattr(probe, "preflight_model_check", lambda *a, **k: None)
     monkeypatch.setattr(metadata, "collect_run_context", no_context)
     monkeypatch.setattr(plugin_runners, "run_selected_plugins", lambda *a, **k: False)
     monkeypatch.setattr(context_pressure, "prepare_context_pressure", prepare)
     monkeypatch.setattr(context_pressure, "calibrate_pressure_messages", calibrate)
-    monkeypatch.setattr(dispatch, "BenchmarkService", lambda **kwargs: Service())
+    monkeypatch.setattr(service_mod, "BenchmarkService", lambda **kwargs: Service())
     monkeypatch.setattr(
         sys,
         "argv",
@@ -672,7 +673,7 @@ def test_only_the_sweep_refuses_a_held_out_pack(
     tmp_path: Path, flags: list[str], rejected: bool
 ) -> None:
     from tests.test_scenario_packs import _write_pack
-    from tool_eval_bench.cli.dispatch import _validate_explicit_scenarios
+    from tool_eval_bench.cli.arg_validation import _validate_explicit_scenarios
     from tool_eval_bench.cli.legacy_parser import make_parser
 
     pack = _write_pack(tmp_path / "pack", "HO-1")

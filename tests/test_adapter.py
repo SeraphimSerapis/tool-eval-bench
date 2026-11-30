@@ -9,16 +9,21 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
+from typing import Any
 
 import httpx
 import pytest
 
+from tool_eval_bench.adapters.anthropic import AnthropicAdapter
+from tool_eval_bench.adapters.gemini import GeminiAdapter
+from tool_eval_bench.adapters.http_retry import MAX_PRE_EVENT_CHARS, PreEventLines
 from tool_eval_bench.adapters.openai_compat import (
     OpenAICompatibleAdapter,
     _normalize_tool_calls,
     _repair_streamed_tool_args,
 )
 from tool_eval_bench.adapters.systemone import SystemOneAdapter
+from tool_eval_bench.domain.adapters import BackendAdapter, ChatCompletionResult
 from tool_eval_bench.domain.decision import YesNoQuestion
 from tool_eval_bench.runner.orchestrator import _assistant_message
 
@@ -27,1628 +32,30 @@ from tool_eval_bench.runner.orchestrator import _assistant_message
 # ---------------------------------------------------------------------------
 
 
-class TestNormalizeToolCalls:
-    def test_none_returns_empty(self) -> None:
-        assert _normalize_tool_calls(None) == []
-
-    def test_empty_list_returns_empty(self) -> None:
-        assert _normalize_tool_calls([]) == []
-
-    def test_basic_tool_call(self) -> None:
-        raw = [
-            {
-                "id": "call_1",
-                "function": {
-                    "name": "get_weather",
-                    "arguments": '{"location": "Berlin"}',
-                },
-            }
-        ]
-        result = _normalize_tool_calls(raw)
-        assert len(result) == 1
-        assert result[0].id == "call_1"
-        assert result[0].name == "get_weather"
-        assert result[0].arguments_str == '{"location": "Berlin"}'
-        assert result[0].arguments == {"location": "Berlin"}
-
-    def test_dict_arguments_serialized(self) -> None:
-        """When arguments is a dict (not a string), it should be JSON-serialized."""
-        raw = [
-            {
-                "id": "call_2",
-                "function": {
-                    "name": "calculator",
-                    "arguments": {"expression": "2+2"},
-                },
-            }
-        ]
-        result = _normalize_tool_calls(raw)
-        assert isinstance(result[0].arguments_str, str)
-        parsed = json.loads(result[0].arguments_str)
-        assert parsed == {"expression": "2+2"}
-
-    def test_missing_fields_have_defaults(self) -> None:
-        """Missing id → auto-generated, missing name → 'unknown_tool'."""
-        raw = [{"function": {}}]
-        result = _normalize_tool_calls(raw)
-        assert result[0].id == "tool_call_1"
-        assert result[0].name == "unknown_tool"
-        assert result[0].arguments_str == "{}"
-
-    def test_multiple_tool_calls(self) -> None:
-        raw = [
-            {"id": "c1", "function": {"name": "a", "arguments": "{}"}},
-            {"id": "c2", "function": {"name": "b", "arguments": "{}"}},
-            {"id": "c3", "function": {"name": "c", "arguments": "{}"}},
-        ]
-        result = _normalize_tool_calls(raw)
-        assert len(result) == 3
-        assert [r.name for r in result] == ["a", "b", "c"]
-
-    def test_null_function_field(self) -> None:
-        """function=null should be treated as empty, not crash. (GH-12 hardening)"""
-        raw = [{"id": "c1", "function": None}]
-        result = _normalize_tool_calls(raw)
-        assert len(result) == 1
-        assert result[0].name == "unknown_tool"
-        assert result[0].arguments_str == "{}"
-
-    def test_preserves_provider_extra_content(self) -> None:
-        signature = {"google": {"thought_signature": "sig-a"}}
-        raw = [
-            {
-                "id": "call_1",
-                "extra_content": signature,
-                "function": {"name": "get_weather", "arguments": "{}"},
-            }
-        ]
-        result = _normalize_tool_calls(raw)
-        assert result[0].extra_content == signature
-
-
-# ---------------------------------------------------------------------------
-# _parse_response — unit tests
-# ---------------------------------------------------------------------------
-
-
-class TestParseResponse:
-    def test_basic_text_response(self) -> None:
-        data = {
-            "choices": [
-                {
-                    "message": {
-                        "content": "Hello, world!",
-                        "role": "assistant",
-                    }
-                }
-            ]
-        }
-        result = OpenAICompatibleAdapter._parse_response(data, 42.0)
-        assert result.content == "Hello, world!"
-        assert result.tool_calls == []
-        assert result.elapsed_ms == 42.0
-        assert result.reasoning is None
-
-    def test_tool_call_response(self) -> None:
-        data = {
-            "choices": [
-                {
-                    "message": {
-                        "content": "",
-                        "tool_calls": [
-                            {
-                                "id": "tc_1",
-                                "function": {
-                                    "name": "get_weather",
-                                    "arguments": '{"location":"NYC"}',
-                                },
-                            }
-                        ],
-                    }
-                }
-            ]
-        }
-        result = OpenAICompatibleAdapter._parse_response(data, 10.0)
-        assert result.content == ""
-        assert len(result.tool_calls) == 1
-        assert result.tool_calls[0].name == "get_weather"
-
-    def test_preserves_gemini_signature_when_rebuilding_assistant_message(self) -> None:
-        data = {
-            "choices": [
-                {
-                    "message": {
-                        "content": "",
-                        "tool_calls": [
-                            {
-                                "id": "tc_1",
-                                "extra_content": {"google": {"thought_signature": "sig-a"}},
-                                "function": {"name": "get_weather", "arguments": "{}"},
-                            }
-                        ],
-                    }
-                }
-            ]
-        }
-        result = OpenAICompatibleAdapter._parse_response(data, 10.0)
-        rebuilt = _assistant_message(result)
-        assert rebuilt["tool_calls"][0]["extra_content"] == {
-            "google": {"thought_signature": "sig-a"}
-        }
-
-    def test_list_content_joined(self) -> None:
-        """Some providers return content as a list of parts."""
-        data = {
-            "choices": [
-                {
-                    "message": {
-                        "content": [
-                            {"type": "text", "text": "Hello "},
-                            {"type": "text", "text": "world!"},
-                        ]
-                    }
-                }
-            ]
-        }
-        result = OpenAICompatibleAdapter._parse_response(data, 5.0)
-        assert "Hello" in result.content
-        assert "world!" in result.content
-
-    def test_reasoning_content(self) -> None:
-        data = {
-            "choices": [
-                {
-                    "message": {
-                        "content": "Answer",
-                        "reasoning_content": "I thought about it",
-                    }
-                }
-            ]
-        }
-        result = OpenAICompatibleAdapter._parse_response(data, 1.0)
-        assert result.reasoning == "I thought about it"
-
-    def test_preserves_reasoning_content_in_tool_history(self) -> None:
-        data = {
-            "choices": [
-                {
-                    "message": {
-                        "content": "",
-                        "reasoning_content": "I need to look up the weather.",
-                        "tool_calls": [
-                            {
-                                "id": "tc_1",
-                                "function": {
-                                    "name": "get_weather",
-                                    "arguments": '{"location":"Hangzhou"}',
-                                },
-                            }
-                        ],
-                    }
-                }
-            ]
-        }
-        result = OpenAICompatibleAdapter._parse_response(data, 1.0)
-
-        rebuilt = _assistant_message(result)
-
-        assert rebuilt["reasoning_content"] == "I need to look up the weather."
-
-    def test_does_not_replay_reasoning_content_on_final_answer(self) -> None:
-        data = {
-            "choices": [
-                {
-                    "message": {
-                        "content": "Answer",
-                        "reasoning_content": "Share the weather result.",
-                    }
-                }
-            ]
-        }
-        result = OpenAICompatibleAdapter._parse_response(data, 1.0)
-
-        rebuilt = _assistant_message(result)
-
-        assert "reasoning_content" not in rebuilt
-        assert "tool_calls" not in rebuilt
-
-    def test_does_not_add_reasoning_when_absent(self) -> None:
-        data = {
-            "choices": [
-                {
-                    "message": {
-                        "content": "Answer",
-                        "tool_calls": [
-                            {
-                                "id": "tc_1",
-                                "function": {"name": "get_weather", "arguments": "{}"},
-                            }
-                        ],
-                    }
-                }
-            ]
-        }
-        result = OpenAICompatibleAdapter._parse_response(data, 1.0)
-
-        rebuilt = _assistant_message(result)
-
-        assert "reasoning_content" not in rebuilt
-
-    def test_empty_choices(self) -> None:
-        """Missing choices gracefully returns empty content."""
-        result = OpenAICompatibleAdapter._parse_response({}, 1.0)
-        assert result.content == ""
-        assert result.tool_calls == []
-
-    def test_malformed_choices(self) -> None:
-        data = {"choices": []}
-        result = OpenAICompatibleAdapter._parse_response(data, 1.0)
-        assert result.content == ""
-
-    def test_null_usage_field(self) -> None:
-        """usage=null should not crash token extraction. (GH-12 hardening)"""
-        data = {
-            "choices": [{"message": {"content": "ok"}}],
-            "usage": None,
-        }
-        result = OpenAICompatibleAdapter._parse_response(data, 1.0)
-        assert result.content == "ok"
-        assert result.prompt_tokens is None
-        assert result.completion_tokens is None
-
-
-# ---------------------------------------------------------------------------
-# Adapter — non-stream request via mock transport
-# ---------------------------------------------------------------------------
-
-
-def _mock_non_stream_response(request: httpx.Request) -> httpx.Response:
-    """Mock transport handler that returns a valid chat completion."""
-    body = json.loads(request.content)
-    assert body["model"] == "test-model"
-    assert body["temperature"] == 0.0
-
-    response_data = {
-        "choices": [
-            {
-                "message": {
-                    "content": "Mock response",
-                    "role": "assistant",
-                }
-            }
-        ]
-    }
-    return httpx.Response(200, json=response_data)
-
-
-def _mock_error_response(request: httpx.Request) -> httpx.Response:
-    return httpx.Response(500, json={"error": "Internal Server Error"})
-
-
-@pytest.mark.asyncio
-async def test_non_stream_request() -> None:
-    """Adapter sends correct payload and parses the response."""
-    adapter = OpenAICompatibleAdapter()
-    transport = httpx.MockTransport(_mock_non_stream_response)
-    adapter._client = httpx.AsyncClient(transport=transport)
-
-    result = await adapter.chat_completion(
-        model="test-model",
-        messages=[{"role": "user", "content": "hello"}],
-        base_url="http://localhost:8000",
+def _oa_adapter(handler_or_transport: Any, **kwargs: Any) -> OpenAICompatibleAdapter:
+    ad = OpenAICompatibleAdapter(**kwargs)
+    transport = (
+        handler_or_transport
+        if isinstance(handler_or_transport, httpx.BaseTransport)
+        else httpx.MockTransport(handler_or_transport)
     )
-
-    assert result.content == "Mock response"
-    assert result.elapsed_ms > 0
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_error_response_raises() -> None:
-    """HTTP 500 should raise an exception."""
-    adapter = OpenAICompatibleAdapter()
-    transport = httpx.MockTransport(_mock_error_response)
-    adapter._client = httpx.AsyncClient(transport=transport)
-
-    with pytest.raises(httpx.HTTPStatusError):
-        await adapter.chat_completion(
-            model="test-model",
-            messages=[{"role": "user", "content": "hello"}],
-            base_url="http://localhost:8000",
-        )
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_api_key_sent_in_header() -> None:
-    """When api_key is provided, Authorization header must be present."""
-
-    def check_auth(request: httpx.Request) -> httpx.Response:
-        assert "Authorization" in request.headers
-        assert request.headers["Authorization"] == "Bearer test-key-123"
-        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(check_auth))
-
-    await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        api_key="test-key-123",
-    )
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_no_auth_header_without_key() -> None:
-    """Without api_key, no Authorization header should be sent."""
-
-    def check_no_auth(request: httpx.Request) -> httpx.Response:
-        assert "Authorization" not in request.headers
-        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(check_no_auth))
-
-    await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-    )
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_tools_included_in_payload() -> None:
-    """When tools are provided, payload must include tools, tool_choice, parallel_tool_calls."""
-
-    def check_tools(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        assert "tools" in body
-        assert body["tool_choice"] == "auto"
-        assert body["parallel_tool_calls"] is True
-        assert len(body["tools"]) == 1
-        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(check_tools))
-
-    tools = [{"type": "function", "function": {"name": "test_tool"}}]
-    await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        tools=tools,
-    )
-    await adapter.aclose()
-
-
-# ---------------------------------------------------------------------------
-# Connection reuse
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_client_reused() -> None:
-    """The internal client should be lazily created and reused."""
-    adapter = OpenAICompatibleAdapter()
-    assert adapter._client is None
-
-    c1 = adapter._get_client()
-    c2 = adapter._get_client()
-    assert c1 is c2  # same instance
-
-    await adapter.aclose()
-    assert adapter._client is None
-
-    # After close, a new client is created
-    c3 = adapter._get_client()
-    assert c3 is not c1
-    await adapter.aclose()
-
-
-# ---------------------------------------------------------------------------
-# 4xx graceful error handling
-# ---------------------------------------------------------------------------
-
-
-def _mock_4xx_response(request: httpx.Request) -> httpx.Response:
-    return httpx.Response(422, json={"error": "Unprocessable Entity"})
-
-
-@pytest.mark.asyncio
-async def test_4xx_returns_graceful_result() -> None:
-    """HTTP 4xx should be handled gracefully, returning a ChatCompletionResult."""
-    adapter = OpenAICompatibleAdapter()
-    transport = httpx.MockTransport(_mock_4xx_response)
-    adapter._client = httpx.AsyncClient(transport=transport)
-
-    result = await adapter.chat_completion(
-        model="test-model",
-        messages=[{"role": "user", "content": "hello"}],
-        base_url="http://localhost:8000",
-    )
-
-    assert "[server error 422]" in result.content
-    assert result.tool_calls == []
-    assert result.elapsed_ms > 0
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_sampler_initialization_4xx_is_marked_as_infrastructure() -> None:
-    """llama.cpp can reject generated grammars before inference starts."""
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            400,
-            json={
-                "error": {
-                    "code": 400,
-                    "message": "Failed to initialize samplers: failed to parse grammar",
-                    "type": "invalid_request_error",
-                }
-            },
-        )
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "return JSON"}],
-        base_url="http://localhost:8080",
-        response_format={"type": "json_schema", "json_schema": {"schema": {"type": "object"}}},
-    )
-
-    assert result.transport_error_status == 400
-    assert result.transport_error_is_infrastructure
-    await adapter.aclose()
-
-
-# ---------------------------------------------------------------------------
-# response_format and extra_params
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_response_format_included_in_payload() -> None:
-    """When response_format is provided, it must appear in the payload."""
-
-    def check_format(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        assert "response_format" in body
-        assert body["response_format"]["type"] == "json_object"
-        return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(check_format))
-
-    await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        response_format={"type": "json_object"},
-    )
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_rejected_response_format_is_not_a_warning(caplog, stream: bool) -> None:
-    """The orchestrator retries a rejected response_format, so it must not warn."""
-
-    def reject(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(400, json={"error": {"message": "response_format unavailable"}})
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(reject))
-    with caplog.at_level("DEBUG", logger="tool_eval_bench.adapters.openai_compat"):
-        for response_format in ({"type": "json_object"}, None):
-            result = await adapter.chat_completion(
-                model="m",
-                messages=[{"role": "user", "content": "hi"}],
-                base_url="http://localhost:8000",
-                stream=stream,
-                response_format=response_format,
-            )
-            assert result.transport_error_status == 400
-    await adapter.aclose()
-
-    levels = [r.levelname for r in caplog.records if "returned 400" in r.getMessage()]
-    assert levels == ["DEBUG", "WARNING"]
-
-
-@pytest.mark.asyncio
-async def test_retries_with_max_completion_tokens_and_caches_capability() -> None:
-    bodies: list[dict] = []
-
-    def reject_legacy_field(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        bodies.append(body)
-        if "max_tokens" in body:
-            return httpx.Response(
-                400,
-                json={
-                    "error": {
-                        "message": "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead."
-                    }
-                },
-            )
-        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(reject_legacy_field))
-
-    for _ in range(2):
-        result = await adapter.chat_completion(
-            model="new-token-field-model",
-            messages=[{"role": "user", "content": "hi"}],
-            max_tokens=123,
-            base_url="http://localhost:8000",
-        )
-        assert result.content == "ok"
-
-    assert len(bodies) == 3
-    assert bodies[0]["max_tokens"] == 123
-    assert "max_completion_tokens" not in bodies[0]
-    assert [body["max_completion_tokens"] for body in bodies[1:]] == [123, 123]
-    assert all("max_tokens" not in body for body in bodies[1:])
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_transient_retry_keeps_negotiated_token_field(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from tool_eval_bench.adapters import http_retry
-
-    bodies: list[dict] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        bodies.append(body)
-        if len(bodies) == 1:
-            return httpx.Response(
-                400,
-                json={
-                    "error": {
-                        "message": "Unsupported parameter: max_tokens. Use max_completion_tokens instead."
-                    }
-                },
-            )
-        if len(bodies) == 2:
-            return httpx.Response(503, json={"error": "busy"})
-        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
-
-    monkeypatch.setattr(http_retry, "_backoff_delay", lambda *args: 0.0)
-    adapter = OpenAICompatibleAdapter(max_retries=1)
-    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        max_tokens=88,
-        base_url="http://localhost:8000",
-    )
-
-    assert result.content == "ok"
-    assert len(bodies) == 3
-    assert "max_tokens" in bodies[0]
-    assert all(body.get("max_completion_tokens") == 88 for body in bodies[1:])
-    assert all("max_tokens" not in body for body in bodies[1:])
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_extra_params_merged_into_payload() -> None:
-    """Extra params should be merged into the request payload."""
-
-    def check_extra(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        assert body["seed"] == 42
-        assert body["top_p"] == 0.9
-        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(check_extra))
-
-    await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        extra_params={"seed": 42, "top_p": 0.9},
-    )
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_explicit_max_completion_tokens_suppresses_legacy_default() -> None:
-    def check_extra(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        assert body["max_completion_tokens"] == 77
-        assert "max_tokens" not in body
-        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(check_extra))
-    await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        extra_params={"max_completion_tokens": 77},
-    )
-    await adapter.aclose()
-
-
-# ---------------------------------------------------------------------------
-# SSE streaming tests
-# ---------------------------------------------------------------------------
+    ad._client = httpx.AsyncClient(transport=transport)
+    return ad
 
 
 def _sse_lines(*events: str, done: bool = True) -> str:
-    """Build an SSE response body from a list of JSON-encodable event strings."""
-    lines = []
-    for ev in events:
-        lines.append(f"data: {ev}\n\n")
+    lines = [f"data: {ev}\n\n" for ev in events]
     if done:
         lines.append("data: [DONE]\n\n")
     return "".join(lines)
 
 
-def _mock_stream_transport(sse_body: str, status: int = 200):
-    """Create a mock transport that returns an SSE stream."""
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            status,
-            content=sse_body.encode(),
-            headers={"content-type": "text/event-stream"},
+def _mock_stream_transport(sse_body: str, status: int = 200) -> httpx.MockTransport:
+    return httpx.MockTransport(
+        lambda _req: httpx.Response(
+            status, content=sse_body.encode(), headers={"content-type": "text/event-stream"}
         )
-
-    return httpx.MockTransport(handler)
-
-
-@pytest.mark.asyncio
-async def test_stream_basic_content() -> None:
-    """Streaming should accumulate content from multiple chunks."""
-    chunks = [
-        json.dumps({"choices": [{"delta": {"content": "Hello"}}]}),
-        json.dumps({"choices": [{"delta": {"content": " world"}}]}),
-        json.dumps({"choices": [{"delta": {"content": "!"}}]}),
-    ]
-    body = _sse_lines(*chunks)
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport(body))
-
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        stream=True,
     )
-
-    assert result.content == "Hello world!"
-    assert result.tool_calls == []
-    assert result.elapsed_ms > 0
-    assert result.ttft_ms is not None
-    assert result.ttft_ms > 0
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_stream_captures_finish_reason() -> None:
-    """A turn the ceiling cut short reports finish_reason=length."""
-    chunks = [
-        json.dumps({"choices": [{"delta": {"reasoning_content": "thinking"}}]}),
-        json.dumps({"choices": [{"delta": {}, "finish_reason": "length"}]}),
-    ]
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport(_sse_lines(*chunks)))
-
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        stream=True,
-    )
-
-    assert result.content == ""
-    assert result.reasoning == "thinking"
-    assert result.finish_reason == "length"
-    await adapter.aclose()
-
-
-def test_non_stream_parse_captures_finish_reason() -> None:
-    result = OpenAICompatibleAdapter._parse_response(
-        {"choices": [{"message": {"content": "56"}, "finish_reason": "stop"}]}, elapsed_ms=1.0
-    )
-    assert result.finish_reason == "stop"
-    assert OpenAICompatibleAdapter._parse_response({"choices": []}, 1.0).finish_reason is None
-
-
-@pytest.mark.asyncio
-async def test_stream_tool_calls() -> None:
-    """Streaming should accumulate tool calls from delta chunks."""
-    chunks = [
-        json.dumps(
-            {
-                "choices": [
-                    {
-                        "delta": {
-                            "tool_calls": [
-                                {
-                                    "index": 0,
-                                    "id": "tc_1",
-                                    "function": {"name": "get_weather", "arguments": '{"loc'},
-                                }
-                            ]
-                        }
-                    }
-                ]
-            }
-        ),
-        json.dumps(
-            {
-                "choices": [
-                    {
-                        "delta": {
-                            "tool_calls": [
-                                {"index": 0, "function": {"arguments": 'ation": "NYC"}'}}
-                            ]
-                        }
-                    }
-                ]
-            }
-        ),
-    ]
-    body = _sse_lines(*chunks)
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport(body))
-
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        stream=True,
-    )
-
-    assert len(result.tool_calls) == 1
-    assert result.tool_calls[0].name == "get_weather"
-    assert result.tool_calls[0].arguments_str == '{"location": "NYC"}'
-    assert result.tool_calls[0].id == "tc_1"
-    assert result.ttft_ms is not None
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_stream_reasoning_content() -> None:
-    """Streaming should capture reasoning_content from deltas."""
-    chunks = [
-        json.dumps({"choices": [{"delta": {"reasoning_content": "Let me think..."}}]}),
-        json.dumps({"choices": [{"delta": {"content": "The answer is 42"}}]}),
-    ]
-    body = _sse_lines(*chunks)
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport(body))
-
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        stream=True,
-    )
-
-    assert result.content == "The answer is 42"
-    assert result.reasoning == "Let me think..."
-    assert result.ttft_ms is not None
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_stream_reasoning_only_starts_ttft() -> None:
-    """A reasoning-only stream still has a first generated token."""
-    body = _sse_lines(
-        json.dumps({"choices": [{"delta": {"reasoning": "Thinking..."}}]}),
-    )
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport(body))
-
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        stream=True,
-    )
-
-    assert result.content == ""
-    assert result.reasoning == "Thinking..."
-    assert result.ttft_ms is not None
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_empty_reasoning_does_not_start_ttft() -> None:
-    """Empty reasoning metadata is not generated output."""
-    body = _sse_lines(json.dumps({"choices": [{"delta": {"reasoning": ""}}]}))
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport(body))
-
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        stream=True,
-    )
-
-    assert result.reasoning is None
-    assert result.ttft_ms is None
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_stream_preserves_reasoning_content_in_tool_history() -> None:
-    """Streamed first-turn tool calls must still round-trip reasoning_content."""
-    chunks = [
-        json.dumps({"choices": [{"delta": {"reasoning_content": "Look up Hangzhou."}}]}),
-        json.dumps(
-            {
-                "choices": [
-                    {
-                        "delta": {
-                            "tool_calls": [
-                                {
-                                    "index": 0,
-                                    "id": "tc_1",
-                                    "function": {
-                                        "name": "get_weather",
-                                        "arguments": '{"location":"Hangzhou"}',
-                                    },
-                                }
-                            ]
-                        }
-                    }
-                ]
-            }
-        ),
-    ]
-    body = _sse_lines(*chunks)
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport(body))
-
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        stream=True,
-    )
-
-    rebuilt = _assistant_message(result)
-
-    assert result.reasoning == "Look up Hangzhou."
-    assert rebuilt["reasoning_content"] == "Look up Hangzhou."
-    assert rebuilt["tool_calls"][0]["function"]["name"] == "get_weather"
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_stream_usage_extraction() -> None:
-    """Streaming should extract token usage from the final chunk."""
-    chunks = [
-        json.dumps({"choices": [{"delta": {"content": "ok"}}]}),
-        json.dumps({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}),
-    ]
-    body = _sse_lines(*chunks)
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport(body))
-
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        stream=True,
-    )
-
-    assert result.prompt_tokens == 10
-    assert result.completion_tokens == 5
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_stream_requests_usage_by_default() -> None:
-    """Streaming asks compatible servers to include the final usage chunk."""
-    request_bodies: list[dict] = []
-    body = _sse_lines(
-        json.dumps({"choices": [{"delta": {"content": "ok"}}]}),
-        json.dumps({"choices": [], "usage": {"prompt_tokens": 2, "completion_tokens": 1}}),
-    )
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        request_bodies.append(json.loads(request.content))
-        return httpx.Response(
-            200,
-            content=body.encode(),
-            headers={"content-type": "text/event-stream"},
-        )
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        stream=True,
-    )
-
-    assert request_bodies[0]["stream_options"] == {"include_usage": True}
-    assert result.prompt_tokens == 2
-    assert result.completion_tokens == 1
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_stream_preserves_explicit_stream_options() -> None:
-    """Caller-supplied stream options take precedence over defaults."""
-    stream_options = {"include_usage": False, "custom_option": "preserve"}
-    request_bodies: list[dict] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        request_bodies.append(json.loads(request.content))
-        return httpx.Response(
-            200,
-            content=_sse_lines(
-                json.dumps({"choices": [{"delta": {"content": "ok"}}]}),
-            ).encode(),
-            headers={"content-type": "text/event-stream"},
-        )
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-
-    await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        extra_params={"stream_options": stream_options},
-        stream=True,
-    )
-
-    assert request_bodies[0]["stream_options"] == stream_options
-    assert stream_options == {"include_usage": False, "custom_option": "preserve"}
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_stream_malformed_json_skipped() -> None:
-    """Malformed JSON chunks in a stream should be silently skipped."""
-    body = _sse_lines(
-        "not valid json",
-        json.dumps({"choices": [{"delta": {"content": "ok"}}]}),
-    )
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport(body))
-
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        stream=True,
-    )
-
-    assert result.content == "ok"
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_stream_empty_choices_skipped() -> None:
-    """Chunks with empty choices should be skipped."""
-    body = _sse_lines(
-        json.dumps({"choices": []}),
-        json.dumps({"choices": [{"delta": {"content": "data"}}]}),
-    )
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport(body))
-
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        stream=True,
-    )
-
-    assert result.content == "data"
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_stream_5xx_raises() -> None:
-    """HTTP 500 on a stream should raise HTTPStatusError."""
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport("", status=500))
-
-    with pytest.raises(httpx.HTTPStatusError):
-        await adapter.chat_completion(
-            model="m",
-            messages=[{"role": "user", "content": "hi"}],
-            base_url="http://localhost:8000",
-            stream=True,
-        )
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_stream_retries_with_max_completion_tokens() -> None:
-    bodies: list[dict] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        bodies.append(body)
-        if "max_tokens" in body:
-            return httpx.Response(
-                400,
-                json={
-                    "error": {
-                        "message": "Unsupported parameter: max_tokens; use max_completion_tokens instead"
-                    }
-                },
-            )
-        return httpx.Response(
-            200,
-            content=_sse_lines(json.dumps({"choices": [{"delta": {"content": "ok"}}]})),
-            headers={"content-type": "text/event-stream"},
-        )
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        max_tokens=55,
-        base_url="http://localhost:8000",
-        stream=True,
-    )
-
-    assert result.content == "ok"
-    assert len(bodies) == 2
-    assert bodies[1]["max_completion_tokens"] == 55
-    assert "max_tokens" not in bodies[1]
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_stream_4xx_returns_graceful_result() -> None:
-    """HTTP 4xx on a stream should be handled gracefully."""
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport("", status=422))
-
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        stream=True,
-    )
-
-    assert "[server error 422]" in result.content
-    assert result.tool_calls == []
-    assert not result.transport_error_is_infrastructure
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_stream_sampler_initialization_4xx_is_marked_as_infrastructure() -> None:
-    """Streaming and non-streaming requests classify the same llama.cpp error."""
-    body = json.dumps(
-        {
-            "error": {
-                "code": 400,
-                "message": "FAILED TO INITIALIZE SAMPLERS: failed to parse grammar",
-                "type": "invalid_request_error",
-            }
-        }
-    )
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport(body, status=400))
-
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "return JSON"}],
-        base_url="http://localhost:8080",
-        stream=True,
-    )
-
-    assert result.transport_error_status == 400
-    assert result.transport_error_is_infrastructure
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_stream_multiple_tool_calls() -> None:
-    """Streaming should handle multiple concurrent tool calls via index."""
-    chunks = [
-        json.dumps(
-            {
-                "choices": [
-                    {
-                        "delta": {
-                            "tool_calls": [
-                                {
-                                    "index": 0,
-                                    "id": "tc_a",
-                                    "function": {"name": "func_a", "arguments": "{}"},
-                                }
-                            ]
-                        }
-                    }
-                ]
-            }
-        ),
-        json.dumps(
-            {
-                "choices": [
-                    {
-                        "delta": {
-                            "tool_calls": [
-                                {
-                                    "index": 1,
-                                    "id": "tc_b",
-                                    "function": {"name": "func_b", "arguments": "{}"},
-                                }
-                            ]
-                        }
-                    }
-                ]
-            }
-        ),
-    ]
-    body = _sse_lines(*chunks)
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport(body))
-
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        stream=True,
-    )
-
-    assert len(result.tool_calls) == 2
-    assert result.tool_calls[0].name == "func_a"
-    assert result.tool_calls[0].id == "tc_a"
-    assert result.tool_calls[1].name == "func_b"
-    assert result.tool_calls[1].id == "tc_b"
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_stream_parallel_tool_calls_without_indices() -> None:
-    """Gemini identifies parallel calls by id and omits numeric indices."""
-    chunks = [
-        json.dumps(
-            {
-                "choices": [
-                    {
-                        "delta": {
-                            "tool_calls": [
-                                {
-                                    "id": "tc_a",
-                                    "extra_content": {"google": {"thought_signature": "sig-a"}},
-                                    "function": {
-                                        "name": "func_a",
-                                        "arguments": '{"x":',
-                                    },
-                                },
-                                {
-                                    "id": "tc_b",
-                                    "function": {
-                                        "name": "func_b",
-                                        "arguments": '{"y":',
-                                    },
-                                },
-                            ]
-                        }
-                    }
-                ]
-            }
-        ),
-        json.dumps(
-            {
-                "choices": [
-                    {
-                        "delta": {
-                            "tool_calls": [
-                                {
-                                    "id": "tc_a",
-                                    "function": {"arguments": "1}"},
-                                },
-                                {
-                                    "id": "tc_b",
-                                    "function": {"arguments": "2}"},
-                                },
-                            ]
-                        }
-                    }
-                ]
-            }
-        ),
-    ]
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport(_sse_lines(*chunks)))
-
-    result = await adapter.chat_completion(
-        model="gemini-3-flash",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        stream=True,
-    )
-
-    assert [(tc.id, tc.name, tc.arguments) for tc in result.tool_calls] == [
-        ("tc_a", "func_a", {"x": 1}),
-        ("tc_b", "func_b", {"y": 2}),
-    ]
-    assert result.tool_calls[0].extra_content == {"google": {"thought_signature": "sig-a"}}
-    await adapter.aclose()
-
-
-# ---------------------------------------------------------------------------
-# Regression tests for issue #12: null values in SSE delta chunks (SGLang)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_stream_null_choices_skipped() -> None:
-    """Chunks with choices=null (SGLang) should be skipped, not crash. (GH-12)"""
-    chunks = [
-        json.dumps({"choices": None}),
-        json.dumps({"choices": [{"delta": {"content": "hello"}}]}),
-    ]
-    body = _sse_lines(*chunks)
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport(body))
-
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        stream=True,
-    )
-
-    assert result.content == "hello"
-    assert result.tool_calls == []
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_stream_null_delta_skipped() -> None:
-    """Chunks with delta=null (SGLang) should be skipped, not crash. (GH-12)"""
-    chunks = [
-        json.dumps({"choices": [{"delta": None}]}),
-        json.dumps({"choices": [{"delta": {"content": "world"}}]}),
-    ]
-    body = _sse_lines(*chunks)
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport(body))
-
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        stream=True,
-    )
-
-    assert result.content == "world"
-    assert result.tool_calls == []
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_stream_null_tool_calls_skipped() -> None:
-    """Chunks with tool_calls=null (SGLang) should be skipped, not crash. (GH-12)"""
-    chunks = [
-        json.dumps({"choices": [{"delta": {"tool_calls": None}}]}),
-        json.dumps(
-            {
-                "choices": [
-                    {
-                        "delta": {
-                            "tool_calls": [
-                                {
-                                    "index": 0,
-                                    "id": "tc_1",
-                                    "function": {
-                                        "name": "get_weather",
-                                        "arguments": '{"location": "Berlin"}',
-                                    },
-                                }
-                            ]
-                        }
-                    }
-                ]
-            }
-        ),
-    ]
-    body = _sse_lines(*chunks)
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport(body))
-
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        stream=True,
-    )
-
-    assert len(result.tool_calls) == 1
-    assert result.tool_calls[0].name == "get_weather"
-    assert result.tool_calls[0].id == "tc_1"
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_stream_all_nulls_sglang_style() -> None:
-    """Full SGLang-style stream: null choices, null delta, null tool_calls mixed. (GH-12)"""
-    chunks = [
-        json.dumps({"choices": None}),
-        json.dumps({"choices": [{"delta": None}]}),
-        json.dumps({"choices": [{"delta": {"content": None, "tool_calls": None}}]}),
-        json.dumps({"choices": [{"delta": {"content": "ok"}}]}),
-    ]
-    body = _sse_lines(*chunks)
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport(body))
-
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        stream=True,
-    )
-
-    assert result.content == "ok"
-    assert result.tool_calls == []
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_stream_null_function_in_tool_call_delta() -> None:
-    """Tool call delta with function=null should not crash. (GH-12 hardening)"""
-    chunks = [
-        json.dumps(
-            {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "tc_1", "function": None}]}}]}
-        ),
-        json.dumps(
-            {
-                "choices": [
-                    {
-                        "delta": {
-                            "tool_calls": [
-                                {
-                                    "index": 0,
-                                    "function": {
-                                        "name": "search",
-                                        "arguments": '{"q": "test"}',
-                                    },
-                                }
-                            ]
-                        }
-                    }
-                ]
-            }
-        ),
-    ]
-    body = _sse_lines(*chunks)
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport(body))
-
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        stream=True,
-    )
-
-    assert len(result.tool_calls) == 1
-    assert result.tool_calls[0].name == "search"
-    assert result.tool_calls[0].id == "tc_1"
-    await adapter.aclose()
-
-
-# ---------------------------------------------------------------------------
-# Stream-interval > 1: truncated tool-call arguments (GH-18)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_stream_truncated_tool_args_missing_brace() -> None:
-    """Tool-call arguments with missing closing brace should be repaired (GH-18).
-
-    When --stream-interval > 1, vLLM may batch tokens such that the closing
-    brace of a tool-call's JSON arguments is missing from the final stream
-    chunk.  The adapter should repair the truncated JSON.
-    """
-    chunks = [
-        json.dumps(
-            {
-                "choices": [
-                    {
-                        "delta": {
-                            "tool_calls": [
-                                {
-                                    "index": 0,
-                                    "id": "tc_1",
-                                    "function": {
-                                        "name": "get_weather",
-                                        "arguments": '{"location": "NYC"',
-                                    },
-                                }
-                            ]
-                        }
-                    }
-                ]
-            }
-        ),
-    ]
-    body = _sse_lines(*chunks)
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport(body))
-
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        stream=True,
-    )
-
-    assert len(result.tool_calls) == 1
-    assert result.tool_calls[0].name == "get_weather"
-    # The missing closing brace should have been repaired
-    assert result.tool_calls[0].arguments_str == '{"location": "NYC"}'
-    assert result.tool_calls[0].arguments == {"location": "NYC"}
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_stream_truncated_tool_args_unbalanced_quotes() -> None:
-    """Tool-call arguments with unbalanced quotes should be repaired (GH-18)."""
-    chunks = [
-        json.dumps(
-            {
-                "choices": [
-                    {
-                        "delta": {
-                            "tool_calls": [
-                                {
-                                    "index": 0,
-                                    "id": "tc_1",
-                                    "function": {
-                                        "name": "search",
-                                        "arguments": '{"query": "test',
-                                    },
-                                }
-                            ]
-                        }
-                    }
-                ]
-            }
-        ),
-    ]
-    body = _sse_lines(*chunks)
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport(body))
-
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        stream=True,
-    )
-
-    assert len(result.tool_calls) == 1
-    assert result.tool_calls[0].name == "search"
-    # Repair should close the quote and brace
-    parsed = json.loads(result.tool_calls[0].arguments_str)
-    assert parsed == {"query": "test"}
-    await adapter.aclose()
-
-
-def test_repair_streamed_tool_args_valid_json() -> None:
-    """Already-valid JSON should be returned unchanged."""
-    from tool_eval_bench.adapters.openai_compat import _repair_streamed_tool_args
-
-    assert _repair_streamed_tool_args('{"a": 1}') == '{"a": 1}'
-    assert _repair_streamed_tool_args("") == "{}"
-    assert _repair_streamed_tool_args("  ") == "{}"
-
-
-def test_repair_streamed_tool_args_missing_brace() -> None:
-    """Missing closing brace should be repaired."""
-    from tool_eval_bench.adapters.openai_compat import _repair_streamed_tool_args
-
-    result = _repair_streamed_tool_args('{"key": "value"')
-    assert json.loads(result) == {"key": "value"}
-
-
-def test_repair_streamed_tool_args_nested() -> None:
-    """Nested JSON with missing braces should be repaired."""
-    from tool_eval_bench.adapters.openai_compat import _repair_streamed_tool_args
-
-    result = _repair_streamed_tool_args('{"outer": {"inner": 1')
-    assert json.loads(result) == {"outer": {"inner": 1}}
-
-
-def test_repair_streamed_tool_args_tracks_nested_arrays_and_string_punctuation() -> None:
-    """Only structural delimiters outside strings should affect repair."""
-    from tool_eval_bench.adapters.openai_compat import _repair_streamed_tool_args
-
-    result = _repair_streamed_tool_args('{"items": [{"text": "a ] }", "n": 1')
-    assert json.loads(result) == {"items": [{"text": "a ] }", "n": 1}]}
-
-
-@pytest.mark.asyncio
-async def test_stream_json_200_is_parsed_when_endpoint_ignores_stream() -> None:
-    """A valid JSON 200 must not become an empty streamed completion."""
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        assert body["stream"] is True
-        return httpx.Response(
-            200,
-            json={"choices": [{"message": {"content": "non-streamed"}}]},
-        )
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        stream=True,
-    )
-
-    assert result.content == "non-streamed"
-    assert result.tool_calls == []
-    assert result.ttft_ms is None
-    await adapter.aclose()
-
-
-@pytest.mark.asyncio
-async def test_stream_accepts_sse_data_without_space() -> None:
-    """The optional space after the SSE ``data:`` field is not required."""
-    body = 'data:{"choices":[{"delta":{"content":"ok"}}]}\n\ndata:[DONE]\n\n'
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport(body))
-    result = await adapter.chat_completion(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        base_url="http://localhost:8000",
-        stream=True,
-    )
-
-    assert result.content == "ok"
-    await adapter.aclose()
-
-
-# ---------------------------------------------------------------------------
-# Stream edge cases from non-OpenAI servers
-# ---------------------------------------------------------------------------
 
 
 def _tool_call_chunk(
@@ -1666,227 +73,880 @@ def _finish_chunk(reason: str) -> str:
     return json.dumps({"choices": [{"delta": {}, "finish_reason": reason}]})
 
 
-async def _stream(body: str):
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=_mock_stream_transport(body))
+async def _stream(body: str, *, model: str = "m"):
+    ad = _oa_adapter(_mock_stream_transport(body))
     try:
-        return await adapter.chat_completion(
-            model="m",
+        return await ad.chat_completion(
+            model=model,
             messages=[{"role": "user", "content": "hi"}],
             base_url="http://localhost:8000",
             stream=True,
         )
     finally:
-        await adapter.aclose()
+        await ad.aclose()
 
 
-@pytest.mark.asyncio
-async def test_stream_llamacpp_error_field_is_a_transport_error() -> None:
-    """llama-server before ggml-org/llama.cpp#16109 sends ``error:``, not ``data:``."""
-    partial = _tool_call_chunk(call_id="c1", name="get_weather", arguments='{"city":')
-    body = (
-        f"data: {partial}\n\n"
-        'error: {"code":500,"message":"Failed to decode the batch","type":"server_error"}\n\n'
+def test_normalize_and_parse_response_contracts() -> None:
+    sig = {"google": {"thought_signature": "sig-a"}}
+    c1 = _normalize_tool_calls(
+        [
+            {
+                "id": "call_1",
+                "function": {"name": "get_weather", "arguments": '{"location": "Berlin"}'},
+            }
+        ]
+    )[0]
+    assert (c1.id, c1.name, c1.arguments_str, c1.arguments) == (
+        "call_1",
+        "get_weather",
+        '{"location": "Berlin"}',
+        {"location": "Berlin"},
+    )
+    c2 = _normalize_tool_calls(
+        [{"id": "call_2", "function": {"name": "calculator", "arguments": {"expression": "2+2"}}}]
+    )[0]
+    assert isinstance(c2.arguments_str, str) and json.loads(c2.arguments_str) == {
+        "expression": "2+2"
+    }
+    c3 = _normalize_tool_calls([{"function": {}}])[0]
+    assert (c3.id, c3.name, c3.arguments_str) == ("tool_call_1", "unknown_tool", "{}")
+    assert [
+        r.name
+        for r in _normalize_tool_calls(
+            [
+                {"id": f"c{i}", "function": {"name": n, "arguments": "{}"}}
+                for i, n in enumerate(("a", "b", "c"))
+            ]
+        )
+    ] == ["a", "b", "c"]
+    c4 = _normalize_tool_calls([{"id": "c1", "function": None}])[0]
+    assert (c4.name, c4.arguments_str) == ("unknown_tool", "{}")
+    assert (
+        _normalize_tool_calls(
+            [
+                {
+                    "id": "call_1",
+                    "extra_content": sig,
+                    "function": {"name": "get_weather", "arguments": "{}"},
+                }
+            ]
+        )[0].extra_content
+        == sig
     )
 
-    result = await _stream(body)
+    r_txt = OpenAICompatibleAdapter._parse_response(
+        {
+            "choices": [
+                {
+                    "message": {"content": "Hello, world!", "role": "assistant"},
+                    "finish_reason": "stop",
+                }
+            ]
+        },
+        42.0,
+    )
+    assert (
+        r_txt.content,
+        r_txt.tool_calls,
+        r_txt.elapsed_ms,
+        r_txt.reasoning,
+        r_txt.finish_reason,
+    ) == ("Hello, world!", [], 42.0, None, "stop")
 
-    assert result.transport_error_status == 500
-    assert result.transport_error_is_infrastructure is True
-    assert "Failed to decode the batch" in result.content
-    assert result.tool_calls == []
-
-
-@pytest.mark.asyncio
-async def test_stream_llamacpp_context_overflow_stays_infrastructure() -> None:
-    """The payload's integer ``code`` is not trusted: llama.cpp gives a context
-    overflow code 400, and grading that as the model's answer would be wrong."""
-    body = (
-        'error: {"code":400,"message":"request exceeds the context size",'
-        '"type":"exceed_context_size_error"}\n\n'
+    r_tc = OpenAICompatibleAdapter._parse_response(
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": "",
+                        "reasoning_content": "Hangzhou.",
+                        "tool_calls": [
+                            {
+                                "id": "tc_1",
+                                "extra_content": sig,
+                                "function": {
+                                    "name": "get_weather",
+                                    "arguments": '{"location":"NYC"}',
+                                },
+                            }
+                        ],
+                    }
+                }
+            ]
+        },
+        10.0,
+    )
+    assert r_tc.tool_calls[0].name == "get_weather"
+    rebuilt = _assistant_message(r_tc)
+    assert (
+        rebuilt["tool_calls"][0]["extra_content"] == sig
+        and rebuilt["reasoning_content"] == "Hangzhou."
     )
 
-    result = await _stream(body)
+    r_parts = OpenAICompatibleAdapter._parse_response(
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": [
+                            {"type": "text", "text": "Hello "},
+                            {"type": "text", "text": "world!"},
+                        ]
+                    }
+                }
+            ]
+        },
+        5.0,
+    )
+    assert "Hello" in r_parts.content and "world!" in r_parts.content
 
-    assert result.transport_error_status == 500
-    assert result.transport_error_is_infrastructure is True
+    rebuilt_final = _assistant_message(
+        OpenAICompatibleAdapter._parse_response(
+            {"choices": [{"message": {"content": "Answer", "reasoning_content": "Share."}}]}, 1.0
+        )
+    )
+    assert "reasoning_content" not in rebuilt_final and "tool_calls" not in rebuilt_final
 
+    rebuilt_not_rs = _assistant_message(
+        OpenAICompatibleAdapter._parse_response(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "Answer",
+                            "tool_calls": [
+                                {
+                                    "id": "tc_1",
+                                    "function": {"name": "get_weather", "arguments": "{}"},
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+            1.0,
+        )
+    )
+    assert "reasoning_content" not in rebuilt_not_rs
 
-@pytest.mark.asyncio
-async def test_stream_error_field_that_is_not_json_is_still_an_error() -> None:
-    result = await _stream("error: backend crashed\n\n")
-
-    assert result.transport_error_status == 500
-    assert "backend crashed" in result.content
-
-
-@pytest.mark.asyncio
-async def test_stream_other_sse_fields_and_non_object_data_are_ignored() -> None:
-    body = 'event: ping\n\n: keep-alive\n\ndata: 5\n\ndata: "text"\n\n' + _sse_lines(
-        json.dumps({"choices": [{"delta": {"content": "ok"}}]})
+    for empty_p in ({}, {"choices": []}):
+        r_e = OpenAICompatibleAdapter._parse_response(empty_p, 1.0)
+        assert r_e.content == "" and r_e.tool_calls == [] and r_e.finish_reason is None
+    r_null_u = OpenAICompatibleAdapter._parse_response(
+        {"choices": [{"message": {"content": "ok"}}], "usage": None}, 1.0
+    )
+    assert (r_null_u.content, r_null_u.prompt_tokens, r_null_u.completion_tokens) == (
+        "ok",
+        None,
+        None,
     )
 
-    result = await _stream(body)
 
-    assert result.content == "ok"
-    assert result.transport_error_status is None
+@pytest.mark.asyncio
+async def test_openai_non_stream_headers_payloads_retries_and_lifecycle(
+    caplog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tool_eval_bench.adapters import http_retry
+
+    # Basic non-stream + auth/no-auth + tools + response_format + extra_params + explicit max_completion_tokens
+    def h_basic(req: httpx.Request) -> httpx.Response:
+        b = json.loads(req.content)
+        assert b["model"] == "test-model" and b["temperature"] == 0.0
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "Mock response", "role": "assistant"}}]}
+        )
+
+    ad = _oa_adapter(h_basic)
+    res = await ad.chat_completion(
+        model="test-model",
+        messages=[{"role": "user", "content": "hello"}],
+        base_url="http://localhost:8000",
+    )
+    assert res.content == "Mock response" and res.elapsed_ms > 0
+    await ad.aclose()
+
+    for api_key, exp_auth in (("test-key-123", "Bearer test-key-123"), (None, None)):
+
+        def h_auth(req: httpx.Request, exp=exp_auth) -> httpx.Response:
+            if exp:
+                assert req.headers["Authorization"] == exp
+            else:
+                assert "Authorization" not in req.headers
+            return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+        ad_a = _oa_adapter(h_auth)
+        await ad_a.chat_completion(
+            model="m",
+            messages=[{"role": "user", "content": "hi"}],
+            base_url="http://localhost:8000",
+            api_key=api_key,
+        )
+        await ad_a.aclose()
+
+    def h_opts(req: httpx.Request) -> httpx.Response:
+        b = json.loads(req.content)
+        assert (
+            len(b["tools"]) == 1 and b["tool_choice"] == "auto" and b["parallel_tool_calls"] is True
+        )
+        assert (
+            b["response_format"] == {"type": "json_object"}
+            and b["seed"] == 42
+            and b["top_p"] == 0.9
+        )
+        return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+
+    ad_o = _oa_adapter(h_opts)
+    await ad_o.chat_completion(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        base_url="http://localhost:8000",
+        tools=[{"type": "function", "function": {"name": "t"}}],
+        response_format={"type": "json_object"},
+        extra_params={"seed": 42, "top_p": 0.9},
+    )
+    await ad_o.aclose()
+
+    def h_explicit_mct(req: httpx.Request) -> httpx.Response:
+        b = json.loads(req.content)
+        assert b["max_completion_tokens"] == 77 and "max_tokens" not in b
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    ad_mct = _oa_adapter(h_explicit_mct)
+    await ad_mct.chat_completion(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        base_url="http://localhost:8000",
+        extra_params={"max_completion_tokens": 77},
+    )
+    await ad_mct.aclose()
+
+    # Client reuse & recreation after close
+    ad_life = OpenAICompatibleAdapter()
+    assert ad_life._client is None
+    c1 = ad_life._get_client()
+    assert ad_life._get_client() is c1
+    await ad_life.aclose()
+    assert ad_life._client is None and ad_life._get_client() is not c1
+    await ad_life.aclose()
+
+    # Error paths: 500 raises, 422 graceful, grammar 400 marked infrastructure
+    ad_500 = _oa_adapter(lambda _r: httpx.Response(500, json={"error": "Internal Server Error"}))
+    with pytest.raises(httpx.HTTPStatusError):
+        await ad_500.chat_completion(
+            model="m",
+            messages=[{"role": "user", "content": "hi"}],
+            base_url="http://localhost:8000",
+        )
+    await ad_500.aclose()
+
+    ad_422 = _oa_adapter(lambda _r: httpx.Response(422, json={"error": "Unprocessable"}))
+    r422 = await ad_422.chat_completion(
+        model="m", messages=[{"role": "user", "content": "hi"}], base_url="http://localhost:8000"
+    )
+    assert "[server error 422]" in r422.content and r422.tool_calls == [] and r422.elapsed_ms > 0
+    await ad_422.aclose()
+
+    ad_gram = _oa_adapter(
+        lambda _r: httpx.Response(
+            400,
+            json={
+                "error": {
+                    "code": 400,
+                    "message": "Failed to initialize samplers: failed to parse grammar",
+                    "type": "invalid_request_error",
+                }
+            },
+        )
+    )
+    rg = await ad_gram.chat_completion(
+        model="m",
+        messages=[{"role": "user", "content": "json"}],
+        base_url="http://localhost:8080",
+        response_format={"type": "json_schema", "json_schema": {"schema": {"type": "object"}}},
+    )
+    assert rg.transport_error_status == 400 and rg.transport_error_is_infrastructure
+    await ad_gram.aclose()
+
+    # max_tokens -> max_completion_tokens caching across repeated calls and transient 503 retry
+    bodies_cache: list[dict] = []
+
+    def h_cache(req: httpx.Request) -> httpx.Response:
+        b = json.loads(req.content)
+        bodies_cache.append(b)
+        if "max_tokens" in b:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead."
+                    }
+                },
+            )
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    ad_cache = _oa_adapter(h_cache)
+    for _ in range(2):
+        assert (
+            await ad_cache.chat_completion(
+                model="new-token-field-model",
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=123,
+                base_url="http://localhost:8000",
+            )
+        ).content == "ok"
+    assert (
+        len(bodies_cache) == 3
+        and bodies_cache[0]["max_tokens"] == 123
+        and [b["max_completion_tokens"] for b in bodies_cache[1:]] == [123, 123]
+    )
+    assert all("max_tokens" not in b for b in bodies_cache[1:])
+    await ad_cache.aclose()
+
+    bodies_503: list[dict] = []
+
+    def h_503(req: httpx.Request) -> httpx.Response:
+        b = json.loads(req.content)
+        bodies_503.append(b)
+        if len(bodies_503) == 1:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Unsupported parameter: max_tokens. Use max_completion_tokens instead."
+                    }
+                },
+            )
+        if len(bodies_503) == 2:
+            return httpx.Response(503, json={"error": "busy"})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    monkeypatch.setattr(http_retry, "_backoff_delay", lambda *a: 0.0)
+    ad_503 = _oa_adapter(h_503, max_retries=1)
+    assert (
+        await ad_503.chat_completion(
+            model="m",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=88,
+            base_url="http://localhost:8000",
+        )
+    ).content == "ok"
+    assert (
+        len(bodies_503) == 3
+        and "max_tokens" in bodies_503[0]
+        and all(
+            b.get("max_completion_tokens") == 88 and "max_tokens" not in b for b in bodies_503[1:]
+        )
+    )
+    await ad_503.aclose()
+
+    # Rejected response_format logs DEBUG before WARNING (both stream modes)
+    for stream_flag in (False, True):
+        caplog.clear()
+        ad_rf = _oa_adapter(
+            lambda _r: httpx.Response(
+                400, json={"error": {"message": "response_format unavailable"}}
+            )
+        )
+        with caplog.at_level("DEBUG", logger="tool_eval_bench.adapters.openai_compat"):
+            for rf in ({"type": "json_object"}, None):
+                assert (
+                    await ad_rf.chat_completion(
+                        model="m",
+                        messages=[{"role": "user", "content": "hi"}],
+                        base_url="http://localhost:8000",
+                        stream=stream_flag,
+                        response_format=rf,
+                    )
+                ).transport_error_status == 400
+        await ad_rf.aclose()
+        assert [r.levelname for r in caplog.records if "returned 400" in r.getMessage()] == [
+            "DEBUG",
+            "WARNING",
+        ]
 
 
 @pytest.mark.asyncio
-async def test_stream_length_stop_keeps_truncated_tool_args_malformed() -> None:
-    """A ``length`` stop is real truncation; repairing it would invent a valid call."""
-    body = _sse_lines(
-        _tool_call_chunk(call_id="c1", name="get_weather", arguments='{"city": "San Fr'),
-        _finish_chunk("length"),
+async def test_openai_sse_streaming_parsing_nulls_repair_and_errors(caplog) -> None:
+    # Basic content + reasoning + ttft + empty reasoning + usage
+    r_basic = await _stream(
+        _sse_lines(
+            json.dumps({"choices": [{"delta": {"content": "Hello"}}]}),
+            json.dumps({"choices": [{"delta": {"content": " world"}}]}),
+            json.dumps({"choices": [{"delta": {"content": "!"}}]}),
+        )
+    )
+    assert (
+        r_basic.content == "Hello world!"
+        and r_basic.tool_calls == []
+        and r_basic.ttft_ms is not None
+        and r_basic.ttft_ms > 0
     )
 
-    result = await _stream(body)
+    r_len = await _stream(
+        _sse_lines(
+            json.dumps({"choices": [{"delta": {"reasoning_content": "thinking"}}]}),
+            json.dumps({"choices": [{"delta": {}, "finish_reason": "length"}]}),
+        )
+    )
+    assert (r_len.content, r_len.reasoning, r_len.finish_reason) == ("", "thinking", "length")
 
-    assert result.finish_reason == "length"
-    assert result.tool_calls[0].arguments_str == '{"city": "San Fr'
-    assert result.tool_calls[0].arguments == {}
-
-
-@pytest.mark.asyncio
-async def test_stream_tool_calls_stop_still_repairs_missing_brace() -> None:
-    """GH-18 repair still applies when the stream finished normally."""
-    body = _sse_lines(
-        _tool_call_chunk(call_id="c1", name="get_weather", arguments='{"city": "Paris"'),
-        _finish_chunk("tool_calls"),
+    r_rc = await _stream(
+        _sse_lines(
+            json.dumps({"choices": [{"delta": {"reasoning_content": "Let me think..."}}]}),
+            json.dumps({"choices": [{"delta": {"content": "The answer is 42"}}]}),
+        )
+    )
+    assert (
+        r_rc.content == "The answer is 42"
+        and r_rc.reasoning == "Let me think..."
+        and r_rc.ttft_ms is not None
     )
 
-    result = await _stream(body)
-
-    assert result.tool_calls[0].arguments == {"city": "Paris"}
-
-
-@pytest.mark.asyncio
-async def test_stream_parallel_calls_sharing_index_zero_stay_separate() -> None:
-    """Ollama's legacy parser tags every parallel call ``index: 0`` (ollama#15497)."""
-    body = _sse_lines(
-        _tool_call_chunk(call_id="call_a", name="get_weather", arguments='{"city": "Paris"}'),
-        _tool_call_chunk(call_id="call_b", name="get_weather", arguments='{"city": "Berlin"}'),
-        _finish_chunk("tool_calls"),
+    r_ronly = await _stream(
+        _sse_lines(json.dumps({"choices": [{"delta": {"reasoning": "Thinking..."}}]}))
+    )
+    assert (
+        r_ronly.content == "" and r_ronly.reasoning == "Thinking..." and r_ronly.ttft_ms is not None
     )
 
-    result = await _stream(body)
+    r_rempty = await _stream(_sse_lines(json.dumps({"choices": [{"delta": {"reasoning": ""}}]})))
+    assert r_rempty.reasoning is None and r_rempty.ttft_ms is None
 
-    assert [(c.id, c.arguments) for c in result.tool_calls] == [
-        ("call_a", {"city": "Paris"}),
-        ("call_b", {"city": "Berlin"}),
+    r_usage = await _stream(
+        _sse_lines(
+            json.dumps({"choices": [{"delta": {"content": "ok"}}]}),
+            json.dumps({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}),
+        )
+    )
+    assert (r_usage.prompt_tokens, r_usage.completion_tokens) == (10, 5)
+
+    # Streamed tool call + reasoning history + Gemini indexless parallel calls + multi-index calls
+    r_tc = await _stream(
+        _sse_lines(
+            json.dumps({"choices": [{"delta": {"reasoning_content": "Look up Hangzhou."}}]}),
+            _tool_call_chunk(index=0, call_id="tc_1", name="get_weather", arguments='{"loc'),
+            _tool_call_chunk(index=0, arguments='ation": "NYC"}'),
+        )
+    )
+    rb_tc = _assistant_message(r_tc)
+    assert (
+        r_tc.tool_calls[0].id == "tc_1"
+        and r_tc.tool_calls[0].arguments_str == '{"location": "NYC"}'
+        and rb_tc["reasoning_content"] == "Look up Hangzhou."
+    )
+
+    r_multi = await _stream(
+        _sse_lines(
+            _tool_call_chunk(index=0, call_id="tc_a", name="func_a", arguments="{}"),
+            _tool_call_chunk(index=1, call_id="tc_b", name="func_b", arguments="{}"),
+        )
+    )
+    assert [(c.id, c.name) for c in r_multi.tool_calls] == [("tc_a", "func_a"), ("tc_b", "func_b")]
+
+    gem_chunks = [
+        json.dumps(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "id": "tc_a",
+                                    "extra_content": {"google": {"thought_signature": "sig-a"}},
+                                    "function": {"name": "func_a", "arguments": '{"x":'},
+                                },
+                                {
+                                    "id": "tc_b",
+                                    "function": {"name": "func_b", "arguments": '{"y":'},
+                                },
+                            ]
+                        }
+                    }
+                ]
+            }
+        ),
+        json.dumps(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {"id": "tc_a", "function": {"arguments": "1}"}},
+                                {"id": "tc_b", "function": {"arguments": "2}"}},
+                            ]
+                        }
+                    }
+                ]
+            }
+        ),
     ]
-
-
-@pytest.mark.asyncio
-async def test_stream_new_id_after_complete_args_splits_without_a_name() -> None:
-    body = _sse_lines(
-        _tool_call_chunk(call_id="call_a", name="get_weather", arguments='{"city": "Paris"}'),
-        _tool_call_chunk(call_id="call_b", arguments='{"city": "Berlin"}'),
-    )
-
-    result = await _stream(body)
-
-    assert [c.id for c in result.tool_calls] == ["call_a", "call_b"]
-    assert result.tool_calls[1].arguments == {"city": "Berlin"}
-
-
-@pytest.mark.asyncio
-async def test_stream_fragments_without_id_keep_merging() -> None:
-    body = _sse_lines(
-        _tool_call_chunk(call_id="call_a", name="get_weather", arguments='{"city": '),
-        _tool_call_chunk(arguments='"Paris"'),
-        _tool_call_chunk(arguments="}"),
-    )
-
-    result = await _stream(body)
-
-    assert len(result.tool_calls) == 1
-    assert result.tool_calls[0].arguments == {"city": "Paris"}
-
-
-@pytest.mark.asyncio
-async def test_stream_fresh_id_on_each_fragment_of_one_call_keeps_merging() -> None:
-    """Without a name and with the slot's arguments incomplete, a new id is a fragment."""
-    body = _sse_lines(
-        _tool_call_chunk(call_id="frag_1", name="get_weather", arguments='{"city": '),
-        _tool_call_chunk(call_id="frag_2", arguments='"Paris"}'),
-    )
-
-    result = await _stream(body)
-
-    assert len(result.tool_calls) == 1
-    assert result.tool_calls[0].arguments == {"city": "Paris"}
-
-
-@pytest.mark.asyncio
-async def test_stream_known_id_at_a_shared_index_routes_back_to_its_call() -> None:
-    body = _sse_lines(
-        _tool_call_chunk(call_id="a", name="get_weather", arguments='{"city": "Paris"'),
-        _tool_call_chunk(call_id="b", name="get_weather", arguments='{"city": "Berlin"}'),
-        _tool_call_chunk(call_id="a", arguments="}"),
-    )
-
-    result = await _stream(body)
-
-    assert [(c.id, c.arguments_str) for c in result.tool_calls] == [
-        ("a", '{"city": "Paris"}'),
-        ("b", '{"city": "Berlin"}'),
+    r_gem = await _stream(_sse_lines(*gem_chunks), model="gemini-3-flash")
+    assert [(tc.id, tc.name, tc.arguments) for tc in r_gem.tool_calls] == [
+        ("tc_a", "func_a", {"x": 1}),
+        ("tc_b", "func_b", {"y": 2}),
     ]
+    assert r_gem.tool_calls[0].extra_content == {"google": {"thought_signature": "sig-a"}}
 
+    # Stream options default vs caller override
+    req_bodies: list[dict] = []
 
-@pytest.mark.asyncio
-async def test_stream_id_less_continuations_follow_the_split_call() -> None:
-    """After a split, later deltas for that index belong to the newest call,
-    including when the server moves on to an explicit index the split took."""
-    body = _sse_lines(
-        _tool_call_chunk(call_id="a", name="get_weather"),
-        _tool_call_chunk(arguments='{"city": "Paris"}'),
-        _tool_call_chunk(call_id="b", name="get_weather"),
-        _tool_call_chunk(arguments='{"city": "Berlin"}'),
-        _tool_call_chunk(index=1, call_id="c", name="get_weather"),
-        _tool_call_chunk(index=1, arguments='{"city": "Rome"}'),
+    def h_sopt(req: httpx.Request) -> httpx.Response:
+        req_bodies.append(json.loads(req.content))
+        return httpx.Response(
+            200,
+            content=_sse_lines(
+                json.dumps({"choices": [{"delta": {"content": "ok"}}]}),
+                json.dumps({"choices": [], "usage": {"prompt_tokens": 2, "completion_tokens": 1}}),
+            ).encode(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    ad_sopt = _oa_adapter(h_sopt)
+    r_def = await ad_sopt.chat_completion(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        base_url="http://localhost:8000",
+        stream=True,
+    )
+    assert req_bodies[0]["stream_options"] == {"include_usage": True} and (
+        r_def.prompt_tokens,
+        r_def.completion_tokens,
+    ) == (2, 1)
+    explicit_opts = {"include_usage": False, "custom_option": "preserve"}
+    await ad_sopt.chat_completion(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        base_url="http://localhost:8000",
+        extra_params={"stream_options": explicit_opts},
+        stream=True,
+    )
+    assert req_bodies[1]["stream_options"] == explicit_opts and explicit_opts == {
+        "include_usage": False,
+        "custom_option": "preserve",
+    }
+    await ad_sopt.aclose()
+
+    # SGLang nulls, malformed JSON, empty choices, data: without space, SSE edge fields
+    for bad_sse, exp_c, exp_name in (
+        (
+            _sse_lines("not valid json", json.dumps({"choices": [{"delta": {"content": "ok"}}]})),
+            "ok",
+            None,
+        ),
+        (
+            _sse_lines(
+                json.dumps({"choices": []}),
+                json.dumps({"choices": [{"delta": {"content": "data"}}]}),
+            ),
+            "data",
+            None,
+        ),
+        (
+            _sse_lines(
+                json.dumps({"choices": None}),
+                json.dumps({"choices": [{"delta": None}]}),
+                json.dumps({"choices": [{"delta": {"content": None, "tool_calls": None}}]}),
+                json.dumps({"choices": [{"delta": {"content": "ok"}}]}),
+            ),
+            "ok",
+            None,
+        ),
+        ('data:{"choices":[{"delta":{"content":"ok"}}]}\n\ndata:[DONE]\n\n', "ok", None),
+        (
+            'event: ping\n\n: keep-alive\n\ndata: 5\n\ndata: "text"\n\n'
+            + _sse_lines(json.dumps({"choices": [{"delta": {"content": "ok"}}]})),
+            "ok",
+            None,
+        ),
+        (
+            _sse_lines(
+                json.dumps({"choices": [{"delta": {"tool_calls": None}}]}),
+                _tool_call_chunk(
+                    index=0, call_id="tc_1", name="get_weather", arguments='{"location": "Berlin"}'
+                ),
+            ),
+            "",
+            "get_weather",
+        ),
+        (
+            _sse_lines(
+                json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [{"index": 0, "id": "tc_1", "function": None}]
+                                }
+                            }
+                        ]
+                    }
+                ),
+                _tool_call_chunk(index=0, name="search", arguments='{"q": "test"}'),
+            ),
+            "",
+            "search",
+        ),
+    ):
+        rs = await _stream(bad_sse)
+        assert rs.content == exp_c
+        if exp_name:
+            assert rs.tool_calls[0].name == exp_name and rs.tool_calls[0].id == "tc_1"
+        else:
+            assert rs.tool_calls == []
+
+    # Truncated tool args repair on stream + _repair_streamed_tool_args unit checks + length stop doesn't repair
+    r_mb = await _stream(
+        _sse_lines(
+            _tool_call_chunk(
+                index=0, call_id="tc_1", name="get_weather", arguments='{"location": "NYC"'
+            )
+        )
+    )
+    assert r_mb.tool_calls[0].arguments == {"location": "NYC"}
+    r_uq = await _stream(
+        _sse_lines(
+            _tool_call_chunk(index=0, call_id="tc_1", name="search", arguments='{"query": "test')
+        )
+    )
+    assert r_uq.tool_calls[0].arguments == {"query": "test"}
+
+    from tool_eval_bench.adapters.openai_compat import _repair_streamed_tool_args
+
+    assert (
+        _repair_streamed_tool_args('{"a": 1}') == '{"a": 1}'
+        and _repair_streamed_tool_args("") == "{}"
+        and _repair_streamed_tool_args("  ") == "{}"
+    )
+    assert json.loads(_repair_streamed_tool_args('{"key": "value"')) == {"key": "value"}
+    assert json.loads(_repair_streamed_tool_args('{"outer": {"inner": 1')) == {
+        "outer": {"inner": 1}
+    }
+    assert json.loads(_repair_streamed_tool_args('{"items": [{"text": "a ] }", "n": 1')) == {
+        "items": [{"text": "a ] }", "n": 1}]
+    }
+
+    r_lstop = await _stream(
+        _sse_lines(
+            _tool_call_chunk(call_id="c1", name="get_weather", arguments='{"city": "San Fr'),
+            _finish_chunk("length"),
+        )
+    )
+    assert r_lstop.finish_reason == "length" and r_lstop.tool_calls[0].arguments == {}
+    r_tcstop = await _stream(
+        _sse_lines(
+            _tool_call_chunk(call_id="c1", name="get_weather", arguments='{"city": "Paris"'),
+            _finish_chunk("tool_calls"),
+        )
+    )
+    assert r_tcstop.tool_calls[0].arguments == {"city": "Paris"}
+
+    # Stream errors: 5xx raises, 422 graceful, grammar 400 infra, max_tokens retry, JSON 200 fallback, HTML redaction
+    ad_s500 = _oa_adapter(_mock_stream_transport("", status=500))
+    with pytest.raises(httpx.HTTPStatusError):
+        await ad_s500.chat_completion(
+            model="m",
+            messages=[{"role": "user", "content": "hi"}],
+            base_url="http://localhost:8000",
+            stream=True,
+        )
+    await ad_s500.aclose()
+
+    ad_s422 = _oa_adapter(_mock_stream_transport("", status=422))
+    rs422 = await ad_s422.chat_completion(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        base_url="http://localhost:8000",
+        stream=True,
+    )
+    assert "[server error 422]" in rs422.content and not rs422.transport_error_is_infrastructure
+    await ad_s422.aclose()
+
+    ad_sg = _oa_adapter(
+        _mock_stream_transport(
+            json.dumps(
+                {
+                    "error": {
+                        "code": 400,
+                        "message": "FAILED TO INITIALIZE SAMPLERS: failed to parse grammar",
+                    }
+                }
+            ),
+            status=400,
+        )
+    )
+    rsg = await ad_sg.chat_completion(
+        model="m",
+        messages=[{"role": "user", "content": "json"}],
+        base_url="http://localhost:8080",
+        stream=True,
+    )
+    assert rsg.transport_error_status == 400 and rsg.transport_error_is_infrastructure
+    await ad_sg.aclose()
+
+    sbodies: list[dict] = []
+
+    def h_smct(req: httpx.Request) -> httpx.Response:
+        b = json.loads(req.content)
+        sbodies.append(b)
+        if "max_tokens" in b:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Unsupported parameter: max_tokens; use max_completion_tokens instead"
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            content=_sse_lines(json.dumps({"choices": [{"delta": {"content": "ok"}}]})),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    ad_smct = _oa_adapter(h_smct)
+    assert (
+        await ad_smct.chat_completion(
+            model="m",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=55,
+            base_url="http://localhost:8000",
+            stream=True,
+        )
+    ).content == "ok"
+    assert sbodies[1]["max_completion_tokens"] == 55 and "max_tokens" not in sbodies[1]
+    await ad_smct.aclose()
+
+    ad_j200 = _oa_adapter(
+        lambda _r: httpx.Response(200, json={"choices": [{"message": {"content": "non-streamed"}}]})
+    )
+    rj200 = await ad_j200.chat_completion(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        base_url="http://localhost:8000",
+        stream=True,
+    )
+    assert rj200.content == "non-streamed" and rj200.ttft_ms is None
+    await ad_j200.aclose()
+
+    # llama.cpp SSE error: field & Ollama index=0 splitting / routing / ID merging
+    frag_chunk = _tool_call_chunk(call_id="c1", name="get_weather", arguments='{"city":')
+    r_err1 = await _stream(
+        f'data: {frag_chunk}\n\nerror: {{"code":500,"message":"Failed to decode the batch","type":"server_error"}}\n\n'
+    )
+    assert (
+        r_err1.transport_error_status == 500
+        and r_err1.transport_error_is_infrastructure
+        and r_err1.tool_calls == []
+    )
+    r_err2 = await _stream(
+        'error: {"code":400,"message":"request exceeds the context size","type":"exceed_context_size_error"}\n\n'
+    )
+    assert r_err2.transport_error_status == 500 and r_err2.transport_error_is_infrastructure
+    r_err3 = await _stream("error: backend crashed\n\n")
+    assert r_err3.transport_error_status == 500 and "backend crashed" in r_err3.content
+
+    assert [
+        (c.id, c.arguments)
+        for c in (
+            await _stream(
+                _sse_lines(
+                    _tool_call_chunk(
+                        call_id="call_a", name="get_weather", arguments='{"city": "Paris"}'
+                    ),
+                    _tool_call_chunk(
+                        call_id="call_b", name="get_weather", arguments='{"city": "Berlin"}'
+                    ),
+                    _finish_chunk("tool_calls"),
+                )
+            )
+        ).tool_calls
+    ] == [("call_a", {"city": "Paris"}), ("call_b", {"city": "Berlin"})]
+    r_sp = await _stream(
+        _sse_lines(
+            _tool_call_chunk(call_id="call_a", name="get_weather", arguments='{"city": "Paris"}'),
+            _tool_call_chunk(call_id="call_b", arguments='{"city": "Berlin"}'),
+        )
+    )
+    assert [c.id for c in r_sp.tool_calls] == ["call_a", "call_b"] and r_sp.tool_calls[
+        1
+    ].arguments == {"city": "Berlin"}
+    assert (
+        await _stream(
+            _sse_lines(
+                _tool_call_chunk(call_id="call_a", name="get_weather", arguments='{"city": '),
+                _tool_call_chunk(arguments='"Paris"'),
+                _tool_call_chunk(arguments="}"),
+            )
+        )
+    ).tool_calls[0].arguments == {"city": "Paris"}
+    assert (
+        await _stream(
+            _sse_lines(
+                _tool_call_chunk(call_id="frag_1", name="get_weather", arguments='{"city": '),
+                _tool_call_chunk(call_id="frag_2", arguments='"Paris"}'),
+            )
+        )
+    ).tool_calls[0].arguments == {"city": "Paris"}
+    assert [
+        (c.id, c.arguments_str)
+        for c in (
+            await _stream(
+                _sse_lines(
+                    _tool_call_chunk(call_id="a", name="get_weather", arguments='{"city": "Paris"'),
+                    _tool_call_chunk(
+                        call_id="b", name="get_weather", arguments='{"city": "Berlin"}'
+                    ),
+                    _tool_call_chunk(call_id="a", arguments="}"),
+                )
+            )
+        ).tool_calls
+    ] == [("a", '{"city": "Paris"}'), ("b", '{"city": "Berlin"}')]
+    assert [
+        (c.id, c.arguments)
+        for c in (
+            await _stream(
+                _sse_lines(
+                    _tool_call_chunk(call_id="a", name="get_weather"),
+                    _tool_call_chunk(arguments='{"city": "Paris"}'),
+                    _tool_call_chunk(call_id="b", name="get_weather"),
+                    _tool_call_chunk(arguments='{"city": "Berlin"}'),
+                    _tool_call_chunk(index=1, call_id="c", name="get_weather"),
+                    _tool_call_chunk(index=1, arguments='{"city": "Rome"}'),
+                )
+            )
+        ).tool_calls
+    ] == [("a", {"city": "Paris"}), ("b", {"city": "Berlin"}), ("c", {"city": "Rome"})]
+    assert (
+        len(
+            (
+                await _stream(
+                    _sse_lines(
+                        _tool_call_chunk(
+                            call_id="x1", name="get_weather", arguments='{"city": "Paris"}'
+                        ),
+                        json.dumps(
+                            {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "x2"}]}}]}
+                        ),
+                    )
+                )
+            ).tool_calls
+        )
+        == 1
     )
 
-    result = await _stream(body)
-
-    assert [(c.id, c.arguments) for c in result.tool_calls] == [
-        ("a", {"city": "Paris"}),
-        ("b", {"city": "Berlin"}),
-        ("c", {"city": "Rome"}),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_stream_id_only_delta_after_complete_args_opens_no_call() -> None:
-    body = _sse_lines(
-        _tool_call_chunk(call_id="x1", name="get_weather", arguments='{"city": "Paris"}'),
-        json.dumps({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "x2"}]}}]}),
-    )
-
-    result = await _stream(body)
-
-    assert len(result.tool_calls) == 1
-    assert result.tool_calls[0].arguments == {"city": "Paris"}
-
-
-@pytest.mark.asyncio
-async def test_malformed_json_warning_redacts_the_url(caplog) -> None:
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda r: httpx.Response(200, text="<html>proxy</html>"))
-    )
-
+    ad_html = _oa_adapter(lambda _r: httpx.Response(200, text="<html>proxy</html>"))
     with caplog.at_level("WARNING", logger="tool_eval_bench.adapters.openai_compat"):
-        result = await adapter.chat_completion(
+        r_html = await ad_html.chat_completion(
             model="m",
             messages=[{"role": "user", "content": "hi"}],
             base_url="http://user:S3CR3T@10.1.2.3:8000",
         )
-    await adapter.aclose()
-
-    assert result.content == "[malformed response]"
-    assert "Malformed JSON" in caplog.text
-    assert "S3CR3T" not in caplog.text
+    await ad_html.aclose()
+    assert (
+        r_html.content == "[malformed response]"
+        and "Malformed JSON" in caplog.text
+        and "S3CR3T" not in caplog.text
+    )
 
 
 class _ByteChunks(httpx.AsyncByteStream):
@@ -2216,7 +1276,10 @@ def test_repair_streamed_tool_args_edge_cases() -> None:
 async def test_sse_buffer_recovers_solo_dict_after_comma_bracket_or_colon() -> None:
     from tool_eval_bench.adapters.http_retry import SseDataBuffer
 
-    for broken_prefix in ('{"a": 1,', '{"a": [', '{"a":', '{"items": [1,'):
+    # A truncated frame followed by an unindented standalone object, with no
+    # blank line between events, yields the new frame instead of dropping it,
+    # including prefixes ending in ``:``, ``[`` or ``,``.
+    for broken_prefix in ('{"a": 1,', '{"a": [', '{"a":', '{"items": [1,', '{"a": "x"', "{broken"):
         buf = SseDataBuffer()
         assert buf.push_data(broken_prefix) is None
         recovered = buf.push_data('{"choices": [{"delta": {"content": "ok"}}]}')
@@ -2226,6 +1289,99 @@ async def test_sse_buffer_recovers_solo_dict_after_comma_bracket_or_colon() -> N
     buf_comma = SseDataBuffer()
     assert buf_comma.push_data('{"a": 1,') is None
     assert buf_comma.push_data('  {"ok": 1}') == {"ok": 1}
+
+
+def test_sse_buffer_assembles_multiline_json_without_dropping_enclosing_object() -> None:
+    from tool_eval_bench.utils.sse import SseDataBuffer
+
+    # Pretty-printed continuations are indented, which keeps them in the frame.
+    buf = SseDataBuffer()
+    frames = ["{", '  "a": 1,', '  "b":', '    {"c": 2}', "}"]
+    results = [buf.push_data(line) for line in frames]
+    assert results[:-1] == [None, None, None, None]
+    assert results[-1] == {"a": 1, "b": {"c": 2}}
+
+    buf_arr = SseDataBuffer()
+    arr_frames = ["{", '  "items": [1,', '    {"c": 2}', "  ]", "}"]
+    arr_results = [buf_arr.push_data(line) for line in arr_frames]
+    assert arr_results[:-1] == [None, None, None, None]
+    assert arr_results[-1] == {"items": [1, {"c": 2}]}
+
+
+@pytest.mark.asyncio
+async def test_stream_parallel_calls_sharing_call_id_at_distinct_indices() -> None:
+    """Distinct tool-call indices sharing one call_id must not merge into one slot."""
+    stream_body = _sse_lines(
+        _tool_call_chunk(index=0, call_id="call_1", name="get_weather", arguments='{"city": '),
+        _tool_call_chunk(index=1, call_id="call_1", name="calculator", arguments='{"expr": '),
+        _tool_call_chunk(index=0, call_id="call_1", arguments='"Paris"}'),
+        _tool_call_chunk(index=1, call_id="call_1", arguments='"1+1"}'),
+        _finish_chunk("tool_calls"),
+    )
+    streamed = await _stream(stream_body)
+    non_streamed = OpenAICompatibleAdapter._parse_response(  # noqa: SLF001
+        {
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "function": {
+                                    "name": "get_weather",
+                                    "arguments": '{"city": "Paris"}',
+                                },
+                            },
+                            {
+                                "id": "call_1",
+                                "function": {"name": "calculator", "arguments": '{"expr": "1+1"}'},
+                            },
+                        ],
+                    },
+                }
+            ]
+        },
+        1.0,
+    )
+
+    assert (
+        [(c.id, c.name, c.arguments) for c in streamed.tool_calls]
+        == [(c.id, c.name, c.arguments) for c in non_streamed.tool_calls]
+        == [
+            ("call_1", "get_weather", {"city": "Paris"}),
+            ("call_1", "calculator", {"expr": "1+1"}),
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw", "fallback", "reject_non_finite", "expected"),
+    [
+        ("", None, False, "{}"),
+        ('{"a": 1', None, False, '{"a": 1}'),
+        ('{"a": [1}', None, False, '{"a": [1}'),
+        ('{"a": [1}', "{}", False, "{}"),
+        ("[1, 2", None, False, "[1, 2"),
+        ("[1, 2", "{}", False, "{}"),
+        ('{"x": NaN}', "{}", True, "{}"),
+        ('{"x": NaN}', None, False, '{"x": NaN}'),
+        # Pathological nesting must hit the RecursionError guard, not crash the turn.
+        pytest.param('{"a": ' + "[" * 100_000, "{}", False, "{}", id="deep-truncated"),
+        pytest.param(
+            '{"a": ' + "[" * 100_000 + "]" * 100_000 + "}", "{}", False, "{}", id="deep-complete"
+        ),
+    ],
+)
+def test_repair_json_object_modes(
+    raw: str, fallback: str | None, reject_non_finite: bool, expected: str
+) -> None:
+    from tool_eval_bench.utils.json_repair import repair_json_object
+
+    assert (
+        repair_json_object(raw, fallback=fallback, reject_non_finite=reject_non_finite) == expected
+    )
 
 
 @pytest.mark.asyncio
@@ -2519,3 +1675,660 @@ async def test_openai_stream_tool_call_edge_cases_a44() -> None:
     assert res_abrupt.finish_reason is None
     assert res_abrupt.tool_calls[0].arguments_str == '{"city": "Par'
     assert res_abrupt.tool_calls[0].arguments == {}
+
+
+# ---------------------------------------------------------------------------
+# Malformed & non-JSON HTTP/SSE handling across adapters
+# ---------------------------------------------------------------------------
+
+_MALFORMED_STREAMS = [
+    (
+        OpenAICompatibleAdapter,
+        "http://x:8000",
+        b'data: {"choices": [{"delta": {"content": "hi"}}]}\n\ndata: [DONE]\n\n',
+        b"data: [DONE]\n\n",
+    ),
+    (
+        AnthropicAdapter,
+        "https://opencode.ai/zen/go/v1/messages",
+        b"event: content_block_delta\n"
+        b'data: {"type": "content_block_delta", "index": 0,'
+        b' "delta": {"type": "text_delta", "text": "hi"}}\n\n',
+        b'event: message_stop\ndata: {"type": "message_stop"}\n\n',
+    ),
+    (
+        GeminiAdapter,
+        "https://generativelanguage.googleapis.com/v1beta",
+        b'data: {"candidates": [{"content": {"parts": [{"text": "hi"}]}}]}\n\n',
+        b'data: {"candidates": []}\n\n',
+    ),
+]
+
+_MALFORMED_JSON_BODIES = [
+    (OpenAICompatibleAdapter, "http://x:8000", {"choices": [{"message": {"content": "hi"}}]}),
+    (
+        AnthropicAdapter,
+        "https://opencode.ai/zen/go/v1/messages",
+        {"content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn"},
+    ),
+    (
+        GeminiAdapter,
+        "https://generativelanguage.googleapis.com/v1beta",
+        {"candidates": [{"content": {"parts": [{"text": "hi"}]}}]},
+    ),
+]
+
+
+async def _raw_chat(
+    adapter_type: type[BackendAdapter],
+    base_url: str,
+    *,
+    content: bytes | None = None,
+    text: str | None = None,
+    json_body: object = None,
+    headers: dict[str, str] | None = None,
+    stream: bool = False,
+) -> ChatCompletionResult:
+    def respond(request: httpx.Request) -> httpx.Response:
+        if json_body is not None:
+            return httpx.Response(200, json=json_body, headers=headers)
+        if text is not None:
+            return httpx.Response(200, text=text, headers=headers)
+        return httpx.Response(200, content=content or b"", headers=headers)
+
+    adapter: Any = adapter_type()
+    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    result: ChatCompletionResult = await adapter.chat_completion(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        base_url=base_url,
+        api_key="k",
+        stream=stream,
+    )
+    await adapter.aclose()
+    return result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("adapter_type", "base_url", "body"), _MALFORMED_JSON_BODIES)
+async def test_non_json_and_non_object_bodies_are_flagged_malformed(
+    adapter_type: type[BackendAdapter], base_url: str, body: dict[str, Any]
+) -> None:
+    html = await _raw_chat(adapter_type, base_url, text="<html>proxy</html>", stream=False)
+    assert html.content == "[malformed response]" and html.malformed is True
+    assert html.transport_error_status is None
+
+    for ctype in ("application/json", "text/event-stream"):
+        for stream in (True, False):
+            non_obj = await _raw_chat(
+                adapter_type,
+                base_url,
+                content=b'"hi"',
+                headers={"content-type": ctype},
+                stream=stream,
+            )
+            assert non_obj.content == "[malformed response]" and non_obj.malformed is True
+
+    for indent in (None, 2):
+        whole_json = await _raw_chat(
+            adapter_type,
+            base_url,
+            content=json.dumps(body, indent=indent).encode(),
+            headers={"content-type": "text/event-stream"},
+            stream=True,
+        )
+        assert whole_json.content == "hi" and whole_json.malformed is False
+
+    oversized = await _raw_chat(
+        adapter_type,
+        base_url,
+        content=json.dumps({**body, "padding": "x" * MAX_PRE_EVENT_CHARS}, indent=2).encode(),
+        headers={"content-type": "text/event-stream"},
+        stream=True,
+    )
+    assert oversized.content == "[malformed response]" and oversized.malformed is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("adapter_type", "base_url", "sse", "empty"), _MALFORMED_STREAMS)
+async def test_streamed_sse_malformed_and_valid_edge_cases(
+    adapter_type: type[BackendAdapter], base_url: str, sse: bytes, empty: bytes
+) -> None:
+    for ctype in ("text/html", "text/event-stream"):
+        bad = await _raw_chat(
+            adapter_type,
+            base_url,
+            content=b"<html>\n<body>proxy</body>\n</html>",
+            headers={"content-type": ctype},
+            stream=True,
+        )
+        assert bad.content == "[malformed response]" and bad.malformed is True
+
+    for hdrs in (None, {"content-type": "text/plain"}):
+        ok_plain = await _raw_chat(adapter_type, base_url, content=sse, headers=hdrs, stream=True)
+        assert ok_plain.content == "hi" and ok_plain.malformed is False
+
+    ok_empty = await _raw_chat(
+        adapter_type,
+        base_url,
+        content=empty,
+        headers={"content-type": "text/event-stream"},
+        stream=True,
+    )
+    assert ok_empty.content == "" and ok_empty.malformed is False
+
+    for empty_body in (b"", b"\n\n", b": keep-alive\n\n: keep-alive\n\n"):
+        flagged = await _raw_chat(
+            adapter_type,
+            base_url,
+            content=empty_body,
+            headers={"content-type": "text/event-stream"},
+            stream=True,
+        )
+        assert flagged.content == "[malformed response]" and flagged.malformed is True
+
+    for junk_chars in (20, MAX_PRE_EVENT_CHARS + 1):
+        junk = b"x" * junk_chars + b"\n"
+        res_junk = await _raw_chat(
+            adapter_type,
+            base_url,
+            content=junk + sse,
+            headers={"content-type": "text/event-stream"},
+            stream=True,
+        )
+        assert res_junk.content == "hi" and res_junk.malformed is False
+
+
+def test_pre_event_lines_stop_at_the_limit() -> None:
+    lines = PreEventLines(limit=10)
+    lines.add("123456789")
+    assert not lines.overflowed and lines.json() == 123456789
+    lines.add("")
+    assert lines.overflowed and lines.json() is None
+
+
+@pytest.mark.asyncio
+async def test_gemini_json_array_chunks_merge_and_report_errors() -> None:
+    chunks = [
+        {"candidates": [{"content": {"parts": [{"text": "h"}]}}]},
+        {
+            "candidates": [
+                {
+                    "content": {"parts": [{"functionCall": {"name": "f", "args": {"x": 1}}}]},
+                    "finishReason": "STOP",
+                }
+            ],
+            "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 2},
+        },
+        {"candidates": [{"content": {"parts": [{"text": "i"}]}}]},
+    ]
+    for ctype in ("application/json", "text/event-stream"):
+        for stream in (True, False):
+            res = await _raw_chat(
+                GeminiAdapter,
+                "https://generativelanguage.googleapis.com/v1beta",
+                content=json.dumps(chunks).encode(),
+                headers={"content-type": ctype},
+                stream=stream,
+            )
+            assert res.malformed is False and res.content == "hi"
+            assert [(c.name, json.loads(c.arguments_str)) for c in res.tool_calls] == [
+                ("f", {"x": 1})
+            ]
+            assert (res.prompt_tokens, res.completion_tokens) == (3, 2)
+            assert res.finish_reason == "stop"
+
+    err_res = await _raw_chat(
+        GeminiAdapter,
+        "https://generativelanguage.googleapis.com/v1beta",
+        json_body=[chunks[0], {"error": {"code": 503, "message": "overloaded"}}],
+        stream=True,
+    )
+    assert err_res.transport_error_status == 503
+    assert err_res.content == "[server error 503] overloaded"
+
+
+# ---------------------------------------------------------------------------
+# Retry / backoff behaviour on transient HTTP failures & timeouts
+# ---------------------------------------------------------------------------
+
+
+def test_retry_after_and_backoff_bounds() -> None:
+    from tool_eval_bench.adapters.openai_compat import _backoff_delay, _retry_after_seconds
+
+    valid = httpx.Response(429, headers={"Retry-After": "1.5"})
+    assert _retry_after_seconds(valid) == 1.5 and _backoff_delay(0, valid) == 1.5
+    for bad in ("-1", "9999", "abc"):
+        r = httpx.Response(429, headers={"Retry-After": bad})
+        assert _retry_after_seconds(r) is None and 0.0 <= _backoff_delay(0, r) <= 0.5
+    assert 0.0 <= _backoff_delay(0) <= 0.5
+    assert 0.0 <= _backoff_delay(1) <= 1.0
+    assert 0.0 <= _backoff_delay(20) <= 8.0
+
+
+@pytest.mark.asyncio
+async def test_transient_retry_rate_limit_client_error_and_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from conftest import disable_rate_limit_pacing
+
+    monkeypatch.setattr("tool_eval_bench.adapters.http_retry._backoff_delay", lambda *a, **k: 0.0)
+    monkeypatch.setattr(
+        "tool_eval_bench.adapters.http_retry._rate_limit_delay", lambda *a, **k: 0.0
+    )
+
+    attempts_503 = {"n": 0}
+
+    def retry_then_ok(_req: httpx.Request) -> httpx.Response:
+        attempts_503["n"] += 1
+        if attempts_503["n"] < 3:
+            return httpx.Response(503, text="overloaded")
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "hi", "role": "assistant"}}]}
+        )
+
+    a1 = OpenAICompatibleAdapter()
+    a1._client = httpx.AsyncClient(transport=httpx.MockTransport(retry_then_ok))
+    assert (
+        await a1.chat_completion(model="m", messages=[], base_url="http://x", tools=None)
+    ).content == "hi"
+    assert attempts_503["n"] == 3
+    await a1.aclose()
+
+    attempts_fail = {"n": 0}
+
+    def always_503(_req: httpx.Request) -> httpx.Response:
+        attempts_fail["n"] += 1
+        return httpx.Response(503, text="overloaded")
+
+    a2 = OpenAICompatibleAdapter()
+    a2._client = httpx.AsyncClient(transport=httpx.MockTransport(always_503))
+    with pytest.raises(httpx.HTTPStatusError):
+        await a2.chat_completion(model="m", messages=[], base_url="http://x", tools=None)
+    assert attempts_fail["n"] == 3
+    await a2.aclose()
+
+    a3 = OpenAICompatibleAdapter()
+    a3._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(429, text="slow down"))
+    )
+    disable_rate_limit_pacing(a3)
+    with pytest.raises(httpx.HTTPStatusError):
+        await a3.chat_completion(model="m", messages=[], base_url="http://x", tools=None)
+    await a3.aclose()
+
+    a4 = OpenAICompatibleAdapter()
+    a4._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(422, text="bad"))
+    )
+    assert (
+        "[server error 422]"
+        in (
+            await a4.chat_completion(model="m", messages=[], base_url="http://x", tools=None)
+        ).content
+    )
+    await a4.aclose()
+
+    attempts_to = {"n": 0}
+
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        attempts_to["n"] += 1
+        raise httpx.ReadTimeout("too slow", request=request)
+
+    a5 = OpenAICompatibleAdapter()
+    a5._client = httpx.AsyncClient(transport=httpx.MockTransport(timeout_handler))
+    with pytest.raises(httpx.ReadTimeout):
+        await a5.chat_completion(model="m", messages=[], base_url="http://x", tools=None)
+    assert attempts_to["n"] == 1
+    await a5.aclose()
+
+
+# ---------------------------------------------------------------------------
+# User request headers, per-conversation session IDs, & --provider env resolution
+# ---------------------------------------------------------------------------
+
+
+def test_header_parsing_merging_and_factory_options() -> None:
+    from tool_eval_bench.adapters.factory import build_adapter
+    from tool_eval_bench.adapters.requests import minimal_request
+    from tool_eval_bench.cli.helpers import adapter_options
+    from tool_eval_bench.cli.model_probe import _models_request
+    from tool_eval_bench.utils.headers import (
+        USER_AGENT,
+        attach_session_id,
+        merge_headers,
+        parse_header_env,
+        parse_header_pair,
+        parse_header_pairs,
+    )
+
+    for raw, exp in (
+        ("User-Agent=my-agent/1.0", ("User-Agent", "my-agent/1.0")),
+        ("X-Trace: abc=def", ("X-Trace", "abc=def")),
+        ("  X-Pad =  padded  ", ("X-Pad", "padded")),
+        ("X-Empty=", ("X-Empty", "")),
+    ):
+        assert parse_header_pair(raw) == exp
+    for bad in ("no-separator", "=value", "Bad Name=1", ": x"):
+        with pytest.raises(ValueError):
+            parse_header_pair(bad)
+
+    assert (
+        parse_header_pairs(["A=1", "B=2", "A=3"]) == {"A": "3", "B": "2"}
+        and parse_header_pairs(None) == {}
+    )
+    assert parse_header_pairs(["User-Agent=a", "X=1", "user-agent=b"]) == {
+        "X": "1",
+        "user-agent": "b",
+    }
+    assert parse_header_env("A=1; B: two ;") == {"A": "1", "B": "two"}
+    assert parse_header_env(None) == parse_header_env("   ") == {}
+    assert merge_headers(
+        {"User-Agent": "default", "Authorization": "Bearer k", "X-Keep": "1"},
+        None,
+        {"user-agent": "mine", "AUTHORIZATION": "Bearer other"},
+    ) == {"X-Keep": "1", "user-agent": "mine", "AUTHORIZATION": "Bearer other"}
+    assert attach_session_id({"X-S": "stale"}, "x-s", "conv") == {"x-s": "conv"}
+    assert attach_session_id({"A": "1"}, None) == {"A": "1"}
+    assert attach_session_id({"A": "1"}, "x-s", "conv") == {"A": "1", "x-s": "conv"}
+    minted = attach_session_id({}, "x-s")["x-s"]
+    assert len(minted) == 32 and attach_session_id({}, "x-s")["x-s"] != minted
+
+    ad = build_adapter("http://x/v1", default_headers={"A": "1"}, session_header="x-s")
+    assert isinstance(ad, OpenAICompatibleAdapter)
+    assert ad._request_headers({}, "conv") == {"User-Agent": USER_AGENT, "A": "1", "x-s": "conv"}  # noqa: SLF001
+
+    class _Args:
+        format = "anthropic"
+        _request_headers = {"A": "1"}
+        _session_header = "x-s"
+
+    assert adapter_options(_Args()) == {
+        "wire_format": "anthropic",
+        "default_headers": {"A": "1"},
+        "session_header": "x-s",
+    }
+    assert adapter_options(object()) == {
+        "wire_format": None,
+        "default_headers": None,
+        "session_header": None,
+    }
+
+    _, _, h1 = minimal_request(
+        "http://x", "m", "k", headers={"Authorization": "Bearer other", "X-A": "1"}
+    )
+    assert (h1["Authorization"], h1["X-A"], h1["User-Agent"]) == ("Bearer other", "1", USER_AGENT)
+    _, _, h2 = minimal_request(
+        "http://x", "m", "k", headers={"authorization": "Bearer other", "user-agent": "me"}
+    )
+    assert sorted(k for k in h2 if k.lower() in ("authorization", "user-agent")) == [
+        "authorization",
+        "user-agent",
+    ]
+    assert (h2["authorization"], h2["user-agent"]) == ("Bearer other", "me")
+    _, mh = _models_request("http://x", "k", "openai", {"authorization": "Bearer o"})
+    assert {k: v for k, v in mh.items() if k.lower() == "authorization"} == {
+        "authorization": "Bearer o"
+    }
+
+
+@pytest.mark.asyncio
+async def test_adapters_send_user_headers_case_insensitive_overrides_and_session_ids() -> None:
+    from scenario_replay import ScriptedAdapter
+
+    from tool_eval_bench.evals.scenarios import SCENARIOS
+    from tool_eval_bench.runner.orchestrator import run_scenario
+    from tool_eval_bench.utils.headers import USER_AGENT
+
+    oai_ok = {"choices": [{"message": {"content": "ok"}}]}
+    gem_ok = {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}
+    ant_ok = {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn"}
+
+    async def cap(ad: BackendAdapter, resp: dict[str, Any], **kw: Any) -> httpx.Request:
+        seen: list[httpx.Request] = []
+        ad._client = httpx.AsyncClient(  # type: ignore[attr-defined]  # noqa: SLF001
+            transport=httpx.MockTransport(
+                lambda req: (seen.append(req), httpx.Response(200, json=resp))[1]
+            )
+        )
+        await ad.chat_completion(
+            model="m", messages=[{"role": "user", "content": "hi"}], api_key="k", **kw
+        )
+        await ad.aclose()
+        return seen[0]
+
+    for cls, resp, url in (
+        (OpenAICompatibleAdapter, oai_ok, "http://x/v1"),
+        (GeminiAdapter, gem_ok, "https://generativelanguage.googleapis.com"),
+        (AnthropicAdapter, ant_ok, "https://opencode.ai/zen/go/v1/messages"),
+    ):
+        r = await cap(
+            cls(
+                default_headers={"X-Extra": "1", "User-Agent": "mine/2"},
+                session_header="x-opencode-session",
+            ),
+            resp,
+            base_url=url,
+            conversation_id="conv-1",
+        )
+        assert (r.headers["x-extra"], r.headers["x-opencode-session"], r.headers["user-agent"]) == (
+            "1",
+            "conv-1",
+            "mine/2",
+        )
+
+    assert (await cap(OpenAICompatibleAdapter(), oai_ok, base_url="http://x/v1")).headers[
+        "user-agent"
+    ] == USER_AGENT
+    assert (
+        "x-opencode-session"
+        not in (
+            await cap(
+                OpenAICompatibleAdapter(), oai_ok, base_url="http://x/v1", conversation_id="c"
+            )
+        ).headers
+    )
+
+    s_ad = OpenAICompatibleAdapter(session_header="x-s")
+    s1 = (await cap(s_ad, oai_ok, base_url="http://x/v1")).headers["x-s"]
+    s2 = (await cap(s_ad, oai_ok, base_url="http://x/v1")).headers["x-s"]
+    assert s1 != s2
+
+    for cls, resp, url in (
+        (OpenAICompatibleAdapter, oai_ok, "http://x/v1"),
+        (AnthropicAdapter, ant_ok, "https://api.anthropic.com"),
+    ):
+        for hdr in ("user-agent", "authorization"):
+            r_ovr = await cap(cls(default_headers={hdr: "from-user"}), resp, base_url=url)
+            assert r_ovr.headers.get_list(hdr) == ["from-user"]
+
+    r_ant = await cap(
+        AnthropicAdapter(default_headers={"anthropic-version": "2099-01-01"}),
+        ant_ok,
+        base_url="https://api.anthropic.com",
+    )
+    assert r_ant.headers["anthropic-version"] == "2099-01-01"
+
+    r_body = await cap(
+        OpenAICompatibleAdapter(default_headers={"X-A": "1"}, session_header="x-s"),
+        oai_ok,
+        base_url="http://x/v1",
+        conversation_id="c",
+    )
+    body = json.loads(r_body.content)
+    assert "X-A" not in body and "x-s" not in body
+
+    tc01 = next(s for s in SCENARIOS if s.id == "TC-01")
+    seen_cids: list[str | None] = []
+    for run_idx in range(2):
+        scripted = ScriptedAdapter(
+            [ChatCompletionResult(content="", tool_calls=[], raw_response={})],
+            fallback=ChatCompletionResult(content="done", raw_response={}),
+        )
+        await run_scenario(
+            scripted,
+            model="m",
+            base_url="http://x",
+            api_key=None,
+            scenario=tc01,
+            max_turns=3 if run_idx == 0 else 1,
+        )
+        cids = [req.get("conversation_id") for req in scripted.requests]
+        assert (
+            cids and all(isinstance(c, str) and len(c) == 32 for c in cids) and len(set(cids)) == 1
+        )
+        seen_cids.append(cids[0])
+    assert seen_cids[0] != seen_cids[1]
+
+
+def test_provider_env_resolution_and_cli_probe_header_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    from tool_eval_bench.cli import dispatch, helpers, model_probe
+    from tool_eval_bench.cli.provider_env import provider_env_prefix, resolve_provider
+
+    assert resolve_provider(None, {"TOOL_EVAL_GEMINI_BASE_URL": "x"}) is None
+    assert resolve_provider("", {"TOOL_EVAL_GEMINI_BASE_URL": "x"}) is None
+
+    gem = resolve_provider(
+        "Gemini",
+        {
+            "TOOL_EVAL_GEMINI_BASE_URL": "https://generativelanguage.googleapis.com ",
+            "TOOL_EVAL_GEMINI_API_KEY": "k",
+            "TOOL_EVAL_GEMINI_MODEL": "gemini-2.5-pro",
+            "TOOL_EVAL_BASE_URL": "http://localhost:8000",
+            "TOOL_EVAL_API_KEY": "other",
+        },
+    )
+    assert gem is not None and (gem.base_url, gem.api_key, gem.model, gem.backend_label) == (
+        "https://generativelanguage.googleapis.com",
+        "k",
+        "gemini-2.5-pro",
+        "gemini",
+    )
+
+    cust = resolve_provider("vllm-a", {"TOOL_EVAL_VLLM_A_BASE_URL": "http://a:8000"})
+    assert cust is not None and (cust.base_url, cust.api_key, cust.model, cust.backend_label) == (
+        "http://a:8000",
+        None,
+        None,
+        None,
+    )
+
+    oai = resolve_provider(
+        "openai",
+        {
+            "TOOL_EVAL_OPENAI_BASE_URL": "https://api.openai.com",
+            "TOOL_EVAL_OPENAI_API_KEY": "   ",
+            "TOOL_EVAL_OPENAI_MODEL": "",
+        },
+    )
+    assert oai is not None and oai.api_key is None and oai.model is None
+    with pytest.raises(ValueError, match="TOOL_EVAL_ANTHROPIC_BASE_URL is not set"):
+        resolve_provider("anthropic", {"TOOL_EVAL_ANTHROPIC_API_KEY": "k"})
+
+    for name, prefix in (
+        ("gemini", "TOOL_EVAL_GEMINI_"),
+        ("llama.cpp", "TOOL_EVAL_LLAMA_CPP_"),
+        ("vllm-b2", "TOOL_EVAL_VLLM_B2_"),
+    ):
+        assert provider_env_prefix(name) == prefix
+    for bad in ("1abc", "a b", "", "x/y", "-lead"):
+        with pytest.raises(ValueError, match="Invalid provider name"):
+            provider_env_prefix(bad)
+
+    zen = resolve_provider(
+        "zen",
+        {
+            "TOOL_EVAL_ZEN_BASE_URL": "https://opencode.ai/zen/go/v1/messages",
+            "TOOL_EVAL_ZEN_HEADERS": "User-Agent=my-agent/1.0; X-Trace: abc",
+            "TOOL_EVAL_ZEN_SESSION_HEADER": "x-opencode-session",
+        },
+    )
+    assert (
+        zen is not None
+        and zen.headers == {"User-Agent": "my-agent/1.0", "X-Trace": "abc"}
+        and zen.session_header == "x-opencode-session"
+    )
+
+    def probe_cli(*argv: str) -> dict[str, object]:
+        seen: dict[str, object] = {}
+        monkeypatch.setattr(helpers, "load_dotenv_file", lambda: None)
+        monkeypatch.setattr(
+            model_probe,
+            "_probe_server",
+            lambda c, base_url, api_key, display_url=None, headless=False, wire_format="openai", headers=None: (
+                seen.update({"base_url": base_url, "api_key": api_key, "headers": headers})
+            ),
+        )
+        monkeypatch.setattr(sys, "argv", ["tool-eval-bench", "--probe", *argv])
+        dispatch.main()
+        return seen
+
+    with monkeypatch.context() as mp:
+        mp.setenv("TOOL_EVAL_BASE_URL", "http://generic:8000")
+        mp.setenv("TOOL_EVAL_API_KEY", "generic-key")
+        mp.setenv("TOOL_EVAL_OPENAI_BASE_URL", "https://api.openai.com")
+        mp.setenv("TOOL_EVAL_OPENAI_API_KEY", "openai-key")
+        s1 = probe_cli("--provider", "openai")
+        assert (s1["base_url"], s1["api_key"]) == ("https://api.openai.com", "openai-key")
+
+    with monkeypatch.context() as mp:
+        mp.setenv("TOOL_EVAL_PROVIDER", "anthropic")
+        mp.setenv("TOOL_EVAL_ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1")
+        mp.setenv("TOOL_EVAL_ANTHROPIC_API_KEY", "anthropic-key")
+        s2 = probe_cli("--api-key", "flag-key")
+        assert (s2["base_url"], s2["api_key"]) == ("https://api.anthropic.com/v1", "flag-key")
+
+    with monkeypatch.context() as mp:
+        mp.setenv("TOOL_EVAL_API_KEY", "generic-key")
+        mp.setenv("TOOL_EVAL_LOCAL_BASE_URL", "http://gpu-box:8080")
+        s3 = probe_cli("--provider", "local")
+        assert (s3["base_url"], s3["api_key"]) == ("http://gpu-box:8080", None)
+
+    monkeypatch.delenv("TOOL_EVAL_NOPE_BASE_URL", raising=False)
+    monkeypatch.setattr(helpers, "load_dotenv_file", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["tool-eval-bench", "--probe", "--provider", "nope"])
+    with pytest.raises(SystemExit) as e_nope:
+        dispatch.main()
+    assert e_nope.value.code == 2
+
+    with monkeypatch.context() as mp:
+        mp.setenv("TOOL_EVAL_ZEN_BASE_URL", "https://opencode.ai/zen/go/v1/messages")
+        mp.setenv("TOOL_EVAL_ZEN_HEADERS", "User-Agent=env-agent;X-Env=1")
+        mp.setenv("TOOL_EVAL_ZEN_SESSION_HEADER", "x-opencode-session")
+        s4 = probe_cli("--provider", "zen", "--header", "User-Agent=flag-agent")
+        hdrs4 = s4["headers"]
+        assert (
+            isinstance(hdrs4, dict)
+            and hdrs4["User-Agent"] == "flag-agent"
+            and hdrs4["X-Env"] == "1"
+            and len(hdrs4["x-opencode-session"]) == 32
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setenv("TOOL_EVAL_ZEN_BASE_URL", "https://opencode.ai/zen/go/v1/messages")
+        mp.setenv("TOOL_EVAL_ZEN_HEADERS", "User-Agent=env-agent")
+        mp.delenv("TOOL_EVAL_ZEN_SESSION_HEADER", raising=False)
+        assert probe_cli("--provider", "zen", "--header", "user-agent=flag-agent")["headers"] == {
+            "user-agent": "flag-agent"
+        }
+
+    with monkeypatch.context() as mp:
+        mp.setenv("TOOL_EVAL_BASE_URL", "http://gpu-box:8080")
+        mp.setenv("TOOL_EVAL_HEADERS", "X-Generic=yes")
+        mp.delenv("TOOL_EVAL_SESSION_HEADER", raising=False)
+        s5 = probe_cli("--session-header", "x-session")
+        assert (
+            isinstance(s5["headers"], dict)
+            and s5["headers"]["X-Generic"] == "yes"
+            and "x-session" in s5["headers"]
+        )
+
+    monkeypatch.setenv("TOOL_EVAL_BASE_URL", "http://gpu-box:8080")
+    monkeypatch.setattr(sys, "argv", ["tool-eval-bench", "--probe", "--header", "no-separator"])
+    with pytest.raises(SystemExit) as e_hdr:
+        dispatch.main()
+    assert e_hdr.value.code == 2

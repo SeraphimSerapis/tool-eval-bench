@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -12,10 +16,6 @@ import pytest
 from rich.console import Console
 
 from tool_eval_bench.domain.scenarios import Category
-
-# ---------------------------------------------------------------------------
-# _resolve_scenarios
-# ---------------------------------------------------------------------------
 
 
 def _resolve_args(**kwargs) -> argparse.Namespace:
@@ -30,577 +30,358 @@ def _resolve_args(**kwargs) -> argparse.Namespace:
     return argparse.Namespace(**defaults)
 
 
-class TestResolveScenarios:
-    def test_default_returns_all_scenarios(self) -> None:
-        from tool_eval_bench.cli.bench import _resolve_scenarios
-        from tool_eval_bench.evals.scenarios import ALL_SCENARIOS
+def test_resolve_scenarios_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tool_eval_bench.cli import dispatch, helpers, model_probe, server
+    from tool_eval_bench.cli.bench import _make_parser, _resolve_scenarios
+    from tool_eval_bench.cli.commands import resolve_all_scenarios_for_ids
+    from tool_eval_bench.cli.parser import parse_cli_args
+    from tool_eval_bench.evals.scenarios import ALL_SCENARIOS, HARDMODE_SCENARIOS, SCENARIOS
 
-        result = _resolve_scenarios(_resolve_args())
-        assert len(result) == len(ALL_SCENARIOS)
-        assert all(s.category != Category.P for s in result)
+    base = _resolve_scenarios(_resolve_args())
+    assert len(base) == len(ALL_SCENARIOS) and all(s.category != Category.P for s in base)
+    assert len(_resolve_scenarios(_resolve_args(short=True))) == len(SCENARIOS)
 
-    def test_short_returns_core_scenarios(self) -> None:
-        from tool_eval_bench.cli.bench import _resolve_scenarios
-        from tool_eval_bench.evals.scenarios import SCENARIOS
-
-        result = _resolve_scenarios(_resolve_args(short=True))
-        assert len(result) == len(SCENARIOS)
-
-    def test_hardmode_adds_hardmode_to_all(self) -> None:
-        from tool_eval_bench.cli.bench import _resolve_scenarios
-        from tool_eval_bench.evals.scenarios import ALL_SCENARIOS, HARDMODE_SCENARIOS
-
-        result = _resolve_scenarios(_resolve_args(hardmode=True))
-        assert len(result) == len(ALL_SCENARIOS) + len(HARDMODE_SCENARIOS)
-        assert any(s.category == Category.P for s in result)
-
-    def test_hardmode_adds_hardmode_to_short(self) -> None:
-        from tool_eval_bench.cli.bench import _resolve_scenarios
-        from tool_eval_bench.evals.scenarios import HARDMODE_SCENARIOS, SCENARIOS
-
-        result = _resolve_scenarios(_resolve_args(short=True, hardmode=True))
-        assert len(result) == len(SCENARIOS) + len(HARDMODE_SCENARIOS)
-
-    def test_categories_filter(self) -> None:
-        from tool_eval_bench.cli.bench import _resolve_scenarios
-
-        result = _resolve_scenarios(_resolve_args(categories=["A", "K"]))
-        assert all(s.category in {Category.A, Category.K} for s in result)
-        assert len(result) > 0
-
-    def test_categories_lowercase(self) -> None:
-        from tool_eval_bench.cli.bench import _resolve_scenarios
-
-        result = _resolve_scenarios(_resolve_args(categories=["a"]))
-        assert all(s.category == Category.A for s in result)
-
-    def test_scenarios_override_all(self) -> None:
-        from tool_eval_bench.cli.bench import _resolve_scenarios
-
-        result = _resolve_scenarios(_resolve_args(scenarios=["TC-01", "TC-02"], categories=["K"]))
-        assert [s.id for s in result] == ["TC-01", "TC-02"]
-
-    def test_explicit_hardmode_ids_opt_in_without_hardmode_flag(self) -> None:
-        from tool_eval_bench.cli.bench import _resolve_scenarios
-
-        result = _resolve_scenarios(_resolve_args(scenarios=["TC-85", "TC-88"]))
-
-        assert [s.id for s in result] == ["TC-85", "TC-88"]
-        assert all(s.category == Category.P for s in result)
-
-    def test_explicit_ids_override_short_pool(self) -> None:
-        from tool_eval_bench.cli.bench import _resolve_scenarios
-
-        result = _resolve_scenarios(_resolve_args(short=True, scenarios=["TC-70"]))
-
-        assert [s.id for s in result] == ["TC-70"]
-
-    def test_unknown_explicit_id_fails_at_resolution(self) -> None:
-        from tool_eval_bench.cli.bench import _resolve_scenarios
-
-        with pytest.raises(ValueError, match=r"Unknown scenarios: NOPE-99"):
-            _resolve_scenarios(_resolve_args(scenarios=["TC-01", "NOPE-99"]))
-
-    def test_hardmode_only_stays_restrictive_for_explicit_ids(self) -> None:
-        from tool_eval_bench.cli.bench import _resolve_scenarios
-
-        with pytest.raises(ValueError, match=r"Unknown scenarios: TC-01"):
-            _resolve_scenarios(_resolve_args(hardmode_only=True, scenarios=["TC-01"]))
-
-    def test_hardmode_only_with_categories_filters_within_hardmode(self) -> None:
-        from tool_eval_bench.cli.bench import _resolve_scenarios
-
-        result = _resolve_scenarios(_resolve_args(hardmode_only=True, categories=["P"]))
-        assert all(s.category == Category.P for s in result)
-        assert len(result) > 0
-
-    def test_hardmode_only_with_non_matching_category_returns_empty(self) -> None:
-        from tool_eval_bench.cli.bench import _resolve_scenarios
-
-        result = _resolve_scenarios(_resolve_args(hardmode_only=True, categories=["A"]))
-        assert len(result) == 0
-
-
-# ---------------------------------------------------------------------------
-# _resolve_all_scenarios_for_ids
-# ---------------------------------------------------------------------------
-
-
-class TestResolveAllScenariosForIds:
-    def test_resolves_known_ids(self) -> None:
-        from tool_eval_bench.cli.bench import _resolve_all_scenarios_for_ids
-
-        result = _resolve_all_scenarios_for_ids(["TC-01", "TC-02"])
-        assert [s.id for s in result] == ["TC-01", "TC-02"]
-
-    def test_ignores_unknown_ids(self) -> None:
-        from tool_eval_bench.cli.bench import _resolve_all_scenarios_for_ids
-
-        result = _resolve_all_scenarios_for_ids(["TC-01", "UNKNOWN-99"])
-        assert [s.id for s in result] == ["TC-01"]
-
-    def test_resolves_hardmode_ids(self) -> None:
-        from tool_eval_bench.cli.bench import _resolve_all_scenarios_for_ids
-
-        result = _resolve_all_scenarios_for_ids(["TC-70", "TC-84"])
-        assert [s.id for s in result] == ["TC-70", "TC-84"]
-        assert all(s.category == Category.P for s in result)
-
-    def test_empty_list_returns_empty(self) -> None:
-        from tool_eval_bench.cli.bench import _resolve_all_scenarios_for_ids
-
-        result = _resolve_all_scenarios_for_ids([])
-        assert result == []
-
-
-class TestScenarioSelectorDispatch:
-    @pytest.mark.parametrize(
-        "argv",
-        [
-            ["--scenarios", "TC-85"],
-            ["run", "--scenarios", "TC-85"],
-        ],
+    hm_all = _resolve_scenarios(_resolve_args(hardmode=True))
+    assert len(hm_all) == len(ALL_SCENARIOS) + len(HARDMODE_SCENARIOS) and any(
+        s.category == Category.P for s in hm_all
     )
-    def test_legacy_and_subcommand_parsers_preserve_hardmode_id(self, argv: list[str]) -> None:
-        from tool_eval_bench.cli.bench import _make_parser
-        from tool_eval_bench.cli.parser import parse_cli_args
+    assert len(_resolve_scenarios(_resolve_args(short=True, hardmode=True))) == len(
+        SCENARIOS
+    ) + len(HARDMODE_SCENARIOS)
 
-        _, args = parse_cli_args(_make_parser, argv)
+    assert len(_resolve_scenarios(_resolve_args(categories=["A", "K"]))) > 0 and all(
+        s.category in {Category.A, Category.K}
+        for s in _resolve_scenarios(_resolve_args(categories=["A", "K"]))
+    )
+    assert all(
+        s.category == Category.A for s in _resolve_scenarios(_resolve_args(categories=["a"]))
+    )
+    assert [
+        s.id
+        for s in _resolve_scenarios(_resolve_args(scenarios=["TC-01", "TC-02"], categories=["K"]))
+    ] == ["TC-01", "TC-02"]
 
-        assert args.scenarios == ["TC-85"]
+    exp_hm = _resolve_scenarios(_resolve_args(scenarios=["TC-85", "TC-88"]))
+    assert [s.id for s in exp_hm] == ["TC-85", "TC-88"] and all(
+        s.category == Category.P for s in exp_hm
+    )
+    assert [s.id for s in _resolve_scenarios(_resolve_args(short=True, scenarios=["TC-70"]))] == [
+        "TC-70"
+    ]
 
-    def test_run_rejects_unknown_id_before_model_discovery(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import sys
+    with pytest.raises(ValueError, match=r"Unknown scenarios: NOPE-99"):
+        _resolve_scenarios(_resolve_args(scenarios=["TC-01", "NOPE-99"]))
+    with pytest.raises(ValueError, match=r"Unknown scenarios: TC-01"):
+        _resolve_scenarios(_resolve_args(hardmode_only=True, scenarios=["TC-01"]))
 
-        from tool_eval_bench.cli import dispatch
+    hm_only_p = _resolve_scenarios(_resolve_args(hardmode_only=True, categories=["P"]))
+    assert hm_only_p and all(s.category == Category.P for s in hm_only_p)
+    assert len(_resolve_scenarios(_resolve_args(hardmode_only=True, categories=["A"]))) == 0
 
-        monkeypatch.setattr(dispatch, "_load_dotenv", lambda: None)
-        monkeypatch.setattr(
-            dispatch,
-            "_detect_model",
-            lambda *args, **kwargs: pytest.fail("model discovery should not run"),
+    for ids, exp_ids, exp_cat in [
+        (["TC-01", "TC-02"], ["TC-01", "TC-02"], None),
+        (["TC-01", "UNKNOWN-99"], ["TC-01"], None),
+        (["TC-70", "TC-84"], ["TC-70", "TC-84"], Category.P),
+        ([], [], None),
+    ]:
+        res = resolve_all_scenarios_for_ids(ids)
+        assert [s.id for s in res] == exp_ids and (
+            exp_cat is None or all(s.category == exp_cat for s in res)
         )
-        monkeypatch.setattr(
-            dispatch,
-            "_discover_server",
-            lambda *args, **kwargs: pytest.fail("server discovery should not run"),
-        )
-        monkeypatch.setattr(
-            sys,
-            "argv",
-            [
-                "tool-eval-bench",
-                "--scenarios",
-                "NOPE-99",
+
+    for argv in (["--scenarios", "TC-85"], ["run", "--scenarios", "TC-85"]):
+        assert parse_cli_args(_make_parser, argv)[1].scenarios == ["TC-85"]
+
+    monkeypatch.setattr(helpers, "load_dotenv_file", lambda: None)
+    monkeypatch.setattr(
+        model_probe, "_detect_model", lambda *a, **kw: pytest.fail("model discovery should not run")
+    )
+    monkeypatch.setattr(
+        server, "discover_server", lambda *a, **kw: pytest.fail("server discovery should not run")
+    )
+    monkeypatch.setattr(sys, "argv", ["tool-eval-bench", "--scenarios", "NOPE-99"])
+    with pytest.raises(SystemExit) as exc_info:
+        dispatch.main()
+    assert exc_info.value.code == 2
+
+
+def test_cli_parsing_json_and_trial_aggregation(tmp_path: Path, capsys) -> None:
+    from statistics import mean
+
+    from tool_eval_bench.cli.bench import (
+        _aggregate_trials,
+        _emit_json_output,
+        _parse_int_list,
+        _parse_sweep_range,
+    )
+    from tool_eval_bench.cli.run_io import bootstrap_ci, median
+    from tool_eval_bench.domain.scenarios import (
+        CategoryScore,
+        ModelScoreSummary,
+        ScenarioResult,
+        ScenarioStatus,
+    )
+    from tool_eval_bench.utils.fingerprint import with_config_fingerprint
+
+    for raw, exp in [
+        ("1,2,3", [1, 2, 3]),
+        ("10 20 30", [10, 20, 30]),
+        ("1, 2 3", [1, 2, 3]),
+        ("", []),
+        ("  1 ,  2  ", [1, 2]),
+    ]:
+        assert _parse_int_list(raw) == exp
+    with pytest.raises(ValueError):
+        _parse_int_list("1,abc,3")
+
+    assert _parse_sweep_range("0.5-1.0") == (0.5, 1.0) and _parse_sweep_range("0.5-1.5") == (
+        0.5,
+        1.0,
+    )
+    for bad_range in ("0.5", "abc-def", "0.8-0.8", "0.9-0.5"):
+        with pytest.raises(ValueError):
+            _parse_sweep_range(bad_range)
+
+    cfg = {"model": "test", "backend": "vllm"}
+    fp = with_config_fingerprint(cfg)
+    assert (
+        fp["model"] == "test"
+        and fp["backend"] == "vllm"
+        and fp["config_fingerprint"] == with_config_fingerprint(cfg)["config_fingerprint"]
+    )
+
+    out_file = tmp_path / "nested" / "dir" / "result.json"
+    _emit_json_output({"final_score": 87, "model": "test"}, json_file=str(out_file))
+    parsed = json.loads(out_file.read_text(encoding="utf-8"))
+    assert parsed["final_score"] == 87 and parsed["model"] == "test"
+    _emit_json_output({"final_score": 75})
+    assert json.loads(capsys.readouterr().out)["final_score"] == 75
+
+    assert bootstrap_ci([85.0]) == (85.0, 85.0) and bootstrap_ci([90.0] * 4) == (90.0, 90.0)
+    vals = [80.0, 85.0, 90.0, 82.0, 88.0]
+    lo, hi = bootstrap_ci(vals)
+    assert lo <= mean(vals) <= hi and bootstrap_ci([70.0, 80.0, 90.0]) == bootstrap_ci(
+        [70.0, 80.0, 90.0]
+    )
+    assert (lambda r1, r2: (r1[1] - r1[0]) < (r2[1] - r2[0]))(
+        bootstrap_ci([89.0, 90.0, 91.0, 90.0, 90.0]), bootstrap_ci([60.0, 80.0, 100.0, 70.0, 90.0])
+    )
+    assert (
+        median([1.0, 3.0, 5.0]) == 3.0
+        and median([1.0, 2.0, 3.0, 4.0]) == 2.5
+        and median([42.0]) == 42.0
+    )
+
+    def mk(res_pairs: list[tuple[str, int]]) -> ModelScoreSummary:
+        return ModelScoreSummary(
+            final_score=50.0,
+            total_points=sum(p for _, p in res_pairs),
+            max_points=6,
+            rating="★★",
+            scenario_results=[
+                ScenarioResult(
+                    scenario_id=s,
+                    status=ScenarioStatus.PASS if p == 2 else ScenarioStatus.FAIL,
+                    points=p,
+                    summary="",
+                )
+                for s, p in res_pairs
+            ],
+            category_scores=[
+                CategoryScore(
+                    category=Category.A,
+                    label="A",
+                    earned=sum(p for _, p in res_pairs),
+                    max_points=6,
+                    percent=50.0,
+                )
             ],
         )
 
-        with pytest.raises(SystemExit) as exc_info:
-            dispatch.main()
-
-        assert exc_info.value.code == 2
-
-
-# ---------------------------------------------------------------------------
-# _parse_int_list / _parse_sweep_range / _with_config_fingerprint
-# ---------------------------------------------------------------------------
-
-
-class TestParseIntList:
-    def test_comma_separated(self) -> None:
-        from tool_eval_bench.cli.bench import _parse_int_list
-
-        assert _parse_int_list("1,2,3") == [1, 2, 3]
-
-    def test_space_separated(self) -> None:
-        from tool_eval_bench.cli.bench import _parse_int_list
-
-        assert _parse_int_list("10 20 30") == [10, 20, 30]
-
-    def test_mixed_separators(self) -> None:
-        from tool_eval_bench.cli.bench import _parse_int_list
-
-        assert _parse_int_list("1, 2 3") == [1, 2, 3]
-
-    def test_empty_returns_empty(self) -> None:
-        from tool_eval_bench.cli.bench import _parse_int_list
-
-        assert _parse_int_list("") == []
-
-    def test_extra_whitespace_ignored(self) -> None:
-        from tool_eval_bench.cli.bench import _parse_int_list
-
-        assert _parse_int_list("  1 ,  2  ") == [1, 2]
-
-    def test_invalid_raises(self) -> None:
-        from tool_eval_bench.cli.bench import _parse_int_list
-
-        with pytest.raises(ValueError):
-            _parse_int_list("1,abc,3")
+    agg = _aggregate_trials(
+        [mk([("SC-A", 2), ("SC-B", 2), ("SC-C", 0)]), mk([("SC-A", 2), ("SC-B", 0), ("SC-C", 0)])]
+    )
+    assert (
+        agg["per_scenario"]["SC-A"]["pass_at_k"] is True
+        and agg["per_scenario"]["SC-A"]["pass_hat_k"] is True
+    )
+    assert (
+        agg["per_scenario"]["SC-B"]["pass_at_k"] is True
+        and agg["per_scenario"]["SC-B"]["pass_hat_k"] is False
+    )
+    assert (
+        agg["per_scenario"]["SC-C"]["pass_at_k"] is False
+        and agg["per_scenario"]["SC-C"]["pass_hat_k"] is False
+    )
+    assert (
+        agg["pass_at_k"] == round(200 / 3, 1)
+        and agg["pass_hat_k"] == round(100 / 3, 1)
+        and agg["reliability_gap"] == round(agg["pass_at_k"] - agg["pass_hat_k"], 1)
+    )
 
 
-class TestParseSweepRange:
-    def test_valid_range(self) -> None:
-        from tool_eval_bench.cli.bench import _parse_sweep_range
+def test_plugin_runner_edge_cases(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from tool_eval_bench.adapters import factory
+    from tool_eval_bench.cli import (
+        plugin_accuracy,
+        plugin_datasets,
+        plugin_needle,
+        plugin_toolscale,
+    )
+    from tool_eval_bench.plugins.toolscale import catalog as ts_catalog
+    from tool_eval_bench.plugins.toolscale import grid as ts_grid
+    from tool_eval_bench.plugins.toolscale.plugin import ToolscalePlugin
+    from tool_eval_bench.runner import context_pressure
 
-        assert _parse_sweep_range("0.5-1.0") == (0.5, 1.0)
-
-    def test_clamps_above_one(self) -> None:
-        from tool_eval_bench.cli.bench import _parse_sweep_range
-
-        assert _parse_sweep_range("0.5-1.5") == (0.5, 1.0)
-
-    def test_rejects_single_value(self) -> None:
-        from tool_eval_bench.cli.bench import _parse_sweep_range
-
-        with pytest.raises(ValueError):
-            _parse_sweep_range("0.5")
-
-    def test_rejects_non_numeric(self) -> None:
-        from tool_eval_bench.cli.bench import _parse_sweep_range
-
-        with pytest.raises(ValueError):
-            _parse_sweep_range("abc-def")
-
-    def test_rejects_start_gte_end(self) -> None:
-        from tool_eval_bench.cli.bench import _parse_sweep_range
-
-        with pytest.raises(ValueError):
-            _parse_sweep_range("0.8-0.8")
-
-        with pytest.raises(ValueError):
-            _parse_sweep_range("0.9-0.5")
-
-
-class TestWithConfigFingerprint:
-    def test_adds_fingerprint(self) -> None:
-        from tool_eval_bench.cli.bench import _with_config_fingerprint
-
-        config = {"model": "test", "backend": "vllm"}
-        result = _with_config_fingerprint(config)
-        assert "config_fingerprint" in result
-        assert result["model"] == "test"
-        assert result["backend"] == "vllm"
-
-    def test_fingerprint_is_deterministic(self) -> None:
-        from tool_eval_bench.cli.bench import _with_config_fingerprint
-
-        config = {"model": "test", "backend": "vllm"}
-        fp1 = _with_config_fingerprint(config)["config_fingerprint"]
-        fp2 = _with_config_fingerprint(config)["config_fingerprint"]
-        assert fp1 == fp2
-
-
-# ---------------------------------------------------------------------------
-# _emit_json_output
-# ---------------------------------------------------------------------------
-
-
-class TestEmitJsonOutput:
-    def test_writes_to_file(self, tmp_path: Path) -> None:
-        from tool_eval_bench.cli.bench import _emit_json_output
-
-        out_file = tmp_path / "result.json"
-        data = {"final_score": 87, "model": "test"}
-        _emit_json_output(data, json_file=str(out_file))
-
-        assert out_file.exists()
-        parsed = json.loads(out_file.read_text(encoding="utf-8"))
-        assert parsed["final_score"] == 87
-        assert parsed["model"] == "test"
-
-    def test_creates_parent_directories(self, tmp_path: Path) -> None:
-        from tool_eval_bench.cli.bench import _emit_json_output
-
-        out_file = tmp_path / "nested" / "dir" / "result.json"
-        _emit_json_output({"final_score": 90}, json_file=str(out_file))
-        assert out_file.exists()
-
-    def test_prints_to_stdout(self, capsys) -> None:
-        from tool_eval_bench.cli.bench import _emit_json_output
-
-        _emit_json_output({"final_score": 75})
-        captured = capsys.readouterr()
-        parsed = json.loads(captured.out)
-        assert parsed["final_score"] == 75
-
-
-# ---------------------------------------------------------------------------
-# Trial aggregation helpers
-# ---------------------------------------------------------------------------
-
-
-class TestBootstrapCI:
-    def test_single_value_and_identical_values(self) -> None:
-        from tool_eval_bench.cli.bench import _bootstrap_ci
-
-        assert _bootstrap_ci([85.0]) == (85.0, 85.0)
-        assert _bootstrap_ci([90.0, 90.0, 90.0, 90.0]) == (90.0, 90.0)
-
-    def test_ci_contains_mean_is_deterministic_and_narrows(self) -> None:
-        from statistics import mean
-
-        from tool_eval_bench.cli.bench import _bootstrap_ci
-
-        values = [80.0, 85.0, 90.0, 82.0, 88.0]
-        lo, hi = _bootstrap_ci(values)
-        assert lo <= mean(values) <= hi
-        assert _bootstrap_ci([70.0, 80.0, 90.0]) == _bootstrap_ci([70.0, 80.0, 90.0])
-
-        narrow = _bootstrap_ci([89.0, 90.0, 91.0, 90.0, 90.0])
-        wide = _bootstrap_ci([60.0, 80.0, 100.0, 70.0, 90.0])
-        assert (narrow[1] - narrow[0]) < (wide[1] - wide[0])
-
-
-class TestMedian:
-    def test_median_odd_even_and_single(self) -> None:
-        from tool_eval_bench.cli.bench import _median
-
-        assert _median([1.0, 3.0, 5.0]) == 3.0
-        assert _median([1.0, 2.0, 3.0, 4.0]) == 2.5
-        assert _median([42.0]) == 42.0
-
-
-class TestPassAtKMetrics:
-    """Verify Pass@k / Pass^k computation in trial aggregation."""
-
-    def test_pass_at_k_computation(self) -> None:
-        from tool_eval_bench.cli.bench import _aggregate_trials
-        from tool_eval_bench.domain.scenarios import (
-            Category,
-            CategoryScore,
-            ModelScoreSummary,
-            ScenarioResult,
-            ScenarioStatus,
+    # 1. MMLU & IFEval dataset load failure exits
+    args_m = argparse.Namespace(
+        mmlu_shots=5,
+        mmlu_limit=10,
+        mmlu_subjects=None,
+        seed=None,
+        parallel=1,
+        temperature=0.0,
+        timeout=10.0,
+        format=None,
+    )
+    monkeypatch.setattr(plugin_datasets, "load_dataset_with_progress", lambda *a, **k: None)
+    with pytest.raises(SystemExit) as e1:
+        plugin_accuracy.run_mmlu_benchmark(
+            Console(record=True), "m", "m", "http://h/v1", None, args_m
         )
+    assert e1.value.code == 1
+    calls = iter([[{"subject": "math"}], None])
+    monkeypatch.setattr(plugin_datasets, "load_dataset_with_progress", lambda *a, **k: next(calls))
+    with pytest.raises(SystemExit) as e2:
+        plugin_accuracy.run_mmlu_benchmark(
+            Console(record=True), "m", "m", "http://h/v1", None, args_m
+        )
+    assert e2.value.code == 1
+    monkeypatch.setattr(plugin_datasets, "load_dataset_with_progress", lambda *a, **k: None)
+    with pytest.raises(SystemExit) as e3:
+        plugin_accuracy.run_ifeval_benchmark(
+            Console(record=True),
+            "m",
+            "m",
+            "http://h/v1",
+            None,
+            argparse.Namespace(
+                ifeval_limit=5, seed=None, parallel=1, temperature=0.0, timeout=10.0, format=None
+            ),
+        )
+    assert e3.value.code == 1
 
-        def make_summary(results: list[tuple[str, int]]) -> ModelScoreSummary:
-            return ModelScoreSummary(
-                final_score=50.0,
-                total_points=sum(p for _, p in results),
-                max_points=6,
-                rating="★★ Below Average",
-                scenario_results=[
-                    ScenarioResult(
-                        scenario_id=sid,
-                        status=ScenarioStatus.PASS if pts == 2 else ScenarioStatus.FAIL,
-                        points=pts,
-                        summary="",
-                    )
-                    for sid, pts in results
+    # 2. Needle KV cache cap
+    async def fake_ctx(*_a: Any, **_kw: Any) -> int:
+        return 131_072
+
+    async def fake_kv(*_a: Any, **_kw: Any) -> Any:
+        return SimpleNamespace(capacity=32_768, is_hybrid=False)
+
+    monkeypatch.setattr(context_pressure, "detect_context_size", fake_ctx)
+    monkeypatch.setattr(context_pressure, "detect_kv_capacity", fake_kv)
+    n_con = Console(record=True, width=160)
+    assert (
+        plugin_needle.resolve_needle_context_size(
+            n_con, "http://h/v1", "m", None, argparse.Namespace(context_size=None, metrics_url=None)
+        )
+        == 32_768
+    )
+    assert "KV cache capacity (32,768 tokens) < max_model_len (131,072)" in n_con.export_text()
+
+    # 3. Toolscale custom catalog lint warning & adapter cleanup
+    closed: list[bool] = []
+
+    class _FakeAdapter:
+        async def aclose(self) -> None:
+            closed.append(True)
+
+    items = [
+        SimpleNamespace(
+            count=4,
+            similarity="near",
+            cue="literal",
+            density="sparse",
+            descriptions=d,
+            target_rank=0,
+        )
+        for d in ("terse", "bare")
+    ]
+
+    async def fake_ts_run(self: Any, adapter: Any, *, on_progress: Any, **_kw: Any) -> Any:
+        await on_progress(
+            1,
+            2,
+            {
+                "count": 4,
+                "similarity": "near",
+                "cue": "literal",
+                "density": "sparse",
+                "descriptions": "terse",
+                "correct": True,
+                "outcome": "correct",
+            },
+        )
+        return SimpleNamespace(
+            score=100.0,
+            rating="★★★★★ Excellent",
+            duration_seconds=1.0,
+            total_tokens=42,
+            details={
+                "total": 2,
+                "grid_items": 2,
+                "grid_called": 2,
+                "grid_correct": 2,
+                "grid_errors": 0,
+                "accuracy": 100.0,
+                "accuracy_when_called": 100.0,
+                "call_rate": 100.0,
+                "errors": 0,
+                "counts": [4],
+                "similarities": ["near"],
+                "cues": ["literal"],
+                "densities": ["sparse"],
+                "descriptions": ["terse", "bare"],
+                "cells": [
+                    {
+                        "count": 4,
+                        "similarity": "near",
+                        "cue": "literal",
+                        "density": "sparse",
+                        "descriptions": "terse",
+                        "accuracy_when_called": 100.0,
+                        "call_rate": 100.0,
+                    }
                 ],
-                category_scores=[
-                    CategoryScore(
-                        category=Category.A,
-                        label="A",
-                        earned=sum(p for _, p in results),
-                        max_points=6,
-                        percent=50.0,
-                    ),
-                ],
-            )
-
-        trial_1 = make_summary([("SC-A", 2), ("SC-B", 2), ("SC-C", 0)])
-        trial_2 = make_summary([("SC-A", 2), ("SC-B", 0), ("SC-C", 0)])
-
-        agg = _aggregate_trials([trial_1, trial_2])
-
-        assert agg["per_scenario"]["SC-A"]["pass_at_k"] is True
-        assert agg["per_scenario"]["SC-A"]["pass_hat_k"] is True
-        assert agg["per_scenario"]["SC-B"]["pass_at_k"] is True
-        assert agg["per_scenario"]["SC-B"]["pass_hat_k"] is False
-        assert agg["per_scenario"]["SC-C"]["pass_at_k"] is False
-        assert agg["per_scenario"]["SC-C"]["pass_hat_k"] is False
-        assert agg["pass_at_k"] == round(100 * 2 / 3, 1)
-        assert agg["pass_hat_k"] == round(100 * 1 / 3, 1)
-        assert agg["reliability_gap"] == round(agg["pass_at_k"] - agg["pass_hat_k"], 1)
-
-
-# ---------------------------------------------------------------------------
-# Plugin runner edge cases (accuracy, needle, toolscale)
-# ---------------------------------------------------------------------------
-
-
-class TestPluginRunnerEdgeCases:
-    """Gap coverage for decomposed plugin runners under ``cli/plugin_*.py``."""
-
-    def test_mmlu_test_and_dev_load_failures_exit_one(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from tool_eval_bench.cli import plugin_runners
-
-        args = argparse.Namespace(
-            mmlu_shots=5,
-            mmlu_limit=10,
-            mmlu_subjects=None,
-            seed=None,
-            parallel=1,
-            temperature=0.0,
-            timeout=10.0,
-            format=None,
+                "by_descriptions": {
+                    "terse": {"accuracy_when_called": 100.0, "call_rate": 100.0},
+                    "bare": {"accuracy_when_called": 50.0, "call_rate": 100.0},
+                },
+                "control": {"literal": {"accuracy": 100.0, "correct": 1, "items": 1}},
+            },
         )
 
-        # Test split load fails -> immediate exit 1
-        monkeypatch.setattr(plugin_runners, "load_dataset_with_progress", lambda *a, **k: None)
-        with pytest.raises(SystemExit) as exc:
-            plugin_runners._run_mmlu_benchmark(
-                Console(record=True), "m", "m", "http://h/v1", None, args
-            )
-        assert exc.value.code == 1
-
-        # Test split loads, dev split fails -> exit 1
-        calls = iter([[{"subject": "math"}], None])
-        monkeypatch.setattr(
-            plugin_runners, "load_dataset_with_progress", lambda *a, **k: next(calls)
-        )
-        with pytest.raises(SystemExit) as exc2:
-            plugin_runners._run_mmlu_benchmark(
-                Console(record=True), "m", "m", "http://h/v1", None, args
-            )
-        assert exc2.value.code == 1
-
-    def test_ifeval_dataset_load_failure_exits_one(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from tool_eval_bench.cli import plugin_runners
-
-        args = argparse.Namespace(
-            ifeval_limit=5,
-            seed=None,
-            parallel=1,
-            temperature=0.0,
-            timeout=10.0,
-            format=None,
-        )
-        monkeypatch.setattr(plugin_runners, "load_dataset_with_progress", lambda *a, **k: None)
-        with pytest.raises(SystemExit) as exc:
-            plugin_runners._run_ifeval_benchmark(
-                Console(record=True), "m", "m", "http://h/v1", None, args
-            )
-        assert exc.value.code == 1
-
-    def test_needle_caps_context_window_to_kv_cache_capacity(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from tool_eval_bench.cli import plugin_runners
-        from tool_eval_bench.runner import context_pressure
-
-        async def fake_context(*_a: Any, **_kw: Any) -> int:
-            return 131_072
-
-        async def fake_kv(*_a: Any, **_kw: Any) -> Any:
-            return SimpleNamespace(capacity=32_768, is_hybrid=False)
-
-        monkeypatch.setattr(context_pressure, "detect_context_size", fake_context)
-        monkeypatch.setattr(context_pressure, "detect_kv_capacity", fake_kv)
-
-        console = Console(record=True, width=160)
-        args = argparse.Namespace(context_size=None, metrics_url=None)
-        resolved = plugin_runners._resolve_needle_context_size(
-            console, "http://h/v1", "m", None, args
-        )
-        assert resolved == 32_768
-        assert (
-            "KV cache capacity (32,768 tokens) < max_model_len (131,072)" in console.export_text()
-        )
-
-    def test_toolscale_warns_on_custom_catalog_lint_and_closes_adapter(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        from tool_eval_bench.adapters import factory
-        from tool_eval_bench.cli import plugin_runners
-        from tool_eval_bench.plugins.toolscale import catalog as ts_catalog
-        from tool_eval_bench.plugins.toolscale import grid as ts_grid
-        from tool_eval_bench.plugins.toolscale.plugin import ToolscalePlugin
-
-        closed: list[bool] = []
-
-        class _FakeAdapter:
-            async def aclose(self) -> None:
-                closed.append(True)
-
-        fake_catalog = SimpleNamespace(
+    monkeypatch.setattr(
+        ts_catalog,
+        "load_catalog_file",
+        lambda _p: SimpleNamespace(
             is_custom=True, version="custom", source="file", sha256="deadbeef"
-        )
-        fake_item = SimpleNamespace(
-            count=4,
-            similarity="near",
-            cue="literal",
-            density="sparse",
-            descriptions="terse",
-            target_rank=0,
-        )
-        fake_item_bare = SimpleNamespace(
-            count=4,
-            similarity="near",
-            cue="literal",
-            density="sparse",
-            descriptions="bare",
-            target_rank=0,
-        )
-
-        async def fake_run(self: Any, adapter: Any, *, on_progress: Any, **kwargs: Any) -> Any:
-            await on_progress(
-                1,
-                2,
-                {
-                    "count": 4,
-                    "similarity": "near",
-                    "cue": "literal",
-                    "density": "sparse",
-                    "descriptions": "terse",
-                    "correct": True,
-                    "outcome": "correct",
-                },
-            )
-            return SimpleNamespace(
-                score=100.0,
-                rating="★★★★★ Excellent",
-                duration_seconds=1.0,
-                total_tokens=42,
-                details={
-                    "total": 2,
-                    "grid_items": 2,
-                    "grid_called": 2,
-                    "grid_correct": 2,
-                    "grid_errors": 0,
-                    "accuracy": 100.0,
-                    "accuracy_when_called": 100.0,
-                    "call_rate": 100.0,
-                    "errors": 0,
-                    "counts": [4],
-                    "similarities": ["near"],
-                    "cues": ["literal"],
-                    "densities": ["sparse"],
-                    "descriptions": ["terse", "bare"],
-                    "cells": [
-                        {
-                            "count": 4,
-                            "similarity": "near",
-                            "cue": "literal",
-                            "density": "sparse",
-                            "descriptions": "terse",
-                            "accuracy_when_called": 100.0,
-                            "call_rate": 100.0,
-                        }
-                    ],
-                    "by_descriptions": {
-                        "terse": {"accuracy_when_called": 100.0, "call_rate": 100.0},
-                        "bare": {"accuracy_when_called": 50.0, "call_rate": 100.0},
-                    },
-                    "control": {"literal": {"accuracy": 100.0, "correct": 1, "items": 1}},
-                },
-            )
-
-        monkeypatch.setattr(ts_catalog, "load_catalog_file", lambda _p: fake_catalog)
-        monkeypatch.setattr(ts_catalog, "lint_catalog", lambda _c: ["duplicate name"])
-        monkeypatch.setattr(ts_grid, "build_items", lambda *_a, **_kw: [fake_item, fake_item_bare])
-        monkeypatch.setattr(factory, "build_adapter", lambda *_a, **_kw: _FakeAdapter())
-        monkeypatch.setattr(ToolscalePlugin, "run", fake_run)
-        monkeypatch.setattr(ToolscalePlugin, "render_report_section", lambda self, res: ["report"])
-        monkeypatch.setattr("tool_eval_bench.application.run_queries.persist_run", lambda _r: None)
-
-        args = argparse.Namespace(
+        ),
+    )
+    monkeypatch.setattr(ts_catalog, "lint_catalog", lambda _c: ["duplicate name"])
+    monkeypatch.setattr(ts_grid, "build_items", lambda *_a, **_kw: items)
+    monkeypatch.setattr(factory, "build_adapter", lambda *_a, **_kw: _FakeAdapter())
+    monkeypatch.setattr(ToolscalePlugin, "run", fake_ts_run)
+    monkeypatch.setattr(ToolscalePlugin, "render_report_section", lambda self, res: ["report"])
+    monkeypatch.setattr("tool_eval_bench.application.run_queries.persist_run", lambda _r: None)
+    ts_con = Console(record=True, width=160)
+    plugin_toolscale.run_toolscale_benchmark(
+        ts_con,
+        "m",
+        "m",
+        "http://h/v1",
+        None,
+        argparse.Namespace(
             seed=0,
             trials=1,
             toolscale_catalog=str(tmp_path / "custom.yaml"),
@@ -615,13 +396,111 @@ class TestPluginRunnerEdgeCases:
             timeout=10.0,
             format=None,
             label=None,
-        )
-        console = Console(record=True, width=160)
-        plugin_runners._run_toolscale_benchmark(
-            console, "m", "m", "http://h/v1", None, args, output_dir=str(tmp_path)
-        )
+        ),
+        output_dir=str(tmp_path),
+    )
+    ts_out = ts_con.export_text()
+    assert (
+        "1 catalog lint finding(s)" in ts_out
+        and "Description effects compare against clean descriptions" in ts_out
+        and closed == [True]
+    )
 
-        out = console.export_text()
-        assert "1 catalog lint finding(s)" in out
-        assert "Description effects compare against clean descriptions" in out
-        assert closed == [True]
+
+@pytest.mark.parametrize(
+    ("files", "exported", "expected"),
+    [
+        ({"work/nested/.env": "current", "install/.env": "legacy"}, None, "current"),
+        ({"work/.env": "parent", "install/.env": "legacy"}, None, "parent"),
+        ({"install/.env": "legacy"}, None, "legacy"),
+        ({".env": "shared-parent"}, None, "shared-parent"),
+        ({"work/nested/.env": "current", "install/.env": "legacy"}, "exported", "exported"),
+        ({"work/nested/.env": "", "install/.env": "legacy"}, None, "None"),
+        ({}, None, "None"),
+    ],
+    ids=["cwd", "cwd-parent", "legacy", "shared-parent", "exported", "empty", "missing"],
+)
+def test_dotenv_discovery_from_installed_module(
+    tmp_path: Path, files: dict[str, str], exported: str | None, expected: str
+) -> None:
+    from tool_eval_bench.cli import helpers
+
+    install, work = tmp_path / "install", tmp_path / "work" / "nested"
+    install.mkdir()
+    work.mkdir(parents=True)
+    var = "TOOL_EVAL_DOTENV_TEST_VALUE"
+    for rel, val in files.items():
+        (tmp_path / rel).write_text(f"{var}={val}\n" if val else "", encoding="utf-8")
+    shutil.copyfile(helpers.__file__, install / "dotenv_helper.py")
+    script = install / "probe.py"
+    script.write_text(
+        f"import os\nfrom dotenv_helper import load_dotenv_file\nload_dotenv_file()\nprint(os.getenv({var!r}))\n",
+        encoding="utf-8",
+    )
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("TOOL_EVAL_") and k != "PYTHON_DOTENV_DISABLED"
+    }
+    env["PYTHONPATH"] = str(Path(helpers.__file__).resolve().parents[2])
+    if exported is not None:
+        env[var] = exported
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, str(script)],
+        cwd=work,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == expected
+
+
+def test_load_dotenv_parsing_and_mmlu_subject_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tool_eval_bench.cli import helpers, plugin_accuracy
+
+    (tmp_path / ".env").write_text(
+        '# comment\nTOOL_EVAL_PLAIN=abc # comment\nTOOL_EVAL_DOUBLE="line1\\nline2 # not a comment \\"ok\\""\n'
+        "TOOL_EVAL_SINGLE='keep # literal \\'ok\\''\nexport TOOL_EVAL_HEADERS=Authorization=Bearer a=b\nTOOL_EVAL_PRESET=from-dotenv\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TOOL_EVAL_PRESET", "already-set")
+    for k in (
+        "TOOL_EVAL_PLAIN",
+        "TOOL_EVAL_DOUBLE",
+        "TOOL_EVAL_SINGLE",
+        "TOOL_EVAL_HEADERS",
+        "PYTHON_DOTENV_DISABLED",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    helpers.load_dotenv_file()
+    assert (
+        os.environ["TOOL_EVAL_PLAIN"] == "abc"
+        and os.environ["TOOL_EVAL_DOUBLE"] == 'line1\nline2 # not a comment "ok"'
+    )
+    assert (
+        os.environ["TOOL_EVAL_SINGLE"] == "keep # literal 'ok'"
+        and os.environ["TOOL_EVAL_HEADERS"] == "Authorization=Bearer a=b"
+    )
+    assert os.environ["TOOL_EVAL_PRESET"] == "already-set"
+
+    monkeypatch.delenv("TOOL_EVAL_PLAIN")
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    helpers.load_dotenv_file()
+    assert "TOOL_EVAL_PLAIN" not in os.environ
+
+    for subjects in ("", "no_such_subject_xyz"):
+        con = Console(record=True, width=120)
+        with pytest.raises(SystemExit) as exited:
+            plugin_accuracy.run_mmlu_benchmark(
+                con,
+                "m",
+                "m",
+                "http://localhost:8000",
+                None,
+                argparse.Namespace(mmlu_shots=0, mmlu_limit=1, mmlu_subjects=subjects, parallel=1),
+            )
+        assert exited.value.code == 1 and "MMLU error:" in con.export_text()

@@ -70,17 +70,37 @@ class TestStripUrlCredentials:
             "<unparsable-url>"
         )
 
-    def test_hostless_value_is_returned_unchanged(self) -> None:
-        assert _strip_url_credentials("http://") == "http://"
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("http://", "http://***"),
+            ("http://token@/v1", "http://***"),
+            ("http://?api_key=secret", "http://***"),
+            (f"HTTP://admin:{SECRET}@HOST:8000/v1", "http://host:8000/v1"),
+            (f"HTTPS://admin:{SECRET}@HOST/v1?api_key=secret", "https://host/v1"),
+        ],
+    )
+    def test_hostless_fails_closed_and_uppercase_schemes_are_stripped(
+        self, url: str, expected: str
+    ) -> None:
+        result = _strip_url_credentials(url)
+        assert result == expected
+        assert SECRET not in result
+        assert "token" not in result
+        assert "secret" not in result
 
 
 class TestRedactArgument:
     def test_bare_url_argument_is_stripped(self) -> None:
         assert SECRET not in _redact_argument(f"https://u:{SECRET}@host/v1")
+        assert SECRET not in _redact_argument(f"HTTPS://u:{SECRET}@host/v1")
 
     def test_flag_equals_url_is_stripped(self) -> None:
         result = _redact_argument(f"--base-url=https://u:{SECRET}@host/v1")
         assert result == "--base-url=https://host/v1"
+        assert _redact_argument(f"--base-url=HTTP://u:{SECRET}@host/v1") == (
+            "--base-url=http://host/v1"
+        )
 
     def test_non_url_argument_is_untouched(self) -> None:
         for arg in ("--pp", "2048", "--latency-mode", "generation", "--no-cache"):

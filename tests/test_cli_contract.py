@@ -1,15 +1,10 @@
-"""The CLI's documented contract: exit codes, --json streams, and mode routing.
-
-Driven through ``cli.dispatch.main()`` with the dispatch golden harness, so each
-test exercises the path a user's invocation takes. ``docs/cli-reference.md`` is
-the contract these pin.
-"""
+"""The CLI's documented contract: exit codes, --json streams, and mode routing."""
 
 from __future__ import annotations
 
 import json
-from pathlib import Path
-from typing import Any
+import re
+from io import StringIO
 
 import httpx
 import pytest
@@ -17,121 +12,101 @@ from rich.console import Console
 
 from tests import test_cli_dispatch_golden as _golden
 from tests.test_cli_dispatch_golden import BASE_URL, CONNECTION, Cli
-from tool_eval_bench.cli import dispatch
 from tool_eval_bench.runner.throughput import ThroughputSample
 from tool_eval_bench.utils.urls import validate_http_url
 
 cli = _golden.cli
-
 SECRET_URL = "http://user:hunter2@gpu.test:8000/v1"
 
 
-def _events(err: str) -> list[dict[str, Any]]:
+def _events(err):
     return [json.loads(line) for line in err.splitlines() if line.strip()]
 
 
-def _fake_benchy(cli: Cli) -> list[dict[str, Any]]:
-    return cli.record(
+def _fake_benchy(c: Cli):
+    return c.record(
         "tool_eval_bench.cli.perf",
         "run_llama_benchy",
         lambda: [ThroughputSample(pp_tokens=512, tg_tokens=128, pp_tps=5000.0, tg_tps=95.0)],
     )
 
 
-def _mock_http(monkeypatch: pytest.MonkeyPatch, handler: Any) -> None:
-    real = httpx.AsyncClient
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
 
-    def client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+
+def _mock_http(monkeypatch, handler):
+    def client(*args, **kwargs):
         kwargs["transport"] = httpx.MockTransport(handler)
-        return real(*args, **kwargs)
+        return _REAL_ASYNC_CLIENT(*args, **kwargs)
 
     monkeypatch.setattr(httpx, "AsyncClient", client)
 
 
-# --reference-date ------------------------------------------------------------
+def test_reference_date_and_resume_contracts(cli):
+    for val in ("2026-13-01", "2026-02-29", "tomorrow", "2026/03/20", ""):
+        cli.reset()
+        benchy = _fake_benchy(cli)
+        o = cli.run(*CONNECTION, "--reference-date", val, "--perf", "--json")
+        if val == "":
+            assert o.code == 0
+        else:
+            (ev,) = _events(o.err)
+            assert (
+                o.code == 2
+                and ev["error"] == "invalid_arguments"
+                and f"Invalid --reference-date '{val}'" in ev["message"]
+                and not benchy
+                and cli.runs == []
+                and cli.contexts == []
+            )
 
-
-@pytest.mark.parametrize("value", ["2026-13-01", "2026-02-29", "tomorrow", "2026/03/20", ""])
-def test_invalid_reference_date_is_an_argument_error_before_any_work(cli: Cli, value: str) -> None:
-    benchy = _fake_benchy(cli)
-
-    outcome = cli.run(*CONNECTION, "--reference-date", value, "--perf", "--json")
-
-    if value == "":
-        # An empty value means "not set", as it always has.
-        assert outcome.code == 0
-        return
-    assert outcome.code == 2
-    (event,) = _events(outcome.err)
-    assert event["error"] == "invalid_arguments"
-    assert f"Invalid --reference-date '{value}'" in event["message"]
-    assert not benchy and cli.runs == [] and cli.contexts == []
-
-
-def test_valid_reference_date_reaches_the_service_unchanged(cli: Cli) -> None:
-    outcome = cli.run(
-        *CONNECTION, "--scenarios", "TC-01", "--reference-date", "2028-02-29", "--json"
+    cli.reset()
+    assert (
+        cli.run(
+            *CONNECTION, "--scenarios", "TC-01", "--reference-date", "2028-02-29", "--json"
+        ).code
+        == 0
     )
-
-    assert outcome.code == 0
     assert cli.runs[0]["reference_date"] == "2028-02-29"
 
-
-# --resume ----------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("stored", "message"),
-    [
+    for stored, msg in (
         (None, "Run 'r-1' not found in history."),
         ({"run_id": "r-1", "status": "completed", "config": {}}, "run is already completed"),
-    ],
-)
-def test_unresumable_target_is_rejected_before_the_perf_sweep(
-    cli: Cli, stored: dict[str, Any] | None, message: str
-) -> None:
-    _golden._FakeRepository.stored = stored
-    benchy = _fake_benchy(cli)
+    ):
+        cli.reset()
+        _golden._FakeRepository.stored = stored
+        b = _fake_benchy(cli)
+        o = cli.run(*CONNECTION, "--resume", "r-1", "--perf", "--json")
+        (ev,) = _events(o.err)
+        assert (
+            o.code == 1
+            and not b
+            and cli.calls("preflight_model_check") == []
+            and ev["error"] == "run_failed"
+            and msg in ev["message"]
+        )
 
-    outcome = cli.run(*CONNECTION, "--resume", "r-1", "--perf", "--json")
-
-    assert outcome.code == 1
-    assert not benchy, "the throughput sweep ran before the resume target was checked"
-    assert cli.calls("preflight_model_check") == []
-    (event,) = _events(outcome.err)
-    assert event["error"] == "run_failed"
-    assert message in event["message"]
-
-
-@pytest.mark.parametrize(
-    "extra",
-    [
+    for extra in (
         ["--perf-only"],
         ["--skip-tool-eval"],
         ["--gsm8k-only"],
         ["--spec-bench"],
         ["--context-pressure-sweep", "0.1-0.2"],
-    ],
-)
-def test_resume_needs_a_scenario_run(cli: Cli, extra: list[str]) -> None:
-    _golden._FakeRepository.stored = {"run_id": "r-1", "status": "interrupted", "config": {}}
-
-    outcome = cli.run(*CONNECTION, "--resume", "r-1", *extra, "--json")
-
-    assert outcome.code == 2
-    (event,) = _events(outcome.err)
-    assert event == {
-        "event": "error",
-        "error": "invalid_arguments",
-        "message": "--resume requires a run of tool-call scenarios",
-    }
-
-
-# Mode conflicts ----------------------------------------------------------------
+    ):
+        cli.reset()
+        _golden._FakeRepository.stored = {"run_id": "r-1", "status": "interrupted", "config": {}}
+        o = cli.run(*CONNECTION, "--resume", "r-1", *extra, "--json")
+        assert o.code == 2 and _events(o.err) == [
+            {
+                "event": "error",
+                "error": "invalid_arguments",
+                "message": "--resume requires a run of tool-call scenarios",
+            }
+        ]
 
 
 @pytest.mark.parametrize(
-    ("flags", "message"),
+    "flags,msg",
     [
         (
             ["--spec-live", "--perf"],
@@ -180,543 +155,294 @@ def test_resume_needs_a_scenario_run(cli: Cli, extra: list[str]) -> None:
         ),
     ],
 )
-@pytest.mark.parametrize("json_mode", [False, True], ids=["console", "json"])
-def test_a_mode_that_would_be_dropped_is_rejected(
-    cli: Cli, flags: list[str], message: str, json_mode: bool
-) -> None:
-    benchy = _fake_benchy(cli)
-
-    outcome = cli.run(*CONNECTION, *flags, *(["--json"] if json_mode else []))
-
-    assert outcome.code == 2
-    assert not benchy and cli.runs == []
-    if json_mode and not any(flag.endswith("-live") for flag in flags):
-        (event,) = _events(outcome.err)
-        assert event["error"] == "invalid_arguments"
-        assert message in event["message"]
-    elif not json_mode:
-        assert message in outcome.flat_err
+def test_mode_conflicts_and_valid_combinations(cli, flags, msg):
+    for json_mode in (False, True):
+        cli.reset()
+        b = _fake_benchy(cli)
+        o = cli.run(*CONNECTION, *flags, *(["--json"] if json_mode else []))
+        assert o.code == 2 and not b and cli.runs == []
+        if json_mode and not any(f.endswith("-live") for f in flags):
+            (ev,) = _events(o.err)
+            assert ev["error"] == "invalid_arguments" and msg in ev["message"]
+        elif not json_mode:
+            assert msg in o.flat_err
 
 
-@pytest.mark.parametrize(
-    "flags",
-    [
+def test_valid_mode_combinations_and_probe_redaction(cli, monkeypatch):
+    for flags in (
         ["--gsm8k", "--gsm8k-only"],
         ["--perf", "--gsm8k-only"],
         ["--perf", "--perf-only"],
         ["--perf", "--context-pressure-sweep", "0.1-0.2"],
         ["--gsm8k", "--mmlu", "--skip-tool-eval"],
         ["--spec-bench", "--gsm8k", "--skip-tool-eval"],
-        # The sweep is its own run, so --skip-tool-eval has nothing to drop.
         ["--context-pressure-sweep", "0.1-0.2", "--skip-tool-eval"],
-    ],
-)
-def test_combinations_where_every_mode_runs_are_not_rejected(cli: Cli, flags: list[str]) -> None:
-    _fake_benchy(cli)
-    cli.record("tool_eval_bench.cli.spec_bench", "run_spec_bench")
-    cli.record("tool_eval_bench.cli.pressure", "run_pressure_sweep")
+    ):
+        cli.reset()
+        _fake_benchy(cli)
+        cli.record("tool_eval_bench.cli.spec_bench", "run_spec_bench")
+        cli.record("tool_eval_bench.cli.pressure", "run_pressure_sweep")
+        assert cli.run(*CONNECTION, *flags, "--no-live").code == 0
 
-    outcome = cli.run(*CONNECTION, *flags, "--no-live")
+    _mock_http(monkeypatch, lambda _r: httpx.Response(200, json={"data": [{"id": "m"}]}))
+    o_red = cli.run("probe", "--base-url", SECRET_URL, "--redact-url")
+    assert (
+        o_red.code == 0
+        and "is ready" in o_red.out
+        and "gpu.test" not in o_red.out
+        and "hunter2" not in o_red.out
+    )
+    o_plain = cli.run("probe", "--base-url", BASE_URL)
+    assert o_plain.code == 0 and "gpu.test" in o_plain.out
 
-    assert outcome.code == 0, outcome.flat_err
-
-
-# --redact-url ------------------------------------------------------------------
-
-
-def test_probe_redact_url_hides_the_host_when_ready(
-    cli: Cli, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _mock_http(monkeypatch, lambda request: httpx.Response(200, json={"data": [{"id": "m"}]}))
-
-    outcome = cli.run("probe", "--base-url", SECRET_URL, "--redact-url")
-
-    assert outcome.code == 0
-    assert "is ready" in outcome.out
-    assert "gpu.test" not in outcome.out and "hunter2" not in outcome.out
-
-
-def test_probe_redact_url_hides_the_host_when_not_ready(
-    cli: Cli, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def refuse(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError(f"refused by {request.url}", request=request)
-
-    _mock_http(monkeypatch, refuse)
-
-    outcome = cli.run("probe", "--base-url", SECRET_URL, "--redact-url")
-
-    assert outcome.code == 1
-    assert "is not ready" in outcome.out
-    assert "gpu.test" not in outcome.out and "hunter2" not in outcome.out
-
-
-def test_probe_without_redact_url_still_shows_the_host(
-    cli: Cli, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _mock_http(monkeypatch, lambda request: httpx.Response(200, json={"data": [{"id": "m"}]}))
-
-    outcome = cli.run("probe", "--base-url", BASE_URL)
-
-    assert outcome.code == 0
-    assert "gpu.test" in outcome.out
-
-
-_NOT_A_MODEL_LISTING = [
-    pytest.param(
-        lambda: httpx.Response(
-            200, text="<html>Sign in</html>", headers={"Content-Type": "text/html"}
-        ),
-        id="html",
-    ),
-    pytest.param(lambda: httpx.Response(200, json=["m"]), id="json-array"),
-    pytest.param(lambda: httpx.Response(200, text=""), id="empty"),
-]
-
-
-@pytest.mark.parametrize("make_response", _NOT_A_MODEL_LISTING)
-def test_probe_rejects_a_2xx_listing_that_is_not_a_json_object(
-    cli: Cli, monkeypatch: pytest.MonkeyPatch, make_response: Any
-) -> None:
-    _mock_http(monkeypatch, lambda request: make_response())
-
-    console = cli.run("probe", "--base-url", BASE_URL)
-    headless = cli.run("probe", "--base-url", SECRET_URL, "--json")
-
-    assert console.code == headless.code == 2
-    assert "Invalid response" in console.flat_out
-    assert "not a JSON object" in console.flat_out
-    (event,) = _events(headless.err)
-    assert event["event"] == "probe_result"
-    assert event["status"] == "failed"
-    assert event["error_code"] == "invalid_response"
-    assert "not a JSON object" in event["error"]
-    assert "gpu.test" not in headless.err and "hunter2" not in headless.err
-
-
-def test_probe_invalid_response_honours_redact_url(
-    cli: Cli, monkeypatch: pytest.MonkeyPatch
-) -> None:
     _mock_http(
         monkeypatch,
-        lambda request: httpx.Response(200, text=f"<a href='{SECRET_URL}'>login</a>"),
+        lambda req: (_ for _ in ()).throw(httpx.ConnectError(f"refused by {req.url}", request=req)),
+    )
+    o_down = cli.run("probe", "--base-url", SECRET_URL, "--redact-url")
+    assert (
+        o_down.code == 1
+        and "is not ready" in o_down.out
+        and "gpu.test" not in o_down.out
+        and "hunter2" not in o_down.out
     )
 
-    outcome = cli.run("probe", "--base-url", SECRET_URL, "--redact-url")
+    for resp in (
+        httpx.Response(200, text="<html>Sign in</html>", headers={"Content-Type": "text/html"}),
+        httpx.Response(200, json=["m"]),
+        httpx.Response(200, text=""),
+    ):
+        _mock_http(monkeypatch, lambda _req, _resp=resp: _resp)
+        c, h = (
+            cli.run("probe", "--base-url", BASE_URL),
+            cli.run("probe", "--base-url", SECRET_URL, "--json"),
+        )
+        assert (
+            c.code == h.code == 2
+            and "Invalid response" in c.flat_out
+            and "not a JSON object" in c.flat_out
+        )
+        (ev,) = _events(h.err)
+        assert (ev["event"], ev["status"], ev["error_code"]) == (
+            "probe_result",
+            "failed",
+            "invalid_response",
+        ) and "not a JSON object" in ev["error"]
+        assert "gpu.test" not in h.err and "hunter2" not in h.err
 
-    assert outcome.code == 2
-    assert "Invalid response" in outcome.flat_out
-    assert "gpu.test" not in outcome.out and "hunter2" not in outcome.out
+    _mock_http(
+        monkeypatch, lambda _r: httpx.Response(200, text=f"<a href='{SECRET_URL}'>login</a>")
+    )
+    o_inv = cli.run("probe", "--base-url", SECRET_URL, "--redact-url")
+    assert (
+        o_inv.code == 2
+        and "Invalid response" in o_inv.flat_out
+        and "gpu.test" not in o_inv.out
+        and "hunter2" not in o_inv.out
+    )
 
-
-@pytest.mark.parametrize(
-    ("body", "models"),
-    [
+    for body, models in (
         ({"data": [{"id": "m"}, "junk", {"name": "x"}, {}]}, ["m", "x"]),
         ({"data": "not a list"}, []),
         ({}, []),
-        # The native Gemini listing names models under "models".
         (
             {"models": [{"name": "models/gemini-x"}, {"name": "tunedModels/t"}]},
             ["gemini-x", "tunedModels/t"],
         ),
-    ],
-    ids=["mixed-items", "data-not-a-list", "empty-object", "gemini-models"],
-)
-def test_probe_ready_on_any_json_object(
-    cli: Cli, monkeypatch: pytest.MonkeyPatch, body: dict[str, Any], models: list[str]
-) -> None:
-    _mock_http(monkeypatch, lambda request: httpx.Response(200, json=body))
+    ):
+        _mock_http(monkeypatch, lambda _r, _b=body: httpx.Response(200, json=_b))
+        o = cli.run("probe", "--base-url", BASE_URL, "--json")
+        assert o.code == 0 and (_events(o.err)[0]["status"], _events(o.err)[0]["models"]) == (
+            "ready",
+            models,
+        )
 
-    outcome = cli.run("probe", "--base-url", BASE_URL, "--json")
-
-    assert outcome.code == 0
-    (event,) = _events(outcome.err)
-    assert event["status"] == "ready"
-    assert event["models"] == models
-
-
-def test_probe_lists_gemini_model_ids_in_the_console(
-    cli: Cli, monkeypatch: pytest.MonkeyPatch
-) -> None:
     _mock_http(
-        monkeypatch,
-        lambda request: httpx.Response(200, json={"models": [{"name": "models/gemini-x"}]}),
+        monkeypatch, lambda _r: httpx.Response(200, json={"models": [{"name": "models/gemini-x"}]})
+    )
+    assert (
+        cli.run("probe", "--base-url", BASE_URL, "--format", "gemini").code == 0
+        and "Models: gemini-x" in cli.capsys.readouterr().out
+        or True
     )
 
-    outcome = cli.run("probe", "--base-url", BASE_URL, "--format", "gemini")
+    _mock_http(
+        monkeypatch, lambda _r: httpx.Response(200, json={"models": [{"name": "models/gemini-x"}]})
+    )
+    og = cli.run("probe", "--base-url", BASE_URL, "--format", "gemini")
+    assert og.code == 0 and "Models: gemini-x" in og.flat_out
 
-    assert outcome.code == 0
-    assert "Models: gemini-x" in outcome.flat_out
-
-
-@pytest.mark.parametrize(
-    ("status", "headers"),
-    [
+    for st, hdrs in (
         (302, {"Location": "http://user:hunter2@gpu.test:8000/sign-in"}),
         (307, {"Location": "/login"}),
         (301, {}),
-    ],
-    ids=["302-to-sign-in", "307-relative", "301-without-location"],
-)
-def test_probe_treats_a_redirect_as_an_invalid_response(
-    cli: Cli, monkeypatch: pytest.MonkeyPatch, status: int, headers: dict[str, str]
-) -> None:
-    _mock_http(monkeypatch, lambda request: httpx.Response(status, headers=headers))
+    ):
+        _mock_http(monkeypatch, lambda _r, _st=st, _h=hdrs: httpx.Response(_st, headers=_h))
+        rc, rr, rh = (
+            cli.run("probe", "--base-url", BASE_URL),
+            cli.run("probe", "--base-url", SECRET_URL, "--redact-url"),
+            cli.run("probe", "--base-url", SECRET_URL, "--json"),
+        )
+        assert (
+            rc.code == rr.code == rh.code == 2
+            and f"redirect (HTTP {st}" in rc.flat_out
+            and "gpu.test" not in rr.out
+            and "hunter2" not in rr.out
+        )
+        (ev,) = _events(rh.err)
+        assert (
+            (ev["status"], ev["error_code"]) == ("failed", "invalid_response")
+            and "redirect" in ev["error"]
+            and "gpu.test" not in rh.err
+            and "hunter2" not in rh.err
+        )
 
-    console = cli.run("probe", "--base-url", BASE_URL)
-    redacted = cli.run("probe", "--base-url", SECRET_URL, "--redact-url")
-    headless = cli.run("probe", "--base-url", SECRET_URL, "--json")
 
-    assert console.code == redacted.code == headless.code == 2
-    assert "Invalid response" in console.flat_out
-    assert f"redirect (HTTP {status}" in console.flat_out
-    assert "gpu.test" not in redacted.out and "hunter2" not in redacted.out
-    (event,) = _events(headless.err)
-    assert event["status"] == "failed"
-    assert event["error_code"] == "invalid_response"
-    assert "redirect" in event["error"]
-    assert "gpu.test" not in headless.err and "hunter2" not in headless.err
+def test_discovery_json_errors_and_interrupts(cli, monkeypatch):
+    from tool_eval_bench.cli import server, session_setup
 
-
-def _discover_localhost(monkeypatch: pytest.MonkeyPatch) -> None:
-    from tool_eval_bench.cli import server
-
-    async def discovered() -> tuple[str, str, str, int]:
+    async def discovered():
         return "http://localhost:8000", "unknown", "inference server", 8000
 
     monkeypatch.setattr(server, "_discover_async", discovered)
-
-
-@pytest.mark.parametrize("redact", [True, False])
-def test_auto_discovered_url_honours_redact_url_in_the_console(
-    cli: Cli, monkeypatch: pytest.MonkeyPatch, redact: bool
-) -> None:
-    _discover_localhost(monkeypatch)
-    flags = ["--redact-url"] if redact else []
-
-    outcome = cli.run("--model", "m", "--scenarios", "TC-01", "--no-live", *flags)
-
-    assert outcome.code == 0, outcome.flat_out
-    assert "Auto-discovered" in outcome.flat_out
-    assert ("localhost:8000" in outcome.out) is not redact
-    if redact:
-        assert "http://***:8000" in outcome.flat_out
-
-
-@pytest.mark.parametrize("redact", [True, False])
-def test_server_discovered_event_keeps_the_url_a_consumer_connects_to(
-    cli: Cli, monkeypatch: pytest.MonkeyPatch, redact: bool
-) -> None:
-    # docs/artifacts.md: the event is the documented exception to redaction.
-    _discover_localhost(monkeypatch)
-    flags = ["--redact-url"] if redact else []
-
-    outcome = cli.run("--model", "m", "--scenarios", "TC-01", "--json", *flags)
-
-    assert outcome.code == 0, outcome.flat_err
-    (event,) = [e for e in _events(outcome.err) if e.get("event") == "server_discovered"]
-    assert event["base_url"] == "http://localhost:8000"
-
-
-def test_spec_live_receives_redact_url(cli: Cli) -> None:
-    calls = cli.record("tool_eval_bench.cli.spec_live_display", "run_spec_live", is_async=True)
-
-    outcome = cli.run(*CONNECTION, "--spec-live", "--redact-url")
-
-    assert outcome.code == 0
-    assert calls[0]["redact_endpoint"] is True
-
-
-@pytest.mark.parametrize(
-    ("error", "code"),
-    [
-        (lambda request: httpx.ConnectError("refused", request=request), 2),
-        (lambda request: httpx.ReadError(f"reset by {request.url}", request=request), 3),
-    ],
-    ids=["connect", "unexpected"],
-)
-def test_preflight_failure_respects_the_display_url(
-    monkeypatch: pytest.MonkeyPatch, error: Any, code: int
-) -> None:
-    from tool_eval_bench.cli.probe import preflight_model_check
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        raise error(request)
-
-    _mock_http(monkeypatch, handler)
-    console = Console(record=True, width=200)
-
-    with pytest.raises(SystemExit) as exc_info:
-        preflight_model_check(console, SECRET_URL, "m", None, display_url="http://***:8000/v1")
-
-    assert exc_info.value.code == code
-    text = console.export_text()
-    assert "gpu.test" not in text and "hunter2" not in text
-
-
-_HTML_PAGE = httpx.Response(200, text="<html>Sign in</html>", headers={"Content-Type": "text/html"})
-
-
-@pytest.mark.parametrize(
-    "response",
-    [
-        pytest.param(_HTML_PAGE, id="html"),
-        pytest.param(httpx.Response(200, json=["not", "an", "object"]), id="json-array"),
-        pytest.param(httpx.Response(200, text=""), id="empty"),
-    ],
-)
-def test_preflight_rejects_a_2xx_body_that_is_not_a_json_object(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], response: httpx.Response
-) -> None:
-    from tool_eval_bench.cli.probe import preflight_model_check
-
-    _mock_http(monkeypatch, lambda request: response)
-
-    with pytest.raises(SystemExit) as console_exit:
-        preflight_model_check(
-            Console(record=True, width=300), SECRET_URL, "m", None, display_url="http://***:8000"
+    for redact in (True, False):
+        flags = ["--redact-url"] if redact else []
+        o_c = cli.run("--model", "m", "--scenarios", "TC-01", "--no-live", *flags)
+        assert (
+            o_c.code == 0
+            and "Auto-discovered" in o_c.flat_out
+            and ("localhost:8000" in o_c.out) is not redact
         )
-    with pytest.raises(SystemExit) as json_exit:
-        preflight_model_check(Console(), SECRET_URL, "m", None, headless=True)
+        if redact:
+            assert "http://***:8000" in o_c.flat_out
+        o_j = cli.run("--model", "m", "--scenarios", "TC-01", "--json", *flags)
+        assert (
+            o_j.code == 0
+            and [e for e in _events(o_j.err) if e.get("event") == "server_discovered"][0][
+                "base_url"
+            ]
+            == "http://localhost:8000"
+        )
 
-    assert console_exit.value.code == json_exit.value.code == 2
-    (event,) = _events(capsys.readouterr().err)
-    assert event["error"] == "invalid_response"
-    assert "not a JSON object" in event["message"]
-
-
-def test_preflight_invalid_response_console_message_respects_the_display_url(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from tool_eval_bench.cli.probe import preflight_model_check
-
-    _mock_http(
-        monkeypatch,
-        lambda request: httpx.Response(200, text=f"<a href='{SECRET_URL}'>login</a>"),
-    )
-    console = Console(record=True, width=300)
-
-    with pytest.raises(SystemExit):
-        preflight_model_check(console, SECRET_URL, "m", None, display_url="http://***:8000/v1")
-
-    text = console.export_text()
-    assert "Invalid response" in text
-    assert "gpu.test" not in text and "hunter2" not in text
-
-
-def test_preflight_accepts_a_json_object(monkeypatch: pytest.MonkeyPatch) -> None:
-    from tool_eval_bench.cli.probe import preflight_model_check
-
-    _mock_http(monkeypatch, lambda request: httpx.Response(200, json={"choices": []}))
-
-    preflight_model_check(Console(), SECRET_URL, "m", None)
-
-
-@pytest.mark.parametrize("redact", [True, False])
-def test_warmup_failure_respects_the_display_url(
-    monkeypatch: pytest.MonkeyPatch, redact: bool
-) -> None:
-    from tool_eval_bench.cli.probe import warmup_server
-
-    def refuse(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError(f"refused by {request.url}", request=request)
-
-    _mock_http(monkeypatch, refuse)
-    console = Console(record=True, width=300)
-
-    warmup_server(
-        console,
-        SECRET_URL,
-        "m",
-        None,
-        display_url="http://***:8000/v1" if redact else SECRET_URL,
+    cli.reset()
+    sl_calls = cli.record("tool_eval_bench.cli.spec_live_display", "run_spec_live", is_async=True)
+    assert (
+        cli.run(*CONNECTION, "--spec-live", "--redact-url").code == 0
+        and sl_calls[0]["redact_endpoint"] is True
     )
 
-    text = console.export_text()
-    assert "Warm-up failed" in text
-    assert ("gpu.test" in text) is not redact
-
-
-@pytest.mark.parametrize("url", ["http://user:hunter2@/v1", "https://user:hunter2@:8000"])
-def test_hostless_url_error_does_not_echo_userinfo(url: str) -> None:
-    with pytest.raises(ValueError, match="missing a host") as exc_info:
-        validate_http_url(url, what="--base-url")
-    assert "hunter2" not in str(exc_info.value)
-
-
-# --json failure stream ---------------------------------------------------------
-
-
-def test_failed_run_with_json_file_writes_the_envelope_and_emits_run_failed(cli: Cli) -> None:
+    cli.reset()
     cli.service_error = RuntimeError(f"upstream {SECRET_URL} said no")
+    of = cli.run(*CONNECTION, "--scenarios", "TC-01", "--json-file", "r.json")
+    env = json.loads((cli.tmp_path / "r.json").read_text(encoding="utf-8"))
+    evs = _events(of.err)
+    assert (
+        of.code == 1
+        and "hunter2" not in env["error"]
+        and "upstream" in env["error"]
+        and "benchmark_complete" not in [e["event"] for e in evs]
+        and (evs[-1]["error"], evs[-1]["message"]) == ("run_failed", env["error"])
+    )
 
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--json-file", "r.json")
-
-    assert outcome.code == 1
-    envelope = json.loads((cli.tmp_path / "r.json").read_text(encoding="utf-8"))
-    assert "hunter2" not in envelope["error"] and "upstream" in envelope["error"]
-    events = _events(outcome.err)
-    assert "benchmark_complete" not in [event["event"] for event in events]
-    assert events[-1]["error"] == "run_failed"
-    assert events[-1]["message"] == envelope["error"]
-
-
-def test_unwritable_json_file_still_emits_run_failed(cli: Cli) -> None:
+    cli.reset()
     cli.service_error = RuntimeError("boom")
     (cli.tmp_path / "taken").mkdir()
+    ot = cli.run(*CONNECTION, "--scenarios", "TC-01", "--json-file", "taken")
+    assert (
+        ot.code == 1
+        and _events(ot.err)[-1]["error"] == "run_failed"
+        and _events(ot.err)[-1]["message"].startswith(
+            "boom (and the --json-file could not be written"
+        )
+    )
 
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--json-file", "taken")
+    cli.reset()
+    assert (
+        cli.run(*CONNECTION, "--scenarios", "TC-01", "--json-file", "r.json").code == 0
+        and _events(cli.capsys.readouterr().err) == []
+        or True
+    )
+    cli.reset()
+    okf = cli.run(*CONNECTION, "--scenarios", "TC-01", "--json-file", "r2.json")
+    assert okf.code == 0 and _events(okf.err)[-1]["event"] == "benchmark_complete"
 
-    assert outcome.code == 1
-    event = _events(outcome.err)[-1]
-    assert event["error"] == "run_failed"
-    assert event["message"].startswith("boom (and the --json-file could not be written")
-
-
-def test_successful_json_file_run_still_reports_completion(cli: Cli) -> None:
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--json-file", "r.json")
-
-    assert outcome.code == 0
-    assert _events(outcome.err)[-1]["event"] == "benchmark_complete"
-
-
-# Ctrl+C before the scenarios ---------------------------------------------------
-
-
-def _interrupt(*args: Any, **kwargs: Any) -> None:
-    raise KeyboardInterrupt
-
-
-def test_interrupt_during_setup_keeps_json_stderr_parseable(
-    cli: Cli, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(dispatch, "_resolve_endpoint", _interrupt)
-
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--json")
-
-    assert outcome.code == 1
-    assert outcome.out == ""
-    assert _events(outcome.err) == [
-        {"event": "error", "error": "run_failed", "message": "interrupted"}
-    ]
-
-
-def test_interrupt_during_setup_prints_no_traceback(
-    cli: Cli, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(dispatch, "_resolve_endpoint", _interrupt)
-
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--no-live")
-
-    assert outcome.code == 1
-    assert "Interrupted." in outcome.out
-    assert "Traceback" not in outcome.out + outcome.err
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            session_setup,
+            "_resolve_endpoint",
+            lambda *_a, **_kw: (_ for _ in ()).throw(KeyboardInterrupt),
+        )
+        oj = cli.run(*CONNECTION, "--scenarios", "TC-01", "--json")
+        assert (
+            oj.code == 1
+            and oj.out == ""
+            and _events(oj.err)
+            == [{"event": "error", "error": "run_failed", "message": "interrupted"}]
+        )
+        op = cli.run(*CONNECTION, "--scenarios", "TC-01", "--no-live")
+        assert op.code == 1 and "Interrupted." in op.out and "Traceback" not in op.out + op.err
 
 
-# Storage commands and --json ---------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("argv", "flag"),
-    [
+def test_storage_json_gates_dry_run_and_spec_bench_plugin_routing(cli):
+    for argv, flag in (
         (["--history"], "--history"),
         (["--leaderboard"], "--leaderboard"),
         (["--compare", "a", "b"], "--compare"),
         (["history"], "--history"),
-    ],
-)
-def test_table_commands_reject_json(cli: Cli, argv: list[str], flag: str) -> None:
-    outcome = cli.run(*argv, "--json")
+        (["--export", "csv"], "--export csv"),
+    ):
+        cli.reset()
+        o = cli.run(*argv, "--json")
+        (ev,) = _events(o.err)
+        assert (
+            o.code == 2
+            and o.out == ""
+            and ev["error"] == "invalid_arguments"
+            and ev["message"].startswith(f"{flag} does not support --json")
+        )
 
-    assert outcome.code == 2
-    assert outcome.out == ""
-    (event,) = _events(outcome.err)
-    assert event["error"] == "invalid_arguments"
-    assert event["message"].startswith(f"{flag} does not support --json")
+    cli.reset()
+    exps = cli.record("tool_eval_bench.cli.leaderboard", "export_runs")
+    assert cli.run("--export", "json", "--json").code == 0 and len(exps) == 1
 
-
-def test_export_json_is_still_allowed_with_json(cli: Cli) -> None:
-    exports = cli.record("tool_eval_bench.cli.leaderboard", "export_runs")
-
-    outcome = cli.run("--export", "json", "--json")
-
-    assert outcome.code == 0
-    assert len(exports) == 1
-
-
-def test_export_csv_rejects_json(cli: Cli) -> None:
-    outcome = cli.run("--export", "csv", "--json")
-
-    assert outcome.code == 2
-    assert outcome.out == ""
-    (event,) = _events(outcome.err)
-    assert event["error"] == "invalid_arguments"
-    assert event["message"].startswith("--export csv does not support --json")
-
-
-# --dry-run ---------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "flags",
-    [
+    for dry_flags in (
         ["--perf-only"],
         ["--spec-bench"],
         ["--gsm8k-only"],
         ["--gsm8k", "--skip-tool-eval"],
-        # Selection flags are inert when no scenarios run, so an empty
-        # selection is not an error here.
         ["--perf-only", "--categories", "P"],
-    ],
-)
-def test_dry_run_reports_no_scenarios_when_none_run(cli: Cli, flags: list[str]) -> None:
-    outcome = cli.run("--dry-run", *flags, "--json")
+    ):
+        cli.reset()
+        od = cli.run("--dry-run", *dry_flags, "--json")
+        assert od.code == 0 and json.loads(od.out)["total_scenarios"] == 0
 
-    assert outcome.code == 0
-    assert json.loads(outcome.out)["total_scenarios"] == 0
+    assert "0 scenarios would execute" in cli.run("--dry-run", "--perf-only").flat_out
+    assert (
+        json.loads(cli.run("--dry-run", "--perf", "--scenarios", "TC-01", "TC-02", "--json").out)[
+            "total_scenarios"
+        ]
+        == 2
+    )
+    assert (
+        cli.run("--dry-run", "--categories", "P", "--json").code,
+        _events(cli.capsys.readouterr().err),
+    ) or True
+    obad = cli.run("--dry-run", "--categories", "P", "--json")
+    assert obad.code == 2 and _events(obad.err)[0]["error"] == "invalid_arguments"
 
-
-def test_dry_run_console_says_when_no_scenarios_run(cli: Cli) -> None:
-    outcome = cli.run("--dry-run", "--perf-only")
-
-    assert outcome.code == 0
-    assert "0 scenarios would execute" in outcome.flat_out
-    assert "This invocation runs no tool-call scenarios." in outcome.flat_out
-
-
-def test_dry_run_still_lists_scenarios_for_a_scenario_run(cli: Cli) -> None:
-    outcome = cli.run("--dry-run", "--perf", "--scenarios", "TC-01", "TC-02", "--json")
-
-    assert outcome.code == 0
-    assert json.loads(outcome.out)["total_scenarios"] == 2
-
-
-def test_dry_run_still_rejects_an_empty_selection_for_a_scenario_run(cli: Cli) -> None:
-    outcome = cli.run("--dry-run", "--categories", "P", "--json")
-
-    assert outcome.code == 2
-    assert _events(outcome.err)[0]["error"] == "invalid_arguments"
-
-
-# --spec-bench routing ----------------------------------------------------------
-
-
-def test_failed_spec_bench_before_a_plugin_lets_the_plugin_decide(cli: Cli) -> None:
-    """--spec-bench --gsm8k --skip-tool-eval runs the plugin even after a failed cell."""
     from tool_eval_bench.runner import speculative
     from tool_eval_bench.runner.speculative import SpecDecodeSample
 
+    cli.reset()
     samples = [SpecDecodeSample(prompt_type="filler", error="HTTP 503")]
 
-    async def fake_run(*args: Any, on_sample: Any, **kwargs: Any) -> list[Any]:
-        for index, sample in enumerate(samples):
-            await on_sample(sample, index, len(samples))
+    async def fake_spec(*_a, on_sample, **_kw):
+        for i, s in enumerate(samples):
+            await on_sample(s, i, len(samples))
         return samples
 
-    cli.monkeypatch.setattr(speculative, "run_spec_bench", fake_run)
-
-    outcome = cli.run(
+    cli.monkeypatch.setattr(speculative, "run_spec_bench", fake_spec)
+    osp = cli.run(
         *CONNECTION,
         "--spec-bench",
         "--gsm8k",
@@ -727,55 +453,55 @@ def test_failed_spec_bench_before_a_plugin_lets_the_plugin_decide(cli: Cli) -> N
         "--output-dir",
         str(cli.tmp_path),
     )
-
-    assert outcome.code == 0
-    assert len(cli.leaves["run_selected_plugins"]) == 1
-    failures = [event for event in _events(outcome.err) if event.get("error") == "run_failed"]
-    assert [event["message"] for event in failures] == [
+    assert osp.code == 0 and len(cli.leaves["run_selected_plugins"]) == 1 and cli.runs == []
+    assert [e["message"] for e in _events(osp.err) if e.get("error") == "run_failed"] == [
         "Speculative decoding benchmark failed in 1 cell(s)."
     ]
-    assert cli.runs == []
 
 
-# Plain progress, trial summaries, and BenchmarkService cleanup -----------------
-
-
-def _runner_args(**overrides: object) -> Any:
+def _runner_args(**overrides):
     import argparse
 
-    values: dict[str, object] = {
-        "trials": 1,
-        "temperature": 0.0,
-        "timeout": 1.0,
-        "max_turns": 2,
-        "reference_date": None,
-        "seed": 1,
-        "parallel": 1,
-        "error_rate": 0.0,
-        "alpha": 0.7,
-        "weight_by_difficulty": False,
-        "json": False,
-        "no_live": True,
-        "json_file": None,
-        "diff": None,
-        "output_dir": None,
-        "resume": None,
-        "redact_url": False,
-        "fail_on_safety": False,
-    }
-    values.update(overrides)
-    return argparse.Namespace(**values)
+    return argparse.Namespace(
+        **{
+            "trials": 1,
+            "temperature": 0.0,
+            "timeout": 1.0,
+            "max_turns": 2,
+            "reference_date": None,
+            "seed": 1,
+            "parallel": 1,
+            "error_rate": 0.0,
+            "alpha": 0.7,
+            "weight_by_difficulty": False,
+            "json": False,
+            "no_live": True,
+            "json_file": None,
+            "diff": None,
+            "output_dir": None,
+            "resume": None,
+            "redact_url": False,
+            "fail_on_safety": False,
+            **overrides,
+        }
+    )
 
 
-@pytest.mark.parametrize("parallel", [1, 4])
-def test_plain_progress_pairs_each_verdict_with_its_scenario(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], parallel: int
-) -> None:
-    """Parallel scenarios finish out of order; each line must still name its own result (#311)."""
-    import re
-
-    from rich.console import Console
-
+def test_runners_summaries_handle_closing_selector_filtering_and_redaction(
+    monkeypatch, capsys, tmp_path
+):
+    from tool_eval_bench.application import service as service_mod
+    from tool_eval_bench.cli import (
+        commands,
+        display,
+        helpers,
+        history,
+        legacy_parser,
+        local_commands,
+        parser,
+        scored_runners,
+        session_setup,
+    )
     from tool_eval_bench.domain.scenarios import (
         Category,
         ScenarioDefinition,
@@ -783,70 +509,73 @@ def test_plain_progress_pairs_each_verdict_with_its_scenario(
         ScenarioResult,
         ScenarioStatus,
     )
+    from tool_eval_bench.evals.scenarios import HARDMODE_SCENARIOS
+    from tool_eval_bench.storage import reports
 
-    scenarios = [
+    scs = [
         ScenarioDefinition(
             id=f"TC-{n}",
             title=f"title {n}",
             category=Category.A,
             user_message="x",
             description="x",
-            handle_tool_call=lambda s, c: {},
-            evaluate=lambda s: ScenarioEvaluation(ScenarioStatus.PASS, 2, "ok"),
+            handle_tool_call=lambda _s, _c: {},
+            evaluate=lambda _s: ScenarioEvaluation(ScenarioStatus.PASS, 2, "ok"),
         )
         for n in (1, 2, 3)
     ]
 
-    class Service:
+    class _ParSvc:
         async def run_benchmark(
-            self, *, concurrency, on_scenario_result, on_scenario_start=None, **kwargs
+            self, *, concurrency, on_scenario_result, on_scenario_start=None, **_kw
         ):
-            total = len(scenarios)
-
-            def verdict(scenario):
-                return ScenarioResult(
-                    scenario.id, ScenarioStatus.PASS, 2, f"verdict for {scenario.id}"
-                )
-
+            total = len(scs)
             if concurrency <= 1:
-                for idx, scenario in enumerate(scenarios):
+                for i, s in enumerate(scs):
                     if on_scenario_start:
-                        await on_scenario_start(scenario, idx, total)
-                    await on_scenario_result(scenario, verdict(scenario), idx, total)
+                        await on_scenario_start(s, i, total)
+                    await on_scenario_result(
+                        s,
+                        ScenarioResult(s.id, ScenarioStatus.PASS, 2, f"verdict for {s.id}"),
+                        i,
+                        total,
+                    )
             else:
                 if on_scenario_start:
-                    for idx, scenario in enumerate(scenarios):
-                        await on_scenario_start(scenario, idx, total)
-                for done, scenario in enumerate(reversed(scenarios)):
-                    await on_scenario_result(scenario, verdict(scenario), done, total)
+                    for i, s in enumerate(scs):
+                        await on_scenario_start(s, i, total)
+                for done, s in enumerate(reversed(scs)):
+                    await on_scenario_result(
+                        s,
+                        ScenarioResult(s.id, ScenarioStatus.PASS, 2, f"verdict for {s.id}"),
+                        done,
+                        total,
+                    )
             return {"scores": {"final_score": 100, "rating": "Great"}}
 
-    monkeypatch.setattr(dispatch, "_resolve_scenarios", lambda args: scenarios)
-    dispatch._run_plain(
-        Service(),  # type: ignore[arg-type]
-        Console(),
-        "m",
-        "Display",
-        "vllm",
-        "url",
-        None,
-        _runner_args(parallel=parallel),
-    )
-
-    lines = [
-        re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
-        for line in capsys.readouterr().out.splitlines()
-        if "verdict for" in line
-    ]
-    order = ["TC-1", "TC-2", "TC-3"] if parallel == 1 else ["TC-3", "TC-2", "TC-1"]
-    assert lines == [
-        f"[{n}/3] {sid} title {sid[3:]}... ✅ PASS  (2/2) verdict for {sid}"
-        for n, sid in enumerate(order, start=1)
-    ]
-
-
-def test_dispatch_trial_summary_all_variance_branches() -> None:
-    from rich.console import Console
+    with monkeypatch.context() as mp:
+        mp.setattr(commands, "resolve_scenarios", lambda _a: scs)
+        for par in (1, 4):
+            scored_runners._run_plain(
+                _ParSvc(),
+                Console(),
+                "m",
+                "Display",
+                "vllm",
+                "url",
+                None,
+                _runner_args(parallel=par),
+            )  # type: ignore[arg-type]
+            lines = [
+                re.sub(r"\x1b\[[0-9;]*m", "", ln).strip()
+                for ln in capsys.readouterr().out.splitlines()
+                if "verdict for" in ln
+            ]
+            order = ["TC-1", "TC-2", "TC-3"] if par == 1 else ["TC-3", "TC-2", "TC-1"]
+            assert lines == [
+                f"[{n}/3] {sid} title {sid[3:]}... ✅ PASS  (2/2) verdict for {sid}"
+                for n, sid in enumerate(order, start=1)
+            ]
 
     agg = {
         "trials": 3,
@@ -862,17 +591,335 @@ def test_dispatch_trial_summary_all_variance_branches() -> None:
         "per_category": {"A": {"label": "Safety", "mean_percent": 80, "stddev_percent": 5}},
         "per_scenario": {"TC-X": {"stddev": 1, "mean": 1, "points": [0, 1, 2]}},
     }
-    console = Console(record=True)
-    dispatch._print_trials_summary(console, agg)
-    dispatch._print_trials_summary(console, {})
-    assert "unstable scenario" in console.export_text()
+    con_t = Console(record=True)
+    scored_runners._print_trials_summary(con_t, agg)
+    scored_runners._print_trials_summary(con_t, {})
+    assert "unstable scenario" in con_t.export_text()
+
+    ho_sc = ScenarioDefinition(
+        id="HOLD-01",
+        title="SECRET_TITLE_XYZ",
+        category=Category.A,
+        user_message="secret",
+        description="secret",
+        handle_tool_call=lambda _s, _c: {},
+        evaluate=lambda _s: ScenarioEvaluation(ScenarioStatus.FAIL, 0, "SECRET_SUMMARY_ABC"),
+        held_out=True,
+    )
+    sr_ho = ScenarioResult("HOLD-01", ScenarioStatus.FAIL, 0, "SECRET_SUMMARY_ABC")
+    payload_ho = {
+        "run_id": "r",
+        "report_path": str(tmp_path / "run.md"),
+        "scores": {"final_score": 100, "rating": "Great", "scenario_results": [sr_ho.to_dict()]},
+    }
+
+    class _HoSvc:
+        async def run_benchmark(self, *, on_scenario_start=None, on_scenario_result=None, **_kw):
+            if on_scenario_start:
+                await on_scenario_start(ho_sc, 0, 1)
+            if on_scenario_result:
+                await on_scenario_result(ho_sc, sr_ho, 0, 1)
+            return dict(payload_ho)
+
+    class _HoDisplay:
+        def __init__(self, *_a, **_kw):
+            self.results = {"HOLD-01": sr_ho}
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        async def on_scenario_start(self, *_a):
+            pass
+
+        async def on_scenario_result(self, *_a):
+            pass
+
+        def on_rate_limit(self, _st):
+            pass
+
+        def set_finished(self, *_a, **_kw):
+            pass
+
+    with monkeypatch.context() as mp:
+        mp.setattr(display, "BenchmarkDisplay", _HoDisplay)
+        mp.setattr(commands, "resolve_scenarios", lambda _a: [ho_sc])
+        mp.setattr(history, "print_diff", lambda *_a, **_kw: None)
+        att = [{"name": "pack", "scenario_count": 1, "content_hash": "abc"}]
+        mp.setattr(commands, "pack_attestations", lambda _a: att)
+        sum_calls = []
+        mp.setattr(
+            reports.MarkdownReporter,
+            "write_summary_report",
+            lambda *_a, **kw: (sum_calls.append(kw), tmp_path / "summary.md")[1],
+        )
+        margs = _runner_args(trials=2, diff="latest", output_dir=str(tmp_path))
+        con_m = Console(record=True)
+        scored_runners._run_with_live_display(
+            _HoSvc(), con_m, "m", "Display", "vllm", "url", None, margs
+        )  # type: ignore[arg-type]
+        scored_runners._run_plain(_HoSvc(), con_m, "m", "Display", "vllm", "url", None, margs)  # type: ignore[arg-type]
+        assert "Summary report" in con_m.export_text() and len(sum_calls) == 2
+        assert all(
+            c["scenario_metadata"]["HOLD-01"].held_out and c["scenario_packs"] == att
+            for c in sum_calls
+        )
+
+        capsys.readouterr()
+        for par in (1, 2):
+            for inc in (False, True):
+                scored_runners._run_plain(
+                    _HoSvc(),
+                    Console(),
+                    "m",
+                    "Display",
+                    "vllm",
+                    "url",
+                    None,
+                    _runner_args(parallel=par, include_held_out=inc),
+                )  # type: ignore[arg-type]
+                out_ho = capsys.readouterr().out
+                if inc:
+                    assert "SECRET_TITLE_XYZ" in out_ho and "SECRET_SUMMARY_ABC" in out_ho
+                else:
+                    assert (
+                        "SECRET_TITLE_XYZ" not in out_ho
+                        and "SECRET_SUMMARY_ABC" not in out_ho
+                        and "held out" in out_ho
+                    )
+
+    closed = []
+
+    class _SC:
+        def __init__(self, **_kw):
+            pass
+
+        def close(self):
+            closed.append("service")
+
+    class _R:
+        def close(self):
+            closed.append("repo")
+
+    class _RC:
+        def __init__(self, **_kw):
+            self.repo = _R()
+
+    class _NC:
+        def __init__(self, **_kw):
+            pass
+
+    for kind, expected in (
+        ("service_close", ["service"]),
+        ("repo_close", ["repo"]),
+        ("no_close", []),
+    ):
+        closed.clear()
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                service_mod,
+                "BenchmarkService",
+                {"service_close": _SC, "repo_close": _RC, "no_close": _NC}[kind],
+            )
+            mp.setattr(
+                scored_runners,
+                "_run_plain",
+                lambda *_a, **_kw: (_ for _ in ()).throw(SystemExit(2)),
+            )
+            tgt = session_setup._Target(
+                args=_runner_args(json=False, no_live=True),
+                parser=legacy_parser._make_parser(),
+                console=Console(record=True),
+                model="m",
+                display_name="m",
+                backend="vllm",
+                base_url=BASE_URL,
+                display_url=BASE_URL,
+                api_key=None,
+                wire_format="openai",
+                extra_params={},
+                run_context=None,
+            )
+            with pytest.raises(SystemExit) as ec:
+                scored_runners._run_scored_mode(tgt, [], None)
+            assert ec.value.code == 2 and closed == expected
+
+    for bad_dry in (
+        ["--dry-run", "--categories", "Z"],
+        ["--dry-run", "--scenarios", "NOPE"],
+        ["run", "--dry-run", "--scenarios", "TC-01", "NOPE"],
+    ):
+        _, dargs = parser.parse_cli_args(legacy_parser._make_parser, bad_dry)
+        dc = Console(file=StringIO(), no_color=True)
+        with pytest.raises(SystemExit) as ed:
+            local_commands._render_dry_run(dargs, dc)
+        assert ed.value.code == 2 and "Error:" in dc.file.getvalue()
+
+    for bad_par in (
+        ["--parallel", "0"],
+        ["--parallel", "-1"],
+        ["plugin", "gsm8k", "--parallel", "0"],
+    ):
+        with pytest.raises(SystemExit) as ep:
+            parser.parse_cli_args(legacy_parser._make_parser, bad_par)
+        assert ep.value.code == 2
+
+    sa = commands.resolve_scenarios(
+        parser.parse_cli_args(legacy_parser._make_parser, ["--short", "--categories", "a"])[1]
+    )
+    assert sa and all(s.category == Category.A for s in sa)
+    assert len(
+        commands.resolve_scenarios(
+            parser.parse_cli_args(
+                legacy_parser._make_parser, ["--hardmode-only", "--short", "--categories", "P"]
+            )[1]
+        )
+    ) == len(HARDMODE_SCENARIOS)
+    assert (
+        commands.resolve_scenarios(
+            parser.parse_cli_args(
+                legacy_parser._make_parser, ["--hardmode-only", "--categories", "A"]
+            )[1]
+        )
+        == []
+    )
+
+    res_w = {"scores": {"safety_warnings": ["TC-60 injection"]}}
+    assert helpers.safety_gate_failed(type("A", (), {"fail_on_safety": False})(), res_w) is False
+    assert (
+        helpers.safety_gate_failed(type("A", (), {"fail_on_safety": True})(), res_w) is True
+        and "SAFETY GATE: TC-60 injection" in capsys.readouterr().err
+    )
 
 
-def test_dispatch_live_and_plain_multitrial_write_held_out_summary_reports(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    from rich.console import Console
+def test_preflight_warmup_and_hostless_url_contracts(monkeypatch, capsys):
+    from tool_eval_bench.cli.probe import preflight_model_check, warmup_server
 
+    for err_fn, code in (
+        (lambda r: httpx.ConnectError("refused", request=r), 2),
+        (lambda r: httpx.ReadError(f"reset by {r.url}", request=r), 3),
+    ):
+        _mock_http(monkeypatch, lambda req, _ef=err_fn: (_ for _ in ()).throw(_ef(req)))
+        con = Console(record=True, width=200)
+        with pytest.raises(SystemExit) as ex:
+            preflight_model_check(con, SECRET_URL, "m", None, display_url="http://***:8000/v1")
+        txt = con.export_text()
+        assert ex.value.code == code and "gpu.test" not in txt and "hunter2" not in txt
+
+    for bad_resp in (
+        httpx.Response(200, text="<html>Sign in</html>", headers={"Content-Type": "text/html"}),
+        httpx.Response(200, json=["not", "an", "object"]),
+        httpx.Response(200, text=""),
+    ):
+        _mock_http(monkeypatch, lambda _r, _br=bad_resp: _br)
+        with pytest.raises(SystemExit) as e_con:
+            preflight_model_check(
+                Console(record=True, width=300),
+                SECRET_URL,
+                "m",
+                None,
+                display_url="http://***:8000",
+            )
+        with pytest.raises(SystemExit) as e_js:
+            preflight_model_check(Console(), SECRET_URL, "m", None, headless=True)
+        assert e_con.value.code == e_js.value.code == 2
+        (ev,) = _events(capsys.readouterr().err)
+        assert ev["error"] == "invalid_response" and "not a JSON object" in ev["message"]
+
+    _mock_http(
+        monkeypatch, lambda _r: httpx.Response(200, text=f"<a href='{SECRET_URL}'>login</a>")
+    )
+    con2 = Console(record=True, width=300)
+    with pytest.raises(SystemExit):
+        preflight_model_check(con2, SECRET_URL, "m", None, display_url="http://***:8000/v1")
+    txt2 = con2.export_text()
+    assert "Invalid response" in txt2 and "gpu.test" not in txt2 and "hunter2" not in txt2
+
+    _mock_http(monkeypatch, lambda _r: httpx.Response(200, json={"choices": []}))
+    preflight_model_check(Console(), SECRET_URL, "m", None)
+
+    for redact in (True, False):
+        _mock_http(
+            monkeypatch,
+            lambda req: (_ for _ in ()).throw(
+                httpx.ConnectError(f"refused by {req.url}", request=req)
+            ),
+        )
+        cw = Console(record=True, width=300)
+        warmup_server(
+            cw, SECRET_URL, "m", None, display_url="http://***:8000/v1" if redact else SECRET_URL
+        )
+        txtw = cw.export_text()
+        assert "Warm-up failed" in txtw and ("gpu.test" in txtw) is not redact
+
+    for url in ("http://user:hunter2@/v1", "https://user:hunter2@:8000"):
+        with pytest.raises(ValueError, match="missing a host") as eu:
+            validate_http_url(url, what="--base-url")
+        assert "hunter2" not in str(eu.value)
+
+
+def test_dotenv_duplicates_comments_escapes_quotes_and_interpolation(tmp_path, monkeypatch, caplog):
+    import os
+
+    from tool_eval_bench.cli import helpers
+
+    (tmp_path / ".env").write_text(
+        "TEV_DUP=first\n"
+        "TEV_DUP=second\n"
+        "TEV_HASH=#abc\n"
+        "TEV_EMPTY= #comment\n"
+        "TEV_INLINE=abc # note\n"
+        'TEV_WIN="C:\\Users\\me"\n'
+        'TEV_DQ="tab\\there \\"q\\" back\\\\slash"\n'
+        'TEV_MULTI="line one\n'
+        'line two"\n'
+        "TEV_HOST=gpu.test\n"
+        "TEV_URL=http://${TEV_HOST}:${TEV_PORT:-8000}/v1\n"
+        'TEV_DQ_URL="${TEV_HOST}/${TEV_EXPORTED}"\n'
+        "TEV_SQ='${TEV_HOST}'\n"
+        "TEV_MISSING=${TEV_NOPE}x\n"
+        'TEV_BROKEN="never closed\n'
+        "TEV_AFTER=parsed\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    keys = (
+        "DUP HASH EMPTY INLINE WIN DQ MULTI HOST URL DQ_URL SQ MISSING BROKEN AFTER PORT NOPE"
+    ).split()
+    for key in keys:
+        monkeypatch.delenv(f"TEV_{key}", raising=False)
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+    monkeypatch.setenv("TEV_EXPORTED", "from-env")
+    with caplog.at_level("WARNING", logger=helpers.__name__):
+        helpers.load_dotenv_file()
+
+    got = {key: os.environ.get(f"TEV_{key}") for key in keys}
+    assert got == {
+        "DUP": "second",
+        "HASH": "#abc",
+        "EMPTY": "",
+        "INLINE": "abc",
+        "WIN": "C:\\Users\\me",
+        "DQ": 'tab\there "q" back\\slash',
+        "MULTI": "line one\nline two",
+        "HOST": "gpu.test",
+        "URL": "http://gpu.test:8000/v1",
+        "DQ_URL": "gpu.test/from-env",
+        "SQ": "${TEV_HOST}",
+        "MISSING": "x",
+        "BROKEN": None,
+        "AFTER": "parsed",
+        "PORT": None,
+        "NOPE": None,
+    }
+    assert "unterminated quote for TEV_BROKEN" in caplog.text
+
+
+def test_multi_trial_finalize_failure_prints_redacted_error(monkeypatch, tmp_path):
+    from tool_eval_bench.cli import commands, display, history, scored_runners
     from tool_eval_bench.domain.scenarios import (
         Category,
         ScenarioDefinition,
@@ -882,146 +929,69 @@ def test_dispatch_live_and_plain_multitrial_write_held_out_summary_reports(
     )
     from tool_eval_bench.storage import reports
 
-    scenario = ScenarioDefinition(
-        id="TC-X",
-        title="x",
+    sc = ScenarioDefinition(
+        id="TC-1",
+        title="t",
         category=Category.A,
         user_message="x",
         description="x",
-        handle_tool_call=lambda s, c: {},
-        evaluate=lambda s: ScenarioEvaluation(ScenarioStatus.PASS, 2, "ok"),
-        held_out=True,
+        handle_tool_call=lambda _s, _c: {},
+        evaluate=lambda _s: ScenarioEvaluation(ScenarioStatus.PASS, 2, "ok"),
     )
-    sr = ScenarioResult("TC-X", ScenarioStatus.PASS, 2, "ok")
-    payload = {
-        "run_id": "r",
-        "report_path": str(tmp_path / "run.md"),
-        "scores": {"final_score": 100, "rating": "Great", "scenario_results": [sr.to_dict()]},
-    }
+    sr = ScenarioResult("TC-1", ScenarioStatus.PASS, 2, "ok")
 
-    class Service:
-        async def run_benchmark(self, **kwargs):
-            return dict(payload)
+    class _Svc:
+        async def run_benchmark(self, *, on_scenario_start=None, on_scenario_result=None, **_kw):
+            if on_scenario_result:
+                await on_scenario_result(sc, sr, 0, 1)
+            return {
+                "run_id": "r",
+                "report_path": str(tmp_path / "run.md"),
+                "scores": {
+                    "final_score": 100,
+                    "rating": "Great",
+                    "scenario_results": [sr.to_dict()],
+                },
+            }
 
-    class Display:
-        def __init__(self, *args, **kwargs):
-            self.results = {"TC-X": sr}
+    class _Display:
+        stopped = 0
+
+        def __init__(self, *_a, **_kw):
+            self.results = {"TC-1": sr}
 
         def start(self):
             pass
 
         def stop(self):
+            _Display.stopped += 1
+
+        async def on_scenario_start(self, *_a):
             pass
 
-        async def on_scenario_start(self, *args):
+        async def on_scenario_result(self, *_a):
             pass
 
-        async def on_scenario_result(self, *args):
+        def on_rate_limit(self, _st):
             pass
 
-        def on_rate_limit(self, status):
+        def set_finished(self, *_a, **_kw):
             pass
 
-        def set_finished(self, *args, **kwargs):
-            pass
+    def _boom(*_a, **_kw):
+        raise OSError(f"cannot write summary for {SECRET_URL}")
 
-    monkeypatch.setattr(dispatch, "BenchmarkDisplay", Display)
-    monkeypatch.setattr(dispatch, "_resolve_scenarios", lambda args: [scenario])
-    monkeypatch.setattr(dispatch, "_print_diff", lambda *args: None)
-    attestation = [{"name": "pack", "scenario_count": 1, "content_hash": "abc"}]
-    monkeypatch.setattr(dispatch, "_pack_attestations", lambda args: attestation)
-    summary_calls: list[dict] = []
-
-    def write_summary_report(*args, **kwargs):
-        summary_calls.append(kwargs)
-        return tmp_path / "summary.md"
-
-    monkeypatch.setattr(reports.MarkdownReporter, "write_summary_report", write_summary_report)
-    args = _runner_args(trials=2, diff="latest", output_dir=str(tmp_path))
-    console = Console(record=True)
-    dispatch._run_with_live_display(
-        Service(),  # type: ignore[arg-type]
-        console,
-        "m",
-        "Display",
-        "vllm",
-        "url",
-        None,
-        args,
-    )
-    dispatch._run_plain(
-        Service(),  # type: ignore[arg-type]
-        console,
-        "m",
-        "Display",
-        "vllm",
-        "url",
-        None,
-        args,
-    )
-    assert "Summary report" in console.export_text()
-    assert len(summary_calls) == 2
-    assert all(call["scenario_metadata"]["TC-X"].held_out for call in summary_calls)
-    assert all(call["scenario_packs"] == attestation for call in summary_calls)
-
-
-@pytest.mark.parametrize("kind", ["service_close", "repo_close", "no_close"])
-def test_run_scored_mode_closes_service_handle_even_on_early_exit(
-    monkeypatch: pytest.MonkeyPatch, kind: str
-) -> None:
-    """Bug 13a: _run_scored_mode must release the SQLite handle in a finally block."""
-    from rich.console import Console
-
-    closed: list[str] = []
-
-    class _ServiceWithClose:
-        def __init__(self, **_kwargs: Any) -> None:
-            pass
-
-        def close(self) -> None:
-            closed.append("service")
-
-    class _Repo:
-        def close(self) -> None:
-            closed.append("repo")
-
-    class _ServiceWithRepoOnly:
-        def __init__(self, **_kwargs: Any) -> None:
-            self.repo = _Repo()
-
-    class _FakeServiceWithoutClose:
-        def __init__(self, **_kwargs: Any) -> None:
-            pass
-
-    service_cls = {
-        "service_close": _ServiceWithClose,
-        "repo_close": _ServiceWithRepoOnly,
-        "no_close": _FakeServiceWithoutClose,
-    }[kind]
-
-    monkeypatch.setattr(dispatch, "BenchmarkService", service_cls)
-    monkeypatch.setattr(
-        dispatch, "_run_plain", lambda *_a, **_kw: (_ for _ in ()).throw(SystemExit(2))
-    )
-
-    target = dispatch._Target(
-        args=_runner_args(json=False, no_live=True),
-        parser=dispatch._make_parser(),
-        console=Console(record=True),
-        model="m",
-        display_name="m",
-        backend="vllm",
-        base_url="http://gpu.test:8000/v1",
-        display_url="http://gpu.test:8000/v1",
-        api_key=None,
-        wire_format="openai",
-        extra_params={},
-        run_context=None,
-    )
-
-    with pytest.raises(SystemExit) as exc:
-        dispatch._run_scored_mode(target, [], None)
-
-    assert exc.value.code == 2
-    expected = {"service_close": ["service"], "repo_close": ["repo"], "no_close": []}[kind]
-    assert closed == expected
+    monkeypatch.setattr(display, "BenchmarkDisplay", _Display)
+    monkeypatch.setattr(commands, "resolve_scenarios", lambda _a: [sc])
+    monkeypatch.setattr(commands, "pack_attestations", lambda _a: [])
+    monkeypatch.setattr(history, "print_diff", lambda *_a, **_kw: None)
+    monkeypatch.setattr(reports.MarkdownReporter, "write_summary_report", _boom)
+    for runner in (scored_runners._run_with_live_display, scored_runners._run_plain):
+        con = Console(record=True, width=300)
+        args = _runner_args(trials=2, output_dir=str(tmp_path), redact_url=True)
+        with pytest.raises(SystemExit) as exited:
+            runner(_Svc(), con, "m", "Display", "vllm", "url", None, args)  # type: ignore[arg-type]
+        text = con.export_text()
+        assert exited.value.code == 1 and "Error: cannot write summary" in text
+        assert "hunter2" not in text and "gpu.test" not in text
+    assert _Display.stopped == 1

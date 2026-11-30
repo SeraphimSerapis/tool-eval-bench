@@ -185,3 +185,591 @@ def test_resume_check_compares_the_callers_scenarios_not_a_stale_args_attribute(
     )
 
     assert mismatches == []
+
+
+# ---------------------------------------------------------------------------
+# Scored --perf samples & SQLite storage / reader compatibility
+# ---------------------------------------------------------------------------
+
+
+async def _no_metadata(*_args: Any) -> dict[str, Any]:
+    return {}
+
+
+@pytest.mark.parametrize(
+    "mode_flags", [[], ["--no-live"], ["--json"]], ids=["live", "plain", "json"]
+)
+def test_scored_perf_row_counts_failed_cells_in_every_mode(
+    mode_flags: list[str],
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import os
+    import sys
+
+    from tests._mode_harness import FAILED_CELL, OK_CELL
+    from tests.conftest import open_repository
+    from tests.test_e2e import SmokeMockAdapter
+    from tool_eval_bench.cli import dispatch, helpers, perf, session_setup
+
+    for key in list(os.environ):
+        if key.startswith("TOOL_EVAL_"):
+            monkeypatch.delenv(key)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(helpers, "load_dotenv_file", lambda: None)
+    monkeypatch.setattr(perf, "run_llama_benchy", lambda *a, **k: [OK_CELL, FAILED_CELL])
+    monkeypatch.setattr(session_setup, "_build_run_context", lambda *a, **k: None)
+    monkeypatch.setattr(service_module, "_collect_metadata_safe", _no_metadata)
+    monkeypatch.setattr(
+        BenchmarkService, "_adapter_for", lambda *_args, **_kwargs: SmokeMockAdapter()
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "tool-eval-bench",
+            "--base-url",
+            "http://localhost:9999",
+            "--model",
+            "perf-model",
+            "--backend",
+            "vllm",
+            "--scenarios",
+            "TC-01",
+            "--perf",
+            "--no-preflight",
+            "--no-warmup",
+            "--no-probe-engine",
+            "--output-dir",
+            str(tmp_path / "runs"),
+            *mode_flags,
+        ],
+    )
+
+    dispatch.main()
+
+    capsys.readouterr()
+    (stored,) = open_repository(db_path=str(tmp_path / "data" / "benchmarks.sqlite")).list()
+    assert stored["scores"]["throughput"] == {
+        "samples": 2,
+        "failed": 1,
+        "results": [OK_CELL.to_result()],
+    }
+
+
+def test_scored_report_is_identical_with_or_without_failed_cells(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime, timezone
+
+    from tests._mode_harness import FAILED_CELL, OK_CELL
+    from tool_eval_bench.domain.scenarios import ScenarioResult, ScenarioStatus
+    from tool_eval_bench.evals.scenarios import SCENARIOS
+    from tool_eval_bench.runner.orchestrator import score_results
+    from tool_eval_bench.storage.reports import MarkdownReporter
+    from tool_eval_bench.storage.reports import scenario as scenario_report
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> _FrozenDatetime:
+            return cls(2026, 10, 9, 4, 0, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(scenario_report, "datetime", _FrozenDatetime)
+    tc01 = next(s for s in SCENARIOS if s.id == "TC-01")
+    summary = score_results([ScenarioResult("TC-01", ScenarioStatus.PASS, 2, "ok")], [tc01])
+
+    def report(samples: list[Any], root: Any) -> bytes:
+        path = MarkdownReporter(root=str(root)).write_scenario_report(
+            "run-1", "perf-model", summary, throughput_samples=samples
+        )
+        return path.read_bytes()
+
+    with_failed = report([OK_CELL, FAILED_CELL], tmp_path / "a")
+    successful_only = report([OK_CELL], tmp_path / "b")
+    assert with_failed == successful_only
+    assert b"## Throughput Metrics" in with_failed
+
+
+async def _run_scored_with_perf(tmp_path: Any, throughput: list[Any] | None) -> dict[str, Any]:
+    from tests.conftest import open_repository
+    from tests.test_e2e import SmokeMockAdapter
+    from tool_eval_bench.evals.scenarios import SCENARIOS
+    from tool_eval_bench.storage.reports import MarkdownReporter
+
+    tc01 = next(s for s in SCENARIOS if s.id == "TC-01")
+    svc = BenchmarkService(
+        repo=open_repository(db_path=str(tmp_path / "bench.sqlite")),
+        reporter=MarkdownReporter(root=str(tmp_path / "runs")),
+    )
+    svc._adapter_for = lambda *_args, **_kwargs: SmokeMockAdapter()  # type: ignore[method-assign]
+    return await svc.run_benchmark(
+        model="perf-model",
+        backend="vllm",
+        base_url="http://localhost:9999",
+        scenarios=[tc01],
+        timeout_seconds=10.0,
+        throughput_samples=throughput,
+    )
+
+
+@pytest.mark.asyncio
+async def test_scored_perf_stores_throughput_and_readers_ignore_it(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import copy
+    import json
+
+    from rich.console import Console
+
+    from tests._mode_harness import FAILED_CELL, OK_CELL
+    from tests.conftest import open_repository
+    from tool_eval_bench.application import run_queries
+    from tool_eval_bench.cli.history import compare_runs, print_history
+    from tool_eval_bench.cli.leaderboard import export_runs, print_leaderboard
+
+    with_perf = await _run_scored_with_perf(tmp_path, [OK_CELL, FAILED_CELL])
+    without_perf = await _run_scored_with_perf(tmp_path, None)
+    repo = open_repository(db_path=str(tmp_path / "bench.sqlite"))
+    stored = repo.get(with_perf["run_id"])
+    assert stored["scores"]["throughput"] == {
+        "samples": 2,
+        "failed": 1,
+        "results": [OK_CELL.to_result()],
+    }
+    assert stored["scores"]["throughput"]["results"][0]["tg_tps"] == 94.81
+    assert "secret" not in json.dumps(stored)
+    assert stored["scores"]["final_score"] == 100
+    assert "throughput" not in repo.get(without_perf["run_id"])["scores"]
+    assert with_perf["config"]["config_fingerprint"] == without_perf["config"]["config_fingerprint"]
+
+    rows = repo.list()
+    stripped = copy.deepcopy(rows)
+    for row in stripped:
+        row["scores"].pop("throughput", None)
+
+    def render_all(runs: list[dict[str, Any]]) -> dict[str, str]:
+        by_id = {run["run_id"]: run for run in runs}
+        monkeypatch.setattr(
+            run_queries, "recent_runs", lambda limit=15, **_f: copy.deepcopy(runs[:limit])
+        )
+        monkeypatch.setattr(
+            run_queries,
+            "resolve_run",
+            lambda run_id: (run_id, copy.deepcopy(by_id[run_id])) if run_id in by_id else None,
+        )
+        out: dict[str, str] = {}
+        for name, render in {
+            "history": print_history,
+            "leaderboard": print_leaderboard,
+            "compare": lambda c: compare_runs(c, runs[1]["run_id"], runs[0]["run_id"]),
+            "export-json": lambda c: export_runs(c, fmt="json"),
+            "export-csv": lambda c: export_runs(c, fmt="csv"),
+        }.items():
+            console = Console(record=True, width=200)
+            capsys.readouterr()
+            render(console)
+            out[name] = console.export_text() + capsys.readouterr().out
+        return out
+
+    with_key = render_all(rows)
+    without_key = render_all(stripped)
+    assert with_key == without_key
+    assert rows[0]["run_id"] in with_key["history"]
+    assert "perf-model" in with_key["leaderboard"]
+    assert json.loads(with_key["export-json"])[0]["model"] == "perf-model"
+    assert rows[0]["run_id"] in with_key["export-csv"]
+    assert "TC-01" in with_key["compare"]
+
+
+# ---------------------------------------------------------------------------
+# Trial statistics & web run summaries
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["live", "plain", "json"])
+@pytest.mark.parametrize("resumed", [False, True])
+def test_trial_statistics_agree_across_runners_for_timeouts_and_resumes(
+    mode: str, resumed: bool, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import copy
+
+    from rich.console import Console
+
+    from tool_eval_bench.cli import display, run_io, scored_runners
+    from tool_eval_bench.domain.scenarios import ModelScoreSummary, ScenarioResult, ScenarioStatus
+    from tool_eval_bench.evals.scenarios import SCENARIOS
+    from tool_eval_bench.runner.orchestrator import score_results
+
+    tc01 = next(s for s in SCENARIOS if s.id == "TC-01")
+    tc04 = next(s for s in SCENARIOS if s.id == "TC-04")
+    pass_01 = ScenarioResult("TC-01", ScenarioStatus.PASS, 2, "ok")
+    second = (
+        ScenarioResult("TC-04", ScenarioStatus.PASS, 2, "ok")
+        if resumed
+        else ScenarioResult("TC-04", ScenarioStatus.FAIL, 0, "timed out", failure_kind="timeout")
+    )
+
+    class _Service:
+        def __init__(self, rows: list[ScenarioResult]) -> None:
+            self.executed = {r.scenario_id: r for r in rows}
+            self.stored = rows
+            self.calls: list[dict[str, Any]] = []
+
+        async def run_benchmark(self, **kwargs: Any) -> dict[str, Any]:
+            self.calls.append(kwargs)
+            scenarios = kwargs["scenarios"]
+            for idx, sc in enumerate(scenarios):
+                if on_result := kwargs.get("on_scenario_result"):
+                    await on_result(sc, self.executed[sc.id], idx, len(scenarios))
+            return {
+                "run_id": "run-1",
+                "scores": {
+                    "final_score": 0,
+                    "scenario_results": [copy.deepcopy(r.to_dict()) for r in self.stored],
+                },
+            }
+
+    class _Display:
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            self.results: dict[str, ScenarioResult] = {}
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        async def on_scenario_start(self, *a: Any) -> None:
+            pass
+
+        async def on_scenario_result(
+            self, scenario: Any, result: ScenarioResult, idx: int, total: int
+        ) -> None:
+            self.results[scenario.id] = result
+
+        def on_rate_limit(self, *a: Any) -> None:
+            pass
+
+        def set_finished(self, *a: Any, **kw: Any) -> None:
+            pass
+
+    def key(s: ModelScoreSummary) -> tuple[Any, ...]:
+        return (
+            s.final_score,
+            s.total_points,
+            s.max_points,
+            s.weighted_score,
+            s.excluded_scenarios,
+            [(c.category, c.earned, c.max_points) for c in s.category_scores],
+        )
+
+    args = make_parser().parse_args(
+        [
+            "--scenarios",
+            "TC-01",
+            "TC-04",
+            "--trials",
+            "2",
+            "--output-dir",
+            str(tmp_path),
+            *(["--weight-by-difficulty"] if resumed else []),
+        ]
+    )
+    if resumed:
+        args.scenarios = ["TC-04"]
+        args._resume_remaining_scenarios = [tc04]
+        args._resume_scenarios = [tc01, tc04]
+        args._resume_prior_results = [pass_01.to_dict()]
+        args._resume_run_id = "run-1"
+
+    rows = [pass_01, second]
+    service = _Service(rows)
+    summaries: list[ModelScoreSummary] = []
+    monkeypatch.setattr(run_io, "aggregate_trials", lambda t: (summaries.extend(t), {})[1])
+    monkeypatch.setattr(display, "BenchmarkDisplay", _Display)
+    monkeypatch.setattr(run_io, "emit_json_output", lambda *a, **k: None)
+    console = Console(record=True)
+    if mode == "live":
+        scored_runners._run_with_live_display(service, console, "m", "M", "vllm", "url", None, args)  # type: ignore[arg-type]
+    elif mode == "plain":
+        scored_runners._run_plain(service, console, "m", "M", "vllm", "url", None, args)  # type: ignore[arg-type]
+    else:
+        scored_runners._run_json(service, "m", "vllm", "url", None, args)  # type: ignore[arg-type]
+
+    expected = score_results(
+        [ScenarioResult.from_dict(r.to_dict()) for r in rows],
+        [tc01, tc04],
+        alpha=0.7,
+        weight_by_difficulty=resumed,
+    )
+    assert [key(s) for s in summaries] == [key(expected)] * 2
+    if resumed:
+        assert expected.max_points == 4 and expected.weighted_score is not None
+        assert service.calls[0]["resume_run_id"] == "run-1" and [
+            s.id for s in service.calls[0]["scenarios"]
+        ] == ["TC-04"]
+        assert service.calls[1]["resume_run_id"] is None and [
+            s.id for s in service.calls[1]["scenarios"]
+        ] == ["TC-01", "TC-04"]
+    else:
+        assert expected.final_score == 100 and expected.excluded_scenarios == ["TC-04"]
+
+
+@pytest.mark.asyncio
+async def test_run_summaries_headlines_details_and_sessions(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import re
+    from importlib.resources import files
+
+    from tests.web_support import TEST_TOKEN, web_client
+    from tool_eval_bench.application.run_summary import (
+        RUN_TYPE_LABELS,
+        detail,
+        headline,
+        session_entry,
+        type_label,
+    )
+    from tool_eval_bench.storage.db import RunRepository
+    from tool_eval_bench.web import create_app
+
+    def run_row(rt: str, scores: dict[str, Any], **cfg: Any) -> dict[str, Any]:
+        return {
+            "run_id": f"r-{rt}",
+            "run_type": rt,
+            "status": "completed",
+            "config": cfg,
+            "scores": scores,
+        }
+
+    spec = run_row(
+        "spec-bench",
+        {
+            "samples": 2,
+            "failed": 0,
+            "results": [
+                {
+                    "prompt_type": "code",
+                    "depth": 0,
+                    "tg_tps": 80.0,
+                    "effective_tg_tps": 120.0,
+                    "acceptance_rate": 0.8,
+                    "acceptance_length": 3.2,
+                    "speedup_ratio": None,
+                    "ttft_ms": 41.6,
+                },
+                {
+                    "prompt_type": "filler",
+                    "depth": 4096,
+                    "tg_tps": 70.0,
+                    "effective_tg_tps": 100.0,
+                    "acceptance_rate": 0.6,
+                    "acceptance_length": 2.4,
+                    "speedup_ratio": None,
+                    "ttft_ms": 90.2,
+                },
+            ],
+        },
+        method="mtp",
+    )
+    perf = run_row(
+        "perf",
+        {
+            "samples": 3,
+            "results": [
+                {"depth": 0, "concurrency": 1, "pp_tps": 3000.0, "tg_tps": 55.0, "ttft_ms": 120.0},
+                {"depth": 0, "concurrency": 4, "pp_tps": 5000.0, "tg_tps": 160.0, "ttft_ms": 300.0},
+                {
+                    "depth": 32768,
+                    "concurrency": 1,
+                    "pp_tps": 2500.0,
+                    "tg_tps": 40.0,
+                    "ttft_ms": 900.0,
+                },
+            ],
+        },
+        perf_preset="long",
+        pp=2048,
+        tg=128,
+    )
+    pressure = run_row(
+        "context-pressure",
+        {
+            "levels": 3,
+            "planned_levels": 3,
+            "breaking_point": 0.75,
+            "first_degradation": 0.9,
+            "level_results": [
+                {"ratio": 0.5, "fill_tokens": 60000, "score_pct": 100.0, "pass_count": 5},
+                {"ratio": 0.75, "fill_tokens": 90000, "score_pct": 100.0, "pass_count": 5},
+                {
+                    "ratio": 0.9,
+                    "fill_tokens": 108000,
+                    "score_pct": 40.0,
+                    "pass_count": 2,
+                    "error": "Sweep level failed: http://10.0.0.5:8000 refused",
+                },
+            ],
+        },
+    )
+    needle = run_row(
+        "needle",
+        {
+            "final_score": 75,
+            "accuracy": 75.0,
+            "effective_context": 65536,
+            "cells": [
+                {"context_tokens": 32768, "depth_percent": 50.0, "found": True},
+                {"context_tokens": 65536, "depth_percent": 50.0, "found": True},
+                {"context_tokens": 131072, "depth_percent": 50.0, "found": False},
+                {"context_tokens": 131072, "depth_percent": 90.0, "found": True},
+                {"context_tokens": 262144, "depth_percent": 50.0, "found": False, "error": True},
+            ],
+        },
+    )
+    gsm8k = run_row(
+        "gsm8k",
+        {
+            "final_score": 90,
+            "accuracy": 90.0,
+            "correct": 45,
+            "total": 50,
+            "errors": 0,
+            "dataset_size": 1319,
+            "n_shots": 8,
+        },
+    )
+
+    assert headline(spec) == {
+        "label": "effective decode",
+        "value": 110.0,
+        "unit": "tok/s",
+        "detail": "70% accepted",
+    }
+    hp = headline(perf)
+    assert hp is not None and (hp["label"], hp["value"], hp["unit"]) == ("decode", 55.0, "tok/s")
+    assert headline(pressure) == {
+        "label": "holds to",
+        "value": 75.0,
+        "unit": "% fill",
+        "detail": None,
+    }
+    assert (
+        headline(run_row("context-pressure", {"breaking_point": None, "first_degradation": 0.5}))[
+            "label"
+        ]
+        == "degrades at"
+    )  # type: ignore[index]
+    assert headline(run_row("context-pressure", {"levels": 0})) is None
+    hn = headline(needle)
+    assert hn is not None and (hn["value"], hn["detail"]) == (75.0, "effective to 65,536 tokens")
+    hg = headline(gsm8k)
+    assert hg is not None and (hg["value"], hg["detail"]) == (90.0, "50 of 1,319 q, 8-shot")
+    assert headline(run_row("gsm8k", {"correct": 0, "total": 5, "errors": 5})) is None
+    assert all(
+        headline(x) is None
+        for x in (
+            run_row("tool_eval", {"final_score": 90}),
+            {"run_id": "old", "scores": {"final_score": 90}},
+            run_row("spec-bench", {"results": []}),
+            run_row("perf", {"samples": 3}),
+        )
+    )
+    ht = headline(run_row("toolscale", {"accuracy": 62.5}))
+    assert ht is not None and (ht["label"], ht["value"]) == ("accuracy", 62.5)
+
+    d_spec = detail(spec)
+    assert d_spec is not None and d_spec["table"] is not None
+    assert "speedup_ratio" not in [c["key"] for c in d_spec["table"]["columns"]]
+    assert d_spec["table"]["rows"][0]["acceptance_rate"] == 80.0
+    assert {"label": "Method", "value": "mtp", "unit": ""} in d_spec["stats"]
+    assert {"label": "Mean acceptance", "value": 70.0, "unit": "%"} in d_spec["stats"]
+    d_perf = detail(perf)
+    assert d_perf is not None and d_perf["table"] is not None
+    rows_p = d_perf["table"]["rows"]
+    assert [(r["depth"], r["concurrency"]) for r in rows_p] == [(0, 1), (0, 4), (32768, 1)]
+    assert (rows_p[1]["tg_tps"], rows_p[1]["tg_tps_total"]) == (40.0, 160.0)
+    d_pres = detail(pressure)
+    assert d_pres is not None and d_pres["table"] is not None
+    assert [r["outcome"] for r in d_pres["table"]["rows"]] == [
+        "",
+        "",
+        "error",
+    ] and "10.0.0.5" not in repr(d_pres)
+    d_ndl = detail(needle)
+    assert d_ndl is not None and d_ndl["table"] is not None
+    assert [r["outcome"] for r in d_ndl["table"]["rows"]] == [
+        "found",
+        "found",
+        "missed",
+        "found",
+        "error",
+    ]
+    assert detail(run_row("tool_eval", {})) is None
+    assert detail(run_row("decision", {"accuracy": 80.0, "rating": "Good", "flag": True})) == {
+        "stats": [{"label": "Accuracy", "value": 80.0, "unit": ""}],
+        "table": None,
+    }
+
+    assert session_entry(needle)["final_score"] is None
+    t_ent = session_entry(run_row("tool_eval", {"final_score": 93}))
+    assert (t_ent["final_score"], t_ent["type_label"], t_ent["headline"]) == (
+        93,
+        "Tool calls",
+        None,
+    )
+    assert type_label("spec-bench") == "Spec decode" and type_label("new_mode") == "New mode"
+
+    html = files("tool_eval_bench.web.static").joinpath("index.html").read_text(encoding="utf-8")
+    sel = html[html.index('id="history-type-filter"') :]
+    vals = {v for v in re.findall(r'<option value="([^"]*)"', sel[: sel.index("</select>")]) if v}
+    assert vals <= set(RUN_TYPE_LABELS) and {"spec-bench", "context-pressure"} <= vals
+
+    monkeypatch.chdir(tmp_path)
+    with RunRepository() as repo:
+        for rid, rt, sc in (
+            ("tool", "tool_eval", {"final_score": 93, "scenario_results": []}),
+            ("spec", "spec-bench", spec["scores"]),
+            ("needle", "needle", needle["scores"]),
+        ):
+            repo.upsert_scenario_run(
+                {
+                    "run_id": rid,
+                    "run_type": rt,
+                    "config": {"model": "qwen3.8-flash-next"},
+                    "metadata": {"session_id": "sess-1"},
+                    "scores": sc,
+                }
+            )
+        repo.upsert_scenario_run(
+            {
+                "run_id": "other",
+                "config": {"model": "qwen3.8-flash-next"},
+                "metadata": {"session_id": "sess-2"},
+                "scores": {"final_score": 50},
+            }
+        )
+        repo.upsert_scenario_run({"run_id": "lone", "config": {"model": "m"}, "scores": {}})
+    async with web_client(create_app(token=TEST_TOKEN)) as client:
+        tool_j = (await client.get("/api/runs/tool")).json()
+        spec_j = (await client.get("/api/runs/spec")).json()
+        listed = {r["run_id"]: r for r in (await client.get("/api/runs")).json()["runs"]}
+        lone_j = (await client.get("/api/runs/lone")).json()
+    assert [e["run_id"] for e in tool_j["session"]] == ["spec", "needle"] and tool_j[
+        "detail"
+    ] is None
+    assert tool_j["session"][0]["headline"]["label"] == "effective decode"
+    assert (
+        [e["run_id"] for e in spec_j["session"]] == ["tool", "needle"]
+        and spec_j["session"][0]["final_score"] == 93
+        and spec_j["detail"]["table"]["rows"]
+    )
+    assert (
+        listed["spec"]["type_label"] == "Spec decode"
+        and listed["spec"]["headline"]["unit"] == "tok/s"
+        and listed["tool"]["headline"] is None
+    )
+    assert lone_j["session"] == []

@@ -287,3 +287,64 @@ def test_operations_after_close_fail_fast_with_programming_error(tmp_path) -> No
         repo.upsert_scenario_run({"run_id": "r1", "config": {}, "scores": {}})
     with pytest.raises(sqlite3.ProgrammingError):
         repo.checkpoint_scenario_result("r1", {"scenario_id": "TC-01"})
+
+
+def test_completed_run_status_cannot_be_downgraded_via_mark_or_upsert(tmp_path) -> None:
+    repo = open_repository(db_path=str(tmp_path / "immutable.sqlite"))
+    try:
+        repo.upsert_scenario_run(
+            {
+                "run_id": "done-1",
+                "status": "completed",
+                "config": {"model": "m"},
+                "scores": {
+                    "final_score": 90,
+                    "scenario_results": [
+                        {"scenario_id": "TC-01", "status": "pass", "raw_log": "trace-keep"}
+                    ],
+                },
+                "metadata": {},
+            }
+        )
+        for bad_status in ("interrupted", "failed", "running", "cancelled"):
+            repo.mark_run_status("done-1", bad_status)
+            assert repo.get("done-1", include_traces=False)["status"] == "completed"
+
+            with pytest.raises(ValueError, match="already completed"):
+                repo.upsert_scenario_run(
+                    {
+                        "run_id": "done-1",
+                        "status": bad_status,
+                        "config": {"model": "m"},
+                        "scores": {"final_score": 0, "scenario_results": []},
+                        "metadata": {},
+                    }
+                )
+            preserved = repo.get("done-1", include_traces=True)
+            assert preserved["status"] == "completed"
+            assert preserved["scores"]["scenario_results"][0]["raw_log"] == "trace-keep"
+
+        # Explicit completed -> completed and force=True remain supported.
+        repo.upsert_scenario_run(
+            {
+                "run_id": "done-1",
+                "status": "completed",
+                "config": {"model": "m"},
+                "scores": {"final_score": 95, "scenario_results": []},
+                "metadata": {},
+            }
+        )
+        assert repo.get("done-1", include_traces=False)["scores"]["final_score"] == 95
+        repo.upsert_scenario_run(
+            {
+                "run_id": "done-1",
+                "status": "failed",
+                "config": {"model": "m"},
+                "scores": {"final_score": 0, "scenario_results": []},
+                "metadata": {},
+            },
+            force=True,
+        )
+        assert repo.get("done-1", include_traces=False)["status"] == "failed"
+    finally:
+        repo.close()

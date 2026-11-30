@@ -143,23 +143,20 @@ def _axis_effect_lines(
     return lines
 
 
-def render_report(result: BenchmarkResult) -> list[str]:
-    """Markdown for the run report."""
-    d = result.details
-    counts: list[int] = d.get("counts", [])
-    levels: list[str] = d.get("similarities", [])
-    present = _report_present(d)
-    slices = _slices(present)
+def _render_summary(
+    result: BenchmarkResult,
+    d: dict[str, Any],
+    present: dict[str, list[str]],
+) -> list[str]:
     catalog = d.get("catalog", {})
     trials = d.get("trials", 1)
-
+    grid_valid = d.get("grid_items", 0) - d.get("grid_errors", 0)
     lines = [
         "## Toolscale: Tool Count x Description Similarity",
         "",
         f"**Accuracy when a tool was called:** {d.get('accuracy_when_called', 0):.1f}% "
         f"({d.get('grid_correct', 0)}/{d.get('grid_called', 0)})",
-        f"**Call rate:** {d.get('call_rate', 0):.1f}% "
-        f"({d.get('grid_called', 0)}/{d.get('grid_items', 0)})",
+        f"**Call rate:** {d.get('call_rate', 0):.1f}% ({d.get('grid_called', 0)}/{grid_valid})",
         f"**Combined accuracy (stored score):** {d.get('accuracy', 0):.1f}%",
         f"**Rating:** {result.rating}",
         f"**Catalog:** v{catalog.get('version', '?')} ({catalog.get('source', '?')}, "
@@ -197,44 +194,62 @@ def render_report(result: BenchmarkResult) -> list[str]:
                 f"{h.get('call_rate', 0):.1f}% | {h.get('accuracy', 0):.1f}% |"
             )
         lines.append("")
+    return lines
 
-    if counts and levels:
 
-        def combined(c: dict[str, Any]) -> str:
-            text = f"{c['accuracy']:.1f}% ({c['ci_low']:.0f}-{c['ci_high']:.0f})"
-            if trials > 1:
-                text += f" ±{c['trial_stddev']:.1f}"
-            return text
+def _render_grids(
+    d: dict[str, Any],
+    counts: list[int],
+    levels: list[str],
+    present: dict[str, list[str]],
+    slices: list[dict[str, str]],
+) -> list[str]:
+    if not counts or not levels:
+        return []
+    trials = d.get("trials", 1)
 
-        for slice_ in slices:
-            heading = _slice_heading(slice_, present)
-            lines.extend(
-                [f"### Accuracy When a Tool Was Called ({heading})", ""]
-                + _grid_table(
-                    d,
-                    counts,
-                    levels,
-                    slice_,
-                    lambda c: f"{c['accuracy_when_called']:.1f}% ({c['correct']}/{c['called']})",
-                )
-            )
-            lines.extend(
-                [f"### Call Rate ({heading})", ""]
-                + _grid_table(
-                    d,
-                    counts,
-                    levels,
-                    slice_,
-                    lambda c: f"{c['call_rate']:.1f}% ({c['called']}/{c['items']})",
-                )
-            )
-            lines.extend(
-                [f"### Combined Accuracy ({heading})", ""]
-                + _grid_table(d, counts, levels, slice_, combined)
-            )
+    def combined(c: dict[str, Any]) -> str:
+        text = f"{c['accuracy']:.1f}% ({c['ci_low']:.0f}-{c['ci_high']:.0f})"
         if trials > 1:
-            lines.extend(["*± is the standard deviation of cell accuracy across trials.*", ""])
+            text += f" ±{c['trial_stddev']:.1f}"
+        return text
 
+    lines: list[str] = []
+    for slice_ in slices:
+        heading = _slice_heading(slice_, present)
+        lines.extend(
+            [f"### Accuracy When a Tool Was Called ({heading})", ""]
+            + _grid_table(
+                d,
+                counts,
+                levels,
+                slice_,
+                lambda c: f"{c['accuracy_when_called']:.1f}% ({c['correct']}/{c['called']})",
+            )
+        )
+        lines.extend(
+            [f"### Call Rate ({heading})", ""]
+            + _grid_table(
+                d,
+                counts,
+                levels,
+                slice_,
+                lambda c: (
+                    f"{c['call_rate']:.1f}% ({c['called']}/{c['items'] - c['outcomes'].get('error', 0)})"
+                ),
+            )
+        )
+        lines.extend(
+            [f"### Combined Accuracy ({heading})", ""]
+            + _grid_table(d, counts, levels, slice_, combined)
+        )
+    if trials > 1:
+        lines.extend(["*± is the standard deviation of cell accuracy across trials.*", ""])
+    return lines
+
+
+def _render_effects(d: dict[str, Any], present: dict[str, list[str]]) -> list[str]:
+    lines: list[str] = []
     controls = d.get("control") or {}
     for label, control in controls.items():
         lines.extend(
@@ -301,34 +316,40 @@ def render_report(result: BenchmarkResult) -> list[str]:
                 f"{'' if slope is None else _signed(slope)} |"
             )
         lines.append("")
+    return lines
 
+
+def _render_error_mix(d: dict[str, Any], present: dict[str, list[str]]) -> list[str]:
     cells = d.get("cells", [])
-    if cells:
-        lines.extend(
-            [
-                "### Error Mix",
-                "",
-                "A wrong neighbour in the near tier is similarity confusion. A wrong filler is a "
-                "count or attention failure. In the distinct tier both are unrelated tools, so "
-                "their rates are the baseline.",
-                "",
-                "| Slice | N | Similarity | Correct | Wrong neighbour | Wrong filler | "
-                "Hallucinated | No call | Truncated | Error | Prompt tokens |",
-                "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
-            ]
+    if not cells:
+        return []
+    lines = [
+        "### Error Mix",
+        "",
+        "A wrong neighbour in the near tier is similarity confusion. A wrong filler is a "
+        "count or attention failure. In the distinct tier both are unrelated tools, so "
+        "their rates are the baseline.",
+        "",
+        "| Slice | N | Similarity | Correct | Wrong neighbour | Wrong filler | "
+        "Hallucinated | No call | Truncated | Error | Prompt tokens |",
+        "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for c in cells:
+        o = c["outcomes"]
+        tokens = c.get("mean_prompt_tokens")
+        label = _entry_label(c, present)
+        lines.append(
+            f"| {label} | {c['count']} | {c['similarity']} | "
+            f"{o['correct']} | {o['wrong_neighbour']} | {o['wrong_filler']} | "
+            f"{o['hallucinated']} | {o['no_call']} | {o['truncated']} | {o['error']} | "
+            f"{'' if tokens is None else f'{tokens:,}'} |"
         )
-        for c in cells:
-            o = c["outcomes"]
-            tokens = c.get("mean_prompt_tokens")
-            label = _entry_label(c, present)
-            lines.append(
-                f"| {label} | {c['count']} | {c['similarity']} | "
-                f"{o['correct']} | {o['wrong_neighbour']} | {o['wrong_filler']} | "
-                f"{o['hallucinated']} | {o['no_call']} | {o['truncated']} | {o['error']} | "
-                f"{'' if tokens is None else f'{tokens:,}'} |"
-            )
-        lines.append("")
+    lines.append("")
+    return lines
 
+
+def _render_diagnostics(d: dict[str, Any], counts: list[int], levels: list[str]) -> list[str]:
+    lines: list[str] = []
     queries = d.get("query_check") or {}
     if queries:
         lines.extend(
@@ -426,41 +447,61 @@ def render_report(result: BenchmarkResult) -> list[str]:
         for p in positions:
             lines.append(f"| {p['bucket']} | {p['items']} | {p['accuracy']:.1f}% |")
         lines.append("")
-
-    failures = [r for r in result.item_results if not r.get("correct")]
-    if failures:
-        lines.append(f"### Failed Items ({len(failures)} total)")
-        lines.append("")
-        if catalog.get("source") == "custom":
-            lines.extend(
-                [
-                    "Tool names and queries are withheld because this run used a private "
-                    "catalog. Counts by outcome are in the error mix above.",
-                    "",
-                ]
-            )
-            return lines
-        # Wrong picks first: they are the confusion signal, and a long run of
-        # clarifying questions would otherwise push them past the listing cap.
-        failures.sort(key=lambda f: (f.get("picked") is None, f["item_id"]))
-        lines.extend(["| Item | Query | Picked | Outcome |", "|---|---|---|---|"])
-        for f in failures[:_MAX_LISTED_FAILURES]:
-            query = _table_text(f.get("query", ""), 100)
-            if f.get("picked"):
-                picked = f"`{_table_text(f['picked'], 80)}`"
-            elif f.get("error"):
-                picked = f"*(request failed)* {_table_text(f['error'], 80)}"
-            elif f.get("reply"):
-                picked = f"*(no call)* {_table_text(f['reply'], 80)}"
-            else:
-                picked = "*(none)*"
-            lines.append(f"| `{f['item_id']}` | {query} | {picked} | {f['outcome']} |")
-        if len(failures) > _MAX_LISTED_FAILURES:
-            lines.append("")
-            lines.append(
-                f"*{len(failures) - _MAX_LISTED_FAILURES} more failures not listed. Every item "
-                "is counted in the tables above, and the stored run keeps each item's outcome.*"
-            )
-        lines.append("")
-
     return lines
+
+
+def _render_failures(result: BenchmarkResult, d: dict[str, Any]) -> list[str]:
+    failures = [r for r in result.item_results if not r.get("correct")]
+    if not failures:
+        return []
+    catalog = d.get("catalog", {})
+    lines: list[str] = [f"### Failed Items ({len(failures)} total)", ""]
+    if catalog.get("source") == "custom":
+        lines.extend(
+            [
+                "Tool names and queries are withheld because this run used a private "
+                "catalog. Counts by outcome are in the error mix above.",
+                "",
+            ]
+        )
+        return lines
+
+    failures.sort(key=lambda f: (f.get("picked") is None, f["item_id"]))
+    lines.extend(["| Item | Query | Picked | Outcome |", "|---|---|---|---|"])
+    for f in failures[:_MAX_LISTED_FAILURES]:
+        query = _table_text(f.get("query", ""), 100)
+        if f.get("picked"):
+            picked = f"`{_table_text(f['picked'], 80)}`"
+        elif f.get("error"):
+            picked = f"*(request failed)* {_table_text(f['error'], 80)}"
+        elif f.get("reply"):
+            picked = f"*(no call)* {_table_text(f['reply'], 80)}"
+        else:
+            picked = "*(none)*"
+        lines.append(f"| `{f['item_id']}` | {query} | {picked} | {f['outcome']} |")
+    if len(failures) > _MAX_LISTED_FAILURES:
+        lines.append("")
+        lines.append(
+            f"*{len(failures) - _MAX_LISTED_FAILURES} more failures not listed. Every item "
+            "is counted in the tables above, and the stored run keeps each item's outcome.*"
+        )
+    lines.append("")
+    return lines
+
+
+def render_report(result: BenchmarkResult) -> list[str]:
+    """Markdown for the run report."""
+    d = result.details
+    counts: list[int] = d.get("counts", [])
+    levels: list[str] = d.get("similarities", [])
+    present = _report_present(d)
+    slices = _slices(present)
+
+    return [
+        *_render_summary(result, d, present),
+        *_render_grids(d, counts, levels, present, slices),
+        *_render_effects(d, present),
+        *_render_error_mix(d, present),
+        *_render_diagnostics(d, counts, levels),
+        *_render_failures(result, d),
+    ]

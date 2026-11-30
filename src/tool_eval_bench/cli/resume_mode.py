@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from typing import Any
 
 from rich.console import Console
@@ -16,17 +16,11 @@ from tool_eval_bench.application.resume import (
     result_requires_rerun as _resume_result_requires_rerun,
 )
 from tool_eval_bench.application.run_config import build_run_config, resume_mismatches
+from tool_eval_bench.cli import commands as _commands
 from tool_eval_bench.cli.headless import report_run_failed
-from tool_eval_bench.cli.resolve import resolve_packs as _resolve_packs
-from tool_eval_bench.cli.resolve import resolve_scenarios as _resolve_scenarios
 from tool_eval_bench.cli.scored_run import ScoredRun
 from tool_eval_bench.cli.session_setup import _PressureFill, _Target
 from tool_eval_bench.domain.scenarios import ScenarioDefinition
-
-
-def _default_pack_attestations(args: Any) -> list[dict[str, Any]] | None:
-    packs = _resolve_packs(args)
-    return [pack.to_dict() for pack in packs] or None
 
 
 def _resume_config_mismatches(
@@ -82,17 +76,12 @@ def _resume_config_mismatches(
     )
 
 
-def _execution_scenarios(
-    args: argparse.Namespace,
-    *,
-    resolve_scenarios_fn: Callable[[Any], list[ScenarioDefinition]] | None = None,
-) -> list[ScenarioDefinition]:
+def _execution_scenarios(args: argparse.Namespace) -> list[ScenarioDefinition]:
     """Return the explicit resume subset, including an intentionally empty one."""
     subset = getattr(args, "_resume_remaining_scenarios", None)
     if subset is not None:
         return subset
-    resolver = resolve_scenarios_fn if resolve_scenarios_fn is not None else _resolve_scenarios
-    return resolver(args)
+    return _commands.resolve_scenarios(args)
 
 
 def _load_resumable(
@@ -148,13 +137,7 @@ def _resumed_session_id(prev_run: Mapping[str, Any]) -> str | None:
     return session_id if isinstance(session_id, str) and session_id else None
 
 
-def _plan_resume(
-    target: _Target,
-    pressure: _PressureFill | None,
-    *,
-    resolve_scenarios_fn: Callable[[Any], list[ScenarioDefinition]] | None = None,
-    pack_attestations_fn: Callable[[Any], list[dict[str, Any]] | None] | None = None,
-) -> None:
+def _plan_resume(target: _Target, pressure: _PressureFill | None) -> None:
     """Preserve completed model outcomes under the original run ID.
 
     Leaves the plan on ``args._resume_*`` (and narrows ``args.scenarios`` to
@@ -162,10 +145,6 @@ def _plan_resume(
     run cannot be resumed.
     """
     args, console = target.args, target.console
-    resolver = resolve_scenarios_fn if resolve_scenarios_fn is not None else _resolve_scenarios
-    pack_attest = (
-        pack_attestations_fn if pack_attestations_fn is not None else _default_pack_attestations
-    )
     resume_prior_results: list[dict] | None = None
     resume_scenarios: list[ScenarioDefinition] | None = None
     if args.resume:
@@ -174,7 +153,7 @@ def _plan_resume(
 
         # Resolve before changing args.scenarios.  These definitions are needed
         # to rescore checkpointed Hard Mode and held-out-pack results.
-        resume_scenarios = resolver(args)
+        resume_scenarios = _commands.resolve_scenarios(args)
 
         # Validate every persisted benchmark condition, not merely model/backend.
         prev_config = prev_run.get("config") or {}
@@ -186,7 +165,7 @@ def _plan_resume(
             scenarios=resume_scenarios,
             args=args,
             extra_params=target.extra_params or None,
-            scenario_packs=pack_attest(args),
+            scenario_packs=_commands.pack_attestations(args),
             context_pressure=pressure.config if pressure is not None else None,
             wire_format=target.wire_format,
         )

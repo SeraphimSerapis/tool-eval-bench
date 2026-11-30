@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Sequence
 from typing import Literal
 
 from tool_eval_bench.storage.reports.card._fonts import FontKey, text_width
@@ -20,6 +21,7 @@ from tool_eval_bench.storage.reports.card._svg import (
 )
 from tool_eval_bench.storage.reports.card._theme import (
     FAIL,
+    FAINT,
     GOOD,
     MUTED,
     PAD,
@@ -503,3 +505,58 @@ def bar_color(percent: float) -> str:
     if percent >= 40:
         return PARTIAL
     return FAIL
+
+
+def log_y_mapper(plot: Box, lo: int, hi: int) -> Callable[[float], float]:
+    """Map positive data values onto a log10 Y axis within ``plot``."""
+    floor = 10.0**lo
+    span = hi - lo
+
+    def y_of(v: float) -> float:
+        return plot.bottom - (math.log10(max(v, floor)) - lo) / span * plot.h
+
+    return y_of
+
+
+def linear_y_mapper(plot: Box, top: float, *, clamp: bool = False) -> Callable[[float], float]:
+    """Map non-negative values onto a linear Y axis within ``plot``."""
+    safe_top = top or 1.0
+
+    def y_of(v: float) -> float:
+        ratio = min(max(v, 0.0) / safe_top, 1.0) if clamp else (v / safe_top)
+        return plot.bottom - ratio * plot.h
+
+    return y_of
+
+
+def draw_y_axis(
+    plot: Box,
+    ticks: Sequence[float],
+    y_of: Callable[[float], float],
+    label_fn: Callable[[float], str],
+) -> str:
+    """Render horizontal gridlines and right-aligned monospace axis labels."""
+    parts: list[str] = []
+    for t in ticks:
+        y = y_of(t)
+        parts.append(grid_line(plot.x, plot.right, y))
+        parts.append(axis_label(plot.x - 10, y + 4, label_fn(t)))
+    return "".join(parts)
+
+
+def progress_bar(
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+    percent: float,
+    *,
+    track_fill: str = FAINT,
+) -> str:
+    """Render a rounded horizontal track + colored percentage fill bar."""
+    rx = height / 2
+    out = rect(x, y, width, height, fill=track_fill, rx=rx)
+    pct = max(0.0, min(percent, 100.0)) if math.isfinite(percent) else 0.0
+    if pct > 0:
+        out += rect(x, y, max(width * pct / 100, height), height, fill=bar_color(pct), rx=rx)
+    return out

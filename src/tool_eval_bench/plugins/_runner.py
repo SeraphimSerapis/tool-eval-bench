@@ -1,0 +1,204 @@
+"""Shared concurrent runner, rating, details, and report helpers for plugins."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from typing import Any, TypeVar
+
+from tool_eval_bench.domain.plugin import OnPluginProgress
+from tool_eval_bench.domain.redaction import redact_urls
+
+logger = logging.getLogger(__name__)
+
+ItemT = TypeVar("ItemT")
+RowT = TypeVar("RowT")
+
+_RATING_LABELS = (
+    "★★★★★ Excellent",
+    "★★★★ Good",
+    "★★★ Adequate",
+    "★★ Weak",
+    "★ Poor",
+)
+
+
+def rating_for_score_thresholds(
+    score: float,
+    thresholds: tuple[float, float, float, float],
+) -> str:
+    """Map a percentage score to a 5-star rating label using four cutoffs."""
+    for cutoff, label in zip(thresholds, _RATING_LABELS[:-1], strict=True):
+        if score >= cutoff:
+            return label
+    return _RATING_LABELS[-1]
+
+
+def accuracy_result_details(
+    *,
+    correct: int,
+    total: int,
+    errors: int,
+    truncated: int = 0,
+    correct_key: str = "correct",
+    accuracy_key: str = "accuracy",
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build standard completion/accuracy summary fields for ``BenchmarkResult.details``."""
+    answered = total - errors
+    accuracy = (correct / total * 100) if total else 0.0
+    details: dict[str, Any] = {
+        correct_key: correct,
+        "total": total,
+        "answered": answered,
+        "errors": errors,
+        "completion_rate": round(answered / total * 100, 2) if total else 0.0,
+        "status": "incomplete" if errors else "completed",
+        "incomplete": errors > 0,
+        "truncated": truncated,
+        accuracy_key: round(accuracy, 2),
+    }
+    if extra:
+        details.update(extra)
+    return details
+
+
+async def run_concurrent_items(
+    items: Sequence[ItemT],
+    *,
+    concurrency: int,
+    plugin_name: str,
+    evaluate_item: Callable[[int, ItemT], Awaitable[RowT]],
+    on_crash: Callable[[ItemT, Exception], RowT] | None = None,
+    on_progress: OnPluginProgress | None = None,
+    progress_total: int | None = None,
+    progress_items: Callable[[RowT], Sequence[dict[str, Any]]] | None = None,
+    abort_exceptions: tuple[type[BaseException], ...] = (),
+) -> list[RowT]:
+    """Evaluate *items* bounded by *concurrency*, preserving order and cancellation semantics.
+
+    ``evaluate_item`` runs inside the semaphore so lazy prompt construction does
+    not pre-allocate every item before slots are available. ``CancelledError``,
+    any non-``Exception`` ``BaseException``, and any exception in
+    ``abort_exceptions`` (or any exception when ``on_crash is None``) cancel all
+    pending tasks immediately and re-raise.
+    """
+    total = len(items)
+    effective_progress_total = total if progress_total is None else progress_total
+    sem = asyncio.Semaphore(concurrency)
+    ordered: list[RowT | None] = [None] * total
+    progress_counter = 0
+    progress_lock = asyncio.Lock()
+
+    async def _run_one(idx: int, item: ItemT) -> None:
+        nonlocal progress_counter
+        async with sem:
+            row = await evaluate_item(idx, item)
+        ordered[idx] = row
+        if on_progress is not None:
+            events = progress_items(row) if progress_items is not None else (row,)
+            async with progress_lock:
+                for event in events:
+                    progress_counter += 1
+                    try:
+                        await on_progress(progress_counter, effective_progress_total, event)  # type: ignore[arg-type]
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "%s progress callback failed: %s",
+                            plugin_name,
+                            redact_urls(str(exc)),
+                        )
+
+    tasks = [asyncio.create_task(_run_one(idx, item)) for idx, item in enumerate(items)]
+    task_to_idx = {task: idx for idx, task in enumerate(tasks)}
+    pending: set[asyncio.Task[None]] = set(tasks)
+
+    async def _cancel_pending() -> None:
+        for other in pending:
+            other.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        pending.clear()
+
+    try:
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            first_abort: BaseException | None = None
+            first_cancel_task: asyncio.Task[None] | None = None
+            for task in done:
+                if task.cancelled():
+                    first_cancel_task = first_cancel_task or task
+                    continue
+                exc = task.exception()
+                if exc is None:
+                    continue
+                if (
+                    on_crash is None
+                    or not isinstance(exc, Exception)
+                    or isinstance(exc, abort_exceptions)
+                ):
+                    first_abort = first_abort or exc
+                else:
+                    idx = task_to_idx[task]
+                    logger.error("%s item %d crashed: %s", plugin_name, idx, exc)
+                    if ordered[idx] is None:
+                        ordered[idx] = on_crash(items[idx], exc)
+            if first_abort is not None or first_cancel_task is not None:
+                await _cancel_pending()
+                if first_abort is not None:
+                    raise first_abort
+                if first_cancel_task is not None:
+                    first_cancel_task.result()
+    except BaseException:
+        await _cancel_pending()
+        raise
+
+    return [row for row in ordered if row is not None]
+
+
+def escape_md_cell(text: str | None, max_len: int | None = None) -> str:
+    """Normalize whitespace and pipes for Markdown table cells."""
+    cleaned = (text or "").replace("|", "\\|").replace("\n", " ").strip()
+    if max_len is not None and len(cleaned) > max_len:
+        return cleaned[: max_len - 1] + "…"
+    return cleaned
+
+
+def wrap_collapsible_section(
+    heading: str,
+    body_lines: Iterable[str],
+    count: int,
+    *,
+    summary_noun: str = "failures",
+    threshold: int = 30,
+) -> list[str]:
+    """Emit *heading* and *body_lines*, wrapping inside ``<details>`` above *threshold*."""
+    lines: list[str] = [heading, ""]
+    collapsible = count > threshold
+    if collapsible:
+        lines.extend(["<details>", f"<summary>Show all {count} {summary_noun}</summary>", ""])
+    lines.extend(body_lines)
+    if collapsible:
+        lines.extend(["", "</details>"])
+    lines.append("")
+    return lines
+
+
+def render_prompt_response_sample(
+    lines: list[str],
+    *,
+    label: str,
+    text: str | None,
+    response: str | None,
+) -> None:
+    """Append a blockquote prompt/question and fenced response preview."""
+    lines.extend([f"**{label}:**", "", f"> {(text or '').strip()}", ""])
+    cleaned_resp = (response or "").strip()
+    if cleaned_resp:
+        lines.extend(["**Model response:**", "", "```", cleaned_resp[:500], "```"])
+    else:
+        lines.append("**Model response:** *(empty)*")
+    lines.append("")

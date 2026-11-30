@@ -1,89 +1,55 @@
-"""Scoring contracts shared by the accuracy plugins (GSM8K, MMLU, IFEval, needle).
-
-These run the real plugins against small preloaded datasets.  The failed
-request cases go through the real ``OpenAICompatibleAdapter`` over an
-``httpx.MockTransport``, because the bug lived in how the adapter's soft
-``[server error N]`` and ``[malformed response]`` results reached the graders.
-"""
+"""Scoring contracts shared by the accuracy plugins (GSM8K, MMLU, IFEval, needle)."""
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import httpx
 import pytest
+from rich.console import Console
 
 from tool_eval_bench.adapters.openai_compat import OpenAICompatibleAdapter
 from tool_eval_bench.domain.adapters import ChatCompletionResult
-from tool_eval_bench.domain.plugin import final_answer_text
+from tool_eval_bench.domain.plugin import (
+    BenchmarkPlugin,
+    BenchmarkResult,
+    final_answer_text,
+    strip_thinking,
+)
+from tool_eval_bench.plugins._thinking import plugin_answer_text
 from tool_eval_bench.plugins.gsm8k.dataset import GSM8KItem
+from tool_eval_bench.plugins.gsm8k.evaluator import (
+    evaluate_answer as gsm8k_eval,
+)
+from tool_eval_bench.plugins.gsm8k.evaluator import (
+    extract_answer as gsm8k_extract,
+)
 from tool_eval_bench.plugins.gsm8k.plugin import GSM8KPlugin
+from tool_eval_bench.plugins.gsm8k.plugin import _rating_for_accuracy as gsm8k_rate
 from tool_eval_bench.plugins.ifeval.dataset import IFEvalItem
 from tool_eval_bench.plugins.ifeval.plugin import IFEvalPlugin
-from tool_eval_bench.plugins.mmlu.dataset import SUBJECT_CATEGORIES, MMLUItem
-from tool_eval_bench.plugins.mmlu.plugin import MMLUPlugin, resolve_subjects, select_items
+from tool_eval_bench.plugins.ifeval.plugin import _rating_for_accuracy as ifeval_rate
+from tool_eval_bench.plugins.mmlu.dataset import CATEGORIES, SUBJECT_CATEGORIES, MMLUItem
+from tool_eval_bench.plugins.mmlu.evaluator import (
+    evaluate_answer as mmlu_eval,
+)
+from tool_eval_bench.plugins.mmlu.evaluator import (
+    extract_answer as mmlu_extract,
+)
+from tool_eval_bench.plugins.mmlu.plugin import (
+    MMLUPlugin,
+    resolve_subjects,
+    select_items,
+)
+from tool_eval_bench.plugins.mmlu.plugin import (
+    _rating_for_accuracy as mmlu_rate,
+)
 from tool_eval_bench.plugins.needle.haystack import build_cases
 from tool_eval_bench.plugins.needle.plugin import NeedlePlugin
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _rejecting_adapter() -> OpenAICompatibleAdapter:
-    """A real adapter whose server answers every request with HTTP 401."""
-
-    def always_401(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(401, json={"error": {"message": "Invalid API key 401"}})
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(always_401))
-    return adapter
-
-
-def _malformed_adapter() -> OpenAICompatibleAdapter:
-    """A real adapter whose server answers 200 with a body that is not JSON."""
-
-    def proxy_page(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, text="<html>proxy</html>")
-
-    adapter = OpenAICompatibleAdapter()
-    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(proxy_page))
-    return adapter
-
-
-@pytest.fixture(params=[_rejecting_adapter, _malformed_adapter], ids=["rejected", "malformed"])
-def failing_adapter(request: pytest.FixtureRequest) -> OpenAICompatibleAdapter:
-    return request.param()
-
-
-class _FixedAdapter:
-    """Returns the same ``ChatCompletionResult`` for every request."""
-
-    def __init__(self, result: ChatCompletionResult) -> None:
-        self.result = result
-
-    async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
-        return self.result
-
-
-def _truncated(reasoning: str) -> ChatCompletionResult:
-    """A turn the token budget cut off mid-reasoning, before any content."""
-    return ChatCompletionResult(content="", reasoning=reasoning, finish_reason="length")
-
-
-def _mmlu_item(index: int, subject: str, answer: int = 0) -> MMLUItem:
-    return MMLUItem(index, f"q{index}", subject, ["w", "x", "y", "z"], answer)
-
-
-def _mmlu_pool(counts: dict[str, int]) -> list[MMLUItem]:
-    """Items grouped by subject, in the subject-sorted layout of ``cais/mmlu``."""
-    items: list[MMLUItem] = []
-    for subject, n in counts.items():
-        items.extend(_mmlu_item(len(items), subject) for _ in range(n))
-    return items
-
-
+_G = lambda i=0, gt=42.0: GSM8KItem(i, f"q{i}", f"#### {int(gt)}", float(gt))  # noqa: E731
+_M = lambda i=0, s="anatomy", a=0: MMLUItem(i, f"q{i}", s, ["w", "x", "y", "z"], a)  # noqa: E731
 _IFEVAL_ITEMS = [
     IFEvalItem(1, "Write a haiku without commas.", ["punctuation:no_comma"], [{}]),
     IFEvalItem(
@@ -95,634 +61,417 @@ _IFEVAL_ITEMS = [
 ]
 
 
-# ---------------------------------------------------------------------------
-# Rejected requests and malformed responses are errors, never graded answers
-# ---------------------------------------------------------------------------
+def _http_adapter(handler: Any) -> OpenAICompatibleAdapter:
+    adapter = OpenAICompatibleAdapter()
+    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return adapter
+
+
+@pytest.fixture(
+    params=[
+        lambda r: httpx.Response(401, json={"error": {"message": "Invalid API key 401"}}),
+        lambda r: httpx.Response(200, text="<html>proxy</html>"),
+    ],
+    ids=["rejected", "malformed"],
+)
+def failing_adapter(request):
+    return _http_adapter(request.param)
+
+
+class _FixedAdapter:
+    def __init__(self, result: ChatCompletionResult) -> None:
+        self.result = result
+
+    async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
+        return self.result
+
+
+def _mmlu_pool(counts: dict[str, int]) -> list[MMLUItem]:
+    items: list[MMLUItem] = []
+    for subj, n in counts.items():
+        items.extend(_M(len(items), subj) for _ in range(n))
+    return items
 
 
 @pytest.mark.asyncio
-class TestFailedRequests:
-    async def test_gsm8k(self, failing_adapter: OpenAICompatibleAdapter) -> None:
-        # Ground truth 401 would match the "[server error 401]" text if graded.
-        items = [GSM8KItem(0, "How many?", "#### 401", 401.0)]
-        result = await GSM8KPlugin().run(
-            failing_adapter, model="m", base_url="http://x", n_shots=0, _preloaded_items=items
-        )
-        assert result.details["errors"] == 1
-        assert result.details["correct"] == 0
-        assert result.details["status"] == "incomplete"
+async def test_failed_requests_are_errors_not_graded(failing_adapter):
+    rg = await GSM8KPlugin().run(
+        failing_adapter,
+        model="m",
+        base_url="http://x",
+        n_shots=0,
+        _preloaded_items=[GSM8KItem(0, "How many?", "#### 401", 401.0)],
+    )
+    assert (rg.details["errors"], rg.details["correct"], rg.details["status"]) == (
+        1,
+        0,
+        "incomplete",
+    )
 
-    async def test_mmlu(self, failing_adapter: OpenAICompatibleAdapter) -> None:
-        items = [_mmlu_item(0, "anatomy")]
-        result = await MMLUPlugin().run(
-            failing_adapter,
-            model="m",
-            base_url="http://x",
-            n_shots=0,
-            _preloaded_items={"test": items, "dev": []},
-        )
-        assert result.details["errors"] == 1
-        assert result.details["correct"] == 0
-        assert result.item_results[0]["is_error"] is True
+    rm = await MMLUPlugin().run(
+        failing_adapter,
+        model="m",
+        base_url="http://x",
+        n_shots=0,
+        _preloaded_items={"test": [_M(0, "anatomy")], "dev": []},
+    )
+    assert (rm.details["errors"], rm.details["correct"]) == (1, 0) and rm.item_results[0][
+        "is_error"
+    ] is True
 
-    async def test_ifeval(self, failing_adapter: OpenAICompatibleAdapter) -> None:
-        # Both placeholder texts have no commas and are under 50 words, so
-        # grading them would pass both prompts.
-        result = await IFEvalPlugin().run(
-            failing_adapter, model="m", base_url="http://x", _preloaded_items=_IFEVAL_ITEMS
-        )
-        assert result.details["errors"] == 2
-        assert result.details["prompts_passed"] == 0
+    ri = await IFEvalPlugin().run(
+        failing_adapter, model="m", base_url="http://x", _preloaded_items=_IFEVAL_ITEMS
+    )
+    assert (ri.details["errors"], ri.details["prompts_passed"]) == (2, 0)
 
-    async def test_needle(self, failing_adapter: OpenAICompatibleAdapter) -> None:
-        cases = build_cases([1024], [0.5], seed=1)
-        result = await NeedlePlugin().run(
-            failing_adapter, model="m", base_url="http://x", cases=cases
-        )
-        assert result.details["errors"] == 1
-        assert result.details["retrieved"] == 0
+    rn = await NeedlePlugin().run(
+        failing_adapter, model="m", base_url="http://x", cases=build_cases([1024], [0.5], seed=1)
+    )
+    assert (rn.details["errors"], rn.details["retrieved"]) == (1, 0)
 
 
-# ---------------------------------------------------------------------------
-# Truncated turns
-# ---------------------------------------------------------------------------
+def test_final_answer_text_and_strip_thinking():
+    assert plugin_answer_text is final_answer_text
+    raw = ChatCompletionResult(content="<think>thought</think>\n42", finish_reason="stop")
+    assert final_answer_text(raw) == "42" and raw.content == "<think>thought</think>\n42"
 
-
-class TestFinalAnswerText:
-    def test_content_wins(self) -> None:
-        result = ChatCompletionResult(content="B", reasoning="A", finish_reason="length")
-        assert final_answer_text(result) == "B"
-
-    def test_reasoning_stands_in_when_generation_finished(self) -> None:
-        result = ChatCompletionResult(content="", reasoning="#### 4", finish_reason="stop")
-        assert final_answer_text(result) == "#### 4"
-
-    def test_unknown_finish_reason_keeps_the_fallback(self) -> None:
-        result = ChatCompletionResult(content="", reasoning="#### 4", finish_reason=None)
-        assert final_answer_text(result) == "#### 4"
-
-    def test_empty_content_cut_off_by_length_is_truncated(self) -> None:
-        assert final_answer_text(_truncated("so far 12")) is None
-
-    def test_whitespace_content_cut_off_by_length_is_truncated(self) -> None:
-        result = ChatCompletionResult(content="\n", reasoning="so far 12", finish_reason="length")
-        assert final_answer_text(result) is None
-
-    def test_whitespace_content_falls_back_to_reasoning(self) -> None:
-        result = ChatCompletionResult(content=" \n", reasoning="#### 4", finish_reason="stop")
-        assert final_answer_text(result) == "#### 4"
-
-    def test_strip_thinking_and_unclosed_truncation_cases(self) -> None:
-        from tool_eval_bench.domain.plugin import strip_thinking
-        from tool_eval_bench.plugins._thinking import plugin_answer_text
-
-        assert plugin_answer_text is final_answer_text
-
-        raw_closed = ChatCompletionResult(
-            content="<think>thought</think>\n42", finish_reason="stop"
-        )
-        assert final_answer_text(raw_closed) == "42"
-        assert raw_closed.content == "<think>thought</think>\n42"
-        assert strip_thinking('<THINK mode="fast">step 1</THINK>Answer: B') == "Answer: B"
-        assert strip_thinking("<think>done</think>   ", fallback_to_thought=False) is None
+    for content, reasoning, reason, exp in [
+        ("B", "A", "length", "B"),
+        ("", "#### 4", "stop", "#### 4"),
+        ("", "#### 4", None, "#### 4"),
+        ("", "so far 12", "length", None),
+        ("\n", "so far 12", "length", None),
+        (" \n", "#### 4", "stop", "#### 4"),
+        ("<think>#### 12</think>", None, "stop", "#### 12"),
+        ("<think>#### 12</think>", None, "length", None),
+        ("<think>plan</think>Result: <think>recheck</think>42", None, "stop", "Result: 42"),
+        ("<think>part 1</think>  <think>#### 7</think>\n", None, "stop", "part 1\n#### 7"),
+        ("<think>part 1</think>  <think>#### 7</think>\n", None, "length", None),
+        ("<think>cut off mid-thought 42", None, "length", None),
+        ("Answer: C\n<think>post-answer scratchpad", None, "length", "Answer: C"),
+        ("<think>unfinished", "#### 4", "stop", "#### 4"),
+        ("", "<think>inner</think>#### 8", "stop", "#### 8"),
+        ("[no content: MAX_TOKENS]", "partial thought", "length", None),
+        ("[no content: refusal (cyber)]", None, "refusal", ""),
+        ("<think>ans</think>\n<think>unfinished", None, "stop", "ans"),
+        ("<think>ans</think>\n<think>unfinished", None, "length", None),
+    ]:
         assert (
             final_answer_text(
-                ChatCompletionResult(content="<think>#### 12</think>", finish_reason="stop")
+                ChatCompletionResult(content=content, reasoning=reasoning, finish_reason=reason)
             )
-            == "#### 12"
-        )
-        assert (
-            final_answer_text(
-                ChatCompletionResult(content="<think>#### 12</think>", finish_reason="length")
-            )
-            is None
+            == exp
         )
 
-        # Multiple and inline <think> blocks
+    assert strip_thinking('<THINK mode="fast">step 1</THINK>Answer: B') == "Answer: B"
+    assert strip_thinking("<think>done</think>   ", fallback_to_thought=False) is None
+    assert strip_thinking("<think>unfinished reasoning", fallback_to_thought=False) is None
+    assert strip_thinking("<think>unfinished reasoning", fallback_to_thought=True) == ""
+    assert (
+        strip_thinking("<think>ans</think>\n<think>unfinished", fallback_to_thought=False) is None
+    )
+    assert (
+        strip_thinking("<think>ans</think>\n<think>unfinished", fallback_to_thought=True) == "ans"
+    )
+    assert strip_thinking("<think>  </think><think>unfinished", fallback_to_thought=True) == ""
+    for literal in (
+        "The answer is 42.",
+        "<thinking>keep me</thinking> 42",
+        "if a < think and b > 0: return 42",
+    ):
+        assert strip_thinking(literal) == literal
         assert (
-            final_answer_text(
-                ChatCompletionResult(
-                    content="<think>plan</think>Result: <think>recheck</think>42",
-                    finish_reason="stop",
-                )
-            )
-            == "Result: 42"
-        )
-        assert (
-            final_answer_text(
-                ChatCompletionResult(
-                    content="<think>part 1</think>  <think>#### 7</think>\n",
-                    finish_reason="stop",
-                )
-            )
-            == "part 1\n#### 7"
-        )
-        assert (
-            final_answer_text(
-                ChatCompletionResult(
-                    content="<think>part 1</think>  <think>#### 7</think>\n",
-                    finish_reason="length",
-                )
-            )
-            is None
-        )
-
-        # Unclosed <think> truncation vs prefix preservation
-        assert strip_thinking("<think>unfinished reasoning", fallback_to_thought=False) is None
-        assert strip_thinking("<think>unfinished reasoning", fallback_to_thought=True) == ""
-        assert (
-            final_answer_text(
-                ChatCompletionResult(
-                    content="<think>cut off mid-thought 42", finish_reason="length"
-                )
-            )
-            is None
-        )
-        assert (
-            final_answer_text(
-                ChatCompletionResult(
-                    content="Answer: C\n<think>post-answer scratchpad", finish_reason="length"
-                )
-            )
-            == "Answer: C"
-        )
-
-        # Fallback interaction when content has only <think>
-        assert (
-            final_answer_text(
-                ChatCompletionResult(
-                    content="<think>unfinished", reasoning="#### 4", finish_reason="stop"
-                )
-            )
-            == "#### 4"
-        )
-        assert (
-            final_answer_text(
-                ChatCompletionResult(
-                    content="", reasoning="<think>inner</think>#### 8", finish_reason="stop"
-                )
-            )
-            == "#### 8"
-        )
-
-        # Literal prose and non-think tags remain untouched
-        for literal in (
-            "The answer is 42.",
-            "<thinking>keep me</thinking> 42",
-            "if a < think and b > 0: return 42",
-        ):
-            assert strip_thinking(literal) == literal
-            assert (
-                final_answer_text(ChatCompletionResult(content=literal, finish_reason="stop"))
-                == literal
-            )
-
-    def test_no_content_sentinels_and_closed_then_unclosed_think(self) -> None:
-        from tool_eval_bench.domain.plugin import strip_thinking
-
-        assert (
-            final_answer_text(
-                ChatCompletionResult(
-                    content="[no content: MAX_TOKENS]",
-                    reasoning="partial thought",
-                    finish_reason="length",
-                )
-            )
-            is None
-        )
-        assert (
-            final_answer_text(
-                ChatCompletionResult(
-                    content="[no content: refusal (cyber)]",
-                    finish_reason="refusal",
-                )
-            )
-            == ""
-        )
-
-        mixed = "<think>ans</think>\n<think>unfinished"
-        assert strip_thinking(mixed, fallback_to_thought=False) is None
-        assert strip_thinking(mixed, fallback_to_thought=True) == "ans"
-        assert strip_thinking("<think>  </think><think>unfinished", fallback_to_thought=True) == ""
-        assert final_answer_text(ChatCompletionResult(content=mixed, finish_reason="stop")) == "ans"
-        assert (
-            final_answer_text(ChatCompletionResult(content=mixed, finish_reason="length")) is None
+            final_answer_text(ChatCompletionResult(content=literal, finish_reason="stop"))
+            == literal
         )
 
 
 @pytest.mark.asyncio
-class TestTruncatedTurns:
-    async def test_gsm8k_does_not_grade_unfinished_reasoning(self) -> None:
-        # The stray "12" in the unfinished reasoning matches the ground truth.
-        items = [GSM8KItem(0, "How many?", "#### 12", 12.0)]
-        result = await GSM8KPlugin().run(
-            _FixedAdapter(_truncated("First, 12 apples, then")),
+async def test_truncated_turns_and_empty_selection(monkeypatch):
+    trunc_12 = _FixedAdapter(
+        ChatCompletionResult(content="", reasoning="First, 12 apples, then", finish_reason="length")
+    )
+    rg = await GSM8KPlugin().run(
+        trunc_12, model="m", base_url="http://x", n_shots=0, _preloaded_items=[_G(0, 12)]
+    )
+    assert (rg.details["correct"], rg.details["truncated"], rg.details["errors"]) == (0, 1, 0)
+    assert (
+        rg.item_results[0]["truncated"] is True
+        and rg.item_results[0]["extraction_method"] == "truncated"
+    )
+    assert "**Truncated**: 1" in "\n".join(GSM8KPlugin().render_report_section(rg))
+
+    trunc_a = _FixedAdapter(
+        ChatCompletionResult(content="", reasoning="Option A looks", finish_reason="length")
+    )
+    rm = await MMLUPlugin().run(
+        trunc_a,
+        model="m",
+        base_url="http://x",
+        n_shots=0,
+        _preloaded_items={"test": [_M(0, "anatomy")], "dev": []},
+    )
+    assert (rm.details["correct"], rm.details["truncated"]) == (0, 1) and rm.item_results[0][
+        "truncated"
+    ] is True
+    assert "**Truncated**: 1" in "\n".join(MMLUPlugin().render_report_section(rm))
+
+    trunc_i = _FixedAdapter(
+        ChatCompletionResult(content="", reasoning="no commas here", finish_reason="length")
+    )
+    ri = await IFEvalPlugin().run(
+        trunc_i, model="m", base_url="http://x", _preloaded_items=_IFEVAL_ITEMS
+    )
+    assert (
+        ri.details["prompts_passed"],
+        ri.details["truncated"],
+        ri.details["instructions_passed"],
+        ri.details["instructions_total"],
+    ) == (0, 2, 0, 2)
+    assert ri.details["constraint_types"]["punctuation:no_comma"]["passed"] == 0
+    assert "**Truncated**: 2" in "\n".join(IFEvalPlugin().render_report_section(ri))
+
+    ok = await GSM8KPlugin().run(
+        _FixedAdapter(ChatCompletionResult(content="", reasoning="#### 12", finish_reason="stop")),
+        model="m",
+        base_url="http://x",
+        n_shots=0,
+        _preloaded_items=[_G(0, 12)],
+    )
+    assert (ok.details["correct"], ok.details["truncated"]) == (1, 0)
+
+    with pytest.raises(ValueError, match="no questions"):
+        await GSM8KPlugin().run(
+            _FixedAdapter(ChatCompletionResult(content="#### 1")),
             model="m",
             base_url="http://x",
-            n_shots=0,
-            _preloaded_items=items,
+            _preloaded_items=[],
         )
-        assert result.details["correct"] == 0
-        assert result.details["truncated"] == 1
-        assert result.details["errors"] == 0
-        row = result.item_results[0]
-        assert row["truncated"] is True
-        assert row["extraction_method"] == "truncated"
-        report = "\n".join(GSM8KPlugin().render_report_section(result))
-        assert "**Truncated**: 1" in report
-
-    async def test_mmlu_does_not_grade_unfinished_reasoning(self) -> None:
-        items = [_mmlu_item(0, "anatomy", answer=0)]
-        result = await MMLUPlugin().run(
-            _FixedAdapter(_truncated("Option A looks")),
+    with pytest.raises(ValueError, match="no prompts"):
+        await IFEvalPlugin().run(
+            _FixedAdapter(ChatCompletionResult(content="ok")),
             model="m",
             base_url="http://x",
-            n_shots=0,
-            _preloaded_items={"test": items, "dev": []},
+            _preloaded_items=[],
         )
-        assert result.details["correct"] == 0
-        assert result.details["truncated"] == 1
-        assert result.item_results[0]["truncated"] is True
-        report = "\n".join(MMLUPlugin().render_report_section(result))
-        assert "**Truncated**: 1" in report
-
-    async def test_ifeval_fails_every_instruction(self) -> None:
-        result = await IFEvalPlugin().run(
-            _FixedAdapter(_truncated("no commas here")),
-            model="m",
-            base_url="http://x",
-            _preloaded_items=_IFEVAL_ITEMS,
-        )
-        assert result.details["prompts_passed"] == 0
-        assert result.details["truncated"] == 2
-        assert result.details["instructions_passed"] == 0
-        assert result.details["instructions_total"] == 2
-        assert result.details["constraint_types"]["punctuation:no_comma"]["passed"] == 0
-        report = "\n".join(IFEvalPlugin().render_report_section(result))
-        assert "**Truncated**: 2" in report
-
-    async def test_finished_reasoning_is_still_graded(self) -> None:
-        items = [GSM8KItem(0, "How many?", "#### 12", 12.0)]
-        result = await GSM8KPlugin().run(
-            _FixedAdapter(
-                ChatCompletionResult(content="", reasoning="#### 12", finish_reason="stop")
-            ),
-            model="m",
-            base_url="http://x",
-            n_shots=0,
-            _preloaded_items=items,
-        )
-        assert result.details["correct"] == 1
-        assert result.details["truncated"] == 0
-
-
-# ---------------------------------------------------------------------------
-# Empty selections fail instead of saving 0/0
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestEmptySelection:
-    async def test_gsm8k(self) -> None:
-        with pytest.raises(ValueError, match="no questions"):
-            await GSM8KPlugin().run(
-                _FixedAdapter(ChatCompletionResult(content="#### 1")),
-                model="m",
-                base_url="http://x",
-                _preloaded_items=[],
-            )
-
-    async def test_ifeval(self) -> None:
-        with pytest.raises(ValueError, match="no prompts"):
-            await IFEvalPlugin().run(
-                _FixedAdapter(ChatCompletionResult(content="ok")),
-                model="m",
-                base_url="http://x",
-                _preloaded_items=[],
-            )
-
-    async def test_mmlu_filter_matching_nothing(self) -> None:
-        items = [_mmlu_item(0, "anatomy")]
-        with pytest.raises(ValueError, match="no questions"):
-            await MMLUPlugin().run(
-                _FixedAdapter(ChatCompletionResult(content="A")),
-                model="m",
-                base_url="http://x",
-                subjects=["philosophy"],
-                _preloaded_items={"test": items, "dev": []},
-            )
-
-    async def test_mmlu_unknown_subject_fails_before_loading(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from tool_eval_bench.plugins.mmlu import plugin as mmlu_plugin
-
-        def fail_download(*args: Any, **kwargs: Any) -> list[MMLUItem]:
-            raise AssertionError("an unknown subject must not trigger a download")
-
-        monkeypatch.setattr(mmlu_plugin, "load_dataset", fail_download)
-        with pytest.raises(ValueError, match="anatomyy"):
-            await MMLUPlugin().run(
-                _FixedAdapter(ChatCompletionResult(content="A")),
-                model="m",
-                base_url="http://x",
-                subjects=["anatomyy"],
-            )
-
-
-# ---------------------------------------------------------------------------
-# MMLU subject resolution and stratified sampling
-# ---------------------------------------------------------------------------
-
-
-class TestResolveSubjects:
-    def test_category_matches_in_any_case(self) -> None:
-        stem = {s for s, cat in SUBJECT_CATEGORIES.items() if cat == "STEM"}
-        assert resolve_subjects(["stem"]) == stem
-        assert resolve_subjects(["STEM"]) == stem
-
-    def test_exact_subject(self) -> None:
-        assert resolve_subjects(["anatomy"]) == {"anatomy"}
-
-    def test_subject_matches_in_any_case(self) -> None:
-        assert resolve_subjects(["Anatomy"]) == {"anatomy"}
-
-    def test_unknown_name_lists_the_valid_choices(self) -> None:
-        with pytest.raises(ValueError) as exc:
-            resolve_subjects(["anatomy", "astrology"])
-        message = str(exc.value)
-        assert "astrology" in message
-        assert "STEM" in message
-        assert "anatomy" in message.split("Subjects:")[1]
-
-
-class TestSelectItems:
-    _COUNTS = {"abstract_algebra": 100, "anatomy": 135, "astronomy": 152, "virology": 166}
-
-    def test_quotas_are_proportional_across_every_subject(self) -> None:
-        pool = _mmlu_pool(self._COUNTS)
-        selected = select_items(pool, None, 50)
-        per_subject = {s: sum(1 for it in selected if it.subject == s) for s in self._COUNTS}
-        # Exact shares of 50 over 553: 9.04, 12.21, 13.74, 15.01.
-        assert per_subject == {
-            "abstract_algebra": 9,
-            "anatomy": 12,
-            "astronomy": 14,
-            "virology": 15,
-        }
-        assert len(selected) == 50
-
-    def test_takes_the_first_items_of_each_subject_in_dataset_order(self) -> None:
-        pool = _mmlu_pool(self._COUNTS)
-        selected = select_items(pool, None, 50)
-        assert [it.index for it in selected] == sorted(it.index for it in selected)
-        anatomy = [it.index for it in selected if it.subject == "anatomy"]
-        assert anatomy == list(range(100, 112))
-
-    def test_remainder_ties_go_to_the_alphabetically_first_subject(self) -> None:
-        pool = _mmlu_pool({"anatomy": 1, "virology": 1})
-        assert [it.subject for it in select_items(pool, None, 1)] == ["anatomy"]
-
-    def test_is_deterministic(self) -> None:
-        pool = _mmlu_pool(self._COUNTS)
-        assert select_items(pool, None, 37) == select_items(pool, None, 37)
-
-    def test_filter_applies_before_the_limit(self) -> None:
-        pool = _mmlu_pool(self._COUNTS)
-        selected = select_items(pool, ["anatomy", "virology"], 10)
-        assert {it.subject for it in selected} == {"anatomy", "virology"}
-        assert len(selected) == 10
-
-    @pytest.mark.parametrize("limit", [0, 553, 1000])
-    def test_no_limit_or_a_limit_past_the_pool_keeps_everything(self, limit: int) -> None:
-        pool = _mmlu_pool(self._COUNTS)
-        assert select_items(pool, None, limit) == pool
-
-    @pytest.mark.asyncio
-    async def test_plugin_records_the_sampling(self) -> None:
-        pool = _mmlu_pool({"anatomy": 4, "virology": 4})
-        result = await MMLUPlugin().run(
+    with pytest.raises(ValueError, match="no questions"):
+        await MMLUPlugin().run(
             _FixedAdapter(ChatCompletionResult(content="A")),
             model="m",
             base_url="http://x",
-            n_shots=0,
-            limit=4,
-            _preloaded_items={"test": pool, "dev": []},
+            subjects=["philosophy"],
+            _preloaded_items={"test": [_M(0, "anatomy")], "dev": []},
         )
-        assert result.details["total"] == 4
-        assert result.details["sampling"] == "stratified"
-        assert {r["subject"] for r in result.item_results} == {"anatomy", "virology"}
 
+    from tool_eval_bench.plugins.mmlu import plugin as mmlu_plugin
 
-# ---------------------------------------------------------------------------
-# Run identity: shuffle seed, dataset revision, item hash
-# ---------------------------------------------------------------------------
+    monkeypatch.setattr(
+        mmlu_plugin, "load_dataset", lambda *a, **k: pytest.fail("unexpected download")
+    )
+    with pytest.raises(ValueError, match="anatomyy"):
+        await MMLUPlugin().run(
+            _FixedAdapter(ChatCompletionResult(content="A")),
+            model="m",
+            base_url="http://x",
+            subjects=["anatomyy"],
+        )
 
 
 @pytest.mark.asyncio
-class TestRunIdentity:
-    _ITEMS = [GSM8KItem(i, f"q{i}", f"#### {i}", float(i)) for i in range(20)]
+async def test_mmlu_resolve_subjects_and_select_items():
+    stem = {s for s, cat in SUBJECT_CATEGORIES.items() if cat == "STEM"}
+    assert resolve_subjects(["stem"]) == stem and resolve_subjects(["STEM"]) == stem
+    assert resolve_subjects(["anatomy"]) == {"anatomy"} and resolve_subjects(["Anatomy"]) == {
+        "anatomy"
+    }
+    with pytest.raises(ValueError) as exc:
+        resolve_subjects(["anatomy", "astrology"])
+    msg = str(exc.value)
+    assert "astrology" in msg and "STEM" in msg and "anatomy" in msg.split("Subjects:")[1]
 
-    async def _run(self, **kwargs: Any) -> Any:
+    counts = {"abstract_algebra": 100, "anatomy": 135, "astronomy": 152, "virology": 166}
+    pool = _mmlu_pool(counts)
+    selected = select_items(pool, None, 50)
+    assert {s: sum(1 for it in selected if it.subject == s) for s in counts} == {
+        "abstract_algebra": 9,
+        "anatomy": 12,
+        "astronomy": 14,
+        "virology": 15,
+    }
+    assert len(selected) == 50 and [it.index for it in selected] == sorted(
+        it.index for it in selected
+    )
+    assert [it.index for it in selected if it.subject == "anatomy"] == list(range(100, 112))
+    assert [
+        it.subject for it in select_items(_mmlu_pool({"anatomy": 1, "virology": 1}), None, 1)
+    ] == ["anatomy"]
+    assert select_items(pool, None, 37) == select_items(pool, None, 37)
+    filt = select_items(pool, ["anatomy", "virology"], 10)
+    assert {it.subject for it in filt} == {"anatomy", "virology"} and len(filt) == 10
+    for lim in (0, 553, 1000):
+        assert select_items(pool, None, lim) == pool
+
+    res = await MMLUPlugin().run(
+        _FixedAdapter(ChatCompletionResult(content="A")),
+        model="m",
+        base_url="http://x",
+        n_shots=0,
+        limit=4,
+        _preloaded_items={"test": _mmlu_pool({"anatomy": 4, "virology": 4}), "dev": []},
+    )
+    assert (res.details["total"], res.details["sampling"]) == (4, "stratified")
+    assert {r["subject"] for r in res.item_results} == {"anatomy", "virology"}
+
+
+@pytest.mark.asyncio
+async def test_run_identity_and_pinned_revision(monkeypatch, tmp_path):
+    from tool_eval_bench.plugins.gsm8k import dataset as gsm8k_dataset
+
+    items = [_G(i, i) for i in range(20)]
+
+    async def run_g(**kw):
         return await GSM8KPlugin().run(
             _FixedAdapter(ChatCompletionResult(content="#### 0")),
             model="m",
             base_url="http://x",
             n_shots=0,
             limit=5,
-            _preloaded_items=self._ITEMS,
-            **kwargs,
+            _preloaded_items=items,
+            **kw,
         )
 
-    async def test_unseeded_shuffle_records_the_seed_it_drew(self) -> None:
-        first = await self._run(shuffle=True)
-        seed = first.details["shuffle_seed"]
-        assert isinstance(seed, int)
-        # Replaying the recorded seed selects the same questions.
-        replay = await self._run(shuffle=True, seed=seed)
-        assert replay.details["items_sha256"] == first.details["items_sha256"]
-        assert [r["index"] for r in replay.item_results] == [r["index"] for r in first.item_results]
+    first = await run_g(shuffle=True)
+    seed = first.details["shuffle_seed"]
+    assert isinstance(seed, int)
+    replay = await run_g(shuffle=True, seed=seed)
+    assert replay.details["items_sha256"] == first.details["items_sha256"]
+    assert [r["index"] for r in replay.item_results] == [r["index"] for r in first.item_results]
+    assert (await run_g(shuffle=True, seed=42)).details["shuffle_seed"] == 42
+    assert (await run_g()).details["shuffle_seed"] is None
 
-    async def test_seeded_shuffle_records_the_given_seed(self) -> None:
-        result = await self._run(shuffle=True, seed=42)
-        assert result.details["shuffle_seed"] == 42
+    a, b, c = await run_g(), await run_g(), await run_g(shuffle=True, seed=3)
+    assert a.details["items_sha256"] == b.details["items_sha256"] != c.details["items_sha256"]
 
-    async def test_unshuffled_run_has_no_shuffle_seed(self) -> None:
-        result = await self._run()
-        assert result.details["shuffle_seed"] is None
-
-    async def test_item_hash_tracks_the_graded_items(self) -> None:
-        a = await self._run()
-        b = await self._run()
-        c = await self._run(shuffle=True, seed=3)
-        assert a.details["items_sha256"] == b.details["items_sha256"]
-        assert a.details["items_sha256"] != c.details["items_sha256"]
-
-    async def test_mmlu_item_hash_covers_the_few_shot_exemplars(self) -> None:
-        test = [_mmlu_item(0, "anatomy")]
-
-        async def run(dev: list[MMLUItem]) -> Any:
-            return await MMLUPlugin().run(
-                _FixedAdapter(ChatCompletionResult(content="A")),
-                model="m",
-                base_url="http://x",
-                n_shots=1,
-                _preloaded_items={"test": test, "dev": dev},
-            )
-
-        a = await run([_mmlu_item(100, "anatomy")])
-        b = await run([_mmlu_item(101, "anatomy")])
-        assert a.details["items_sha256"] != b.details["items_sha256"]
-
-    async def test_preloaded_data_without_a_manifest_has_unknown_revision(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
-    ) -> None:
-        monkeypatch.chdir(tmp_path)
-        result = await self._run()
-        assert result.details["dataset_revision"] == "unknown"
-
-
-def test_fresh_download_records_the_pinned_revision(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
-) -> None:
-    from tool_eval_bench.plugins.gsm8k import dataset as gsm8k_dataset
+    test = [_M(0, "anatomy")]
+    m_a = await MMLUPlugin().run(
+        _FixedAdapter(ChatCompletionResult(content="A")),
+        model="m",
+        base_url="http://x",
+        n_shots=1,
+        _preloaded_items={"test": test, "dev": [_M(100, "anatomy")]},
+    )
+    m_b = await MMLUPlugin().run(
+        _FixedAdapter(ChatCompletionResult(content="A")),
+        model="m",
+        base_url="http://x",
+        n_shots=1,
+        _preloaded_items={"test": test, "dev": [_M(101, "anatomy")]},
+    )
+    assert m_a.details["items_sha256"] != m_b.details["items_sha256"]
 
     monkeypatch.chdir(tmp_path)
-    items = [GSM8KItem(0, "q0", "#### 1", 1.0)]
-    monkeypatch.setattr(gsm8k_dataset, "_download_dataset", lambda **_kw: (items, "datasets"))
+    assert (await run_g()).details["dataset_revision"] == "unknown"
+    monkeypatch.setattr(gsm8k_dataset, "_download_dataset", lambda **_kw: ([_G(0, 1)], "datasets"))
     gsm8k_dataset.load_dataset()
     assert gsm8k_dataset.dataset_revision() == gsm8k_dataset._REVISION
 
 
-# ---------------------------------------------------------------------------
-# CLI: config identity and up-front validation
-# ---------------------------------------------------------------------------
-
-
-def _parse(tmp_path: Any, *flags: str) -> Any:
+def _parse(tmp_path, *flags):
     from tool_eval_bench.cli.legacy_parser import _make_parser
 
     return _make_parser().parse_args([*flags, "--output-dir", str(tmp_path)])
 
 
-def test_cli_rejects_an_unknown_mmlu_subject_before_downloading(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
-) -> None:
-    from rich.console import Console
-
-    from tool_eval_bench.cli import plugin_runners
-
-    def fail_download(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("an unknown subject must not trigger a download")
-
-    monkeypatch.setattr(plugin_runners, "load_dataset_with_progress", fail_download)
-    args = _parse(tmp_path, "--mmlu-only", "--mmlu-subjects", "anatomy,anatomyy")
-    console = Console(record=True, width=400)
-    with pytest.raises(SystemExit) as exited:
-        plugin_runners._run_mmlu_benchmark(
-            console, "m", "M", "http://x/v1", None, args, output_dir=str(tmp_path)
-        )
-    assert exited.value.code == 1
-    assert "anatomyy" in console.export_text()
-
-
-def test_cli_rejects_an_empty_mmlu_subject_list_before_downloading(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
-) -> None:
-    from rich.console import Console
-
-    from tool_eval_bench.cli import plugin_runners
-
-    def fail_download(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("an empty subject list must not trigger a download")
-
-    monkeypatch.setattr(plugin_runners, "load_dataset_with_progress", fail_download)
-    args = _parse(tmp_path, "--mmlu-only", "--mmlu-subjects", " , ")
-    console = Console(record=True, width=400)
-    with pytest.raises(SystemExit) as exited:
-        plugin_runners._run_mmlu_benchmark(
-            console, "m", "M", "http://x/v1", None, args, output_dir=str(tmp_path)
-        )
-    assert exited.value.code == 1
-    assert "at least one" in console.export_text()
-
-
-def test_cli_normalises_mmlu_subjects_in_the_config(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
-) -> None:
-    from rich.console import Console
-
+def test_cli_validation_and_config_fingerprints(monkeypatch, tmp_path):
     from tool_eval_bench.adapters import factory
     from tool_eval_bench.application import run_queries
-    from tool_eval_bench.cli import plugin_runners
-    from tool_eval_bench.domain.plugin import BenchmarkResult
+    from tool_eval_bench.cli import plugin_accuracy, plugin_datasets
 
-    async def fake_run(self: Any, adapter: Any, **kwargs: Any) -> BenchmarkResult:
-        details = {"total": 1, "correct": 1, "errors": 0, "answered": 1}
-        return BenchmarkResult("mmlu", 100.0, "100%", "★★★★★ Excellent", details=details)
+    monkeypatch.setattr(
+        plugin_datasets,
+        "load_dataset_with_progress",
+        lambda *a, **k: pytest.fail("unexpected download"),
+    )
+    for bad_flag, expected in [("anatomy,anatomyy", "anatomyy"), (" , ", "at least one")]:
+        con = Console(record=True, width=400)
+        with pytest.raises(SystemExit) as exited:
+            plugin_accuracy.run_mmlu_benchmark(
+                con,
+                "m",
+                "M",
+                "http://x/v1",
+                None,
+                _parse(tmp_path, "--mmlu-only", "--mmlu-subjects", bad_flag),
+                output_dir=str(tmp_path),
+            )
+        assert exited.value.code == 1 and expected in con.export_text()
 
-    monkeypatch.setattr(MMLUPlugin, "run", fake_run)
-    pool = [_mmlu_item(0, "anatomy")]
-    monkeypatch.setattr(plugin_runners, "load_dataset_with_progress", lambda *a, **k: pool)
+    async def fake_mmlu(self, adapter, **kwargs):
+        return BenchmarkResult(
+            "mmlu",
+            100.0,
+            "100%",
+            "★★★★★ Excellent",
+            details={"total": 1, "correct": 1, "errors": 0, "answered": 1},
+        )
+
+    async def fake_gsm8k(self, adapter, **kwargs):
+        return BenchmarkResult(
+            "gsm8k",
+            100.0,
+            "100%",
+            "★★★★★ Excellent",
+            details={"total": 1, "correct": 1, "errors": 0, "answered": 1, "shuffle_seed": None},
+        )
+
+    monkeypatch.setattr(
+        plugin_datasets, "load_dataset_with_progress", lambda *a, **k: [_M(0, "anatomy")]
+    )
     monkeypatch.setattr(factory, "build_adapter", lambda *a, **k: object())
     persisted: list[dict[str, Any]] = []
     monkeypatch.setattr(run_queries, "persist_run", persisted.append)
 
+    monkeypatch.setattr(MMLUPlugin, "run", fake_mmlu)
     for flag in ("STEM", "stem, STEM"):
-        args = _parse(tmp_path, "--mmlu-only", "--mmlu-subjects", flag)
-        plugin_runners._run_mmlu_benchmark(
-            Console(record=True), "m", "M", "http://x/v1", None, args, output_dir=str(tmp_path)
-        )
-
-    configs = [row["config"] for row in persisted]
-    assert [c["subjects"] for c in configs] == ["stem", "stem"]
-    assert configs[0]["config_fingerprint"] == configs[1]["config_fingerprint"]
-
-
-def test_cli_config_separates_runs_by_extra_params(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
-) -> None:
-    from rich.console import Console
-
-    from tool_eval_bench.adapters import factory
-    from tool_eval_bench.application import run_queries
-    from tool_eval_bench.cli import plugin_runners
-    from tool_eval_bench.domain.plugin import BenchmarkResult
-
-    async def fake_run(self: Any, adapter: Any, **kwargs: Any) -> BenchmarkResult:
-        details = {"total": 1, "correct": 1, "errors": 0, "answered": 1, "shuffle_seed": None}
-        return BenchmarkResult("gsm8k", 100.0, "100%", "★★★★★ Excellent", details=details)
-
-    monkeypatch.setattr(GSM8KPlugin, "run", fake_run)
-    monkeypatch.setattr(plugin_runners, "load_dataset_with_progress", lambda *a, **k: [object()])
-    monkeypatch.setattr(factory, "build_adapter", lambda *a, **k: object())
-    persisted: list[dict[str, Any]] = []
-    monkeypatch.setattr(run_queries, "persist_run", persisted.append)
-
-    args = _parse(tmp_path, "--gsm8k-only")
-    for extra in (None, {"top_k": 20}):
-        plugin_runners._run_gsm8k_benchmark(
+        plugin_accuracy.run_mmlu_benchmark(
             Console(record=True),
             "m",
             "M",
             "http://x/v1",
             None,
-            args,
+            _parse(tmp_path, "--mmlu-only", "--mmlu-subjects", flag),
+            output_dir=str(tmp_path),
+        )
+    assert [r["config"]["subjects"] for r in persisted] == ["stem", "stem"]
+    assert (
+        persisted[0]["config"]["config_fingerprint"] == persisted[1]["config"]["config_fingerprint"]
+    )
+
+    persisted.clear()
+    monkeypatch.setattr(GSM8KPlugin, "run", fake_gsm8k)
+    args_g = _parse(tmp_path, "--gsm8k-only")
+    for extra in (None, {"top_k": 20}):
+        plugin_accuracy.run_gsm8k_benchmark(
+            Console(record=True),
+            "m",
+            "M",
+            "http://x/v1",
+            None,
+            args_g,
             extra_params=extra,
             output_dir=str(tmp_path),
         )
-
-    configs = [row["config"] for row in persisted]
-    assert [c["extra_params"] for c in configs] == [None, {"top_k": 20}]
-    assert configs[0]["config_fingerprint"] != configs[1]["config_fingerprint"]
+    assert [r["config"]["extra_params"] for r in persisted] == [None, {"top_k": 20}]
+    assert (
+        persisted[0]["config"]["config_fingerprint"] != persisted[1]["config"]["config_fingerprint"]
+    )
 
 
 @pytest.mark.asyncio
-async def test_plugins_reject_negative_params_and_handle_unclosed_think_truncation() -> None:
+async def test_negative_params_unclosed_think_parallel_errors_and_redaction(monkeypatch):
     adapter = _FixedAdapter(
         ChatCompletionResult(
-            content="<think>I think the answer is 12, A, K7QM-2XPD-9WLR",
-            finish_reason="length",
+            content="<think>I think the answer is 12, A, K7QM-2XPD-9WLR", finish_reason="length"
         )
     )
     for plugin in (GSM8KPlugin(), MMLUPlugin(), IFEvalPlugin()):
@@ -732,71 +481,57 @@ async def test_plugins_reject_negative_params_and_handle_unclosed_think_truncati
         with pytest.raises(ValueError, match="n_shots"):
             await plugin.run(adapter, model="m", base_url="http://x", n_shots=-1)
 
-    g_res = await GSM8KPlugin().run(
-        adapter,
-        model="m",
-        base_url="http://x",
-        n_shots=0,
-        _preloaded_items=[GSM8KItem(0, "Q?", "#### 12", 12.0)],
-    )
-    assert g_res.details["correct"] == 0
-    assert g_res.details["truncated"] == 1
-
-    m_res = await MMLUPlugin().run(
-        adapter,
-        model="m",
-        base_url="http://x",
-        n_shots=0,
-        _preloaded_items={"test": [_mmlu_item(0, "anatomy")], "dev": []},
-    )
-    assert m_res.details["correct"] == 0
-    assert m_res.details["truncated"] == 1
-
+    assert (
+        await GSM8KPlugin().run(
+            adapter, model="m", base_url="http://x", n_shots=0, _preloaded_items=[_G(0, 12)]
+        )
+    ).details["truncated"] == 1
+    assert (
+        await MMLUPlugin().run(
+            adapter,
+            model="m",
+            base_url="http://x",
+            n_shots=0,
+            _preloaded_items={"test": [_M(0, "anatomy")], "dev": []},
+        )
+    ).details["truncated"] == 1
     i_res = await IFEvalPlugin().run(
-        adapter,
-        model="m",
-        base_url="http://x",
-        _preloaded_items=[IFEvalItem(1, "No commas.", ["punctuation:no_comma"], [{}])],
+        adapter, model="m", base_url="http://x", _preloaded_items=[_IFEVAL_ITEMS[0]]
     )
-    assert i_res.details["prompts_passed"] == 0
-    assert i_res.details["truncated"] == 1
+    assert (i_res.details["prompts_passed"], i_res.details["truncated"]) == (0, 1)
+    assert (
+        await NeedlePlugin().run(
+            adapter, model="m", base_url="http://x", cases=build_cases([1024], [0.5], seed=1)
+        )
+    ).details["retrieved"] == 0
 
-    n_case = build_cases([1024], [0.5], seed=1)[0]
-    n_res = await NeedlePlugin().run(adapter, model="m", base_url="http://x", cases=[n_case])
-    assert n_res.details["retrieved"] == 0
+    items = [_G(0, 2), _G(1, 4)]
 
-
-@pytest.mark.asyncio
-async def test_gsm8k_parallel_task_crash_records_error_item_instead_of_dropping() -> None:
-    items = [
-        GSM8KItem(0, "Q1?", "#### 2", 2.0),
-        GSM8KItem(1, "Q2?", "#### 4", 4.0),
-    ]
-
-    async def on_progress(done: int, total: int, result: dict[str, Any]) -> None:
-        if result["index"] == 1:
+    async def on_prog(done, total, row):
+        if row["index"] == 1:
             raise RuntimeError("progress crash for http://user:pw@host:8000/v1")
 
-    result = await GSM8KPlugin().run(
+    res = await GSM8KPlugin().run(
         _FixedAdapter(ChatCompletionResult(content="#### 2", finish_reason="stop")),
         model="m",
         base_url="http://x",
         n_shots=0,
         concurrency=2,
-        on_progress=on_progress,
+        on_progress=on_prog,
         _preloaded_items=items,
     )
+    assert (
+        len(res.item_results),
+        res.details["total"],
+        res.details["correct"],
+        res.details["errors"],
+    ) == (2, 2, 1, 0)
 
-    assert len(result.item_results) == 2
-    assert result.details["total"] == 2
-    assert result.details["correct"] == 1
-    assert result.details["errors"] == 0
-
-    class BoomAdapter(_FixedAdapter):
-        async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
+    class _BoomAdapter:
+        async def chat_completion(self, **kw):
             raise AssertionError("not reached")
 
-    async def broken_eval(self: GSM8KPlugin, adapter: Any, *, item: GSM8KItem, **kw: Any) -> Any:
+    async def broken_eval(self, ad, *, item, **kw):
         if item.index == 1:
             raise RuntimeError("boom at http://user:pw@host:8000/v1")
         return {
@@ -810,36 +545,31 @@ async def test_gsm8k_parallel_task_crash_records_error_item_instead_of_dropping(
             "tokens": 5,
         }
 
-    plugin = GSM8KPlugin()
-    monkey_orig = GSM8KPlugin._evaluate_one
-    try:
-        GSM8KPlugin._evaluate_one = broken_eval  # type: ignore[method-assign]
-        crashed = await plugin.run(
-            BoomAdapter(ChatCompletionResult(content="ok")),
-            model="m",
-            base_url="http://x",
-            n_shots=0,
-            concurrency=2,
-            _preloaded_items=items,
-        )
-    finally:
-        GSM8KPlugin._evaluate_one = monkey_orig  # type: ignore[method-assign]
-
-    assert len(crashed.item_results) == 2
-    assert crashed.details["correct"] == 1
-    assert crashed.details["errors"] == 1
-    err_item = crashed.item_results[1]
-    assert err_item["is_error"] is True
-    assert "pw" not in err_item["error"]
-    assert "http://***:8000/v1" in err_item["error"]
+    monkeypatch.setattr(GSM8KPlugin, "_evaluate_one", broken_eval)
+    crashed = await GSM8KPlugin().run(
+        _BoomAdapter(),
+        model="m",
+        base_url="http://x",
+        n_shots=0,
+        concurrency=2,
+        _preloaded_items=items,
+    )
+    assert (len(crashed.item_results), crashed.details["correct"], crashed.details["errors"]) == (
+        2,
+        1,
+        1,
+    )
+    err = crashed.item_results[1]
+    assert (
+        err["is_error"] is True
+        and "pw" not in err["error"]
+        and "http://***:8000/v1" in err["error"]
+    )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("plugin_name", ["gsm8k", "mmlu", "ifeval", "needle", "toolscale"])
-async def test_cancelled_error_propagates_at_concurrency_2(plugin_name: str) -> None:
-    """asyncio.CancelledError must propagate out of run() instead of becoming an error row."""
-    import asyncio
-
+async def test_cancelled_error_propagates_at_concurrency_2(plugin_name):
     from tool_eval_bench.plugins.toolscale.catalog import load_builtin_catalog
     from tool_eval_bench.plugins.toolscale.grid import build_items
     from tool_eval_bench.plugins.toolscale.plugin import ToolscalePlugin
@@ -855,110 +585,508 @@ async def test_cancelled_error_propagates_at_concurrency_2(plugin_name: str) -> 
             await asyncio.sleep(0)
             return ChatCompletionResult(content="#### 1", finish_reason="stop")
 
-    adapter = _CancellingAdapter()
+    ad = _CancellingAdapter()
     with pytest.raises(asyncio.CancelledError):
         if plugin_name == "gsm8k":
             await GSM8KPlugin().run(
-                adapter,
+                ad,
                 model="m",
                 base_url="http://x",
                 n_shots=0,
                 concurrency=2,
-                _preloaded_items=[
-                    GSM8KItem(0, "Q1?", "#### 1", 1.0),
-                    GSM8KItem(1, "Q2?", "#### 2", 2.0),
-                ],
+                _preloaded_items=[_G(0, 1), _G(1, 2)],
             )
         elif plugin_name == "mmlu":
             await MMLUPlugin().run(
-                adapter,
+                ad,
                 model="m",
                 base_url="http://x",
                 n_shots=0,
                 concurrency=2,
-                _preloaded_items={
-                    "test": [_mmlu_item(0, "anatomy"), _mmlu_item(1, "anatomy")],
-                    "dev": [],
-                },
+                _preloaded_items={"test": [_M(0, "anatomy"), _M(1, "anatomy")], "dev": []},
             )
         elif plugin_name == "ifeval":
             await IFEvalPlugin().run(
-                adapter,
-                model="m",
-                base_url="http://x",
-                concurrency=2,
-                _preloaded_items=_IFEVAL_ITEMS,
+                ad, model="m", base_url="http://x", concurrency=2, _preloaded_items=_IFEVAL_ITEMS
             )
         elif plugin_name == "needle":
             await NeedlePlugin().run(
-                adapter,
+                ad,
                 model="m",
                 base_url="http://x",
                 concurrency=2,
                 cases=build_cases([1024], [0.0, 1.0], seed=1),
             )
-        elif plugin_name == "toolscale":
-            catalog = load_builtin_catalog()
-            ts_items = build_items(
-                catalog, counts=[4], similarities=["distinct"], limit=2, trials=1, seed=1
-            )
+        else:
+            cat = load_builtin_catalog()
+            ts = build_items(cat, counts=[4], similarities=["distinct"], limit=2, trials=1, seed=1)
             await ToolscalePlugin().run(
-                adapter,
-                model="m",
-                base_url="http://x",
-                concurrency=2,
-                items=ts_items,
-                catalog=catalog,
+                ad, model="m", base_url="http://x", concurrency=2, items=ts, catalog=cat
             )
 
 
 @pytest.mark.asyncio
-async def test_mmlu_builds_messages_lazily_inside_semaphore(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """MMLU must not materialize all prompts before acquiring a concurrency slot."""
-    import asyncio
-
+async def test_mmlu_builds_messages_lazily_inside_semaphore(monkeypatch):
     from tool_eval_bench.plugins.mmlu import plugin as mmlu_plugin
 
-    orig_build = mmlu_plugin.build_messages
-    built_count = 0
-    first_in_flight = asyncio.Event()
-    release_first = asyncio.Event()
+    orig = mmlu_plugin.build_messages
+    built, first, release = 0, asyncio.Event(), asyncio.Event()
 
-    def tracking_build(*args: Any, **kwargs: Any) -> Any:
-        nonlocal built_count
-        built_count += 1
-        return orig_build(*args, **kwargs)
+    def tracking_build(*a, **k):
+        nonlocal built
+        built += 1
+        return orig(*a, **k)
 
     monkeypatch.setattr(mmlu_plugin, "build_messages", tracking_build)
 
     class _PausingAdapter:
-        def __init__(self) -> None:
-            self.calls = 0
+        calls = 0
 
-        async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
+        async def chat_completion(self, **kw):
             self.calls += 1
             if self.calls == 1:
-                first_in_flight.set()
-                await release_first.wait()
+                first.set()
+                await release.wait()
             return ChatCompletionResult(content="A", finish_reason="stop")
 
-    items = [_mmlu_item(i, "anatomy") for i in range(3)]
-    run_task = asyncio.create_task(
+    task = asyncio.create_task(
         MMLUPlugin().run(
             _PausingAdapter(),
             model="m",
             base_url="http://x",
             n_shots=0,
             concurrency=1,
-            _preloaded_items={"test": items, "dev": []},
+            _preloaded_items={"test": [_M(i, "anatomy") for i in range(3)], "dev": []},
         )
     )
-    await first_in_flight.wait()
+    await first.wait()
     await asyncio.sleep(0)
-    assert built_count == 1, f"expected 1 prompt built while slot 1 is busy, got {built_count}"
-    release_first.set()
-    result = await run_task
-    assert result.details["total"] == 3
-    assert built_count == 3
+    assert built == 1
+    release.set()
+    assert (await task).details["total"] == 3 and built == 3
+
+
+def test_plugin_ratings_and_registry():
+    from tool_eval_bench.plugins.registry import available_plugins, get_plugin
+
+    for fn, cases in [
+        (
+            gsm8k_rate,
+            [
+                (100.0, "Excellent"),
+                (90.0, "Excellent"),
+                (89.9, "Good"),
+                (75.0, "Good"),
+                (74.9, "Adequate"),
+                (65.0, "Adequate"),
+                (45.0, "Weak"),
+                (20.0, "Poor"),
+                (0.0, "Poor"),
+            ],
+        ),
+        (mmlu_rate, [(90.0, "Excellent"), (75.0, "Good"), (20.0, "Poor")]),
+        (ifeval_rate, [(90.0, "Excellent"), (20.0, "Poor")]),
+    ]:
+        for score, exp in cases:
+            assert exp in fn(score)
+
+    d = BenchmarkResult(
+        "test",
+        85.5,
+        "85.5%",
+        "★★★★ Good",
+        {"correct": 171, "total": 200},
+        [{"index": 0, "correct": True}],
+        {"dataset": "test"},
+        123.456,
+        50000,
+    ).to_dict()
+    assert (
+        d["plugin_name"],
+        d["score"],
+        d["rating"],
+        d["duration_seconds"],
+        d["total_tokens"],
+    ) == ("test", 85.5, "★★★★ Good", 123.46, 50000)
+    p = get_plugin("gsm8k")
+    assert (
+        isinstance(p, BenchmarkPlugin)
+        and p.name == "gsm8k"
+        and p.description
+        and "gsm8k" in available_plugins()
+    )
+    with pytest.raises(KeyError, match="Unknown benchmark plugin"):
+        get_plugin("nonexistent")
+
+
+def _sample_report(plugin_name: str, passed: int, total: int):
+    acc = passed / total * 100
+    if plugin_name == "gsm8k":
+        items = [
+            {
+                "index": i,
+                "question": f"Q{i}?",
+                "correct": i < passed,
+                "ground_truth": float(i + 1),
+                "extracted_answer": float(i + 1) if i < passed else None,
+                "extraction_method": "marker" if i < passed else "none",
+                "model_response": f"Resp {i}",
+            }
+            for i in range(total)
+        ]
+        return GSM8KPlugin(), BenchmarkResult(
+            "gsm8k",
+            acc,
+            f"{acc:.1f}% ({passed}/{total})",
+            gsm8k_rate(acc),
+            {
+                "correct": passed,
+                "total": total,
+                "accuracy": round(acc, 2),
+                "n_shots": 8,
+                "dataset_size": 1319,
+            },
+            items,
+            {"dataset": "openai/gsm8k"},
+            45.0,
+            5000,
+        )
+    if plugin_name == "mmlu":
+        items = [
+            {
+                "index": i,
+                "subject": "abstract_algebra",
+                "category": "STEM",
+                "question": f"Z_{i + 2}?",
+                "correct": i < passed,
+                "ground_truth": "B" if i < passed else "C",
+                "extracted_answer": "B" if i < passed else None,
+                "extraction_method": "exact" if i < passed else "none",
+                "model_response": "B" if i < passed else "...",
+            }
+            for i in range(total)
+        ]
+        return MMLUPlugin(), BenchmarkResult(
+            "mmlu",
+            acc,
+            f"{acc:.1f}% ({passed}/{total})",
+            mmlu_rate(acc),
+            {
+                "correct": passed,
+                "total": total,
+                "accuracy": round(acc, 2),
+                "n_shots": 5,
+                "dataset_size": 14042,
+                "categories": {
+                    "STEM": {"correct": passed, "total": total, "accuracy": round(acc, 1)}
+                },
+                "extraction_methods": {"exact": passed, "none": total - passed},
+            },
+            items,
+            {"dataset": "cais/mmlu"},
+            60.0,
+            10000,
+        )
+    items = [
+        {
+            "key": i,
+            "prompt": f"Write {i + 10} words.",
+            "prompt_pass": i < passed,
+            "instructions_passed": int(i < passed),
+            "instructions_total": 1,
+            "instruction_details": [
+                {
+                    "id": "length_constraints:number_words",
+                    "passed": i < passed,
+                    "error": None if i < passed else "Short",
+                }
+            ],
+            "model_response": "Long enough." if i < passed else "Short.",
+        }
+        for i in range(total)
+    ]
+    return IFEvalPlugin(), BenchmarkResult(
+        "ifeval",
+        acc,
+        f"Prompt: {acc:.1f}%",
+        ifeval_rate(acc),
+        {
+            "prompts_passed": passed,
+            "total": total,
+            "prompt_accuracy": round(acc, 2),
+            "instruction_accuracy": round(acc, 2),
+            "instructions_passed": passed,
+            "instructions_total": total,
+            "dataset_size": 541,
+            "constraint_types": {
+                "length_constraints:number_words": {
+                    "passed": passed,
+                    "total": total,
+                    "accuracy": round(acc, 1),
+                }
+            },
+        },
+        items,
+        {"dataset": "google/IFEval"},
+        30.0,
+        5000,
+    )
+
+
+@pytest.mark.parametrize("plugin_name", ["gsm8k", "mmlu", "ifeval"])
+def test_plugin_report_rendering(plugin_name):
+    plugin, partial = _sample_report(plugin_name, 5, 10)
+    txt = "\n".join(plugin.render_report_section(partial))
+    assert (
+        "50.0%" in txt
+        and ("5,000" in txt or "10,000" in txt)
+        and "Error Analysis" in txt
+        and "Detailed Failure Samples" in txt
+        and "**Model response:**" in txt
+    )
+
+    plugin, perfect = _sample_report(plugin_name, 10, 10)
+    perf_txt = "\n".join(plugin.render_report_section(perfect))
+    assert "Error Analysis" not in perf_txt and "Failed " not in perf_txt
+
+    t25 = "\n".join(
+        _sample_report(plugin_name, 0, 25)[0].render_report_section(
+            _sample_report(plugin_name, 0, 25)[1]
+        )
+    )
+    assert "25 total" in t25 and "| 24 |" in t25 and "<details>" not in t25
+
+    t35 = "\n".join(
+        _sample_report(plugin_name, 0, 35)[0].render_report_section(
+            _sample_report(plugin_name, 0, 35)[1]
+        )
+    )
+    assert "<details>" in t35 and "Show all 35 failures" in t35 and "</details>" in t35
+
+
+@pytest.mark.asyncio
+async def test_ifeval_error_and_crash_populate_instruction_details(monkeypatch):
+    from tool_eval_bench.plugins.ifeval import evaluator as ifeval_eval
+    from tool_eval_bench.plugins.ifeval import plugin as ifeval_mod
+
+    orig_eval = ifeval_eval.evaluate_prompt
+    items = [
+        IFEvalItem(0, "P0", ["punctuation:no_comma"], [{}]),
+        IFEvalItem(
+            1,
+            "P1",
+            ["change_case:english_capital", "length_constraints:number_words"],
+            [{}, {"num_words": 5, "relation": "at least"}],
+        ),
+        IFEvalItem(2, "P2", ["startend:quotation"], [{}]),
+    ]
+
+    class _Adapter:
+        async def chat_completion(self, *, messages, **kw):
+            p = messages[0]["content"]
+            if p == "P0":
+                return ChatCompletionResult(content="CLEAN NO COMMA", finish_reason="stop")
+            if p == "P1":
+                raise RuntimeError("transport failure")
+            return ChatCompletionResult(content='"quoted"', finish_reason="stop")
+
+    def boom_on_p2(content, iids, kw, prompt=""):
+        if prompt == "P2":
+            raise ValueError("crash")
+        return orig_eval(content, iids, kw, prompt=prompt)
+
+    monkeypatch.setattr(ifeval_mod, "evaluate_prompt", boom_on_p2)
+    d = (
+        await IFEvalPlugin().run(
+            _Adapter(), model="m", base_url="http://x", concurrency=2, _preloaded_items=items
+        )
+    ).details
+    assert d["errors"] == 2 and d["instructions_total"] == 4
+    assert (
+        sum(s["total"] for s in d["constraint_types"].values()) == 4
+        and d["constraint_types"]["startend:quotation"]["total"] == 1
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_val", "expected_method"),
+    [
+        ("Some reasoning steps...\n#### 42", 42.0, "marker"),
+        ("The profit is 70,000 dollars.\n#### 70,000", 70_000.0, "marker"),
+        ("2% of 372520 is 7450.4\n#### 7450.4", 7450.4, "marker"),
+        ("The loss was 5 dollars.\n#### -5", -5.0, "marker"),
+        ("She makes $18 every day.\n#### 18", 18.0, "marker"),
+        ("Step 1: 16 - 3 - 4 = 9\nStep 2: 9 * 2 = 18\n#### 18\n", 18.0, "marker"),
+        ("The answer is 999, but actually\n#### 42", 42.0, "marker"),
+        ("3 * 6 = 18\n#### 18\n\nQ: Tom has 40 apples...\nA: 40 + 2 = 42\n#### 42", 18.0, "marker"),
+        ("After all the math, the answer is 18.", 18.0, "answer_pattern"),
+        ("answer = 42", 42.0, "answer_pattern"),
+        ("Final answer: 99", 99.0, "answer_pattern"),
+        ("Therefore, the answer is $18.", 18.0, "answer_pattern"),
+        (
+            "Let me check if the answer is 12. No, recount: the answer is 15.",
+            15.0,
+            "answer_pattern",
+        ),
+        ("The answer is -10 degrees, a drop of 10 from 0.", -10.0, "answer_pattern"),
+        ("First we get 100, then subtract 30, giving us 70", 70.0, "last_number"),
+        ("She saves 25%.", 25.0, "last_number"),
+        ("It took 15km", 15.0, "last_number"),
+        ("Total per hour:\n- 18", 18.0, "last_number"),
+        ("#### Step 1\n5*3=15\n#### 15\nHope this helps with 2 things", 15.0, "marker"),
+        (r"Therefore we obtain \boxed{42}.", 42.0, "boxed"),
+        (r"First \boxed{10}, wait actually \boxed{-1,250.5}", -1250.5, "boxed"),
+        (r"Result: \boxed{\text{\$18}}", 18.0, "boxed"),
+        ("#### **42**", 42.0, "marker"),
+        ("#### 25%", 25.0, "marker"),
+        ("The answer is $-18.", -18.0, "answer_pattern"),
+        ("The answer is -$18.", -18.0, "answer_pattern"),
+        ("Net balance: €1,250.50", 1250.5, "last_number"),
+        (
+            "<think>#### 999\nthe answer is 888</think>\nThe answer is **42**.",
+            42.0,
+            "answer_pattern",
+        ),
+        ("I cannot solve this problem.", None, "none"),
+        ("", None, "none"),
+        ("   \n\n  ", None, "none"),
+    ],
+)
+def test_gsm8k_extract_answer(text, expected_val, expected_method):
+    val, method = gsm8k_extract(text)
+    assert method == expected_method
+    if expected_val is None:
+        assert val is None
+    else:
+        assert val == pytest.approx(expected_val) and gsm8k_eval(text, expected_val).correct is True
+
+
+def test_gsm8k_evaluate_answer_cases():
+    for text, gt, ok, val, method in [
+        ("#### 42", 42.0, True, 42.0, "marker"),
+        ("#### 43", 42.0, False, 43.0, "marker"),
+        ("#### 7450.4", 7450.4, True, 7450.4, "marker"),
+        ("#### 7500", 7450.4, False, 7500.0, "marker"),
+        ("#### 70,000", 70000.0, True, 70000.0, "marker"),
+        ("#### 0", 0.0, True, 0.0, "marker"),
+        ("#### -15", -15.0, True, -15.0, "marker"),
+        ("the answer is 42", 42.0, True, 42.0, "answer_pattern"),
+        ("I don't know", 42.0, False, None, "none"),
+        ("no number here", 99.0, False, None, "none"),
+    ]:
+        r = gsm8k_eval(text, gt)
+        assert (r.correct, r.extracted_answer, r.extraction_method, r.ground_truth) == (
+            ok,
+            val,
+            method,
+            gt,
+        )
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        ("B", ("B", "exact")),
+        ("c", ("C", "exact")),
+        ("A.", ("A", "exact")),
+        ("(D)", ("D", "exact")),
+        ("**B**", ("B", "exact")),
+        ("**(D)**", ("D", "exact")),
+        ("`A`", ("A", "exact")),
+        ("<think>Maybe A or C? Answer: A</think>\nB", ("B", "exact")),
+        ("The answer is B", ("B", "answer_pattern")),
+        ("After analysis, the answer is: C", ("C", "answer_pattern")),
+        ("Answer: D", ("D", "answer_pattern")),
+        ("Answer: (A)", ("A", "answer_pattern")),
+        ("Let me think step by step.\nThe answer is A.", ("A", "answer_pattern")),
+        (
+            "This is a complex problem. First, we need to consider X. Then, applying theorem Y, we get Z. Therefore, the answer is D.",
+            ("D", "answer_pattern"),
+        ),
+        ("The options are A, B, C, and D. I choose D.", ("D", "answer_pattern")),
+        ("Option A is plausible, but the answer is D.", ("D", "answer_pattern")),
+        ("The answer is b.", ("B", "answer_pattern")),
+        ("answer: c", ("C", "answer_pattern")),
+        ("The answer is (d)", ("D", "answer_pattern")),
+        (r"Hence \boxed{C}.", ("C", "answer_pattern")),
+        (r"Hence \boxed{\text{(b)}}.", ("B", "answer_pattern")),
+        ("The answer is **D**.", ("D", "answer_pattern")),
+        ("**Answer:** **A**", ("A", "answer_pattern")),
+        (
+            "I think the best choice here is definitely B because of the reasons stated.",
+            ("B", "first_letter"),
+        ),
+        ("I considered A, then B, before settling on D", ("D", "last_letter")),
+        ("The answer is a prime number.", (None, "none")),
+        ("I choose a different approach here.", (None, "none")),
+        ("", (None, "none")),
+        ("I'm not sure about this question", (None, "none")),
+        ("   ", (None, "none")),
+    ],
+)
+def test_mmlu_extract_answer(response, expected):
+    assert mmlu_extract(response) == expected
+
+
+def test_mmlu_extract_letter_evaluate_subjects_and_prompts():
+    from tool_eval_bench.plugins.mmlu.prompts import build_messages
+
+    for resp, letter in [
+        ("The answer is clearly B.", "B"),
+        ("The answer is definitely A", "A"),
+        ("Answer: Definitely (C).", "C"),
+        ("The answer is a prime number, so B.", "B"),
+        ("I choose b", "B"),
+    ]:
+        assert mmlu_extract(resp)[0] == letter
+
+    for resp, gt, ok, ext, gt_let in [
+        ("B", 1, True, "B", "B"),
+        ("A", 2, False, "A", "C"),
+        ("I don't know", 0, False, None, "A"),
+        *[("ABCD"[i], i, True, "ABCD"[i], "ABCD"[i]) for i in range(4)],
+    ]:
+        r = mmlu_eval(resp, gt)
+        assert (r.correct, r.extracted_answer, r.ground_truth_letter) == (ok, ext, gt_let)
+
+    for bad_gt in (-1, 4, True):
+        with pytest.raises(ValueError, match="ground_truth"):
+            mmlu_eval("A", bad_gt)
+
+    for subj, ans, let, cat in [
+        ("math", 2, "C", "Other"),
+        ("abstract_algebra", 0, "A", "STEM"),
+        ("unknown_subject", 0, "A", "Other"),
+    ]:
+        it = MMLUItem(0, "Q?", subj, ["a", "b", "c", "d"], ans)
+        assert (it.answer_letter, it.category) == (let, cat)
+    assert (
+        MMLUItem(5, "What is?", "virology", ["a", "b", "c", "d"], 3).to_dict()["answer_letter"]
+        == "D"
+    )
+    assert {"STEM", "Humanities", "Social Sciences", "Other"}.issubset(CATEGORIES) and len(
+        SUBJECT_CATEGORIES
+    ) == 57
+    stem = [s for s, c in SUBJECT_CATEGORIES.items() if c == "STEM"]
+    assert len(stem) == 19 and {"abstract_algebra", "machine_learning"}.issubset(stem)
+    assert (
+        SUBJECT_CATEGORIES["philosophy"] == "Humanities"
+        and SUBJECT_CATEGORIES["sociology"] == "Social Sciences"
+    )
+
+    item = MMLUItem(0, "What is 2+2?", "elementary_mathematics", ["3", "4", "5", "6"], 1)
+    assert (
+        len(build_messages(item, n_shots=0)) == 2
+        and len(build_messages(item, few_shot_examples=None, n_shots=5)) == 2
+    )
+    ml = MMLUItem(0, "Q?", "machine_learning", ["a", "b", "c", "d"], 0)
+    exs = [
+        MMLUItem(i, f"Ex {i}?", "machine_learning", ["x", "y", "z", "w"], i % 4) for i in range(5)
+    ]
+    msgs = build_messages(ml, few_shot_examples=exs, n_shots=3)
+    assert (
+        len(msgs) == 8
+        and "Machine Learning" in msgs[0]["content"]
+        and msgs[1]["role"] == "user"
+        and msgs[2]["role"] == "assistant"
+    )

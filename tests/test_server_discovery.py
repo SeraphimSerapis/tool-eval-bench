@@ -147,3 +147,308 @@ async def test_a_port_that_does_not_speak_http_is_skipped(monkeypatch: pytest.Mo
     result = await server._discover_async()
 
     assert result is not None and result[0] == "http://localhost:8000"
+
+
+# ---------------------------------------------------------------------------
+# Model detection, multi-model listing selection, & user-facing failures
+# ---------------------------------------------------------------------------
+
+
+class _ModelDetectClient:
+    def __init__(self, responses):
+        self.responses = iter(responses)
+        self.requested: list[tuple[str, dict[str, str]]] = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        return None
+
+    async def get(self, url: str, *, headers: dict[str, str]):
+        self.requested.append((url, headers))
+        resp = next(self.responses)
+        if isinstance(resp, Exception):
+            raise resp
+        return resp
+
+
+def test_detect_model_fallback_interactive_errors_and_hints(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    from tool_eval_bench.cli import model_probe
+    from tool_eval_bench.utils.headers import USER_AGENT
+
+    c1 = _ModelDetectClient(
+        [
+            _response(404, "https://secret.example/v1/models"),
+            _response(
+                200,
+                "https://secret.example/models",
+                json={
+                    "data": [
+                        {"id": "alias-a", "root": "org/model-a"},
+                        {"id": "model-b"},
+                        {"root": "missing-id"},
+                    ]
+                },
+            ),
+        ]
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(httpx, "AsyncClient", lambda **kwargs: c1)
+        choices = iter(["invalid", "9", "2"])
+        mp.setattr("builtins.input", lambda _p: next(choices))
+        console = Console(record=True, width=120)
+        assert model_probe._detect_model(
+            "https://user:password@secret.example/v1",
+            "api-key",
+            console,
+            display_url="https://secret.example/v1",
+        ) == ("model-b", "model-b")
+        expected_headers = {"User-Agent": USER_AGENT, "Authorization": "Bearer api-key"}
+        assert c1.requested == [
+            ("https://user:password@secret.example/v1/models", expected_headers),
+            ("https://user:password@secret.example/models", expected_headers),
+        ]
+        out = console.export_text()
+        assert all(
+            s in out
+            for s in (
+                "used /models fallback",
+                "Please enter a number between 1 and 2",
+                "Selected: model-b",
+            )
+        )
+
+    err_cases = [
+        (
+            [
+                httpx.ConnectError(
+                    "refused", request=httpx.Request("GET", "http://localhost:8000/v1/models")
+                )
+            ],
+            "Could not connect",
+            2,
+        ),
+        ([_response(401, "http://localhost:8000/v1/models")], "Server returned 401", 2),
+        (
+            [
+                _response(
+                    200,
+                    "http://localhost:8000/v1/models",
+                    content=b"not-json",
+                    headers={"content-type": "text/plain"},
+                )
+            ],
+            "invalid JSON",
+            2,
+        ),
+        (
+            [_response(200, "http://localhost:8000/v1/models", json={"data": []})],
+            "empty model list",
+            3,
+        ),
+    ]
+    for responses, msg, code in err_cases:
+        with monkeypatch.context() as mp:
+            mp.setattr(httpx, "AsyncClient", lambda _r=responses, **kwargs: _ModelDetectClient(_r))
+            ce = Console(record=True, width=120)
+            with pytest.raises(SystemExit) as exc:
+                model_probe._detect_model("http://localhost:8000", None, ce)
+            assert exc.value.code == code and msg in ce.export_text()
+
+    for body in (
+        {"data": ["llama-3"]},
+        {"data": {"id": "m"}},
+        {"data": [{"id": "ok"}, "stray"]},
+        ["llama-3"],
+    ):
+        for headless in (False, True):
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    httpx,
+                    "AsyncClient",
+                    lambda _b=body, **kwargs: _ModelDetectClient(
+                        [_response(200, "http://localhost:8000/v1/models", json=_b)]
+                    ),
+                )
+                cb = Console(record=True, width=120)
+                with pytest.raises(SystemExit) as eb:
+                    model_probe._detect_model("http://localhost:8000", None, cb, headless=headless)
+                assert eb.value.code == 2
+                if headless:
+                    ev = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+                    assert (
+                        ev["error"] == "invalid_response"
+                        and "not a list of objects" in ev["message"]
+                    )
+                else:
+                    assert "not a list of objects" in cb.export_text()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            httpx,
+            "AsyncClient",
+            lambda **kwargs: _ModelDetectClient(
+                [
+                    _response(
+                        200,
+                        "http://localhost:8000/v1/models",
+                        json={"models": [{"id": "gemini-x"}]},
+                    )
+                ]
+            ),
+        )
+        assert (
+            model_probe._detect_model("http://localhost:8000", None, Console(record=True))[0]
+            == "gemini-x"
+        )
+
+    def two() -> list[httpx.Response]:
+        return [
+            _response(
+                200,
+                "http://judge.test/v1/models",
+                json={"data": [{"id": "clef-flash"}, {"id": "clef-pro"}]},
+            )
+        ]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(httpx, "AsyncClient", lambda **kwargs: _ModelDetectClient(two()))
+        with pytest.raises(SystemExit) as eh:
+            model_probe._detect_model(
+                "http://judge.test/v1",
+                None,
+                Console(),
+                headless=True,
+                multiple_models_hint="pass --decision-judge-model",
+            )
+        assert eh.value.code == 2
+        evh = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+        assert (
+            evh["error"] == "invalid_arguments"
+            and "2 models (clef-flash, clef-pro)" in evh["message"]
+            and evh["message"].endswith("pass --decision-judge-model")
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            httpx,
+            "AsyncClient",
+            lambda **kwargs: _ModelDetectClient(
+                [_response(200, "http://judge.test/v1/models", json={"data": [{"id": "only"}]})]
+            ),
+        )
+        assert model_probe._detect_model(
+            "http://judge.test/v1", None, Console(), headless=True, multiple_models_hint="hint"
+        ) == ("only", "only")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(httpx, "AsyncClient", lambda **kwargs: _ModelDetectClient(two()))
+        mp.setattr("builtins.input", lambda _p: "2")
+        assert model_probe._detect_model(
+            "http://judge.test/v1", None, Console(record=True), multiple_models_hint="hint"
+        ) == ("clef-pro", "clef-pro")
+
+
+@pytest.mark.asyncio
+async def test_multi_model_listing_selection_and_fingerprint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import Any
+    from unittest.mock import AsyncMock, MagicMock
+
+    from tool_eval_bench.runner.context_pressure import detect_context_size
+    from tool_eval_bench.utils import metadata
+    from tool_eval_bench.utils.fingerprint import comparison_fingerprint
+
+    qwen = {
+        "id": "qwen3-8b",
+        "root": "Qwen/Qwen3-8B-AWQ",
+        "max_model_len": 32768,
+        "owned_by": "vllm",
+    }
+    gemma = {
+        "id": "gemma-3-27b",
+        "root": "google/gemma-3-27b-it-FP8",
+        "max_model_len": 8192,
+        "owned_by": "vllm",
+    }
+    gguf = {"id": "/models/x-Q4_K_M.gguf", "owned_by": "llamacpp"}
+    real_client = httpx.AsyncClient
+
+    def serve(mp: pytest.MonkeyPatch, listing: list[dict[str, Any]]) -> None:
+        def respond(req: httpx.Request) -> httpx.Response:
+            if req.url.path == "/v1/models":
+                return httpx.Response(200, json={"object": "list", "data": listing})
+            if req.url.path == "/version":
+                return httpx.Response(200, json={"version": "0.11.0"})
+            return httpx.Response(404)
+
+        mp.setattr(
+            metadata.httpx,
+            "AsyncClient",
+            lambda **kw: real_client(transport=httpx.MockTransport(respond), **kw),
+        )
+
+    def fp(ctx: Any) -> str:
+        meta = ctx.to_dict()
+        meta["git_sha"] = "pinned"
+        return comparison_fingerprint({"model": ctx.model}, meta)
+
+    with monkeypatch.context() as mp:
+        serve(mp, [qwen, gemma])
+        ctx = await metadata.collect_run_context(
+            model="gemma-3-27b", backend="vllm", base_url="http://h:8000/v1"
+        )
+        assert (
+            ctx.server_model_id,
+            ctx.server_model_root,
+            ctx.max_model_len,
+            ctx.quantization,
+        ) == ("gemma-3-27b", "google/gemma-3-27b-it-FP8", 8192, "FP8")
+        serve(mp, [gemma, qwen])
+        assert fp(ctx) == fp(
+            await metadata.collect_run_context(
+                model="gemma-3-27b", backend="vllm", base_url="http://h:8000/v1"
+            )
+        )
+        serve(mp, [qwen, gemma])
+        miss = await metadata.collect_run_context(
+            model="llama-3-70b", backend="vllm", base_url="http://h:8000/v1"
+        )
+        assert (
+            miss.server_model_id,
+            miss.server_model_root,
+            miss.max_model_len,
+            miss.quantization,
+        ) == (None, None, None, None)
+        serve(mp, [gguf])
+        assert (await metadata._probe_models("http://h:8080", None, model="whatever"))[
+            "server_model_id"
+        ] == "/models/x-Q4_K_M.gguf"
+        serve(mp, [{**qwen, "owned_by": "tensorfold"}, gemma])
+        owned = await metadata._probe_models("http://h:8000", None, model="gemma-3-27b")
+        assert owned["owned_by"] == "tensorfold" and owned["server_model_id"] == "gemma-3-27b"
+
+    for listing, model, expected in (
+        ([qwen, gemma], "gemma-3-27b", 8192),
+        ([gemma, qwen], "gemma-3-27b", 8192),
+        ([qwen, gemma], "llama-3-70b", None),
+        ([{"id": "/models/x.gguf", "max_model_len": 4096}], "anything", 4096),
+    ):
+        cl = AsyncMock()
+        resp = MagicMock()
+        resp.json.return_value = {"data": listing}
+        cl.models = AsyncMock(return_value=resp)
+        cl.__aenter__ = AsyncMock(return_value=cl)
+        cl.__aexit__ = AsyncMock(return_value=False)
+        assert (
+            await detect_context_size(
+                "http://h:8000", model, client_factory=lambda _cl=cl, **kw: _cl
+            )
+            == expected
+        )

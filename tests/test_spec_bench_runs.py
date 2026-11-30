@@ -431,19 +431,19 @@ def test_report_omits_missing_waste_and_clamps_utilization_bar(tmp_path: Path) -
 def _dispatch_spec_bench(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> dict:
     import sys
 
-    from tool_eval_bench.cli import dispatch, plugin_runners
+    from tool_eval_bench.cli import dispatch, helpers, plugin_runners, probe, spec_bench
     from tool_eval_bench.utils import metadata
 
     async def context(**kwargs):
         return None
 
-    monkeypatch.setattr(dispatch, "_load_dotenv", lambda: None)
-    monkeypatch.setattr(dispatch, "_preflight_model_check", lambda *a, **k: None)
-    monkeypatch.setattr(dispatch, "_do_warmup", lambda *a, **k: None)
+    monkeypatch.setattr(helpers, "load_dotenv_file", lambda: None)
+    monkeypatch.setattr(probe, "preflight_model_check", lambda *a, **k: None)
+    monkeypatch.setattr(probe, "warmup_server", lambda *a, **k: None)
     monkeypatch.setattr(metadata, "collect_run_context", context)
     monkeypatch.setattr(plugin_runners, "run_selected_plugins", lambda *a, **k: False)
     kwargs: dict = {}
-    monkeypatch.setattr(dispatch, "_run_spec_bench", lambda *a, **k: kwargs.update(k) or [])
+    monkeypatch.setattr(spec_bench, "run_spec_bench", lambda *a, **k: kwargs.update(k) or [])
     monkeypatch.setattr(
         sys,
         "argv",
@@ -456,10 +456,10 @@ def _dispatch_spec_bench(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> di
 
 def test_dispatch_passes_the_run_context(monkeypatch: pytest.MonkeyPatch) -> None:
     """Spec-bench runs store the deployment like every other run type."""
-    from tool_eval_bench.cli import dispatch
+    from tool_eval_bench.cli import session_setup
 
     run_context = object()
-    monkeypatch.setattr(dispatch, "_build_run_context", lambda *a, **k: run_context)
+    monkeypatch.setattr(session_setup, "_build_run_context", lambda *a, **k: run_context)
 
     assert _dispatch_spec_bench(monkeypatch, [])["run_context"] is run_context
 
@@ -582,3 +582,329 @@ def test_spec_bench_cli_renders_metrics_and_persists(
     assert persisted[0]["config"]["config_fingerprint"] == "fp"
     assert persisted[0]["metadata"] == {"context": run_context}
     assert report_kwargs[0]["run_context"] is run_context
+
+
+# ---------------------------------------------------------------------------
+# Spec-bench score storage, cohorts, aliases, hashing, and partial failures
+# ---------------------------------------------------------------------------
+
+
+def _run_spec_bench_dispatch(
+    monkeypatch: pytest.MonkeyPatch, out: Path, samples: list[object], *extra: str
+) -> tuple[bool, int | None]:
+    from tests._mode_harness import mode_args, mode_context, mode_target
+    from tool_eval_bench.cli.dispatch import _run_spec_bench_mode
+
+    async def fake_run(*args: object, on_sample, **kwargs: object):
+        for idx, sample in enumerate(samples):
+            await on_sample(sample, idx, len(samples))
+        return samples
+
+    monkeypatch.setattr(speculative, "run_spec_bench", fake_run)
+    args = mode_args(
+        out, "--spec-bench", "--depth", "0,4096", "--spec-prompts", "filler,code", *extra
+    )
+    try:
+        return _run_spec_bench_mode(mode_target(args, mode_context())), None
+    except SystemExit as exc:
+        return True, int(exc.code or 0)
+
+
+def _spec_fingerprint(**overrides: object) -> str:
+    from tool_eval_bench.cli.spec_bench import _spec_bench_config
+    from tool_eval_bench.utils.fingerprint import with_config_fingerprint
+
+    params: dict[str, object] = {
+        "spec_method": "auto",
+        "runs": 3,
+        "temperature": 0.0,
+        "pp": 2048,
+        "tg": 128,
+        "depths": [0],
+        "prompt_types": ["filler"],
+        "baseline_tg_tps": None,
+        "custom_prompts": None,
+    }
+    params.update(overrides)
+    return str(
+        with_config_fingerprint(_spec_bench_config("m", "http://h:1/v1", **params), {})[
+            "config_fingerprint"
+        ]
+    )  # type: ignore[arg-type]
+
+
+def test_stored_spec_bench_results_read_back_and_aliases(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from dataclasses import replace
+
+    from rich.console import Console
+
+    from tests._mode_harness import spec_samples
+    from tool_eval_bench.application import run_queries
+    from tool_eval_bench.cli.history import print_history
+    from tool_eval_bench.cli.leaderboard import export_runs
+
+    monkeypatch.chdir(tmp_path)
+    ok = spec_samples("response", 1)
+    failed = SpecDecodeSample(
+        depth=4096,
+        prompt_type="structured",
+        error="Server error '503' for url 'http://user:secret@gpu-box.internal:8000/v1'",
+    )
+    assert _run_spec_bench_dispatch(monkeypatch, tmp_path / "runs", [ok[0], failed, ok[1]]) == (
+        True,
+        1,
+    )
+    [listed] = run_queries.recent_runs()
+    stored = run_queries.get_run(listed["run_id"])
+    assert stored is not None and stored["status"] == "failed"
+    scores = stored["scores"]
+    assert scores == listed["scores"] and (
+        scores["samples"],
+        scores["failed"],
+        scores["failed_runs"],
+    ) == (2, 1, 0)
+    assert scores["results"] == [s.to_result() for s in ok]
+    assert "secret" not in json.dumps(stored) and "structured" not in json.dumps(scores)
+
+    console = Console(record=True, width=200)
+    print_history(console)
+    assert listed["run_id"] in console.export_text()
+    capsys.readouterr()
+    export_runs(Console(record=True), fmt="json")
+    assert json.loads(capsys.readouterr().out) == []
+
+    # Every cell failing fails after storing; combined mode continues; partial cell fails stay completed
+    db2 = tmp_path / "allfail"
+    db2.mkdir()
+    monkeypatch.chdir(db2)
+    f0, f4k = (
+        SpecDecodeSample(depth=0, prompt_type="filler", error="[server error 500] boom"),
+        SpecDecodeSample(depth=4096, prompt_type="filler", error="[server error 500] boom"),
+    )
+    assert _run_spec_bench_dispatch(monkeypatch, db2 / "runs", [f0, f4k]) == (True, 1)
+    assert run_queries.recent_runs()[0]["scores"] == {
+        "samples": 0,
+        "failed": 2,
+        "failed_runs": 0,
+        "results": [],
+    }
+    [rep_allfail] = (db2 / "runs").rglob("*.md")
+    text_af = rep_allfail.read_text(encoding="utf-8")
+    assert (
+        "2 of 2 cell(s) failed on every run" in text_af
+        and "No successful samples recorded." in text_af
+    )
+
+    db3 = tmp_path / "combined"
+    db3.mkdir()
+    monkeypatch.chdir(db3)
+    assert _run_spec_bench_dispatch(monkeypatch, db3 / "runs", [f0], "--perf") == (False, None)
+    assert run_queries.recent_runs()[0]["status"] == "failed"
+
+    db4 = tmp_path / "alias"
+    db4.mkdir()
+    monkeypatch.chdir(db4)
+    _run_spec_bench_dispatch(monkeypatch, db4 / "runs", ok, "--spec-method", "nextn")
+    s_alias = run_queries.get_run(run_queries.recent_runs()[0]["run_id"])
+    assert s_alias is not None and s_alias["config"]["method"] == "mtp"
+
+    db5 = tmp_path / "partial"
+    db5.mkdir()
+    monkeypatch.chdir(db5)
+    assert _run_spec_bench_dispatch(
+        monkeypatch, db5 / "runs", [ok[0], replace(ok[1], runs=2, failed_runs=1)]
+    ) == (True, None)
+    p_row = run_queries.recent_runs()[0]
+    assert p_row["status"] == "completed" and p_row["scores"]["failed_runs"] == 1
+    assert [r["failed_runs"] for r in p_row["scores"]["results"]] == [0, 1]
+    [p_rep] = (db5 / "runs").rglob("*.md")
+    assert "Some runs failed in 1 cell(s)" in p_rep.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("hint", "canonical"),
+    [
+        ("draft", "draft_model"),
+        ("standalone", "draft_model"),
+        ("nextn", "mtp"),
+        ("eagle3", "eagle3"),
+        ("auto", None),
+    ],
+)
+def test_spec_method_aliases_and_detection(hint: str, canonical: str | None) -> None:
+    import asyncio
+
+    from tool_eval_bench.runner.spec_detection import (
+        canonical_spec_method_hint,
+        detect_spec_decoding,
+    )
+
+    assert canonical_spec_method_hint(hint) == canonical
+
+    class NoMetrics:
+        async def metrics(self, metrics_url: str | None = None):
+            raise RuntimeError("no /metrics")
+
+    assert (
+        asyncio.run(
+            detect_spec_decoding(NoMetrics(), "http://x/v1", backend_hint="standalone")
+        ).method
+        == "draft_model"
+    )  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"pp": 512},
+        {"tg": 1024},
+        {"depths": [65536]},
+        {"prompt_types": ["code"]},
+        {"baseline_tg_tps": 30.0},
+        {"prompt_types": ["mine"], "custom_prompts": {"mine": "Translate this"}},
+    ],
+)
+def test_spec_bench_cohorts_and_prompt_hashing(change: dict[str, object]) -> None:
+    from tool_eval_bench.cli.spec_bench import _spec_bench_config
+
+    assert _spec_fingerprint(**change) != _spec_fingerprint()
+    assert (
+        _spec_fingerprint(spec_method="draft")
+        == _spec_fingerprint(spec_method="standalone")
+        == _spec_fingerprint(spec_method="draft_model")
+    )
+    assert _spec_fingerprint(depths=[0, 4096]) == _spec_fingerprint(depths=[4096, 0])
+    assert _spec_fingerprint(prompt_types=["filler", "code"]) == _spec_fingerprint(
+        prompt_types=["code", "filler"]
+    )
+
+    cfg1 = _spec_bench_config(
+        "m",
+        "http://h:1/v1",
+        spec_method="auto",
+        runs=1,
+        temperature=0.0,
+        pp=2048,
+        tg=128,
+        depths=[0],
+        prompt_types=["mine"],
+        baseline_tg_tps=None,
+        custom_prompts={"mine": "Translate this", "unused": "x"},
+    )
+    cfg2 = _spec_bench_config(
+        "m",
+        "http://h:1/v1",
+        spec_method="auto",
+        runs=1,
+        temperature=0.0,
+        pp=2048,
+        tg=128,
+        depths=[0],
+        prompt_types=["mine"],
+        baseline_tg_tps=None,
+        custom_prompts={"mine": "two", "unused": "x"},
+    )
+    assert "Translate this" not in json.dumps(cfg1)
+    assert cfg1["custom_prompts_sha256"] != cfg2["custom_prompts_sha256"]
+
+
+def test_spec_bench_direct_interrupted_and_to_result(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from rich.console import Console
+
+    from tests._mode_harness import spec_samples
+    from tool_eval_bench.application import run_queries
+    from tool_eval_bench.cli import spec_bench as cli_spec
+
+    def direct(sub: str, fake_run, **kw: object):
+        d = tmp_path / sub
+        d.mkdir()
+        monkeypatch.chdir(d)
+        monkeypatch.setattr(speculative, "run_spec_bench", fake_run)
+        c = Console(record=True, width=200)
+        try:
+            cli_spec.run_spec_bench(
+                c,
+                "m",
+                "m",
+                "http://h:1/v1",
+                None,
+                pp=16,
+                tg=16,
+                depths=[0, 4096],
+                output_dir=str(d / "runs"),
+                **kw,
+            )  # type: ignore[arg-type]
+        except SystemExit as exc:
+            return c, int(exc.code or 0), d
+        return c, None, d
+
+    async def empty_run(*a: object, **kw: object):
+        return []
+
+    c_alias, _, _ = direct("alias", empty_run, spec_method="nextn")
+    assert "method=mtp" in c_alias.export_text() and "method=nextn" not in c_alias.export_text()
+
+    finished = spec_samples("response", 1)[0]
+    for idx, raised in enumerate((KeyboardInterrupt(), RuntimeError("boom"))):
+
+        async def mid_fail(*a: object, on_sample, _err=raised, **kw: object):
+            await on_sample(finished, 0, 2)
+            raise _err
+
+        _, code, d = direct(f"mid{idx}", mid_fail)
+        assert code == 1
+        [listed] = run_queries.recent_runs()
+        assert (
+            listed["status"] == "failed"
+            and listed["scores"]["samples"] == 1
+            and listed["scores"]["failed"] == 5
+        )
+        [rep] = (d / "runs").rglob("*.md")
+        assert "The run stopped before every cell ran." in rep.read_text(encoding="utf-8")
+
+    async def early_fail(*a: object, **kw: object):
+        raise RuntimeError("connection refused")
+
+    _, code0, _ = direct("early", early_fail)
+    assert code0 == 1 and run_queries.recent_runs() == []
+
+    res = SpecDecodeSample(
+        tg_tokens=100,
+        ttft_ms=100.0,
+        total_ms=1100.0,
+        acceptance_rate=0.5,
+        baseline_tg_tps=50.0,
+        per_step_accepted=[2, 0],
+        per_step_drafted=[2, 2],
+        runs=2,
+        acceptance_rate_range=(0.4, 0.6),
+    ).to_result()
+    assert (
+        res["effective_tg_tps"],
+        res["speedup_ratio"],
+        res["waste_ratio"],
+        res["per_position_acceptance"],
+        res["acceptance_rate_range"],
+    ) == (99.0, 1.98, 0.5, [0.5, 0.5], [0.4, 0.6])
+    assert all(k not in res for k in ("per_step_accepted", "per_step_drafted", "error"))
+
+    unmeasured = SpecDecodeSample(tg_tokens=10, total_ms=1000.0).to_result()
+    assert unmeasured["effective_tg_tps"] == 10.0
+    assert all(
+        unmeasured[k] is None
+        for k in (
+            "acceptance_rate",
+            "acceptance_rate_range",
+            "goodput",
+            "speedup_ratio",
+            "draft_window",
+            "draft_tps",
+            "waste_ratio",
+            "verify_steps_per_s",
+            "per_position_acceptance",
+        )
+    )
