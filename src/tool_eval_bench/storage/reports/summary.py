@@ -7,9 +7,9 @@ per-scenario variance, and failure analysis.
 from __future__ import annotations
 
 import os
-from datetime import datetime, timezone
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.domain.scenarios import (
@@ -19,12 +19,16 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.storage.reports._common import (
     HELD_OUT_CELL,
+    STATUS_EMOJI,
+    STATUS_SHORT,
     _markdown_table_cell,
     _render_held_out_note,
     _render_run_context,
-    append_benchy_throughput_rows,
+    append_throughput_section,
+    deployability_lines,
     held_out_ids,
-    report_filename,
+    report_output_path,
+    tool_version_line,
 )
 
 
@@ -63,33 +67,15 @@ def write_summary_report(
     held-out note attests to ``scenario_packs``.
     """
     held_out = held_out_ids(scenario_metadata)
-    now = datetime.now(timezone.utc)
-    folder = root / f"{now.year:04d}" / f"{now.month:02d}"
-    folder.mkdir(parents=True, exist_ok=True)
     label = run_context.label if run_context is not None else None
-    path = folder / report_filename(run_id, label, suffix="_summary")
+    path, now = report_output_path(root, run_id, label, suffix="_summary")
+    folder = path.parent
 
     n = agg.get("trials", len(summaries))
+    status_emoji = STATUS_EMOJI
+    status_short = STATUS_SHORT
 
-    # Status emoji lookup
-    status_emoji = {
-        ScenarioStatus.PASS: "✅",
-        ScenarioStatus.PARTIAL: "⚠️",
-        ScenarioStatus.FAIL: "❌",
-    }
-    status_short = {
-        ScenarioStatus.PASS: "pass",
-        ScenarioStatus.PARTIAL: "partial",
-        ScenarioStatus.FAIL: "fail",
-    }
-
-    # Version stamp
-    version_line = ""
-    if run_context:
-        version_line = f"- **tool-eval-bench**: `v{run_context.tool_version}"
-        if run_context.git_sha:
-            version_line += f" {run_context.git_sha}"
-        version_line += "`"
+    version_line = tool_version_line(run_context)
 
     md = [
         f"# Cross-Trial Summary — {model}",
@@ -332,33 +318,10 @@ def write_summary_report(
     # ── Deployability (from first summary with data) ──
     deploy_summary = next((s for s in summaries if s.deployability is not None), None)
     if deploy_summary:
-        quality_text = (
-            "Withheld"
-            if deploy_summary.final_score is None
-            else f"{deploy_summary.final_score} / 100"
-        )
-        md.extend(
-            [
-                "## Deployability",
-                "",
-                "| Metric | Value |",
-                "|---|---|",
-                f"| Quality | {quality_text} |",
-                f"| Responsiveness | {deploy_summary.responsiveness} / 100 |",
-                f"| Deployability | **{deploy_summary.deployability}** / 100 (α={deploy_summary.alpha}) |",
-                f"| Median Turn | {(deploy_summary.median_turn_ms or 0) / 1000:.1f}s |",
-                "",
-            ]
-        )
+        md.extend(deployability_lines(deploy_summary, as_table=True))
 
     # ── Throughput ──
-    ok_samples = [s for s in (throughput_samples or []) if not getattr(s, "error", None)]
-    if ok_samples:
-        md.extend(["## Throughput Metrics", ""])
-        md.append("| Test | pp t/s | tg t/s | TTFT (ms) | Total (ms) | Tokens |")
-        md.append("|---|---:|---:|---:|---:|---:|")
-        append_benchy_throughput_rows(md, ok_samples)
-        md.append("")
+    append_throughput_section(md, throughput_samples, trailing_blank=True)
 
     # ── Links to individual trial reports ──
     if report_paths:

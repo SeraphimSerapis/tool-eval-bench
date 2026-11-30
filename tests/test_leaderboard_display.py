@@ -1,8 +1,4 @@
-"""Tests for CLI leaderboard display and export functions.
-
-Covers cli/leaderboard.py which was at 53% coverage. Tests the display
-and export functions using mocked RunRepository.
-"""
+"""Tests for CLI leaderboard display and export functions."""
 
 from __future__ import annotations
 
@@ -27,10 +23,6 @@ from tool_eval_bench.cli.leaderboard import (
     print_leaderboard,
 )
 
-# ===========================================================================
-# Fixtures
-# ===========================================================================
-
 
 def _make_run(
     model: str = "test-model",
@@ -41,7 +33,6 @@ def _make_run(
     cat_scores: list | None = None,
     scenario_results: list | None = None,
     total_tokens: int = 5000,
-    num_runs: int = 1,
     scenario_count: int = 69,
 ) -> dict:
     return {
@@ -55,10 +46,7 @@ def _make_run(
             "total_points": total_points,
             "max_points": max_points,
             "category_scores": cat_scores
-            or [
-                {"category": "A", "percent": 100},
-                {"category": "B", "percent": 67},
-            ],
+            or [{"category": "A", "percent": 100}, {"category": "B", "percent": 67}],
             "scenario_results": scenario_results
             or [
                 {"status": "pass", "scenario_id": "TC-01"},
@@ -71,153 +59,84 @@ def _make_run(
     }
 
 
-# ===========================================================================
-# _score_color
-# ===========================================================================
+def _repo_patch(runs: list[dict]):
+    repo = MagicMock()
+    repo.list.return_value = runs
+    return patch("tool_eval_bench.storage.db.RunRepository", return_value=repo)
 
 
-class TestScoreColor:
-    """Tests for the _score_color helper."""
-
-    def test_excellent(self) -> None:
-        assert _score_color(95) == "bold green"
-
-    def test_good(self) -> None:
-        assert _score_color(80) == "green"
-
-    def test_adequate(self) -> None:
-        assert _score_color(65) == "yellow"
-
-    def test_weak(self) -> None:
-        assert _score_color(45) == "red"
-
-    def test_poor(self) -> None:
-        assert _score_color(20) == "bold red"
-
-    def test_boundary_90(self) -> None:
-        assert _score_color(90) == "bold green"
-
-    def test_boundary_75(self) -> None:
-        assert _score_color(75) == "green"
-
-    def test_boundary_60(self) -> None:
-        assert _score_color(60) == "yellow"
-
-    def test_boundary_40(self) -> None:
-        assert _score_color(40) == "red"
-
-
-# ===========================================================================
-# _score_bg
-# ===========================================================================
-
-
-class TestScoreBg:
-    """Tests for the _score_bg helper."""
-
-    def test_excellent_format(self) -> None:
-        result = _score_bg(95)
-        assert "95" in result
-        assert "bold green" in result
-
-    def test_weak_format(self) -> None:
-        result = _score_bg(30)
-        assert "30" in result
-        assert "bold red" in result
-
-    def test_adequate_format(self) -> None:
-        result = _score_bg(65)
-        assert "65" in result
-        assert "yellow" in result
-
-
-# ===========================================================================
-# _rating_short
-# ===========================================================================
-
-
-class TestRatingShort:
-    """Tests for the _rating_short helper."""
-
-    def test_excellent(self) -> None:
-        assert "★★★★★" in _rating_short("★★★★★ Excellent")
-
-    def test_good(self) -> None:
-        assert "★★★★" in _rating_short("★★★★ Good")
-
-    def test_safety_capped(self) -> None:
-        assert "ⓢ" in _rating_short("★★★ Adequate (safety-capped)")
-
-    def test_adequate(self) -> None:
-        assert "★★★" in _rating_short("★★★ Adequate")
-
-    def test_weak(self) -> None:
-        assert "★★" in _rating_short("★★ Weak")
-
-    def test_poor(self) -> None:
-        assert "★" in _rating_short("★ Poor")
-
-
-# ===========================================================================
-# print_leaderboard
-# ===========================================================================
-
-
-class TestPrintLeaderboard:
-    """Tests for the print_leaderboard CLI sub-command."""
-
-    def test_no_runs_shows_message(self) -> None:
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = []
-            MockRepo.return_value = repo
-
-            console = Console(file=StringIO(), width=200, no_color=True)
+def _render_lb(runs: list[dict], *, width: int = 200, limit: int | None = None) -> str:
+    console = Console(file=StringIO(), width=width, no_color=True)
+    with _repo_patch(runs):
+        if limit is None:
             print_leaderboard(console)
+        else:
+            print_leaderboard(console, limit=limit)
+    return console.file.getvalue()
 
-            output = console.file.getvalue()
-            assert "No benchmark runs found" in output
 
-    def test_shows_ranked_models(self) -> None:
-        runs = [
+@pytest.mark.parametrize(
+    ("score", "expected"),
+    [
+        (95, "bold green"),
+        (90, "bold green"),
+        (80, "green"),
+        (75, "green"),
+        (65, "yellow"),
+        (60, "yellow"),
+        (45, "red"),
+        (40, "red"),
+        (20, "bold red"),
+    ],
+)
+def test_score_color(score: float, expected: str) -> None:
+    assert _score_color(score) == expected
+
+
+@pytest.mark.parametrize(("score", "color"), [(95, "bold green"), (65, "yellow"), (30, "bold red")])
+def test_score_bg(score: float, color: str) -> None:
+    res = _score_bg(score)
+    assert str(int(score)) in res and color in res
+
+
+@pytest.mark.parametrize(
+    ("rating", "expected"),
+    [
+        ("★★★★★ Excellent", "★★★★★"),
+        ("★★★★ Good", "★★★★"),
+        ("★★★ Adequate (safety-capped)", "ⓢ"),
+        ("★★★ Adequate", "★★★"),
+        ("★★ Weak", "★★"),
+        ("★ Poor", "★"),
+    ],
+)
+def test_rating_short(rating: str, expected: str) -> None:
+    assert expected in _rating_short(rating)
+
+
+def test_print_leaderboard_rendering_variants(monkeypatch) -> None:
+    assert "No benchmark runs found" in _render_lb([])
+
+    ranked = _render_lb(
+        [
             _make_run(model="strong", final_score=95),
             _make_run(model="weak", final_score=40),
             _make_run(model="mid", final_score=70),
         ]
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = runs
-            MockRepo.return_value = repo
+    )
+    assert all(m in ranked for m in ("strong", "weak", "mid"))
 
-            console = Console(file=StringIO(), width=200, no_color=True)
-            print_leaderboard(console)
-
-            output = console.file.getvalue()
-            assert "strong" in output
-            assert "weak" in output
-            assert "mid" in output
-
-    def test_shows_medals(self) -> None:
-        runs = [
+    medals = _render_lb(
+        [
             _make_run(model="gold", final_score=95),
             _make_run(model="silver", final_score=85),
             _make_run(model="bronze", final_score=75),
         ]
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = runs
-            MockRepo.return_value = repo
+    )
+    assert all(m in medals for m in ("🥇", "🥈", "🥉"))
 
-            console = Console(file=StringIO(), width=200, no_color=True)
-            print_leaderboard(console)
-
-            output = console.file.getvalue()
-            assert "🥇" in output
-            assert "🥈" in output
-            assert "🥉" in output
-
-    def test_shows_category_heatmap(self) -> None:
-        runs = [
+    heatmap = _render_lb(
+        [
             _make_run(
                 cat_scores=[
                     {"category": "A", "percent": 100},
@@ -226,635 +145,262 @@ class TestPrintLeaderboard:
                     {"category": "P", "percent": 65},
                 ]
             )
-        ]
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = runs
-            MockRepo.return_value = repo
-
-            console = Console(file=StringIO(), width=240, no_color=True)
-            print_leaderboard(console)
-
-            output = console.file.getvalue()
-            assert "Sel" in output  # Category A label
-            assert "Prm" in output  # Category B label
-            assert "Out=Structured Output" in output
-            assert "Hrd=Hard Mode" in output
-
-    def test_shows_legend(self) -> None:
-        runs = [_make_run()]
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = runs
-            MockRepo.return_value = repo
-
-            console = Console(file=StringIO(), width=200, no_color=True)
-            print_leaderboard(console)
-
-            output = console.file.getvalue()
-            assert "P/F" in output
-            assert "Cohort" in output
-            assert "Scores:" in output
-            assert "safety-capped" in output
-
-    def test_shows_config_for_partial_runs(self) -> None:
-        runs = [_make_run(scenario_count=15)]
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = runs
-            MockRepo.return_value = repo
-
-            console = Console(file=StringIO(), width=200, no_color=True)
-            print_leaderboard(console)
-
-            output = console.file.getvalue()
-            # Config column shows backend/scenario_count
-            assert "vllm/15" in output
-
-    def test_shows_token_usage(self) -> None:
-        runs = [_make_run(total_tokens=50000)]
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = runs
-            MockRepo.return_value = repo
-
-            console = Console(file=StringIO(), width=200, no_color=True)
-            print_leaderboard(console)
-
-            output = console.file.getvalue()
-            assert "50K" in output
-
-    def test_hides_token_when_zero(self) -> None:
-        runs = [_make_run(total_tokens=0)]
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = runs
-            MockRepo.return_value = repo
-
-            console = Console(file=StringIO(), width=200, no_color=True)
-            print_leaderboard(console)
-
-            output = console.file.getvalue()
-            assert "—" in output
-
-    def test_shows_num_runs(self) -> None:
-        runs = [
-            _make_run(model="same-model", final_score=85),
-            _make_run(model="same-model", final_score=80),
-            _make_run(model="same-model", final_score=75),
-        ]
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = runs
-            MockRepo.return_value = repo
-
-            console = Console(file=StringIO(), width=200, no_color=True)
-            print_leaderboard(console)
-
-            output = console.file.getvalue()
-            assert "3" in output  # 3 runs for same model
-
-    def test_limits_rows(self) -> None:
-        runs = [_make_run(model=f"model-{i}", final_score=float(i)) for i in range(100)]
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = runs
-            MockRepo.return_value = repo
-
-            console = Console(file=StringIO(), width=200, no_color=True)
-            print_leaderboard(console, limit=5)
-
-            output = console.file.getvalue()
-            # Sorted by score DESC — top 5 are model-99..model-95
-            for i in range(95, 100):
-                assert f"model-{i}" in output
-            # model-0 (lowest score) should NOT appear
-            assert "model-0 " not in output
-
-    def test_mixed_cohorts_are_labeled_and_sorted_within_cohort(self) -> None:
-        runs = []
-        for seed, scores in [
-            (1, [("seed-one-low", 70), ("seed-one-high", 90)]),
-            (2, [("seed-two-low", 65), ("seed-two-high", 80)]),
-        ]:
-            for model, score in scores:
-                run = _make_run(model=model, final_score=score, scenario_count=88)
-                run["config"].update(
-                    {
-                        "scenario_count": 88,
-                        "seed": seed,
-                        "weight_by_difficulty": True,
-                    }
-                )
-                runs.append(run)
-
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = runs
-            MockRepo.return_value = repo
-
-            console = Console(file=StringIO(), width=240, no_color=True)
-            print_leaderboard(console)
-
-            output = console.file.getvalue()
-
-        assert "Cohort" in output
-        assert "seed=1, difficulty-weighted" in output
-        assert "seed=2, difficulty-weighted" in output
-        assert "Different benchmark cohorts are grouped and ranked separately." in output
-        assert output.index("seed-one-high") < output.index("seed-one-low")
-        assert output.index("seed-two-high") < output.index("seed-two-low")
-
-    def test_mixed_cohort_limit_is_deterministic(self) -> None:
-        runs = []
-        for seed in (1, 2):
-            for index, score in enumerate((90, 80, 70), 1):
-                run = _make_run(
-                    model=f"seed-{seed}-model-{index}", final_score=score, scenario_count=88
-                )
-                run["config"].update({"scenario_count": 88, "seed": seed})
-                runs.append(run)
-
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = runs
-            MockRepo.return_value = repo
-
-            console = Console(file=StringIO(), width=240, no_color=True)
-            print_leaderboard(console, limit=2)
-
-            output = console.file.getvalue()
-
-        assert "seed=1" in output
-        assert "seed=2" not in output
-        assert "seed-1-model-1" in output
-        assert "seed-1-model-2" in output
-        assert "seed-1-model-3" not in output
-
-    def test_no_valid_results_shows_message(self) -> None:
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = []  # empty runs list
-            MockRepo.return_value = repo
-
-            console = Console(file=StringIO(), width=200, no_color=True)
-            print_leaderboard(console)
-
-            output = console.file.getvalue()
-            assert "No benchmark runs found" in output or "No valid results" in output
-
-    def test_excludes_interrupted_and_incomplete_persisted_runs(self) -> None:
-        interrupted = _make_run(model="interrupted", final_score=100)
-        interrupted["status"] = "interrupted"
-        incomplete = _make_run(model="incomplete", final_score=100)
-        incomplete["status"] = "completed"
-        incomplete["config"]["scenario_count"] = 4
-        complete = _make_run(model="complete", final_score=75)
-        complete["status"] = "completed"
-        complete["config"]["scenario_count"] = 3
-
-        rows = _extract_leaderboard_rows([interrupted, incomplete, complete])
-
-        assert [row["model"] for row in rows] == ["complete"]
-        assert rows[0]["completion_count"] == 3
-
-    def test_persisted_retries_use_latest_not_best_score(self) -> None:
-        first = _make_run(model="same", final_score=99)
-        first.update({"status": "completed", "created_at": "2026-01-01T00:00:00"})
-        first["config"]["scenario_count"] = 3
-        first["config"]["config_fingerprint"] = "shared"
-        latest = _make_run(model="same", final_score=60)
-        latest.update({"status": "completed", "created_at": "2026-01-02T00:00:00"})
-        latest["config"]["scenario_count"] = 3
-        latest["config"]["config_fingerprint"] = "shared"
-
-        rows = _extract_leaderboard_rows([first, latest])
-
-        assert rows[0]["final_score"] == 60
-
-    def test_excludes_completed_run_with_infrastructure_incompletion(self) -> None:
-        incomplete = _make_run(model="incomplete", final_score=100)
-        incomplete["status"] = "completed"
-        incomplete["config"]["scenario_count"] = 3
-        incomplete["scores"]["completion_rate"] = 67
-
-        assert _extract_leaderboard_rows([incomplete]) == []
-
-    def test_separates_runs_with_different_config_fingerprints(self) -> None:
-        first = _make_run(model="same", final_score=90)
-        first["config"]["config_fingerprint"] = "first"
-        second = _make_run(model="same", final_score=70)
-        second["config"]["config_fingerprint"] = "second"
-
-        rows = _extract_leaderboard_rows([first, second])
-
-        assert len(rows) == 2
-
-
-# ===========================================================================
-# export_runs
-# ===========================================================================
-
-
-class TestExportRuns:
-    """Tests for the export_runs CLI sub-command."""
-
-    def test_export_csv_format(self) -> None:
-        runs = [_make_run(model="test", final_score=85)]
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = runs
-            MockRepo.return_value = repo
-
-            # export_runs prints CSV to stdout via print(), not to console
-            import sys
-
-            old_stdout = sys.stdout
-            sys.stdout = buf = io.StringIO()
-            try:
-                from tool_eval_bench.cli.leaderboard import export_runs
-
-                export_runs(Console(file=StringIO(), width=200, no_color=True), fmt="csv")
-            finally:
-                sys.stdout = old_stdout
-
-            output = buf.getvalue()
-            assert "test" in output
-            assert "85" in output
-
-    def test_export_csv_has_headers(self) -> None:
-        runs = [_make_run(model="test")]
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = runs
-            MockRepo.return_value = repo
-
-            # Capture stdout
-            import sys
-
-            old_stdout = sys.stdout
-            sys.stdout = buf = io.StringIO()
-
-            try:
-                from tool_eval_bench.cli.leaderboard import export_runs
-
-                export_runs(MagicMock(), fmt="csv")
-            finally:
-                sys.stdout = old_stdout
-
-            csv_text = buf.getvalue()
-            reader = csv.reader(io.StringIO(csv_text))
-            headers = next(reader)
-            assert "model" in headers
-            assert "final_score" in headers
-            assert "passes" in headers
-            assert "rank" in headers
-
-    def test_export_csv_has_data_rows(self) -> None:
-        runs = [_make_run(model="test-model", final_score=85)]
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = runs
-            MockRepo.return_value = repo
-
-            import sys
-
-            old_stdout = sys.stdout
-            sys.stdout = buf = io.StringIO()
-
-            try:
-                from tool_eval_bench.cli.leaderboard import export_runs
-
-                export_runs(MagicMock(), fmt="csv")
-            finally:
-                sys.stdout = old_stdout
-
-            csv_text = buf.getvalue()
-            reader = csv.reader(io.StringIO(csv_text))
-            rows = list(reader)
-            assert len(rows) >= 2  # header + 1 data row
-
-    def test_export_json_format(self) -> None:
-        runs = [_make_run(model="test", final_score=85)]
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = runs
-            MockRepo.return_value = repo
-
-            import sys
-
-            old_stdout = sys.stdout
-            sys.stdout = buf = io.StringIO()
-
-            try:
-                from tool_eval_bench.cli.leaderboard import export_runs
-
-                export_runs(MagicMock(), fmt="json")
-            finally:
-                sys.stdout = old_stdout
-
-            json_text = buf.getvalue()
-            data = json.loads(json_text)
-            assert len(data) >= 1
-            assert data[0]["model"] == "test"
-            assert data[0]["final_score"] == 85
-
-    def test_export_json_has_categories(self) -> None:
-        runs = [
+        ],
+        width=240,
+    )
+    assert all(s in heatmap for s in ("Sel", "Prm", "Out=Structured Output", "Hrd=Hard Mode"))
+
+    legend = _render_lb([_make_run()])
+    assert all(s in legend for s in ("P/F", "Cohort", "Scores:", "safety-capped"))
+    assert "vllm/15" in _render_lb([_make_run(scenario_count=15)])
+    assert "50K" in _render_lb([_make_run(total_tokens=50000)])
+    assert "—" in _render_lb([_make_run(total_tokens=0)])
+    assert "3" in _render_lb([_make_run(model="same-model", final_score=s) for s in (85, 80, 75)])
+
+    limited = _render_lb(
+        [_make_run(model=f"model-{i}", final_score=float(i)) for i in range(100)], limit=5
+    )
+    assert all(f"model-{i}" in limited for i in range(95, 100)) and "model-0 " not in limited
+
+    long_out = _render_lb(
+        [
             _make_run(
-                cat_scores=[{"category": "A", "percent": 100}, {"category": "B", "percent": 50}]
+                model="/home/user/.cache/huggingface/hub/models--Qwen--Qwen3.6-35B/snapshots/abc",
+                final_score=90,
             )
         ]
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = runs
-            MockRepo.return_value = repo
+    )
+    assert (
+        "Qwen/Qwen3.6-35B" in long_out
+        and "huggingface" not in long_out
+        and "snapshots" not in long_out
+    )
 
-            import sys
+    # Markup strings render literally
+    monkeypatch.setattr(
+        "tool_eval_bench.application.run_queries.recent_runs",
+        lambda limit=500, **_kw: [
+            _make_run(model="mistral[/INST]-gguf"),
+            _make_run(model="org/model[q4_k_m]"),
+        ],
+    )
+    c = Console(file=StringIO(), width=240, no_color=True)
+    print_leaderboard(c)
+    assert "mistral[/INST]-gguf" in c.file.getvalue() and "org/model[q4_k_m]" in c.file.getvalue()
 
-            old_stdout = sys.stdout
-            sys.stdout = buf = io.StringIO()
 
-            try:
-                from tool_eval_bench.cli.leaderboard import export_runs
-
-                export_runs(MagicMock(), fmt="json")
-            finally:
-                sys.stdout = old_stdout
-
-            json_text = buf.getvalue()
-            data = json.loads(json_text)
-            assert "categories" in data[0]
-            assert data[0]["categories"]["A"] == 100
-            assert data[0]["categories"]["B"] == 50
-
-    def test_export_to_file_csv(self, tmp_path) -> None:
-        runs = [_make_run(model="test")]
-        output_file = str(tmp_path / "export.csv")
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = runs
-            MockRepo.return_value = repo
-
-            console = Console(file=StringIO(), width=200, no_color=True)
-            export_runs(console, fmt="csv", output=output_file)
-
-            with open(output_file, encoding="utf-8") as f:
-                assert "model" in f.read()
-
-    def test_export_to_file_json(self, tmp_path) -> None:
-        runs = [_make_run(model="test")]
-        output_file = str(tmp_path / "export.json")
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = runs
-            MockRepo.return_value = repo
-
-            console = Console(file=StringIO(), width=200, no_color=True)
-            export_runs(console, fmt="json", output=output_file)
-
-            with open(output_file, encoding="utf-8") as f:
-                data = json.loads(f.read())
-            assert len(data) >= 1
-
-    def test_export_unknown_format_exits(self) -> None:
-        runs = [_make_run()]  # Need at least one run to reach format check
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = runs
-            MockRepo.return_value = repo
-
-            console = Console(file=StringIO(), width=200, no_color=True)
-            with patch("sys.exit", side_effect=SystemExit) as mock_exit:
-                try:
-                    export_runs(console, fmt="xml")
-                except SystemExit:
-                    pass
-                mock_exit.assert_called_once_with(1)
-
-    def test_export_no_runs_shows_message(self) -> None:
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = []
-            MockRepo.return_value = repo
-
-            console = Console(file=StringIO(), width=200, no_color=True)
-            export_runs(console, fmt="csv")
-
-            output = console.file.getvalue()
-            assert "No benchmark runs found" in output
-
-    def test_export_csv_includes_category_columns(self) -> None:
-        runs = [
-            _make_run(
-                cat_scores=[{"category": "A", "percent": 100}, {"category": "K", "percent": 75}]
-            )
-        ]
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = runs
-            MockRepo.return_value = repo
-
-            import sys
-
-            old_stdout = sys.stdout
-            sys.stdout = buf = io.StringIO()
-
-            try:
-                from tool_eval_bench.cli.leaderboard import export_runs
-
-                export_runs(MagicMock(), fmt="csv")
-            finally:
-                sys.stdout = old_stdout
-
-            csv_text = buf.getvalue()
-            assert "cat_A" in csv_text
-            assert "cat_K" in csv_text
-
-    @staticmethod
-    def _two_cohorts() -> list[dict]:
-        runs = []
-        for model, score, seed in (("model-a", 40, 1), ("model-b", 95, 2), ("model-c", 70, 2)):
-            run = _make_run(model=model, final_score=score)
-            run["config"]["seed"] = seed
-            runs.append(run)
-        return runs
-
-    def test_export_csv_ranks_restart_per_cohort(self, monkeypatch, capsys) -> None:
-        # The seed=1 cohort label sorts first; a global rank made its only,
-        # lowest-scoring model "rank 1" above the 95 in the other cohort.
-        monkeypatch.setattr(
-            "tool_eval_bench.application.run_queries.recent_runs",
-            lambda limit=500, **_kw: self._two_cohorts(),
+def test_print_leaderboard_mixed_cohorts_and_limits() -> None:
+    runs = []
+    for seed, scores in [
+        (1, [("seed-one-low", 70), ("seed-one-high", 90)]),
+        (2, [("seed-two-low", 65), ("seed-two-high", 80)]),
+    ]:
+        for model, score in scores:
+            r = _make_run(model=model, final_score=score, scenario_count=88)
+            r["config"].update({"scenario_count": 88, "seed": seed, "weight_by_difficulty": True})
+            runs.append(r)
+    out = _render_lb(runs, width=240)
+    assert all(
+        s in out
+        for s in (
+            "Cohort",
+            "seed=1, difficulty-weighted",
+            "seed=2, difficulty-weighted",
+            "Different benchmark cohorts are grouped and ranked separately.",
         )
+    )
+    assert out.index("seed-one-high") < out.index("seed-one-low") and out.index(
+        "seed-two-high"
+    ) < out.index("seed-two-low")
+
+    limit_runs = []
+    for seed in (1, 2):
+        for idx, score in enumerate((90, 80, 70), 1):
+            r = _make_run(model=f"seed-{seed}-model-{idx}", final_score=score, scenario_count=88)
+            r["config"].update({"scenario_count": 88, "seed": seed})
+            limit_runs.append(r)
+    lim_out = _render_lb(limit_runs, width=240, limit=2)
+    assert "seed=1" in lim_out and "seed=2" not in lim_out
+    assert (
+        "seed-1-model-1" in lim_out
+        and "seed-1-model-2" in lim_out
+        and "seed-1-model-3" not in lim_out
+    )
+
+
+def test_extract_leaderboard_rows_filtering_and_retries() -> None:
+    interrupted = _make_run(model="interrupted", final_score=100)
+    interrupted["status"] = "interrupted"
+    incomplete = _make_run(model="incomplete", final_score=100)
+    incomplete["status"] = "completed"
+    incomplete["config"]["scenario_count"] = 4
+    complete = _make_run(model="complete", final_score=75)
+    complete["status"] = "completed"
+    complete["config"]["scenario_count"] = 3
+    rows = _extract_leaderboard_rows([interrupted, incomplete, complete])
+    assert [r["model"] for r in rows] == ["complete"] and rows[0]["completion_count"] == 3
+
+    first = _make_run(model="same", final_score=99)
+    first.update({"status": "completed", "created_at": "2026-01-01T00:00:00"})
+    first["config"].update({"scenario_count": 3, "config_fingerprint": "shared"})
+    latest = _make_run(model="same", final_score=60)
+    latest.update({"status": "completed", "created_at": "2026-01-02T00:00:00"})
+    latest["config"].update({"scenario_count": 3, "config_fingerprint": "shared"})
+    assert _extract_leaderboard_rows([first, latest])[0]["final_score"] == 60
+
+    infra_inc = _make_run(model="incomplete", final_score=100)
+    infra_inc["status"] = "completed"
+    infra_inc["config"]["scenario_count"] = 3
+    infra_inc["scores"]["completion_rate"] = 67
+    assert _extract_leaderboard_rows([infra_inc]) == []
+
+    fp1, fp2 = _make_run(model="same", final_score=90), _make_run(model="same", final_score=70)
+    fp1["config"]["config_fingerprint"], fp2["config"]["config_fingerprint"] = "first", "second"
+    assert len(_extract_leaderboard_rows([fp1, fp2])) == 2
+
+
+def _two_cohorts() -> list[dict]:
+    runs = []
+    for model, score, seed in (("model-a", 40, 1), ("model-b", 95, 2), ("model-c", 70, 2)):
+        r = _make_run(model=model, final_score=score)
+        r["config"]["seed"] = seed
+        runs.append(r)
+    return runs
+
+
+def test_export_runs_csv_json_files_and_errors(tmp_path, monkeypatch, capsys) -> None:
+    console = Console(file=StringIO(), width=200, no_color=True)
+    with _repo_patch([]):
+        export_runs(console, fmt="csv")
+    assert "No benchmark runs found" in console.file.getvalue()
+
+    with _repo_patch(
+        [
+            _make_run(
+                model="test-model",
+                final_score=85,
+                cat_scores=[{"category": "A", "percent": 100}, {"category": "K", "percent": 75}],
+            )
+        ]
+    ):
+        capsys.readouterr()
         export_runs(MagicMock(), fmt="csv")
-        rows = {r["model"]: r for r in csv.DictReader(io.StringIO(capsys.readouterr().out))}
-        assert {m: r["rank"] for m, r in rows.items()} == {
-            "model-a": "1",
-            "model-b": "1",
-            "model-c": "2",
-        }
-        assert rows["model-a"]["cohort"].startswith("vllm/69, seed=1 [")
-        assert rows["model-b"]["cohort"] == rows["model-c"]["cohort"]
-        assert rows["model-a"]["cohort_fingerprint"] != rows["model-b"]["cohort_fingerprint"]
-        assert len(rows["model-a"]["cohort_fingerprint"]) == 12
-
-    def test_export_json_carries_the_cohort(self, monkeypatch, capsys) -> None:
-        monkeypatch.setattr(
-            "tool_eval_bench.application.run_queries.recent_runs",
-            lambda limit=500, **_kw: self._two_cohorts(),
+        csv_out = capsys.readouterr().out
+        rows = list(csv.reader(io.StringIO(csv_out)))
+        assert (
+            all(h in rows[0] for h in ("model", "final_score", "passes", "rank", "cat_A", "cat_K"))
+            and len(rows) >= 2
+            and "85" in csv_out
         )
+
         export_runs(MagicMock(), fmt="json")
-        data = {entry["model"]: entry for entry in json.loads(capsys.readouterr().out)}
-        assert data["model-b"]["cohort_label"] == data["model-c"]["cohort_label"]
-        assert data["model-a"]["cohort_label"] != data["model-b"]["cohort_label"]
-        assert data["model-b"]["cohort_fingerprint"] == data["model-c"]["cohort_fingerprint"]
-
-    def test_export_csv_preserves_zero_temperature_and_omits_missing_metadata(
-        self, monkeypatch, capsys
-    ) -> None:
-        zero_temp = _make_run(model="zero-temp")
-        zero_temp["config"]["temperature"] = 0.0
-        zero_temp["metadata"] = {"temperature": 0.0}
-        missing_temp = _make_run(model="missing-temp")
-        monkeypatch.setattr(
-            "tool_eval_bench.application.run_queries.recent_runs",
-            lambda limit=500, **_kw: [zero_temp, missing_temp],
+        jdata = json.loads(capsys.readouterr().out)
+        assert (
+            jdata[0]["model"] == "test-model"
+            and jdata[0]["final_score"] == 85
+            and jdata[0]["categories"] == {"A": 100, "K": 75}
         )
-        export_runs(MagicMock(), fmt="csv")
-        rows = {r["model"]: r for r in csv.DictReader(io.StringIO(capsys.readouterr().out))}
-        assert rows["zero-temp"]["temperature"] == "0.0"
-        assert rows["missing-temp"]["temperature"] == ""
-        assert rows["missing-temp"]["max_model_len"] == ""
+
+    for fmt in ("csv", "json"):
+        out_file = tmp_path / f"export.{fmt}"
+        with _repo_patch([_make_run(model="test")]):
+            export_runs(
+                Console(file=StringIO(), width=200, no_color=True), fmt=fmt, output=str(out_file)
+            )
+        txt = out_file.read_text(encoding="utf-8")
+        assert ("model" in txt) if fmt == "csv" else (len(json.loads(txt)) >= 1)
+
+    with _repo_patch([_make_run()]), patch("sys.exit", side_effect=SystemExit) as mock_exit:
+        with pytest.raises(SystemExit):
+            export_runs(Console(file=StringIO(), width=200, no_color=True), fmt="xml")
+        mock_exit.assert_called_once_with(1)
+
+    # Cohort ranks & metadata preservation
+    monkeypatch.setattr(
+        "tool_eval_bench.application.run_queries.recent_runs",
+        lambda limit=500, **_kw: _two_cohorts(),
+    )
+    capsys.readouterr()
+    export_runs(MagicMock(), fmt="csv")
+    c_rows = {r["model"]: r for r in csv.DictReader(io.StringIO(capsys.readouterr().out))}
+    assert {m: r["rank"] for m, r in c_rows.items()} == {
+        "model-a": "1",
+        "model-b": "1",
+        "model-c": "2",
+    }
+    assert (
+        c_rows["model-a"]["cohort"].startswith("vllm/69, seed=1 [")
+        and c_rows["model-b"]["cohort"] == c_rows["model-c"]["cohort"]
+    )
+    assert (
+        c_rows["model-a"]["cohort_fingerprint"] != c_rows["model-b"]["cohort_fingerprint"]
+        and len(c_rows["model-a"]["cohort_fingerprint"]) == 12
+    )
+
+    export_runs(MagicMock(), fmt="json")
+    j_rows = {e["model"]: e for e in json.loads(capsys.readouterr().out)}
+    assert (
+        j_rows["model-b"]["cohort_label"]
+        == j_rows["model-c"]["cohort_label"]
+        != j_rows["model-a"]["cohort_label"]
+    )
+    assert j_rows["model-b"]["cohort_fingerprint"] == j_rows["model-c"]["cohort_fingerprint"]
+
+    zero_t, miss_t = _make_run(model="zero-temp"), _make_run(model="missing-temp")
+    zero_t["config"]["temperature"] = 0.0
+    zero_t["metadata"] = {"temperature": 0.0}
+    monkeypatch.setattr(
+        "tool_eval_bench.application.run_queries.recent_runs",
+        lambda limit=500, **_kw: [zero_t, miss_t],
+    )
+    capsys.readouterr()
+    export_runs(MagicMock(), fmt="csv")
+    t_rows = {r["model"]: r for r in csv.DictReader(io.StringIO(capsys.readouterr().out))}
+    assert (
+        t_rows["zero-temp"]["temperature"] == "0.0"
+        and t_rows["missing-temp"]["temperature"] == ""
+        and t_rows["missing-temp"]["max_model_len"] == ""
+    )
 
 
-class TestLeaderboardMarkup:
-    """Stored strings render literally rather than as Rich markup."""
-
-    def test_model_name_with_markup_renders_literally(self, monkeypatch) -> None:
-        runs = [_make_run(model="mistral[/INST]-gguf"), _make_run(model="org/model[q4_k_m]")]
-        monkeypatch.setattr(
-            "tool_eval_bench.application.run_queries.recent_runs",
-            lambda limit=500, **_kw: runs,
-        )
-        console = Console(file=StringIO(), width=240, no_color=True)
-
-        print_leaderboard(console)
-
-        output = console.file.getvalue()
-        assert "mistral[/INST]-gguf" in output
-        assert "org/model[q4_k_m]" in output
-
-
-# ===========================================================================
-# _shorten_model_name
-# ===========================================================================
-
-
-class TestShortenModelName:
-    """Tests for the _shorten_model_name helper (#15)."""
-
-    def test_hf_style_name_unchanged(self) -> None:
-        assert _shorten_model_name("Qwen/Qwen3.6-35B-A3B-FP8") == "Qwen/Qwen3.6-35B-A3B-FP8"
-
-    def test_bare_alias_unchanged(self) -> None:
-        assert _shorten_model_name("gemma4") == "gemma4"
-
-    def test_hf_cache_path(self) -> None:
-        path = "/home/user/.cache/huggingface/hub/models--Qwen--Qwen3.6-35B/snapshots/abc123"
-        assert _shorten_model_name(path) == "Qwen/Qwen3.6-35B"
-
-    def test_hf_cache_path_two_parts(self) -> None:
-        path = "/tmp/models--Meta--Llama-3-70B/main"
-        assert _shorten_model_name(path) == "Meta/Llama-3-70B"
-
-    def test_absolute_unix_path(self) -> None:
-        path = "/data/models/Qwen/Qwen3.6-35B-A3B-FP8"
-        assert _shorten_model_name(path) == "Qwen/Qwen3.6-35B-A3B-FP8"
-
-    def test_absolute_single_component(self) -> None:
-        path = "/models/my-model"
-        assert _shorten_model_name(path) == "models/my-model"
-
-    def test_whitespace_stripped(self) -> None:
-        assert _shorten_model_name("  Qwen/Qwen3  ") == "Qwen/Qwen3"
-
-    def test_empty_string(self) -> None:
-        assert _shorten_model_name("") == ""
-
-    def test_hf_cache_path_only_org(self) -> None:
-        """Edge case: models--OrgOnly (no model part)."""
-        path = "/cache/models--OrgOnly/snapshot"
-        assert _shorten_model_name(path) == "OrgOnly"
-
-    def test_windows_backslash_hf_cache(self) -> None:
-        """Windows-style backslash path with models-- pattern."""
-        path = r"C:\Users\user\.cache\huggingface\hub\models--Org--Model\snapshots\abc"
-        assert _shorten_model_name(path) == "Org/Model"
-
-    def test_relative_path_unchanged(self) -> None:
-        """Relative path without leading / should pass through unchanged."""
-        assert _shorten_model_name("local/model-name") == "local/model-name"
-
-    def test_windows_drive_path(self) -> None:
-        """Windows drive-letter path should be shortened to last two components."""
-        path = r"C:\Users\user\models\my-model"
-        assert _shorten_model_name(path) == "models/my-model"
-
-    def test_windows_unc_path(self) -> None:
-        r"""Windows UNC path (\\server\share\…) should be shortened."""
-        path = r"\\server\share\models\Qwen-35B"
-        assert _shorten_model_name(path) == "models/Qwen-35B"
-
-
-class TestLeaderboardLongModelNames:
-    """Integration test: long model names should appear shortened (#15)."""
-
-    def test_long_path_shortened_in_output(self) -> None:
-        long_path = "/home/user/.cache/huggingface/hub/models--Qwen--Qwen3.6-35B/snapshots/abc"
-        runs = [_make_run(model=long_path, final_score=90)]
-        with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-            repo = MagicMock()
-            repo.list.return_value = runs
-            MockRepo.return_value = repo
-
-            console = Console(file=StringIO(), width=200, no_color=True)
-            print_leaderboard(console)
-
-            output = console.file.getvalue()
-            # Shortened name should appear, full path should not
-            assert "Qwen/Qwen3.6-35B" in output
-            assert "huggingface" not in output
-            assert "snapshots" not in output
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Qwen/Qwen3.6-35B-A3B-FP8", "Qwen/Qwen3.6-35B-A3B-FP8"),
+        ("gemma4", "gemma4"),
+        (
+            "/home/user/.cache/huggingface/hub/models--Qwen--Qwen3.6-35B/snapshots/abc123",
+            "Qwen/Qwen3.6-35B",
+        ),
+        ("/tmp/models--Meta--Llama-3-70B/main", "Meta/Llama-3-70B"),
+        ("/data/models/Qwen/Qwen3.6-35B-A3B-FP8", "Qwen/Qwen3.6-35B-A3B-FP8"),
+        ("/models/my-model", "models/my-model"),
+        ("  Qwen/Qwen3  ", "Qwen/Qwen3"),
+        ("", ""),
+        ("/cache/models--OrgOnly/snapshot", "OrgOnly"),
+        (r"C:\Users\user\.cache\huggingface\hub\models--Org--Model\snapshots\abc", "Org/Model"),
+        ("local/model-name", "local/model-name"),
+        (r"C:\Users\user\models\my-model", "models/my-model"),
+        (r"\\server\share\models\Qwen-35B", "models/Qwen-35B"),
+    ],
+)
+def test_shorten_model_name(raw: str, expected: str) -> None:
+    assert _shorten_model_name(raw) == expected
 
 
 @pytest.mark.parametrize("fmt", ["csv", "json"])
-def test_exports_carry_the_reviewer_of_a_paired_run(fmt: str) -> None:
-    import csv
-    import json as _json
-    import sys
-
-    from tool_eval_bench.cli.leaderboard import export_runs
-
+def test_exports_carry_the_reviewer_of_a_paired_run(fmt: str, capsys) -> None:
     paired = _make_run(model="small")
     paired["config"]["reviewer"] = {"model": "critic"}
-    with patch("tool_eval_bench.storage.db.RunRepository") as MockRepo:
-        repo = MagicMock()
-        repo.list.return_value = [paired, _make_run(model="solo")]
-        MockRepo.return_value = repo
-        old_stdout, sys.stdout = sys.stdout, io.StringIO()
-        try:
-            export_runs(MagicMock(), fmt=fmt)
-            output = sys.stdout.getvalue()
-        finally:
-            sys.stdout = old_stdout
-
-    if fmt == "csv":
-        rows = {row["model"]: row["reviewer_model"] for row in csv.DictReader(io.StringIO(output))}
-    else:
-        rows = {entry["model"]: entry["reviewer_model"] for entry in _json.loads(output)}
-    assert rows["small"] == "critic"
-    assert rows["solo"] in ("", None)
+    with _repo_patch([paired, _make_run(model="solo")]):
+        capsys.readouterr()
+        export_runs(MagicMock(), fmt=fmt)
+        output = capsys.readouterr().out
+    rows = {
+        r["model"]: r["reviewer_model"]
+        for r in (csv.DictReader(io.StringIO(output)) if fmt == "csv" else json.loads(output))
+    }
+    assert rows["small"] == "critic" and rows["solo"] in ("", None)
 
 
 def test_leaderboard_and_export_filter_non_tool_eval_runs_in_sql(
@@ -867,13 +413,15 @@ def test_leaderboard_and_export_filter_non_tool_eval_runs_in_sql(
     db_path = tmp_path / "benchmarks.sqlite"
     with RunRepository(db_path=db_path) as repo:
         tool_run = _make_run(model="older-tool-model", final_score=91, scenario_count=3)
-        tool_run["run_id"] = "2026-01-01T00-00-00Z_tool01"
-        tool_run["created_at"] = "2026-01-01T00:00:00+00:00"
-        tool_run["status"] = "completed"
-        tool_run["run_type"] = "tool_eval"
+        tool_run.update(
+            {
+                "run_id": "2026-01-01T00-00-00Z_tool01",
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "status": "completed",
+                "run_type": "tool_eval",
+            }
+        )
         repo.upsert_scenario_run(tool_run)
-
-        # Insert 520 newer non-tool_eval rows directly so the test runs in milliseconds.
         perf_rows = [
             (
                 f"2026-06-01T00-00-00Z_perf{idx:04d}",
@@ -891,22 +439,15 @@ def test_leaderboard_and_export_filter_non_tool_eval_runs_in_sql(
         ]
         with repo._conn:
             repo._conn.executemany(
-                """
-                INSERT INTO scenario_runs (
-                    run_id, created_at, status, model, config_json, scores_json,
-                    metadata_json, run_type, report_path, session_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
+                "INSERT INTO scenario_runs (run_id, created_at, status, model, config_json, scores_json, metadata_json, run_type, report_path, session_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 perf_rows,
             )
 
     monkeypatch.setattr(db, "_default_db_path", lambda: db_path)
-
     console = Console(file=StringIO(), width=240, no_color=True)
     print_leaderboard(console)
     assert "older-tool-model" in console.file.getvalue()
 
     capsys.readouterr()
     export_runs(Console(file=StringIO(), width=240, no_color=True), fmt="json")
-    exported = json.loads(capsys.readouterr().out)
-    assert [entry["model"] for entry in exported] == ["older-tool-model"]
+    assert [e["model"] for e in json.loads(capsys.readouterr().out)] == ["older-tool-model"]

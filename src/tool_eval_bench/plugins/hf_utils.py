@@ -26,10 +26,12 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Generic, TypeVar
+
+ItemT = TypeVar("ItemT")
 
 logger = logging.getLogger(__name__)
 
@@ -462,3 +464,127 @@ def items_sha256(items: Iterable[Any]) -> str:
     payload = [dataclasses.asdict(item) for item in items]
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Generic dataset cache & loader
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class HFDatasetSpec(Generic[ItemT]):
+    """Declarative specification for a cached HuggingFace JSONL dataset."""
+
+    label: str
+    dataset: str
+    config: str
+    revision: str
+    default_split: str
+    item_to_row: Callable[[ItemT], dict[str, Any]]
+    row_to_item: Callable[[dict[str, Any]], ItemT]
+    rows_to_items: Callable[[list[dict[str, Any]]], list[ItemT]]
+    page_size: int = 100
+
+
+def save_jsonl_items(
+    path: Path,
+    items: Sequence[ItemT],
+    serialize: Callable[[ItemT], dict[str, Any]],
+) -> None:
+    """Write dataset items to a UTF-8 JSONL cache file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as f:
+        for item in items:
+            f.write(json.dumps(serialize(item), ensure_ascii=False) + "\n")
+
+
+def load_jsonl_items(
+    path: Path,
+    deserialize: Callable[[dict[str, Any]], ItemT],
+) -> list[ItemT]:
+    """Read dataset items from a UTF-8 JSONL cache file."""
+    items: list[ItemT] = []
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            text = line.strip()
+            if text:
+                items.append(deserialize(json.loads(text)))
+    return items
+
+
+def download_hf_dataset(
+    spec: HFDatasetSpec[ItemT],
+    *,
+    split: str | None = None,
+    partial_path: Path,
+    on_progress: OnDownloadProgress | None = None,
+    rows_converter: Callable[[list[dict[str, Any]]], list[ItemT]] | None = None,
+) -> tuple[list[ItemT], str]:
+    """Download from HuggingFace via ``datasets`` lib first, falling back to REST API."""
+    target_split = split or spec.default_split
+    converter = rows_converter or spec.rows_to_items
+    rows = load_via_datasets_lib(
+        spec.dataset,
+        spec.config,
+        target_split,
+        revision=spec.revision,
+        on_progress=on_progress,
+    )
+    if rows is not None:
+        return converter(rows), "datasets"
+
+    rows = download_rows_paginated(
+        spec.dataset,
+        spec.config,
+        target_split,
+        page_size=spec.page_size,
+        partial_path=partial_path,
+        on_progress=on_progress,
+    )
+    return converter(rows), "rest_api"
+
+
+def load_hf_dataset(
+    spec: HFDatasetSpec[ItemT],
+    *,
+    cache_path: Path,
+    partial_path: Path,
+    split: str | None = None,
+    force_download: bool = False,
+    on_progress: OnDownloadProgress | None = None,
+    download_fn: Callable[..., tuple[list[ItemT], str]] | None = None,
+    load_fn: Callable[[Path], list[ItemT]] | None = None,
+    save_fn: Callable[[Path, list[ItemT]], None] | None = None,
+) -> list[ItemT]:
+    """Load items from JSONL cache, or download, persist cache + manifest, and return."""
+    if cache_path.exists() and not force_download:
+        logger.info("Loading %s from cache: %s", spec.label, cache_path)
+        return load_fn(cache_path) if load_fn else load_jsonl_items(cache_path, spec.row_to_item)
+
+    logger.info("Downloading %s from HuggingFace...", spec.label)
+    if download_fn is not None:
+        items, method = download_fn(on_progress=on_progress)
+    else:
+        items, method = download_hf_dataset(
+            spec,
+            split=split,
+            partial_path=partial_path,
+            on_progress=on_progress,
+        )
+    logger.info("Downloaded %d items via %s", len(items), method)
+
+    if save_fn is not None:
+        save_fn(cache_path, items)
+    else:
+        save_jsonl_items(cache_path, items, spec.item_to_row)
+    write_cache_manifest(
+        cache_path,
+        dataset=spec.dataset,
+        config=spec.config,
+        split=split or spec.default_split,
+        method=method,
+        revision=spec.revision,
+    )
+    partial_path.unlink(missing_ok=True)
+    logger.info("Cached %d %s items to %s", len(items), spec.label, cache_path)
+    return items

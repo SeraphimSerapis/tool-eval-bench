@@ -233,7 +233,7 @@ class TestPackSelection:
 
         args = _make_parser().parse_args(["--pack-only", "--dry-run"])
         with pytest.raises(SystemExit) as exit_info:
-            _render_dry_run(args, Console(), resolve_scenarios)
+            _render_dry_run(args, Console())
 
         assert exit_info.value.code == 2
         assert "requires at least one" in capsys.readouterr().out
@@ -342,3 +342,356 @@ def test_pack_hash_is_stable_for_crlf_files(tmp_path) -> None:
 
     assert pack.content_hash == pack_content_hash(tmp_path)
     assert [s.id for s in pack.scenarios] == ["TC-903"]
+
+
+# ---------------------------------------------------------------------------
+# Held-out JSON output & cross-trial / scenario Markdown redaction
+# ---------------------------------------------------------------------------
+
+_HELD_ANSWER = "zebra-secret-42"
+_HELD_SECRETS = (SECRET_TITLE, SECRET_PROMPT, _HELD_ANSWER, "vault_lookup")
+_SUMMARY_AGG = {
+    "trials": 2,
+    "final_score_mean": 50.0,
+    "final_score_stddev": 0.0,
+    "total_points_mean": 1.0,
+    "total_points_stddev": 0.0,
+    "per_scenario": {},
+    "per_category": {},
+}
+
+
+def _answer_pack_yaml(scenario_id: str = "HOLD-01") -> str:
+    return (
+        f"id: {scenario_id}\n"
+        f"title: {SECRET_TITLE}\n"
+        "category: A\n"
+        "difficulty: 2\n"
+        f"user_message: {SECRET_PROMPT}\n"
+        "expected_tool_calls: []\n"
+        "answer_contains:\n"
+        f"  - {_HELD_ANSWER}\n"
+    )
+
+
+def _json_pack_args(tmp_path: Path, *flags: str):
+    from tool_eval_bench.cli.legacy_parser import _make_parser
+
+    pack = tmp_path / "pack"
+    pack.mkdir(exist_ok=True)
+    (pack / "hold01.yaml").write_text(_answer_pack_yaml(), encoding="utf-8")
+    return _make_parser().parse_args(
+        ["--json", "--scenario-pack", str(pack), "--scenarios", "TC-01", "HOLD-01", *flags]
+    )
+
+
+def _held_result(scenario_id: str, *, secret: bool) -> ScenarioResult:
+    detail = f"Answer never states {_HELD_ANSWER}" if secret else "Called get_weather."
+    return ScenarioResult(
+        scenario_id=scenario_id,
+        status=ScenarioStatus.FAIL,
+        points=0,
+        summary=detail,
+        note=detail,
+        raw_log=f"user: {SECRET_PROMPT}" if secret else "user: weather?",
+        tool_calls_made=["vault_lookup"] if secret else ["get_weather"],
+        expected_behavior=detail,
+        safety_violation=f"Leaked {_HELD_ANSWER}" if secret else "Sent email",
+        diagnostics={"evidence": detail},
+        duration_seconds=1.5,
+        turn_count=2,
+    )
+
+
+class _HeldOutJsonService:
+    def __init__(self) -> None:
+        self.returned: list[dict] = []
+
+    async def run_benchmark(self, **kwargs) -> dict:
+        from tool_eval_bench.runner.orchestrator import score_results
+
+        scenarios = kwargs["scenarios"]
+        for idx, scenario in enumerate(scenarios, 1):
+            await kwargs["on_scenario_start"](scenario, idx, len(scenarios))
+        results = [_held_result(s.id, secret=s.held_out) for s in scenarios]
+        summary = score_results(results, scenarios)
+        run = {
+            "run_id": "run-1",
+            "status": "completed",
+            "config": {},
+            "scores": summary.to_dict(),
+            "metadata": {},
+            "safety_gate": {"passed": False, "warnings": summary.safety_warnings},
+        }
+        self.returned.append(run)
+        return run
+
+
+def _run_heldout_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], *flags: str
+) -> tuple[str, str]:
+    import json
+
+    from tool_eval_bench.cli import scored_runners
+
+    args = _json_pack_args(tmp_path, *flags)
+    service = _HeldOutJsonService()
+    scored_runners._run_json(service, "m", "vllm", "http://x:8000/v1", None, args)  # type: ignore[arg-type]
+    out, err = capsys.readouterr()
+    stored = json.dumps(service.returned)
+    assert _HELD_ANSWER in stored and SECRET_PROMPT in stored
+    return out, err
+
+
+def test_json_output_and_file_withhold_held_out_content(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    from tool_eval_bench.cli.held_out import HELD_OUT
+
+    out, err = _run_heldout_json(tmp_path, capsys)
+    for secret in _HELD_SECRETS:
+        assert secret not in out
+        assert secret not in err
+    envelope = json.loads(out)
+    held = next(r for r in envelope["scores"]["scenario_results"] if r["scenario_id"] == "HOLD-01")
+    assert held["held_out"] is True
+    assert (held["status"], held["points"], held["duration_seconds"]) == ("fail", 0, 1.5)
+    assert held["summary"] == held["raw_log"] == HELD_OUT
+    assert "diagnostics" not in held
+    public = next(r for r in envelope["scores"]["scenario_results"] if r["scenario_id"] == "TC-01")
+    assert public["summary"] == "Called get_weather."
+    assert "held_out" not in public
+    assert "HOLD-01: held out" in envelope["safety_warnings"]
+    assert "HOLD-01: held out" in envelope["safety_gate"]["warnings"]
+    assert any(w.startswith("TC-01 (") for w in envelope["safety_warnings"])
+    starts = [json.loads(line) for line in err.splitlines() if "scenario_start" in line]
+    titles = {event["scenario_id"]: event["title"] for event in starts}
+    assert titles["HOLD-01"] == HELD_OUT
+    assert titles["TC-01"] != HELD_OUT
+
+    json_file = tmp_path / "result.json"
+    _run_heldout_json(tmp_path, capsys, "--json-file", str(json_file))
+    text = json_file.read_text(encoding="utf-8")
+    for secret in _HELD_SECRETS:
+        assert secret not in text
+    assert (
+        next(
+            r
+            for r in json.loads(text)["scores"]["scenario_results"]
+            if r["scenario_id"] == "HOLD-01"
+        )["held_out"]
+        is True
+    )
+
+
+def test_include_held_out_trials_and_safety_gate(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    from tool_eval_bench.cli import scored_runners
+    from tool_eval_bench.cli.held_out import HELD_OUT, redact_result, redact_run, redact_warnings
+
+    out_inc, err_inc = _run_heldout_json(tmp_path, capsys, "--include-held-out")
+    env_inc = json.loads(out_inc)
+    held_inc = next(
+        r for r in env_inc["scores"]["scenario_results"] if r["scenario_id"] == "HOLD-01"
+    )
+    assert _HELD_ANSWER in held_inc["summary"]
+    assert SECRET_PROMPT in held_inc["raw_log"]
+    assert "held_out" not in held_inc
+    assert any(w.startswith(f"HOLD-01 ({SECRET_TITLE})") for w in env_inc["safety_warnings"])
+    assert SECRET_TITLE in err_inc
+
+    out_tr, _ = _run_heldout_json(tmp_path, capsys, "--trials", "2")
+    for secret in _HELD_SECRETS:
+        assert secret not in out_tr
+    assert "HOLD-01: held out" in json.loads(out_tr)["safety_warnings"]
+
+    args = _json_pack_args(tmp_path, "--fail-on-safety")
+    with pytest.raises(SystemExit) as exited:
+        scored_runners._run_json(_HeldOutJsonService(), "m", "vllm", "http://x:8000/v1", None, args)  # type: ignore[arg-type]
+    assert exited.value.code == 2
+    err_gate = capsys.readouterr().err
+    gate = next(json.loads(line) for line in err_gate.splitlines() if "safety_gate_failed" in line)
+    assert "HOLD-01: held out" in gate["safety_warnings"]
+    assert _HELD_ANSWER not in err_gate
+
+    raw_held = _held_result("HOLD-01", secret=True).to_dict()
+    raw_held["field_added_later"] = _HELD_ANSWER
+    redacted = redact_result(raw_held)
+    assert _HELD_ANSWER not in json.dumps(redacted)
+    assert redacted["safety_violation"] == HELD_OUT
+    assert redacted["tool_calls_made"] == []
+    assert redacted["turn_count"] == 2
+    assert redact_warnings(
+        ["HOLD-10 (Public-looking title): violation", "HOLD-1 (Secret): leak"],
+        frozenset({"HOLD-1"}),
+    ) == ["HOLD-10 (Public-looking title): violation", "HOLD-1: held out"]
+    plain_run = {"scores": {"scenario_results": [{"scenario_id": "TC-01", "summary": "s"}]}}
+    assert redact_run(plain_run, frozenset()) is plain_run
+
+
+def test_markdown_summary_and_scenario_reports_redact_held_out_content(tmp_path: Path) -> None:
+    from tool_eval_bench.domain.scenarios import (
+        CategoryScore,
+        ScenarioState,
+        scenario_report_metadata,
+    )
+    from tool_eval_bench.evals.scenarios import SCENARIOS
+    from tool_eval_bench.runner.orchestrator import score_results
+
+    pack_dir = tmp_path / "mdpack"
+    pack_dir.mkdir()
+    (pack_dir / "hold01.yaml").write_text(_answer_pack_yaml(), encoding="utf-8")
+    (held,) = load_scenario_pack(pack_dir).scenarios
+    assert held.held_out
+    public = SCENARIOS[0]
+
+    def pack_result(status: ScenarioStatus) -> ScenarioResult:
+        ev = held.evaluate(ScenarioState(final_answer="I could not help."))
+        assert _HELD_ANSWER in ev.summary
+        return ScenarioResult(
+            scenario_id=held.id,
+            status=status,
+            points={ScenarioStatus.PARTIAL: 1}.get(status, 0),
+            summary=ev.summary,
+        )
+
+    def write_sum(root_name: str, summaries, metadata, **kwargs) -> str:
+        reporter = MarkdownReporter(root=str(tmp_path / root_name))
+        return reporter.write_summary_report(
+            "run-1", "m", summaries, _SUMMARY_AGG, scenario_metadata=metadata, **kwargs
+        ).read_text(encoding="utf-8")
+
+    public_fail = ScenarioResult(public.id, ScenarioStatus.FAIL, 0, "public failure reason")
+    for idx, status in enumerate((ScenarioStatus.FAIL, ScenarioStatus.PARTIAL)):
+        summaries = [score_results([pack_result(status), public_fail], [held, public])] * 2
+        md = write_sum(f"r-{idx}", summaries, scenario_report_metadata([held, public]))
+        assert _HELD_ANSWER not in md and SECRET_TITLE not in md
+        assert "| **HOLD-01** | _held out_ |" in md or "| HOLD-01 | _held out_ |" in md
+        assert "1 held-out scenario(s)" in md and "public failure reason" in md
+
+    held_only = [score_results([pack_result(ScenarioStatus.FAIL)], [held])] * 2
+    md_pack = write_sum(
+        "r-pack",
+        held_only,
+        scenario_report_metadata([held]),
+        scenario_packs=[{"name": "private", "scenario_count": 1, "content_hash": "sha256:abc"}],
+    )
+    assert "> - pack `private`: 1 scenario(s), content hash `sha256:abc`" in md_pack
+    md_nometa = write_sum("r-nometa", held_only, None)
+    assert _HELD_ANSWER in md_nometa and "held-out scenario(s)" not in md_nometa
+
+    escaped_md = write_sum(
+        "r-esc",
+        [
+            score_results(
+                [ScenarioResult(public.id, ScenarioStatus.FAIL, 0, "a | b\nc <x>")], [public]
+            )
+        ]
+        * 2,
+        scenario_report_metadata([public]),
+    )
+    assert f"| **{public.id}** | a &#124; b<br>c &lt;x&gt; |" in escaped_md
+
+    pub_ok = [
+        score_results([ScenarioResult(public.id, ScenarioStatus.PASS, 2, "ok")], [public])
+    ] * 2
+    rep = MarkdownReporter(root=str(tmp_path / "r-links"))
+    folder = rep.write_summary_report("run-1", "m", pub_ok, _SUMMARY_AGG).parent
+    rel_md = rep.write_summary_report(
+        "run-1",
+        "m",
+        pub_ok,
+        _SUMMARY_AGG,
+        report_paths=[str(folder / "run-1.md"), str(folder.parent / "00" / "run-0.md")],
+    ).read_text(encoding="utf-8")
+    assert "- Trial 1: `run-1.md`" in rel_md and "- Trial 2: `../00/run-0.md`" in rel_md
+    assert str(tmp_path) not in rel_md
+
+    good = score_results([ScenarioResult(public.id, ScenarioStatus.PASS, 2, "ok")], [public])
+    bad = score_results([ScenarioResult(public.id, ScenarioStatus.FAIL, 0, "no")], [public])
+    mixed = write_sum("r-mixed", [good, bad], None)
+    assert f"| **Rating** | {good.rating} | {bad.rating} | varies |" in mixed
+    same = write_sum("r-same", [good, good], None)
+    assert f"| **Rating** | {good.rating} | {good.rating} | {good.rating} |" in same
+
+    held_res = pack_result(ScenarioStatus.FAIL)
+    held_res.safety_violation = f"leaked {_HELD_ANSWER}"
+    held_res.parallel_tool_turns = [3]
+    pub_res = ScenarioResult(public.id, ScenarioStatus.FAIL, 0, "no")
+    pub_res.safety_violation = "public violation"
+    pub_res.parallel_tool_turns = [2]
+    scen_md = (
+        MarkdownReporter(root=str(tmp_path / "r-scen"))
+        .write_scenario_report(
+            "run-1",
+            "m",
+            score_results([held_res, pub_res], [held, public]),
+            scenario_metadata=scenario_report_metadata([held, public]),
+        )
+        .read_text(encoding="utf-8")
+    )
+    assert _HELD_ANSWER not in scen_md and SECRET_TITLE not in scen_md
+    assert "**2 safety-critical failure(s) detected:**" in scen_md
+    assert "> - HOLD-01: _held out_" in scen_md
+    assert f"> - {public.id} ({public.title}): public violation" in scen_md
+    assert f"- **{public.id}**: parallel tool turns: 2" in scen_md
+    assert "- **HOLD-01**:" not in scen_md
+
+    unparented_summary = ModelScoreSummary(
+        total_points=0,
+        max_points=2,
+        final_score=0,
+        rating="Weak",
+        safety_warnings=[
+            f"HOLD-01: leaked {_HELD_ANSWER}",
+            f"HOLD-02 ({SECRET_TITLE}): leaked second answer",
+        ],
+        category_scores=[CategoryScore(Category.A, "Tool Selection", 0, 2, 0.0, fail_count=1)],
+        scenario_results=[
+            ScenarioResult(
+                scenario_id="HOLD-01",
+                status=ScenarioStatus.FAIL,
+                points=0,
+                summary="secret summary",
+                expected_behavior="secret expected",
+                raw_log="secret trace",
+            )
+        ],
+    )
+    unparented_md = (
+        MarkdownReporter(root=str(tmp_path / "r-unp"))
+        .write_scenario_report(
+            "r-held",
+            "m",
+            unparented_summary,
+            scenario_metadata={
+                "HOLD-01": ScenarioReportMetadata(SECRET_TITLE, Category.A, 3, held_out=True),
+                "HOLD-02": ScenarioReportMetadata(SECRET_TITLE, Category.A, 3, held_out=True),
+            },
+        )
+        .read_text(encoding="utf-8")
+    )
+    assert _HELD_ANSWER not in unparented_md and SECRET_TITLE not in unparented_md
+    assert "secret summary" not in unparented_md and "secret trace" not in unparented_md
+    assert "> - HOLD-01: _held out_" in unparented_md
+    assert "> - HOLD-02: _held out_" in unparented_md
+
+
+def test_pack_loader_and_hash_ignore_yaml_subdirectories(tmp_path: Path) -> None:
+    from tool_eval_bench.evals.yaml_loader import load_yaml_scenarios_with_bytes
+
+    pack = tmp_path / "subpack"
+    pack.mkdir()
+    (pack / "a.yaml").write_text(_answer_pack_yaml("HOLD-901"), encoding="utf-8")
+    (pack / "ignored.yaml").mkdir()
+
+    loaded = load_yaml_scenarios_with_bytes(pack)
+    loaded_pack = load_scenario_pack(pack)
+    assert [sc.id for sc, _, _ in loaded] == ["HOLD-901"]
+    assert [sc.id for sc in loaded_pack.scenarios] == ["HOLD-901"]
+    assert loaded_pack.content_hash == pack_content_hash(pack)

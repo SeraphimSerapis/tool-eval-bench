@@ -61,162 +61,138 @@ def _raw_rows() -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-class TestVendoredData:
-    def test_all_400_test_cases_load_with_five_questions_across_four_workflows(self) -> None:
-        cases = load_cases()
-        assert len(cases) == 400
-        assert Counter(c.workflow for c in cases) == dict.fromkeys(WORKFLOWS, 100)
-        assert all(len(c.questions) == 5 and set(c.gold) == set(c.questions) for c in cases)
-        kinds = Counter(type(q).__name__ for c in cases for q in c.questions.values())
-        assert kinds == {"YesNoQuestion": 600, "ChoiceQuestion": 600, "ScoreQuestion": 800}
+def test_vendored_data_and_integrity_checks(tmp_path: Path) -> None:
+    cases = load_cases()
+    assert len(cases) == 400 and Counter(c.workflow for c in cases) == dict.fromkeys(WORKFLOWS, 100)
+    assert all(len(c.questions) == 5 and set(c.gold) == set(c.questions) for c in cases)
+    assert Counter(type(q).__name__ for c in cases for q in c.questions.values()) == {
+        "YesNoQuestion": 600,
+        "ChoiceQuestion": 600,
+        "ScoreQuestion": 800,
+    }
+    for case in cases:
+        for gold in case.gold.values():
+            assert gold.probabilities[gold.label] == max(gold.probabilities.values())
 
-    def test_every_gold_label_is_a_most_likely_gold_answer(self) -> None:
-        for case in load_cases():
-            for gold in case.gold.values():
-                assert gold.probabilities[gold.label] == max(gold.probabilities.values())
-
-    def test_provenance_ships_next_to_the_data(self) -> None:
-        info = dataset_info()
-        assert info.dataset == generator.DATASET == "LocalLLaMA/typed-decisions"
-        assert info.revision == generator.REVISION
-        assert (info.split, info.license) == ("test", "Apache-2.0")
-        notice = (DATA_DIR / "NOTICE").read_text(encoding="utf-8")
-        assert info.revision in notice and info.url in notice and "Apache License 2.0" in notice
-        license_text = (DATA_DIR / "LICENSE").read_text(encoding="utf-8")
-        assert "Apache License" in license_text and "Version 2.0, January 2004" in license_text
-
-    def test_package_data_ships_the_license_and_notice_with_the_data(self) -> None:
-        with (ROOT / "pyproject.toml").open("rb") as file:
-            patterns = tomllib.load(file)["tool"]["setuptools"]["package-data"]["tool_eval_bench"]
-        shipped = {
-            name
-            for name in ("LICENSE", "NOTICE", "manifest.json", "test.jsonl.gz")
-            if any(
-                fnmatch.fnmatch(f"plugins/decision/vendor/typed_decisions/{name}", p)
-                for p in patterns
-            )
-        }
-        assert shipped == {"LICENSE", "NOTICE", "manifest.json", "test.jsonl.gz"}
-
-    def _copy(self, tmp_path: Path) -> Path:
-        target = tmp_path / "typed_decisions"
-        shutil.copytree(DATA_DIR, target)
-        return target
-
-    def _rewrite(self, directory: Path, rows: list[dict[str, Any]], *, fix_hash: bool) -> None:
-        jsonl = generator.encode_jsonl(rows)
-        (directory / "test.jsonl.gz").write_bytes(generator.gzip_deterministic(jsonl))
-        if fix_hash:
-            manifest_path = directory / "manifest.json"
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            manifest["data"]["jsonl_sha256"] = hashlib.sha256(jsonl).hexdigest()
-            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-
-    def test_an_edited_row_fails_loudly(self, tmp_path: Path) -> None:
-        directory = self._copy(tmp_path)
-        rows = _raw_rows()
-        rows[7]["gold"]["urgency"]["label"] = "0"
-        self._rewrite(directory, rows, fix_hash=False)
-        with pytest.raises(DatasetIntegrityError, match="sha256"):
-            load_cases(directory)  # type: ignore[arg-type]
-
-    def test_a_dropped_row_fails_even_with_a_matching_hash(self, tmp_path: Path) -> None:
-        directory = self._copy(tmp_path)
-        self._rewrite(directory, _raw_rows()[1:], fix_hash=True)
-        with pytest.raises(DatasetIntegrityError, match="399 rows, expected 400"):
-            load_cases(directory)  # type: ignore[arg-type]
-
-    def test_the_unmodified_copy_still_loads(self, tmp_path: Path) -> None:
-        assert len(load_cases(self._copy(tmp_path))) == 400  # type: ignore[arg-type]
-
-    @pytest.mark.parametrize(
-        "damage",
-        [
-            pytest.param(lambda b: b[: len(b) // 2], id="truncated"),
-            pytest.param(lambda b: b[:20] + bytes([b[20] ^ 0xFF]) + b[21:], id="bit-flip"),
-            pytest.param(lambda b: b"", id="empty"),
-        ],
+    info = dataset_info()
+    assert (
+        info.dataset == generator.DATASET == "LocalLLaMA/typed-decisions"
+        and info.revision == generator.REVISION
+        and (info.split, info.license) == ("test", "Apache-2.0")
     )
-    def test_a_damaged_file_is_an_integrity_error(
-        self, tmp_path: Path, damage: Callable[[bytes], bytes]
-    ) -> None:
-        directory = self._copy(tmp_path)
-        path = directory / "test.jsonl.gz"
-        path.write_bytes(damage(path.read_bytes()))
+    notice = (DATA_DIR / "NOTICE").read_text(encoding="utf-8")
+    assert info.revision in notice and info.url in notice and "Apache License 2.0" in notice
+    lic = (DATA_DIR / "LICENSE").read_text(encoding="utf-8")
+    assert "Apache License" in lic and "Version 2.0, January 2004" in lic
+
+    with (ROOT / "pyproject.toml").open("rb") as file:
+        patterns = tomllib.load(file)["tool"]["setuptools"]["package-data"]["tool_eval_bench"]
+    assert {
+        n
+        for n in ("LICENSE", "NOTICE", "manifest.json", "test.jsonl.gz")
+        if any(fnmatch.fnmatch(f"plugins/decision/vendor/typed_decisions/{n}", p) for p in patterns)
+    } == {"LICENSE", "NOTICE", "manifest.json", "test.jsonl.gz"}
+
+    def copy_data(sub: str) -> Path:
+        t = tmp_path / sub
+        shutil.copytree(DATA_DIR, t)
+        return t
+
+    def rewrite(d: Path, rows: list[dict[str, Any]], *, fix_hash: bool) -> None:
+        jsonl = generator.encode_jsonl(rows)
+        (d / "test.jsonl.gz").write_bytes(generator.gzip_deterministic(jsonl))
+        if fix_hash:
+            mp = d / "manifest.json"
+            m = json.loads(mp.read_text(encoding="utf-8"))
+            m["data"]["jsonl_sha256"] = hashlib.sha256(jsonl).hexdigest()
+            mp.write_text(json.dumps(m), encoding="utf-8")
+
+    assert len(load_cases(copy_data("ok"))) == 400  # type: ignore[arg-type]
+
+    rows_hash = _raw_rows()
+    rows_hash[7]["gold"]["urgency"]["label"] = "0"
+    d_hash = copy_data("bad_hash")
+    rewrite(d_hash, rows_hash, fix_hash=False)
+    with pytest.raises(DatasetIntegrityError, match="sha256"):
+        load_cases(d_hash)  # type: ignore[arg-type]
+
+    for sub, mutator, pat in [
+        ("drop_row", lambda rs: rs[1:], "399 rows, expected 400"),
+        (
+            "dup_id",
+            lambda rs: [{**rs[0], "id": rs[0]["id"]}, {**rs[1], "id": rs[0]["id"]}, *rs[2:]],
+            "duplicate case ids",
+        ),
+        (
+            "drop_q",
+            lambda rs: _drop_from_row(rs, drop_q=True),
+            "does not have 5 questions with gold",
+        ),
+        (
+            "drop_g",
+            lambda rs: _drop_from_row(rs, drop_q=False),
+            "does not have 5 questions with gold",
+        ),
+        (
+            "no_gold",
+            lambda rs: [*rs[:3], {k: v for k, v in rs[3].items() if k != "gold"}, *rs[4:]],
+            "malformed",
+        ),
+    ]:
+        d = copy_data(sub)
+        rewrite(d, mutator(_raw_rows()), fix_hash=True)
+        with pytest.raises(DatasetIntegrityError, match=pat):
+            load_cases(d)  # type: ignore[arg-type]
+
+    for idx, dmg in enumerate(
+        [
+            lambda b: b[: len(b) // 2],
+            lambda b: b[:20] + bytes([b[20] ^ 0xFF]) + b[21:],
+            lambda b: b"",
+        ]
+    ):
+        d = copy_data(f"dmg_{idx}")
+        p = d / "test.jsonl.gz"
+        p.write_bytes(dmg(p.read_bytes()))
         with pytest.raises(DatasetIntegrityError):
-            load_cases(directory)  # type: ignore[arg-type]
+            load_cases(d)  # type: ignore[arg-type]
 
-    def test_a_missing_data_file_or_manifest_is_an_integrity_error(self, tmp_path: Path) -> None:
-        directory = self._copy(tmp_path)
-        (directory / "test.jsonl.gz").unlink()
-        with pytest.raises(DatasetIntegrityError, match="unreadable"):
-            load_cases(directory)  # type: ignore[arg-type]
-        (directory / "manifest.json").unlink()
-        for read in (load_cases, dataset_info):
-            with pytest.raises(DatasetIntegrityError, match="manifest is unreadable"):
-                read(directory)  # type: ignore[operator]
+    d_miss = copy_data("miss")
+    (d_miss / "test.jsonl.gz").unlink()
+    with pytest.raises(DatasetIntegrityError, match="unreadable"):
+        load_cases(d_miss)  # type: ignore[arg-type]
+    (d_miss / "manifest.json").unlink()
+    for fn in (load_cases, dataset_info):
+        with pytest.raises(DatasetIntegrityError, match="manifest is unreadable"):
+            fn(d_miss)  # type: ignore[operator]
 
-    @pytest.mark.parametrize("key", ["jsonl_sha256", "rows", "path"])
-    def test_a_manifest_missing_a_data_field_is_an_integrity_error(
-        self, tmp_path: Path, key: str
-    ) -> None:
-        directory = self._copy(tmp_path)
-        manifest_path = directory / "manifest.json"
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        del manifest["data"][key]
-        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    for key in ("jsonl_sha256", "rows", "path"):
+        d = copy_data(f"mkey_{key}")
+        m = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+        del m["data"][key]
+        (d / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
         with pytest.raises(DatasetIntegrityError, match=key):
-            load_cases(directory)  # type: ignore[arg-type]
+            load_cases(d)  # type: ignore[arg-type]
 
-    @pytest.mark.parametrize("content", ['{"split": "test"}', "[]", "not json"])
-    def test_a_manifest_without_provenance_is_an_integrity_error(
-        self, tmp_path: Path, content: str
-    ) -> None:
-        directory = self._copy(tmp_path)
-        (directory / "manifest.json").write_text(content, encoding="utf-8")
+    for idx, content in enumerate(['{"split": "test"}', "[]", "not json"]):
+        d = copy_data(f"mcon_{idx}")
+        (d / "manifest.json").write_text(content, encoding="utf-8")
         with pytest.raises(DatasetIntegrityError, match="manifest"):
-            dataset_info(directory)  # type: ignore[arg-type]
-
-    def test_a_duplicate_case_id_behind_a_matching_hash_is_an_integrity_error(
-        self, tmp_path: Path
-    ) -> None:
-        directory = self._copy(tmp_path)
-        rows = _raw_rows()
-        rows[1]["id"] = rows[0]["id"]
-        self._rewrite(directory, rows, fix_hash=True)
-        with pytest.raises(DatasetIntegrityError, match="duplicate case ids"):
-            load_cases(directory)  # type: ignore[arg-type]
-
-    @pytest.mark.parametrize("drop", ["question", "gold"])
-    def test_a_case_without_five_questions_with_gold_is_an_integrity_error(
-        self, tmp_path: Path, drop: str
-    ) -> None:
-        directory = self._copy(tmp_path)
-        rows = _raw_rows()
-        name = next(iter(rows[5]["questions"]))
-        if drop == "question":
-            del rows[5]["questions"][name]
-            del rows[5]["gold"][name]
-        else:
-            del rows[5]["gold"][name]
-        self._rewrite(directory, rows, fix_hash=True)
-        with pytest.raises(DatasetIntegrityError, match="does not have 5 questions with gold"):
-            load_cases(directory)  # type: ignore[arg-type]
-
-    def test_a_malformed_row_behind_a_matching_hash_is_an_integrity_error(
-        self, tmp_path: Path
-    ) -> None:
-        directory = self._copy(tmp_path)
-        rows = _raw_rows()
-        del rows[3]["gold"]
-        self._rewrite(directory, rows, fix_hash=True)
-        with pytest.raises(DatasetIntegrityError, match="malformed"):
-            load_cases(directory)  # type: ignore[arg-type]
+            dataset_info(d)  # type: ignore[arg-type]
 
 
-class TestGenerator:
-    def _row(self, **overrides: Any) -> dict[str, Any]:
-        row = {
+def _drop_from_row(rows: list[dict[str, Any]], *, drop_q: bool) -> list[dict[str, Any]]:
+    name = next(iter(rows[5]["questions"]))
+    row = {**rows[5], "questions": dict(rows[5]["questions"]), "gold": dict(rows[5]["gold"])}
+    if drop_q:
+        del row["questions"][name]
+    del row["gold"][name]
+    return [*rows[:5], row, *rows[6:]]
+
+
+def test_generator_and_wire_shapes() -> None:
+    def row(**ov: Any) -> dict[str, Any]:
+        return {
             "id": "customer_service_000001",
             "workflow": "customer_service",
             "split": "test",
@@ -226,83 +202,40 @@ class TestGenerator:
             "factors": '{"tone": "calm"}',
             "label_agreement": "{}",
             "n_questions": 1,
-        }
-        return {**row, **overrides}
-
-    def test_keeps_only_the_benchmark_columns_and_decodes_json(self) -> None:
-        [out] = generator.convert_rows([self._row()])
-        assert list(out) == ["id", "workflow", "state", "questions", "gold"]
-        assert out["state"] == {"thread": []}
-        assert out["questions"]["q"] == {"type": "noul", "instructions": "i"}
-
-    def test_refuses_a_row_from_the_train_split(self) -> None:
-        with pytest.raises(ValueError, match="not from the test split"):
-            generator.convert_rows([self._row(split="train")])
-
-    def test_refuses_a_column_of_the_wrong_type(self) -> None:
-        with pytest.raises(ValueError, match="questions is not a string"):
-            generator.convert_rows([self._row(questions={"q": {}})])
-
-
-# ---------------------------------------------------------------------------
-# Wire shape
-# ---------------------------------------------------------------------------
-
-
-class TestWireShape:
-    def test_every_question_round_trips_through_the_typed_form(self) -> None:
-        for row in _raw_rows():
-            for raw in row["questions"].values():
-                assert question_from_wire(raw).to_wire() == raw
-
-    def test_yes_no_criteria_are_sent_only_when_present(self) -> None:
-        assert "criteria" not in YesNoQuestion("Is it?").to_wire()
-        assert YesNoQuestion("Is it?", {"true": "a", "false": "b"}).to_wire()["criteria"] == {
-            "true": "a",
-            "false": "b",
+            **ov,
         }
 
-    @pytest.mark.parametrize(
-        "raw",
-        [
-            {"type": "choice", "instructions": "i", "criteria": ["a", "b"]},
-            {"type": "score", "instructions": "i", "criteria": {"0": "a"}},
-            {"type": "noul", "instructions": "i", "criteria": {"true": 1}},
-            {"type": "choice", "criteria": {"a": "b"}},
-            {"type": "rank", "instructions": "i"},
-        ],
+    [out] = generator.convert_rows([row()])
+    assert (
+        list(out) == ["id", "workflow", "state", "questions", "gold"]
+        and out["state"] == {"thread": []}
+        and out["questions"]["q"] == {"type": "noul", "instructions": "i"}
     )
-    def test_malformed_questions_are_rejected(self, raw: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="not from the test split"):
+        generator.convert_rows([row(split="train")])
+    with pytest.raises(ValueError, match="questions is not a string"):
+        generator.convert_rows([row(questions={"q": {}})])
+
+    for r in _raw_rows():
+        for raw in r["questions"].values():
+            assert question_from_wire(raw).to_wire() == raw
+    assert "criteria" not in YesNoQuestion("Is it?").to_wire()
+    assert YesNoQuestion("Is it?", {"true": "a", "false": "b"}).to_wire()["criteria"] == {
+        "true": "a",
+        "false": "b",
+    }
+    for bad in [
+        {"type": "choice", "instructions": "i", "criteria": ["a", "b"]},
+        {"type": "score", "instructions": "i", "criteria": {"0": "a"}},
+        {"type": "noul", "instructions": "i", "criteria": {"true": 1}},
+        {"type": "choice", "criteria": {"a": "b"}},
+        {"type": "rank", "instructions": "i"},
+    ]:
         with pytest.raises(ValueError):
-            question_from_wire(raw)
-
-    @pytest.mark.asyncio
-    async def test_one_request_per_case_whose_body_is_the_row_state_and_questions(self) -> None:
-        rows = _raw_rows()[:3] + _raw_rows()[100:101]
-        by_id = {c.id: c for c in load_cases()}
-        cases = [by_id[r["id"]] for r in rows]
-        bodies: list[dict[str, Any]] = []
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            body = json.loads(request.content)
-            bodies.append(body)
-            case = next(c for c in cases if c.state == body["state"])
-            return httpx.Response(200, json={"answers": _gold_answers_wire(case)})
-
-        adapter = SystemOneAdapter()
-        adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        result = await DecisionPlugin().run(
-            adapter, model="d1", base_url="http://host:8084", cases=cases
-        )
-
-        assert len(bodies) == len(rows)
-        for body, row in zip(bodies, rows, strict=True):
-            assert body == {"model": "d1", "state": row["state"], "questions": row["questions"]}
-        assert result.details["total"] == 5 * len(rows) and result.details["errors"] == 0
+            question_from_wire(bad)
 
 
 def _gold_answers_wire(case: TypedDecisionCase) -> dict[str, Any]:
-    """A server response that repeats the gold distribution for every question."""
     answers: dict[str, Any] = {}
     for name, question in case.questions.items():
         probs = dict(case.gold[name].probabilities)
@@ -315,94 +248,91 @@ def _gold_answers_wire(case: TypedDecisionCase) -> dict[str, Any]:
     return answers
 
 
-# ---------------------------------------------------------------------------
-# Soft-gold metrics
-# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_wire_request_shape_and_soft_metrics() -> None:
+    rows = _raw_rows()[:3] + _raw_rows()[100:101]
+    by_id = {c.id: c for c in load_cases()}
+    cases = [by_id[r["id"]] for r in rows]
+    bodies: list[dict[str, Any]] = []
 
-
-class TestSoftMetrics:
-    def test_kl_by_hand(self) -> None:
-        # 0.5 ln(0.5/0.25) + 0.5 ln(0.5/0.75)
-        expected = 0.5 * math.log(2) + 0.5 * math.log(2 / 3)
-        assert kl_divergence({"a": 0.5, "b": 0.5}, {"a": 0.25, "b": 0.75}) == pytest.approx(
-            expected
-        )
-        assert kl_divergence({"a": 0.3, "b": 0.7}, {"a": 0.3, "b": 0.7}) == pytest.approx(0.0)
-
-    def test_kl_ignores_answers_the_gold_rules_out(self) -> None:
-        assert kl_divergence({"a": 1.0, "b": 0.0}, {"a": 0.5, "b": 0.5}) == pytest.approx(
-            math.log(2)
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        bodies.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "answers": _gold_answers_wire(next(c for c in cases if c.state == body["state"]))
+            },
         )
 
-    def test_kl_floors_a_zero_or_missing_prediction_instead_of_going_infinite(self) -> None:
-        gold = {"a": 0.5, "b": 0.5}
-        expected = 0.5 * math.log(0.5) + 0.5 * math.log(0.5 / 1e-12)
-        assert kl_divergence(gold, {"a": 1.0, "b": 0.0}) == pytest.approx(expected)
-        assert kl_divergence(gold, {"a": 1.0}) == pytest.approx(expected)
-        assert math.isfinite(kl_divergence(gold, {}))
+    adapter = SystemOneAdapter()
+    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    res = await DecisionPlugin().run(adapter, model="d1", base_url="http://host:8084", cases=cases)
+    assert [body for body in bodies] == [
+        {"model": "d1", "state": r["state"], "questions": r["questions"]} for r in rows
+    ]
+    assert res.details["total"] == 5 * len(rows) and res.details["errors"] == 0
 
-    def test_brier_against_a_soft_gold(self) -> None:
-        assert brier_score({"a": 0.6, "b": 0.4}, {"a": 1.0, "b": 0.0}) == pytest.approx(0.32)
-        assert brier_score({"a": 1.0, "b": 0.0}, {"a": 0.0, "b": 1.0}) == pytest.approx(2.0)
-        # Mass on an answer the gold does not list still counts.
-        assert brier_score({"a": 1.0}, {"a": 0.5, "x": 0.5}) == pytest.approx(0.5)
+    assert kl_divergence({"a": 0.5, "b": 0.5}, {"a": 0.25, "b": 0.75}) == pytest.approx(
+        0.5 * math.log(2) + 0.5 * math.log(2 / 3)
+    )
+    assert kl_divergence({"a": 0.3, "b": 0.7}, {"a": 0.3, "b": 0.7}) == pytest.approx(0.0)
+    assert kl_divergence({"a": 1.0, "b": 0.0}, {"a": 0.5, "b": 0.5}) == pytest.approx(math.log(2))
+    floor_exp = 0.5 * math.log(0.5) + 0.5 * math.log(0.5 / 1e-12)
+    assert kl_divergence({"a": 0.5, "b": 0.5}, {"a": 1.0, "b": 0.0}) == pytest.approx(floor_exp)
+    assert kl_divergence({"a": 0.5, "b": 0.5}, {"a": 1.0}) == pytest.approx(
+        floor_exp
+    ) and math.isfinite(kl_divergence({"a": 0.5, "b": 0.5}, {}))
 
-    def test_a_gold_tie_is_scored_against_the_dataset_label(self) -> None:
-        question = ChoiceQuestion("q", {"a": "", "b": ""})
-        gold = GoldAnswer(label="b", probabilities={"a": 0.5, "b": 0.5})
-        picks_a = score_against_gold(question, ChoiceAnswer("a", {"a": 0.7, "b": 0.3}), gold)
-        picks_b = score_against_gold(question, ChoiceAnswer("b", {"a": 0.3, "b": 0.7}), gold)
-        assert not picks_a.correct and picks_b.correct
-        assert picks_a.kl == pytest.approx(picks_b.kl)
+    assert brier_score({"a": 0.6, "b": 0.4}, {"a": 1.0, "b": 0.0}) == pytest.approx(0.32)
+    assert brier_score({"a": 1.0, "b": 0.0}, {"a": 0.0, "b": 1.0}) == pytest.approx(2.0)
+    assert brier_score({"a": 1.0}, {"a": 0.5, "x": 0.5}) == pytest.approx(0.5)
 
-    def test_a_predicted_tie_goes_to_the_first_option(self) -> None:
-        question = ChoiceQuestion("q", {"b": "", "a": ""})
-        gold = GoldAnswer(label="b", probabilities={"a": 0.1, "b": 0.9})
-        score = score_against_gold(question, ChoiceAnswer("a", {"a": 0.5, "b": 0.5}), gold)
-        assert score.predicted == "b" and score.correct and score.confidence == 0.5
+    q_tie, g_tie = (
+        ChoiceQuestion("q", {"a": "", "b": ""}),
+        GoldAnswer(label="b", probabilities={"a": 0.5, "b": 0.5}),
+    )
+    pa, pb = (
+        score_against_gold(q_tie, ChoiceAnswer("a", {"a": 0.7, "b": 0.3}), g_tie),
+        score_against_gold(q_tie, ChoiceAnswer("b", {"a": 0.3, "b": 0.7}), g_tie),
+    )
+    assert not pa.correct and pb.correct and pa.kl == pytest.approx(pb.kl)
 
-    def test_the_predicted_label_is_the_argmax_not_the_servers_choice_field(self) -> None:
-        question = ChoiceQuestion("q", {"a": "", "b": ""})
-        gold = GoldAnswer(label="b", probabilities={"a": 0.2, "b": 0.8})
-        score = score_against_gold(question, ChoiceAnswer("a", {"a": 0.4, "b": 0.6}), gold)
-        assert score.predicted == "b" and score.correct
+    s_ptie = score_against_gold(
+        ChoiceQuestion("q", {"b": "", "a": ""}),
+        ChoiceAnswer("a", {"a": 0.5, "b": 0.5}),
+        GoldAnswer("b", {"a": 0.1, "b": 0.9}),
+    )
+    assert s_ptie.predicted == "b" and s_ptie.correct and s_ptie.confidence == 0.5
+    s_arg = score_against_gold(
+        q_tie, ChoiceAnswer("a", {"a": 0.4, "b": 0.6}), GoldAnswer("b", {"a": 0.2, "b": 0.8})
+    )
+    assert s_arg.predicted == "b" and s_arg.correct
 
-    def test_yes_no_and_score_distributions_use_the_gold_keys(self) -> None:
-        assert answer_distribution(YesNoQuestion("q"), YesNoAnswer(0.25)) == {
-            "true": 0.25,
-            "false": 0.75,
-        }
-        levels = ScoreQuestion("q", ("x", "y", "z"))
-        # A level the server left out is probability 0, and an extra one is dropped.
-        assert answer_distribution(levels, ScoreAnswer(1.0, {"0": 0.2, "1": 0.8, "9": 0.0})) == {
-            "0": 0.2,
-            "1": 0.8,
-            "2": 0.0,
-        }
-        tie = score_against_gold(
-            YesNoQuestion("q"),
-            YesNoAnswer(0.5),
-            GoldAnswer("true", {"true": 0.6, "false": 0.4}),
-        )
-        assert tie.predicted == "true"
+    assert answer_distribution(YesNoQuestion("q"), YesNoAnswer(0.25)) == {
+        "true": 0.25,
+        "false": 0.75,
+    }
+    assert answer_distribution(
+        ScoreQuestion("q", ("x", "y", "z")), ScoreAnswer(1.0, {"0": 0.2, "1": 0.8, "9": 0.0})
+    ) == {"0": 0.2, "1": 0.8, "2": 0.0}
+    assert (
+        score_against_gold(
+            YesNoQuestion("q"), YesNoAnswer(0.5), GoldAnswer("true", {"true": 0.6, "false": 0.4})
+        ).predicted
+        == "true"
+    )
+    with pytest.raises(ValueError):
+        answer_distribution(YesNoQuestion("q"), ChoiceAnswer("a", {"a": 1.0}))
 
-    def test_an_answer_of_the_wrong_type_is_rejected(self) -> None:
-        with pytest.raises(ValueError):
-            answer_distribution(YesNoQuestion("q"), ChoiceAnswer("a", {"a": 1.0}))
-
-    def test_a_uniform_predictor_matches_the_cards_uniform_reference(self) -> None:
-        # The card scores a model that puts equal probability on every option at
-        # KL 0.444 and Brier 0.238.  Matching it pins both definitions.
-        kl: list[float] = []
-        brier: list[float] = []
-        for case in load_cases():
-            for name, question in case.questions.items():
-                answer = _uniform(question)
-                score = score_against_gold(question, answer, case.gold[name])
-                kl.append(score.kl)
-                brier.append(score.brier)
-        assert round(sum(kl) / len(kl), 3) == 0.444
-        assert round(sum(brier) / len(brier), 3) == 0.238
+    kl: list[float] = []
+    brier: list[float] = []
+    for case in load_cases():
+        for name, q in case.questions.items():
+            sc = score_against_gold(q, _uniform(q), case.gold[name])
+            kl.append(sc.kl)
+            brier.append(sc.brier)
+    assert round(sum(kl) / len(kl), 3) == 0.444 and round(sum(brier) / len(brier), 3) == 0.238
 
 
 def _uniform(question: DecisionQuestion) -> DecisionAnswer:
@@ -413,10 +343,6 @@ def _uniform(question: DecisionQuestion) -> DecisionAnswer:
         return ScoreAnswer(0.0, {str(i): 1 / n for i in range(n)})
     return YesNoAnswer(0.5)
 
-
-# ---------------------------------------------------------------------------
-# Plugin run and summary
-# ---------------------------------------------------------------------------
 
 Answerer = Callable[[str, DecisionQuestion, GoldAnswer], DecisionAnswer]
 
@@ -431,8 +357,6 @@ def _echo_gold(_name: str, question: DecisionQuestion, gold: GoldAnswer) -> Deci
 
 
 class FakeTypedBackend(DecisionBackend):
-    """Answers each question through ``answer``, looking the case up by its state."""
-
     def __init__(
         self,
         cases: list[TypedDecisionCase],
@@ -442,10 +366,7 @@ class FakeTypedBackend(DecisionBackend):
         unsupported: bool = False,
     ) -> None:
         self._by_state = {json.dumps(c.state, sort_keys=True): c for c in cases}
-        self.answer = answer
-        self.fail_ids = fail_ids
-        self.unsupported = unsupported
-        self.calls = 0
+        self.answer, self.fail_ids, self.unsupported, self.calls = answer, fail_ids, unsupported, 0
 
     async def aclose(self) -> None:
         return None
@@ -466,12 +387,14 @@ class FakeTypedBackend(DecisionBackend):
         case = self._by_state[json.dumps(state, sort_keys=True)]
         if case.id in self.fail_ids:
             raise TimeoutError("synthetic")
-        answers = {n: self.answer(n, q, case.gold[n]) for n, q in questions.items()}
-        return DecisionResult(answers, input_tokens=100, elapsed_ms=40.0)
+        return DecisionResult(
+            {n: self.answer(n, q, case.gold[n]) for n, q in questions.items()},
+            input_tokens=100,
+            elapsed_ms=40.0,
+        )
 
 
 def _hand_case(case_id: str, workflow: str) -> TypedDecisionCase:
-    """A small case with known gold: yes/no gold true, choice gold b, score gold 1."""
     return TypedDecisionCase(
         id=case_id,
         workflow=workflow,
@@ -503,167 +426,130 @@ async def _run(backend: DecisionBackend, **kwargs: Any) -> Any:
     return await DecisionPlugin().run(backend, model="m", base_url="u", **kwargs)  # type: ignore[arg-type]
 
 
-class TestTypedRun:
-    @pytest.mark.asyncio
-    async def test_the_default_run_sends_all_400_cases_and_records_the_dataset(self) -> None:
-        cases = load_cases()
-        backend = FakeTypedBackend(cases)
-        result = await _run(backend)
-        d = result.details
-        assert backend.calls == 400
-        assert (d["total"], d["cases"]) == (2000, 400)
-        assert d["dataset"] == "LocalLLaMA/typed-decisions"
-        assert d["dataset_revision"] == generator.REVISION
-        assert result.metadata["dataset_revision"] == generator.REVISION
-        # Repeating the gold distribution is a perfect match in distribution...
-        assert d["kl"] == 0.0 and d["brier"] == 0.0
-        # ...and misses only where the gold ties and its label is not listed first.
-        assert 2000 - 35 <= d["correct"] < 2000
-        assert result.total_tokens == 100 * 400
-        assert d["latency_ms"]["p50"] == 40.0
+@pytest.mark.asyncio
+async def test_plugin_run_summary_reports_and_failures() -> None:
+    from tool_eval_bench.plugins.decision.plugin import NO_SUCCESSFUL_CASES, _rating
 
-    @pytest.mark.asyncio
-    async def test_summary_breaks_down_by_type_workflow_and_question(self) -> None:
-        cases = [_hand_case("a1", "alpha"), _hand_case("a2", "alpha"), _hand_case("b1", "beta")]
-        result = await _run(FakeTypedBackend(cases, _right_on_yes_no_only), cases=cases)
-        d = result.details
-        assert [*d["by_type"]] == ["noul", "choice", "score"]
-        assert d["by_type"]["noul"]["accuracy"] == 100.0
-        assert d["by_type"]["choice"]["accuracy"] == 0.0
-        assert d["by_type"]["score"]["correct"] == 0
-        assert d["by_workflow"]["alpha"] == {
-            "correct": 2,
-            "total": 6,
-            "accuracy": 33.33,
-            "kl": d["by_workflow"]["alpha"]["kl"],
-            "brier": d["by_workflow"]["alpha"]["brier"],
-        }
-        assert d["by_workflow"]["beta"]["total"] == 3
-        assert set(d["by_question"]) == {
-            "alpha/flag",
-            "alpha/pick",
-            "alpha/level",
-            "beta/flag",
-            "beta/pick",
-            "beta/level",
-        }
-        # yes/no: 0.8 ln(0.8/0.9) + 0.2 ln(0.2/0.1)
-        flag_kl = 0.8 * math.log(0.8 / 0.9) + 0.2 * math.log(2)
-        assert d["by_type"]["noul"]["kl"] == pytest.approx(flag_kl, abs=1e-4)
-        assert d["accuracy"] == pytest.approx(100 / 3, abs=0.01)
-        # Every answer is 90% confident and one in three is right.
-        assert d["calibration"]["ece"] == pytest.approx(0.9 - 1 / 3, abs=1e-3)
-        assert d["calibration"]["high_confidence_errors"] == 6
-
-    @pytest.mark.asyncio
-    async def test_a_failed_request_costs_every_decision_of_its_case(self) -> None:
-        cases = [_hand_case("a1", "alpha"), _hand_case("b1", "beta")]
-        backend = FakeTypedBackend(cases, fail_ids=frozenset({"b1"}))
-        result = await _run(backend, cases=cases)
-        d = result.details
-        assert d["errors"] == 3 and d["incomplete"] and d["status"] == "incomplete"
-        assert d["error_kinds"] == {"TimeoutError": 3}
-        assert d["accuracy"] == 50.0
-        # The failed workflow has no distribution to compare, which is not a KL of 0.
-        assert d["by_workflow"]["beta"]["kl"] is None
-        assert d["by_workflow"]["alpha"]["kl"] == d["kl"]
-
-    @pytest.mark.asyncio
-    async def test_an_answer_of_the_wrong_type_costs_its_whole_case(self) -> None:
-        # The real adapter rejects a malformed response as a whole, so a fake that
-        # gets one answer wrong must fail the case the same way.
-        cases = [_hand_case("a1", "alpha"), _hand_case("b1", "beta")]
-
-        def wrong_pick(name: str, question: DecisionQuestion, gold: GoldAnswer) -> DecisionAnswer:
-            return YesNoAnswer(0.5) if name == "pick" else _echo_gold(name, question, gold)
-
-        result = await _run(FakeTypedBackend(cases, wrong_pick), cases=cases)
-        assert all(r["is_error"] for r in result.item_results)
-        assert result.details["error_kinds"] == {"ValueError": 6}
-
-    @pytest.mark.asyncio
-    async def test_an_unsupported_endpoint_aborts(self) -> None:
-        cases = [_hand_case("a1", "alpha")]
-        with pytest.raises(DecisionUnsupportedError):
-            await _run(FakeTypedBackend(cases, unsupported=True), cases=cases)
-
-    @pytest.mark.asyncio
-    async def test_progress_counts_decisions(self) -> None:
-        cases = [_hand_case("a1", "alpha"), _hand_case("b1", "beta")]
-        seen: list[tuple[int, int]] = []
-
-        async def on_progress(current: int, total: int, info: dict[str, Any]) -> None:
-            seen.append((current, total))
-
-        await _run(FakeTypedBackend(cases), cases=cases, on_progress=on_progress, concurrency=2)
-        assert seen == [(i, 6) for i in range(1, 7)]
-
-    @pytest.mark.asyncio
-    async def test_a_chat_only_adapter_is_refused_with_a_pointer(self) -> None:
-        with pytest.raises(ValueError, match="build_decision_adapter"):
-            await _run(object())  # type: ignore[arg-type]
-
-    @pytest.mark.asyncio
-    async def test_concurrency_must_be_positive(self) -> None:
-        with pytest.raises(ValueError, match="concurrency"):
-            await _run(FakeTypedBackend([]), cases=[], concurrency=0)
-
-    @pytest.mark.parametrize(
-        ("accuracy", "stars"),
-        [(47.0, "★ "), (47.01, "★★ "), (73.49, "★★ "), (73.5, "★★★ "), (100.0, "★★★ ")],
+    cases = load_cases()
+    backend = FakeTypedBackend(cases)
+    r_full = await _run(backend)
+    df = r_full.details
+    assert backend.calls == 400 and (df["total"], df["cases"]) == (2000, 400)
+    assert (
+        df["dataset"] == "LocalLLaMA/typed-decisions"
+        and df["dataset_revision"] == r_full.metadata["dataset_revision"] == generator.REVISION
     )
-    def test_the_rating_bands_are_the_cards_two_reference_points(
-        self, accuracy: float, stars: str
-    ) -> None:
-        from tool_eval_bench.plugins.decision.plugin import _rating
+    assert (
+        df["kl"] == 0.0
+        and df["brier"] == 0.0
+        and 2000 - 35 <= df["correct"] < 2000
+        and r_full.total_tokens == 40_000
+        and df["latency_ms"]["p50"] == 40.0
+    )
 
-        assert _rating(accuracy, answered=1).startswith(stars)
+    sub = [_hand_case("a1", "alpha"), _hand_case("a2", "alpha"), _hand_case("b1", "beta")]
+    r_sub = await _run(FakeTypedBackend(sub, _right_on_yes_no_only), cases=sub)
+    ds = r_sub.details
+    assert (
+        [*ds["by_type"]] == ["noul", "choice", "score"]
+        and ds["by_type"]["noul"]["accuracy"] == 100.0
+        and ds["by_type"]["choice"]["accuracy"] == 0.0
+        and ds["by_type"]["score"]["correct"] == 0
+    )
+    assert (
+        ds["by_workflow"]["alpha"]["correct"] == 2
+        and ds["by_workflow"]["alpha"]["total"] == 6
+        and ds["by_workflow"]["alpha"]["accuracy"] == 33.33
+        and ds["by_workflow"]["beta"]["total"] == 3
+    )
+    assert set(ds["by_question"]) == {
+        "alpha/flag",
+        "alpha/pick",
+        "alpha/level",
+        "beta/flag",
+        "beta/pick",
+        "beta/level",
+    }
+    assert ds["by_type"]["noul"]["kl"] == pytest.approx(
+        0.8 * math.log(0.8 / 0.9) + 0.2 * math.log(2), abs=1e-4
+    )
+    assert (
+        ds["accuracy"] == pytest.approx(100 / 3, abs=0.01)
+        and ds["calibration"]["ece"] == pytest.approx(0.9 - 1 / 3, abs=1e-3)
+        and ds["calibration"]["high_confidence_errors"] == 6
+    )
 
-    @pytest.mark.asyncio
-    async def test_a_run_with_no_successful_case_is_unrated(self) -> None:
-        from tool_eval_bench.plugins.decision.plugin import NO_SUCCESSFUL_CASES
+    pair = [_hand_case("a1", "alpha"), _hand_case("b1", "beta")]
+    r_fail = await _run(FakeTypedBackend(pair, fail_ids=frozenset({"b1"})), cases=pair)
+    d_fail = r_fail.details
+    assert (
+        d_fail["errors"] == 3
+        and d_fail["incomplete"]
+        and d_fail["status"] == "incomplete"
+        and d_fail["error_kinds"] == {"TimeoutError": 3}
+        and d_fail["accuracy"] == 50.0
+    )
+    assert (
+        d_fail["by_workflow"]["beta"]["kl"] is None
+        and d_fail["by_workflow"]["alpha"]["kl"] == d_fail["kl"]
+        and r_fail.rating.startswith("★")
+    )
 
-        cases = [_hand_case("a1", "alpha"), _hand_case("b1", "beta")]
-        backend = FakeTypedBackend(cases, fail_ids=frozenset({"a1", "b1"}))
-        result = await _run(backend, cases=cases)
-        # 0% here measures the connection, not the model, so it earns no stars.
-        assert result.rating == NO_SUCCESSFUL_CASES and "★" not in result.rating
-        assert result.details["incomplete"]
+    r_bad = await _run(
+        FakeTypedBackend(
+            pair, lambda n, q, g: YesNoAnswer(0.5) if n == "pick" else _echo_gold(n, q, g)
+        ),
+        cases=pair,
+    )
+    assert all(r["is_error"] for r in r_bad.item_results) and r_bad.details["error_kinds"] == {
+        "ValueError": 6
+    }
 
-    @pytest.mark.asyncio
-    async def test_one_successful_case_is_enough_for_a_rating(self) -> None:
-        cases = [_hand_case("a1", "alpha"), _hand_case("b1", "beta")]
-        result = await _run(FakeTypedBackend(cases, fail_ids=frozenset({"b1"})), cases=cases)
-        assert result.rating.startswith("★")
+    with pytest.raises(DecisionUnsupportedError):
+        await _run(FakeTypedBackend(pair[:1], unsupported=True), cases=pair[:1])
 
-    @pytest.mark.asyncio
-    async def test_an_empty_case_list_is_refused(self) -> None:
-        with pytest.raises(ValueError, match="cases must not be empty"):
-            await _run(FakeTypedBackend([]), cases=[])
+    seen: list[tuple[int, int]] = []
 
+    async def on_prog(cur: int, tot: int, _info: dict[str, Any]) -> None:
+        seen.append((cur, tot))
 
-# ---------------------------------------------------------------------------
-# Report and CLI
-# ---------------------------------------------------------------------------
+    await _run(FakeTypedBackend(pair), cases=pair, on_progress=on_prog, concurrency=2)
+    assert seen == [(i, 6) for i in range(1, 7)]
 
+    for bad_kw, exc_t, pat in [
+        (dict(backend=object()), ValueError, "build_decision_adapter"),
+        (dict(backend=FakeTypedBackend([]), cases=[], concurrency=0), ValueError, "concurrency"),
+        (dict(backend=FakeTypedBackend([]), cases=[]), ValueError, "cases must not be empty"),
+    ]:
+        with pytest.raises(exc_t, match=pat):
+            await _run(**bad_kw)  # type: ignore[arg-type]
 
-class TestTypedReport:
-    @pytest.mark.asyncio
-    async def test_report_credits_the_dataset_and_has_every_section(self) -> None:
-        cases = [_hand_case("a1", "alpha"), _hand_case("b1", "beta")]
-        plugin = DecisionPlugin()
-        result = await plugin.run(
-            FakeTypedBackend(cases, _right_on_yes_no_only),  # type: ignore[arg-type]
-            model="m",
-            base_url="u",
-            cases=cases,
+    for acc, st in [(47.0, "★ "), (47.01, "★★ "), (73.49, "★★ "), (73.5, "★★★ "), (100.0, "★★★ ")]:
+        assert _rating(acc, answered=1).startswith(st)
+
+    r_all_err = await _run(FakeTypedBackend(pair, fail_ids=frozenset({"a1", "b1"})), cases=pair)
+    assert (
+        r_all_err.rating == NO_SUCCESSFUL_CASES
+        and "★" not in r_all_err.rating
+        and r_all_err.details["incomplete"]
+    )
+
+    plugin = DecisionPlugin()
+    rep_ok = "\n".join(
+        plugin.render_report_section(
+            await plugin.run(
+                FakeTypedBackend(pair, _right_on_yes_no_only), model="m", base_url="u", cases=pair
+            )
         )
-        report = "\n".join(plugin.render_report_section(result))
-        assert "LocalLLaMA/typed-decisions" in report
-        assert generator.REVISION[:12] in report
-        assert "Apache-2.0" in report and "NOTICE" in report
-        assert "agreement with that teacher, not correctness" in report
-        for heading in (
+    )  # type: ignore[arg-type]
+    assert all(
+        s in rep_ok
+        for s in (
+            "LocalLLaMA/typed-decisions",
+            generator.REVISION[:12],
+            "Apache-2.0",
+            "NOTICE",
+            "agreement with that teacher, not correctness",
             "### By Question Type",
             "### By Workflow",
             "### By Question",
@@ -671,122 +557,121 @@ class TestTypedReport:
             "### Latency",
             "### Disagreements with Gold",
             "### Full Trace",
-        ):
-            assert heading in report, heading
-        assert "a1/pick" in report and "pred  a=0.900 b=0.100" in report
-        # Gold is stored false-first, as in the dataset; the trace aligns it with pred.
-        assert "pred  true=0.900 false=0.100\n      gold  true=0.800 false=0.200" in report
-
-    @pytest.mark.asyncio
-    async def test_an_all_error_run_renders_without_distances(self) -> None:
-        cases = [_hand_case("a1", "alpha")]
-        plugin = DecisionPlugin()
-        result = await plugin.run(
-            FakeTypedBackend(cases, fail_ids=frozenset({"a1"})),  # type: ignore[arg-type]
-            model="m",
-            base_url="u",
-            cases=cases,
+            "a1/pick",
+            "pred  a=0.900 b=0.100",
+            "pred  true=0.900 false=0.100\n      gold  true=0.800 false=0.200",
         )
-        report = "\n".join(plugin.render_report_section(result))
-        assert "**KL from gold:** n/a" in report
-        assert "flag (noul)  ERROR  TimeoutError: synthetic" in report
-        assert "**Rating:** Incomplete: no successful cases" in report
-        # No request came back, so there is no latency to report as 0 ms.
-        assert "### Latency" not in report and "### Calibration" not in report
+    )
+
+    rep_err = "\n".join(
+        plugin.render_report_section(
+            await plugin.run(
+                FakeTypedBackend(pair[:1], fail_ids=frozenset({"a1"})),
+                model="m",
+                base_url="u",
+                cases=pair[:1],
+            )
+        )
+    )  # type: ignore[arg-type]
+    assert all(
+        s in rep_err
+        for s in (
+            "**KL from gold:** n/a",
+            "flag (noul)  ERROR  TimeoutError: synthetic",
+            "**Rating:** Incomplete: no successful cases",
+        )
+    )
+    assert "### Latency" not in rep_err and "### Calibration" not in rep_err
+
+
+def test_decision_runner_success_and_error_exits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from rich.console import Console
+
+    import tool_eval_bench.adapters.factory as factory
+    from tool_eval_bench.cli import plugin_decision
+    from tool_eval_bench.plugins.decision import typed_decisions
+
+    monkeypatch.setattr(
+        factory, "build_decision_adapter", lambda **_kw: FakeTypedBackend(load_cases())
+    )
+    persisted: list[dict[str, Any]] = []
+    monkeypatch.setattr("tool_eval_bench.application.run_queries.persist_run", persisted.append)
+    con = Console(record=True, width=200)
+    plugin_decision.run_decision_benchmark(
+        con,
+        "m",
+        "Display",
+        "http://h",
+        None,
+        argparse.Namespace(parallel=4, timeout=5.0, format=None),
+        output_dir=str(tmp_path),
+    )
+    out = con.export_text()
+    assert all(
+        s in out
+        for s in (
+            "Accuracy by question type",
+            "Accuracy by workflow",
+            "Reliability",
+            "decisions)",
+            "LocalLLaMA/typed-decisions",
+        )
+    )
+    [run] = persisted
+    assert (
+        run["run_type"] == "decision"
+        and run["config"]["dataset"] == "LocalLLaMA/typed-decisions"
+        and run["config"]["dataset_revision"]
+        == run["scores"]["dataset_revision"]
+        == generator.REVISION
+        and run["config"]["config_fingerprint"]
+    )
+    [report] = list(tmp_path.rglob("*.md"))
+    rep_txt = report.read_text(encoding="utf-8")
+    assert "Third-party data" in rep_txt and generator.REVISION in rep_txt
+
+    monkeypatch.setattr(
+        factory, "build_decision_adapter", lambda **_kw: FakeTypedBackend([], unsupported=True)
+    )
+    c2 = Console(record=True, width=160)
+    with pytest.raises(SystemExit):
+        plugin_decision.run_decision_benchmark(
+            c2,
+            "m",
+            "Display",
+            "http://h",
+            None,
+            argparse.Namespace(parallel=1, timeout=5.0, format=None),
+        )
+    assert "no endpoint" in c2.export_text()
+
+    def broken(*_a: Any) -> Any:
+        raise DatasetIntegrityError("typed-decisions manifest is unreadable: gone")
+
+    monkeypatch.setattr(typed_decisions, "dataset_info", broken)
+    c3 = Console(record=True, width=160)
+    with pytest.raises(SystemExit):
+        plugin_decision.run_decision_benchmark(
+            c3,
+            "m",
+            "Display",
+            "http://h",
+            None,
+            argparse.Namespace(parallel=1, timeout=5.0, format=None),
+        )
+    assert "Decision error: typed-decisions manifest is unreadable" in c3.export_text()
 
 
 class TestDecisionRunner:
-    def test_run_prints_credits_persists_and_fingerprints_the_dataset(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        from rich.console import Console
-
-        import tool_eval_bench.adapters.factory as factory
-        from tool_eval_bench.cli import plugin_runners
-
-        cases = load_cases()
-        monkeypatch.setattr(
-            factory, "build_decision_adapter", lambda **_kw: FakeTypedBackend(cases)
-        )
-        persisted: list[dict[str, Any]] = []
-        monkeypatch.setattr("tool_eval_bench.application.run_queries.persist_run", persisted.append)
-
-        args = argparse.Namespace(parallel=4, timeout=5.0, format=None)
-        console = Console(record=True, width=200)
-        plugin_runners._run_decision_benchmark(
-            console, "m", "Display", "http://h", None, args, output_dir=str(tmp_path)
-        )
-
-        output = console.export_text()
-        assert "Accuracy by question type" in output and "Accuracy by workflow" in output
-        assert "Reliability" in output and "decisions)" in output
-        assert "LocalLLaMA/typed-decisions" in output
-        [run] = persisted
-        assert run["run_type"] == "decision"
-        assert run["config"]["dataset"] == "LocalLLaMA/typed-decisions"
-        assert run["config"]["dataset_revision"] == generator.REVISION
-        assert run["config"]["config_fingerprint"]
-        assert run["scores"]["dataset_revision"] == generator.REVISION
-        [report] = list(tmp_path.rglob("*.md"))
-        text = report.read_text(encoding="utf-8")
-        assert "Third-party data" in text and generator.REVISION in text
-
-    def test_an_unsupported_endpoint_exits_with_a_message(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from rich.console import Console
-
-        import tool_eval_bench.adapters.factory as factory
-        from tool_eval_bench.cli import plugin_runners
-
-        monkeypatch.setattr(
-            factory,
-            "build_decision_adapter",
-            lambda **_kw: FakeTypedBackend([], unsupported=True),
-        )
-        console = Console(record=True, width=160)
-        with pytest.raises(SystemExit):
-            plugin_runners._run_decision_benchmark(
-                console,
-                "m",
-                "Display",
-                "http://h",
-                None,
-                argparse.Namespace(parallel=1, timeout=5.0, format=None),
-            )
-        assert "no endpoint" in console.export_text()
-
-    def test_damaged_data_exits_with_a_message_instead_of_a_traceback(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from rich.console import Console
-
-        from tool_eval_bench.cli import plugin_runners
-        from tool_eval_bench.plugins.decision import typed_decisions
-
-        def broken(*_a: Any) -> Any:
-            raise DatasetIntegrityError("typed-decisions manifest is unreadable: gone")
-
-        monkeypatch.setattr(typed_decisions, "dataset_info", broken)
-        console = Console(record=True, width=160)
-        with pytest.raises(SystemExit):
-            plugin_runners._run_decision_benchmark(
-                console,
-                "m",
-                "Display",
-                "http://h",
-                None,
-                argparse.Namespace(parallel=1, timeout=5.0, format=None),
-            )
-        assert "Decision error: typed-decisions manifest is unreadable" in console.export_text()
-
     def test_data_that_fails_its_check_inside_the_run_exits_with_a_message(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from rich.console import Console
 
         import tool_eval_bench.adapters.factory as factory
-        from tool_eval_bench.cli import plugin_runners
+        from tool_eval_bench.cli import plugin_decision
         from tool_eval_bench.plugins.decision import typed_decisions
 
         def broken(*_a: Any) -> Any:
@@ -797,7 +682,7 @@ class TestDecisionRunner:
         monkeypatch.setattr(factory, "build_decision_adapter", lambda **_kw: backend)
         console = Console(record=True, width=160)
         with pytest.raises(SystemExit) as exit_info:
-            plugin_runners._run_decision_benchmark(
+            plugin_decision.run_decision_benchmark(
                 console,
                 "m",
                 "Display",
@@ -844,3 +729,214 @@ class TestDecisionRunner:
         assert "s3cretP@ss" not in err_msg
         assert "sk-super-secret" not in err_msg
         assert "http://***:8000/v1/chat/completions" in err_msg
+
+
+# ---------------------------------------------------------------------------
+# Decision wire format, SystemOne adapter, calibration metrics & CLI
+# ---------------------------------------------------------------------------
+
+
+def test_decision_wire_format_and_systemone_url() -> None:
+    from tool_eval_bench.domain.decision import YesNoAnswer, parse_answers
+    from tool_eval_bench.utils.urls import systemone_url
+
+    choice = ChoiceQuestion("Which team?", {"billing": "payments", "shipping": "delivery"})
+    score = ScoreQuestion("How urgent?", ("can wait", "this week", "today", "now"))
+    yes_no = YesNoQuestion("Is the customer angry?")
+    assert choice.to_wire() == {
+        "type": "choice",
+        "instructions": "Which team?",
+        "criteria": {"billing": "payments", "shipping": "delivery"},
+    }
+    assert score.to_wire()["criteria"] == ["can wait", "this week", "today", "now"]
+    assert yes_no.to_wire() == {"type": "noul", "instructions": "Is the customer angry?"}
+
+    ans = parse_answers(
+        {
+            "answers": {
+                "a": {"type": "choice", "choice": "billing", "probabilities": {"billing": 0.9}},
+                "b": {"score": 2.04, "probabilities": {"0": 0.1, "2": 0.9}, "confidence": 0.5},
+                "c": {"noul": 0.7},
+            }
+        },
+        {"a": choice, "b": score, "c": yes_no},
+    )
+    assert ans["a"] == ChoiceAnswer("billing", {"billing": 0.9}, None)
+    assert ans["b"] == ScoreAnswer(2.04, {"0": 0.1, "2": 0.9}, 0.5)
+    assert ans["c"] == YesNoAnswer(0.7)
+
+    for bad in (
+        {},
+        {"answers": []},
+        {"answers": {}},
+        {"answers": {"a": {"choice": "billing"}}},
+        {"answers": {"a": {"choice": "billing", "probabilities": None}}},
+    ):
+        with pytest.raises(ValueError):
+            parse_answers(bad, {"a": choice})
+    assert (
+        systemone_url("http://h:8080")
+        == systemone_url("http://h:8080/v1/")
+        == "http://h:8080/v1/systemone"
+    )
+
+
+@pytest.mark.asyncio
+async def test_systemone_adapter_and_factory() -> None:
+    from tool_eval_bench.adapters.factory import build_adapter, build_decision_adapter
+    from tool_eval_bench.adapters.openai_compat import OpenAICompatibleAdapter
+    from tool_eval_bench.domain.decision import (
+        DecisionBackend,
+        DecisionRequestError,
+        DecisionUnsupportedError,
+    )
+
+    choice = ChoiceQuestion("Which team?", {"billing": "payments", "shipping": "delivery"})
+
+    def make_ad(handler: Any) -> SystemOneAdapter:
+        ad = SystemOneAdapter()
+        ad._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))  # noqa: SLF001
+        return ad
+
+    seen: dict[str, Any] = {}
+
+    def ok(req: httpx.Request) -> httpx.Response:
+        seen.update(
+            {
+                "url": str(req.url),
+                "body": json.loads(req.content),
+                "auth": req.headers.get("authorization"),
+            }
+        )
+        return httpx.Response(
+            200,
+            json={
+                "model": "laya",
+                "answers": {
+                    "q": {"type": "choice", "choice": "billing", "probabilities": {"billing": 1.0}}
+                },
+                "usage": {"input_tokens": 12, "output_tokens": 0},
+            },
+        )
+
+    res = await make_ad(ok).decide(
+        model="laya",
+        state="charged twice",
+        questions={"q": choice},
+        api_key="secret",
+        base_url="http://host:8084",
+    )
+    assert seen == {
+        "url": "http://host:8084/v1/systemone",
+        "body": {"model": "laya", "state": "charged twice", "questions": {"q": choice.to_wire()}},
+        "auth": "Bearer secret",
+    }
+    assert (
+        res.input_tokens == 12
+        and res.elapsed_ms > 0
+        and res.answers["q"] == ChoiceAnswer("billing", {"billing": 1.0}, None)
+    )
+
+    for status in (404, 405, 501):
+        with pytest.raises(DecisionUnsupportedError, match="does not serve decision models"):
+            await make_ad(lambda r, _s=status: httpx.Response(_s, text="nope")).decide(
+                model="m", state="s", questions={"q": choice}, base_url="http://h"
+            )
+    with pytest.raises(DecisionRequestError, match="instructions"):
+        await make_ad(lambda r: httpx.Response(400, text='{"error":"instructions"}')).decide(
+            model="m", state="s", questions={"q": choice}, base_url="http://h"
+        )
+    with pytest.raises(ValueError, match="not a JSON object"):
+        await make_ad(lambda r: httpx.Response(200, json=[1, 2])).decide(
+            model="m", state="s", questions={"q": choice}, base_url="http://h"
+        )
+
+    da = build_decision_adapter(wire_format="gemini")
+    assert isinstance(da, DecisionBackend) and isinstance(da, OpenAICompatibleAdapter)
+    assert not isinstance(build_adapter("http://h:1"), DecisionBackend)
+
+
+def test_decision_calibration_metrics_bar_and_registration() -> None:
+    from rich.console import Console
+
+    from tool_eval_bench.cli.legacy_parser import make_parser
+    from tool_eval_bench.cli.parser import parse_cli_args
+    from tool_eval_bench.cli.plugin_runners import run_selected_plugins
+    from tool_eval_bench.plugins.decision.metrics import (
+        ReliabilityBin,
+        expected_calibration_error,
+        percentile,
+        reliability_bins,
+    )
+    from tool_eval_bench.plugins.decision.render import bar
+    from tool_eval_bench.plugins.registry import available_plugins, get_plugin
+
+    assert [(b.low, b.count) for b in reliability_bins([1.0, 0.0], [True, False], n_bins=10)] == [
+        (0.0, 1),
+        (0.9, 1),
+    ]
+    assert len(reliability_bins([0.95, 0.96], [True, True])) == 1
+    with pytest.raises(ValueError):
+        reliability_bins([0.5], [True, False])
+    assert expected_calibration_error(reliability_bins([0.5, 0.5], [True, False])) == pytest.approx(
+        0.0
+    )
+    assert expected_calibration_error(
+        reliability_bins([0.95] * 4, [True, True, False, False])
+    ) == pytest.approx(0.45)
+    assert expected_calibration_error([]) == 0.0
+    assert (
+        percentile([10, 20, 30, 40], 50) == pytest.approx(25.0)
+        and percentile([7], 95) == 7
+        and percentile([], 50) == 0.0
+    )
+    with pytest.raises(ValueError, match="n_bins"):
+        reliability_bins([0.5], [True], n_bins=0)
+    b_clamp = reliability_bins([-0.2, float("nan"), 1.2], [False, False, True], n_bins=10)
+    assert (
+        b_clamp[0].low == 0.0
+        and b_clamp[0].count == 2
+        and b_clamp[-1].low == pytest.approx(0.9)
+        and b_clamp[-1].count == 1
+    )
+    b_inf = reliability_bins(
+        [float("nan"), float("inf"), float("-inf"), 0.85], [False, True, False, True]
+    )
+    assert math.isfinite(expected_calibration_error(b_inf)) and all(
+        math.isfinite(b.mean_confidence) for b in b_inf
+    )
+    hand = [ReliabilityBin(0.0, 0.5, 2, float("nan"), 0.5), ReliabilityBin(0.5, 1.0, 2, 0.8, 1.0)]
+    assert math.isfinite(expected_calibration_error(hand)) and expected_calibration_error(
+        hand
+    ) == pytest.approx(0.2)
+
+    assert bar(0.0) == "░" * 10 and bar(1.0) == "█" * 10 and bar(0.5) == "█" * 5 + "░" * 5
+    assert bar(7.0) == "█" * 10 and bar(-1.0) == "░" * 10
+
+    assert "decision" in available_plugins() and get_plugin("decision").name == "decision"
+    assert (
+        not parse_cli_args(make_parser, ["--short"])[1].decision_bench
+        and not parse_cli_args(make_parser, ["--short"])[1].decision_bench_only
+    )
+    assert parse_cli_args(make_parser, ["plugin", "decision"])[1].decision_bench_only is True
+    for bad_flag in ("--shots", "--limit"):
+        with pytest.raises(SystemExit):
+            parse_cli_args(make_parser, ["plugin", "decision", bad_flag, "3"])
+
+    calls: list[str] = []
+    stopped = run_selected_plugins(
+        Console(),
+        "m",
+        "d",
+        "u",
+        None,
+        parse_cli_args(make_parser, ["--needle", "--decision-bench-only"])[1],
+        runners={
+            n: (lambda *_a, _n=n, **_k: calls.append(_n))
+            for n in ("gsm8k", "mmlu", "ifeval", "needle", "decision")
+        },
+        extra_params=None,
+        output_dir=None,
+        run_context=None,
+    )
+    assert calls == ["needle", "decision"] and stopped is True

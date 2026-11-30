@@ -9,6 +9,7 @@ and refuses whatever that config cannot reproduce.
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass, replace
 from typing import Any
@@ -22,7 +23,17 @@ from tool_eval_bench.application.run_config import (
 )
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS
 from tool_eval_bench.domain.review import ReviewerSettings
-from tool_eval_bench.domain.scenarios import ScenarioDefinition, ScenarioStatus
+from tool_eval_bench.domain.scenarios import (
+    ModelScoreSummary,
+    ScenarioDefinition,
+    ScenarioResult,
+    ScenarioStatus,
+)
+from tool_eval_bench.evals.scenarios import ALL_SCENARIOS_WITH_HARDMODE
+from tool_eval_bench.evals.variants import prepare_scenarios
+from tool_eval_bench.runner.orchestrator import score_results
+
+logger = logging.getLogger(__name__)
 
 #: Failure kinds that say nothing about the model, so their scenarios rerun.
 _INFRASTRUCTURE_FAILURES = frozenset({"timeout", "connection_error", "server_error"})
@@ -271,3 +282,70 @@ def _stored_reviewer(block: Any, base_url: str | None) -> ReviewerSettings | Non
         max_rounds=rounds if isinstance(rounds := block.get("max_rounds"), int) else 1,
         system_prompt=block.get("system_prompt"),
     )
+
+
+def merge_resumed_results(
+    summary: ModelScoreSummary,
+    resolved: list[ScenarioDefinition],
+    resume_prior_results: list[dict[str, Any]],
+    *,
+    resume_scenarios: list[ScenarioDefinition] | None,
+    variant_seed: int | None,
+    locale: str | None,
+    alpha: float,
+    weight_by_difficulty: bool,
+    settings: RunSettings,
+    metadata: dict[str, Any],
+    scenario_packs: list[dict[str, Any]] | None,
+    stored_perf_preset: str | None,
+    stored_perf_passes: list[dict[str, Any]] | None,
+) -> tuple[ModelScoreSummary, list[ScenarioDefinition], dict[str, Any]]:
+    """Combine newly executed resume results with preserved prior outcomes and rescore."""
+    merged_results = list(summary.scenario_results)
+    existing_ids = {r.scenario_id for r in merged_results}
+    prior_by_id: dict[str, ScenarioResult] = {}
+    for pr in resume_prior_results:
+        sid = pr.get("scenario_id")
+        if sid and sid not in existing_ids:
+            prior_by_id[str(sid)] = ScenarioResult.from_dict(pr)
+    merged_results.extend(prior_by_id.values())
+    # The registry is only a fallback for callers that omit resume_scenarios.
+    # It ranks below the run's own definitions and gets the run's variants, or
+    # preserved outcomes would be recorded as unvarianted and move the fingerprint.
+    registry = prepare_scenarios(
+        ALL_SCENARIOS_WITH_HARDMODE, variant_seed=variant_seed, locale=locale
+    )
+    scenario_by_id = {s.id: s for s in [*registry, *(resume_scenarios or []), *resolved]}
+    missing_ids = {r.scenario_id for r in merged_results} - scenario_by_id.keys()
+    if missing_ids:
+        raise ValueError("Cannot resume unknown scenarios: " + ", ".join(sorted(missing_ids)))
+    result_by_id = {r.scenario_id: r for r in merged_results}
+    ordered_ids = list(
+        dict.fromkeys(
+            s.id for s in [*(resume_scenarios or []), *registry, *resolved] if s.id in result_by_id
+        )
+    )
+    merged_results = [result_by_id[scenario_id] for scenario_id in ordered_ids]
+    merged_scenarios = [scenario_by_id[scenario_id] for scenario_id in ordered_ids]
+    merged_summary = score_results(
+        merged_results,
+        merged_scenarios,
+        alpha=alpha,
+        weight_by_difficulty=weight_by_difficulty,
+    )
+    run_config = build_run_config(
+        settings,
+        scenarios=merged_scenarios,
+        metadata=metadata,
+        scenario_packs=scenario_packs,
+        perf_preset=stored_perf_preset,
+        perf_passes=stored_perf_passes,
+    )
+    logger.info(
+        "Resume merge: %d prior + %d new = %d total scenarios (score: %s)",
+        len(merged_results) - len(existing_ids),
+        len(existing_ids),
+        len(merged_results),
+        "Withheld" if merged_summary.final_score is None else merged_summary.final_score,
+    )
+    return merged_summary, merged_scenarios, run_config

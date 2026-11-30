@@ -22,18 +22,32 @@ import httpx
 import pytest
 from rich.console import Console
 
-from tests.conftest import open_repository
-from tests.test_mode_run_golden import (
+from tests._mode_harness import (
     SWEEP_FLAGS,
-    _args,
-    _context,
-    _gsm8k,
-    _offline_datasets,  # noqa: F401  (fixture)
-    _patch_sweep,
-    _spec_samples,
-    _throughput_samples,
     persisted,  # noqa: F401  (fixture)
 )
+from tests._mode_harness import (
+    mode_args as _args,
+)
+from tests._mode_harness import (
+    mode_context as _context,
+)
+from tests._mode_harness import (
+    offline_datasets as _offline_datasets,  # noqa: F401  (fixture)
+)
+from tests._mode_harness import (
+    patch_gsm8k as _gsm8k,
+)
+from tests._mode_harness import (
+    patch_sweep as _patch_sweep,
+)
+from tests._mode_harness import (
+    spec_samples as _spec_samples,
+)
+from tests._mode_harness import (
+    throughput_samples as _throughput_samples,
+)
+from tests.conftest import open_repository
 from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.utils.urls import redact_url, redact_urls
 
@@ -137,6 +151,33 @@ def test_redact_urls_finds_the_url_boundary(text: str, expected: str) -> None:
 def test_redaction_fails_closed_on_an_unparsable_authority(url: str) -> None:
     assert redact_url(url) == "http://***"
     assert redact_urls(f"boom at '{url}'") == "boom at 'http://***'"
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("http://host.internal:99999/v1", "http://***/v1"),
+        ("host.internal:99999/v1", "***/v1"),
+        ("user:pw@[::1/v1", "***"),
+        ("user:pw@:8080/v1", "***"),
+        ("user:pw@10.0.0.5:8080/v1?api_key=sk-leak", "***:8080/v1"),
+        ("///v1?api_key=sk-leak", "/v1"),
+    ],
+    ids=[
+        "bad-port",
+        "schemeless-bad-port",
+        "schemeless-unclosed-ipv6",
+        "no-host",
+        "credentialed",
+        "empty-network-path",
+    ],
+)
+def test_redaction_fails_closed_on_out_of_range_ports_and_schemeless_authorities(
+    url: str, expected: str
+) -> None:
+    redacted = redact_url(url)
+    assert redacted == expected
+    assert not any(secret in redacted for secret in ("pw", "host.internal", "10.0.0.5", "sk-"))
 
 
 def test_headless_error_events_never_carry_the_credentialed_url(
@@ -302,10 +343,10 @@ def _spec(monkeypatch: pytest.MonkeyPatch, out: Path, ctx: RunContext | None) ->
 
 
 def _throughput(monkeypatch: pytest.MonkeyPatch, out: Path, ctx: RunContext | None) -> None:
-    from tool_eval_bench.cli import dispatch
+    from tool_eval_bench.cli import perf, perf_mode
 
-    monkeypatch.setattr(dispatch, "_run_llama_benchy", lambda *a, **k: _throughput_samples(False))
-    dispatch._run_throughput_mode(_target(_args(out, "--perf-only"), ctx))
+    monkeypatch.setattr(perf, "run_llama_benchy", lambda *a, **k: _throughput_samples(False))
+    perf_mode._run_throughput_mode(_target(_args(out, "--perf-only"), ctx))
 
 
 def _plugin(monkeypatch: pytest.MonkeyPatch, out: Path, ctx: RunContext | None) -> None:
@@ -327,13 +368,13 @@ def _plugin_failing_endpoint(
     monkeypatch: pytest.MonkeyPatch, out: Path, ctx: RunContext | None
 ) -> None:
     from tool_eval_bench.adapters import factory
-    from tool_eval_bench.cli import plugin_runners
+    from tool_eval_bench.cli import plugin_accuracy, plugin_datasets
     from tool_eval_bench.plugins.gsm8k.dataset import GSM8KItem
 
     item = GSM8KItem(index=0, question="1 + 1?", raw_answer="#### 2", ground_truth=2.0)
-    monkeypatch.setattr(plugin_runners, "load_dataset_with_progress", lambda *a, **k: [item])
+    monkeypatch.setattr(plugin_datasets, "load_dataset_with_progress", lambda *a, **k: [item])
     monkeypatch.setattr(factory, "build_adapter", _failing_adapter)
-    plugin_runners._run_gsm8k_benchmark(
+    plugin_accuracy.run_gsm8k_benchmark(
         Console(record=True, width=200),
         "m",
         "Leak Model",
@@ -439,7 +480,7 @@ async def test_scored_run_artifacts_never_carry_the_credentialed_url(
 def test_headless_json_error_envelope_never_carries_the_credentialed_url(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from tool_eval_bench.cli import dispatch
+    from tool_eval_bench.cli import scored_runners
 
     class Service:
         async def run_benchmark(self, **kwargs: Any) -> dict[str, Any]:
@@ -452,7 +493,7 @@ def test_headless_json_error_envelope_never_carries_the_credentialed_url(
     args = _args(tmp_path, "--json", "--json-file", str(json_file), "--scenarios", "TC-01")
 
     with pytest.raises(SystemExit) as exited:
-        dispatch._run_json(Service(), "m", "vllm", SECRET_URL, None, args)  # type: ignore[arg-type]
+        scored_runners._run_json(Service(), "m", "vllm", SECRET_URL, None, args)  # type: ignore[arg-type]
 
     assert exited.value.code == 1
     envelope = json_file.read_text(encoding="utf-8")
@@ -527,3 +568,152 @@ async def test_service_probe_error_metadata_redacts_credentialed_url(
     err = run_data["metadata"]["error"]
     _assert_redacted(err)
     assert REDACTED in err
+
+
+def test_redact_run_withholds_held_out_scenarios_inside_context_pressure_levels() -> None:
+    from tool_eval_bench.cli.held_out import HELD_OUT, redact_run
+
+    run = {
+        "run_id": "sweep-1",
+        "scores": {
+            "level_results": [
+                {
+                    "ratio": 0.5,
+                    "scenario_results": [
+                        {
+                            "scenario_id": "HO-01",
+                            "status": "fail",
+                            "points": 0,
+                            "summary": "secret prompt trace",
+                            "raw_log": "secret raw log",
+                            "expected_behavior": "secret expectation",
+                            "tool_calls_made": [{"name": "secret_tool"}],
+                            "safety_violation": "HO-01 leaked secret token",
+                        },
+                        {
+                            "scenario_id": "TC-01",
+                            "status": "pass",
+                            "points": 2,
+                            "summary": "public scenario",
+                            "raw_log": "public log",
+                        },
+                    ],
+                }
+            ]
+        },
+    }
+
+    redacted = redact_run(run, frozenset({"HO-01"}))
+    ho, pub = redacted["scores"]["level_results"][0]["scenario_results"]
+    assert ho["summary"] == HELD_OUT
+    assert ho["raw_log"] == HELD_OUT
+    assert ho["expected_behavior"] == HELD_OUT
+    assert ho["tool_calls_made"] == []
+    assert ho["safety_violation"] == HELD_OUT
+    assert ho["held_out"] is True
+    assert pub["summary"] == "public scenario"
+    assert pub["raw_log"] == "public log"
+    # Original run dictionary must remain intact for SQLite storage.
+    assert run["scores"]["level_results"][0]["scenario_results"][0]["raw_log"] == "secret raw log"
+
+
+# ---------------------------------------------------------------------------
+# Metadata redaction, metrics credential scoping & URL origin guards
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_persisted_metadata_and_url_redaction(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tool_eval_bench.utils.metadata as metadata_module
+    from tool_eval_bench.cli.helpers import with_config_fingerprint
+    from tool_eval_bench.domain.models import BenchmarkConfig
+    from tool_eval_bench.utils.urls import endpoint_identity, redact_url
+
+    async def no_probe(*_a: object, **_k: object) -> dict:
+        return {}
+
+    monkeypatch.setattr(metadata_module, "_probe_models", no_probe)
+    m1 = await metadata_module.collect_run_metadata(
+        BenchmarkConfig(
+            model="m", backend="vllm", base_url="http://10.1.2.3:8080/v1", api_key="sk-secret"
+        )
+    )
+    assert "10.1.2.3" not in str(m1) and m1["config"]["base_url"] == "http://***:8080/v1"
+
+    m2 = await metadata_module.collect_run_metadata(
+        BenchmarkConfig(
+            model="m", backend="vllm", base_url="https://user:hunter2@endpoint.internal/v1"
+        )
+    )
+    assert "hunter2" not in str(m2) and "endpoint.internal" not in str(m2)
+
+    assert redact_url("https://user:pw@host.internal:8443/v1") == "https://***:8443/v1"
+    red_q = redact_url("https://user:pw@host.internal:8443/v1?token=secret#private")
+    assert red_q == "https://***:8443/v1" and "secret" not in red_q
+
+    ep1 = endpoint_identity("https://user:one@host.internal/v1?token=one")
+    assert ep1 == endpoint_identity("https://user:two@host.internal:443/v1?token=two")
+    assert ep1 != endpoint_identity("https://other.internal/v1") and "host.internal" not in ep1
+
+    orig = {"base_url": "https://user:secret@one.internal:8443/v1?token=leak", "model": "m"}
+    c1 = with_config_fingerprint(orig)
+    c2 = with_config_fingerprint(
+        {"base_url": "https://other:new@one.internal:8443/v1?token=fresh", "model": "m"}
+    )
+    c3 = with_config_fingerprint(
+        {"base_url": "https://user:secret@two.internal:8443/v1", "model": "m"}
+    )
+    assert (
+        c1["base_url"] == "https://***:8443/v1"
+        and "secret" not in str(c1)
+        and "one.internal" not in str(c1)
+    )
+    assert (
+        orig["base_url"].endswith("token=leak")
+        and c1["config_fingerprint"] == c2["config_fingerprint"] != c3["config_fingerprint"]
+    )
+
+
+def test_metrics_credential_scoping_and_url_origin_guards() -> None:
+    from tool_eval_bench.utils.urls import is_same_origin, metrics_request_target, validate_http_url
+
+    prom = {"Accept": "text/plain; version=0.0.4, */*;q=0.1"}
+    assert metrics_request_target("http://host:8000/v1", None, "sk-secret") == (
+        "http://host:8000/metrics",
+        {**prom, "Authorization": "Bearer sk-secret"},
+    )
+    assert metrics_request_target(
+        "http://host:8000/v1", "http://host:8000/proxy/metrics", "sk-secret"
+    )[1] == {**prom, "Authorization": "Bearer sk-secret"}
+    assert metrics_request_target(
+        "http://host:8000/v1", "http://someone-else.example/metrics", "sk-secret"
+    ) == ("http://someone-else.example/metrics", prom)
+    assert (
+        metrics_request_target("http://host:8000/v1", "http://host:9090/metrics", "sk-secret")[1]
+        == prom
+    )
+    assert metrics_request_target("https://host/v1", "http://host/metrics", "sk-secret")[1] == prom
+    assert metrics_request_target("http://host:8000/v1", "http://other/metrics", None)[1] == prom
+
+    for bad in ("file:///etc/passwd", "gopher://host/", "/relative/metrics", "notaurl"):
+        with pytest.raises(ValueError, match="--metrics-url"):
+            metrics_request_target("http://host:8000/v1", bad, None)
+
+    for a, b in (
+        ("http://host/x", "http://host:80/y"),
+        ("https://host/x", "https://HOST:443/y"),
+        ("http://host:8000/v1", "http://host:8000/metrics"),
+    ):
+        assert is_same_origin(a, b)
+    for a, b in (
+        ("http://host/x", "https://host/x"),
+        ("http://a/x", "http://b/x"),
+        ("http://host:1/x", "http://host:2/x"),
+        ("notaurl", "http://host/x"),
+    ):
+        assert not is_same_origin(a, b)
+
+    assert validate_http_url("https://host:8443/v1") == "https://host:8443/v1"
+    with pytest.raises(ValueError) as excinfo:
+        validate_http_url("ftp://secret.internal/x", what="--metrics-url")
+    assert "secret.internal" not in str(excinfo.value)

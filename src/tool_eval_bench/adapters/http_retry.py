@@ -21,12 +21,20 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar
 
 import httpx
 
-from tool_eval_bench.domain.adapters import RETRYABLE_STATUS_CODES
+from tool_eval_bench.domain.adapters import RETRYABLE_STATUS_CODES, ChatCompletionResult
 from tool_eval_bench.utils.headers import USER_AGENT, attach_session_id, merge_headers
+from tool_eval_bench.utils.sse import (
+    MAX_PRE_EVENT_CHARS,
+    PreEventLines,
+    SseDataBuffer,
+    _sse_payload,
+    parse_sse_error_field,
+    sse_payload,
+)
 from tool_eval_bench.utils.urls import redact_url as _redact_url
 from tool_eval_bench.utils.urls import redact_urls as _redact_urls
 
@@ -181,91 +189,33 @@ def stream_error_is_infrastructure(status: int, *, context_overflow: bool = Fals
     return status >= 500 or status in RETRYABLE_STATUS_CODES or context_overflow
 
 
-# A stream with no SSE event is parsed as one JSON document, so the adapters
-# keep the lines that arrive before the first event. A server that streams
-# non-SSE text without end would grow that buffer without bound; past this
-# many characters the body is too large to be a plain completion.
-MAX_PRE_EVENT_CHARS = 1 << 20
+class _StreamAccumulator(Protocol):
+    """Protocol for format-specific SSE chunk accumulators."""
+
+    def consume(self, chunk: dict[str, Any], started: float) -> ChatCompletionResult | None: ...
+
+    def finalize(self, elapsed_ms: float, *, saw_done: bool) -> ChatCompletionResult: ...
 
 
-class PreEventLines:
-    """The lines a stream sent before its first SSE event, up to ``limit`` characters.
-
-    Once the limit is passed the buffer stops collecting and drops what it
-    holds, so ``json()`` returns None and the caller reports the stream as
-    malformed unless an SSE event arrives later.
-    """
-
-    def __init__(self, limit: int = MAX_PRE_EVENT_CHARS) -> None:
-        self._lines: list[str] = []
-        self._chars = 0
-        self._limit = limit
-        self.overflowed = False
-
-    def add(self, line: str) -> None:
-        if self.overflowed:
-            return
-        self._chars += len(line) + 1
-        if self._chars > self._limit:
-            self.overflowed = True
-            self._lines.clear()
-            return
-        self._lines.append(line)
-
-    def json(self) -> Any:
-        """The collected lines as one JSON document, or None if they do not parse."""
-        if self.overflowed:
-            return None
-        try:
-            return json.loads("\n".join(self._lines))
-        except json.JSONDecodeError:
-            return None
-
-
-class SseDataBuffer:
-    """Assemble JSON objects from single-line or multi-line SSE ``data:`` fields."""
-
-    def __init__(self, limit: int = MAX_PRE_EVENT_CHARS) -> None:
-        self._lines: list[str] = []
-        self._chars = 0
-        self._limit = limit
-
-    def reset(self) -> None:
-        self._lines.clear()
-        self._chars = 0
-
-    def push_data(self, payload: str) -> Any:
-        """Feed one ``data:`` line's payload; return parsed JSON when complete, else None."""
-        if not self._lines:
-            try:
-                return json.loads(payload)
-            except json.JSONDecodeError:
-                if payload.lstrip().startswith("{") and len(payload) <= self._limit:
-                    self._lines.append(payload)
-                    self._chars = len(payload)
-                return None
-
-        combined = "\n".join([*self._lines, payload])
-        try:
-            parsed = json.loads(combined)
-        except json.JSONDecodeError as exc:
-            tail = "".join(self._lines).rstrip()[-1:]
-            if exc.pos < len(combined) or tail not in "[,:" or not payload[:1].isspace():
-                try:
-                    solo = json.loads(payload)
-                except json.JSONDecodeError:
-                    solo = None
-                if isinstance(solo, dict):
-                    self.reset()
-                    return solo
-            self._chars += len(payload) + 1
-            if self._chars > self._limit:
-                self.reset()
-            else:
-                self._lines.append(payload)
-            return None
-        self.reset()
-        return parsed
+__all__ = [
+    "DEFAULT_MAX_RATE_LIMIT_RETRIES",
+    "DEFAULT_MAX_RETRIES",
+    "MAX_PRE_EVENT_CHARS",
+    "PreEventLines",
+    "RateLimitCoordinator",
+    "RateLimitObserver",
+    "RateLimitStatus",
+    "RetryingHTTPAdapter",
+    "SseDataBuffer",
+    "_backoff_delay",
+    "_daily_quota_exhaustion",
+    "_rate_limit_delay",
+    "_retry_after_seconds",
+    "_sse_payload",
+    "parse_sse_error_field",
+    "sse_payload",
+    "stream_error_is_infrastructure",
+]
 
 
 def _backoff_delay(attempt: int, response: httpx.Response | None = None) -> float:
@@ -638,3 +588,305 @@ class RetryingHTTPAdapter:
                     *attempt_label,
                 )
                 await asyncio.sleep(delay)
+
+    @staticmethod
+    def _malformed_result(elapsed_ms: float) -> ChatCompletionResult:
+        """Return a standardized malformed-response placeholder result."""
+        return ChatCompletionResult(
+            content="[malformed response]",
+            tool_calls=[],
+            raw_response={},
+            elapsed_ms=elapsed_ms,
+            malformed=True,
+        )
+
+    @staticmethod
+    def _graceful_error(
+        exc: httpx.HTTPStatusError,
+        url: str,
+        elapsed_ms: float,
+        body: str,
+        *,
+        label: str = "Server",
+        log_level: int = logging.WARNING,
+        is_infrastructure: bool = False,
+        target_logger: logging.Logger | None = None,
+    ) -> ChatCompletionResult | None:
+        """Return a soft result for a 4xx, or None when the status must propagate."""
+        status = exc.response.status_code
+        if status >= 500 or status in RETRYABLE_STATUS_CODES:
+            return None
+        snippet = body[:200].strip()
+        (target_logger or logger).log(
+            log_level,
+            "%s returned %d for %s: %s",
+            label,
+            status,
+            _redact_url(url),
+            snippet,
+        )
+        return ChatCompletionResult(
+            content=f"[server error {status}] {snippet}",
+            tool_calls=[],
+            raw_response={},
+            elapsed_ms=elapsed_ms,
+            transport_error_status=status,
+            transport_error_is_infrastructure=is_infrastructure,
+        )
+
+    async def _try_non_sse_json_fallback(
+        self,
+        response: httpx.Response,
+        url: str,
+        started: float,
+        parse_body: Callable[[Any, float], ChatCompletionResult | None],
+        active_logger: logging.Logger,
+    ) -> ChatCompletionResult | None:
+        """Parse a plain JSON HTTP-200 body when a streaming endpoint ignores ``stream=true``."""
+        response_headers = getattr(response, "headers", None)
+        content_type = str(
+            response_headers.get("content-type", "text/event-stream")
+            if response_headers is not None
+            else "text/event-stream"
+        )
+        if "text/event-stream" in content_type.lower():
+            return None
+        body = await response.aread()
+        try:
+            data = json.loads(body)
+        except (json.JSONDecodeError, TypeError):
+            # Some servers omit the content-type header while still sending SSE.
+            return None
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        parsed = parse_body(data, elapsed_ms)
+        if parsed is not None:
+            return parsed
+        active_logger.warning(
+            "Malformed non-SSE JSON from %s: unexpected %s",
+            _redact_url(url),
+            type(data).__name__,
+        )
+        return self._malformed_result(elapsed_ms)
+
+    async def _execute_chat(
+        self,
+        *,
+        url: str,
+        payload: dict[str, Any],
+        headers: Mapping[str, str],
+        timeout_seconds: float,
+        conversation_id: str | None,
+        request_fn: Callable[
+            [httpx.AsyncClient, str, dict[str, Any], dict[str, str], httpx.Timeout],
+            Awaitable[ChatCompletionResult],
+        ],
+    ) -> ChatCompletionResult:
+        """Merge headers, acquire rate-limit pacing, and dispatch with shared retries."""
+        merged_headers = self._request_headers(headers, conversation_id)
+        req_timeout = httpx.Timeout(timeout_seconds)
+
+        async def attempt() -> ChatCompletionResult:
+            await self._rate_limits.acquire()
+            client = self._get_client()
+            return await request_fn(client, url, payload, merged_headers, req_timeout)
+
+        return await self._with_retries(attempt, url=url)
+
+    async def _execute_json_request(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        *,
+        parse_body: Callable[[Any, float], ChatCompletionResult | None],
+        timeout: httpx.Timeout | None = None,
+        retry_on_error: Callable[[int, str], bool] | None = None,
+        error_label: str = "Server",
+        error_log_level: Callable[[int], int] | None = None,
+        is_infrastructure_error: Callable[[str], bool] | None = None,
+        target_logger: logging.Logger | None = None,
+    ) -> ChatCompletionResult:
+        """Execute a non-streaming JSON POST with optional parameter-fallback retry."""
+        max_attempts = 2 if retry_on_error is not None else 1
+        active_logger = target_logger or logger
+        for attempt_idx in range(max_attempts):
+            started = time.perf_counter()
+            response = await client.post(url, json=payload, headers=headers, timeout=timeout)
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                body_text = exc.response.text
+                if (
+                    attempt_idx == 0
+                    and retry_on_error is not None
+                    and retry_on_error(exc.response.status_code, body_text)
+                ):
+                    await self._rate_limits.acquire()
+                    continue
+                graceful = self._graceful_error(
+                    exc,
+                    url,
+                    elapsed_ms,
+                    body_text,
+                    label=error_label,
+                    log_level=(
+                        error_log_level(exc.response.status_code)
+                        if error_log_level is not None
+                        else logging.WARNING
+                    ),
+                    is_infrastructure=(
+                        is_infrastructure_error(body_text)
+                        if is_infrastructure_error is not None
+                        else False
+                    ),
+                    target_logger=active_logger,
+                )
+                if graceful is None:
+                    raise
+                return graceful
+            try:
+                data = response.json()
+                parsed = parse_body(data, elapsed_ms)
+                if parsed is None:
+                    raise ValueError(f"unexpected JSON body type: {type(data).__name__}")
+            except Exception as exc:
+                active_logger.warning(
+                    "Malformed JSON in response from %s: %s", _redact_url(url), exc
+                )
+                return self._malformed_result(elapsed_ms)
+            return parsed
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    async def _execute_sse_stream(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        *,
+        make_accumulator: Callable[[], _StreamAccumulator],
+        parse_fallback_body: Callable[[Any, float], ChatCompletionResult | None],
+        timeout: httpx.Timeout | None = None,
+        retry_on_error: Callable[[int, str], bool] | None = None,
+        error_label: str = "Server",
+        stream_error_label: str | None = None,
+        error_log_level: Callable[[int], int] | None = None,
+        is_infrastructure_error: Callable[[str], bool] | None = None,
+        handle_error_line: bool = False,
+        target_logger: logging.Logger | None = None,
+    ) -> ChatCompletionResult:
+        """Execute an SSE POST stream, handling 4xx fallback, non-SSE JSON, and chunk assembly."""
+        max_attempts = 2 if retry_on_error is not None else 1
+        active_logger = target_logger or logger
+        label = stream_error_label or error_label
+        for attempt_idx in range(max_attempts):
+            started = time.perf_counter()
+            accumulator = make_accumulator()
+            saw_event = False
+            saw_done = False
+            unparsed_lines = PreEventLines()
+            retry_needed = False
+
+            async with client.stream(
+                "POST", url, json=payload, headers=headers, timeout=timeout
+            ) as response:
+                try:
+                    response.raise_for_status()
+                except httpx.HTTPStatusError as exc:
+                    elapsed_ms = (time.perf_counter() - started) * 1000
+                    if (
+                        exc.response.status_code >= 500
+                        or exc.response.status_code in RETRYABLE_STATUS_CODES
+                    ):
+                        await exc.response.aread()
+                        raise
+                    body_bytes = await exc.response.aread()
+                    full_body_text = body_bytes.decode("utf-8", errors="replace")
+                    if (
+                        attempt_idx == 0
+                        and retry_on_error is not None
+                        and retry_on_error(exc.response.status_code, full_body_text)
+                    ):
+                        retry_needed = True
+                    else:
+                        graceful = self._graceful_error(
+                            exc,
+                            url,
+                            elapsed_ms,
+                            full_body_text,
+                            label=label,
+                            log_level=(
+                                error_log_level(exc.response.status_code)
+                                if error_log_level is not None
+                                else logging.WARNING
+                            ),
+                            is_infrastructure=(
+                                is_infrastructure_error(full_body_text)
+                                if is_infrastructure_error is not None
+                                else False
+                            ),
+                            target_logger=active_logger,
+                        )
+                        if graceful is None:
+                            raise
+                        return graceful
+
+                if not retry_needed:
+                    non_sse = await self._try_non_sse_json_fallback(
+                        response, url, started, parse_fallback_body, active_logger
+                    )
+                    if non_sse is not None:
+                        return non_sse
+
+                    sse_buffer = SseDataBuffer()
+                    async for raw_line in response.aiter_lines():
+                        line = raw_line.rstrip("\r")
+                        if not saw_event:
+                            unparsed_lines.add(line)
+                        if handle_error_line and line.startswith("error:"):
+                            sse_buffer.reset()
+                            chunk: dict[str, Any] = {"error": parse_sse_error_field(line[6:])}
+                            saw_event = True
+                            early = accumulator.consume(chunk, started)
+                            if early is not None:
+                                return early
+                            continue
+
+                        payload_str = sse_payload(line)
+                        if payload_str is None:
+                            if line == "" or line.startswith(("event:", "id:", "retry:")):
+                                sse_buffer.reset()
+                            continue
+                        if not payload_str.strip():
+                            sse_buffer.reset()
+                            continue
+                        if payload_str.strip() == "[DONE]":
+                            sse_buffer.reset()
+                            saw_event = True
+                            saw_done = True
+                            break
+
+                        parsed_chunk = sse_buffer.push_data(payload_str)
+                        if not isinstance(parsed_chunk, dict):
+                            continue
+                        saw_event = True
+                        early = accumulator.consume(parsed_chunk, started)
+                        if early is not None:
+                            return early
+
+            if retry_needed:
+                await self._rate_limits.acquire()
+                continue
+            break
+
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        if not saw_event:
+            data = unparsed_lines.json()
+            parsed = parse_fallback_body(data, elapsed_ms) if data is not None else None
+            if parsed is not None:
+                return parsed
+            active_logger.warning("Malformed stream from %s: no SSE data event", _redact_url(url))
+            return self._malformed_result(elapsed_ms)
+        return accumulator.finalize(elapsed_ms, saw_done=saw_done)

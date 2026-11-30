@@ -3,20 +3,23 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import sys
 from typing import Any
 
 from rich.console import Console
-from rich.panel import Panel
 from rich.table import Table
 
-from tool_eval_bench.cli.headless import HeadlessConsole, report_run_failed
-from tool_eval_bench.cli.plugin_accuracy import print_truncated
+from tool_eval_bench.cli.headless import HeadlessConsole
+from tool_eval_bench.cli.helpers import (
+    detect_effective_context_size,
+    scaled_timeout_for_tokens,
+)
 from tool_eval_bench.cli.plugin_lifecycle import (
     ProgressCallback,
     finalize_plugin_run,
     items_per_minute,
+    print_plugin_banner,
+    print_plugin_outcome,
     run_plugin_session,
 )
 from tool_eval_bench.cli.plugin_progress import (
@@ -66,51 +69,18 @@ def resolve_needle_context_size(
     run_context: RunContext | None = None,
 ) -> int | None:
     """Return the effective context window, or ``None`` when it cannot be found."""
-    from tool_eval_bench.adapters.measurement import HTTPMeasurementClient
-    from tool_eval_bench.runner.context_pressure import (
-        detect_context_size,
-        detect_kv_capacity,
-        reported_context_window,
-    )
-
-    if args.context_size:
-        return int(args.context_size)
-
-    context_size = asyncio.run(
-        detect_context_size(
-            base_url,
-            model,
-            api_key,
-            client_factory=HTTPMeasurementClient,
-            reported_context=reported_context_window(run_context),
-        )
-    )
-    if context_size is None:
-        report_run_failed(
-            console,
+    return detect_effective_context_size(
+        console,
+        base_url,
+        model,
+        api_key,
+        args,
+        run_context=run_context,
+        missing_error=(
             "\n[bold red]Error:[/] Could not auto-detect the context window. "
-            "Use --context-size to specify it.",
-        )
-        return None
-
-    # Same cap the pressure sweep applies: a server may have allocated far less
-    # KV cache than the model architecture allows, and a haystack it cannot hold
-    # measures the deployment rather than the model.
-    kv_info = asyncio.run(
-        detect_kv_capacity(
-            base_url,
-            api_key,
-            metrics_url=getattr(args, "metrics_url", None),
-            client_factory=HTTPMeasurementClient,
-        )
+            "Use --context-size to specify it."
+        ),
     )
-    if kv_info is not None and not kv_info.is_hybrid and kv_info.capacity < context_size:
-        console.print(
-            f"  [dim]⚠ KV cache capacity ({kv_info.capacity:,} tokens) < "
-            f"max_model_len ({context_size:,}) — capping[/]"
-        )
-        context_size = kv_info.capacity
-    return context_size
 
 
 def print_needle_grid(console: Console, result: Any) -> None:
@@ -168,25 +138,23 @@ def run_needle_benchmark(
     cases = build_cases(lengths, depths, seed=seed)
 
     parallel = args.parallel
-    parallel_label = f" · parallel {parallel}" if parallel > 1 else ""
-
-    console.print()
-    console.print(
-        Panel(
-            f"[bold]{display_name}[/]\n"
-            f"[dim]{len(lengths)} haystack sizes × {len(depths)} depths = "
+    print_plugin_banner(
+        console,
+        title="🪡 Needle in a Haystack — Retrieval",
+        border_style="bright_yellow",
+        display_name=display_name,
+        subtitle=(
+            f"{len(lengths)} haystack sizes × {len(depths)} depths = "
             f"{len(cases)} needles · up to ~{lengths[-1]:,} tokens (estimated)"
-            f"{parallel_label}[/]",
-            title="[bold]🪡 Needle in a Haystack — Retrieval[/]",
-            border_style="bright_yellow",
-        )
+        ),
+        parallel=parallel,
     )
 
     plugin = NeedlePlugin()
     adapter = build_adapter(base_url, max_concurrency=parallel, **adapter_options(args))
     # A 100K-token prompt takes far longer to prefill than a scenario turn, so
     # the per-request timeout scales with the largest haystack in the grid.
-    effective_timeout = max(args.timeout, 120.0 + lengths[-1] / 50_000 * 60.0)
+    effective_timeout = scaled_timeout_for_tokens(args.timeout, lengths[-1])
 
     def _record_item(display: PluginProgressDisplay, item_info: dict[str, Any]) -> None:
         display.tally.record({**item_info, "correct": item_info.get("found")})
@@ -271,12 +239,11 @@ def run_needle_benchmark(
         )
     console.print(f"  [dim]{ESTIMATE_NOTE}[/]")
     errs = details.get("errors", 0)
-    if errs > 0:
-        console.print(f"  [bold yellow]⚠ {errs} errors[/] (counted as misses)")
-    print_truncated(console, details)
-    console.print(f"  [bold]Rating:[/] {result.rating}")
-    console.print(
-        f"  [dim]Duration: {result.duration_seconds:.1f}s · Tokens: {result.total_tokens:,}[/]"
+    print_plugin_outcome(
+        console,
+        result,
+        error_line=f"{errs} errors (counted as misses)" if errs > 0 else None,
+        truncated=details.get("truncated", 0),
     )
 
     finalize_plugin_run(

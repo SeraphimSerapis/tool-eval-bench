@@ -453,3 +453,37 @@ async def test_run_benchmark_unguarded_post_claim_errors_mark_interrupted(
             )
         stored_prep = repo.get("post-claim-prep-fail", include_traces=False)
         assert stored_prep is not None and stored_prep["status"] == "interrupted"
+
+
+@pytest.mark.asyncio
+async def test_run_benchmark_resolves_hardmode_scenario_ids(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from tool_eval_bench.application import service as service_module
+    from tool_eval_bench.evals.scenarios import ALL_SCENARIOS_WITH_HARDMODE
+    from tool_eval_bench.runner.orchestrator import score_results
+
+    tc70 = next(s for s in ALL_SCENARIOS_WITH_HARDMODE if s.id == "TC-70")
+    run_mock = AsyncMock(
+        return_value=score_results(
+            [
+                ScenarioResult(
+                    scenario_id="TC-70", status=ScenarioStatus.PASS, points=2, summary="ok"
+                )
+            ],
+            [tc70],
+        )
+    )
+    monkeypatch.setattr(service_module, "run_all_scenarios", run_mock)
+    service = BenchmarkService(repo=None, reporter=None)
+    monkeypatch.setattr(service, "_adapter_for", lambda *_a, **_k: _TrackingAdapter())
+
+    run_data = await service.run_benchmark(
+        model="test-model",
+        backend="vllm",
+        base_url="http://localhost:8000",
+        scenario_ids=["TC-70"],
+        probe_engine=False,
+    )
+    assert run_mock.call_args.kwargs["scenarios"] == [tc70]
+    assert run_data["config"]["scenario_ids"] == ["TC-70"]

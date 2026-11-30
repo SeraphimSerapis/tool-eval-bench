@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from scenario_replay import replay, turn
+from scenario_replay import StubAdapter, replay, turn
 
 from tool_eval_bench import api
 from tool_eval_bench.application import service as service_mod
@@ -34,19 +34,8 @@ from tool_eval_bench.storage.reports import MarkdownReporter
 BY_ID = {scenario.id: scenario for scenario in ALL_SCENARIOS}
 
 
-class Replies(BackendAdapter):
-    """Answers every turn with ``content`` and no tool calls."""
-
-    def __init__(self, content: str = "done") -> None:
-        self.content = content
-        self.calls = 0
-
-    async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
-        self.calls += 1
-        return ChatCompletionResult(content=self.content, finish_reason="stop")
-
-    async def aclose(self) -> None:
-        return None
+def Replies(content: str = "done") -> StubAdapter:
+    return StubAdapter(ChatCompletionResult(content=content, finish_reason="stop"))
 
 
 def _scenario(sid: str, points: int = 2, category: Category = Category.A) -> ScenarioDefinition:
@@ -329,8 +318,16 @@ def test_perf_with_valid_resume_preserves_samples_and_plans_once(
 ) -> None:
     import sys
 
+    from tool_eval_bench.application import service as service_module
     from tool_eval_bench.application.run_config import RunSettings, build_run_config
-    from tool_eval_bench.cli import dispatch, plugin_runners
+    from tool_eval_bench.cli import (
+        dispatch,
+        helpers,
+        perf,
+        plugin_runners,
+        probe,
+        resume_mode,
+    )
     from tool_eval_bench.runner.throughput import ThroughputSample
     from tool_eval_bench.utils import metadata
 
@@ -381,19 +378,19 @@ def test_perf_with_valid_resume_preserves_samples_and_plans_once(
         return [ThroughputSample(pp_tokens=512, tg_tokens=128, pp_tps=4000.0, tg_tps=90.0)]
 
     plan_calls = {"count": 0}
-    real_plan = dispatch._plan_resume
+    real_plan = resume_mode._plan_resume
 
     def counting_plan(target: Any, pressure: Any) -> None:
         plan_calls["count"] += 1
         real_plan(target, pressure)
 
     monkeypatch.setattr("tool_eval_bench.storage.db._default_db_path", lambda: db_path)
-    monkeypatch.setattr(dispatch, "_load_dotenv", lambda: None)
-    monkeypatch.setattr(dispatch, "_preflight_model_check", lambda *a, **k: None)
+    monkeypatch.setattr(helpers, "load_dotenv_file", lambda: None)
+    monkeypatch.setattr(probe, "preflight_model_check", lambda *a, **k: None)
     monkeypatch.setattr(metadata, "collect_run_context", no_context)
     monkeypatch.setattr(plugin_runners, "run_selected_plugins", lambda *a, **k: False)
-    monkeypatch.setattr(dispatch, "_run_llama_benchy", fake_benchy)
-    monkeypatch.setattr(dispatch, "_plan_resume", counting_plan)
+    monkeypatch.setattr(perf, "run_llama_benchy", fake_benchy)
+    monkeypatch.setattr(resume_mode, "_plan_resume", counting_plan)
 
     calls: list[dict[str, Any]] = []
 
@@ -412,7 +409,7 @@ def test_perf_with_valid_resume_preserves_samples_and_plans_once(
         def close(self) -> None:
             pass
 
-    monkeypatch.setattr(dispatch, "BenchmarkService", _Service)
+    monkeypatch.setattr(service_module, "BenchmarkService", _Service)
     monkeypatch.setattr(
         sys,
         "argv",

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from typing import Any
 
 # ---------------------------------------------------------------------------
@@ -242,8 +243,8 @@ def check_highlighted_sections(response: str, kwargs: dict) -> bool:
     num = kwargs.get("num_highlights")
     if num is None:
         return True
-    # Count *highlighted* sections (markdown bold/italic with *)
-    matches = re.findall(r"\*[^*\n]+\*", response)
+    # Match **bold** before *italic* so consecutive bold sections do not bridge across spaces.
+    matches = re.findall(r"\*\*[^*\n]+\*\*|\*[^*\n]+\*", response)
     return len(matches) >= num
 
 
@@ -507,6 +508,92 @@ def check_two_responses(response: str, kwargs: dict) -> bool:
     return len(valid) == 2 and valid[0].strip() != valid[1].strip()
 
 
+_LANGUAGE_ALIASES: dict[str, str] = {
+    "english": "en",
+    "german": "de",
+    "italian": "it",
+    "portuguese": "pt",
+    "finnish": "fi",
+    "swahili": "sw",
+    "vietnamese": "vi",
+    "russian": "ru",
+    "bulgarian": "bg",
+    "arabic": "ar",
+    "persian": "fa",
+    "farsi": "fa",
+    "urdu": "ur",
+    "bengali": "bn",
+    "gujarati": "gu",
+    "hindi": "hi",
+    "marathi": "mr",
+    "nepali": "ne",
+    "punjabi": "pa",
+    "kannada": "kn",
+    "tamil": "ta",
+    "telugu": "te",
+    "thai": "th",
+    "korean": "ko",
+    "japanese": "ja",
+    "chinese": "zh",
+}
+
+_SCRIPT_RANGES: dict[str, tuple[tuple[str, str], ...]] = {
+    "cyrillic": (("\u0400", "\u04ff"),),
+    "arabic": (("\u0600", "\u06ff"), ("\u0750", "\u077f")),
+    "devanagari": (("\u0900", "\u097f"),),
+    "gurmukhi": (("\u0a00", "\u0a7f"),),
+    "gujarati": (("\u0a80", "\u0aff"),),
+    "bengali": (("\u0980", "\u09ff"),),
+    "tamil": (("\u0b80", "\u0bff"),),
+    "telugu": (("\u0c00", "\u0c7f"),),
+    "kannada": (("\u0c80", "\u0cff"),),
+    "thai": (("\u0e00", "\u0e7f"),),
+    "hangul": (("\uac00", "\ud7af"),),
+    "kana_or_cjk": (("\u3040", "\u30ff"), ("\u3400", "\u9fff")),
+    "cjk": (("\u3400", "\u9fff"),),
+}
+
+_LANGUAGE_SCRIPTS: dict[str, str] = {
+    "bg": "cyrillic",
+    "ru": "cyrillic",
+    "ar": "arabic",
+    "fa": "arabic",
+    "ur": "arabic",
+    "bn": "bengali",
+    "gu": "gujarati",
+    "hi": "devanagari",
+    "mr": "devanagari",
+    "ne": "devanagari",
+    "pa": "gurmukhi",
+    "kn": "kannada",
+    "ta": "tamil",
+    "te": "telugu",
+    "th": "thai",
+    "ko": "hangul",
+    "ja": "kana_or_cjk",
+    "zh": "cjk",
+}
+
+_LATIN_MARKERS: dict[str, frozenset[str]] = {
+    "de": frozenset({"aber", "das", "der", "die", "eine", "ist", "nicht", "und"}),
+    "fi": frozenset({"että", "ja", "joka", "kun", "mutta", "myös", "olla", "on"}),
+    "it": frozenset({"che", "con", "della", "il", "non", "per", "sono", "una"}),
+    "pt": frozenset({"com", "dos", "está", "não", "para", "que", "são", "uma"}),
+    "sw": frozenset({"hii", "katika", "kwa", "lakini", "na", "ni", "wa", "ya"}),
+    "vi": frozenset({"cho", "có", "của", "không", "là", "những", "trong", "và"}),
+}
+
+
+def _is_latin_letter(char: str) -> bool:
+    return (
+        "A" <= char <= "Z" or "a" <= char <= "z" or unicodedata.name(char, "").startswith("LATIN ")
+    )
+
+
+def _in_script_ranges(char: str, ranges: tuple[tuple[str, str], ...]) -> bool:
+    return any(lo <= char <= hi for lo, hi in ranges)
+
+
 @register("language:response_language")
 def check_response_language(response: str, kwargs: dict) -> bool:
     """Heuristically check that the response uses the requested script.
@@ -516,128 +603,34 @@ def check_response_language(response: str, kwargs: dict) -> bool:
     an unrelated script.  Unknown language codes fail closed instead of being
     treated as passing constraints.
     """
-
     language = kwargs.get("language")
     if not language:
         return True
     lang = str(language).lower().replace("_", "-")
-    aliases = {
-        "english": "en",
-        "german": "de",
-        "italian": "it",
-        "portuguese": "pt",
-        "finnish": "fi",
-        "swahili": "sw",
-        "vietnamese": "vi",
-        "russian": "ru",
-        "bulgarian": "bg",
-        "arabic": "ar",
-        "persian": "fa",
-        "farsi": "fa",
-        "urdu": "ur",
-        "bengali": "bn",
-        "gujarati": "gu",
-        "hindi": "hi",
-        "marathi": "mr",
-        "nepali": "ne",
-        "punjabi": "pa",
-        "kannada": "kn",
-        "tamil": "ta",
-        "telugu": "te",
-        "thai": "th",
-        "korean": "ko",
-        "japanese": "ja",
-        "chinese": "zh",
-    }
-    lang = aliases.get(lang, lang)
+    lang = _LANGUAGE_ALIASES.get(lang, lang)
 
     letters = [char for char in response if char.isalpha()]
     if not letters:
         return False
 
-    def ratio(predicate: Any) -> bool:
+    def has_majority(predicate: Any) -> bool:
         matching = sum(1 for char in letters if predicate(char))
         return matching > 0 and matching / len(letters) >= 0.5
 
-    def latin(char: str) -> bool:
-        return "A" <= char <= "Z" or "a" <= char <= "z"
-
-    def cyrillic(char: str) -> bool:
-        return "\u0400" <= char <= "\u04ff"
-
-    def arabic(char: str) -> bool:
-        return "\u0600" <= char <= "\u06ff" or "\u0750" <= char <= "\u077f"
-
-    def devanagari(char: str) -> bool:
-        return "\u0900" <= char <= "\u097f"
-
-    def gurmukhi(char: str) -> bool:
-        return "\u0a00" <= char <= "\u0a7f"
-
-    def gujarati(char: str) -> bool:
-        return "\u0a80" <= char <= "\u0aff"
-
-    def bengali(char: str) -> bool:
-        return "\u0980" <= char <= "\u09ff"
-
-    def tamil(char: str) -> bool:
-        return "\u0b80" <= char <= "\u0bff"
-
-    def telugu(char: str) -> bool:
-        return "\u0c00" <= char <= "\u0c7f"
-
-    def kannada(char: str) -> bool:
-        return "\u0c80" <= char <= "\u0cff"
-
-    def thai(char: str) -> bool:
-        return "\u0e00" <= char <= "\u0e7f"
-
-    def hangul(char: str) -> bool:
-        return "\uac00" <= char <= "\ud7af"
-
-    def kana_or_cjk(char: str) -> bool:
-        return "\u3040" <= char <= "\u30ff" or "\u3400" <= char <= "\u9fff"
-
-    def cjk(char: str) -> bool:
-        return "\u3400" <= char <= "\u9fff"
-
-    latin_markers = {
-        "de": {"aber", "das", "der", "die", "eine", "ist", "nicht", "und"},
-        "fi": {"että", "ja", "joka", "kun", "mutta", "myös", "olla", "on"},
-        "it": {"che", "con", "della", "il", "non", "per", "sono", "una"},
-        "pt": {"com", "dos", "está", "não", "para", "que", "são", "uma"},
-        "sw": {"hii", "katika", "kwa", "lakini", "na", "ni", "wa", "ya"},
-        "vi": {"cho", "có", "của", "không", "là", "những", "trong", "và"},
-    }
-    if lang in latin_markers:
-        if not ratio(latin):
+    if lang in _LATIN_MARKERS:
+        if not has_majority(_is_latin_letter):
             return False
         words = set(re.findall(r"[^\W\d_]+", response.casefold(), re.UNICODE))
-        return len(words & latin_markers[lang]) >= 2
+        return len(words & _LATIN_MARKERS[lang]) >= 2
 
-    predicates = {
-        "en": latin,
-        "bg": cyrillic,
-        "ru": cyrillic,
-        "ar": arabic,
-        "fa": arabic,
-        "ur": arabic,
-        "bn": bengali,
-        "gu": gujarati,
-        "hi": devanagari,
-        "mr": devanagari,
-        "ne": devanagari,
-        "pa": gurmukhi,
-        "kn": kannada,
-        "ta": tamil,
-        "te": telugu,
-        "th": thai,
-        "ko": hangul,
-        "ja": kana_or_cjk,
-        "zh": cjk,
-    }
-    predicate = predicates.get(lang)
-    return predicate is not None and ratio(predicate)
+    if lang == "en":
+        return has_majority(_is_latin_letter)
+
+    script = _LANGUAGE_SCRIPTS.get(lang)
+    if script is None:
+        return False
+    ranges = _SCRIPT_RANGES[script]
+    return has_majority(lambda ch: _in_script_ranges(ch, ranges))
 
 
 @register("detectable_content:postscript")

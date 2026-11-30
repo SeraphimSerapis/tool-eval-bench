@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -13,10 +13,10 @@ from typing import Any
 import httpx
 import pytest
 from rich.console import Console
+from scenario_replay import ScriptedAdapter as _ScriptedAdapter
 
 from tool_eval_bench.cli.probe import check_chat_template_fidelity
-from tool_eval_bench.domain.adapters import BackendAdapter, ChatCompletionResult, ProviderToolCall
-from tool_eval_bench.domain.models import ChatMessage
+from tool_eval_bench.domain.adapters import ChatCompletionResult, ProviderToolCall
 from tool_eval_bench.domain.wire_hygiene import (
     BUILTIN_TEMPLATE_LEAK_TOKENS,
     UnparsedToolCallMatch,
@@ -29,53 +29,6 @@ from tool_eval_bench.runner.template_probe import (
     probe_chat_template_fidelity,
 )
 from tool_eval_bench.utils.tokenizers import TokenizerResolution, extract_special_tokens
-
-
-class _ScriptedAdapter(BackendAdapter):
-    """Deterministic adapter for chat-template probe tests."""
-
-    def __init__(self, responses: Sequence[ChatCompletionResult | Exception]) -> None:
-        self._responses = list(responses)
-        self.requests: list[dict[str, Any]] = []
-        self.closed = False
-
-    async def chat_completion(
-        self,
-        *,
-        model: str,
-        messages: list[ChatMessage],
-        tools: list[dict[str, Any]] | None = None,
-        tool_choice: str | dict[str, Any] | None = "auto",
-        temperature: float = 0.0,
-        max_tokens: int = 4096,
-        timeout_seconds: float = 120.0,
-        api_key: str | None = None,
-        base_url: str = "",
-        extra_params: dict[str, Any] | None = None,
-        stream: bool = False,
-        response_format: dict[str, Any] | None = None,
-        parallel_tool_calls: bool | None = True,
-        conversation_id: str | None = None,
-    ) -> ChatCompletionResult:
-        self.requests.append(
-            {
-                "model": model,
-                "messages": messages,
-                "tools": tools,
-                "tool_choice": tool_choice,
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-                "extra_params": extra_params,
-                "stream": stream,
-            }
-        )
-        item = self._responses.pop(0)
-        if isinstance(item, Exception):
-            raise item
-        return item
-
-    async def aclose(self) -> None:
-        self.closed = True
 
 
 def _ok_responses() -> list[ChatCompletionResult]:
@@ -757,12 +710,12 @@ def _run_cli_argv(
     capsys: pytest.CaptureFixture[str],
     argv: list[str],
 ) -> tuple[int, str, str]:
-    from tool_eval_bench.cli import dispatch
+    from tool_eval_bench.cli import dispatch, helpers
 
     for key in list(os.environ):
         if key.startswith("TOOL_EVAL_"):
             monkeypatch.delenv(key, raising=False)
-    monkeypatch.setattr(dispatch, "_load_dotenv", lambda: None)
+    monkeypatch.setattr(helpers, "load_dotenv_file", lambda: None)
     monkeypatch.setattr(sys, "argv", ["tool-eval-bench", *argv])
     try:
         dispatch.main()

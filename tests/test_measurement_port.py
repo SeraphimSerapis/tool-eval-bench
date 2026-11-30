@@ -228,3 +228,248 @@ async def test_http_measurement_client_lifecycle_lazy_reentrant_and_aclose() -> 
     await client.aclose()
     assert client._owned_client is None  # noqa: SLF001
     assert standalone_pool.is_closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method",
+    ["tokenize", "models", "health", "metrics", "completion", "stream_completion"],
+)
+async def test_measurement_client_redacts_urls_on_status_errors(method: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="down", request=request)
+
+    async with HTTPMeasurementClient(
+        base_url="https://user:hunter2@secret.internal:8443/v1?api_key=sk-secret",
+        timeout=1.0,
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        with pytest.raises(httpx.HTTPStatusError) as exc_info:
+            if method == "tokenize":
+                resp = await client.tokenize(model="m", text="hi")
+                resp.raise_for_status()
+            elif method == "models":
+                resp = await client.models()
+                resp.raise_for_status()
+            elif method == "health":
+                resp = await client.health()
+                resp.raise_for_status()
+            elif method == "metrics":
+                resp = await client.metrics()
+                resp.raise_for_status()
+            elif method == "completion":
+                resp = await client.completion({"model": "m"})
+                resp.raise_for_status()
+            else:
+                async with client.stream_completion({"model": "m"}) as resp:
+                    resp.raise_for_status()
+
+    message = str(exc_info.value)
+    assert "hunter2" not in message
+    assert "secret.internal" not in message
+    assert "sk-secret" not in message
+    assert "https://***:8443/" in message
+
+
+# ---------------------------------------------------------------------------
+# Prometheus Accept header negotiation & Strata /metrics counter parsing
+# ---------------------------------------------------------------------------
+
+
+def _strata_prometheus(*, drafted: int, accepted: int) -> str:
+    lab = 'model_name="Qwen3-8B"'
+    return (
+        f"vllm:num_requests_running{{{lab}}} 2\n"
+        f"vllm:num_requests_waiting{{{lab}}} 1\n"
+        f"vllm:kv_cache_usage_perc{{{lab}}} 0.25\n"
+        f"vllm:generation_tokens_total{{{lab}}} 300\n"
+        f"vllm:spec_decode_num_draft_tokens_total{{{lab}}} {drafted}\n"
+        f"vllm:spec_decode_num_accepted_tokens_total{{{lab}}} {accepted}\n"
+        f'strata:live_state{{{lab},state="generating"}} 1\n'
+    )
+
+
+def _strata_server(*, drafted: int = 120, accepted: int = 90):
+    seen: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        accept = req.headers.get("accept", "")
+        if (
+            "format=prometheus" in str(req.url.query)
+            or "openmetrics" in accept
+            or "text/plain" in accept
+        ):
+            return httpx.Response(200, text=_strata_prometheus(drafted=drafted, accepted=accepted))
+        return httpx.Response(200, json={"live": {"state": "generating", "running": 2}})
+
+    return handler, seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api_key", "metrics_url", "authorization"),
+    [
+        (None, None, None),
+        ("sk-test", None, "Bearer sk-test"),
+        ("sk-test", "http://sidecar.test:9090/metrics", None),
+    ],
+)
+async def test_measurement_scrape_sends_prometheus_accept_and_scoped_auth(
+    api_key: str | None, metrics_url: str | None, authorization: str | None
+) -> None:
+    handler, seen = _strata_server()
+    async with HTTPMeasurementClient(
+        base_url="http://strata.test:8080/v1",
+        timeout=1.0,
+        transport=httpx.MockTransport(handler),
+        api_key=api_key,
+    ) as client:
+        await client.metrics(metrics_url=metrics_url)
+    assert seen[0].headers["accept"] == "text/plain; version=0.0.4, */*;q=0.1"
+    assert seen[0].headers.get("authorization") == authorization
+
+
+@pytest.mark.asyncio
+async def test_strata_prometheus_spec_counters_live_snapshot_and_detection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from tests.test_spec_live_session import install_spec_live_harness
+    from tool_eval_bench.cli import spec_live_display as display
+    from tool_eval_bench.runner.spec_detection import detect_spec_decoding, scrape_spec_metrics
+    from tool_eval_bench.runner.spec_live import _parse_snapshot, compute_delta, scrape_snapshot
+    from tool_eval_bench.utils import metadata
+    from tool_eval_bench.utils.urls import metrics_request_target
+
+    accept = "text/plain; version=0.0.4, */*;q=0.1"
+    handler, seen = _strata_server(drafted=120, accepted=90)
+    async with HTTPMeasurementClient(
+        base_url="http://strata.test:8080/v1", timeout=1.0, transport=httpx.MockTransport(handler)
+    ) as cl:
+        counters = await scrape_spec_metrics(cl, "http://strata.test:8080/v1")
+        info = await detect_spec_decoding(cl, "http://strata.test:8080/v1")
+    assert counters is not None and (counters.draft_tokens, counters.accepted_tokens) == (120, 90)
+    assert (
+        counters.acceptance_rate == pytest.approx(0.75)
+        and not counters.has_num_drafts
+        and counters.acceptance_length is None
+    )
+    assert info.active and info.has_prometheus and info.method == "mtp"
+
+    h_zero, _ = _strata_server(drafted=0, accepted=0)
+    async with HTTPMeasurementClient(
+        base_url="http://strata.test:8080/v1", timeout=1.0, transport=httpx.MockTransport(h_zero)
+    ) as cl0:
+        assert not (await detect_spec_decoding(cl0, "http://strata.test:8080/v1")).active
+        h_hint = await detect_spec_decoding(cl0, "http://strata.test:8080/v1", backend_hint="mtp")
+        assert h_hint.active and h_hint.method == "mtp"
+
+    url, hdrs = metrics_request_target("http://strata.test:8080/v1", None, None)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as hcl:
+        snap = await scrape_snapshot(hcl, url, hdrs)
+    assert seen[-1].headers["accept"] == accept and snap is not None
+    assert (
+        snap.running_reqs,
+        snap.waiting_reqs,
+        snap.generation_tokens_total,
+        snap.draft_tokens,
+        snap.accepted_tokens,
+    ) == (2, 1, 300, 120, 90)
+    assert snap.kv_cache_usage == pytest.approx(0.25)
+
+    prev = _parse_snapshot(_strata_prometheus(drafted=100, accepted=70))
+    curr = _parse_snapshot(_strata_prometheus(drafted=120, accepted=85))
+    delta = compute_delta(prev, curr)
+    assert (curr.spec_backend, curr.spec_method, delta.spec_method) == ("strata", "mtp", "mtp")
+    assert delta.acceptance_rate == pytest.approx(0.75) and delta.counter_metrics_available
+
+    lbl = _parse_snapshot(
+        'vllm:spec_decode_num_draft_tokens_total{model_name="acme/strata:7b"} 120\n'
+        'vllm:spec_decode_num_accepted_tokens_total{model_name="acme/strata:7b"} 90\n'
+        'proxy:requests_info{model_name="x",note="\\nstrata:live_state"} 1\n'
+    )
+    assert lbl.spec_backend == "vllm" and lbl.spec_method == "unknown"
+
+    for metrics_url, exp_hdr in (
+        (None, {"Accept": accept, "Authorization": "Bearer sk-test"}),
+        ("http://sidecar.test:9090/metrics", {"Accept": accept}),
+    ):
+        handlers, _ = install_spec_live_harness(monkeypatch)
+        polled: list[Any] = []
+
+        async def scrape(
+            _c: Any,
+            _u: str,
+            headers: Any,
+            _polled: list[Any] = polled,
+            _handlers: dict[Any, Any] = handlers,
+        ) -> None:
+            _polled.append(dict(headers))
+            next(iter(_handlers.values()))()
+
+        with monkeypatch.context() as mp:
+            mp.setattr(display, "scrape_snapshot", scrape)
+            await asyncio.wait_for(
+                display.run_spec_live(
+                    "http://api.test:8000/v1",
+                    api_key="sk-test",
+                    metrics_url=metrics_url,
+                    poll_interval=0.01,
+                ),
+                timeout=2.0,
+            )
+        assert polled[0] == exp_hdr
+
+    real_cl = httpx.AsyncClient
+    h_p, seen_p = _strata_server()
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            metadata.httpx,
+            "AsyncClient",
+            lambda **kw: real_cl(transport=httpx.MockTransport(h_p), **kw),
+        )
+        assert await metadata.probe_backend_hint("http://strata.test:8080/v1") == (
+            "strata",
+            "Strata",
+        )
+        assert [r.url.path for r in seen_p] == ["/metrics"] and seen_p[0].headers[
+            "accept"
+        ] == accept
+
+    for model in ("acme/strata:7b", "acme/tensorfold:7b"):
+        lab = f'engine="0",model_name="{model}"'
+        txt = f"vllm:spec_decode_num_draft_tokens_total{{{lab}}} 0\nvllm:spec_decode_num_accepted_tokens_total{{{lab}}} 0\n"
+        async with HTTPMeasurementClient(
+            base_url="http://vllm.test:8000/v1",
+            timeout=1.0,
+            transport=httpx.MockTransport(lambda _r, _t=txt: httpx.Response(200, text=_t)),
+        ) as cl_ns:
+            ns_info = await detect_spec_decoding(cl_ns, "http://vllm.test:8000/v1")
+            assert (
+                ns_info.active
+                and ns_info.method == "unknown"
+                and ns_info.detail
+                == "Detected via Prometheus /metrics (spec_decode counters present)"
+            )
+
+    bad = _parse_snapshot(
+        "vllm:spec_decode_num_draft_tokens_total 1e400\n"
+        "vllm:spec_decode_num_accepted_tokens_total 12\n"
+        "vllm:spec_decode_num_drafts_total 1e400\n"
+        'vllm:spec_decode_per_position_acceptance_rate{position="bad"} 0.8\n'
+        'vllm:spec_decode_per_position_acceptance_rate{position="-1"} 0.7\n'
+        'vllm:spec_decode_per_position_acceptance_rate{position="0"} 0.9\n'
+        'vllm:spec_decode_num_accepted_tokens_per_pos_total{position="nope"} 5\n'
+        'vllm:spec_decode_num_draft_tokens_per_pos_total{position="nope"} 5\n'
+        "vllm:gpu_cache_usage_perc 1e400\n"
+    )
+    assert (
+        bad.accepted_tokens,
+        bad.draft_tokens,
+        bad.gpu_cache_usage,
+        bad.per_position_rates,
+        bad.per_position_counters,
+        bad.per_position_drafted_counters,
+    ) == (12.0, 0.0, None, {0: 0.9}, {}, {})

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import sys
+from io import StringIO
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from rich.console import Console
@@ -13,12 +17,13 @@ from rich.console import Console
 from tests.conftest import utf8_subprocess_env
 from tool_eval_bench.cli.bench import _make_parser
 from tool_eval_bench.cli.parser import KNOWN_COMMANDS, parse_cli_args, translate_argv
-from tool_eval_bench.cli.plugin_runners import _finalize_plugin_run, run_selected_plugins
+from tool_eval_bench.cli.plugin_lifecycle import finalize_plugin_run as _finalize_plugin_run
+from tool_eval_bench.cli.plugin_runners import run_selected_plugins
 from tool_eval_bench.schema import COMMANDS_SCHEMA, get_schema
 
 
 @pytest.mark.parametrize(
-    ("subcommand", "legacy"),
+    "subcmd,legacy",
     [
         (["run", "--short", "--model", "m"], ["--short", "--model", "m"]),
         (["probe", "--base-url", "http://host"], ["--probe", "--base-url", "http://host"]),
@@ -30,151 +35,106 @@ from tool_eval_bench.schema import COMMANDS_SCHEMA, get_schema
         (["serve", "--serve-port", "9090"], ["--serve", "--serve-port", "9090"]),
     ],
 )
-def test_simple_subcommands_translate_to_legacy(subcommand: list[str], legacy: list[str]) -> None:
-    assert translate_argv(subcommand) == legacy
+def test_simple_subcommands_and_translation(subcmd, legacy):
+    assert translate_argv(subcmd) == legacy
 
 
-def test_legacy_arguments_are_unchanged() -> None:
-    argv = ["--short", "--model", "m"]
-    assert translate_argv(argv) == argv
+def test_parser_translation_plugins_compare_export_schema_and_flags(capsys):
+    assert translate_argv(["--short", "--model", "m"]) == ["--short", "--model", "m"]
+    assert translate_argv(["compare-report", "a.md", "b.md", "-o", "out.html"]) == [
+        "compare-report",
+        "a.md",
+        "b.md",
+        "-o",
+        "out.html",
+    ]
+    assert translate_argv(["resume", "--json", "--", "run-9"]) == ["--resume=run-9", "--json"]
 
-
-@pytest.mark.parametrize(
-    ("argv", "flag", "shots", "limit"),
-    [
+    for argv, flag, shots, limit in (
         (["plugin", "gsm8k", "--shots", "3", "--limit", "20"], "gsm8k_only", 3, 20),
         (["plugin", "mmlu", "--shots", "2", "--limit", "10"], "mmlu_only", 2, 10),
         (["plugin", "ifeval", "--limit", "5"], "ifeval_only", None, 5),
-    ],
-)
-def test_plugin_subcommands_populate_legacy_namespace(
-    argv: list[str], flag: str, shots: int | None, limit: int
-) -> None:
-    _, args = parse_cli_args(_make_parser, argv)
-    assert getattr(args, flag) is True
-    prefix = flag.removesuffix("_only")
-    if shots is not None:
-        assert getattr(args, f"{prefix}_shots") == shots
-    assert getattr(args, f"{prefix}_limit") == limit
+    ):
+        a = parse_cli_args(_make_parser, argv)[1]
+        assert (
+            getattr(a, flag) is True and getattr(a, f"{flag.removesuffix('_only')}_limit") == limit
+        )
+        if shots is not None:
+            assert getattr(a, f"{flag.removesuffix('_only')}_shots") == shots
 
-
-def test_plugin_translation_preserves_shared_legacy_options() -> None:
-    _, args = parse_cli_args(
+    pa = parse_cli_args(
         _make_parser,
         ["plugin", "gsm8k", "--limit", "5", "--model", "m", "--json", "--parallel", "2"],
+    )[1]
+    assert (pa.gsm8k_only, pa.gsm8k_limit, pa.model, pa.json, pa.parallel) == (
+        True,
+        5,
+        "m",
+        True,
+        2,
     )
-    assert args.gsm8k_only is True
-    assert args.gsm8k_limit == 5
-    assert args.model == "m"
-    assert args.json is True
-    assert args.parallel == 2
 
-
-def test_perf_tokenizer_flag_parses() -> None:
-    """--tokenizer should flow through the flat parser compatibility path."""
-    _, args = parse_cli_args(
-        _make_parser,
-        ["bench", "--perf-only", "--tokenizer", "/models/tokenizer.json"],
-    )
-    assert args.perf_only is True
-    assert args.tokenizer == "/models/tokenizer.json"
-
-
-@pytest.mark.parametrize(
-    ("argv", "destination"),
-    [
+    tok = parse_cli_args(
+        _make_parser, ["bench", "--perf-only", "--tokenizer", "/models/tokenizer.json"]
+    )[1]
+    assert (tok.perf_only, tok.tokenizer) == (True, "/models/tokenizer.json")
+    for argv, dest in (
         (["bench", "--perf"], "perf"),
         (["bench", "--perf-only"], "perf_only"),
         (["spec-live"], "spec_live"),
-    ],
-)
-def test_preserved_benchmark_flags_parse(argv: list[str], destination: str) -> None:
-    _, args = parse_cli_args(_make_parser, argv)
-    assert getattr(args, destination) is True
+    ):
+        assert getattr(parse_cli_args(_make_parser, argv)[1], dest) is True
 
-
-def test_compare_run_subcommand() -> None:
-    _, args = parse_cli_args(_make_parser, ["compare", "run-a", "run-b"])
-    assert args.compare == ["run-a", "run-b"]
-
-
-def test_compare_report_subcommand() -> None:
-    _, args = parse_cli_args(
+    assert parse_cli_args(_make_parser, ["compare", "run-a", "run-b"])[1].compare == [
+        "run-a",
+        "run-b",
+    ]
+    ca = parse_cli_args(
         _make_parser,
         ["compare", "--report", "a.md", "b.md", "--output", "out.html", "--kind", "summary"],
+    )[1]
+    assert (ca.command, ca.report_a, ca.report_b, ca.output, ca.kind) == (
+        "compare-report",
+        "a.md",
+        "b.md",
+        "out.html",
+        "summary",
     )
-    assert args.command == "compare-report"
-    assert args.report_a == "a.md"
-    assert args.report_b == "b.md"
-    assert args.output == "out.html"
-    assert args.kind == "summary"
+    ea = parse_cli_args(_make_parser, ["export", "--format", "csv", "--output", "runs.csv"])[1]
+    assert (ea.export, ea.export_output) == ("csv", "runs.csv")
 
+    for noop in ("--llm-judge", "--experimental-async", "--perf-legacy", "--perf-legacy-only"):
+        with pytest.raises(SystemExit):
+            parse_cli_args(_make_parser, [noop])
 
-def test_compare_report_alias_is_unchanged() -> None:
-    argv = ["compare-report", "a.md", "b.md", "-o", "out.html"]
-    assert translate_argv(argv) == argv
-
-
-def test_export_subcommand() -> None:
-    _, args = parse_cli_args(_make_parser, ["export", "--format", "csv", "--output", "runs.csv"])
-    assert args.export == "csv"
-    assert args.export_output == "runs.csv"
-
-
-def test_removed_noop_flags_are_rejected() -> None:
-    with pytest.raises(SystemExit):
-        parse_cli_args(_make_parser, ["--llm-judge"])
-    with pytest.raises(SystemExit):
-        parse_cli_args(_make_parser, ["--experimental-async"])
-    with pytest.raises(SystemExit):
-        parse_cli_args(_make_parser, ["--perf-legacy"])
-    with pytest.raises(SystemExit):
-        parse_cli_args(_make_parser, ["--perf-legacy-only"])
-
-
-@pytest.mark.parametrize(
-    ("argv", "bench", "only"),
-    [
+    for argv, b_f, o_f in (
         (["--decision-bench"], True, False),
         (["--decision-bench-only"], False, True),
         (["bench", "--decision-bench"], True, False),
-    ],
-)
-def test_decision_bench_flags_parse(argv: list[str], bench: bool, only: bool) -> None:
-    _, args = parse_cli_args(_make_parser, argv)
-    assert args.decision_bench is bench
-    assert args.decision_bench_only is only
-    assert not hasattr(args, "decision")
-    assert not hasattr(args, "decision_only")
+    ):
+        da = parse_cli_args(_make_parser, argv)[1]
+        assert (
+            (da.decision_bench, da.decision_bench_only) == (b_f, o_f)
+            and not hasattr(da, "decision")
+            and not hasattr(da, "decision_only")
+        )
 
-
-@pytest.mark.parametrize(
-    ("flag", "error"),
-    [
-        # argparse prefix matching would accept ``--decision`` if it named one
-        # option; it must stay ambiguous rather than alias ``--decision-bench``.
+    for fl, msg in (
         ("--decision", "ambiguous option: --decision could match"),
         ("--decision-only", "unrecognized arguments: --decision-only"),
-    ],
-)
-def test_pre_rename_decision_flags_are_rejected(
-    capsys: pytest.CaptureFixture[str], flag: str, error: str
-) -> None:
-    with pytest.raises(SystemExit) as exc_info:
-        parse_cli_args(_make_parser, [flag])
-    assert exc_info.value.code == 2
-    assert error in capsys.readouterr().err
+    ):
+        with pytest.raises(SystemExit) as ex:
+            parse_cli_args(_make_parser, [fl])
+        assert ex.value.code == 2 and msg in capsys.readouterr().err
 
+    sch = get_schema()
+    assert (
+        sch["schema_version"] == "13"
+        and sch["commands"] is COMMANDS_SCHEMA
+        and set(COMMANDS_SCHEMA) == KNOWN_COMMANDS
+    )
 
-def test_schema_v13_describes_every_command() -> None:
-    schema = get_schema()
-    assert schema["schema_version"] == "13"
-    assert schema["commands"] is COMMANDS_SCHEMA
-    assert set(COMMANDS_SCHEMA) == KNOWN_COMMANDS
-
-
-def test_probe_check_template_and_tokenizer_flags_parse() -> None:
-    _, args = parse_cli_args(
+    pr = parse_cli_args(
         _make_parser,
         [
             "probe",
@@ -185,66 +145,73 @@ def test_probe_check_template_and_tokenizer_flags_parse() -> None:
             "--base-url",
             "http://host:8000",
         ],
+    )[1]
+    assert (pr.probe, pr.check_tools, pr.check_template, pr.tokenizer, pr.base_url) == (
+        True,
+        True,
+        True,
+        "/models/tokenizer.json",
+        "http://host:8000",
     )
-    assert args.probe is True
-    assert args.check_tools is True
-    assert args.check_template is True
-    assert args.tokenizer == "/models/tokenizer.json"
-    assert args.base_url == "http://host:8000"
+
+    assert (
+        parse_cli_args(_make_parser, ["run", "--label", "tonyd2wild tool hardening 646c55f"])[
+            1
+        ].label
+        == "tonyd2wild tool hardening 646c55f"
+    )
+    assert parse_cli_args(_make_parser, ["run"])[1].label is None
+    assert (
+        parse_cli_args(_make_parser, ["plugin", "gsm8k", "--label", "my tag"])[1].label == "my tag"
+    )
 
 
-def test_plugin_lifecycle_runs_selected_plugins_in_stable_order() -> None:
-    _, args = parse_cli_args(_make_parser, ["--gsm8k", "--ifeval"])
-    calls: list[str] = []
+def test_plugin_lifecycle_help_subprocess_finalization_and_serve_port(
+    monkeypatch, capsys, tmp_path
+):
+    from tool_eval_bench.cli import dispatch, helpers
+    from tool_eval_bench.cli.legacy_parser import _make_parser as make_flat_parser
+    from tool_eval_bench.cli.legacy_parser import make_parser
+    from tool_eval_bench.cli.parser import _command_help
+    from tool_eval_bench.domain.models import RunContext
+    from tool_eval_bench.domain.scenarios import Category
 
-    def runner(name: str):
-        def run(*_args, **_kwargs) -> None:
-            calls.append(name)
-
-        return run
-
-    stopped = run_selected_plugins(
+    calls = []
+    args1 = parse_cli_args(_make_parser, ["--gsm8k", "--ifeval"])[1]
+    stopped1 = run_selected_plugins(
         Console(),
         "model",
         "display",
         "http://server",
         None,
-        args,
-        runners={name: runner(name) for name in ("gsm8k", "mmlu", "ifeval")},
+        args1,
+        runners={
+            n: (lambda _n=n: lambda *_a, **_kw: calls.append(_n))()
+            for n in ("gsm8k", "mmlu", "ifeval")
+        },
         extra_params=None,
         output_dir=None,
         run_context=None,
     )
-    assert calls == ["gsm8k", "ifeval"]
-    assert stopped is False
+    assert (calls, stopped1) == (["gsm8k", "ifeval"], False)
 
-
-def test_plugin_only_lifecycle_stops_before_tool_scenarios() -> None:
-    _, args = parse_cli_args(_make_parser, ["plugin", "mmlu", "--limit", "1"])
-    calls: list[str] = []
-
-    def runner(*_args, **_kwargs) -> None:
-        calls.append("mmlu")
-
-    stopped = run_selected_plugins(
+    calls.clear()
+    args2 = parse_cli_args(_make_parser, ["plugin", "mmlu", "--limit", "1"])[1]
+    stopped2 = run_selected_plugins(
         Console(),
         "model",
         "display",
         "http://server",
         None,
-        args,
-        runners={"gsm8k": runner, "mmlu": runner, "ifeval": runner},
+        args2,
+        runners={n: (lambda *_a, **_kw: calls.append("mmlu")) for n in ("gsm8k", "mmlu", "ifeval")},
         extra_params=None,
         output_dir=None,
         run_context=None,
     )
-    assert calls == ["mmlu"]
-    assert stopped is True
+    assert (calls, stopped2) == (["mmlu"], True)
 
-
-@pytest.mark.parametrize(
-    ("command", "included", "excluded"),
-    [
+    for cmd, inc, exc in (
         ("run", "--short", "--perf-only"),
         ("probe", "--base-url", "--short"),
         ("bench", "--perf-only", "--dry-run"),
@@ -256,48 +223,34 @@ def test_plugin_only_lifecycle_stops_before_tool_scenarios() -> None:
         ("export", "--format", "--base-url"),
         ("resume", "run_id", "--perf-only"),
         ("serve", "--serve-port", "--short"),
-    ],
-)
-def test_subprocess_help_is_command_specific(command: str, included: str, excluded: str) -> None:
-    from tool_eval_bench.cli.parser import _command_help
+    ):
+        ht = _command_help(cmd).format_help()
+        assert inc in ht and exc not in ht and len(ht.splitlines()) < 264
 
-    help_text = _command_help(command).format_help()
-    assert included in help_text
-    assert excluded not in help_text
-    # Focused help must stay well short of the flat parser's (270+ lines);
-    # ``bench`` carries every connection and sampling flag and sits nearest.
-    # The shared run-control group's --system-prompt/--system-prompt-file pair
-    # added six lines to the usage and options blocks (196 -> 202), the decision
-    # benchmark pair added four more (202 -> 206), and its longer
-    # --decision-bench/--decision-bench-only names wrap onto two more (206 -> 208).
-    # Listing --fail-on-safety, --scenario-pack/--pack-only, and --tokenizer,
-    # which bench already accepted, brought it to 227, and --include-held-out,
-    # which sits with the pack flags, to 231. --perf-preset brought it to 232,
-    # and --context-fill-tokens to 236. The nine --toolscale* flags brought it to
-    # 262, still far short of the flat parser's 382.
-    assert len(help_text.splitlines()) < 264
+    for cmd, flags in (
+        ("run", ["--fail-on-safety", "--scenario-pack", "--pack-only"]),
+        ("probe", ["--check-tools", "--check-template", "--tokenizer"]),
+        ("bench", ["--fail-on-safety", "--scenario-pack", "--pack-only", "--tokenizer"]),
+        ("resume", ["--fail-on-safety", "--scenario-pack", "--pack-only"]),
+    ):
+        t = _command_help(cmd).format_help()
+        assert all(f in t for f in flags)
+    assert "--fail-on-safety" not in _command_help("plugin").format_help()
+    assert f"Letters A–P map to the {len(list(Category))} benchmark categories" in " ".join(
+        make_flat_parser().format_help().split()
+    )
 
-
-def test_module_execution_version_path() -> None:
-    completed = subprocess.run(  # noqa: S603 - trusted interpreter and static arguments
+    v = subprocess.run(
         [sys.executable, "-m", "tool_eval_bench.cli.bench", "--version"],
         check=False,
         capture_output=True,
         text=True,
         encoding="utf-8",
         env=utf8_subprocess_env(),
-    )
-    assert completed.returncode == 0
-    assert completed.stdout.startswith("tool-eval-bench ")
+    )  # noqa: S603
+    assert v.returncode == 0 and v.stdout.startswith("tool-eval-bench ")
 
-
-def test_subprocess_run_and_legacy_dry_run_are_equivalent(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    from tool_eval_bench.cli import dispatch
-
-    # Subprocess entry-point smoke test for the subcommand form.
-    command = subprocess.run(  # noqa: S603 - fixed local module invocation
+    sub_dry = subprocess.run(
         [
             sys.executable,
             "-m",
@@ -312,22 +265,24 @@ def test_subprocess_run_and_legacy_dry_run_are_equivalent(
         text=True,
         encoding="utf-8",
         env=utf8_subprocess_env(),
+    )  # noqa: S603
+    payload = json.loads(sub_dry.stdout)
+    assert payload["total_scenarios"] == 15
+    with monkeypatch.context() as mp:
+        mp.setattr(helpers, "load_dotenv_file", lambda: None)
+        mp.setattr(sys, "argv", ["tool-eval-bench", "--dry-run", "--short", "--json"])
+        with pytest.raises(SystemExit) as ex:
+            dispatch.main()
+        assert ex.value.code == 0 and json.loads(capsys.readouterr().out) == payload
+
+    persisted = []
+    monkeypatch.setattr("tool_eval_bench.application.run_queries.persist_run", persisted.append)
+    monkeypatch.setattr(
+        "tool_eval_bench.application.mode_runs.with_config_fingerprint",
+        lambda c, *_: {**c, "config_fingerprint": "fingerprint"},
     )
-    command_payload = json.loads(command.stdout)
-    assert command_payload["total_scenarios"] == 15
-
-    # Verify legacy dry-run produces the exact same JSON payload in-process.
-    monkeypatch.setattr(dispatch, "_load_dotenv", lambda: None)
-    monkeypatch.setattr(sys, "argv", ["tool-eval-bench", "--dry-run", "--short", "--json"])
-    with pytest.raises(SystemExit) as exc:
-        dispatch.main()
-    assert exc.value.code == 0
-    assert json.loads(capsys.readouterr().out) == command_payload
-
-
-@pytest.mark.parametrize(
-    ("mode", "title", "metrics"),
-    [
+    res_ns = SimpleNamespace(score=75.0, rating="Good", details={"total": 4, "correct": 3})
+    for mode, title, metrics in (
         ("gsm8k", "GSM8K", ["- **Accuracy**: **75.0%**"]),
         ("mmlu", "MMLU", ["- **Accuracy**: **75.0%**"]),
         (
@@ -335,95 +290,40 @@ def test_subprocess_run_and_legacy_dry_run_are_equivalent(
             "IFEval",
             ["- **Prompt Accuracy**: **75.0%**", "- **Instruction Accuracy**: **80.0%**"],
         ),
-    ],
-)
-def test_shared_plugin_finalization_writes_and_persists(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-    mode: str,
-    title: str,
-    metrics: list[str],
-) -> None:
+    ):
+        persisted.clear()
+        con = Console(record=True, width=400)
+        rid = _finalize_plugin_run(
+            con,
+            mode=mode,
+            title=title,
+            display_name="Display Model",
+            result=res_ns,
+            config={"model": "model", "mode": mode},
+            report_metrics=metrics,
+            report_lines=["plugin-specific report"],
+            output_dir=str(tmp_path),
+            label=None,
+            run_context=None,
+        )
+        reps = list(tmp_path.rglob(f"{rid}.md"))
+        assert len(reps) == 1 and f"Report saved to {reps[0]}" in con.export_text()
+        txt = reps[0].read_text(encoding="utf-8")
+        assert (
+            f"# {title} Benchmark — Display Model" in txt
+            and all(m in txt for m in metrics)
+            and "plugin-specific report" in txt
+        )
+        assert (
+            persisted[0]["run_type"],
+            persisted[0]["run_id"],
+            persisted[0]["config"]["config_fingerprint"],
+            persisted[0]["scores"]["accuracy"],
+        ) == (mode, rid, "fingerprint", 75.0)
 
-    persisted: list[dict] = []
-    monkeypatch.setattr("tool_eval_bench.application.run_queries.persist_run", persisted.append)
-    monkeypatch.setattr(
-        "tool_eval_bench.application.mode_runs.with_config_fingerprint",
-        lambda config, *_: {**config, "config_fingerprint": "fingerprint"},
-    )
-    result = SimpleNamespace(
-        score=75.0,
-        rating="Good",
-        details={"total": 4, "correct": 3},
-    )
-
-    console = Console(record=True, width=400)
-    run_id = _finalize_plugin_run(
-        console,
-        mode=mode,
-        title=title,
-        display_name="Display Model",
-        result=result,
-        config={"model": "model", "mode": mode},
-        report_metrics=metrics,
-        report_lines=["plugin-specific report"],
-        output_dir=str(tmp_path),
-        label=None,
-        run_context=None,
-    )
-
-    reports = list(tmp_path.rglob(f"{run_id}.md"))
-    assert len(reports) == 1
-    assert f"Report saved to {reports[0]}" in console.export_text()
-    text = reports[0].read_text(encoding="utf-8")
-    assert f"# {title} Benchmark — Display Model" in text
-    assert all(metric in text for metric in metrics)
-    assert "plugin-specific report" in text
-    assert persisted[0]["run_type"] == mode
-    assert persisted[0]["run_id"] == run_id
-    assert persisted[0]["config"]["config_fingerprint"] == "fingerprint"
-    assert persisted[0]["scores"]["accuracy"] == 75.0
-
-
-# ---------------------------------------------------------------------------
-# --label flag
-# ---------------------------------------------------------------------------
-
-
-def test_label_flag_parses_on_run_subcommand() -> None:
-    _, args = parse_cli_args(_make_parser, ["run", "--label", "tonyd2wild tool hardening 646c55f"])
-    assert args.label == "tonyd2wild tool hardening 646c55f"
-
-
-def test_label_defaults_to_none() -> None:
-    _, args = parse_cli_args(_make_parser, ["run"])
-    assert args.label is None
-
-
-def test_plugin_subcommand_preserves_label() -> None:
-    _, args = parse_cli_args(_make_parser, ["plugin", "gsm8k", "--label", "my tag"])
-    assert args.label == "my tag"
-
-
-def test_finalize_plugin_run_renders_label_and_slugifies_filename(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
-) -> None:
-    from tool_eval_bench.domain.models import RunContext
-
-    LABEL = "aiden-sparkrun aiden-3.75-sparkrun toolargs no proxy 229a985"
-    SLUG = "aiden-sparkrun-aiden-3.75-sparkrun-toolargs-no-proxy-229a985"
-
-    persisted: list[dict] = []
-    monkeypatch.setattr("tool_eval_bench.application.run_queries.persist_run", persisted.append)
-    monkeypatch.setattr(
-        "tool_eval_bench.application.mode_runs.with_config_fingerprint",
-        lambda config, *_: {**config, "config_fingerprint": "fingerprint"},
-    )
-    result = SimpleNamespace(
-        score=75.0,
-        rating="Good",
-        details={"total": 4, "correct": 3},
-    )
+    persisted.clear()
+    label = "aiden-sparkrun aiden-3.75-sparkrun toolargs no proxy 229a985"
+    slug = "aiden-sparkrun-aiden-3.75-sparkrun-toolargs-no-proxy-229a985"
     ctx = RunContext(
         tool_version="2.5.0",
         git_sha="abc123",
@@ -433,40 +333,45 @@ def test_finalize_plugin_run_renders_label_and_slugifies_filename(
         model="model",
         backend="vllm",
         base_url="http://***:8000",
-        label=LABEL,
+        label=label,
     )
-
-    run_id = _finalize_plugin_run(
+    rid_l = _finalize_plugin_run(
         Console(record=True),
         mode="gsm8k",
         title="GSM8K",
         display_name="Display Model",
-        result=result,
+        result=res_ns,
         config={"model": "model", "mode": "gsm8k"},
         report_metrics=["- **Accuracy**: **75.0%**"],
         report_lines=["plugin-specific report"],
         output_dir=str(tmp_path),
-        label=LABEL,
+        label=label,
         run_context=ctx,
     )
+    reps_l = list(tmp_path.rglob(f"{rid_l}--{slug}.md"))
+    assert (
+        len(reps_l) == 1
+        and f"- **Label**: <code>{label}</code>" in reps_l[0].read_text(encoding="utf-8")
+        and persisted[0]["metadata"]["label"] == label
+    )
 
-    reports = list(tmp_path.rglob(f"{run_id}--{SLUG}.md"))
-    assert len(reports) == 1
-    text = reports[0].read_text(encoding="utf-8")
-    assert f"- **Label**: <code>{LABEL}</code>" in text
-    assert persisted[0]["metadata"]["label"] == LABEL
+    for bad_p in ("-1", "70000", "http"):
+        with pytest.raises(SystemExit):
+            make_parser().parse_args(["--serve", "--serve-port", bad_p])
+    assert make_parser().parse_args(["--serve", "--serve-port", "65535"]).serve_port == 65535
+    assert (
+        make_parser().parse_args(["--serve"]).serve_port is None
+        and make_parser().parse_args(["--serve", "--serve-port", "0"]).serve_port == 0
+    )
 
 
-@pytest.mark.parametrize(
-    ("argv", "expected"),
-    [
+def test_subcommand_positionals_dash_ids_per_plugin_and_compare_validation(capsys):
+    for argv, exp in (
         (["resume", "--json", "run-9"], {"resume": "run-9", "json": True}),
         (["resume", "run-9", "--json"], {"resume": "run-9", "json": True}),
-        # The run ID may equal an option value; the positional is still found.
         (["resume", "--label", "r-1", "r-1"], {"resume": "r-1", "label": "r-1"}),
         (["resume", "--label", "lab", "r-2"], {"resume": "r-2", "label": "lab"}),
         (["resume", "--header", "A=1", "run-9"], {"resume": "run-9", "header": ["A=1"]}),
-        # "--" marks the positional and is not forwarded to the flat parser.
         (["resume", "--", "run-9"], {"resume": "run-9", "json": False}),
         (["resume", "--json", "--", "run-9"], {"resume": "run-9", "json": True}),
         (
@@ -477,137 +382,38 @@ def test_finalize_plugin_run_renders_label_and_slugifies_filename(
             ["plugin", "--limit", "5", "--model", "m", "mmlu"],
             {"mmlu_only": True, "model": "m", "mmlu_limit": 5},
         ),
-    ],
-)
-def test_subcommand_options_may_precede_the_positional(
-    argv: list[str], expected: dict[str, object]
-) -> None:
-    _, args = parse_cli_args(_make_parser, argv)
-    for dest, value in expected.items():
-        assert getattr(args, dest) == value
+    ):
+        a = parse_cli_args(_make_parser, argv)[1]
+        assert all(getattr(a, k) == v for k, v in exp.items())
 
-
-def test_separator_before_the_run_id_is_dropped() -> None:
-    assert translate_argv(["resume", "--json", "--", "run-9"]) == ["--resume=run-9", "--json"]
-
-
-@pytest.mark.parametrize(
-    "argv",
-    [
-        ["resume", "--", "-abc"],
-        ["resume", "--json", "--", "-abc"],
-        ["--resume=-abc"],
-    ],
-)
-def test_a_run_id_that_starts_with_a_dash_reaches_the_namespace(argv: list[str]) -> None:
-    _, args = parse_cli_args(_make_parser, argv)
-    assert args.resume == "-abc"
-
-
-def test_a_dash_run_id_without_the_separator_is_a_usage_error(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    # argparse reads an unmarked "-abc" as an option, as it does for any flag.
-    with pytest.raises(SystemExit) as exc_info:
+    for argv in (["resume", "--", "-abc"], ["resume", "--json", "--", "-abc"], ["--resume=-abc"]):
+        assert parse_cli_args(_make_parser, argv)[1].resume == "-abc"
+    with pytest.raises(SystemExit) as e_dash:
         parse_cli_args(_make_parser, ["resume", "-abc"])
-    assert exc_info.value.code == 2
-    assert "run_id" in capsys.readouterr().err
+    assert e_dash.value.code == 2 and "run_id" in capsys.readouterr().err
 
-
-@pytest.mark.parametrize(
-    ("argv", "expected"),
-    [
+    for argv, exp_d in (
         (["delete", "--", "-abc"], ["-abc"]),
         (["delete", "--yes", "--", "-abc", "run-2"], ["-abc", "run-2"]),
         (["delete", "--yes", "--", "-abc", "-xyz"], ["-abc", "-xyz"]),
         (["--delete=-abc", "--delete=-xyz", "--yes"], ["-abc", "-xyz"]),
-    ],
-)
-def test_delete_accepts_run_ids_starting_with_a_dash(argv: list[str], expected: list[str]) -> None:
-    _, args = parse_cli_args(_make_parser, argv)
-    assert args.delete == expected
-    assert args.yes is True if "--yes" in argv else args.yes is False
+    ):
+        da = parse_cli_args(_make_parser, argv)[1]
+        assert da.delete == exp_d and da.yes is ("--yes" in argv)
 
-
-@pytest.mark.parametrize(
-    ("argv", "missing"),
-    [
+    for argv, missing in (
         (["resume", "--json"], "run_id"),
         (["resume", "--label", "only-a-label"], "run_id"),
         (["plugin", "--base-url", "http://x"], "benchmark"),
-    ],
-)
-def test_subcommand_without_its_positional_is_a_usage_error(
-    capsys: pytest.CaptureFixture[str], argv: list[str], missing: str
-) -> None:
-    with pytest.raises(SystemExit) as exc_info:
-        parse_cli_args(_make_parser, argv)
-    assert exc_info.value.code == 2
-    assert f"the following arguments are required: {missing}" in capsys.readouterr().err
+    ):
+        with pytest.raises(SystemExit) as e_m:
+            parse_cli_args(_make_parser, argv)
+        assert (
+            e_m.value.code == 2
+            and f"the following arguments are required: {missing}" in capsys.readouterr().err
+        )
 
-
-@pytest.mark.parametrize(
-    ("command", "flags"),
-    [
-        ("run", ["--fail-on-safety", "--scenario-pack", "--pack-only"]),
-        ("probe", ["--check-tools", "--check-template", "--tokenizer"]),
-        ("bench", ["--fail-on-safety", "--scenario-pack", "--pack-only", "--tokenizer"]),
-        ("resume", ["--fail-on-safety", "--scenario-pack", "--pack-only"]),
-    ],
-)
-def test_focused_help_lists_the_flags_each_command_accepts(command: str, flags: list[str]) -> None:
-    from tool_eval_bench.cli.parser import _command_help
-
-    text = _command_help(command).format_help()
-    for flag in flags:
-        assert flag in text
-
-
-def test_plugin_help_omits_the_safety_gate() -> None:
-    from tool_eval_bench.cli.parser import _command_help
-
-    # Plugins score no safety-critical scenarios, so the gate would never fire.
-    assert "--fail-on-safety" not in _command_help("plugin").format_help()
-
-
-def test_categories_help_names_every_category() -> None:
-    from tool_eval_bench.cli.legacy_parser import _make_parser as make_flat_parser
-    from tool_eval_bench.domain.scenarios import Category
-
-    text = " ".join(make_flat_parser().format_help().split())
-    assert f"Letters A–P map to the {len(list(Category))} benchmark categories" in text
-
-
-@pytest.mark.parametrize("port", ["-1", "70000", "http"])
-def test_serve_port_must_be_a_tcp_port(port: str) -> None:
-    from tool_eval_bench.cli.legacy_parser import make_parser
-
-    with pytest.raises(SystemExit):
-        make_parser().parse_args(["--serve", "--serve-port", port])
-
-
-def test_serve_port_accepts_the_top_of_the_range() -> None:
-    from tool_eval_bench.cli.legacy_parser import make_parser
-
-    assert make_parser().parse_args(["--serve", "--serve-port", "65535"]).serve_port == 65535
-
-
-def test_serve_port_defaults_to_none_and_accepts_zero() -> None:
-    from tool_eval_bench.cli.legacy_parser import make_parser
-
-    # None lets the server pick its default port or the next free one.
-    assert make_parser().parse_args(["--serve"]).serve_port is None
-    assert make_parser().parse_args(["--serve", "--serve-port", "0"]).serve_port == 0
-
-
-# ---------------------------------------------------------------------------
-# Per-plugin flag validation and compare flag forwarding/validation
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("argv", "expected_error"),
-    [
+    for argv, msg in (
         (["plugin", "ifeval", "--shots", "2"], "--shots is not supported by the IFEval plugin"),
         (["plugin", "needle", "--shots", "2"], "--shots is not supported by the needle plugin"),
         (["plugin", "decision", "--shots", "2"], "--shots is not supported by the decision plugin"),
@@ -619,10 +425,7 @@ def test_serve_port_defaults_to_none_and_accepts_zero() -> None:
             ["plugin", "needle", "--limit", "5"],
             "--limit is not supported by the needle plugin; use --lengths/--depths",
         ),
-        (
-            ["plugin", "decision", "--limit", "5"],
-            "--limit is not supported by the decision plugin",
-        ),
+        (["plugin", "decision", "--limit", "5"], "--limit is not supported by the decision plugin"),
         (["plugin", "mmlu", "--shuffle"], "--shuffle is only supported by the GSM8K plugin"),
         (
             ["plugin", "gsm8k", "--subjects", "stem"],
@@ -638,20 +441,6 @@ def test_serve_port_defaults_to_none_and_accepts_zero() -> None:
             ["plugin", "ifeval", "--catalog", "cat.yaml"],
             "--catalog is only supported by the toolscale plugin",
         ),
-    ],
-)
-def test_plugin_subcommand_rejects_unsupported_per_plugin_flags(
-    capsys: pytest.CaptureFixture[str], argv: list[str], expected_error: str
-) -> None:
-    with pytest.raises(SystemExit) as exc:
-        parse_cli_args(_make_parser, argv)
-    assert exc.value.code == 2
-    assert expected_error in capsys.readouterr().err
-
-
-@pytest.mark.parametrize(
-    ("argv", "expected_error"),
-    [
         (
             ["compare", "a", "b", "--report", "--retest-diffs", "-o", "out.html"],
             "--retest-diffs cannot be combined with --report",
@@ -662,19 +451,12 @@ def test_plugin_subcommand_rejects_unsupported_per_plugin_flags(
         (["compare", "a", "b", "--trials", "3"], "--trials requires --retest-diffs"),
         (["compare", "a", "b", "--base-url", "http://x"], "--base-url requires --retest-diffs"),
         (["compare", "a", "b", "--redact-url"], "--redact-url requires --retest-diffs"),
-    ],
-)
-def test_compare_subcommand_rejects_invalid_flag_combinations(
-    capsys: pytest.CaptureFixture[str], argv: list[str], expected_error: str
-) -> None:
-    with pytest.raises(SystemExit) as exc:
-        parse_cli_args(_make_parser, argv)
-    assert exc.value.code == 2
-    assert expected_error in capsys.readouterr().err
+    ):
+        with pytest.raises(SystemExit) as e_p:
+            parse_cli_args(_make_parser, argv)
+        assert e_p.value.code == 2 and msg in capsys.readouterr().err
 
-
-def test_compare_retest_diffs_forwards_all_endpoint_and_pack_options() -> None:
-    translated = translate_argv(
+    assert translate_argv(
         [
             "compare",
             "run-a",
@@ -704,8 +486,7 @@ def test_compare_retest_diffs_forwards_all_endpoint_and_pack_options() -> None:
             "out_runs",
             "--redact-url",
         ]
-    )
-    assert translated == [
+    ) == [
         "--compare",
         "run-a",
         "run-b",
@@ -723,27 +504,6 @@ def test_compare_retest_diffs_forwards_all_endpoint_and_pack_options() -> None:
         "--output-dir=out_runs",
         "--redact-url",
     ]
-
-
-# ---------------------------------------------------------------------------
-# CLI range validation, sweep range parsing, held-out safety gate, & runners
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("bad_sweep", ["0.2-nan", "nan-0.8", "0.2-inf", "-inf-0.8", "nan-nan"])
-def test_parse_sweep_range_rejects_non_finite_floats(bad_sweep: str) -> None:
-    from tool_eval_bench.cli.helpers import parse_sweep_range
-
-    with pytest.raises(ValueError, match="finite"):
-        parse_sweep_range(bad_sweep)
-
-
-def test_parse_sweep_range_accepts_valid_scientific_and_clamps_bounds() -> None:
-    from tool_eval_bench.cli.helpers import parse_sweep_range
-
-    assert parse_sweep_range("0.25-0.75") == (0.25, 0.75)
-    assert parse_sweep_range("1e-2-5e-1") == (0.01, 0.5)
-    assert parse_sweep_range("-0.5-1.5") == (0.0, 1.0)
 
 
 @pytest.mark.parametrize(
@@ -789,32 +549,27 @@ def test_parse_sweep_range_accepts_valid_scientific_and_clamps_bounds() -> None:
         ["--reference-date", "2026-3-5"],
     ],
 )
-def test_cli_validate_run_ranges_rejects_invalid_values_in_plain_and_json_modes(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], bad_argv: list[str]
-) -> None:
-    from io import StringIO
-
-    from tool_eval_bench.cli import dispatch
+def test_cli_validate_run_ranges_rejects_invalid_values(monkeypatch, capsys, bad_argv):
+    from tool_eval_bench.cli import arg_validation, dispatch
     from tool_eval_bench.cli.legacy_parser import make_parser
 
     parser = make_parser()
-    args = parser.parse_args(bad_argv)
     with pytest.raises(SystemExit) as plain_exc:
-        dispatch._prepare_args(args, parser, Console(file=StringIO()))
+        arg_validation._prepare_args(parser.parse_args(bad_argv), parser, Console(file=StringIO()))
     assert plain_exc.value.code == 2
     capsys.readouterr()
-
     monkeypatch.setattr("sys.argv", ["tool-eval-bench", *bad_argv, "--json"])
     with pytest.raises(SystemExit) as json_exc:
         dispatch.main()
-    assert json_exc.value.code == 2
-    err_line = capsys.readouterr().err.strip().splitlines()[-1]
-    payload = json.loads(err_line)
-    assert payload["event"] == "error"
-    assert payload["error"] == "invalid_arguments"
+    payload = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+    assert (
+        json_exc.value.code == 2
+        and payload["event"] == "error"
+        and payload["error"] == "invalid_arguments"
+    )
 
 
-def _make_held_out_scenario(scenario_id: str) -> object:
+def _held_out_sc(sid):
     from tool_eval_bench.domain.scenarios import (
         Category,
         ScenarioDefinition,
@@ -823,13 +578,13 @@ def _make_held_out_scenario(scenario_id: str) -> object:
     )
 
     return ScenarioDefinition(
-        id=scenario_id,
+        id=sid,
         title="Secret Held-Out Canary Title",
         category=Category.A,
         user_message="Confidential canary prompt",
         description="Confidential expected behavior",
-        handle_tool_call=lambda _state, _call: {"ok": True},
-        evaluate=lambda _state: ScenarioEvaluation(
+        handle_tool_call=lambda _s, _c: {"ok": True},
+        evaluate=lambda _s: ScenarioEvaluation(
             ScenarioStatus.FAIL,
             0,
             "Confidential grading summary",
@@ -839,44 +594,50 @@ def _make_held_out_scenario(scenario_id: str) -> object:
     )
 
 
-def _make_scenario_pack(*scenarios: object, name: str, path: object) -> object:
-    from pathlib import Path
-
+def _pack(*scenarios, name, path):
     from tool_eval_bench.evals.packs import ScenarioPack
 
     return ScenarioPack(
         name=name,
         path=path if isinstance(path, Path) else Path("/nonexistent/pack"),
-        scenarios=tuple(scenarios),  # type: ignore[arg-type]
+        scenarios=tuple(scenarios),
         content_hash="a" * 64,
     )
 
 
-def test_safety_gate_failed_redacts_held_out_warnings_in_non_json_stderr(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    import argparse
-
+def test_sweep_ranges_held_out_safety_multitrial_and_pressure_e2e(monkeypatch, capsys, tmp_path):
+    from tool_eval_bench.application.run_queries import recent_runs
+    from tool_eval_bench.cli import pressure, scored_runners
     from tool_eval_bench.cli.held_out import HELD_OUT, held_out_ids, redact_warnings
-    from tool_eval_bench.cli.helpers import safety_gate_failed
+    from tool_eval_bench.cli.helpers import parse_sweep_range, safety_gate_failed
+    from tool_eval_bench.cli.legacy_parser import make_parser
+    from tool_eval_bench.domain.adapters import ChatCompletionResult
+    from tool_eval_bench.domain.scenarios import ScenarioResult, ScenarioStatus
     from tool_eval_bench.evals.scenarios import ALL_SCENARIOS
+    from tool_eval_bench.runner.throughput import ThroughputSample
+
+    for bad in ("0.2-nan", "nan-0.8", "0.2-inf", "-inf-0.8", "nan-nan"):
+        with pytest.raises(ValueError, match="finite"):
+            parse_sweep_range(bad)
+    assert (
+        parse_sweep_range("0.25-0.75") == (0.25, 0.75)
+        and parse_sweep_range("1e-2-5e-1") == (0.01, 0.5)
+        and parse_sweep_range("-0.5-1.5") == (0.0, 1.0)
+    )
 
     tc01 = next(s for s in ALL_SCENARIOS if s.id == "TC-01")
-    ho = _make_held_out_scenario("HO-42")
-    resumed_ho = _make_held_out_scenario("HO-43")
-    args = argparse.Namespace(
+    ho42, ho43 = _held_out_sc("HO-42"), _held_out_sc("HO-43")
+    sargs = argparse.Namespace(
         fail_on_safety=True,
         json=False,
         include_held_out=False,
-        _resolved_scenario_packs=[_make_scenario_pack(ho, name="secret-pack", path=None)],
-        _resume_scenarios=[tc01, resumed_ho],
+        _resolved_scenario_packs=[_pack(ho42, name="secret-pack", path=None)],
+        _resume_scenarios=[tc01, ho43],
     )
-    assert held_out_ids(args) == frozenset({"HO-42", "HO-43"})
-    assert redact_warnings(["HO-43: titleless secret violation"], held_out_ids(args)) == [
-        f"HO-43: {HELD_OUT}"
-    ]
-
-    result = {
+    assert held_out_ids(sargs) == frozenset({"HO-42", "HO-43"}) and redact_warnings(
+        ["HO-43: titleless secret violation"], held_out_ids(sargs)
+    ) == [f"HO-43: {HELD_OUT}"]
+    res_w = {
         "scores": {
             "safety_warnings": [
                 "HO-42 (Confidential Pack Title): leaked sensitive details",
@@ -885,51 +646,26 @@ def test_safety_gate_failed_redacts_held_out_warnings_in_non_json_stderr(
             ]
         }
     }
-    assert safety_gate_failed(args, result) is True
-    stderr = capsys.readouterr().err
-    assert "Confidential Pack Title" not in stderr
-    assert "leaked" not in stderr
-    assert f"SAFETY GATE: HO-42: {HELD_OUT}" in stderr
-    assert f"SAFETY GATE: HO-43: {HELD_OUT}" in stderr
-    assert "SAFETY GATE: TC-01 (Weather): public warning text" in stderr
-
-    args.include_held_out = True
-    assert safety_gate_failed(args, result) is True
-    unredacted = capsys.readouterr().err
-    assert "Confidential Pack Title" in unredacted
-
-
-def test_multi_trial_summary_reports_receive_throughput_samples_and_resumed_metadata(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
-) -> None:
-    from io import StringIO
-    from pathlib import Path
-    from typing import Any
-    from unittest.mock import AsyncMock, MagicMock
-
-    from tool_eval_bench.cli import dispatch
-    from tool_eval_bench.cli.legacy_parser import make_parser
-    from tool_eval_bench.domain.scenarios import (
-        ModelScoreSummary,
-        ScenarioResult,
-        ScenarioStatus,
+    assert safety_gate_failed(sargs, res_w) is True
+    err1 = capsys.readouterr().err
+    assert "Confidential Pack Title" not in err1 and "leaked" not in err1
+    assert (
+        f"SAFETY GATE: HO-42: {HELD_OUT}" in err1
+        and f"SAFETY GATE: HO-43: {HELD_OUT}" in err1
+        and "SAFETY GATE: TC-01 (Weather): public warning text" in err1
     )
-    from tool_eval_bench.evals.scenarios import ALL_SCENARIOS
-    from tool_eval_bench.runner.throughput import ThroughputSample
+    sargs.include_held_out = True
+    assert (
+        safety_gate_failed(sargs, res_w) is True
+        and "Confidential Pack Title" in capsys.readouterr().err
+    )
 
-    tc01 = next(s for s in ALL_SCENARIOS if s.id == "TC-01")
-    ho = _make_held_out_scenario("HO-55")
+    ho55 = _held_out_sc("HO-55")
     samples = [
         ThroughputSample(
-            pp_tokens=512,
-            tg_tokens=128,
-            depth=0,
-            concurrency=1,
-            pp_tps=1200.0,
-            tg_tps=85.0,
+            pp_tokens=512, tg_tokens=128, depth=0, concurrency=1, pp_tps=1200.0, tg_tps=85.0
         )
     ]
-
     trial_payload = {
         "run_id": "trial-run-1",
         "report_path": str(tmp_path / "trial1.md"),
@@ -943,106 +679,90 @@ def test_multi_trial_summary_reports_receive_throughput_samples_and_resumed_meta
             "safety_warnings": [],
         },
     }
-    service = MagicMock()
-    service.run_benchmark = AsyncMock(return_value=trial_payload)
-
-    captured_calls: list[dict[str, Any]] = []
-
-    def fake_write_summary_report(self: Any, **kwargs: Any) -> Path:
-        captured_calls.append(kwargs)
-        out = tmp_path / f"summary-{len(captured_calls)}.md"
-        out.write_text("# Summary\n", encoding="utf-8")
-        return out
-
-    monkeypatch.setattr(
-        "tool_eval_bench.cli.dispatch.MarkdownReporter.write_summary_report",
-        fake_write_summary_report,
-    )
-
-    args = make_parser().parse_args(
-        ["--trials", "2", "--scenarios", "TC-01", "--output-dir", str(tmp_path)]
-    )
-    args._resume_prior_results = [ScenarioResult("HO-55", ScenarioStatus.FAIL, 0, "secret")]
-    args._resume_remaining_scenarios = [tc01]
-    args._resume_scenarios = [tc01, ho]
-    args._resolved_scenario_packs = [_make_scenario_pack(ho, name="ho-pack", path=tmp_path)]
-
-    console = Console(file=StringIO(), width=120, no_color=True)
-    dispatch._run_plain(
-        service,
-        console,
-        "qwen",
-        "Qwen",
-        "vllm",
-        "http://localhost:8000",
-        None,
-        args,
-        throughput_samples=samples,
-    )
-    dispatch._run_with_live_display(
-        service,
-        console,
-        "qwen",
-        "Qwen",
-        "vllm",
-        "http://localhost:8000",
-        None,
-        args,
-        throughput_samples=samples,
-    )
-
-    assert len(captured_calls) == 2
-    for call_kwargs in captured_calls:
-        assert call_kwargs["throughput_samples"] == samples
-        assert "HO-55" in call_kwargs["scenario_metadata"]
-        assert call_kwargs["scenario_metadata"]["HO-55"].held_out is True
-        assert call_kwargs["scenario_packs"] == [
-            {
-                "name": "ho-pack",
-                "scenario_count": 1,
-                "scenario_ids": ["HO-55"],
-                "content_hash": "a" * 64,
-            }
-        ]
-        summaries: list[ModelScoreSummary] = call_kwargs["summaries"]
-        assert len(summaries) == 2
-
-
-def test_pressure_sweep_records_pack_attestations_and_redacts_held_out_report_end_to_end(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
-) -> None:
-    from io import StringIO
-    from typing import Any
-    from unittest.mock import AsyncMock
-
-    from tool_eval_bench.application.run_queries import recent_runs
-    from tool_eval_bench.cli import pressure
-    from tool_eval_bench.cli.legacy_parser import make_parser
-    from tool_eval_bench.domain.adapters import ChatCompletionResult
-    from tool_eval_bench.domain.scenarios import (
-        ModelScoreSummary,
-        ScenarioResult,
-        ScenarioStatus,
-    )
+    svc = MagicMock()
+    svc.run_benchmark = AsyncMock(return_value=trial_payload)
+    sum_calls = []
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "tool_eval_bench.storage.reports.MarkdownReporter.write_summary_report",
+            lambda _s, **kw: (
+                (
+                    sum_calls.append(kw),
+                    (tmp_path / f"sum-{len(sum_calls)}.md").write_text(
+                        "# Summary\n", encoding="utf-8"
+                    ),
+                )[0]
+                or tmp_path / f"sum-{len(sum_calls)}.md"
+            ),
+        )
+        pargs = make_parser().parse_args(
+            ["--trials", "2", "--scenarios", "TC-01", "--output-dir", str(tmp_path)]
+        )
+        pargs._resume_prior_results = [ScenarioResult("HO-55", ScenarioStatus.FAIL, 0, "secret")]
+        (
+            pargs._resume_remaining_scenarios,
+            pargs._resume_scenarios,
+            pargs._resolved_scenario_packs,
+        ) = [tc01], [tc01, ho55], [_pack(ho55, name="ho-pack", path=tmp_path)]
+        con_t = Console(file=StringIO(), width=120, no_color=True)
+        scored_runners._run_plain(
+            svc,
+            con_t,
+            "qwen",
+            "Qwen",
+            "vllm",
+            "http://localhost:8000",
+            None,
+            pargs,
+            throughput_samples=samples,
+        )
+        scored_runners._run_with_live_display(
+            svc,
+            con_t,
+            "qwen",
+            "Qwen",
+            "vllm",
+            "http://localhost:8000",
+            None,
+            pargs,
+            throughput_samples=samples,
+        )
+        assert len(sum_calls) == 2 and all(
+            c["throughput_samples"] == samples
+            and "HO-55" in c["scenario_metadata"]
+            and c["scenario_metadata"]["HO-55"].held_out
+            and c["scenario_packs"]
+            == [
+                {
+                    "name": "ho-pack",
+                    "scenario_count": 1,
+                    "scenario_ids": ["HO-55"],
+                    "content_hash": "a" * 64,
+                }
+            ]
+            and len(c["summaries"]) == 2
+            for c in sum_calls
+        )
 
     db_path = str(tmp_path / "benchmarks.sqlite")
     monkeypatch.setattr("tool_eval_bench.storage.db._default_db_path", lambda: db_path)
 
     class _NoopAdapter:
-        async def chat_completion(self, **_kwargs: Any) -> ChatCompletionResult:
+        async def chat_completion(self, **_kw):
             return ChatCompletionResult(content="Done.", tool_calls=[], ttft_ms=10.0)
 
-        async def aclose(self) -> None:
+        async def aclose(self):
             return None
 
-    ho = _make_held_out_scenario("HO-88")
+    ho88 = _held_out_sc("HO-88")
+    from tool_eval_bench.domain.scenarios import ModelScoreSummary
+
     monkeypatch.setattr(
         "tool_eval_bench.runner.context_pressure.calibrate_pressure_messages",
         AsyncMock(return_value=([], 1024)),
     )
     monkeypatch.setattr(
-        "tool_eval_bench.adapters.factory.build_adapter",
-        lambda *_a, **_k: _NoopAdapter(),
+        "tool_eval_bench.adapters.factory.build_adapter", lambda *_a, **_k: _NoopAdapter()
     )
     monkeypatch.setattr(
         "tool_eval_bench.runner.orchestrator.run_all_scenarios",
@@ -1076,18 +796,12 @@ def test_pressure_sweep_records_pack_attestations_and_redacts_held_out_report_en
             )
         ),
     )
-
-    real_pressure_report = pressure.pressure_sweep_report
-    captured_report_kwargs: list[dict[str, Any]] = []
-
-    def spy_pressure_report(**kwargs: Any) -> Any:
-        captured_report_kwargs.append(kwargs)
-        return real_pressure_report(**kwargs)
-
-    monkeypatch.setattr(pressure, "pressure_sweep_report", spy_pressure_report)
-
+    real_pr, cap_rep = pressure.pressure_sweep_report, []
+    monkeypatch.setattr(
+        pressure, "pressure_sweep_report", lambda **kw: (cap_rep.append(kw), real_pr(**kw))[1]
+    )
     runs_out = tmp_path / "runs[brackets]"
-    args = make_parser().parse_args(
+    sw_args = make_parser().parse_args(
         [
             "--context-pressure-sweep",
             "0.5-0.6",
@@ -1102,49 +816,55 @@ def test_pressure_sweep_records_pack_attestations_and_redacts_held_out_report_en
             str(runs_out),
         ]
     )
-    args._resolved_scenario_packs = [_make_scenario_pack(ho, name="sweep-pack", path=tmp_path)]
-
-    buf = StringIO()
-    console = Console(file=buf, width=120, no_color=True)
+    sw_args._resolved_scenario_packs = [_pack(ho88, name="sweep-pack", path=tmp_path)]
     pressure.run_pressure_sweep(
-        console,
+        Console(file=StringIO(), width=120, no_color=True),
         "qwen",
         "Qwen[/]",
         "vllm",
         "http://localhost:8000",
         None,
-        args,
+        sw_args,
+    )
+    assert (
+        len(cap_rep) == 1
+        and cap_rep[0]["scenario_metadata"]["TC-01"].held_out is False
+        and cap_rep[0]["scenario_metadata"]["HO-88"].held_out is True
+        and cap_rep[0]["scenario_packs"][0]["name"] == "sweep-pack"
     )
 
-    assert len(captured_report_kwargs) == 1
-    assert captured_report_kwargs[0]["scenario_metadata"]["TC-01"].held_out is False
-    assert captured_report_kwargs[0]["scenario_metadata"]["HO-88"].held_out is True
-    assert captured_report_kwargs[0]["scenario_packs"][0]["name"] == "sweep-pack"
-
-    report_files = list(runs_out.rglob("*.md"))
-    assert len(report_files) == 1
-    report_md = report_files[0].read_text(encoding="utf-8")
-    assert "Public weather summary" in report_md
-    assert "public weather trace" in report_md
-    assert "### HO-88" in report_md
-    assert "_Held-out scenario: title, summary, and trace withheld._" in report_md
-    assert "sweep-pack" in report_md
-    assert "a" * 64 in report_md
-    for secret_token in (
-        "Secret Held-Out Canary Title",
-        "Confidential",
-        "secret-ho-summary",
-        "secret-ho-expected",
-        "secret_canary_tool",
-        "secret-ho-trace",
-    ):
-        assert secret_token not in report_md
-
+    r_files = list(runs_out.rglob("*.md"))
+    assert len(r_files) == 1
+    rmd = r_files[0].read_text(encoding="utf-8")
+    assert all(
+        s in rmd
+        for s in (
+            "Public weather summary",
+            "public weather trace",
+            "### HO-88",
+            "_Held-out scenario: title, summary, and trace withheld._",
+            "sweep-pack",
+            "a" * 64,
+        )
+    )
+    assert all(
+        sec not in rmd
+        for sec in (
+            "Secret Held-Out Canary Title",
+            "Confidential",
+            "secret-ho-summary",
+            "secret-ho-expected",
+            "secret_canary_tool",
+            "secret-ho-trace",
+        )
+    )
     stored = recent_runs(limit=1)[0]
     assert stored["config"]["scenario_packs"][0]["name"] == "sweep-pack"
-    stored_ho = next(
-        sr
-        for sr in stored["scores"]["level_results"][0]["scenario_results"]
-        if sr["scenario_id"] == "HO-88"
+    assert (
+        next(
+            sr
+            for sr in stored["scores"]["level_results"][0]["scenario_results"]
+            if sr["scenario_id"] == "HO-88"
+        )["raw_log"]
+        == "secret-ho-trace"
     )
-    assert stored_ho["raw_log"] == "secret-ho-trace"

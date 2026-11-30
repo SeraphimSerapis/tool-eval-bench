@@ -496,7 +496,8 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
 
     static_dir = Path(__file__).resolve().parents[1] / "src" / "tool_eval_bench" / "web" / "static"
     state_url = (static_dir / "state.js").as_uri()
-    history_url = (static_dir / "history.js").as_uri()
+    rail_url = (static_dir / "runs_rail.js").as_uri()
+    inspector_url = (static_dir / "inspector.js").as_uri()
 
     script = f"""
     function makeEl(tag) {{
@@ -589,18 +590,23 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
     }};
 
     const {{ state }} = await import({json.dumps(state_url)});
-    const history = await import({json.dumps(history_url)});
+    const runsRail = await import({json.dumps(rail_url)});
+    const inspector = await import({json.dumps(inspector_url)});
     const events = [];
-    history.initHistory({{
+    const navApi = {{
       switchView() {{}},
       resumeRun() {{}},
       openLiveRun() {{}},
+      onRunsChanged: runsRail.renderRunsList,
+      deleteRuns: runsRail.deleteRuns,
       onRunsDeleted() {{ events.push({{ type: "onRunsDeleted", runsLen: state.runs.length }}); }},
-    }});
+    }};
+    runsRail.initRunsRail(navApi);
+    inspector.initInspector(navApi);
 
     // W5.2: failed selectRun clears selectedRunId and selectedRun.
     state.selectedRun = {{ run_id: "prev" }};
-    await history.selectRun("r-missing");
+    await inspector.selectRun("r-missing");
     if (state.selectedRunId !== null || state.selectedRun !== null) {{
       throw new Error("W5.2 failed: stale selection remained after error");
     }}
@@ -615,8 +621,8 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
     state.liveManaged = false;
     state.eventSource = {{ close() {{ events.push({{ type: "esClosed" }}); }} }};
 
-    const selPromise = history.selectRun("r1");
-    const delPromise = history.deleteRuns([{{ run_id: "r1", model: "qwen" }}]);
+    const selPromise = inspector.selectRun("r1");
+    const delPromise = runsRail.deleteRuns([{{ run_id: "r1", model: "qwen" }}]);
     await Promise.resolve();
     if (!findById(root, "runs-delete-selected").disabled) {{
       throw new Error("W5.1c failed: delete button not disabled in flight");

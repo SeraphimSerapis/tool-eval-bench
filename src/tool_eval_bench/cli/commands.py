@@ -7,6 +7,7 @@ rules can be unit-tested and reused without importing the full CLI dispatch.
 from __future__ import annotations
 
 import argparse
+from typing import Any
 
 from tool_eval_bench.domain.scenarios import ScenarioDefinition
 from tool_eval_bench.evals.packs import ScenarioPack, load_scenario_packs
@@ -32,6 +33,11 @@ def resolve_packs(args: argparse.Namespace) -> list[ScenarioPack]:
 def resolve_pack_scenarios(args: argparse.Namespace) -> list[ScenarioDefinition]:
     """Flatten every loaded held-out pack into a scenario list."""
     return [scenario for pack in resolve_packs(args) for scenario in pack.scenarios]
+
+
+def pack_attestations(args: Any) -> list[dict[str, Any]] | None:
+    """Content-hash records for any held-out packs in this run, or None."""
+    return [pack.to_dict() for pack in resolve_packs(args)] or None
 
 
 def resolve_scenarios(args: argparse.Namespace) -> list[ScenarioDefinition]:

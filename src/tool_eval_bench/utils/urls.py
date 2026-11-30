@@ -1,4 +1,4 @@
-"""Shared URL helpers for OpenAI-compatible endpoints."""
+"""Shared URL helpers for OpenAI-compatible, native Gemini, and Anthropic endpoints."""
 
 from __future__ import annotations
 
@@ -252,3 +252,52 @@ def _endpoint_hash(url: str, canonical_path: Callable[[str], str]) -> str:
         )
     )
     return f"endpoint:{build_config_fingerprint({'endpoint': canonical})}"
+
+
+# Version segments the native Gemini API is served under; a base URL without
+# one gets the default appended.
+GEMINI_API_VERSIONS: tuple[str, ...] = ("v1beta", "v1alpha", "v1")
+DEFAULT_GEMINI_API_VERSION = "v1beta"
+
+# The ``anthropic-version`` header value Messages API requests send.
+ANTHROPIC_API_VERSION = "2023-06-01"
+
+
+def gemini_base_url(base_url: str) -> str:
+    """Normalize a base URL to the versioned root of the native Gemini API.
+
+    Accepts the bare host (``https://generativelanguage.googleapis.com``) as
+    well as an already-versioned URL, and tolerates a trailing slash.
+    """
+    parts = urlsplit(base_url)
+    path = parts.path.rstrip("/")
+    segments = [seg for seg in path.split("/") if seg]
+    if segments and segments[-1] in GEMINI_API_VERSIONS:
+        return urlunsplit(parts._replace(path=path, fragment=""))
+    path = f"{path}/{DEFAULT_GEMINI_API_VERSION}" if path else f"/{DEFAULT_GEMINI_API_VERSION}"
+    return urlunsplit(parts._replace(path=path, fragment=""))
+
+
+def gemini_models_url(base_url: str) -> str:
+    """Build the model-listing URL for the native API."""
+    return append_url_path(gemini_base_url(base_url), "/models")
+
+
+def anthropic_base_url(base_url: str) -> str:
+    """Normalize a base URL to the ``…/v1`` root of a Messages API endpoint.
+
+    Accepts the bare host, ``…/v1``, and a full ``…/v1/messages`` URL, and
+    tolerates a trailing slash, so a pasted endpoint works as-is.
+    """
+    parts = urlsplit(base_url)
+    path = parts.path.rstrip("/")
+    if path.endswith("/messages"):
+        path = path[: -len("/messages")]
+    if not path.endswith("/v1"):
+        path = f"{path}/v1"
+    return urlunsplit(parts._replace(path=path, fragment=""))
+
+
+def anthropic_models_url(base_url: str) -> str:
+    """Build the model-listing URL; the Messages API lists under ``/v1/models``."""
+    return append_url_path(anthropic_base_url(base_url), "/models")

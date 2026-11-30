@@ -23,10 +23,12 @@ from tool_eval_bench.storage.reports.card._primitives import (
     axis_label,
     content_box,
     depth_position,
+    draw_y_axis,
     frame,
-    grid_line,
+    linear_y_mapper,
     log_decades,
     log_step,
+    log_y_mapper,
     missing_panel,
     mono_width,
     nice_ticks,
@@ -289,22 +291,14 @@ def _decode_chart(box: Box, series: list[PerfPoint]) -> str:
     use_log = len(positive) == len(values) and max(values) / min(positive) > 25
     if use_log:
         lo, hi = log_decades(values)
-
-        def y_of(v: float) -> float:
-            return plot.bottom - (math.log10(max(v, 10.0**lo)) - lo) / (hi - lo) * plot.h
-
+        y_of = log_y_mapper(plot, lo, hi)
         step = log_step(hi - lo, plot.h)
         ticks = [10.0**k for k in range(lo, hi + 1, step)]
     else:
         ticks = nice_ticks(max(values), target=3)
-        top = ticks[-1] or 1.0
+        y_of = linear_y_mapper(plot, ticks[-1] or 1.0)
 
-        def y_of(v: float) -> float:
-            return plot.bottom - v / top * plot.h
-
-    for t in ticks:
-        out.append(grid_line(plot.x, plot.right, y_of(t)))
-        out.append(axis_label(plot.x - 10, y_of(t) + 4, fmt.axis_rate(t)))
+    out.append(draw_y_axis(plot, ticks, y_of, fmt.axis_rate))
     xs, labels = _depth_axis(plot, [p.depth for p in series])
     out.append(labels)
     pts = [(x, y_of(p.tg_tps)) for x, p in zip(xs, series, strict=True)]
@@ -409,14 +403,8 @@ def _ttft_chart(box: Box, series: list[PerfPoint]) -> str:
         p.cached_ttft_ms for p in cached if p.cached_ttft_ms is not None
     ]
     lo, hi = log_decades(values)
-
-    def y_of(v: float) -> float:
-        v = max(v, 10.0**lo)
-        return plot.bottom - (math.log10(v) - lo) / (hi - lo) * plot.h
-
-    for t in time_ticks(lo, hi, plot.h):
-        out.append(grid_line(plot.x, plot.right, y_of(t)))
-        out.append(axis_label(plot.x - 10, y_of(t) + 4, fmt.axis_duration(t)))
+    y_of = log_y_mapper(plot, lo, hi)
+    out.append(draw_y_axis(plot, time_ticks(lo, hi, plot.h), y_of, fmt.axis_duration))
     xs, labels = _depth_axis(plot, [p.depth for p in series])
     out.append(labels)
     cold = [(x, y_of(p.ttft_ms)) for x, p in zip(xs, series, strict=True)]
@@ -542,13 +530,8 @@ def concurrency_panel(box: Box, data: CardData) -> str:
     # use the plot height; ticks above the scale are simply not drawn.
     top = max(peak.tg_tps_total * 1.12, 1e-9)
     ticks = [t for t in nice_ticks(peak.tg_tps_total, target=3) if t <= top]
-
-    def y_of(v: float) -> float:
-        return plot.bottom - min(max(v, 0.0) / top, 1.0) * plot.h
-
-    for t in ticks:
-        out.append(grid_line(plot.x, plot.right, y_of(t)))
-        out.append(axis_label(plot.x - 10, y_of(t) + 4, fmt.axis_rate(t)))
+    y_of = linear_y_mapper(plot, top, clamp=True)
+    out.append(draw_y_axis(plot, ticks, y_of, fmt.axis_rate))
     slot = plot.w / len(series)
     bar_w = min(slot * 0.58, 64.0)
     centers = [plot.x + slot * (i + 0.5) for i in range(len(series))]

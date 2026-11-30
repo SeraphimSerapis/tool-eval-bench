@@ -1,9 +1,4 @@
-"""Native Gemini wire format: detection, adapter selection, and translation.
-
-The benchmark keeps OpenAI-flavoured messages internally, so everything here
-guards the boundary where those shapes become ``:generateContent`` requests and
-come back as ``ChatCompletionResult``.
-"""
+"""Native Gemini wire format: detection, adapter selection, and translation."""
 
 from __future__ import annotations
 
@@ -14,6 +9,7 @@ from typing import Any
 import httpx
 import pytest
 
+from tool_eval_bench.adapters import http_retry
 from tool_eval_bench.adapters.factory import build_adapter
 from tool_eval_bench.adapters.gemini import (
     GeminiAdapter,
@@ -24,6 +20,7 @@ from tool_eval_bench.adapters.gemini import (
     _to_tool_config,
 )
 from tool_eval_bench.adapters.openai_compat import OpenAICompatibleAdapter
+from tool_eval_bench.adapters.requests import minimal_request
 from tool_eval_bench.adapters.wire_format import (
     detect_wire_format,
     gemini_generate_url,
@@ -37,706 +34,209 @@ NATIVE_URL = "https://generativelanguage.googleapis.com"
 COMPAT_URL = "https://generativelanguage.googleapis.com/v1beta/openai/v1"
 
 
-class TestWireFormatDetection:
-    def test_bare_google_host_is_native(self) -> None:
-        assert detect_wire_format(NATIVE_URL) == "gemini"
-
-    def test_versioned_google_host_is_native(self) -> None:
-        assert detect_wire_format(f"{NATIVE_URL}/v1beta") == "gemini"
-
-    def test_openai_compatibility_path_is_openai(self) -> None:
-        assert detect_wire_format(COMPAT_URL) == "openai"
-
-    def test_local_server_is_openai(self) -> None:
-        assert detect_wire_format("http://localhost:8000/v1") == "openai"
-
-    def test_empty_base_url_is_openai(self) -> None:
-        assert detect_wire_format("") == "openai"
-
-    def test_explicit_choice_beats_detection(self) -> None:
-        assert resolve_wire_format("gemini", "http://localhost:8000/v1") == "gemini"
-        assert resolve_wire_format("openai", NATIVE_URL) == "openai"
-
-    def test_auto_and_none_detect(self) -> None:
-        assert resolve_wire_format("auto", NATIVE_URL) == "gemini"
-        assert resolve_wire_format(None, NATIVE_URL) == "gemini"
-
-    def test_unknown_format_is_rejected(self) -> None:
-        with pytest.raises(ValueError, match="Unknown --format"):
-            resolve_wire_format("cohere", NATIVE_URL)
+def _cand(*parts: dict[str, Any], finish: str | None = None, **extra: Any) -> dict[str, Any]:
+    cand: dict[str, Any] = {"content": {"parts": list(parts)}}
+    if finish is not None:
+        cand["finishReason"] = finish
+    return {"candidates": [cand], **extra}
 
 
-class TestGeminiUrls:
-    def test_bare_host_gets_default_version(self) -> None:
-        assert gemini_generate_url(NATIVE_URL, "gemini-3-flash") == (
-            f"{NATIVE_URL}/v1beta/models/gemini-3-flash:generateContent"
-        )
-
-    def test_existing_version_is_kept(self) -> None:
-        assert gemini_generate_url(f"{NATIVE_URL}/v1alpha", "m").startswith(
-            f"{NATIVE_URL}/v1alpha/models/m:"
-        )
-
-    def test_trailing_slash_is_tolerated(self) -> None:
-        assert gemini_generate_url(f"{NATIVE_URL}/", "m") == (
-            f"{NATIVE_URL}/v1beta/models/m:generateContent"
-        )
-
-    def test_qualified_model_name_is_not_doubled(self) -> None:
-        assert "models/models/" not in gemini_generate_url(NATIVE_URL, "models/gemini-3-flash")
-
-    def test_streaming_uses_sse(self) -> None:
-        assert gemini_generate_url(NATIVE_URL, "m", stream=True).endswith(
-            ":streamGenerateContent?alt=sse"
-        )
-
-    def test_models_listing_url(self) -> None:
-        assert gemini_models_url(NATIVE_URL) == f"{NATIVE_URL}/v1beta/models"
-
-    def test_query_parameters_stay_after_generated_endpoint(self) -> None:
-        base_url = f"{NATIVE_URL}?key=secret"
-
-        assert gemini_generate_url(base_url, "m") == (
-            f"{NATIVE_URL}/v1beta/models/m:generateContent?key=secret"
-        )
-        assert gemini_generate_url(base_url, "m", stream=True) == (
-            f"{NATIVE_URL}/v1beta/models/m:streamGenerateContent?key=secret&alt=sse"
-        )
-        assert gemini_models_url(base_url) == f"{NATIVE_URL}/v1beta/models?key=secret"
+def _fc_part(
+    name: str,
+    args: Any = None,
+    *,
+    call_id: str | None = None,
+    sig: str | None = None,
+) -> dict[str, Any]:
+    fc: dict[str, Any] = {"name": name, "args": {} if args is None else args}
+    if call_id is not None:
+        fc["id"] = call_id
+    part: dict[str, Any] = {"functionCall": fc}
+    if sig is not None:
+        part["thoughtSignature"] = sig
+    return part
 
 
-class TestAdapterSelection:
-    def test_native_url_builds_gemini_adapter(self) -> None:
-        assert isinstance(build_adapter(NATIVE_URL), GeminiAdapter)
-
-    def test_compatibility_url_builds_openai_adapter(self) -> None:
-        assert isinstance(build_adapter(COMPAT_URL), OpenAICompatibleAdapter)
-
-    def test_explicit_format_overrides_the_url(self) -> None:
-        assert isinstance(build_adapter(COMPAT_URL, wire_format="gemini"), GeminiAdapter)
-        assert isinstance(build_adapter(NATIVE_URL, wire_format="openai"), OpenAICompatibleAdapter)
-
-    def test_gemini_is_a_supported_backend(self) -> None:
-        service = BenchmarkService(repo=None, reporter=None)
-        adapter = service._adapter_for("gemini", NATIVE_URL)  # noqa: SLF001
-        assert isinstance(adapter, GeminiAdapter)
-
-    def test_backend_label_does_not_pick_the_format(self) -> None:
-        """The endpoint decides the wire format; the label is only for reports."""
-        service = BenchmarkService(repo=None, reporter=None)
-        adapter = service._adapter_for("vllm", NATIVE_URL)  # noqa: SLF001
-        assert isinstance(adapter, GeminiAdapter)
-
-    def test_unknown_backend_still_rejected(self) -> None:
-        service = BenchmarkService(repo=None, reporter=None)
-        with pytest.raises(ValueError, match="gemini"):
-            service._adapter_for("not-a-backend")  # noqa: SLF001
+def _assistant_call(
+    name: str,
+    arguments: str,
+    call_id: str = "c",
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    tc: dict[str, Any] = {"id": call_id, "function": {"name": name, "arguments": arguments}}
+    if extra is not None:
+        tc["extra_content"] = extra
+    return {"role": "assistant", "tool_calls": [tc]}
 
 
-class TestMessageTranslation:
-    def test_system_message_becomes_system_instruction(self) -> None:
-        contents, system = _to_gemini_contents(
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        (NATIVE_URL, "gemini"),
+        (f"{NATIVE_URL}/v1beta", "gemini"),
+        (COMPAT_URL, "openai"),
+        ("http://localhost:8000/v1", "openai"),
+        ("", "openai"),
+    ],
+)
+def test_detect_wire_format(url: str, expected: str) -> None:
+    assert detect_wire_format(url) == expected
+
+
+def test_resolve_wire_format_and_urls() -> None:
+    assert resolve_wire_format("gemini", "http://localhost:8000/v1") == "gemini"
+    assert resolve_wire_format("openai", NATIVE_URL) == "openai"
+    assert resolve_wire_format("auto", NATIVE_URL) == "gemini"
+    assert resolve_wire_format(None, NATIVE_URL) == "gemini"
+    with pytest.raises(ValueError, match="Unknown --format"):
+        resolve_wire_format("cohere", NATIVE_URL)
+
+    gen = gemini_generate_url
+    assert gen(NATIVE_URL, "gemini-3-flash") == (
+        f"{NATIVE_URL}/v1beta/models/gemini-3-flash:generateContent"
+    )
+    assert gen(f"{NATIVE_URL}/v1alpha", "m").startswith(f"{NATIVE_URL}/v1alpha/models/m:")
+    assert gen(f"{NATIVE_URL}/", "m") == f"{NATIVE_URL}/v1beta/models/m:generateContent"
+    assert "models/models/" not in gen(NATIVE_URL, "models/gemini-3-flash")
+    assert gen(NATIVE_URL, "m", stream=True).endswith(":streamGenerateContent?alt=sse")
+    assert gemini_models_url(NATIVE_URL) == f"{NATIVE_URL}/v1beta/models"
+
+    keyed = f"{NATIVE_URL}?key=secret"
+    assert gen(keyed, "m") == f"{NATIVE_URL}/v1beta/models/m:generateContent?key=secret"
+    assert gen(keyed, "m", stream=True) == (
+        f"{NATIVE_URL}/v1beta/models/m:streamGenerateContent?key=secret&alt=sse"
+    )
+    assert gemini_models_url(keyed) == f"{NATIVE_URL}/v1beta/models?key=secret"
+
+
+def test_adapter_selection() -> None:
+    assert isinstance(build_adapter(NATIVE_URL), GeminiAdapter)
+    assert isinstance(build_adapter(COMPAT_URL), OpenAICompatibleAdapter)
+    assert isinstance(build_adapter(COMPAT_URL, wire_format="gemini"), GeminiAdapter)
+    assert isinstance(build_adapter(NATIVE_URL, wire_format="openai"), OpenAICompatibleAdapter)
+
+    service = BenchmarkService(repo=None, reporter=None)
+    assert isinstance(service._adapter_for("gemini", NATIVE_URL), GeminiAdapter)  # noqa: SLF001
+    assert isinstance(service._adapter_for("vllm", NATIVE_URL), GeminiAdapter)  # noqa: SLF001
+    with pytest.raises(ValueError, match="gemini"):
+        service._adapter_for("not-a-backend")  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    ("messages", "expected_contents", "expected_system"),
+    [
+        (
+            [{"role": "system", "content": "Be terse."}, {"role": "user", "content": "Hi"}],
+            [{"role": "user", "parts": [{"text": "Hi"}]}],
+            {"parts": [{"text": "Be terse."}]},
+        ),
+        (
+            [{"role": "system", "content": "One."}, {"role": "system", "content": "Two."}],
+            [],
+            {"parts": [{"text": "One.\n\nTwo."}]},
+        ),
+        (
+            [{"role": "assistant", "content": "Sure"}],
+            [{"role": "model", "parts": [{"text": "Sure"}]}],
+            None,
+        ),
+        (
+            [{**_assistant_call("get_weather", '{"city": "Berlin"}', "call_1"), "content": ""}],
             [
-                {"role": "system", "content": "Be terse."},
-                {"role": "user", "content": "Hi"},
-            ]
-        )
-        assert system == {"parts": [{"text": "Be terse."}]}
-        assert contents == [{"role": "user", "parts": [{"text": "Hi"}]}]
-
-    def test_multiple_system_messages_are_joined(self) -> None:
-        _, system = _to_gemini_contents(
-            [
-                {"role": "system", "content": "One."},
-                {"role": "system", "content": "Two."},
-            ]
-        )
-        assert system is not None
-        assert system["parts"][0]["text"] == "One.\n\nTwo."
-
-    def test_assistant_role_is_renamed_to_model(self) -> None:
-        contents, _ = _to_gemini_contents([{"role": "assistant", "content": "Sure"}])
-        assert contents[0]["role"] == "model"
-
-    def test_tool_call_arguments_are_parsed_into_args(self) -> None:
-        contents, _ = _to_gemini_contents(
+                {
+                    "role": "model",
+                    "parts": [_fc_part("get_weather", {"city": "Berlin"}, call_id="call_1")],
+                }
+            ],
+            None,
+        ),
+        (
+            [_assistant_call("f", "{oops")],
+            [{"role": "model", "parts": [_fc_part("f", call_id="c")]}],
+            None,
+        ),
+        (
+            [_assistant_call("f", "{}", extra={"thoughtSignature": "sig-abc"})],
+            [{"role": "model", "parts": [_fc_part("f", call_id="c", sig="sig-abc")]}],
+            None,
+        ),
+        (
+            [_assistant_call("f", "{}", extra={"google": {"thought_signature": "sig-xyz"}})],
+            [{"role": "model", "parts": [_fc_part("f", call_id="c", sig="sig-xyz")]}],
+            None,
+        ),
+        (
             [
                 {
                     "role": "assistant",
                     "content": "",
-                    "tool_calls": [
+                    "extra_content": {"gemini": {"thought_signature": "sig-empty-turn"}},
+                }
+            ],
+            [{"role": "model", "parts": [{"text": "", "thoughtSignature": "sig-empty-turn"}]}],
+            None,
+        ),
+        (
+            [
+                _assistant_call("get_weather", "{}", "c1"),
+                {"role": "tool", "tool_call_id": "c1", "content": '{"temp": 12}'},
+            ],
+            [
+                {"role": "model", "parts": [_fc_part("get_weather", call_id="c1")]},
+                {
+                    "role": "user",
+                    "parts": [
                         {
-                            "id": "call_1",
-                            "function": {"name": "get_weather", "arguments": '{"city": "Berlin"}'},
+                            "functionResponse": {
+                                "id": "c1",
+                                "name": "get_weather",
+                                "response": {"temp": 12},
+                            }
                         }
-                    ],
-                }
-            ]
-        )
-        call = contents[0]["parts"][0]["functionCall"]
-        assert call == {"name": "get_weather", "args": {"city": "Berlin"}, "id": "call_1"}
-
-    def test_malformed_arguments_degrade_to_empty_args(self) -> None:
-        contents, _ = _to_gemini_contents(
-            [
-                {
-                    "role": "assistant",
-                    "tool_calls": [{"id": "c", "function": {"name": "f", "arguments": "{oops"}}],
-                }
-            ]
-        )
-        assert contents[0]["parts"][0]["functionCall"]["args"] == {}
-
-    def test_thought_signature_round_trips(self) -> None:
-        contents, _ = _to_gemini_contents(
-            [
-                {
-                    "role": "assistant",
-                    "tool_calls": [
-                        {
-                            "id": "c",
-                            "function": {"name": "f", "arguments": "{}"},
-                            "extra_content": {"thoughtSignature": "sig-abc"},
-                        }
-                    ],
-                }
-            ]
-        )
-        assert contents[0]["parts"][0]["thoughtSignature"] == "sig-abc"
-
-    def test_thought_signature_from_compat_layer_shape(self) -> None:
-        """A trace recorded through the OpenAI layer nests it under a vendor key."""
-        contents, _ = _to_gemini_contents(
-            [
-                {
-                    "role": "assistant",
-                    "tool_calls": [
-                        {
-                            "id": "c",
-                            "function": {"name": "f", "arguments": "{}"},
-                            "extra_content": {"google": {"thought_signature": "sig-xyz"}},
-                        }
-                    ],
-                }
-            ]
-        )
-        assert contents[0]["parts"][0]["thoughtSignature"] == "sig-xyz"
-
-    def test_tool_result_becomes_a_user_function_response(self) -> None:
-        contents, _ = _to_gemini_contents(
-            [
-                {
-                    "role": "assistant",
-                    "tool_calls": [
-                        {"id": "c1", "function": {"name": "get_weather", "arguments": "{}"}}
                     ],
                 },
-                {"role": "tool", "tool_call_id": "c1", "content": '{"temp": 12}'},
-            ]
-        )
-        response = contents[1]["parts"][0]["functionResponse"]
-        assert contents[1]["role"] == "user"
-        assert response["name"] == "get_weather"
-        assert response["response"] == {"temp": 12}
-
-    def test_non_json_tool_result_is_wrapped(self) -> None:
-        contents, _ = _to_gemini_contents(
-            [{"role": "tool", "name": "f", "tool_call_id": "c", "content": "plain text"}]
-        )
-        assert contents[0]["parts"][0]["functionResponse"]["response"] == {"result": "plain text"}
-
-    def test_parallel_tool_results_merge_into_one_turn(self) -> None:
-        contents, _ = _to_gemini_contents(
+            ],
+            None,
+        ),
+        (
+            [{"role": "tool", "name": "f", "tool_call_id": "c", "content": "plain text"}],
             [
-                {"role": "tool", "name": "a", "tool_call_id": "c1", "content": "{}"},
-                {"role": "tool", "name": "b", "tool_call_id": "c2", "content": "{}"},
-            ]
-        )
-        assert len(contents) == 1
-        assert len(contents[0]["parts"]) == 2
-
-
-class TestToolTranslation:
-    def _tool(self, parameters: dict[str, Any] | None) -> dict[str, Any]:
-        function: dict[str, Any] = {"name": "get_weather", "description": "Weather"}
-        if parameters is not None:
-            function["parameters"] = parameters
-        return {"type": "function", "function": function}
-
-    def test_tools_become_function_declarations(self) -> None:
-        tools = _to_gemini_tools(
-            [self._tool({"type": "object", "properties": {"city": {"type": "string"}}})]
-        )
-        assert tools is not None
-        declaration = tools[0]["functionDeclarations"][0]
-        assert declaration["name"] == "get_weather"
-        assert declaration["parameters"]["type"] == "OBJECT"
-        assert declaration["parameters"]["properties"]["city"]["type"] == "STRING"
-
-    def test_no_arg_tool_omits_parameters(self) -> None:
-        """An empty object schema is rejected by the API, so it must be dropped."""
-        tools = _to_gemini_tools([self._tool({"type": "object", "properties": {}})])
-        assert tools is not None
-        assert "parameters" not in tools[0]["functionDeclarations"][0]
-
-    def test_no_tools_returns_none(self) -> None:
-        assert _to_gemini_tools([]) is None
-        assert _to_gemini_tools(None) is None
-
-    def test_unsupported_schema_keys_are_dropped(self) -> None:
-        converted = _to_gemini_schema(
-            {
-                "$schema": "https://json-schema.org/draft-07/schema#",
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {"n": {"type": "integer", "default": 1, "description": "count"}},
-                "required": ["n"],
-            }
-        )
-        assert "$schema" not in converted
-        assert "additionalProperties" not in converted
-        assert "default" not in converted["properties"]["n"]
-        assert converted["properties"]["n"]["description"] == "count"
-        assert converted["required"] == ["n"]
-
-    def test_nested_array_items_are_converted(self) -> None:
-        converted = _to_gemini_schema(
-            {"type": "array", "items": {"type": "string", "additionalProperties": True}}
-        )
-        assert converted["items"] == {"type": "STRING"}
-
-    @pytest.mark.parametrize(
-        ("choice", "mode"),
-        [("auto", "AUTO"), ("none", "NONE"), ("required", "ANY"), ("any", "ANY")],
-    )
-    def test_tool_choice_modes(self, choice: str, mode: str) -> None:
-        config = _to_tool_config(choice)
-        assert config == {"functionCallingConfig": {"mode": mode}}
-
-    def test_named_tool_choice_restricts_the_call(self) -> None:
-        config = _to_tool_config({"type": "function", "function": {"name": "get_weather"}})
-        assert config == {
-            "functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["get_weather"]}
-        }
-
-
-class TestGenerationConfig:
-    def _config(self, **extra: Any) -> dict[str, Any]:
-        return _generation_config(
-            temperature=0.0,
-            max_tokens=256,
-            response_format=None,
-            extra_params=extra or None,
-        )
-
-    def test_core_sampling_options(self) -> None:
-        config = self._config()
-        assert config == {"temperature": 0.0, "maxOutputTokens": 256}
-
-    def test_openai_aliases_are_renamed(self) -> None:
-        config = self._config(top_p=0.9, top_k=40, stop=["END"])
-        assert config["topP"] == 0.9
-        assert config["topK"] == 40
-        assert config["stopSequences"] == ["END"]
-
-    def test_no_think_maps_to_zero_thinking_budget(self) -> None:
-        config = self._config(chat_template_kwargs={"enable_thinking": False})
-        assert config["thinkingConfig"] == {"thinkingBudget": 0}
-
-    def test_thinking_left_alone_when_enabled(self) -> None:
-        config = self._config(chat_template_kwargs={"enable_thinking": True})
-        assert "thinkingConfig" not in config
-
-    def test_unknown_options_are_dropped(self) -> None:
-        assert "guided_json" not in self._config(guided_json={"a": 1})
-
-    def test_json_response_format(self) -> None:
-        config = _generation_config(
-            temperature=0.0,
-            max_tokens=16,
-            response_format={
-                "type": "json_schema",
-                "json_schema": {"schema": {"type": "object", "properties": {}}},
-            },
-            extra_params=None,
-        )
-        assert config["responseMimeType"] == "application/json"
-        assert config["responseSchema"]["type"] == "OBJECT"
-
-
-class TestResponseParsing:
-    def test_text_response(self) -> None:
-        result = GeminiAdapter._parse_response(  # noqa: SLF001
-            {
-                "candidates": [{"content": {"parts": [{"text": "Hello"}]}, "finishReason": "STOP"}],
-                "usageMetadata": {"promptTokenCount": 11, "candidatesTokenCount": 2},
-            },
-            elapsed_ms=5.0,
-        )
-        assert result.content == "Hello"
-        assert result.prompt_tokens == 11
-        assert result.completion_tokens == 2
-
-    def test_thought_parts_become_reasoning(self) -> None:
-        result = GeminiAdapter._parse_response(  # noqa: SLF001
-            {
-                "candidates": [
-                    {
-                        "content": {
-                            "parts": [{"text": "thinking…", "thought": True}, {"text": "Answer"}]
-                        }
-                    }
-                ]
-            },
-            elapsed_ms=1.0,
-        )
-        assert result.content == "Answer"
-        assert result.reasoning == "thinking…"
-
-    def test_function_call_is_converted(self) -> None:
-        result = GeminiAdapter._parse_response(  # noqa: SLF001
-            {
-                "candidates": [
-                    {
-                        "content": {
-                            "parts": [
-                                {
-                                    "functionCall": {
-                                        "name": "get_weather",
-                                        "args": {"city": "NYC"},
-                                    },
-                                    "thoughtSignature": "sig",
-                                }
-                            ]
-                        }
-                    }
-                ]
-            },
-            elapsed_ms=1.0,
-        )
-        call = result.tool_calls[0]
-        assert call.name == "get_weather"
-        assert json.loads(call.arguments_str) == {"city": "NYC"}
-        assert call.extra_content == {"thoughtSignature": "sig"}
-
-    def test_missing_call_ids_are_assigned(self) -> None:
-        result = GeminiAdapter._parse_response(  # noqa: SLF001
-            {
-                "candidates": [
-                    {
-                        "content": {
-                            "parts": [
-                                {"functionCall": {"name": "a", "args": {}}},
-                                {"functionCall": {"name": "b", "args": {}}},
-                            ]
-                        }
-                    }
-                ]
-            },
-            elapsed_ms=1.0,
-        )
-        assert [c.id for c in result.tool_calls] == ["tool_call_1", "tool_call_2"]
-
-    def test_blocked_prompt_surfaces_a_reason(self) -> None:
-        result = GeminiAdapter._parse_response(  # noqa: SLF001
-            {"candidates": [], "promptFeedback": {"blockReason": "SAFETY"}},
-            elapsed_ms=1.0,
-        )
-        assert result.content == "[no content: SAFETY]"
-
-    def test_truncated_candidate_surfaces_finish_reason(self) -> None:
-        result = GeminiAdapter._parse_response(  # noqa: SLF001
-            {"candidates": [{"content": {"parts": []}, "finishReason": "MAX_TOKENS"}]},
-            elapsed_ms=1.0,
-        )
-        assert result.content == "[no content: MAX_TOKENS]"
-        assert result.finish_reason == "length"
-
-    def test_finish_reason_maps_onto_the_openai_vocabulary(self) -> None:
-        stop = GeminiAdapter._parse_response(  # noqa: SLF001
-            {"candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}]},
-            elapsed_ms=1.0,
-        )
-        assert stop.finish_reason == "stop"
-        other = GeminiAdapter._parse_response(  # noqa: SLF001
-            {"candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "SAFETY"}]},
-            elapsed_ms=1.0,
-        )
-        assert other.finish_reason == "safety"
-
-
-class _StreamResponse:
-    def __init__(self, lines: list[str]) -> None:
-        self._lines = lines
-
-    def raise_for_status(self) -> None:
-        return None
-
-    async def aiter_lines(self):
-        for line in self._lines:
-            yield line
-
-
-class _StreamClient:
-    def __init__(self, lines: list[str]) -> None:
-        self._lines = lines
-        self.request: dict[str, Any] | None = None
-
-    def stream(self, method: str, url: str, **kwargs: Any):
-        self.request = {"method": method, "url": url, **kwargs}
-        client = self
-
-        class _Ctx:
-            async def __aenter__(self):
-                return _StreamResponse(client._lines)
-
-            async def __aexit__(self, *args: object) -> None:
-                return None
-
-        return _Ctx()
-
-
-class TestStreamParsing:
-    def test_sse_chunks_accumulate_text_calls_and_usage(self) -> None:
-        chunks = [
-            'data: {"candidates": [{"content": {"parts": [{"text": "Hel"}]}}]}',
-            'data: {"candidates": [{"content": {"parts": [{"text": "lo"}]}}]}',
-            'data: {"candidates": [{"content": {"parts": ['
-            '{"functionCall": {"name": "f", "args": {"x": 1}}}]}}]}',
-            'data: {"usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 3}}',
-            "data: [DONE]",
-        ]
-        adapter = GeminiAdapter()
-        client = _StreamClient(chunks)
-
-        result = asyncio.run(
-            adapter._stream_request(client, "http://x", {}, {})  # type: ignore[arg-type]  # noqa: SLF001
-        )
-
-        assert result.content == "Hello"
-        assert [c.name for c in result.tool_calls] == ["f"]
-        assert result.prompt_tokens == 7
-        assert result.completion_tokens == 3
-        assert result.ttft_ms is not None
-
-    def test_thought_only_stream_starts_ttft(self) -> None:
-        """A thought chunk is generated output for TTFT purposes."""
-        client = _StreamClient(
-            [
-                'data: {"candidates":[{"content":{"parts":[{"text":"thinking","thought":true}]}}]}',
-                "data: [DONE]",
-            ]
-        )
-
-        result = asyncio.run(
-            GeminiAdapter()._stream_request(  # type: ignore[arg-type]  # noqa: SLF001
-                client, "http://x", {}, {}
-            )
-        )
-
-        assert result.content == ""
-        assert result.reasoning == "thinking"
-        assert result.ttft_ms is not None
-
-    def test_malformed_chunks_are_skipped(self) -> None:
-        adapter = GeminiAdapter()
-        client = _StreamClient(
-            [
-                "data: not-json",
-                ": keepalive",
-                'data: {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}',
-            ]
-        )
-
-        result = asyncio.run(
-            adapter._stream_request(client, "http://x", {}, {})  # type: ignore[arg-type]  # noqa: SLF001
-        )
-
-        assert result.content == "ok"
-
-    def _run(self, lines: list[str]):
-        return asyncio.run(
-            GeminiAdapter()._stream_request(_StreamClient(lines), "http://x", {}, {})  # type: ignore[arg-type]  # noqa: SLF001
-        )
-
-    def test_error_chunk_is_a_transport_error(self) -> None:
-        """Gemini can fail with ``{"error": ...}`` after HTTP 200; partial output is dropped."""
-        result = self._run(
-            [
-                'data: {"candidates": [{"content": {"parts": ['
-                '{"text": "par"}, {"functionCall": {"name": "f", "args": {}}}]}}]}',
-                'data: {"error": {"code": 503, "message": "The model is overloaded.",'
-                ' "status": "UNAVAILABLE"}}',
-            ]
-        )
-
-        assert result.transport_error_status == 503
-        assert result.transport_error_is_infrastructure is True
-        assert result.content == "[server error 503] The model is overloaded."
-        assert result.tool_calls == []
-
-    @pytest.mark.parametrize(
-        ("error", "status", "infrastructure"),
-        [
-            ({"code": 429, "message": "quota"}, 429, True),
-            ({"code": 400, "message": "bad request"}, 400, False),
-            ({"code": "UNAVAILABLE", "message": "x"}, 500, True),
-            ("backend crashed", 500, True),
-        ],
-    )
-    def test_error_chunk_status_classification(
-        self, error: object, status: int, infrastructure: bool
-    ) -> None:
-        result = self._run([f"data: {json.dumps({'error': error})}"])
-
-        assert result.transport_error_status == status
-        assert result.transport_error_is_infrastructure is infrastructure
-
-    def test_non_object_chunks_are_skipped(self) -> None:
-        result = self._run(
-            ["data: 5", 'data: {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}']
-        )
-
-        assert result.content == "ok"
-        assert result.transport_error_status is None
-
-    def test_completion_tokens_include_thinking_tokens(self) -> None:
-        """Thought tokens are generated output, as in the other adapters' counts."""
-        result = self._run(
-            [
-                'data: {"candidates": [{"content": {"parts": [{"text": "hi"}]}}],'
-                ' "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5,'
-                ' "thoughtsTokenCount": 200, "totalTokenCount": 215}}',
-            ]
-        )
-
-        assert result.prompt_tokens == 10
-        assert result.completion_tokens == 205
-
-    @pytest.mark.parametrize(
-        ("usage", "expected"),
-        [
-            ({"promptTokenCount": 1, "candidatesTokenCount": 5, "thoughtsTokenCount": 7}, 12),
-            ({"promptTokenCount": 1, "thoughtsTokenCount": 7}, 7),
-            ({"promptTokenCount": 1, "candidatesTokenCount": 5}, 5),
-            ({"promptTokenCount": 1}, None),
-        ],
-    )
-    def test_non_stream_completion_tokens_include_thinking_tokens(
-        self, usage: dict[str, int], expected: int | None
-    ) -> None:
-        result = GeminiAdapter._parse_response(  # noqa: SLF001
-            {"candidates": [{"content": {"parts": [{"text": "ok"}]}}], "usageMetadata": usage},
-            elapsed_ms=1.0,
-        )
-
-        assert result.completion_tokens == expected
-
-    def test_sse_data_without_space_is_valid(self) -> None:
-        adapter = GeminiAdapter()
-        client = _StreamClient(
-            [
-                'data:{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}',
-                "data:[DONE]",
-            ]
-        )
-
-        result = asyncio.run(
-            adapter._stream_request(client, "http://x", {}, {})  # type: ignore[arg-type]  # noqa: SLF001
-        )
-
-        assert result.content == "ok"
-
-    def test_json_200_is_parsed_when_stream_is_ignored(self) -> None:
-        class _JsonResponse:
-            headers = {"content-type": "application/json"}
-
-            def raise_for_status(self) -> None:
-                return None
-
-            async def aread(self) -> bytes:
-                return b'{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}'
-
-            async def aiter_lines(self):
-                raise AssertionError("ordinary JSON must not be iterated as SSE")
-                yield ""
-
-        class _JsonClient:
-            def stream(self, method: str, url: str, **kwargs: Any):
-                class _Ctx:
-                    async def __aenter__(self):
-                        return _JsonResponse()
-
-                    async def __aexit__(self, *args: object) -> None:
-                        return None
-
-                return _Ctx()
-
-        result = asyncio.run(
-            GeminiAdapter()._stream_request(  # type: ignore[arg-type]  # noqa: SLF001
-                _JsonClient(), "http://x", {}, {}
-            )
-        )
-
-        assert result.content == "ok"
-
-
-@pytest.mark.asyncio
-async def test_gemini_thought_signature_round_trip_and_stream_block_reason() -> None:
-    stream_chunks = [
-        {"candidates": [{"content": {"parts": [{"text": "Hello"}]}}]},
-        {
-            "candidates": [
                 {
-                    "content": {"parts": [{"text": "", "thoughtSignature": "sig-final-chunk"}]},
-                    "finishReason": "STOP",
+                    "role": "user",
+                    "parts": [
+                        {
+                            "functionResponse": {
+                                "id": "c",
+                                "name": "f",
+                                "response": {"result": "plain text"},
+                            }
+                        }
+                    ],
                 }
-            ]
-        },
-    ]
-    pretty_first = "\r\n".join(
-        f"data: {line}" for line in json.dumps(stream_chunks[0], indent=2).splitlines()
+            ],
+            None,
+        ),
+    ],
+)
+def test_message_translation(
+    messages: list[dict[str, Any]],
+    expected_contents: list[dict[str, Any]],
+    expected_system: dict[str, Any] | None,
+) -> None:
+    contents, system = _to_gemini_contents(messages)
+    assert system == expected_system
+    assert contents == expected_contents
+
+
+def test_parallel_tool_results_and_shared_signature() -> None:
+    merged, _ = _to_gemini_contents(
+        [
+            {"role": "tool", "name": "a", "tool_call_id": "c1", "content": "{}"},
+            {"role": "tool", "name": "b", "tool_call_id": "c2", "content": "{}"},
+        ]
     )
-    sse_body = f"{pretty_first}\r\n\r\ndata: {json.dumps(stream_chunks[1])}\r\n\r\n".encode()
-    blocked_body = f"data: {json.dumps({'promptFeedback': {'blockReason': 'SAFETY'}})}\n\n".encode()
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.headers.get("x-blocked") == "1":
-            return httpx.Response(
-                200, headers={"content-type": "text/event-stream"}, content=blocked_body
-            )
-        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
-
-    adapter = GeminiAdapter()
-    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    try:
-        res = await adapter.chat_completion(
-            model="gemini-3-pro",
-            messages=[{"role": "user", "content": "hi"}],
-            base_url="https://generativelanguage.googleapis.com",
-            stream=True,
-        )
-        assert res.content == "Hello"
-        assert res.message_extra_content == {"thoughtSignature": "sig-final-chunk"}
-
-        rebuilt = _assistant_message(res)
-        contents, _ = _to_gemini_contents([{"role": "user", "content": "hi"}, rebuilt])
-        assert contents[1]["parts"] == [{"text": "Hello", "thoughtSignature": "sig-final-chunk"}]
-    finally:
-        await adapter.aclose()
-
-    blocked_adapter = GeminiAdapter(default_headers={"x-blocked": "1"})
-    blocked_adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    try:
-        blocked = await blocked_adapter.chat_completion(
-            model="gemini-3-pro",
-            messages=[{"role": "user", "content": "hi"}],
-            base_url="https://generativelanguage.googleapis.com",
-            stream=True,
-        )
-        assert blocked.content == "[no content: SAFETY]"
-    finally:
-        await blocked_adapter.aclose()
+    assert len(merged) == 1
+    assert len(merged[0]["parts"]) == 2
 
     parallel_contents, _ = _to_gemini_contents(
         [
@@ -755,20 +255,498 @@ async def test_gemini_thought_signature_round_trip_and_stream_block_reason() -> 
     assert parts[0].get("thoughtSignature") == "sig-shared"
     assert "thoughtSignature" not in parts[1]
 
-    err_resp = GeminiAdapter._parse_response(
-        {"error": {"code": 503, "message": "Service unavailable"}},
-        1.5,
+
+def test_tool_schema_and_tool_config_translation() -> None:
+    def make_tool(parameters: dict[str, Any] | None) -> dict[str, Any]:
+        fn: dict[str, Any] = {"name": "get_weather", "description": "Weather"}
+        if parameters is not None:
+            fn["parameters"] = parameters
+        return {"type": "function", "function": fn}
+
+    tools = _to_gemini_tools(
+        [make_tool({"type": "object", "properties": {"city": {"type": "string"}}})]
     )
-    assert err_resp.transport_error_status == 503
-    assert err_resp.transport_error_is_infrastructure is True
+    assert tools is not None
+    decl = tools[0]["functionDeclarations"][0]
+    assert decl["name"] == "get_weather"
+    assert decl["parameters"]["type"] == "OBJECT"
+    assert decl["parameters"]["properties"]["city"]["type"] == "STRING"
+
+    empty_tools = _to_gemini_tools([make_tool({"type": "object", "properties": {}})])
+    assert empty_tools is not None
+    assert "parameters" not in empty_tools[0]["functionDeclarations"][0]
+    assert _to_gemini_tools([]) is None
+    assert _to_gemini_tools(None) is None
+
+    converted = _to_gemini_schema(
+        {
+            "$schema": "https://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {"n": {"type": "integer", "default": 1, "description": "count"}},
+            "required": ["n"],
+        }
+    )
+    assert "$schema" not in converted
+    assert "additionalProperties" not in converted
+    assert "default" not in converted["properties"]["n"]
+    assert converted["properties"]["n"]["description"] == "count"
+    assert converted["required"] == ["n"]
+    arr = _to_gemini_schema(
+        {"type": "array", "items": {"type": "string", "additionalProperties": True}}
+    )
+    assert arr["items"] == {"type": "STRING"}
+
+    for choice, mode in [("auto", "AUTO"), ("none", "NONE"), ("required", "ANY"), ("any", "ANY")]:
+        assert _to_tool_config(choice) == {"functionCallingConfig": {"mode": mode}}
+    assert _to_tool_config({"type": "function", "function": {"name": "get_weather"}}) == {
+        "functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["get_weather"]}
+    }
 
 
-def test_generation_config_supports_max_completion_tokens_and_scalar_stop() -> None:
-    cfg = _generation_config(
+@pytest.mark.parametrize(
+    ("raw_schema", "expected"),
+    [
+        ({"type": ["string", "null"]}, {"type": "STRING", "nullable": True}),
+        ({"type": ["null", "integer"]}, {"type": "INTEGER", "nullable": True}),
+        (
+            {"type": ["string", "null"], "nullable": False, "description": "city"},
+            {"type": "STRING", "nullable": True, "description": "city"},
+        ),
+        ({"type": ["string", "integer"]}, {"anyOf": [{"type": "STRING"}, {"type": "INTEGER"}]}),
+        (
+            {"type": ["string", "integer", "null"]},
+            {"anyOf": [{"type": "STRING"}, {"type": "INTEGER"}], "nullable": True},
+        ),
+        ({"type": ["null"]}, {"nullable": True}),
+    ],
+)
+def test_to_gemini_schema_handles_nullable_and_union_type_lists(
+    raw_schema: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    assert _to_gemini_schema(raw_schema) == expected
+
+
+def test_generation_config_and_minimal_request() -> None:
+    assert _generation_config(
+        temperature=0.0, max_tokens=256, response_format=None, extra_params=None
+    ) == {"temperature": 0.0, "maxOutputTokens": 256}
+
+    aliased = _generation_config(
         temperature=0.0,
         max_tokens=1024,
         response_format=None,
-        extra_params={"max_completion_tokens": 256, "stop": "END"},
+        extra_params={
+            "top_p": 0.9,
+            "top_k": 40,
+            "stop": "END",
+            "max_completion_tokens": 256,
+            "guided_json": {"a": 1},
+        },
     )
-    assert cfg["maxOutputTokens"] == 256
-    assert cfg["stopSequences"] == ["END"]
+    assert (
+        aliased["topP"],
+        aliased["topK"],
+        aliased["stopSequences"],
+        aliased["maxOutputTokens"],
+    ) == (0.9, 40, ["END"], 256)
+    assert "guided_json" not in aliased
+
+    no_think = _generation_config(
+        temperature=0.0,
+        max_tokens=256,
+        response_format=None,
+        extra_params={"chat_template_kwargs": {"enable_thinking": False}},
+    )
+    think_on = _generation_config(
+        temperature=0.0,
+        max_tokens=256,
+        response_format=None,
+        extra_params={"chat_template_kwargs": {"enable_thinking": True}},
+    )
+    assert no_think["thinkingConfig"] == {"thinkingBudget": 0}
+    assert "thinkingConfig" not in think_on
+
+    json_cfg = _generation_config(
+        temperature=0.0,
+        max_tokens=16,
+        response_format={
+            "type": "json_schema",
+            "json_schema": {"schema": {"type": "object", "properties": {}}},
+        },
+        extra_params=None,
+    )
+    assert json_cfg["responseMimeType"] == "application/json"
+    assert json_cfg["responseSchema"]["type"] == "OBJECT"
+
+    url, payload, headers = minimal_request(
+        NATIVE_URL,
+        "gemini-2.5-flash",
+        None,
+        wire_format="gemini",
+        extra_params={"chat_template_kwargs": {"enable_thinking": False}},
+    )
+    assert ":generateContent" in url
+    assert "x-goog-api-key" not in headers
+    assert payload["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
+    assert payload["contents"][0]["parts"][0]["text"] == "Say hello."
+
+
+@pytest.mark.parametrize(
+    ("raw", "checks"),
+    [
+        (
+            _cand(
+                {"text": "Hello"},
+                finish="STOP",
+                usageMetadata={"promptTokenCount": 11, "candidatesTokenCount": 2},
+            ),
+            dict(content="Hello", prompt_tokens=11, completion_tokens=2, finish_reason="stop"),
+        ),
+        (
+            _cand({"text": "thinking…", "thought": True}, {"text": "Answer"}),
+            dict(content="Answer", reasoning="thinking…"),
+        ),
+        (
+            {"candidates": [], "promptFeedback": {"blockReason": "SAFETY"}},
+            dict(content="[no content: SAFETY]"),
+        ),
+        (
+            _cand(finish="MAX_TOKENS"),
+            dict(content="[no content: MAX_TOKENS]", finish_reason="length"),
+        ),
+        (_cand({"text": "ok"}, finish="SAFETY"), dict(finish_reason="safety")),
+        (
+            {"error": {"code": 503, "message": "Service unavailable"}},
+            dict(transport_error_status=503, transport_error_is_infrastructure=True),
+        ),
+        (
+            _cand({"text": "partial"}, error={"code": 503, "message": "overloaded"}),
+            dict(transport_error_status=503),
+        ),
+    ],
+)
+def test_response_parsing(raw: dict[str, Any], checks: dict[str, Any]) -> None:
+    res = GeminiAdapter._parse_response(raw, elapsed_ms=1.0)  # noqa: SLF001
+    for attr, val in checks.items():
+        assert getattr(res, attr) == val
+
+
+def test_response_parsing_function_calls_ids_and_usage() -> None:
+    sig_res = GeminiAdapter._parse_response(  # noqa: SLF001
+        _cand(_fc_part("get_weather", {"city": "NYC"}, sig="sig")), elapsed_ms=1.0
+    )
+    call = sig_res.tool_calls[0]
+    assert call.name == "get_weather"
+    assert json.loads(call.arguments_str) == {"city": "NYC"}
+    assert call.extra_content == {"thoughtSignature": "sig"}
+
+    ids_res = GeminiAdapter._parse_response(  # noqa: SLF001
+        _cand(_fc_part("a"), _fc_part("b")), elapsed_ms=1.0
+    )
+    assert [c.id for c in ids_res.tool_calls] == ["tool_call_1", "tool_call_2"]
+
+    for usage, expected in [
+        ({"promptTokenCount": 1, "candidatesTokenCount": 5, "thoughtsTokenCount": 7}, 12),
+        ({"promptTokenCount": 1, "thoughtsTokenCount": 7}, 7),
+        ({"promptTokenCount": 1, "candidatesTokenCount": 5}, 5),
+        ({"promptTokenCount": 1}, None),
+    ]:
+        parsed = GeminiAdapter._parse_response(  # noqa: SLF001
+            _cand({"text": "ok"}, usageMetadata=usage), elapsed_ms=1.0
+        )
+        assert parsed.completion_tokens == expected
+
+
+class _StreamResponse:
+    def __init__(self, lines: list[str], *, json_bytes: bytes | None = None) -> None:
+        self._lines = lines
+        self._json_bytes = json_bytes
+        self.headers = {"content-type": "application/json"} if json_bytes is not None else {}
+
+    def raise_for_status(self) -> None:
+        return None
+
+    async def aread(self) -> bytes:
+        assert self._json_bytes is not None
+        return self._json_bytes
+
+    async def aiter_lines(self):
+        if self._json_bytes is not None:
+            raise AssertionError("ordinary JSON must not be iterated as SSE")
+            yield ""
+        for line in self._lines:
+            yield line
+
+
+def _stream_run(lines: list[str], *, json_bytes: bytes | None = None):
+    class _Client:
+        def stream(self, method: str, url: str, **kwargs: Any):
+            class _Ctx:
+                async def __aenter__(self):
+                    return _StreamResponse(lines, json_bytes=json_bytes)
+
+                async def __aexit__(self, *args: object) -> None:
+                    return None
+
+            return _Ctx()
+
+    return asyncio.run(GeminiAdapter()._stream_request(_Client(), "http://x", {}, {}))  # type: ignore[arg-type]  # noqa: SLF001
+
+
+def _sse_data(obj: dict[str, Any]) -> str:
+    return f"data: {json.dumps(obj)}"
+
+
+def test_stream_parsing_variants() -> None:
+    multi = _stream_run(
+        [
+            _sse_data(_cand({"text": "Hel"})),
+            _sse_data(_cand({"text": "lo"})),
+            _sse_data(_cand(_fc_part("f", {"x": 1}))),
+            _sse_data({"usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 3}}),
+            "data: [DONE]",
+        ]
+    )
+    assert (multi.content, [c.name for c in multi.tool_calls], multi.prompt_tokens) == (
+        "Hello",
+        ["f"],
+        7,
+    )
+    assert multi.completion_tokens == 3
+    assert multi.ttft_ms is not None
+
+    thought = _stream_run([_sse_data(_cand({"text": "thinking", "thought": True})), "data: [DONE]"])
+    assert (thought.content, thought.reasoning) == ("", "thinking")
+    assert thought.ttft_ms is not None
+
+    ok_line = _sse_data(_cand({"text": "ok"}))
+    assert _stream_run(["data: not-json", ": keepalive", ok_line]).content == "ok"
+    assert _stream_run(["data: 5", ok_line]).content == "ok"
+    assert (
+        _stream_run(
+            ['data:{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}', "data:[DONE]"]
+        ).content
+        == "ok"
+    )
+    assert _stream_run([], json_bytes=json.dumps(_cand({"text": "ok"})).encode()).content == "ok"
+
+    thinking_usage = _stream_run(
+        [
+            _sse_data(
+                _cand(
+                    {"text": "hi"},
+                    usageMetadata={
+                        "promptTokenCount": 10,
+                        "candidatesTokenCount": 5,
+                        "thoughtsTokenCount": 200,
+                        "totalTokenCount": 215,
+                    },
+                )
+            )
+        ]
+    )
+    assert (thinking_usage.prompt_tokens, thinking_usage.completion_tokens) == (10, 205)
+
+    err_drop = _stream_run(
+        [
+            _sse_data(_cand({"text": "par"}, _fc_part("f"))),
+            _sse_data(
+                {
+                    "error": {
+                        "code": 503,
+                        "message": "The model is overloaded.",
+                        "status": "UNAVAILABLE",
+                    }
+                }
+            ),
+        ]
+    )
+    assert (
+        err_drop.transport_error_status,
+        err_drop.transport_error_is_infrastructure,
+        err_drop.tool_calls,
+    ) == (503, True, [])
+    assert err_drop.content == "[server error 503] The model is overloaded."
+
+
+@pytest.mark.parametrize(
+    ("error", "status", "infrastructure"),
+    [
+        ({"code": 429, "message": "quota"}, 429, True),
+        ({"code": 400, "message": "bad request"}, 400, False),
+        ({"code": "UNAVAILABLE", "message": "x"}, 500, True),
+        ("backend crashed", 500, True),
+    ],
+)
+def test_stream_error_chunk_status_classification(
+    error: object, status: int, infrastructure: bool
+) -> None:
+    res = _stream_run([_sse_data({"error": error})])
+    assert (res.transport_error_status, res.transport_error_is_infrastructure) == (
+        status,
+        infrastructure,
+    )
+
+
+@pytest.mark.asyncio
+async def test_gemini_http_transports_signatures_retries_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _call(handler, *, max_retries: int = 0, stream: bool = True):
+        adapter = GeminiAdapter(max_retries=max_retries)
+        adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))  # noqa: SLF001
+        try:
+            return await adapter.chat_completion(
+                model="gemini-3-pro",
+                messages=[{"role": "user", "content": "hi"}],
+                base_url=NATIVE_URL,
+                stream=stream,
+            )
+        finally:
+            await adapter.aclose()
+
+    def _sse_resp(text: str | bytes) -> httpx.Response:
+        kw = {"content": text} if isinstance(text, bytes) else {"text": text}
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, **kw)
+
+    # 1. CRLF multi-line SSE thoughtSignature round-trip + SAFETY block
+    pretty = "\r\n".join(
+        f"data: {ln}" for ln in json.dumps(_cand({"text": "Hello"}), indent=2).splitlines()
+    )
+    final_sig = json.dumps(
+        _cand({"text": "", "thoughtSignature": "sig-final-chunk"}, finish="STOP")
+    )
+    res = await _call(lambda _r: _sse_resp(f"{pretty}\r\n\r\ndata: {final_sig}\r\n\r\n".encode()))
+    assert res.content == "Hello"
+    assert res.message_extra_content == {"thoughtSignature": "sig-final-chunk"}
+    contents, _ = _to_gemini_contents([{"role": "user", "content": "hi"}, _assistant_message(res)])
+    assert contents[1]["parts"] == [{"text": "Hello", "thoughtSignature": "sig-final-chunk"}]
+
+    blocked = await _call(
+        lambda _r: _sse_resp(f"{_sse_data({'promptFeedback': {'blockReason': 'SAFETY'}})}\n\n")
+    )
+    assert blocked.content == "[no content: SAFETY]"
+
+    # 2. 4xx graceful error, 5xx retries & exhaustion
+    err400 = await _call(
+        lambda _r: httpx.Response(400, text='{"error": {"message": "invalid tool schema"}}')
+    )
+    assert err400.transport_error_status == 400
+    assert "invalid tool schema" in err400.content
+    assert err400.tool_calls == []
+
+    monkeypatch.setattr(http_retry, "_backoff_delay", lambda *args: 0.0)
+    tries = {"n": 0}
+    with pytest.raises(httpx.HTTPStatusError):
+        await _call(
+            lambda _r: (
+                tries.__setitem__("n", tries["n"] + 1),
+                httpx.Response(503, text="unavailable"),
+            )[1],
+            max_retries=1,
+        )
+    assert tries["n"] == 2
+
+    # 3. Modes: SSE call signature, JSON array, error JSON array, bad JSON, comment-only SSE
+    sse_call = (
+        _sse_data(
+            _cand(
+                {"text": "Checking...", "thought": True},
+                _fc_part("get_weather", {"city": "Berlin"}, call_id="call_sig_1", sig="sig-call-1"),
+                finish="STOP",
+            )
+        )
+        + "\n\ndata: [DONE]\n\n"
+    )
+    responses = {
+        "sse": _sse_resp(sse_call),
+        "json-array": httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            json=[
+                _cand({"text": "Hel"}),
+                _cand({"text": "lo", "thoughtSignature": "sig-arr"}, finish="STOP"),
+            ],
+        ),
+        "error-array": httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            json=[_cand({"text": "partial"}), {"error": {"code": 503, "message": "overloaded"}}],
+        ),
+        "bad-json": httpx.Response(
+            200, headers={"content-type": "application/json"}, content=b"42"
+        ),
+        "empty-sse": _sse_resp(": comment only\n\n"),
+    }
+    mode_results = {m: await _call(lambda r, m=m: responses[m]) for m in responses}
+    assert mode_results["sse"].reasoning == "Checking..."
+    assert mode_results["sse"].tool_calls[0].extra_content == {"thoughtSignature": "sig-call-1"}
+    assert mode_results["json-array"].content == "Hello"
+    assert mode_results["json-array"].message_extra_content == {"thoughtSignature": "sig-arr"}
+    assert mode_results["error-array"].transport_error_status == 503
+    assert "overloaded" in mode_results["error-array"].content
+    assert mode_results["bad-json"].malformed
+    assert mode_results["empty-sse"].malformed
+
+    # 4. Usage merge with null promptTokenCount, string JSON args, tail after [DONE]
+    merge_sse = "\n\n".join(
+        [
+            "data: {",
+            "data:   ",
+            _sse_data(
+                _cand(
+                    _fc_part("lookup", '{"city": "Tokyo"}', sig="sig-1"),
+                    usageMetadata={"promptTokenCount": 14},
+                )
+            ),
+            _sse_data(
+                _cand(
+                    {"text": "Done"},
+                    finish="STOP",
+                    usageMetadata={"promptTokenCount": None, "candidatesTokenCount": 6},
+                )
+            ),
+            "data: [DONE]",
+            _sse_data(_cand({"text": "TAIL"})),
+        ]
+    )
+    merged = await _call(lambda _r: _sse_resp(merge_sse))
+    assert (merged.content, merged.prompt_tokens, merged.completion_tokens) == ("Done", 14, 6)
+    assert merged.tool_calls[0].arguments == {"city": "Tokyo"}
+    assert merged.tool_calls[0].extra_content == {"thoughtSignature": "sig-1"}
+
+    # 5. Client closed during retry reopens cleanly
+    gem_retry = GeminiAdapter(max_retries=1)
+    n = {"i": 0}
+
+    def retry_handler(_r: httpx.Request) -> httpx.Response:
+        n["i"] += 1
+        return (
+            httpx.Response(503, json={"error": {"code": 503, "message": "busy"}})
+            if n["i"] == 1
+            else httpx.Response(200, json=_cand({"text": "ok"}, finish="STOP"))
+        )
+
+    c1, c2 = (
+        httpx.AsyncClient(transport=httpx.MockTransport(retry_handler)),
+        httpx.AsyncClient(transport=httpx.MockTransport(retry_handler)),
+    )
+    gem_retry._client = c1  # noqa: SLF001
+
+    def _reopen_client():
+        if gem_retry._client is None or gem_retry._client.is_closed:  # noqa: SLF001
+            gem_retry._client = c2  # noqa: SLF001
+        return gem_retry._client  # noqa: SLF001
+
+    monkeypatch.setattr(gem_retry, "_get_client", _reopen_client)
+    monkeypatch.setattr(
+        http_retry,
+        "_backoff_delay",
+        lambda *a: (asyncio.get_running_loop().create_task(gem_retry.aclose()), 0.0)[1],
+    )
+    recovered = await gem_retry.chat_completion(
+        model="gemini-2.5-flash", messages=[{"role": "user", "content": "hi"}], base_url=NATIVE_URL
+    )
+    assert recovered.content == "ok"
+    await gem_retry.aclose()

@@ -11,7 +11,6 @@ all five questions, against soft gold distributions.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import time
 from collections import Counter
@@ -33,6 +32,7 @@ from tool_eval_bench.domain.plugin import (
     OnPluginProgress,
 )
 from tool_eval_bench.domain.redaction import redact_urls
+from tool_eval_bench.plugins._runner import run_concurrent_items
 from tool_eval_bench.plugins.decision.evaluator import score_against_gold
 from tool_eval_bench.plugins.decision.metrics import (
     HIGH_CONFIDENCE,
@@ -144,39 +144,6 @@ class DecisionPlugin(BenchmarkPlugin):
 _Decide = Callable[[DecisionState, Mapping[str, DecisionQuestion]], Awaitable[DecisionResult]]
 
 
-async def _gather_all(jobs: list[Awaitable[None]]) -> None:
-    """Run every job and cancel pending work immediately on the first failure.
-
-    Each job records its own per-case errors, so anything that escapes is
-    either an unsupported endpoint or a bug, and both should stop the run.
-    """
-    tasks = [asyncio.ensure_future(job) for job in jobs]
-    pending: set[asyncio.Future[None]] = set(tasks)
-    first_exc: BaseException | None = None
-    try:
-        while pending:
-            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                if task.cancelled():
-                    continue
-                exc = task.exception()
-                if exc is not None and first_exc is None:
-                    first_exc = exc
-            if first_exc is not None:
-                for other in pending:
-                    other.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
-                pending.clear()
-                raise first_exc
-    except BaseException:
-        for task in pending:
-            task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-        raise
-
-
 async def _run_cases(
     cases: list[TypedDecisionCase],
     info: DatasetInfo,
@@ -187,35 +154,33 @@ async def _run_cases(
     # Progress counts decisions, not requests, so a tally of correct answers
     # adds up to the headline accuracy.
     total = sum(len(c.questions) for c in cases)
-    sem = asyncio.Semaphore(concurrency)
-    case_rows: list[list[dict[str, Any]]] = [[] for _ in cases]
     total_tokens = 0
-    progress_counter = 0
-    progress_lock = asyncio.Lock()
     t_start = time.monotonic()
 
-    async def eval_case(idx: int, case: TypedDecisionCase) -> None:
-        nonlocal total_tokens, progress_counter
+    async def eval_case(_idx: int, case: TypedDecisionCase) -> list[dict[str, Any]]:
+        nonlocal total_tokens
         try:
-            async with sem:
-                # The whole case in one request, as the card's leaderboard was
-                # scored.  Asking one question at a time changes the answers.
-                result = await decide(case.state, case.questions)
+            # The whole case in one request, as the card's leaderboard was scored.
+            result = await decide(case.state, case.questions)
             total_tokens += result.input_tokens
-            case_rows[idx] = [_answered_row(case, name, result) for name in case.questions]
+            return [_answered_row(case, name, result) for name in case.questions]
         except DecisionUnsupportedError:
             raise
         except Exception as exc:
             logger.debug("Decision case %s failed: %s", case.id, exc)
-            case_rows[idx] = [_error_row(case, name, exc) for name in case.questions]
+            return [_error_row(case, name, exc) for name in case.questions]
 
-        if on_progress:
-            async with progress_lock:
-                for row in case_rows[idx]:
-                    progress_counter += 1
-                    await on_progress(progress_counter, total, row)
-
-    await _gather_all([eval_case(i, case) for i, case in enumerate(cases)])
+    case_rows = await run_concurrent_items(
+        cases,
+        concurrency=concurrency,
+        plugin_name="decision",
+        evaluate_item=eval_case,
+        on_crash=None,
+        on_progress=on_progress,
+        progress_total=total,
+        progress_items=lambda group: group,
+        abort_exceptions=(DecisionUnsupportedError,),
+    )
 
     duration = time.monotonic() - t_start
     rows = [row for group in case_rows for row in group]

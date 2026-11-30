@@ -3,18 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import json
-from collections.abc import Iterable
-from pathlib import Path
-from typing import Any
+import logging
 
 import pytest
 
 from tool_eval_bench.domain.adapters import ChatCompletionResult, ProviderToolCall
 from tool_eval_bench.domain.tools_large import LARGE_TOOLSET
 from tool_eval_bench.plugins.registry import available_plugins, get_plugin
+from tool_eval_bench.plugins.toolscale import aggregate
+from tool_eval_bench.plugins.toolscale import plugin as plugin_mod
+from tool_eval_bench.plugins.toolscale import report as report_mod
 from tool_eval_bench.plugins.toolscale.catalog import (
-    Catalog,
     CatalogError,
     lint_catalog,
     load_builtin_catalog,
@@ -29,7 +30,6 @@ from tool_eval_bench.plugins.toolscale.grid import (
     WRONG_FILLER,
     WRONG_NEIGHBOUR,
     GridError,
-    ToolscaleItem,
     build_items,
     grade,
     max_count,
@@ -37,7 +37,7 @@ from tool_eval_bench.plugins.toolscale.grid import (
     select_targets,
     validate_counts,
 )
-from tool_eval_bench.plugins.toolscale.plugin import ToolscalePlugin
+from tool_eval_bench.plugins.toolscale.plugin import ToolscalePlugin, similarity_check
 from tool_eval_bench.plugins.toolscale.similarity import TfidfSpace, ToolSimilarity
 from tool_eval_bench.plugins.toolscale.stats import (
     bootstrap_mean_interval,
@@ -45,36 +45,27 @@ from tool_eval_bench.plugins.toolscale.stats import (
     wilson_interval,
 )
 
-# ---------------------------------------------------------------------------
-# Synthetic catalog
-# ---------------------------------------------------------------------------
-
 _QUALIFIERS = ("alpha", "beta", "gamma", "delta")
-# Implied queries refer to a variant by its position, never by its qualifier.
 _ORDINALS = {"alpha": "first", "beta": "second", "gamma": "third", "delta": "fourth"}
 
 
-def _catalog_data(domains: int = 5, families: int = 4, variants: int = 4) -> dict[str, Any]:
-    """A structurally valid catalog whose names and queries follow the lint rules."""
-    out: list[dict[str, Any]] = []
+def _catalog_data(domains=5, families=4, variants=4):
+    out = []
     for d in range(domains):
         fams = []
         for f in range(families):
             vs = []
             for v in range(variants):
-                qualifier = _QUALIFIERS[v % len(_QUALIFIERS)] + ("" if v < 4 else str(v))
+                q = _QUALIFIERS[v % len(_QUALIFIERS)] + ("" if v < 4 else str(v))
                 vs.append(
                     {
-                        "name": f"op{f}_dom{d}_{qualifier}",
-                        "qualifier": qualifier,
-                        "description": f"Operation {f} in domain {d}, {qualifier} flavour only.",
+                        "name": f"op{f}_dom{d}_{q}",
+                        "qualifier": q,
+                        "description": f"Operation {f} in domain {d}, {q} flavour only.",
                         "parameters": {f"key{d}": {"type": "string", "description": "Key"}},
                         "required": [f"key{d}"],
-                        "query": f"Please run the {qualifier} operation {f} for key K-{d}{f}{v}.",
-                        "query_implied": (
-                            f"Please run operation {f} the {_ORDINALS.get(qualifier, 'other')} "
-                            f"way for key K-{d}{f}{v}."
-                        ),
+                        "query": f"Please run the {q} operation {f} for key K-{d}{f}{v}.",
+                        "query_implied": f"Please run operation {f} the {_ORDINALS.get(q, 'other')} way for key K-{d}{f}{v}.",
                     }
                 )
             fams.append(
@@ -88,657 +79,502 @@ def _catalog_data(domains: int = 5, families: int = 4, variants: int = 4) -> dic
     return {"version": "test", "domains": out}
 
 
-def _catalog(**kwargs: Any) -> Catalog:
-    return parse_catalog(json.dumps(_catalog_data(**kwargs)).encode(), source="builtin")
+def _parse_cat(data, source="builtin"):
+    return parse_catalog(json.dumps(data).encode(), source=source)
 
 
-def _items(catalog: Catalog | None = None, **overrides: Any) -> list[ToolscaleItem]:
-    params: dict[str, Any] = {
+def _catalog(**kwargs):
+    return _parse_cat(_catalog_data(**kwargs))
+
+
+def _items(catalog=None, **overrides):
+    params = {
         "counts": [1, 4, 8, 16],
         "similarities": ["near", "related", "distinct"],
         "limit": None,
         "trials": 1,
         "seed": 7,
+        **overrides,
     }
-    params.update(overrides)
     return build_items(catalog or _catalog(), **params)
 
 
-def _by_name(catalog: Catalog) -> dict[str, Any]:
-    return {tool.name: tool for tool in catalog.tools}
+def _by_name(catalog):
+    return {t.name: t for t in catalog.tools}
 
 
-# ---------------------------------------------------------------------------
-# Catalog
-# ---------------------------------------------------------------------------
+def _response(name, *, finish="tool_calls"):
+    calls = [ProviderToolCall(id="c1", name=name, arguments_str="{}")] if name else []
+    return ChatCompletionResult(content="", tool_calls=calls, finish_reason=finish)
 
 
-class TestCatalogParsing:
-    def test_valid_catalog_builds_the_tree(self) -> None:
-        catalog = _catalog()
-        assert len(catalog.domains) == 5
-        assert len(catalog.families) == 20
-        assert len(catalog.tools) == 80
+class TestCatalogParsingAndLint:
+    def test_valid_catalog_hash_strict_schema_and_degraded_levels(self):
+        cat = _catalog()
+        assert (len(cat.domains), len(cat.families), len(cat.tools)) == (5, 20, 80)
 
-    def test_hash_pins_content(self) -> None:
         data = _catalog_data()
-        first = parse_catalog(json.dumps(data).encode(), source="builtin").sha256
+        first = _parse_cat(data).sha256
         assert first == parse_catalog(json.dumps(data, indent=2).encode(), source="builtin").sha256
         data["domains"][0]["families"][0]["variants"][0]["description"] += " Changed."
-        assert parse_catalog(json.dumps(data).encode(), source="builtin").sha256 != first
+        assert _parse_cat(data).sha256 != first
 
-    def test_openai_definition_is_strict(self) -> None:
-        tool = _catalog().tools[0].to_openai_tool()
-        params = tool["function"]["parameters"]
-        assert tool["type"] == "function"
-        assert params["additionalProperties"] is False
-        assert params["required"] == ["key0"]
-
-    @pytest.mark.parametrize(
-        ("mutate", "message"),
-        [
-            pytest.param(
-                lambda d: d["domains"][0]["families"][0]["variants"].pop(),
-                "at least 4 are needed",
-                id="three-variants",
-            ),
-            pytest.param(
-                lambda d: d["domains"][0]["families"].pop(), "at least 4 are needed", id="3-fams"
-            ),
-            pytest.param(
-                lambda d: d["domains"][1]["families"][0]["variants"][0].update(
-                    name=d["domains"][0]["families"][0]["variants"][0]["name"]
-                ),
-                "duplicate tool name",
-                id="duplicate-name",
-            ),
-            pytest.param(
-                lambda d: d["domains"][0]["families"][0]["variants"][0].update(name="bad name!"),
-                "name must match",
-                id="bad-name",
-            ),
-            pytest.param(
-                lambda d: d["domains"][0]["families"][0]["variants"][0].update(required=["nope"]),
-                "not declared",
-                id="undeclared-required",
-            ),
-            pytest.param(
-                lambda d: d["domains"][0]["families"][0]["variants"][0].update(
-                    parameters={"x": {"type": "object"}}
-                ),
-                "needs a 'type'",
-                id="bad-param-type",
-            ),
-            pytest.param(
-                lambda d: d["domains"][0]["families"][0]["variants"][0].update(query=" "),
-                "'query' must be a non-empty string",
-                id="empty-query",
-            ),
-            pytest.param(lambda d: d.pop("version"), "version", id="no-version"),
-            pytest.param(lambda d: d.update(domains=d["domains"][:1]), "two", id="one-domain"),
-        ],
-    )
-    def test_rejects_invalid_catalogs(self, mutate: Any, message: str) -> None:
-        data = _catalog_data()
-        mutate(data)
-        with pytest.raises(CatalogError, match=message):
-            parse_catalog(json.dumps(data).encode(), source="custom")
-
-    def test_description_levels_degrade_what_the_model_reads(self) -> None:
-        tool = _catalog().tools[0]
-        clean = tool.to_openai_tool()["function"]
-        terse = tool.to_openai_tool("terse")["function"]
-        bare = tool.to_openai_tool("bare")["function"]
-        assert clean["description"] == tool.description
-        assert terse["description"] == "Run operation 0 in domain 0."
-        assert "description" not in bare
-        for degraded in (terse, bare):
-            assert degraded["name"] == tool.name
-            assert all(
-                "description" not in p for p in degraded["parameters"]["properties"].values()
+        tool = cat.tools[0]
+        clean, terse, bare = (
+            tool.to_openai_tool()["function"],
+            tool.to_openai_tool("terse")["function"],
+            tool.to_openai_tool("bare")["function"],
+        )
+        assert tool.to_openai_tool()["type"] == "function"
+        assert clean["parameters"]["additionalProperties"] is False and clean["parameters"][
+            "required"
+        ] == ["key0"]
+        assert (
+            clean["description"] == tool.description
+            and terse["description"] == "Run operation 0 in domain 0."
+            and "description" not in bare
+        )
+        for deg in (terse, bare):
+            assert (
+                deg["name"] == tool.name
+                and deg["parameters"]["required"] == clean["parameters"]["required"]
             )
-            assert degraded["parameters"]["required"] == clean["parameters"]["required"]
-        # The catalog's own parameter schema is never mutated by degrading a copy.
+            assert all("description" not in p for p in deg["parameters"]["properties"].values())
         assert "description" in tool.parameters["key0"]
         with pytest.raises(ValueError, match="unknown description level"):
             tool.to_openai_tool("vague")
 
-    def test_degraded_levels_keep_only_callable_schema_keys(self) -> None:
-        data = _catalog_data()
-        data["domains"][0]["families"][0]["variants"][0]["parameters"]["key0"].update(
+        data2 = _catalog_data()
+        data2["domains"][0]["families"][0]["variants"][0]["parameters"]["key0"].update(
             title="Alpha key", examples=["alpha flavour"], enum=["K-000", "K-001"]
         )
-        tool = parse_catalog(json.dumps(data).encode(), source="custom").tools[0]
-        for level in ("terse", "bare"):
-            schema = tool.to_openai_tool(level)["function"]["parameters"]["properties"]["key0"]
-            assert schema == {"type": "string", "enum": ["K-000", "K-001"]}
-        clean = tool.to_openai_tool()["function"]["parameters"]["properties"]["key0"]
-        assert clean["title"] == "Alpha key"
-
-    def test_rejects_invalid_json(self) -> None:
+        t2 = _parse_cat(data2, "custom").tools[0]
+        for lvl in ("terse", "bare"):
+            assert t2.to_openai_tool(lvl)["function"]["parameters"]["properties"]["key0"] == {
+                "type": "string",
+                "enum": ["K-000", "K-001"],
+            }
+        assert (
+            t2.to_openai_tool()["function"]["parameters"]["properties"]["key0"]["title"]
+            == "Alpha key"
+        )
         with pytest.raises(CatalogError, match="not valid JSON"):
             parse_catalog(b"{nope", source="custom")
 
+    @pytest.mark.parametrize(
+        ("mutate", "message"),
+        [
+            (lambda d: d["domains"][0]["families"][0]["variants"].pop(), "at least 4 are needed"),
+            (lambda d: d["domains"][0]["families"].pop(), "at least 4 are needed"),
+            (
+                lambda d: d["domains"][1]["families"][0]["variants"][0].update(
+                    name=d["domains"][0]["families"][0]["variants"][0]["name"]
+                ),
+                "duplicate tool name",
+            ),
+            (
+                lambda d: d["domains"][0]["families"][0]["variants"][0].update(name="bad name!"),
+                "name must match",
+            ),
+            (
+                lambda d: d["domains"][0]["families"][0]["variants"][0].update(required=["nope"]),
+                "not declared",
+            ),
+            (
+                lambda d: d["domains"][0]["families"][0]["variants"][0].update(
+                    parameters={"x": {"type": "object"}}
+                ),
+                "needs a 'type'",
+            ),
+            (
+                lambda d: d["domains"][0]["families"][0]["variants"][0].update(query=" "),
+                "'query' must be a non-empty string",
+            ),
+            (lambda d: d.pop("version"), "version"),
+            (lambda d: d.update(domains=d["domains"][:1]), "two"),
+        ],
+    )
+    def test_rejects_invalid_catalogs(self, mutate, message):
+        data = _catalog_data()
+        mutate(data)
+        with pytest.raises(CatalogError, match=message):
+            _parse_cat(data, "custom")
 
-class TestCatalogLint:
-    def test_clean_catalog_has_no_findings(self) -> None:
+    def test_lint_rules(self):
         assert lint_catalog(_catalog()) == []
+        for field_updates, expected in (
+            ({"query": "Run operation 0 for key K-1."}, "does not name qualifier 'alpha'"),
+            (
+                {"query": "Run the alpha operation 0, not beta, for K-1."},
+                "sibling qualifier 'beta'",
+            ),
+            ({"query": "Call op0_dom0_alpha with alpha for key K-1."}, "contains tool name"),
+            (
+                {"query_implied": "Run the alpha operation 0 for K-1."},
+                "implied query names its qualifier 'alpha'",
+            ),
+            (
+                {"query_implied": "Run operation 0, not the beta one, for K-1."},
+                "implied query names sibling qualifier 'beta'",
+            ),
+            ({"name": "op0_dom0_generic"}, "does not carry qualifier"),
+        ):
+            d = _catalog_data()
+            d["domains"][0]["families"][0]["variants"][0].update(field_updates)
+            assert any(expected in f for f in lint_catalog(_parse_cat(d, "custom")))
 
-    def _lint_after(self, **variant_changes: Any) -> list[str]:
-        data = _catalog_data()
-        data["domains"][0]["families"][0]["variants"][0].update(variant_changes)
-        return lint_catalog(parse_catalog(json.dumps(data).encode(), source="custom"))
-
-    def test_query_must_name_its_qualifier(self) -> None:
-        findings = self._lint_after(query="Run operation 0 for key K-1.")
-        assert any("does not name qualifier 'alpha'" in f for f in findings)
-
-    def test_query_must_not_name_a_sibling_qualifier(self) -> None:
-        findings = self._lint_after(query="Run the alpha operation 0, not beta, for K-1.")
-        assert any("sibling qualifier 'beta'" in f for f in findings)
-
-    def test_query_must_not_contain_a_tool_name(self) -> None:
-        findings = self._lint_after(query="Call op0_dom0_alpha with alpha for key K-1.")
-        assert any("contains tool name" in f for f in findings)
-
-    def test_a_qualifier_may_contain_a_sibling_qualifier(self) -> None:
-        data = _catalog_data()
-        variant = data["domains"][0]["families"][0]["variants"][1]
-        variant.update(
+        d_sub = _catalog_data()
+        d_sub["domains"][0]["families"][0]["variants"][1].update(
             name="op0_dom0_super_alpha",
             qualifier="super alpha",
             query="Please run the super alpha operation 0 for key K-001.",
         )
-        catalog = parse_catalog(json.dumps(data).encode(), source="custom")
-        assert lint_catalog(catalog) == []
+        assert lint_catalog(_parse_cat(d_sub, "custom")) == []
 
-    def test_implied_query_must_not_name_its_qualifier(self) -> None:
-        findings = self._lint_after(query_implied="Run the alpha operation 0 for K-1.")
-        assert any("implied query names its qualifier 'alpha'" in f for f in findings)
-
-    def test_implied_query_must_not_name_a_sibling(self) -> None:
-        findings = self._lint_after(query_implied="Run operation 0, not the beta one, for K-1.")
-        assert any("implied query names sibling qualifier 'beta'" in f for f in findings)
-
-    def test_implied_query_must_not_use_a_distinctive_qualifier_word(self) -> None:
-        data = _catalog_data()
-        variant = data["domains"][0]["families"][0]["variants"][1]
-        variant.update(
+        d_word = _catalog_data()
+        v = d_word["domains"][0]["families"][0]["variants"][1]
+        v.update(
             name="op0_dom0_same_day",
             qualifier="same day",
             query="Please run the same day operation 0 for key K-001.",
             query_implied="Please run operation 0 so it is done the same evening, key K-001.",
         )
-        findings = lint_catalog(parse_catalog(json.dumps(data).encode(), source="custom"))
-        assert any("qualifier word 'same'" in f for f in findings)
-        # "day" alone is too generic to give the answer away.
-        variant["query_implied"] = "Please run operation 0 before the day ends, key K-001."
-        assert lint_catalog(parse_catalog(json.dumps(data).encode(), source="custom")) == []
+        assert any("qualifier word 'same'" in f for f in lint_catalog(_parse_cat(d_word, "custom")))
+        v["query_implied"] = "Please run operation 0 before the day ends, key K-001."
+        assert lint_catalog(_parse_cat(d_word, "custom")) == []
 
-    def test_terse_description_must_favour_no_variant(self) -> None:
-        data = _catalog_data()
-        data["domains"][0]["families"][0]["description_terse"] = "Run the alpha operation."
-        findings = lint_catalog(parse_catalog(json.dumps(data).encode(), source="custom"))
-        assert any("terse description names qualifier 'alpha'" in f for f in findings)
-
-    def test_terse_description_must_not_contain_a_tool_name(self) -> None:
-        data = _catalog_data()
-        data["domains"][0]["families"][0]["description_terse"] = "Run op0_dom0_alpha for a key."
-        findings = lint_catalog(parse_catalog(json.dumps(data).encode(), source="custom"))
-        assert any("terse description contains tool name" in f for f in findings)
-
-    def test_every_variant_name_carries_its_qualifier(self) -> None:
-        findings = self._lint_after(name="op0_dom0_generic")
-        assert any("does not carry qualifier" in f for f in findings)
+        for terse_txt, needle in (
+            ("Run the alpha operation.", "terse description names qualifier 'alpha'"),
+            ("Run op0_dom0_alpha for a key.", "terse description contains tool name"),
+        ):
+            dt = _catalog_data()
+            dt["domains"][0]["families"][0]["description_terse"] = terse_txt
+            assert any(needle in f for f in lint_catalog(_parse_cat(dt, "custom")))
 
 
-# ---------------------------------------------------------------------------
-# Grid
-# ---------------------------------------------------------------------------
+class TestGridAndGrading:
+    def test_validation_and_targets(self):
+        cat = _catalog()
+        assert max_count(cat) == 17 and max_count(cat, "crowded") == 56
+        d5 = _catalog_data()
+        extra = {
+            **d5["domains"][1]["families"][0]["variants"][0],
+            "name": "op0_dom1_epsilon",
+            "qualifier": "epsilon",
+            "query": "epsilon op K-1.",
+        }
+        d5["domains"][1]["families"][0]["variants"].append(extra)
+        assert max_count(_parse_cat(d5, "custom"), "crowded") == 56
 
-
-class TestGridValidation:
-    def test_max_count_is_outside_families_plus_one(self) -> None:
-        # 20 families, 4 in the target's domain: 16 outside, so N <= 17.
-        assert max_count(_catalog()) == 17
-
-    def test_crowded_max_count_reserves_the_largest_families(self) -> None:
-        # 16 outside families of 4 tools; 3 reserved for distinct neighbours leaves
-        # 52 filler tools, plus the target and 3 neighbours.
-        assert max_count(_catalog(), "crowded") == 56
-        data = _catalog_data()
-        extra = dict(data["domains"][1]["families"][0]["variants"][0])
-        extra.update(name="op0_dom1_epsilon", qualifier="epsilon", query="epsilon op K-1.")
-        data["domains"][1]["families"][0]["variants"].append(extra)
-        catalog = parse_catalog(json.dumps(data).encode(), source="custom")
-        # A 5-variant family may be one of the reserved three, so the worst case
-        # does not grow; for the target's own domain it is simply not outside.
-        assert max_count(catalog, "crowded") == 56
-
-    def test_counts_beyond_sparse_need_crowded(self) -> None:
-        catalog = _catalog()
         with pytest.raises(GridError, match="crowded fillers reach 56"):
-            validate_counts([32], catalog)
-        assert validate_counts([32], catalog, ["sparse", "crowded"]) == [32]
+            validate_counts([32], cat)
+        assert validate_counts([32], cat, ["sparse", "crowded"]) == [32]
+        assert validate_counts([8, 1, 4, 8], cat) == [1, 4, 8]
         with pytest.raises(GridError, match="maximum of 56"):
-            validate_counts([57], catalog, ["sparse", "crowded"])
+            validate_counts([57], cat, ["sparse", "crowded"])
+        for bad in (0, 2, 3, 18):
+            with pytest.raises(GridError):
+                validate_counts([bad], cat)
 
-    def test_beyond_sparse_only_crowded_cells_exist(self) -> None:
-        catalog = _catalog()
-        items = _items(catalog, counts=[16, 32, 56], densities=["sparse", "crowded"])
-        sparse_counts = {i.count for i in items if i.density == "sparse"}
-        crowded_counts = {i.count for i in items if i.density == "crowded"}
-        assert sparse_counts == {16}
-        assert crowded_counts == {16, 32, 56}
+        beyond = _items(cat, counts=[16, 32, 56], densities=["sparse", "crowded"])
+        assert {i.count for i in beyond if i.density == "sparse"} == {16}
+        assert {i.count for i in beyond if i.density == "crowded"} == {16, 32, 56}
+        assert all(
+            len(i.tools) == i.count == len({t.name for t in i.tools})
+            and [r for _, r in i.roles].count("neighbour") == 3
+            for i in beyond
+        )
+        assert {len(i.tools) for i in _items(counts=[17], similarities=["distinct"], limit=4)} == {
+            17
+        }
+
+        t20 = select_targets(cat, None, seed=1)
+        assert len(t20) == 20 and len({(t.domain, t.family) for t in t20}) == 20
+        assert sorted(t.domain for t in select_targets(cat, 5, seed=1)) == [
+            f"dom{d}" for d in range(5)
+        ]
+        assert len({t.name for t in select_targets(cat, 40, seed=1)}) == 40
+        with pytest.raises(GridError):
+            select_targets(cat, 0, seed=1)
+
+    def test_grid_construction_tiers_nesting_cues_crowded_and_descriptions(self):
+        cat = _catalog()
+        tools = _by_name(cat)
+        items = _items(cat)
+        groups = {}
         for item in items:
-            assert len(item.tools) == item.count == len({t.name for t in item.tools})
-            assert [r for _, r in item.roles].count("neighbour") == 3
-
-    @pytest.mark.parametrize("bad", [0, 2, 3, 18])
-    def test_rejects_unbuildable_counts(self, bad: int) -> None:
-        with pytest.raises(GridError):
-            validate_counts([bad], _catalog())
-
-    def test_counts_are_sorted_and_deduplicated(self) -> None:
-        assert validate_counts([8, 1, 4, 8], _catalog()) == [1, 4, 8]
-
-    def test_unknown_similarity_is_rejected(self) -> None:
-        with pytest.raises(GridError, match="unknown similarity"):
-            _items(similarities=["near", "fuzzy"])
-
-    def test_largest_supported_count_builds(self) -> None:
-        items = _items(counts=[17], similarities=["distinct"], limit=4)
-        assert {len(item.tools) for item in items} == {17}
-
-
-class TestTargets:
-    def test_default_takes_one_target_per_family(self) -> None:
-        catalog = _catalog()
-        targets = select_targets(catalog, None, seed=1)
-        assert len(targets) == 20
-        assert len({(t.domain, t.family) for t in targets}) == 20
-
-    def test_small_limit_spreads_across_domains(self) -> None:
-        targets = select_targets(_catalog(), 5, seed=1)
-        assert sorted(t.domain for t in targets) == [f"dom{d}" for d in range(5)]
-
-    def test_limit_beyond_families_moves_to_second_variants(self) -> None:
-        targets = select_targets(_catalog(), 40, seed=1)
-        assert len({t.name for t in targets}) == 40
-
-    def test_zero_limit_is_rejected(self) -> None:
-        with pytest.raises(GridError):
-            select_targets(_catalog(), 0, seed=1)
-
-
-class TestGridConstruction:
-    def test_each_item_has_target_three_neighbours_and_fillers(self) -> None:
-        for item in _items():
-            roles = [role for _, role in item.roles]
-            assert len(item.tools) == item.count
-            assert len({t.name for t in item.tools}) == item.count
-            assert roles.count("target") == 1
+            roles = [r for _, r in item.roles]
+            assert (
+                len(item.tools) == item.count == len({t.name for t in item.tools})
+                and roles.count("target") == 1
+            )
             if item.similarity == CONTROL:
                 assert item.tools == (item.target,)
                 continue
-            assert roles.count("neighbour") == 3
-            assert roles.count("filler") == item.count - 4
-
-    def test_neighbours_come_from_their_tier(self) -> None:
-        catalog = _catalog()
-        tools = _by_name(catalog)
-        for item in _items(catalog):
-            neighbours = [tools[n] for n, role in item.roles if role == "neighbour"]
-            fillers = [tools[n] for n, role in item.roles if role == "filler"]
+            assert roles.count("neighbour") == 3 and roles.count("filler") == item.count - 4
+            groups.setdefault((item.target.name, item.trial, item.count), {})[item.similarity] = (
+                item
+            )
+            nbs = [tools[n] for n, r in item.roles if r == "neighbour"]
+            fls = [tools[n] for n, r in item.roles if r == "filler"]
             t = item.target
             if item.similarity == "near":
-                assert all(n.domain == t.domain and n.family == t.family for n in neighbours)
+                assert all(n.domain == t.domain and n.family == t.family for n in nbs)
             elif item.similarity == "related":
-                assert all(n.domain == t.domain and n.family != t.family for n in neighbours)
-                assert len({n.family for n in neighbours}) == 3
-            elif item.similarity == "distinct":
-                assert all(n.domain != t.domain for n in neighbours)
-            # Fillers are unrelated to the target and to each other: one per family.
-            assert all(f.domain != t.domain for f in fillers)
-            outside = [(x.domain, x.family) for x in fillers + neighbours if x.domain != t.domain]
-            assert len(outside) == len(set(outside))
+                assert (
+                    all(n.domain == t.domain and n.family != t.family for n in nbs)
+                    and len({n.family for n in nbs}) == 3
+                )
+            else:
+                assert all(n.domain != t.domain for n in nbs)
+            assert all(f.domain != t.domain for f in fls)
+            out = [(x.domain, x.family) for x in fls + nbs if x.domain != t.domain]
+            assert len(out) == len(set(out))
 
-    def _group(self, items: Iterable[ToolscaleItem]) -> dict[tuple, dict[str, ToolscaleItem]]:
-        groups: dict[tuple, dict[str, ToolscaleItem]] = {}
-        for item in items:
-            if item.similarity != CONTROL:
-                key = (item.target.name, item.trial, item.count)
-                groups.setdefault(key, {})[item.similarity] = item
-        return groups
+        for by_lvl in groups.values():
+            its = list(by_lvl.values())
+            assert len({frozenset(n for n, r in i.roles if r == "filler") for i in its}) == 1
+            assert len({tuple(dict(i.roles)[t.name] for t in i.tools) for i in its}) == 1
+            assert (
+                len(
+                    {
+                        tuple(t.name for t in i.tools if dict(i.roles)[t.name] == "filler")
+                        for i in its
+                    }
+                )
+                == 1
+            )
 
-    def test_tiers_share_fillers_and_slots(self) -> None:
-        for by_level in self._group(_items()).values():
-            items = list(by_level.values())
-            fillers = [{n for n, r in i.roles if r == "filler"} for i in items]
-            assert all(f == fillers[0] for f in fillers)
-            # Fillers sit in the same slots, the neighbours in the remaining
-            # ones, and the target at the same index, whichever tier is shown.
-            layouts = [[dict(i.roles)[t.name] for t in i.tools] for i in items]
-            assert all(layout == layouts[0] for layout in layouts)
-            filler_order = [
-                [t.name for t in i.tools if dict(i.roles)[t.name] == "filler"] for i in items
-            ]
-            assert all(order == filler_order[0] for order in filler_order)
-
-    def test_fillers_are_nested_as_count_grows(self) -> None:
-        items = _items()
-        for target in {i.target.name for i in items}:
-            fillers_by_count = {
+        for tgt in {i.target.name for i in items}:
+            f_cnt = {
                 i.count: {n for n, r in i.roles if r == "filler"}
                 for i in items
-                if i.target.name == target and i.similarity == "near"
+                if i.target.name == tgt and i.similarity == "near"
             }
-            assert fillers_by_count[4] <= fillers_by_count[8] <= fillers_by_count[16]
-            assert len(fillers_by_count[16]) == 12
+            assert f_cnt[4] <= f_cnt[8] <= f_cnt[16] and len(f_cnt[16]) == 12
+            pos = {
+                i.count: i.position
+                for i in items
+                if i.target.name == tgt and i.similarity == "near"
+            }
+            assert abs(pos[8] - pos[16]) <= 0.5 / 7 + 0.5 / 15 + 1e-9
 
-    def test_relative_position_is_held_across_counts(self) -> None:
-        items = [i for i in _items() if i.similarity == "near"]
-        for target in {i.target.name for i in items}:
-            positions = {i.count: i.position for i in items if i.target.name == target}
-            # index = round(u * (N - 1)), so each position is within 0.5/(N-1) of u.
-            assert abs(positions[8] - positions[16]) <= 0.5 / 7 + 0.5 / 15 + 1e-9
-
-    def test_same_seed_reproduces_the_grid(self) -> None:
-        a = _items(seed=3)
-        b = _items(seed=3)
-        assert [(i.item_id, [t.name for t in i.tools]) for i in a] == [
-            (i.item_id, [t.name for t in i.tools]) for i in b
+        assert [(i.item_id, [t.name for t in i.tools]) for i in _items(seed=3)] == [
+            (i.item_id, [t.name for t in i.tools]) for i in _items(seed=3)
         ]
-
-    def test_seed_and_trial_change_the_draw(self) -> None:
-        def layout(items: list[ToolscaleItem]) -> list[list[str]]:
-            return [[t.name for t in i.tools] for i in items if i.count == 16]
-
+        layout = lambda its: [[t.name for t in i.tools] for i in its if i.count == 16]  # noqa: E731
         assert layout(_items(seed=3)) != layout(_items(seed=4))
         two = _items(seed=3, trials=2)
-        first = [i for i in two if i.trial == 0]
-        second = [i for i in two if i.trial == 1]
-        assert len(first) == len(second)
-        assert layout(first) != layout(second)
+        t0, t1 = [i for i in two if i.trial == 0], [i for i in two if i.trial == 1]
+        assert len(t0) == len(t1) and layout(t0) != layout(t1)
 
-    def test_cues_share_the_tool_list_and_differ_in_the_query(self) -> None:
-        items = _items(cues=["literal", "implied"], counts=[1, 8])
-        pairs: dict[tuple, dict[str, ToolscaleItem]] = {}
-        for item in items:
-            key = (item.target.name, item.trial, item.count, item.similarity)
-            pairs.setdefault(key, {})[item.cue] = item
-        assert pairs and all(set(p) == {"literal", "implied"} for p in pairs.values())
-        for pair in pairs.values():
-            literal, implied = pair["literal"], pair["implied"]
-            assert literal.tools == implied.tools
-            assert literal.query == literal.target.query
-            assert implied.query == implied.target.query_implied
-            assert literal.item_id.replace("/literal/", "/implied/") == implied.item_id
+        cue_pairs = {}
+        for item in _items(cues=["literal", "implied"], counts=[1, 8]):
+            cue_pairs.setdefault((item.target.name, item.trial, item.count, item.similarity), {})[
+                item.cue
+            ] = item
+        assert cue_pairs and all(set(p) == {"literal", "implied"} for p in cue_pairs.values())
+        for p in cue_pairs.values():
+            lit, imp = p["literal"], p["implied"]
+            assert (
+                lit.tools == imp.tools
+                and lit.query == lit.target.query
+                and imp.query == imp.target.query_implied
+            )
+            assert lit.item_id.replace("/literal/", "/implied/") == imp.item_id
 
-    def test_unknown_cue_is_rejected(self) -> None:
-        with pytest.raises(GridError, match="unknown cue"):
-            _items(cues=["vague"])
-
-    def test_implied_cue_needs_every_implied_query(self) -> None:
-        data = _catalog_data()
-        del data["domains"][2]["families"][1]["variants"][3]["query_implied"]
-        catalog = parse_catalog(json.dumps(data).encode(), source="custom")
-        assert _items(catalog, cues=["literal"])  # literal alone still builds
-        with pytest.raises(GridError, match="1 lack one"):
-            _items(catalog, cues=["implied"])
-
-    def test_crowded_fillers_are_whole_families(self) -> None:
-        catalog = _catalog()
-        tools = _by_name(catalog)
-        items = _items(catalog, counts=[1, 4, 8, 16], densities=["sparse", "crowded"])
-        crowded = [i for i in items if i.density == "crowded"]
-        # The control and N=4 have no fillers, so crowded skips them.
+        both = _items(cat, counts=[1, 4, 8, 16], densities=["sparse", "crowded"])
+        crowded = [i for i in both if i.density == "crowded"]
         assert {i.count for i in crowded} == {8, 16}
         for item in crowded:
-            fillers = [tools[n] for n, r in item.roles if r == "filler"]
-            families: dict[tuple[str, str], int] = {}
-            for f in fillers:
+            fams = {}
+            for f in [tools[n] for n, r in item.roles if r == "filler"]:
                 assert f.domain != item.target.domain
-                families[(f.domain, f.family)] = families.get((f.domain, f.family), 0) + 1
-            assert set(families.values()) == {4}  # N-4 is a multiple of 4 here
-            neighbour_families = {
+                fams[(f.domain, f.family)] = fams.get((f.domain, f.family), 0) + 1
+            assert set(fams.values()) == {4}
+            nb_fams = {
                 (tools[n].domain, tools[n].family) for n, r in item.roles if r == "neighbour"
             }
-            assert not neighbour_families & set(families)
+            assert not nb_fams & set(fams)
 
-    def test_crowded_and_sparse_share_neighbours_and_slots(self) -> None:
-        items = _items(counts=[8, 16], densities=["sparse", "crowded"])
-        groups: dict[tuple, dict[str, ToolscaleItem]] = {}
-        for item in items:
-            key = (item.target.name, item.trial, item.count, item.similarity)
-            groups.setdefault(key, {})[item.density] = item
-        for pair in groups.values():
-            sparse, crowded = pair["sparse"], pair["crowded"]
-            layout = [[dict(i.roles)[t.name] for t in i.tools] for i in (sparse, crowded)]
-            assert layout[0] == layout[1]
-            neighbours = [
-                [t.name for t in i.tools if dict(i.roles)[t.name] != "filler"]
-                for i in (sparse, crowded)
+        pair_dens = {}
+        for item in _items(counts=[8, 16], densities=["sparse", "crowded"]):
+            pair_dens.setdefault((item.target.name, item.trial, item.count, item.similarity), {})[
+                item.density
+            ] = item
+        for p in pair_dens.values():
+            sp, cr = p["sparse"], p["crowded"]
+            assert [dict(sp.roles)[t.name] for t in sp.tools] == [
+                dict(cr.roles)[t.name] for t in cr.tools
             ]
-            assert neighbours[0] == neighbours[1]
-            assert crowded.item_id.endswith("/crowded/t0")
+            assert [t.name for t in sp.tools if dict(sp.roles)[t.name] != "filler"] == [
+                t.name for t in cr.tools if dict(cr.roles)[t.name] != "filler"
+            ]
+            assert cr.item_id.endswith("/crowded/t0")
 
-    def test_crowded_fillers_are_nested_and_leave_sparse_unchanged(self) -> None:
-        both = _items(counts=[8, 16], densities=["sparse", "crowded"])
-        sparse_only = _items(counts=[8, 16])
-        assert [(i.item_id, i.tools) for i in both if i.density == "sparse"] == [
-            (i.item_id, i.tools) for i in sparse_only
+        both816 = _items(counts=[8, 16], densities=["sparse", "crowded"])
+        assert [(i.item_id, i.tools) for i in both816 if i.density == "sparse"] == [
+            (i.item_id, i.tools) for i in _items(counts=[8, 16])
         ]
-        for target in {i.target.name for i in both}:
-            by_count = {
+        for tgt in {i.target.name for i in both816}:
+            by_c = {
                 i.count: {n for n, r in i.roles if r == "filler"}
-                for i in both
-                if i.target.name == target and i.density == "crowded" and i.similarity == "near"
+                for i in both816
+                if i.target.name == tgt and i.density == "crowded" and i.similarity == "near"
             }
-            assert by_count[8] <= by_count[16]
+            assert by_c[8] <= by_c[16]
 
-    def test_counts_without_cells_are_rejected(self) -> None:
-        # Crowded skips N=4 (no fillers), so a crowded-only grid at N=4 is empty.
-        with pytest.raises(GridError, match=r"\[4\] produce no cells"):
-            _items(counts=[4], densities=["crowded"])
-        with pytest.raises(GridError, match=r"\[4\] produce no cells"):
-            _items(counts=[1, 4, 8], densities=["crowded"])
+        desc_items = _items(counts=[1, 8], descriptions=["clean", "terse", "bare"])
+        d_groups = {}
+        for item in desc_items:
+            d_groups.setdefault(
+                (item.target.name, item.trial, item.count, item.similarity, item.cue), {}
+            )[item.descriptions] = item
+        assert d_groups and all(set(g) == {"clean", "terse", "bare"} for g in d_groups.values())
+        for g in d_groups.values():
+            assert (
+                len({tuple(t.name for t in x.tools) for x in g.values()}) == 1
+                and len({x.query for x in g.values()}) == 1
+            )
+            assert g["terse"].item_id.endswith("/terse/t0") and g["clean"].item_id.endswith(
+                f"/{g['clean'].cue}/t0"
+            )
+        assert all(
+            "description" not in t["function"]
+            for t in openai_tools(next(i for i in desc_items if i.descriptions == "bare"))
+        )
+
+    def test_grid_errors_and_privacy(self):
+        d_cue = _catalog_data()
+        del d_cue["domains"][2]["families"][1]["variants"][3]["query_implied"]
+        c_cue = _parse_cat(d_cue, "custom")
+        assert _items(c_cue, cues=["literal"])
+        with pytest.raises(GridError, match="1 lack one") as exc_cue:
+            _items(c_cue, cues=["implied"])
+        assert "op1_dom2" not in str(exc_cue.value)
+
+        d_terse = _catalog_data()
+        del d_terse["domains"][1]["families"][2]["description_terse"]
+        c_terse = _parse_cat(d_terse, "custom")
+        assert _items(c_terse, descriptions=["clean", "bare"])
+        with pytest.raises(GridError, match="1 lack one") as exc_terse:
+            _items(c_terse, descriptions=["terse"])
+        assert "dom1" not in str(exc_terse.value)
+
+        for kw, match in (
+            ({"similarities": ["near", "fuzzy"]}, "unknown similarity"),
+            ({"cues": ["vague"]}, "unknown cue"),
+            ({"counts": [4], "densities": ["crowded"]}, r"\[4\] produce no cells"),
+            ({"counts": [1, 4, 8], "densities": ["crowded"]}, r"\[4\] produce no cells"),
+            ({"descriptions": ["poetic"]}, "unknown description level"),
+            ({"densities": ["packed"]}, "unknown filler density"),
+            ({"trials": 0}, None),
+        ):
+            with pytest.raises(GridError, match=match):
+                _items(**kw)
         assert _items(counts=[1, 8], densities=["crowded"])
 
-    def test_private_catalog_names_stay_out_of_cue_errors(self) -> None:
-        data = _catalog_data()
-        del data["domains"][2]["families"][1]["variants"][3]["query_implied"]
-        catalog = parse_catalog(json.dumps(data).encode(), source="custom")
-        with pytest.raises(GridError) as caught:
-            _items(catalog, cues=["implied"])
-        assert "op1_dom2" not in str(caught.value)
-
-    def test_description_levels_share_everything_but_the_text(self) -> None:
-        items = _items(counts=[1, 8], descriptions=["clean", "terse", "bare"])
-        groups: dict[tuple, dict[str, ToolscaleItem]] = {}
-        for item in items:
-            key = (item.target.name, item.trial, item.count, item.similarity, item.cue)
-            groups.setdefault(key, {})[item.descriptions] = item
-        assert groups and all(set(g) == {"clean", "terse", "bare"} for g in groups.values())
-        for group in groups.values():
-            assert len({tuple(t.name for t in g.tools) for g in group.values()}) == 1
-            assert len({g.query for g in group.values()}) == 1
-            assert group["terse"].item_id.endswith("/terse/t0")
-            assert group["clean"].item_id.endswith(f"/{group['clean'].cue}/t0")
-        sent = openai_tools(next(i for i in items if i.descriptions == "bare"))
-        assert all("description" not in t["function"] for t in sent)
-
-    def test_terse_needs_every_family_description(self) -> None:
-        data = _catalog_data()
-        del data["domains"][1]["families"][2]["description_terse"]
-        catalog = parse_catalog(json.dumps(data).encode(), source="custom")
-        assert _items(catalog, descriptions=["clean", "bare"])
-        with pytest.raises(GridError, match="1 lack one") as caught:
-            _items(catalog, descriptions=["terse"])
-        assert "dom1" not in str(caught.value)  # private catalog: no names
-        with pytest.raises(GridError, match="unknown description level"):
-            _items(descriptions=["poetic"])
-
-    def test_unknown_density_is_rejected(self) -> None:
-        with pytest.raises(GridError, match="unknown filler density"):
-            _items(densities=["packed"])
-
-    def test_trials_must_be_positive(self) -> None:
-        with pytest.raises(GridError):
-            _items(trials=0)
-
-
-# ---------------------------------------------------------------------------
-# Grading
-# ---------------------------------------------------------------------------
-
-
-def _response(name: str | None, *, finish: str = "tool_calls") -> ChatCompletionResult:
-    calls = [ProviderToolCall(id="c1", name=name, arguments_str="{}")] if name else []
-    return ChatCompletionResult(content="", tool_calls=calls, finish_reason=finish)
-
-
-class TestGrading:
-    def _item(self) -> ToolscaleItem:
-        return next(i for i in _items(counts=[8]) if i.similarity == "near")
-
-    def test_target_is_correct(self) -> None:
-        item = self._item()
-        assert grade(item, _response(item.target.name)) == (CORRECT, item.target.name)
-
-    def test_neighbour_and_filler_picks_are_told_apart(self) -> None:
-        item = self._item()
+    def test_grading_outcomes(self):
+        item = next(i for i in _items(counts=[8]) if i.similarity == "near")
         neighbour = next(n for n, r in item.roles if r == "neighbour")
         filler = next(n for n, r in item.roles if r == "filler")
+        assert grade(item, _response(item.target.name)) == (CORRECT, item.target.name)
         assert grade(item, _response(neighbour))[0] == WRONG_NEIGHBOUR
         assert grade(item, _response(filler))[0] == WRONG_FILLER
-
-    def test_unoffered_name_is_hallucinated(self) -> None:
-        assert grade(self._item(), _response("not_offered"))[0] == HALLUCINATED
-
-    def test_no_call_and_truncation(self) -> None:
-        assert grade(self._item(), _response(None, finish="stop"))[0] == NO_CALL
-        assert grade(self._item(), _response(None, finish="length"))[0] == TRUNCATED
+        assert grade(item, _response("not_offered"))[0] == HALLUCINATED
+        assert grade(item, _response(None, finish="stop"))[0] == NO_CALL
+        assert grade(item, _response(None, finish="length"))[0] == TRUNCATED
 
 
-# ---------------------------------------------------------------------------
-# Stats and similarity
-# ---------------------------------------------------------------------------
-
-
-class TestStats:
-    def test_wilson_handles_the_extremes(self) -> None:
-        assert wilson_interval(0, 10) == (0.0, 27.8)
-        assert wilson_interval(10, 10) == (72.2, 100.0)
-        assert wilson_interval(0, 0) == (0.0, 0.0)
-
-    def test_slope_per_doubling(self) -> None:
+class TestStatsAndSimilarity:
+    def test_stats_and_reexports(self, monkeypatch):
+        assert (
+            wilson_interval(0, 10) == (0.0, 27.8)
+            and wilson_interval(10, 10) == (72.2, 100.0)
+            and wilson_interval(0, 0) == (0.0, 0.0)
+        )
         assert slope_per_doubling([(4, 100.0), (8, 90.0), (16, 80.0)]) == pytest.approx(-10.0)
         assert slope_per_doubling([(4, 100.0)]) is None
+        vals = [0.0, 100.0, 50.0, 100.0, 0.0, 100.0]
+        lo, hi = bootstrap_mean_interval(vals)
+        assert (lo, hi) == bootstrap_mean_interval(vals) and lo <= sum(vals) / len(vals) <= hi
 
-    def test_bootstrap_is_deterministic_and_brackets_the_mean(self) -> None:
-        values = [0.0, 100.0, 50.0, 100.0, 0.0, 100.0]
-        low, high = bootstrap_mean_interval(values)
-        assert (low, high) == bootstrap_mean_interval(values)
-        assert low <= sum(values) / len(values) <= high
-
-
-class TestSimilarity:
-    def test_cosine_bounds(self) -> None:
         space = TfidfSpace([["invoice", "open"], ["weather", "marine"]])
         a = space.vector(["invoice", "open"])
-        assert space.cosine(a, a) == pytest.approx(1.0)
-        assert space.cosine(a, space.vector(["weather"])) == 0.0
+        assert (
+            space.cosine(a, a) == pytest.approx(1.0)
+            and space.cosine(a, space.vector(["weather"])) == 0.0
+        )
+        space2 = TfidfSpace([["invoice"], ["invoice", "open"]])
+        assert space2.idf("never_seen") > space2.idf("open") > space2.idf("invoice")
+        assert ToolSimilarity(t.to_openai_tool() for t in _catalog().tools).between(
+            LARGE_TOOLSET[0], LARGE_TOOLSET[0]
+        ) == pytest.approx(1.0)
 
-    def test_unseen_words_get_the_highest_weight(self) -> None:
-        space = TfidfSpace([["invoice"], ["invoice", "open"]])
-        assert space.idf("never_seen") > space.idf("open") > space.idf("invoice")
-
-    def test_category_l_tools_are_measurable_in_catalog_space(self) -> None:
-        sim = ToolSimilarity(t.to_openai_tool() for t in _catalog().tools)
-        assert sim.between(LARGE_TOOLSET[0], LARGE_TOOLSET[0]) == pytest.approx(1.0)
-
-    def test_between_caches_symmetric_pairs(self, monkeypatch: pytest.MonkeyPatch) -> None:
         tools = [t.to_openai_tool() for t in _catalog().tools[:4]]
         sim = ToolSimilarity(tools)
-        orig_cosine = sim.space.cosine
-        calls = 0
+        orig, calls = sim.space.cosine, 0
 
-        def counting_cosine(a: Any, b: Any) -> float:
+        def counting(x, y):
             nonlocal calls
             calls += 1
-            return orig_cosine(a, b)
+            return orig(x, y)
 
-        monkeypatch.setattr(sim.space, "cosine", counting_cosine)
-        first = sim.between(tools[0], tools[1])
-        second = sim.between(tools[1], tools[0])
-        third = sim.between(tools[0], tools[1])
-        assert first == second == third
-        assert calls == 1
-
-    def test_plugin_module_reexports_aggregate_and_report_symbols(self) -> None:
-        from tool_eval_bench.plugins.toolscale import aggregate, plugin, report
-
-        assert plugin.summarize is aggregate.summarize
-        assert plugin.similarity_check is aggregate.similarity_check
-        assert plugin.render_report is report.render_report
-
-
-# ---------------------------------------------------------------------------
-# Plugin
-# ---------------------------------------------------------------------------
+        monkeypatch.setattr(sim.space, "cosine", counting)
+        assert (
+            sim.between(tools[0], tools[1])
+            == sim.between(tools[1], tools[0])
+            == sim.between(tools[0], tools[1])
+            and calls == 1
+        )
+        assert (
+            plugin_mod.summarize is aggregate.summarize
+            and plugin_mod.similarity_check is aggregate.similarity_check
+            and plugin_mod.render_report is report_mod.render_report
+        )
 
 
 class _StubAdapter:
-    """Picks the target, unless *policy* says otherwise for an item."""
+    def __init__(self, policy=None, tools_policy=None):
+        self.policy, self.tools_policy, self.requests = policy, tools_policy, []
 
-    def __init__(self, policy: Any = None, tools_policy: Any = None) -> None:
-        self.policy = policy
-        self.tools_policy = tools_policy
-        self.requests: list[dict[str, Any]] = []
-
-    async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
+    async def chat_completion(self, **kwargs):
         self.requests.append(kwargs)
-        query = kwargs["messages"][-1]["content"]
-        names = [t["function"]["name"] for t in kwargs["tools"]]
+        query, names = (
+            kwargs["messages"][-1]["content"],
+            [t["function"]["name"] for t in kwargs["tools"]],
+        )
         if self.tools_policy is not None:
             outcome = self.tools_policy(query, names, kwargs["tools"])
         elif self.policy is not None:
-            outcome = self.policy(query, names)
+            outcome = self.policy(query, names) if callable(self.policy) else self.policy
         else:
-            outcome = None
-        if outcome is not None:
-            if isinstance(outcome, ChatCompletionResult):
-                return outcome
-            if isinstance(outcome, Exception):
-                raise outcome
-            name = outcome
-        else:
-            # The synthetic queries name the qualifier and operation: pick by both.
-            name = next(n for n in names if _matches(query, n))
-        result = _response(name)
-        result.prompt_tokens = 50 * len(names)
-        result.completion_tokens = 5
-        return result
+            outcome = next(n for n in names if _matches(query, n))
+        if isinstance(outcome, ChatCompletionResult):
+            return outcome
+        if isinstance(outcome, Exception):
+            raise outcome
+        res = _response(outcome)
+        res.prompt_tokens, res.completion_tokens = 50 * len(names), 5
+        return res
 
 
-def _matches(query: str, name: str) -> bool:
-    """Whether a synthetic query, literal or implied, asks for tool *name*."""
-    op, dom, qualifier = name.split("_")
-    literal = f"{qualifier} operation {op[2:]}" in query
-    implied = f"operation {op[2:]} the {_ORDINALS.get(qualifier, 'other')} way" in query
-    return (literal or implied) and f"K-{dom[3:]}" in query
+def _matches(query, name):
+    op, dom, q = name.split("_")
+    return (
+        f"{q} operation {op[2:]}" in query
+        or f"operation {op[2:]} the {_ORDINALS.get(q, 'other')} way" in query
+    ) and f"K-{dom[3:]}" in query
 
 
-def _near_confuser(query: str, names: list[str]) -> str:
-    """Wrong whenever a near sibling is present: picks a same-family other variant."""
-    target = next(n for n in names if _matches(query, n))
-    op, dom, _ = target.split("_")
-    siblings = [n for n in names if n.startswith(f"{op}_{dom}_") and n != target]
-    return siblings[0] if siblings else target
+def _near_confuser(query, names):
+    tgt = next(n for n in names if _matches(query, n))
+    op, dom, _ = tgt.split("_")
+    sibs = [n for n in names if n.startswith(f"{op}_{dom}_") and n != tgt]
+    return sibs[0] if sibs else tgt
 
 
-async def _run(items: list[ToolscaleItem], adapter: Any, catalog: Catalog) -> Any:
+async def _run(items, adapter, catalog):
     return await ToolscalePlugin().run(
         adapter, model="m", base_url="http://x", items=items, catalog=catalog, concurrency=4
     )
@@ -747,326 +583,59 @@ async def _run(items: list[ToolscaleItem], adapter: Any, catalog: Catalog) -> An
 @pytest.mark.asyncio
 class TestToolscalePlugin:
     @pytest.fixture(autouse=True)
-    def _fast_bootstrap(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Keep plugin-wiring tests fast; full resample accuracy is covered in TestStats."""
-        import functools
-
-        from tool_eval_bench.plugins.toolscale import aggregate
-
+    def _fast_bootstrap(self, monkeypatch):
         monkeypatch.setattr(
             aggregate,
             "bootstrap_mean_interval",
             functools.partial(bootstrap_mean_interval, resamples=50),
         )
 
-    async def test_perfect_selection_scores_100(self) -> None:
-        catalog = _catalog()
-        result = await _run(_items(catalog), _StubAdapter(), catalog)
-        assert result.score == 100.0
-        assert result.details["control"]["literal"]["accuracy"] == 100.0
-        assert (result.details["call_rate"], result.details["accuracy_when_called"]) == (100, 100)
-        assert result.details["errors"] == 0
-        assert all(e["delta"] == 0 for e in result.details["similarity_effects"])
-
-    async def test_cue_effect_isolates_keyword_reliance(self) -> None:
-        """A model that only matches keywords: right on literal, confused on implied."""
-        catalog = _catalog()
-        items = _items(catalog, cues=["literal", "implied"], counts=[1, 4, 8], limit=4)
-
-        def keyword_matcher(query: str, names: list[str]) -> str:
-            target = next(n for n in names if _matches(query, n))
-            if target.split("_")[2] in query:
-                return target
-            return next(n for n in names if n != target)
-
-        plugin = ToolscalePlugin()
-        result = await _run(items, _StubAdapter(keyword_matcher), catalog)
-        d = result.details
-        assert d["by_cue"]["literal"]["accuracy_when_called"] == 100.0
-        assert d["by_cue"]["implied"]["accuracy_when_called"] == 0.0
-        assert d["by_cue"]["implied"]["call_rate"] == 100.0
-        assert d["cue_effects"] and all(e["delta"] == 100 for e in d["cue_effects"])
-        assert set(d["control"]) == {"literal", "implied"}
-        # The literal query leans toward its target by word overlap; the implied
-        # one carries no qualifier, so its lean is smaller.
-        q = d["query_check"]
-        assert q["literal"]["margin_over_sibling"] > q["implied"]["margin_over_sibling"]
-        report = "\n".join(plugin.render_report_section(result))
-        for heading in ("Headline by Cue", "Cue Effect", "Query Check", "(implied cue)"):
-            assert heading in report
-
-    async def test_density_effect_isolates_crowding(self) -> None:
-        """A model that loses the target only when the list holds whole clusters."""
-        catalog = _catalog()
-        items = _items(catalog, counts=[4, 8, 16], densities=["sparse", "crowded"])
-
-        def crowd_victim(query: str, names: list[str]) -> str:
-            target = next(n for n in names if _matches(query, n))
-            families = [n.rsplit("_", 1)[0] for n in names if n != target]
-            clustered = [n for n in names if families.count(n.rsplit("_", 1)[0]) >= 4]
-            return clustered[0] if clustered else target
-
-        plugin = ToolscalePlugin()
-        result = await _run(items, _StubAdapter(crowd_victim), catalog)
-        d = result.details
-        assert d["by_density"]["sparse"]["accuracy_when_called"] == 100.0
-        assert d["by_density"]["crowded"]["accuracy_when_called"] == 0.0
-        assert d["density_effects"] and all(e["delta"] == 100 for e in d["density_effects"])
-        crowded_cells = [c for c in d["cells"] if c["density"] == "crowded"]
-        assert all(c["outcomes"]["wrong_filler"] == c["items"] for c in crowded_cells)
-        crowding = d["similarity_check"]["filler_crowding"]
-        assert crowding["crowded"] > crowding["sparse"]
-        report = "\n".join(plugin.render_report_section(result))
-        for heading in ("Density Effect", "Headline by Fillers", "(literal cue, crowded fillers)"):
-            assert heading in report
-
-    async def test_counts_beyond_sparse_aggregate_cleanly(self) -> None:
-        catalog = _catalog()
-        items = _items(catalog, counts=[8, 16, 32], densities=["sparse", "crowded"], limit=6)
-        plugin = ToolscalePlugin()
-        result = await _run(items, _StubAdapter(), catalog)
-        d = result.details
-        assert d["counts"] == [8, 16, 32]
-        # Count effects run over each slice's own measured range.
-        ranges = {(e["density"], e["from_count"], e["to_count"]) for e in d["count_effects"]}
-        assert ranges == {("sparse", 8, 16), ("crowded", 8, 32)}
-        # Density effects only where both exist.
-        assert {e["count"] for e in d["density_effects"]} == {8, 16}
-        # Crowding is measured on each density's own largest list.
-        assert set(d["similarity_check"]["filler_crowding"]) == {"sparse", "crowded"}
-        report = "\n".join(plugin.render_report_section(result))
-        assert "N=32" in report
-
-    async def test_control_only_run_scores_the_control(self) -> None:
-        catalog = _catalog()
-        result = await _run(_items(catalog, counts=[1]), _StubAdapter(), catalog)
-        assert result.score == 100.0
-        assert result.details["grid_items"] == result.details["total"]
-        assert result.rating.startswith("★★★★★")
-
-    async def test_failed_items_table_survives_hostile_model_text(self) -> None:
-        catalog = _catalog()
-        items = _items(catalog, counts=[4], similarities=["near"], limit=2)
-
-        def hostile(query: str, names: list[str]) -> Any:
-            if query == items[0].target.query:
-                return _response("made|up\rname")
-            return ChatCompletionResult(content="Which | one?\r\nTell me.", finish_reason="stop")
-
-        plugin = ToolscalePlugin()
-        result = await _run(items, _StubAdapter(hostile), catalog)
-        report = plugin.render_report_section(result)
-        start = report.index(next(line for line in report if line.startswith("### Failed Items")))
-        rows = [line for line in report[start:] if line.startswith("| `")]
-        assert len(rows) == 2
-        for row in rows:
-            # 4 cells: unescaped pipes are exactly the 5 separators.
-            assert len([c for i, c in enumerate(row) if c == "|" and row[i - 1] != "\\"]) == 5
-            assert "\r" not in row
-
-    async def test_private_catalog_errors_log_coordinates_only(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        import logging
-
-        catalog = parse_catalog(json.dumps(_catalog_data()).encode(), source="custom")
-        items = _items(catalog, counts=[4], similarities=["near"], limit=1)
-
-        def boom(query: str, names: list[str]) -> Any:
-            return RuntimeError("server exploded")
-
-        with caplog.at_level(logging.DEBUG, logger="tool_eval_bench.plugins.toolscale.plugin"):
-            await _run(items, _StubAdapter(boom), catalog)
-        assert caplog.records
-        assert all(items[0].target.name not in r.getMessage() for r in caplog.records)
-
-    async def test_sparse_lists_define_the_flat_nearest_check(self) -> None:
-        catalog = _catalog()
-        both = _items(catalog, counts=[8, 16], densities=["sparse", "crowded"], limit=6)
-        sparse = _items(catalog, counts=[8, 16], limit=6)
-        from tool_eval_bench.plugins.toolscale.plugin import similarity_check
-
+    async def test_perfect_control_requests_near_confusion_and_report_sections(self):
+        cat = _catalog()
+        res = await _run(_items(cat), _StubAdapter(), cat)
         assert (
-            similarity_check(both, catalog)["nearest_by_count"]
-            == similarity_check(sparse, catalog)["nearest_by_count"]
+            res.score == 100.0
+            and res.details["control"]["literal"]["accuracy"] == 100.0
+            and res.details["errors"] == 0
+        )
+        assert (res.details["call_rate"], res.details["accuracy_when_called"]) == (100, 100)
+        assert all(e["delta"] == 0 for e in res.details["similarity_effects"])
+
+        ctrl = await _run(_items(cat, counts=[1]), _StubAdapter(), cat)
+        assert (
+            ctrl.score == 100.0
+            and ctrl.details["grid_items"] == ctrl.details["total"]
+            and ctrl.rating.startswith("★★★★★")
         )
 
-    async def test_description_effect_isolates_reliance_on_descriptions(self) -> None:
-        """A model that needs descriptions: right when clean, confused when degraded."""
-        catalog = _catalog()
-        items = _items(
-            catalog,
-            counts=[1, 4, 8],
-            cues=["literal", "implied"],
-            descriptions=["clean", "terse", "bare"],
-            limit=4,
+        items2 = _items(cat, counts=[8], similarities=["near"], limit=2)
+        ad = _StubAdapter()
+        await _run(items2, ad, cat)
+        assert sorted([t["function"]["name"] for t in r["tools"]] for r in ad.requests) == sorted(
+            [t.name for t in i.tools] for i in items2
+        )
+        assert all(r["stream"] is True and r["tool_choice"] == "auto" for r in ad.requests)
+
+        near_res = await _run(_items(cat), _StubAdapter(_near_confuser), cat)
+        nd = near_res.details
+        near_cells, other_cells = (
+            [c for c in nd["cells"] if c["similarity"] == "near"],
+            [c for c in nd["cells"] if c["similarity"] != "near"],
+        )
+        assert all(
+            c["accuracy"] == 0 and c["outcomes"]["wrong_neighbour"] == c["items"]
+            for c in near_cells
+        ) and all(c["accuracy"] == 100 for c in other_cells)
+        near_eff = [e for e in nd["similarity_effects"] if e["versus"] == "near"]
+        assert (
+            near_eff
+            and all(e["delta"] == 100 for e in near_eff)
+            and all(e["delta"] == 0 for e in nd["count_effects"])
         )
 
-        def needs_descriptions(query: str, names: list[str], tools: list[dict]) -> str:
-            target = next(n for n in names if _matches(query, n))
-            described = {t["function"]["name"]: t["function"].get("description") for t in tools}
-            if described[target] and "flavour" in described[target]:
-                return target
-            siblings = [n for n in names if n != target]
-            return siblings[0] if siblings else target
-
-        plugin = ToolscalePlugin()
-        result = await _run(items, _StubAdapter(tools_policy=needs_descriptions), catalog)
-        d = result.details
-        assert d["by_descriptions"]["clean"]["accuracy_when_called"] == 100.0
-        assert d["by_descriptions"]["terse"]["accuracy_when_called"] == 0.0
-        assert d["by_descriptions"]["bare"]["accuracy_when_called"] == 0.0
-        effects = d["description_effects"]
-        assert {e["versus"] for e in effects} == {"terse", "bare"}
-        assert all(e["delta"] == 100 for e in effects)
-        assert {e["cue"] for e in effects} == {"literal", "implied"}
-        # Controls exist per cue and description level, labelled by both.
-        assert set(d["control"]) == {
-            f"{cue}, {level}"
-            for cue in ("literal", "implied")
-            for level in ("clean", "terse", "bare")
-        }
-        # Degraded descriptions remove the words that explain each variant.
-        q = d["query_check"]
-        assert q["literal, bare"]["query_to_target"] < q["literal"]["query_to_target"]
-        report = "\n".join(plugin.render_report_section(result))
-        for heading in (
-            "Description Effect",
-            "Headline by Descriptions",
-            "(implied cue, terse descriptions)",
-        ):
-            assert heading in report
-
-    async def test_crowded_only_run_has_no_phantom_sparse_slice(self) -> None:
-        catalog = _catalog()
-        items = _items(catalog, counts=[1, 8, 16], densities=["crowded"], limit=4)
-        plugin = ToolscalePlugin()
-        result = await _run(items, _StubAdapter(), catalog)
-        d = result.details
-        assert d["densities"] == ["crowded"]
-        assert set(d["by_density"]) == {"crowded"}
-        assert d["control"]  # the control still ran, as sparse
-        report = "\n".join(plugin.render_report_section(result))
-        assert "sparse fillers" not in report and "Headline by Fillers" not in report
-
-    async def test_effect_tables_say_all_when_no_other_axis_varies(self) -> None:
-        catalog = _catalog()
-        items = _items(catalog, counts=[8], descriptions=["clean", "bare"], limit=3)
-        plugin = ToolscalePlugin()
-        result = await _run(items, _StubAdapter(), catalog)
-        report = plugin.render_report_section(result)
-        start = report.index("### Description Effect")
-        row = next(line for line in report[start:] if line.startswith("| all | bare |"))
-        assert row
-
-    async def test_requests_carry_the_item_tool_list(self) -> None:
-        catalog = _catalog()
-        items = _items(catalog, counts=[8], similarities=["near"], limit=2)
-        adapter = _StubAdapter()
-        await _run(items, adapter, catalog)
-        sent = sorted([t["function"]["name"] for t in r["tools"]] for r in adapter.requests)
-        assert sent == sorted([t.name for t in i.tools] for i in items)
-        assert all(r["stream"] is True and r["tool_choice"] == "auto" for r in adapter.requests)
-
-    async def test_near_confusion_is_attributed_to_similarity(self) -> None:
-        catalog = _catalog()
-        result = await _run(_items(catalog), _StubAdapter(_near_confuser), catalog)
-        d = result.details
-        near_cells = [c for c in d["cells"] if c["similarity"] == "near"]
-        other_cells = [c for c in d["cells"] if c["similarity"] != "near"]
-        assert all(c["accuracy"] == 0 for c in near_cells)
-        assert all(c["outcomes"]["wrong_neighbour"] == c["items"] for c in near_cells)
-        assert all(c["accuracy"] == 100 for c in other_cells)
-        near_effects = [e for e in d["similarity_effects"] if e["versus"] == "near"]
-        assert near_effects and all(e["delta"] == 100 for e in near_effects)
-        # Similarity, not count, drove the drop: no tier changes with N.
-        assert all(e["delta"] == 0 for e in d["count_effects"])
-
-    async def test_abstention_is_separated_from_confusion(self) -> None:
-        catalog = _catalog()
-        items = _items(catalog, counts=[4], similarities=["near"], limit=4)
-        declined = items[0].target.query
-
-        def policy(query: str, names: list[str]) -> Any:
-            if query == declined:
-                return ChatCompletionResult(
-                    content="Which environment do you mean?", finish_reason="stop"
-                )
-            return next(n for n in names if _matches(query, n))
-
-        plugin = ToolscalePlugin()
-        result = await _run(items, _StubAdapter(policy), catalog)
-        cell = result.details["cells"][0]
-        assert (cell["accuracy"], cell["called"], cell["accuracy_when_called"]) == (75.0, 3, 100.0)
-        assert (result.details["call_rate"], result.details["accuracy_when_called"]) == (75, 100)
-        report = "\n".join(plugin.render_report_section(result))
-        assert "Accuracy When a Tool Was Called" in report
-        assert "*(no call)* Which environment do you mean?" in report
-
-    async def test_request_errors_count_as_misses(self) -> None:
-        catalog = _catalog()
-        items = _items(catalog, counts=[4], similarities=["distinct"], limit=4)
-        failing = items[0].target.query
-
-        def policy(query: str, names: list[str]) -> Any:
-            if query == failing:
-                return RuntimeError("server exploded")
-            return next(n for n in names if _matches(query, n))
-
-        plugin = ToolscalePlugin()
-        result = await _run(items, _StubAdapter(policy), catalog)
-        assert result.details["errors"] == 1
-        assert result.details["incomplete"] is True
-        report = "\n".join(plugin.render_report_section(result))
-        assert "*(request failed)* RuntimeError: server exploded" in report
-        # An error is a miss, never a free pass: 3 of 4 items correct.
-        assert result.score == 75.0
-        assert result.details["grid_items"] == 4
-        # But it is not the model declining to act: the call rate leaves it out.
-        assert result.details["call_rate"] == 100.0
-        assert result.details["cells"][0]["call_rate"] == 100.0
-        assert result.details["cells"][0]["outcomes"]["error"] == 1
-
-    async def test_transport_rejection_is_an_error(self) -> None:
-        catalog = _catalog()
-        items = _items(catalog, counts=[4], similarities=["distinct"], limit=1)
-
-        def policy(query: str, names: list[str]) -> Any:
-            return ChatCompletionResult(content="[server error 400]", transport_error_status=400)
-
-        result = await _run(items, _StubAdapter(policy), catalog)
-        assert result.details["errors"] == 1
-
-    async def test_empty_grid_returns_a_zero_result(self) -> None:
-        result = await ToolscalePlugin().run(_StubAdapter(), model="m", base_url="http://x")
-        assert result.score == 0.0
-
-    async def test_zero_concurrency_is_rejected(self) -> None:
-        with pytest.raises(ValueError, match="concurrency"):
-            await ToolscalePlugin().run(
-                _StubAdapter(), model="m", base_url="http://x", items=[], concurrency=0
-            )
-
-    async def test_details_are_json_and_private_catalogs_leak_no_items(self) -> None:
-        data = _catalog_data()
-        catalog = parse_catalog(json.dumps(data).encode(), source="custom")
-        result = await _run(_items(catalog, limit=3), _StubAdapter(_near_confuser), catalog)
-        stored = json.dumps(result.details)
-        report = "\n".join(ToolscalePlugin().render_report_section(result))
-        for tool in catalog.tools:
-            assert tool.name not in stored
-            assert tool.query not in stored
-            assert tool.query not in report
-            assert f"`{tool.name}`" not in report
-        assert "withheld" in report
-
-    async def test_report_has_every_section(self) -> None:
-        catalog = _catalog()
-        result = await _run(
-            _items(catalog, trials=2, limit=5), _StubAdapter(_near_confuser), catalog
-        )
-        report = "\n".join(ToolscalePlugin().render_report_section(result))
-        for heading in (
+        rep_res = await _run(_items(cat, trials=2, limit=5), _StubAdapter(_near_confuser), cat)
+        rep = "\n".join(ToolscalePlugin().render_report_section(rep_res))
+        for h in (
             "Accuracy When a Tool Was Called (literal cue)",
             "Call Rate (literal cue)",
             "Combined Accuracy (literal cue)",
@@ -1078,228 +647,466 @@ class TestToolscalePlugin:
             "Accuracy by Target Position",
             "Failed Items",
         ):
-            assert heading in report
-        assert "±" in report  # trial spread appears with more than one trial
+            assert h in rep
+        assert "±" in rep
 
-    async def test_error_report_redacts_urls_and_abstain_reply_strips_thinking(self) -> None:
-        from tool_eval_bench.adapters.base import BackendAdapter, ChatCompletionResult
+    async def test_cue_density_description_and_crowded_effects(self):
+        cat = _catalog()
+        p = ToolscalePlugin()
 
-        secret_base = "http://admin:s3cretP@ss@internal-llm.corp:8000/v1"
-        secret_url = f"{secret_base}?api_key=sk-super-secret"
+        cue_res = await _run(
+            _items(cat, cues=["literal", "implied"], counts=[1, 4, 8], limit=4),
+            _StubAdapter(
+                lambda q, n: (
+                    next(x for x in n if _matches(q, x))
+                    if next(x for x in n if _matches(q, x)).split("_")[2] in q
+                    else next(x for x in n if x != next(y for y in n if _matches(q, y)))
+                )
+            ),
+            cat,
+        )
+        dc = cue_res.details
+        assert (
+            dc["by_cue"]["literal"]["accuracy_when_called"] == 100.0
+            and dc["by_cue"]["implied"]["accuracy_when_called"] == 0.0
+            and dc["by_cue"]["implied"]["call_rate"] == 100.0
+        )
+        assert (
+            dc["cue_effects"]
+            and all(e["delta"] == 100 for e in dc["cue_effects"])
+            and set(dc["control"]) == {"literal", "implied"}
+        )
+        assert (
+            dc["query_check"]["literal"]["margin_over_sibling"]
+            > dc["query_check"]["implied"]["margin_over_sibling"]
+        )
+        assert all(
+            h in "\n".join(p.render_report_section(cue_res))
+            for h in ("Headline by Cue", "Cue Effect", "Query Check", "(implied cue)")
+        )
 
-        class StaticAdapter(BackendAdapter):
-            def __init__(self, outcome: ChatCompletionResult | Exception) -> None:
-                self._outcome = outcome
+        def crowd_victim(query, names):
+            tgt = next(n for n in names if _matches(query, n))
+            fams = [n.rsplit("_", 1)[0] for n in names if n != tgt]
+            clustered = [n for n in names if fams.count(n.rsplit("_", 1)[0]) >= 4]
+            return clustered[0] if clustered else tgt
 
-            async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
-                if isinstance(self._outcome, Exception):
-                    raise self._outcome
-                return self._outcome
+        dens_res = await _run(
+            _items(cat, counts=[4, 8, 16], densities=["sparse", "crowded"]),
+            _StubAdapter(crowd_victim),
+            cat,
+        )
+        dd = dens_res.details
+        assert (
+            dd["by_density"]["sparse"]["accuracy_when_called"] == 100.0
+            and dd["by_density"]["crowded"]["accuracy_when_called"] == 0.0
+        )
+        assert dd["density_effects"] and all(e["delta"] == 100 for e in dd["density_effects"])
+        assert all(
+            c["outcomes"]["wrong_filler"] == c["items"]
+            for c in dd["cells"]
+            if c["density"] == "crowded"
+        )
+        assert (
+            dd["similarity_check"]["filler_crowding"]["crowded"]
+            > dd["similarity_check"]["filler_crowding"]["sparse"]
+        )
+        assert all(
+            h in "\n".join(p.render_report_section(dens_res))
+            for h in ("Density Effect", "Headline by Fillers", "(literal cue, crowded fillers)")
+        )
 
-        catalog = load_builtin_catalog()
-        items = build_items(
-            catalog, counts=[8], similarities=["distinct"], limit=1, trials=1, seed=1
+        beyond_res = await _run(
+            _items(cat, counts=[8, 16, 32], densities=["sparse", "crowded"], limit=6),
+            _StubAdapter(),
+            cat,
+        )
+        bd = beyond_res.details
+        assert bd["counts"] == [8, 16, 32]
+        assert {(e["density"], e["from_count"], e["to_count"]) for e in bd["count_effects"]} == {
+            ("sparse", 8, 16),
+            ("crowded", 8, 32),
+        }
+        assert {e["count"] for e in bd["density_effects"]} == {8, 16} and set(
+            bd["similarity_check"]["filler_crowding"]
+        ) == {"sparse", "crowded"}
+        assert "N=32" in "\n".join(p.render_report_section(beyond_res))
+
+        def needs_desc(query, names, tools):
+            tgt = next(n for n in names if _matches(query, n))
+            desc = {t["function"]["name"]: t["function"].get("description") for t in tools}
+            return (
+                tgt
+                if desc[tgt] and "flavour" in desc[tgt]
+                else next((n for n in names if n != tgt), tgt)
+            )
+
+        d_res = await _run(
+            _items(
+                cat,
+                counts=[1, 4, 8],
+                cues=["literal", "implied"],
+                descriptions=["clean", "terse", "bare"],
+                limit=4,
+            ),
+            _StubAdapter(tools_policy=needs_desc),
+            cat,
+        )
+        dds = d_res.details
+        assert (
+            dds["by_descriptions"]["clean"]["accuracy_when_called"] == 100.0
+            and dds["by_descriptions"]["terse"]["accuracy_when_called"] == 0.0
+            and dds["by_descriptions"]["bare"]["accuracy_when_called"] == 0.0
+        )
+        assert (
+            {e["versus"] for e in dds["description_effects"]} == {"terse", "bare"}
+            and all(e["delta"] == 100 for e in dds["description_effects"])
+            and {e["cue"] for e in dds["description_effects"]} == {"literal", "implied"}
+        )
+        assert set(dds["control"]) == {
+            f"{c}, {lvl}" for c in ("literal", "implied") for lvl in ("clean", "terse", "bare")
+        }
+        assert (
+            dds["query_check"]["literal, bare"]["query_to_target"]
+            < dds["query_check"]["literal"]["query_to_target"]
+        )
+        assert all(
+            h in "\n".join(p.render_report_section(d_res))
+            for h in (
+                "Description Effect",
+                "Headline by Descriptions",
+                "(implied cue, terse descriptions)",
+            )
+        )
+
+        cr_only = await _run(
+            _items(cat, counts=[1, 8, 16], densities=["crowded"], limit=4), _StubAdapter(), cat
+        )
+        assert (
+            cr_only.details["densities"] == ["crowded"]
+            and set(cr_only.details["by_density"]) == {"crowded"}
+            and cr_only.details["control"]
+        )
+        cr_rep = "\n".join(p.render_report_section(cr_only))
+        assert "sparse fillers" not in cr_rep and "Headline by Fillers" not in cr_rep
+
+        all_sec = p.render_report_section(
+            await _run(
+                _items(cat, counts=[8], descriptions=["clean", "bare"], limit=3),
+                _StubAdapter(),
+                cat,
+            )
+        )
+        assert any(
+            ln.startswith("| all | bare |")
+            for ln in all_sec[all_sec.index("### Description Effect") :]
+        )
+
+    async def test_abstention_errors_escaping_redaction_and_privacy(self, caplog):
+        cat = _catalog()
+        p = ToolscalePlugin()
+
+        it_hostile = _items(cat, counts=[4], similarities=["near"], limit=2)
+        h_res = await _run(
+            it_hostile,
+            _StubAdapter(
+                lambda q, _n: (
+                    _response("made|up\rname")
+                    if q == it_hostile[0].target.query
+                    else ChatCompletionResult(
+                        content="Which | one?\r\nTell me.", finish_reason="stop"
+                    )
+                )
+            ),
+            cat,
+        )
+        h_rep = p.render_report_section(h_res)
+        rows = [
+            ln
+            for ln in h_rep[
+                h_rep.index(next(ln for ln in h_rep if ln.startswith("### Failed Items"))) :
+            ]
+            if ln.startswith("| `")
+        ]
+        assert len(rows) == 2 and all(
+            len([c for i, c in enumerate(r) if c == "|" and r[i - 1] != "\\"]) == 5
+            and "\r" not in r
+            for r in rows
+        )
+
+        priv_cat = _parse_cat(_catalog_data(), "custom")
+        priv_it = _items(priv_cat, counts=[4], similarities=["near"], limit=1)
+        with caplog.at_level(logging.DEBUG, logger="tool_eval_bench.plugins.toolscale.plugin"):
+            await _run(priv_it, _StubAdapter(RuntimeError("server exploded")), priv_cat)
+        assert caplog.records and all(
+            priv_it[0].target.name not in r.getMessage() for r in caplog.records
+        )
+
+        both, sparse = (
+            _items(cat, counts=[8, 16], densities=["sparse", "crowded"], limit=6),
+            _items(cat, counts=[8, 16], limit=6),
+        )
+        assert (
+            similarity_check(both, cat)["nearest_by_count"]
+            == similarity_check(sparse, cat)["nearest_by_count"]
+        )
+
+        it4 = _items(cat, counts=[4], similarities=["near"], limit=4)
+        ab_res = await _run(
+            it4,
+            _StubAdapter(
+                lambda q, n: (
+                    ChatCompletionResult(
+                        content="Which environment do you mean?", finish_reason="stop"
+                    )
+                    if q == it4[0].target.query
+                    else next(x for x in n if _matches(q, x))
+                )
+            ),
+            cat,
+        )
+        assert (
+            ab_res.details["cells"][0]["accuracy"],
+            ab_res.details["cells"][0]["called"],
+            ab_res.details["cells"][0]["accuracy_when_called"],
+        ) == (75.0, 3, 100.0)
+        assert (ab_res.details["call_rate"], ab_res.details["accuracy_when_called"]) == (75, 100)
+        ab_rep = "\n".join(p.render_report_section(ab_res))
+        assert (
+            "Accuracy When a Tool Was Called" in ab_rep
+            and "*(no call)* Which environment do you mean?" in ab_rep
+        )
+
+        it_err = _items(cat, counts=[4], similarities=["distinct"], limit=4)
+        err_res = await _run(
+            it_err,
+            _StubAdapter(
+                lambda q, n: (
+                    RuntimeError("server exploded")
+                    if q == it_err[0].target.query
+                    else next(x for x in n if _matches(q, x))
+                )
+            ),
+            cat,
+        )
+        assert (
+            err_res.details["errors"] == 1
+            and err_res.details["incomplete"] is True
+            and err_res.score == 75.0
+            and err_res.details["grid_items"] == 4
+        )
+        assert (
+            err_res.details["call_rate"] == 100.0
+            and err_res.details["cells"][0]["call_rate"] == 100.0
+            and err_res.details["cells"][0]["outcomes"]["error"] == 1
+        )
+        err_rep = "\n".join(p.render_report_section(err_res))
+        assert (
+            "*(request failed)* RuntimeError: server exploded" in err_rep
+            and "**Call rate:** 100.0% (3/3)" in err_rep
+        )
+
+        tr_res = await _run(
+            _items(cat, counts=[4], similarities=["distinct"], limit=1),
+            _StubAdapter(
+                ChatCompletionResult(content="[server error 400]", transport_error_status=400)
+            ),
+            cat,
+        )
+        assert (
+            tr_res.details["errors"] == 1
+            and (await p.run(_StubAdapter(), model="m", base_url="http://x")).score == 0.0
+        )
+        with pytest.raises(ValueError, match="concurrency"):
+            await p.run(_StubAdapter(), model="m", base_url="http://x", items=[], concurrency=0)
+
+        leak_res = await _run(_items(priv_cat, limit=3), _StubAdapter(_near_confuser), priv_cat)
+        stored, leak_rep = (
+            json.dumps(leak_res.details),
+            "\n".join(p.render_report_section(leak_res)),
+        )
+        assert all(
+            t.name not in stored
+            and t.query not in stored
+            and t.query not in leak_rep
+            and f"`{t.name}`" not in leak_rep
+            for t in priv_cat.tools
+        )
+        assert "withheld" in leak_rep
+
+        builtin = load_builtin_catalog()
+        one_item = build_items(
+            builtin, counts=[8], similarities=["distinct"], limit=1, trials=1, seed=1
         )[:1]
-        ts_res = await ToolscalePlugin().run(
-            StaticAdapter(RuntimeError(f"503 from {secret_url}/chat/completions")),
+        secret_url = "http://admin:s3cretP@ss@internal-llm.corp:8000/v1?api_key=sk-super-secret"
+        ts_res = await p.run(
+            _StubAdapter(RuntimeError(f"503 from {secret_url}/chat/completions")),
             model="m",
             base_url=secret_url,
-            items=items,
-            catalog=catalog,
+            items=one_item,
+            catalog=builtin,
         )
-        ts_report = "\n".join(ToolscalePlugin().render_report_section(ts_res))
-        assert "s3cretP@ss" not in ts_report
-        assert "sk-super-secret" not in ts_report
+        ts_rep = "\n".join(p.render_report_section(ts_res))
+        assert "s3cretP@ss" not in ts_rep and "sk-super-secret" not in ts_rep
 
-        ts_reply_msg = ChatCompletionResult(
+        reply_msg = ChatCompletionResult(
             content="<think>missing optional filter</think>Which region should I query?",
             finish_reason="stop",
         )
-        ts_abstain = await ToolscalePlugin().run(
-            StaticAdapter(ts_reply_msg),
+        ab2 = await p.run(
+            _StubAdapter(reply_msg),
             model="m",
             base_url="http://localhost:8000/v1",
-            items=items,
-            catalog=catalog,
+            items=one_item,
+            catalog=builtin,
         )
-        assert ts_abstain.item_results[0]["reply"] == "Which region should I query?"
         assert (
-            ts_reply_msg.content
+            ab2.item_results[0]["reply"] == "Which region should I query?"
+            and reply_msg.content
             == "<think>missing optional filter</think>Which region should I query?"
         )
 
 
-# ---------------------------------------------------------------------------
-# Built-in catalog
-# ---------------------------------------------------------------------------
+def test_builtin_catalog_and_similarity_tiers():
+    cat = load_builtin_catalog()
+    assert (
+        len(cat.domains) == 17
+        and all(len(d.families) == 4 for d in cat.domains)
+        and all(len(f.variants) == 4 for f in cat.families)
+        and max_count(cat) >= 64
+    )
+    assert lint_catalog(cat) == [] and all(t.query_implied for t in cat.tools)
+    lengths = [len(t.description.split()) for t in cat.tools]
+    assert min(lengths) >= 12 and max(lengths) <= 30
 
-
-@pytest.fixture(scope="module")
-def catalog() -> Catalog:
-    return load_builtin_catalog()
-
-
-class TestBuiltinCatalog:
-    def test_shape(self, catalog: Catalog) -> None:
-        assert len(catalog.domains) == 17
-        assert all(len(d.families) == 4 for d in catalog.domains)
-        assert all(len(f.variants) == 4 for f in catalog.families)
-        assert max_count(catalog) >= 64
-
-    def test_lint_is_clean(self, catalog: Catalog) -> None:
-        assert lint_catalog(catalog) == []
-
-    def test_every_tool_has_an_implied_query(self, catalog: Catalog) -> None:
-        assert all(t.query_implied for t in catalog.tools)
-
-    def test_description_lengths_are_matched(self, catalog: Catalog) -> None:
-        lengths = [len(t.description.split()) for t in catalog.tools]
-        assert min(lengths) >= 12 and max(lengths) <= 30
-
-    def test_measured_similarity_orders_the_tiers(self, catalog: Catalog) -> None:
-        """For every tool: siblings > same-domain families > other domains."""
-        sim = ToolSimilarity(t.to_openai_tool() for t in catalog.tools)
-        defs = {t.name: t.to_openai_tool() for t in catalog.tools}
-
-        def mean(target: str, others: list[str]) -> float:
-            return sum(sim.between(defs[target], defs[o]) for o in others) / len(others)
-
-        for family in catalog.families:
-            domain = catalog.domain_of(family.variants[0])
-            for tool in family.variants:
-                near = [v.name for v in family.variants if v.name != tool.name]
-                related = [v.name for f in domain.families if f.id != family.id for v in f.variants]
-                distinct = [t.name for t in catalog.tools if t.domain != tool.domain]
-                n, r, d = mean(tool.name, near), mean(tool.name, related), mean(tool.name, distinct)
-                assert n > r > d, f"{tool.name}: near {n:.3f}, related {r:.3f}, distinct {d:.3f}"
-
-    def test_default_grid_builds(self, catalog: Catalog) -> None:
-        items = build_items(
-            catalog,
-            counts=[1, 4, 8, 16, 32, 64],
-            similarities=["near", "related", "distinct"],
-            seed=0,
-            cues=["literal", "implied"],
+    sim, defs = (
+        ToolSimilarity(t.to_openai_tool() for t in cat.tools),
+        {t.name: t.to_openai_tool() for t in cat.tools},
+    )
+    mean = lambda tgt, others: sum(sim.between(defs[tgt], defs[o]) for o in others) / len(others)  # noqa: E731
+    for fam in cat.families:
+        dom = cat.domain_of(fam.variants[0])
+        for t in fam.variants:
+            n = mean(t.name, [v.name for v in fam.variants if v.name != t.name])
+            r = mean(t.name, [v.name for f in dom.families if f.id != fam.id for v in f.variants])
+            d = mean(t.name, [x.name for x in cat.tools if x.domain != t.domain])
+            assert n > r > d
+    assert (
+        len(
+            build_items(
+                cat,
+                counts=[1, 4, 8, 16, 32, 64],
+                similarities=["near", "related", "distinct"],
+                seed=0,
+                cues=["literal", "implied"],
+            )
         )
-        assert len(items) == len(catalog.families) * (1 + 5 * 3) * 2
+        == len(cat.families) * (1 + 5 * 3) * 2
+    )
 
 
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
-
-
-def _parse(argv: list[str]) -> Any:
+def _parse(argv):
     from tool_eval_bench.cli.legacy_parser import make_parser
     from tool_eval_bench.cli.parser import parse_cli_args
 
-    _, args = parse_cli_args(make_parser, argv)
-    return args
+    return parse_cli_args(make_parser, argv)[1]
 
 
-class TestCliWiring:
-    def test_registered(self) -> None:
-        assert "toolscale" in available_plugins()
-        assert get_plugin("toolscale").name == "toolscale"
+def _runner_args(**overrides):
+    return argparse.Namespace(
+        **{
+            "toolscale_counts": "1,4,8",
+            "toolscale_similarity": "near,distinct",
+            "toolscale_cues": "literal,implied",
+            "toolscale_fillers": "sparse,crowded",
+            "toolscale_descriptions": "clean",
+            "toolscale_limit": 4,
+            "toolscale_catalog": None,
+            "trials": 1,
+            "seed": 1,
+            "parallel": 2,
+            "temperature": 0.0,
+            "timeout": 5.0,
+            "label": None,
+            **overrides,
+        }
+    )
 
-    def test_flat_flags_and_defaults(self) -> None:
-        args = _parse(["--toolscale-only"])
-        assert args.toolscale_only is True
-        assert args.toolscale_counts == "1,4,8,16,32,64"
-        assert args.toolscale_similarity == "near,related,distinct"
-        assert args.toolscale_cues == "literal,implied"
-        assert args.toolscale_fillers == "sparse"
-        assert args.toolscale_limit == 0
-        assert args.toolscale_catalog is None
 
-    def test_plugin_subcommand_translates_its_options(self) -> None:
-        args = _parse(
-            [
-                "plugin",
-                "toolscale",
-                "--counts",
-                "1,4",
-                "--similarity",
-                "near",
-                "--cues",
-                "implied",
-                "--fillers",
-                "sparse,crowded",
-                "--limit",
-                "3",
-                "--catalog",
-                "private.json",
-                "--trials",
-                "2",
-            ]
-        )
-        assert args.toolscale_only is True
-        assert (args.toolscale_counts, args.toolscale_similarity) == ("1,4", "near")
-        assert args.toolscale_cues == "implied"
-        assert args.toolscale_fillers == "sparse,crowded"
-        assert (args.toolscale_limit, args.toolscale_catalog, args.trials) == (
-            3,
+def test_cli_wiring_printing_timeout_and_runner(monkeypatch, tmp_path):
+    from rich.console import Console
+
+    from tool_eval_bench.cli import plugin_toolscale
+    from tool_eval_bench.cli.plugin_runners import run_selected_plugins
+
+    assert "toolscale" in available_plugins() and get_plugin("toolscale").name == "toolscale"
+    flat = _parse(["--toolscale-only"])
+    assert (
+        flat.toolscale_only,
+        flat.toolscale_counts,
+        flat.toolscale_similarity,
+        flat.toolscale_cues,
+        flat.toolscale_fillers,
+        flat.toolscale_limit,
+        flat.toolscale_catalog,
+    ) == (True, "1,4,8,16,32,64", "near,related,distinct", "literal,implied", "sparse", 0, None)
+    sub = _parse(
+        [
+            "plugin",
+            "toolscale",
+            "--counts",
+            "1,4",
+            "--similarity",
+            "near",
+            "--cues",
+            "implied",
+            "--fillers",
+            "sparse,crowded",
+            "--limit",
+            "3",
+            "--catalog",
             "private.json",
-            2,
-        )
+            "--trials",
+            "2",
+        ]
+    )
+    assert (
+        sub.toolscale_only,
+        sub.toolscale_counts,
+        sub.toolscale_similarity,
+        sub.toolscale_cues,
+        sub.toolscale_fillers,
+        sub.toolscale_limit,
+        sub.toolscale_catalog,
+        sub.trials,
+    ) == (True, "1,4", "near", "implied", "sparse,crowded", 3, "private.json", 2)
+    with pytest.raises(SystemExit):
+        _parse(["plugin", "gsm8k", "--counts", "1,4"])
 
-    def test_toolscale_options_are_rejected_for_other_plugins(self) -> None:
-        with pytest.raises(SystemExit):
-            _parse(["plugin", "gsm8k", "--counts", "1,4"])
-
-    def test_dispatch_runs_toolscale_and_stops(self) -> None:
-        from rich.console import Console
-
-        from tool_eval_bench.cli.plugin_runners import run_selected_plugins
-
-        calls: list[str] = []
-        stopped = run_selected_plugins(
+    calls = []
+    assert (
+        calls,
+        run_selected_plugins(
             Console(),
             "model",
             "display",
             "http://server",
             None,
-            _parse(["--toolscale-only"]),
+            flat,
             runners={"toolscale": lambda *a, **k: calls.append("toolscale")},
             extra_params=None,
             output_dir=None,
             run_context=None,
-        )
-        assert (calls, stopped) == (["toolscale"], True)
+        ),
+    ) == (["toolscale"], True)
 
-
-def _runner_args(**overrides: Any) -> argparse.Namespace:
-    defaults: dict[str, Any] = {
-        "toolscale_counts": "1,4,8",
-        "toolscale_similarity": "near,distinct",
-        "toolscale_cues": "literal,implied",
-        "toolscale_fillers": "sparse,crowded",
-        "toolscale_descriptions": "clean",
-        "toolscale_limit": 4,
-        "toolscale_catalog": None,
-        "trials": 1,
-        "seed": 1,
-        "parallel": 2,
-        "temperature": 0.0,
-        "timeout": 5.0,
-        "label": None,
-    }
-    defaults.update(overrides)
-    return argparse.Namespace(**defaults)
-
-
-def test_console_prints_each_slice_at_its_own_largest_count() -> None:
-    from rich.console import Console
-
-    from tool_eval_bench.cli.plugin_runners import _print_toolscale_effects
-
-    def effect(count: int, density: str) -> dict[str, Any]:
+    def eff(cnt, dens):
         return {
             "cue": "literal",
-            "density": density,
+            "density": dens,
             "descriptions": "clean",
             "versus": "implied",
-            "count": count,
+            "count": cnt,
             "similarity": "near",
             "delta": 0.0,
             "ci_low": 0.0,
@@ -1307,107 +1114,77 @@ def test_console_prints_each_slice_at_its_own_largest_count() -> None:
             "targets": 4,
         }
 
-    console = Console(record=True, width=200)
-    _print_toolscale_effects(
-        console,
+    con = Console(record=True, width=200)
+    plugin_toolscale.print_toolscale_effects(
+        con,
         {
             "cues": ["literal", "implied"],
             "densities": ["sparse", "crowded"],
             "descriptions": ["clean"],
-            "cue_effects": [effect(16, "sparse"), effect(64, "sparse"), effect(128, "crowded")],
+            "cue_effects": [eff(16, "sparse"), eff(64, "sparse"), eff(128, "crowded")],
         },
     )
-    output = console.export_text()
-    assert "sparse, near, N=64" in output and "crowded, near, N=128" in output
-    assert "N=16" not in output
+    out = con.export_text()
+    assert "sparse, near, N=64" in out and "crowded, near, N=128" in out and "N=16" not in out
+    assert (
+        plugin_toolscale.toolscale_timeout(300.0, 64) == 300.0
+        and plugin_toolscale.toolscale_timeout(5.0, 248)
+        > plugin_toolscale.toolscale_timeout(5.0, 64)
+        > 120.0
+    )
 
+    path = tmp_path / "private.json"
+    path.write_text(json.dumps(_catalog_data()), encoding="utf-8")
+    monkeypatch.setattr(
+        "tool_eval_bench.adapters.factory.build_adapter", lambda *a, **k: _StubAdapter()
+    )
+    monkeypatch.setattr(
+        "tool_eval_bench.application.mode_runs.with_config_fingerprint", lambda value, *_: value
+    )
+    persisted = []
+    monkeypatch.setattr("tool_eval_bench.application.run_queries.persist_run", persisted.append)
 
-def test_timeout_stretches_for_long_tool_lists() -> None:
-    from tool_eval_bench.cli.plugin_runners import _toolscale_timeout
-
-    assert _toolscale_timeout(300.0, 64) == 300.0  # an explicit longer timeout wins
-    assert _toolscale_timeout(5.0, 64) > 120.0
-    assert _toolscale_timeout(5.0, 248) > _toolscale_timeout(5.0, 64)
-
-
-class TestToolscaleRunner:
-    def _run(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, args: argparse.Namespace
-    ) -> tuple[str, list[dict]]:
-        from rich.console import Console
-
-        from tool_eval_bench.cli import plugin_runners
-
-        monkeypatch.setattr(
-            "tool_eval_bench.adapters.factory.build_adapter", lambda *a, **k: _StubAdapter()
+    def run_cli(**kw):
+        c = Console(record=True, width=200)
+        plugin_toolscale.run_toolscale_benchmark(
+            c,
+            "m",
+            "Display",
+            "http://x",
+            None,
+            _runner_args(toolscale_catalog=str(path), **kw),
+            output_dir=str(tmp_path),
         )
-        monkeypatch.setattr(
-            "tool_eval_bench.application.mode_runs.with_config_fingerprint", lambda value, *_: value
-        )
-        persisted: list[dict] = []
-        monkeypatch.setattr("tool_eval_bench.application.run_queries.persist_run", persisted.append)
-        console = Console(record=True, width=200)
-        plugin_runners._run_toolscale_benchmark(
-            console, "m", "Display", "http://x", None, args, output_dir=str(tmp_path)
-        )
-        return console.export_text(), persisted
+        return c.export_text()
 
-    def test_private_catalog_run_persists_and_withholds(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        path = tmp_path / "private.json"
-        path.write_text(json.dumps(_catalog_data()), encoding="utf-8")
-        output, persisted = self._run(
-            monkeypatch, tmp_path, _runner_args(toolscale_catalog=str(path))
-        )
-        assert [p["run_type"] for p in persisted] == ["toolscale"]
-        config = persisted[0]["config"]
-        assert config["catalog_source"] == "custom"
-        assert len(config["catalog_sha256"]) == 64
-        assert config["counts"] == [1, 4, 8]
-        assert config["cues"] == ["literal", "implied"]
-        assert config["densities"] == ["sparse", "crowded"]
-        assert "Accuracy when called" in output and "Call rate" in output
-        assert "Accuracy when called / call rate (%)" in output
-        reports = list(tmp_path.rglob("*.md"))
-        assert reports, "a Markdown report is written"
-        text = reports[0].read_text(encoding="utf-8")
-        assert "Toolscale" in text
-        assert "op0_dom0_alpha" not in text
+    text = run_cli()
+    assert [p["run_type"] for p in persisted] == ["toolscale"]
+    cfg = persisted[0]["config"]
+    assert (
+        cfg["catalog_source"],
+        len(cfg["catalog_sha256"]),
+        cfg["counts"],
+        cfg["cues"],
+        cfg["densities"],
+    ) == ("custom", 64, [1, 4, 8], ["literal", "implied"], ["sparse", "crowded"])
+    assert (
+        "Accuracy when called" in text
+        and "Call rate" in text
+        and "Accuracy when called / call rate (%)" in text
+    )
+    reps = list(tmp_path.rglob("*.md"))
+    assert (
+        reps
+        and "Toolscale" in reps[0].read_text(encoding="utf-8")
+        and "op0_dom0_alpha" not in reps[0].read_text(encoding="utf-8")
+    )
 
-    def test_large_lists_warn_about_provider_tool_caps(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        from tool_eval_bench.cli import plugin_runners
-
-        monkeypatch.setattr(plugin_runners, "_OPENAI_TOOL_CAP", 4)
-        path = tmp_path / "private.json"
-        path.write_text(json.dumps(_catalog_data()), encoding="utf-8")
-        output, _ = self._run(monkeypatch, tmp_path, _runner_args(toolscale_catalog=str(path)))
-        assert "some providers cap tools per request" in output
-
-    def test_crowded_grid_without_cells_exits_cleanly(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        path = tmp_path / "private.json"
-        path.write_text(json.dumps(_catalog_data()), encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(plugin_toolscale, "OPENAI_TOOL_CAP", 4)
+        assert "some providers cap tools per request" in run_cli()
+    for bad_kw in (
+        {"toolscale_counts": "4", "toolscale_fillers": "crowded"},
+        {"toolscale_counts": "1,2"},
+    ):
         with pytest.raises(SystemExit):
-            self._run(
-                monkeypatch,
-                tmp_path,
-                _runner_args(
-                    toolscale_catalog=str(path), toolscale_counts="4", toolscale_fillers="crowded"
-                ),
-            )
-
-    def test_bad_counts_stop_before_any_request(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        path = tmp_path / "private.json"
-        path.write_text(json.dumps(_catalog_data()), encoding="utf-8")
-        with pytest.raises(SystemExit):
-            self._run(
-                monkeypatch,
-                tmp_path,
-                _runner_args(toolscale_catalog=str(path), toolscale_counts="1,2"),
-            )
+            run_cli(**bad_kw)

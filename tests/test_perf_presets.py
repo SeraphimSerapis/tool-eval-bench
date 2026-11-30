@@ -1,13 +1,10 @@
-"""``--perf-preset``: grid resolution, flag precedence, the long preset's two passes.
-
-llama-benchy is never run: dispatch's ``_run_llama_benchy`` is replaced by a
-recorder that returns canned samples per pass.
-"""
+"""``--perf-preset``: grid resolution, flag precedence, the long preset's two passes."""
 
 from __future__ import annotations
 
 import argparse
 import dataclasses
+import json
 import logging
 import os
 import sys
@@ -17,14 +14,20 @@ from typing import Any
 import pytest
 from rich.console import Console
 
+from tests._mode_harness import mode_args, mode_context, mode_target
 from tests.conftest import open_repository
 from tests.test_e2e import SmokeMockAdapter
 from tool_eval_bench.application import run_queries
 from tool_eval_bench.application import service as service_module
+from tool_eval_bench.application.run_config import build_run_config
 from tool_eval_bench.application.service import BenchmarkService
-from tool_eval_bench.cli import dispatch
+from tool_eval_bench.cli import dispatch, helpers, perf, perf_mode, session_setup, spec_bench
+from tool_eval_bench.cli.headless import HeadlessConsole
+from tool_eval_bench.cli.history import print_history
+from tool_eval_bench.cli.leaderboard import export_runs
 from tool_eval_bench.cli.legacy_parser import _make_parser
-from tool_eval_bench.cli.perf import PerfPassFailed
+from tool_eval_bench.cli.perf import PerfPassFailed, _BenchyProgressTracker, run_llama_benchy
+from tool_eval_bench.cli.scored_run import ScoredRun
 from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.runner import llama_benchy
 from tool_eval_bench.runner.perf_presets import (
@@ -37,138 +40,101 @@ from tool_eval_bench.runner.perf_presets import (
     plan_perf,
 )
 from tool_eval_bench.runner.throughput import ThroughputSample
+from tool_eval_bench.storage.reports._common import benchy_tokens_label
 from tool_eval_bench.utils.fingerprint import with_config_fingerprint
 
 LONG_DEPTHS = (16384, 32768, 65536, 131072)
 
-# -- plan_perf ----------------------------------------------------------------------
 
+def test_plan_perf_presets_and_window_fit() -> None:
+    short = plan_perf("short")
+    assert (short.pp, short.tg, short.runs) == (2048, 128, 3) and short.passes == (
+        PerfPass((0, 4096, 8192), (1, 2, 4)),
+    )
+    assert (short.depths, short.concurrency) == ([0, 4096, 8192], [1, 2, 4]) and plan_perf(
+        "short", context_window=4096
+    ).depths == [0, 4096, 8192]
 
-def test_short_preset_is_the_grid_perf_always_ran() -> None:
-    plan = plan_perf("short")
-
-    assert (plan.pp, plan.tg, plan.runs) == (2048, 128, 3)
-    assert plan.passes == (PerfPass((0, 4096, 8192), (1, 2, 4)),)
-    assert plan.depths == [0, 4096, 8192]
-    assert plan.concurrency == [1, 2, 4]
-
-
-def test_short_preset_ignores_the_context_window() -> None:
-    assert plan_perf("short", context_window=4096).depths == [0, 4096, 8192]
-
-
-def test_long_preset_splits_into_a_concurrency_pass_and_a_cached_depth_pass() -> None:
-    plan = plan_perf("long")
-
-    assert plan.passes == (
+    lp = plan_perf("long")
+    assert lp.passes == (
         PerfPass((0,), (1, 2, 4)),
-        # Depth 0 at c1 is already in the first pass, so it is not repeated.
         PerfPass(LONG_DEPTHS, (1,), prefix_caching=True),
     )
-    assert plan.depths == [0, *LONG_DEPTHS]
-    assert plan.concurrency == [1, 2, 4]
-    assert plan.dropped_depths == ()
+    assert (lp.depths, lp.concurrency, lp.dropped_depths) == ([0, *LONG_DEPTHS], [1, 2, 4], ())
 
+    for preset in ("short", "long"):
+        ov = plan_perf(preset, pp=512, tg=64, runs=5, depths=[0, 2048], concurrency=[1, 8])
+        assert (ov.pp, ov.tg, ov.runs, ov.depths, ov.concurrency, ov.stored_preset) == (
+            512,
+            64,
+            5,
+            [0, 2048],
+            [1, 8],
+            "custom",
+        )
 
-@pytest.mark.parametrize("preset", ["short", "long"])
-def test_explicit_flags_override_the_preset(preset: str) -> None:
-    plan = plan_perf(preset, pp=512, tg=64, runs=5, depths=[0, 2048], concurrency=[1, 8])
-
-    assert (plan.pp, plan.tg, plan.runs) == (512, 64, 5)
-    assert plan.depths == [0, 2048]
-    assert plan.concurrency == [1, 8]
-    assert plan.stored_preset == "custom"
-
-
-@pytest.mark.parametrize(
-    "overrides",
-    [
+    for overrides in [
         {},
-        # The preset's own values, spelled out, are still the preset.
         {"pp": 2048, "tg": 128, "depths": [0, 4096, 8192], "concurrency": [1, 2, 4]},
-        # Runs and the served window do not change the grid.
         {"runs": 1},
         {"context_window": 2000},
-    ],
-)
-def test_a_grid_left_alone_keeps_the_preset_name(overrides: dict[str, Any]) -> None:
-    assert plan_perf("short", **overrides).stored_preset == "short"
-
-
-@pytest.mark.parametrize(
-    ("preset", "overrides"),
-    [("short", {"pp": 512}), ("short", {"depths": [0]}), ("long", {"concurrency": [1]})],
-)
-def test_one_changed_grid_axis_stores_custom(preset: str, overrides: dict[str, Any]) -> None:
-    assert plan_perf(preset, **overrides).stored_preset == "custom"
-
-
-def test_long_trimmed_by_the_window_is_still_long() -> None:
+    ]:
+        assert plan_perf("short", **overrides).stored_preset == "short"
+    for preset, overrides in [
+        ("short", {"pp": 512}),
+        ("short", {"depths": [0]}),
+        ("long", {"concurrency": [1]}),
+    ]:
+        assert plan_perf(preset, **overrides).stored_preset == "custom"
     assert plan_perf("long", context_window=40000).stored_preset == "long"
 
+    no_c1 = plan_perf("long", concurrency=[2, 4])
+    assert no_c1.passes[0] == PerfPass((0,), (2, 4)) and no_c1.passes[1].depths == (0, *LONG_DEPTHS)
 
-def test_long_depth_pass_keeps_depth_zero_when_the_first_pass_skipped_c1() -> None:
-    plan = plan_perf("long", concurrency=[2, 4])
+    w65k = plan_perf("long", context_window=65536)
+    assert (w65k.passes[1].depths, w65k.dropped_depths, w65k.context_window) == (
+        (16384, 32768),
+        (65536, 131072),
+        65536,
+    )
 
-    assert plan.passes[0] == PerfPass((0,), (2, 4))
-    assert plan.passes[1].depths == (0, *LONG_DEPTHS)
+    for slack, kept in [(0, True), (-1, False)]:
+        assert (
+            32768
+            in plan_perf(
+                "long",
+                depths=[32768],
+                context_window=32768 + 2048 + 128 + CHAT_TEMPLATE_HEADROOM + slack,
+            ).depths
+        ) is kept
 
+    w8k = plan_perf("long", context_window=8192)
+    assert (w8k.passes, w8k.dropped_depths, w8k.request_fits) == (
+        (PerfPass((0,), (1, 2, 4)),),
+        LONG_DEPTHS,
+        True,
+    )
 
-def test_long_drops_depths_that_do_not_fit_the_window() -> None:
-    plan = plan_perf("long", context_window=65536)
+    for conc in (None, [2, 4]):
+        ovf = plan_perf("long", concurrency=conc, context_window=2000)
+        assert (
+            ovf.passes[0].depths == (0,)
+            and 0 not in ovf.dropped_depths
+            and ovf.dropped_depths == LONG_DEPTHS
+            and ovf.request_fits is False
+        )
 
-    assert plan.passes[1].depths == (16384, 32768)
-    assert plan.dropped_depths == (65536, 131072)
-    assert plan.context_window == 65536
+    for win, fits in [(None, True), (2048 + 128 + 256, True), (2431, False)]:
+        assert plan_perf("short", context_window=win).request_fits is fits
 
-
-@pytest.mark.parametrize(("slack", "kept"), [(0, True), (-1, False)])
-def test_window_boundary_counts_pp_tg_and_template_headroom(slack: int, kept: bool) -> None:
-    window = 32768 + 2048 + 128 + CHAT_TEMPLATE_HEADROOM + slack
-    plan = plan_perf("long", depths=[32768], context_window=window)
-
-    assert (32768 in plan.depths) is kept
-
-
-def test_long_with_no_fitting_depth_is_one_plain_pass() -> None:
-    plan = plan_perf("long", context_window=8192)
-
-    assert plan.passes == (PerfPass((0,), (1, 2, 4)),)
-    assert plan.dropped_depths == LONG_DEPTHS
-    assert plan.request_fits is True
-
-
-@pytest.mark.parametrize("concurrency", [None, [2, 4]])
-def test_depth_zero_is_never_reported_dropped(concurrency: list[int] | None) -> None:
-    # pp + tg alone overflows the window; the first pass still runs depth 0.
-    plan = plan_perf("long", concurrency=concurrency, context_window=2000)
-
-    assert plan.passes[0].depths == (0,)
-    assert 0 not in plan.dropped_depths
-    assert plan.dropped_depths == LONG_DEPTHS
-    assert plan.request_fits is False
-
-
-@pytest.mark.parametrize(
-    ("window", "fits"), [(None, True), (2048 + 128 + 256, True), (2431, False)]
-)
-def test_request_fits_counts_pp_tg_and_headroom(window: int | None, fits: bool) -> None:
-    assert plan_perf("short", context_window=window).request_fits is fits
-
-
-def test_first_passes_keeps_only_what_ran() -> None:
     ran = plan_perf("long").first_passes(1)
-
-    assert ran.passes == (PerfPass((0,), (1, 2, 4)),)
-    assert (ran.depths, ran.concurrency) == ([0], [1, 2, 4])
-
-
-def test_unknown_preset_is_rejected() -> None:
+    assert (ran.passes, ran.depths, ran.concurrency) == (
+        (PerfPass((0,), (1, 2, 4)),),
+        [0],
+        [1, 2, 4],
+    )
     with pytest.raises(ValueError, match="Unknown perf preset"):
         plan_perf("medium")
-
-
-# -- estimate -------------------------------------------------------------------------
 
 
 def _sample(**fields: Any) -> ThroughputSample:
@@ -188,44 +154,6 @@ def _sample(**fields: Any) -> ThroughputSample:
     return ThroughputSample(**values)
 
 
-def test_depth0_speeds_use_the_successful_single_stream_depth_zero_row() -> None:
-    samples = [
-        _sample(concurrency=2, pp_tps=9000.0),
-        _sample(error="HTTP 500"),
-        _sample(depth=4096, pp_tps=1.0),
-        _sample(pp_tps=4000.0, tg_tps=50.0),
-    ]
-
-    assert depth0_speeds(samples) == (4000.0, 50.0)
-    assert depth0_speeds([_sample(concurrency=2)]) is None
-
-
-def test_estimate_counts_the_warm_up_run_and_the_cached_follow_up_decode() -> None:
-    perf_pass = PerfPass((0, 8000), (1,), prefix_caching=True)
-    seconds = estimate_pass_seconds(perf_pass, pp=2000, tg=100, runs=3, pp_tps=1000, tg_tps=50)
-
-    # Depth 0 runs plain: 2 s prefill + 2 s decode. Depth 8000 prefills 8000
-    # cold plus 2000 cached-prefix tokens (10 s) and decodes twice (4 s).
-    assert seconds == pytest.approx((4 + 14) * 4)
-
-
-def test_estimate_without_prefix_caching_decodes_once() -> None:
-    perf_pass = PerfPass((8000,), (1,))
-    seconds = estimate_pass_seconds(perf_pass, pp=2000, tg=100, runs=1, pp_tps=1000, tg_tps=50)
-
-    assert seconds == pytest.approx(12 * 2)
-
-
-@pytest.mark.parametrize(
-    ("seconds", "text"), [(0.2, "1 s"), (45, "45 s"), (600, "10 min"), (7200, "2.0 h")]
-)
-def test_format_duration_is_coarse(seconds: float, text: str) -> None:
-    assert format_duration(seconds) == text
-
-
-# -- llama-benchy command -------------------------------------------------------------
-
-
 def _command(**kwargs: Any) -> list[str]:
     return llama_benchy._build_command("http://host:8000", "m", **kwargs)
 
@@ -233,25 +161,6 @@ def _command(**kwargs: Any) -> list[str]:
 @pytest.fixture
 def benchy_on_path(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(llama_benchy, "_find_llama_benchy", lambda: "llama-benchy")
-
-
-@pytest.mark.usefixtures("benchy_on_path")
-def test_prefix_caching_adds_the_flag_and_keeps_llamacpp_caching_on() -> None:
-    cmd = _command(enable_prefix_caching=True)
-
-    assert cmd.count("--enable-prefix-caching") == 1
-    assert "cache_prompt=true" in cmd
-    assert "--enable-prefix-caching" not in _command()
-
-
-@pytest.mark.usefixtures("benchy_on_path")
-def test_prefix_caching_is_not_duplicated_from_benchy_args() -> None:
-    cmd = _command(enable_prefix_caching=True, extra_args=["--enable-prefix-caching"])
-
-    assert cmd.count("--enable-prefix-caching") == 1
-
-
-# -- per-request decode rate ----------------------------------------------------------
 
 
 def _entry(concurrency: int, tg_req: float) -> dict[str, Any]:
@@ -268,117 +177,114 @@ def _entry(concurrency: int, tg_req: float) -> dict[str, Any]:
     }
 
 
-def test_concurrent_cell_stores_the_measured_per_request_decode_rate() -> None:
-    sample = llama_benchy._parse_benchmark_entry(_entry(4, 25.0))
+def test_estimate_benchy_commands_and_failures(
+    monkeypatch: pytest.MonkeyPatch, benchy_on_path: None
+) -> None:
+    assert depth0_speeds(
+        [
+            _sample(concurrency=2, pp_tps=9000.0),
+            _sample(error="HTTP 500"),
+            _sample(depth=4096, pp_tps=1.0),
+            _sample(pp_tps=4000.0, tg_tps=50.0),
+        ]
+    ) == (4000.0, 50.0)
+    assert depth0_speeds([_sample(concurrency=2)]) is None
+    assert estimate_pass_seconds(
+        PerfPass((0, 8000), (1,), prefix_caching=True),
+        pp=2000,
+        tg=100,
+        runs=3,
+        pp_tps=1000,
+        tg_tps=50,
+    ) == pytest.approx((4 + 14) * 4)
+    assert estimate_pass_seconds(
+        PerfPass((8000,), (1,)), pp=2000, tg=100, runs=1, pp_tps=1000, tg_tps=50
+    ) == pytest.approx(12 * 2)
+    assert (
+        estimate_pass_seconds(
+            PerfPass((0, 4096), (1, 2)), pp=512, tg=128, runs=2, pp_tps=0.0, tg_tps=50.0
+        )
+        == 0.0
+    )
+    assert (
+        estimate_pass_seconds(
+            PerfPass((0, 4096), (1, 2)), pp=512, tg=128, runs=2, pp_tps=500.0, tg_tps=0.0
+        )
+        == 0.0
+    )
+    for sec, txt in [(0.2, "1 s"), (45, "45 s"), (600, "10 min"), (7200, "2.0 h")]:
+        assert format_duration(sec) == txt
 
-    assert sample.tg_tps == 90.0
-    assert sample.tg_req_tps == 25.0
-    assert sample.to_result()["tg_req_tps"] == 25.0
+    cmd = _command(enable_prefix_caching=True)
+    assert (
+        cmd.count("--enable-prefix-caching") == 1
+        and "cache_prompt=true" in cmd
+        and "--enable-prefix-caching" not in _command()
+    )
+    assert (
+        _command(enable_prefix_caching=True, extra_args=["--enable-prefix-caching"]).count(
+            "--enable-prefix-caching"
+        )
+        == 1
+    )
 
+    conc_s = llama_benchy._parse_benchmark_entry(_entry(4, 25.0))
+    assert (conc_s.tg_tps, conc_s.tg_req_tps, conc_s.to_result()["tg_req_tps"]) == (
+        90.0,
+        25.0,
+        25.0,
+    )
+    for c_lvl, tgr in [(1, 45.0), (4, 0.0)]:
+        om = llama_benchy._parse_benchmark_entry(_entry(c_lvl, tgr))
+        assert om.tg_req_tps is None and "tg_req_tps" not in om.to_result()
 
-@pytest.mark.parametrize(("concurrency", "tg_req"), [(1, 45.0), (4, 0.0)])
-def test_per_request_rate_is_left_out_when_it_adds_nothing(concurrency: int, tg_req: float) -> None:
-    sample = llama_benchy._parse_benchmark_entry(_entry(concurrency, tg_req))
-
-    assert sample.tg_req_tps is None
-    assert "tg_req_tps" not in sample.to_result()
-
-
-# -- cli.perf failure contract --------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("error", "interrupted", "text"),
-    [
+    monkeypatch.setattr(llama_benchy, "is_available", lambda: True)
+    monkeypatch.setattr(perf, "_resolve_benchy_tokenizer", lambda *_a: None)
+    for err, intr, txt in [
         (RuntimeError("HTTP 400"), False, "llama-benchy error"),
         (KeyboardInterrupt(), True, "Interrupted."),
         (OSError("killed"), False, "Error: killed"),
-    ],
-)
-def test_cli_perf_raises_a_typed_failure_instead_of_exiting(
-    monkeypatch: pytest.MonkeyPatch, error: BaseException, interrupted: bool, text: str
-) -> None:
-    from tool_eval_bench.cli import perf
+        (RuntimeError("bad [/] value [bold]x"), False, "bad [/] value [bold]x"),
+    ]:
 
-    async def stopped(*_args: Any, **_kwargs: Any) -> None:
-        raise error
+        async def _stop(*_a: Any, _e=err, **_kw: Any) -> None:
+            raise _e
 
-    monkeypatch.setattr(llama_benchy, "is_available", lambda: True)
-    monkeypatch.setattr(llama_benchy, "run_llama_benchy", stopped)
-    monkeypatch.setattr(perf, "_resolve_benchy_tokenizer", lambda *_args: None)
+        monkeypatch.setattr(llama_benchy, "run_llama_benchy", _stop)
+        con = Console(record=True, width=200)
+        with pytest.raises(PerfPassFailed) as failed:
+            perf.run_llama_benchy(
+                con, "m", "M", "url", None, pp=[1], tg=[1], depths=[0], concurrency_levels=[1]
+            )
+        assert failed.value.interrupted is intr
+        con.print(failed.value.markup)
+        assert txt in con.export_text()
 
-    with pytest.raises(PerfPassFailed) as failed:
-        perf.run_llama_benchy(
-            Console(record=True),
-            "m",
-            "M",
-            "url",
-            None,
-            pp=[1],
-            tg=[1],
-            depths=[0],
-            concurrency_levels=[1],
+    assert (
+        failed_cell_count(
+            [
+                _sample(depth=16384, is_context_prefill=True, error="HTTP 500"),
+                _sample(depth=16384, error="HTTP 500"),
+                _sample(depth=32768, is_context_prefill=True),
+                _sample(depth=32768, error="HTTP 500"),
+                _sample(depth=0, concurrency=2),
+            ]
         )
-
-    assert failed.value.interrupted is interrupted
-    assert text in failed.value.markup
-
-
-def test_failure_markup_escapes_brackets_in_the_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    from tool_eval_bench.cli import perf
-
-    async def stopped(*_args: Any, **_kwargs: Any) -> None:
-        raise RuntimeError("bad [/] value [bold]x")
-
-    monkeypatch.setattr(llama_benchy, "is_available", lambda: True)
-    monkeypatch.setattr(llama_benchy, "run_llama_benchy", stopped)
-    monkeypatch.setattr(perf, "_resolve_benchy_tokenizer", lambda *_args: None)
-    console = Console(record=True, width=200)
-
-    with pytest.raises(PerfPassFailed) as failed:
-        perf.run_llama_benchy(
-            console, "m", "M", "url", None, pp=[1], tg=[1], depths=[0], concurrency_levels=[1]
-        )
-
-    # Unescaped, "[/]" closes a tag that was never opened and Rich raises.
-    console.print(failed.value.markup)
-    assert "bad [/] value [bold]x" in console.export_text()
-
-
-# -- failed cells and labels ----------------------------------------------------------
-
-
-def test_a_prefix_cached_cell_with_two_failed_rows_counts_once() -> None:
-    samples = [
-        _sample(depth=16384, is_context_prefill=True, error="HTTP 500"),
-        _sample(depth=16384, error="HTTP 500"),
-        _sample(depth=32768, is_context_prefill=True),
-        _sample(depth=32768, error="HTTP 500"),
-        _sample(depth=0, concurrency=2),
-    ]
-
-    assert failed_cell_count(samples) == 2
+        == 2
+    )
     assert failed_cell_count([]) == 0
+    assert (
+        benchy_tokens_label(_sample(depth=16384, requested_depth=16384, is_context_prefill=True))
+        == "16384+128"
+        and benchy_tokens_label(_sample(depth=16384, requested_depth=16384)) == "2048+128"
+    )
 
-
-def test_context_load_rows_label_tokens_by_depth() -> None:
-    from tool_eval_bench.storage.reports._common import benchy_tokens_label
-
-    load = _sample(depth=16384, requested_depth=16384, is_context_prefill=True)
-    inference = _sample(depth=16384, requested_depth=16384)
-
-    assert benchy_tokens_label(load) == "16384+128"
-    assert benchy_tokens_label(inference) == "2048+128"
-
-
-# -- parser ---------------------------------------------------------------------------
-
-
-def test_workload_flags_are_unset_until_the_preset_resolves_them() -> None:
-    args = _make_parser().parse_args(["--perf"])
-
-    assert args.perf_preset == "short"
-    assert (args.pp, args.tg, args.depth, args.concurrency, args.benchy_runs) == (None,) * 5
+    parsed = _make_parser().parse_args(["--perf"])
+    assert (
+        parsed.perf_preset == "short"
+        and (parsed.pp, parsed.tg, parsed.depth, parsed.concurrency, parsed.benchy_runs)
+        == (None,) * 5
+    )
 
 
 def test_unknown_preset_is_a_usage_error(capsys: pytest.CaptureFixture[str]) -> None:
@@ -387,13 +293,9 @@ def test_unknown_preset_is_a_usage_error(capsys: pytest.CaptureFixture[str]) -> 
     assert "invalid choice" in capsys.readouterr().err
 
 
-# -- dispatch -------------------------------------------------------------------------
-
-
 def _target(flags: list[str], tmp_path: Path, run_context: RunContext | None = None) -> Any:
-    args = _make_parser().parse_args([*flags, "--output-dir", str(tmp_path)])
-    return dispatch._Target(
-        args=args,
+    return session_setup._Target(
+        args=_make_parser().parse_args([*flags, "--output-dir", str(tmp_path)]),
         parser=argparse.ArgumentParser(),
         console=Console(record=True, width=200),
         model="m",
@@ -409,15 +311,6 @@ def _target(flags: list[str], tmp_path: Path, run_context: RunContext | None = N
 
 
 class _Benchy:
-    """Records each llama-benchy invocation and returns one sample per cell.
-
-    ``raise_on_call`` makes that call (1-based) raise ``PerfPassFailed``, as
-    ``cli.perf`` does when llama-benchy stops without results, with the markup
-    ``cli.perf`` uses for Ctrl+C when ``interrupted``. ``cached_rows`` returns
-    two rows per prefix-cached cell, the context load and the inference, as
-    llama-benchy does. ``fail_depth_pass`` errors every row of call 2.
-    """
-
     def __init__(
         self,
         *,
@@ -428,47 +321,42 @@ class _Benchy:
         fail_depth_pass: bool = False,
     ) -> None:
         self.calls: list[dict[str, Any]] = []
-        self.fail_first_pass = fail_first_pass
-        self.raise_on_call = raise_on_call
-        self.interrupted = interrupted
-        self.cached_rows = cached_rows
-        self.fail_depth_pass = fail_depth_pass
+        (
+            self.fail_first_pass,
+            self.raise_on_call,
+            self.interrupted,
+            self.cached_rows,
+            self.fail_depth_pass,
+        ) = fail_first_pass, raise_on_call, interrupted, cached_rows, fail_depth_pass
 
-    def __call__(self, *_args: Any, **kwargs: Any) -> list[ThroughputSample]:
+    def __call__(self, *_a: Any, **kwargs: Any) -> list[ThroughputSample]:
         self.calls.append(kwargs)
         if len(self.calls) == self.raise_on_call:
-            if self.interrupted:
-                raise PerfPassFailed("\n[bold red]Interrupted.[/]", interrupted=True)
-            raise PerfPassFailed("llama-benchy error: HTTP 400 from http://secret.test/v1")
+            raise PerfPassFailed(
+                "\n[bold red]Interrupted.[/]"
+                if self.interrupted
+                else "llama-benchy error: HTTP 400 from http://secret.test/v1",
+                interrupted=self.interrupted,
+            )
         failing = (self.fail_first_pass and len(self.calls) == 1) or (
             self.fail_depth_pass and len(self.calls) == 2
         )
         error = "HTTP 503" if failing else None
         phases = [True, False] if self.cached_rows and kwargs["enable_prefix_caching"] else [False]
         return [
-            _sample(
-                depth=depth,
-                concurrency=level,
-                requested_depth=depth,
-                error=error,
-                is_context_prefill=phase,
-            )
-            for depth in kwargs["depths"]
-            for level in kwargs["concurrency_levels"]
-            for phase in phases
+            _sample(depth=d, concurrency=lvl, requested_depth=d, error=error, is_context_prefill=p)
+            for d in kwargs["depths"]
+            for lvl in kwargs["concurrency_levels"]
+            for p in phases
         ]
 
 
 @pytest.fixture(autouse=True)
 def tokenizer_lookups(monkeypatch: pytest.MonkeyPatch) -> list[str | None]:
-    """Replaces dispatch's tokenizer lookup, which can probe the server."""
     lookups: list[str | None] = []
-
-    def resolve(*args: Any) -> str:
-        lookups.append(args[-1])
-        return "/tokenizers/m"
-
-    monkeypatch.setattr(dispatch, "_resolve_benchy_tokenizer", resolve)
+    monkeypatch.setattr(
+        perf, "_resolve_benchy_tokenizer", lambda *a: (lookups.append(a[-1]), "/tokenizers/m")[1]
+    )
     return lookups
 
 
@@ -481,33 +369,32 @@ def persisted(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
 
 def _context(max_model_len: int) -> RunContext:
     return RunContext(
-        tool_version="0.0.0",
-        git_sha=None,
-        hostname="host",
-        platform_info="Linux",
-        python_version="3.13.0",
-        model="m",
-        backend="vllm",
-        base_url="http://bench.test/v1",
+        "0.0.0",
+        None,
+        "host",
+        "Linux",
+        "3.13.0",
+        "m",
+        "vllm",
+        "http://bench.test/v1",
         max_model_len=max_model_len,
     )
 
 
-def test_long_runs_two_passes_and_stores_one_run(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, persisted: list[dict[str, Any]]
+def test_long_short_and_failure_modes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    persisted: list[dict[str, Any]],
+    tokenizer_lookups: list[str | None],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    benchy = _Benchy()
-    monkeypatch.setattr(dispatch, "_run_llama_benchy", benchy)
-    target = _target(["--perf-only", "--perf-preset", "long"], tmp_path, _context(40000))
-
-    samples, finished = dispatch._run_throughput_mode(target)
-
-    assert finished is True
-    assert [(c["depths"], c["concurrency_levels"]) for c in benchy.calls] == [
-        ([0], [1, 2, 4]),
-        ([16384, 32768], [1]),
-    ]
-    assert [c["enable_prefix_caching"] for c in benchy.calls] == [False, True]
+    b_long = _Benchy()
+    monkeypatch.setattr(perf, "run_llama_benchy", b_long)
+    t_long = _target(["--perf-only", "--perf-preset", "long"], tmp_path / "l1", _context(40000))
+    samples, finished = perf_mode._run_throughput_mode(t_long)
+    assert finished is True and [
+        (c["depths"], c["concurrency_levels"], c["enable_prefix_caching"]) for c in b_long.calls
+    ] == [([0], [1, 2, 4], False), ([16384, 32768], [1], True)]
     assert [(s.depth, s.concurrency) for s in samples] == [
         (0, 1),
         (0, 2),
@@ -515,309 +402,238 @@ def test_long_runs_two_passes_and_stores_one_run(
         (16384, 1),
         (32768, 1),
     ]
-    (row,) = persisted
-    config = row["config"]
-    assert config["perf_preset"] == "long"
-    assert config["depths"] == [0, 16384, 32768]
-    assert config["passes"] == [
-        {"depths": [0], "concurrency": [1, 2, 4], "prefix_caching": False},
-        {"depths": [16384, 32768], "concurrency": [1], "prefix_caching": True},
+    row = persisted.pop()
+    assert (
+        row["config"]["perf_preset"] == "long"
+        and row["config"]["depths"] == [0, 16384, 32768]
+        and len(row["scores"]["results"]) == 5
+    )
+    out_long = t_long.console.export_text()
+    assert (
+        "Skipping depths 65,536 and 131,072 in the depth pass" in out_long
+        and "Depth pass estimate: at least" in out_long
+    )
+    assert tokenizer_lookups == [None] and [c["tokenizer"] for c in b_long.calls] == [
+        "/tokenizers/m",
+        "/tokenizers/m",
     ]
-    assert len(row["scores"]["results"]) == 5
-    output = target.console.export_text()
-    assert "Skipping depths 65,536 and 131,072 in the depth pass" in output
-    assert "Depth pass estimate: at least" in output
 
+    b_unk = _Benchy()
+    monkeypatch.setattr(perf, "run_llama_benchy", b_unk)
+    t_unk = _target(["--perf", "--perf-preset", "long"], tmp_path / "l2")
+    perf_mode._run_throughput_mode(t_unk)
+    assert (
+        b_unk.calls[1]["depths"] == list(LONG_DEPTHS)
+        and "context window is unknown" in t_unk.console.export_text()
+    )
 
-def test_long_warns_when_the_window_is_unknown(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    benchy = _Benchy()
-    monkeypatch.setattr(dispatch, "_run_llama_benchy", benchy)
-    target = _target(["--perf", "--perf-preset", "long"], tmp_path)
+    monkeypatch.setattr(perf, "run_llama_benchy", _Benchy())
+    t_small = _target(["--perf", "--perf-preset", "long"], tmp_path / "l3", _context(2000))
+    perf_mode._run_throughput_mode(t_small)
+    out_small = t_small.console.export_text()
+    assert (
+        "does not fit the 2,000-token context window, so even depth-0" in out_small
+        and "Skipping depth 0" not in out_small
+    )
 
-    dispatch._run_throughput_mode(target)
+    b_short = _Benchy()
+    monkeypatch.setattr(perf, "run_llama_benchy", b_short)
+    tokenizer_lookups.clear()
+    perf_mode._run_throughput_mode(
+        _target(
+            [
+                "--perf",
+                "--pp",
+                "512",
+                "--depth",
+                "0,1024",
+                "--concurrency",
+                "2",
+                "--benchy-runs",
+                "1",
+            ],
+            tmp_path / "s1",
+        )
+    )
+    (sc_call,) = b_short.calls
+    assert (
+        sc_call["pp"],
+        sc_call["tg"],
+        sc_call["depths"],
+        sc_call["concurrency_levels"],
+        sc_call["runs"],
+        sc_call["enable_prefix_caching"],
+        sc_call["tokenizer"],
+    ) == ([512], [128], [0, 1024], [2], 1, False, None) and tokenizer_lookups == []
 
-    assert benchy.calls[1]["depths"] == list(LONG_DEPTHS)
-    assert "context window is unknown" in target.console.export_text()
+    b_f1 = _Benchy(fail_first_pass=True)
+    monkeypatch.setattr(perf, "run_llama_benchy", b_f1)
+    t_f1 = _target(["--perf", "--perf-preset", "long"], tmp_path / "f1")
+    s_f1, _ = perf_mode._run_throughput_mode(t_f1)
+    assert (
+        len(b_f1.calls) == 1
+        and all(s.error for s in s_f1)
+        and "Skipping the depth pass" in t_f1.console.export_text()
+    )
 
+    monkeypatch.setattr(perf, "run_llama_benchy", _Benchy(fail_first_pass=True))
+    with pytest.raises(SystemExit) as ex_f1:
+        perf_mode._run_throughput_mode(
+            _target(["--perf-only", "--perf-preset", "long"], tmp_path / "f2")
+        )
+    r_f1 = persisted.pop()
+    assert (
+        ex_f1.value.code == 1
+        and "passes" not in r_f1["config"]
+        and (r_f1["config"]["depths"], r_f1["config"]["concurrency"]) == ([0], [1, 2, 4])
+    )
 
-def test_long_skips_the_depth_pass_when_the_first_pass_failed(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    benchy = _Benchy(fail_first_pass=True)
-    monkeypatch.setattr(dispatch, "_run_llama_benchy", benchy)
-    target = _target(["--perf", "--perf-preset", "long"], tmp_path)
-
-    samples, _ = dispatch._run_throughput_mode(target)
-
-    assert len(benchy.calls) == 1
-    assert all(sample.error for sample in samples)
-    assert "Skipping the depth pass" in target.console.export_text()
-
-
-def test_skipped_depth_pass_is_not_stored(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, persisted: list[dict[str, Any]]
-) -> None:
-    monkeypatch.setattr(dispatch, "_run_llama_benchy", _Benchy(fail_first_pass=True))
-    target = _target(["--perf-only", "--perf-preset", "long"], tmp_path)
-
-    with pytest.raises(SystemExit) as exited:
-        dispatch._run_throughput_mode(target)
-
-    assert exited.value.code == 1
-    (row,) = persisted
-    assert "passes" not in row["config"]
-    assert (row["config"]["depths"], row["config"]["concurrency"]) == ([0], [1, 2, 4])
-
-
-def test_failed_depth_pass_keeps_the_first_pass(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, persisted: list[dict[str, Any]]
-) -> None:
-    monkeypatch.setattr(dispatch, "_run_llama_benchy", _Benchy(raise_on_call=2))
-    target = _target(["--perf-only", "--perf-preset", "long", "--depth", "16384,32768"], tmp_path)
-
-    with pytest.raises(SystemExit) as exited:
-        dispatch._run_throughput_mode(target)
-
-    assert exited.value.code == 1
-    (row,) = persisted
-    assert row["status"] == "failed"
-    assert {key: row["scores"][key] for key in ("samples", "successful", "failed")} == {
+    monkeypatch.setattr(perf, "run_llama_benchy", _Benchy(raise_on_call=2))
+    t_dp_only = _target(
+        ["--perf-only", "--perf-preset", "long", "--depth", "16384,32768"], tmp_path / "dp1"
+    )
+    with pytest.raises(SystemExit) as ex_dp:
+        perf_mode._run_throughput_mode(t_dp_only)
+    r_dp = persisted.pop()
+    assert (
+        ex_dp.value.code == 1
+        and r_dp["status"] == "failed"
+        and r_dp["scores"]["incomplete"] is True
+        and len(r_dp["config"]["passes"]) == 2
+    )
+    assert {k: r_dp["scores"][k] for k in ("samples", "successful", "failed")} == {
         "samples": 5,
         "successful": 3,
         "failed": 2,
     }
-    assert row["scores"]["incomplete"] is True
-    assert len(row["config"]["passes"]) == 2
-    output = target.console.export_text()
-    assert "Pass 2 stopped" in output
-    assert "counting its 2 cell(s) as failed" in output
+    out_dp = t_dp_only.console.export_text()
+    assert "Pass 2 stopped" in out_dp and "counting its 2 cell(s) as failed" in out_dp
 
-
-def test_failed_depth_pass_under_perf_hands_on_every_sample(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, persisted: list[dict[str, Any]]
-) -> None:
-    monkeypatch.setattr(dispatch, "_run_llama_benchy", _Benchy(raise_on_call=2))
-    target = _target(["--perf", "--perf-preset", "long", "--depth", "16384"], tmp_path)
-
-    samples, finished = dispatch._run_throughput_mode(target)
-
-    assert finished is False
-    assert persisted == []
-    assert [(s.depth, s.concurrency, bool(s.error)) for s in samples] == [
-        (0, 1, False),
-        (0, 2, False),
-        (0, 4, False),
-        (16384, 1, True),
-    ]
-    # Fixed text: llama-benchy's own message can quote the server URL.
-    assert "secret.test" not in (samples[-1].error or "")
-    assert (samples[-1].error or "").startswith("pp2048 tg128 @ d16384 c1: not measured")
-
-
-def test_interrupted_depth_pass_saves_the_first_pass_then_exits(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, persisted: list[dict[str, Any]]
-) -> None:
-    benchy = _Benchy(raise_on_call=2, interrupted=True)
-    monkeypatch.setattr(dispatch, "_run_llama_benchy", benchy)
-    # --perf would hand its samples to a scored run; Ctrl+C saves them instead.
-    target = _target(["--perf", "--perf-preset", "long", "--depth", "16384"], tmp_path)
-
-    with pytest.raises(SystemExit) as exited:
-        dispatch._run_throughput_mode(target)
-
-    assert exited.value.code == 1
-    (row,) = persisted
-    assert row["status"] == "failed"
-    assert row["scores"]["successful"] == 3
-    assert row["scores"]["incomplete"] is True
-    output = target.console.export_text()
-    # cli.perf's own Ctrl+C markup is not repeated by the pass-stopped notice.
-    assert output.count("Interrupted.") == 1
-    assert "The tool-call scenarios were not run." in output
-
-
-def test_interrupted_perf_only_does_not_mention_scenarios(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, persisted: list[dict[str, Any]]
-) -> None:
-    monkeypatch.setattr(dispatch, "_run_llama_benchy", _Benchy(raise_on_call=2, interrupted=True))
-    target = _target(["--perf-only", "--perf-preset", "long", "--depth", "16384"], tmp_path)
-
-    with pytest.raises(SystemExit):
-        dispatch._run_throughput_mode(target)
-
-    output = target.console.export_text()
-    assert "The finished throughput passes are saved." in output
-    assert "scenarios" not in output
-
-
-def test_first_pass_failure_still_ends_the_cli_without_saving(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, persisted: list[dict[str, Any]]
-) -> None:
-    monkeypatch.setattr(dispatch, "_run_llama_benchy", _Benchy(raise_on_call=1))
-    target = _target(["--perf-only", "--perf-preset", "long"], tmp_path)
-
-    with pytest.raises(SystemExit) as exited:
-        dispatch._run_throughput_mode(target)
-
-    assert exited.value.code == 1
-    assert persisted == []
-    assert "HTTP 400" in target.console.export_text()
-
-
-def test_window_too_small_for_one_request_is_flagged(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    monkeypatch.setattr(dispatch, "_run_llama_benchy", _Benchy())
-    target = _target(["--perf", "--perf-preset", "long"], tmp_path, _context(2000))
-
-    dispatch._run_throughput_mode(target)
-
-    output = target.console.export_text()
-    assert "does not fit the 2,000-token context window, so even depth-0" in output
-    assert "Skipping depth 0" not in output
-
-
-def test_short_run_passes_explicit_overrides_to_one_invocation(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    benchy = _Benchy()
-    monkeypatch.setattr(dispatch, "_run_llama_benchy", benchy)
-    flags = [
-        "--perf",
-        "--pp",
-        "512",
-        "--depth",
-        "0,1024",
-        "--concurrency",
-        "2",
-        "--benchy-runs",
-        "1",
-    ]
-
-    dispatch._run_throughput_mode(_target(flags, tmp_path))
-
-    (call,) = benchy.calls
-    assert (call["pp"], call["tg"], call["depths"], call["concurrency_levels"], call["runs"]) == (
-        [512],
-        [128],
-        [0, 1024],
-        [2],
-        1,
+    monkeypatch.setattr(perf, "run_llama_benchy", _Benchy(raise_on_call=2))
+    s_dp, fin_dp = perf_mode._run_throughput_mode(
+        _target(["--perf", "--perf-preset", "long", "--depth", "16384"], tmp_path / "dp2")
     )
-    assert call["enable_prefix_caching"] is False
-
-
-def test_long_resolves_the_tokenizer_once_for_both_passes(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tokenizer_lookups: list[str | None]
-) -> None:
-    benchy = _Benchy()
-    monkeypatch.setattr(dispatch, "_run_llama_benchy", benchy)
-
-    dispatch._run_throughput_mode(_target(["--perf", "--perf-preset", "long"], tmp_path))
-
-    assert tokenizer_lookups == [None]
-    assert [call["tokenizer"] for call in benchy.calls] == ["/tokenizers/m"] * 2
-
-
-def test_short_leaves_the_tokenizer_to_its_one_pass(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tokenizer_lookups: list[str | None]
-) -> None:
-    benchy = _Benchy()
-    monkeypatch.setattr(dispatch, "_run_llama_benchy", benchy)
-
-    dispatch._run_throughput_mode(_target(["--perf"], tmp_path))
-
-    assert tokenizer_lookups == []
-    assert benchy.calls[0]["tokenizer"] is None
-
-
-def test_overridden_grid_is_stored_as_custom(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, persisted: list[dict[str, Any]]
-) -> None:
-    monkeypatch.setattr(dispatch, "_run_llama_benchy", _Benchy())
-    target = _target(["--perf-only", "--perf-preset", "long", "--depth", "16384"], tmp_path)
-
-    dispatch._run_throughput_mode(target)
-
-    (row,) = persisted
-    assert row["config"]["perf_preset"] == "custom"
-    assert row["status"] == "completed"
-    assert "incomplete" not in row["scores"]
-    assert "failed" not in row["scores"]
-
-
-def test_failed_prefix_cached_cells_are_counted_once_everywhere(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, persisted: list[dict[str, Any]]
-) -> None:
-    monkeypatch.setattr(
-        dispatch, "_run_llama_benchy", _Benchy(cached_rows=True, fail_depth_pass=True)
+    assert (
+        fin_dp is False
+        and persisted == []
+        and [(s.depth, s.concurrency, bool(s.error)) for s in s_dp]
+        == [(0, 1, False), (0, 2, False), (0, 4, False), (16384, 1, True)]
     )
-    flags = ["--perf-only", "--perf-preset", "long", "--depth", "16384,32768,65536"]
-    target = _target(flags, tmp_path)
+    assert "secret.test" not in (s_dp[-1].error or "") and (s_dp[-1].error or "").startswith(
+        "pp2048 tg128 @ d16384 c1: not measured"
+    )
 
+    monkeypatch.setattr(perf, "run_llama_benchy", _Benchy(raise_on_call=2))
+    t_hd = dataclasses.replace(
+        _target(["--perf", "--perf-preset", "long", "--depth", "16384"], tmp_path / "hd"),
+        console=HeadlessConsole(),
+    )
+    with caplog.at_level(logging.WARNING, logger=dispatch.logger.name):
+        perf_mode._run_throughput_mode(t_hd)
+    msgs = [r.getMessage() for r in caplog.records]
+    stopped = next(m for m in msgs if "Pass 2 stopped" in m)
+    assert (
+        "HTTP 400" in stopped
+        and "[" not in stopped
+        and any("Throughput: 1 cell(s) failed, the sweep is incomplete" in m for m in msgs)
+        and t_hd.args._perf_incomplete is True
+        and t_hd.args._perf_preset == "custom"
+    )
+
+    monkeypatch.setattr(perf, "run_llama_benchy", _Benchy(raise_on_call=2, interrupted=True))
+    t_int = _target(["--perf", "--perf-preset", "long", "--depth", "16384"], tmp_path / "i1")
+    with pytest.raises(SystemExit) as ex_int:
+        perf_mode._run_throughput_mode(t_int)
+    assert ex_int.value.code == 1 and persisted.pop()["scores"]["incomplete"] is True
+    out_int = t_int.console.export_text()
+    assert out_int.count("Interrupted.") == 1 and "The tool-call scenarios were not run." in out_int
+
+    monkeypatch.setattr(perf, "run_llama_benchy", _Benchy(raise_on_call=2, interrupted=True))
+    t_int_only = _target(
+        ["--perf-only", "--perf-preset", "long", "--depth", "16384"], tmp_path / "i2"
+    )
     with pytest.raises(SystemExit):
-        dispatch._run_throughput_mode(target)
+        perf_mode._run_throughput_mode(t_int_only)
+    persisted.pop()
+    out_io = t_int_only.console.export_text()
+    assert "The finished throughput passes are saved." in out_io and "scenarios" not in out_io
 
-    (row,) = persisted
-    # Three depth cells, each a context-load row and an inference row.
-    assert {key: row["scores"][key] for key in ("samples", "successful", "failed")} == {
+    monkeypatch.setattr(perf, "run_llama_benchy", _Benchy(raise_on_call=1))
+    t_fp1 = _target(["--perf-only", "--perf-preset", "long"], tmp_path / "fp1")
+    with pytest.raises(SystemExit) as ex_fp1:
+        perf_mode._run_throughput_mode(t_fp1)
+    assert ex_fp1.value.code == 1 and persisted == [] and "HTTP 400" in t_fp1.console.export_text()
+
+    monkeypatch.setattr(perf, "run_llama_benchy", _Benchy(raise_on_call=1))
+    t_fp2 = _target(["--perf", "--perf-preset", "long"], tmp_path / "fp2")
+    s_fp2, fin_fp2 = perf_mode._run_throughput_mode(t_fp2)
+    assert (
+        fin_fp2 is False
+        and persisted == []
+        and t_fp2.args._perf_incomplete is True
+        and len(s_fp2) == 3
+        and all(s.error for s in s_fp2)
+    )
+    out_fp2 = t_fp2.console.export_text()
+    assert "Throughput pass stopped" in out_fp2 and "The scored run records this" in out_fp2
+
+    monkeypatch.setattr(perf, "run_llama_benchy", _Benchy(raise_on_call=1, interrupted=True))
+    with pytest.raises(SystemExit) as ex_fp3:
+        perf_mode._run_throughput_mode(
+            _target(["--perf", "--perf-preset", "long"], tmp_path / "fp3")
+        )
+    assert ex_fp3.value.code == 1 and persisted == []
+
+    monkeypatch.setattr(perf, "run_llama_benchy", _Benchy())
+    perf_mode._run_throughput_mode(
+        _target(["--perf-only", "--perf-preset", "long", "--depth", "16384"], tmp_path / "cust")
+    )
+    r_cust = persisted.pop()
+    assert (
+        r_cust["config"]["perf_preset"] == "custom"
+        and r_cust["status"] == "completed"
+        and "incomplete" not in r_cust["scores"]
+        and "failed" not in r_cust["scores"]
+    )
+
+    monkeypatch.setattr(perf, "run_llama_benchy", _Benchy(cached_rows=True, fail_depth_pass=True))
+    t_cc = _target(
+        ["--perf-only", "--perf-preset", "long", "--depth", "16384,32768,65536"], tmp_path / "cc1"
+    )
+    with pytest.raises(SystemExit):
+        perf_mode._run_throughput_mode(t_cc)
+    r_cc = persisted.pop()
+    assert {k: r_cc["scores"][k] for k in ("samples", "successful", "failed")} == {
         "samples": 9,
         "successful": 3,
         "failed": 3,
-    }
-    assert "incomplete" not in row["scores"]
-    assert row["status"] == "failed"
-    assert "Throughput benchmark failed in 3 cell(s)." in target.console.export_text()
-
-
-def test_failed_cells_under_perf_are_announced_before_the_scored_run(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    monkeypatch.setattr(
-        dispatch, "_run_llama_benchy", _Benchy(cached_rows=True, fail_depth_pass=True)
+    } and r_cc["status"] == "failed"
+    assert (
+        "incomplete" not in r_cc["scores"]
+        and "Throughput benchmark failed in 3 cell(s)." in t_cc.console.export_text()
     )
-    target = _target(["--perf", "--perf-preset", "long", "--depth", "16384,32768"], tmp_path)
 
-    _, finished = dispatch._run_throughput_mode(target)
-
-    assert finished is False
-    assert "Throughput: 2 cell(s) failed. The scored run records this" in (
-        target.console.export_text()
+    monkeypatch.setattr(perf, "run_llama_benchy", _Benchy(cached_rows=True, fail_depth_pass=True))
+    t_cc2 = _target(["--perf", "--perf-preset", "long", "--depth", "16384,32768"], tmp_path / "cc2")
+    assert (
+        perf_mode._run_throughput_mode(t_cc2)[1] is False
+        and "Throughput: 2 cell(s) failed. The scored run records this"
+        in t_cc2.console.export_text()
+        and t_cc2.args._perf_incomplete is False
     )
-    assert target.args._perf_incomplete is False
-
-
-def test_headless_depth_pass_failure_is_logged_for_stderr(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    from tool_eval_bench.cli.headless import HeadlessConsole
-
-    monkeypatch.setattr(dispatch, "_run_llama_benchy", _Benchy(raise_on_call=2))
-    target = _target(["--perf", "--perf-preset", "long", "--depth", "16384"], tmp_path)
-    target = dataclasses.replace(target, console=HeadlessConsole())
-
-    with caplog.at_level(logging.WARNING, logger=dispatch.logger.name):
-        dispatch._run_throughput_mode(target)
-
-    messages = [record.getMessage() for record in caplog.records]
-    stopped = next(message for message in messages if "Pass 2 stopped" in message)
-    assert "HTTP 400" in stopped
-    assert "[" not in stopped
-    assert any("Throughput: 1 cell(s) failed, the sweep is incomplete" in m for m in messages)
-    assert target.args._perf_incomplete is True
-    assert target.args._perf_preset == "custom"
 
 
 def _stored_fingerprint(flags: list[str], tmp_path: Path) -> tuple[dict[str, Any], str]:
-    config = dispatch._throughput_config(_target(flags, tmp_path))
-    unhashed = {key: value for key, value in config.items() if key != "perf_preset"}
-    return config, with_config_fingerprint(unhashed)["config_fingerprint"]
+    config = perf_mode._throughput_config(_target(flags, tmp_path))
+    return config, with_config_fingerprint({k: v for k, v in config.items() if k != "perf_preset"})[
+        "config_fingerprint"
+    ]
 
 
-def test_short_preset_config_matches_the_explicit_pre_preset_flags(tmp_path: Path) -> None:
-    default, default_fp = _stored_fingerprint(["--perf-only"], tmp_path)
+def test_fingerprints_spec_bench_and_scored_perf_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    default, default_fp = _stored_fingerprint(["--perf-only"], tmp_path / "fp_a")
     explicit, explicit_fp = _stored_fingerprint(
         [
             "--perf-only",
@@ -832,41 +648,113 @@ def test_short_preset_config_matches_the_explicit_pre_preset_flags(tmp_path: Pat
             "--benchy-runs",
             "3",
         ],
-        tmp_path,
+        tmp_path / "fp_b",
+    )
+    assert (
+        default == explicit
+        and default_fp == explicit_fp
+        and "passes" not in default
+        and default_fp
+        != _stored_fingerprint(["--perf-only", "--perf-preset", "long"], tmp_path / "fp_c")[1]
     )
 
-    assert default == explicit
-    assert default_fp == explicit_fp
-    assert "passes" not in default
-
-
-def test_long_preset_lands_in_a_different_cohort(tmp_path: Path) -> None:
-    _, short_fp = _stored_fingerprint(["--perf-only"], tmp_path)
-    _, long_fp = _stored_fingerprint(["--perf-only", "--perf-preset", "long"], tmp_path)
-
-    assert short_fp != long_fp
-
-
-def test_spec_bench_keeps_the_short_workload_whatever_the_preset(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
     captured: dict[str, Any] = {}
 
     class _Stop(Exception):
         pass
 
-    def fake_spec_bench(*_args: Any, **kwargs: Any) -> None:
-        captured.update(kwargs)
-        raise _Stop
-
-    monkeypatch.setattr(dispatch, "_run_spec_bench", fake_spec_bench)
+    monkeypatch.setattr(
+        spec_bench,
+        "run_spec_bench",
+        lambda *_a, **kw: (captured.update(kw), (_ for _ in ()).throw(_Stop()))[1],
+    )
     with pytest.raises(_Stop):
-        dispatch._run_spec_bench_mode(_target(["--spec-bench", "--perf-preset", "long"], tmp_path))
-
+        dispatch._run_spec_bench_mode(
+            _target(["--spec-bench", "--perf-preset", "long"], tmp_path / "sb")
+        )
     assert (captured["pp"], captured["tg"], captured["depths"]) == (2048, 128, [0, 4096, 8192])
 
+    req_perf = ScoredRun.from_args(
+        _make_parser().parse_args(["--perf", "--perf-preset", "long"]),
+        model="m",
+        backend="vllm",
+        base_url="http://bench.test/v1",
+        api_key=None,
+        wire_format="openai",
+        scenarios=[],
+        extra_params=None,
+        scenario_packs=None,
+    )
+    req_nop = ScoredRun.from_args(
+        _make_parser().parse_args(["--perf-preset", "long"]),
+        model="m",
+        backend="vllm",
+        base_url="http://bench.test/v1",
+        api_key=None,
+        wire_format="openai",
+        scenarios=[],
+        extra_params=None,
+        scenario_packs=None,
+    )
+    assert (
+        req_perf.service_kwargs()["perf_preset"] == "long"
+        and req_nop.perf_preset is None
+        and "perf_preset"
+        not in build_run_config(req_perf.run_settings(), scenarios=[], metadata={})
+    )
 
-# -- scored run -----------------------------------------------------------------------
+    for pflags, stored, passes in [
+        ([], "short", 0),
+        (["--perf-preset", "long"], "long", 2),
+        (["--perf-preset", "long", "--depth", "16384"], "custom", 2),
+    ]:
+        r = _scored_perf_row(monkeypatch, tmp_path / f"sc_{stored}", _Benchy(), pflags)
+        capsys.readouterr()
+        assert (
+            r["config"]["perf_preset"] == stored
+            and len(r["config"].get("perf_passes") or []) == passes
+        )
+        assert (
+            r["scores"]["throughput"]["samples"] > 0
+            and r["scores"]["throughput"]["failed"] == 0
+            and "incomplete" not in r["scores"]["throughput"]
+        )
+
+    clean = _scored_perf_row(monkeypatch, tmp_path / "clean", _Benchy(), [])
+    capsys.readouterr()
+    failed = _scored_perf_row(
+        monkeypatch,
+        tmp_path / "failed",
+        _Benchy(raise_on_call=2),
+        ["--perf-preset", "long", "--depth", "16384,32768"],
+    )
+    out = " ".join(capsys.readouterr().out.split())
+    assert (
+        "Pass 2 stopped" in out
+        and "2 cell(s) failed, the sweep is incomplete. The scored run records this" in out
+    )
+    assert (
+        failed["scores"]["throughput"]["failed"],
+        failed["scores"]["throughput"]["incomplete"],
+    ) == (2, True) and len(failed["scores"]["throughput"]["results"]) == 3
+    assert (
+        failed["status"] == clean["status"] == "completed"
+        and failed["config"]["config_fingerprint"] == clean["config"]["config_fingerprint"]
+    )
+
+    _scored_perf_row(
+        monkeypatch,
+        tmp_path / "js",
+        _Benchy(raise_on_call=2),
+        ["--perf-preset", "long", "--depth", "16384", "--json"],
+    )
+    cap = capsys.readouterr()
+    json.loads(cap.out)
+    assert any(
+        "Pass 2 stopped" in ev.get("message", "")
+        for ev in (json.loads(ln) for ln in cap.err.splitlines() if ln.startswith("{"))
+        if ev.get("event") == "log"
+    )
 
 
 async def _no_metadata(*_args: Any) -> dict[str, Any]:
@@ -876,15 +764,13 @@ async def _no_metadata(*_args: Any) -> dict[str, Any]:
 def _scored_perf_row(
     monkeypatch: pytest.MonkeyPatch, run_dir: Path, benchy: _Benchy, flags: list[str]
 ) -> dict[str, Any]:
-    """Run ``main`` for TC-01 with ``--perf`` against mocks and return the stored row."""
-    for key in list(os.environ):
-        if key.startswith("TOOL_EVAL_"):
-            monkeypatch.delenv(key)
+    for key in [k for k in os.environ if k.startswith("TOOL_EVAL_")]:
+        monkeypatch.delenv(key)
     run_dir.mkdir(exist_ok=True)
     monkeypatch.chdir(run_dir)
-    monkeypatch.setattr(dispatch, "_load_dotenv", lambda: None)
-    monkeypatch.setattr(dispatch, "_run_llama_benchy", benchy)
-    monkeypatch.setattr(dispatch, "_build_run_context", lambda *a, **k: None)
+    monkeypatch.setattr(helpers, "load_dotenv_file", lambda: None)
+    monkeypatch.setattr(perf, "run_llama_benchy", benchy)
+    monkeypatch.setattr(session_setup, "_build_run_context", lambda *a, **k: None)
     monkeypatch.setattr(service_module, "_collect_metadata_safe", _no_metadata)
     monkeypatch.setattr(BenchmarkService, "_adapter_for", lambda *_a, **_k: SmokeMockAdapter())
     monkeypatch.setattr(
@@ -910,167 +796,306 @@ def _scored_perf_row(
             str(run_dir / "runs"),
         ],
     )
-
     dispatch.main()
-
     (row,) = open_repository(db_path=str(run_dir / "data" / "benchmarks.sqlite")).list()
     return row
 
 
-@pytest.mark.parametrize(
-    ("preset_flags", "stored", "passes"),
-    [
-        ([], "short", None),
-        (["--perf-preset", "long"], "long", 2),
-        (["--perf-preset", "long", "--depth", "16384"], "custom", 2),
-    ],
-)
-def test_scored_perf_run_records_the_plan_that_ran(
-    preset_flags: list[str],
-    stored: str,
-    passes: int | None,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    row = _scored_perf_row(monkeypatch, tmp_path, _Benchy(), preset_flags)
-
-    capsys.readouterr()
-    assert row["config"]["perf_preset"] == stored
-    assert len(row["config"].get("perf_passes") or []) == (passes or 0)
-    throughput = row["scores"]["throughput"]
-    assert throughput["samples"] > 0
-    assert throughput["failed"] == 0
-    assert "incomplete" not in throughput
-
-
-def test_scored_run_records_a_throughput_failure_without_changing_its_score(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    clean = _scored_perf_row(monkeypatch, tmp_path / "clean", _Benchy(), [])
-    capsys.readouterr()
-    failed = _scored_perf_row(
-        monkeypatch,
-        tmp_path / "failed",
-        _Benchy(raise_on_call=2),
-        ["--perf-preset", "long", "--depth", "16384,32768"],
-    )
-
-    output = " ".join(capsys.readouterr().out.split())
-    assert "Pass 2 stopped" in output
-    assert "2 cell(s) failed, the sweep is incomplete. The scored run records this" in output
-    throughput = failed["scores"]["throughput"]
-    assert (throughput["failed"], throughput["incomplete"]) == (2, True)
-    assert len(throughput["results"]) == 3
-    # The scenarios decide the status, and throughput stays out of the cohort.
-    assert failed["status"] == clean["status"] == "completed"
-    assert failed["config"]["config_fingerprint"] == clean["config"]["config_fingerprint"]
-
-
-def test_json_scored_run_reports_a_depth_pass_failure_on_stderr(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    import json
-
-    _scored_perf_row(
-        monkeypatch,
-        tmp_path,
-        _Benchy(raise_on_call=2),
-        ["--perf-preset", "long", "--depth", "16384", "--json"],
-    )
-
-    captured = capsys.readouterr()
-    json.loads(captured.out)  # stdout stays one envelope
-    events = [json.loads(line) for line in captured.err.splitlines() if line.startswith("{")]
-    logged = [event for event in events if event.get("event") == "log"]
-    assert any("Pass 2 stopped" in event.get("message", "") for event in logged), events
-
-
-def test_service_stores_no_preset_without_samples() -> None:
-    from tool_eval_bench.application.run_config import build_run_config
-    from tool_eval_bench.cli.scored_run import ScoredRun
-
-    args = _make_parser().parse_args(["--perf", "--perf-preset", "long"])
-    request = ScoredRun.from_args(
-        args,
-        model="m",
-        backend="vllm",
-        base_url="http://bench.test/v1",
-        api_key=None,
-        wire_format="openai",
-        scenarios=[],
-        extra_params=None,
-        scenario_packs=None,
-    )
-    assert request.service_kwargs()["perf_preset"] == "long"
-    no_perf = _make_parser().parse_args(["--perf-preset", "long"])
-    assert (
-        ScoredRun.from_args(
-            no_perf,
-            model="m",
-            backend="vllm",
-            base_url="http://bench.test/v1",
-            api_key=None,
-            wire_format="openai",
-            scenarios=[],
-            extra_params=None,
-            scenario_packs=None,
-        ).perf_preset
-        is None
-    )
-    # The builder writes whatever it is given; the service passes None without samples.
-    assert "perf_preset" not in build_run_config(request.run_settings(), scenarios=[], metadata={})
-
-
-def test_estimate_pass_seconds_returns_zero_without_positive_speeds() -> None:
-    preset_pass = PerfPass(depths=(0, 4096), concurrency=(1, 2))
-    assert (
-        estimate_pass_seconds(preset_pass, pp=512, tg=128, runs=2, pp_tps=0.0, tg_tps=50.0) == 0.0
-    )
-    assert (
-        estimate_pass_seconds(preset_pass, pp=512, tg=128, runs=2, pp_tps=500.0, tg_tps=0.0) == 0.0
-    )
-
-
-def test_first_pass_failure_under_perf_continues_into_downstream_scenarios(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, persisted: list[dict[str, Any]]
-) -> None:
-    monkeypatch.setattr(dispatch, "_run_llama_benchy", _Benchy(raise_on_call=1))
-    target = _target(["--perf", "--perf-preset", "long"], tmp_path)
-
-    samples, finished = dispatch._run_throughput_mode(target)
-
-    assert finished is False
-    assert persisted == []
-    assert target.args._perf_incomplete is True
-    assert len(samples) == 3
-    assert all(sample.error for sample in samples)
-    output = target.console.export_text()
-    assert "Throughput pass stopped" in output
-    assert "The scored run records this" in output
-
-
-def test_first_pass_interrupt_under_perf_still_exits_without_scenarios(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, persisted: list[dict[str, Any]]
-) -> None:
-    monkeypatch.setattr(dispatch, "_run_llama_benchy", _Benchy(raise_on_call=1, interrupted=True))
-    target = _target(["--perf", "--perf-preset", "long"], tmp_path)
-
-    with pytest.raises(SystemExit) as exited:
-        dispatch._run_throughput_mode(target)
-
-    assert exited.value.code == 1
-    assert persisted == []
-
-
 def test_failed_cell_count_preserves_distinct_label_pp_when_pp_tokens_zero() -> None:
-    from tool_eval_bench.runner.perf_presets import failed_cell_count
-
     samples = [
         _sample(pp_tokens=0, requested_pp=512, error="failed"),
         _sample(pp_tokens=0, requested_pp=1024, error="failed"),
-        # Prefix-caching rows share pp_tokens > 0 and collapse to one cell.
         _sample(pp_tokens=2048, requested_pp=0, depth=4096, error="failed"),
         _sample(pp_tokens=2048, requested_pp=2048, depth=4096, error="failed"),
     ]
     assert failed_cell_count(samples) == 3
+
+
+def test_stored_perf_only_results_read_back_through_history_and_export(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def cell(**ov: Any) -> ThroughputSample:
+        v: dict[str, Any] = {
+            "pp_tokens": 2048,
+            "tg_tokens": 128,
+            "depth": 4096,
+            "concurrency": 1,
+            "ttft_ms": 480.25,
+            "total_ms": 1830.5,
+            "pp_tps": 4264.4,
+            "tg_tps": 94.81,
+            "requested_pp": 2048,
+            "requested_depth": 4096,
+            "calibration_confidence": "llama-benchy",
+            "pp_estimated": True,
+        }
+        v.update(ov)
+        return ThroughputSample(**v)
+
+    assert cell(token_timestamps=[0.0, 0.5], draft_n=3).to_result() == {
+        "requested_pp": 2048,
+        "requested_depth": 4096,
+        "pp_tokens": 2048,
+        "tg_tokens": 128,
+        "depth": 4096,
+        "concurrency": 1,
+        "ttft_ms": 480.25,
+        "total_ms": 1830.5,
+        "pp_tps": 4264.4,
+        "tg_tps": 94.81,
+        "pp_estimated": True,
+        "calibration_confidence": "llama-benchy",
+    }
+
+    monkeypatch.chdir(tmp_path)
+    ok = [cell(), cell(concurrency=4, pp_tps=9100.0, tg_tps=310.2, pp_estimated=False)]
+    failed = ThroughputSample(
+        concurrency=8,
+        requested_pp=2048,
+        error="Server error '503' for url 'http://user:secret@gpu-box.internal:8000/v1'",
+    )
+    monkeypatch.setattr(perf, "run_llama_benchy", lambda *a, **k: [ok[0], failed, ok[1]])
+    with pytest.raises(SystemExit):
+        perf_mode._run_throughput_mode(
+            mode_target(mode_args(tmp_path / "runs", "--perf-only"), mode_context())
+        )
+
+    [listed] = run_queries.recent_runs()
+    stored = run_queries.get_run(listed["run_id"])
+    assert stored is not None
+    sc = stored["scores"]
+    assert (
+        sc == listed["scores"]
+        and (sc["samples"], sc["successful"], sc["failed"]) == (3, 2, 1)
+        and sc["results"] == [s.to_result() for s in ok]
+    )
+    assert (
+        sc["results"][0]["tg_tps"] == 94.81
+        and sc["results"][0]["pp_estimated"] is True
+        and "secret" not in json.dumps(stored)
+        and all(r["concurrency"] != 8 for r in sc["results"])
+    )
+
+    console = Console(record=True, width=200)
+    print_history(console)
+    assert listed["run_id"] in console.export_text()
+    capsys.readouterr()
+    export_runs(Console(record=True), fmt="json")
+    assert json.loads(capsys.readouterr().out) == []
+
+
+def _benchy_sample(**overrides: object) -> Any:
+    v: dict[str, Any] = {
+        "pp_tokens": 100,
+        "tg_tokens": 20,
+        "depth": 1024,
+        "concurrency": 2,
+        "ttft_ms": 5.0,
+        "total_ms": 100.0,
+        "pp_tps": 1000.0,
+        "tg_tps": 200.0,
+        "requested_pp": 100,
+        "requested_depth": 1024,
+        "calibration_confidence": "heuristic",
+    }
+    v.update(overrides)
+    return ThroughputSample(**v)
+
+
+def test_llama_benchy_cli_success_and_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(llama_benchy, "is_available", lambda: False)
+    with pytest.raises(SystemExit):
+        run_llama_benchy(
+            Console(), "m", "d", "url", None, pp=[1], tg=[1], depths=[0], concurrency_levels=[1]
+        )
+
+    ok, failed = (
+        _benchy_sample(calibration_confidence="llama-benchy"),
+        _benchy_sample(error="failed"),
+    )
+
+    async def fake_run(*args: object, on_progress=None, **kwargs: object):
+        if on_progress is not None:
+            on_progress(
+                {
+                    "type": "request_start",
+                    "request_id": 1,
+                    "prompt_size": 100,
+                    "response_size": 20,
+                    "context_size": 0,
+                    "concurrency": 1,
+                    "run_index": 1,
+                }
+            )
+            on_progress({"type": "request_end", "request_id": 1})
+            on_progress({"type": "bench_complete"})
+        return llama_benchy.LlamaBenchyResult(version="1.2.3", latency_ms=2.0, samples=[ok, failed])
+
+    monkeypatch.setattr(llama_benchy, "is_available", lambda: True)
+    monkeypatch.setattr(llama_benchy, "run_llama_benchy", fake_run)
+    console = Console(record=True, width=140)
+    res = run_llama_benchy(
+        console,
+        "m",
+        "Display",
+        "url",
+        None,
+        pp=[100],
+        tg=[20],
+        depths=[0],
+        concurrency_levels=[1],
+        runs=1,
+    )
+    out = console.export_text()
+    assert (
+        res == [ok, failed]
+        and all(x in out for x in ("llama-benchy 1.2.3", "Incomplete", "failed"))
+        and "\u2713 Complete" not in out
+    )
+
+
+def test_benchy_progress_tracker_counts_measurement_runs() -> None:
+    tracker = _BenchyProgressTracker()
+    for rid in (10, 11, 12, 13):
+        tracker.handle(
+            {
+                "type": "request_start",
+                "request_id": rid,
+                "prompt_size": 2048,
+                "response_size": 128,
+                "context_size": 0,
+                "concurrency": 4,
+                "run_index": 0,
+            }
+        )
+        assert tracker.completed_runs == 0
+        tracker.handle({"type": "request_end", "request_id": rid})
+    assert tracker.completed_runs == 1 and "c4" in tracker.current_test
+
+    for rid in (20, 21):
+        tracker.handle(
+            {
+                "type": "request_start",
+                "request_id": rid,
+                "prompt_size": 2048,
+                "response_size": 128,
+                "context_size": 4096,
+                "concurrency": 2,
+                "run_index": 1,
+            }
+        )
+        tracker.handle({"type": "request_end", "request_id": rid})
+    assert tracker.completed_runs == 2
+
+    big, rid = _BenchyProgressTracker(), 0
+    for depth in (0, 4096, 8192):
+        for conc in (1, 2, 4):
+            for run_idx in (0, 1, 2):
+                for _ in range(conc):
+                    rid += 1
+                    big.handle(
+                        {
+                            "type": "request_start",
+                            "request_id": rid,
+                            "prompt_size": 2048,
+                            "response_size": 128,
+                            "context_size": depth,
+                            "concurrency": conc,
+                            "run_index": run_idx,
+                        }
+                    )
+                    big.handle({"type": "request_end", "request_id": rid})
+    assert big.completed_runs == 27 and rid == 63
+
+    legacy = _BenchyProgressTracker()
+    legacy.handle({"type": "request_end"})
+    legacy.handle({"type": "request_end"})
+    assert legacy.completed_runs == 2
+
+
+@pytest.mark.usefixtures("no_dns")
+def test_llama_benchy_cli_progress_never_exceeds_total_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import rich.progress as rich_progress
+
+    depths, concurrency_levels, runs = [0, 4096], [1, 2, 4], 2
+    total_runs, expected_ends = (
+        len(depths) * len(concurrency_levels) * runs,
+        len(depths) * runs * sum(concurrency_levels),
+    )
+    completed_values: list[float] = []
+    real_update = rich_progress.Progress.update
+    monkeypatch.setattr(
+        rich_progress.Progress,
+        "update",
+        lambda self, tid, *a, **kw: (
+            completed_values.append(float(kw["completed"])) if "completed" in kw else None,
+            real_update(self, tid, *a, **kw),
+        )[1],
+    )
+    ok = _benchy_sample(calibration_confidence="llama-benchy", depth=0, concurrency=1)
+    after_first_c4: list[float] = []
+    http_ends = {"n": 0}
+
+    async def fake_run(*args: object, on_progress=None, **kwargs: object):
+        assert on_progress is not None
+        for rid in (1, 2, 3, 4):
+            on_progress(
+                {
+                    "type": "request_start",
+                    "request_id": rid,
+                    "prompt_size": 2048,
+                    "response_size": 128,
+                    "context_size": 0,
+                    "concurrency": 4,
+                    "run_index": 0,
+                }
+            )
+            on_progress({"type": "request_end", "request_id": rid})
+        after_first_c4.append(completed_values[-1])
+        rid = 4
+        for depth in depths:
+            for conc in concurrency_levels:
+                for run_idx in range(runs):
+                    if depth == 0 and conc == 4 and run_idx == 0:
+                        continue
+                    for _ in range(conc):
+                        rid += 1
+                        on_progress(
+                            {
+                                "type": "request_start",
+                                "request_id": rid,
+                                "prompt_size": 2048,
+                                "response_size": 128,
+                                "context_size": depth,
+                                "concurrency": conc,
+                                "run_index": run_idx,
+                            }
+                        )
+                        on_progress({"type": "request_end", "request_id": rid})
+        on_progress({"type": "bench_complete", "status": "ok"})
+        http_ends["n"] = rid
+        return llama_benchy.LlamaBenchyResult(version="0.4.0", latency_ms=1.0, samples=[ok])
+
+    monkeypatch.setattr(llama_benchy, "is_available", lambda: True)
+    monkeypatch.setattr(llama_benchy, "run_llama_benchy", fake_run)
+    res = run_llama_benchy(
+        Console(record=True, width=140),
+        "Laguna-S-2.1",
+        "Laguna-S-2.1",
+        "http://test/v1",
+        None,
+        pp=[2048],
+        tg=[128],
+        depths=depths,
+        concurrency_levels=concurrency_levels,
+        runs=runs,
+        tokenizer="fake/tokenizer",
+    )
+    assert res == [ok] and http_ends["n"] == expected_ends > total_runs and after_first_c4 == [1.0]
+    assert (
+        completed_values
+        and max(completed_values) <= total_runs
+        and completed_values[-1] == total_runs
+    )

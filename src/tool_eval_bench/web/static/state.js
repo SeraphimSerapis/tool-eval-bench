@@ -53,6 +53,33 @@ export const state = {
   deleteSelection: new Set(),
 };
 
+export function resetLiveState({
+  runId = null,
+  status = null,
+  model = null,
+  reviewer = null,
+  total = 0,
+} = {}) {
+  if (state.eventSource) {
+    const prevEs = state.eventSource;
+    state.eventSource = null;
+    prevEs.close();
+  }
+  state.liveRunId = runId;
+  state.liveRunStatus = status;
+  state.liveModel = model;
+  state.liveReviewer = reviewer;
+  state.liveTotal = total;
+  state.liveActiveScenarios.clear();
+  state.liveActiveScenario = null;
+  state.liveTurns = [];
+  state.liveResults = [];
+  state.liveManaged = true;
+  state.livePersisted = true;
+  state.liveStoppingRunId = null;
+  state.liveNote = null;
+}
+
 export async function fetchJson(url, options) {
   const resp = await fetch(url, options);
   let payload = null;

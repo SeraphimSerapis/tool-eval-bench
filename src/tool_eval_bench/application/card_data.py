@@ -531,6 +531,8 @@ def _perf_workload(run: Mapping[str, Any]) -> tuple[int | None, int | None]:
     if pp is None:
         pp = _most_common(row.get("requested_pp") or row.get("pp_tokens") for row in rows)
     if tg is None:
+        # ``tg_tokens`` is already the per-request average at every concurrency
+        # (``runner.throughput`` divides the batch total by its successes).
         tg = _most_common(row.get("tg_tokens") for row in rows)
     return pp, tg
 
@@ -559,11 +561,13 @@ def _category_name(code: str, stored: Any) -> str:
 def _trial_summary(run: Mapping[str, Any]) -> ToolEvalSummary:
     scores = _section(run, "scores")
     categories = [row for row in scores.get("category_scores") or [] if isinstance(row, Mapping)]
+    excluded = len([item for item in scores.get("excluded_scenarios") or [] if item])
     passed = sum(int(row.get("pass_count") or 0) for row in categories)
     partial = sum(int(row.get("partial_count") or 0) for row in categories)
     failed = sum(int(row.get("fail_count") or 0) for row in categories)
-    if not passed + partial + failed:
-        # Rows that predate per-category counts still list every scenario.
+    if not (passed + partial + failed) and excluded == 0:
+        # Rows that predate per-category counts still list every scenario;
+        # when all scenarios failed from infra errors they are counted in excluded only.
         statuses = [
             row.get("status")
             for row in scores.get("scenario_results") or []
@@ -607,7 +611,7 @@ def _trial_summary(run: Mapping[str, Any]) -> ToolEvalSummary:
         safety_capped="safety-capped" in rating,
         hardmode=suite.hardmode,
         suite_size=suite.size,
-        excluded=len([item for item in scores.get("excluded_scenarios") or [] if item]),
+        excluded=excluded,
         hardmode_only=suite.hardmode_only,
         scenario_pack=suite.pack,
         reviewer=_reviewer_model(run),

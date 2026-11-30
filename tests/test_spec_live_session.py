@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import signal
+from collections import deque
 from collections.abc import Callable
 from io import StringIO
 from typing import Any
@@ -18,7 +19,14 @@ from rich.console import Console
 
 from tests.conftest import requires_termios
 from tool_eval_bench.cli import spec_live_display as display
-from tool_eval_bench.runner.spec_live import MetricsSnapshot
+from tool_eval_bench.cli.spec_live_display import _build_dashboard
+from tool_eval_bench.runner.spec_live import (
+    MetricsSnapshot,
+    SpecLiveDelta,
+    _parse_snapshot,
+    apply_rolling_rates,
+    per_position_rates_from_counters,
+)
 
 
 class _CapturingLive:
@@ -398,64 +406,6 @@ class _FakeStdin:
 
 
 @requires_termios
-class TestReadKeypress:
-    """Ctrl+R resets the session counters, but only where a tty exists."""
-
-    @pytest.fixture(autouse=True)
-    def _stdin(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import sys
-
-        monkeypatch.setattr(sys, "stdin", _FakeStdin())
-
-    @pytest.mark.asyncio
-    async def test_piped_stdin_is_not_a_tty_and_reads_nothing(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import termios
-
-        def not_a_tty(fd: int) -> None:
-            raise termios.error("not a typewriter")
-
-        monkeypatch.setattr(termios, "tcgetattr", not_a_tty)
-
-        assert await display._read_keypress(asyncio.Event()) is None
-
-    @pytest.mark.asyncio
-    async def test_a_stop_event_ends_the_wait(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Ctrl+C while waiting on a key must not leave the reader hanging."""
-        import termios
-        import tty
-
-        monkeypatch.setattr(termios, "tcgetattr", lambda fd: [])
-        monkeypatch.setattr(termios, "tcsetattr", lambda fd, when, old: None)
-        monkeypatch.setattr(tty, "setraw", lambda fd: None)
-
-        loop = asyncio.get_running_loop()
-        monkeypatch.setattr(loop, "add_reader", lambda fd, fn: None)
-        monkeypatch.setattr(loop, "remove_reader", lambda fd: True)
-
-        stop = asyncio.Event()
-        stop.set()
-
-        assert await display._read_keypress(stop) is None
-
-    @pytest.mark.asyncio
-    async def test_a_keypress_is_returned(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import termios
-        import tty
-
-        monkeypatch.setattr(termios, "tcgetattr", lambda fd: [])
-        monkeypatch.setattr(termios, "tcsetattr", lambda fd, when, old: None)
-        monkeypatch.setattr(tty, "setraw", lambda fd: None)
-
-        loop = asyncio.get_running_loop()
-        monkeypatch.setattr(loop, "add_reader", lambda fd, fn: loop.call_soon(fn))
-        monkeypatch.setattr(loop, "remove_reader", lambda fd: True)
-
-        assert await display._read_keypress(asyncio.Event()) == "\x12"
-
-
-@requires_termios
 @pytest.mark.asyncio
 async def test_ctrl_r_restarts_the_session_throughput_average(
     monitor, monkeypatch: pytest.MonkeyPatch
@@ -653,3 +603,406 @@ async def test_ctrl_r_resets_failed_polls_and_renders_before_scraping(
     )
     assert saw_failed_before_reset is True
     assert seen_reset_frame_before_poll4 is True
+
+
+# ---------------------------------------------------------------------------
+# Rolling-window rates, per-position denominators, and dashboard health
+# (folded from test_spec_live_rolling.py)
+# ---------------------------------------------------------------------------
+
+
+def _delta(accepted: float, drafted: float, drafts: float, elapsed: float = 10.0) -> SpecLiveDelta:
+    return SpecLiveDelta(
+        elapsed_s=elapsed,
+        delta_accepted=accepted,
+        delta_drafted=drafted,
+        delta_drafts=drafts,
+        had_activity=drafted > 0,
+    )
+
+
+def test_rolling_window_pools_only_recent_intervals() -> None:
+    history = deque(
+        [
+            _delta(80, 100, 25),
+            _delta(80, 100, 25),
+            _delta(10, 100, 25),
+            _delta(10, 100, 25),
+            _delta(10, 100, 25),
+        ]
+    )
+    apply_rolling_rates(history, window_s=30.0)
+    latest = history[-1]
+    assert latest.rolling_acceptance_rate == pytest.approx(0.1)
+    assert latest.rolling_acceptance_length == pytest.approx(1.0 + 30 / 75)
+    assert latest.rolling_draft_window == pytest.approx(4.0)
+    assert history[0].rolling_acceptance_rate is None
+
+
+def test_rolling_window_spans_idle_polls_and_stays_none_without_drafts() -> None:
+    history = deque([_delta(50, 100, 25, elapsed=1.0)] + [_delta(0, 0, 0, elapsed=1.0)] * 5)
+    apply_rolling_rates(history, window_s=30.0)
+    assert history[-1].rolling_acceptance_rate == pytest.approx(0.5)
+
+    idle = deque([_delta(0, 0, 0)] * 3)
+    apply_rolling_rates(idle, window_s=30.0)
+    assert idle[-1].rolling_acceptance_rate is None
+    assert idle[-1].rolling_acceptance_length is None
+
+    apply_rolling_rates(deque(), window_s=30.0)
+
+
+def test_rolling_window_leaves_gauge_backends_alone() -> None:
+    sglang = _delta(50, 100, 25)
+    sglang.counter_metrics_available = False
+    history = deque([sglang])
+    apply_rolling_rates(history, window_s=30.0)
+    assert sglang.rolling_acceptance_rate is None
+
+
+def test_drafted_per_pos_counter_is_the_denominator_when_present() -> None:
+    accepted = {0: 90.0, 1: 40.0, 2: 5.0}
+    drafted = {0: 100.0, 1: 50.0, 2: 10.0}
+    assert per_position_rates_from_counters(accepted, drafted, 100.0) == pytest.approx(
+        {0: 0.9, 1: 0.8, 2: 0.5}
+    )
+    assert per_position_rates_from_counters(accepted, {}, 100.0) == pytest.approx(
+        {0: 0.9, 1: 0.4, 2: 0.05}
+    )
+    assert per_position_rates_from_counters({0: 1.0}, {0: 0.0}, 5.0) == {}
+
+
+def test_parse_snapshot_reads_drafted_per_pos_counters() -> None:
+    text = """\
+vllm:spec_decode_num_drafts_total{engine="0"} 100.0
+vllm:spec_decode_num_draft_tokens_total{engine="0"} 150.0
+vllm:spec_decode_num_accepted_tokens_total{engine="0"} 95.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{engine="0",position="0"} 90.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{engine="0",position="1"} 5.0
+vllm:spec_decode_num_accepted_tokens_per_pos_created{engine="0",position="0"} 1.7e+09
+vllm:spec_decode_num_draft_tokens_per_pos_total{engine="0",position="0"} 100.0
+vllm:spec_decode_num_draft_tokens_per_pos_total{engine="0",position="1"} 50.0
+vllm:spec_decode_num_draft_tokens_per_pos_created{engine="0",position="0"} 1.7e+09
+"""
+    snap = _parse_snapshot(text)
+    assert snap.per_position_drafted_counters == {0: 100.0, 1: 50.0}
+    assert snap.draft_tokens == 150.0
+    assert snap.per_position_rates == pytest.approx({0: 0.9, 1: 0.1})
+
+
+def test_gauge_and_grid_show_rolling_and_session_separately() -> None:
+    delta = SpecLiveDelta(
+        elapsed_s=1.0,
+        had_activity=True,
+        cumulative_acceptance_rate=0.4,
+        cumulative_acceptance_length=2.6,
+        cumulative_draft_window=4.0,
+        rolling_acceptance_rate=0.2,
+        rolling_acceptance_length=1.8,
+        generation_tps=50.0,
+    )
+    text = _render(
+        _build_dashboard(delta, deque([delta]), 0.0, "m", "http://x/metrics", 1, poll_interval=5.0)
+    )
+    assert "ACCEPTANCE RATE (30s)" in text
+    assert "20.0%" in text
+    assert "Session α" in text and "40.0%" in text
+    assert "τ (30s)" in text and "1.80" in text
+    assert "Session Averages" in text
+    assert "Refreshing every 5s" in text
+    assert "60 polls · 05:00" in text
+
+
+def test_gauge_falls_back_to_session_without_a_rolling_value() -> None:
+    delta = SpecLiveDelta(cumulative_acceptance_rate=0.4, generation_tps=50.0)
+    text = _render(_build_dashboard(delta, deque([delta]), 0.0, "m", "http://x/metrics", 1))
+    assert "ACCEPTANCE RATE  " in text and "(30s)" not in text.split("Session α")[0]
+    assert "40.0%" in text
+
+
+def test_failed_polls_turn_the_header_red_and_date_the_data() -> None:
+    delta = SpecLiveDelta(cumulative_acceptance_rate=0.4, generation_tps=50.0)
+    text = _render(
+        _build_dashboard(
+            delta,
+            deque([delta]),
+            0.0,
+            "m",
+            "http://x/metrics",
+            7,
+            failed_polls=3,
+            last_scrape_age_s=42.0,
+        )
+    )
+    assert "✗" in text
+    assert "3 failed polls, data 00:42 old" in text
+    waiting = _render(
+        _build_dashboard(None, deque(), 0.0, "m", "http://x/metrics", 2, failed_polls=2)
+    )
+    assert "2 failed polls" in waiting and "Connecting to" in waiting
+
+
+# ---------------------------------------------------------------------------
+# Graceful shutdown & TTY lifecycle (folded from test_spec_live_shutdown.py)
+# ---------------------------------------------------------------------------
+
+
+class DummyConsole:
+    """Small stand-in for Rich Console used by the live monitor."""
+
+    width = 100
+
+    def print(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+class DummyLive:
+    """Context manager matching the subset of Rich Live used by run_spec_live."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self.updates: list[Any] = []
+
+    def __enter__(self) -> DummyLive:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        return None
+
+    def update(self, renderable: Any) -> None:
+        self.updates.append(renderable)
+
+
+def install_spec_live_harness(monkeypatch: pytest.MonkeyPatch):
+    """Patch terminal/Rich dependencies and capture production signal handlers."""
+    loop = asyncio.get_running_loop()
+    handlers: dict[signal.Signals, Callable[[], None]] = {}
+    removed: list[signal.Signals] = []
+
+    def add_signal_handler(sig: signal.Signals, handler: Callable[..., None], *args: Any) -> None:
+        handlers[sig] = lambda: handler(*args)
+
+    def remove_signal_handler(sig: signal.Signals) -> bool:
+        removed.append(sig)
+        return True
+
+    async def probe_server_spec_info(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(loop, "add_signal_handler", add_signal_handler)
+    monkeypatch.setattr(loop, "remove_signal_handler", remove_signal_handler)
+    monkeypatch.setattr(display, "Console", DummyConsole)
+    monkeypatch.setattr(display, "Live", DummyLive)
+    monkeypatch.setattr(display, "_build_dashboard", lambda *args, **kwargs: "dashboard")
+    monkeypatch.setattr(display, "probe_server_spec_info", probe_server_spec_info)
+    return handlers, removed
+
+
+@pytest.mark.asyncio
+async def test_signal_handlers_include_sighup_and_are_removed(monkeypatch):
+    """Production run_spec_live must wire SIGHUP and detach handlers on exit."""
+    handlers, removed = install_spec_live_harness(monkeypatch)
+    scrape_started = asyncio.Event()
+
+    async def scrape_snapshot(*args: Any, **kwargs: Any) -> None:
+        scrape_started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(display, "scrape_snapshot", scrape_snapshot)
+
+    task = asyncio.create_task(
+        display.run_spec_live("http://127.0.0.1:8000/v1", poll_interval=0.01)
+    )
+    await asyncio.wait_for(scrape_started.wait(), timeout=1.0)
+
+    assert signal.SIGINT in handlers
+    assert signal.SIGTERM in handlers
+    if hasattr(signal, "SIGHUP"):
+        assert signal.SIGHUP in handlers
+        handlers[signal.SIGHUP]()
+    else:
+        handlers[signal.SIGTERM]()
+
+    await asyncio.wait_for(task, timeout=1.0)
+    assert set(removed) == set(handlers)
+
+
+@pytest.mark.asyncio
+async def test_first_signal_cancels_hung_scrape_and_exits(monkeypatch):
+    """A single Ctrl+C must cancel the in-flight scrape and exit gracefully."""
+    handlers, _removed = install_spec_live_harness(monkeypatch)
+    scrape_started = asyncio.Event()
+    scrape_cancelled = asyncio.Event()
+
+    async def scrape_snapshot(*args: Any, **kwargs: Any) -> None:
+        scrape_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            scrape_cancelled.set()
+            raise
+
+    monkeypatch.setattr(display, "scrape_snapshot", scrape_snapshot)
+
+    task = asyncio.create_task(
+        display.run_spec_live("http://127.0.0.1:8000/v1", poll_interval=30.0)
+    )
+    await asyncio.wait_for(scrape_started.wait(), timeout=1.0)
+
+    handlers[signal.SIGINT]()
+    await asyncio.wait_for(scrape_cancelled.wait(), timeout=1.0)
+    await asyncio.wait_for(task, timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_second_signal_forces_nonzero_exit(monkeypatch):
+    """A second termination signal must use the production os._exit path."""
+    handlers, _removed = install_spec_live_harness(monkeypatch)
+    scrape_started = asyncio.Event()
+    exit_codes: list[int] = []
+
+    async def scrape_snapshot(*args: Any, **kwargs: Any) -> None:
+        scrape_started.set()
+        await asyncio.Event().wait()
+
+    def fake_exit(code: int) -> None:
+        exit_codes.append(code)
+
+    monkeypatch.setattr(display, "scrape_snapshot", scrape_snapshot)
+    monkeypatch.setattr(display.os, "_exit", fake_exit)
+
+    task = asyncio.create_task(
+        display.run_spec_live("http://127.0.0.1:8000/v1", poll_interval=30.0)
+    )
+    await asyncio.wait_for(scrape_started.wait(), timeout=1.0)
+
+    handlers[signal.SIGINT]()
+    handlers[signal.SIGINT]()
+
+    assert exit_codes == [130]
+    await asyncio.wait_for(task, timeout=1.0)
+
+
+@pytest.mark.asyncio
+@requires_termios
+async def test_signal_during_idle_wait_exits_promptly(monkeypatch):
+    """A signal arriving during the idle poll wait unblocks promptly without waiting."""
+    handlers, _removed = install_spec_live_harness(monkeypatch)
+
+    import sys as _sys
+    import termios as termios_mod
+    import tty as tty_mod
+
+    monkeypatch.setattr(_sys.stdin, "fileno", lambda: 99)
+    monkeypatch.setattr(termios_mod, "tcgetattr", lambda fd: [0] * 7)
+    monkeypatch.setattr(termios_mod, "tcsetattr", lambda *a, **k: None)
+    monkeypatch.setattr(tty_mod, "setcbreak", lambda fd: None)
+
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_reader", lambda fd, cb: None)
+    monkeypatch.setattr(loop, "remove_reader", lambda fd: None)
+
+    scrape_calls = 0
+    idle_waiting = asyncio.Event()
+
+    async def scrape_snapshot(*args: Any, **kwargs: Any) -> None:
+        nonlocal scrape_calls
+        scrape_calls += 1
+        if scrape_calls >= 1:
+            idle_waiting.set()
+        return None
+
+    monkeypatch.setattr(display, "scrape_snapshot", scrape_snapshot)
+
+    task = asyncio.create_task(
+        display.run_spec_live("http://127.0.0.1:8000/v1", poll_interval=30.0)
+    )
+    await asyncio.wait_for(idle_waiting.wait(), timeout=1.0)
+    await asyncio.sleep(0.05)
+
+    loop.call_soon(handlers[signal.SIGINT])
+    await asyncio.wait_for(task, timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_sighup_suppresses_terminal_summary(monkeypatch):
+    """On SIGHUP run_spec_live skips the post-shutdown summary on a closed terminal."""
+    if not hasattr(signal, "SIGHUP"):
+        pytest.skip("SIGHUP not available on this platform")
+
+    handlers, _removed = install_spec_live_harness(monkeypatch)
+    prints: list[Any] = []
+
+    class CountingConsole(DummyConsole):
+        def print(self, *args: Any, **kwargs: Any) -> None:
+            prints.append(args)
+
+    monkeypatch.setattr(display, "Console", CountingConsole)
+    scrape_started = asyncio.Event()
+
+    async def scrape_snapshot(*args: Any, **kwargs: Any) -> None:
+        scrape_started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(display, "scrape_snapshot", scrape_snapshot)
+
+    task = asyncio.create_task(
+        display.run_spec_live("http://127.0.0.1:8000/v1", poll_interval=30.0)
+    )
+    await asyncio.wait_for(scrape_started.wait(), timeout=1.0)
+
+    handlers[signal.SIGHUP]()
+    await asyncio.wait_for(task, timeout=1.0)
+    assert prints == [], "SIGHUP path must not print a summary to a dead terminal"
+
+
+@requires_termios
+@pytest.mark.asyncio
+async def test_stdin_eof_removes_reader_and_ignores_non_ctrl_r(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import termios
+    import tty
+
+    class _SeqStdin:
+        def __init__(self, chars: list[str]) -> None:
+            self._chars = list(chars)
+
+        def fileno(self) -> int:
+            return 0
+
+        def read(self, count: int) -> str:
+            return self._chars.pop(0) if self._chars else ""
+
+    monkeypatch.setattr(termios, "tcgetattr", lambda fd: [])
+    monkeypatch.setattr(termios, "tcsetattr", lambda fd, when, old: None)
+    monkeypatch.setattr(tty, "setcbreak", lambda fd: None)
+
+    loop = asyncio.get_running_loop()
+    handlers, _ = install_spec_live_harness(monkeypatch)
+    monkeypatch.setattr(sys, "stdin", _SeqStdin(["a", ""]))
+    removed_readers: list[int] = []
+
+    def add_reader_seq(fd: int, fn: Any, *a: Any) -> None:
+        fn(*a)
+        fn(*a)
+
+    monkeypatch.setattr(loop, "add_reader", add_reader_seq)
+    monkeypatch.setattr(loop, "remove_reader", lambda fd: removed_readers.append(fd) or True)
+
+    scrapes = 0
+
+    async def scrape_once(*args: Any, **kwargs: Any) -> None:
+        nonlocal scrapes
+        scrapes += 1
+        if scrapes >= 2:
+            handlers[signal.SIGINT]()
+        return None
+
+    monkeypatch.setattr(display, "scrape_snapshot", scrape_once)
+    await asyncio.wait_for(
+        display.run_spec_live("http://127.0.0.1:8000/v1", poll_interval=0.01),
+        timeout=2.0,
+    )
+    assert scrapes == 2
+    assert 0 in removed_readers

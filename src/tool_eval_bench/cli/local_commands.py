@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections.abc import Callable
 from typing import Any
 
 from rich.console import Console
 
+from tool_eval_bench.cli import commands as _commands
+from tool_eval_bench.cli import history as _history
+from tool_eval_bench.cli import leaderboard as _leaderboard
 from tool_eval_bench.cli.headless import exit_invalid_arguments
 from tool_eval_bench.cli.modes import sends_system_prompt
 from tool_eval_bench.domain.scenarios import CATEGORY_LABELS, Category
@@ -36,14 +38,10 @@ def _validate_dry_run_selection(args: argparse.Namespace, scenarios: list[Any]) 
         raise ValueError("No scenarios matched the selected filters")
 
 
-def _render_dry_run(
-    args: argparse.Namespace,
-    console: Console,
-    resolve_scenarios: Callable[[argparse.Namespace], list[Any]],
-) -> None:
+def _render_dry_run(args: argparse.Namespace, console: Console) -> None:
     runs_scenarios = sends_system_prompt(args)
     try:
-        scenarios = resolve_scenarios(args)
+        scenarios = _commands.resolve_scenarios(args)
         if runs_scenarios:
             _validate_dry_run_selection(args, scenarios)
     except ValueError as exc:
@@ -115,24 +113,19 @@ def _render_dry_run(
 def handle_local_command(
     args: argparse.Namespace,
     console: Console,
-    *,
-    resolve_scenarios: Callable[[argparse.Namespace], list[Any]],
-    print_history: Callable[..., Any],
-    print_leaderboard: Callable[..., Any],
-    export_runs: Callable[..., Any],
-    compare_runs: Callable[..., Any],
+    **_: Any,
 ) -> bool:
     """Handle a command that does not need inference-server discovery."""
     if args.history:
         _reject_json(args, "--history")
-        print_history(console)
+        _history.print_history(console)
     elif args.leaderboard:
         _reject_json(args, "--leaderboard")
-        print_leaderboard(console)
+        _leaderboard.print_leaderboard(console)
     elif args.export:
         if args.export != "json":
             _reject_json(args, f"--export {args.export}")
-        export_runs(console, fmt=args.export, output=args.export_output)
+        _leaderboard.export_runs(console, fmt=args.export, output=args.export_output)
     elif args.compare:
         if getattr(args, "retest_diffs", False):
             _reject_json(args, "--retest-diffs")
@@ -141,7 +134,7 @@ def handle_local_command(
             run_retest_diffs_command(args, console)
         else:
             _reject_json(args, "--compare")
-            compare_runs(console, args.compare[0], args.compare[1])
+            _history.compare_runs(console, args.compare[0], args.compare[1])
     elif getattr(args, "serve", False):
         _reject_json(args, "--serve")
         from tool_eval_bench.web import run_web_server
@@ -165,7 +158,7 @@ def handle_local_command(
 
         run_delete_command(args, console)
     elif args.dry_run:
-        _render_dry_run(args, console, resolve_scenarios)
+        _render_dry_run(args, console)
     else:
         return False
     return True

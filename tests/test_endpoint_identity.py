@@ -408,3 +408,111 @@ def test_a_redacted_judge_config_resumes_with_the_bare_host() -> None:
     current = {"decision_judge": _judge_config(bare)}
 
     assert resume_mismatches(previous, current, judge_base_url=bare) == []
+
+
+def test_chat_url_normalization() -> None:
+    from tool_eval_bench.utils.urls import chat_completions_url
+
+    assert (
+        chat_completions_url("http://localhost:8000") == "http://localhost:8000/v1/chat/completions"
+    )
+    assert (
+        chat_completions_url("http://localhost:8000/v1")
+        == "http://localhost:8000/v1/chat/completions"
+    )
+
+
+def test_endpoint_paths_are_appended_before_base_query_parameters() -> None:
+    from tool_eval_bench.utils.urls import (
+        chat_completions_url,
+        metrics_url,
+        models_url,
+        root_endpoint_url,
+        versioned_base_url,
+    )
+
+    base_url = "https://proxy.example/inference/v1?api-version=2026-01&token=secret"
+
+    assert chat_completions_url(base_url) == (
+        "https://proxy.example/inference/v1/chat/completions?api-version=2026-01&token=secret"
+    )
+    assert models_url(base_url) == (
+        "https://proxy.example/inference/v1/models?api-version=2026-01&token=secret"
+    )
+    assert root_endpoint_url(base_url, "/health") == (
+        "https://proxy.example/inference/health?api-version=2026-01&token=secret"
+    )
+    assert metrics_url(base_url) == (
+        "https://proxy.example/inference/metrics?api-version=2026-01&token=secret"
+    )
+    assert versioned_base_url("https://proxy.example/inference?token=secret") == (
+        "https://proxy.example/inference/v1?token=secret"
+    )
+
+
+def test_all_backends_return_same_adapter() -> None:
+    from tool_eval_bench.adapters.openai_compat import OpenAICompatibleAdapter
+    from tool_eval_bench.runner.service import BenchmarkService
+
+    service = BenchmarkService()
+    for backend in ("vllm", "litellm", "llamacpp", "llama.cpp", "llama_cpp", "sglang"):
+        adapter = service._adapter_for(backend)  # noqa: SLF001
+        assert isinstance(adapter, OpenAICompatibleAdapter), (
+            f"Backend {backend} should return OpenAICompatibleAdapter"
+        )
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected"),
+    [
+        ("//secret_token@[::1", "***"),
+        ("//secret_user:secret_pass@[::1", "***"),
+        ("https://secret_user:secret_pass@[::1", "https://***"),
+        ("bad scheme://secret_user@host/v1", "***"),
+        ("https://secret_user@", "https://***"),
+        ("//secret_user@", "//***"),
+        ("192.168.10.5:8080/v1", "***:8080/v1"),
+        ("myhost.internal:8080/v1?api_key=sk-123#frag", "***:8080/v1"),
+        ("user:pw@myhost.internal:8080/v1?api_key=sk-123", "***:8080/v1"),
+        ("[::1]:8080/v1?token=abc", "***:8080/v1"),
+        ("not-a-url", "not-a-url"),
+        ("", ""),
+    ],
+)
+def test_redact_url_fails_closed_on_malformed_and_schemeless_urls(
+    raw_url: str, expected: str
+) -> None:
+    from tool_eval_bench.domain.redaction import redact_url
+
+    assert redact_url(raw_url) == expected
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [
+        ("x-api-key", True),
+        ("x-auth-token", True),
+        ("accessToken", True),
+        ("APIToken", True),
+        ("X-Auth", True),
+        ("cookie", True),
+        ("Set-Cookie", True),
+        ("secret", True),
+        ("password", True),
+        ("credential", True),
+        ("authorization", True),
+        ("bearer", True),
+        ("bearerToken", True),
+        ("max_tokens", False),
+        ("fill_tokens", False),
+        ("token_efficiency", False),
+        ("tokenizer", False),
+        ("userId", False),
+    ],
+)
+def test_unified_sensitive_and_credential_key_detection(key: str, expected: bool) -> None:
+    from tool_eval_bench.domain.redaction import is_sensitive_key
+    from tool_eval_bench.domain.review import is_credential_key
+
+    assert is_sensitive_key(key) is expected
+    assert is_credential_key(key) is expected

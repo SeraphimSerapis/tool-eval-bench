@@ -16,7 +16,6 @@ Without the variable a missing or different golden fails the test.
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import re
@@ -28,14 +27,46 @@ from typing import Any
 import pytest
 from rich.console import Console
 
-from tool_eval_bench.domain.models import RunContext
-from tool_eval_bench.domain.plugin import BenchmarkResult
-from tool_eval_bench.domain.scenarios import ScenarioResult, ScenarioStatus
+from tests._mode_harness import (
+    _DATASET_IDENTITY,
+    BASE_URL,
+    LABEL,
+    SWEEP_FLAGS,
+    persisted,  # noqa: F401
+)
+from tests._mode_harness import (
+    mode_args as _args,
+)
+from tests._mode_harness import (
+    mode_context as _context,
+)
+from tests._mode_harness import (
+    mode_target as _target,
+)
+from tests._mode_harness import (
+    offline_datasets as _offline_datasets,  # noqa: F401
+)
+from tests._mode_harness import (
+    patch_gsm8k as _gsm8k,
+)
+from tests._mode_harness import (
+    patch_plugin as _patch_plugin,
+)
+from tests._mode_harness import (
+    patch_sweep as _patch_sweep,
+)
+from tests._mode_harness import (
+    plugin_result as _result,
+)
+from tests._mode_harness import (
+    spec_samples as _spec_samples,
+)
+from tests._mode_harness import (
+    throughput_samples as _throughput_samples,
+)
 
 GOLDEN_DIR = Path(__file__).parent / "golden" / "mode_runs"
 REGEN = os.environ.get("TOOL_EVAL_REGEN_GOLDENS") == "1"
-BASE_URL = "http://user:secret@gpu-box.internal:8000/v1"
-LABEL = "golden | label"
 
 
 @pytest.fixture(autouse=True)
@@ -44,70 +75,6 @@ def _pin_tool_version(monkeypatch: pytest.MonkeyPatch) -> None:
     import tool_eval_bench
 
     monkeypatch.setattr(tool_eval_bench, "__version__", "0.0.0+golden")
-
-
-def _context() -> RunContext:
-    return RunContext(
-        tool_version="0.0.0+golden",
-        git_sha="abc1234",
-        hostname="golden-host",
-        platform_info="Linux-golden",
-        python_version="3.13.0",
-        model="m",
-        backend="vllm",
-        base_url="http://***:8000/v1",
-        temperature=0.0,
-        max_turns=8,
-        timeout_seconds=120.0,
-        seed=7,
-        scenario_selector="TC-01,TC-02",
-        parallel=1,
-        label=LABEL,
-        server_model_id="org/model",
-        server_model_root="/models/org/model",
-        engine_name="vLLM",
-        engine_version="0.11.0",
-        max_model_len=32_768,
-        quantization="fp8",
-        gpu_count=2,
-        spec_decoding="eagle3",
-        slot_count=4,
-    )
-
-
-def _args(out: Path, *flags: str) -> argparse.Namespace:
-    from tool_eval_bench.cli.legacy_parser import _make_parser
-
-    return _make_parser().parse_args([*flags, "--output-dir", str(out)])
-
-
-def _target(args: argparse.Namespace, run_context: RunContext | None) -> Any:
-    from tool_eval_bench.cli.dispatch import _Target
-
-    return _Target(
-        args=args,
-        parser=argparse.ArgumentParser(),
-        console=Console(record=True, width=200),
-        model="m",
-        display_name="Golden Model",
-        backend="vllm",
-        base_url=BASE_URL,
-        # What dispatch passes without --redact-url: the raw, credentialed URL.
-        display_url=BASE_URL,
-        api_key=None,
-        wire_format="openai",
-        extra_params={},
-        run_context=run_context,
-    )
-
-
-@pytest.fixture
-def persisted(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
-    from tool_eval_bench.application import run_queries
-
-    rows: list[dict[str, Any]] = []
-    monkeypatch.setattr(run_queries, "persist_run", rows.append)
-    return rows
 
 
 def _normalise(row: dict[str, Any], out: Path) -> dict[str, Any]:
@@ -150,65 +117,6 @@ def _contexts() -> list[Any]:
 # -- context-pressure sweep ---------------------------------------------------------
 
 
-def _scenario_result(sid: str, status: ScenarioStatus) -> ScenarioResult:
-    return ScenarioResult(
-        scenario_id=sid,
-        status=status,
-        points={"pass": 2, "partial": 1, "fail": 0}[status.value],
-        summary=f"{sid} {status.value}",
-        raw_log=f"trace for {sid}",
-        tool_calls_made=["get_weather(Berlin)"],
-        expected_behavior="call get_weather",
-        duration_seconds=1.5,
-        turn_count=2,
-    )
-
-
-def _patch_sweep(monkeypatch: pytest.MonkeyPatch, *, fail_level: int | None = None) -> None:
-    from tool_eval_bench.adapters import factory
-    from tool_eval_bench.runner import context_pressure, orchestrator
-
-    async def calibrate(messages: Any, target: int, *args: Any, **kwargs: Any) -> Any:
-        return messages, target
-
-    levels = iter(range(10))
-
-    class Summary:
-        def __init__(self, results: list[ScenarioResult]) -> None:
-            self.scenario_results = results
-
-    async def run_all(adapter: Any, **kwargs: Any) -> Summary:
-        level = next(levels)
-        if level == fail_level:
-            raise RuntimeError("level exploded")
-        second = ScenarioStatus.PASS if level == 0 else ScenarioStatus.PARTIAL
-        return Summary(
-            [
-                _scenario_result("TC-01", ScenarioStatus.PASS),
-                _scenario_result("TC-02", second),
-            ]
-        )
-
-    monkeypatch.setattr(context_pressure, "calibrate_pressure_messages", calibrate)
-    monkeypatch.setattr(orchestrator, "run_all_scenarios", run_all)
-    monkeypatch.setattr(factory, "build_adapter", lambda *a, **k: object())
-
-
-SWEEP_FLAGS = (
-    "--context-pressure-sweep",
-    "0.5-0.9",
-    "--sweep-steps",
-    "3",
-    "--context-size",
-    "32768",
-    "--scenarios",
-    "TC-01",
-    "TC-02",
-    "--seed",
-    "7",
-)
-
-
 @pytest.mark.parametrize("with_context", _contexts())
 @pytest.mark.parametrize(
     ("name", "flags", "fail_level"),
@@ -221,7 +129,7 @@ SWEEP_FLAGS = (
 def test_pressure_sweep(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    persisted: list[dict[str, Any]],
+    persisted: list[dict[str, Any]],  # noqa: F811
     name: str,
     flags: tuple[str, ...],
     fail_level: int | None,
@@ -241,35 +149,6 @@ def test_pressure_sweep(
 # -- spec-bench ---------------------------------------------------------------------
 
 
-def _spec_samples(source: str, runs: int) -> list[Any]:
-    from tool_eval_bench.runner.speculative import SpecDecodeSample
-
-    def sample(prompt: str, depth: int, rate: float) -> SpecDecodeSample:
-        return SpecDecodeSample(
-            pp_tokens=512,
-            tg_tokens=128,
-            depth=depth,
-            ttft_ms=120.0,
-            total_ms=1500.0,
-            pp_tps=4000.0,
-            tg_tps=90.0,
-            acceptance_rate=rate,
-            acceptance_length=2.5,
-            draft_tokens_delta=300,
-            accepted_tokens_delta=int(300 * rate),
-            num_drafts_delta=100,
-            acceptance_source=source,
-            num_spec_tokens=3,
-            per_step_accepted=[3, 2, 1],
-            per_step_drafted=[3, 3, 3],
-            spec_method="eagle3",
-            prompt_type=prompt,
-            runs=runs,
-        )
-
-    return [sample("filler", 0, 0.8), sample("code", 4096, 0.6)]
-
-
 @pytest.mark.parametrize("with_context", _contexts())
 @pytest.mark.parametrize(
     ("name", "source", "runs", "flags"),
@@ -281,7 +160,7 @@ def _spec_samples(source: str, runs: int) -> list[Any]:
 def test_spec_bench(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    persisted: list[dict[str, Any]],
+    persisted: list[dict[str, Any]],  # noqa: F811
     name: str,
     source: str,
     runs: int,
@@ -312,49 +191,27 @@ def test_spec_bench(
 # -- throughput (--perf-only) -------------------------------------------------------
 
 
-def _throughput_samples(failed: bool) -> list[Any]:
-    from tool_eval_bench.runner.throughput import ThroughputSample
-
-    samples = [
-        ThroughputSample(
-            pp_tokens=512,
-            tg_tokens=128,
-            depth=0,
-            concurrency=1,
-            ttft_ms=100.0,
-            total_ms=1400.0,
-            pp_tps=5000.0,
-            tg_tps=95.0,
-            requested_pp=512,
-            requested_depth=0,
-        )
-    ]
-    if failed:
-        samples.append(ThroughputSample(concurrency=4, error="HTTP 503", requested_pp=512))
-    return samples
-
-
 @pytest.mark.parametrize("with_context", _contexts())
 @pytest.mark.parametrize("failed", [False, True], ids=["ok", "failed-cell"])
 def test_throughput(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    persisted: list[dict[str, Any]],
+    persisted: list[dict[str, Any]],  # noqa: F811
     failed: bool,
     with_context: bool,
 ) -> None:
-    from tool_eval_bench.cli import dispatch
+    from tool_eval_bench.cli import perf, perf_mode
 
-    monkeypatch.setattr(dispatch, "_run_llama_benchy", lambda *a, **k: _throughput_samples(failed))
+    monkeypatch.setattr(perf, "run_llama_benchy", lambda *a, **k: _throughput_samples(failed))
     args = _args(tmp_path, "--perf-only", "--label", LABEL)
     target = _target(args, _context() if with_context else None)
 
     if failed:
         with pytest.raises(SystemExit) as exited:
-            dispatch._run_throughput_mode(target)
+            perf_mode._run_throughput_mode(target)
         assert exited.value.code == 1
     else:
-        assert dispatch._run_throughput_mode(target)[1] is True
+        assert perf_mode._run_throughput_mode(target)[1] is True
 
     name = "throughput_failed_cell" if failed else "throughput_ok"
     suffix = "" if with_context else "_no_context"
@@ -364,69 +221,8 @@ def test_throughput(
 # -- dataset plugins ----------------------------------------------------------------
 
 
-# What a plugin records about the data it graded; the CLI copies it into config.
-_DATASET_IDENTITY = {"dataset_revision": "0123abcd", "items_sha256": "f00d" * 16}
-
-
-def _result(name: str, details: dict[str, Any], **extra: Any) -> BenchmarkResult:
-    return BenchmarkResult(
-        name,
-        66.7,
-        "66.7%",
-        "★★★ Adequate",
-        details=details,
-        duration_seconds=12.0,
-        total_tokens=900,
-        **extra,
-    )
-
-
-def _patch_plugin(monkeypatch: pytest.MonkeyPatch, cls: type, result: BenchmarkResult) -> None:
-    async def fake_run(self: Any, adapter: Any, **kwargs: Any) -> BenchmarkResult:
-        return result
-
-    monkeypatch.setattr(cls, "run", fake_run)
-
-
-def _gsm8k(monkeypatch: pytest.MonkeyPatch) -> tuple[Callable[..., Any], tuple[str, ...]]:
-    from tool_eval_bench.cli import plugin_runners
-    from tool_eval_bench.plugins.gsm8k.plugin import GSM8KPlugin
-
-    _patch_plugin(
-        monkeypatch,
-        GSM8KPlugin,
-        _result(
-            "gsm8k",
-            {
-                "total": 3,
-                "correct": 2,
-                "errors": 0,
-                "answered": 3,
-                "completion_rate": 100.0,
-                "truncated": 1,
-                "shuffle_seed": None,
-                **_DATASET_IDENTITY,
-            },
-            item_results=[
-                {"index": 0, "question": "q0", "correct": True, "extracted_answer": 1.0},
-                {"index": 1, "question": "q1", "correct": True, "extracted_answer": 2.0},
-                {
-                    "index": 2,
-                    "question": "q2",
-                    "correct": False,
-                    "extracted_answer": 9.0,
-                    "ground_truth": 3.0,
-                    "extraction_method": "hash",
-                    "response": "work #### 9",
-                },
-            ],
-        ),
-    )
-    return plugin_runners._run_gsm8k_benchmark, ("--gsm8k-only", "--gsm8k-limit", "3")
-
-
 def _mmlu(monkeypatch: pytest.MonkeyPatch) -> tuple[Callable[..., Any], tuple[str, ...]]:
-    from tool_eval_bench.cli import plugin_runners
+    from tool_eval_bench.cli import plugin_accuracy
     from tool_eval_bench.plugins.mmlu.plugin import MMLUPlugin
 
     _patch_plugin(
@@ -446,11 +242,11 @@ def _mmlu(monkeypatch: pytest.MonkeyPatch) -> tuple[Callable[..., Any], tuple[st
             },
         ),
     )
-    return plugin_runners._run_mmlu_benchmark, ("--mmlu-only", "--mmlu-limit", "3")
+    return plugin_accuracy.run_mmlu_benchmark, ("--mmlu-only", "--mmlu-limit", "3")
 
 
 def _ifeval(monkeypatch: pytest.MonkeyPatch) -> tuple[Callable[..., Any], tuple[str, ...]]:
-    from tool_eval_bench.cli import plugin_runners
+    from tool_eval_bench.cli import plugin_accuracy
     from tool_eval_bench.plugins.ifeval.plugin import IFEvalPlugin
 
     _patch_plugin(
@@ -472,11 +268,11 @@ def _ifeval(monkeypatch: pytest.MonkeyPatch) -> tuple[Callable[..., Any], tuple[
             },
         ),
     )
-    return plugin_runners._run_ifeval_benchmark, ("--ifeval-only", "--ifeval-limit", "3")
+    return plugin_accuracy.run_ifeval_benchmark, ("--ifeval-only", "--ifeval-limit", "3")
 
 
 def _needle(monkeypatch: pytest.MonkeyPatch) -> tuple[Callable[..., Any], tuple[str, ...]]:
-    from tool_eval_bench.cli import plugin_runners
+    from tool_eval_bench.cli import plugin_needle
     from tool_eval_bench.plugins.needle.plugin import NeedlePlugin
 
     _patch_plugin(
@@ -510,14 +306,14 @@ def _needle(monkeypatch: pytest.MonkeyPatch) -> tuple[Callable[..., Any], tuple[
         ),
     )
     flags = ("--needle-only", "--context-size", "8192", "--needle-lengths", "2")
-    return plugin_runners._run_needle_benchmark, (*flags, "--needle-depths", "2")
+    return plugin_needle.run_needle_benchmark, (*flags, "--needle-depths", "2")
 
 
 def _decision(monkeypatch: pytest.MonkeyPatch) -> tuple[Callable[..., Any], tuple[str, ...]]:
     from test_decision_typed import FakeTypedBackend
 
     import tool_eval_bench.adapters.factory as factory
-    from tool_eval_bench.cli import plugin_runners
+    from tool_eval_bench.cli import plugin_decision
     from tool_eval_bench.plugins.decision import plugin as decision_plugin
     from tool_eval_bench.plugins.decision import typed_decisions
 
@@ -527,7 +323,7 @@ def _decision(monkeypatch: pytest.MonkeyPatch) -> tuple[Callable[..., Any], tupl
     # The duration is wall-clock; pin it so the report and row are reproducible.
     ticks = iter([100.0, 112.0])
     monkeypatch.setattr(decision_plugin, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
-    return plugin_runners._run_decision_benchmark, ("--decision-bench-only",)
+    return plugin_decision.run_decision_benchmark, ("--decision-bench-only",)
 
 
 PLUGINS = {
@@ -539,22 +335,13 @@ PLUGINS = {
 }
 
 
-@pytest.fixture
-def _offline_datasets(monkeypatch: pytest.MonkeyPatch) -> None:
-    from tool_eval_bench.adapters import factory
-    from tool_eval_bench.cli import plugin_runners
-
-    monkeypatch.setattr(plugin_runners, "load_dataset_with_progress", lambda *a, **k: [object()])
-    monkeypatch.setattr(factory, "build_adapter", lambda *a, **k: object())
-
-
 @pytest.mark.usefixtures("_offline_datasets")
 @pytest.mark.parametrize("with_context", _contexts())
 @pytest.mark.parametrize("plugin", list(PLUGINS))
 def test_plugin(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    persisted: list[dict[str, Any]],
+    persisted: list[dict[str, Any]],  # noqa: F811
     plugin: str,
     with_context: bool,
 ) -> None:

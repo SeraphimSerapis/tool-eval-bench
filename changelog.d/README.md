@@ -11,14 +11,14 @@ every pair of parallel branches conflicts there. A separate file per change cann
 ## Adding a fragment
 
 ```bash
-.venv/bin/towncrier create --edit 72.fixed.md
+uvx towncrier create --edit 72.fixed.md
 ```
 
 The name is `<issue-or-PR-number>.<type>.md`. When a change has no issue or PR number, prefix the
 name with `+` and use a short slug instead:
 
 ```bash
-.venv/bin/towncrier create --edit +gemini-thought-signatures.added.md
+uvx towncrier create --edit +gemini-thought-signatures.added.md
 ```
 
 Writing the file by hand works exactly as well as the `create` command.
@@ -60,7 +60,7 @@ whether their scores move.
 ## Checking your work
 
 ```bash
-.venv/bin/towncrier build --draft --version 0.0.0
+uvx towncrier build --draft --version 0.0.0
 ```
 
 That renders every pending fragment exactly as it will appear, and writes nothing.

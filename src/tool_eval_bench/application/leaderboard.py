@@ -6,6 +6,9 @@ the same rows, so the grouping, eligibility, and cohort rules live here once.
 
 from __future__ import annotations
 
+import csv
+import io
+import json
 import math
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -75,7 +78,9 @@ def cohort_fingerprint(config: Mapping[str, Any], metadata: Mapping[str, Any]) -
     """Fingerprint benchmark conditions shared across different models.
 
     The schema decides which config keys to drop, and ``cohort_config`` applies
-    each field's ``fingerprint_view``.  It is an exclusion rather than an
+    each field's ``fingerprint_view`` and sorts ``Fingerprint.SORTED`` lists such
+    as ``scenario_ids`` into canonical order, so scenario order never splits a
+    cohort.  It is an exclusion rather than an
     allow-list so a key that only an older version stored still splits
     cohorts.  When the run recorded explicit rubric provenance
     (``eval_rubric_version``), cohorts key on those rubric versions instead of
@@ -227,6 +232,8 @@ def is_rank_eligible(run: dict[str, Any], config: dict[str, Any], scores: dict[s
     if status != "completed":
         return False
     if scores.get("final_score") is None:
+        return False
+    if scores.get("excluded_scenarios"):
         return False
     completion_rate = scores.get("completion_rate")
     if isinstance(completion_rate, (int, float)) and (
@@ -472,3 +479,133 @@ def compute_mcnemar_stats(
         "significant": p_value < 0.05,
         "direction": "B" if c > b else "A" if b > c else "neither",
     }
+
+
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _sanitize_csv_cell(value: Any) -> Any:
+    """Neutralize spreadsheet formula injection on string CSV cells."""
+    if isinstance(value, str) and value.startswith(_CSV_FORMULA_PREFIXES):
+        return f"'{value}"
+    return value
+
+
+def format_leaderboard_export(rows: Sequence[Mapping[str, Any]], fmt: str) -> tuple[str, str, str]:
+    """Serialize extracted leaderboard rows as JSON or formula-safe CSV."""
+    cat_order = sorted({cat for row in rows for cat in (row.get("cat_scores") or {}).keys()})
+
+    if fmt == "json":
+        export_data: list[dict[str, Any]] = []
+        for row in rows:
+            cat_scores = row.get("cat_scores") or {}
+            entry: dict[str, Any] = {
+                "model": row["model"],
+                "run_id": row["run_id"],
+                "date": row["date"],
+                "final_score": row.get("final_score"),
+                "rating": row["rating"],
+                "total_points": row["total_points"],
+                "max_points": row["max_points"],
+                "passes": row["passes"],
+                "partials": row["partials"],
+                "fails": row["fails"],
+                "scenario_count": row["scenario_count"],
+                "backend": row["backend"],
+                "total_tokens": row["total_tokens"],
+                "num_runs": row["num_runs"],
+                "cohort_label": row["cohort_label"],
+                "cohort_fingerprint": row["cohort_fingerprint"],
+                "reviewer_model": row.get("reviewer_model"),
+                "categories": {cat: cat_scores.get(cat) for cat in cat_order},
+            }
+            for opt_key in (
+                "token_efficiency",
+                "deployability",
+                "median_turn_ms",
+                "tool_version",
+                "engine_name",
+                "engine_version",
+                "quantization",
+                "max_model_len",
+                "temperature",
+                "server_model_root",
+            ):
+                if row.get(opt_key) is not None:
+                    entry[opt_key] = row[opt_key]
+            export_data.append(entry)
+        return (
+            json.dumps(export_data, indent=2, default=str),
+            "application/json; charset=utf-8",
+            "tool-eval-leaderboard.json",
+        )
+
+    if fmt == "csv":
+        headers = [
+            "rank",
+            "model",
+            "run_id",
+            "date",
+            "final_score",
+            "rating",
+            "total_points",
+            "max_points",
+            "passes",
+            "partials",
+            "fails",
+            "scenario_count",
+            "backend",
+            "total_tokens",
+            "num_runs",
+            "tool_version",
+            "engine_name",
+            "engine_version",
+            "quantization",
+            "max_model_len",
+            "temperature",
+            "server_model_root",
+            "cohort",
+            "cohort_fingerprint",
+            "reviewer_model",
+            *(f"cat_{cat}" for cat in cat_order),
+        ]
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=headers, extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            cat_scores = row.get("cat_scores") or {}
+            csv_row: dict[str, Any] = {
+                "rank": row["cohort_rank"],
+                "model": row["model"],
+                "run_id": row["run_id"],
+                "date": row["date"],
+                "final_score": "" if row.get("final_score") is None else row["final_score"],
+                "rating": row["rating"],
+                "total_points": row["total_points"],
+                "max_points": row["max_points"],
+                "passes": row["passes"],
+                "partials": row["partials"],
+                "fails": row["fails"],
+                "scenario_count": row["scenario_count"],
+                "backend": row["backend"],
+                "total_tokens": row["total_tokens"],
+                "num_runs": row["num_runs"],
+                "tool_version": row.get("tool_version") or "",
+                "engine_name": row.get("engine_name") or "",
+                "engine_version": row.get("engine_version") or "",
+                "quantization": row.get("quantization") or "",
+                "max_model_len": (
+                    row.get("max_model_len") if row.get("max_model_len") is not None else ""
+                ),
+                "temperature": row.get("temperature") if row.get("temperature") is not None else "",
+                "server_model_root": row.get("server_model_root") or "",
+                "cohort": row["cohort_label"],
+                "cohort_fingerprint": row["cohort_fingerprint"],
+                "reviewer_model": row.get("reviewer_model") or "",
+            }
+            for cat in cat_order:
+                csv_row[f"cat_{cat}"] = cat_scores.get(cat, "")
+            writer.writerow({k: _sanitize_csv_cell(v) for k, v in csv_row.items()})
+        return buf.getvalue(), "text/csv; charset=utf-8", "tool-eval-leaderboard.csv"
+
+    raise ValueError(f"Unsupported leaderboard export format: {fmt!r}")

@@ -2,7 +2,7 @@
 
 import { byId, h, icon, relTime, setChildren, splitModel } from "./dom.js";
 import { fetchJson, state } from "./state.js";
-import { banner, chip, emptyState, ring, segmented, stat } from "./components.js";
+import { banner, chip, disclosureCell, emptyState, renderTable, ring, segmented, spacedBanner, stat } from "./components.js";
 
 export async function loadCompareView() {
   const workspace = byId("compare-workspace");
@@ -16,7 +16,6 @@ export async function loadCompareView() {
     state.compareRuns = data.runs || [];
   } catch (err) {
     if (seq !== state.compareRequestSeq) return;
-    // Keep whatever list we had if already populated; show error if empty.
     if (!state.compareRuns.length) {
       state.lastComparison = null;
       setChildren(workspace, emptyState("alert", "Could not load runs to compare", err.message));
@@ -72,11 +71,7 @@ function runPicker(id, selectedId, toolRuns, onPick, fallbackRun) {
         : h("option", { value: selectedId, text: selectedId });
     options.unshift(fallback);
   }
-  return h(
-    "select",
-    { id, class: "select", value: selectedId, onchange: (ev) => onPick(ev.target.value) },
-    options
-  );
+  return h("select", { id, class: "select", value: selectedId, onchange: (ev) => onPick(ev.target.value) }, options);
 }
 
 function vsCard(side, run, selectId, selectedId, toolRuns, onPick) {
@@ -84,10 +79,7 @@ function vsCard(side, run, selectId, selectedId, toolRuns, onPick) {
     "div",
     { class: "card vs-card" },
     ring(run?.final_score, {
-      sub:
-        run && (run.final_score === null || run.final_score === undefined) && run.rating === "Withheld"
-          ? "withheld"
-          : null,
+      sub: run && (run.final_score === null || run.final_score === undefined) && run.rating === "Withheld" ? "withheld" : null,
     }),
     h(
       "div",
@@ -95,9 +87,7 @@ function vsCard(side, run, selectId, selectedId, toolRuns, onPick) {
       h("span", { class: "eyebrow", text: side }),
       h("label", { class: "visually-hidden", for: selectId, text: side }),
       run ? h("strong", { text: splitModel(run.model).name, title: run.model }) : null,
-      run && run.reviewer_model
-        ? h("span", { class: "eyebrow", text: `+ reviewer ${run.reviewer_model}` })
-        : null,
+      run && run.reviewer_model ? h("span", { class: "eyebrow", text: `+ reviewer ${run.reviewer_model}` }) : null,
       runPicker(selectId, selectedId, toolRuns, onPick, run)
     )
   );
@@ -129,7 +119,7 @@ function compareRows(deltas, cmp) {
             if (!ev.target.closest("button")) toggle();
           },
         },
-        h("td", {}, h("button", { type: "button", class: "disclosure", "aria-expanded": String(open), onclick: toggle }, icon("chevron"), h("span", { class: "mono muted", text: sid }))),
+        disclosureCell(sid, open, toggle),
         h("td", { class: "cell-title", text: d.title }),
         h("td", { class: "nowrap" }, d.a ? [chip(d.a.status), h("span", { class: "muted mono", text: ` ${d.a.points}/2` })] : h("span", { class: "muted", text: "—" })),
         h("td", { class: "nowrap" }, d.b ? [chip(d.b.status), h("span", { class: "muted mono", text: ` ${d.b.points}/2` })] : h("span", { class: "muted", text: "—" })),
@@ -222,7 +212,7 @@ export function renderCompareView(toolRuns) {
 
   const body = [];
   if (cmp?.error) {
-    body.push(h("div", { class: "section-spacer" }, banner("danger", "alert", cmp.error)));
+    body.push(spacedBanner("danger", "alert", cmp.error));
   } else if (cmp?.summary) {
     const s = cmp.summary;
     const mc = cmp.mcnemar || {};
@@ -236,51 +226,22 @@ export function renderCompareView(toolRuns) {
     };
     if (cmp.config_mismatch) {
       body.push(
-        h(
-          "div",
-          { class: "section-spacer" },
-          banner(
-            "warn",
-            "alert",
-            h("strong", { text: "Configuration mismatch: " }),
-            (cmp.config_diffs || []).join(", "),
-            ". McNemar's result may reflect the setup rather than the models."
-          )
-        )
+        spacedBanner("warn", "alert", h("strong", { text: "Configuration mismatch: " }), (cmp.config_diffs || []).join(", "), ". McNemar's result may reflect the setup rather than the models.")
       );
     }
     if (comparabilityWarnings.length > 0) {
       body.push(
-        h(
-          "div",
-          { class: "section-spacer" },
-          banner(
-            "warn",
-            "alert",
-            h("strong", {
-              text: `Comparability ${comparabilityWarnings.length === 1 ? "warning" : "warnings"} (${comparabilityWarnings.length})`,
-            }),
-            h(
-              "ul",
-              {},
-              comparabilityWarnings.map((warning) => h("li", { text: String(warning) }))
-            )
-          )
+        spacedBanner(
+          "warn",
+          "alert",
+          h("strong", { text: `Comparability ${comparabilityWarnings.length === 1 ? "warning" : "warnings"} (${comparabilityWarnings.length})` }),
+          h("ul", {}, comparabilityWarnings.map((warning) => h("li", { text: String(warning) })))
         )
       );
     }
     if (infraExcluded.length > 0) {
       body.push(
-        h(
-          "div",
-          { class: "section-spacer" },
-          banner(
-            "warn",
-            "alert",
-            h("strong", { text: "Excluded infrastructure failures: " }),
-            `${infraExcluded.length} shared ${infraExcluded.length === 1 ? "scenario" : "scenarios"} skipped from paired statistics: ${infraExcluded.join(", ")}.`
-          )
-        )
+        spacedBanner("warn", "alert", h("strong", { text: "Excluded infrastructure failures: " }), `${infraExcluded.length} shared ${infraExcluded.length === 1 ? "scenario" : "scenarios"} skipped from paired statistics: ${infraExcluded.join(", ")}.`)
       );
     }
     const scoreDelta = s.score_delta;
@@ -334,12 +295,7 @@ export function renderCompareView(toolRuns) {
         "div",
         { class: "card card-pad section-spacer" },
         h("div", { class: "eyebrow", text: "Paired 3-tier signal vs noise" }),
-        h(
-          "div",
-          { class: "verdict" },
-          h("span", { class: `chip chip-${pv[0]}` }, icon(pv[1]), pv[2]),
-          h("span", { class: "muted mono", text: ciDetail })
-        ),
+        h("div", { class: "verdict" }, h("span", { class: `chip chip-${pv[0]}` }, icon(pv[1]), pv[2]), h("span", { class: "muted mono", text: ciDetail })),
         selectorSnippet
           ? h(
               "div",
@@ -371,12 +327,7 @@ export function renderCompareView(toolRuns) {
         "div",
         { class: "card card-pad section-spacer" },
         h("div", { class: "eyebrow", text: "McNemar's paired test" }),
-        h(
-          "div",
-          { class: "verdict" },
-          h("span", { class: `chip chip-${verdict[0]}` }, icon(verdict[1]), verdict[2]),
-          h("span", { class: "muted mono", text: verdict[3] })
-        )
+        h("div", { class: "verdict" }, h("span", { class: `chip chip-${verdict[0]}` }, icon(verdict[1]), verdict[2]), h("span", { class: "muted mono", text: verdict[3] }))
       )
     );
 
@@ -405,19 +356,10 @@ export function renderCompareView(toolRuns) {
         ),
         h("span", { class: "muted", text: "Select a row to compare both traces side by side." })
       ),
-      h(
-        "div",
-        { class: "table-wrap" },
-        h(
-          "table",
-          { class: "table" },
-          h(
-            "thead",
-            {},
-            h("tr", {}, ["Scenario", "Title", "Baseline A", "Candidate B", "Δ pts", "Δ time", "Summary"].map((t, i) => h("th", { scope: "col", class: i === 5 ? "num" : null, text: t })))
-          ),
-          h("tbody", {}, deltas.length ? compareRows(deltas, cmp) : h("tr", {}, h("td", { colspan: 7, class: "muted", text: "No scenarios match this filter." })))
-        )
+      renderTable(
+        ["Scenario", "Title", "Baseline A", "Candidate B", "Δ pts", { text: "Δ time", cls: "num" }, "Summary"],
+        compareRows(deltas, cmp),
+        { emptyText: "No scenarios match this filter." }
       )
     );
   }

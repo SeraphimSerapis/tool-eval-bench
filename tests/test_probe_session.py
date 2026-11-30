@@ -388,3 +388,497 @@ async def test_a_body_that_trickles_forever_is_cut_off_at_the_probe_timeout(monk
     assert hint is None
     assert connections == 2
     assert elapsed < 1.5
+
+
+# ---------------------------------------------------------------------------
+# Tool-choice probe CLI/API integration & warmup/preflight hint fallbacks
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "mode_flags", [[], ["--no-live"], ["--json"]], ids=["live", "plain", "json"]
+)
+@pytest.mark.parametrize("disable_probe", [False, True])
+def test_cli_runs_tc45_and_reports_actual_exclusions_under_probe_failure(
+    mode_flags: list[str],
+    disable_probe: bool,
+    tmp_path: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+    import os
+    import re
+    import sys
+    from pathlib import Path
+    from typing import Any
+
+    from tests.conftest import open_repository
+    from tool_eval_bench.cli import dispatch, helpers, session_setup
+    from tool_eval_bench.domain.adapters import (
+        BackendAdapter,
+        ChatCompletionResult,
+        ProviderToolCall,
+    )
+
+    class _ProbeFailAd(BackendAdapter):
+        def __init__(self) -> None:
+            self.requests: list[dict[str, Any]] = []
+
+        async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
+            self.requests.append(kwargs)
+            tools = kwargs.get("tools") or []
+            if tools and tools[0]["function"]["name"] == "probe_ping":
+                return ChatCompletionResult(
+                    content="unfinished",
+                    finish_reason="length",
+                    completion_tokens=kwargs["max_tokens"],
+                )
+            if not tools:
+                return ChatCompletionResult(
+                    content="server unavailable", transport_error_status=500
+                )
+            if any(m["role"] == "tool" for m in kwargs["messages"]):
+                return ChatCompletionResult(content="56", finish_reason="stop")
+            return ChatCompletionResult(
+                content="",
+                tool_calls=[
+                    ProviderToolCall("calc", "calculator", json.dumps({"expression": "7 * 8"}))
+                ],
+                finish_reason="tool_calls",
+            )
+
+    ad = _ProbeFailAd()
+
+    async def no_meta(*_a: object, **_k: object) -> dict[str, Any]:
+        return {}
+
+    for key in list(os.environ):
+        if key.startswith("TOOL_EVAL_"):
+            monkeypatch.delenv(key)
+    root = Path(str(tmp_path))
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(BenchmarkService, "_adapter_for", lambda *a, **kw: ad)
+    monkeypatch.setattr(service_module, "_collect_metadata_safe", no_meta)
+    monkeypatch.setattr(helpers, "load_dotenv_file", lambda: None)
+    monkeypatch.setattr(session_setup, "_build_run_context", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "tool-eval-bench",
+            "--base-url",
+            "http://localhost:9999",
+            "--model",
+            "probe-test",
+            "--backend",
+            "vllm",
+            "--scenarios",
+            "TC-45",
+            "TC-64",
+            "--parallel",
+            "4",
+            "--no-preflight",
+            "--no-warmup",
+            "--output-dir",
+            str(root / "runs"),
+            *(["--no-probe-engine"] if disable_probe else []),
+            *mode_flags,
+        ],
+    )
+    dispatch.main()
+    out = capsys.readouterr().out
+    (stored,) = open_repository(db_path=str(root / "data" / "benchmarks.sqlite")).list()
+    scores = stored["scores"]
+    assert (
+        scores["excluded_scenarios"] == ["TC-64"]
+        and scores["max_points"] == scores["total_points"] == 2
+    )
+    tc45 = {r["scenario_id"]: r for r in scores["scenario_results"]}["TC-45"]
+    assert (
+        tc45["status"] == "pass"
+        and ("probe disabled" if disable_probe else "inconclusive")
+        in tc45["diagnostics"]["tool_choice"]
+    )
+    assert len(ad.requests) == (3 if disable_probe else 5)
+    if not disable_probe:
+        assert [r["max_tokens"] for r in ad.requests[:2]] == [256, 4096]
+    assert any(p.suffix == ".md" for p in (root / "runs").rglob("*"))
+    if "--json" in mode_flags:
+        assert json.loads(out)["scores"]["excluded_scenarios"] == ["TC-64"]
+    else:
+        assert re.search(r"1 scenario\(s\) excluded.*?TC-64", out, re.DOTALL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("probe_engine", [False, True])
+async def test_api_probe_setting_reaches_execution(
+    probe_engine: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from typing import Any
+
+    import tool_eval_bench.api as api
+    from tool_eval_bench.domain.adapters import (
+        BackendAdapter,
+        ChatCompletionResult,
+        ProviderToolCall,
+    )
+
+    class _ProbeFailAd(BackendAdapter):
+        def __init__(self) -> None:
+            self.requests: list[dict[str, Any]] = []
+
+        async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
+            self.requests.append(kwargs)
+            tools = kwargs.get("tools") or []
+            if tools and tools[0]["function"]["name"] == "probe_ping":
+                return ChatCompletionResult(
+                    content="unfinished",
+                    finish_reason="length",
+                    completion_tokens=kwargs["max_tokens"],
+                )
+            if any(m["role"] == "tool" for m in kwargs["messages"]):
+                return ChatCompletionResult(content="56", finish_reason="stop")
+            return ChatCompletionResult(
+                content="",
+                tool_calls=[
+                    ProviderToolCall("calc", "calculator", json.dumps({"expression": "7 * 8"}))
+                ],
+                finish_reason="tool_calls",
+            )
+
+    ad = _ProbeFailAd()
+
+    async def no_meta(*_a: object, **_k: object) -> dict[str, Any]:
+        return {}
+
+    monkeypatch.setattr(BenchmarkService, "_adapter_for", lambda *a, **kw: ad)
+    monkeypatch.setattr(service_module, "_collect_metadata_safe", no_meta)
+    monkeypatch.setattr(api, "build_run_context", no_meta)
+    res = await api.run_benchmark(
+        model="probe-test",
+        backend="vllm",
+        base_url="http://localhost:9999",
+        scenarios=[s for s in ALL_SCENARIOS if s.id == "TC-45"],
+        probe_engine=probe_engine,
+        persist=False,
+    )
+    assert res["scores"]["max_points"] == res["scores"]["total_points"] == 2
+    assert len(ad.requests) == (4 if probe_engine else 2)
+
+
+@pytest.mark.asyncio
+async def test_warmup_hint_fallback_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    from typing import Any
+
+    from tool_eval_bench.runner import throughput
+
+    class _Resp:
+        def __init__(self, status_code: int, text: str = "unknown field") -> None:
+            self.status_code, self.text = status_code, text
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    class _RecClient:
+        def __init__(self, reject_key: str | None = None, status_code: int = 400) -> None:
+            self._reject_key, self._status_code = reject_key, status_code
+            self.calls: list[tuple[str, dict[str, Any], dict[str, str]]] = []
+            self.completion_url = "http://server/v1/chat/completions"
+            self.completion_headers: dict[str, str] = {}
+
+        async def __aenter__(self) -> _RecClient:
+            return self
+
+        async def __aexit__(self, *a: object) -> None:
+            return None
+
+        async def post(self, url: str, *, json: dict[str, Any], headers: dict[str, str]) -> _Resp:
+            self.calls.append((url, json, headers))
+            if self._reject_key is not None and self._reject_key in json:
+                msg = (
+                    "Unsupported parameter: max_tokens. Use max_completion_tokens instead."
+                    if self._reject_key == "max_tokens"
+                    else "unknown field"
+                )
+                return _Resp(self._status_code, msg)
+            return _Resp(200)
+
+        async def completion(self, payload: dict[str, Any]) -> _Resp:
+            return await self.post(
+                self.completion_url, json=payload, headers=self.completion_headers
+            )
+
+        def factory(self, **kw: Any) -> _RecClient:
+            self.completion_url = kw.get("completion_url") or "http://server/v1/chat/completions"
+            self.completion_headers = kw.get("completion_headers") or {}
+            return self
+
+    for code in (400, 422):
+        c1 = _RecClient("chat_template_kwargs", status_code=code)
+        assert (
+            await throughput.warmup("http://server/v1", "m", "key", client_factory=c1.factory) >= 0
+        )
+        assert (
+            len(c1.calls) == 2
+            and "chat_template_kwargs" in c1.calls[0][1]
+            and "chat_template_kwargs" not in c1.calls[1][1]
+        )
+        assert (
+            c1.calls[1][1]["model"] == "m"
+            and c1.calls[1][1]["max_tokens"] == throughput.WARMUP_MAX_TOKENS
+        )
+
+    c_tok = _RecClient("max_tokens")
+    tok_cfg = throughput.TokenizerConfig()
+    await throughput.warmup("http://server/v1", "m", tok_cfg=tok_cfg, client_factory=c_tok.factory)
+    assert len(c_tok.calls) == 2 and "max_tokens" not in c_tok.calls[1][1]
+    assert (
+        c_tok.calls[1][1]["max_completion_tokens"] == throughput.WARMUP_MAX_TOKENS
+        and tok_cfg.output_token_field == "max_completion_tokens"
+    )
+
+    class _RejectBoth(_RecClient):
+        async def post(self, url: str, *, json: dict[str, Any], headers: dict[str, str]) -> _Resp:
+            self.calls.append((url, json, headers))
+            if "chat_template_kwargs" in json:
+                return _Resp(400)
+            if "max_tokens" in json:
+                return _Resp(
+                    400, "Unsupported parameter: max_tokens. Use max_completion_tokens instead."
+                )
+            return _Resp(200)
+
+    c_both = _RejectBoth()
+    await throughput.warmup("http://server/v1", "m", client_factory=c_both.factory)
+    assert (
+        len(c_both.calls) == 3
+        and "chat_template_kwargs" not in c_both.calls[1][1]
+        and c_both.calls[2][1]["max_completion_tokens"] == throughput.WARMUP_MAX_TOKENS
+    )
+
+    class _Exhausted(_RecClient):
+        async def post(self, url: str, *, json: dict[str, Any], headers: dict[str, str]) -> _Resp:
+            self.calls.append((url, json, headers))
+            if "max_tokens" in json:
+                return _Resp(
+                    400, "Unsupported parameter: max_tokens. Use max_completion_tokens instead."
+                )
+            if "chat_template_kwargs" in json:
+                return _Resp(400)
+            return _Resp(
+                400,
+                "Could not finish the message because max_tokens or model output limit was reached.",
+            )
+
+    c_exh = _Exhausted()
+    assert (
+        await throughput.warmup("http://server/v1", "reasoning-model", client_factory=c_exh.factory)
+        >= 0
+        and len(c_exh.calls) == 3
+    )
+
+    c_bad = _RecClient("model")
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        await throughput.warmup("http://server/v1", "m", client_factory=c_bad.factory)
+    assert len(c_bad.calls) == 2
+
+    c_gem = _RecClient("contents")
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        await throughput.warmup(
+            "ignored",
+            "m",
+            request=("http://gemini/models/m:generateContent", {"contents": []}, {}),
+            client_factory=c_gem.factory,
+        )
+    assert len(c_gem.calls) == 1
+
+    c_ok = _RecClient()
+    await throughput.warmup("http://server/v1", "m", client_factory=c_ok.factory)
+    assert len(c_ok.calls) == 1
+
+    c_500 = _RecClient("chat_template_kwargs", status_code=500)
+    with pytest.raises(RuntimeError, match="HTTP 500"):
+        await throughput.warmup("http://server/v1", "m", client_factory=c_500.factory)
+    assert len(c_500.calls) == 1
+
+    c_req = _RecClient()
+    req = (
+        "http://gemini/v1beta/models/m:generateContent",
+        {"contents": [{"role": "user", "parts": [{"text": "Say hello."}]}]},
+        {"x-goog-api-key": "k"},
+    )
+    await throughput.warmup("ignored", "m", "ignored", request=req, client_factory=c_req.factory)
+    assert c_req.calls[0] == req
+
+    stripped = throughput._without_optional_hints(
+        {
+            "contents": [{"role": "user", "parts": [{"text": "Say hello."}]}],
+            "generationConfig": {
+                "temperature": 0.0,
+                "maxOutputTokens": 4,
+                "thinkingConfig": {"thinkingBudget": 0},
+            },
+        }
+    )
+    assert (
+        stripped is not None
+        and "thinkingConfig" not in stripped["generationConfig"]
+        and stripped["generationConfig"]["maxOutputTokens"] == 4
+    )
+    assert throughput._without_optional_hints({"model": "m"}) is None
+
+
+def test_warmup_and_preflight_cli_outcomes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from typing import Any
+
+    from rich.console import Console
+
+    from tests.coverage_helpers import async_return
+    from tool_eval_bench.cli import probe
+    from tool_eval_bench.runner import throughput
+
+    observed: dict[str, Any] = {}
+
+    async def rec_warm(*_a: object, **kw: object) -> float:
+        observed.update(kw)
+        return 1.0
+
+    with monkeypatch.context() as mp:
+        mp.setattr(throughput, "warmup", rec_warm)
+        probe.warmup_server(
+            Console(),
+            "http://server/v1",
+            "reasoning-model",
+            None,
+            temperature=1.0,
+            extra_params={"reasoning_effort": "low", "chat_template_kwargs": {"thinking": True}},
+        )
+        assert (
+            observed["request"][1]["temperature"] == 1.0
+            and observed["request"][1]["reasoning_effort"] == "low"
+        )
+
+    class _CliClient:
+        mode = "ok"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return None
+
+        async def post(self, url, **kwargs):
+            if self.mode == "connect":
+                raise httpx.ConnectError("down")
+            if self.mode == "error":
+                raise RuntimeError("unexpected")
+            if self.mode == "blank_error":
+                raise RuntimeError()
+            req = httpx.Request("POST", url)
+            if self.mode == "http":
+                return httpx.Response(500, text="bad", request=req)
+            observed["last_url"], observed["last_post"] = url, kwargs
+            return httpx.Response(200, json={"choices": [{}]}, request=req)
+
+    cl = _CliClient()
+    console = Console(record=True)
+    with monkeypatch.context() as mp:
+        mp.setattr(httpx, "AsyncClient", lambda **kw: (observed.update({"client_kw": kw}), cl)[1])
+        probe.preflight_model_check(
+            console,
+            "http://server/v1",
+            "m",
+            "key",
+            timeout_seconds=17.5,
+            temperature=0.4,
+            extra_params={"reasoning_effort": "low", "top_p": 0.9},
+        )
+        assert observed["client_kw"] == {"timeout": 17.5}
+        p = observed["last_post"]["json"]
+        assert (p["reasoning_effort"], p["top_p"], p["temperature"], p["model"]) == (
+            "low",
+            0.9,
+            0.4,
+            "m",
+        )
+        for mode, code in (("http", 3), ("connect", 2), ("error", 3), ("blank_error", 3)):
+            cl.mode = mode
+            with pytest.raises(SystemExit) as exc:
+                probe.preflight_model_check(console, "url", "m", None)
+            assert exc.value.code == code
+        assert "RuntimeError" in console.export_text()
+
+        mp.setattr(throughput, "warmup", async_return(20_000))
+        probe.warmup_server(console, "url", "m", None)
+        mp.setattr(throughput, "warmup", async_return(10))
+        probe.warmup_server(console, "url", "m", None)
+
+        async def fail(*_a, **_kw):
+            raise RuntimeError()
+
+        mp.setattr(throughput, "warmup", fail)
+        probe.warmup_server(console, "url", "m", None)
+        assert "Warm-up failed" in console.export_text()
+
+        async def fail_http(*_a, **_kw):
+            req = httpx.Request("POST", "http://server/v1/chat/completions")
+            raise httpx.HTTPStatusError(
+                "bad req",
+                request=req,
+                response=httpx.Response(400, text="provider detail", request=req),
+            )
+
+        mp.setattr(throughput, "warmup", fail_http)
+        probe.warmup_server(console, "url", "m", None)
+        assert "provider detail" in console.export_text()
+
+    for reply_code, reply_msg in (
+        (200, None),
+        (400, "Could not finish the message because max_tokens or model output limit was reached."),
+    ):
+        bodies: list[dict] = []
+
+        class _RetryCl:
+            def __init__(
+                self,
+                _bodies: list[dict] = bodies,
+                _code: int = reply_code,
+                _msg: str | None = reply_msg,
+            ) -> None:
+                self._bodies = _bodies
+                self._code = _code
+                self._msg = _msg
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return None
+
+            async def post(self, url, *, json, headers):
+                self._bodies.append(json)
+                req = httpx.Request("POST", url)
+                if "max_tokens" in json:
+                    return httpx.Response(
+                        400,
+                        json={
+                            "error": {
+                                "message": "Unsupported parameter: max_tokens. Use max_completion_tokens instead."
+                            }
+                        },
+                        request=req,
+                    )
+                if self._code == 200:
+                    return httpx.Response(200, json={"choices": [{}]})
+                return httpx.Response(400, json={"error": {"message": self._msg}}, request=req)
+
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: _RetryCl())
+        probe.preflight_model_check(Console(), "http://server/v1", "m", None)
+        assert (
+            len(bodies) == 2
+            and bodies[1]["max_completion_tokens"] == 1
+            and "max_tokens" not in bodies[1]
+        )

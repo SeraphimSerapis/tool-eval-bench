@@ -35,6 +35,7 @@ from tool_eval_bench.storage.reports.card._primitives import (
     missing_panel,
     panel_header,
     pill,
+    progress_bar,
     warn_pill,
 )
 from tool_eval_bench.storage.reports.card._svg import (
@@ -455,19 +456,8 @@ def _accuracy_rows(body: Box, results: tuple[AccuracyResult, ...]) -> str:
         )
         bar_y = base + 12
         if bar and bar_y + bar_h <= y + row_h:
-            out.append(rect(body.x, bar_y, body.w, bar_h, fill=FAINT, rx=bar_h / 2))
             frac = max(0.0, min(result.accuracy, 1.0)) if math.isfinite(result.accuracy) else 0.0
-            if frac > 0:
-                out.append(
-                    rect(
-                        body.x,
-                        bar_y,
-                        max(body.w * frac, bar_h),
-                        bar_h,
-                        fill=bar_color(frac * 100),
-                        rx=bar_h / 2,
-                    )
-                )
+            out.append(progress_bar(body.x, bar_y, body.w, bar_h, frac * 100))
     return "".join(out)
 
 
@@ -637,18 +627,7 @@ def _category_rows(box: Box, te: ToolEvalSummary) -> tuple[str, float]:
         out.append(text(name_x, baseline, fit(cat.name, name_room, size), size=size, fill=TEXT_2))
         bar_x = x + col_w - pct_w - bar_w
         pct = max(0.0, min(cat.percent, 100.0)) if math.isfinite(cat.percent) else 0.0
-        out.append(rect(bar_x, cy - bar_h / 2, bar_w, bar_h, fill=FAINT, rx=bar_h / 2))
-        if pct > 0:
-            out.append(
-                rect(
-                    bar_x,
-                    cy - bar_h / 2,
-                    max(bar_w * pct / 100, bar_h),
-                    bar_h,
-                    fill=bar_color(pct),
-                    rx=bar_h / 2,
-                )
-            )
+        out.append(progress_bar(bar_x, cy - bar_h / 2, bar_w, bar_h, pct))
         out.append(
             text(
                 x + col_w,

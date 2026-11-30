@@ -32,9 +32,10 @@ def reliability_bins(
         raise ValueError("n_bins must be at least 1")
     if len(confidences) != len(corrects):
         raise ValueError("confidences and corrects must have the same length")
+    clean = [conf if math.isfinite(conf) else 0.0 for conf in confidences]
     members: list[list[int]] = [[] for _ in range(n_bins)]
-    for i, conf in enumerate(confidences):
-        bin_idx = 0 if not math.isfinite(conf) else max(0, min(int(conf * n_bins), n_bins - 1))
+    for i, conf in enumerate(clean):
+        bin_idx = max(0, min(int(conf * n_bins), n_bins - 1))
         members[bin_idx].append(i)
     bins = []
     for b, idx in enumerate(members):
@@ -45,7 +46,7 @@ def reliability_bins(
                 low=b / n_bins,
                 high=(b + 1) / n_bins,
                 count=len(idx),
-                mean_confidence=sum(confidences[i] for i in idx) / len(idx),
+                mean_confidence=sum(clean[i] for i in idx) / len(idx),
                 accuracy=sum(corrects[i] for i in idx) / len(idx),
             )
         )
@@ -54,10 +55,15 @@ def reliability_bins(
 
 def expected_calibration_error(bins: Sequence[ReliabilityBin]) -> float:
     """Count-weighted mean gap between confidence and accuracy, in [0, 1]."""
-    total = sum(b.count for b in bins)
+    finite_bins = [
+        b
+        for b in bins
+        if b.count > 0 and math.isfinite(b.accuracy) and math.isfinite(b.mean_confidence)
+    ]
+    total = sum(b.count for b in finite_bins)
     if total == 0:
         return 0.0
-    return sum(b.count * abs(b.accuracy - b.mean_confidence) for b in bins) / total
+    return sum(b.count * abs(b.accuracy - b.mean_confidence) for b in finite_bins) / total
 
 
 def mean(values: Sequence[float]) -> float:

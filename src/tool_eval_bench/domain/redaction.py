@@ -7,20 +7,91 @@ it to anything a caller hands a report writer.
 from __future__ import annotations
 
 import re
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import SplitResult, urlsplit, urlunsplit
 
-# Key fragments that mark a credential. "token" alone is not one of them:
-# max_tokens, fill_tokens, and token_efficiency are benchmark settings, so only
-# an exact "token" or a "*_token" suffix (hf_token, access_token) counts.
-_SENSITIVE_SUBSTRINGS = ("api_key", "apikey", "secret", "password", "authorization", "credential")
+_CAMEL_OR_ACRONYM_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_KEY_SEP_RE = re.compile(r"[-_\s]+")
+
+# Token-level matches avoid false positives on benchmark settings such as
+# max_tokens, fill_tokens, token_efficiency, and tokenizer, while catching
+# camelCase, acronym, kebab-case, and snake_case credential names.
+_SENSITIVE_TOKENS = frozenset(
+    {
+        "auth",
+        "authorization",
+        "bearer",
+        "cookie",
+        "cookies",
+        "secret",
+        "secrets",
+        "password",
+        "passwords",
+        "passwd",
+        "passphrase",
+        "credential",
+        "credentials",
+        "apikey",
+        "apitoken",
+        "accesstoken",
+        "authtoken",
+        "bearertoken",
+    }
+)
+_SENSITIVE_SUBSTRINGS = (
+    "api_key",
+    "apikey",
+    "secret",
+    "password",
+    "authorization",
+    "credential",
+    "bearer",
+    "cookie",
+)
+_SENSITIVE_KEY_PAIRS = frozenset(
+    {
+        ("api", "key"),
+        ("access", "key"),
+        ("private", "key"),
+        ("signing", "key"),
+    }
+)
 
 
-def is_sensitive_key(key: str) -> bool:
-    """Whether a config, metadata, or request key names a credential."""
-    lowered = key.lower()
-    if lowered == "token" or lowered.endswith("_token"):
+def is_sensitive_key(key: object) -> bool:
+    """Whether a config, metadata, header, or request key names a credential."""
+    if not isinstance(key, str):
+        return False
+    normalized = _KEY_SEP_RE.sub("_", _CAMEL_OR_ACRONYM_BOUNDARY.sub("_", key.strip())).lower()
+    tokens = tuple(part for part in normalized.split("_") if part)
+    if not tokens:
+        return False
+    if tokens == ("key",) or tokens[-1] == "token":
         return True
-    return any(part in lowered for part in _SENSITIVE_SUBSTRINGS)
+    if any(token in _SENSITIVE_TOKENS for token in tokens):
+        return True
+    if any(pair in _SENSITIVE_KEY_PAIRS for pair in zip(tokens, tokens[1:], strict=False)):
+        return True
+    return any(part in normalized for part in _SENSITIVE_SUBSTRINGS)
+
+
+_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://")
+_SCHEMELESS_AUTHORITY_RE = re.compile(
+    r"^(?://|"
+    r"[^/?#\s]+@|"
+    r"(?:\[[^\]]*\]|[A-Za-z0-9._-]+):\d+(?:[/?#]|$)|"
+    r"\[[^\]]*\](?:[/?#]|$))"
+)
+
+
+def _format_redacted_authority(port: int | None) -> str:
+    return "***" if port is None else f"***:{port}"
+
+
+def _safe_port(parsed: SplitResult) -> int | None:
+    try:
+        return parsed.port
+    except ValueError:
+        return None
 
 
 def redact_url(url: str) -> str:
@@ -32,19 +103,44 @@ def redact_url(url: str) -> str:
     bracket, is withheld entirely rather than raising. Callers often redact
     inside an ``except`` handler, where a second exception would lose the first.
     """
+    if not url:
+        return ""
     try:
         parsed = urlsplit(url)
         hostname = parsed.hostname
     except ValueError:
-        return f"{url.partition(':')[0].lower()}://***"
-    if not hostname:
+        scheme_match = _SCHEME_RE.match(url)
+        return f"{scheme_match.group(1).lower()}://***" if scheme_match else "***"
+
+    if hostname:
+        redacted_netloc = _format_redacted_authority(_safe_port(parsed))
+        return urlunsplit((parsed.scheme, redacted_netloc, parsed.path, "", ""))
+
+    if "://" in url:
+        scheme_match = _SCHEME_RE.match(url)
+        if scheme_match is None:
+            return "***"
+        if parsed.netloc:
+            return f"{scheme_match.group(1).lower()}://***"
         return urlunsplit((parsed.scheme, "", parsed.path, "", ""))
-    try:
-        port = parsed.port
-    except ValueError:
-        port = None
-    redacted_netloc = "***" if port is None else f"***:{port}"
-    return urlunsplit((parsed.scheme, redacted_netloc, parsed.path, "", ""))
+
+    if url.startswith("//"):
+        if parsed.netloc:
+            return "//***"
+        return urlunsplit(("", "", parsed.path, "", ""))
+
+    if _SCHEMELESS_AUTHORITY_RE.match(url):
+        try:
+            auth_parsed = urlsplit(f"//{url}")
+            auth_host = auth_parsed.hostname
+        except ValueError:
+            return "***"
+        if not auth_host:
+            return "***"
+        redacted_netloc = _format_redacted_authority(_safe_port(auth_parsed))
+        return urlunsplit(("", redacted_netloc, auth_parsed.path, "", "")).removeprefix("//")
+
+    return urlunsplit((parsed.scheme, "", parsed.path, "", ""))
 
 
 # Stops at whitespace, quotes, backticks, angle brackets and commas, which is

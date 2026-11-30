@@ -28,7 +28,6 @@ classifiers = [
 ]
 dependencies = [
   "httpx>=0.28.0",
-  "python-dotenv>=1.1.0",
   "pyyaml>=6.0",
   "rich>=14.0.0",
   # Windows ships no IANA timezone database. Without it `ZoneInfo` raises,
@@ -61,10 +60,7 @@ dev = [
   "pytest-randomly>=3.16.0",
   "pytest-xdist>=3.6.0",
   "ruff>=0.12.0",
-  "pre-commit>=4.0.0",
-  "towncrier>=24.8.0",
-  "starlette>=0.40.0",
-  "uvicorn>=0.30.0",
+  "tool-eval-bench[web]",
 ]
 
 [tool.towncrier]
@@ -122,7 +118,7 @@ warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
 # These probe for the optional `datasets` extra, which is absent in CI.
-module = ["tool_eval_bench.cli.plugin_runners", "tool_eval_bench.cli.plugin_datasets"]
+module = ["tool_eval_bench.cli.plugin_datasets"]
 disable_error_code = ["import-not-found"]
 
 

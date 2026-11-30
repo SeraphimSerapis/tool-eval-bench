@@ -1,13 +1,7 @@
-"""GSM8K dataset loader — download, cache, and parse from HuggingFace API.
-
-Downloads the test split of ``openai/gsm8k`` via the HuggingFace
-Datasets Server REST API (no ``datasets`` library required).  Results
-are cached locally under ``data/gsm8k/test.jsonl``.
-"""
+"""GSM8K dataset loader: download, cache, and parse from HuggingFace API."""
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 from collections.abc import Callable
@@ -15,25 +9,27 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from tool_eval_bench.plugins.hf_utils import read_cache_revision, write_cache_manifest
+from tool_eval_bench.plugins.hf_utils import (
+    HFDatasetSpec,
+    download_hf_dataset,
+    load_hf_dataset,
+    load_jsonl_items,
+    read_cache_revision,
+    save_jsonl_items,
+)
 
 logger = logging.getLogger(__name__)
 
-# HuggingFace Datasets Server API (public, no auth required for gsm8k)
 _HF_API_BASE = "https://datasets-server.huggingface.co/rows"
 _DATASET = "openai/gsm8k"
 _CONFIG = "main"
 _SPLIT = "test"
 _PAGE_SIZE = 100
-# Commit of the HuggingFace dataset repository that ``datasets`` downloads are
-# pinned to.  The REST fallback cannot be pinned (see ``hf_utils``).
 _REVISION = "740312add88f781978c0658806c59bc2815b9866"
 
-# Cache location relative to project root
 _CACHE_DIR = Path("data") / "gsm8k"
 _CACHE_FILE = _CACHE_DIR / "test.jsonl"
 
-# Progress callback: (downloaded_rows, total_rows) -> None
 OnDownloadProgress = Callable[[int, int], None]
 
 
@@ -43,8 +39,8 @@ class GSM8KItem:
 
     index: int
     question: str
-    raw_answer: str  # Full solution with chain-of-thought
-    ground_truth: float  # Numeric answer extracted from ``#### N``
+    raw_answer: str
+    ground_truth: float
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -55,11 +51,7 @@ class GSM8KItem:
 
 
 def _extract_ground_truth(raw_answer: str) -> float:
-    """Extract the numeric answer from the ``#### N`` pattern.
-
-    GSM8K answers always end with ``#### <number>``.  The number may
-    contain commas (e.g. ``70,000``) which we strip before parsing.
-    """
+    """Extract the numeric answer from the ``#### N`` pattern."""
     match = re.search(r"####\s*([^\n]+)", raw_answer)
     if not match:
         raise ValueError(f"No #### pattern found in answer: {raw_answer[:100]!r}")
@@ -69,70 +61,16 @@ def _extract_ground_truth(raw_answer: str) -> float:
 
 def _find_cache_file() -> Path:
     """Resolve cache file path, searching from cwd upward for the project root."""
-    # Try relative to cwd first (normal usage)
     cwd_path = Path.cwd() / _CACHE_FILE
     if cwd_path.exists():
         return cwd_path
-
-    # Try relative to the package location (installed in .venv)
     pkg_path = Path(__file__).resolve().parents[3] / _CACHE_FILE
     if pkg_path.exists():
         return pkg_path
-
-    # Default to cwd (will be created on download)
     return cwd_path
 
 
-def load_dataset(
-    *,
-    force_download: bool = False,
-    on_progress: OnDownloadProgress | None = None,
-) -> list[GSM8KItem]:
-    """Load GSM8K test split, downloading from HuggingFace if not cached.
-
-    Parameters
-    ----------
-    force_download : bool
-        Re-download even if cached.
-    on_progress : callable, optional
-        ``(downloaded_rows, total_rows)`` callback during download.
-
-    Returns a list of ``GSM8KItem`` instances.
-    """
-    cache_path = _find_cache_file()
-
-    if cache_path.exists() and not force_download:
-        logger.info("Loading GSM8K from cache: %s", cache_path)
-        return _load_from_cache(cache_path)
-
-    logger.info("Downloading GSM8K test split from HuggingFace...")
-    items, method = _download_dataset(on_progress=on_progress)
-    logger.info("Downloaded %d items via %s", len(items), method)
-
-    # Cache for next time
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    _save_to_cache(cache_path, items)
-    write_cache_manifest(
-        cache_path,
-        dataset=_DATASET,
-        config=_CONFIG,
-        split=_SPLIT,
-        method=method,
-        revision=_REVISION,
-    )
-    partial_path = _CACHE_DIR / "test.partial.jsonl"
-    partial_path.unlink(missing_ok=True)
-    logger.info("Cached %d items to %s", len(items), cache_path)
-
-    return items
-
-
-def dataset_revision() -> str:
-    """Revision behind the cached test split, or ``"unknown"`` when it was not pinned."""
-    return read_cache_revision(_find_cache_file())
-
-
-def _rows_to_items(rows: list[dict]) -> list[GSM8KItem]:
+def _rows_to_items(rows: list[dict[str, Any]]) -> list[GSM8KItem]:
     """Convert raw row dicts to GSM8KItem objects."""
     items: list[GSM8KItem] = []
     for i, row in enumerate(rows):
@@ -151,71 +89,78 @@ def _rows_to_items(rows: list[dict]) -> list[GSM8KItem]:
     return items
 
 
-def _download_dataset(
-    *,
-    on_progress: OnDownloadProgress | None = None,
-) -> tuple[list[GSM8KItem], str]:
-    """Download from HuggingFace — tries ``datasets`` lib first, REST API fallback.
+def _item_to_row(item: GSM8KItem) -> dict[str, Any]:
+    return {
+        "index": item.index,
+        "question": item.question,
+        "raw_answer": item.raw_answer,
+        "ground_truth": item.ground_truth,
+    }
 
-    Returns ``(items, method)`` where method is ``"datasets"`` or ``"rest_api"``.
-    """
-    from tool_eval_bench.plugins.hf_utils import (
-        download_rows_paginated,
-        load_via_datasets_lib,
+
+def _row_to_item(d: dict[str, Any]) -> GSM8KItem:
+    return GSM8KItem(
+        index=d["index"],
+        question=d["question"],
+        raw_answer=d["raw_answer"],
+        ground_truth=d["ground_truth"],
     )
 
-    # Fast path: datasets library (no rate limits)
-    rows = load_via_datasets_lib(
-        _DATASET,
-        _CONFIG,
-        _SPLIT,
-        revision=_REVISION,
-        on_progress=on_progress,
-    )
-    if rows is not None:
-        return _rows_to_items(rows), "datasets"
 
-    # Fallback: REST API with retry/backoff and resume support
-    partial_path = _CACHE_DIR / "test.partial.jsonl"
-    rows = download_rows_paginated(
-        _DATASET,
-        _CONFIG,
-        _SPLIT,
-        page_size=_PAGE_SIZE,
-        partial_path=partial_path,
-        on_progress=on_progress,
-    )
-    return _rows_to_items(rows), "rest_api"
+_SPEC = HFDatasetSpec(
+    label="GSM8K",
+    dataset=_DATASET,
+    config=_CONFIG,
+    revision=_REVISION,
+    default_split=_SPLIT,
+    item_to_row=_item_to_row,
+    row_to_item=_row_to_item,
+    rows_to_items=_rows_to_items,
+    page_size=_PAGE_SIZE,
+)
 
 
 def _load_from_cache(path: Path) -> list[GSM8KItem]:
     """Read items from a JSONL cache file."""
-    items: list[GSM8KItem] = []
-    with path.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            d = json.loads(line)
-            items.append(
-                GSM8KItem(
-                    index=d["index"],
-                    question=d["question"],
-                    raw_answer=d["raw_answer"],
-                    ground_truth=d["ground_truth"],
-                )
-            )
-    return items
+    return load_jsonl_items(path, _row_to_item)
 
 
 def _save_to_cache(path: Path, items: list[GSM8KItem]) -> None:
     """Write items to a JSONL cache file."""
-    with path.open("w", encoding="utf-8") as f:
-        for item in items:
-            d = {
-                "index": item.index,
-                "question": item.question,
-                "raw_answer": item.raw_answer,
-                "ground_truth": item.ground_truth,
-            }
-            f.write(json.dumps(d, ensure_ascii=False) + "\n")
+    save_jsonl_items(path, items, _item_to_row)
+
+
+def _download_dataset(
+    *,
+    on_progress: OnDownloadProgress | None = None,
+) -> tuple[list[GSM8KItem], str]:
+    """Download from HuggingFace via ``datasets`` lib first, REST API fallback."""
+    return download_hf_dataset(
+        _SPEC,
+        partial_path=_CACHE_DIR / "test.partial.jsonl",
+        on_progress=on_progress,
+        rows_converter=_rows_to_items,
+    )
+
+
+def load_dataset(
+    *,
+    force_download: bool = False,
+    on_progress: OnDownloadProgress | None = None,
+) -> list[GSM8KItem]:
+    """Load GSM8K test split, downloading from HuggingFace if not cached."""
+    return load_hf_dataset(
+        _SPEC,
+        cache_path=_find_cache_file(),
+        partial_path=_CACHE_DIR / "test.partial.jsonl",
+        force_download=force_download,
+        on_progress=on_progress,
+        download_fn=_download_dataset,
+        load_fn=_load_from_cache,
+        save_fn=_save_to_cache,
+    )
+
+
+def dataset_revision() -> str:
+    """Revision behind the cached test split, or ``"unknown"`` when it was not pinned."""
+    return read_cache_revision(_find_cache_file())

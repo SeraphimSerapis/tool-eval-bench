@@ -1,9 +1,4 @@
-"""Needle-in-a-haystack plugin — orchestrator and report rendering.
-
-Implements ``BenchmarkPlugin`` for retrieval across a (context length x depth)
-grid.  Unlike the dataset-backed plugins, every case is generated locally from
-the shared filler pool, so the benchmark needs no download and no cache.
-"""
+"""Needle-in-a-haystack plugin: orchestrator and report rendering."""
 
 from __future__ import annotations
 
@@ -21,7 +16,12 @@ from tool_eval_bench.domain.plugin import (
     final_answer_text,
     raise_for_transport_error,
 )
-from tool_eval_bench.domain.redaction import redact_urls
+from tool_eval_bench.plugins._runner import (
+    accuracy_result_details,
+    escape_md_cell,
+    rating_for_score_thresholds,
+    run_concurrent_items,
+)
 from tool_eval_bench.plugins.needle.haystack import (
     NeedleCase,
     build_needle_messages,
@@ -30,23 +30,27 @@ from tool_eval_bench.plugins.needle.haystack import (
 
 logger = logging.getLogger(__name__)
 
-# A retrieved fact is short.  The initial budget covers a direct answer or brief
-# thinking without paying for an essay; if a reasoning model exhausts it before
-# writing an answer, one retry raises the cap up to _RETRY_ANSWER_TOKENS.
 _MAX_ANSWER_TOKENS = 256
 _RETRY_ANSWER_TOKENS = 2048
+_NEEDLE_THRESHOLDS = (98.0, 90.0, 75.0, 50.0)
 
 
 def _rating_for_accuracy(accuracy: float) -> str:
-    if accuracy >= 98:
-        return "★★★★★ Excellent"
-    if accuracy >= 90:
-        return "★★★★ Good"
-    if accuracy >= 75:
-        return "★★★ Adequate"
-    if accuracy >= 50:
-        return "★★ Weak"
-    return "★ Poor"
+    return rating_for_score_thresholds(accuracy, _NEEDLE_THRESHOLDS)
+
+
+def _needle_error_row(case: NeedleCase) -> dict[str, Any]:
+    return {
+        "cell_id": case.cell_id,
+        "context_tokens": case.context_tokens,
+        "depth_percent": case.depth_percent,
+        "question": case.question,
+        "expected": case.answer,
+        "found": False,
+        "is_error": True,
+        "truncated": False,
+        "model_response": "",
+    }
 
 
 class NeedlePlugin(BenchmarkPlugin):
@@ -92,14 +96,7 @@ class NeedlePlugin(BenchmarkPlugin):
                 details={"retrieved": 0, "total": 0},
             )
 
-        sem = asyncio.Semaphore(concurrency)
-        results: list[dict[str, Any]] = [{} for _ in range(total)]
-        retrieved = 0
-        error_count = 0
-        truncated_count = 0
         total_tokens = 0
-        progress_counter = 0
-        progress_lock = asyncio.Lock()
         t_start = time.monotonic()
 
         extra: dict[str, Any] = {}
@@ -108,128 +105,86 @@ class NeedlePlugin(BenchmarkPlugin):
         if extra_params:
             extra.update(extra_params)
 
-        async def eval_one(idx: int, case: NeedleCase) -> None:
-            nonlocal retrieved, total_tokens, error_count, truncated_count, progress_counter
-
-            # Vary the haystack per cell so two cells never share a prefix the
-            # server could serve from cache instead of actually reading.
+        async def eval_one(idx: int, case: NeedleCase) -> dict[str, Any]:
+            nonlocal total_tokens
             case_seed = None if seed is None else seed + idx
-
             content = ""
             truncated = False
-            async with sem:
-                # Building a 100K-token document is CPU work, not I/O; keep it
-                # off the event loop and inside the semaphore so only active
-                # concurrency slots allocate large haystacks at once.
-                messages = await asyncio.to_thread(build_needle_messages, case, seed=case_seed)
-                try:
-                    response = await adapter.chat_completion(
-                        model=model,
-                        messages=messages,
-                        tools=None,
-                        temperature=temperature,
-                        max_tokens=_MAX_ANSWER_TOKENS,
-                        timeout_seconds=timeout_seconds,
-                        api_key=api_key,
-                        base_url=base_url,
-                        extra_params=extra or None,
-                    )
-                    raise_for_transport_error(response)
-                    total_tokens += (response.prompt_tokens or 0) + (
-                        response.completion_tokens or 0
-                    )
-                    answer_text = final_answer_text(response)
-                    if answer_text is None:
-                        retry_budget = _RETRY_ANSWER_TOKENS
-                        if context_size > 0 and response.prompt_tokens:
-                            retry_budget = min(retry_budget, context_size - response.prompt_tokens)
-                        if retry_budget > _MAX_ANSWER_TOKENS:
-                            response = await adapter.chat_completion(
-                                model=model,
-                                messages=messages,
-                                tools=None,
-                                temperature=temperature,
-                                max_tokens=retry_budget,
-                                timeout_seconds=timeout_seconds,
-                                api_key=api_key,
-                                base_url=base_url,
-                                extra_params=extra or None,
-                            )
-                            raise_for_transport_error(response)
-                            total_tokens += (response.prompt_tokens or 0) + (
-                                response.completion_tokens or 0
-                            )
-                            answer_text = final_answer_text(response)
-                    if answer_text is None:
-                        truncated = True
-                        truncated_count += 1
-                        content = ""
-                    else:
-                        content = answer_text
-                    is_error = False
-                except Exception as exc:
-                    logger.debug("Error on needle cell %s: %s", case.cell_id, exc)
-                    is_error = True
-                    error_count += 1
+            messages = await asyncio.to_thread(build_needle_messages, case, seed=case_seed)
+            try:
+                response = await adapter.chat_completion(
+                    model=model,
+                    messages=messages,
+                    tools=None,
+                    temperature=temperature,
+                    max_tokens=_MAX_ANSWER_TOKENS,
+                    timeout_seconds=timeout_seconds,
+                    api_key=api_key,
+                    base_url=base_url,
+                    extra_params=extra or None,
+                )
+                raise_for_transport_error(response)
+                total_tokens += (response.prompt_tokens or 0) + (response.completion_tokens or 0)
+                answer_text = final_answer_text(response)
+                if answer_text is None:
+                    retry_budget = _RETRY_ANSWER_TOKENS
+                    if context_size > 0 and response.prompt_tokens:
+                        retry_budget = min(retry_budget, context_size - response.prompt_tokens)
+                    if retry_budget > _MAX_ANSWER_TOKENS:
+                        response = await adapter.chat_completion(
+                            model=model,
+                            messages=messages,
+                            tools=None,
+                            temperature=temperature,
+                            max_tokens=retry_budget,
+                            timeout_seconds=timeout_seconds,
+                            api_key=api_key,
+                            base_url=base_url,
+                            extra_params=extra or None,
+                        )
+                        raise_for_transport_error(response)
+                        total_tokens += (response.prompt_tokens or 0) + (
+                            response.completion_tokens or 0
+                        )
+                        answer_text = final_answer_text(response)
+                if answer_text is None:
+                    truncated = True
+                else:
+                    content = answer_text
+            except Exception as exc:
+                logger.debug("Error on needle cell %s: %s", case.cell_id, exc)
+                return _needle_error_row(case)
 
-            found = False if (is_error or truncated) else grade_response(case, content)
-            if found:
-                retrieved += 1
-
-            result_dict: dict[str, Any] = {
+            found = False if truncated else grade_response(case, content)
+            return {
                 "cell_id": case.cell_id,
                 "context_tokens": case.context_tokens,
                 "depth_percent": case.depth_percent,
                 "question": case.question,
                 "expected": case.answer,
                 "found": found,
-                "is_error": is_error,
+                "is_error": False,
                 "truncated": truncated,
                 "model_response": content[:500],
             }
 
-            results[idx] = result_dict
-            if on_progress:
-                async with progress_lock:
-                    progress_counter += 1
-                    try:
-                        await on_progress(progress_counter, total, result_dict)
-                    except Exception as exc:
-                        logger.warning(
-                            "%s progress callback failed: %s",
-                            self.name,
-                            redact_urls(str(exc)),
-                        )
-
-        tasks = [eval_one(i, case) for i, case in enumerate(cases)]
-        gather_results = await asyncio.gather(*tasks, return_exceptions=True)
-        for outcome in gather_results:
-            if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
-                raise outcome
-        for i, exc in enumerate(gather_results):
-            if isinstance(exc, BaseException):
-                logger.error("Needle cell %s crashed: %s", cases[i].cell_id, exc)
-                if not results[i]:
-                    case = cases[i]
-                    results[i] = {
-                        "cell_id": case.cell_id,
-                        "context_tokens": case.context_tokens,
-                        "depth_percent": case.depth_percent,
-                        "question": case.question,
-                        "expected": case.answer,
-                        "found": False,
-                        "is_error": True,
-                        "model_response": "",
-                    }
-                    error_count += 1
+        results = await run_concurrent_items(
+            cases,
+            concurrency=concurrency,
+            plugin_name=self.name,
+            evaluate_item=eval_one,
+            on_crash=lambda case, _exc: _needle_error_row(case),
+            on_progress=on_progress,
+        )
 
         duration = time.monotonic() - t_start
+        retrieved = sum(1 for r in results if r.get("found"))
+        error_count = sum(1 for r in results if r.get("is_error"))
+        truncated_count = sum(1 for r in results if r.get("truncated"))
         accuracy = retrieved / total * 100
-        answered = total - error_count
 
         lengths = sorted({c.context_tokens for c in cases})
         depths = sorted({c.depth_percent for c in cases})
-
         by_length = {
             str(length): _accuracy_of(r for r in results if r["context_tokens"] == length)
             for length in lengths
@@ -244,38 +199,31 @@ class NeedlePlugin(BenchmarkPlugin):
             score=round(accuracy, 2),
             score_label=f"{accuracy:.1f}% ({retrieved}/{total} needles retrieved)",
             rating=_rating_for_accuracy(accuracy),
-            details={
-                "retrieved": retrieved,
-                "total": total,
-                "answered": answered,
-                "errors": error_count,
-                "truncated": truncated_count,
-                "completion_rate": round(answered / total * 100, 2),
-                "status": "incomplete" if error_count else "completed",
-                "incomplete": error_count > 0,
-                "accuracy": round(accuracy, 2),
-                "context_size": context_size,
-                "context_lengths": lengths,
-                "depths": depths,
-                "by_length": by_length,
-                "by_depth": by_depth,
-                "effective_context": _effective_context(lengths, by_length),
-                # The stored row keeps details but not item_results, so this is
-                # the only persisted copy of the grid. Coordinates and outcome
-                # only: question and response text stay out of storage. An
-                # errored or truncated cell is marked so a reader never
-                # mistakes it for an ordinary retrieval miss.
-                "cells": [
-                    {
-                        "context_tokens": r["context_tokens"],
-                        "depth_percent": r["depth_percent"],
-                        "found": r["found"],
-                        **({"error": True} if r.get("is_error") else {}),
-                        **({"truncated": True} if r.get("truncated") else {}),
-                    }
-                    for r in results
-                ],
-            },
+            details=accuracy_result_details(
+                correct=retrieved,
+                total=total,
+                errors=error_count,
+                truncated=truncated_count,
+                correct_key="retrieved",
+                extra={
+                    "context_size": context_size,
+                    "context_lengths": lengths,
+                    "depths": depths,
+                    "by_length": by_length,
+                    "by_depth": by_depth,
+                    "effective_context": _effective_context(lengths, by_length),
+                    "cells": [
+                        {
+                            "context_tokens": r["context_tokens"],
+                            "depth_percent": r["depth_percent"],
+                            "found": r["found"],
+                            **({"error": True} if r.get("is_error") else {}),
+                            **({"truncated": True} if r.get("truncated") else {}),
+                        }
+                        for r in results
+                    ],
+                },
+            ),
             item_results=results,
             metadata={"dataset": "synthetic (generated locally)"},
             duration_seconds=round(duration, 2),
@@ -297,8 +245,7 @@ class NeedlePlugin(BenchmarkPlugin):
             f"**Rating:** {result.rating}",
             f"**Context Window:** {d.get('context_size', 0):,} tokens",
             (
-                f"**Effective Context:** ~{effective:,} tokens (estimated; largest fully "
-                "retrieved length)"
+                f"**Effective Context:** ~{effective:,} tokens (estimated; largest fully retrieved length)"
                 if effective
                 else "**Effective Context:** none (no length retrieved every depth)"
             ),
@@ -346,12 +293,7 @@ class NeedlePlugin(BenchmarkPlugin):
         failures = [r for r in result.item_results if not r.get("found")]
         if failures:
             truncated = [r for r in failures if r.get("truncated")]
-            lines.extend(
-                [
-                    f"### Missed Needles ({len(failures)} total)",
-                    "",
-                ]
-            )
+            lines.extend([f"### Missed Needles ({len(failures)} total)", ""])
             if truncated:
                 lines.extend(
                     [
@@ -360,23 +302,15 @@ class NeedlePlugin(BenchmarkPlugin):
                         "",
                     ]
                 )
-            lines.extend(
-                [
-                    "| Cell | Expected | Model response |",
-                    "|---|---|---|",
-                ]
-            )
+            lines.extend(["| Cell | Expected | Model response |", "|---|---|---|"])
             for f in failures:
-                response = (f.get("model_response") or "").replace("|", "\\|").replace("\n", " ")
-                if len(response) > 120:
-                    response = response[:117] + "…"
                 if f.get("is_error"):
                     response = "*(request failed)*"
                 elif f.get("truncated"):
                     response = "*(truncated)*"
-                lines.append(
-                    f"| `{f['cell_id']}` | `{f['expected']}` | {response or '*(empty)*'} |"
-                )
+                else:
+                    response = escape_md_cell(f.get("model_response"), 120) or "*(empty)*"
+                lines.append(f"| `{f['cell_id']}` | `{f['expected']}` | {response} |")
             lines.append("")
 
         return lines
@@ -387,7 +321,6 @@ ESTIMATE_NOTE = (
     "pack more characters into each token, so the real prompts run 10-17% "
     "smaller than labelled."
 )
-"""Caveat shown next to every needle size, in the console and the report."""
 
 
 def estimated_size_label(tokens: int) -> str:
@@ -404,11 +337,6 @@ def _accuracy_of(rows: Any) -> float:
 
 
 def _effective_context(lengths: list[int], by_length: dict[str, float]) -> int | None:
-    """Largest haystack size that retrieved the needle at every depth.
-
-    This is the number worth quoting: a model advertising 128K that misses a
-    needle at 32K does not have 128K of usable context, whatever the config
-    says.  ``None`` means even the smallest length tested had a miss.
-    """
+    """Largest haystack size that retrieved the needle at every depth."""
     passing = [length for length in lengths if by_length.get(str(length), 0.0) >= 100.0]
     return max(passing) if passing else None

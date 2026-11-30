@@ -123,13 +123,8 @@ class TestFormatResult:
 class TestArgsSchema:
     """Test the machine-readable argument schema."""
 
-    def test_schema_is_list(self):
-        assert isinstance(ARGS_SCHEMA, list)
-
-    def test_schema_not_empty(self):
-        assert len(ARGS_SCHEMA) > 10  # we have ~20+ args
-
     def test_all_entries_have_required_fields(self):
+        assert isinstance(ARGS_SCHEMA, list)
         for entry in ARGS_SCHEMA:
             assert "name" in entry, f"Missing 'name' in {entry}"
             assert "type" in entry, f"Missing 'type' in {entry}"
@@ -139,22 +134,14 @@ class TestArgsSchema:
 
     def test_known_args_present(self):
         names = {e["name"] for e in ARGS_SCHEMA}
-        assert "backend" in names
-        assert "temperature" in names
-        assert "short" in names
-        assert "hardmode" in names
-        assert "timeout" in names
-        assert "parallel" in names
-        assert "alpha" in names
+        for flag in ("backend", "temperature", "short", "hardmode", "timeout", "parallel", "alpha"):
+            assert flag in names
 
-    def test_re_export_matches(self):
+    def test_re_export_and_get_schema(self):
         """ARGS_SCHEMA from api.py should be the same object as from schema.py."""
         assert ARGS_SCHEMA is SCHEMA_DIRECT
-
-    def test_get_schema_includes_version(self):
         schema = get_schema()
         assert "schema_version" in schema
-        assert "args" in schema
         assert schema["args"] is ARGS_SCHEMA
 
     def test_schema_size(self):
@@ -433,7 +420,7 @@ class TestHeadlessModelDetection:
 
         console = Console(file=StringIO(), width=200, no_color=True)
 
-        with patch("tool_eval_bench.cli.bench.asyncio") as mock_asyncio:
+        with patch("tool_eval_bench.cli.model_probe.asyncio") as mock_asyncio:
             mock_asyncio.run.side_effect = lambda coro: (coro.close(), (mock_response, False))[1]
             api_id, display = _detect_model(
                 "http://localhost:8000",
@@ -468,7 +455,7 @@ class TestHeadlessModelDetection:
 
         console = Console(file=StringIO(), width=200, no_color=True)
 
-        with patch("tool_eval_bench.cli.bench.asyncio") as mock_asyncio:
+        with patch("tool_eval_bench.cli.model_probe.asyncio") as mock_asyncio:
             mock_asyncio.run.side_effect = lambda coro: (coro.close(), (mock_response, False))[1]
             api_id, display = _detect_model(
                 "http://localhost:8000",
@@ -486,35 +473,24 @@ class TestHeadlessModelDetection:
 class TestHeadlessError:
     """Test structured error output for headless mode."""
 
-    def test_emits_jsonl_and_exits(self, capsys):
+    @pytest.mark.parametrize(
+        ("code", "msg", "exit_code", "expected_code"),
+        [
+            ("connection_failed", "Server is down", 2, 2),
+            ("no_models", "Empty model list", 3, 3),
+            ("unknown", "Something broke", None, 1),
+        ],
+    )
+    def test_emits_jsonl_and_exits(self, capsys, code, msg, exit_code, expected_code):
         from tool_eval_bench.cli.bench import _headless_error
 
+        kwargs = {"exit_code": exit_code} if exit_code is not None else {}
         with pytest.raises(SystemExit) as exc_info:
-            _headless_error("connection_failed", "Server is down", exit_code=2)
+            _headless_error(code, msg, **kwargs)
 
-        assert exc_info.value.code == 2
-
-        captured = capsys.readouterr()
-        event = json.loads(captured.err.strip())
-        assert event["event"] == "error"
-        assert event["error"] == "connection_failed"
-        assert event["message"] == "Server is down"
-
-    def test_exit_code_3_for_no_models(self, capsys):
-        from tool_eval_bench.cli.bench import _headless_error
-
-        with pytest.raises(SystemExit) as exc_info:
-            _headless_error("no_models", "Empty model list", exit_code=3)
-
-        assert exc_info.value.code == 3
-
-    def test_default_exit_code_is_1(self, capsys):
-        from tool_eval_bench.cli.bench import _headless_error
-
-        with pytest.raises(SystemExit) as exc_info:
-            _headless_error("unknown", "Something broke")
-
-        assert exc_info.value.code == 1
+        assert exc_info.value.code == expected_code
+        event = json.loads(capsys.readouterr().err.strip())
+        assert event == {"event": "error", "error": code, "message": msg}
 
 
 # ---------------------------------------------------------------------------
@@ -596,7 +572,7 @@ class TestProbeServer:
 
         console = Console(file=StringIO(), width=200, no_color=True)
 
-        with patch("tool_eval_bench.cli.bench.asyncio") as mock_asyncio:
+        with patch("tool_eval_bench.cli.model_probe.asyncio") as mock_asyncio:
             mock_asyncio.run.side_effect = lambda coro: (coro.close(), mock_resp)[1]
             with pytest.raises(SystemExit) as exc_info:
                 _probe_server(console, "http://localhost:8000", None, headless=True)
@@ -618,7 +594,7 @@ class TestProbeServer:
 
         console = Console(file=StringIO(), width=200, no_color=True)
 
-        with patch("tool_eval_bench.cli.bench.asyncio") as mock_asyncio:
+        with patch("tool_eval_bench.cli.model_probe.asyncio") as mock_asyncio:
 
             def fail(coro):
                 coro.close()
@@ -669,60 +645,24 @@ class TestServicePersistence:
 class TestBackendDetection:
     """Test _detect_backend_from_response."""
 
-    def test_detects_vllm_header(self):
+    @pytest.mark.parametrize(
+        ("headers", "port", "expected"),
+        [
+            ({"server": "vllm/0.8.5"}, 8080, ("vllm", "vLLM")),
+            ({"server": "llama.cpp/server"}, 8080, ("llamacpp", "llama.cpp")),
+            ({"server": "sglang/0.4.6"}, 30000, ("sglang", "SGLang")),
+            ({"server": "uvicorn"}, 4000, ("unknown", "inference server")),
+            ({}, 9999, ("unknown", "inference server")),
+        ],
+    )
+    def test_detects_backend_header(self, headers, port, expected):
         from tool_eval_bench.cli.server import (
             detect_backend_from_response as _detect_backend_from_response,
         )
 
         resp = MagicMock()
-        resp.headers = {"server": "vllm/0.8.5"}
-        backend, label = _detect_backend_from_response(resp, 8080)
-        assert backend == "vllm"
-        assert label == "vLLM"
-
-    def test_detects_llamacpp_header(self):
-        from tool_eval_bench.cli.server import (
-            detect_backend_from_response as _detect_backend_from_response,
-        )
-
-        resp = MagicMock()
-        resp.headers = {"server": "llama.cpp/server"}
-        backend, label = _detect_backend_from_response(resp, 8080)
-        assert backend == "llamacpp"
-        assert label == "llama.cpp"
-
-    def test_detects_sglang_header(self):
-        from tool_eval_bench.cli.server import (
-            detect_backend_from_response as _detect_backend_from_response,
-        )
-
-        resp = MagicMock()
-        resp.headers = {"server": "sglang/0.4.6"}
-        backend, label = _detect_backend_from_response(resp, 30000)
-        assert backend == "sglang"
-        assert label == "SGLang"
-
-    def test_generic_header_does_not_use_port_hint(self):
-        from tool_eval_bench.cli.server import (
-            detect_backend_from_response as _detect_backend_from_response,
-        )
-
-        resp = MagicMock()
-        resp.headers = {"server": "uvicorn"}  # Generic
-        backend, label = _detect_backend_from_response(resp, 4000)
-        assert backend == "unknown"
-        assert label == "inference server"
-
-    def test_unknown_port_returns_generic(self):
-        from tool_eval_bench.cli.server import (
-            detect_backend_from_response as _detect_backend_from_response,
-        )
-
-        resp = MagicMock()
-        resp.headers = {}
-        backend, label = _detect_backend_from_response(resp, 9999)
-        assert backend == "unknown"
-        assert label == "inference server"
+        resp.headers = headers
+        assert _detect_backend_from_response(resp, port) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -925,3 +865,17 @@ async def test_api_run_benchmark_rejects_invalid_inputs_before_any_probe(
         await run_benchmark(**{**defaults, **overrides})  # type: ignore[arg-type]
 
     assert seen_requests == []
+
+
+def test_schema_v4_and_legacy_cli_compatibility_snapshots() -> None:
+    import json
+    from pathlib import Path
+
+    from scripts.update_compat_snapshots import legacy_cli_contract
+    from tool_eval_bench.schema import get_schema
+
+    snapshot_dir = Path(__file__).parent / "snapshots"
+    assert get_schema() == json.loads((snapshot_dir / "schema_v4.json").read_text(encoding="utf-8"))
+    assert legacy_cli_contract() == json.loads(
+        (snapshot_dir / "legacy_cli.json").read_text(encoding="utf-8")
+    )

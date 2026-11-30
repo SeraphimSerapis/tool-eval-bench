@@ -89,6 +89,13 @@ def redact_warnings(warnings: Iterable[str], ids: frozenset[str]) -> list[str]:
     return redacted
 
 
+def _redact_result_list(items: list[Any], ids: frozenset[str]) -> list[Any]:
+    return [
+        redact_result(r) if isinstance(r, dict) and r.get("scenario_id") in ids else r
+        for r in items
+    ]
+
+
 def redact_run(run: dict[str, Any], ids: frozenset[str]) -> dict[str, Any]:
     """Return a copy of a run result with held-out scenario content withheld."""
     if not ids:
@@ -98,10 +105,20 @@ def redact_run(run: dict[str, Any], ids: frozenset[str]) -> dict[str, Any]:
     if isinstance(scores, dict):
         scores = dict(scores)
         if isinstance(scores.get("scenario_results"), list):
-            scores["scenario_results"] = [
-                redact_result(r) if isinstance(r, dict) and r.get("scenario_id") in ids else r
-                for r in scores["scenario_results"]
-            ]
+            scores["scenario_results"] = _redact_result_list(scores["scenario_results"], ids)
+        if isinstance(scores.get("level_results"), list):
+            levels: list[Any] = []
+            for level in scores["level_results"]:
+                if isinstance(level, dict) and isinstance(level.get("scenario_results"), list):
+                    levels.append(
+                        {
+                            **level,
+                            "scenario_results": _redact_result_list(level["scenario_results"], ids),
+                        }
+                    )
+                else:
+                    levels.append(level)
+            scores["level_results"] = levels
         if scores.get("safety_warnings"):
             scores["safety_warnings"] = redact_warnings(scores["safety_warnings"], ids)
         redacted["scores"] = scores

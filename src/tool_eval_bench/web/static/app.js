@@ -4,24 +4,18 @@ import { byId } from "./dom.js";
 import { fetchJson, state } from "./state.js";
 import {
   deleteRuns,
-  initHistory,
+  initRunsRail,
   loadRunsList,
-  renderInspector,
+  renderRunsList,
   scheduleRunsListLoad,
-  selectRun,
   setSelecting,
   toggleSelectAll,
-} from "./history.js";
+} from "./runs_rail.js";
+import { initInspector, renderInspector, selectRun } from "./inspector.js";
 import { initLeaderboard, loadLeaderboardView } from "./leaderboard.js";
 import { loadCompareView } from "./compare.js";
-import {
-  initLive,
-  loadLiveView,
-  openLiveRun,
-  renderLiveObserverPane,
-  resumeInterruptedRun,
-  setLiveBadge,
-} from "./live.js";
+import { initLauncher, loadLiveView, openLiveRun, resumeInterruptedRun } from "./launcher.js";
+import { initLive, renderLiveObserverPane, setLiveBadge } from "./live.js";
 
 const VIEWS = ["history", "live", "leaderboard", "compare"];
 
@@ -65,14 +59,18 @@ const nav = {
   openLiveRun,
   resumeRun: resumeInterruptedRun,
   refreshRuns: loadRunsList,
+  onRunsChanged: renderRunsList,
+  deleteRuns,
   onRunsDeleted() {
     setLiveBadge(false);
     renderLiveObserverPane();
   },
 };
 
-initHistory(nav);
+initRunsRail(nav);
+initInspector(nav);
 initLeaderboard(nav);
+initLauncher(nav);
 initLive(nav);
 
 window.webWorkbench = { state, switchView, loadRunsList, selectRun, fetchJson };

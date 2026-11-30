@@ -1,18 +1,11 @@
-"""Rich Live terminal dashboard for decision models.
-
-Powers ``--decision-live``.  Sends one typed-decisions case at a time to the
-model and draws each of its five answers against gold, rolling accuracy, Brier
-and calibration, a confidence histogram, latency, and the server's load
-counters.  Ctrl+R resets the session and Ctrl+C exits.
-"""
+"""Rich Live terminal dashboard for decision models (``--decision-live``)."""
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import signal
-import sys
+import sys  # noqa: F401  (re-exported for test_decision_live monkeypatching)
 import time
 from collections.abc import Awaitable
 from typing import Any, TypeVar
@@ -25,6 +18,11 @@ from rich.table import Table
 from rich.text import Text
 
 from tool_eval_bench.adapters.factory import build_decision_adapter
+from tool_eval_bench.cli._live_tty import (
+    attach_signal_handlers,
+    remove_signal_handlers,
+    wait_for_poll_or_reset,
+)
 from tool_eval_bench.cli.spec_live_rendering import _ACTIVITY_FRAMES, _format_uptime
 from tool_eval_bench.domain.decision import DecisionUnsupportedError
 from tool_eval_bench.plugins.decision.live import (
@@ -47,21 +45,15 @@ DEFAULT_INTERVAL = 0.5
 _SPARK_CHARS = " ▁▂▃▄▅▆▇█"
 _TREND_WIDTH = 30
 _BAR_WIDTH = 20
-# Ticks a banner stays up after a confident mistake or a reset.
 _FLASH_TICKS = 6
-# Probes in a row that may fail before the dashboard says the model is unreachable.
 _UNREACHABLE_AFTER = 3
+_T = TypeVar("_T")
 
 
 def _trend(
     values: list[float], style: str, *, ceiling: float | None = None, width: int = _TREND_WIDTH
 ) -> Text:
-    """A one-colour sparkline anchored at zero.
-
-    The speculative-decoding sparkline colours low values red, which is wrong
-    for latency and calibration error, where low is good.  Anchoring at zero
-    keeps a flat series flat instead of stretching its noise to full height.
-    """
+    """Zero-anchored sparkline so flat latency/ECE stays visually flat."""
     data = values[-width:]
     if not data:
         return Text("─" * width, style="dim")
@@ -78,14 +70,16 @@ def _clip(text: str, limit: int) -> str:
 
 
 def _quality_style(accuracy: float) -> str:
-    return "bright_green" if accuracy >= 0.85 else "yellow" if accuracy >= 0.6 else "bright_red"
+    return "bright_green" if accuracy >= 0.85 else ("yellow" if accuracy >= 0.6 else "bright_red")
 
 
 def _now_panel(probe: CaseProbe | None, spinner: str) -> Panel:
     if probe is None:
-        body: RenderableType = Text("  waiting for the first answer…", style="dim italic")
-        return Panel(body, title=f"{spinner} now", border_style="dim")
-
+        return Panel(
+            Text("  waiting for the first answer…", style="dim italic"),
+            title=f"{spinner} now",
+            border_style="dim",
+        )
     right, total = probe.correct, len(probe.decisions)
     lines: list[RenderableType] = [
         Text.assemble(
@@ -111,51 +105,58 @@ def _now_panel(probe: CaseProbe | None, spinner: str) -> Panel:
     lines.append(
         Text(f"  {probe.latency_ms:.0f} ms · {probe.input_tokens:,} input tokens", style="dim")
     )
-    border = "green" if right == total else "yellow" if right else "red"
+    border = "green" if right == total else ("yellow" if right else "red")
     return Panel(Group(*lines), title=f"{spinner} now", border_style=border)
 
 
-def _quality_panel(stats: LiveStats) -> Panel:
+def _grid3() -> Table:
     grid = Table.grid(padding=(0, 2))
     grid.add_column(style="dim", no_wrap=True)
     grid.add_column(no_wrap=True)
     grid.add_column(no_wrap=True)
+    return grid
 
+
+def _quality_panel(stats: LiveStats) -> Panel:
+    grid = _grid3()
     acc = stats.rolling_accuracy
     style = _quality_style(acc)
-    grid.add_row(
-        f"accuracy ({min(len(stats.events), ROLLING_WINDOW)} decisions)",
-        Text.assemble(Text(bar(acc, _BAR_WIDTH), style=style), Text(f" {acc:6.1%}", style=style)),
-        _trend(list(stats.accuracy_trend), style, ceiling=1.0),
-    )
-    ece = stats.rolling_ece
-    grid.add_row(
-        "calibration error (ECE)",
-        Text(f"{ece:.3f}", style="bold"),
-        _trend(list(stats.ece_trend), "cyan"),
-    )
-    grid.add_row(
-        "Brier vs gold",
-        Text(f"{stats.rolling_brier:.3f}", style="bold"),
-        Text("0 matches the gold distribution", style="dim"),
-    )
-    grid.add_row(
-        "mean confidence",
-        Text(f"{stats.rolling_confidence:.1%}", style="bold"),
-        Text(f"session accuracy {stats.session_accuracy:.1%}", style="dim"),
-    )
     cm = stats.confident_mistakes
-    grid.add_row(
-        "confident mistakes",
-        Text(str(cm), style="bold bright_red" if cm else "bold bright_green"),
-        Text("wrong at 90% confidence or more", style="dim"),
-    )
+    for row in (
+        (
+            f"accuracy ({min(len(stats.events), ROLLING_WINDOW)} decisions)",
+            Text.assemble(
+                Text(bar(acc, _BAR_WIDTH), style=style), Text(f" {acc:6.1%}", style=style)
+            ),
+            _trend(list(stats.accuracy_trend), style, ceiling=1.0),
+        ),
+        (
+            "calibration error (ECE)",
+            Text(f"{stats.rolling_ece:.3f}", style="bold"),
+            _trend(list(stats.ece_trend), "cyan"),
+        ),
+        (
+            "Brier vs gold",
+            Text(f"{stats.rolling_brier:.3f}", style="bold"),
+            Text("0 matches the gold distribution", style="dim"),
+        ),
+        (
+            "mean confidence",
+            Text(f"{stats.rolling_confidence:.1%}", style="bold"),
+            Text(f"session accuracy {stats.session_accuracy:.1%}", style="dim"),
+        ),
+        (
+            "confident mistakes",
+            Text(str(cm), style="bold bright_red" if cm else "bold bright_green"),
+            Text("wrong at 90% confidence or more", style="dim"),
+        ),
+    ):
+        grid.add_row(*row)
     return Panel(grid, title="quality", border_style="bright_cyan")
 
 
 def _types_panel(stats: LiveStats) -> Panel:
-    accuracy = stats.type_accuracy()
-    if not accuracy:
+    if not (accuracy := stats.type_accuracy()):
         return Panel(
             Text("  no data yet", style="dim"), title="by question type", border_style="dim"
         )
@@ -163,15 +164,14 @@ def _types_panel(stats: LiveStats) -> Panel:
     grid.add_column(style="dim", no_wrap=True)
     grid.add_column(no_wrap=True)
     grid.add_column(justify="right", style="dim", no_wrap=True)
-    for question_type, value in accuracy.items():
-        seen = stats.question_types[question_type][1]
+    for qt, val in accuracy.items():
         grid.add_row(
-            question_type,
+            qt,
             Text.assemble(
-                Text(bar(value, _BAR_WIDTH), style=_quality_style(value)),
-                Text(f" {value:5.1%}", style="bold"),
+                Text(bar(val, _BAR_WIDTH), style=_quality_style(val)),
+                Text(f" {val:5.1%}", style="bold"),
             ),
-            f"n={seen}",
+            f"n={stats.question_types[qt][1]}",
         )
     return Panel(grid, title="by question type", border_style="bright_cyan")
 
@@ -195,10 +195,7 @@ def _histogram_panel(stats: LiveStats) -> Panel:
 
 def _server_panel(stats: LiveStats, trend: LoadTrend) -> Panel:
     p50, p95 = stats.latency_percentiles()
-    grid = Table.grid(padding=(0, 2))
-    grid.add_column(style="dim", no_wrap=True)
-    grid.add_column(no_wrap=True)
-    grid.add_column(no_wrap=True)
+    grid = _grid3()
     grid.add_row(
         "latency",
         Text(f"p50 {p50:.0f} ms · p95 {p95:.0f} ms", style="bold"),
@@ -209,12 +206,10 @@ def _server_panel(stats: LiveStats, trend: LoadTrend) -> Panel:
         Text(f"{stats.input_tokens:,}", style="bold"),
         Text("sent by this monitor", style="dim"),
     )
-    load = trend.latest
-    if load is None:
+    if (load := trend.latest) is None:
         grid.add_row("server", Text("no /metrics (load panels off)", style="dim italic"), "")
     else:
-        rps = list(trend.requests_per_s)
-        tps = list(trend.input_tokens_per_s)
+        rps, tps = list(trend.requests_per_s), list(trend.input_tokens_per_s)
         grid.add_row(
             "requests/s",
             Text(f"{rps[-1]:.1f}" if rps else "–", style="bold"),
@@ -228,8 +223,7 @@ def _server_panel(stats: LiveStats, trend: LoadTrend) -> Panel:
         grid.add_row(
             "slots",
             Text(
-                f"{load.busy_slots:.0f} busy · {load.processing:.0f} processing · "
-                f"{load.deferred:.0f} queued",
+                f"{load.busy_slots:.0f} busy · {load.processing:.0f} processing · {load.deferred:.0f} queued",
                 style="bold",
             ),
             "",
@@ -243,8 +237,7 @@ def _alerts(stats: LiveStats, flash: str | None, unreachable: bool) -> list[Rend
         lines.append(Text(f"  ⚠ model unreachable: {stats.last_error}", style="bold bright_red"))
     if flash:
         lines.append(Text(f"  {flash}", style="bold black on yellow"))
-    miss = stats.last_miss
-    if miss is not None:
+    if (miss := stats.last_miss) is not None:
         lines.append(
             Text.assemble(
                 Text("  last miss  ", style="dim"),
@@ -266,7 +259,7 @@ def build_dashboard(
     unreachable: bool = False,
     attribution: str | None = None,
 ) -> RenderableType:
-    """Compose the whole screen.  Pure, so it can be rendered in a test."""
+    """Compose the whole screen cleanly for live rendering and tests."""
     spinner = _ACTIVITY_FRAMES[tick % len(_ACTIVITY_FRAMES)]
     header = Text.assemble(
         Text(f"{spinner} ⚖️  Decision Live  ", style="bold bright_cyan"),
@@ -297,76 +290,8 @@ def build_dashboard(
 
 
 async def _wait(stop: asyncio.Event, timeout: float) -> bool:
-    """Wait up to ``timeout`` seconds.  Returns True when Ctrl+R was pressed.
-
-    Reads one key in cbreak mode so Ctrl+C still raises its signal.  Without a
-    terminal (piped output, Windows) it just sleeps, so the loop never spins.
-    """
-    try:
-        import termios
-        import tty
-    except ImportError:
-        termios = tty = None  # type: ignore[assignment]
-
-    fd = None
-    old = None
-    if termios is not None and tty is not None and sys.stdin.isatty():
-        try:
-            fd = sys.stdin.fileno()
-            old = termios.tcgetattr(fd)
-        except (termios.error, OSError, ValueError):
-            fd = None
-
-    reset = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    reader_added = False
-    try:
-        if fd is not None and tty is not None:
-            tty.setcbreak(fd)
-
-            def on_key() -> None:
-                nonlocal reader_added
-                try:
-                    ch = sys.stdin.read(1)
-                except (OSError, ValueError):
-                    ch = ""
-                if ch == "":
-                    if reader_added and fd is not None:
-                        reader_added = False
-                        with contextlib.suppress(OSError, ValueError):
-                            loop.remove_reader(fd)
-                    return
-                if ch == "\x12":  # Ctrl+R
-                    reset.set()
-
-            loop.add_reader(fd, on_key)
-            reader_added = True
-            stop_task = asyncio.create_task(stop.wait())
-            reset_task = asyncio.create_task(reset.wait())
-            try:
-                await asyncio.wait(
-                    {stop_task, reset_task},
-                    timeout=timeout,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-            finally:
-                stop_task.cancel()
-                reset_task.cancel()
-                await asyncio.gather(stop_task, reset_task, return_exceptions=True)
-        else:
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(stop.wait(), timeout=timeout)
-    finally:
-        if reader_added and fd is not None:
-            with contextlib.suppress(OSError, ValueError):
-                loop.remove_reader(fd)
-        if fd is not None and old is not None and termios is not None:
-            with contextlib.suppress(termios.error, OSError, ValueError):
-                termios.tcsetattr(fd, termios.TCSADRAIN, old)
-    return reset.is_set()
-
-
-_T = TypeVar("_T")
+    """Wait up to ``timeout`` seconds; returns True when Ctrl+R was pressed."""
+    return await wait_for_poll_or_reset(stop, timeout, require_tty=True)
 
 
 async def _await_or_stop(coro: Awaitable[_T], stop: asyncio.Event) -> tuple[bool, _T | None]:
@@ -398,25 +323,14 @@ async def run_decision_live(
     timeout_seconds: float = 10.0,
     adapter_options: dict[str, Any] | None = None,
 ) -> None:
-    """Run the live decision monitor until Ctrl+C.
-
-    Raises ``DecisionUnsupportedError`` when the server has no decision endpoint
-    and ``DatasetIntegrityError`` when the vendored data fails its check, both
-    before the screen is taken over, so the message lands in the normal terminal.
-    """
+    """Run the live decision monitor until Ctrl+C."""
     attribution = dataset_info().attribution
     cases = canary_cases()
-    # canary_cases() is lazy: pulling the first case loads and checks the data,
-    # so a damaged file fails here, before there is an adapter to close.
     first = next(cases)
     adapter = build_decision_adapter(**(adapter_options or {}))
     scrape_url, scrape_headers = metrics_request_target(base_url, metrics_url, api_key)
 
-    stats = LiveStats()
-    trend = LoadTrend()
-    consecutive_failures = 0
-    # A first probe outside the alternate screen surfaces an unsupported
-    # endpoint as a normal error instead of an empty dashboard.
+    stats, trend, consecutive_failures = LiveStats(), LoadTrend(), 0
     try:
         stats.record(
             await probe_once(
@@ -436,46 +350,40 @@ async def run_decision_live(
         consecutive_failures += 1
         stats.record_error(f"{type(exc).__name__}: {exc}")
 
-    # Handlers go in only after the first probe, so a Ctrl+C during it takes the
-    # normal KeyboardInterrupt path and the unsupported-endpoint exit has nothing
-    # to detach.
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
-    attached: list[signal.Signals] = []
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        with contextlib.suppress(NotImplementedError):
-            loop.add_signal_handler(sig, stop.set)
-            attached.append(sig)
-
-    console = Console()
+    attached = attach_signal_handlers(
+        loop, (signal.SIGINT, signal.SIGTERM), lambda _sig: stop.set()
+    )
     shown_url = display_url or redact_url(base_url)
-    tick = 0
-    flash: str | None = None
-    flash_left = 0
+    tick, flash, flash_left = 0, None, 0
+
+    def _frame(*, is_unreachable: bool) -> RenderableType:
+        return build_dashboard(
+            stats,
+            trend,
+            model_name=model,
+            url=shown_url,
+            tick=tick,
+            flash=flash,
+            unreachable=is_unreachable,
+            attribution=attribution,
+        )
 
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
             with Live(
-                build_dashboard(
-                    stats,
-                    trend,
-                    model_name=model,
-                    url=shown_url,
-                    tick=tick,
-                    unreachable=consecutive_failures >= _UNREACHABLE_AFTER,
-                    attribution=attribution,
-                ),
-                console=console,
+                _frame(is_unreachable=consecutive_failures >= _UNREACHABLE_AFTER),
+                console=Console(),
                 refresh_per_second=4,
                 screen=True,
             ) as live:
                 while not stop.is_set():
-                    case = next(cases)
                     try:
                         ok, outcome = await _await_or_stop(
                             probe_once(
                                 adapter,
-                                case,
+                                next(cases),
                                 model=model,
                                 base_url=base_url,
                                 api_key=api_key,
@@ -493,60 +401,31 @@ async def run_decision_live(
                             break
                         consecutive_failures = 0
                         stats.record(outcome)
-                        mistakes = [d for d in outcome.decisions if d.confident_mistake]
-                        if mistakes:
-                            worst = max(mistakes, key=lambda d: d.confidence)
-                            flash = (
-                                f"⚠ CONFIDENT MISTAKE  {worst.decision_id}: predicted "
-                                f"{worst.predicted} at {worst.confidence:.2f}, gold {worst.gold}"
-                            )
+                        if mistakes := [d for d in outcome.decisions if d.confident_mistake]:
+                            w = max(mistakes, key=lambda d: d.confidence)
+                            flash = f"⚠ CONFIDENT MISTAKE  {w.decision_id}: predicted {w.predicted} at {w.confidence:.2f}, gold {w.gold}"
                             flash_left = _FLASH_TICKS
 
                     ok_load, load = await _await_or_stop(
-                        scrape_server_load(client, scrape_url, scrape_headers),
-                        stop,
+                        scrape_server_load(client, scrape_url, scrape_headers), stop
                     )
                     if not ok_load:
                         break
                     if load is not None:
                         trend.update(load)
-
                     tick += 1
                     if flash_left > 0:
                         flash_left -= 1
                         if flash_left == 0:
                             flash = None
-                    live.update(
-                        build_dashboard(
-                            stats,
-                            trend,
-                            model_name=model,
-                            url=shown_url,
-                            tick=tick,
-                            flash=flash,
-                            unreachable=consecutive_failures >= _UNREACHABLE_AFTER,
-                            attribution=attribution,
-                        )
-                    )
+                    live.update(_frame(is_unreachable=consecutive_failures >= _UNREACHABLE_AFTER))
 
                     if await _wait(stop, interval):
                         stats.reset()
                         trend = LoadTrend()
                         consecutive_failures = 0
                         flash, flash_left = "↺ session reset", _FLASH_TICKS
-                        live.update(
-                            build_dashboard(
-                                stats,
-                                trend,
-                                model_name=model,
-                                url=shown_url,
-                                tick=tick,
-                                flash=flash,
-                                unreachable=False,
-                                attribution=attribution,
-                            )
-                        )
+                        live.update(_frame(is_unreachable=False))
     finally:
-        for sig in attached:
-            loop.remove_signal_handler(sig)
+        remove_signal_handlers(loop, attached)
         await adapter.aclose()

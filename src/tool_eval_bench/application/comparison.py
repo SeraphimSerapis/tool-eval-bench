@@ -97,8 +97,14 @@ def extract_result_maps(
     results_b: Sequence[Mapping[str, Any]],
 ) -> tuple[dict[str, Mapping[str, Any]], dict[str, Mapping[str, Any]], list[str]]:
     """Build scenario lookup maps and ordered union of scenario IDs for two runs."""
-    map_a = {str(r["scenario_id"]): r for r in results_a if "scenario_id" in r}
-    map_b = {str(r["scenario_id"]): r for r in results_b if "scenario_id" in r}
+    # Stored rows are untrusted JSON: skip non-objects rather than letting a
+    # string's substring test or a None row raise.
+    map_a = {
+        str(r["scenario_id"]): r for r in results_a if isinstance(r, Mapping) and "scenario_id" in r
+    }
+    map_b = {
+        str(r["scenario_id"]): r for r in results_b if isinstance(r, Mapping) and "scenario_id" in r
+    }
     all_ids = list(dict.fromkeys([*map_a.keys(), *map_b.keys()]))
     return map_a, map_b, all_ids
 
@@ -231,4 +237,185 @@ def compute_paired_comparison(
         "mcnemar": mcnemar,
         "verdict": verdict,
         "comparability_warnings": warnings,
+    }
+
+
+def _extract_run_score(run: Mapping[str, Any]) -> Any:
+    if "final_score" in run:
+        return run["final_score"]
+    scores = run.get("scores")
+    return scores.get("final_score") if isinstance(scores, Mapping) else None
+
+
+def build_run_comparison(
+    run_a: Mapping[str, Any],
+    run_b: Mapping[str, Any],
+    *,
+    bootstrap_samples: int = 2000,
+    seed: int = 0,
+    round_stats: bool = True,
+) -> dict[str, Any]:
+    """Compare two benchmark runs, excluding infrastructure failures from outcome tallies.
+
+    ``round_stats`` rounds the statistics for JSON consumers. Callers that format
+    the numbers themselves pass False: rounding a p-value to 6 places and then
+    printing it with 4 rounds twice (0.4239502 would print as 0.4239).
+    """
+    results_a = list(((run_a.get("scores") or {}).get("scenario_results") or []))
+    results_b = list(((run_b.get("scores") or {}).get("scenario_results") or []))
+    map_a, map_b, all_ids = extract_result_maps(results_a, results_b)
+
+    cfg_a = run_a.get("config") or {}
+    cfg_b = run_b.get("config") or {}
+    fp_a = cfg_a.get("config_fingerprint")
+    fp_b = cfg_b.get("config_fingerprint")
+    config_mismatch = bool(fp_a and fp_b and fp_a != fp_b)
+    config_diffs: list[str] = []
+    if config_mismatch:
+        for key in ("scenario_count", "backend", "temperature", "seed", "error_rate"):
+            va, vb = cfg_a.get(key), cfg_b.get(key)
+            if va != vb:
+                config_diffs.append(f"{key} ({va} vs {vb})")
+        if not config_diffs:
+            config_diffs.append("config fingerprints differ")
+
+    improved = regressed = unchanged = excluded = 0
+    deltas: list[dict[str, Any]] = []
+    for sc_id in all_ids:
+        ra = map_a.get(sc_id)
+        rb = map_b.get(sc_id)
+        ref = rb or ra or {}
+        title = ref.get("title", sc_id)
+        category = ref.get("category", "?")
+
+        if ra and not rb:
+            deltas.append(
+                {
+                    "scenario_id": sc_id,
+                    "title": title,
+                    "category": category,
+                    "outcome": "removed",
+                    "points_delta": None,
+                    "duration_delta": None,
+                    "a": ra,
+                    "b": None,
+                }
+            )
+            continue
+        if rb and not ra:
+            deltas.append(
+                {
+                    "scenario_id": sc_id,
+                    "title": title,
+                    "category": category,
+                    "outcome": "added",
+                    "points_delta": None,
+                    "duration_delta": None,
+                    "a": None,
+                    "b": rb,
+                }
+            )
+            continue
+        if ra is None or rb is None:
+            continue
+        if is_infrastructure_failure_dict(ra) or is_infrastructure_failure_dict(rb):
+            excluded += 1
+            deltas.append(
+                {
+                    "scenario_id": sc_id,
+                    "title": title,
+                    "category": category,
+                    "outcome": "excluded",
+                    "points_delta": None,
+                    "duration_delta": None,
+                    "a": ra,
+                    "b": rb,
+                }
+            )
+            continue
+
+        pts_a = int(ra.get("points") or 0)
+        pts_b = int(rb.get("points") or 0)
+        dur_a = float(ra.get("duration_seconds", 0.0) or 0.0)
+        dur_b = float(rb.get("duration_seconds", 0.0) or 0.0)
+        p_delta = pts_b - pts_a
+        if p_delta > 0:
+            improved += 1
+            outcome = "improved"
+        elif p_delta < 0:
+            regressed += 1
+            outcome = "regressed"
+        else:
+            unchanged += 1
+            outcome = "unchanged"
+
+        deltas.append(
+            {
+                "scenario_id": sc_id,
+                "title": title,
+                "category": category,
+                "outcome": outcome,
+                "points_delta": p_delta,
+                "duration_delta": round(dur_b - dur_a, 2),
+                "a": ra,
+                "b": rb,
+            }
+        )
+
+    total_a = sum(int(r.get("points") or 0) for r in results_a if isinstance(r, Mapping))
+    total_b = sum(int(r.get("points") or 0) for r in results_b if isinstance(r, Mapping))
+    score_a = _extract_run_score(run_a)
+    score_b = _extract_run_score(run_b)
+    score_delta = (
+        score_b - score_a
+        if isinstance(score_a, (int, float))
+        and not isinstance(score_a, bool)
+        and isinstance(score_b, (int, float))
+        and not isinstance(score_b, bool)
+        else None
+    )
+    mcnemar = compute_mcnemar_stats(map_a, map_b, all_ids)
+    paired_stats = compute_paired_comparison(
+        map_a,
+        map_b,
+        all_ids,
+        bootstrap_samples=bootstrap_samples,
+        seed=seed,
+        run_a=run_a,
+        run_b=run_b,
+    )
+    if round_stats:
+        mcnemar["chi2"] = round(mcnemar["chi2"], 4)
+        mcnemar["p_value"] = round(mcnemar["p_value"], 6)
+        paired_stats["mean_pct_delta"] = round(paired_stats["mean_pct_delta"], 2)
+        paired_stats["ci95_low_pct"] = round(paired_stats["ci95_low_pct"], 2)
+        paired_stats["ci95_high_pct"] = round(paired_stats["ci95_high_pct"], 2)
+        paired_stats["sign_p_value"] = round(paired_stats["sign_p_value"], 6)
+        paired_stats["mcnemar"] = {
+            **paired_stats["mcnemar"],
+            "chi2": round(paired_stats["mcnemar"]["chi2"], 4),
+            "p_value": round(paired_stats["mcnemar"]["p_value"], 6),
+        }
+
+    return {
+        "run_a": dict(run_a),
+        "run_b": dict(run_b),
+        "config_mismatch": config_mismatch,
+        "config_diffs": config_diffs,
+        "summary": {
+            "improved": improved,
+            "regressed": regressed,
+            "unchanged": unchanged,
+            "excluded": excluded,
+            "total_points_a": total_a,
+            "total_points_b": total_b,
+            "total_delta": total_b - total_a,
+            "score_a": score_a,
+            "score_b": score_b,
+            "score_delta": score_delta,
+        },
+        "mcnemar": mcnemar,
+        "paired_stats": paired_stats,
+        "comparability_warnings": list(paired_stats["comparability_warnings"]),
+        "deltas": deltas,
     }

@@ -16,11 +16,14 @@ the result as model quality:
 from __future__ import annotations
 
 import copy
+import functools
 import json
 from typing import Any
 
 import httpx
 import pytest
+from scenario_replay import ScriptedAdapter as _BaseScriptedAdapter
+from scenario_replay import StubAdapter
 
 from tool_eval_bench.adapters.base import BackendAdapter, ChatCompletionResult, ProviderToolCall
 from tool_eval_bench.adapters.gemini import GeminiAdapter
@@ -51,33 +54,13 @@ BY_ID = {s.id: s for s in ALL_SCENARIOS_WITH_HARDMODE}
 # ---------------------------------------------------------------------------
 
 
-class ScriptedAdapter(BackendAdapter):
-    """Returns queued results or raises, recording each request's tool_choice."""
-
-    def __init__(self, results: list[ChatCompletionResult | Exception]) -> None:
-        self._results = list(results)
-        self.tool_choices: list[Any] = []
-        self.calls = 0
-
-    async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
-        self.tool_choices.append(kwargs.get("tool_choice"))
-        self.calls += 1
-        if not self._results:
-            return ChatCompletionResult(content="[exhausted]")
-        result = self._results.pop(0)
-        if isinstance(result, Exception):
-            raise result
-        return result
+ScriptedAdapter = functools.partial(
+    _BaseScriptedAdapter, fallback=ChatCompletionResult(content="[exhausted]")
+)
 
 
-class RaisingAdapter(BackendAdapter):
-    """Every request explodes, standing in for an endpoint that refuses one."""
-
-    def __init__(self, exc: Exception) -> None:
-        self._exc = exc
-
-    async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
-        raise self._exc
+def RaisingAdapter(exc: Exception) -> StubAdapter:
+    return StubAdapter(exc)
 
 
 def _tool_call(name: str = "probe_ping") -> ProviderToolCall:
@@ -589,19 +572,12 @@ async def test_unverified_probe_does_not_excuse_a_real_tc45_failure() -> None:
 async def test_probe_does_not_contradict_required_tool_choice() -> None:
     """The probe must not forbid the very call it requests on the wire."""
     adapter = ScriptedAdapter([ChatCompletionResult(content="", tool_calls=[_tool_call()])])
-    messages: list[Any] = []
-
-    async def _capture(**kwargs: Any) -> ChatCompletionResult:
-        messages.append(kwargs["messages"])
-        return await ScriptedAdapter.chat_completion(adapter, **kwargs)
-
-    adapter.chat_completion = _capture  # type: ignore[method-assign]
     probe = await probe_tool_choice_required(
         adapter, model="m", base_url="http://x", api_key=None, timeout_seconds=5
     )
 
     assert probe.enforced and probe.arguments_intact
-    assert messages[0][0]["content"] == "Call probe_ping with value 'ok'."
+    assert adapter.requests[0]["messages"][0]["content"] == "Call probe_ping with value 'ok'."
 
 
 @pytest.mark.asyncio

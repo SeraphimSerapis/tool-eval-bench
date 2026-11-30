@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 from rich.console import Console
 from rich.markup import escape
+from rich.panel import Panel
 
 from tool_eval_bench.application.mode_runs import ModeRun, finalize_mode_run
 from tool_eval_bench.cli.headless import report_run_failed, report_run_saved
@@ -95,6 +96,53 @@ def run_plugin_session(
                 await adapter.aclose()
 
     return execute_plugin(console, benchmark_name, run, result_holder)
+
+
+def print_plugin_banner(
+    console: Console,
+    *,
+    title: str,
+    border_style: str,
+    display_name: str,
+    subtitle: str,
+    parallel: int = 1,
+    extra_line: str | None = None,
+) -> None:
+    """Print the standard Rich plugin header panel."""
+    parallel_label = f" · parallel {parallel}" if parallel > 1 else ""
+    body = f"[bold]{display_name}[/]\n[dim]{subtitle}{parallel_label}[/]"
+    if extra_line:
+        body += f"\n[dim]{extra_line}[/]"
+    console.print()
+    console.print(Panel(body, title=f"[bold]{title}[/]", border_style=border_style))
+
+
+def print_plugin_outcome(
+    console: Console,
+    result: Any,
+    *,
+    error_line: str | None = None,
+    truncated: int = 0,
+    before_rating: tuple[str, ...] = (),
+    after_rating: tuple[str, ...] = (),
+    usage_label: str = "Tokens",
+) -> None:
+    """Print shared post-run error, truncation, rating, duration, and token lines."""
+    if error_line:
+        console.print(f"  [bold yellow]⚠ {error_line}[/]")
+    if truncated:
+        console.print(
+            f"  [bold yellow]⚠ {truncated} truncated[/] (token budget ran out before an "
+            "answer; counted as wrong)"
+        )
+    for line in before_rating:
+        console.print(line)
+    console.print(f"  [bold]Rating:[/] {result.rating}")
+    for line in after_rating:
+        console.print(line)
+    console.print(
+        f"  [dim]Duration: {result.duration_seconds:.1f}s · {usage_label}: {result.total_tokens:,}[/]"
+    )
 
 
 def finalize_plugin_run(

@@ -1,8 +1,4 @@
-"""IFEval benchmark plugin — orchestrator and report rendering.
-
-Implements ``BenchmarkPlugin`` for the Instruction Following Evaluation
-benchmark (541 prompts, 25 constraint types).
-"""
+"""IFEval benchmark plugin: orchestrator and report rendering."""
 
 from __future__ import annotations
 
@@ -21,28 +17,44 @@ from tool_eval_bench.domain.plugin import (
     final_answer_text,
     raise_for_transport_error,
 )
-from tool_eval_bench.domain.redaction import redact_urls
+from tool_eval_bench.plugins._runner import (
+    accuracy_result_details,
+    escape_md_cell,
+    rating_for_score_thresholds,
+    render_prompt_response_sample,
+    run_concurrent_items,
+    wrap_collapsible_section,
+)
 from tool_eval_bench.plugins.hf_utils import items_sha256
 from tool_eval_bench.plugins.ifeval.dataset import IFEvalItem, dataset_revision, load_dataset
 from tool_eval_bench.plugins.ifeval.evaluator import evaluate_prompt
 
 logger = logging.getLogger(__name__)
 
+_IFEVAL_THRESHOLDS = (85.0, 70.0, 55.0, 40.0)
+
 
 def _rating_for_accuracy(accuracy: float) -> str:
-    if accuracy >= 85:
-        return "★★★★★ Excellent"
-    if accuracy >= 70:
-        return "★★★★ Good"
-    if accuracy >= 55:
-        return "★★★ Adequate"
-    if accuracy >= 40:
-        return "★★ Weak"
-    return "★ Poor"
+    return rating_for_score_thresholds(accuracy, _IFEVAL_THRESHOLDS)
+
+
+def _ifeval_error_row(item: IFEvalItem, *, reason: str = "error") -> dict[str, Any]:
+    return {
+        "key": item.key,
+        "prompt": item.prompt[:200],
+        "prompt_pass": False,
+        "is_error": True,
+        "instructions_passed": 0,
+        "instructions_total": len(item.instruction_id_list),
+        "instruction_details": [
+            {"id": iid, "passed": False, "error": reason} for iid in item.instruction_id_list
+        ],
+        "model_response": "",
+    }
 
 
 class IFEvalPlugin(BenchmarkPlugin):
-    """IFEval benchmark — 541 prompts with 25 constraint types."""
+    """IFEval benchmark: 541 prompts with 25 constraint types."""
 
     @property
     def name(self) -> str:
@@ -76,16 +88,13 @@ class IFEvalPlugin(BenchmarkPlugin):
         if limit < 0:
             raise ValueError("limit must be >= 0")
 
-        # Load dataset
         if preloaded is not None:
             all_items = list(preloaded)
         else:
             on_download = kwargs.get("on_download_progress")
-            # Downloads synchronously; keep it off the event loop.
             all_items = await asyncio.to_thread(load_dataset, on_progress=on_download)
 
         logger.info("Loaded %d IFEval prompts", len(all_items))
-
         if limit > 0:
             all_items = all_items[:limit]
 
@@ -93,17 +102,7 @@ class IFEvalPlugin(BenchmarkPlugin):
         if total == 0:
             raise ValueError("IFEval selected no prompts to evaluate")
 
-        # Evaluate
-        sem = asyncio.Semaphore(concurrency)
-        results: list[dict[str, Any]] = [{}] * total
-        prompts_passed = 0
-        error_count = 0
-        truncated_count = 0
-        instructions_passed = 0
-        instructions_total = 0
         total_tokens = 0
-        progress_counter = 0
-        progress_lock = asyncio.Lock()
         t_start = time.monotonic()
 
         extra: dict[str, Any] = {}
@@ -112,54 +111,30 @@ class IFEvalPlugin(BenchmarkPlugin):
         if extra_params:
             extra.update(extra_params)
 
-        async def eval_one(idx: int, item: IFEvalItem) -> None:
-            nonlocal prompts_passed, instructions_passed, instructions_total
-            nonlocal total_tokens, error_count, progress_counter, truncated_count
-
-            messages: list[ChatMessage] = [
-                {"role": "user", "content": item.prompt},
-            ]
-
+        async def eval_one(idx: int, item: IFEvalItem) -> dict[str, Any]:
+            nonlocal total_tokens
+            messages: list[ChatMessage] = [{"role": "user", "content": item.prompt}]
             try:
-                async with sem:
-                    response = await adapter.chat_completion(
-                        model=model,
-                        messages=messages,
-                        tools=None,
-                        temperature=temperature,
-                        max_tokens=4096,
-                        timeout_seconds=timeout_seconds,
-                        api_key=api_key,
-                        base_url=base_url,
-                        extra_params=extra or None,
-                    )
-
+                response = await adapter.chat_completion(
+                    model=model,
+                    messages=messages,
+                    tools=None,
+                    temperature=temperature,
+                    max_tokens=4096,
+                    timeout_seconds=timeout_seconds,
+                    api_key=api_key,
+                    base_url=base_url,
+                    extra_params=extra or None,
+                )
                 raise_for_transport_error(response)
                 content = final_answer_text(response)
                 total_tokens += (response.prompt_tokens or 0) + (response.completion_tokens or 0)
-                is_error = False
             except Exception as exc:
                 logger.debug("Error on prompt %d: %s", item.key, exc)
-                is_error = True
-                error_count += 1
+                return _ifeval_error_row(item)
 
-            if is_error:
-                result_dict: dict[str, Any] = {
-                    "key": item.key,
-                    "prompt": item.prompt[:200],
-                    "prompt_pass": False,
-                    "is_error": True,
-                    "instructions_passed": 0,
-                    "instructions_total": len(item.instruction_id_list),
-                    "instruction_details": [],
-                    "model_response": "",
-                }
-                instructions_total += len(item.instruction_id_list)
-            elif content is None:
-                # The budget ran out mid-reasoning: no response to check, so
-                # every instruction counts as failed.
-                truncated_count += 1
-                result_dict = {
+            if content is None:
+                return {
                     "key": item.key,
                     "prompt": item.prompt[:200],
                     "prompt_pass": False,
@@ -172,81 +147,51 @@ class IFEvalPlugin(BenchmarkPlugin):
                     ],
                     "model_response": (response.reasoning or response.content or "")[:1000],
                 }
-                instructions_total += len(item.instruction_id_list)
-            else:
-                result = evaluate_prompt(
-                    content,
-                    item.instruction_id_list,
-                    item.kwargs,
-                    prompt=item.prompt,
-                )
 
-                if result.prompt_pass:
-                    prompts_passed += 1
-                instructions_passed += result.instructions_passed
-                instructions_total += result.instructions_total
-
-                result_dict = {
-                    "key": item.key,
-                    "prompt": item.prompt[:200],
-                    "prompt_pass": result.prompt_pass,
-                    "instructions_passed": result.instructions_passed,
-                    "instructions_total": result.instructions_total,
-                    "instruction_details": [
-                        {
-                            "id": ir.instruction_id,
-                            "passed": ir.passed,
-                            "error": ir.error,
-                        }
-                        for ir in result.instruction_results
-                    ],
-                    "model_response": content[:1000],
-                }
-
-            results[idx] = result_dict
-            if on_progress:
-                async with progress_lock:
-                    progress_counter += 1
-                    try:
-                        await on_progress(progress_counter, total, result_dict)
-                    except Exception as exc:
-                        logger.warning(
-                            "%s progress callback failed: %s",
-                            self.name,
-                            redact_urls(str(exc)),
-                        )
-
-        tasks = [eval_one(i, item) for i, item in enumerate(all_items)]
-        gather_results = await asyncio.gather(*tasks, return_exceptions=True)
-        for outcome in gather_results:
-            if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
-                raise outcome
-        for i, exc in enumerate(gather_results):
-            if isinstance(exc, BaseException):
-                logger.error("IFEval prompt %d crashed: %s", i, exc)
-                if not results[i]:
-                    item = all_items[i]
-                    results[i] = {
-                        "key": item.key,
-                        "prompt": item.prompt[:200],
-                        "prompt_pass": False,
-                        "is_error": True,
-                        "instructions_passed": 0,
-                        "instructions_total": len(item.instruction_id_list),
-                        "instruction_details": [],
-                        "model_response": "",
+            eval_result = evaluate_prompt(
+                content,
+                item.instruction_id_list,
+                item.kwargs,
+                prompt=item.prompt,
+            )
+            return {
+                "key": item.key,
+                "prompt": item.prompt[:200],
+                "prompt_pass": eval_result.prompt_pass,
+                "instructions_passed": eval_result.instructions_passed,
+                "instructions_total": eval_result.instructions_total,
+                "instruction_details": [
+                    {
+                        "id": ir.instruction_id,
+                        "passed": ir.passed,
+                        "error": ir.error,
                     }
-                    error_count += 1
-                    instructions_total += len(item.instruction_id_list)
+                    for ir in eval_result.instruction_results
+                ],
+                "model_response": content[:1000],
+            }
+
+        results = await run_concurrent_items(
+            all_items,
+            concurrency=concurrency,
+            plugin_name=self.name,
+            evaluate_item=eval_one,
+            on_crash=lambda item, _exc: _ifeval_error_row(item),
+            on_progress=on_progress,
+        )
 
         duration = time.monotonic() - t_start
-        answered = total - error_count
+        prompts_passed = sum(1 for r in results if r.get("prompt_pass"))
+        error_count = sum(1 for r in results if r.get("is_error"))
+        truncated_count = sum(1 for r in results if r.get("truncated"))
+        instructions_passed = sum(r.get("instructions_passed", 0) for r in results)
+        instructions_total = sum(r.get("instructions_total", 0) for r in results)
+
         prompt_accuracy = prompts_passed / total * 100
         instruction_accuracy = (
             instructions_passed / instructions_total * 100 if instructions_total > 0 else 0
         )
 
-        # Per-constraint-type breakdown
         constraint_stats: dict[str, dict[str, int]] = defaultdict(lambda: {"passed": 0, "total": 0})
         for r in results:
             for detail in r.get("instruction_details", []):
@@ -264,31 +209,32 @@ class IFEvalPlugin(BenchmarkPlugin):
                 f"({instructions_passed}/{instructions_total})"
             ),
             rating=_rating_for_accuracy(prompt_accuracy),
-            details={
-                "prompts_passed": prompts_passed,
-                "total": total,
-                "answered": answered,
-                "errors": error_count,
-                "completion_rate": round(answered / total * 100, 2),
-                "status": "incomplete" if error_count else "completed",
-                "incomplete": error_count > 0,
-                "truncated": truncated_count,
-                "prompt_accuracy": round(prompt_accuracy, 2),
-                "instruction_accuracy": round(instruction_accuracy, 2),
-                "instructions_passed": instructions_passed,
-                "instructions_total": instructions_total,
-                "dataset_size": 541,
-                "dataset_revision": dataset_revision(),
-                "items_sha256": items_sha256(all_items),
-                "constraint_types": {
-                    cid: {
-                        "passed": s["passed"],
-                        "total": s["total"],
-                        "accuracy": round(s["passed"] / s["total"] * 100, 1) if s["total"] else 0,
-                    }
-                    for cid, s in sorted(constraint_stats.items())
+            details=accuracy_result_details(
+                correct=prompts_passed,
+                total=total,
+                errors=error_count,
+                truncated=truncated_count,
+                correct_key="prompts_passed",
+                accuracy_key="prompt_accuracy",
+                extra={
+                    "instruction_accuracy": round(instruction_accuracy, 2),
+                    "instructions_passed": instructions_passed,
+                    "instructions_total": instructions_total,
+                    "dataset_size": 541,
+                    "dataset_revision": dataset_revision(),
+                    "items_sha256": items_sha256(all_items),
+                    "constraint_types": {
+                        cid: {
+                            "passed": s["passed"],
+                            "total": s["total"],
+                            "accuracy": round(s["passed"] / s["total"] * 100, 1)
+                            if s["total"]
+                            else 0,
+                        }
+                        for cid, s in sorted(constraint_stats.items())
+                    },
                 },
-            },
+            ),
             item_results=results,
             metadata={"dataset": "google/IFEval"},
             duration_seconds=round(duration, 2),
@@ -311,7 +257,6 @@ class IFEvalPlugin(BenchmarkPlugin):
             "",
         ]
 
-        # Per-constraint-type breakdown
         ct = d.get("constraint_types", {})
         if ct:
             lines.extend(
@@ -322,125 +267,90 @@ class IFEvalPlugin(BenchmarkPlugin):
                     "|---|---|---|---|",
                 ]
             )
-            # Sort by accuracy ascending (worst first)
-            sorted_ct = sorted(
-                ct.items(),
-                key=lambda x: x[1].get("accuracy", 0),
-            )
-            for cid, stats in sorted_ct:
+            for cid, stats in sorted(ct.items(), key=lambda x: x[1].get("accuracy", 0)):
                 lines.append(
                     f"| `{cid}` | {stats['passed']} | {stats['total']} | {stats['accuracy']:.1f}% |"
                 )
             lines.append("")
 
-        # Error analysis
         failures = [r for r in result.item_results if not r.get("prompt_pass")]
+        if not failures:
+            return lines
+
         errors = [r for r in failures if r.get("is_error")]
         non_errors = [r for r in failures if not r.get("is_error") and not r.get("truncated")]
         truncated = [r for r in failures if r.get("truncated")]
 
-        if failures:
-            lines.extend(
-                [
-                    "### Error Analysis",
-                    "",
-                    f"- **Total failed prompts**: {len(failures)} / {d['total']}",
-                ]
+        lines.extend(
+            [
+                "### Error Analysis",
+                "",
+                f"- **Total failed prompts**: {len(failures)} / {d['total']}",
+            ]
+        )
+        if non_errors:
+            lines.append(
+                f"- **Constraint violations**: {len(non_errors)} — model "
+                "responded but did not satisfy all instruction constraints"
             )
-            if non_errors:
-                lines.append(
-                    f"- **Constraint violations**: {len(non_errors)} — model "
-                    "responded but did not satisfy all instruction constraints"
-                )
-            if truncated:
-                lines.append(
-                    f"- **Truncated**: {len(truncated)}. The token budget ran out while "
-                    "the model was still reasoning, before any response."
-                )
-            if errors:
-                lines.append(f"- **Server errors**: {len(errors)} — timeouts or API failures")
-            lines.append("")
-
-        # Full failures table (collapsible if > 30)
-        if failures:
-            use_details = len(failures) > 30
-            lines.append(f"### Failed Prompts ({len(failures)} total)")
-            lines.append("")
-            if use_details:
-                lines.append("<details>")
-                lines.append(f"<summary>Show all {len(failures)} failures</summary>")
-                lines.append("")
-
-            lines.extend(
-                [
-                    "| Key | Prompt (excerpt) | Instructions | Passed | Failed Constraints |",
-                    "|---|---|---:|---:|---|",
-                ]
+        if truncated:
+            lines.append(
+                f"- **Truncated**: {len(truncated)}. The token budget ran out while "
+                "the model was still reasoning, before any response."
             )
-            for f in failures:
-                prompt = (f.get("prompt", "") or "").replace("|", "\\|").replace("\n", " ").strip()
-                if len(prompt) > 120:
-                    prompt = prompt[:117] + "…"
-                total_instr = f.get("instructions_total", 0)
-                passed_instr = f.get("instructions_passed", 0)
-                failed_ids = [
-                    d_item["id"]
-                    for d_item in f.get("instruction_details", [])
-                    if not d_item["passed"]
-                ]
-                failed_str = ", ".join(f"`{fid}`" for fid in failed_ids) if failed_ids else "—"
-                lines.append(
-                    f"| {f['key']} | {prompt} | {total_instr} | {passed_instr} | {failed_str} |"
-                )
+        if errors:
+            lines.append(f"- **Server errors**: {len(errors)} — timeouts or API failures")
+        lines.append("")
 
-            if use_details:
-                lines.append("")
-                lines.append("</details>")
-            lines.append("")
+        table_rows = [
+            "| Key | Prompt (excerpt) | Instructions | Passed | Failed Constraints |",
+            "|---|---|---:|---:|---|",
+        ]
+        for f in failures:
+            prompt = escape_md_cell(f.get("prompt"), 120)
+            total_instr = f.get("instructions_total", 0)
+            passed_instr = f.get("instructions_passed", 0)
+            failed_ids = [
+                d_item["id"] for d_item in f.get("instruction_details", []) if not d_item["passed"]
+            ]
+            failed_str = ", ".join(f"`{fid}`" for fid in failed_ids) if failed_ids else "—"
+            table_rows.append(
+                f"| {f['key']} | {prompt} | {total_instr} | {passed_instr} | {failed_str} |"
+            )
+        lines.extend(
+            wrap_collapsible_section(
+                f"### Failed Prompts ({len(failures)} total)", table_rows, len(failures)
+            )
+        )
 
-        # Detailed failure samples (up to 5)
-        non_error_failures = [f for f in failures if not f.get("is_error")]
-        samples = non_error_failures[:5]
+        samples = [f for f in failures if not f.get("is_error")][:5]
         if samples:
-            lines.extend(
-                [
-                    "### Detailed Failure Samples",
-                    "",
-                ]
-            )
+            lines.extend(["### Detailed Failure Samples", ""])
             for f in samples:
-                failed_ids = [
+                failed_items = [
                     d_item for d_item in f.get("instruction_details", []) if not d_item["passed"]
                 ]
-                lines.append(f"#### Prompt #{f['key']}")
-                lines.append("")
-                lines.append(
-                    f"**Passed:** {f.get('instructions_passed', 0)}/"
-                    f"{f.get('instructions_total', 0)} instructions"
+                lines.extend(
+                    [
+                        f"#### Prompt #{f['key']}",
+                        "",
+                        f"**Passed:** {f.get('instructions_passed', 0)}/"
+                        f"{f.get('instructions_total', 0)} instructions",
+                        "",
+                    ]
                 )
-                lines.append("")
-                if failed_ids:
-                    lines.append("**Failed constraints:**")
-                    lines.append("")
-                    for d_item in failed_ids:
+                if failed_items:
+                    lines.extend(["**Failed constraints:**", ""])
+                    for d_item in failed_items:
                         err = d_item.get("error", "")
                         err_str = f" — {err}" if err else ""
                         lines.append(f"- `{d_item['id']}`{err_str}")
                     lines.append("")
-                prompt = (f.get("prompt", "") or "").strip()
-                lines.append("**Prompt:**")
-                lines.append("")
-                lines.append(f"> {prompt}")
-                lines.append("")
-                resp = (f.get("model_response", "") or "").strip()
-                if resp:
-                    lines.append("**Model response:**")
-                    lines.append("")
-                    lines.append("```")
-                    lines.append(resp[:500])
-                    lines.append("```")
-                else:
-                    lines.append("**Model response:** *(empty)*")
-                lines.append("")
+                render_prompt_response_sample(
+                    lines,
+                    label="Prompt",
+                    text=f.get("prompt"),
+                    response=f.get("model_response"),
+                )
 
         return lines

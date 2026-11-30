@@ -1,9 +1,4 @@
-"""Speculative-decoding / MTP benchmark runner for the CLI.
-
-Extracted from the monolithic ``cli/bench.py``. Provides ``run_spec_bench``,
-which wraps ``runner.speculative.run_spec_bench`` with a Rich progress UI,
-a summary table, and a Markdown report.
-"""
+"""Speculative-decoding / MTP benchmark runner for the CLI."""
 
 from __future__ import annotations
 
@@ -27,12 +22,7 @@ from tool_eval_bench.storage.reports.spec_decode import spec_decode_report
 
 
 def load_spec_prompt_file(path: str | None) -> dict[str, str]:
-    """Read a user workload for spec-bench: label to prompt text.
-
-    Plain lines become ``custom#N``. A line that parses as a JSON object uses
-    its ``prompt`` and optional ``label`` keys, which is the only way to carry
-    a multi-line prompt. Blank lines and ``#`` comments are skipped.
-    """
+    """Read a user workload for spec-bench: label to prompt text."""
     if not path:
         return {}
     prompts: dict[str, str] = {}
@@ -40,8 +30,7 @@ def load_spec_prompt_file(path: str | None) -> dict[str, str]:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        label = f"custom#{len(prompts) + 1}"
-        text = line
+        label, text = f"custom#{len(prompts) + 1}", line
         if line.startswith("{"):
             try:
                 record = json.loads(line)
@@ -74,12 +63,7 @@ def _spec_bench_config(
     baseline_tg_tps: float | None,
     custom_prompts: dict[str, str] | None,
 ) -> dict[str, Any]:
-    """The stored spec-bench config; every key joins the comparison fingerprint.
-
-    The workload (prompt lengths, depths, prompt selection, baseline) is part of
-    it, so runs that measured different things never share a cohort. Custom
-    prompt text is hashed rather than stored.
-    """
+    """Build stored spec-bench config; custom prompts are hashed rather than stored verbatim."""
     config: dict[str, Any] = {
         "model": model,
         "base_url": base_url,
@@ -89,18 +73,164 @@ def _spec_bench_config(
         "temperature": temperature,
         "pp": pp,
         "tg": tg,
-        # Sorted: the order cells run in does not change what was measured.
         "depths": sorted(depths),
         "prompt_types": sorted(prompt_types),
         "baseline_tg_tps": baseline_tg_tps,
     }
-    selected = {
-        label: text for label, text in (custom_prompts or {}).items() if label in prompt_types
-    }
-    if selected:
+    if selected := {k: v for k, v in (custom_prompts or {}).items() if k in prompt_types}:
         payload = json.dumps(selected, sort_keys=True, ensure_ascii=False).encode("utf-8")
         config["custom_prompts_sha256"] = hashlib.sha256(payload).hexdigest()
     return config
+
+
+def _rate_color(pct: float) -> str:
+    return "green" if pct >= 60 else ("yellow" if pct >= 40 else "red")
+
+
+def _depth_label(d: int) -> str:
+    if d == 0:
+        return "0"
+    return f"{d // 1024}K" if d >= 1024 and d % 1024 == 0 else f"{d:,}"
+
+
+def _render_spec_results(
+    console: Console,
+    ok_samples: list[Any],
+    *,
+    per_position_acceptance: Any,
+) -> None:
+    from rich.table import Table
+
+    has_speedup = any(s.speedup_ratio is not None for s in ok_samples)
+    has_draft = any(s.draft_tps is not None for s in ok_samples)
+    console.print()
+    table = Table(
+        title="[bold]Speculative Decoding Results[/]",
+        show_header=True,
+        header_style="bold",
+        border_style="bright_magenta",
+    )
+    cols: list[tuple[str, dict[str, Any]]] = [
+        ("Prompt", {"no_wrap": True, "min_width": 10}),
+        ("Depth", {"justify": "right", "no_wrap": True}),
+        ("Eff t/s", {"justify": "right", "min_width": 7, "no_wrap": True}),
+        ("α %", {"justify": "right", "min_width": 6, "no_wrap": True}),
+        ("Waste", {"justify": "right", "min_width": 5, "no_wrap": True}),
+        ("τ len", {"justify": "right", "min_width": 5, "no_wrap": True}),
+    ]
+    if has_draft:
+        cols.extend(
+            [
+                ("Win", {"justify": "right", "no_wrap": True}),
+                ("Draft t/s", {"justify": "right", "min_width": 9, "no_wrap": True}),
+                ("Steps/s", {"justify": "right", "min_width": 7, "no_wrap": True}),
+            ]
+        )
+    if has_speedup:
+        cols.append(("Speed", {"justify": "right", "no_wrap": True}))
+    cols.extend(
+        [
+            ("TTFT ms", {"justify": "right", "min_width": 7, "no_wrap": True}),
+            ("Total ms", {"justify": "right", "min_width": 8, "no_wrap": True}),
+        ]
+    )
+    for col, kw in cols:
+        table.add_column(col, **kw)
+
+    for s in ok_samples:
+        row = [
+            escape(s.prompt_type),
+            _depth_label(s.depth),
+            f"{s.effective_tg_tps:,.1f}",
+            f"{s.acceptance_rate * 100:.1f}%" if s.acceptance_rate is not None else "—",
+            f"{s.waste_ratio * 100:.0f}%" if s.waste_ratio is not None else "—",
+            f"{s.acceptance_length:.1f}" if s.acceptance_length is not None else "—",
+        ]
+        if has_draft:
+            row.extend(
+                [
+                    f"{s.draft_window:.0f}" if s.draft_window is not None else "—",
+                    f"{s.draft_tps:,.1f}" if s.draft_tps is not None else "—",
+                    f"{s.verify_steps_per_s:,.1f}" if s.verify_steps_per_s is not None else "—",
+                ]
+            )
+        if has_speedup:
+            row.append(f"{s.speedup_ratio:.2f}x" if s.speedup_ratio is not None else "—")
+        row.extend([f"{s.ttft_ms:,.0f}", f"{s.total_ms:,.0f}"])
+        table.add_row(*row)
+    console.print(table)
+
+    if not any(s.acceptance_rate is not None for s in ok_samples):
+        console.print(
+            "\n  [dim]ℹ Acceptance rate: not available (optional).[/]\n"
+            "  [dim]  Effective t/s (shown above) is the primary metric and already captures MTP/spec-decode speedup.[/]\n"
+            "  [dim]  For acceptance rate breakdown, ensure your server exposes /metrics with spec_decode counters[/]\n"
+            "  [dim]  (vLLM: enabled by default at http://<host>:<port>/metrics; llama.cpp: start with --metrics flag).[/]"
+        )
+        return
+
+    sources = {s.acceptance_source for s in ok_samples if s.acceptance_source}
+    if sources in ({"response"}, {"timings"}):
+        kind = "response metrics" if sources == {"response"} else "response timings"
+        console.print(
+            f"\n  [dim]Acceptance source:[/] per-request {kind} [green](exact, unaffected by concurrent traffic)[/]"
+        )
+    elif "prometheus" in sources:
+        console.print(
+            "\n  [dim]Acceptance source:[/] Prometheus counter deltas [yellow](server-wide; concurrent traffic skews per-request values)[/]\n"
+            "  [dim]  vLLM can report exact per-request values: start the server with --per-request-spec-decode-metrics summary|detailed[/]"
+        )
+
+    step_arrays = [
+        (s.per_step_accepted, s.per_step_drafted)
+        for s in ok_samples
+        if s.per_step_accepted is not None and s.per_step_drafted is not None
+    ]
+    if step_arrays and (per_pos := per_position_acceptance(step_arrays)):
+        cells = [
+            f"[dim]{pos}:[/][{_rate_color(r * 100)}]{r * 100:.0f}%[/{_rate_color(r * 100)}]"
+            for pos, r in enumerate(per_pos)
+        ]
+        console.print(f"  [dim]Per-position acceptance:[/] {'  '.join(cells)}")
+
+    best = max(ok_samples, key=lambda s: s.acceptance_rate or 0)
+    worst = min(
+        ok_samples,
+        key=lambda s: s.acceptance_rate if s.acceptance_rate is not None else float("inf"),
+    )
+    if best.acceptance_rate is not None and worst.acceptance_rate is not None:
+        console.print(
+            f"\n  [dim]Highest acceptance:[/] [bold]{escape(best.prompt_type)}[/] ({best.acceptance_rate * 100:.1f}%)  "
+            f"[dim]Lowest:[/] [bold]{escape(worst.prompt_type)}[/] ({worst.acceptance_rate * 100:.1f}%)"
+        )
+
+    if with_win := [
+        s for s in ok_samples if s.draft_window is not None and s.acceptance_length is not None
+    ]:
+        avg_win = sum(s.draft_window for s in with_win) / len(with_win)
+        avg_tau = sum(s.acceptance_length for s in with_win) / len(with_win)
+        util = (window_utilization(avg_tau, avg_win) or 0.0) * 100
+        avg_waste = (
+            sum(s.waste_ratio for s in with_win if s.waste_ratio is not None) / len(with_win) * 100
+        )
+        u_style = "green" if util >= 50 else ("yellow" if util >= 25 else "red")
+        console.print(
+            f"  [dim]Draft window:[/] [{u_style}]{avg_tau - 1:.1f}/{avg_win:.0f} drafted positions accepted "
+            f"({util:.0f}% utilization)[/{u_style}]  [dim]Avg waste: {avg_waste:.0f}%[/]"
+        )
+        if util < 50 and (optimal := suggested_draft_window(avg_tau, avg_win)) is not None:
+            console.print(
+                f"  [yellow]💡 Consider reducing num_speculative_tokens to ~{optimal} (currently ~{avg_win:.0f})[/]"
+            )
+
+    if not has_speedup and (with_steps := [s for s in ok_samples if s.verify_steps_per_s]):
+        ceilings = [
+            s.effective_tg_tps / s.verify_steps_per_s for s in with_steps if s.verify_steps_per_s
+        ]
+        console.print(
+            f"  [dim]Speedup ceiling:[/] [bold]{min(ceilings):.1f}–{max(ceilings):.1f}x[/] "
+            "[dim](eff t/s ÷ verify steps/s; the real figure needs --baseline-tgs from a run without speculation)[/]"
+        )
 
 
 def run_spec_bench(
@@ -124,17 +254,8 @@ def run_spec_bench(
     label: str | None = None,
     run_context: RunContext | None = None,
 ) -> list:
-    """Run speculative decoding benchmark and display results.
-
-    Returns one SpecDecodeSample per cell, failed cells included. The run is
-    always stored; when any cell failed it is stored as failed and a
-    ``run_failed`` message is reported, but this does not exit, because a
-    tool-call run or plugin may still follow. The caller exits non-zero when
-    spec-bench is the last mode. An interrupt or error mid-run stores the
-    cells that finished as a failed run, then exits 1.
-    """
+    """Run speculative decoding benchmark and display results."""
     from rich.panel import Panel
-    from rich.table import Table
 
     from tool_eval_bench.adapters.measurement import HTTPMeasurementClient
     from tool_eval_bench.domain.spec_decode import per_position_acceptance
@@ -142,10 +263,9 @@ def run_spec_bench(
 
     prompt_types = prompt_types or ["filler", "code", "structured"]
     method_label = canonical_spec_method_hint(spec_method) or spec_method
-
-    console.print()
     baseline_str = f"  baseline={baseline_tg_tps:.1f} t/s" if baseline_tg_tps else ""
     runs_str = f"  runs={runs}" if runs > 1 else ""
+    console.print()
     console.print(
         Panel(
             f"[bold]{escape(display_name)}[/]\n"
@@ -161,50 +281,42 @@ def run_spec_bench(
 
     async def on_sample(sample: SpecDecodeSample, idx: int, total: int) -> None:
         completed.append(sample)
-        label = f"{escape(f'{sample.prompt_type:>10}')} @ d{sample.depth}"
+        lbl = f"{escape(f'{sample.prompt_type:>10}')} @ d{sample.depth}"
         if sample.runs > 1:
-            label += f" ×{sample.runs}"
+            lbl += f" ×{sample.runs}"
         if sample.failed_runs and not sample.error:
-            label += f" [yellow]({sample.failed_runs} failed)[/]"
+            lbl += f" [yellow]({sample.failed_runs} failed)[/]"
         if sample.error:
-            console.print(f"  [red]✗[/] {label} — {escape(redact_urls(sample.error))}")
-        else:
-            parts = [
-                f"  [green]✓[/] {label}",
-                f"  [bold]{sample.effective_tg_tps:,.1f}[/] eff t/s",
-                f"  [dim]{sample.tg_tps:,.1f} stream t/s[/]",
-            ]
-
-            if sample.acceptance_rate is not None:
-                ar_pct = sample.acceptance_rate * 100
-                ar_style = "green" if ar_pct >= 60 else "yellow" if ar_pct >= 40 else "red"
-                parts.append(f"  [{ar_style}]α={ar_pct:.1f}%[/{ar_style}]")
-                if sample.acceptance_rate_range is not None:
-                    lo, hi = sample.acceptance_rate_range
-                    parts.append(f"[dim] ({lo * 100:.0f}–{hi * 100:.0f})[/]")
-
-            if sample.waste_ratio is not None:
-                wr_pct = sample.waste_ratio * 100
-                wr_style = "green" if wr_pct <= 20 else "yellow" if wr_pct <= 50 else "red"
-                parts.append(f"  [{wr_style}]waste={wr_pct:.0f}%[/{wr_style}]")
-
-            if sample.acceptance_length is not None:
-                parts.append(f"  [dim]τ={sample.acceptance_length:.1f}[/]")
-
-            if sample.draft_window is not None:
-                parts.append(f"  [dim]win={sample.draft_window:.0f}[/]")
-
-            if sample.speedup_ratio is not None:
-                sp_style = (
-                    "green"
-                    if sample.speedup_ratio >= 1.2
-                    else "yellow"
-                    if sample.speedup_ratio >= 1.0
-                    else "red"
-                )
-                parts.append(f"  [{sp_style}]{sample.speedup_ratio:.2f}x[/{sp_style}]")
-
-            console.print("".join(parts))
+            console.print(f"  [red]✗[/] {lbl} — {escape(redact_urls(sample.error))}")
+            return
+        parts = [
+            f"  [green]✓[/] {lbl}",
+            f"  [bold]{sample.effective_tg_tps:,.1f}[/] eff t/s",
+            f"  [dim]{sample.tg_tps:,.1f} stream t/s[/]",
+        ]
+        if sample.acceptance_rate is not None:
+            ar_pct = sample.acceptance_rate * 100
+            st = _rate_color(ar_pct)
+            parts.append(f"  [{st}]α={ar_pct:.1f}%[/{st}]")
+            if sample.acceptance_rate_range is not None:
+                lo, hi = sample.acceptance_rate_range
+                parts.append(f"[dim] ({lo * 100:.0f}–{hi * 100:.0f})[/]")
+        if sample.waste_ratio is not None:
+            wr = sample.waste_ratio * 100
+            wst = "green" if wr <= 20 else ("yellow" if wr <= 50 else "red")
+            parts.append(f"  [{wst}]waste={wr:.0f}%[/{wst}]")
+        if sample.acceptance_length is not None:
+            parts.append(f"  [dim]τ={sample.acceptance_length:.1f}[/]")
+        if sample.draft_window is not None:
+            parts.append(f"  [dim]win={sample.draft_window:.0f}[/]")
+        if sample.speedup_ratio is not None:
+            sst = (
+                "green"
+                if sample.speedup_ratio >= 1.2
+                else ("yellow" if sample.speedup_ratio >= 1.0 else "red")
+            )
+            parts.append(f"  [{sst}]{sample.speedup_ratio:.2f}x[/{sst}]")
+        console.print("".join(parts))
 
     async def _run() -> None:
         await run_spec_bench(
@@ -226,15 +338,11 @@ def run_spec_bench(
         )
 
     def _persist(*, stopped_early: bool) -> int:
-        """Store the run and write its report; return the failed-cell count.
-
-        Like --perf-only, every run is stored, and a cell that failed on every
-        run marks the whole run failed, as does a run that stopped early.
-        """
         ok = [s for s in completed if not s.error]
         total_cells = len(depths) * len(prompt_types)
-        remaining = max(0, total_cells - len(completed)) if stopped_early else 0
-        failed_count = (len(completed) - len(ok)) + remaining
+        failed_count = (len(completed) - len(ok)) + (
+            max(0, total_cells - len(completed)) if stopped_early else 0
+        )
         run = ModeRun(
             run_type="spec-bench",
             config=_spec_bench_config(
@@ -252,9 +360,7 @@ def run_spec_bench(
             ),
             scores={
                 "samples": len(ok),
-                # A count only: error text can quote the server URL.
                 "failed": failed_count,
-                # Runs that failed inside cells that still have results.
                 "failed_runs": sum(s.failed_runs for s in ok),
                 "results": [s.to_result() for s in ok],
             },
@@ -280,7 +386,6 @@ def run_spec_bench(
     try:
         asyncio.run(_run())
     except KeyboardInterrupt:
-        # Keep the cells that finished; an interrupted run is a failed run.
         if completed:
             _persist(stopped_early=True)
         report_run_failed(console, "\n[bold red]Interrupted.[/]")
@@ -291,188 +396,13 @@ def run_spec_bench(
         report_run_failed(console, f"\n[bold red]Error: {escape(redact_urls(str(exc)))}[/]")
         sys.exit(1)
 
-    # Summary table
-    ok_samples = [s for s in completed if not s.error]
-    has_speedup = any(s.speedup_ratio is not None for s in ok_samples)
-    if ok_samples:
-        console.print()
-        table = Table(
-            title="[bold]Speculative Decoding Results[/]",
-            show_header=True,
-            header_style="bold",
-            border_style="bright_magenta",
-        )
-        has_draft = any(s.draft_tps is not None for s in ok_samples)
-
-        table.add_column("Prompt", no_wrap=True, min_width=10)
-        table.add_column("Depth", justify="right", no_wrap=True)
-        table.add_column("Eff t/s", justify="right", min_width=7, no_wrap=True)
-        table.add_column("α %", justify="right", min_width=6, no_wrap=True)
-        table.add_column("Waste", justify="right", min_width=5, no_wrap=True)
-        table.add_column("τ len", justify="right", min_width=5, no_wrap=True)
-        if has_draft:
-            table.add_column("Win", justify="right", no_wrap=True)
-            table.add_column("Draft t/s", justify="right", min_width=9, no_wrap=True)
-            table.add_column("Steps/s", justify="right", min_width=7, no_wrap=True)
-        if has_speedup:
-            table.add_column("Speed", justify="right", no_wrap=True)
-        table.add_column("TTFT ms", justify="right", min_width=7, no_wrap=True)
-        table.add_column("Total ms", justify="right", min_width=8, no_wrap=True)
-
-        def _depth_label(d: int) -> str:
-            if d == 0:
-                return "0"
-            if d >= 1024 and d % 1024 == 0:
-                return f"{d // 1024}K"
-            return f"{d:,}"
-
-        for s in ok_samples:
-            ar_str = f"{s.acceptance_rate * 100:.1f}%" if s.acceptance_rate is not None else "—"
-            wr_str = f"{s.waste_ratio * 100:.0f}%" if s.waste_ratio is not None else "—"
-            al_str = f"{s.acceptance_length:.1f}" if s.acceptance_length is not None else "—"
-            row: list[str] = [
-                escape(s.prompt_type),
-                _depth_label(s.depth),
-                f"{s.effective_tg_tps:,.1f}",
-                ar_str,
-                wr_str,
-                al_str,
-            ]
-            if has_draft:
-                row.append(f"{s.draft_window:.0f}" if s.draft_window is not None else "—")
-                row.append(f"{s.draft_tps:,.1f}" if s.draft_tps is not None else "—")
-                row.append(
-                    f"{s.verify_steps_per_s:,.1f}" if s.verify_steps_per_s is not None else "—"
-                )
-            if has_speedup:
-                row.append(f"{s.speedup_ratio:.2f}x" if s.speedup_ratio is not None else "—")
-            row.extend(
-                [
-                    f"{s.ttft_ms:,.0f}",
-                    f"{s.total_ms:,.0f}",
-                ]
-            )
-            table.add_row(*row)
-
-        console.print(table)
-
-        # Show insights
-        has_ar = any(s.acceptance_rate is not None for s in ok_samples)
-        if has_ar:
-            sources = {s.acceptance_source for s in ok_samples if s.acceptance_source}
-            if sources == {"response"}:
-                console.print(
-                    "\n  [dim]Acceptance source:[/] per-request response metrics "
-                    "[green](exact, unaffected by concurrent traffic)[/]"
-                )
-            elif sources == {"timings"}:
-                console.print(
-                    "\n  [dim]Acceptance source:[/] per-request response timings "
-                    "[green](exact, unaffected by concurrent traffic)[/]"
-                )
-            elif "prometheus" in sources:
-                console.print(
-                    "\n  [dim]Acceptance source:[/] Prometheus counter deltas "
-                    "[yellow](server-wide; concurrent traffic skews per-request values)[/]"
-                )
-                console.print(
-                    "  [dim]  vLLM can report exact per-request values: start the server "
-                    "with --per-request-spec-decode-metrics summary|detailed[/]"
-                )
-            step_arrays = [
-                (s.per_step_accepted, s.per_step_drafted)
-                for s in ok_samples
-                if s.per_step_accepted is not None and s.per_step_drafted is not None
-            ]
-            per_pos = per_position_acceptance(step_arrays) if step_arrays else []
-            if per_pos:
-                cells = []
-                for pos, rate in enumerate(per_pos):
-                    pct = rate * 100
-                    style = "green" if pct >= 60 else "yellow" if pct >= 40 else "red"
-                    cells.append(f"[dim]{pos}:[/][{style}]{pct:.0f}%[/{style}]")
-                console.print(f"  [dim]Per-position acceptance:[/] {'  '.join(cells)}")
-            best = max(ok_samples, key=lambda s: s.acceptance_rate or 0)
-            worst = min(
-                ok_samples,
-                key=lambda s: s.acceptance_rate if s.acceptance_rate is not None else float("inf"),
-            )
-            if best.acceptance_rate is not None and worst.acceptance_rate is not None:
-                console.print(
-                    f"\n  [dim]Highest acceptance:[/] [bold]{escape(best.prompt_type)}[/] "
-                    f"({best.acceptance_rate * 100:.1f}%)  "
-                    f"[dim]Lowest:[/] [bold]{escape(worst.prompt_type)}[/] "
-                    f"({worst.acceptance_rate * 100:.1f}%)"
-                )
-
-            with_window = [
-                s
-                for s in ok_samples
-                if s.draft_window is not None and s.acceptance_length is not None
-            ]
-            if with_window:
-                draft_windows = [s.draft_window for s in with_window if s.draft_window is not None]
-                acceptance_lengths = [
-                    s.acceptance_length for s in with_window if s.acceptance_length is not None
-                ]
-                avg_window = sum(draft_windows) / len(draft_windows)
-                avg_tau = sum(acceptance_lengths) / len(acceptance_lengths)
-                utilization = (window_utilization(avg_tau, avg_window) or 0.0) * 100
-                avg_waste = (
-                    sum(s.waste_ratio for s in with_window if s.waste_ratio is not None)
-                    / len(with_window)
-                    * 100
-                )
-                util_style = (
-                    "green" if utilization >= 50 else "yellow" if utilization >= 25 else "red"
-                )
-                console.print(
-                    f"  [dim]Draft window:[/] [{util_style}]{avg_tau - 1:.1f}/{avg_window:.0f} "
-                    f"drafted positions accepted ({utilization:.0f}% utilization)"
-                    f"[/{util_style}]  [dim]Avg waste: {avg_waste:.0f}%[/]"
-                )
-                optimal = suggested_draft_window(avg_tau, avg_window)
-                if utilization < 50 and optimal is not None:
-                    console.print(
-                        f"  [yellow]💡 Consider reducing num_speculative_tokens to "
-                        f"~{optimal} (currently ~{avg_window:.0f})[/]"
-                    )
-            if not has_speedup:
-                with_steps = [s for s in ok_samples if s.verify_steps_per_s]
-                if with_steps:
-                    ceilings = [
-                        s.effective_tg_tps / s.verify_steps_per_s
-                        for s in with_steps
-                        if s.verify_steps_per_s
-                    ]
-                    console.print(
-                        f"  [dim]Speedup ceiling:[/] [bold]{min(ceilings):.1f}–{max(ceilings):.1f}x[/] "
-                        "[dim](eff t/s ÷ verify steps/s; the real figure needs "
-                        "--baseline-tgs from a run without speculation)[/]"
-                    )
-        else:
-            console.print("\n  [dim]ℹ Acceptance rate: not available (optional).[/]")
-            console.print(
-                "  [dim]  Effective t/s (shown above) is the primary metric and "
-                "already captures MTP/spec-decode speedup.[/]"
-            )
-            console.print(
-                "  [dim]  For acceptance rate breakdown, ensure your server exposes "
-                "/metrics with spec_decode counters[/]"
-            )
-            console.print(
-                "  [dim]  (vLLM: enabled by default at http://<host>:<port>/metrics; "
-                "llama.cpp: start with --metrics flag).[/]"
-            )
-
-    failed_count = _persist(stopped_early=False)
-    if failed_count:
-        # The caller decides whether to exit: a combined run still has modes to go.
+    if ok_samples := [s for s in completed if not s.error]:
+        _render_spec_results(console, ok_samples, per_position_acceptance=per_position_acceptance)
+    if failed_count := _persist(stopped_early=False):
         report_run_failed(
             console,
             f"[bold red]Speculative decoding benchmark failed in {failed_count} cell(s).[/]",
         )
-
     try:
         from tool_eval_bench import __version__
 

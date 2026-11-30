@@ -236,3 +236,34 @@ def test_no_module_reaches_for_a_private_argparse_action_class() -> None:
                 violations.append(f"{path.relative_to(PACKAGE_ROOT).as_posix()}:{node.lineno}")
 
     assert violations == []
+
+
+def test_critical_module_coverage_gate(tmp_path: Path) -> None:
+    import json
+
+    from scripts.check_module_coverage import MODULE_FLOORS, check_module_coverage
+
+    def write(path: Path, pct: dict[str, float]) -> None:
+        path.write_text(
+            json.dumps({"files": {m: {"summary": {"percent_covered": p}} for m, p in pct.items()}}),
+            encoding="utf-8",
+        )
+
+    ok = tmp_path / "ok.json"
+    write(ok, MODULE_FLOORS)
+    assert check_module_coverage(ok) == []
+
+    bad = tmp_path / "bad.json"
+    mods = dict(MODULE_FLOORS)
+    missing = next(iter(mods))
+    mods.pop(missing)
+    low = next(iter(mods))
+    mods[low] -= 0.01
+    write(bad, mods)
+    failures = check_module_coverage(bad)
+    assert f"{missing}: absent from coverage report" in failures
+    assert any(f.startswith(f"{low}:") for f in failures)
+
+    win = tmp_path / "win.json"
+    write(win, {m.replace("/", "\\"): f for m, f in MODULE_FLOORS.items()})
+    assert check_module_coverage(win) == []

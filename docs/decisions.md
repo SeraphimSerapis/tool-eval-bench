@@ -151,6 +151,13 @@ from cohorts assumes timeouts are generous enough that neither model fails scena
 cutoffs or server queue saturation. Revisit if leaderboard ranking sorts by `deployability`, or if
 scenario evaluation becomes stateful across concurrent workers.
 
+`cohort_config` also sorts `scenario_ids` into canonical order, matching how `config_fingerprint`
+already treated them (`Fingerprint.SORTED`), so one scenario set selected in a different order
+lands in one cohort. This changed the stored cohort hash of every run whose IDs were not already in
+lexicographic order, Hard Mode runs included, so `?cohort=` filters and exports saved before the
+change go stale. `--resume` still compares the stored order, since execution order is part of what
+a resumed run replays.
+
 ## Rubric-versioned cohorts and AST fingerprint gate
 
 Cross-model leaderboard cohorts previously hashed `tool_version` and `git_sha`, so every unrelated
@@ -196,3 +203,21 @@ or parse failures fail open on the turn and record an error in `ReviewStats` rat
 reviewer outage into a model failure, and reports account for reviewer prompt and completion tokens
 separately from the benchmarked model's token efficiency. Revisit if multi-reviewer voting or
 offline transcript review is added later.
+
+## Single-source CLI/schema definitions, stdlib `.env`, and pruned `[dev]` extras
+
+Public CLI flags and machine-readable `ARGS_SCHEMA` entries previously duplicated over 1,000 lines
+across `cli/legacy_parser.py` and `schema.py`, letting help text, types, defaults, and validation
+drift. `cli/legacy_parser.py` now declares each flag once via `ArgSpec` and `ARG_GROUPS`, building
+both `make_parser()` and `schema.py::ARGS_SCHEMA` while keeping `tests/snapshots/schema_v4.json` and
+`tests/snapshots/legacy_cli.json` byte-identical.
+
+At the same time, runtime `python-dotenv` was replaced by a stdlib `load_dotenv_file()` in
+`cli/helpers.py`, `pre-commit` and `towncrier` were removed from `[dev]` (contributors invoke them via
+`uvx` or `uv tool install`), and `[dev]` reuses `tool-eval-bench[web]` instead of repeating Web UI
+dependencies. The stdlib parser keeps the python-dotenv behavior the CLI relied on: the last
+assignment of a duplicate key wins, exported variables are never overwritten, double-quoted values
+decode standard escapes while keeping unknown backslashes (`"C:\Users"`), quoted values may span
+lines, and unquoted and double-quoted values expand `${VAR}` and `${VAR:-default}` (single-quoted
+values stay literal). Revisit only if shell features beyond that subset, such as `$VAR` without
+braces or command substitution, become required.

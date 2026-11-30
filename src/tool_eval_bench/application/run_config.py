@@ -19,19 +19,33 @@ the published API and is unchanged; nothing here appears in it.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
+from operator import attrgetter
 from typing import Any
 
 from tool_eval_bench.adapters.wire_format import detect_wire_format, resolve_wire_format
-from tool_eval_bench.application.reviewer import reviewer_fingerprint_view, reviewer_mismatch
+from tool_eval_bench.application.decision_audit import DecisionJudgeSet, decision_judge_config
+from tool_eval_bench.application.reviewer import (
+    reject_conversation_override,
+    reject_held_out,
+    reviewer_fingerprint_view,
+    reviewer_mismatch,
+    validate_reviewer,
+)
+from tool_eval_bench.domain.engines import ACCEPTED_BACKEND_LABELS, BACKEND_LABELS
+from tool_eval_bench.domain.review import ReviewerSettings
 from tool_eval_bench.domain.scenarios import ScenarioDefinition
+from tool_eval_bench.evals.variants import prepare_scenarios
 from tool_eval_bench.utils.fingerprint import comparison_fingerprint
 from tool_eval_bench.utils.urls import (
     canonical_endpoint_path,
     endpoint_identity,
     legacy_endpoint_identities,
+    validate_http_url,
 )
 from tool_eval_bench.utils.urls import redact_url as _redact_url
 
@@ -276,164 +290,86 @@ def _base_url_mismatch(previous: Any, current: Any) -> str | None:
 # the ones a run recorded.
 _LEGACY = ResumeCheck(Absent.SKIP)
 
+
+def _standard_field(
+    key: str,
+    value: Callable[[_Inputs], Any] | str,
+    *,
+    presence: Presence = Presence.ALWAYS,
+    fingerprint: Fingerprint = Fingerprint.INCLUDE,
+    identifies_model: bool = False,
+    resume: ResumeCheck | None = _LEGACY,
+    fingerprint_view: Callable[[Any], Any] | None = None,
+) -> ConfigField:
+    getter: Callable[[_Inputs], Any] = (
+        attrgetter(f"settings.{value}") if isinstance(value, str) else value
+    )
+    return ConfigField(
+        key=key,
+        value=getter,
+        presence=presence,
+        fingerprint=fingerprint,
+        identifies_model=identifies_model,
+        resume=resume,
+        fingerprint_view=fingerprint_view,
+    )
+
+
 #: The persisted config schema, in stored key order.
 RUN_CONFIG_FIELDS: tuple[ConfigField, ...] = (
-    ConfigField(
-        "model",
-        lambda i: i.settings.model,
-        Presence.ALWAYS,
-        Fingerprint.INCLUDE,
-        identifies_model=True,
-        resume=_LEGACY,
-    ),
-    ConfigField(
-        "backend",
-        lambda i: i.settings.backend,
-        Presence.ALWAYS,
-        Fingerprint.INCLUDE,
-        identifies_model=False,
-        resume=_LEGACY,
-    ),
+    _standard_field("model", "model", identifies_model=True),
+    _standard_field("backend", "backend"),
     # endpoint_id already tells endpoints apart, and this redacted string keeps
     # spelling differences (a trailing slash, /v1) that the requests do not.
-    ConfigField(
+    _standard_field(
         "base_url",
         lambda i: _redact_url(i.settings.base_url),
-        Presence.ALWAYS,
-        Fingerprint.EXCLUDE,
+        fingerprint=Fingerprint.EXCLUDE,
         identifies_model=True,
         resume=ResumeCheck(Absent.SKIP, describe=_base_url_mismatch),
     ),
     # Canonicalised under the format requests use: an explicit --format gemini
     # keeps a proxy's /v1 apart from its bare (v1beta) form.
-    ConfigField(
+    _standard_field(
         "endpoint_id",
         lambda i: endpoint_identity(
             i.settings.base_url,
             wire_format=resolve_wire_format(i.settings.wire_format, i.settings.base_url),
         ),
-        Presence.ALWAYS,
-        Fingerprint.INCLUDE,
         identifies_model=True,
-        resume=_LEGACY,
     ),
-    ConfigField(
-        "temperature",
-        lambda i: i.settings.temperature,
-        Presence.ALWAYS,
-        Fingerprint.INCLUDE,
-        identifies_model=False,
-        resume=_LEGACY,
-    ),
-    ConfigField(
-        "timeout_seconds",
-        lambda i: i.settings.timeout_seconds,
-        Presence.ALWAYS,
-        Fingerprint.INCLUDE,
-        identifies_model=False,
-        resume=_LEGACY,
-    ),
-    ConfigField(
-        "max_turns",
-        lambda i: i.settings.max_turns,
-        Presence.ALWAYS,
-        Fingerprint.INCLUDE,
-        identifies_model=False,
-        resume=_LEGACY,
-    ),
-    ConfigField(
-        "seed",
-        lambda i: i.settings.seed,
-        Presence.ALWAYS,
-        Fingerprint.INCLUDE,
-        identifies_model=False,
-        resume=_LEGACY,
-    ),
-    ConfigField(
-        "reference_date",
-        lambda i: i.settings.reference_date,
-        Presence.ALWAYS,
-        Fingerprint.INCLUDE,
-        identifies_model=False,
-        resume=_LEGACY,
-    ),
+    _standard_field("temperature", "temperature"),
+    _standard_field("timeout_seconds", "timeout_seconds"),
+    _standard_field("max_turns", "max_turns"),
+    _standard_field("seed", "seed"),
+    _standard_field("reference_date", "reference_date"),
     # Derived from scenario_ids, which resume already compares.
-    ConfigField(
-        "scenario_count",
-        lambda i: len(i.scenarios),
-        Presence.ALWAYS,
-        Fingerprint.INCLUDE,
-        identifies_model=False,
-        resume=None,
-    ),
+    _standard_field("scenario_count", lambda i: len(i.scenarios), resume=None),
     # Resume compares the run order; the fingerprint does not.
-    ConfigField(
-        "scenario_ids",
-        lambda i: [s.id for s in i.scenarios],
-        Presence.ALWAYS,
-        Fingerprint.SORTED,
-        identifies_model=False,
-        resume=_LEGACY,
+    _standard_field(
+        "scenario_ids", lambda i: [s.id for s in i.scenarios], fingerprint=Fingerprint.SORTED
     ),
-    ConfigField(
-        "concurrency",
-        lambda i: i.settings.concurrency,
-        Presence.ALWAYS,
-        Fingerprint.INCLUDE,
-        identifies_model=False,
-        resume=_LEGACY,
-    ),
-    ConfigField(
-        "error_rate",
-        lambda i: i.settings.error_rate,
-        Presence.ALWAYS,
-        Fingerprint.INCLUDE,
-        identifies_model=False,
-        resume=_LEGACY,
-    ),
-    ConfigField(
-        "alpha",
-        lambda i: i.settings.alpha,
-        Presence.ALWAYS,
-        Fingerprint.INCLUDE,
-        identifies_model=False,
-        resume=_LEGACY,
-    ),
-    ConfigField(
-        "extra_params",
-        lambda i: i.settings.extra_params,
-        Presence.ALWAYS,
-        Fingerprint.INCLUDE,
-        identifies_model=False,
-        resume=_LEGACY,
-    ),
-    ConfigField(
-        "weight_by_difficulty",
-        lambda i: i.settings.weight_by_difficulty,
-        Presence.ALWAYS,
-        Fingerprint.INCLUDE,
-        identifies_model=False,
-        resume=_LEGACY,
-    ),
+    _standard_field("concurrency", "concurrency"),
+    _standard_field("error_rate", "error_rate"),
+    _standard_field("alpha", "alpha"),
+    _standard_field("extra_params", "extra_params"),
+    _standard_field("weight_by_difficulty", "weight_by_difficulty"),
     # Absent means the built-in prompt: resuming it with an override would
     # otherwise merge two personas into one result.
-    ConfigField(
+    _standard_field(
         "system_prompt",
-        lambda i: i.settings.system_prompt,
-        Presence.WHEN_NOT_NONE,
-        Fingerprint.INCLUDE,
-        identifies_model=False,
+        "system_prompt",
+        presence=Presence.WHEN_NOT_NONE,
         resume=ResumeCheck(Absent.UNSET),
     ),
     # Audits never change official scores, so the judge stays out of the
     # fingerprint: judged and unjudged runs of one configuration are one cohort.
     # The stored config keeps it for the resume compatibility check.
-    ConfigField(
+    _standard_field(
         "decision_judge",
-        lambda i: i.settings.decision_judge,
-        Presence.WHEN_NOT_NONE,
-        Fingerprint.EXCLUDE,
-        identifies_model=False,
+        "decision_judge",
+        presence=Presence.WHEN_NOT_NONE,
+        fingerprint=Fingerprint.EXCLUDE,
         resume=ResumeCheck(Absent.UNSET, describe=_judge_mismatch),
     ),
     # A reviewer changes what the model answers, so the pair is the system
@@ -441,41 +377,33 @@ RUN_CONFIG_FIELDS: tuple[ConfigField, ...] = (
     # a solo run of the same model. The cohort keeps the reviewer's model,
     # endpoint, and settings, so different models ranked together share one
     # reviewer. Only the redacted URL and the timeout stay out of both.
-    ConfigField(
+    _standard_field(
         "reviewer",
-        lambda i: i.settings.reviewer,
-        Presence.WHEN_NOT_NONE,
-        Fingerprint.INCLUDE,
-        identifies_model=False,
+        "reviewer",
+        presence=Presence.WHEN_NOT_NONE,
         resume=ResumeCheck(Absent.UNSET, describe=reviewer_mismatch),
         fingerprint_view=reviewer_fingerprint_view,
     ),
-    ConfigField(
+    _standard_field(
         "scenario_variants",
         lambda i: {s.id: s.variant_metadata for s in i.scenarios if s.variant_metadata},
-        Presence.WHEN_NONEMPTY,
-        Fingerprint.INCLUDE,
-        identifies_model=False,
+        presence=Presence.WHEN_NONEMPTY,
         resume=ResumeCheck(Absent.UNSET, unset={}),
     ),
-    ConfigField(
+    _standard_field(
         "context_pressure",
-        lambda i: i.settings.context_pressure_config,
-        Presence.WHEN_NONEMPTY,
-        Fingerprint.INCLUDE,
-        identifies_model=False,
+        "context_pressure_config",
+        presence=Presence.WHEN_NONEMPTY,
         resume=ResumeCheck(Absent.UNSET, describe=_pressure_mismatch),
         fingerprint_view=_pressure_fingerprint,
     ),
     # Written only when set, so a missing key means the run had no packs.
     # Resuming such a run with a pack would score held-out scenarios under the
     # public run's identity.
-    ConfigField(
+    _standard_field(
         "scenario_packs",
         lambda i: i.scenario_packs,
-        Presence.WHEN_NONEMPTY,
-        Fingerprint.INCLUDE,
-        identifies_model=False,
+        presence=Presence.WHEN_NONEMPTY,
         resume=ResumeCheck(Absent.UNSET),
     ),
     # The --perf-preset whose samples ride in this scored run's scores, for
@@ -484,22 +412,20 @@ RUN_CONFIG_FIELDS: tuple[ConfigField, ...] = (
     # "custom" means overrides changed the preset's grid. Throughput never
     # affects the score, so the preset stays out of the fingerprint and the
     # resume check.
-    ConfigField(
+    _standard_field(
         "perf_preset",
         lambda i: i.perf_preset,
-        Presence.WHEN_NOT_NONE,
-        Fingerprint.EXCLUDE,
-        identifies_model=False,
+        presence=Presence.WHEN_NOT_NONE,
+        fingerprint=Fingerprint.EXCLUDE,
         resume=None,
     ),
     # The passes of a multi-pass --perf plan, the same list a --perf-only row
     # stores as "passes". Absent for a single-pass plan and without samples.
-    ConfigField(
+    _standard_field(
         "perf_passes",
         lambda i: i.perf_passes,
-        Presence.WHEN_NOT_NONE,
-        Fingerprint.EXCLUDE,
-        identifies_model=False,
+        presence=Presence.WHEN_NOT_NONE,
+        fingerprint=Fingerprint.EXCLUDE,
         resume=None,
     ),
 )
@@ -531,21 +457,151 @@ _FINGERPRINT_VIEWS = {
     if field.fingerprint_view is not None
 }
 
+_SORTED_FINGERPRINT_KEYS = frozenset(
+    field.key for field in RUN_CONFIG_FIELDS if field.fingerprint is Fingerprint.SORTED
+)
+
 
 def cohort_config(config: dict[str, Any]) -> dict[str, Any]:
     """The part of a stored config that groups different models into one cohort.
 
     Drops :data:`COHORT_EXCLUDED_KEYS` and projects each field that declares a
     ``fingerprint_view``, so the cohort ignores what the fingerprint ignores.
-    Keys only an older version stored are kept, so they still split cohorts.
+    ``Fingerprint.SORTED`` list fields such as ``scenario_ids`` are sorted into
+    canonical order, so two runs of the same scenario set share a cohort however
+    the IDs were ordered on the command line. Keys only an older version stored
+    are kept, so they still split cohorts.
     """
     comparable: dict[str, Any] = {}
     for key, value in config.items():
         if key in COHORT_EXCLUDED_KEYS:
             continue
         view = _FINGERPRINT_VIEWS.get(key)
-        comparable[key] = view(value) if view is not None and isinstance(value, dict) else value
+        if view is not None and isinstance(value, dict):
+            comparable[key] = view(value)
+        elif key in _SORTED_FINGERPRINT_KEYS and isinstance(value, list):
+            comparable[key] = sorted(value)
+        else:
+            comparable[key] = value
     return comparable
+
+
+def validate_run_parameters(*, max_turns: int, error_rate: float, alpha: float) -> None:
+    """Reject run settings that would complete with impossible numbers.
+
+    ``max_turns < 1`` grades a placeholder answer without asking the model,
+    ``error_rate`` is a probability, and ``alpha`` outside [0, 1] puts
+    deployability outside 0-100. Written as ``0 <= x <= 1`` so NaN fails too.
+    """
+    if max_turns < 1:
+        raise ValueError(f"max_turns must be at least 1, got {max_turns!r}")
+    if not (0.0 <= error_rate <= 1.0):
+        raise ValueError(f"error_rate must be between 0 and 1, got {error_rate!r}")
+    if not (0.0 <= alpha <= 1.0):
+        raise ValueError(f"alpha must be between 0 and 1, got {alpha!r}")
+
+
+def parse_reference_date(reference_date: str | None, *, strict: bool = False) -> str | None:
+    """Validate a ``YYYY-MM-DD`` date and return the weekday name, or None when unset.
+
+    New input goes through ``strict=True`` (via :func:`validate_run_inputs`),
+    which demands the zero-padded form. The lenient default also accepts the
+    unpadded dates (``2026-3-5``) that older versions stored, so resuming such
+    a run still works.
+    """
+    if not reference_date:
+        return None
+    try:
+        if not isinstance(reference_date, str) or (strict and len(reference_date) != 10):
+            raise ValueError("not YYYY-MM-DD")
+        return datetime.strptime(reference_date, "%Y-%m-%d").strftime("%A")
+    except ValueError:
+        raise ValueError(
+            f"Invalid --reference-date '{reference_date}'. "
+            "Expected format: YYYY-MM-DD (e.g. 2026-03-20)"
+        ) from None
+
+
+def validate_run_inputs(
+    *,
+    model: str,
+    base_url: str,
+    backend: str,
+    wire_format: str | None,
+    max_turns: int,
+    concurrency: int,
+    temperature: float,
+    timeout_seconds: float,
+    error_rate: float,
+    alpha: float,
+    seed: int | None,
+    variant_seed: int | None,
+    locale: str | None,
+    reference_date: str | None,
+    decision_judge: DecisionJudgeSet | None,
+    decision_judge_base_url: str | None,
+    decision_judge_model: str | None,
+    decision_judge_api_key: str | None,
+    resolved: list[ScenarioDefinition],
+    reviewer: ReviewerSettings | None = None,
+    extra_params: dict[str, Any] | None = None,
+) -> None:
+    """Validate benchmark run arguments before sending any probe or model requests."""
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("model must be a non-empty string")
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError("base_url must be a non-empty string")
+    validate_http_url(base_url, what="base_url")
+    if backend and backend.lower() not in ACCEPTED_BACKEND_LABELS:
+        raise ValueError(f"Unsupported backend: {backend}. Supported: {', '.join(BACKEND_LABELS)}")
+    resolve_wire_format(wire_format, base_url)
+
+    for name, val in (
+        ("max_turns", max_turns),
+        ("concurrency", concurrency),
+        ("seed", seed),
+        ("variant_seed", variant_seed),
+    ):
+        if val is not None and (isinstance(val, bool) or not isinstance(val, int)):
+            raise ValueError(f"{name} must be an integer, got {val!r}")
+    for name, num in (
+        ("temperature", temperature),
+        ("timeout_seconds", timeout_seconds),
+        ("error_rate", error_rate),
+        ("alpha", alpha),
+    ):
+        if isinstance(num, bool) or not isinstance(num, int | float):
+            raise ValueError(f"{name} must be a number, got {num!r}")
+
+    validate_run_parameters(max_turns=max_turns, error_rate=error_rate, alpha=alpha)
+    if concurrency < 1:
+        raise ValueError(f"concurrency must be at least 1, got {concurrency!r}")
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ValueError(
+            f"timeout_seconds must be a finite number greater than 0, got {timeout_seconds!r}"
+        )
+    if not math.isfinite(temperature) or temperature < 0:
+        raise ValueError(f"temperature must be a finite number >= 0, got {temperature!r}")
+
+    parse_reference_date(reference_date, strict=True)
+    decision_judge_config(
+        decision_judge_base_url,
+        decision_judge_model,
+        decision_judge_api_key,
+        decision_judge,
+    )
+
+    if reviewer is not None:
+        validate_reviewer(reviewer)
+        reject_held_out(resolved)
+        reject_conversation_override(extra_params)
+
+    if not resolved:
+        raise ValueError("No scenarios to run")
+    if locale is not None or variant_seed is not None:
+        preview = prepare_scenarios(resolved, variant_seed=variant_seed, locale=locale)
+        if locale is not None and not preview:
+            raise ValueError(f"None of the selected scenarios support --locale {locale}.")
 
 
 def build_run_config(

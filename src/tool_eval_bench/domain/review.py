@@ -11,7 +11,6 @@ ranked apart from a solo run of the same model.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -58,27 +57,6 @@ REQUEST_STRUCTURE_KEYS = frozenset(
     }
 )
 
-#: Credential-like keys, compared case-insensitively. A key the run sends in
-#: its extra params belongs to the benchmarked endpoint, and a reviewer on
-#: another server must not receive it.
-CREDENTIAL_KEYS = frozenset(
-    {
-        "api_key",
-        "apikey",
-        "api-key",
-        "x-api-key",
-        "key",
-        "token",
-        "access_token",
-        "auth",
-        "authorization",
-        "password",
-        "secret",
-        "cookie",
-        "set_cookie",
-    }
-)
-
 #: Keys of the run's own extra params that replace the whole conversation. A
 #: reviewed run sends the revision request as an extra message, which such an
 #: override would silently drop, so the two cannot be combined.
@@ -97,21 +75,9 @@ NESTED_REQUEST_STRUCTURE_KEYS: Mapping[str, frozenset[str]] = {
 }
 
 
-_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
-
-
 def is_credential_key(key: object) -> bool:
-    """Whether ``key`` names a credential: the shared predicate or an exact match."""
-    if not isinstance(key, str):
-        return False
-    # "X-Goog-Api-Key", "accessToken", and "access_token" name the same kind
-    # of credential: split camel case, then unify the separators.
-    normalized = _CAMEL_BOUNDARY.sub("_", key).lower().replace("-", "_")
-    return (
-        is_sensitive_key(normalized)
-        or normalized in CREDENTIAL_KEYS
-        or key.lower() in CREDENTIAL_KEYS
-    )
+    """Whether ``key`` names a credential; delegates to the unified predicate."""
+    return is_sensitive_key(key)
 
 
 def without_auth_headers(headers: Mapping[str, str] | None) -> dict[str, str] | None:

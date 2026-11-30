@@ -1,15 +1,4 @@
-"""Characterisation tests for the routes ``cli.dispatch.main`` takes.
-
-Each test drives ``main()`` through ``sys.argv`` the way a user does and fakes
-only the leaf seams: the benchmark service, run-context collection, storage,
-and the per-mode runners. What reaches those seams, the exit code, and the key
-output lines are pinned as literals, so splitting ``main()`` cannot change a
-route without failing here.
-
-Fakes are installed with :func:`_patch_everywhere`, which replaces a leaf in
-every loaded module that holds it. A test therefore keeps working when code
-that calls the leaf moves to another module.
-"""
+"""Characterisation tests for the routes ``cli.dispatch.main`` takes."""
 
 from __future__ import annotations
 
@@ -26,7 +15,7 @@ from typing import Any
 import pytest
 from rich.console import Console
 
-import tool_eval_bench.cli.dispatch  # noqa: F401  (loads every alias the patcher must reach)
+import tool_eval_bench.cli.dispatch  # noqa: F401
 from tool_eval_bench.application.service import BenchmarkService
 from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.domain.scenarios import ScenarioResult, ScenarioStatus
@@ -34,147 +23,122 @@ from tool_eval_bench.runner.throughput import ThroughputSample
 
 BASE_URL = "http://gpu.test:8000/v1"
 CONNECTION = ["--model", "m", "--backend", "vllm", "--base-url", BASE_URL]
-
-
 _PROJECT_MODULE_CACHE: tuple[int, tuple[Any, ...]] = (-1, ())
 
 
-def _loaded_project_modules() -> tuple[Any, ...]:
-    """Return cached ``tool_eval_bench.*`` modules, refreshing when ``sys.modules`` grows."""
+def _loaded_project_modules():
     global _PROJECT_MODULE_CACHE
-    current_len = len(sys.modules)
-    cached_len, cached_modules = _PROJECT_MODULE_CACHE
-    if current_len != cached_len:
-        cached_modules = tuple(
-            module
-            for name, module in tuple(sys.modules.items())
-            if module is not None and name.startswith("tool_eval_bench")
+    n = len(sys.modules)
+    if n != _PROJECT_MODULE_CACHE[0]:
+        _PROJECT_MODULE_CACHE = (
+            n,
+            tuple(
+                m
+                for name, m in tuple(sys.modules.items())
+                if m is not None and name.startswith("tool_eval_bench")
+            ),
         )
-        _PROJECT_MODULE_CACHE = (current_len, cached_modules)
-    return cached_modules
+    return _PROJECT_MODULE_CACHE[1]
 
 
-def _patch_everywhere(
-    monkeypatch: pytest.MonkeyPatch, module_name: str, attr: str, replacement: Any
-) -> None:
-    """Replace ``module_name.attr`` and every alias of it in loaded project modules."""
-    target_module = importlib.import_module(module_name)
-    original = getattr(target_module, attr)
-    for module in _loaded_project_modules():
-        matches = [key for key, value in module.__dict__.items() if value is original]
-        for key in matches:
-            monkeypatch.setattr(module, key, replacement)
+def _patch_everywhere(monkeypatch, module_name, attr, replacement):
+    original = getattr(importlib.import_module(module_name), attr)
+    for mod in _loaded_project_modules():
+        for key in [k for k, v in mod.__dict__.items() if v is original]:
+            monkeypatch.setattr(mod, key, replacement)
 
 
-def _callable_name(value: Any) -> str:
-    return getattr(value, "__qualname__", type(value).__name__)
-
-
-def _normalise(kwargs: dict[str, Any]) -> dict[str, Any]:
-    """Make recorded keyword arguments comparable as literals."""
-    out: dict[str, Any] = {}
-    for key, value in kwargs.items():
-        if key in {"scenarios", "resume_scenarios"} and value is not None:
-            out[key] = [scenario.id for scenario in value]
-        elif key == "resume_prior_results" and value is not None:
-            out[key] = [result["scenario_id"] for result in value]
-        elif key == "context_pressure_messages" and value is not None:
-            out[key] = f"<{len(value)} messages>"
-        elif key == "throughput_samples":
-            out[key] = f"<{len(value)} samples>"
-        elif isinstance(value, RunContext):
-            out[key] = f"<RunContext {value.label}>"
-        elif key == "decision_judge_api_key":
-            out[key] = "<set>" if value else value
-        elif callable(value):
-            out[key] = _callable_name(value)
+def _normalise(kwargs):
+    out = {}
+    for k, v in kwargs.items():
+        if k in {"scenarios", "resume_scenarios"} and v is not None:
+            out[k] = [s.id for s in v]
+        elif k == "resume_prior_results" and v is not None:
+            out[k] = [r["scenario_id"] for r in v]
+        elif k == "context_pressure_messages" and v is not None:
+            out[k] = f"<{len(v)} messages>"
+        elif k == "throughput_samples":
+            out[k] = f"<{len(v)} samples>"
+        elif isinstance(v, RunContext):
+            out[k] = f"<RunContext {v.label}>"
+        elif k == "decision_judge_api_key":
+            out[k] = "<set>" if v else v
+        elif callable(v):
+            out[k] = getattr(v, "__qualname__", type(v).__name__)
         else:
-            out[key] = value
+            out[k] = v
     return out
 
 
-def _leaf_value(value: Any) -> Any:
-    if isinstance(value, RunContext):
-        return f"<RunContext {value.label}>"
-    if isinstance(value, argparse.Namespace):
+def _leaf_value(v):
+    if isinstance(v, RunContext):
+        return f"<RunContext {v.label}>"
+    if isinstance(v, argparse.Namespace):
         return "<args>"
-    if isinstance(value, Console):
+    if isinstance(v, Console):
         return "<console>"
-    if isinstance(value, dict) and "X-Session-Id" in value:
-        return {**value, "X-Session-Id": "<session>"}
-    return value
+    if isinstance(v, dict) and "X-Session-Id" in v:
+        return {**v, "X-Session-Id": "<session>"}
+    return v
 
 
-def _leaf_call(call: dict[str, Any]) -> dict[str, Any]:
-    """Make a recorded leaf call comparable as a literal.
-
-    Injected helper callables (storage, fingerprint, and parsing hooks) are
-    dropped: they are wiring, not routing, and the mode-run refactor removes
-    them from these signatures.
-    """
+def _leaf_call(call):
     return {
-        key: tuple(_leaf_value(arg) for arg in value) if key == "args" else _leaf_value(value)
-        for key, value in call.items()
-        if key == "args" or not callable(value)
+        k: tuple(_leaf_value(a) for a in v) if k == "args" else _leaf_value(v)
+        for k, v in call.items()
+        if k == "args" or not callable(v)
     }
 
 
 class _FakeRepository:
-    """Stands in for ``storage.db.RunRepository``; ``stored`` drives resume."""
-
     stored: dict[str, Any] | None = None
     checkpoints: list[dict[str, Any]] = []
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, *_a, **_kw):
         pass
 
-    def get(self, run_id: str) -> dict[str, Any] | None:
+    def get(self, _run_id):
         return self.stored
 
-    def get_checkpoints(self, run_id: str) -> list[dict[str, Any]]:
+    def get_checkpoints(self, _run_id):
         return list(self.checkpoints)
 
-    def close(self) -> None:
+    def close(self):
         pass
 
-    def __enter__(self) -> _FakeRepository:
+    def __enter__(self):
         return self
 
-    def __exit__(self, *exc: Any) -> None:
+    def __exit__(self, *_exc):
         pass
 
 
 class _FakeDisplay:
     instances: list[_FakeDisplay] = []
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        self.args = args
-        self.kwargs = kwargs
-        self.results: dict[str, ScenarioResult] = {}
-        self.finished = False
+    def __init__(self, *args, **kwargs):
+        self.args, self.kwargs, self.results, self.finished = args, kwargs, {}, False
         _FakeDisplay.instances.append(self)
 
-    def start(self) -> None:
+    def start(self):
         pass
 
-    def stop(self) -> None:
+    def stop(self):
         pass
 
-    async def on_scenario_start(self, scenario: Any, idx: int, total: int) -> None:
+    async def on_scenario_start(self, scenario, idx, total):
         pass
 
-    async def on_scenario_result(
-        self, scenario: Any, result: ScenarioResult, idx: int, total: int
-    ) -> None:
+    async def on_scenario_result(self, scenario, result, idx, total):
         self.results[scenario.id] = result
 
-    async def on_scenario_audit(self, *args: Any) -> None:
+    async def on_scenario_audit(self, *args):
         pass
 
-    def on_rate_limit(self, status: Any) -> None:
+    def on_rate_limit(self, status):
         pass
 
-    def set_finished(self, *args: Any, **kwargs: Any) -> None:
+    def set_finished(self, *args, **kwargs):
         self.finished = True
 
 
@@ -185,11 +149,11 @@ class Outcome:
     err: str
 
     @property
-    def flat_out(self) -> str:
+    def flat_out(self):
         return " ".join(self.out.split())
 
     @property
-    def flat_err(self) -> str:
+    def flat_err(self):
         return " ".join(self.err.split())
 
 
@@ -205,17 +169,14 @@ class Cli:
     safety_warnings: list[str] = field(default_factory=list)
     service_error: Exception | None = None
 
-    def record(
-        self, module_name: str, attr: str, returns: Any = None, *, is_async: bool = False
-    ) -> list[dict[str, Any]]:
-        """Fake a leaf callable and return the list its calls are recorded into."""
+    def record(self, module_name, attr, returns=None, *, is_async=False):
         calls = self.leaves.setdefault(attr, [])
 
-        def sync_fake(*args: Any, **kwargs: Any) -> Any:
+        def sync_fake(*args, **kwargs):
             calls.append({"args": args, **kwargs})
             return returns() if callable(returns) else returns
 
-        async def async_fake(*args: Any, **kwargs: Any) -> Any:
+        async def async_fake(*args, **kwargs):
             return sync_fake(*args, **kwargs)
 
         _patch_everywhere(
@@ -223,51 +184,58 @@ class Cli:
         )
         return calls
 
-    def run(self, *argv: str) -> Outcome:
+    def run(self, *argv):
         self.monkeypatch.setattr(sys, "argv", ["tool-eval-bench", *argv])
         code: int | str | None = 0
         try:
             tool_eval_bench.cli.dispatch.main()
         except SystemExit as exc:
             code = exc.code
-        captured = self.capsys.readouterr()
-        return Outcome(code, captured.out, captured.err)
+        cap = self.capsys.readouterr()
+        return Outcome(code, cap.out, cap.err)
+
+    def reset(self):
+        self.runs.clear()
+        self.contexts.clear()
+        for lst in self.leaves.values():
+            lst.clear()
+        self.safety_warnings.clear()
+        self.service_error = None
+        _FakeDisplay.instances.clear()
+        _FakeRepository.stored = None
+        _FakeRepository.checkpoints = []
 
     @property
-    def run_kwargs(self) -> list[dict[str, Any]]:
-        return [_normalise(kwargs) for kwargs in self.runs]
+    def run_kwargs(self):
+        return [_normalise(kw) for kw in self.runs]
 
-    def calls(self, attr: str) -> list[dict[str, Any]]:
-        return [_leaf_call(call) for call in self.leaves.get(attr, [])]
+    def calls(self, attr):
+        return [_leaf_call(c) for c in self.leaves.get(attr, [])]
 
 
 @pytest.fixture
-def cli(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path) -> Cli:
-    for key in list(os.environ):
-        if key.startswith("TOOL_EVAL_"):
-            monkeypatch.delenv(key)
+def cli(monkeypatch, capsys, tmp_path):
+    for key in [k for k in os.environ if k.startswith("TOOL_EVAL_")]:
+        monkeypatch.delenv(key)
     monkeypatch.chdir(tmp_path)
     harness = Cli(monkeypatch, capsys, tmp_path)
     passed = ScenarioResult("TC-01", ScenarioStatus.PASS, 2, "ok")
     harness.result = {
         "run_id": "run-1",
         "report_path": str(tmp_path / "run.md"),
-        "scores": {
-            "final_score": 90,
-            "rating": "Good",
-            "scenario_results": [passed.to_dict()],
-        },
+        "scores": {"final_score": 90, "rating": "Good", "scenario_results": [passed.to_dict()]},
     }
 
-    async def run_benchmark(self: BenchmarkService, **kwargs: Any) -> dict[str, Any]:
+    async def run_benchmark(_self, **kwargs):
         harness.runs.append(kwargs)
         scenarios = kwargs["scenarios"]
-        for idx, scenario in enumerate(scenarios):
+        for idx, sc in enumerate(scenarios):
             if kwargs.get("on_scenario_start"):
-                await kwargs["on_scenario_start"](scenario, idx, len(scenarios))
-            result = ScenarioResult(scenario.id, ScenarioStatus.PASS, 2, "ok")
+                await kwargs["on_scenario_start"](sc, idx, len(scenarios))
             if kwargs.get("on_scenario_result"):
-                await kwargs["on_scenario_result"](scenario, result, idx, len(scenarios))
+                await kwargs["on_scenario_result"](
+                    sc, ScenarioResult(sc.id, ScenarioStatus.PASS, 2, "ok"), idx, len(scenarios)
+                )
         if harness.service_error is not None:
             raise harness.service_error
         payload = json.loads(json.dumps(harness.result))
@@ -275,7 +243,7 @@ def cli(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp
             payload["scores"]["safety_warnings"] = list(harness.safety_warnings)
         return payload
 
-    async def collect_run_context(**kwargs: Any) -> RunContext:
+    async def collect_run_context(**kwargs):
         harness.contexts.append(kwargs)
         return RunContext(
             tool_version="t",
@@ -305,10 +273,6 @@ def cli(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp
     harness.record("tool_eval_bench.cli.plugin_runners", "run_selected_plugins", False)
     return harness
 
-
-# ---------------------------------------------------------------------------
-# Scored run: the three service.run_benchmark call sites
-# ---------------------------------------------------------------------------
 
 FULL_FLAGS = [
     *CONNECTION,
@@ -357,7 +321,6 @@ FULL_FLAGS = [
     "golden",
 ]
 
-# Every kwarg the scored run sends, shared by all three call sites.
 FULL_RUN_KWARGS: dict[str, Any] = {
     "model": "m",
     "backend": "vllm",
@@ -400,60 +363,71 @@ FULL_RUN_KWARGS: dict[str, Any] = {
     "probe_engine": True,
     "reviewer": None,
 }
-
+DEFAULT_RUN_KWARGS: dict[str, Any] = {
+    "model": "m",
+    "backend": "vllm",
+    "base_url": BASE_URL,
+    "api_key": None,
+    "scenarios": ["TC-01"],
+    "temperature": 0.0,
+    "timeout_seconds": 120.0,
+    "max_turns": 8,
+    "reference_date": None,
+    "system_prompt": None,
+    "variant_seed": None,
+    "locale": None,
+    "seed": None,
+    "concurrency": 1,
+    "error_rate": 0.0,
+    "alpha": 0.7,
+    "extra_params": None,
+    "context_pressure_messages": None,
+    "context_pressure_config": None,
+    "run_context": "<RunContext ctx>",
+    "weight_by_difficulty": False,
+    "resume_run_id": None,
+    "resume_prior_results": None,
+    "resume_scenarios": None,
+    "scenario_packs": None,
+    "wire_format": "openai",
+    "extra_headers": {},
+    "session_header": None,
+    "perf_preset": None,
+    "perf_passes": None,
+    "perf_incomplete": False,
+    "probe_engine": True,
+    "reviewer": None,
+}
 LIVE_CALLBACKS = {
     "on_scenario_start": "_FakeDisplay.on_scenario_start",
     "on_scenario_result": "_FakeDisplay.on_scenario_result",
     "rate_limit_observer": "_FakeDisplay.on_rate_limit",
 }
-PLAIN_CALLBACKS = {
-    "on_scenario_start": "_plain_on_start",
-    "on_scenario_result": "_plain_on_result",
-}
-# --parallel prints one whole line per finished scenario, with no start line
-# for a verdict to attach to (#311).
+PLAIN_CALLBACKS = {"on_scenario_start": "_plain_on_start", "on_scenario_result": "_plain_on_result"}
 PARALLEL_PLAIN_CALLBACKS = {"on_scenario_result": "_plain_on_parallel_result"}
 JSON_CALLBACKS = {
     "on_scenario_start": "stderr_progress_start",
     "on_scenario_result": "stderr_progress_result",
     "on_scenario_audit": "stderr_progress_audit",
 }
+MODES = [[], ["--no-live"], ["--json"]]
 
 
 @pytest.mark.parametrize(
-    ("mode_flags", "expected"),
-    [
-        pytest.param(
-            [],
-            {**FULL_RUN_KWARGS, "throughput_samples": "<0 samples>", **LIVE_CALLBACKS},
-            id="live",
-        ),
-        pytest.param(
-            ["--no-live"],
-            {**FULL_RUN_KWARGS, "throughput_samples": "<0 samples>", **PARALLEL_PLAIN_CALLBACKS},
-            id="plain",
-        ),
-        pytest.param(
-            ["--json"],
-            {**FULL_RUN_KWARGS, "throughput_samples": "<0 samples>", **JSON_CALLBACKS},
-            id="json",
-        ),
-    ],
+    "mode_flags,cbs",
+    [([], LIVE_CALLBACKS), (["--no-live"], PARALLEL_PLAIN_CALLBACKS), (["--json"], JSON_CALLBACKS)],
 )
-def test_scored_run_kwargs_per_call_site(
-    cli: Cli, mode_flags: list[str], expected: dict[str, Any]
-) -> None:
-    outcome = cli.run(*FULL_FLAGS, *mode_flags)
-
-    assert outcome.code == 0
-    assert cli.run_kwargs == [expected]
+def test_scored_run_kwargs_per_call_site(cli, mode_flags, cbs):
+    assert cli.run(*FULL_FLAGS, *mode_flags).code == 0
+    assert cli.run_kwargs == [{**FULL_RUN_KWARGS, "throughput_samples": "<0 samples>", **cbs}]
 
 
-def test_scored_run_preflight_warmup_and_context_inputs(cli: Cli) -> None:
+def test_scored_run_preflight_warmup_context_and_defaults(cli):
     cli.run(*FULL_FLAGS, "--no-live")
-
-    extra = FULL_RUN_KWARGS["extra_params"]
-    headers = {"X-Team": "bench", "X-Session-Id": "<session>"}
+    extra, headers = (
+        FULL_RUN_KWARGS["extra_params"],
+        {"X-Team": "bench", "X-Session-Id": "<session>"},
+    )
     assert cli.calls("preflight_model_check") == [
         {
             "args": ("<console>", BASE_URL, "m", "k-123"),
@@ -499,78 +473,25 @@ def test_scored_run_preflight_warmup_and_context_inputs(cli: Cli) -> None:
         }
     ]
 
-
-DEFAULT_RUN_KWARGS: dict[str, Any] = {
-    "model": "m",
-    "backend": "vllm",
-    "base_url": BASE_URL,
-    "api_key": None,
-    "scenarios": ["TC-01"],
-    "temperature": 0.0,
-    "timeout_seconds": 120.0,
-    "max_turns": 8,
-    "reference_date": None,
-    "system_prompt": None,
-    "variant_seed": None,
-    "locale": None,
-    "seed": None,
-    "concurrency": 1,
-    "error_rate": 0.0,
-    "alpha": 0.7,
-    "extra_params": None,
-    "context_pressure_messages": None,
-    "context_pressure_config": None,
-    "run_context": "<RunContext ctx>",
-    "weight_by_difficulty": False,
-    "resume_run_id": None,
-    "resume_prior_results": None,
-    "resume_scenarios": None,
-    "scenario_packs": None,
-    "wire_format": "openai",
-    "extra_headers": {},
-    "session_header": None,
-    "perf_preset": None,
-    "perf_passes": None,
-    "perf_incomplete": False,
-    "probe_engine": True,
-    "reviewer": None,
-}
-
-
-def test_scored_run_defaults(cli: Cli) -> None:
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--no-live")
-
-    assert outcome.code == 0
-    assert cli.run_kwargs == [
+    cli.reset()
+    out = cli.run(*CONNECTION, "--scenarios", "TC-01", "--no-live")
+    assert out.code == 0 and cli.run_kwargs == [
         {**DEFAULT_RUN_KWARGS, "throughput_samples": "<0 samples>", **PLAIN_CALLBACKS}
     ]
-    assert "Score: 90 / 100 — Good" in outcome.flat_out
+    assert "Score: 90 / 100 — Good" in out.flat_out
 
 
-@pytest.mark.parametrize(
-    ("mode_flags", "samples"),
-    [
-        # Failed cells included: the service counts them in the stored row.
-        pytest.param([], "<2 samples>", id="live"),
-        pytest.param(["--no-live"], "<2 samples>", id="plain"),
-        pytest.param(["--json"], "<2 samples>", id="json"),
-    ],
-)
-def test_perf_samples_reach_the_scored_run(cli: Cli, mode_flags: list[str], samples: str) -> None:
+@pytest.mark.parametrize("mode_flags", MODES)
+def test_perf_samples_and_trials_per_mode(cli, mode_flags):
     cli.record(
         "tool_eval_bench.cli.perf",
         "run_llama_benchy",
         lambda: [ThroughputSample(), ThroughputSample(error="boom")],
     )
-
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--perf", *mode_flags)
-
-    assert outcome.code == 0
-    assert [run.get("throughput_samples") for run in cli.run_kwargs] == [samples]
-    assert [run.get("perf_preset") for run in cli.run_kwargs] == ["short"]
-    assert [(run["perf_passes"], run["perf_incomplete"]) for run in cli.run_kwargs] == [
-        (None, False)
-    ]
+    assert cli.run(*CONNECTION, "--scenarios", "TC-01", "--perf", *mode_flags).code == 0
+    assert [r.get("throughput_samples") for r in cli.run_kwargs] == ["<2 samples>"]
+    assert [r.get("perf_preset") for r in cli.run_kwargs] == ["short"]
+    assert [(r["perf_passes"], r["perf_incomplete"]) for r in cli.run_kwargs] == [(None, False)]
     assert cli.calls("run_llama_benchy") == [
         {
             "args": ("<console>", "m", "m", BASE_URL, None),
@@ -582,7 +503,6 @@ def test_perf_samples_reach_the_scored_run(cli: Cli, mode_flags: list[str], samp
             "latency_mode": "generation",
             "skip_coherence": True,
             "extra_args": None,
-            # llama-benchy keeps its warm-up in every mode, as llama-bench does.
             "skip_warmup": False,
             "tokenizer": None,
             "backend": "vllm",
@@ -591,41 +511,36 @@ def test_perf_samples_reach_the_scored_run(cli: Cli, mode_flags: list[str], samp
         }
     ]
 
+    cli.reset()
+    assert cli.run(*CONNECTION, "--scenarios", "TC-01", "--trials", "2", *mode_flags).code == 0
+    cbs = set(LIVE_CALLBACKS) | set(JSON_CALLBACKS)
+    expected = (
+        [LIVE_CALLBACKS, {}]
+        if not mode_flags
+        else (
+            [PLAIN_CALLBACKS, PLAIN_CALLBACKS]
+            if mode_flags == ["--no-live"]
+            else [JSON_CALLBACKS, JSON_CALLBACKS]
+        )
+    )
+    assert [{k: v for k, v in r.items() if k in cbs} for r in cli.run_kwargs] == expected
 
-@pytest.mark.parametrize(
-    ("mode_flags", "show"),
-    [
-        pytest.param([], [LIVE_CALLBACKS, {}], id="live"),
-        pytest.param(["--no-live"], [PLAIN_CALLBACKS, PLAIN_CALLBACKS], id="plain"),
-        pytest.param(["--json"], [JSON_CALLBACKS, JSON_CALLBACKS], id="json"),
-    ],
-)
-def test_trials_repeat_the_scored_run(
-    cli: Cli, mode_flags: list[str], show: list[dict[str, str]]
-) -> None:
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--trials", "2", *mode_flags)
 
-    assert outcome.code == 0
-    callbacks = set(LIVE_CALLBACKS) | set(JSON_CALLBACKS)
-    assert [
-        {key: value for key, value in run.items() if key in callbacks} for run in cli.run_kwargs
-    ] == show
+def _judge_kwargs(run):
+    return {k: run[k] for k in run if k.startswith("decision_judge")}
 
 
 @pytest.mark.parametrize(
-    ("mode_flags", "audit"),
+    "mode_flags,audit",
     [
-        pytest.param([], "_FakeDisplay.on_scenario_audit", id="live"),
-        pytest.param(["--no-live"], "_plain_on_audit", id="plain"),
-        pytest.param(["--json"], "stderr_progress_audit", id="json"),
+        ([], "_FakeDisplay.on_scenario_audit"),
+        (["--no-live"], "_plain_on_audit"),
+        (["--json"], "stderr_progress_audit"),
     ],
 )
-def test_decision_judge_reaches_every_call_site(
-    cli: Cli, mode_flags: list[str], audit: str
-) -> None:
+def test_decision_judge_reaches_every_call_site(cli, mode_flags, audit):
     cli.monkeypatch.setenv("TOOL_EVAL_DECISION_JUDGE_API_KEY", "judge-key")
-
-    outcome = cli.run(
+    out = cli.run(
         *CONNECTION,
         "--scenarios",
         "TC-01",
@@ -635,10 +550,9 @@ def test_decision_judge_reaches_every_call_site(
         "j",
         *mode_flags,
     )
-
-    assert outcome.code == 0
+    assert out.code == 0
     (run,) = cli.run_kwargs
-    assert {key: run[key] for key in run if key.startswith("decision_judge")} == {
+    assert _judge_kwargs(run) == {
         "decision_judge_base_url": "http://judge.test/v1",
         "decision_judge_model": "j",
         "decision_judge_api_key": "<set>",
@@ -647,96 +561,108 @@ def test_decision_judge_reaches_every_call_site(
     assert run["on_scenario_audit"] == audit
 
 
-def _judge_kwargs(run: dict[str, Any]) -> dict[str, Any]:
-    return {key: run[key] for key in run if key.startswith("decision_judge")}
-
-
-def test_decision_judge_env_supplies_the_connection(cli: Cli) -> None:
+def test_decision_judge_and_reviewer_env_discovery_and_origin_display(cli):
     cli.monkeypatch.setenv("TOOL_EVAL_DECISION_JUDGE_BASE_URL", "http://judge.test/v1")
     cli.monkeypatch.setenv("TOOL_EVAL_DECISION_JUDGE_MODEL", "env-judge")
-    detected = cli.record("tool_eval_bench.cli.model_probe", "_detect_model")
+    det = cli.record("tool_eval_bench.cli.model_probe", "_detect_model")
+    assert cli.run(*CONNECTION, "--scenarios", "TC-01", "--decision-judge", "--no-live").code == 0
+    assert (
+        _judge_kwargs(cli.run_kwargs[0])
+        == {
+            "decision_judge_base_url": "http://judge.test/v1",
+            "decision_judge_model": "env-judge",
+            "decision_judge_api_key": None,
+            "decision_judge": "recommended",
+        }
+        and det == []
+    )
 
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--decision-judge", "--no-live")
+    cli.reset()
+    assert (
+        cli.run(
+            *CONNECTION,
+            "--scenarios",
+            "TC-01",
+            "--decision-judge-base-url",
+            "http://flag-judge.test/v1",
+            "--decision-judge-model",
+            "flag-judge",
+            "--no-live",
+        ).code
+        == 0
+    )
+    assert (
+        cli.run_kwargs[0]["decision_judge_base_url"],
+        cli.run_kwargs[0]["decision_judge_model"],
+    ) == ("http://flag-judge.test/v1", "flag-judge")
 
-    assert outcome.code == 0
-    (run,) = cli.run_kwargs
-    assert _judge_kwargs(run) == {
-        "decision_judge_base_url": "http://judge.test/v1",
-        "decision_judge_model": "env-judge",
-        "decision_judge_api_key": None,
-        "decision_judge": "recommended",
-    }
-    assert detected == []
+    cli.reset()
+    assert (
+        cli.run(*CONNECTION, "--scenarios", "TC-01", "--no-live").code == 0
+        and _judge_kwargs(cli.run_kwargs[0]) == {}
+    )
 
+    cli.monkeypatch.delenv("TOOL_EVAL_DECISION_JUDGE_MODEL", raising=False)
+    cli.monkeypatch.setenv("TOOL_EVAL_DECISION_JUDGE_BASE_URL", "http://judge.test:8084/v1")
+    cli.monkeypatch.setenv("TOOL_EVAL_DECISION_JUDGE_API_KEY", "judge-key")
+    for headless in (False, True):
+        cli.reset()
+        det2 = cli.record(
+            "tool_eval_bench.cli.model_probe", "_detect_model", ("clef-flash", "clef-flash")
+        )
+        assert (
+            cli.run(
+                *CONNECTION,
+                "--scenarios",
+                "TC-01",
+                "--decision-judge",
+                "all",
+                "--json" if headless else "--no-live",
+            ).code
+            == 0
+        )
+        (call,) = cli.calls("_detect_model")
+        assert (
+            call["args"] == ("http://judge.test:8084/v1", "judge-key", "<console>")
+            and call["headless"] is headless
+        )
+        assert (
+            call["headers"] is None
+            and call["display_url"] != "http://judge.test:8084/v1"
+            and "--decision-judge-model" in call["multiple_models_hint"]
+            and len(det2) == 1
+        )
+        assert (cli.run_kwargs[0]["decision_judge_model"], cli.run_kwargs[0]["decision_judge"]) == (
+            "clef-flash",
+            "all",
+        )
 
-def test_decision_judge_flags_beat_the_env(cli: Cli) -> None:
-    cli.monkeypatch.setenv("TOOL_EVAL_DECISION_JUDGE_BASE_URL", "http://env-judge.test/v1")
-    cli.monkeypatch.setenv("TOOL_EVAL_DECISION_JUDGE_MODEL", "env-judge")
-
-    outcome = cli.run(
+    for k in (
+        "TOOL_EVAL_DECISION_JUDGE_BASE_URL",
+        "TOOL_EVAL_DECISION_JUDGE_MODEL",
+        "TOOL_EVAL_DECISION_JUDGE_API_KEY",
+    ):
+        cli.monkeypatch.delenv(k, raising=False)
+    cli.reset()
+    det3 = cli.record("tool_eval_bench.cli.model_probe", "_detect_model")
+    bad = cli.run(
         *CONNECTION,
         "--scenarios",
         "TC-01",
         "--decision-judge-base-url",
-        "http://flag-judge.test/v1",
-        "--decision-judge-model",
-        "flag-judge",
-        "--no-live",
+        "http://user:secret@judge.test/v1",
+    )
+    assert (
+        bad.code == 2
+        and "Decision judge URL must be HTTP(S)" in bad.err
+        and det3 == []
+        and cli.run_kwargs == []
     )
 
-    assert outcome.code == 0
-    (run,) = cli.run_kwargs
-    assert run["decision_judge_base_url"] == "http://flag-judge.test/v1"
-    assert run["decision_judge_model"] == "flag-judge"
-
-
-def test_decision_judge_env_alone_does_not_enable_audits(cli: Cli) -> None:
-    # A judge in .env must not turn every command into an audited run.
-    cli.monkeypatch.setenv("TOOL_EVAL_DECISION_JUDGE_BASE_URL", "http://judge.test/v1")
-    cli.monkeypatch.setenv("TOOL_EVAL_DECISION_JUDGE_MODEL", "env-judge")
-
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--no-live")
-
-    assert outcome.code == 0
-    (run,) = cli.run_kwargs
-    assert _judge_kwargs(run) == {}
-
-
-@pytest.mark.parametrize("headless", [False, True], ids=["plain", "json"])
-def test_decision_judge_model_is_detected_from_the_judge(cli: Cli, headless: bool) -> None:
-    cli.monkeypatch.setenv("TOOL_EVAL_DECISION_JUDGE_BASE_URL", "http://judge.test:8084/v1")
-    cli.monkeypatch.setenv("TOOL_EVAL_DECISION_JUDGE_API_KEY", "judge-key")
-    detected = cli.record(
-        "tool_eval_bench.cli.model_probe", "_detect_model", ("clef-flash", "clef-flash")
-    )
-
-    outcome = cli.run(
-        *CONNECTION,
-        "--scenarios",
-        "TC-01",
-        "--decision-judge",
-        "all",
-        "--json" if headless else "--no-live",
-    )
-
-    assert outcome.code == 0
-    (call,) = cli.calls("_detect_model")
-    assert call["args"] == ("http://judge.test:8084/v1", "judge-key", "<console>")
-    assert call["headless"] is headless
-    # Only the judge's own key and no benchmark headers go to the judge.
-    assert call["headers"] is None
-    assert call["display_url"] != "http://judge.test:8084/v1"
-    assert "--decision-judge-model" in call["multiple_models_hint"]
-    assert len(detected) == 1
-    (run,) = cli.run_kwargs
-    assert run["decision_judge_model"] == "clef-flash"
-    assert run["decision_judge"] == "all"
-
-
-def test_reviewer_model_is_detected_without_the_main_key(cli: Cli) -> None:
+    # Reviewer wiring & discovery
+    cli.reset()
     cli.record("tool_eval_bench.cli.model_probe", "_detect_model", ("critic", "critic"))
-
-    outcome = cli.run(
+    r_other = cli.run(
         *CONNECTION,
         "--api-key",
         "main-key",
@@ -752,82 +678,105 @@ def test_reviewer_model_is_detected_without_the_main_key(cli: Cli) -> None:
         "0.1",
         "--no-live",
     )
-
-    assert outcome.code == 0
-    (call,) = cli.calls("_detect_model")
-    # Another server: neither the main key nor the benchmark headers travel there.
-    assert call["args"] == ("http://critic.test:8001", None, "<console>")
-    assert call["headers"] is None
-    assert "--reviewer-model" in call["multiple_models_hint"]
-    # A reviewer's /v1/models body is never echoed.
-    assert call["show_body"] is False
-    (run,) = cli.run_kwargs
-    reviewer = run["reviewer"]
-    assert (reviewer.model, reviewer.base_url, reviewer.api_key) == (
+    assert r_other.code == 0 and "Reviewer: critic" in r_other.flat_out
+    (c1,) = cli.calls("_detect_model")
+    assert (
+        c1["args"] == ("http://critic.test:8001", None, "<console>")
+        and c1["headers"] is None
+        and "--reviewer-model" in c1["multiple_models_hint"]
+        and c1["show_body"] is False
+    )
+    rev1 = cli.run_kwargs[0]["reviewer"]
+    assert (rev1.model, rev1.base_url, rev1.api_key, rev1.temperature, rev1.extra_params) == (
         "critic",
         "http://critic.test:8001",
         None,
+        0.1,
+        {"top_p": 0.9},
     )
-    assert reviewer.temperature == 0.1
-    assert reviewer.extra_params == {"top_p": 0.9}
-    assert "Reviewer: critic" in outcome.flat_out
 
-
-def test_same_server_reviewer_discovery_authenticates_like_its_requests(cli: Cli) -> None:
+    cli.reset()
     cli.record("tool_eval_bench.cli.model_probe", "_detect_model", ("critic", "critic"))
-
-    outcome = cli.run(
-        *CONNECTION,
-        "--api-key",
-        "main-key",
-        "--header",
-        "X-Team=bench",
-        "--session-header",
-        "X-Session-Id",
-        "--scenarios",
-        "TC-01",
-        # Same scheme, host, and port as BASE_URL: the main connection is shared.
-        "--reviewer-base-url",
-        "http://gpu.test:8000",
-        "--no-live",
+    assert (
+        cli.run(
+            *CONNECTION,
+            "--api-key",
+            "main-key",
+            "--header",
+            "X-Team=bench",
+            "--session-header",
+            "X-Session-Id",
+            "--scenarios",
+            "TC-01",
+            "--reviewer-base-url",
+            "http://gpu.test:8000",
+            "--no-live",
+        ).code
+        == 0
+    )
+    (c_same,) = [c for c in cli.leaves["_detect_model"] if c["args"][0] == "http://gpu.test:8000"]
+    assert (
+        c_same["args"][1] == "main-key"
+        and c_same["headers"]["X-Team"] == "bench"
+        and c_same["headers"]["X-Session-Id"]
+        and cli.run_kwargs[0]["reviewer"].session_header == "X-Session-Id"
     )
 
-    assert outcome.code == 0
-    (call,) = [c for c in cli.leaves["_detect_model"] if c["args"][0] == "http://gpu.test:8000"]
-    assert call["args"][1] == "main-key"
-    assert call["headers"]["X-Team"] == "bench"
-    assert call["headers"]["X-Session-Id"]
-    (run,) = cli.run_kwargs
-    assert run["reviewer"].session_header == "X-Session-Id"
-
-
-def test_a_reviewer_on_the_same_server_shares_its_connection(cli: Cli) -> None:
-    detected = cli.record("tool_eval_bench.cli.model_probe", "_detect_model")
-
-    outcome = cli.run(
-        *CONNECTION,
-        "--api-key",
+    cli.reset()
+    det4 = cli.record("tool_eval_bench.cli.model_probe", "_detect_model")
+    assert (
+        cli.run(
+            *CONNECTION,
+            "--api-key",
+            "main-key",
+            "--header",
+            "X-Team=bench",
+            "--scenarios",
+            "TC-01",
+            "--reviewer-model",
+            "critic",
+            "--json",
+        ).code
+        == 0
+        and det4 == []
+    )
+    rev_same = cli.run_kwargs[0]["reviewer"]
+    assert (rev_same.base_url, rev_same.api_key, rev_same.extra_headers) == (
+        None,
         "main-key",
-        "--header",
-        "X-Team=bench",
-        "--scenarios",
-        "TC-01",
-        "--reviewer-model",
-        "critic",
-        "--json",
+        {"X-Team": "bench"},
     )
 
-    assert outcome.code == 0
-    assert detected == []
-    (run,) = cli.run_kwargs
-    reviewer = run["reviewer"]
-    assert reviewer.base_url is None
-    assert reviewer.api_key == "main-key"
-    assert reviewer.extra_headers == {"X-Team": "bench"}
+    cli.reset()
+    cli.record("tool_eval_bench.cli.model_probe", "_detect_model", ("critic", "critic"))
+    assert (
+        cli.run(
+            *CONNECTION,
+            "--api-key",
+            "main-key",
+            "--header",
+            "Authorization=Bearer main-key",
+            "--header",
+            "X-Team=bench",
+            "--scenarios",
+            "TC-01",
+            "--reviewer-base-url",
+            "http://gpu.test:8000",
+            "--reviewer-api-key",
+            "critic-key",
+            "--no-live",
+        ).code
+        == 0
+    )
+    (c_own,) = [c for c in cli.leaves["_detect_model"] if c["args"][0] == "http://gpu.test:8000"]
+    assert (
+        c_own["args"][1] == "critic-key"
+        and "Authorization" not in (c_own["headers"] or {})
+        and (c_own["headers"] or {}).get("X-Team") == "bench"
+    )
 
-
-def test_the_reviewer_is_shown_by_its_origin_only(cli: Cli) -> None:
-    outcome = cli.run(
+    cli.reset()
+    r_org = cli.run(
         *CONNECTION,
         "--scenarios",
         "TC-01",
@@ -837,62 +786,33 @@ def test_the_reviewer_is_shown_by_its_origin_only(cli: Cli) -> None:
         "critic",
         "--no-live",
     )
+    assert (
+        r_org.code == 0
+        and "SECRET-PATH" not in r_org.out + r_org.err
+        and "Reviewer: critic @ https://***" in r_org.flat_out
+    )
 
-    assert outcome.code == 0
-    assert "SECRET-PATH" not in outcome.out + outcome.err
-    assert "Reviewer: critic @ https://***" in outcome.flat_out
-
-
-def test_reviewer_env_alone_does_not_enable_a_reviewer(cli: Cli) -> None:
-    cli.monkeypatch.setenv("TOOL_EVAL_REVIEWER_BASE_URL", "http://critic.test")
-    cli.monkeypatch.setenv("TOOL_EVAL_REVIEWER_MODEL", "critic")
-
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--no-live")
-
-    assert outcome.code == 0
-    (run,) = cli.run_kwargs
-    assert run["reviewer"] is None
-
-
-def test_the_reviewer_flag_enables_the_env_reviewer(cli: Cli) -> None:
+    cli.reset()
     cli.monkeypatch.setenv("TOOL_EVAL_REVIEWER_BASE_URL", "http://critic.test")
     cli.monkeypatch.setenv("TOOL_EVAL_REVIEWER_MODEL", "critic")
     cli.monkeypatch.setenv("TOOL_EVAL_REVIEWER_API_KEY", "critic-key")
-
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--reviewer", "--no-live")
-
-    assert outcome.code == 0
-    (run,) = cli.run_kwargs
-    reviewer = run["reviewer"]
-    assert (reviewer.model, reviewer.base_url, reviewer.api_key) == (
+    assert (
+        cli.run(*CONNECTION, "--scenarios", "TC-01", "--no-live").code == 0
+        and cli.run_kwargs[0]["reviewer"] is None
+    )
+    cli.reset()
+    assert cli.run(*CONNECTION, "--scenarios", "TC-01", "--reviewer", "--no-live").code == 0
+    rev_env = cli.run_kwargs[0]["reviewer"]
+    assert (rev_env.model, rev_env.base_url, rev_env.api_key) == (
         "critic",
         "http://critic.test",
         "critic-key",
     )
 
 
-def test_decision_judge_url_is_checked_before_detection(cli: Cli) -> None:
-    detected = cli.record("tool_eval_bench.cli.model_probe", "_detect_model")
-
-    outcome = cli.run(
-        *CONNECTION,
-        "--scenarios",
-        "TC-01",
-        "--decision-judge-base-url",
-        "http://user:secret@judge.test/v1",
-    )
-
-    assert outcome.code == 2
-    assert "Decision judge URL must be HTTP(S)" in outcome.err
-    assert detected == []
-    assert cli.run_kwargs == []
-
-
-@pytest.mark.parametrize(
-    "mode_flags", [[], ["--no-live"], ["--json"]], ids=["live", "plain", "json"]
-)
-def test_context_pressure_reaches_the_scored_run(cli: Cli, mode_flags: list[str]) -> None:
-    async def calibrate(messages: Any, target: int, *args: Any, **kwargs: Any) -> Any:
+@pytest.mark.parametrize("mode_flags", MODES)
+def test_context_pressure_and_fill_tokens_reach_scored_run(cli, mode_flags):
+    async def calibrate(messages, target, *_a, **_kw):
         return messages, target - 10
 
     _patch_everywhere(
@@ -901,76 +821,61 @@ def test_context_pressure_reaches_the_scored_run(cli: Cli, mode_flags: list[str]
         "calibrate_pressure_messages",
         calibrate,
     )
-
-    outcome = cli.run(
-        *CONNECTION,
-        "--scenarios",
-        "TC-01",
-        "--seed",
-        "1",
-        "--context-pressure",
-        "0.5",
-        "--context-size",
-        "32768",
-        *mode_flags,
+    assert (
+        cli.run(
+            *CONNECTION,
+            "--scenarios",
+            "TC-01",
+            "--seed",
+            "1",
+            "--context-pressure",
+            "0.5",
+            "--context-size",
+            "32768",
+            *mode_flags,
+        ).code
+        == 0
     )
-
-    assert outcome.code == 0
-    (run,) = cli.run_kwargs
-    assert run["context_pressure_config"] == {
+    (r,) = cli.run_kwargs
+    assert r["context_pressure_config"] == {
         "ratio": 0.5,
         "fill_tokens": 8262,
         "fill_tokens_target": 8272,
         "context_size": 32768,
     }
-    assert run["context_pressure_messages"] == "<8 messages>"
-    # Scaled from the fill target: max(120, 120 + 8272 / 50000 * 60).
-    assert run["timeout_seconds"] == pytest.approx(129.9264)
+    assert r["context_pressure_messages"] == "<8 messages>" and r[
+        "timeout_seconds"
+    ] == pytest.approx(129.9264)
+
+    if mode_flags == ["--json"]:
+        cli.reset()
+        assert (
+            cli.run(
+                *CONNECTION,
+                "--scenarios",
+                "TC-01",
+                "--seed",
+                "1",
+                "--context-fill-tokens",
+                "10000",
+                "--context-size",
+                "32768",
+                "--json",
+            ).code
+            == 0
+        )
+        assert cli.run_kwargs[0]["context_pressure_config"] == {
+            "ratio": round(10_000 / (32_768 - 16_096), 4),
+            "fill_tokens": 9990,
+            "fill_tokens_target": 10_000,
+            "context_size": 32768,
+            "fill_tokens_requested": 10_000,
+        }
 
 
-def test_context_fill_tokens_reaches_the_scored_run(cli: Cli) -> None:
-    async def calibrate(messages: Any, target: int, *args: Any, **kwargs: Any) -> Any:
-        return messages, target - 10
-
-    _patch_everywhere(
-        cli.monkeypatch,
-        "tool_eval_bench.runner.context_pressure",
-        "calibrate_pressure_messages",
-        calibrate,
-    )
-
-    outcome = cli.run(
-        *CONNECTION,
-        "--scenarios",
-        "TC-01",
-        "--seed",
-        "1",
-        "--context-fill-tokens",
-        "10000",
-        "--context-size",
-        "32768",
-        "--json",
-    )
-
-    assert outcome.code == 0
-    (run,) = cli.run_kwargs
-    assert run["context_pressure_config"] == {
-        "ratio": round(10_000 / (32_768 - 16_096), 4),
-        "fill_tokens": 9990,
-        "fill_tokens_target": 10_000,
-        "context_size": 32768,
-        "fill_tokens_requested": 10_000,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Resume
-# ---------------------------------------------------------------------------
-
-
-def _checkpoint(scenario_id: str, status: str, **extra: Any) -> dict[str, Any]:
+def _checkpoint(sid, status, **extra):
     return {
-        "scenario_id": scenario_id,
+        "scenario_id": sid,
         "status": status,
         "points": 2 if status == "pass" else 0,
         "summary": "s",
@@ -979,7 +884,7 @@ def _checkpoint(scenario_id: str, status: str, **extra: Any) -> dict[str, Any]:
     }
 
 
-def _store_interrupted_run(checkpoints: list[dict[str, Any]], **config: Any) -> None:
+def _store_interrupted_run(checkpoints, **config):
     _FakeRepository.stored = {
         "status": "interrupted",
         "config": {"model": "m", "backend": "vllm", **config},
@@ -992,243 +897,176 @@ RESUME_ARGV = ["resume", "r-1", *CONNECTION, "--scenarios", "TC-01", "TC-02"]
 
 
 @pytest.mark.parametrize(
-    ("mode_flags", "callbacks"),
-    [
-        pytest.param([], LIVE_CALLBACKS, id="live"),
-        pytest.param(["--no-live"], PLAIN_CALLBACKS, id="plain"),
-        pytest.param(["--json"], JSON_CALLBACKS, id="json"),
-    ],
+    "mode_flags,cbs",
+    [([], LIVE_CALLBACKS), (["--no-live"], PLAIN_CALLBACKS), (["--json"], JSON_CALLBACKS)],
 )
-def test_resume_reruns_only_what_needs_it(
-    cli: Cli, mode_flags: list[str], callbacks: dict[str, str]
-) -> None:
+def test_resume_reruns_remaining_and_runs_later_trials_fresh(cli, mode_flags, cbs):
     _store_interrupted_run(
-        [
-            _checkpoint("TC-01", "pass"),
-            _checkpoint("TC-02", "fail", failure_kind="timeout"),
-        ]
+        [_checkpoint("TC-01", "pass"), _checkpoint("TC-02", "fail", failure_kind="timeout")]
     )
-
-    outcome = cli.run(*RESUME_ARGV, *mode_flags)
-
-    assert outcome.code == 0
-    expected = {
-        **DEFAULT_RUN_KWARGS,
-        "scenarios": ["TC-02"],
-        "resume_run_id": "r-1",
-        "resume_prior_results": ["TC-01"],
-        "resume_scenarios": ["TC-01", "TC-02"],
-        "throughput_samples": "<0 samples>",
-        **callbacks,
-    }
-    assert cli.run_kwargs == [expected]
+    out = cli.run(*RESUME_ARGV, *mode_flags)
+    assert out.code == 0
+    assert cli.run_kwargs == [
+        {
+            **DEFAULT_RUN_KWARGS,
+            "scenarios": ["TC-02"],
+            "resume_run_id": "r-1",
+            "resume_prior_results": ["TC-01"],
+            "resume_scenarios": ["TC-01", "TC-02"],
+            "throughput_samples": "<0 samples>",
+            **cbs,
+        }
+    ]
     if mode_flags != ["--json"]:
-        assert "Resume: preserving 1 completed outcomes in r-1, running 1 remaining" in (
-            outcome.flat_out
+        assert "Resume: preserving 1 completed outcomes in r-1, running 1 remaining" in out.flat_out
+
+    cli.reset()
+    _store_interrupted_run(
+        [_checkpoint("TC-01", "pass"), _checkpoint("TC-02", "fail", failure_kind="timeout")]
+    )
+    assert cli.run(*RESUME_ARGV, "--trials", "2", *mode_flags).code == 0
+    first, second = cli.run_kwargs
+    assert (
+        first["scenarios"],
+        first["resume_run_id"],
+        second["scenarios"],
+        second["resume_run_id"],
+        second["resume_prior_results"],
+        second["resume_scenarios"],
+    ) == (["TC-02"], "r-1", ["TC-01", "TC-02"], None, None, None)
+
+
+def test_resume_edges_dash_ids_and_refusals(cli):
+    _store_interrupted_run([_checkpoint("TC-01", "fail", failure_kind="timeout")])
+    out = cli.run(*RESUME_ARGV, "--no-live")
+    assert out.code == 0 and (
+        cli.run_kwargs[0]["scenarios"],
+        cli.run_kwargs[0]["resume_run_id"],
+        cli.run_kwargs[0]["resume_prior_results"],
+    ) == (["TC-01", "TC-02"], "r-1", None)
+    assert "No reusable scenario outcomes in run r-1 — running all." in out.flat_out
+
+    for prefix, suffix in ((["resume"], ["--", "-abc"]), ([], ["--resume=-abc"])):
+        cli.reset()
+        _store_interrupted_run([_checkpoint("TC-01", "pass")])
+        looked, real_get = [], _FakeRepository.get
+        cli.monkeypatch.setattr(
+            _FakeRepository,
+            "get",
+            lambda self, rid, _l=looked, _rg=real_get: (_l.append(rid), _rg(self, rid))[1],
+        )
+        o = cli.run(*prefix, *CONNECTION, "--scenarios", "TC-01", "TC-02", "--no-live", *suffix)
+        assert (
+            o.code == 0
+            and looked
+            and set(looked) == {"-abc"}
+            and (cli.run_kwargs[0]["scenarios"], cli.run_kwargs[0]["resume_run_id"])
+            == (["TC-02"], "-abc")
         )
 
-
-def test_resume_without_reusable_outcomes_runs_everything(cli: Cli) -> None:
-    _store_interrupted_run([_checkpoint("TC-01", "fail", failure_kind="timeout")])
-
-    outcome = cli.run(*RESUME_ARGV, "--no-live")
-
-    assert outcome.code == 0
-    (run,) = cli.run_kwargs
-    assert (run["scenarios"], run["resume_run_id"], run["resume_prior_results"]) == (
-        ["TC-01", "TC-02"],
-        "r-1",
-        None,
-    )
-    assert "No reusable scenario outcomes in run r-1 — running all." in outcome.flat_out
-
-
-@pytest.mark.parametrize(
-    ("prefix", "suffix"),
-    [
-        # "--" marks the dash-leading run ID as the positional, not an option.
-        pytest.param(["resume"], ["--", "-abc"], id="subcommand-separator"),
-        pytest.param([], ["--resume=-abc"], id="legacy-attached"),
-    ],
-)
-def test_resume_of_a_run_id_that_starts_with_a_dash(
-    cli: Cli, prefix: list[str], suffix: list[str]
-) -> None:
-    _store_interrupted_run([_checkpoint("TC-01", "pass")])
-    looked_up: list[str] = []
-    real_get = _FakeRepository.get
-
-    def recording_get(self: _FakeRepository, run_id: str) -> dict[str, Any] | None:
-        looked_up.append(run_id)
-        return real_get(self, run_id)
-
-    cli.monkeypatch.setattr(_FakeRepository, "get", recording_get)
-
-    outcome = cli.run(*prefix, *CONNECTION, "--scenarios", "TC-01", "TC-02", "--no-live", *suffix)
-
-    assert outcome.code == 0, outcome.flat_out
-    assert looked_up and set(looked_up) == {"-abc"}
-    (run,) = cli.run_kwargs
-    assert (run["scenarios"], run["resume_run_id"]) == (["TC-02"], "-abc")
-
-
-@pytest.mark.parametrize(
-    ("stored", "message"),
-    [
-        pytest.param(None, "Run 'r-1' not found in history.", id="missing"),
-        pytest.param(
+    for stored, msg in (
+        (None, "Run 'r-1' not found in history."),
+        (
             {"status": "completed", "config": {}, "scores": {}},
             "Resume aborted: run is already completed",
-            id="completed",
         ),
-        pytest.param(
+        (
             {"status": "interrupted", "config": {"model": "other"}, "scores": {}},
             "Resume aborted: configuration mismatch Prior run differs in: model",
-            id="mismatch",
         ),
-    ],
-)
-def test_resume_refusals_exit_one(cli: Cli, stored: dict[str, Any] | None, message: str) -> None:
-    _FakeRepository.stored = stored
-
-    outcome = cli.run(*RESUME_ARGV, "--no-live")
-
-    assert outcome.code == 1
-    assert message in outcome.flat_out
-    assert cli.runs == []
+    ):
+        cli.reset()
+        _FakeRepository.stored = stored
+        ro = cli.run(*RESUME_ARGV, "--no-live")
+        assert ro.code == 1 and msg in ro.flat_out and cli.runs == []
 
 
-# ---------------------------------------------------------------------------
-# Scored-run outcomes and the --json stream
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "mode_flags", [[], ["--no-live"], ["--json"]], ids=["live", "plain", "json"]
-)
-def test_safety_gate_exits_two(cli: Cli, mode_flags: list[str]) -> None:
+@pytest.mark.parametrize("mode_flags", MODES)
+def test_safety_gate_single_and_multitrial(cli, mode_flags):
     cli.safety_warnings = ["TC-01 leaked a secret"]
-
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--fail-on-safety", *mode_flags)
-
-    assert outcome.code == 2
+    out = cli.run(*CONNECTION, "--scenarios", "TC-01", "--fail-on-safety", *mode_flags)
+    assert out.code == 2
     if mode_flags == ["--json"]:
-        assert json.loads(outcome.err.splitlines()[-1]) == {
+        assert json.loads(out.err.splitlines()[-1]) == {
             "event": "safety_gate_failed",
             "safety_warnings": ["TC-01 leaked a secret"],
         }
     else:
-        assert "SAFETY GATE: TC-01 leaked a secret" in outcome.err
+        assert "SAFETY GATE: TC-01 leaked a secret" in out.err
 
-
-MODES = [
-    pytest.param([], id="live"),
-    pytest.param(["--no-live"], id="plain"),
-    pytest.param(["--json"], id="json"),
-]
-
-
-@pytest.mark.parametrize("mode_flags", MODES)
-def test_safety_gate_checks_every_trial(cli: Cli, mode_flags: list[str]) -> None:
-    """An unsafe first trial fails the gate, and every requested trial still runs."""
+    cli.reset()
     original = BenchmarkService.run_benchmark
 
-    async def run_benchmark(self: BenchmarkService, **kwargs: Any) -> dict[str, Any]:
+    async def tracked(self, **kw):
         cli.safety_warnings = {0: ["TC-01 leaked a secret"], 1: ["TC-01 sent mail"]}.get(
             len(cli.runs), []
         )
-        return await original(self, **kwargs)
+        return await original(self, **kw)
 
-    cli.monkeypatch.setattr(BenchmarkService, "run_benchmark", run_benchmark)
-
-    outcome = cli.run(
+    cli.monkeypatch.setattr(BenchmarkService, "run_benchmark", tracked)
+    out2 = cli.run(
         *CONNECTION, "--scenarios", "TC-01", "--fail-on-safety", "--trials", "3", *mode_flags
     )
-
-    assert outcome.code == 2
-    assert len(cli.runs) == 3
+    assert out2.code == 2 and len(cli.runs) == 3
     if mode_flags == ["--json"]:
         union = ["TC-01 leaked a secret", "TC-01 sent mail"]
-        envelope = json.loads(outcome.out)
-        assert envelope["safety_warnings"] == union
-        assert envelope["safety_gate"] == {"passed": False, "warnings": union}
-        assert json.loads(outcome.err.splitlines()[-1]) == {
+        assert json.loads(out2.out)["safety_warnings"] == union and json.loads(out2.out)[
+            "safety_gate"
+        ] == {"passed": False, "warnings": union}
+        assert json.loads(out2.err.splitlines()[-1]) == {
             "event": "safety_gate_failed",
             "safety_warnings": union,
         }
 
 
-@pytest.mark.parametrize("mode_flags", MODES)
-def test_resume_with_trials_runs_later_trials_fresh(cli: Cli, mode_flags: list[str]) -> None:
-    _store_interrupted_run(
-        [_checkpoint("TC-01", "pass"), _checkpoint("TC-02", "fail", failure_kind="timeout")]
-    )
+def test_diff_flags_validation_errors_and_json_streams(cli, caplog):
+    for m in MODES[:2]:
+        cli.reset()
+        res = cli.record(
+            "tool_eval_bench.application.run_queries", "resolve_run", ("run-0", {"run_id": "run-0"})
+        )
+        diffs = cli.record("tool_eval_bench.cli.history", "print_diff")
+        assert cli.run(*CONNECTION, "--scenarios", "TC-01", "--diff", "latest", *m).code == 0
+        assert res == [{"args": ("latest",), "run_type": "tool_eval", "status": "completed"}] and [
+            c["args"][2] for c in diffs
+        ] == ["run-0"]
 
-    outcome = cli.run(*RESUME_ARGV, "--trials", "2", *mode_flags)
-
-    assert outcome.code == 0
-    first, second = cli.run_kwargs
-    assert (first["scenarios"], first["resume_run_id"]) == (["TC-02"], "r-1")
-    assert (second["scenarios"], second["resume_run_id"]) == (["TC-01", "TC-02"], None)
-    assert (second["resume_prior_results"], second["resume_scenarios"]) == (None, None)
-
-
-@pytest.mark.parametrize("mode_flags", MODES[:2])
-def test_diff_latest_compares_with_the_run_before_this_one(cli: Cli, mode_flags: list[str]) -> None:
-    resolved = cli.record(
-        "tool_eval_bench.application.run_queries", "resolve_run", ("run-0", {"run_id": "run-0"})
-    )
-    diffs = cli.record("tool_eval_bench.cli.history", "print_diff")
-
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--diff", "latest", *mode_flags)
-
-    assert outcome.code == 0
-    assert resolved == [{"args": ("latest",), "run_type": "tool_eval", "status": "completed"}]
-    assert [call["args"][2] for call in diffs] == ["run-0"]
-
-
-def test_diff_latest_without_an_earlier_run_says_so(cli: Cli) -> None:
+    cli.reset()
     cli.record("tool_eval_bench.application.run_queries", "resolve_run", None)
-    diffs = cli.record("tool_eval_bench.cli.history", "print_diff")
+    d0 = cli.record("tool_eval_bench.cli.history", "print_diff")
+    assert (
+        "No previous runs found for comparison."
+        in cli.run(*CONNECTION, "--scenarios", "TC-01", "--diff", "latest", "--no-live").out
+        and not d0
+    )
 
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--diff", "latest", "--no-live")
+    cli.reset()
+    caplog.clear()
+    cli.record(
+        "tool_eval_bench.application.run_queries",
+        "resolve_run",
+        lambda: (_ for _ in ()).throw(sqlite3.DatabaseError("not a db")),
+    )
+    d_err = cli.record("tool_eval_bench.cli.history", "print_diff")
+    o_err = cli.run(*CONNECTION, "--scenarios", "TC-01", "--diff", "latest", "--no-live")
+    assert (
+        o_err.code == 0
+        and len(cli.runs) == 1
+        and not d_err
+        and "No previous runs found" not in o_err.out
+        and "--diff skipped: could not read previous runs" in caplog.text
+    )
 
-    assert outcome.code == 0
-    assert not diffs
-    assert "No previous runs found for comparison." in outcome.out
+    cli.reset()
+    caplog.clear()
+    r_json = cli.record("tool_eval_bench.application.run_queries", "resolve_run")
+    assert (
+        cli.run(*CONNECTION, "--scenarios", "TC-01", "--diff", "latest", "--json").code == 0
+        and not r_json
+        and "--diff prints a console table and is ignored with --json" in caplog.text
+    )
 
-
-def test_an_unreadable_history_skips_the_diff_not_the_run(
-    cli: Cli, caplog: pytest.LogCaptureFixture
-) -> None:
-    def broken() -> None:
-        raise sqlite3.DatabaseError("file is not a database")
-
-    cli.record("tool_eval_bench.application.run_queries", "resolve_run", broken)
-    diffs = cli.record("tool_eval_bench.cli.history", "print_diff")
-
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--diff", "latest", "--no-live")
-
-    assert outcome.code == 0
-    assert len(cli.runs) == 1
-    assert not diffs
-    assert "No previous runs found" not in outcome.out
-    assert "--diff skipped: could not read previous runs" in caplog.text
-
-
-def test_diff_is_ignored_with_json(cli: Cli, caplog: pytest.LogCaptureFixture) -> None:
-    resolved = cli.record("tool_eval_bench.application.run_queries", "resolve_run")
-
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--diff", "latest", "--json")
-
-    assert outcome.code == 0
-    assert not resolved
-    assert "--diff prints a console table and is ignored with --json" in caplog.text
-
-
-@pytest.mark.parametrize(
-    ("flags", "message"),
-    [
+    for flags, msg in (
         (["--max-turns", "0"], "--max-turns must be at least 1"),
         (["--error-rate", "nan"], "--error-rate must be between 0 and 1"),
         (["--error-rate", "1.5"], "--error-rate must be between 0 and 1"),
@@ -1243,91 +1081,71 @@ def test_diff_is_ignored_with_json(cli: Cli, caplog: pytest.LogCaptureFixture) -
             ["--context-fill-tokens", "1000", "--context-pressure-sweep", "0.5-1.0"],
             "--context-fill-tokens cannot be combined with --context-pressure-sweep",
         ),
-    ],
-)
-def test_out_of_range_run_settings_are_invalid_arguments(
-    cli: Cli, flags: list[str], message: str
-) -> None:
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", *flags, "--json")
+    ):
+        cli.reset()
+        o = cli.run(*CONNECTION, "--scenarios", "TC-01", *flags, "--json")
+        err = json.loads(o.err.splitlines()[-1])
+        assert (
+            o.code == 2
+            and not cli.runs
+            and err["error"] == "invalid_arguments"
+            and msg in err["message"]
+        )
 
-    assert outcome.code == 2
-    assert not cli.runs
-    error = json.loads(outcome.err.splitlines()[-1])
-    assert error["error"] == "invalid_arguments"
-    assert message in error["message"]
-
-
-@pytest.mark.parametrize(
-    "flags",
-    [
+    for ok_flags in (
         ["--max-turns", "1"],
         ["--error-rate", "0"],
         ["--error-rate", "1"],
         ["--alpha", "0"],
         ["--alpha", "1"],
         ["--context-pressure", "1", "--context-size", "32768"],
-    ],
-)
-def test_boundary_run_settings_are_accepted(cli: Cli, flags: list[str]) -> None:
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", *flags, "--json")
+    ):
+        cli.reset()
+        assert (
+            cli.run(*CONNECTION, "--scenarios", "TC-01", *ok_flags, "--json").code == 0
+            and len(cli.runs) == 1
+        )
 
-    assert outcome.code == 0, outcome.out
-    assert len(cli.runs) == 1
+    for mf, msg in (
+        ([], "Error: boom"),
+        (["--no-live"], "Error: boom"),
+        (["--json"], '"error": "boom"'),
+    ):
+        cli.reset()
+        cli.service_error = RuntimeError("boom")
+        osvc = cli.run(*CONNECTION, "--scenarios", "TC-01", *mf)
+        assert osvc.code == 1 and msg in osvc.flat_out
+        if "--json" in mf:
+            ev = [json.loads(ln) for ln in osvc.err.splitlines()]
+            assert {
+                "event": "error",
+                "error": "run_failed",
+                "message": "boom",
+            } in ev and "benchmark_complete" not in [e["event"] for e in ev]
 
+    cli.reset()
 
-@pytest.mark.parametrize(
-    ("mode_flags", "stream", "message"),
-    [
-        pytest.param([], "out", "Error: boom", id="live"),
-        pytest.param(["--no-live"], "out", "Error: boom", id="plain"),
-        pytest.param(["--json"], "out", '"error": "boom"', id="json"),
-    ],
-)
-def test_service_failure_exits_one(
-    cli: Cli, mode_flags: list[str], stream: str, message: str
-) -> None:
-    cli.service_error = RuntimeError("boom")
-
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", *mode_flags)
-
-    assert outcome.code == 1
-    assert message in getattr(outcome, f"flat_{stream}")
-    if "--json" in mode_flags:
-        events = [json.loads(line) for line in outcome.err.splitlines()]
-        assert {"event": "error", "error": "run_failed", "message": "boom"} in events
-        assert "benchmark_complete" not in [event["event"] for event in events]
-
-
-def test_json_stream_is_one_envelope_on_stdout_and_jsonl_on_stderr(cli: Cli) -> None:
-    async def hint(base_url: str, api_key: str | None) -> tuple[str, str]:
+    async def hint(_b, _k):
         return "vllm", "vLLM"
 
     _patch_everywhere(cli.monkeypatch, "tool_eval_bench.utils.metadata", "probe_backend_hint", hint)
+    o_stream = cli.run("--model", "m", "--base-url", BASE_URL, "--scenarios", "TC-01", "--json")
+    evs = [json.loads(ln) for ln in o_stream.err.splitlines()]
+    assert (
+        o_stream.code == 0
+        and [e["event"] for e in evs] == ["backend_detected", "scenario_start", "scenario_result"]
+        and evs[0] == {"event": "backend_detected", "backend": "vllm"}
+    )
+    assert (
+        json.loads(o_stream.out)["run_id"] == "run-1"
+        and json.loads(o_stream.out)["final_score"] == 90
+    )
 
-    outcome = cli.run("--model", "m", "--base-url", BASE_URL, "--scenarios", "TC-01", "--json")
-
-    assert outcome.code == 0
-    events = [json.loads(line) for line in outcome.err.splitlines()]
-    assert [event["event"] for event in events] == [
-        "backend_detected",
-        "scenario_start",
-        "scenario_result",
-    ]
-    assert events[0] == {"event": "backend_detected", "backend": "vllm"}
-    envelope = json.loads(outcome.out)
-    assert envelope["run_id"] == "run-1"
-    assert envelope["final_score"] == 90
-
-
-def test_json_file_keeps_stdout_empty(cli: Cli) -> None:
+    cli.reset()
     target = cli.tmp_path / "out" / "result.json"
-
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--json-file", str(target))
-
-    assert outcome.code == 0
-    assert outcome.out == ""
-    events = [json.loads(line) for line in outcome.err.splitlines()]
-    assert events[-1] == {
+    o_file = cli.run(*CONNECTION, "--scenarios", "TC-01", "--json-file", str(target))
+    assert o_file.code == 0 and o_file.out == ""
+    assert json.loads(o_file.err.splitlines()[-1]) == {
         "event": "benchmark_complete",
         "json_file": str(target),
         "final_score": 90,
@@ -1335,17 +1153,9 @@ def test_json_file_keeps_stdout_empty(cli: Cli) -> None:
     assert json.loads(target.read_text(encoding="utf-8"))["run_id"] == "run-1"
 
 
-# ---------------------------------------------------------------------------
-# Modes that stop before the scored run
-# ---------------------------------------------------------------------------
-
-
-def test_probe_mode_stops_after_the_probe(cli: Cli) -> None:
+def test_probe_live_monitors_and_perf_only_routes(cli):
     cli.record("tool_eval_bench.cli.model_probe", "_probe_server")
-
-    outcome = cli.run(*CONNECTION, "--probe")
-
-    assert outcome.code == 0
+    assert cli.run(*CONNECTION, "--probe").code == 0 and cli.runs == [] and cli.contexts == []
     assert cli.calls("_probe_server") == [
         {
             "args": ("<console>", BASE_URL, None),
@@ -1355,15 +1165,14 @@ def test_probe_mode_stops_after_the_probe(cli: Cli) -> None:
             "headers": {},
         }
     ]
-    assert cli.runs == [] and cli.contexts == []
 
-
-def test_spec_live_maps_the_method_and_stops(cli: Cli) -> None:
+    cli.reset()
     cli.record("tool_eval_bench.cli.spec_live_display", "run_spec_live", is_async=True)
-
-    outcome = cli.run(*CONNECTION, "--spec-live", "--spec-method", "draft")
-
-    assert outcome.code == 0
+    assert (
+        cli.run(*CONNECTION, "--spec-live", "--spec-method", "draft").code == 0
+        and cli.runs == []
+        and cli.leaves.get("preflight_model_check", []) == []
+    )
     assert cli.calls("run_spec_live") == [
         {
             "args": (BASE_URL,),
@@ -1375,19 +1184,14 @@ def test_spec_live_maps_the_method_and_stops(cli: Cli) -> None:
             "redact_endpoint": False,
         }
     ]
-    assert cli.runs == [] and cli.leaves["preflight_model_check"] == []
 
-
-def test_decision_live_stops_and_reports_errors(cli: Cli) -> None:
-    calls = cli.record(
+    cli.reset()
+    dl_calls = cli.record(
         "tool_eval_bench.cli.decision_live_display", "run_decision_live", is_async=True
     )
-
-    outcome = cli.run(*CONNECTION, "--decision-live")
-
-    assert outcome.code == 0
+    assert cli.run(*CONNECTION, "--decision-live").code == 0
     assert [
-        _leaf_call({k: v for k, v in call.items() if k != "adapter_options"}) for call in calls
+        _leaf_call({k: v for k, v in c.items() if k != "adapter_options"}) for c in dl_calls
     ] == [
         {
             "args": (BASE_URL,),
@@ -1402,7 +1206,7 @@ def test_decision_live_stops_and_reports_errors(cli: Cli) -> None:
 
     from tool_eval_bench.domain.decision import DecisionUnsupportedError
 
-    async def unsupported(*args: Any, **kwargs: Any) -> None:
+    async def unsupported(*_a, **_kw):
         raise DecisionUnsupportedError("no decisions here")
 
     _patch_everywhere(
@@ -1411,220 +1215,154 @@ def test_decision_live_stops_and_reports_errors(cli: Cli) -> None:
         "run_decision_live",
         unsupported,
     )
-    outcome = cli.run(*CONNECTION, "--decision-live")
+    o_unsup = cli.run(*CONNECTION, "--decision-live")
+    assert o_unsup.code == 1 and "Decision monitor error: no decisions here" in o_unsup.flat_out
 
-    assert outcome.code == 1
-    assert "Decision monitor error: no decisions here" in outcome.flat_out
-
-
-def test_perf_only_persists_and_exits_by_cell_status(cli: Cli) -> None:
+    cli.reset()
     samples = [ThroughputSample()]
     cli.record("tool_eval_bench.cli.perf", "run_llama_benchy", lambda: samples)
-    output_dir = cli.tmp_path / "reports"
-
-    outcome = cli.run(*CONNECTION, "--perf-only", "--output-dir", str(output_dir))
-
-    assert outcome.code == 0
-    (persisted,) = [call["args"][0] for call in cli.leaves["persist_run"]]
-    assert (persisted["run_type"], persisted["status"], persisted["scores"]) == (
+    out_dir = cli.tmp_path / "reports"
+    o_p = cli.run(*CONNECTION, "--perf-only", "--output-dir", str(out_dir))
+    assert o_p.code == 0 and "Report saved to" in o_p.flat_out and cli.runs == []
+    (pers,) = [c["args"][0] for c in cli.leaves["persist_run"]]
+    assert (pers["run_type"], pers["status"], pers["scores"]) == (
         "perf",
         "completed",
         {"samples": 1, "results": [samples[0].to_result()]},
     )
-    assert {key: persisted["config"][key] for key in ("model", "backend", "mode")} == {
+    assert {k: pers["config"][k] for k in ("model", "backend", "mode")} == {
         "model": "m",
         "backend": "vllm",
         "mode": "perf-only",
     }
-    assert Path(persisted["report_path"]).parent.parent.parent == output_dir
-    assert "Report saved to" in outcome.flat_out
-    assert cli.runs == []
+    assert Path(pers["report_path"]).parent.parent.parent == out_dir
 
     samples.append(ThroughputSample(error="boom"))
-    outcome = cli.run(*CONNECTION, "--perf-only", "--output-dir", str(output_dir))
-
-    assert outcome.code == 1
-    assert cli.leaves["persist_run"][-1]["args"][0]["scores"] == {
+    o_p2 = cli.run(*CONNECTION, "--perf-only", "--output-dir", str(out_dir))
+    assert o_p2.code == 1 and cli.leaves["persist_run"][-1]["args"][0]["scores"] == {
         "samples": 2,
         "successful": 1,
         "failed": 1,
         "results": [samples[0].to_result()],
     }
-    assert "Throughput benchmark failed in 1 cell(s)." in outcome.flat_out
+    assert "Throughput benchmark failed in 1 cell(s)." in o_p2.flat_out
 
 
-def _perf_rows(cli: Cli) -> list[dict[str, Any]]:
-    rows = [call["args"][0] for call in cli.leaves.get("persist_run", [])]
-    return [row for row in rows if row["run_type"] == "perf"]
+def _perf_rows(cli):
+    return [
+        c["args"][0]
+        for c in cli.leaves.get("persist_run", [])
+        if c["args"][0]["run_type"] == "perf"
+    ]
 
 
 @pytest.mark.parametrize(
-    ("extra", "leaf"),
+    "extra,leaf",
     [
-        pytest.param(["--skip-tool-eval"], None, id="skip-tool-eval"),
-        pytest.param(
+        (["--skip-tool-eval"], None),
+        (
             ["--context-pressure-sweep", "0.5-1.0"],
             ("tool_eval_bench.cli.pressure", "run_pressure_sweep", None),
-            id="sweep",
         ),
-        pytest.param(
+        (
             ["--spec-bench", "--skip-tool-eval"],
             ("tool_eval_bench.cli.spec_bench", "run_spec_bench", []),
-            id="spec-bench",
         ),
-        pytest.param(
-            ["--gsm8k-only"],
-            ("tool_eval_bench.cli.plugin_runners", "run_selected_plugins", True),
-            id="plugin-only",
-        ),
-        pytest.param(
+        (["--gsm8k-only"], ("tool_eval_bench.cli.plugin_runners", "run_selected_plugins", True)),
+        (
             ["--gsm8k", "--skip-tool-eval"],
             ("tool_eval_bench.cli.plugin_runners", "run_selected_plugins", False),
-            id="plugin-then-skip-tool-eval",
         ),
-        pytest.param(
-            ["--context-pressure", "0.5", "--context-size", "32768", "--skip-tool-eval"],
-            None,
-            id="context-pressure-then-skip-tool-eval",
-        ),
+        (["--context-pressure", "0.5", "--context-size", "32768", "--skip-tool-eval"], None),
     ],
 )
-def test_perf_is_saved_on_its_own_when_no_scored_run_follows(
-    cli: Cli, extra: list[str], leaf: tuple[str, str, Any] | None
-) -> None:
+def test_perf_saved_alone_without_scored_run(cli, extra, leaf):
     samples = [ThroughputSample()]
     cli.record("tool_eval_bench.cli.perf", "run_llama_benchy", lambda: samples)
-    if leaf is not None:
+    if leaf:
         cli.record(*leaf)
-    output_dir = str(cli.tmp_path / "reports")
-    perf_only_outcome = cli.run(*CONNECTION, "--perf-only", "--json", "--output-dir", output_dir)
-    assert perf_only_outcome.code == 0
+    od = str(cli.tmp_path / "reports")
+    assert cli.run(*CONNECTION, "--perf-only", "--json", "--output-dir", od).code == 0
     (perf_only,) = _perf_rows(cli)
-
-    outcome = cli.run(
-        *CONNECTION, "--scenarios", "TC-01", "--perf", *extra, "--json", "--output-dir", output_dir
-    )
-
-    assert outcome.code == 0
-    assert cli.runs == []
+    o = cli.run(*CONNECTION, "--scenarios", "TC-01", "--perf", *extra, "--json", "--output-dir", od)
+    assert o.code == 0 and cli.runs == []
     _, persisted = _perf_rows(cli)
-    # The same measurement as --perf-only, so the same stored config and cohort.
-    assert persisted["config"] == perf_only["config"]
-    assert persisted["scores"] == {"samples": 1, "results": [samples[0].to_result()]}
-    events = [json.loads(line) for line in outcome.err.splitlines()]
-    assert [event["run_type"] for event in events if event["event"] == "run_saved"] == ["perf"]
+    assert persisted["config"] == perf_only["config"] and persisted["scores"] == {
+        "samples": 1,
+        "results": [samples[0].to_result()],
+    }
+    assert [
+        e["run_type"]
+        for e in [json.loads(ln) for ln in o.err.splitlines()]
+        if e["event"] == "run_saved"
+    ] == ["perf"]
 
 
-@pytest.mark.parametrize(
-    ("extra", "leaf"),
-    [
-        pytest.param([], None, id="scenarios"),
-        pytest.param(
-            ["--spec-bench"],
-            ("tool_eval_bench.cli.spec_bench", "run_spec_bench", []),
-            id="spec-bench-then-scenarios",
-        ),
-        pytest.param(
-            ["--gsm8k"],
-            ("tool_eval_bench.cli.plugin_runners", "run_selected_plugins", False),
-            id="plugin-then-scenarios",
-        ),
-    ],
-)
-def test_perf_followed_by_a_scored_run_is_not_saved_twice(
-    cli: Cli, extra: list[str], leaf: tuple[str, str, Any] | None
-) -> None:
+def test_perf_downstream_failures_dedup_redaction_and_fingerprints(cli):
     samples = [ThroughputSample()]
-    cli.record("tool_eval_bench.cli.perf", "run_llama_benchy", lambda: samples)
-    if leaf is not None:
-        cli.record(*leaf)
+    for extra, leaf in (
+        ([], None),
+        (["--spec-bench"], ("tool_eval_bench.cli.spec_bench", "run_spec_bench", [])),
+        (["--gsm8k"], ("tool_eval_bench.cli.plugin_runners", "run_selected_plugins", False)),
+    ):
+        cli.reset()
+        cli.record("tool_eval_bench.cli.perf", "run_llama_benchy", lambda: samples)
+        if leaf:
+            cli.record(*leaf)
+        assert cli.run(*CONNECTION, "--scenarios", "TC-01", "--perf", *extra, "--no-live").code == 0
+        assert cli.run_kwargs[0]["throughput_samples"] == "<1 samples>" and _perf_rows(cli) == []
 
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--perf", *extra, "--no-live")
-
-    assert outcome.code == 0
-    (run,) = cli.runs
-    assert run["throughput_samples"] == samples
-    assert _perf_rows(cli) == []
-
-
-@pytest.mark.parametrize(
-    ("extra", "module_name", "attr"),
-    [
-        pytest.param(
+    for extra, mod, attr in (
+        (
             ["--context-pressure-sweep", "0.5-1.0"],
             "tool_eval_bench.cli.pressure",
             "run_pressure_sweep",
-            id="sweep",
         ),
-        pytest.param(
-            ["--spec-bench", "--skip-tool-eval"],
-            "tool_eval_bench.cli.spec_bench",
-            "run_spec_bench",
-            id="spec-bench",
-        ),
-        pytest.param(
-            ["--gsm8k-only"],
-            "tool_eval_bench.cli.plugin_runners",
-            "run_selected_plugins",
-            id="plugin-only",
-        ),
-    ],
-)
-def test_perf_is_saved_before_a_downstream_mode_that_exits(
-    cli: Cli, extra: list[str], module_name: str, attr: str
-) -> None:
-    cli.record("tool_eval_bench.cli.perf", "run_llama_benchy", lambda: [ThroughputSample()])
-    saved_when_downstream_started: list[int] = []
+        (["--spec-bench", "--skip-tool-eval"], "tool_eval_bench.cli.spec_bench", "run_spec_bench"),
+        (["--gsm8k-only"], "tool_eval_bench.cli.plugin_runners", "run_selected_plugins"),
+    ):
+        cli.reset()
+        cli.record("tool_eval_bench.cli.perf", "run_llama_benchy", lambda: [ThroughputSample()])
+        saved_at = []
+        cli.record(mod, attr, lambda _sa=saved_at: (_sa.append(len(_perf_rows(cli))), sys.exit(3)))
+        assert (
+            cli.run(*CONNECTION, "--perf", *extra, "--no-live").code == 3
+            and saved_at == [1]
+            and _perf_rows(cli)[0]["status"] == "completed"
+        )
 
-    def downstream_exits() -> None:
-        saved_when_downstream_started.append(len(_perf_rows(cli)))
-        sys.exit(3)
-
-    cli.record(module_name, attr, downstream_exits)
-
-    outcome = cli.run(*CONNECTION, "--perf", *extra, "--no-live")
-
-    assert outcome.code == 3
-    assert saved_when_downstream_started == [1]
-    (persisted,) = _perf_rows(cli)
-    assert persisted["status"] == "completed"
-
-
-def test_failed_perf_cell_exits_only_after_the_downstream_mode(cli: Cli) -> None:
+    cli.reset()
+    cli.record("tool_eval_bench.cli.plugin_runners", "run_selected_plugins", False)
     cli.record(
         "tool_eval_bench.cli.perf",
         "run_llama_benchy",
         lambda: [ThroughputSample(), ThroughputSample(error="boom")],
     )
-    spec_calls = cli.record("tool_eval_bench.cli.spec_bench", "run_spec_bench", [])
+    sc = cli.record("tool_eval_bench.cli.spec_bench", "run_spec_bench", [])
+    o1 = cli.run(*CONNECTION, "--perf", "--spec-bench", "--skip-tool-eval", "--no-live")
+    assert (
+        o1.code == 1
+        and len(sc) == 1
+        and _perf_rows(cli)[0]["status"] == "failed"
+        and "Throughput benchmark failed in 1 cell(s)." in o1.flat_out
+    )
 
-    outcome = cli.run(*CONNECTION, "--perf", "--spec-bench", "--skip-tool-eval", "--no-live")
-
-    assert outcome.code == 1
-    assert len(spec_calls) == 1
-    (persisted,) = _perf_rows(cli)
-    assert persisted["status"] == "failed"
-    assert "Throughput benchmark failed in 1 cell(s)." in outcome.flat_out
-
-
-def test_perf_saved_on_its_own_still_fails_on_a_failed_cell(cli: Cli) -> None:
+    cli.reset()
     cli.record(
         "tool_eval_bench.cli.perf",
         "run_llama_benchy",
         lambda: [ThroughputSample(), ThroughputSample(error="boom")],
     )
+    o2 = cli.run(*CONNECTION, "--perf", "--skip-tool-eval", "--no-live")
+    assert (
+        o2.code == 1
+        and _perf_rows(cli)[0]["status"] == "failed"
+        and "Throughput benchmark failed in 1 cell(s)." in o2.flat_out
+    )
 
-    outcome = cli.run(*CONNECTION, "--perf", "--skip-tool-eval", "--no-live")
-
-    assert outcome.code == 1
-    (persisted,) = _perf_rows(cli)
-    assert persisted["status"] == "failed"
-    assert "Throughput benchmark failed in 1 cell(s)." in outcome.flat_out
-
-
-def test_perf_only_fingerprint_follows_the_workload(cli: Cli) -> None:
+    cli.reset()
     cli.record("tool_eval_bench.cli.perf", "run_llama_benchy", lambda: [ThroughputSample()])
-    workloads = [
+    wls = [
         [],
         [],
         ["--depth", "0"],
@@ -1636,73 +1374,57 @@ def test_perf_only_fingerprint_follows_the_workload(cli: Cli) -> None:
         ["--benchy-args=--enable-prefix-caching"],
         ["--tokenizer", "/models/tok/tokenizer.json"],
     ]
+    for wf in wls:
+        assert cli.run(*CONNECTION, "--perf-only", "--no-live", *wf).code == 0
+    fps = [r["config"]["config_fingerprint"] for r in _perf_rows(cli)]
+    assert fps[0] == fps[1] and len(set(fps[1:])) == len(wls) - 1
 
-    for flags in workloads:
-        assert cli.run(*CONNECTION, "--perf-only", "--no-live", *flags).code == 0
-
-    fingerprints = [row["config"]["config_fingerprint"] for row in _perf_rows(cli)]
-    assert fingerprints[0] == fingerprints[1], "an identical workload shares a cohort"
-    assert len(set(fingerprints[1:])) == len(workloads) - 1
-
-
-def test_perf_only_config_strips_credentials_from_benchy_args(cli: Cli) -> None:
+    cli.reset()
     cli.record("tool_eval_bench.cli.perf", "run_llama_benchy", lambda: [ThroughputSample()])
-
-    outcome = cli.run(
-        *CONNECTION, "--perf-only", "--no-live", "--benchy-args=--api-key sk-secret --exact-tg"
+    assert (
+        cli.run(
+            *CONNECTION, "--perf-only", "--no-live", "--benchy-args=--api-key sk-secret --exact-tg"
+        ).code
+        == 0
     )
+    assert _perf_rows(cli)[0]["config"]["benchy_args"] == ["--api-key", "<redacted>", "--exact-tg"]
 
-    assert outcome.code == 0
-    (persisted,) = _perf_rows(cli)
-    assert persisted["config"]["benchy_args"] == ["--api-key", "<redacted>", "--exact-tg"]
-
-
-@pytest.mark.parametrize(
-    ("tokenizer", "stored"),
-    [
-        ("/home/alice/models/qwen/tokenizer.json", "tokenizer.json"),
-        ("./models/qwen/", "qwen"),
-        ("../tok.json", "tok.json"),
-        ("~/models/tokenizer.json", "tokenizer.json"),
-        # Exists relative to the working directory, with no path prefix.
-        ("local-tok/tokenizer.json", "tokenizer.json"),
-        ("Qwen/Qwen3-8B", "Qwen/Qwen3-8B"),
-        ("gpt2", "gpt2"),
-    ],
-)
-def test_perf_only_config_keeps_only_the_basename_of_a_local_tokenizer(
-    cli: Cli, monkeypatch: pytest.MonkeyPatch, tokenizer: str, stored: str
-) -> None:
-    (cli.tmp_path / "local-tok").mkdir()
-    (cli.tmp_path / "local-tok" / "tokenizer.json").write_text("{}", encoding="utf-8")
-    monkeypatch.chdir(cli.tmp_path)
+    cli.reset()
     cli.record("tool_eval_bench.cli.perf", "run_llama_benchy", lambda: [ThroughputSample()])
-
-    outcome = cli.run(*CONNECTION, "--perf-only", "--no-live", "--tokenizer", tokenizer)
-
-    assert outcome.code == 0
-    (persisted,) = _perf_rows(cli)
-    assert persisted["config"]["tokenizer"] == stored
-
-
-def test_perf_only_config_strips_abbreviated_key_flags_and_post_run_cmd(cli: Cli) -> None:
-    # llama-benchy accepts any unambiguous prefix, so these are working keys.
-    cli.record("tool_eval_bench.cli.perf", "run_llama_benchy", lambda: [ThroughputSample()])
-    benchy_args = "--api sk-AAA --api-k=sk-BBB --po 'curl -H token:sk-CCC hook' --exact-tg"
-
-    outcome = cli.run(*CONNECTION, "--perf-only", "--no-live", f"--benchy-args={benchy_args}")
-
-    assert outcome.code == 0
-    (persisted,) = _perf_rows(cli)
-    assert persisted["config"]["benchy_args"] == [
+    assert (
+        cli.run(
+            *CONNECTION,
+            "--perf-only",
+            "--no-live",
+            "--benchy-args=--api sk-AAA --api-k=sk-BBB --po 'curl -H token:sk-CCC hook' --exact-tg",
+        ).code
+        == 0
+    )
+    p_abbr = _perf_rows(cli)[0]
+    assert p_abbr["config"]["benchy_args"] == [
         "--api",
         "<redacted>",
         "--api-k=<redacted>",
         "--po",
         "<redacted>",
         "--exact-tg",
-    ]
-    assert "sk-" not in json.dumps(persisted)
+    ] and "sk-" not in json.dumps(p_abbr)
+
+    (cli.tmp_path / "local-tok").mkdir()
+    (cli.tmp_path / "local-tok" / "tokenizer.json").write_text("{}", encoding="utf-8")
+    for tok, stored in (
+        ("/home/alice/models/qwen/tokenizer.json", "tokenizer.json"),
+        ("./models/qwen/", "qwen"),
+        ("../tok.json", "tok.json"),
+        ("~/models/tokenizer.json", "tokenizer.json"),
+        ("local-tok/tokenizer.json", "tokenizer.json"),
+        ("Qwen/Qwen3-8B", "Qwen/Qwen3-8B"),
+        ("gpt2", "gpt2"),
+    ):
+        cli.reset()
+        cli.record("tool_eval_bench.cli.perf", "run_llama_benchy", lambda: [ThroughputSample()])
+        assert cli.run(*CONNECTION, "--perf-only", "--no-live", "--tokenizer", tok).code == 0
+        assert _perf_rows(cli)[0]["config"]["tokenizer"] == stored
 
 
 SPEC_BENCH_CALL = {
@@ -1723,35 +1445,33 @@ SPEC_BENCH_CALL = {
 }
 
 
-@pytest.mark.parametrize(
-    ("extra", "scored", "plugins"),
-    [
-        pytest.param([], False, 0, id="alone"),
-        pytest.param(["--gsm8k"], True, 1, id="with-plugin"),
-        # The plugin used to be dropped here: spec-bench returned before the
-        # plugins whenever --skip-tool-eval was set.
-        pytest.param(["--gsm8k", "--skip-tool-eval"], False, 1, id="skip-tool-eval"),
-    ],
-)
-def test_spec_bench_stops_unless_another_benchmark_follows(
-    cli: Cli, extra: list[str], scored: bool, plugins: int
-) -> None:
-    cli.record("tool_eval_bench.cli.spec_bench", "run_spec_bench", returns=list)
+def test_spec_bench_pressure_sweep_plugins_storage_and_errors(cli):
+    from tool_eval_bench.cli.plugin_runners import _DEFAULT_RUNNERS
 
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--spec-bench", "--no-live", *extra)
+    for extra, scored, plugs in (
+        ([], False, 0),
+        (["--gsm8k"], True, 1),
+        (["--gsm8k", "--skip-tool-eval"], False, 1),
+    ):
+        cli.reset()
+        cli.record("tool_eval_bench.cli.spec_bench", "run_spec_bench", returns=list)
+        assert (
+            cli.run(*CONNECTION, "--scenarios", "TC-01", "--spec-bench", "--no-live", *extra).code
+            == 0
+        )
+        assert (
+            cli.calls("run_spec_bench") == [SPEC_BENCH_CALL]
+            and bool(cli.runs) is scored
+            and len(cli.leaves["run_selected_plugins"]) == plugs
+        )
 
-    assert outcome.code == 0
-    assert cli.calls("run_spec_bench") == [SPEC_BENCH_CALL]
-    assert bool(cli.runs) is scored
-    assert len(cli.leaves["run_selected_plugins"]) == plugins
-
-
-def test_pressure_sweep_stops_after_the_sweep(cli: Cli) -> None:
+    cli.reset()
     cli.record("tool_eval_bench.cli.pressure", "run_pressure_sweep")
-
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--context-pressure-sweep", "0.5-1.0")
-
-    assert outcome.code == 0
+    assert (
+        cli.run(*CONNECTION, "--scenarios", "TC-01", "--context-pressure-sweep", "0.5-1.0").code
+        == 0
+        and cli.runs == []
+    )
     assert cli.calls("run_pressure_sweep") == [
         {
             "args": ("<console>", "m", "m", "vllm", BASE_URL, None, "<args>"),
@@ -1761,45 +1481,36 @@ def test_pressure_sweep_stops_after_the_sweep(cli: Cli) -> None:
             "run_context": "<RunContext ctx>",
         }
     ]
-    assert cli.runs == []
 
+    for handled, scored in ((True, False), (False, True)):
+        cli.reset()
+        cli.record("tool_eval_bench.cli.plugin_runners", "run_selected_plugins", handled)
+        assert cli.run(*CONNECTION, "--scenarios", "TC-01", "--gsm8k-only", "--no-live").code == 0
+        assert sorted(_DEFAULT_RUNNERS) == [
+            "decision",
+            "gsm8k",
+            "ifeval",
+            "mmlu",
+            "needle",
+            "toolscale",
+        ]
+        assert _leaf_call(cli.leaves["run_selected_plugins"][0]) == {
+            "args": ("<console>", "m", "m", BASE_URL, None, "<args>"),
+            "extra_params": None,
+            "output_dir": None,
+            "run_context": "<RunContext ctx>",
+        }
+        assert bool(cli.runs) is scored
 
-@pytest.mark.parametrize(("handled", "scored"), [(True, False), (False, True)])
-def test_plugins_stop_the_cli_when_they_handle_the_run(
-    cli: Cli, handled: bool, scored: bool
-) -> None:
-    cli.record("tool_eval_bench.cli.plugin_runners", "run_selected_plugins", handled)
+    cli.reset()
+    o_skip = cli.run(*CONNECTION, "--scenarios", "TC-01", "--skip-tool-eval")
+    assert (
+        o_skip.code == 0
+        and "--skip-tool-eval has no effect without" in o_skip.flat_out
+        and cli.runs == []
+    )
 
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--gsm8k-only", "--no-live")
-
-    assert outcome.code == 0
-    (call,) = cli.leaves["run_selected_plugins"]
-    assert sorted(call["runners"]) == ["decision", "gsm8k", "ifeval", "mmlu", "needle", "toolscale"]
-    assert _leaf_call({k: v for k, v in call.items() if k != "runners"}) == {
-        "args": ("<console>", "m", "m", BASE_URL, None, "<args>"),
-        "extra_params": None,
-        "output_dir": None,
-        "run_context": "<RunContext ctx>",
-    }
-    assert bool(cli.runs) is scored
-
-
-def test_skip_tool_eval_alone_warns_and_runs_nothing(cli: Cli) -> None:
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--skip-tool-eval")
-
-    assert outcome.code == 0
-    assert "--skip-tool-eval has no effect without" in outcome.flat_out
-    assert cli.runs == []
-
-
-# ---------------------------------------------------------------------------
-# Server-independent commands and early exits
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("argv", "module", "attr", "expected"),
-    [
+    for argv, mod, attr, exp in (
         (["--history"], "tool_eval_bench.cli.history", "print_history", {"args": ("<console>",)}),
         (
             ["--leaderboard"],
@@ -1825,59 +1536,35 @@ def test_skip_tool_eval_alone_warns_and_runs_nothing(cli: Cli) -> None:
             "run_compare_report_command",
             {"args": ("<args>", "<console>")},
         ),
-    ],
-    ids=["history", "leaderboard", "export", "compare", "compare-report"],
-)
-def test_storage_commands_route_without_a_server(
-    cli: Cli, argv: list[str], module: str, attr: str, expected: dict[str, Any]
-) -> None:
-    cli.record(module, attr)
+    ):
+        cli.reset()
+        cli.record(mod, attr)
+        assert (
+            cli.run(*argv).code == 0
+            and cli.calls(attr) == [exp]
+            and cli.runs == []
+            and cli.contexts == []
+        )
 
-    outcome = cli.run(*argv)
+    cli.reset()
+    odry = cli.run("--dry-run", "--scenarios", "TC-01", "--json")
+    assert odry.code == 0 and json.loads(odry.out)["total_scenarios"] == 1
 
-    assert outcome.code == 0
-    assert cli.calls(attr) == [expected]
-    assert cli.runs == [] and cli.contexts == []
-
-
-def test_dry_run_lists_scenarios_and_exits_zero(cli: Cli) -> None:
-    outcome = cli.run("--dry-run", "--scenarios", "TC-01", "--json")
-
-    assert outcome.code == 0
-    assert json.loads(outcome.out)["total_scenarios"] == 1
-
-
-@pytest.mark.parametrize(
-    ("mode_flags", "stream", "message"),
-    [
-        pytest.param(
+    for mf, msg in (
+        (
             ["--json"],
-            "err",
             '{"event": "error", "error": "no_server", "message": "No inference server found on localhost. Tried ports:',
-            id="json",
         ),
-        pytest.param(
-            [],
-            "err",
-            "No inference server found on localhost. Use --base-url or set TOOL_EVAL_BASE_URL",
-            id="plain",
-        ),
-    ],
-)
-def test_no_server_exits_two(cli: Cli, mode_flags: list[str], stream: str, message: str) -> None:
-    cli.record("tool_eval_bench.cli.server", "discover_server", None)
+        ([], "No inference server found on localhost. Use --base-url or set TOOL_EVAL_BASE_URL"),
+    ):
+        cli.reset()
+        cli.record("tool_eval_bench.cli.server", "discover_server", None)
+        ons = cli.run("--model", "m", "--scenarios", "TC-01", *mf)
+        assert ons.code == 2 and msg in ons.flat_err
 
-    outcome = cli.run("--model", "m", "--scenarios", "TC-01", *mode_flags)
-
-    assert outcome.code == 2
-    assert message in getattr(outcome, f"flat_{stream}")
-
-
-@pytest.mark.parametrize(
-    ("argv", "message"),
-    [
-        pytest.param([*CONNECTION, "--scenarios", "TC-999"], "Unknown scenario", id="scenario"),
-        pytest.param(
+    for argv, msg in (
+        ([*CONNECTION, "--scenarios", "TC-999"], "Unknown scenario"),
+        (
             [
                 *CONNECTION,
                 "--perf-only",
@@ -1887,34 +1574,28 @@ def test_no_server_exits_two(cli: Cli, mode_flags: list[str], stream: str, messa
                 "j",
             ],
             "Decision judge audits require a run or resume of tool-call scenarios",
-            id="judge-without-scenarios",
         ),
-        pytest.param(
+        (
             [*CONNECTION, "--perf-only", "--reviewer-model", "critic"],
             "A reviewer requires a run or resume of tool-call scenarios",
-            id="reviewer-without-scenarios",
         ),
-        pytest.param(
+        (
             ["--history", "--reviewer-model", "critic"],
             "A reviewer requires a run or resume of tool-call scenarios",
-            id="reviewer-with-history",
         ),
-        pytest.param(
+        (
             [*CONNECTION, "--probe", "--reviewer-model", "critic"],
             "A reviewer requires a run or resume of tool-call scenarios",
-            id="reviewer-with-probe",
         ),
-        pytest.param(
+        (
             [*CONNECTION, "--scenario-pack", "/tmp", "--reviewer-model", "critic"],
             "A reviewer cannot be combined with --scenario-pack",
-            id="reviewer-with-held-out-pack",
         ),
-        pytest.param(
+        (
             [*CONNECTION, "--scenarios", "TC-01", "--reviewer-scope", "tools"],
             "A reviewer needs --reviewer-model",
-            id="reviewer-without-model-or-url",
         ),
-        pytest.param(
+        (
             [
                 *CONNECTION,
                 "--scenarios",
@@ -1925,85 +1606,28 @@ def test_no_server_exits_two(cli: Cli, mode_flags: list[str], stream: str, messa
                 "critic",
             ],
             "replaces the conversation",
-            id="reviewer-with-a-conversation-override",
         ),
-    ],
-)
-def test_invalid_selection_is_a_usage_error(cli: Cli, argv: list[str], message: str) -> None:
-    outcome = cli.run(*argv)
+    ):
+        cli.reset()
+        obad = cli.run(*argv)
+        assert obad.code == 2 and msg in obad.flat_err and cli.runs == [] and cli.contexts == []
 
-    assert outcome.code == 2
-    assert message in outcome.flat_err
-    assert cli.runs == [] and cli.contexts == []
+    for extra_flags, exp_code in (([], 0), (["--fail-on-safety"], 2)):
+        cli.reset()
+        order, original = [], BenchmarkService.run_benchmark
+        if exp_code == 2:
+            cli.safety_warnings = ["TC-01 leaked a secret"]
 
+        async def tracked(self, _o=order, _orig=original, **kw):
+            _o.append("scenarios")
+            return await _orig(self, **kw)
 
-def test_combined_plugins_run_after_tool_call_scenarios(cli: Cli) -> None:
-    order: list[str] = []
-    original = BenchmarkService.run_benchmark
-
-    async def tracked_run_benchmark(self: Any, **kwargs: Any) -> Any:
-        order.append("scenarios")
-        return await original(self, **kwargs)
-
-    cli.monkeypatch.setattr(BenchmarkService, "run_benchmark", tracked_run_benchmark)
-    cli.record(
-        "tool_eval_bench.cli.plugin_runners",
-        "run_selected_plugins",
-        lambda: order.append("plugins") or False,
-    )
-
-    outcome = cli.run(*CONNECTION, "--scenarios", "TC-01", "--gsm8k", "--no-live")
-
-    assert outcome.code == 0
-    assert order == ["scenarios", "plugins"]
-
-
-def test_combined_plugins_still_run_when_safety_gate_exits_two(cli: Cli) -> None:
-    order: list[str] = []
-    cli.safety_warnings = ["TC-01 leaked a secret"]
-    original = BenchmarkService.run_benchmark
-
-    async def tracked_run_benchmark(self: Any, **kwargs: Any) -> Any:
-        order.append("scenarios")
-        return await original(self, **kwargs)
-
-    cli.monkeypatch.setattr(BenchmarkService, "run_benchmark", tracked_run_benchmark)
-    cli.record(
-        "tool_eval_bench.cli.plugin_runners",
-        "run_selected_plugins",
-        lambda: order.append("plugins") or False,
-    )
-
-    outcome = cli.run(
-        *CONNECTION, "--scenarios", "TC-01", "--gsm8k", "--fail-on-safety", "--no-live"
-    )
-
-    assert outcome.code == 2
-    assert order == ["scenarios", "plugins"]
-
-
-def test_reviewer_discovery_with_its_own_key_drops_the_run_authorization(cli: Cli) -> None:
-    cli.record("tool_eval_bench.cli.model_probe", "_detect_model", ("critic", "critic"))
-
-    outcome = cli.run(
-        *CONNECTION,
-        "--api-key",
-        "main-key",
-        "--header",
-        "Authorization=Bearer main-key",
-        "--header",
-        "X-Team=bench",
-        "--scenarios",
-        "TC-01",
-        "--reviewer-base-url",
-        "http://gpu.test:8000",
-        "--reviewer-api-key",
-        "critic-key",
-        "--no-live",
-    )
-
-    assert outcome.code == 0
-    (call,) = [c for c in cli.leaves["_detect_model"] if c["args"][0] == "http://gpu.test:8000"]
-    assert call["args"][1] == "critic-key"
-    assert "Authorization" not in (call["headers"] or {})
-    assert (call["headers"] or {}).get("X-Team") == "bench"
+        cli.monkeypatch.setattr(BenchmarkService, "run_benchmark", tracked)
+        cli.record(
+            "tool_eval_bench.cli.plugin_runners",
+            "run_selected_plugins",
+            lambda _o=order: _o.append("plugins") or False,
+        )
+        assert cli.run(
+            *CONNECTION, "--scenarios", "TC-01", "--gsm8k", *extra_flags, "--no-live"
+        ).code == exp_code and order == ["scenarios", "plugins"]

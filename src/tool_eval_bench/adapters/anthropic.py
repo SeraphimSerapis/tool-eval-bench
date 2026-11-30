@@ -29,19 +29,17 @@ from __future__ import annotations
 import json
 import logging
 import time
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 
 from tool_eval_bench.adapters.http_retry import (
-    PreEventLines,
     RetryingHTTPAdapter,
-    SseDataBuffer,
     stream_error_is_infrastructure,
 )
 from tool_eval_bench.adapters.wire_format import anthropic_messages_url
 from tool_eval_bench.domain.adapters import (
-    RETRYABLE_STATUS_CODES,
     BackendAdapter,
     ChatCompletionResult,
     ProviderToolCall,
@@ -119,14 +117,6 @@ def _finish_reason(value: Any) -> str | None:
         return None
     reason = str(value)
     return _STOP_REASONS.get(reason, reason)
-
-
-def _sse_payload(line: str) -> str | None:
-    """Return the payload from an SSE data line, tolerating a missing space."""
-    if not line.startswith("data:"):
-        return None
-    payload = line[5:]
-    return payload[1:] if payload.startswith(" ") else payload
 
 
 def _parse_arguments(raw: Any) -> dict[str, Any]:
@@ -406,6 +396,163 @@ def _message_extra_content(thinking_blocks: list[dict[str, Any]]) -> dict[str, A
     return {_EXTRA_CONTENT_KEY: {_THINKING_BLOCKS_KEY: thinking_blocks}}
 
 
+@dataclass
+class _AnthropicStreamAccumulator:
+    """Assemble Anthropic Messages API SSE events into a :class:`ChatCompletionResult`."""
+
+    url: str
+    ttft_ms: float | None = None
+    blocks: dict[int, dict[str, Any]] = field(default_factory=dict)
+    partial_json: dict[int, list[str]] = field(default_factory=dict)
+    usage: dict[str, Any] = field(default_factory=dict)
+    finish_reason: str | None = None
+    raw_stop_reason: str | None = None
+    stop_details: dict[str, Any] = field(default_factory=dict)
+
+    def _stamp_ttft(self, started: float) -> None:
+        if self.ttft_ms is None:
+            self.ttft_ms = (time.perf_counter() - started) * 1000
+
+    def _handle_delta(self, event: dict[str, Any], started: float) -> None:
+        index = int(event.get("index", 0))
+        raw_delta = event.get("delta")
+        delta = raw_delta if isinstance(raw_delta, dict) else {}
+        delta_type = delta.get("type")
+        if index not in self.blocks:
+            if delta_type in ("thinking_delta", "signature_delta"):
+                self.blocks[index] = {"type": "thinking", "thinking": ""}
+            elif delta_type == "input_json_delta":
+                self.blocks[index] = {"type": "tool_use", "input": {}}
+            else:
+                self.blocks[index] = {"type": "text", "text": ""}
+        block = self.blocks[index]
+
+        if delta_type == "text_delta":
+            delta_val = delta.get("text")
+            if delta_val is None or str(delta_val) == "":
+                return
+            block["text"] = (block.get("text") or "") + str(delta_val)
+            self._stamp_ttft(started)
+        elif delta_type == "thinking_delta":
+            delta_val = delta.get("thinking")
+            if delta_val is None or str(delta_val) == "":
+                return
+            block["thinking"] = (block.get("thinking") or "") + str(delta_val)
+            self._stamp_ttft(started)
+        elif delta_type == "signature_delta":
+            delta_val = delta.get("signature")
+            if delta_val is not None:
+                block["signature"] = (block.get("signature") or "") + str(delta_val)
+        elif delta_type == "input_json_delta":
+            delta_val = delta.get("partial_json")
+            if delta_val is None or str(delta_val) == "":
+                return
+            self.partial_json.setdefault(index, []).append(str(delta_val))
+            self._stamp_ttft(started)
+
+    def consume(self, event: dict[str, Any], started: float) -> ChatCompletionResult | None:
+        kind = event.get("type")
+        if kind == "message_start":
+            msg_obj = event.get("message")
+            if isinstance(msg_obj, dict):
+                msg_usage = msg_obj.get("usage")
+                if isinstance(msg_usage, dict):
+                    for key, value in msg_usage.items():
+                        if value is not None:
+                            self.usage[key] = value
+                if msg_obj.get("stop_reason"):
+                    self.raw_stop_reason = str(msg_obj["stop_reason"])
+                    self.finish_reason = _finish_reason(self.raw_stop_reason)
+                if isinstance(msg_obj.get("stop_details"), dict):
+                    self.stop_details = msg_obj["stop_details"]
+        elif kind == "content_block_start":
+            index = int(event.get("index", len(self.blocks)))
+            raw_block = event.get("content_block")
+            block = dict(raw_block) if isinstance(raw_block, dict) else {}
+            self.blocks[index] = block
+            self.partial_json.pop(index, None)
+            if block.get("type") == "tool_use":
+                self.partial_json[index] = []
+                self._stamp_ttft(started)
+        elif kind == "content_block_delta":
+            self._handle_delta(event, started)
+        elif kind == "content_block_stop":
+            index = int(event.get("index", 0))
+            fragments = self.partial_json.pop(index, None)
+            if fragments is not None and index in self.blocks:
+                _apply_streamed_input_json(self.blocks[index], fragments)
+        elif kind == "message_delta":
+            delta_usage = event.get("usage")
+            if isinstance(delta_usage, dict):
+                for key, value in delta_usage.items():
+                    if value is None:
+                        continue
+                    if (
+                        key == "input_tokens"
+                        and value == 0
+                        and (self.usage.get("input_tokens") or 0) > 0
+                    ):
+                        continue
+                    self.usage[key] = value
+            delta_obj = event.get("delta")
+            if isinstance(delta_obj, dict):
+                stop = delta_obj.get("stop_reason")
+                if stop:
+                    self.raw_stop_reason = str(stop)
+                    self.finish_reason = _finish_reason(stop)
+                if isinstance(delta_obj.get("stop_details"), dict):
+                    self.stop_details = delta_obj["stop_details"]
+        elif kind == "error":
+            raw_err = event.get("error") or {}
+            err_obj = raw_err if isinstance(raw_err, dict) else {"message": str(raw_err)}
+            error_type = str(err_obj.get("type") or "api_error")
+            status = _STREAM_ERROR_STATUS.get(error_type, 500)
+            message = str(err_obj.get("message") or "")[:200].strip()
+            logger.warning(
+                "Messages API stream error %s for %s: %s",
+                error_type,
+                _redact_url(self.url),
+                message,
+            )
+            return ChatCompletionResult(
+                content=f"[stream error {error_type}] {message}",
+                tool_calls=[],
+                raw_response={},
+                elapsed_ms=(time.perf_counter() - started) * 1000,
+                ttft_ms=self.ttft_ms,
+                transport_error_status=status,
+                transport_error_is_infrastructure=stream_error_is_infrastructure(status),
+            )
+        return None
+
+    def finalize(self, elapsed_ms: float, *, saw_done: bool) -> ChatCompletionResult:
+        # A tool_use block whose stop event never arrived still has its fragments.
+        for index, fragments in self.partial_json.items():
+            if index in self.blocks:
+                _apply_streamed_input_json(self.blocks[index], fragments)
+
+        ordered = [self.blocks[index] for index in sorted(self.blocks)]
+        texts, thoughts, tool_calls, thinking_blocks = _parse_content_blocks(ordered)
+
+        content = "".join(texts)
+        if not content and not tool_calls and self.raw_stop_reason == "refusal":
+            category = self.stop_details.get("category")
+            content = f"[no content: refusal{f' ({category})' if category else ''}]"
+
+        return ChatCompletionResult(
+            content=content,
+            tool_calls=tool_calls,
+            raw_response={},
+            elapsed_ms=elapsed_ms,
+            ttft_ms=self.ttft_ms,
+            reasoning="".join(thoughts) or None,
+            message_extra_content=_message_extra_content(thinking_blocks),
+            prompt_tokens=self.usage.get("input_tokens"),
+            completion_tokens=self.usage.get("output_tokens"),
+            finish_reason=self.finish_reason,
+        )
+
+
 class AnthropicAdapter(RetryingHTTPAdapter, BackendAdapter):
     """Adapter for the Anthropic Messages API.
 
@@ -469,7 +616,6 @@ class AnthropicAdapter(RetryingHTTPAdapter, BackendAdapter):
 
         payload["temperature"] = temperature
         _apply_extra_params(payload, headers, extra_params)
-        headers = self._request_headers(headers, conversation_id)
         url = anthropic_messages_url(base_url)
         if (url, model) in self._sampling_rejected_endpoints:
             for key in ("temperature", "top_p", "top_k"):
@@ -478,323 +624,63 @@ class AnthropicAdapter(RetryingHTTPAdapter, BackendAdapter):
         if stream:
             payload["stream"] = True
 
-        req_timeout = httpx.Timeout(timeout_seconds)
+        return await self._execute_chat(
+            url=url,
+            payload=payload,
+            headers=headers,
+            timeout_seconds=timeout_seconds,
+            conversation_id=conversation_id,
+            request_fn=self._stream_request if stream else self._non_stream_request,
+        )
 
-        async def attempt() -> ChatCompletionResult:
-            await self._rate_limits.acquire()
-            client = self._get_client()
-            if stream:
-                return await self._stream_request(client, url, payload, headers, req_timeout)
-            return await self._non_stream_request(client, url, payload, headers, req_timeout)
-
-        return await self._with_retries(attempt, url=url)
+    @classmethod
+    def _parse_json_dict(cls, data: Any, elapsed_ms: float) -> ChatCompletionResult | None:
+        return cls._parse_response(data, elapsed_ms) if isinstance(data, dict) else None
 
     async def _non_stream_request(
         self,
         client: httpx.AsyncClient,
         url: str,
-        payload: dict,
-        headers: dict,
+        payload: dict[str, Any],
+        headers: dict[str, str],
         timeout: httpx.Timeout | None = None,
     ) -> ChatCompletionResult:
-        for attempt_idx in range(2):
-            started = time.perf_counter()
-            response = await client.post(url, json=payload, headers=headers, timeout=timeout)
-            elapsed_ms = (time.perf_counter() - started) * 1000
-            try:
-                response.raise_for_status()
-            except httpx.HTTPStatusError as exc:
-                if attempt_idx == 0 and self._retry_without_sampling(
-                    payload, url, exc.response.status_code, exc.response.text
-                ):
-                    await self._rate_limits.acquire()
-                    continue
-                graceful = self._graceful_error(exc, url, elapsed_ms, exc.response.text)
-                if graceful is None:
-                    raise
-                return graceful
-            try:
-                data = response.json()
-                if not isinstance(data, dict):
-                    raise ValueError(f"expected a JSON object, got {type(data).__name__}")
-            except Exception as exc:
-                logger.warning("Malformed JSON in response from %s: %s", _redact_url(url), exc)
-                return ChatCompletionResult(
-                    content="[malformed response]",
-                    tool_calls=[],
-                    raw_response={},
-                    elapsed_ms=elapsed_ms,
-                    malformed=True,
-                )
-            return self._parse_response(data, elapsed_ms)
-        raise AssertionError("unreachable")  # pragma: no cover
+        return await self._execute_json_request(
+            client,
+            url,
+            payload,
+            headers,
+            parse_body=self._parse_json_dict,
+            timeout=timeout,
+            retry_on_error=lambda status, body: self._retry_without_sampling(
+                payload, url, status, body
+            ),
+            error_label="Messages API",
+            target_logger=logger,
+        )
 
     async def _stream_request(
         self,
         client: httpx.AsyncClient,
         url: str,
-        payload: dict,
-        headers: dict,
+        payload: dict[str, Any],
+        headers: dict[str, str],
         timeout: httpx.Timeout | None = None,
     ) -> ChatCompletionResult:
-        """Stream SSE events, measuring TTFT on the first generated delta.
-
-        Content blocks are keyed by ``index``: text and thinking accumulate
-        their deltas, and a ``tool_use`` block collects ``partial_json``
-        fragments that only parse once ``content_block_stop`` arrives.
-        """
-        for attempt_idx in range(2):
-            started = time.perf_counter()
-            ttft_ms: float | None = None
-            # index -> the block under construction, in the API's own shape
-            blocks: dict[int, dict[str, Any]] = {}
-            partial_json: dict[int, list[str]] = {}
-            usage: dict[str, Any] = {}
-            finish_reason: str | None = None
-            raw_stop_reason: str | None = None
-            stop_details: dict[str, Any] = {}
-            stream_error: dict[str, Any] | None = None
-            # Whether a line parsed as an SSE event, and the lines before the
-            # first one, which may be a plain JSON body.
-            saw_event = False
-            unparsed_lines = PreEventLines()
-            retry_needed = False
-
-            async with client.stream(
-                "POST", url, json=payload, headers=headers, timeout=timeout
-            ) as response:
-                try:
-                    response.raise_for_status()
-                except httpx.HTTPStatusError as exc:
-                    elapsed_ms = (time.perf_counter() - started) * 1000
-                    body = (await exc.response.aread()).decode("utf-8", errors="replace")
-                    if attempt_idx == 0 and self._retry_without_sampling(
-                        payload, url, exc.response.status_code, body
-                    ):
-                        retry_needed = True
-                    else:
-                        graceful = self._graceful_error(exc, url, elapsed_ms, body)
-                        if graceful is None:
-                            raise
-                        return graceful
-
-                if not retry_needed:
-                    # A gateway may ignore ``stream`` and answer with a plain JSON
-                    # message on HTTP 200.  Parse it rather than dropping the body.
-                    response_headers = getattr(response, "headers", None)
-                    content_type = str(
-                        response_headers.get("content-type", "text/event-stream")
-                        if response_headers is not None
-                        else "text/event-stream"
-                    )
-                    if "text/event-stream" not in content_type.lower():
-                        json_body = await response.aread()
-                        try:
-                            data = json.loads(json_body)
-                        except (json.JSONDecodeError, TypeError):
-                            pass
-                        else:
-                            elapsed_ms = (time.perf_counter() - started) * 1000
-                            if isinstance(data, dict):
-                                return self._parse_response(data, elapsed_ms)
-                            logger.warning(
-                                "Malformed non-SSE JSON from %s: expected object, got %s",
-                                _redact_url(url),
-                                type(data).__name__,
-                            )
-                            return ChatCompletionResult(
-                                content="[malformed response]",
-                                tool_calls=[],
-                                raw_response={},
-                                elapsed_ms=elapsed_ms,
-                                malformed=True,
-                            )
-
-                    sse_buffer = SseDataBuffer()
-                    async for raw_line in response.aiter_lines():
-                        line = raw_line.rstrip("\r")
-                        if not saw_event:
-                            unparsed_lines.add(line)
-                        sse_data = _sse_payload(line)
-                        if sse_data is None:
-                            if line == "" or line.startswith(("event:", "id:", "retry:")):
-                                sse_buffer.reset()
-                            continue
-                        chunk_str = sse_data.strip()
-                        if not chunk_str:
-                            sse_buffer.reset()
-                            continue
-                        if chunk_str == "[DONE]":
-                            sse_buffer.reset()
-                            saw_event = True
-                            break
-                        parsed_event = sse_buffer.push_data(sse_data)
-                        if not isinstance(parsed_event, dict):
-                            continue
-                        event = parsed_event
-                        saw_event = True
-
-                        kind = event.get("type")
-                        if kind == "message_start":
-                            msg_obj = event.get("message")
-                            if isinstance(msg_obj, dict):
-                                msg_usage = msg_obj.get("usage")
-                                if isinstance(msg_usage, dict):
-                                    for key, value in msg_usage.items():
-                                        if value is not None:
-                                            usage[key] = value
-                                if msg_obj.get("stop_reason"):
-                                    raw_stop_reason = str(msg_obj["stop_reason"])
-                                    finish_reason = _finish_reason(raw_stop_reason)
-                                if isinstance(msg_obj.get("stop_details"), dict):
-                                    stop_details = msg_obj["stop_details"]
-                        elif kind == "content_block_start":
-                            index = int(event.get("index", len(blocks)))
-                            raw_block = event.get("content_block")
-                            block = dict(raw_block) if isinstance(raw_block, dict) else {}
-                            blocks[index] = block
-                            partial_json.pop(index, None)
-                            if block.get("type") == "tool_use":
-                                partial_json[index] = []
-                                if ttft_ms is None:
-                                    ttft_ms = (time.perf_counter() - started) * 1000
-                        elif kind == "content_block_delta":
-                            index = int(event.get("index", 0))
-                            raw_delta = event.get("delta")
-                            delta = raw_delta if isinstance(raw_delta, dict) else {}
-                            delta_type = delta.get("type")
-                            if index not in blocks:
-                                if delta_type in ("thinking_delta", "signature_delta"):
-                                    blocks[index] = {"type": "thinking", "thinking": ""}
-                                elif delta_type == "input_json_delta":
-                                    blocks[index] = {"type": "tool_use", "input": {}}
-                                else:
-                                    blocks[index] = {"type": "text", "text": ""}
-                            block = blocks[index]
-                            if delta_type == "text_delta":
-                                delta_val = delta.get("text")
-                                if delta_val is None:
-                                    continue
-                                block["text"] = (block.get("text") or "") + str(delta_val)
-                            elif delta_type == "thinking_delta":
-                                delta_val = delta.get("thinking")
-                                if delta_val is None:
-                                    continue
-                                block["thinking"] = (block.get("thinking") or "") + str(delta_val)
-                            elif delta_type == "signature_delta":
-                                delta_val = delta.get("signature")
-                                if delta_val is None:
-                                    continue
-                                block["signature"] = (block.get("signature") or "") + str(delta_val)
-                            elif delta_type == "input_json_delta":
-                                delta_val = delta.get("partial_json")
-                                if delta_val is None:
-                                    continue
-                                partial_json.setdefault(index, []).append(str(delta_val))
-                            else:
-                                continue
-                            # Thinking is generated output even though it is not
-                            # visible answer text.
-                            if ttft_ms is None and delta_type != "signature_delta":
-                                ttft_ms = (time.perf_counter() - started) * 1000
-                        elif kind == "content_block_stop":
-                            index = int(event.get("index", 0))
-                            fragments = partial_json.pop(index, None)
-                            if fragments is not None and index in blocks:
-                                _apply_streamed_input_json(blocks[index], fragments)
-                        elif kind == "message_delta":
-                            delta_usage = event.get("usage")
-                            if isinstance(delta_usage, dict):
-                                for key, value in delta_usage.items():
-                                    if value is None:
-                                        continue
-                                    if (
-                                        key == "input_tokens"
-                                        and value == 0
-                                        and (usage.get("input_tokens") or 0) > 0
-                                    ):
-                                        continue
-                                    usage[key] = value
-                            delta_obj = event.get("delta")
-                            if isinstance(delta_obj, dict):
-                                stop = delta_obj.get("stop_reason")
-                                if stop:
-                                    raw_stop_reason = str(stop)
-                                    finish_reason = _finish_reason(stop)
-                                if isinstance(delta_obj.get("stop_details"), dict):
-                                    stop_details = delta_obj["stop_details"]
-                        elif kind == "error":
-                            error = event.get("error") or {}
-                            stream_error = (
-                                error if isinstance(error, dict) else {"message": str(error)}
-                            )
-                            break
-
-            if retry_needed:
-                await self._rate_limits.acquire()
-                continue
-            break
-
-        elapsed_ms = (time.perf_counter() - started) * 1000
-        if not saw_event:
-            # A server that ignored stream=true can still label a plain JSON
-            # completion as an event stream. Anything else with no SSE event,
-            # an empty body, a comment-only stream, or a proxy's HTML page,
-            # would be graded as an empty answer, so flag it the way the
-            # non-streamed path does.
-            data = unparsed_lines.json()
-            if isinstance(data, dict):
-                return self._parse_response(data, elapsed_ms)
-            logger.warning("Malformed stream from %s: no SSE data event", _redact_url(url))
-            return ChatCompletionResult(
-                content="[malformed response]",
-                tool_calls=[],
-                raw_response={},
-                elapsed_ms=elapsed_ms,
-                malformed=True,
-            )
-        # A tool_use block whose stop event never arrived still has its
-        # fragments; parse what there is rather than sending an empty input.
-        for index, fragments in partial_json.items():
-            if index in blocks:
-                _apply_streamed_input_json(blocks[index], fragments)
-
-        ordered = [blocks[index] for index in sorted(blocks)]
-        texts, thoughts, tool_calls, thinking_blocks = _parse_content_blocks(ordered)
-
-        if stream_error is not None:
-            error_type = str(stream_error.get("type") or "api_error")
-            status = _STREAM_ERROR_STATUS.get(error_type, 500)
-            message = str(stream_error.get("message") or "")[:200].strip()
-            logger.warning(
-                "Messages API stream error %s for %s: %s", error_type, _redact_url(url), message
-            )
-            return ChatCompletionResult(
-                content=f"[stream error {error_type}] {message}",
-                tool_calls=[],
-                raw_response={},
-                elapsed_ms=elapsed_ms,
-                ttft_ms=ttft_ms,
-                transport_error_status=status,
-                transport_error_is_infrastructure=stream_error_is_infrastructure(status),
-            )
-
-        content = "".join(texts)
-        if not content and not tool_calls and raw_stop_reason == "refusal":
-            category = stop_details.get("category")
-            content = f"[no content: refusal{f' ({category})' if category else ''}]"
-
-        return ChatCompletionResult(
-            content=content,
-            tool_calls=tool_calls,
-            raw_response={},
-            elapsed_ms=elapsed_ms,
-            ttft_ms=ttft_ms,
-            reasoning="".join(thoughts) or None,
-            message_extra_content=_message_extra_content(thinking_blocks),
-            prompt_tokens=usage.get("input_tokens"),
-            completion_tokens=usage.get("output_tokens"),
-            finish_reason=finish_reason,
+        """Stream SSE events, measuring TTFT on the first generated delta."""
+        return await self._execute_sse_stream(
+            client,
+            url,
+            payload,
+            headers,
+            make_accumulator=lambda: _AnthropicStreamAccumulator(url=url),
+            parse_fallback_body=self._parse_json_dict,
+            timeout=timeout,
+            retry_on_error=lambda status, body: self._retry_without_sampling(
+                payload, url, status, body
+            ),
+            error_label="Messages API",
+            target_logger=logger,
         )
 
     def _retry_without_sampling(self, payload: dict, url: str, status: int, body: str) -> bool:
@@ -807,33 +693,6 @@ class AnthropicAdapter(RetryingHTTPAdapter, BackendAdapter):
         self._sampling_rejected_endpoints.add((url, str(payload.get("model", ""))))
         logger.info("Endpoint rejected sampling parameters; retrying without them")
         return True
-
-    @staticmethod
-    def _graceful_error(
-        exc: httpx.HTTPStatusError,
-        url: str,
-        elapsed_ms: float,
-        body: str,
-    ) -> ChatCompletionResult | None:
-        """Return a soft result for a 4xx, or None when the error must propagate.
-
-        A 400 usually means the model produced arguments the API will not accept
-        in the next request's history — the scenario should record that and move
-        on.  5xx, 529 (overloaded), and rate-limit statuses are infrastructure
-        and must be retried.
-        """
-        status = exc.response.status_code
-        if status >= 500 or status in RETRYABLE_STATUS_CODES:
-            return None
-        snippet = body[:200].strip()
-        logger.warning("Messages API returned %d for %s: %s", status, _redact_url(url), snippet)
-        return ChatCompletionResult(
-            content=f"[server error {status}] {snippet}",
-            tool_calls=[],
-            raw_response={},
-            elapsed_ms=elapsed_ms,
-            transport_error_status=status,
-        )
 
     @staticmethod
     def _parse_response(data: dict, elapsed_ms: float) -> ChatCompletionResult:

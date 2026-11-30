@@ -18,13 +18,14 @@ from typing import Any
 
 import pytest
 
+from tests._mode_harness import OK_CELL
 from tests.conftest import open_repository
 from tests.test_e2e import SmokeMockAdapter
-from tests.test_scored_perf_scores import OK_CELL
+from tool_eval_bench.application import run_context as run_context_module
 from tool_eval_bench.application import run_queries
 from tool_eval_bench.application.leaderboard import cohort_fingerprint as _cohort_fingerprint
 from tool_eval_bench.application.service import BenchmarkService
-from tool_eval_bench.cli import dispatch
+from tool_eval_bench.cli import dispatch, helpers, perf, plugin_accuracy, resume_mode
 from tool_eval_bench.cli.plugin_lifecycle import finalize_plugin_run
 from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.storage.db import _SCHEMA_VERSION
@@ -345,7 +346,7 @@ def test_a_write_without_a_session_keeps_the_stored_one(tmp_path: Path) -> None:
     assert "session_id" not in stored["metadata"]
     assert [run["run_id"] for run in repo.list_session(SESSION)] == ["r"]
     # A later CLI resume still finds the session through the column.
-    assert dispatch._resumed_session_id(stored) == SESSION
+    assert resume_mode._resumed_session_id(stored) == SESSION
 
     repo.upsert_scenario_run(_run("r", session_id="replaced"))
     assert repo.get("r")["session_id"] == "replaced"
@@ -485,10 +486,10 @@ def cli_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     async def collect_run_context(**kwargs: Any) -> RunContext:
         return _context()
 
-    monkeypatch.setattr(dispatch, "_load_dotenv", lambda: None)
+    monkeypatch.setattr(helpers, "load_dotenv_file", lambda: None)
     monkeypatch.setattr(metadata_module, "collect_run_context", collect_run_context)
-    monkeypatch.setattr(dispatch, "_run_llama_benchy", lambda *a, **k: [OK_CELL])
-    monkeypatch.setattr(dispatch, "_run_gsm8k_benchmark", _fake_gsm8k)
+    monkeypatch.setattr(perf, "run_llama_benchy", lambda *a, **k: [OK_CELL])
+    monkeypatch.setattr(plugin_accuracy, "run_gsm8k_benchmark", _fake_gsm8k)
     monkeypatch.setattr(
         BenchmarkService, "_adapter_for", lambda *_args, **_kwargs: SmokeMockAdapter()
     )
@@ -577,7 +578,8 @@ def test_resume_keeps_the_interrupted_invocations_session(
             **scored,
             "status": "interrupted",
             "metadata": {**scored["metadata"], "session_id": original},
-        }
+        },
+        force=True,
     )
     repo.close()
 
@@ -594,10 +596,10 @@ def test_resume_keeps_the_interrupted_invocations_session(
 
 
 def test_resume_of_a_run_without_a_session_starts_a_fresh_one() -> None:
-    assert dispatch._resumed_session_id({"metadata": {"session_id": SESSION}}) == SESSION
-    assert dispatch._resumed_session_id({"metadata": {}}) is None
-    assert dispatch._resumed_session_id({"metadata": None}) is None
-    assert dispatch._resumed_session_id({"metadata": {"session_id": ""}}) is None
+    assert resume_mode._resumed_session_id({"metadata": {"session_id": SESSION}}) == SESSION
+    assert resume_mode._resumed_session_id({"metadata": {}}) is None
+    assert resume_mode._resumed_session_id({"metadata": None}) is None
+    assert resume_mode._resumed_session_id({"metadata": {"session_id": ""}}) is None
 
 
 def _session_column(tmp_path: Path) -> list[tuple[str, str | None]]:
@@ -612,7 +614,7 @@ def test_runs_without_a_run_context_still_join_the_invocations_session(
     async def no_context(**_: Any) -> None:
         return None
 
-    monkeypatch.setattr(dispatch, "build_run_context", no_context)
+    monkeypatch.setattr(run_context_module, "build_run_context", no_context)
 
     _main(monkeypatch, cli_env, "--perf", "--gsm8k", "--skip-tool-eval")
     _main(monkeypatch, cli_env, "--scenarios", "TC-01")

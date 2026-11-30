@@ -5,19 +5,21 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from rich.console import Console
 from rich.markup import escape
-from rich.panel import Panel
 
+from tool_eval_bench.cli import plugin_datasets as _plugin_datasets
 from tool_eval_bench.cli.headless import report_run_failed
-from tool_eval_bench.cli.plugin_datasets import load_dataset_with_progress
 from tool_eval_bench.cli.plugin_lifecycle import (
     ProgressCallback,
     finalize_plugin_run,
     items_per_minute,
+    print_plugin_banner,
+    print_plugin_outcome,
     run_plugin_session,
 )
 from tool_eval_bench.cli.plugin_progress import (
@@ -38,14 +40,187 @@ def dataset_identity(details: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def print_truncated(console: Console, details: Mapping[str, Any]) -> None:
-    """Say how many answers the token budget cut off, when any were."""
-    truncated = details.get("truncated", 0)
-    if truncated:
-        console.print(
-            f"  [bold yellow]⚠ {truncated} truncated[/] (token budget ran out before an "
-            "answer; counted as wrong)"
+def _accuracy_metrics(score: float, details: Mapping[str, Any]) -> list[str]:
+    return [
+        f"- **Accuracy**: **{score:.1f}%**",
+        f"- **Completion**: {details.get('completion_rate', 100.0):.1f}%",
+    ]
+
+
+@dataclass(frozen=True)
+class _AccuracyHooks:
+    mode: str
+    title: str
+    panel_title: str
+    border_style: str
+    subtitle: str
+    total: int
+    plugin: Any
+    preloaded: Any
+    run_kwargs: dict[str, Any]
+    format_progress: Callable[[PluginProgressDisplay, int, dict[str, Any]], tuple[str, str]]
+    format_finish: Callable[[Any], tuple[int, str]]
+    print_summary: Callable[[Any], None]
+    config_head: dict[str, Any]
+    report_metrics: Callable[[Any], list[str]]
+    config_tail: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None
+    record_item: Callable[[PluginProgressDisplay, dict[str, Any]], None] | None = None
+
+
+def _load_split(
+    console: Console,
+    *,
+    name: str,
+    noun: str,
+    cache_path: Path,
+    load: Callable[..., Any],
+    cache_note: str,
+    partial_name: str,
+    loader: Callable[..., Any] | None = None,
+) -> Any:
+    items = (loader or _plugin_datasets.load_dataset_with_progress)(
+        console,
+        name=name,
+        noun=noun,
+        cache_path=cache_path,
+        load=load,
+        cache_note=cache_note,
+        partial_path=Path("data") / partial_name,
+    )
+    if items is None:
+        sys.exit(1)
+    return items
+
+
+def _qa_finish(res: Any, *, accent: str | None = None) -> tuple[int, str]:
+    d = res.details
+    total, errs = d["total"], d.get("errors", 0)
+    kw = {"accent": accent} if accent is not None else {}
+    return (
+        total,
+        final_tally_line(
+            correct=d["correct"],
+            wrong=total - d["correct"] - errs,
+            errors=errs,
+            score=res.score,
+            rate=items_per_minute(total, res.duration_seconds),
+            **kw,
+        ),
+    )
+
+
+def _qa_progress(
+    display: PluginProgressDisplay,
+    current: int,
+    info: dict[str, Any],
+    *,
+    accent: str | None = None,
+    subject_tag: bool = False,
+) -> tuple[str, str]:
+    rate = display.rate_per_minute(current)
+    tally = (
+        tally_line(display.tally, rate=rate, accent=accent)
+        if accent is not None
+        else tally_line(display.tally, rate=rate)
+    )
+    subj = f"[dim]{info.get('subject', '?')}[/]  " if subject_tag else ""
+    line = (
+        f"  {status_icon(info)} [bold]{info.get('extracted_answer', '?')}[/]"
+        f"/{info.get('ground_truth', '?')} {subj}[dim italic]{truncate(info.get('question'))}[/]"
+    )
+    return tally, line
+
+
+def _run_accuracy_plugin(
+    console: Console,
+    model: str,
+    display_name: str,
+    base_url: str,
+    api_key: str | None,
+    args: argparse.Namespace,
+    hooks: _AccuracyHooks,
+    *,
+    extra_params: dict[str, Any] | None,
+    output_dir: str | None,
+    run_context: RunContext | None,
+) -> None:
+    from tool_eval_bench.adapters.factory import build_adapter
+    from tool_eval_bench.cli.helpers import adapter_options
+
+    parallel = args.parallel
+    print_plugin_banner(
+        console,
+        title=hooks.panel_title,
+        border_style=hooks.border_style,
+        display_name=display_name,
+        subtitle=hooks.subtitle,
+        parallel=parallel,
+    )
+    adapter = build_adapter(base_url, max_concurrency=parallel, **adapter_options(args))
+    seed = getattr(args, "seed", None)
+
+    async def _run_plugin(on_progress: ProgressCallback) -> Any:
+        return await hooks.plugin.run(
+            adapter,
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            temperature=args.temperature,
+            timeout_seconds=args.timeout,
+            seed=seed,
+            extra_params=extra_params,
+            on_progress=on_progress,
+            concurrency=parallel,
+            _preloaded_items=hooks.preloaded,
+            **hooks.run_kwargs,
         )
+
+    result = run_plugin_session(
+        console,
+        benchmark_name=hooks.title,
+        adapter=adapter,
+        total=hooks.total,
+        run_plugin=_run_plugin,
+        format_progress=hooks.format_progress,
+        format_finish=hooks.format_finish,
+        record_item=hooks.record_item,
+    )
+    if result is None:
+        return
+    details = result.details
+    console.print()
+    hooks.print_summary(result)
+    errs, total = details.get("errors", 0), details["total"]
+    answered = details.get("answered", total - errs)
+    err_line = (
+        f"{errs} errors (counted in accuracy; {answered}/{total} answered)" if errs > 0 else None
+    )
+    print_plugin_outcome(
+        console, result, error_line=err_line, truncated=details.get("truncated", 0)
+    )
+    finalize_plugin_run(
+        console,
+        mode=hooks.mode,
+        title=hooks.title,
+        display_name=display_name,
+        result=result,
+        config={
+            "model": model,
+            "base_url": base_url,
+            "mode": hooks.mode,
+            **hooks.config_head,
+            "temperature": args.temperature,
+            "seed": seed,
+            **(hooks.config_tail(details) if hooks.config_tail else {}),
+            "extra_params": extra_params or None,
+            **dataset_identity(details),
+        },
+        report_metrics=hooks.report_metrics(result),
+        report_lines=hooks.plugin.render_report_section(result),
+        output_dir=output_dir,
+        label=getattr(args, "label", None),
+        run_context=run_context,
+    )
 
 
 def run_gsm8k_benchmark(
@@ -59,152 +234,57 @@ def run_gsm8k_benchmark(
     extra_params: dict[str, Any] | None = None,
     output_dir: str | None = None,
     run_context: RunContext | None = None,
-    load_dataset_fn: Callable[..., Any] = load_dataset_with_progress,
+    load_dataset_fn: Callable[..., Any] | None = None,
 ) -> None:
     """Run the GSM8K grade-school math benchmark and display results."""
-    from tool_eval_bench.adapters.factory import build_adapter
-    from tool_eval_bench.cli.helpers import adapter_options
     from tool_eval_bench.plugins.gsm8k.dataset import _find_cache_file, load_dataset
     from tool_eval_bench.plugins.gsm8k.plugin import GSM8KPlugin
 
-    n_shots = args.gsm8k_shots
-    limit = args.gsm8k_limit
-    shuffle = args.gsm8k_shuffle
-    seed = getattr(args, "seed", None)
-    parallel = args.parallel
-    parallel_label = f" · parallel {parallel}" if parallel > 1 else ""
-    limit_label = "all 1319" if limit == 0 else f"{limit}"
-
-    console.print()
-    console.print(
-        Panel(
-            f"[bold]{display_name}[/]\n"
-            f"[dim]{n_shots}-shot CoT · {limit_label} questions"
-            f"{' · shuffled' if shuffle else ''}{parallel_label}[/]",
-            title="[bold]📐 GSM8K — Grade School Math[/]",
-            border_style="bright_magenta",
-        )
-    )
-
-    plugin = GSM8KPlugin()
-    dataset_items = load_dataset_fn(
+    n_shots, limit, shuffle = args.gsm8k_shots, args.gsm8k_limit, args.gsm8k_shuffle
+    items = _load_split(
         console,
         name="GSM8K",
         noun="questions",
         cache_path=_find_cache_file(),
         load=load_dataset,
         cache_note="data/gsm8k/test.jsonl",
-        partial_path=Path("data") / "gsm8k" / "test.partial.jsonl",
+        partial_name="gsm8k/test.partial.jsonl",
+        loader=load_dataset_fn,
     )
-    if dataset_items is None:
-        sys.exit(1)
-
-    adapter = build_adapter(base_url, max_concurrency=parallel, **adapter_options(args))
-    eval_total = min(limit, len(dataset_items)) if limit > 0 else len(dataset_items)
-
-    def _format_progress(
-        display: PluginProgressDisplay, current: int, item_info: dict[str, Any]
-    ) -> tuple[str, str]:
-        got = item_info.get("extracted_answer", "?")
-        expected = item_info.get("ground_truth", "?")
-        return (
-            tally_line(display.tally, rate=display.rate_per_minute(current)),
-            f"  {status_icon(item_info)} [bold]{got}[/]/{expected} "
-            f"[dim italic]{truncate(item_info.get('question'))}[/]",
-        )
-
-    def _format_finish(res: Any) -> tuple[int, str]:
-        total_items = res.details["total"]
-        errs = res.details.get("errors", 0)
-        return (
-            total_items,
-            final_tally_line(
-                correct=res.details["correct"],
-                wrong=total_items - res.details["correct"] - errs,
-                errors=errs,
-                score=res.score,
-                rate=items_per_minute(total_items, res.duration_seconds),
-            ),
-        )
-
-    async def _run_plugin(on_progress: ProgressCallback) -> Any:
-        return await plugin.run(
-            adapter,
-            model=model,
-            base_url=base_url,
-            api_key=api_key,
-            temperature=args.temperature,
-            timeout_seconds=args.timeout,
-            seed=seed,
-            extra_params=extra_params,
-            on_progress=on_progress,
-            n_shots=n_shots,
-            limit=limit,
-            shuffle=shuffle,
-            concurrency=args.parallel,
-            _preloaded_items=dataset_items,
-        )
-
-    result = run_plugin_session(
-        console,
-        benchmark_name="GSM8K",
-        adapter=adapter,
-        total=eval_total,
-        run_plugin=_run_plugin,
-        format_progress=_format_progress,
-        format_finish=_format_finish,
-    )
-    if result is None:
-        return
-    details = result.details
-
-    console.print()
-    errs = details.get("errors", 0)
-    total = details["total"]
-    answered = details.get("answered", total - errs)
-    console.print(
-        f"  [bold]GSM8K Accuracy:[/] [bold magenta]{result.score:.1f}%[/] "
-        f"({details['correct']}/{total})"
-    )
-    if errs > 0:
-        console.print(
-            f"  [bold yellow]⚠ {errs} errors[/] (counted in accuracy; {answered}/{total} answered)"
-        )
-    print_truncated(console, details)
-    console.print(f"  [bold]Rating:[/] {result.rating}")
-    console.print(
-        f"  [dim]Duration: {result.duration_seconds:.1f}s · Tokens: {result.total_tokens:,}[/]"
-    )
-
-    finalize_plugin_run(
-        console,
+    eval_total = min(limit, len(items)) if limit > 0 else len(items)
+    hooks = _AccuracyHooks(
         mode="gsm8k",
         title="GSM8K",
-        display_name=display_name,
-        result=result,
-        config={
-            "model": model,
-            "base_url": base_url,
-            "mode": "gsm8k",
-            "n_shots": n_shots,
-            "limit": limit,
-            "temperature": args.temperature,
-            "seed": seed,
+        panel_title="📐 GSM8K — Grade School Math",
+        border_style="bright_magenta",
+        subtitle=f"{n_shots}-shot CoT · {'all 1319' if limit == 0 else limit} questions{' · shuffled' if shuffle else ''}",
+        total=eval_total,
+        plugin=GSM8KPlugin(),
+        preloaded=items,
+        run_kwargs={"n_shots": n_shots, "limit": limit, "shuffle": shuffle},
+        format_progress=lambda d, c, i: _qa_progress(d, c, i),
+        format_finish=lambda res: _qa_finish(res),
+        print_summary=lambda res: console.print(
+            f"  [bold]GSM8K Accuracy:[/] [bold magenta]{res.score:.1f}%[/] ({res.details['correct']}/{res.details['total']})"
+        ),
+        config_head={"n_shots": n_shots, "limit": limit},
+        config_tail=lambda d: {
             "shuffle": shuffle,
-            # An unseeded shuffle draws its own seed; recording it keeps two
-            # such runs from sharing a fingerprint and makes the sample
-            # reproducible.
-            "shuffle_seed": details.get("shuffle_seed"),
-            "extra_params": extra_params or None,
-            **dataset_identity(details),
+            # An unseeded shuffle draws its own seed; persist it for fingerprinting & replay.
+            "shuffle_seed": d.get("shuffle_seed"),
         },
-        report_metrics=[
-            f"- **Accuracy**: **{result.score:.1f}%**",
-            f"- **Completion**: {details.get('completion_rate', 100.0):.1f}%",
-        ],
-        report_lines=plugin.render_report_section(result),
+        report_metrics=lambda res: _accuracy_metrics(res.score, res.details),
+    )
+    _run_accuracy_plugin(
+        console,
+        model,
+        display_name,
+        base_url,
+        api_key,
+        args,
+        hooks,
+        extra_params=extra_params,
         output_dir=output_dir,
-        label=getattr(args, "label", None),
         run_context=run_context,
     )
 
@@ -220,11 +300,8 @@ def run_mmlu_benchmark(
     extra_params: dict[str, Any] | None = None,
     output_dir: str | None = None,
     run_context: RunContext | None = None,
-    load_dataset_fn: Callable[..., Any] = load_dataset_with_progress,
 ) -> None:
     """Run the MMLU benchmark and display results."""
-    from tool_eval_bench.adapters.factory import build_adapter
-    from tool_eval_bench.cli.helpers import adapter_options
     from tool_eval_bench.plugins.mmlu.dataset import _find_cache_file, load_dataset
     from tool_eval_bench.plugins.mmlu.plugin import (
         SAMPLING,
@@ -233,17 +310,11 @@ def run_mmlu_benchmark(
         select_items,
     )
 
-    n_shots = args.mmlu_shots
-    limit = args.mmlu_limit
-    subjects_str = args.mmlu_subjects
-    seed = getattr(args, "seed", None)
-    limit_label = "all 14042" if limit == 0 else f"{limit} stratified"
+    n_shots, limit, subjects_str = args.mmlu_shots, args.mmlu_limit, args.mmlu_subjects
     subjects_list: list[str] | None = None
     if subjects_str is not None:
-        # Normalised so "STEM" and "stem,STEM" store, and fingerprint, alike.
         subjects_list = sorted({s.strip().lower() for s in subjects_str.split(",") if s.strip()})
         subjects_str = ",".join(subjects_list)
-        # A typo or an empty list would otherwise download 14K questions first.
         try:
             if not subjects_list:
                 raise ValueError("--mmlu-subjects needs at least one subject or category")
@@ -251,160 +322,70 @@ def run_mmlu_benchmark(
         except ValueError as exc:
             report_run_failed(console, f"\n[bold red]MMLU error:[/] {escape(str(exc))}")
             sys.exit(1)
-    subjects_label = f" · subjects: {subjects_str}" if subjects_str else ""
 
-    parallel = args.parallel
-    parallel_label = f" · parallel {parallel}" if parallel > 1 else ""
-
-    console.print()
-    console.print(
-        Panel(
-            f"[bold]{display_name}[/]\n"
-            f"[dim]{n_shots}-shot · {limit_label} questions{subjects_label}{parallel_label}[/]",
-            title="[bold]🧠 MMLU — Massive Multitask Language Understanding[/]",
-            border_style="bright_blue",
-        )
-    )
-
-    plugin = MMLUPlugin()
-    test_items = load_dataset_fn(
+    test_items = _load_split(
         console,
         name="MMLU",
         noun="questions",
         cache_path=_find_cache_file("test"),
         load=lambda **kw: load_dataset("test", **kw),
         cache_note="data/mmlu/test.jsonl",
-        partial_path=Path("data") / "mmlu" / "test.partial.jsonl",
+        partial_name="mmlu/test.partial.jsonl",
     )
-    if test_items is None:
-        sys.exit(1)
-
-    # Load dev split for few-shot.  Same loader as the test split, so a failed
-    # download is reported and resumable instead of escaping as a traceback.
-    dev_items: Any = []
-    if n_shots > 0:
-        dev_items = load_dataset_fn(
+    dev_items: Any = (
+        _load_split(
             console,
             name="MMLU dev split",
             noun="few-shot examples",
             cache_path=_find_cache_file("dev"),
             load=lambda **kw: load_dataset("dev", **kw),
             cache_note="data/mmlu/dev.jsonl",
-            partial_path=Path("data") / "mmlu" / "dev.partial.jsonl",
+            partial_name="mmlu/dev.partial.jsonl",
         )
-        if dev_items is None:
-            sys.exit(1)
-
-    adapter = build_adapter(base_url, max_concurrency=parallel, **adapter_options(args))
-    preloaded = {"test": test_items, "dev": dev_items}
-    # The plugin makes the same selection; this only sizes the progress bar.
-    eval_total = len(select_items(test_items, subjects_list, limit))
-
-    def _format_progress(
-        display: PluginProgressDisplay, current: int, item_info: dict[str, Any]
-    ) -> tuple[str, str]:
-        got = item_info.get("extracted_answer", "?")
-        expected = item_info.get("ground_truth", "?")
-        subj = item_info.get("subject", "?")
-        return (
-            tally_line(display.tally, rate=display.rate_per_minute(current), accent="blue"),
-            f"  {status_icon(item_info)} [bold]{got}[/]/{expected} "
-            f"[dim]{subj}[/]  [dim italic]{truncate(item_info.get('question'))}[/]",
-        )
-
-    def _format_finish(res: Any) -> tuple[int, str]:
-        total_items = res.details["total"]
-        errs = res.details.get("errors", 0)
-        return (
-            total_items,
-            final_tally_line(
-                correct=res.details["correct"],
-                wrong=total_items - res.details["correct"] - errs,
-                errors=errs,
-                score=res.score,
-                rate=items_per_minute(total_items, res.duration_seconds),
-                accent="blue",
-            ),
-        )
-
-    async def _run_plugin(on_progress: ProgressCallback) -> Any:
-        return await plugin.run(
-            adapter,
-            model=model,
-            base_url=base_url,
-            api_key=api_key,
-            temperature=args.temperature,
-            timeout_seconds=args.timeout,
-            seed=seed,
-            extra_params=extra_params,
-            on_progress=on_progress,
-            n_shots=n_shots,
-            limit=limit,
-            subjects=subjects_list,
-            concurrency=args.parallel,
-            _preloaded_items=preloaded,
-        )
-
-    result = run_plugin_session(
-        console,
-        benchmark_name="MMLU",
-        adapter=adapter,
-        total=eval_total,
-        run_plugin=_run_plugin,
-        format_progress=_format_progress,
-        format_finish=_format_finish,
+        if n_shots > 0
+        else []
     )
-    if result is None:
-        return
-    details = result.details
+    subjects_label = f" · subjects: {subjects_str}" if subjects_str else ""
 
-    console.print()
-    errs = details.get("errors", 0)
-    total = details["total"]
-    answered = details.get("answered", total - errs)
-    console.print(
-        f"  [bold]MMLU Accuracy:[/] [bold blue]{result.score:.1f}%[/] ({details['correct']}/{total})"
-    )
-    if errs > 0:
+    def _summary(res: Any) -> None:
+        d = res.details
         console.print(
-            f"  [bold yellow]⚠ {errs} errors[/] (counted in accuracy; {answered}/{total} answered)"
+            f"  [bold]MMLU Accuracy:[/] [bold blue]{res.score:.1f}%[/] ({d['correct']}/{d['total']})"
         )
-    print_truncated(console, details)
-    console.print(f"  [bold]Rating:[/] {result.rating}")
-    cats = details.get("categories", {})
-    if cats:
-        parts = [f"{cat}: {c['accuracy']:.1f}%" for cat, c in sorted(cats.items())]
-        console.print(f"  [dim]{' · '.join(parts)}[/]")
-    console.print(
-        f"  [dim]Duration: {result.duration_seconds:.1f}s · Tokens: {result.total_tokens:,}[/]"
-    )
+        if cats := d.get("categories", {}):
+            console.print(
+                "  [dim]"
+                + " · ".join(f"{cat}: {c['accuracy']:.1f}%" for cat, c in sorted(cats.items()))
+                + "[/]"
+            )
 
-    finalize_plugin_run(
-        console,
+    hooks = _AccuracyHooks(
         mode="mmlu",
         title="MMLU",
-        display_name=display_name,
-        result=result,
-        config={
-            "model": model,
-            "base_url": base_url,
-            "mode": "mmlu",
-            "n_shots": n_shots,
-            "limit": limit,
-            "sampling": SAMPLING,
-            "temperature": args.temperature,
-            "seed": seed,
-            "subjects": subjects_str,
-            "extra_params": extra_params or None,
-            **dataset_identity(details),
-        },
-        report_metrics=[
-            f"- **Accuracy**: **{result.score:.1f}%**",
-            f"- **Completion**: {details.get('completion_rate', 100.0):.1f}%",
-        ],
-        report_lines=plugin.render_report_section(result),
+        panel_title="🧠 MMLU — Massive Multitask Language Understanding",
+        border_style="bright_blue",
+        subtitle=f"{n_shots}-shot · {'all 14042' if limit == 0 else f'{limit} stratified'} questions{subjects_label}",
+        total=len(select_items(test_items, subjects_list, limit)),
+        plugin=MMLUPlugin(),
+        preloaded={"test": test_items, "dev": dev_items},
+        run_kwargs={"n_shots": n_shots, "limit": limit, "subjects": subjects_list},
+        format_progress=lambda d, c, i: _qa_progress(d, c, i, accent="blue", subject_tag=True),
+        format_finish=lambda res: _qa_finish(res, accent="blue"),
+        print_summary=_summary,
+        config_head={"n_shots": n_shots, "limit": limit, "sampling": SAMPLING},
+        config_tail=lambda _d: {"subjects": subjects_str},
+        report_metrics=lambda res: _accuracy_metrics(res.score, res.details),
+    )
+    _run_accuracy_plugin(
+        console,
+        model,
+        display_name,
+        base_url,
+        api_key,
+        args,
+        hooks,
+        extra_params=extra_params,
         output_dir=output_dir,
-        label=getattr(args, "label", None),
         run_context=run_context,
     )
 
@@ -420,175 +401,109 @@ def run_ifeval_benchmark(
     extra_params: dict[str, Any] | None = None,
     output_dir: str | None = None,
     run_context: RunContext | None = None,
-    load_dataset_fn: Callable[..., Any] = load_dataset_with_progress,
 ) -> None:
     """Run the IFEval instruction-following benchmark and display results."""
-    from tool_eval_bench.adapters.factory import build_adapter
-    from tool_eval_bench.cli.helpers import adapter_options
     from tool_eval_bench.plugins.ifeval.dataset import _find_cache_file, load_dataset
     from tool_eval_bench.plugins.ifeval.plugin import IFEvalPlugin
 
     limit = args.ifeval_limit
-    seed = getattr(args, "seed", None)
-    limit_label = "all 541" if limit == 0 else f"{limit}"
-    parallel = args.parallel
-    parallel_label = f" · parallel {parallel}" if parallel > 1 else ""
-
-    console.print()
-    console.print(
-        Panel(
-            f"[bold]{display_name}[/]\n[dim]{limit_label} prompts · 25 constraint types{parallel_label}[/]",
-            title="[bold]📋 IFEval — Instruction Following Evaluation[/]",
-            border_style="bright_green",
-        )
-    )
-
-    plugin = IFEvalPlugin()
-    dataset_items = load_dataset_fn(
+    items = _load_split(
         console,
         name="IFEval",
         noun="prompts",
         cache_path=_find_cache_file(),
         load=load_dataset,
         cache_note="data/ifeval/prompts.jsonl",
-        partial_path=Path("data") / "ifeval" / "prompts.partial.jsonl",
+        partial_name="ifeval/prompts.partial.jsonl",
     )
-    if dataset_items is None:
-        sys.exit(1)
+    eval_total = min(limit, len(items)) if limit > 0 else len(items)
+    instructions_passed = instructions_total = 0
 
-    adapter = build_adapter(base_url, max_concurrency=parallel, **adapter_options(args))
-    eval_total = min(limit, len(dataset_items)) if limit > 0 else len(dataset_items)
-    instructions_passed = 0
-    instructions_total = 0
-
-    def _record_item(display: PluginProgressDisplay, item_info: dict[str, Any]) -> None:
+    def _record_item(display: PluginProgressDisplay, info: dict[str, Any]) -> None:
         nonlocal instructions_passed, instructions_total
-        # IFEval scores whole prompts, and also reports how many individual
-        # constraints within each prompt were satisfied.
-        display.tally.record({**item_info, "correct": item_info.get("prompt_pass")})
-        instructions_passed += item_info.get("instructions_passed", 0)
-        instructions_total += item_info.get("instructions_total", 0)
+        display.tally.record({**info, "correct": info.get("prompt_pass")})
+        instructions_passed += info.get("instructions_passed", 0)
+        instructions_total += info.get("instructions_total", 0)
 
-    def _format_progress(
-        display: PluginProgressDisplay, current: int, item_info: dict[str, Any]
+    def _progress(
+        display: PluginProgressDisplay, current: int, info: dict[str, Any]
     ) -> tuple[str, str]:
         inst_pct = (
             (instructions_passed / instructions_total * 100) if instructions_total > 0 else 0.0
         )
-        status_parts = [
+        parts = [
             f"  [bold green]✓ {display.tally.correct}[/]",
             f"[bold red]✗ {display.tally.wrong}[/]",
         ]
         if display.tally.errors > 0:
-            status_parts.append(f"[bold yellow]⚠ {display.tally.errors}[/]")
-        status_parts += [
+            parts.append(f"[bold yellow]⚠ {display.tally.errors}[/]")
+        parts += [
             "[dim]│[/]",
             f"[bold green]{display.tally.accuracy:.1f}%[/] prompt",
             f"[bold cyan]{inst_pct:.1f}%[/] instr",
             "[dim]│[/]",
             f"[dim]{display.rate_per_minute(current):.1f} p/min[/]",
         ]
-        ip = item_info.get("instructions_passed", 0)
-        it = item_info.get("instructions_total", 0)
-        return (
-            "  ".join(status_parts),
-            f"  {status_icon(item_info, key='prompt_pass')} [bold]{ip}[/]/{it} "
-            f"constraints  [dim italic]{truncate(item_info.get('prompt'))}[/]",
+        detail = (
+            f"  {status_icon(info, key='prompt_pass')} [bold]{info.get('instructions_passed', 0)}[/]/"
+            f"{info.get('instructions_total', 0)} constraints  [dim italic]{truncate(info.get('prompt'))}[/]"
         )
+        return "  ".join(parts), detail
 
-    def _format_finish(res: Any) -> tuple[int, str]:
+    def _finish(res: Any) -> tuple[int, str]:
         d = res.details
-        final_speed = items_per_minute(d["total"], res.duration_seconds)
         errs = d.get("errors", 0)
         wrong = d["total"] - d["prompts_passed"] - errs
-        parts = f"  [bold green]✓ {d['prompts_passed']}[/]  [bold red]✗ {wrong}[/]  "
-        if errs > 0:
-            parts += f"[bold yellow]⚠ {errs} errors[/]  "
-        parts += (
-            f"[dim]│[/]  "
-            f"[bold green]{d['prompt_accuracy']:.1f}%[/] prompt  "
-            f"[bold cyan]{d.get('instruction_accuracy', 0):.1f}%[/] instr  "
-            f"[dim]│[/]  "
-            f"[dim]{final_speed:.1f} p/min[/]"
-        )
-        return (d["total"], parts)
-
-    async def _run_plugin(on_progress: ProgressCallback) -> Any:
-        return await plugin.run(
-            adapter,
-            model=model,
-            base_url=base_url,
-            api_key=api_key,
-            temperature=args.temperature,
-            timeout_seconds=args.timeout,
-            seed=seed,
-            extra_params=extra_params,
-            on_progress=on_progress,
-            limit=limit,
-            concurrency=args.parallel,
-            _preloaded_items=dataset_items,
+        err_part = f"[bold yellow]⚠ {errs} errors[/]  " if errs > 0 else ""
+        return (
+            d["total"],
+            f"  [bold green]✓ {d['prompts_passed']}[/]  [bold red]✗ {wrong}[/]  {err_part}"
+            f"[dim]│[/]  [bold green]{d['prompt_accuracy']:.1f}%[/] prompt  "
+            f"[bold cyan]{d.get('instruction_accuracy', 0):.1f}%[/] instr  [dim]│[/]  "
+            f"[dim]{items_per_minute(d['total'], res.duration_seconds):.1f} p/min[/]",
         )
 
-    result = run_plugin_session(
-        console,
-        benchmark_name="IFEval",
-        adapter=adapter,
-        total=eval_total,
-        run_plugin=_run_plugin,
-        format_progress=_format_progress,
-        format_finish=_format_finish,
-        record_item=_record_item,
-    )
-    if result is None:
-        return
-    details = result.details
-
-    console.print()
-    errs = details.get("errors", 0)
-    total = details["total"]
-    answered = details.get("answered", total - errs)
-    console.print(
-        f"  [bold]IFEval Prompt Accuracy:[/] [bold green]{details.get('prompt_accuracy', 0):.1f}%[/] "
-        f"({details['prompts_passed']}/{total})"
-    )
-    if errs > 0:
+    def _summary(res: Any) -> None:
+        d = res.details
         console.print(
-            f"  [bold yellow]⚠ {errs} errors[/] (counted in accuracy; {answered}/{total} answered)"
+            f"  [bold]IFEval Prompt Accuracy:[/] [bold green]{d.get('prompt_accuracy', 0):.1f}%[/] "
+            f"({d['prompts_passed']}/{d['total']})"
         )
-    print_truncated(console, details)
-    console.print(
-        f"  [bold]IFEval Instruction Accuracy:[/] [bold cyan]"
-        f"{details.get('instruction_accuracy', 0):.1f}%[/] "
-        f"({details.get('instructions_passed', 0)}/{details.get('instructions_total', 0)})"
-    )
-    console.print(f"  [bold]Rating:[/] {result.rating}")
-    console.print(
-        f"  [dim]Duration: {result.duration_seconds:.1f}s · Tokens: {result.total_tokens:,}[/]"
-    )
+        console.print(
+            f"  [bold]IFEval Instruction Accuracy:[/] [bold cyan]{d.get('instruction_accuracy', 0):.1f}%[/] "
+            f"({d.get('instructions_passed', 0)}/{d.get('instructions_total', 0)})"
+        )
 
-    finalize_plugin_run(
-        console,
+    hooks = _AccuracyHooks(
         mode="ifeval",
         title="IFEval",
-        display_name=display_name,
-        result=result,
-        config={
-            "model": model,
-            "base_url": base_url,
-            "mode": "ifeval",
-            "limit": limit,
-            "temperature": args.temperature,
-            "seed": seed,
-            "extra_params": extra_params or None,
-            **dataset_identity(details),
-        },
-        report_metrics=[
-            f"- **Prompt Accuracy**: **{details.get('prompt_accuracy', 0):.1f}%**",
-            f"- **Instruction Accuracy**: **{details.get('instruction_accuracy', 0):.1f}%**",
-            f"- **Completion**: {details.get('completion_rate', 100.0):.1f}%",
+        panel_title="📋 IFEval — Instruction Following Evaluation",
+        border_style="bright_green",
+        subtitle=f"{'all 541' if limit == 0 else limit} prompts · 25 constraint types",
+        total=eval_total,
+        plugin=IFEvalPlugin(),
+        preloaded=items,
+        run_kwargs={"limit": limit},
+        format_progress=_progress,
+        format_finish=_finish,
+        print_summary=_summary,
+        config_head={"limit": limit},
+        report_metrics=lambda res: [
+            f"- **Prompt Accuracy**: **{res.details.get('prompt_accuracy', 0):.1f}%**",
+            f"- **Instruction Accuracy**: **{res.details.get('instruction_accuracy', 0):.1f}%**",
+            f"- **Completion**: {res.details.get('completion_rate', 100.0):.1f}%",
         ],
-        report_lines=plugin.render_report_section(result),
+        record_item=_record_item,
+    )
+    _run_accuracy_plugin(
+        console,
+        model,
+        display_name,
+        base_url,
+        api_key,
+        args,
+        hooks,
+        extra_params=extra_params,
         output_dir=output_dir,
-        label=getattr(args, "label", None),
         run_context=run_context,
     )
