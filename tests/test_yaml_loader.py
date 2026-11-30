@@ -237,8 +237,8 @@ def test_answer_contains_grading_and_validation(tmp_path: Path) -> None:
     )
     assert plain.evaluate(ScenarioState(tool_calls=[ok_call])).status is ScenarioStatus.PASS
 
-    for bad_val in ("cloudy", "{a: 1}", "[[nested]]", '["", "x"]'):
-        bad_dir = tmp_path / bad_val.replace(" ", "_")
+    for idx, bad_val in enumerate(("cloudy", "{a: 1}", "[[nested]]", '["", "x"]')):
+        bad_dir = tmp_path / f"bad_{idx}"
         bad_dir.mkdir()
         _write_yaml(
             bad_dir,
