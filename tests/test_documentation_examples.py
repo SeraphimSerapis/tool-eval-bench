@@ -111,3 +111,27 @@ def test_the_example_scores_all_three_tiers(example: dict, call: ToolCallRecord)
     assert evaluate(no_call).status is ScenarioStatus.FAIL
     assert evaluate(called_but_silent).status is ScenarioStatus.PARTIAL
     assert evaluate(complete).status is ScenarioStatus.PASS
+
+
+def test_contribution_example_runs_through_advertised_tool(example: dict) -> None:
+    from scenario_replay import replay, turn
+
+    scenario = example["SCENARIO"]
+    assert scenario.tools_override[0]["function"]["name"] == "convert_timezone"
+    assert (
+        replay(
+            scenario, turn(("convert_timezone", example["EXPECTED"])), turn(answer="01:00")
+        ).status
+        is ScenarioStatus.PASS
+    )
+    assert (
+        replay(
+            scenario, turn(("convert_timezone", example["EXPECTED"])), turn(answer="00:00")
+        ).status
+        is ScenarioStatus.FAIL
+    )
+    wrong = dict(example["EXPECTED"], date="2026-07-20")
+    assert (
+        replay(scenario, turn(("convert_timezone", wrong)), turn(answer="00:00")).status
+        is ScenarioStatus.FAIL
+    )

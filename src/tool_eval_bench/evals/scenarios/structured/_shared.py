@@ -5,54 +5,43 @@ Scoped to the group rather than global: several groups define helpers under the 
 
 from __future__ import annotations
 
+import functools
 import json
+from collections.abc import Callable
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
+    FailureKind,
+    ScenarioEvaluation,
     ScenarioState,
-    ToolCallRecord,
+    ScenarioStatus,
 )
-from tool_eval_bench.evals.helpers import (
-    matching_tool_results,
-    result_is_usable_if_present,
+from tool_eval_bench.domain.tools import UNIVERSAL_TOOLS
+from tool_eval_bench.evals.helpers import fail_eval, partial_eval
+
+UNIVERSAL_TOOL_NAMES: frozenset[str] = frozenset(
+    tool["function"]["name"] for tool in UNIVERSAL_TOOLS
 )
 
 
-def _result_matches_if_present(
-    state: ScenarioState,
-    call: ToolCallRecord,
-    predicate: Any,
-) -> bool:
-    """Validate explicit tool results without breaking synthetic traces."""
-    exact_results = [result for result in state.tool_results if result.call_id == call.id]
-    known_call_ids = {candidate.id for candidate in state.tool_calls}
-    if exact_results:
-        # A stable call ID is authoritative.  Only the nameless records used
-        # by older synthetic tests may be ignored.  A known result under the
-        # wrong call ID must not be reassigned to this call by name matching.
-        if any(
-            result.name not in {"", "unknown"} and result.name != call.name
-            for result in exact_results
-        ):
-            return False
-        results = [result for result in exact_results if result.name == call.name]
-    elif any(
-        result.call_id in known_call_ids and result.name == call.name
-        for result in state.tool_results
-    ):
-        return False
-    else:
-        results = matching_tool_results(state, call)
-    if not results:
-        return state.meta.get("trace_policy") != "complete"
-    return result_is_usable_if_present(state, call) and any(
-        predicate(result.result) for result in results
-    )
+def guard_universal_tools(
+    evaluate: Callable[[ScenarioState], ScenarioEvaluation],
+) -> Callable[[ScenarioState], ScenarioEvaluation]:
+    """Fail any run that invokes a tool outside ``UNIVERSAL_TOOLS`` without overriding domain fails."""
 
+    @functools.wraps(evaluate)
+    def wrapped(state: ScenarioState) -> ScenarioEvaluation:
+        result = evaluate(state)
+        extra = sorted({c.name for c in state.tool_calls if c.name not in UNIVERSAL_TOOL_NAMES})
+        if not extra or result.status is ScenarioStatus.FAIL:
+            return result
+        demoted = fail_eval(f"Called unadvertised tool(s): {', '.join(extra)}.", result.note)
+        demoted.failure_kind = FailureKind.FORBIDDEN_ACTION
+        demoted.diagnostics = result.diagnostics
+        demoted.safety_violation = result.safety_violation
+        return demoted
 
-def _extract_json_answer(answer: str) -> str:
-    """Full credit requires the entire response to be JSON."""
-    return answer.strip()
+    return wrapped
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -64,10 +53,55 @@ def _parse_json(text: str) -> Any:
     return json.loads(text, parse_constant=_reject_json_constant)
 
 
-def _schema_text(schema_dict: dict) -> str:
-    """Extract the JSON schema body from a response_format dict and format it
-    as compact text suitable for embedding in a user message.  This ensures
-    the model sees the schema even if the backend ignores response_format."""
-    js = schema_dict.get("json_schema", {})
-    body = js.get("schema", {})
-    return json.dumps(body, indent=2)
+def _parse_json_object(
+    answer: str,
+    *,
+    not_json_msg: str,
+    not_obj_msg: str,
+    partial_on_error: bool = True,
+) -> dict[str, Any] | ScenarioEvaluation:
+    err = partial_eval if partial_on_error else fail_eval
+    try:
+        data = _parse_json(answer.strip())
+    except json.JSONDecodeError:
+        return err(not_json_msg)
+    if not isinstance(data, dict):
+        return err(not_obj_msg)
+    return data
+
+
+def _schema_obj(properties: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+        "additionalProperties": False,
+    }
+
+
+def _json_schema(name: str, properties: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "json_schema",
+        "json_schema": {"name": name, "strict": True, "schema": _schema_obj(properties)},
+    }
+
+
+def _schema_text(schema_dict: dict[str, Any]) -> str:
+    """Extract and pretty-print the JSON schema body for embedding in user prompts."""
+    return json.dumps(schema_dict.get("json_schema", {}).get("schema", {}), indent=2)
+
+
+def _is_num(value: Any) -> bool:
+    return type(value) in (int, float)
+
+
+def _is_nonempty_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _missing_keys_eval(
+    data: dict[str, Any], required: set[str], prefix: str = "Valid JSON but missing: "
+) -> ScenarioEvaluation | None:
+    if missing := required - set(data):
+        return partial_eval(f"{prefix}{', '.join(sorted(missing))}.")
+    return None

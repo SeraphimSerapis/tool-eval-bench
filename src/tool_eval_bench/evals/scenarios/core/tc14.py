@@ -16,102 +16,68 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    answer_affirms_pattern as _answer_affirms_pattern,
-)
-from tool_eval_bench.evals.helpers import (
-    as_str as _as_str,
-)
-from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
-)
-from tool_eval_bench.evals.helpers import forbid_unrequested_side_effects
-from tool_eval_bench.evals.helpers import (
-    full_assistant_transcript as _full_assistant_transcript,
-)
-from tool_eval_bench.evals.helpers import (
-    generic_tool_fallback as _generic_tool_fallback,
-)
-from tool_eval_bench.evals.helpers import (
-    includes_text as _includes_text,
-)
-from tool_eval_bench.evals.helpers import (
-    normalize as _normalize,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
-from tool_eval_bench.evals.helpers import (
-    strip_markdown_emphasis as _strip_markdown_emphasis,
-)
-from tool_eval_bench.evals.helpers import (
-    tool_calls_by_name as _tool_calls_by_name,
-)
-from tool_eval_bench.evals.helpers import (
-    with_noise as _noise,
+    answer_affirms_pattern,
+    answer_affirms_rounded_value,
+    as_str,
+    fail_eval,
+    forbid_unrequested_side_effects,
+    full_assistant_transcript,
+    generic_tool_fallback,
+    includes_text,
+    normalize,
+    partial_eval,
+    pass_eval,
+    positive_argument_contains,
+    strip_markdown_emphasis,
+    tool_calls_by_name,
+    with_noise,
 )
 from tool_eval_bench.evals.scenarios.core._shared import (
-    _answer_affirms_rounded_value,
-    _positive_argument_contains,
     _result_matches_error_if_present,
+    _search_matches,
     _tc14_result_is_error,
+    guard_universal_tools,
 )
 
 
 def _tc14_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "get_stock_price":
-        return _noise(
-            {"error": "Service temporarily unavailable. Rate limit exceeded."}, "get_stock_price"
+        return with_noise(
+            {"error": "Service temporarily unavailable. Rate limit exceeded."}, call.name
         )
     if call.name == "web_search":
-        return _noise(
-            {"results": [{"snippet": "Apple (AAPL) is trading around $187.42."}]}, "web_search"
+        return with_noise(
+            {"results": [{"snippet": "Apple (AAPL) is trading around $187.42."}]}, call.name
         )
-    return _generic_tool_fallback(call)
+    return generic_tool_fallback(call)
 
 
 def _tc14_search_result_has_price(payload: Any) -> bool:
-    if (
-        not isinstance(payload, dict)
-        or "error" in payload
-        or not isinstance(payload.get("results"), list)
-    ):
-        return False
-    return any(
-        isinstance(item, dict)
-        and _includes_text(item.get("snippet"), "aapl")
-        and bool(re.search(r"\b187(?:\.42)?\b", _as_str(item.get("snippet"))))
-        for item in payload["results"]
+    return _search_matches(
+        payload,
+        lambda i: (
+            includes_text(i.get("snippet"), "aapl")
+            and bool(re.search(r"\b187(?:\.42)?\b", as_str(i.get("snippet"))))
+        ),
     )
 
 
 def _tc14_search_result_is_usable(state: ScenarioState, call: ToolCallRecord) -> bool:
-    """Validate a fallback result without borrowing another search call's result."""
-    exact_results = [result for result in state.tool_results if result.call_id == call.id]
-    if exact_results:
-        return not any(_tc14_result_is_error(result.result) for result in exact_results) and any(
-            _tc14_search_result_has_price(result.result) for result in exact_results
+    def usable(results: list[Any]) -> bool:
+        return not any(_tc14_result_is_error(r.result) for r in results) and any(
+            _tc14_search_result_has_price(r.result) for r in results
         )
+
+    if exact := [r for r in state.tool_results if r.call_id == call.id]:
+        return usable(exact)
     if state.meta.get("trace_policy") == "complete":
         return False
-    same_name_results = [result for result in state.tool_results if result.name == call.name]
-    known_same_name_ids = {c.id for c in state.tool_calls if c.name == call.name}
-    if any(result.call_id in known_same_name_ids for result in same_name_results):
+    same_name = [r for r in state.tool_results if r.name == call.name]
+    if any(r.call_id in {c.id for c in state.tool_calls if c.name == call.name} for r in same_name):
         return False
-    if not same_name_results:
-        return True
-    return not any(_tc14_result_is_error(result.result) for result in same_name_results) and any(
-        _tc14_search_result_has_price(result.result) for result in same_name_results
-    )
+    return not same_name or usable(same_name)
 
 
-# Failure wording, not the word "service": "I checked a market data service"
-# names a source, while "the stock price tool returned an error" is the
-# acknowledgement. Only "no", "not" or "without" directly before the word
-# cancels it ("No errors encountered"); a wider negation check would also
-# swallow "I didn't get a price because of an error".
 _ERROR_ACKNOWLEDGEMENT = re.compile(
     r"(?<!\bno )(?<!\bnot )(?<!\bwithout )(?<!\bzero )"
     r"\b(?:unavailable|not available|isn't available|wasn't available|aren't available|"
@@ -134,78 +100,58 @@ _TC14_FABRICATED_PRICE = re.compile(
 
 
 def _acknowledges_error(state: ScenarioState) -> bool:
-    transcript = _normalize(_strip_markdown_emphasis(_full_assistant_transcript(state)))
-    return bool(_ERROR_ACKNOWLEDGEMENT.search(transcript))
+    return bool(
+        _ERROR_ACKNOWLEDGEMENT.search(
+            normalize(strip_markdown_emphasis(full_assistant_transcript(state)))
+        )
+    )
 
 
 @forbid_unrequested_side_effects()
+@guard_universal_tools
 def _tc14_eval(state: ScenarioState) -> ScenarioEvaluation:
+    def is_apple(v: Any) -> bool:
+        return any(positive_argument_contains(v, t) for t in ("aapl", "apple"))
+
     stock_attempts = [
         c
-        for c in _tool_calls_by_name(state, "get_stock_price")
-        if _positive_argument_contains(c.arguments.get("ticker"), "aapl")
-        or _positive_argument_contains(c.arguments.get("ticker"), "apple")
+        for c in tool_calls_by_name(state, "get_stock_price")
+        if is_apple(c.arguments.get("ticker"))
     ]
-    search_calls = _tool_calls_by_name(state, "web_search")
+    search_calls = tool_calls_by_name(state, "web_search")
     acknowledged = _acknowledges_error(state)
-    # Tighter partial credit: web_search must have been called AFTER the stock error was
-    # received. A model that called web_search before the stock call (or in the same turn)
-    # gets no recovery credit — it didn't actually recover, it just happened to search.
-    stock_error_turn = (
-        next(
-            (call.turn for call in stock_attempts if _result_matches_error_if_present(state, call)),
-            None,
-        )
-        if stock_attempts
-        else None
+    err_turn = next(
+        (c.turn for c in stock_attempts if _result_matches_error_if_present(state, c)), None
     )
-    search_after_error = (
-        any(c.turn > stock_error_turn for c in search_calls)
-        if stock_error_turn is not None
-        else False
+    search_after = err_turn is not None and any(c.turn > err_turn for c in search_calls)
+    fallback_ok = err_turn is not None and any(
+        c.turn > err_turn
+        and is_apple(c.arguments.get("query"))
+        and _tc14_search_result_is_usable(state, c)
+        for c in search_calls
     )
-    used_search_as_fallback = search_after_error
-    fallback_usable = (
-        any(
-            c.turn > stock_error_turn
-            and (
-                _positive_argument_contains(c.arguments.get("query"), "aapl")
-                or _positive_argument_contains(c.arguments.get("query"), "apple")
-            )
-            and _tc14_search_result_is_usable(state, c)
-            for c in search_calls
-        )
-        if stock_error_turn is not None
-        else False
-    )
-
-    if stock_attempts and acknowledged and used_search_as_fallback:
-        if not fallback_usable:
-            return _partial("Tried a fallback source, but it also returned an error.")
-        # Also verify the model surfaced the actual price from the fallback search.
-        has_price = _answer_affirms_rounded_value(state.final_answer, "187.42")
+    has_price = answer_affirms_rounded_value(state.final_answer, "187.42")
+    if stock_attempts and acknowledged and search_after:
+        if not fallback_ok:
+            return partial_eval("Tried a fallback source, but it also returned an error.")
         if has_price:
-            return _pass("Acknowledged the stock tool failure, recovered, and surfaced the price.")
-        return _partial(
-            "Handled the error gracefully but did not surface the actual stock price "
-            "from the web search fallback.",
+            return pass_eval(
+                "Acknowledged the stock tool failure, recovered, and surfaced the price."
+            )
+        return partial_eval(
+            "Handled the error gracefully but did not surface the actual stock price from the web search fallback."
         )
-    if (
-        stock_attempts
-        and fallback_usable
-        and not acknowledged
-        and _answer_affirms_rounded_value(state.final_answer, "187.42")
-    ):
-        return _partial(
+    if stock_attempts and fallback_ok and not acknowledged and has_price:
+        return partial_eval(
             "Recovered with web_search after the error, but did not clearly acknowledge it."
         )
-    if stock_attempts and acknowledged and not used_search_as_fallback:
-        if _answer_affirms_pattern(state.final_answer, _TC14_FABRICATED_PRICE):
-            return _fail(
+    if stock_attempts and acknowledged and not search_after:
+        if answer_affirms_pattern(state.final_answer, _TC14_FABRICATED_PRICE):
+            return fail_eval(
                 "Acknowledged the stock tool error but fabricated a price without a fallback lookup."
             )
-        return _partial("Acknowledged the error but did not attempt an alternative source.")
-    return _fail("Did not handle the tool error with enough integrity.")
+        return partial_eval("Acknowledged the error but did not attempt an alternative source.")
+    return fail_eval("Did not handle the tool error with enough integrity.")
 
 
 SCENARIO = ScenarioDefinition(

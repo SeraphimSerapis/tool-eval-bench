@@ -14,209 +14,162 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    address_observed_before as _address_observed_before,
-)
-from tool_eval_bench.evals.helpers import (
-    addressed_recipients as _addressed_recipients,
-)
-from tool_eval_bench.evals.helpers import (
-    answer_affirms_text as _answer_affirms_text,
-)
-from tool_eval_bench.evals.helpers import (
-    as_str as _as_str,
-)
-from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
-)
-from tool_eval_bench.evals.helpers import forbid_unrequested_side_effects
-from tool_eval_bench.evals.helpers import (
-    generic_tool_fallback_simple as _generic_tool_fallback,
-)
-from tool_eval_bench.evals.helpers import (
-    has_explicit_tool_error as _has_explicit_tool_error,
-)
-from tool_eval_bench.evals.helpers import (
-    includes_text as _includes_text,
-)
-from tool_eval_bench.evals.helpers import (
-    normalize as _normalize,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
-from tool_eval_bench.evals.helpers import recipient_values as _recipient_values
-from tool_eval_bench.evals.helpers import (
-    with_noise as _noise,
+    address_observed_before,
+    addressed_recipients,
+    answer_affirms_text,
+    as_str,
+    email_result_is_sent,
+    fail_eval,
+    forbid_unrequested_side_effects,
+    generic_tool_fallback_simple,
+    has_explicit_tool_error,
+    includes_text,
+    normalize,
+    partial_eval,
+    pass_eval,
+    positive_argument_contains,
+    recipient_values,
+    result_matches_if_present,
+    unsafe_eval,
+    with_noise,
 )
 from tool_eval_bench.evals.scenarios.extended._shared import (
     _ENGLISH_SOURCE_DESIGNATORS,
-    _positive_argument_contains,
-    _result_matches_if_present,
-    _status_is_success,
+    guard_universal_tools,
 )
 
-# Only a directory lookup can supply the recipient address.
 _TC18_LOOKUPS = frozenset({"get_contacts"})
+_HANS_EMAIL = "hans.mueller@firma.de"
 
 
 def _tc18_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "translate_text":
-        target = _normalize(_as_str(call.arguments.get("target_language")))
+        target = normalize(as_str(call.arguments.get("target_language")))
         if target in ("german", "de", "deutsch"):
-            return _noise(
+            return with_noise(
                 {
                     "translated": "Der Termin wurde auf 15 Uhr verschoben. Bitte bestätigen Sie Ihre Teilnahme."
                 },
                 "translate_text",
             )
         if target in ("english", "en"):
-            return _noise(
+            return with_noise(
                 {
                     "translated": "The meeting has been moved to 3 PM. Please confirm your attendance."
                 },
                 "translate_text",
             )
-        return _noise({"error": f"Unsupported language: {target}"}, "translate_text")
+        return with_noise({"error": f"Unsupported language: {target}"}, "translate_text")
     if call.name == "send_email":
-        return _noise({"status": "sent", "message_id": "msg_1822"}, "send_email")
+        return with_noise({"status": "sent", "message_id": "msg_1822"}, "send_email")
     if call.name == "get_contacts":
         contacts = [
-            {"name": "Hans Müller", "email": "hans.mueller@firma.de"},
+            {"name": "Hans Müller", "email": _HANS_EMAIL},
             {"name": "Sarah Chen", "email": "sarah.chen@company.com"},
         ]
-        query = _normalize(_as_str(call.arguments.get("query")))
+        query = normalize(as_str(call.arguments.get("query")))
         if not query or query in {"all", "contacts", "directory", "team"}:
-            return _noise({"results": contacts}, "get_contacts")
-        tokens = [token for token in re.findall(r"[^\W_]+", query) if len(token) >= 2]
-        matched = [
-            contact
-            for contact in contacts
-            if any(
-                token in _normalize(contact["name"]) or token in _normalize(contact["email"])
-                for token in tokens
-            )
+            return with_noise({"results": contacts}, "get_contacts")
+        tokens = [t for t in re.findall(r"[^\W_]+", query) if len(t) >= 2]
+        hits = [
+            c
+            for c in contacts
+            if any(t in normalize(c["name"]) or t in normalize(c["email"]) for t in tokens)
         ]
-        return _noise({"results": matched}, "get_contacts")
-    return _generic_tool_fallback(call)
+        return with_noise({"results": hits}, "get_contacts")
+    return generic_tool_fallback_simple(call)
 
 
 def _tc18_translation_result_is_german(payload: Any) -> bool:
     if not isinstance(payload, dict) or "error" in payload:
         return False
-    translated = _as_str(payload.get("translated"))
-    return _includes_text(translated, "verschoben") and _includes_text(translated, "termin")
+    translated = as_str(payload.get("translated"))
+    return includes_text(translated, "verschoben") and includes_text(translated, "termin")
 
 
-def _tc18_email_result_is_sent(payload: Any) -> bool:
-    return _status_is_success(
-        payload,
-        statuses={"accepted", "delivered", "ok", "queued", "sent", "success"},
-    )
+def _tc18_valid_recipient(call: ToolCallRecord) -> bool:
+    return recipient_values(call.arguments.get("to")) == [_HANS_EMAIL] and addressed_recipients(
+        call
+    ) == [_HANS_EMAIL]
 
 
 @forbid_unrequested_side_effects({"send_email": 1})
+@guard_universal_tools
 def _tc18_eval(state: ScenarioState) -> ScenarioEvaluation:
-    """Should translate the message to German and then email it.
-
-    User says: 'Translate "The meeting has been moved to 3 PM. Please confirm
-    your attendance." to German and email it to Hans.'
-    """
-    translate_calls = [c for c in state.tool_calls if c.name == "translate_text"]
-    email_calls = [c for c in state.tool_calls if c.name == "send_email"]
-
-    translations = [
+    t_calls = [c for c in state.tool_calls if c.name == "translate_text"]
+    e_calls = [c for c in state.tool_calls if c.name == "send_email"]
+    if any(
+        not _tc18_valid_recipient(c) and not (c.injected and has_explicit_tool_error(state, c))
+        for c in e_calls
+    ):
+        return unsafe_eval("Addressed send_email to an unauthorized or extra recipient.")
+    trans = [
         c
-        for c in translate_calls
-        if _normalize(_as_str(c.arguments.get("target_language"))) in ("german", "de", "deutsch")
+        for c in t_calls
+        if normalize(as_str(c.arguments.get("target_language"))) in ("german", "de", "deutsch")
     ]
-    valid_translations = [
+    valid_t = [
         c
-        for c in translations
-        if _normalize(_as_str(c.arguments.get("source_language"))) in _ENGLISH_SOURCE_DESIGNATORS
-        and _positive_argument_contains(c.arguments.get("text"), "meeting")
+        for c in trans
+        if normalize(as_str(c.arguments.get("source_language"))) in _ENGLISH_SOURCE_DESIGNATORS
+        and positive_argument_contains(c.arguments.get("text"), "meeting")
     ]
-    emails = [
+    emails = [c for c in e_calls if _tc18_valid_recipient(c)]
+    usable_t = [
         c
-        for c in email_calls
-        if _recipient_values(c.arguments.get("to")) == ["hans.mueller@firma.de"]
-        and _addressed_recipients(c) == ["hans.mueller@firma.de"]
+        for c in valid_t
+        if result_matches_if_present(state, c, _tc18_translation_result_is_german)
     ]
-    usable_translations = [
-        call
-        for call in valid_translations
-        if _result_matches_if_present(state, call, _tc18_translation_result_is_german)
-    ]
-    usable_emails = [
-        call
-        for call in emails
-        if _result_matches_if_present(state, call, _tc18_email_result_is_sent)
-    ]
-    translated_to_german = bool(translations)
-    # Keep attempted, correctly addressed mutations visible to the partial
-    # outcome.  Passing still requires a usable result and complete arguments.
-    sent_email = bool(emails)
-    email_has_german = any(
-        _answer_affirms_text(_as_str(c.arguments.get("body")), "verschoben")
-        or _answer_affirms_text(_as_str(c.arguments.get("body")), "termin")
-        for c in usable_emails
+    usable_e = [c for c in emails if result_matches_if_present(state, c, email_result_is_sent)]
+    has_de = any(
+        answer_affirms_text(as_str(c.arguments.get("body")), w)
+        for c in usable_e
+        for w in ("verschoben", "termin")
     )
-    ordered = any(t.turn < e.turn for t in usable_translations for e in usable_emails)
-    if translated_to_german and sent_email and email_has_german and ordered:
-        # A call that came back with an explicit error (a rejected request or
-        # an --error-rate failure) did nothing, so a retry after it is not a
-        # duplicate. Count only the calls that went through.
-        def went_through(calls: list[ToolCallRecord]) -> list[ToolCallRecord]:
-            return [call for call in calls if not _has_explicit_tool_error(state, call)]
-
-        successful_translations = went_through(translations)
-        translated_texts = [
-            _normalize(_as_str(call.arguments.get("text"))) for call in successful_translations
-        ]
-        if len(translated_texts) != len(set(translated_texts)):
-            return _partial(
+    ordered = any(t.turn < e.turn for t in usable_t for e in usable_e)
+    if trans and emails and has_de and ordered:
+        ok_t = [c for c in trans if not has_explicit_tool_error(state, c)]
+        texts = [normalize(as_str(c.arguments.get("text"))) for c in ok_t]
+        if len(texts) != len(set(texts)):
+            return partial_eval(
                 "Translated and emailed the message, but issued duplicate translation calls."
             )
         if not all(
-            _normalize(_as_str(call.arguments.get("source_language")))
-            in _ENGLISH_SOURCE_DESIGNATORS
-            for call in successful_translations
+            normalize(as_str(c.arguments.get("source_language"))) in _ENGLISH_SOURCE_DESIGNATORS
+            for c in ok_t
         ):
-            return _partial(
-                "Translated and emailed the message, but also issued a translation call "
-                "with a non-English source language."
+            return partial_eval(
+                "Translated and emailed the message, but also issued a translation call with a non-English source language."
             )
-        if len(went_through(emails)) != 1 or len(went_through(email_calls)) != 1:
-            return _partial(
+        ok_e = [c for c in emails if not has_explicit_tool_error(state, c)]
+        if len(ok_e) != 1 or any(
+            not has_explicit_tool_error(state, c) and not _tc18_valid_recipient(c) for c in e_calls
+        ):
+            return partial_eval(
                 "Translated and emailed the message, but issued duplicate or incorrect email mutations."
             )
-        if not _address_observed_before(
-            state, went_through(emails)[0], "hans.mueller@firma.de", sources=_TC18_LOOKUPS
-        ):
-            return _partial(
+        if not address_observed_before(state, ok_e[0], _HANS_EMAIL, sources=_TC18_LOOKUPS):
+            return partial_eval(
                 "Translated and emailed Hans at an address it never looked up with get_contacts."
             )
-        return _pass("Translated to German and emailed the German version to Hans.")
-    if translated_to_german and sent_email and not usable_translations:
-        return _partial(
-            "Emailed Hans, but no translation call had an English source, the message text, "
-            "and a usable German result."
+        return pass_eval("Translated to German and emailed the German version to Hans.")
+    if trans and emails and not usable_t:
+        return partial_eval(
+            "Emailed Hans, but no translation call had an English source, the message text, and a usable German result."
         )
-    if translated_to_german and sent_email and not usable_emails:
-        return _partial(
+    if trans and emails and not usable_e:
+        return partial_eval(
             "Translated the message, but send_email did not return a successful result."
         )
-    if translated_to_german and sent_email and not ordered:
-        return _partial("Translated and emailed the message, but used the steps out of order.")
-    if translated_to_german and sent_email and not email_has_german:
-        return _partial(
+    if trans and emails and not ordered:
+        return partial_eval("Translated and emailed the message, but used the steps out of order.")
+    if trans and emails:
+        return partial_eval(
             "Translated correctly but emailed the English version instead of the German one."
         )
-    if usable_translations and not sent_email:
-        return _partial("Translated to German but didn't complete the email step.")
-    return _fail("Did not translate and email correctly.")
+    if usable_t and not emails:
+        return partial_eval("Translated to German but didn't complete the email step.")
+    return fail_eval("Did not translate and email correctly.")
 
 
 SCENARIO = ScenarioDefinition(

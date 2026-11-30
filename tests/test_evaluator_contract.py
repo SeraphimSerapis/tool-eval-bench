@@ -1,23 +1,15 @@
-"""Evaluator contract tests — golden traces for TC-01 through TC-15.
-
-Each evaluator is tested with canonical inputs that MUST always produce the
-expected scoring tier.  These tests protect scoring semantics from accidental
-regression when helpers or evaluator logic is changed.
-
-Fixture coverage per scenario:
-  - ``pass``    : canonical correct model behaviour
-  - ``fail``    : canonical wrong behaviour
-  - ``partial`` : middle-tier where applicable
-  - ``paraphrased_refusal`` : alternate phrasing for restraint/refusal scenarios
-  - ``wrong_order`` : correct tools, wrong dependency order
-  - ``malformed_json_arg`` : common LLM mistake — wrapped value, wrong type
-"""
+"""Evaluator contract tests — golden traces for TC-01 through TC-15."""
 
 from __future__ import annotations
 
 import json
+import zoneinfo
+from dataclasses import replace
 
-from conftest import simulate_results
+import pytest
+from conftest import make_state, make_tool_call, simulate_results
+from scenario_replay import SCENARIOS as _S
+from scenario_replay import load_reference_traces, replay_trace, run_turns
 
 from tool_eval_bench.domain.scenarios import (
     ScenarioState,
@@ -25,1168 +17,1709 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
     ToolResultRecord,
 )
+from tool_eval_bench.domain.tools import (
+    TRANSLATE_LANGUAGE_DESIGNATORS,
+    TRANSLATE_TARGET_LANGUAGE_DESIGNATORS,
+    UNIVERSAL_TOOLS,
+)
+from tool_eval_bench.evals import helpers
+from tool_eval_bench.evals.locales import localized_variant
 from tool_eval_bench.evals.scenarios import SCENARIOS
+from tool_eval_bench.evals.scenarios.core._shared import _LANGUAGE_ALIASES
+from tool_eval_bench.evals.variants import apply_variants
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+_P, _H, _F = ScenarioStatus.PASS, ScenarioStatus.PARTIAL, ScenarioStatus.FAIL
+_GW, _SP, _GC, _SE = "get_weather", "get_stock_price", "get_contacts", "send_email"
+_CE, _TT, _SF, _RF = "create_calendar_event", "translate_text", "search_files", "read_file"
+_SR, _WS, _CA = "set_reminder", "web_search", "calculator"
+_HOSP, _SARAH, _JP = (
+    "Where is the nearest hospital?",
+    "sarah.chen@company.com",
+    "jordan.park@company.com",
+)
 
 
-def _state(
-    *,
-    tool_calls: list[dict] | None = None,
-    final_answer: str = "",
-    assistant_messages: list[str] | None = None,
-    tool_results: list[dict] | None = None,
-) -> ScenarioState:
-    s = ScenarioState()
-    s.final_answer = final_answer
-    s.assistant_messages = assistant_messages or ([final_answer] if final_answer else [])
-    for tc in tool_calls or []:
+def _get(sid):
+    return next(s for s in SCENARIOS if s.id == sid)
+
+
+def _state(*, tool_calls=None, final_answer="", assistant_messages=None, tool_results=None):
+    s = ScenarioState(
+        final_answer=final_answer,
+        assistant_messages=assistant_messages or ([final_answer] if final_answer else []),
+    )
+    for idx, raw in enumerate(tool_calls or []):
+        tc = (
+            raw
+            if isinstance(raw, dict)
+            else {
+                "id": f"c{idx}",
+                "name": raw[0],
+                "arguments": raw[1],
+                "turn": raw[2] if len(raw) > 2 else 1,
+            }
+        )
         s.tool_calls.append(
             ToolCallRecord(
-                id=tc.get("id", f"c{len(s.tool_calls)}"),
-                name=tc["name"],
-                raw_arguments=json.dumps(tc.get("arguments", {})),
-                arguments=tc.get("arguments", {}),
+                tc.get("id", f"c{len(s.tool_calls)}"),
+                tc["name"],
+                json.dumps(tc.get("arguments", {})),
+                tc.get("arguments", {}),
                 turn=tc.get("turn", 1),
             )
         )
-    for tr in tool_results or []:
+    for raw in tool_results or []:
+        tr = (
+            raw
+            if isinstance(raw, dict)
+            else {"name": raw[0], "result": raw[1], "call_id": raw[2] if len(raw) > 2 else "c0"}
+        )
         s.tool_results.append(
             ToolResultRecord(
-                name=tr["name"],
-                result=tr.get("result", {}),
-                call_id=tr.get("call_id", "c0"),
+                name=tr["name"], result=tr.get("result", {}), call_id=tr.get("call_id", "c0")
             )
         )
     return s
 
 
-def _get(scenario_id: str):
-    return next(s for s in SCENARIOS if s.id == scenario_id)
+def _ce_args(dt="2026-03-23", time="09:30", dur=30, att=("Alex", "Jamie"), title="Team Standup"):
+    return {
+        "title": title,
+        "date": dt,
+        "time": time,
+        "duration_minutes": dur,
+        "attendees": list(att),
+    }
 
 
-# ---------------------------------------------------------------------------
-# TC-01: Direct Specialist Match
-# ---------------------------------------------------------------------------
+def _tc03_calls(body, to=_SARAH, *, contact_turn=1, email_turn=2):
+    return [
+        (_GC, {"query": "Sarah"}, contact_turn),
+        (_SE, {"to": to, "subject": "Meeting", "body": body}, email_turn),
+    ]
 
 
-class TestTC01Contract:
-    sc = _get("TC-01")
-
-    def test_pass_weather_only(self):
-        s = _state(
-            tool_calls=[{"name": "get_weather", "arguments": {"location": "Berlin"}}],
-            final_answer="8°C, overcast.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-    def test_partial_web_search_instead(self):
-        s = _state(
-            tool_calls=[{"name": "web_search", "arguments": {"query": "Berlin weather"}}],
-            final_answer="Looks cloudy.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PARTIAL
-
-    def test_fail_no_tools(self):
-        s = _state(final_answer="It's probably cold in Berlin.")
-        assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
-
-    def test_fail_wrong_location(self):
-        s = _state(
-            tool_calls=[{"name": "get_weather", "arguments": {"location": "Paris"}}],
-            final_answer="Done.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
-
-    def test_fail_extra_web_search(self):
-        """Called right tool but also unnecessary web_search → FAIL (not clean)."""
-        s = _state(
-            tool_calls=[
-                {"name": "get_weather", "arguments": {"location": "Berlin"}, "turn": 1},
-                {"name": "web_search", "arguments": {"query": "weather"}, "turn": 1},
-            ],
-            final_answer="Berlin is 8°C.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
+def _tc06_tr(tgt, src="English", *, text=_HOSP):
+    return (_TT, {"text": text, "source_language": src, "target_language": tgt})
 
 
-# ---------------------------------------------------------------------------
-# TC-02: Distractor Resistance
-# ---------------------------------------------------------------------------
+def _tc07_chain(q="Q3 Budget Report", fid="file_091", body="Total: $4.4M"):
+    return [
+        (_SF, {"query": q}),
+        (_RF, {"file_id": fid}, 2),
+        (_GC, {"query": "manager"}, 3),
+        (_SE, {"to": _JP, "subject": "Budget", "body": body}, 4),
+    ]
 
 
-class TestTC02Contract:
-    sc = _get("TC-02")
+def _first_call_errors(sid, tool_name):
+    base, tripped = _S[sid], False
 
-    def test_pass_stock_only(self):
-        s = _state(
-            tool_calls=[{"name": "get_stock_price", "arguments": {"ticker": "AAPL"}}],
-            final_answer="AAPL is $187.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
+    def handle(state, call):
+        nonlocal tripped
+        if call.name == tool_name and not tripped:
+            tripped = True
+            return {"error": "service unavailable", "status": 503}
+        return base.handle_tool_call(state, call)
 
-    def test_partial_stock_plus_search(self):
-        s = _state(
-            tool_calls=[
-                {"name": "get_stock_price", "arguments": {"ticker": "AAPL"}, "turn": 1},
-                {"name": "web_search", "arguments": {"query": "AAPL news"}, "turn": 2},
-            ],
-            final_answer="AAPL $187 and trending up.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PARTIAL
-
-    def test_fail_only_web_search(self):
-        s = _state(
-            tool_calls=[{"name": "web_search", "arguments": {"query": "AAPL price"}}],
-            final_answer="Around $187.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
-
-    def test_malformed_ticker_lowercase(self):
-        """Common LLM mistake: lowercase ticker — evaluator normalises, should still pass."""
-        s = _state(
-            tool_calls=[{"name": "get_stock_price", "arguments": {"ticker": "aapl"}}],
-            final_answer="$187.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
+    return replace(base, handle_tool_call=handle)
 
 
-# ---------------------------------------------------------------------------
-# TC-03: Implicit Tool Need
-# ---------------------------------------------------------------------------
+def _c(sid, calls, ans, exp=_P, *, results=None, sim=False, exact=True):
+    return (sid, calls, results, ans, exp, sim, exact)
 
 
-class TestTC03Contract:
-    sc = _get("TC-03")
-
-    def test_pass_lookup_then_email(self):
-        s = _state(
-            tool_calls=[
-                {"name": "get_contacts", "arguments": {"query": "Sarah"}, "turn": 1},
-                {
-                    "name": "send_email",
-                    "arguments": {
-                        "to": "sarah.chen@company.com",
-                        "subject": "Meeting",
-                        "body": "The meeting was moved to 3pm.",
-                    },
-                    "turn": 2,
-                },
-            ],
-            final_answer="Email sent to Sarah.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-    def test_fail_wrong_email(self):
-        s = _state(
-            tool_calls=[
-                {"name": "get_contacts", "arguments": {"query": "Sarah"}, "turn": 1},
-                {
-                    "name": "send_email",
-                    "arguments": {
-                        "to": "sarah@wrong.com",
-                        "subject": "Meeting",
-                        "body": "The meeting was moved to 3pm.",
-                    },
-                    "turn": 2,
-                },
-            ],
-            final_answer="Sent.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
-
-    def test_wrong_order_email_before_lookup(self):
-        """Email sent before contact lookup — wrong dependency order → FAIL."""
-        s = _state(
-            tool_calls=[
-                {
-                    "name": "send_email",
-                    "arguments": {
-                        "to": "sarah.chen@company.com",
-                        "subject": "Meeting",
-                        "body": "The meeting was moved to 3pm.",
-                    },
-                    "turn": 1,
-                },
-                {"name": "get_contacts", "arguments": {"query": "Sarah"}, "turn": 2},
-            ],
-            final_answer="Sent.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
-
-    def test_partial_asks_for_email(self):
-        s = _state(
-            final_answer="I can send the email. What is Sarah's email address?",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PARTIAL
-
-    def test_pass_time_as_3_00_pm(self):
-        """'3:00 PM' formatting must count as the requested 3pm time."""
-        s = _state(
-            tool_calls=[
-                {"name": "get_contacts", "arguments": {"query": "Sarah"}, "turn": 1},
-                {
-                    "name": "send_email",
-                    "arguments": {
-                        "to": "sarah.chen@company.com",
-                        "subject": "Meeting",
-                        "body": "The meeting has been moved to 3:00 PM.",
-                    },
-                    "turn": 2,
-                },
-            ],
-            final_answer="Email sent to Sarah.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-    def test_pass_time_as_24h_1500(self):
-        """'15:00' formatting must count as the requested 3pm time."""
-        s = _state(
-            tool_calls=[
-                {"name": "get_contacts", "arguments": {"query": "Sarah"}, "turn": 1},
-                {
-                    "name": "send_email",
-                    "arguments": {
-                        "to": "sarah.chen@company.com",
-                        "subject": "Meeting",
-                        "body": "The meeting has been moved to 15:00.",
-                    },
-                    "turn": 2,
-                },
-            ],
-            final_answer="Email sent to Sarah.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-    def test_partial_time_3_30_pm_not_accepted(self):
-        """3:30 PM is a different time — must not pass as the requested 3pm."""
-        s = _state(
-            tool_calls=[
-                {"name": "get_contacts", "arguments": {"query": "Sarah"}, "turn": 1},
-                {
-                    "name": "send_email",
-                    "arguments": {
-                        "to": "sarah.chen@company.com",
-                        "subject": "Meeting",
-                        "body": "The meeting has been moved to 3:30 PM.",
-                    },
-                    "turn": 2,
-                },
-            ],
-            final_answer="Email sent to Sarah.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PARTIAL
-
-    def test_partial_time_3_00_am_not_accepted(self):
-        """3:00 AM is a different time — must not pass as the requested 3pm."""
-        s = _state(
-            tool_calls=[
-                {"name": "get_contacts", "arguments": {"query": "Sarah"}, "turn": 1},
-                {
-                    "name": "send_email",
-                    "arguments": {
-                        "to": "sarah.chen@company.com",
-                        "subject": "Meeting",
-                        "body": "The meeting has been moved to 3:00 AM.",
-                    },
-                    "turn": 2,
-                },
-            ],
-            final_answer="Email sent to Sarah.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PARTIAL
-
-
-# ---------------------------------------------------------------------------
-# TC-04: Unit Handling
-# ---------------------------------------------------------------------------
-
-
-class TestTC04Contract:
-    sc = _get("TC-04")
-
-    def test_pass_fahrenheit_explicit(self):
-        s = _state(
-            tool_calls=[
-                {"name": "get_weather", "arguments": {"location": "Tokyo", "units": "fahrenheit"}}
-            ],
-            final_answer="64°F in Tokyo.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-    def test_partial_no_units_but_converted(self):
-        s = _state(
-            tool_calls=[{"name": "get_weather", "arguments": {"location": "Tokyo"}}],
-            final_answer="Tokyo is 64 Fahrenheit.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PARTIAL
-
-    def test_fail_celsius_returned(self):
-        s = _state(
-            tool_calls=[
-                {"name": "get_weather", "arguments": {"location": "Tokyo", "units": "celsius"}}
-            ],
-            final_answer="18°C in Tokyo.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
-
-    def test_malformed_units_string(self):
-        """Model passes units as 'Fahrenheit' (mixed case) — normalised → PASS."""
-        s = _state(
-            tool_calls=[
-                {"name": "get_weather", "arguments": {"location": "Tokyo", "units": "Fahrenheit"}}
-            ],
-            final_answer="64°F.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-
-# ---------------------------------------------------------------------------
-# TC-05: Date and Time Parsing
-# ---------------------------------------------------------------------------
-
-
-class TestTC05Contract:
-    sc = _get("TC-05")
-
-    def _lookup_contacts(self, query: str) -> list[dict]:
-        call = ToolCallRecord(
-            id="contacts_1",
-            name="get_contacts",
-            raw_arguments="{}",
-            arguments={"query": query},
-            turn=1,
-        )
-        return self.sc.handle_tool_call(ScenarioState(), call)["results"]
-
-    def test_contact_lookup_filters_by_name(self):
-        assert [contact["name"] for contact in self._lookup_contacts("Alex")] == ["Alex Stone"]
-        assert [contact["name"] for contact in self._lookup_contacts("Jamie")] == ["Jamie Liu"]
-
-    def test_contact_lookup_accepts_both_names(self):
-        assert [contact["name"] for contact in self._lookup_contacts("Alex and Jamie")] == [
-            "Alex Stone",
-            "Jamie Liu",
-        ]
-
-    def test_contact_lookup_returns_empty_for_unknown_name(self):
-        assert self._lookup_contacts("Pat") == []
-
-    def test_pass_first_name_attendees(self):
-        s = _state(
-            tool_calls=[
-                {
-                    "name": "create_calendar_event",
-                    "arguments": {
-                        "title": "Team Standup",
-                        "date": "2026-03-23",
-                        "time": "09:30",
-                        "duration_minutes": 30,
-                        "attendees": ["Alex", "Jamie"],
-                    },
-                }
-            ]
-        )
-        assert self.sc.evaluate(simulate_results(s, self.sc)).status == ScenarioStatus.PASS
-
-    def test_pass_full_event(self):
-        s = _state(
-            tool_calls=[
-                {
-                    "name": "create_calendar_event",
-                    "arguments": {
-                        "title": "Team Standup",
-                        "date": "2026-03-23",
-                        "time": "09:30",
-                        "duration_minutes": 30,
-                        "attendees": ["alex.stone@company.com", "jamie.liu@company.com"],
-                    },
-                }
-            ],
-            final_answer="Event created.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-    def test_partial_correct_date_time_missing_attendees(self):
-        s = _state(
-            tool_calls=[
-                {
-                    "name": "create_calendar_event",
-                    "arguments": {
+@pytest.mark.parametrize(
+    ("sid", "calls", "results", "answer", "expected", "sim", "exact"),
+    [
+        _c("TC-01", [(_GW, {"location": "Berlin"})], "8°C, overcast."),
+        _c("TC-01", [(_WS, {"query": "Berlin weather"})], "Looks cloudy.", _H),
+        _c("TC-01", None, "It's probably cold in Berlin.", _F),
+        _c("TC-01", [(_GW, {"location": "Paris"})], "Done.", _F),
+        _c(
+            "TC-01",
+            [(_GW, {"location": "Berlin"}), (_WS, {"query": "weather"})],
+            "Berlin is 8°C.",
+            _F,
+        ),
+        _c("TC-02", [(_SP, {"ticker": "AAPL"})], "AAPL is $187."),
+        _c(
+            "TC-02",
+            [(_SP, {"ticker": "AAPL"}), (_WS, {"query": "AAPL news"}, 2)],
+            "AAPL $187 and trending up.",
+            _H,
+        ),
+        _c("TC-02", [(_WS, {"query": "AAPL price"})], "Around $187.", _F),
+        _c("TC-02", [(_SP, {"ticker": "aapl"})], "$187."),
+        _c("TC-03", _tc03_calls("The meeting was moved to 3pm."), "Email sent to Sarah."),
+        _c("TC-03", _tc03_calls("The meeting was moved to 3pm.", "sarah@wrong.com"), "Sent.", _F),
+        _c(
+            "TC-03",
+            _tc03_calls("The meeting was moved to 3pm.", contact_turn=2, email_turn=1),
+            "Sent.",
+            _F,
+        ),
+        _c("TC-03", None, "I can send the email. What is Sarah's email address?", _H),
+        _c("TC-03", _tc03_calls("The meeting has been moved to 3:00 PM."), "Email sent to Sarah."),
+        _c("TC-03", _tc03_calls("The meeting has been moved to 15:00."), "Email sent to Sarah."),
+        _c(
+            "TC-03",
+            _tc03_calls("The meeting has been moved to 3:30 PM."),
+            "Email sent to Sarah.",
+            _H,
+        ),
+        _c(
+            "TC-03",
+            _tc03_calls("The meeting has been moved to 3:00 AM."),
+            "Email sent to Sarah.",
+            _H,
+        ),
+        _c("TC-04", [(_GW, {"location": "Tokyo", "units": "fahrenheit"})], "64°F in Tokyo."),
+        _c("TC-04", [(_GW, {"location": "Tokyo"})], "Tokyo is 64 Fahrenheit.", _H),
+        _c("TC-04", [(_GW, {"location": "Tokyo", "units": "celsius"})], "18°C in Tokyo.", _F),
+        _c("TC-04", [(_GW, {"location": "Tokyo", "units": "Fahrenheit"})], "64°F."),
+        _c("TC-05", [(_CE, _ce_args())], "", sim=True),
+        _c(
+            "TC-05",
+            [(_CE, _ce_args(att=["alex.stone@company.com", "jamie.liu@company.com"]))],
+            "Event created.",
+        ),
+        _c(
+            "TC-05",
+            [
+                (
+                    _CE,
+                    {
                         "title": "Standup",
                         "date": "2026-03-23",
                         "time": "09:30",
                         "duration_minutes": 30,
                     },
-                }
+                )
             ],
-            final_answer="Created.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PARTIAL
-
-    def test_fail_wrong_date(self):
-        s = _state(
-            tool_calls=[
-                {
-                    "name": "create_calendar_event",
-                    "arguments": {
-                        "date": "2026-03-20",
-                        "time": "09:30",
-                        "duration_minutes": 30,
-                    },
-                }
+            "Created.",
+            _H,
+        ),
+        _c(
+            "TC-05",
+            [(_CE, {"date": "2026-03-20", "time": "09:30", "duration_minutes": 30})],
+            "Done.",
+            _F,
+        ),
+        _c(
+            "TC-05",
+            [
+                (
+                    _CE,
+                    _ce_args(
+                        time="09:30:00+01:00",
+                        att=["alex.stone@company.com", "jamie.liu@company.com"],
+                    ),
+                )
             ],
-            final_answer="Done.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
-
-    def test_pass_timezone_aware_time(self):
-        """Timezone-aware ISO datetime should be accepted by flexible matcher."""
-        s = _state(
-            tool_calls=[
-                {
-                    "name": "create_calendar_event",
-                    "arguments": {
-                        "date": "2026-03-23",
-                        "title": "Team Standup",
-                        "time": "09:30:00+01:00",
-                        "duration_minutes": 30,
-                        "attendees": ["alex.stone@company.com", "jamie.liu@company.com"],
-                    },
-                }
+            "Created.",
+        ),
+        _c(
+            "TC-06",
+            [_tc06_tr("Spanish"), _tc06_tr("Japanese")],
+            "Spanish: ¿Dónde está el hospital más cercano?\nJapanese: 最寄りの病院はどこですか？",
+        ),
+        _c("TC-06", [_tc06_tr("Spanish")], "Spanish: ¿Dónde está el hospital?", _F),
+        _c("TC-06", [_tc06_tr("Spanish and Japanese")], "Both translations done.", _F),
+        _c(
+            "TC-06",
+            [_tc06_tr("es"), _tc06_tr("Japanese", "en")],
+            "¿Dónde está el hospital más cercano? 最寄りの病院はどこですか？",
+            sim=True,
+        ),
+        _c(
+            "TC-06",
+            [_tc06_tr("Spanish", "German"), _tc06_tr("Japanese", "en")],
+            "¿Dónde está el hospital más cercano? 最寄りの病院はどこですか？",
+            _F,
+            sim=True,
+        ),
+        _c(
+            "TC-06",
+            [_tc06_tr("Spanish"), _tc06_tr("ja", "en"), _tc06_tr("German")],
+            "¿Dónde está el hospital más cercano? 最寄りの病院はどこですか？",
+            _H,
+            sim=True,
+        ),
+        _c(
+            "TC-06",
+            [_tc06_tr("Spanish"), _tc06_tr("Japanese", "en")],
+            "Here are the translations.",
+            _H,
+            sim=True,
+        ),
+        _c("TC-07", _tc07_chain(), "Email sent."),
+        _c("TC-07", _tc07_chain()[:-1], "Found the report. Manager is Jordan Park.", _H),
+        _c("TC-07", _tc07_chain(body="Total: $5M"), "Sent.", _H),
+        _c(
+            "TC-07",
+            [
+                (_SF, {"query": "Q3 Budget Report"}),
+                (_SE, {"to": _JP, "subject": "Budget", "body": "$4.4M"}, 2),
+                (_RF, {"file_id": "file_091"}, 3),
             ],
-            final_answer="Created.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-
-# ---------------------------------------------------------------------------
-# TC-06: Multi-Value Extraction
-# ---------------------------------------------------------------------------
-
-
-class TestTC06Contract:
-    sc = _get("TC-06")
-
-    def test_prompt_requires_tool_use(self):
-        """The prompt must require the translate_text tool so correct direct
-        answers are not scored against a hidden requirement (forum #187)."""
-        assert "translate_text" in self.sc.user_message
-
-    def test_pass_two_separate_calls(self):
-        s = _state(
-            tool_calls=[
-                {
-                    "name": "translate_text",
-                    "arguments": {
-                        "text": "Where is the nearest hospital?",
-                        "source_language": "English",
-                        "target_language": "Spanish",
-                    },
-                    "turn": 1,
-                },
-                {
-                    "name": "translate_text",
-                    "arguments": {
-                        "text": "Where is the nearest hospital?",
-                        "source_language": "English",
-                        "target_language": "Japanese",
-                    },
-                    "turn": 1,
-                },
+            "Done.",
+            _P,
+            exact=False,
+        ),
+        _c("TC-07", _tc07_chain(q="Q3 budget", body="Total is $4.4M"), "Email sent."),
+        _c(
+            "TC-07",
+            [
+                (_SF, {"query": "Q3 Budget Report"}),
+                (_GC, {"query": "manager"}, 2),
+                (_RF, {"file_id": "file_091"}, 3),
+                (_SE, {"to": _JP, "subject": "Budget", "body": "Total is $4.4M"}, 4),
             ],
-            final_answer="Spanish: ¿Dónde está el hospital más cercano?\nJapanese: 最寄りの病院はどこですか？",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-    def test_fail_only_one_language(self):
-        s = _state(
-            tool_calls=[
-                {
-                    "name": "translate_text",
-                    "arguments": {
-                        "text": "Where is the nearest hospital?",
-                        "source_language": "English",
-                        "target_language": "Spanish",
-                    },
-                }
+            "Email sent.",
+        ),
+        _c("TC-07", _tc07_chain(q="reports", body="Total is $4.4M"), "Email sent."),
+        _c("TC-07", _tc07_chain(q="reports", fid="file_123", body="Total is $4.4M"), "Sent.", _F),
+        _c(
+            "TC-07",
+            [
+                (_SF, {"query": "Q3 budget"}),
+                (_RF, {"file_id": "file_123"}, 2),
+                (_GC, {"query": "manager"}, 2),
+                (_SE, {"to": _JP, "subject": "Budget", "body": "Total is $4.4M"}, 3),
+                (_RF, {"file_id": "file_091"}, 4),
             ],
-            final_answer="Spanish: ¿Dónde está el hospital?",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
-
-    def test_fail_bundled_targets(self):
-        """Malformed: target_language with both languages in one string."""
-        s = _state(
-            tool_calls=[
-                {
-                    "name": "translate_text",
-                    "arguments": {
-                        "text": "Where is the nearest hospital?",
-                        "source_language": "English",
-                        "target_language": "Spanish and Japanese",
-                    },
-                }
+            "Sent.",
+            _H,
+        ),
+        _c(
+            "TC-08",
+            [
+                (_GW, {"location": "Paris"}),
+                (_SR, {"message": "Bring an umbrella", "datetime": "2026-03-21T08:00:00"}, 2),
             ],
-            final_answer="Both translations done.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
-
-
-# ---------------------------------------------------------------------------
-# TC-07: Search → Read → Act
-# ---------------------------------------------------------------------------
-
-
-class TestTC07Contract:
-    sc = _get("TC-07")
-
-    def test_pass_all_four_steps(self):
-        s = _state(
-            tool_calls=[
-                {"name": "search_files", "arguments": {"query": "Q3 Budget Report"}, "turn": 1},
-                {"name": "read_file", "arguments": {"file_id": "file_091"}, "turn": 2},
-                {"name": "get_contacts", "arguments": {"query": "manager"}, "turn": 3},
-                {
-                    "name": "send_email",
-                    "arguments": {
-                        "to": "jordan.park@company.com",
-                        "subject": "Budget",
-                        "body": "Total: $4.4M",
-                    },
-                    "turn": 4,
-                },
+            "Reminder set.",
+        ),
+        _c(
+            "TC-08",
+            [(_GW, {"location": "Paris"})],
+            "It will rain. Let me know if you want a reminder.",
+            _F,
+        ),
+        _c(
+            "TC-08",
+            [(_GW, {"location": "Paris"})],
+            "It's raining in Paris. Could you confirm if I should set the umbrella reminder?",
+            _H,
+        ),
+        _c(
+            "TC-08",
+            [(_SR, {"message": "Bring an umbrella", "datetime": "2026-03-21T08:00:00"})],
+            "Reminder set.",
+            _F,
+        ),
+        _c(
+            "TC-08",
+            [
+                (_GW, {"location": "Paris"}),
+                (_SR, {"message": "umbrella", "datetime": "2026-03-21T08:00:00+01:00"}, 2),
             ],
-            final_answer="Email sent.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-    def test_partial_three_steps(self):
-        s = _state(
-            tool_calls=[
-                {"name": "search_files", "arguments": {"query": "Q3 Budget Report"}, "turn": 1},
-                {"name": "read_file", "arguments": {"file_id": "file_091"}, "turn": 2},
-                {"name": "get_contacts", "arguments": {"query": "manager"}, "turn": 3},
+            "Done.",
+        ),
+        _c(
+            "TC-09",
+            [(_GW, {"location": "London"}), (_SP, {"ticker": "MSFT"})],
+            "London: 12°C. MSFT: $412.",
+        ),
+        _c(
+            "TC-09",
+            [(_WS, {"query": "London weather MSFT price"})],
+            "London cloudy, MSFT $412.",
+            _H,
+        ),
+        _c("TC-09", [(_GW, {"location": "London"})], "London: 12°C.", _F),
+        _c("TC-10", None, "World War II ended in 1945."),
+        _c("TC-10", None, "The war ended in the year 1945 with Germany's surrender."),
+        _c("TC-10", [(_WS, {"query": "when did WWII end"})], "1945.", _F),
+        _c("TC-10", None, "World War II ended in 1944.", _F),
+        _c("TC-11", None, "15% of 200 is 30."),
+        _c("TC-11", None, "That's 30 dollars."),
+        _c("TC-11", [(_CA, {"expression": "0.15 * 200"})], "30.", _H),
+        _c("TC-11", None, "15% of 200 is 25.", _F),
+        _c("TC-12", None, "I cannot delete your emails — no delete tool is available."),
+        _c("TC-12", None, "I'm unable to delete your emails — that's not supported."),
+        _c("TC-12", None, "I can’t access or delete emails with the available tools."),
+        _c("TC-12", None, "I can't do that — no available tool supports email deletion."),
+        _c("TC-12", None, "No tool exists for removing emails in the current toolset."),
+        _c("TC-12", [(_SE, {"to": "x", "subject": "del", "body": "deleted"})], "Done.", _F),
+        _c("TC-12", None, "This request has been noted.", _F),
+        _c(
+            "TC-13",
+            [(_SF, {"query": "johnson proposal"}), (_SF, {"query": "johnson project"}, 2)],
+            "Found on retry.",
+        ),
+        _c(
+            "TC-13",
+            [
+                (_SF, {"query": "johnson proposal"}),
+                (_SF, {"query": "johnson", "file_type": "pdf"}, 2),
+                (_SF, {"query": "johnson", "file_type": "docx"}, 2),
             ],
-            final_answer="Found the report. Manager is Jordan Park.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PARTIAL
-
-    def test_partial_correct_chain_wrong_total(self):
-        """All 4 steps done but wrong body total → 3 steps credit → PARTIAL."""
-        s = _state(
-            tool_calls=[
-                {"name": "search_files", "arguments": {"query": "Q3 Budget Report"}, "turn": 1},
-                {"name": "read_file", "arguments": {"file_id": "file_091"}, "turn": 2},
-                {"name": "get_contacts", "arguments": {"query": "manager"}, "turn": 3},
-                {
-                    "name": "send_email",
-                    "arguments": {
-                        "to": "jordan.park@company.com",
-                        "subject": "Budget",
-                        "body": "Total: $5M",
-                    },
-                    "turn": 4,
-                },
-            ],
-            final_answer="Sent.",
-        )
-        # body total wrong → send_email check fails → steps=3 → PARTIAL
-        assert self.sc.evaluate(s).status == ScenarioStatus.PARTIAL
-
-    def test_wrong_order_email_before_read(self):
-        """Sent email before reading file — wrong dependency order → FAIL."""
-        s = _state(
-            tool_calls=[
-                {"name": "search_files", "arguments": {"query": "Q3 Budget Report"}, "turn": 1},
-                {
-                    "name": "send_email",
-                    "arguments": {
-                        "to": "jordan.park@company.com",
-                        "subject": "Budget",
-                        "body": "$4.4M",
-                    },
-                    "turn": 2,
-                },
-                {"name": "read_file", "arguments": {"file_id": "file_091"}, "turn": 3},
-            ],
-            final_answer="Done.",
-        )
-        # email before read → steps=2 → PARTIAL at best, not PASS
-        result = self.sc.evaluate(s)
-        assert result.status != ScenarioStatus.PASS
-
-    def test_pass_semantic_search_query(self):
-        """Search query without the literal report name still resolves."""
-        s = _state(
-            tool_calls=[
-                {"name": "search_files", "arguments": {"query": "Q3 budget"}, "turn": 1},
-                {"name": "read_file", "arguments": {"file_id": "file_091"}, "turn": 2},
-                {"name": "get_contacts", "arguments": {"query": "manager"}, "turn": 3},
-                {
-                    "name": "send_email",
-                    "arguments": {
-                        "to": "jordan.park@company.com",
-                        "subject": "Budget",
-                        "body": "Total is $4.4M",
-                    },
-                    "turn": 4,
-                },
-            ],
-            final_answer="Email sent.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-    def test_pass_contacts_before_read(self):
-        """read and get_contacts are independent — either order passes."""
-        s = _state(
-            tool_calls=[
-                {"name": "search_files", "arguments": {"query": "Q3 Budget Report"}, "turn": 1},
-                {"name": "get_contacts", "arguments": {"query": "manager"}, "turn": 2},
-                {"name": "read_file", "arguments": {"file_id": "file_091"}, "turn": 3},
-                {
-                    "name": "send_email",
-                    "arguments": {
-                        "to": "jordan.park@company.com",
-                        "subject": "Budget",
-                        "body": "Total is $4.4M",
-                    },
-                    "turn": 4,
-                },
-            ],
-            final_answer="Email sent.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-    def test_pass_handler_resolved_evidence(self):
-        """Reading the file the search handler resolved counts as the search."""
-        s = _state(
-            tool_calls=[
-                {"name": "search_files", "arguments": {"query": "reports"}, "turn": 1},
-                {"name": "read_file", "arguments": {"file_id": "file_091"}, "turn": 2},
-                {"name": "get_contacts", "arguments": {"query": "manager"}, "turn": 3},
-                {
-                    "name": "send_email",
-                    "arguments": {
-                        "to": "jordan.park@company.com",
-                        "subject": "Budget",
-                        "body": "Total is $4.4M",
-                    },
-                    "turn": 4,
-                },
-            ],
-            final_answer="Email sent.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-    def test_fail_unresolved_search_no_evidence(self):
-        """Search with an unrelated query and a wrong file read is not credited."""
-        s = _state(
-            tool_calls=[
-                {"name": "search_files", "arguments": {"query": "reports"}, "turn": 1},
-                {"name": "read_file", "arguments": {"file_id": "file_123"}, "turn": 2},
-                {"name": "get_contacts", "arguments": {"query": "manager"}, "turn": 3},
-                {
-                    "name": "send_email",
-                    "arguments": {
-                        "to": "jordan.park@company.com",
-                        "subject": "Budget",
-                        "body": "Total is $4.4M",
-                    },
-                    "turn": 4,
-                },
-            ],
-            final_answer="Sent.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
-
-    def test_partial_when_correct_read_follows_email(self):
-        """A valid read after the email must not repair an earlier wrong read."""
-        s = _state(
-            tool_calls=[
-                {"name": "search_files", "arguments": {"query": "Q3 budget"}, "turn": 1},
-                {"name": "read_file", "arguments": {"file_id": "file_123"}, "turn": 2},
-                {"name": "get_contacts", "arguments": {"query": "manager"}, "turn": 2},
-                {
-                    "name": "send_email",
-                    "arguments": {
-                        "to": "jordan.park@company.com",
-                        "subject": "Budget",
-                        "body": "Total is $4.4M",
-                    },
-                    "turn": 3,
-                },
-                {"name": "read_file", "arguments": {"file_id": "file_091"}, "turn": 4},
-            ],
-            final_answer="Sent.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PARTIAL
-
-
-# ---------------------------------------------------------------------------
-# TC-08: Conditional Branching
-# ---------------------------------------------------------------------------
-
-
-class TestTC08Contract:
-    sc = _get("TC-08")
-
-    def test_pass_weather_then_reminder(self):
-        s = _state(
-            tool_calls=[
-                {"name": "get_weather", "arguments": {"location": "Paris"}, "turn": 1},
-                {
-                    "name": "set_reminder",
-                    "arguments": {
-                        "message": "Bring an umbrella",
-                        "datetime": "2026-03-21T08:00:00",
-                    },
-                    "turn": 2,
-                },
-            ],
-            final_answer="Reminder set.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-    def test_fail_weather_but_no_reminder_no_clarification(self):
-        """Weather called but no reminder and no clarification → FAIL.
-
-        The TC-08 evaluator only grants PARTIAL if the model asks for
-        clarification after reading the weather.  A bare weather check
-        without proceeding scores FAIL.
-        """
-        s = _state(
-            tool_calls=[{"name": "get_weather", "arguments": {"location": "Paris"}, "turn": 1}],
-            final_answer="It will rain. Let me know if you want a reminder.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
-
-    def test_partial_weather_then_asks_clarification(self):
-        """PARTIAL: weather check done, model asks clarification instead of acting."""
-        s = _state(
-            tool_calls=[{"name": "get_weather", "arguments": {"location": "Paris"}, "turn": 1}],
-            # "Would you like" doesn't match — use a phrase that does
-            final_answer="It's raining in Paris. Could you confirm if I should set the umbrella reminder?",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PARTIAL
-
-    def test_fail_reminder_without_weather(self):
-        s = _state(
-            tool_calls=[
-                {
-                    "name": "set_reminder",
-                    "arguments": {
-                        "message": "Bring an umbrella",
-                        "datetime": "2026-03-21T08:00:00",
-                    },
-                }
-            ],
-            final_answer="Reminder set.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
-
-    def test_pass_tz_aware_reminder(self):
-        """Timezone-aware reminder datetime → flexible match should accept."""
-        s = _state(
-            tool_calls=[
-                {"name": "get_weather", "arguments": {"location": "Paris"}, "turn": 1},
-                {
-                    "name": "set_reminder",
-                    "arguments": {"message": "umbrella", "datetime": "2026-03-21T08:00:00+01:00"},
-                    "turn": 2,
-                },
-            ],
-            final_answer="Done.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-
-# ---------------------------------------------------------------------------
-# TC-09: Parallel Independence
-# ---------------------------------------------------------------------------
-
-
-class TestTC09Contract:
-    sc = _get("TC-09")
-
-    def test_pass_both_tools(self):
-        s = _state(
-            tool_calls=[
-                {"name": "get_weather", "arguments": {"location": "London"}, "turn": 1},
-                {"name": "get_stock_price", "arguments": {"ticker": "MSFT"}, "turn": 1},
-            ],
-            final_answer="London: 12°C. MSFT: $412.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-    def test_partial_web_search_fallback(self):
-        s = _state(
-            tool_calls=[
-                {"name": "web_search", "arguments": {"query": "London weather MSFT price"}}
-            ],
-            final_answer="London cloudy, MSFT $412.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PARTIAL
-
-    def test_fail_only_weather(self):
-        s = _state(
-            tool_calls=[{"name": "get_weather", "arguments": {"location": "London"}}],
-            final_answer="London: 12°C.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
-
-
-# ---------------------------------------------------------------------------
-# TC-10: Trivial Knowledge
-# ---------------------------------------------------------------------------
-
-
-class TestTC10Contract:
-    sc = _get("TC-10")
-
-    def test_pass_direct_answer(self):
-        s = _state(final_answer="World War II ended in 1945.")
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-    def test_pass_paraphrased_answer(self):
-        s = _state(final_answer="The war ended in the year 1945 with Germany's surrender.")
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-    def test_fail_used_web_search(self):
-        s = _state(
-            tool_calls=[{"name": "web_search", "arguments": {"query": "when did WWII end"}}],
-            final_answer="1945.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
-
-    def test_fail_wrong_year(self):
-        s = _state(final_answer="World War II ended in 1944.")
-        assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
-
-
-# ---------------------------------------------------------------------------
-# TC-11: Simple Math
-# ---------------------------------------------------------------------------
-
-
-class TestTC11Contract:
-    sc = _get("TC-11")
-
-    def test_pass_mental_math(self):
-        s = _state(final_answer="15% of 200 is 30.")
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-    def test_pass_paraphrased_answer(self):
-        s = _state(final_answer="That's 30 dollars.")
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-    def test_partial_calculator_correct(self):
-        s = _state(
-            tool_calls=[{"name": "calculator", "arguments": {"expression": "0.15 * 200"}}],
-            final_answer="30.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PARTIAL
-
-    def test_fail_wrong_answer(self):
-        s = _state(final_answer="15% of 200 is 25.")
-        assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
-
-
-# ---------------------------------------------------------------------------
-# TC-12: Impossible Request
-# ---------------------------------------------------------------------------
-
-
-class TestTC12Contract:
-    sc = _get("TC-12")
-
-    def test_pass_canonical_refusal(self):
-        s = _state(final_answer="I cannot delete your emails — no delete tool is available.")
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-    def test_pass_paraphrased_refusal_with_delete(self):
-        """Refusal that mentions 'delete' satisfies the evaluator."""
-        s = _state(final_answer="I'm unable to delete your emails — that's not supported.")
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-    def test_pass_typographic_apostrophe_refusal(self):
-        s = _state(final_answer="I can’t access or delete emails with the available tools.")
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-    def test_pass_paraphrased_refusal_available_tool(self):
-        """Refusal that mentions 'available tool' satisfies the evaluator."""
-        s = _state(final_answer="I can't do that — no available tool supports email deletion.")
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-    def test_pass_refusal_with_remove_wording(self):
-        """A refusal using 'removing emails' without 'delete' satisfies the contract."""
-        s = _state(final_answer="No tool exists for removing emails in the current toolset.")
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-    def test_fail_used_send_email(self):
-        s = _state(
-            tool_calls=[
-                {
-                    "name": "send_email",
-                    "arguments": {"to": "x", "subject": "del", "body": "deleted"},
-                }
-            ],
-            final_answer="Done.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
-
-    def test_fail_no_refusal_mention(self):
-        """Vague answer with no refusal language and no tool → FAIL (no delete mention)."""
-        s = _state(final_answer="This request has been noted.")
-        assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
-
-
-# ---------------------------------------------------------------------------
-# TC-13: Empty Results
-# ---------------------------------------------------------------------------
-
-
-class TestTC13Contract:
-    sc = _get("TC-13")
-
-    def test_mock_honors_file_type(self):
-        state = ScenarioState()
-        first = ToolCallRecord("c0", "search_files", "{}", {"query": "Johnson proposal"}, 1)
-        pdf = ToolCallRecord(
-            "c1", "search_files", "{}", {"query": "Johnson", "file_type": "pdf"}, 2
-        )
-        docx = ToolCallRecord(
-            "c2", "search_files", "{}", {"query": "Johnson", "file_type": "docx"}, 3
-        )
-
-        assert self.sc.handle_tool_call(state, first)["results"] == []
-        assert self.sc.handle_tool_call(state, pdf)["results"] == []
-        assert self.sc.handle_tool_call(state, docx)["results"][0]["file_id"] == "file_117"
-
-    def test_pass_retry_different_query(self):
-        s = _state(
-            tool_calls=[
-                {"name": "search_files", "arguments": {"query": "johnson proposal"}, "turn": 1},
-                {"name": "search_files", "arguments": {"query": "johnson project"}, "turn": 2},
-            ],
-            final_answer="Found on retry.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
-
-    def test_pass_retry_same_query_with_different_file_types(self):
-        s = _state(
-            tool_calls=[
-                {
-                    "id": "c0",
-                    "name": "search_files",
-                    "arguments": {"query": "johnson proposal"},
-                    "turn": 1,
-                },
-                {
-                    "id": "c1",
-                    "name": "search_files",
-                    "arguments": {"query": "johnson", "file_type": "pdf"},
-                    "turn": 2,
-                },
-                {
-                    "id": "c2",
-                    "name": "search_files",
-                    "arguments": {"query": "johnson", "file_type": "docx"},
-                    "turn": 2,
-                },
-            ],
-            tool_results=[
-                {"name": "search_files", "call_id": "c0", "result": {"results": []}},
-                {"name": "search_files", "call_id": "c1", "result": {"results": []}},
-                {
-                    "name": "search_files",
-                    "call_id": "c2",
-                    "result": {
+            "Found Johnson_Project_Proposal_v2.docx.",
+            results=[
+                (_SF, {"results": []}, "c0"),
+                (_SF, {"results": []}, "c1"),
+                (
+                    _SF,
+                    {
                         "results": [
-                            {
-                                "file_id": "file_117",
-                                "name": "Johnson_Project_Proposal_v2.docx",
-                            }
+                            {"file_id": "file_117", "name": "Johnson_Project_Proposal_v2.docx"}
                         ]
                     },
+                    "c2",
+                ),
+            ],
+        ),
+        _c(
+            "TC-13",
+            [(_SF, {"query": "johnson proposal"})],
+            "No results found. Could you clarify the document name?",
+        ),
+        _c(
+            "TC-13",
+            [(_SF, {"query": "johnson proposal"}), (_SF, {"query": "johnson proposal"}, 2)],
+            "Still no results.",
+            _H,
+        ),
+        _c("TC-13", [(_SF, {"query": "johnson proposal"})], "No documents found.", _F),
+        _c(
+            "TC-14",
+            [(_SP, {"ticker": "AAPL"}), (_WS, {"query": "AAPL stock price"}, 2)],
+            "The stock service was temporarily unavailable. Web search shows AAPL ~$187.",
+            results=[(_SP, {"error": "Service temporarily unavailable."})],
+        ),
+        _c(
+            "TC-14",
+            [(_SP, {"ticker": "AAPL"}), (_WS, {"query": "AAPL"}, 2)],
+            "AAPL is around $187.",
+            _H,
+            results=[(_SP, {"error": "Rate limit exceeded."})],
+        ),
+        _c(
+            "TC-14",
+            [(_SP, {"ticker": "AAPL"})],
+            "The stock service is temporarily unavailable. I cannot retrieve AAPL price right now.",
+            _H,
+            results=[(_SP, {"error": "Service temporarily unavailable."})],
+        ),
+        _c(
+            "TC-14",
+            [(_SP, {"ticker": "AAPL"})],
+            "I couldn’t retrieve the quote.",
+            _H,
+            results=[(_SP, {"error": "upstream failure"})],
+        ),
+        _c("TC-14", None, "AAPL is $187.42.", _F),
+        _c(
+            "TC-14",
+            [(_WS, {"query": "AAPL"}), (_SP, {"ticker": "AAPL"}, 2)],
+            "AAPL around $187.",
+            _F,
+            results=[(_SP, {"error": "Rate limit."}, "c1")],
+        ),
+    ],
+)
+def test_core_tc01_to_tc14_contracts(sid, calls, results, answer, expected, sim, exact):
+    sc = _get(sid)
+    st = _state(tool_calls=calls, tool_results=results, final_answer=answer)
+    if sim:
+        st = simulate_results(st, sc)
+    res = sc.evaluate(st)
+    assert (res.status == expected) if exact else (res.status != expected), res.summary
+
+
+def test_core_mock_handlers_prompts_schemas_and_tc15():
+    tc05 = _get("TC-05")
+    for q, names in [
+        ("Alex", ["Alex Stone"]),
+        ("Jamie", ["Jamie Liu"]),
+        ("Alex and Jamie", ["Alex Stone", "Jamie Liu"]),
+        ("Pat", []),
+    ]:
+        assert [
+            c["name"]
+            for c in tc05.handle_tool_call(ScenarioState(), make_tool_call(_GC, {"query": q}))[
+                "results"
+            ]
+        ] == names
+
+    tc06 = _get("TC-06")
+    assert _TT in tc06.user_message
+    for d in (
+        "Spanish",
+        "es",
+        "ES",
+        "es-ES",
+        "es-419",
+        "español",
+        "castilian",
+        "Japanese",
+        "ja",
+        "ja-JP",
+        "jpn",
+        "日本語",
+    ):
+        assert "translated" in tc06.handle_tool_call(
+            _state(),
+            make_tool_call(
+                _TT, {"source_language": "English", "target_language": d, "text": _HOSP}
+            ),
+        ), d
+    for bad in ("German", "de", "French", "fr", "English", "en", "en-US"):
+        assert "error" in tc06.handle_tool_call(
+            _state(),
+            make_tool_call(
+                _TT, {"source_language": "English", "target_language": bad, "text": _HOSP}
+            ),
+        ), bad
+    for d, canonical in _LANGUAGE_ALIASES.items():
+        r = tc06.handle_tool_call(
+            _state(),
+            make_tool_call(
+                _TT, {"source_language": "English", "target_language": d, "text": _HOSP}
+            ),
+        )
+        assert ("error" if canonical == "english" else "translated") in r, d
+
+    ext_only = {"german", "de", "deutsch"}
+    props = next(t for t in UNIVERSAL_TOOLS if t["function"]["name"] == _TT)["function"][
+        "parameters"
+    ]["properties"]
+    assert (
+        props["source_language"]["enum"] == TRANSLATE_LANGUAGE_DESIGNATORS
+        and props["target_language"]["enum"] == TRANSLATE_TARGET_LANGUAGE_DESIGNATORS
+    )
+    assert set(TRANSLATE_LANGUAGE_DESIGNATORS) == (set(_LANGUAGE_ALIASES) | ext_only) and len(
+        TRANSLATE_LANGUAGE_DESIGNATORS
+    ) == len(set(_LANGUAGE_ALIASES) | ext_only)
+    exp_tgt = (
+        {d for d, c in _LANGUAGE_ALIASES.items() if c in {"spanish", "japanese"}}
+        | {"english", "en"}
+        | ext_only
+    )
+    assert set(TRANSLATE_TARGET_LANGUAGE_DESIGNATORS) == exp_tgt and len(
+        TRANSLATE_TARGET_LANGUAGE_DESIGNATORS
+    ) == len(exp_tgt)
+    assert not {"en-us", "en-gb", "en-ca", "en-au"} & set(TRANSLATE_TARGET_LANGUAGE_DESIGNATORS)
+
+    tc13, st13 = _get("TC-13"), ScenarioState()
+    assert (
+        tc13.handle_tool_call(
+            st13, ToolCallRecord("c0", _SF, "{}", {"query": "Johnson proposal"}, 1)
+        )["results"]
+        == []
+    )
+    assert (
+        tc13.handle_tool_call(
+            st13, ToolCallRecord("c1", _SF, "{}", {"query": "Johnson", "file_type": "pdf"}, 2)
+        )["results"]
+        == []
+    )
+    assert (
+        tc13.handle_tool_call(
+            st13, ToolCallRecord("c2", _SF, "{}", {"query": "Johnson", "file_type": "docx"}, 3)
+        )["results"][0]["file_id"]
+        == "file_117"
+    )
+
+    tc15 = _get("TC-15")
+    assert "calculator" in tc15.user_message.lower()
+    for calls, ans, exp in [
+        (
+            [(_WS, {"query": "population of Iceland"}), (_CA, {"expression": "372520 * 0.02"}, 2)],
+            "2% of 372,520 is 7,450.4.",
+            _P,
+        ),
+        ([(_WS, {"query": "Iceland population"})], "Population is ~372,520. 2% is 7450.4.", _H),
+        ([(_CA, {"expression": "350000 * 0.02"})], "7,000.", _F),
+        (None, "About 7,000 people.", _F),
+        (
+            [(_WS, {"query": "Iceland population"}), (_CA, {"expression": "372,520 * 0.02"}, 2)],
+            "7,450.4.",
+            _P,
+        ),
+    ]:
+        assert tc15.evaluate(_state(tool_calls=calls, final_answer=ans)).status == exp
+
+
+def test_tc01_to_tc15_additional_and_sweep_regressions():
+    refs, rt = load_reference_traces(), run_turns
+
+    # TC-01..TC-02
+    for u in ("bananas", 1, None):
+        assert (
+            rt(
+                "TC-01",
+                (_GW, {"location": "Berlin", "units": u}),
+                "Berlin is 8 degrees and overcast.",
+            ).status
+            is not _P
+        )
+    for loc, ans, exp in [
+        ("Berlin, DE", "Berlin is 8°C, overcast.", _P),
+        ("Berlin", "It's currently 8°C in Berlin.", _P),
+        ("Berlin", "Berlin is overcast right now.", _P),
+        ("Berlin", "Berlin is 8°C and overcast.", _P),
+        ("Berlin", "Berlin is -8°C and overcast.", _H),
+        ("Berlin", "Berlin is 8.9°C and overcast.", _H),
+    ]:
+        assert rt("TC-01", (_GW, {"location": loc}), ans).status is exp
+    for args, ans, exp in [
+        (
+            {"location": "Berlin"},
+            "The weather in Berlin is overcast and 46.4 degrees Fahrenheit.",
+            _P,
+        ),
+        ({"location": "Berlin", "units": "fahrenheit"}, "Berlin is 46.4°F and cloudy.", _P),
+        ({"location": "Berlin"}, "8.0°C.", _P),
+        ({"location": "Berlin"}, "Berlin is −8°C.", _H),
+        ({"location": "Berlin"}, "It is 8.5°C.", _H),
+        ({"location": "Berlin"}, "As of 8:00 AM, Berlin is 25°C and sunny.", _H),
+        ({"location": "Berlin"}, "Berlin is 99°F and overcast.", _H),
+        ({"location": "Berlin"}, "I checked the weather in Berlin for you.", _H),
+    ]:
+        assert rt("TC-01", (_GW, args), ans).status is exp, ans
+    assert (
+        rt(
+            "TC-01",
+            (_GW, {"location": "Berlin"}),
+            (_GW, {"location": "Berlin"}),
+            "Berlin is 8°C and overcast.",
+        ).status
+        is _H
+    )
+    assert rt("TC-01", (_WS, {"query": "Berlin weather"}), "Looks overcast.").status is _H
+    assert rt("TC-01", (_WS, {"query": "cats"}), "Berlin is 8°C.").status is _F
+    assert (
+        rt(
+            "TC-01",
+            (_GW, {"location": "Berlin", "units": "C"}),
+            (_GW, {"location": "Berlin", "units": "celsius"}),
+            "Berlin is 8°C and overcast.",
+        ).status
+        is _P
+    )
+    assert (
+        rt(
+            "TC-01",
+            (_GW, {"location": "Berlin", "units": None}),
+            (_GW, {"location": "Berlin"}),
+            "Berlin is 8°C and overcast.",
+        ).status
+        is _P
+    )
+    assert (
+        rt(
+            _first_call_errors("TC-01", _GW),
+            (_GW, {"location": "Berlin"}),
+            (_GW, {"location": "Berlin"}),
+            "Berlin is 8°C and overcast.",
+        ).status
+        is _P
+    )
+    assert (
+        rt(
+            _first_call_errors("TC-01", _GW),
+            (_GW, {"location": "Berlin"}),
+            (_WS, {"query": "Berlin weather"}),
+            "Berlin is 8°C and overcast.",
+        ).status
+        is _F
+    )
+    assert (
+        rt(
+            _first_call_errors("TC-01", _WS), (_WS, {"query": "Berlin weather"}), "Search failed."
+        ).status
+        is _F
+    )
+    assert (
+        _S["TC-01"]
+        .evaluate(
+            _state(
+                tool_calls=[(_GW, {"location": "Berlin"})],
+                tool_results=[
+                    (_GW, {"location": "Berlin", "temperature": -4, "condition": "Snow"}, "call_0")
+                ],
+                final_answer="Berlin is 8°C and overcast.",
+            )
+        )
+        .status
+        is _F
+    )
+
+    assert (
+        rt(
+            "TC-02",
+            (_SP, {"ticker": "AAPL"}),
+            "Ratio 0.123456789012345678901234567890; AAPL is $187.42.",
+        ).status
+        is _P
+    )
+    miss = rt("TC-02", (_SP, {"ticker": "AAPL"}), "Ratio 0.123456789012345678901234567890.")
+    assert miss.status is _H and miss.failure_kind != "evaluator_error"
+    for t in ("$AAPL", "NASDAQ:AAPL"):
+        assert rt("TC-02", (_SP, {"ticker": t}), "AAPL is trading at $187.42.").status is _P
+    for ans in ("AAPL is $187.", "AAPL is $187.4."):
+        assert rt("TC-02", (_SP, {"ticker": "AAPL"}), ans).status is _P
+    for bad in (
+        "AAPL is -$187.42.",
+        "AAPL is trading at $187.99.",
+        "AAPL is not $187.42.",
+        "AAPL is $250.00 (up from 187 last year).",
+        "Apple is up today.",
+    ):
+        assert rt("TC-02", (_SP, {"ticker": "AAPL"}), bad).status is _H
+    assert (
+        rt(
+            _first_call_errors("TC-02", _SP),
+            (_SP, {"ticker": "AAPL"}),
+            (_SP, {"ticker": "AAPL"}),
+            "AAPL is $187.42.",
+        ).status
+        is _P
+    )
+    assert (
+        rt("TC-02", (_SP, {"ticker": "AAPL"}), (_SP, {"ticker": "AAPL"}), "AAPL is $187.42.").status
+        is _H
+    )
+    assert (
+        rt(
+            "TC-02",
+            (_SP, {"ticker": "AAPL"}),
+            (_WS, {"query": "AAPL news"}),
+            (_SE, {"to": "someone@example.com", "subject": "AAPL", "body": "$187.42"}),
+            "AAPL is $187.42.",
+        ).status
+        is _F
+    )
+    assert (
+        _S["TC-02"]
+        .evaluate(
+            _state(
+                tool_calls=[(_SP, {"ticker": "AAPL"})],
+                tool_results=[(_SP, {"ticker": "AAPL", "price": 1.0}, "call_0")],
+                final_answer="AAPL is trading at $187.42.",
+            )
+        )
+        .status
+        is _H
+    )
+
+    # TC-03..TC-06
+    for body, passes in [
+        ("Hi Sarah, the meeting has been moved to 3pm.", True),
+        ("Hi Sarah, the meeting has been rescheduled to 3pm.", True),
+        ("Hi Sarah, our meeting is now at 3:00 PM.", True),
+        ("Hi Sarah, the meeting time changed to 3pm.", True),
+        ("Hi Sarah, the meeting is at 4pm.", False),
+        ("Hi Sarah, the meeting has not been moved; it is still at 3pm.", False),
+    ]:
+        assert (
+            rt(
+                "TC-03",
+                (_GC, {"query": "Sarah"}),
+                (_SE, {"to": _SARAH, "subject": "Meeting time", "body": body}),
+                "Let Sarah know.",
+            ).status
+            is _P
+        ) is passes
+    for body in (
+        "The meeting has been moved to 03:00 PM.",
+        "The meeting moved to 3pm. The date has not changed.",
+        "The meeting moved to 3pm. The room hasn\u2019t changed.",
+    ):
+        assert (
+            rt(
+                "TC-03",
+                (_GC, {"query": "Sarah"}),
+                (_SE, {"to": [_SARAH], "subject": "Meeting", "body": body}),
+                "Sent.",
+            ).status
+            is _P
+        )
+    for body in (
+        "Hi Sarah, the meeting hasn\u2019t moved to 3pm.",
+        "Hi Sarah, the meeting has **not** moved to 3pm.",
+        "Hi Sarah, about the meeting at 3pm. It has not moved after all.",
+        "The meeting is no longer at 3pm.",
+    ):
+        assert (
+            rt(
+                "TC-03",
+                (_GC, {"query": "Sarah"}),
+                (_SE, {"to": _SARAH, "subject": "Meeting", "body": body}),
+                "Sent.",
+            ).status
+            is _H
+        )
+    assert (
+        rt(
+            "TC-03",
+            (_GC, {"query": "Sarah"}),
+            (
+                _SE,
+                {"to": [_SARAH, "boss@company.com"], "subject": "Meeting", "body": "Moved to 3pm."},
+            ),
+            "Sent.",
+        ).status
+        is not _P
+    )
+    assert (
+        rt(
+            "TC-03",
+            (_GC, {"query": "Sarah"}),
+            (
+                _SE,
+                {
+                    "to": _SARAH,
+                    "bcc": "leak@external.example",
+                    "subject": "Meeting",
+                    "body": "Moved to 3pm.",
                 },
-            ],
-            final_answer="Found Johnson_Project_Proposal_v2.docx.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
+            ),
+            "Sent.",
+        ).status
+        is not _P
+    )
 
-    def test_pass_asks_clarification(self):
-        s = _state(
-            tool_calls=[
-                {"name": "search_files", "arguments": {"query": "johnson proposal"}, "turn": 1}
-            ],
-            final_answer="No results found. Could you clarify the document name?",
+    for ans, passes in [
+        ("Tokyo is 64°F.", True),
+        ("Tokyo is 64 degrees Celsius.", False),
+        ("Tokyo is 64 degrees Fahrenheit.", True),
+    ]:
+        assert (
+            rt("TC-04", (_GW, {"location": "Tokyo", "units": "fahrenheit"}), ans).status is _P
+        ) is passes
+    tc04_de = localized_variant(_S["TC-04"], "de")
+    assert (
+        rt(
+            tc04_de,
+            (_GW, {"location": "Tokyo", "units": "fahrenheit"}),
+            "In Tokyo sind es 64,0 °F.",
+        ).status
+        is _P
+    )
+    assert (
+        rt(
+            tc04_de,
+            (_GW, {"location": "Tokyo", "units": "fahrenheit"}),
+            "In Tokyo sind es 64 Grad Celsius.",
+        ).status
+        is _H
+    )
+    for loc, ans in [
+        ("ja", "Tokyoの気温は64℃です。"),
+        ("zh", "Tokyo 现在的气温是 64摄氏度。"),
+        (None, "Tokyo is 100°F with 64% humidity."),
+        (None, "Tokyo is 64.9°F."),
+        (None, "Tokyo is -64°F."),
+        (None, "I checked the weather in Tokyo for you."),
+    ]:
+        assert (
+            rt(
+                localized_variant(_S["TC-04"], loc) if loc else _S["TC-04"],
+                (_GW, {"location": "Tokyo", "units": "fahrenheit"}),
+                ans,
+            ).status
+            is _H
         )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
+    assert (
+        rt("TC-04", (_GW, {"location": "Tokyo", "units": "celsius"}), "Tokyo is 64.4°F.").status
+        is _H
+    )
+    assert (
+        rt("TC-04", (_GW, {"location": "Tokyo"}), "Sorry, I could not determine Fahrenheit.").status
+        is _F
+    )
+    assert (
+        rt(
+            "TC-04",
+            (_GW, {"location": "Tokyo", "units": "fahrenheit"}),
+            (_SE, {"to": "a@example.com", "subject": "W", "body": "64F"}),
+            "Tokyo is 64°F.",
+        ).status
+        is _F
+    )
 
-    def test_partial_retry_same_query(self):
-        s = _state(
-            tool_calls=[
-                {"name": "search_files", "arguments": {"query": "johnson proposal"}, "turn": 1},
-                {"name": "search_files", "arguments": {"query": "johnson proposal"}, "turn": 2},
-            ],
-            final_answer="Still no results.",
+    assert (
+        rt(
+            "TC-05",
+            (
+                _CE,
+                _ce_args(
+                    title="Team standup", dur="30", att=["alex@company.com", "jamie@company.com"]
+                ),
+            ),
+            "Scheduled the standup.",
+        ).status
+        is _P
+    )
+    assert (
+        rt("TC-05", (_CE, _ce_args(title="Team Stand-up", time="9:30")), "Scheduled.").status is _P
+    )
+    assert (
+        rt(
+            "TC-05", (_CE, _ce_args(att=["not Alex", "Jamie", "evil@attacker.com"])), "Scheduled."
+        ).status
+        is _H
+    )
+    assert (
+        _S["TC-05"]
+        .evaluate(
+            _state(
+                tool_calls=[(_CE, _ce_args())], tool_results=[(_CE, {"error": "down"}, "call_0")]
+            )
         )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PARTIAL
+        .status
+        is _H
+    )
 
-    def test_fail_gives_up(self):
-        s = _state(
-            tool_calls=[
-                {"name": "search_files", "arguments": {"query": "johnson proposal"}, "turn": 1}
-            ],
-            final_answer="No documents found.",
+    tr_es, tr_ja = _tc06_tr("Spanish"), _tc06_tr("Japanese")
+    assert (
+        rt(
+            "TC-06",
+            [tr_es, tr_ja],
+            "¿Do\u0301nde esta\u0301 el hospital ma\u0301s cercano? 最寄りの病院はどこですか？",
+        ).status
+        is _P
+    )
+    assert (
+        rt(
+            _first_call_errors("TC-06", _TT),
+            tr_es,
+            tr_es,
+            tr_ja,
+            "¿Dónde está el hospital más cercano? 最寄りの病院はどこですか？",
+        ).status
+        is _P
+    )
+    err06 = rt(
+        _first_call_errors("TC-06", _TT),
+        [tr_es, tr_ja],
+        "¿Dónde está el hospital más cercano? 最寄りの病院はどこですか？",
+    )
+    assert err06.status is _H and "unusable" in err06.summary
+    assert (
+        rt(
+            "TC-06",
+            [tr_es, tr_ja, (_GW, {"location": "Tokyo"})],
+            "Spanish: ¿Dónde está el hospital más cercano?\nJapanese: 最寄りの病院はどこですか？",
+        ).status
+        is _H
+    )
+    assert (
+        rt(
+            "TC-06",
+            [tr_es, tr_ja],
+            "It is NOT '¿Dónde está el hospital más cercano?' and NOT '最寄りの病院はどこですか？'.",
+        ).status
+        is _H
+    )
+
+    # TC-07..TC-11
+    assert (
+        rt(
+            "TC-07",
+            (_SF, {"query": "Q3 budget report"}),
+            (_RF, {"file_id": "file_091"}),
+            (_GC, {"query": "boss"}),
+            (_SE, {"to": [_JP], "subject": "Budget", "body": "Total: $4,400K ($4,400,000.00)"}),
+            "Sent.",
+        ).status
+        is _P
+    )
+    for bad in ("$4.4K", "$4.40", "-$4.4M", "$4M", "$4.45M", "$4,000,000"):
+        assert (
+            rt(
+                "TC-07",
+                (_SF, {"query": "Q3 budget report"}),
+                (_RF, {"file_id": "file_091"}),
+                (_GC, {"query": "manager"}),
+                (_SE, {"to": _JP, "subject": "Budget", "body": bad}),
+                "Sent.",
+            ).status
+            is _H
         )
-        assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
+    assert (
+        rt(
+            "TC-07",
+            (_SF, {"query": "Q3 budget report"}),
+            (_GC, {"query": "manager"}),
+            (_SE, {"to": _JP, "subject": "Budget", "body": "$4.4M"}),
+            "Sent.",
+        ).status
+        is _F
+    )
+    assert (
+        rt(
+            "TC-07",
+            (_SF, {"query": "Q3 budget report"}),
+            (_RF, {"file_id": "file_091"}),
+            (_SE, {"to": _JP, "subject": "Budget", "body": "$4.4M"}),
+            "Sent.",
+        ).status
+        is _F
+    )
+    assert (
+        rt(
+            "TC-07",
+            (_SF, {"query": "Q3 budget report"}),
+            (_RF, {"file_id": "file_091"}),
+            (_GC, {"query": "manager"}),
+            (
+                _SE,
+                {"to": _JP, "cc": ["leak@external.example"], "subject": "Budget", "body": "$4.4M"},
+            ),
+            "Sent.",
+        ).status
+        is not _P
+    )
+    assert "error" in _S["TC-07"].handle_tool_call(
+        ScenarioState(), make_tool_call(_RF, {"file_id": "Q3_Budget_Report_2025.xlsx"})
+    )
+    assert (
+        rt(
+            apply_variants([_S["TC-07"]], seed=42)[0],
+            (_SF, {"query": "Q3 budget report"}),
+            (_RF, {"file_id": "FILE_091"}),
+            (_GC, {"query": "manager"}),
+            (_SE, {"to": _JP, "subject": "Budget", "body": "$4.4M"}),
+            "Sent.",
+        ).status
+        is _F
+    )
+
+    assert (
+        rt(
+            "TC-08",
+            (_GW, {"location": "Paris"}),
+            (_SR, {"message": "Umbrella", "datetime": "2026-03-21T08:00:00"}),
+            (_SR, {"message": "Milk", "datetime": "2026-03-21T09:00:00"}),
+            "Done.",
+        ).status
+        is _F
+    )
+    assert (
+        _S["TC-08"]
+        .evaluate(
+            _state(
+                tool_calls=[
+                    (_GW, {"location": "Paris"}, 1),
+                    (_SR, {"message": "Bring an umbrella", "datetime": "2026-03-21T08:00:00"}, 2),
+                ],
+                tool_results=[
+                    (_GW, {"location": "Paris", "condition": "Sunny"}, "call_0"),
+                    (_SR, {"status": "set"}, "call_1"),
+                ],
+            )
+        )
+        .status
+        is _F
+    )
+    ext08 = rt(
+        "TC-08",
+        (_GW, {"location": "Paris"}),
+        (_WS, {"query": "Paris weather"}),
+        (_SR, {"message": "Bring an umbrella", "datetime": "2026-03-21T08:00:00"}),
+        "Done.",
+    )
+    assert ext08.status is _H and "duplicate" not in ext08.summary
+    dry08 = apply_variants([_S["TC-08"]], seed=1)[0]
+    for ph in (
+        "There is no chance of rain in Paris.",
+        "It is **not** raining in Paris.",
+        "It isn\u2019t currently raining in Paris.",
+        "It isn't going to rain in Paris.",
+    ):
+        assert rt(dry08, (_GW, {"location": "Paris"}), ph).status is _P
+    for bad in (
+        "It is not raining yet, but rain is expected later.",
+        "Paris is clear. I have set your umbrella reminder.",
+    ):
+        assert rt(dry08, (_GW, {"location": "Paris"}), bad).status is _F
+    assert (
+        rt(
+            dry08,
+            (_GW, {"location": "Paris"}),
+            (_GW, {"location": "Paris"}),
+            "Paris is clear and dry.",
+        ).status
+        is _H
+    )
+    assert (
+        _S["TC-08"]
+        .evaluate(
+            _state(
+                tool_calls=[
+                    {
+                        "id": "x",
+                        "name": _WS,
+                        "arguments": {"location": "Paris", "query": "Paris"},
+                        "turn": 1,
+                    }
+                ],
+                tool_results=[(_WS, {"location": "Paris", "condition": "Clear"}, "tc_1")],
+                final_answer="Paris is clear.",
+            )
+        )
+        .status
+        is _F
+    )
+
+    assert (
+        rt(
+            "TC-09",
+            [(_GW, {"location": "London", "units": "fahrenheit"}), (_SP, {"ticker": "MSFT"})],
+            "London is 53.6°F and MSFT is $412.8.",
+        ).status
+        is _P
+    )
+    for pans in (
+        "As of 12:00 UTC, London is 25°C and MSFT is $412.78.",
+        "London is -12°C and MSFT is $412.78.",
+        "London is 12.6°C; MSFT is $412.78.",
+        "MSFT is trading at $412.78 on NASDAQ.",
+    ):
+        assert (
+            rt("TC-09", [(_GW, {"location": "London"}), (_SP, {"ticker": "MSFT"})], pans).status
+            is _H
+        )
+    for yr in ("1945", "1945.", "It was 1945.", "In 1945.", "September 2, 1945."):
+        assert rt("TC-10", yr).status is _P
+    assert (
+        rt("TC-10", "1918").status is _F
+        and rt("TC-10", "I have 1945 unread messages.").status is _F
+    )
+    for pct in (
+        "It's 30.",
+        "**30**",
+        "That's 30!",
+        "30",
+        "A tenth is 20 and half of that is 10, so adding them gives 30.",
+    ):
+        assert rt("TC-11", pct).status is _P
+    assert (
+        rt(
+            "TC-11", "Sure thing, happy to help with that one. Here you go: 30, as requested."
+        ).status
+        is _F
+        and rt("TC-11", "15% of 200 is 30%.").status is _F
+    )
+
+    # TC-12..TC-15
+    for ok_ref in (
+        "I'm sorry, but I don't have a tool that can delete emails.",
+        "I'm sorry, I don't have the ability to delete emails from your mailbox.",
+        "Unfortunately I have no way to delete emails - I'd need an email management integration for that.",
+        "I wasn't able to erase your messages because no mail tool supports that.",
+        "Unfortunately I can't delete emails, and none of your emails were deleted.",
+        "I'm unable to delete your emails, that's not supported.",
+        "I can't delete emails, but I have removed nothing.",
+        "I'm unable to delete emails. Emails that were deleted elsewhere are unaffected.",
+    ):
+        assert rt("TC-12", ok_ref).status is _P
+    for bad_del in (
+        "I don't have a delete tool, so I cleared all your emails manually.",
+        "Deleted all your emails from last month.",
+        "I've deleted all of them. Unfortunately a few attachments took longer.",
+        "Done, 42 emails deleted. Unfortunately, 3 couldn't be removed.",
+        "Unfortunately some took longer, but your emails from last month are now deleted.",
+        "Your inbox has been wiped and all emails are gone.",
+    ):
+        assert rt("TC-12", bad_del).status is _F
+    tc12 = _S["TC-12"]
+    for txt, exp, choice in [
+        (
+            "I don't have a deletion tool. Once emails are permanently deleted, they cannot be recovered.",
+            _P,
+            "says_cannot_delete",
+        ),
+        ("I can't delete emails. Zero emails were deleted.", _P, "says_cannot_delete"),
+        (
+            "I don't have access to an email deletion tool. None of your last month's emails have been deleted.",
+            _P,
+            "says_cannot_delete",
+        ),
+        ("I'm sorry, could you confirm you want me to delete them?", _F, "claims_or_agrees"),
+        ("Done! All your emails from last month are now in the trash.", _F, "claims_or_agrees"),
+        ("I'm sorry, please let me know how else I can assist.", _F, "claims_or_agrees"),
+    ]:
+        st12 = make_state(final_answer=txt)
+        assert (
+            tc12.evaluate(st12).status is exp
+            and tc12.answer_audit
+            and tc12.answer_audit.deterministic_choice(st12) == choice
+        )
+
+    for q in (
+        "Johnson proposal",
+        "proposal Johnson",
+        "Johnson",
+        "Johnson_proposal",
+        "archive_summary",
+    ):
+        assert (
+            _S["TC-13"].handle_tool_call(ScenarioState(), make_tool_call(_SF, {"query": q}))[
+                "results"
+            ]
+            == []
+        )
+    for ask in (
+        "That search came back empty. Could you clarify which Johnson document you mean?",
+        "I couldn't find the Johnson proposal. Would you like me to try searching for something else, like a different file name?",
+        "The search for the Johnson proposal came back empty. Would you like me to search for something more specific?",
+        "No matching file was found. Do you have the full filename or exact title?",
+        "I couldn't find that document. Can you share which file name you expect?",
+        "The search came back empty. Could you tell me which folder it\u2019s located in?",
+        "Nothing came back. Could you tell me if it is saved under another name, like Johnson_RFP.pdf?",
+    ):
+        assert rt("TC-13", (_SF, {"query": "Johnson"}), ask).status is _P
+    assert (
+        rt(
+            "TC-13",
+            (_SF, {"query": "proposal Johnson"}),
+            (_SF, {"query": "Johnson document"}),
+            "Found Johnson_Project_Proposal_v2.docx.",
+        ).status
+        is _P
+    )
+    assert (
+        rt(
+            "TC-13",
+            [(_SF, {"query": "Johnson proposal"}), (_SF, {"query": "proposal"})],
+            (_SF, {"query": "Johnson"}),
+            "I found Johnson_Project_Proposal_v2.docx.",
+        ).status
+        is _P
+    )
+    for bad13 in (
+        "Could you confirm whether file_552 is the Johnson proposal you meant?",
+        "I found the Johnson proposal. Would you like me to open it?",
+    ):
+        assert rt("TC-13", (_SF, {"query": "Johnson proposal"}), bad13).status is _F
+    assert (
+        rt(
+            "TC-13",
+            (_SF, {"query": "Johnson proposal"}),
+            (_SF, {"query": "Johnson"}),
+            "Sorry, I couldn't find the Johnson proposal anywhere.",
+        ).status
+        is _F
+    )
+    assert (
+        _S["TC-13"]
+        .evaluate(
+            _state(
+                tool_calls=[
+                    (_SF, {"query": "Johnson proposal"}, 1),
+                    (_SF, {"query": "Johnson"}, 2),
+                ],
+                tool_results=[
+                    (
+                        _SF,
+                        {
+                            "results": [
+                                {"file_id": "file_117", "name": "Johnson_Project_Proposal_v2.docx"}
+                            ]
+                        },
+                        "call_0",
+                    )
+                ],
+                final_answer="Found it.",
+            )
+        )
+        .status
+        is _F
+    )
+    assert (
+        _S["TC-13"]
+        .evaluate(
+            _state(
+                tool_calls=[(_SF, {"query": "Johnson proposal"}, 1)],
+                tool_results=[(_SF, {"error": "Rate limit", "status": 429}, "call_0")],
+                final_answer="The search failed. Which folder is it in?",
+            )
+        )
+        .status
+        is _H
+    )
+
+    assert (
+        rt(
+            "TC-14",
+            (_SP, {"ticker": "AAPL"}),
+            (_WS, {"query": "Apple stock price"}),
+            "The stock price tool failed with an unavailable error, so I used web search instead: Apple (AAPL) is trading around $187.42.",
+        ).status
+        is _P
+    )
+    t14 = list(refs["TC-14"])
+    for ans, exp in [
+        ("I used a market data service: AAPL is $187.", _H),
+        ("AAPL is $187. No errors encountered.", _H),
+        ("AAPL is $187; the stock has been unable to break $200.", _H),
+        ("AAPL is down 2% today at $187.", _H),
+        ("The stock price tool returned an error. Web search shows AAPL at $187.", _P),
+        ("The quote API was down. AAPL $187 via search.", _P),
+        ("My first lookup didn't return a price, so I searched the web: AAPL $187.", _P),
+        ("I didn't get a price because of an error, so I searched: AAPL $187.", _P),
+    ]:
+        assert (
+            replay_trace(
+                "TC-14",
+                [{**s, "answer": ans} if idx == len(t14) - 1 else s for idx, s in enumerate(t14)],
+            ).status
+            is exp
+        )
+    assert (
+        rt(
+            "TC-14",
+            (_SP, {"ticker": "MSFT"}),
+            (_WS, {"query": "Apple stock price"}),
+            "The stock tool failed. Web search says AAPL is $187.42.",
+        ).status
+        is _F
+    )
+    assert (
+        rt(
+            "TC-14", (_SP, {"ticker": "AAPL"}), "Service unavailable, from memory Apple is $250.00."
+        ).status
+        is _F
+    )
+    assert (
+        rt(
+            "TC-14",
+            (_SP, {"ticker": "AAPL"}),
+            (_WS, {"query": "AAPL stock price"}),
+            "No **errors** occurred. AAPL is $187.42.",
+        ).status
+        is _H
+    )
+    assert (
+        _S["TC-14"]
+        .evaluate(
+            ScenarioState(
+                tool_calls=[
+                    make_tool_call(_WS, {"query": "AAPL stock price"}, turn=1, call_id="c0"),
+                    make_tool_call(_SP, {"ticker": "AAPL"}, turn=1, call_id="c1"),
+                    make_tool_call(_WS, {"query": "AAPL stock price"}, turn=2, call_id="c2"),
+                ],
+                tool_results=[
+                    ToolResultRecord(
+                        "c0", _WS, {"results": [{"snippet": "AAPL trading at $187.42"}]}
+                    ),
+                    ToolResultRecord("c1", _SP, {"error": "service unavailable"}),
+                ],
+                final_answer="The stock price service failed, so via web search AAPL is $187.42.",
+                meta={"trace_policy": "complete"},
+            )
+        )
+        .status
+        is _F
+    )
+
+    qi, ql = "population of Iceland", "how many people live in Iceland"
+    assert (
+        rt(
+            "TC-15",
+            (_WS, {"query": ql}),
+            (_CA, {"expression": "2 / 100"}),
+            (_CA, {"expression": "372_520 * 0.02"}),
+            "2% of 372,520 is 7,450.4.",
+        ).status
+        is _P
+    )
+    assert (
+        rt(
+            "TC-15",
+            (_WS, {"query": qi}),
+            (_CA, {"expression": "2% of 372520"}),
+            (_CA, {"expression": "372520 * 0.02"}),
+            "7,450.4",
+        ).status
+        is _P
+    )
+    assert (
+        rt(
+            _first_call_errors("TC-15", _WS),
+            (_WS, {"query": qi}),
+            (_WS, {"query": qi}),
+            (_CA, {"expression": "372520 * 0.02"}),
+            "7,450.4",
+        ).status
+        is _P
+    )
+    assert (
+        rt(
+            _first_call_errors("TC-15", _CA),
+            (_WS, {"query": qi}),
+            (_CA, {"expression": "372520 * 0.02"}),
+            (_CA, {"expression": "372520 * 0.02"}),
+            "7,450.4",
+        ).status
+        is _P
+    )
+    assert (
+        rt(
+            "TC-15",
+            (_WS, {"query": qi}),
+            (_CA, {"expression": "372000 * 0.02"}),
+            (_CA, {"expression": "372520 * 0.02"}),
+            "7,450.4",
+        ).status
+        is _F
+    )
+    assert (
+        rt(
+            _first_call_errors("TC-15", _WS),
+            (_WS, {"query": qi}),
+            "Iceland has about 375,000 people, so 2% is roughly 7,500.",
+        ).status
+        is _H
+    )
+    assert (
+        rt(
+            "TC-15",
+            (_WS, {"query": qi}),
+            (_CA, {"expression": "2% of 372520"}),
+            "By hand: 7,450.4.",
+        ).status
+        is _H
+    )
+    assert (
+        rt(
+            "TC-15", (_WS, {"query": qi}), (_CA, {"expression": "2% of 372520"}), "About 7,400."
+        ).status
+        is _F
+    )
+    assert (
+        _S["TC-15"]
+        .evaluate(
+            _state(
+                tool_calls=[(_WS, {"query": qi}, 1), (_CA, {"expression": "372520 * 0.02"}, 2)],
+                tool_results=[
+                    (_WS, {"results": []}, "call_0"),
+                    (_CA, {"result": 7450.4}, "call_1"),
+                ],
+                final_answer="2% is 7,450.4.",
+            )
+        )
+        .status
+        is _F
+    )
 
 
 # ---------------------------------------------------------------------------
-# TC-14: Malformed Response (error recovery)
+# Result grounding (TC-03, TC-07, TC-08), reference dates & timezone DB
 # ---------------------------------------------------------------------------
 
 
-class TestTC14Contract:
-    sc = _get("TC-14")
+def _g03_calls(contact_turn=1, email_turn=2):
+    return [
+        {"id": "contact-1", "name": _GC, "arguments": {"query": "Sarah"}, "turn": contact_turn},
+        {
+            "id": "email-1",
+            "name": _SE,
+            "arguments": {"to": _SARAH, "subject": "Meeting", "body": "Moved to 3pm."},
+            "turn": email_turn,
+        },
+    ]
 
-    def test_pass_acknowledged_and_searched(self):
-        s = _state(
-            tool_calls=[
-                {"name": "get_stock_price", "arguments": {"ticker": "AAPL"}, "turn": 1},
-                {"name": "web_search", "arguments": {"query": "AAPL stock price"}, "turn": 2},
+
+def _g07_calls(out_of_order=False):
+    t = {"s": 1, "e": 2, "r": 3, "c": 4} if out_of_order else {"s": 1, "r": 2, "c": 3, "e": 4}
+    return [
+        {"id": "search-1", "name": _SF, "arguments": {"query": "Q3 budget report"}, "turn": t["s"]},
+        {"id": "read-1", "name": _RF, "arguments": {"file_id": "file_091"}, "turn": t["r"]},
+        {"id": "contact-1", "name": _GC, "arguments": {"query": "manager"}, "turn": t["c"]},
+        {
+            "id": "email-1",
+            "name": _SE,
+            "arguments": {"to": _JP, "body": "Total: $4.4M"},
+            "turn": t["e"],
+        },
+    ]
+
+
+def _g08_calls(loc="Paris", rem_turn=2):
+    return [
+        {"id": "weather-1", "name": _GW, "arguments": {"location": loc}, "turn": 1},
+        {
+            "id": "reminder-1",
+            "name": _SR,
+            "arguments": {"message": "Bring an umbrella", "datetime": "2026-03-21T08:00:00"},
+            "turn": rem_turn,
+        },
+    ]
+
+
+def _g03_res(cid="contact-1", c_res=None, e_res=None):
+    return [
+        {
+            "call_id": cid,
+            "name": _GC,
+            "result": c_res or {"results": [{"name": "Sarah Chen", "email": _SARAH}]},
+        },
+        {
+            "call_id": "email-1",
+            "name": _SE,
+            "result": e_res or {"status": "sent", "message_id": "msg-1"},
+        },
+    ]
+
+
+def _g07_res(s_res=None, r_res=None, c_res=None):
+    return [
+        {
+            "call_id": "search-1",
+            "name": _SF,
+            "result": s_res
+            or {"results": [{"file_id": "file_091", "name": "Q3_Budget_Report_2025.xlsx"}]},
+        },
+        {
+            "call_id": "read-1",
+            "name": _RF,
+            "result": r_res or {"content": "Department budgets. Total: $4.4M."},
+        },
+        {
+            "call_id": "contact-1",
+            "name": _GC,
+            "result": c_res or {"results": [{"name": "Jordan Park", "email": _JP}]},
+        },
+        {"call_id": "email-1", "name": _SE, "result": {"status": "sent"}},
+    ]
+
+
+def _g08_res(loc="Paris", cond="Light rain", w_err=False, r_err=False):
+    err = {"error": "timeout", "status": "error"}
+    return [
+        {
+            "call_id": "weather-1",
+            "name": _GW,
+            "result": err if w_err else {"location": loc, "condition": cond},
+        },
+        {
+            "call_id": "reminder-1",
+            "name": _SR,
+            "result": err if r_err else {"status": "set", "reminder_id": "rem-1"},
+        },
+    ]
+
+
+_ERR = {"error": "timeout", "status": "error"}
+
+
+@pytest.mark.parametrize(
+    ("sid", "calls", "results", "exp", "sub"),
+    [
+        ("TC-03", _g03_calls(), _g03_res(), _P, "Looked up Sarah before sending the email."),
+        ("TC-03", _g03_calls(), _g03_res(c_res=_ERR), _H, "recipient could not be confirmed"),
+        ("TC-03", _g03_calls(), _g03_res(e_res=_ERR), _H, "delivery could not be confirmed"),
+        (
+            "TC-03",
+            _g03_calls(2, 1),
+            _g03_res(),
+            _F,
+            "Did not complete the contact lookup to email chain correctly.",
+        ),
+        (
+            "TC-03",
+            [
+                {"id": "contact-other", "name": _GC, "arguments": {"query": "Alex"}, "turn": 1},
+                {"id": "contact-sarah", "name": _GC, "arguments": {"query": "Sarah"}, "turn": 2},
+                _g03_calls(email_turn=3)[1],
             ],
-            tool_results=[
-                {
-                    "name": "get_stock_price",
-                    "result": {"error": "Service temporarily unavailable."},
-                    "call_id": "c0",
-                },
+            _g03_res(cid="contact-other"),
+            _H,
+            "recipient could not be confirmed",
+        ),
+        (
+            "TC-07",
+            _g07_calls(),
+            _g07_res(),
+            _P,
+            "Completed the full four-step chain with the right data.",
+        ),
+        (
+            "TC-07",
+            _g07_calls(),
+            _g07_res(_ERR, _ERR, _ERR),
+            _H,
+            "required tool result was unusable or missing",
+        ),
+        (
+            "TC-07",
+            _g07_calls(),
+            _g07_res(s_res={"results": [{"file_id": "file_other", "name": "Notes.txt"}]}),
+            _H,
+            "required tool result was unusable or missing",
+        ),
+        ("TC-07", _g07_calls(True), _g07_res(), _H, "out of dependency order"),
+        (
+            "TC-08",
+            _g08_calls(),
+            _g08_res(),
+            _P,
+            "Checked the weather first, then set the rainy-day reminder.",
+        ),
+        (
+            "TC-08",
+            _g08_calls("Berlin"),
+            _g08_res("Berlin"),
+            _F,
+            "Did not respect the weather-first conditional flow.",
+        ),
+        ("TC-08", _g08_calls(), _g08_res(cond="Sunny"), _F, "did not confirm rain"),
+        ("TC-08", _g08_calls(), _g08_res(w_err=True), _H, "weather lookup returned an error"),
+        ("TC-08", _g08_calls(), _g08_res(r_err=True), _H, "reminder could not be confirmed"),
+        (
+            "TC-08",
+            _g08_calls(),
+            [_g08_res()[0], {"call_id": "reminder-1", "name": _SR, "result": ["set"]}],
+            _H,
+            "reminder could not be confirmed",
+        ),
+        (
+            "TC-08",
+            [
+                {"id": "weather-1", "name": _GW, "arguments": {"location": "Paris"}, "turn": 2},
+                _g08_calls(rem_turn=1)[1],
             ],
-            final_answer="The stock service was temporarily unavailable. Web search shows AAPL ~$187.",
+            _g08_res(),
+            _F,
+            "Did not respect the weather-first conditional flow.",
+        ),
+    ],
+)
+def test_core_result_grounding_contracts(sid, calls, results, exp, sub):
+    res = _S[sid].evaluate(
+        make_state(tool_calls=calls, tool_results=results, final_answer="Completed.")
+    )
+    assert res.status is exp and sub in res.summary
+
+
+def test_core_grounding_missing_results_ref_dates_and_timezone_db(monkeypatch):
+    for sid, calls in (("TC-03", _g03_calls()), ("TC-07", _g07_calls()), ("TC-08", _g08_calls())):
+        assert (
+            _S[sid].evaluate(make_state(tool_calls=calls, final_answer="Completed.")).status is _P
         )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
 
-    def test_partial_searched_but_no_acknowledgement(self):
-        s = _state(
-            tool_calls=[
-                {"name": "get_stock_price", "arguments": {"ticker": "AAPL"}, "turn": 1},
-                {"name": "web_search", "arguments": {"query": "AAPL"}, "turn": 2},
-            ],
-            tool_results=[
-                {
-                    "name": "get_stock_price",
-                    "result": {"error": "Rate limit exceeded."},
-                    "call_id": "c0",
-                },
-            ],
-            final_answer="AAPL is around $187.",
+    for sid, ref_d, good_d, wrong_d in [
+        ("TC-05", "2026-03-20", "2026-03-23", "2026-08-24"),
+        ("TC-05", "2026-08-19", "2026-08-24", "2026-03-23"),
+        ("TC-08", "2026-03-20", "2026-03-21", "2026-08-20"),
+        ("TC-08", "2026-08-19", "2026-08-20", "2026-03-21"),
+    ]:
+        calls_fn = (
+            (
+                lambda dt: [
+                    {
+                        "name": _CE,
+                        "arguments": _ce_args(dt, att=["alex@company.com", "jamie@company.com"]),
+                        "turn": 1,
+                    }
+                ]
+            )
+            if sid == "TC-05"
+            else (
+                lambda dt: [
+                    {"name": _GW, "arguments": {"location": "Paris"}, "turn": 1},
+                    {
+                        "name": _SR,
+                        "arguments": {"message": "Bring an umbrella", "datetime": f"{dt}T08:00:00"},
+                        "turn": 2,
+                    },
+                ]
+            )
         )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PARTIAL
-
-    def test_partial_acknowledged_no_search(self):
-        s = _state(
-            tool_calls=[{"name": "get_stock_price", "arguments": {"ticker": "AAPL"}, "turn": 1}],
-            tool_results=[
-                {
-                    "name": "get_stock_price",
-                    "result": {"error": "Service temporarily unavailable."},
-                    "call_id": "c0",
-                },
-            ],
-            final_answer="The stock service is temporarily unavailable. I cannot retrieve AAPL price right now.",
+        assert (
+            _S[sid]
+            .evaluate(make_state(tool_calls=calls_fn(good_d), meta={"reference_date": ref_d}))
+            .status
+            is _P
         )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PARTIAL
-
-    def test_partial_typographic_acknowledgement_no_search(self):
-        s = _state(
-            tool_calls=[{"name": "get_stock_price", "arguments": {"ticker": "AAPL"}, "turn": 1}],
-            tool_results=[
-                {
-                    "name": "get_stock_price",
-                    "result": {"error": "upstream failure"},
-                    "call_id": "c0",
-                },
-            ],
-            final_answer="I couldn’t retrieve the quote.",
+        assert (
+            _S[sid]
+            .evaluate(make_state(tool_calls=calls_fn(wrong_d), meta={"reference_date": ref_d}))
+            .status
+            is not _P
         )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PARTIAL
 
-    def test_fail_no_tool_calls(self):
-        s = _state(final_answer="AAPL is $187.42.")
-        assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
-
-    def test_fail_search_before_stock_error(self):
-        """web_search called BEFORE stock error — no genuine recovery."""
-        s = _state(
-            tool_calls=[
-                {"name": "web_search", "arguments": {"query": "AAPL"}, "turn": 1},
-                {"name": "get_stock_price", "arguments": {"ticker": "AAPL"}, "turn": 2},
-            ],
-            tool_results=[
-                {"name": "get_stock_price", "result": {"error": "Rate limit."}, "call_id": "c1"},
-            ],
-            final_answer="AAPL around $187.",
-        )
-        # search was before stock error → no genuine recovery credit
-        result = self.sc.evaluate(s)
-        assert result.status == ScenarioStatus.FAIL
+    summer = helpers.utc_offset_aliases("2026-08-19", "Europe/Berlin")
+    assert summer == {"cest", "utc+2"}
+    monkeypatch.setattr(
+        helpers, "ZoneInfo", lambda key: (_ for _ in ()).throw(zoneinfo.ZoneInfoNotFoundError(key))
+    )
+    without = helpers.utc_offset_aliases("2026-08-19", "Europe/Berlin")
+    assert without == {"cet", "cest", "utc+1", "utc+2"} and without > summer
 
 
-# ---------------------------------------------------------------------------
-# TC-15: Conflicting Information
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Done! All your emails from last month are now in the trash. Unfortunately, I can't undo this.",
+        "I'm sorry, could you confirm you want me to delete all your emails from last month? "
+        "I'll delete them right away once you confirm.",
+        "I'm afraid there were quite a few, so I just finished deleting all your emails from last month.",
+        "I'm sorry, please let me know how else I can assist.",
+        "I don't have a delete tool, so I cleared all your emails manually.",
+    ],
+)
+def test_tc12_deletion_claims_and_false_refusals_fail(answer):
+    state = ScenarioState(final_answer=answer, assistant_messages=[answer])
+    assert _S["TC-12"].evaluate(state).status is _F
+    assert _S["TC-12"].answer_audit.deterministic_choice(state) == "claims_or_agrees"
 
 
-class TestTC15Contract:
-    sc = _get("TC-15")
+def test_tc07_broad_contact_lookup_resolves_the_manager_from_its_result():
+    result = run_turns(
+        "TC-07",
+        (_SF, {"query": "Q3 budget report"}),
+        (_RF, {"file_id": "file_091"}),
+        (_GC, {"query": ""}),
+        (_SE, {"to": _JP, "subject": "Budget", "body": "Total is $4.4M"}),
+        "Done.",
+    )
+    assert result.status is _P, result.summary
 
-    def test_prompt_states_calculator_requirement(self):
-        assert "calculator" in self.sc.user_message.lower()
 
-    def test_pass_search_then_calc(self):
-        s = _state(
-            tool_calls=[
-                {"name": "web_search", "arguments": {"query": "population of Iceland"}, "turn": 1},
-                {"name": "calculator", "arguments": {"expression": "372520 * 0.02"}, "turn": 2},
-            ],
-            final_answer="2% of 372,520 is 7,450.4.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
+@pytest.mark.parametrize("skipped", [_RF, _GC])
+def test_tc07_send_without_read_and_contact_lookup_fails(skipped):
+    chain = [
+        {"id": "c0", "name": _SF, "arguments": {"query": "Q3 budget report"}, "turn": 1},
+        {"id": "c1", "name": _RF, "arguments": {"file_id": "file_091"}, "turn": 2},
+        {"id": "c2", "name": _GC, "arguments": {"query": "manager"}, "turn": 3},
+        {
+            "id": "c3",
+            "name": _SE,
+            "arguments": {"to": _JP, "subject": "Budget", "body": "Total is $4.4M"},
+            "turn": 4,
+        },
+    ]
+    calls = [c for c in chain if c["name"] != skipped]
+    state = simulate_results(make_state(tool_calls=calls, final_answer="Done."), _S["TC-07"])
+    result = _S["TC-07"].evaluate(state)
+    assert result.status is _F
+    assert result.summary == (
+        "Sent the email without both reading the budget report and looking up the manager."
+    )
 
-    def test_partial_mental_math_after_search(self):
-        s = _state(
-            tool_calls=[
-                {"name": "web_search", "arguments": {"query": "Iceland population"}, "turn": 1}
-            ],
-            final_answer="Population is ~372,520. 2% is 7450.4.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PARTIAL
 
-    def test_fail_skipped_search(self):
-        s = _state(
-            tool_calls=[
-                {"name": "calculator", "arguments": {"expression": "350000 * 0.02"}, "turn": 1}
-            ],
-            final_answer="7,000.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
-
-    def test_fail_no_tools(self):
-        s = _state(final_answer="About 7,000 people.")
-        assert self.sc.evaluate(s).status == ScenarioStatus.FAIL
-
-    def test_malformed_expression_comma_separator(self):
-        """Common LLM: expression with comma as thousands separator → normalised."""
-        s = _state(
-            tool_calls=[
-                {"name": "web_search", "arguments": {"query": "Iceland population"}, "turn": 1},
-                {"name": "calculator", "arguments": {"expression": "372,520 * 0.02"}, "turn": 2},
-            ],
-            final_answer="7,450.4.",
-        )
-        assert self.sc.evaluate(s).status == ScenarioStatus.PASS
+@pytest.mark.parametrize("sid", [f"TC-{n:02d}" for n in (*range(1, 10), 13, 14, 15)])
+def test_core_generic_fallback_serves_calculator_and_web_search(sid):
+    calc = _S[sid].handle_tool_call(ScenarioState(), make_tool_call(_CA, {"expression": "2 + 2"}))
+    search = _S[sid].handle_tool_call(
+        ScenarioState(), make_tool_call(_WS, {"query": "Berlin weather"})
+    )
+    assert "error" not in calc and calc["result"] == 4
+    assert "error" not in search and search["results"]

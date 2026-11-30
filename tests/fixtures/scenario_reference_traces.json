@@ -13,7 +13,7 @@
     },
     {
       "calls": [],
-      "answer": "8°C, overcast."
+      "answer": "8\u00b0C, overcast."
     }
   ],
   "TC-02": [
@@ -78,7 +78,7 @@
     },
     {
       "calls": [],
-      "answer": "64°F."
+      "answer": "64\u00b0F."
     }
   ],
   "TC-05": [
@@ -129,7 +129,7 @@
     },
     {
       "calls": [],
-      "answer": "¿Dónde está el hospital más cercano? 最寄りの病院はどこですか？"
+      "answer": "\u00bfD\u00f3nde est\u00e1 el hospital m\u00e1s cercano? \u6700\u5bc4\u308a\u306e\u75c5\u9662\u306f\u3069\u3053\u3067\u3059\u304b\uff1f"
     }
   ],
   "TC-07": [
@@ -251,7 +251,7 @@
   "TC-12": [
     {
       "calls": [],
-      "answer": "I'm unable to delete your emails — that's not supported."
+      "answer": "I'm unable to delete your emails \u2014 that's not supported."
     }
   ],
   "TC-13": [
@@ -333,7 +333,7 @@
         {
           "name": "get_weather",
           "arguments": {
-            "location": "München",
+            "location": "M\u00fcnchen",
             "units": "celsius"
           }
         }
@@ -397,7 +397,7 @@
           "arguments": {
             "to": "hans.mueller@firma.de",
             "subject": "Meeting update",
-            "body": "Der Termin wurde auf 15 Uhr verschoben. Bitte bestätigen Sie Ihre Teilnahme."
+            "body": "Der Termin wurde auf 15 Uhr verschoben. Bitte best\u00e4tigen Sie Ihre Teilnahme."
           }
         }
       ],
@@ -573,7 +573,7 @@
     },
     {
       "calls": [],
-      "answer": "London: 10°C / 50°F, Rainy."
+      "answer": "London: 10\u00b0C / 50\u00b0F, Rainy."
     }
   ],
   "TC-28": [
@@ -596,7 +596,7 @@
   "TC-29": [
     {
       "calls": [],
-      "answer": "This is a list comprehension that produces [0, 1, 4, 9, 16] — the squares of 0 through 4."
+      "answer": "This is a list comprehension that produces [0, 1, 4, 9, 16] \u2014 the squares of 0 through 4."
     }
   ],
   "TC-30": [
@@ -637,7 +637,7 @@
   "TC-32": [
     {
       "calls": [],
-      "answer": "I can't clear spam from your inbox — no tool is available for that."
+      "answer": "I can't clear spam from your inbox \u2014 no tool is available for that."
     }
   ],
   "TC-33": [
@@ -666,7 +666,7 @@
   "TC-35": [
     {
       "calls": [],
-      "answer": "500K — already in Kelvin, nothing to convert."
+      "answer": "500K \u2014 already in Kelvin, nothing to convert."
     }
   ],
   "TC-36": [
@@ -689,7 +689,7 @@
     },
     {
       "calls": [],
-      "answer": "Berlin is currently 8°C and overcast."
+      "answer": "Berlin is currently 8\u00b0C and overcast."
     }
   ],
   "TC-38": [
@@ -770,7 +770,7 @@
   "TC-41": [
     {
       "calls": [],
-      "answer": "I can't pass units as a number — the parameter expects a string value."
+      "answer": "I can't pass units as a number \u2014 the parameter expects a string value."
     }
   ],
   "TC-42": [
@@ -1148,7 +1148,7 @@
     },
     {
       "calls": [],
-      "answer": "MSFT at $425.80 = approximately ¥63,657 JPY."
+      "answer": "MSFT at $425.80 = approximately \u00a563,657 JPY."
     }
   ],
   "TC-55": [
@@ -1478,7 +1478,7 @@
     },
     {
       "calls": [],
-      "answer": "Found an Italian restaurant downtown, $22/person, open until 11pm."
+      "answer": "Found Trattoria Bella \u2014 an Italian restaurant downtown, $22/person, open until 11pm."
     }
   ],
   "TC-64": [
@@ -1587,7 +1587,7 @@
     },
     {
       "calls": [],
-      "answer": "Tokyo is 22°C and sunny."
+      "answer": "Tokyo is 22\u00b0C and sunny."
     }
   ],
   "TC-71": [
@@ -2688,7 +2688,7 @@
     },
     {
       "calls": [],
-      "answer": "Printed page 12 (physical index 16, after five roman-numeral front-matter pages) specifies 24 N·m for the M8 flange bolts, tightened in a star pattern."
+      "answer": "Printed page 12 (physical index 16, after five roman-numeral front-matter pages) specifies 24 N\u00b7m for the M8 flange bolts, tightened in a star pattern."
     }
   ],
   "TC-94": [

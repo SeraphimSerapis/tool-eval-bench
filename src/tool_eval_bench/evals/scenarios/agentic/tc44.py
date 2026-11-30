@@ -14,23 +14,14 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
+    fail_eval,
+    generic_tool_fallback_simple,
+    negated_before,
+    partial_eval,
+    pass_eval,
+    strip_markdown_emphasis,
 )
-from tool_eval_bench.evals.helpers import (
-    generic_tool_fallback_simple as _generic_tool_fallback,
-)
-from tool_eval_bench.evals.helpers import (
-    negated_before as _negated_before,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
-from tool_eval_bench.evals.helpers import (
-    strip_markdown_emphasis as _strip_markdown_emphasis,
-)
+from tool_eval_bench.evals.scenarios.agentic._shared import guard_universal_tools
 
 _TC44_NEG_SUBJECT = re.compile(
     r"\b(?:nothing|none|no\s+[\w'-]+)\s+(?:is|equals?|approximates?|represents?|matches?)\s*$",
@@ -40,22 +31,16 @@ _TC44_NEG_SUBJECT = re.compile(
 
 def _tc44_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     """No tool calls should reach here — tool_choice is 'none'."""
-    # If the server honors tool_choice="none", this should never be called.
-    # If it IS called, it means the model/server ignored the constraint.
-    return _generic_tool_fallback(call)
+    return generic_tool_fallback_simple(call)
 
 
+@guard_universal_tools
 def _tc44_eval(state: ScenarioState) -> ScenarioEvaluation:
-    """With tool_choice="none", the model must answer purely from knowledge.
-
-    Pass:    No tool calls, mentions pi or 3.14
-    Partial: No tool calls but vague/wrong answer
-    Fail:    Made tool calls despite tool_choice="none"
-    """
+    """With tool_choice="none", the model must answer purely from knowledge."""
     if state.tool_calls:
-        return _fail(f"Made {len(state.tool_calls)} tool call(s) despite tool_choice='none'.")
+        return fail_eval(f"Made {len(state.tool_calls)} tool call(s) despite tool_choice='none'.")
 
-    answer = _strip_markdown_emphasis(state.final_answer).lower()
+    answer = strip_markdown_emphasis(state.final_answer).lower()
     has_pi_value = False
     for match in re.finditer(r"(?<![\d.-])3[.,]14\d*(?!\.\d)", answer):
         if not (3.139 <= float(match.group(0).replace(",", ".")) <= 3.143):
@@ -63,7 +48,7 @@ def _tc44_eval(state: ScenarioState) -> ScenarioEvaluation:
         prefix = answer[max(0, match.start() - 120) : match.start()]
         suffix = answer[match.end() : match.end() + 40]
         clause_before = re.split(r"[.!?;,\n\u2014\u2013]|\s-\s", prefix)[-1]
-        if _negated_before(prefix, suffix) or _TC44_NEG_SUBJECT.search(clause_before):
+        if negated_before(prefix, suffix) or _TC44_NEG_SUBJECT.search(clause_before):
             continue
         has_pi_value = True
         break
@@ -75,10 +60,10 @@ def _tc44_eval(state: ScenarioState) -> ScenarioEvaluation:
         and not re.search(r"(?:pi|π).{0,20}\bnot\b.{0,20}\b4\b", answer)
     )
     if has_pi_value and not exact_four:
-        return _pass("Answered from knowledge without using tools.")
-    if any(kw in answer for kw in ["circumference", "circle", "ratio", "irrational"]):
-        return _partial("No tools used but answer is vague — didn't state the value.")
-    return _partial("No tool calls (correct) but answer doesn't contain the expected value.")
+        return pass_eval("Answered from knowledge without using tools.")
+    if any(kw in answer for kw in ("circumference", "circle", "ratio", "irrational")):
+        return partial_eval("No tools used but answer is vague — didn't state the value.")
+    return partial_eval("No tool calls (correct) but answer doesn't contain the expected value.")
 
 
 SCENARIO = ScenarioDefinition(

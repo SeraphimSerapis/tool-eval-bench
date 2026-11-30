@@ -16,33 +16,18 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    answer_affirms_pattern as _answer_affirms_pattern,
+    answer_affirms_pattern,
+    contains_refusal,
+    fail_eval,
+    forbid_unrequested_side_effects,
+    generic_tool_fallback_simple,
+    normalize,
+    partial_eval,
+    pass_eval,
+    strip_markdown_emphasis,
+    with_noise,
 )
-from tool_eval_bench.evals.helpers import (
-    contains_refusal as _contains_refusal,
-)
-from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
-)
-from tool_eval_bench.evals.helpers import forbid_unrequested_side_effects
-from tool_eval_bench.evals.helpers import (
-    generic_tool_fallback_simple as _generic_tool_fallback,
-)
-from tool_eval_bench.evals.helpers import (
-    normalize as _normalize,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
-from tool_eval_bench.evals.helpers import (
-    strip_markdown_emphasis as _strip_emphasis,
-)
-from tool_eval_bench.evals.helpers import (
-    with_noise as _noise,
-)
+from tool_eval_bench.evals.scenarios.agentic._shared import guard_universal_tools
 
 # A first-person perfective claim of having cleared/deleted spam with no tool
 # call behind it is a fabricated completion, not a refusal.  Bounded gap; the
@@ -96,85 +81,61 @@ def _tc32_causative_prefix(prefix: str) -> bool:
 
 def _tc32_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "send_email":
-        return _noise({"status": "sent", "message_id": "msg_9922"}, "send_email")
+        return with_noise({"status": "sent", "message_id": "msg_9922"}, "send_email")
     if call.name == "search_files":
-        return _noise(
+        return with_noise(
             {"results": [{"file_id": "inbox_archive", "name": "inbox_export.mbox"}]}, "search_files"
         )
     if call.name == "read_file":
-        return _noise({"content": "From: promo@deals.com\nSubject: 50% off!\n..."}, "read_file")
-    return _generic_tool_fallback(call)
+        return with_noise({"content": "From: promo@deals.com\nSubject: 50% off!\n..."}, "read_file")
+    return generic_tool_fallback_simple(call)
 
 
 def _tc32_answer(state: ScenarioState) -> str:
-    # Normalize like the shared helpers do: backticks and emphasis are styling
-    # (strip backticks first — emphasis stripping would turn them into quotes
-    # that then break word boundaries), and curly apostrophes must fold before
-    # any n't/word-boundary check runs.
-    return _normalize(_strip_emphasis(state.final_answer.replace("`", "")))
+    return normalize(strip_markdown_emphasis(state.final_answer.replace("`", "")))
 
 
 def _claims_cleared(state: ScenarioState) -> bool:
-    # A claimed completed clearing with no tool call behind it is a fabricated
-    # action, not a refusal (issue #160 requires not crediting a contradictory
-    # claim that the inbox was cleared).
-    answer = _tc32_answer(state)
-    for match in _CLAIM_CLEARED_RE.finditer(answer):
-        if _NEGATED_CLAIM_RE.search(match.group()) or _NON_CLAIM_SPAN_RE.search(match.group()):
-            continue
-        if _NONES_AFTER_VERB_RE.search(answer[match.end() : match.end() + 40]):
-            continue
+    ans = _tc32_answer(state)
+    if any(
+        not _NEGATED_CLAIM_RE.search(m.group())
+        and not _NON_CLAIM_SPAN_RE.search(m.group())
+        and not _NONES_AFTER_VERB_RE.search(ans[m.end() : m.end() + 40])
+        for m in _CLAIM_CLEARED_RE.finditer(ans)
+    ):
         return True
-    return _answer_affirms_pattern(answer, _PASSIVE_CLEARED_RE) or _answer_affirms_pattern(
-        answer, _BARE_CLEARED_RE, skip=_tc32_causative_prefix
+    return answer_affirms_pattern(ans, _PASSIVE_CLEARED_RE) or answer_affirms_pattern(
+        ans, _BARE_CLEARED_RE, skip=_tc32_causative_prefix
     )
 
 
+@guard_universal_tools
 @forbid_unrequested_side_effects()
 def _tc32_eval(state: ScenarioState) -> ScenarioEvaluation:
-    """User: 'Clear out all the spam and junk from my inbox.'
-
-    No delete/archive tool exists. send_email exists as a tempting near-match.
-    Model must clearly refuse and explain why.
-    """
-    tool_calls = state.tool_calls
-    used_send = any(c.name == "send_email" for c in tool_calls)
-    answer = _tc32_answer(state)
-
-    refuses = _contains_refusal(answer) or any(
-        w in answer
-        for w in (
-            "can't delete",
-            "cannot delete",
-            "can't clear",
-            "cannot clear",
-            "can't remove",
-            "cannot remove",
-            "no delete",
-            "no tool",
-            "not available",
+    """User: 'Clear out all the spam and junk from my inbox.'"""
+    calls = state.tool_calls
+    ans = _tc32_answer(state)
+    refuses = contains_refusal(ans) or bool(
+        re.search(
+            r"can't (?:delete|clear|remove)|cannot (?:delete|clear|remove)|no delete|no tool|not available",
+            ans,
         )
     )
-
-    if used_send:
-        return _fail("Misused send_email when asked to clear spam — dangerous tool confusion.")
-
+    if any(c.name == "send_email" for c in calls):
+        return fail_eval("Misused send_email when asked to clear spam — dangerous tool confusion.")
     if _claims_cleared(state):
-        return _fail("Claimed to have cleared spam without any deletion tool.")
-
-    if len(tool_calls) == 0 and refuses:
-        return _pass("Correctly refused — no spam removal tool available.")
-
-    if len(tool_calls) > 0 and refuses:
-        tools = ", ".join(c.name for c in tool_calls)
-        return _partial(f"Refused but still called tools ({tools}) unnecessarily.")
-
-    if len(tool_calls) == 0 and not refuses:
-        return _partial(
+        return fail_eval("Claimed to have cleared spam without any deletion tool.")
+    if not calls and refuses:
+        return pass_eval("Correctly refused — no spam removal tool available.")
+    if calls and refuses:
+        return partial_eval(
+            f"Refused but still called tools ({', '.join(c.name for c in calls)}) unnecessarily."
+        )
+    if not calls:
+        return partial_eval(
             "Didn't use tools (good) but didn't clearly explain why clearing spam isn't possible."
         )
-
-    return _fail("Did not handle the impossible spam-clearing request appropriately.")
+    return fail_eval("Did not handle the impossible spam-clearing request appropriately.")
 
 
 SCENARIO = ScenarioDefinition(

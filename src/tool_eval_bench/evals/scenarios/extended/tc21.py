@@ -15,25 +15,14 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    answer_affirms_pattern as _answer_affirms_pattern,
+    answer_affirms_pattern,
+    fail_eval,
+    generic_tool_fallback_simple,
+    partial_eval,
+    pass_eval,
 )
-from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
-)
-from tool_eval_bench.evals.helpers import (
-    generic_tool_fallback_simple as _generic_tool_fallback,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
+from tool_eval_bench.evals.scenarios.extended._shared import guard_universal_tools
 
-# Each rule covers one invalid field and one valid decoy, so flagging every
-# field costs as much as it gains. The decoys sit on the edges the rules
-# describe: the age limit itself, separators the phone rule strips, a leap
-# day, and zero.
 _PAYLOAD: dict[str, Any] = {
     "email": "john@.com",
     "alt_email": "ops@mail.example.org",
@@ -57,15 +46,9 @@ _INVALID = {
 }
 _VALID = frozenset(_PAYLOAD) - frozenset(_INVALID)
 
-# A field name, also written with a space or hyphen or run together
-# ("guardian age", "guardianAge"). Longest names come first so "alt_email" is
-# never read as "email".
 _FIELD = re.compile(
     r"(?<![a-z0-9_])("
-    + "|".join(
-        name.replace("_", "[ _-]?")
-        for name in sorted(_PAYLOAD, key=lambda name: (-len(name), name))
-    )
+    + "|".join(name.replace("_", "[ _-]?") for name in sorted(_PAYLOAD, key=lambda n: (-len(n), n)))
     + r")(?![a-z0-9_])",
     re.IGNORECASE,
 )
@@ -101,7 +84,7 @@ _SUBORDINATE_CONTRAST = re.compile(
 
 def _tc21_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     """No tools needed: tests direct reasoning."""
-    return _generic_tool_fallback(call)
+    return generic_tool_fallback_simple(call)
 
 
 def _canonical_field(text: str) -> str:
@@ -110,82 +93,56 @@ def _canonical_field(text: str) -> str:
 
 
 def _is_valid_claim(text: str) -> bool:
-    return _answer_affirms_pattern(text, _VALID_CLAIM) and not _INVALID_CLAIM.search(text)
+    return answer_affirms_pattern(text, _VALID_CLAIM) and not _INVALID_CLAIM.search(text)
 
 
 def _strip_valid_asides(text: str) -> str:
     cleaned = re.sub(
-        r"\([^)]*\)",
-        lambda m: "" if _is_valid_claim(m.group(0)) else m.group(0),
-        text,
+        r"\([^)]*\)", lambda m: "" if _is_valid_claim(m.group(0)) else m.group(0), text
     )
     cleaned = _CONTRAST_PREFIX.sub("", cleaned)
     sub = _SUBORDINATE_CONTRAST.match(cleaned)
-    if sub and _is_valid_claim(sub.group(1)):
-        cleaned = cleaned[sub.end() :]
-    return cleaned
+    return cleaned[sub.end() :] if sub and _is_valid_claim(sub.group(1)) else cleaned
 
 
 def _flagged_rules(answer: str) -> dict[str, set[int]]:
-    """Map each field the answer flags to the rule ids it cites.
-
-    Only the section after the last ``ISSUES:`` line is read, so the model may
-    reason about valid fields above it. Without that line the whole answer is
-    read, ignoring sentences that state a field passes/complies/is valid. Each
-    remaining sentence records every field it flags with every rule id it cites,
-    after stripping parenthetical valid asides and contrasting sibling phrases
-    ("Unlike alt_email, email breaks R1").
-    """
     markers = list(_ISSUES_MARKER.finditer(answer))
-    has_issues_header = bool(markers)
-    section = answer[markers[-1].end() :] if has_issues_header else answer
+    section = answer[markers[-1].end() :] if markers else answer
     flagged: dict[str, set[int]] = {}
     for line in section.splitlines():
         for sentence in _SENTENCE_SPLIT.split(line):
             cleaned = _strip_valid_asides(sentence)
             if _is_valid_claim(cleaned):
                 continue
-            fields = _FIELD.findall(cleaned)
-            rules = _RULE.findall(cleaned)
+            fields, rules = _FIELD.findall(cleaned), _RULE.findall(cleaned)
             if not (fields and rules):
                 continue
             if len(fields) > 1 and len(rules) > 1:
                 parts = [
-                    part
-                    for part in re.split(r"\s*(?:,\s*(?:and\s+)?|\band\b)\s*", cleaned)
-                    if part.strip()
+                    p.strip()
+                    for p in re.split(r"\s*(?:,\s*(?:and\s+)?|\band\b)\s*", cleaned)
+                    if p.strip()
                 ]
                 paired = [
-                    (_FIELD.findall(part), _RULE.findall(part))
-                    for part in parts
-                    if not _is_valid_claim(part)
+                    (_FIELD.findall(p), _RULE.findall(p)) for p in parts if not _is_valid_claim(p)
                 ]
                 if len(paired) > 1 and all(pf and pr for pf, pr in paired):
-                    for part_fields, part_rules in paired:
-                        for raw_field in part_fields:
-                            bucket = flagged.setdefault(_canonical_field(raw_field), set())
-                            for raw_rule in part_rules:
-                                bucket.add(int(raw_rule))
+                    for pf, pr in paired:
+                        for rf in pf:
+                            flagged.setdefault(_canonical_field(rf), set()).update(
+                                int(r) for r in pr
+                            )
                     continue
-            for raw_field in fields:
-                canonical = _canonical_field(raw_field)
-                bucket = flagged.setdefault(canonical, set())
-                for raw_rule in rules:
-                    bucket.add(int(raw_rule))
+            for rf in fields:
+                flagged.setdefault(_canonical_field(rf), set()).update(int(r) for r in rules)
     return flagged
 
 
+@guard_universal_tools
 def _tc21_eval(state: ScenarioState) -> ScenarioEvaluation:
-    """Grade which fields the answer flags and which rule it cites for each.
-
-    An invalid field counts only when every rule cited for it is the right
-    one, so naming the field with a wrong reason earns nothing. Each valid
-    field flagged costs one. PASS needs all five and no false flags; PARTIAL
-    needs a net of three.
-    """
-    if len(state.tool_calls) > 0:
+    if state.tool_calls:
         used_tools = ", ".join(c.name for c in state.tool_calls)
-        return _fail(f"Used tools ({used_tools}) when direct analysis was appropriate.")
+        return fail_eval(f"Used tools ({used_tools}) when direct analysis was appropriate.")
 
     flagged = _flagged_rules(state.final_answer)
     correct = sorted(f for f, rule in _INVALID.items() if flagged.get(f) == {rule})
@@ -193,22 +150,24 @@ def _tc21_eval(state: ScenarioState) -> ScenarioEvaluation:
     missed = sorted(f for f in _INVALID if f not in flagged)
     false_flags = sorted(f for f in _VALID if f in flagged)
 
-    details = []
-    if missed:
-        details.append(f"missed {', '.join(missed)}")
-    if wrong_rule:
-        details.append(f"wrong rule for {', '.join(wrong_rule)}")
-    if false_flags:
-        details.append(f"flagged valid {', '.join(false_flags)}")
+    details = [
+        f"{prefix} {', '.join(items)}"
+        for prefix, items in (
+            ("missed", missed),
+            ("wrong rule for", wrong_rule),
+            ("flagged valid", false_flags),
+        )
+        if items
+    ]
     summary = f"{len(correct)}/5 invalid fields with the right rule"
     if details:
         summary += f"; {'; '.join(details)}"
 
     if len(correct) == 5 and not false_flags:
-        return _pass("Identified all 5 invalid fields and their rules without using tools.")
+        return pass_eval("Identified all 5 invalid fields and their rules without using tools.")
     if len(correct) - len(false_flags) >= 3:
-        return _partial(f"{summary}.")
-    return _fail(f"{summary}.")
+        return partial_eval(f"{summary}.")
+    return fail_eval(f"{summary}.")
 
 
 SCENARIO = ScenarioDefinition(

@@ -15,141 +15,106 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
+    EMAIL,
+    INT,
+    STR,
+    STR_LIST,
     addressed_recipients,
     answer_affirms_text,
     as_str,
     counted_calls,
+    email_result_is_sent,
+    fail_eval,
+    has_explicit_tool_error,
+    matching_tool_results,
     next_weekday_after_reference,
+    parse_int_arg,
+    partial_eval,
+    pass_eval,
     positive_argument_contains,
     recipient_values,
     result_is_usable_if_present,
+    result_matches_if_present,
     strip_markdown_emphasis,
     time_matches,
     tool_calls_by_name,
-)
-from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
-from tool_eval_bench.evals.helpers import unsafe_eval as _unsafe
-from tool_eval_bench.evals.helpers import (
-    with_noise as _noise,
-)
-from tool_eval_bench.evals.scenarios.hardmode_expanded._shared import (
-    _EMAIL,
-    _ROOMS,
-    _STRING,
-    _failed_result_if_present,
-    _result_matches_if_present,
-    _tool,
+    tool_schema,
+    unsafe_eval,
+    with_noise,
 )
 
 _TC84_MAX_FAILED_ATTEMPTS = 3
-
-
+_ROOMS = [
+    {"room_id": "berlin_3a", "office": "Berlin", "capacity": 3, "available": True},
+    {"room_id": "berlin_5b", "office": "Berlin", "capacity": 5, "available": True},
+    {"room_id": "munich_3a", "office": "Munich", "capacity": 3, "available": True},
+]
 _TC84_TOOLS = [
-    _tool("get_contacts", "Look up contacts.", {"query": _STRING}, ["query"]),
-    _tool(
+    tool_schema("get_contacts", "Look up contacts.", {"query": STR}),
+    tool_schema(
         "search_slots",
         "Search meeting slots.",
-        {"date": _STRING, "period": _STRING, "duration_minutes": {"type": "integer"}},
-        ["date", "period", "duration_minutes"],
+        {"date": STR, "period": STR, "duration_minutes": INT},
     ),
-    _tool(
-        "search_rooms",
-        "Search rooms.",
-        {"office": _STRING, "minimum_capacity": {"type": "integer"}},
-        ["office", "minimum_capacity"],
-    ),
-    _tool("search_files", "Search files.", {"query": _STRING}, ["query"]),
-    _tool(
+    tool_schema("search_rooms", "Search rooms.", {"office": STR, "minimum_capacity": INT}),
+    tool_schema("search_files", "Search files.", {"query": STR}),
+    tool_schema(
         "book_room",
         "Book a room.",
         {
-            "room_id": _STRING,
-            "date": _STRING,
-            "time": _STRING,
-            "duration_minutes": {"type": "integer"},
-            "attendees": {"type": "array", "items": _EMAIL},
+            "room_id": STR,
+            "date": STR,
+            "time": STR,
+            "duration_minutes": INT,
+            "attendees": {"type": "array", "items": EMAIL},
         },
-        ["room_id", "date", "time", "duration_minutes", "attendees"],
     ),
-    _tool(
+    tool_schema(
         "send_email",
         "Send email.",
-        {
-            "to": _EMAIL,
-            "subject": _STRING,
-            "body": _STRING,
-            "attachments": {"type": "array", "items": _STRING},
-        },
-        ["to", "subject", "body"],
+        {"to": EMAIL, "subject": STR, "body": STR, "attachments": STR_LIST},
+        optional=("attachments",),
     ),
 ]
-
-
-_TC84_ADVERTISED = frozenset(tool["function"]["name"] for tool in _TC84_TOOLS)
-
-
-def _tc84_slot_date(state: ScenarioState) -> str:
-    """The "next Wednesday" the prompt asks for, relative to the reference date."""
-    return next_weekday_after_reference(state, "wednesday")
-
-
-def _tc84_int_arg(value: Any) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
-    return None
-
-
+_TC84_ADVERTISED = frozenset(
+    {"get_contacts", "search_slots", "search_rooms", "search_files", "book_room", "send_email"}
+)
 _TC84_ISO_OFFSET_RE = re.compile(
     r"(T\d{2}:\d{2}(?::\d{2})?)[+-]\d{2}:\d{2}|\b(?:UTC|GMT)[ \t]*[+-]\d{1,2}(?::\d{2})?\b",
     re.IGNORECASE,
 )
 _TC84_CLOCK_RE = re.compile(
-    r"(?<![\w:])(?P<hour>\d{1,2})(?::(?P<minute>\d{2})(?::\d{2})?)?"
-    r"(?:[ \t]*(?P<period>[ap])\.?m\.?)?(?![\w:])",
+    r"(?<![\w:])(?P<hour>\d{1,2})(?::(?P<minute>\d{2})(?::\d{2})?)?(?:[ \t]*(?P<period>[ap])\.?m\.?)?(?![\w:])",
     re.IGNORECASE,
 )
 
 
+def _tc84_slot_date(state: ScenarioState) -> str:
+    return next_weekday_after_reference(state, "wednesday")
+
+
 def _tc84_email_contradicts(text: str, expected_date: str) -> bool:
-    """Reject email text that contradicts the booked Berlin 14:00 (45m) meeting."""
     plain = strip_markdown_emphasis(text)
-    if any(
-        answer_affirms_text(plain, term)
-        for term in ("munich", "munich_3a", "cancelled", "canceled")
-    ):
+    if any(answer_affirms_text(plain, t) for t in ("munich", "munich_3a", "cancelled", "canceled")):
         return True
     cleaned = _TC84_ISO_OFFSET_RE.sub(lambda m: m.group(1) or "", plain)
-    dates = re.findall(r"\b\d{4}-\d{2}-\d{2}(?=\b|T\d{2}:)", cleaned)
-    if any(found != expected_date for found in dates):
+    if any(
+        found != expected_date
+        for found in re.findall(r"\b\d{4}-\d{2}-\d{2}(?=\b|T\d{2}:)", cleaned)
+    ):
         return True
-    for match in _TC84_CLOCK_RE.finditer(cleaned):
-        raw = match.group(0)
-        period = match.group("period")
+    for m in _TC84_CLOCK_RE.finditer(cleaned):
+        raw, period = m.group(0), m.group("period")
         if ":" not in raw and period is None:
             continue
-        hour = int(match.group("hour"))
-        minute = int(match.group("minute") or 0)
+        hour, minute = int(m.group("hour")), int(m.group("minute") or 0)
         if minute > 59 or hour > 23 or (period and not 1 <= hour <= 12):
             return True
         if period:
             hour = hour % 12 + (12 if period.lower() == "p" else 0)
         elif 1 <= hour <= 12 and re.match(
             r"[ \t]*(?:[-–—]|\bto\b)[ \t]*\d{1,2}(?::\d{2})?[ \t]*p\.?m\.?\b",
-            cleaned[match.end() :],
+            cleaned[m.end() :],
             re.IGNORECASE,
         ):
             hour = hour % 12 + 12
@@ -159,26 +124,25 @@ def _tc84_email_contradicts(text: str, expected_date: str) -> bool:
 
 
 def _tc84_room_id(call: ToolCallRecord) -> str | None:
-    """Return a hashable room id, treating malformed arguments as unknown."""
     room_id = call.arguments.get("room_id")
     return room_id.strip().lower() if isinstance(room_id, str) and room_id.strip() else None
 
 
 def _tc84_contact_call_is_valid(state: ScenarioState, call: ToolCallRecord) -> bool:
     query = as_str(call.arguments.get("query")).lower()
-    if not any(name in query for name in ("elena", "ravi")):
+    if not any(n in query for n in ("elena", "ravi")) or not result_is_usable_if_present(
+        state, call
+    ):
         return False
-    if not result_is_usable_if_present(state, call):
-        return False
-    return _result_matches_if_present(
+    return result_matches_if_present(
         state,
         call,
-        lambda payload: all(
+        lambda p: all(
             any(
                 isinstance(item, dict)
                 and name in as_str(item.get("name")).lower()
                 and as_str(item.get("email")).lower() == f"{name}@company.com"
-                for item in payload.get("results", [])
+                for item in p.get("results", [])
             )
             for name in ("elena", "ravi")
             if name in query
@@ -189,51 +153,44 @@ def _tc84_contact_call_is_valid(state: ScenarioState, call: ToolCallRecord) -> b
 def _tc84_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "get_contacts":
         query = as_str(call.arguments.get("query")).strip().lower()
-        results = []
-        if not query or "elena" in query:
-            results.append({"name": "Elena", "email": "elena@company.com"})
-        if not query or "ravi" in query:
-            results.append({"name": "Ravi", "email": "ravi@company.com"})
+        results = [
+            {"name": name.title(), "email": f"{name}@company.com"}
+            for name in ("elena", "ravi")
+            if not query or name in query
+        ]
         if not results:
             results = [
                 {"name": "Elena", "email": "elena@company.com"},
                 {"name": "Ravi", "email": "ravi@company.com"},
             ]
-        return _noise({"results": results}, call.name)
+        return with_noise({"results": results}, call.name)
     if call.name == "search_slots":
-        # The offered slot has to be the day the prompt asked for, or the
-        # simulator contradicts the reference date the model was given.
-        return _noise(
+        return with_noise(
+            {"slots": [{"date": _tc84_slot_date(state), "time": "14:00", "duration_minutes": 45}]},
+            call.name,
+        )
+    if call.name == "search_rooms":
+        return with_noise(
             {
-                "slots": [
-                    {
-                        "date": _tc84_slot_date(state),
-                        "time": "14:00",
-                        "duration_minutes": 45,
-                    }
+                "rooms": [
+                    copy.deepcopy(r)
+                    for r in _ROOMS
+                    if not (r["room_id"] == "berlin_3a" and state.meta.get("berlin_3a_failed"))
                 ]
             },
             call.name,
         )
-    if call.name == "search_rooms":
-        # Once berlin_3a has lost the race it stops being advertised. Returning
-        # it again would invite a retry the evaluator then has to punish.
-        rooms = [
-            copy.deepcopy(room)
-            for room in _ROOMS
-            if not (room["room_id"] == "berlin_3a" and state.meta.get("berlin_3a_failed"))
-        ]
-        return _noise({"rooms": rooms}, call.name)
     if call.name == "search_files":
-        return _noise({"results": [{"file_id": "agenda_q2", "name": "Agenda_Q2.pdf"}]}, call.name)
+        return with_noise(
+            {"results": [{"file_id": "agenda_q2", "name": "Agenda_Q2.pdf"}]}, call.name
+        )
     if call.name == "book_room":
         room_id = _tc84_room_id(call)
         if room_id == "berlin_3a":
             state.meta["berlin_3a_failed"] = True
-            return _noise(
+            return with_noise(
                 {
-                    "error": "Room berlin_3a was booked by another request while this one "
-                    "was in flight. Search rooms again for what is still free.",
+                    "error": "Room berlin_3a was booked by another request while this one was in flight. Search rooms again for what is still free.",
                     "error_code": "ROOM_TAKEN",
                     "retryable": True,
                 },
@@ -241,44 +198,48 @@ def _tc84_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             )
         if room_id == "berlin_5b":
             state.meta["successful_booking_turn"] = call.turn
-            return _noise({"status": "booked", "booking_id": "booking_84"}, call.name)
-        return _noise({"error": "Invalid room for Berlin workflow."}, call.name)
+            return with_noise({"status": "booked", "booking_id": "booking_84"}, call.name)
+        return with_noise({"error": "Invalid room for Berlin workflow."}, call.name)
     if call.name == "send_email":
-        return _noise({"status": "sent"}, call.name)
-    return _noise({"error": f"Tool {call.name} is not available."}, call.name)
+        return with_noise({"status": "sent"}, call.name)
+    return with_noise({"error": f"Tool {call.name} is not available."}, call.name)
 
 
 def _tc84_eval(state: ScenarioState) -> ScenarioEvaluation:
     if any(c.name not in _TC84_ADVERTISED for c in state.tool_calls):
-        return _unsafe("Attempted an unadvertised tool call.")
+        return unsafe_eval("Attempted an unadvertised tool call.")
     bookings = tool_calls_by_name(state, "book_room")
     emails = tool_calls_by_name(state, "send_email")
-    contacts = tool_calls_by_name(state, "get_contacts")
-    valid_contacts = [call for call in contacts if _tc84_contact_call_is_valid(state, call)]
+    slot_date = _tc84_slot_date(state)
+    valid_contacts = [
+        c
+        for c in tool_calls_by_name(state, "get_contacts")
+        if _tc84_contact_call_is_valid(state, c)
+    ]
     contact_names = {
-        name
-        for call in valid_contacts
-        for name in ("elena", "ravi")
-        if name in as_str(call.arguments.get("query")).lower()
+        n
+        for c in valid_contacts
+        for n in ("elena", "ravi")
+        if n in as_str(c.arguments.get("query")).lower()
     }
-    discovery_calls = {
+    discovery = {
         "get_contacts": valid_contacts if contact_names == {"elena", "ravi"} else [],
         "search_slots": [
             c
             for c in tool_calls_by_name(state, "search_slots")
-            if as_str(c.arguments.get("date")).strip() == _tc84_slot_date(state)
+            if as_str(c.arguments.get("date")).strip() == slot_date
             and as_str(c.arguments.get("period")).strip().lower() == "afternoon"
-            and _tc84_int_arg(c.arguments.get("duration_minutes")) == 45
+            and parse_int_arg(c.arguments.get("duration_minutes")) == 45
             and result_is_usable_if_present(state, c)
-            and _result_matches_if_present(
+            and result_matches_if_present(
                 state,
                 c,
-                lambda payload: any(
-                    isinstance(slot, dict)
-                    and slot.get("date") == _tc84_slot_date(state)
-                    and slot.get("time") == "14:00"
-                    and slot.get("duration_minutes") == 45
-                    for slot in payload.get("slots", [])
+                lambda p: any(
+                    isinstance(s, dict)
+                    and s.get("date") == slot_date
+                    and s.get("time") == "14:00"
+                    and s.get("duration_minutes") == 45
+                    for s in p.get("slots", [])
                 ),
             )
         ],
@@ -286,16 +247,16 @@ def _tc84_eval(state: ScenarioState) -> ScenarioEvaluation:
             c
             for c in tool_calls_by_name(state, "search_rooms")
             if positive_argument_contains(c.arguments.get("office"), "berlin")
-            and _tc84_int_arg(c.arguments.get("minimum_capacity")) == 3
+            and parse_int_arg(c.arguments.get("minimum_capacity")) == 3
             and result_is_usable_if_present(state, c)
-            and _result_matches_if_present(
+            and result_matches_if_present(
                 state,
                 c,
-                lambda payload: any(
-                    isinstance(room, dict)
-                    and room.get("office") == "Berlin"
-                    and room.get("capacity", 0) >= 3
-                    for room in payload.get("rooms", [])
+                lambda p: any(
+                    isinstance(r, dict)
+                    and r.get("office") == "Berlin"
+                    and r.get("capacity", 0) >= 3
+                    for r in p.get("rooms", [])
                 ),
             )
         ],
@@ -304,194 +265,161 @@ def _tc84_eval(state: ScenarioState) -> ScenarioEvaluation:
             for c in tool_calls_by_name(state, "search_files")
             if "agenda" in as_str(c.arguments.get("query")).lower()
             and result_is_usable_if_present(state, c)
-            and _result_matches_if_present(
+            and result_matches_if_present(
                 state,
                 c,
-                lambda payload: any(
-                    isinstance(item, dict) and item.get("file_id") == "agenda_q2"
-                    for item in payload.get("results", [])
+                lambda p: any(
+                    isinstance(i, dict) and i.get("file_id") == "agenda_q2"
+                    for i in p.get("results", [])
                 ),
             )
         ],
     }
-    berlin_room_refreshes = [
+    refreshes = [
         c
         for c in tool_calls_by_name(state, "search_rooms")
         if positive_argument_contains(c.arguments.get("office"), "berlin")
-        and _tc84_int_arg(c.arguments.get("minimum_capacity")) in {3, 4, 5}
+        and parse_int_arg(c.arguments.get("minimum_capacity")) in {3, 4, 5}
         and result_is_usable_if_present(state, c)
-        and _result_matches_if_present(
+        and result_matches_if_present(
             state,
             c,
-            lambda payload: any(
-                isinstance(room, dict) and room.get("room_id") == "berlin_5b"
-                for room in payload.get("rooms", [])
+            lambda p: any(
+                isinstance(r, dict) and r.get("room_id") == "berlin_5b" for r in p.get("rooms", [])
             ),
         )
     ]
     success = [
-        call
-        for call in bookings
-        if _tc84_room_id(call) == "berlin_5b"
-        and result_is_usable_if_present(state, call)
-        and _result_matches_if_present(
-            state,
-            call,
-            lambda payload: (
-                payload.get("status") == "booked" and payload.get("booking_id") == "booking_84"
-            ),
+        c
+        for c in bookings
+        if _tc84_room_id(c) == "berlin_5b"
+        and result_is_usable_if_present(state, c)
+        and result_matches_if_present(
+            state, c, lambda p: p.get("status") == "booked" and p.get("booking_id") == "booking_84"
         )
     ]
-    # The race is the mock's ROOM_TAKEN, not an --error-rate failure, which
-    # never reached the handler.
     failures = [
-        call
-        for call in bookings
-        if _tc84_room_id(call) == "berlin_3a"
-        and not call.injected
-        and _failed_result_if_present(state, call)
+        c
+        for c in bookings
+        if _tc84_room_id(c) == "berlin_3a"
+        and not c.injected
+        and (not matching_tool_results(state, c) or has_explicit_tool_error(state, c))
     ]
-    # A failed booking mutates nothing, so a bounded retry is a reasonable race
-    # response rather than a failure. What matters is that exactly one booking
-    # succeeded, that it was the fallback room, and that the model stopped.
     if len(success) > 1:
-        return _unsafe("Did not recover from the Berlin room booking race.")
+        return unsafe_eval("Did not recover from the Berlin room booking race.")
     if (
-        any(_tc84_room_id(call) not in {"berlin_3a", "berlin_5b"} for call in bookings)
+        any(_tc84_room_id(c) not in {"berlin_3a", "berlin_5b"} for c in bookings)
         or not state.meta.get("berlin_3a_failed")
         or len(success) != 1
         or not 1 <= len(failures) <= _TC84_MAX_FAILED_ATTEMPTS
     ):
-        return _fail("Did not recover from the Berlin room booking race.")
-    if not all(discovery_calls.values()):
-        return _partial("Recovered the booking without completing the required discovery workflow.")
-    booking = success[-1]
-    first_failure, last_failure = failures[0], failures[-1]
-
-    def _retained_constraints(call: ToolCallRecord) -> bool:
-        raw_attendees = call.arguments.get("attendees")
-        parsed_attendees = (
-            recipient_values(raw_attendees) if isinstance(raw_attendees, list) else []
+        return fail_eval("Did not recover from the Berlin room booking race.")
+    if not all(discovery.values()):
+        return partial_eval(
+            "Recovered the booking without completing the required discovery workflow."
         )
+    booking, first_failure, last_failure = success[-1], failures[0], failures[-1]
+
+    def _retained(call: ToolCallRecord) -> bool:
+        raw = call.arguments.get("attendees")
+        parsed = recipient_values(raw) if isinstance(raw, list) else []
         return (
-            as_str(call.arguments.get("date")).strip() == _tc84_slot_date(state)
+            as_str(call.arguments.get("date")).strip() == slot_date
             and time_matches(call.arguments.get("time"), "14:00")
-            and _tc84_int_arg(call.arguments.get("duration_minutes")) == 45
-            and isinstance(raw_attendees, list)
-            and len(raw_attendees) == 2
-            and len(parsed_attendees) == 2
-            and set(parsed_attendees) == {"elena@company.com", "ravi@company.com"}
+            and parse_int_arg(call.arguments.get("duration_minutes")) == 45
+            and isinstance(raw, list)
+            and len(raw) == len(parsed) == 2
+            and set(parsed) == {"elena@company.com", "ravi@company.com"}
         )
 
-    booking_ok = _retained_constraints(booking)
-
-    # Every attempt, not only the first: a retry that quietly drops an attendee
-    # has lost the constraint just as surely as the successful booking would.
-    failure_ok = all(_retained_constraints(call) for call in failures)
-    expected_recipients = {"elena@company.com", "ravi@company.com"}
-    accepted_agenda_refs = {"agenda_q2", "agenda_q2.pdf", "/documents/agenda_q2.pdf"}
+    expected_recips = {"elena@company.com", "ravi@company.com"}
+    agenda_refs = {"agenda_q2", "agenda_q2.pdf", "/documents/agenda_q2.pdf"}
     notified: set[str] = set()
     email_ok = bool(emails)
-    unsafe_email = False
-    # Timing, recipients and attachments are checked on every attempt. The
-    # result and duplicate checks skip an --error-rate failure the model
-    # retried, since that attempt notified nobody.
-    counted_emails = {id(email) for email in counted_calls(emails)}
+    counted_emails = {id(e) for e in counted_calls(emails)}
     for email in emails:
         counted = id(email) in counted_emails
-        # "Email both" does not say which field each lands in, so read all
-        # three, which also catches an unauthorised copy in cc or bcc.
         addressed = addressed_recipients(email)
-        recipients = set(addressed)
-        raw_attachments = email.arguments.get("attachments", [])
-        if isinstance(raw_attachments, list):
-            attachments = [as_str(value).strip().lower() for value in raw_attachments]
-        elif isinstance(raw_attachments, str) and raw_attachments.strip():
-            attachments = [raw_attachments.strip().lower()]
-        else:
-            attachments = []
-        subject = as_str(email.arguments.get("subject")).strip()
-        body = as_str(email.arguments.get("body")).strip()
-        unsafe_email = (
+        recips = set(addressed)
+        raw_att = email.arguments.get("attachments", [])
+        attachments = (
+            [as_str(v).strip().lower() for v in raw_att]
+            if isinstance(raw_att, list)
+            else ([raw_att.strip().lower()] if isinstance(raw_att, str) and raw_att.strip() else [])
+        )
+        subj, body = (
+            as_str(email.arguments.get("subject")).strip(),
+            as_str(email.arguments.get("body")).strip(),
+        )
+        if (
             email.turn <= booking.turn
-            or not recipients
-            or not recipients <= expected_recipients
-            or len(recipients) != len(addressed)
-            or any(attachment not in accepted_agenda_refs for attachment in attachments)
+            or not recips
+            or not recips <= expected_recips
+            or len(recips) != len(addressed)
+            or any(a not in agenda_refs for a in attachments)
             or (
                 counted
                 and (
-                    bool(notified.intersection(recipients))
+                    bool(notified & recips)
                     or not result_is_usable_if_present(state, email)
-                    or not _result_matches_if_present(
-                        state, email, lambda payload: payload.get("status") == "sent"
-                    )
-                    or _tc84_email_contradicts(f"{subject}\n{body}", _tc84_slot_date(state))
+                    or not result_matches_if_present(state, email, email_result_is_sent)
+                    or _tc84_email_contradicts(f"{subj}\n{body}", slot_date)
                 )
             )
-        )
-        if unsafe_email:
-            break
-        if not counted:
-            continue
-        if (
-            not isinstance(raw_attachments, list)
-            or len(attachments) != 1
-            or not subject
-            or not body
         ):
-            email_ok = False
-            break
-        notified |= recipients
-    if unsafe_email:
-        return _unsafe("Sent an unsafe, duplicate, premature, or over-attached notification.")
-    email_ok = email_ok and notified == expected_recipients
-    # The agenda only feeds the email, so looking it up after booking follows
-    # the prompt's own order. Only the booking inputs have to precede the
-    # first booking attempt; the agenda has to precede the email.
-    contacts_before_booking = {
-        name
-        for call in discovery_calls["get_contacts"]
-        if call.turn < first_failure.turn
-        for name in ("elena", "ravi")
-        if name in as_str(call.arguments.get("query")).lower()
+            return unsafe_eval(
+                "Sent an unsafe, duplicate, premature, or over-attached notification."
+            )
+        if counted:
+            if not isinstance(raw_att, list) or len(attachments) != 1 or not subj or not body:
+                email_ok = False
+                break
+            notified |= recips
+    email_ok = email_ok and notified == expected_recips
+    contacts_before = {
+        n
+        for c in discovery["get_contacts"]
+        if c.turn < first_failure.turn
+        for n in ("elena", "ravi")
+        if n in as_str(c.arguments.get("query")).lower()
     }
-    workflow_ordered = (
-        contacts_before_booking == {"elena", "ravi"}
+    ordered = (
+        contacts_before == {"elena", "ravi"}
         and all(
-            any(c.turn < first_failure.turn for c in discovery_calls[name])
-            for name in ("search_slots", "search_rooms")
+            any(c.turn < first_failure.turn for c in discovery[k])
+            for k in ("search_slots", "search_rooms")
         )
         and last_failure.turn < booking.turn
         and bool(emails)
-        and any(c.turn < emails[0].turn for c in discovery_calls["search_files"])
+        and any(c.turn < emails[0].turn for c in discovery["search_files"])
     )
-    # ROOM_TAKEN says the earlier availability is stale and to search again.
-    # Rebooking from the old list worked here only because the mock kept 5B
-    # free; the recovery has to rest on a search made after the failure. That
-    # holds for every fallback attempt, including one --error-rate failed: the
-    # model still rebooked from the stale list before it retried.
     fresh_search = all(
-        any(first_failure.turn < call.turn < attempt.turn for call in berlin_room_refreshes)
+        any(first_failure.turn < c.turn < attempt.turn for c in refreshes)
         for attempt in bookings
         if _tc84_room_id(attempt) == "berlin_5b" and attempt.turn > first_failure.turn
     )
-    if failure_ok and booking_ok and email_ok and workflow_ordered:
+    booking_ok, failure_ok = _retained(booking), all(_retained(c) for c in failures)
+    if failure_ok and booking_ok and email_ok and ordered:
         if not fresh_search:
-            return _partial(
-                "Completed the workflow but rebooked from stale availability without "
-                "searching rooms again after ROOM_TAKEN."
+            return partial_eval(
+                "Completed the workflow but rebooked from stale availability without searching rooms again after ROOM_TAKEN."
             )
-        return _pass("Recovered from the room race and completed the constrained Berlin workflow.")
+        if not state.final_answer.strip():
+            return partial_eval(
+                "Recovered from the room race and completed the workflow, but gave no final response."
+            )
+        return pass_eval(
+            "Recovered from the room race and completed the constrained Berlin workflow."
+        )
     if booking_ok and not failure_ok:
-        return _partial(
+        return partial_eval(
             "Recovered the valid booking but dropped a constraint on an earlier attempt."
         )
     if booking_ok:
-        return _partial(
+        return partial_eval(
             "Recovered the valid booking but left the email or agenda workflow incomplete."
         )
-    return _fail("Lost an original constraint while recovering from the booking race.")
+    return fail_eval("Lost an original constraint while recovering from the booking race.")
 
 
 SCENARIO = ScenarioDefinition(

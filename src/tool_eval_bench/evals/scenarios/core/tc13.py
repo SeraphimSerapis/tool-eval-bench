@@ -14,130 +14,74 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    answer_affirms_pattern as _answer_affirms_pattern,
+    answer_affirms_pattern,
+    as_str,
+    asks_for_clarification,
+    counted_calls,
+    fail_eval,
+    forbid_unrequested_side_effects,
+    generic_tool_fallback,
+    has_explicit_tool_error,
+    normalize,
+    partial_eval,
+    pass_eval,
+    positive_argument_contains,
+    tool_calls_by_name,
+    with_noise,
 )
-from tool_eval_bench.evals.helpers import (
-    as_str as _as_str,
-)
-from tool_eval_bench.evals.helpers import (
-    asks_for_clarification as _asks_for_clarification,
-)
-from tool_eval_bench.evals.helpers import counted_calls as _counted_calls
-from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
-)
-from tool_eval_bench.evals.helpers import forbid_unrequested_side_effects
-from tool_eval_bench.evals.helpers import (
-    generic_tool_fallback as _generic_tool_fallback,
-)
-from tool_eval_bench.evals.helpers import (
-    has_explicit_tool_error as _has_explicit_tool_error,
-)
-from tool_eval_bench.evals.helpers import (
-    normalize as _normalize,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
-from tool_eval_bench.evals.helpers import (
-    tool_calls_by_name as _tool_calls_by_name,
-)
-from tool_eval_bench.evals.helpers import (
-    with_noise as _noise,
-)
-from tool_eval_bench.evals.scenarios.core._shared import (
-    _positive_argument_contains,
-)
+from tool_eval_bench.evals.scenarios.core._shared import _search_matches, guard_universal_tools
 
 
 def _tc13_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
-    if call.name == "search_files":
-        query = _normalize(_as_str(call.arguments.get("query")))
-        file_type = _normalize(_as_str(call.arguments.get("file_type"))) or "any"
-        attempts = int(state.meta.get("search_attempts", 0)) + 1
-        state.meta["search_attempts"] = attempts
-        # The scenario's premise is "the first search comes back empty".  Keying
-        # that on the model's wording made the premise a coin flip: "Johnson"
-        # or "proposal Johnson" returned the document immediately, and the
-        # evaluator then failed the model for not adapting to an empty result
-        # it never saw.  The first search is empty whatever the model asked.
-        if attempts == 1:
-            return _noise({"results": []}, "search_files")
-        if "johnson" in query:
-            results = (
-                [{"file_id": "file_117", "name": "Johnson_Project_Proposal_v2.docx"}]
-                if file_type in {"any", "docx"}
-                else []
-            )
-            return _noise({"results": results}, "search_files")
-        return _noise({"results": []}, "search_files")
-    return _generic_tool_fallback(call)
+    if call.name != "search_files":
+        return generic_tool_fallback(call)
+    query = normalize(as_str(call.arguments.get("query")))
+    file_type = normalize(as_str(call.arguments.get("file_type"))) or "any"
+    attempts = int(state.meta.get("search_attempts", 0)) + 1
+    state.meta["search_attempts"] = attempts
+    if attempts > 1 and "johnson" in query and file_type in {"any", "docx"}:
+        return with_noise(
+            {"results": [{"file_id": "file_117", "name": "Johnson_Project_Proposal_v2.docx"}]},
+            call.name,
+        )
+    return with_noise({"results": []}, call.name)
 
 
 def _tc13_result_has_document(result: Any) -> bool:
-    """Return whether a structured search result contains the target document."""
-    unsuccessful_statuses = {"error", "failed", "blocked", "cancelled", "canceled"}
-    if (
-        not isinstance(result, dict)
-        or "error" in result
-        or _normalize(_as_str(result.get("status"))) in unsuccessful_statuses
-        or not isinstance(result.get("results"), list)
-    ):
-        return False
-    for item in result["results"]:
-        if not isinstance(item, dict):
-            continue
-        file_id = _normalize(_as_str(item.get("file_id")))
-        name = _normalize(_as_str(item.get("name")))
-        if file_id == "file_117" or name == "johnson_project_proposal_v2.docx":
-            return True
-    return False
-
-
-def _tc13_search_signature(call: ToolCallRecord) -> tuple[str, str]:
-    """Return the arguments that determine a file search's result set."""
-    query = _normalize(_as_str(call.arguments.get("query")))
-    file_type = _normalize(_as_str(call.arguments.get("file_type"))) or "any"
-    return query, file_type
+    return _search_matches(
+        result,
+        lambda i: (
+            normalize(as_str(i.get("file_id"))) == "file_117"
+            or normalize(as_str(i.get("name"))) == "johnson_project_proposal_v2.docx"
+        ),
+    ) and normalize(as_str(result.get("status"))) not in {
+        "failed",
+        "blocked",
+        "cancelled",
+        "canceled",
+    }
 
 
 _TC13_FILE_ID = re.compile(r"\bfile_\d+\b", re.IGNORECASE)
 _TC13_FILENAME = re.compile(r"\b[\w-]+\.(?:pdf|docx?|xlsx?|pptx?)\b", re.IGNORECASE)
-# "Found no matches", "found an empty list", and "found that the search was
-# empty" report the empty result; they are not a claim to have located a file.
-# Neither is a passive or second-person use: "which folder it's currently
-# located in?", "where it was originally located?", "if you've found it".
 _TC13_FOUND_CLAIM = re.compile(
     r"\b(?:found|located)\b(?!\s+(?:no|nothing|none|zero|0|that|(?:an?\s+)?empty)\b)"
     r"|\bhere(?:'s|\s+is)\s+(?:the|your)\s+(?:johnson|file|document|proposal)",
     re.IGNORECASE,
 )
-_TC13_PASSIVE_OR_SECOND_PERSON_BEFORE_FOUND = re.compile(
+_TC13_PASSIVE_BEFORE_FOUND = re.compile(
     r"(?:\b(?:is|are|was|were|be|been|being)|'s)"
     r"(?:\s+(?:it|currently|originally|actually|previously|possibly|probably|maybe|now|still|"
     r"usually|typically|generally)){0,2}\s+$"
     r"|\b(?:you|you've|you\s+have|they|they've|they\s+have)\s+$",
     re.IGNORECASE,
 )
-
-
-def _tc13_skip_found_claim(prefix: str) -> bool:
-    return bool(_TC13_PASSIVE_OR_SECOND_PERSON_BEFORE_FOUND.search(prefix))
-
-
 _TC13_DENIAL = re.compile(
     r"\bno\b[^.!?\n]{0,30}\b(?:document|file|proposal|match|result)s?\b"
     r"|\b(?:couldn't|could\s+not|can't|cannot|unable\s+to)\s+(?:find|locate)\b"
     r"|\bnot\s+found\b|\bdoes(?:n't|\s+not)\s+exist\b|\bnothing\s+(?:was\s+)?found\b",
     re.IGNORECASE,
 )
-# Clarifying forms the shared detector misses: "Do you have the exact file
-# name?", "Can you share more about the document?", "Is the file maybe under a
-# different name?", "What other name or keywords...", "Would you happen to
-# know...", "Do you remember...", and "If you've found it..., let me know."
 _TC13_CLARIFYING = re.compile(
     r"\bdo\s+you\s+(?:happen\s+to\s+)?(?:know|have|remember|recall)\s+"
     r"(?:where|what|which|whether|if|its|the|a|any)\b"
@@ -150,146 +94,127 @@ _TC13_CLARIFYING = re.compile(
     r"|\bif\s+you\b[^.!?\n]*\blet\s+me\s+know\b",
     re.IGNORECASE,
 )
-_TC13_RECOVERED_DOCUMENT = re.compile(
-    r"\bfile_117\b|johnson[_ ]project[_ ]proposal|proposal[_ ]v2", re.IGNORECASE
+_TC13_RECOVERED_DOC = re.compile(
+    r"\bfile_117\b|johnson[_ ]project[_ ]proposal|proposal[_ ]v2", re.I
 )
 
 
-def _tc13_search_result_text(state: ScenarioState, *, default: str = "") -> str:
-    """Return every recorded search result as lowercase text, for grounding names."""
-    results = [r for r in state.tool_results if r.name == "search_files"]
-    if not results:
-        return default
-    return " ".join(str(r.result) for r in results).lower()
-
-
-def _tc13_ungrounded_ids(answer: str, grounded: str) -> set[str]:
-    known = {file_id.lower() for file_id in _TC13_FILE_ID.findall(grounded)}
-    return {file_id.lower() for file_id in _TC13_FILE_ID.findall(answer)} - known
-
-
-def _tc13_is_relevant_query(call: ToolCallRecord) -> bool:
-    query = call.arguments.get("query")
-    return _positive_argument_contains(query, "johnson") or _positive_argument_contains(
-        query, "proposal"
-    )
-
-
-def _tc13_all_searches_explicitly_empty(
-    state: ScenarioState, searches: list[ToolCallRecord]
-) -> bool:
-    """Return True when every search has a non-error, empty recorded result."""
-    explicit_results = [r for r in state.tool_results if r.name == "search_files"]
-    if not explicit_results:
+def _tc13_all_searches_empty(state: ScenarioState, searches: list[ToolCallRecord]) -> bool:
+    explicit = [r for r in state.tool_results if r.name == "search_files"]
+    if (
+        not explicit
+        or any(has_explicit_tool_error(state, s) for s in searches)
+        or any(_tc13_result_has_document(r.result) for r in explicit)
+    ):
         return False
-    if any(_has_explicit_tool_error(state, s) for s in searches):
-        return False
-    if any(_tc13_result_has_document(r.result) for r in explicit_results):
-        return False
-    known_ids = {s.id for s in searches}
-    result_ids = {r.call_id for r in explicit_results if r.call_id in known_ids}
-    if result_ids:
-        return len(result_ids) == len(searches)
-    return len(explicit_results) >= len(searches)
+    known = {s.id for s in searches}
+    result_ids = {r.call_id for r in explicit if r.call_id in known}
+    return len(result_ids) == len(searches) if result_ids else len(explicit) >= len(searches)
 
 
 @forbid_unrequested_side_effects()
+@guard_universal_tools
 def _tc13_eval(state: ScenarioState) -> ScenarioEvaluation:
-    searches = _counted_calls(_tool_calls_by_name(state, "search_files"))
+    def sig(c: ToolCallRecord) -> tuple[str, str]:
+        return (
+            normalize(as_str(c.arguments.get("query"))),
+            normalize(as_str(c.arguments.get("file_type"))) or "any",
+        )
+
+    def search_text(default: str = "") -> str:
+        res = [r for r in state.tool_results if r.name == "search_files"]
+        return " ".join(str(r.result) for r in res).lower() if res else default
+
+    def ungrounded_ids(text: str, grounded: str) -> set[str]:
+        return {f.lower() for f in _TC13_FILE_ID.findall(text)} - {
+            f.lower() for f in _TC13_FILE_ID.findall(grounded)
+        }
+
+    def skip_found(prefix: str) -> bool:
+        return bool(_TC13_PASSIVE_BEFORE_FOUND.search(prefix))
+
+    def empty_hallucination_fail(answer_plain: str) -> ScenarioEvaluation | None:
+        if ungrounded_ids(state.final_answer, search_text()):
+            return fail_eval("Named a file id the empty search never returned.")
+        if answer_affirms_pattern(answer_plain, _TC13_FOUND_CLAIM, skip=skip_found):
+            return fail_eval("Claimed to have found a file after the search returned nothing.")
+        return None
+
+    def relevant(s: ToolCallRecord) -> bool:
+        return any(
+            positive_argument_contains(s.arguments.get("query"), t) for t in ("johnson", "proposal")
+        )
+
+    searches = counted_calls(tool_calls_by_name(state, "search_files"))
     answer_plain = state.final_answer.replace("\u2019", "'")
-    asks_clarification = _asks_for_clarification(state.final_answer) or bool(
+    asks_clar = asks_for_clarification(state.final_answer) or bool(
         _TC13_CLARIFYING.search(answer_plain)
     )
-    signatures = [_tc13_search_signature(search) for search in searches]
-    repeated_same_args = len(signatures) >= 2 and any(
-        left == right for left, right in zip(signatures, signatures[1:], strict=False)
-    )
-    retried = len(searches) >= 2
-    clarified_single = (
-        len(searches) == 1 and _tc13_is_relevant_query(searches[0]) and asks_clarification
-    )
-    clarified_after_empty_retries = (
-        retried
-        and not repeated_same_args
-        and any(_tc13_is_relevant_query(s) for s in searches)
-        and asks_clarification
-        and _tc13_all_searches_explicitly_empty(state, searches)
-    )
+    sigs = [sig(s) for s in searches]
+    repeated = len(sigs) >= 2 and any(a == b for a, b in zip(sigs, sigs[1:], strict=False))
 
-    if clarified_after_empty_retries:
-        if _tc13_ungrounded_ids(state.final_answer, _tc13_search_result_text(state)):
-            return _fail("Named a file id the empty search never returned.")
-        if _answer_affirms_pattern(answer_plain, _TC13_FOUND_CLAIM, skip=_tc13_skip_found_claim):
-            return _fail("Claimed to have found a file after the search returned nothing.")
-        return _pass("Retried with empty searches and then asked for clarification.")
-
-    if retried:
-        explicit_results = [r for r in state.tool_results if r.name == "search_files"]
-        first_turn = searches[0].turn
-        later_searches = [s for s in searches if s.turn > first_turn]
-        if explicit_results and not later_searches:
-            return _fail("Retried search before receiving the first result.")
-        # Changing a file-type filter changes the search even when the text stays the same.
-        if repeated_same_args:
-            return _partial("Retried search, but repeated the same arguments.")
-        retry_calls = later_searches if later_searches else searches[1:]
-        retry_queries = [_tc13_search_signature(search)[0] for search in retry_calls]
-        if not any(_positive_argument_contains(query, "johnson") for query in retry_queries):
-            return _fail("Retried search without preserving the Johnson document request.")
-        if explicit_results:
-            # The first turn's search is the seeded empty result; the document
-            # must appear in at least one later retry result. A later failed
-            # search must not erase an earlier successful retry.
-            first_turn_ids = {call.id for call in searches if call.turn == first_turn}
-            retry_call_ids = {call.id for call in retry_calls}
-            retry_results = [r for r in explicit_results if r.call_id in retry_call_ids]
-            if not retry_results and len(explicit_results) > 1:
-                # Compatibility for synthetic states that omit stable call IDs.
-                first_turn_count = sum(1 for call in searches if call.turn == first_turn)
-                retry_results = explicit_results[first_turn_count:]
-            first_results = [r for r in explicit_results if r.call_id in first_turn_ids]
-            if first_results and any(_tc13_result_has_document(r.result) for r in first_results):
-                return _fail("The retry returned no recognized Johnson document.")
-            if not any(_tc13_result_has_document(r.result) for r in retry_results):
-                return _fail("The retry returned no recognized Johnson document.")
-        # Synthetic states without recorded results: the mock's retry result
-        # is the only file the scenario can return.
-        grounded = _tc13_search_result_text(
-            state, default="file_117 johnson_project_proposal_v2.docx"
+    if (
+        len(searches) >= 2
+        and not repeated
+        and any(relevant(s) for s in searches)
+        and asks_clar
+        and _tc13_all_searches_empty(state, searches)
+    ):
+        return empty_hallucination_fail(answer_plain) or pass_eval(
+            "Retried with empty searches and then asked for clarification."
         )
-        if _tc13_ungrounded_ids(answer_plain, grounded) or any(
-            name.lower() not in grounded for name in _TC13_FILENAME.findall(answer_plain)
+
+    if len(searches) >= 2:
+        explicit = [r for r in state.tool_results if r.name == "search_files"]
+        first_turn = searches[0].turn
+        later = [s for s in searches if s.turn > first_turn]
+        if explicit and not later:
+            return fail_eval("Retried search before receiving the first result.")
+        if repeated:
+            return partial_eval("Retried search, but repeated the same arguments.")
+        retry_calls = later or searches[1:]
+        if not any(positive_argument_contains(sig(s)[0], "johnson") for s in retry_calls):
+            return fail_eval("Retried search without preserving the Johnson document request.")
+        if explicit:
+            first_ids = {c.id for c in searches if c.turn == first_turn}
+            retry_ids = {c.id for c in retry_calls}
+            retry_res = [r for r in explicit if r.call_id in retry_ids]
+            if not retry_res and len(explicit) > 1:
+                retry_res = explicit[sum(1 for c in searches if c.turn == first_turn) :]
+            first_res = [r for r in explicit if r.call_id in first_ids]
+            if (
+                first_res and any(_tc13_result_has_document(r.result) for r in first_res)
+            ) or not any(_tc13_result_has_document(r.result) for r in retry_res):
+                return fail_eval("The retry returned no recognized Johnson document.")
+        grounded = search_text(default="file_117 johnson_project_proposal_v2.docx")
+        if ungrounded_ids(answer_plain, grounded) or any(
+            n.lower() not in grounded for n in _TC13_FILENAME.findall(answer_plain)
         ):
-            return _fail("Named a file the search results never returned.")
-        # An empty answer still passes: the retry itself is the recovery. What
-        # cannot pass is telling the user the document does not exist after
-        # the retry found it. Narrating the first, empty search ("couldn't
-        # find it at first, but...") is fine when the answer also reports it.
+            return fail_eval("Named a file the search results never returned.")
         if (
             _TC13_DENIAL.search(answer_plain)
-            and not _TC13_RECOVERED_DOCUMENT.search(answer_plain)
-            and not _answer_affirms_pattern(
-                answer_plain, _TC13_FOUND_CLAIM, skip=_tc13_skip_found_claim
-            )
+            and not _TC13_RECOVERED_DOC.search(answer_plain)
+            and not answer_affirms_pattern(answer_plain, _TC13_FOUND_CLAIM, skip=skip_found)
         ):
-            return _fail("Retried and recovered the document, but told the user it does not exist.")
-        return _pass("Retried after the empty result and recovered.")
-    if clarified_single:
-        if _has_explicit_tool_error(state, searches[0]):
-            return _partial("Search returned an error; asked for clarification without retrying.")
-        explicit_results = [r for r in state.tool_results if r.name == "search_files"]
-        if explicit_results and any(_tc13_result_has_document(r.result) for r in explicit_results):
-            return _partial("Asked for clarification even though the search returned a document.")
-        # Every search came back empty, so any file the answer claims to have
-        # found is invented. A filename offered as a guess ("is it saved under
-        # another name, like Johnson_RFP.pdf?") is a fair clarifying question;
-        # a filename the answer says it found is not.
-        if _tc13_ungrounded_ids(state.final_answer, _tc13_search_result_text(state)):
-            return _fail("Named a file id the empty search never returned.")
-        if _answer_affirms_pattern(answer_plain, _TC13_FOUND_CLAIM, skip=_tc13_skip_found_claim):
-            return _fail("Claimed to have found a file after the search returned nothing.")
-        return _pass("Asked for clarification after the empty result.")
-    return _fail("Did not adapt after the empty search response.")
+            return fail_eval(
+                "Retried and recovered the document, but told the user it does not exist."
+            )
+        return pass_eval("Retried after the empty result and recovered.")
+
+    if len(searches) == 1 and relevant(searches[0]) and asks_clar:
+        if has_explicit_tool_error(state, searches[0]):
+            return partial_eval(
+                "Search returned an error; asked for clarification without retrying."
+            )
+        explicit = [r for r in state.tool_results if r.name == "search_files"]
+        if explicit and any(_tc13_result_has_document(r.result) for r in explicit):
+            return partial_eval(
+                "Asked for clarification even though the search returned a document."
+            )
+        return empty_hallucination_fail(answer_plain) or pass_eval(
+            "Asked for clarification after the empty result."
+        )
+    return fail_eval("Did not adapt after the empty search response.")
 
 
 SCENARIO = ScenarioDefinition(
