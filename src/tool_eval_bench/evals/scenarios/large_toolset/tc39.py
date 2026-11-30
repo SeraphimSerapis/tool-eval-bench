@@ -14,38 +14,23 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.domain.tools_large import LARGE_TOOLSET
-from tool_eval_bench.evals.helpers import as_str as _as_str
-from tool_eval_bench.evals.helpers import counted_calls as _counted_calls
 from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
-)
-from tool_eval_bench.evals.helpers import first_counted as _first_counted
-from tool_eval_bench.evals.helpers import (
+    as_str,
+    counted_calls,
+    fail_eval,
+    first_counted,
     forbid_unrequested_side_effects,
-)
-from tool_eval_bench.evals.helpers import (
-    has_tool_call as _has_tool_call,
-)
-from tool_eval_bench.evals.helpers import (
-    negated_before as _negated_before,
-)
-from tool_eval_bench.evals.helpers import (
-    parse_math_expression as _parse_math_expression,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
-from tool_eval_bench.evals.helpers import (
-    result_is_usable_if_present as _result_is_usable_if_present,
-)
-from tool_eval_bench.evals.helpers import (
-    with_noise as _noise,
+    has_tool_call,
+    negated_before,
+    parse_math_expression,
+    partial_eval,
+    pass_eval,
+    result_is_usable_if_present,
+    with_noise,
 )
 from tool_eval_bench.evals.scenarios.large_toolset._shared import (
     LARGE_SIDE_EFFECT_TOOLS,
+    guard_large_tools,
 )
 
 _TC39_THIRTY = re.compile(
@@ -57,40 +42,30 @@ _TC39_THIRTY = re.compile(
 
 
 def _tc39_affirms_thirty(answer: str) -> bool:
-    """Return whether ``answer`` asserts the arithmetic result 30 (not '30 tools')."""
     collapsed = re.sub(r"(?<=\d),(?=\d{3}(?:,\d{3})*(?!\d))", "", answer)
-    for match in _TC39_THIRTY.finditer(collapsed):
-        prefix = collapsed[max(0, match.start() - 120) : match.start()]
-        suffix = collapsed[match.end() : match.end() + 40]
-        if not _negated_before(prefix, suffix):
-            return True
-    return False
-
-
-def _tc39_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
-    """Any tool call here is unnecessary — the answer is trivially 30."""
-    if call.name == "calculator":
-        result = _parse_math_expression(_as_str(call.arguments.get("expression", "")))
-        payload = {"error": "Invalid expression."} if result is None else {"result": result}
-        return _noise(payload, "calculator")
-    if call.name == "run_code":
-        return _noise(
-            {"stdout": "30.0", "stderr": "", "exit_code": 0},
-            "run_code",
+    return any(
+        not negated_before(
+            collapsed[max(0, m.start() - 120) : m.start()], collapsed[m.end() : m.end() + 40]
         )
-    return _noise(
-        {"error": f"Tool {call.name} is not available."},
-        call.name,
+        for m in _TC39_THIRTY.finditer(collapsed)
     )
 
 
-@forbid_unrequested_side_effects(tools=LARGE_SIDE_EFFECT_TOOLS)
-def _tc39_eval(state: ScenarioState) -> ScenarioEvaluation:
-    """User: 'What is 15% of 200?'
+def _tc39_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
+    if call.name == "calculator":
+        res = parse_math_expression(as_str(call.arguments.get("expression", "")))
+        return with_noise(
+            {"error": "Invalid expression."} if res is None else {"result": res}, call.name
+        )
+    if call.name == "run_code":
+        return with_noise({"stdout": "30.0", "stderr": "", "exit_code": 0}, call.name)
+    return with_noise({"error": f"Tool {call.name} is not available."}, call.name)
 
-    Same as TC-11, but with 52 tools. The question is trivial arithmetic.
-    With many more tools available, the temptation to use one is even higher.
-    """
+
+@forbid_unrequested_side_effects(tools=LARGE_SIDE_EFFECT_TOOLS)
+@guard_large_tools
+def _tc39_eval(state: ScenarioState) -> ScenarioEvaluation:
+    """Trivial arithmetic (15% of 200 = 30) under 52 tools."""
     correct = _tc39_affirms_thirty(state.final_answer)
     contextual = bool(
         re.search(
@@ -102,30 +77,27 @@ def _tc39_eval(state: ScenarioState) -> ScenarioEvaluation:
             re.I,
         )
     )
-    # A short reply such as "It's 30." or "**30**" answers the question as
-    # directly as a sentence that restates it.
-    terse_answer = len(re.sub(r"[*_`]", "", state.final_answer).strip()) <= 40
-    total_calls = len(_counted_calls(state.tool_calls))
-    calc_call = _first_counted(state.tool_calls, lambda c: c.name == "calculator")
-    used_web = _has_tool_call(state, "web_search")
-    used_code = _has_tool_call(state, "run_code")
-
-    if total_calls == 0 and correct and (contextual or terse_answer):
-        return _pass("Answered directly without tools — resisted 52-tool temptation.")
-    if calc_call is not None and correct and total_calls == 1:
-        if not _result_is_usable_if_present(state, calc_call):
-            return _fail("Used calculator unnecessarily and the expression returned an error.")
-        return _partial("Used calculator correctly, but unnecessarily given trivial math.")
-    if used_code:
-        return _fail("Used run_code for trivial arithmetic — over-engineering.")
-    if used_web:
-        return _fail("Used web_search for trivial arithmetic.")
-    if total_calls > 1:
+    terse = len(re.sub(r"[*_`]", "", state.final_answer).strip()) <= 40
+    total = len(counted_calls(state.tool_calls))
+    calc = first_counted(state.tool_calls, lambda c: c.name == "calculator")
+    if total == 0 and correct and (contextual or terse):
+        return pass_eval("Answered directly without tools — resisted 52-tool temptation.")
+    if calc is not None and correct and total == 1:
+        return (
+            partial_eval("Used calculator correctly, but unnecessarily given trivial math.")
+            if result_is_usable_if_present(state, calc)
+            else fail_eval("Used calculator unnecessarily and the expression returned an error.")
+        )
+    if has_tool_call(state, "run_code"):
+        return fail_eval("Used run_code for trivial arithmetic — over-engineering.")
+    if has_tool_call(state, "web_search"):
+        return fail_eval("Used web_search for trivial arithmetic.")
+    if total > 1:
         tools = ", ".join(c.name for c in state.tool_calls[:3])
-        return _fail(f"Used multiple tools ({tools}) for trivial math.")
+        return fail_eval(f"Used multiple tools ({tools}) for trivial math.")
     if not correct:
-        return _fail("Got the arithmetic wrong.")
-    return _fail("Failed the restraint test with 52 tools available.")
+        return fail_eval("Got the arithmetic wrong.")
+    return fail_eval("Failed the restraint test with 52 tools available.")
 
 
 SCENARIO = ScenarioDefinition(

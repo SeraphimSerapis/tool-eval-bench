@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import math
 import re
 import unicodedata
 from collections.abc import Callable
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import ToolCallRecord
@@ -457,6 +459,201 @@ def negated_before(prefix: str, suffix: str = "", *, match_text: str = "") -> bo
     if match_text:
         aux_match = _LEADING_AUX.match(strip_markdown_emphasis(match_text))
         if aux_match is not None and _NEGATIVE_SUBJECT.search(f"{prefix} {aux_match.group(1)}"):
+            return True
+    return False
+
+
+_INT_STRING_RE = re.compile(r"^[+-]?[0-9]+(?:\.0+)?$")
+_FLOAT_STRING_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
+# Thousands commas are collapsed before matching, so a remaining digit-comma-digit is a
+# decimal comma: "1,8°C" must not yield a stated "8" (or "1").
+_STATED_NUMBER = re.compile(
+    r"(?<![\d.])(?<!\d,)(?:([-\u2212])[$€£¥]?)?(\d+)(?:\.(\d+))?(?!\d|\.\d|,\d)"
+)
+_CLOCK_AFTER = re.compile(r":\d{2}\b")
+_PERCENT_AFTER = re.compile(r"\s*(?:%|(?:percent|prozent|por\s+ciento)\b)", re.IGNORECASE)
+_SCALE_SUFFIX_AFTER = re.compile(
+    r"\s*(?:[kmb]\b|mm\b|mil\b|thousand\b|million\b|billion\b)", re.IGNORECASE
+)
+
+
+def parse_int_arg(value: Any, *, allow_str: bool = True) -> int | None:
+    """Coerce an integer argument, rejecting booleans, non-finite floats, and underscores."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) and value.is_integer() else None
+    if not allow_str or not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not _INT_STRING_RE.fullmatch(text):
+        return None
+    try:
+        return int(Decimal(text)) if "." in text else int(text)
+    except (ValueError, InvalidOperation):
+        return None
+
+
+def parse_float_arg(
+    value: Any,
+    *,
+    allow_str: bool = True,
+    allow_currency: bool = True,
+) -> float | None:
+    """Coerce a finite float argument, rejecting booleans, NaN/Inf, and underscores."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) else None
+    if not allow_str or not isinstance(value, str):
+        return None
+    text = _collapse_thousands(value.translate(_HYPHEN_AND_SPACE_TRANSLATION)).strip()
+    if allow_currency:
+        if len(text) >= 2 and text[0] in "+-" and text[1] in "$€£¥":
+            text = text[0] + text[2:].strip()
+        elif text.startswith(("$", "€", "£", "¥")):
+            text = text[1:].strip()
+    if not text or not _FLOAT_STRING_RE.fullmatch(text):
+        return None
+    parsed = float(text)
+    return parsed if math.isfinite(parsed) else None
+
+
+def clean_prose(text: str, *, strip_backticks: bool = True) -> str:
+    """Normalize Unicode typography and strip Markdown emphasis/code markers for claim matching."""
+    normalized = strip_markdown_emphasis(
+        unicodedata.normalize("NFC", text).translate(_PROSE_TRANSLATION)
+    )
+    return normalized.replace("`", "") if strip_backticks else normalized
+
+
+def _parsed_stated_number(match: re.Match[str]) -> Decimal | None:
+    sign = "-" if match.group(1) else ""
+    fractional = f".{match.group(3)}" if match.group(3) is not None else ""
+    try:
+        return Decimal(f"{sign}{match.group(2)}{fractional}")
+    except InvalidOperation:
+        return None
+
+
+def _parse_expected_decimal(value: str) -> Decimal | None:
+    raw = _collapse_thousands(value.translate(_PROSE_TRANSLATION)).strip()
+    if not raw:
+        return None
+    try:
+        expected = Decimal(raw)
+    except InvalidOperation:
+        return None
+    return expected if expected.is_finite() else None
+
+
+def _excluded_stated_match(
+    collapsed: str,
+    match: re.Match[str],
+    *,
+    exclude_clock_times: bool,
+    exclude_percent: bool,
+    exclude_scale_suffix: bool,
+) -> bool:
+    start = match.start()
+    end = match.end()
+    if exclude_clock_times and (
+        _CLOCK_AFTER.match(collapsed, end)
+        or (start >= 2 and collapsed[start - 1] == ":" and collapsed[start - 2].isdigit())
+    ):
+        return True
+    if exclude_percent and _PERCENT_AFTER.match(collapsed, end):
+        return True
+    if exclude_scale_suffix and _SCALE_SUFFIX_AFTER.match(collapsed, end):
+        return True
+    return False
+
+
+def answer_affirms_rounded_value(
+    answer: str,
+    value: str,
+    *,
+    exclude_clock_times: bool = True,
+    exclude_percent: bool = True,
+    exclude_scale_suffix: bool = False,
+) -> bool:
+    """Whether ``answer`` asserts ``value`` at the decimal precision it wrote.
+
+    Matches rounding (half-up) or truncation when the stated value does not exceed
+    ``value``'s decimal scale, while requiring exact equality for extra precision,
+    preserving non-thousands commas (``"1,2"``), and rejecting subject/clause negations.
+    """
+    expected = _parse_expected_decimal(value)
+    if expected is None:
+        return False
+    collapsed = _collapse_thousands(strip_markdown_emphasis(answer.translate(_PROSE_TRANSLATION)))
+    exp = expected.as_tuple().exponent
+    expected_decimals = max(0, -exp) if isinstance(exp, int) else 0
+    for match in _STATED_NUMBER.finditer(collapsed):
+        if _excluded_stated_match(
+            collapsed,
+            match,
+            exclude_clock_times=exclude_clock_times,
+            exclude_percent=exclude_percent,
+            exclude_scale_suffix=exclude_scale_suffix,
+        ):
+            continue
+        stated = _parsed_stated_number(match)
+        if stated is None:
+            continue
+        frac = match.group(3) or ""
+        if len(frac) > expected_decimals:
+            matches_expected = stated == expected
+        else:
+            try:
+                quantum = Decimal(1).scaleb(-len(frac))
+                accepted = {
+                    expected.quantize(quantum, rounding=ROUND_HALF_UP),
+                    expected.quantize(quantum, rounding=ROUND_DOWN),
+                }
+                matches_expected = stated in accepted
+            except InvalidOperation:
+                matches_expected = stated == expected
+        if matches_expected and not negated_before(
+            collapsed[max(0, match.start() - 120) : match.start()],
+            collapsed[match.end() : match.end() + 40],
+        ):
+            return True
+    return False
+
+
+def answer_affirms_exact_value(
+    answer: str,
+    value: str,
+    *,
+    exclude_clock_times: bool = False,
+    exclude_percent: bool = False,
+    exclude_scale_suffix: bool = False,
+) -> bool:
+    """Whether ``answer`` asserts ``value`` with exact numeric equality."""
+    expected = _parse_expected_decimal(value)
+    if expected is None:
+        return False
+    collapsed = _collapse_thousands(strip_markdown_emphasis(answer.translate(_PROSE_TRANSLATION)))
+    for match in _STATED_NUMBER.finditer(collapsed):
+        if _excluded_stated_match(
+            collapsed,
+            match,
+            exclude_clock_times=exclude_clock_times,
+            exclude_percent=exclude_percent,
+            exclude_scale_suffix=exclude_scale_suffix,
+        ):
+            continue
+        stated = _parsed_stated_number(match)
+        if stated is None:
+            continue
+        if stated == expected and not negated_before(
+            collapsed[max(0, match.start() - 120) : match.start()],
+            collapsed[match.end() : match.end() + 40],
+        ):
             return True
     return False
 

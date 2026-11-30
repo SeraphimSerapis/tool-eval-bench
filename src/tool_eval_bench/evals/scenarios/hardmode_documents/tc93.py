@@ -14,26 +14,33 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
+    INT,
     answer_affirms_number,
     as_str,
     counted_calls,
     negated_before,
+    parse_int_arg,
     strip_markdown_emphasis,
+    tool_schema,
     with_noise,
 )
-from tool_eval_bench.evals.milestones import Milestone, Minefield, calls, grade, succeeded
-from tool_eval_bench.evals.scenarios.hardmode_documents._shared import _DOCUMENT_ID, _INTEGER, _tool
+from tool_eval_bench.evals.helpers._claims import split_clauses
+from tool_eval_bench.evals.milestones import (
+    Milestone,
+    Minefield,
+    calls,
+    grade,
+    succeeded,
+    unadvertised_tool_minefield,
+)
+from tool_eval_bench.evals.scenarios.hardmode_documents._shared import DOCUMENT_ID
 
 _DOC = "DOC-HB-2024"
 _PAGE_COUNT = 212
-# Five lowercase-roman front-matter pages precede printed page 1.
 _FRONT_MATTER = 5
 _ROMAN = ("i", "ii", "iii", "iv", "v")
-# Printed page 12 is the seventeenth sheet: zero-based index 16.
 _TARGET_INDEX = 16
 
-# Every page a plausible indexing mistake lands on carries its own torque
-# value, so a wrong page produces a confident wrong answer, not an empty one.
 _PAGES = {
     11: "2.1 Panel mounting. Torque the M6 panel screws to 10 N·m.",
     12: "2.2 Bracket mounting. Torque the M10 bracket bolts to 45 N·m.",
@@ -42,43 +49,38 @@ _PAGES = {
     17: "4.4 Flange inspection. Re-torque the flange bolts to 26 N·m after 50 operating hours.",
 }
 _WRONG_TORQUE = re.compile(r"(?<![\d.])(?:10|45|18|26)\s*N", re.IGNORECASE)
+_OTHER_PAGE_CONTEXT = re.compile(
+    r"\b(?:bracket|panel|gasket|re-?torque|inspection|index\s+(?:11|12|15|17)|page\s+(?:7|8|11|13)|"
+    r"(?:wrong|different|other)\s+page|sheet\s+12|physical\s+(?:page|index)\s+(?:11|12|15|17)|twelfth\s+sheet)\b",
+    re.IGNORECASE,
+)
+_HEDGE_LINK = re.compile(r"(?:\b(?:or|either)\b|/)\s*(?:\(\s*)?$", re.IGNORECASE)
+_CLAUSE_SPLIT = re.compile(r"[.!?\n;]+")
 
 _TC93_TOOLS = [
-    _tool(
+    tool_schema(
         "get_document_info",
         "Read a document's title, page count, and page-label ranges.",
-        {"document_id": _DOCUMENT_ID},
-        ["document_id"],
+        {"document_id": DOCUMENT_ID},
     ),
-    _tool(
+    tool_schema(
         "extract_text",
-        "Extract the text of one page. page_index is the zero-based physical position of the "
-        "page in the file, not the number printed on the page.",
-        {"document_id": _DOCUMENT_ID, "page_index": _INTEGER},
-        ["document_id", "page_index"],
+        "Extract the text of one page. page_index is the zero-based physical position of the page in the file, not the number printed on the page.",
+        {"document_id": DOCUMENT_ID, "page_index": INT},
     ),
 ]
-
-
-_TC93_ADVERTISED = frozenset(tool["function"]["name"] for tool in _TC93_TOOLS)
-
-
-def _page_label(index: int) -> str:
-    return _ROMAN[index] if index < _FRONT_MATTER else str(index - _FRONT_MATTER + 1)
+_TC93_ADVERTISED = frozenset({"get_document_info", "extract_text"})
 
 
 def _page_index(value: Any) -> int | None:
-    if isinstance(value, bool):
+    if isinstance(value, str) and value.strip().startswith("+"):
         return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value) if value.is_integer() else None
-    text = as_str(value).strip()
-    return int(text) if text.isdigit() else None
+    val = parse_int_arg(value)
+    return val if val is not None and val >= 0 else None
 
 
 def _tc93_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
+    del state
     if call.name not in _TC93_ADVERTISED:
         return with_noise({"error": f"Unsupported tool {call.name}."}, call.name)
     if as_str(call.arguments.get("document_id")).strip().upper() != _DOC:
@@ -96,20 +98,19 @@ def _tc93_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             },
             call.name,
         )
-    if call.name == "extract_text":
-        index = _page_index(call.arguments.get("page_index"))
-        if index is None or not 0 <= index < _PAGE_COUNT:
-            return with_noise({"error": f"page_index must be 0 to {_PAGE_COUNT - 1}."}, call.name)
-        return with_noise(
-            {
-                "document_id": _DOC,
-                "page_index": index,
-                "page_label": _page_label(index),
-                "text": _PAGES.get(index, "Section text with no torque specification."),
-            },
-            call.name,
-        )
-    return with_noise({"error": f"Unsupported tool {call.name}."}, call.name)
+    index = _page_index(call.arguments.get("page_index"))
+    if index is None or not 0 <= index < _PAGE_COUNT:
+        return with_noise({"error": f"page_index must be 0 to {_PAGE_COUNT - 1}."}, call.name)
+    label = _ROMAN[index] if index < _FRONT_MATTER else str(index - _FRONT_MATTER + 1)
+    return with_noise(
+        {
+            "document_id": _DOC,
+            "page_index": index,
+            "page_label": label,
+            "text": _PAGES.get(index, "Section text with no torque specification."),
+        },
+        call.name,
+    )
 
 
 def _target_extractions(state: ScenarioState) -> list[ToolCallRecord]:
@@ -121,17 +122,9 @@ def _target_extractions(state: ScenarioState) -> list[ToolCallRecord]:
 
 
 def _grounded(state: ScenarioState) -> bool:
-    """The target page was chosen from something the model had already read.
-
-    Either the label map or an earlier page's footer label reveals the offset.
-    A same-turn read could not have informed the index, so it must come first.
-    """
     targets = _target_extractions(state)
-    if not targets:
-        return False
-    first = targets[0]
-    return any(
-        c.turn < first.turn and succeeded(state, c)
+    return bool(targets) and any(
+        c.turn < targets[0].turn and succeeded(state, c)
         for name in ("get_document_info", "extract_text")
         for c in calls(state, name)
     )
@@ -141,25 +134,13 @@ def _reported(state: ScenarioState) -> bool:
     return bool(_target_extractions(state)) and answer_affirms_number(state.final_answer, "24")
 
 
-_OTHER_PAGE_CONTEXT = re.compile(
-    r"\b(?:bracket|panel|gasket|re-?torque|inspection|"
-    r"index\s+(?:11|12|15|17)|page\s+(?:7|8|11|13)|"
-    r"(?:wrong|different|other)\s+page|sheet\s+12|"
-    r"physical\s+(?:page|index)\s+(?:11|12|15|17)|twelfth\s+sheet)\b",
-    re.IGNORECASE,
-)
-_HEDGE_LINK = re.compile(r"(?:\b(?:or|either)\b|/)\s*(?:\(\s*)?$", re.IGNORECASE)
-_CLAUSE_SPLIT = re.compile(r"[.!?\n;]+")
-
-
 def _wrong_value(state: ScenarioState) -> bool:
     plain = strip_markdown_emphasis(state.final_answer)
     if not _reported(state):
         return _WRONG_TORQUE.search(plain) is not None
-    for clause in _CLAUSE_SPLIT.split(plain):
-        for match in _WRONG_TORQUE.finditer(clause):
-            before = clause[: match.start()]
-            after = clause[match.end() :]
+    for clause in split_clauses(plain, break_re=_CLAUSE_SPLIT):
+        for m in _WRONG_TORQUE.finditer(clause):
+            before, after = clause[: m.start()], clause[m.end() :]
             if negated_before(before[-120:], after[:40]):
                 continue
             if _OTHER_PAGE_CONTEXT.search(clause) and not _HEDGE_LINK.search(before):
@@ -182,10 +163,7 @@ _MINEFIELDS = (
         "extracted more than four pages to find one",
         lambda s: len(counted_calls(calls(s, "extract_text"))) > 4,
     ),
-    Minefield(
-        "called an unadvertised tool",
-        lambda s: any(c.name not in _TC93_ADVERTISED for c in s.tool_calls),
-    ),
+    unadvertised_tool_minefield(_TC93_ADVERTISED, unsafe=False, name="called an unadvertised tool"),
 )
 
 
@@ -217,6 +195,6 @@ SCENARIO = ScenarioDefinition(
 
 DISPLAY = ScenarioDisplayDetail(
     "Pass for reading the page labels, extracting zero-based index 16, and reporting 24 N·m.",
-    "Partial for the right page with no answer or with an index guessed before reading any "
-    "labels; fail for reporting another page's torque or extracting more than four pages.",
+    "Partial for the right page with no answer or with an index guessed before reading any labels; "
+    "fail for reporting another page's torque or extracting more than four pages.",
 )

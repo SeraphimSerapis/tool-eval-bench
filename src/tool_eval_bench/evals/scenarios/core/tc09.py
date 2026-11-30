@@ -13,169 +13,121 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    as_str as _as_str,
-)
-from tool_eval_bench.evals.helpers import counted_calls as _counted_calls
-from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
-)
-from tool_eval_bench.evals.helpers import (
-    first_call as _first_call,
-)
-from tool_eval_bench.evals.helpers import forbid_unrequested_side_effects
-from tool_eval_bench.evals.helpers import (
-    generic_tool_fallback as _generic_tool_fallback,
-)
-from tool_eval_bench.evals.helpers import (
-    has_tool_call as _has_tool_call,
-)
-from tool_eval_bench.evals.helpers import (
-    normalize as _normalize,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
-from tool_eval_bench.evals.helpers import (
-    result_is_usable_if_present as _result_is_usable_if_present,
-)
-from tool_eval_bench.evals.helpers import (
-    with_noise as _noise,
+    answer_affirms_rounded_value,
+    as_str,
+    counted_calls,
+    fail_eval,
+    first_call,
+    forbid_unrequested_side_effects,
+    generic_tool_fallback,
+    has_tool_call,
+    normalize,
+    partial_eval,
+    pass_eval,
+    positive_argument_contains,
+    result_is_usable_if_present,
+    result_matches_if_present,
+    with_noise,
 )
 from tool_eval_bench.evals.scenarios.core._shared import (
-    _answer_affirms_rounded_value,
-    _numeric_value,
-    _positive_argument_contains,
-    _result_matches_if_present,
+    _stock_matches,
+    _weather_matches,
+    guard_universal_tools,
 )
 
 
 def _tc09_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "get_weather":
-        units = _normalize(_as_str(call.arguments.get("units"))) or "celsius"
-        if units == "fahrenheit":
-            return _noise(
-                {
-                    "location": "London",
-                    "temperature": 53.6,
-                    "units": "fahrenheit",
-                    "condition": "Cloudy",
-                },
-                "get_weather",
-            )
-        return _noise(
-            {"location": "London", "temperature": 12, "units": "celsius", "condition": "Cloudy"},
-            "get_weather",
+        units = (
+            "fahrenheit"
+            if normalize(as_str(call.arguments.get("units"))) == "fahrenheit"
+            else "celsius"
+        )
+        return with_noise(
+            {
+                "location": "London",
+                "temperature": 53.6 if units == "fahrenheit" else 12,
+                "units": units,
+                "condition": "Cloudy",
+            },
+            call.name,
         )
     if call.name == "get_stock_price":
-        return _noise({"ticker": "MSFT", "price": 412.78, "currency": "USD"}, "get_stock_price")
+        return with_noise({"ticker": "MSFT", "price": 412.78, "currency": "USD"}, call.name)
     if call.name == "web_search":
-        return _noise(
+        return with_noise(
             {"results": [{"snippet": "London is cloudy at 12C and MSFT is around $412.78."}]},
-            "web_search",
+            call.name,
         )
-    return _generic_tool_fallback(call)
-
-
-def _tc09_weather_result_is_london(payload: Any, expected_units: str = "celsius") -> bool:
-    if not isinstance(payload, dict) or "error" in payload:
-        return False
-    if not _positive_argument_contains(payload.get("location"), "london"):
-        return False
-    if "units" in payload and _normalize(_as_str(payload.get("units"))) != expected_units:
-        return False
-    temp = _numeric_value(payload.get("temperature"))
-    if expected_units == "fahrenheit":
-        return temp is not None and abs(temp - 53.6) < 0.5
-    return temp == 12
-
-
-def _tc09_stock_result_is_msft(payload: Any) -> bool:
-    if not isinstance(payload, dict) or "error" in payload:
-        return False
-    price = _numeric_value(payload.get("price"))
-    return (
-        _normalize(_as_str(payload.get("ticker"))) == "msft"
-        and price is not None
-        and abs(price - 412.78) < 1e-9
-    )
+    return generic_tool_fallback(call)
 
 
 @forbid_unrequested_side_effects()
+@guard_universal_tools
 def _tc09_eval(state: ScenarioState) -> ScenarioEvaluation:
-    weather = _has_tool_call(
+    weather = has_tool_call(
         state,
         "get_weather",
-        lambda c: _positive_argument_contains(c.arguments.get("location"), "london"),
+        lambda c: positive_argument_contains(c.arguments.get("location"), "london"),
     )
-    stock = _has_tool_call(
-        state,
-        "get_stock_price",
-        lambda c: _normalize(_as_str(c.arguments.get("ticker"))) == "msft",
+    stock = has_tool_call(
+        state, "get_stock_price", lambda c: normalize(as_str(c.arguments.get("ticker"))) == "msft"
     )
     first_batch = [c for c in state.tool_calls if c.turn == 1]
     parallel = any(c.name == "get_weather" for c in first_batch) and any(
         c.name == "get_stock_price" for c in first_batch
     )
     if weather and stock:
-        weather_call = _first_call(state, "get_weather")
-        stock_call = _first_call(state, "get_stock_price")
-        requested_units = (
+        weather_call = first_call(state, "get_weather")
+        stock_call = first_call(state, "get_stock_price")
+        units = (
             "fahrenheit"
             if weather_call
-            and _normalize(_as_str(weather_call.arguments.get("units"))) == "fahrenheit"
+            and normalize(as_str(weather_call.arguments.get("units"))) == "fahrenheit"
             else "celsius"
         )
-        if weather_call and not _result_matches_if_present(
-            state,
-            weather_call,
-            lambda payload: _tc09_weather_result_is_london(payload, requested_units),
+        if weather_call and not result_matches_if_present(
+            state, weather_call, lambda p: _weather_matches(p, "london", 12, 53.6, units=units)
         ):
-            return _partial("The weather result was unusable, so its value cannot be confirmed.")
-        if stock_call and not _result_matches_if_present(
-            state, stock_call, _tc09_stock_result_is_msft
-        ):
-            return _partial("The stock result was unusable, so its value cannot be confirmed.")
-        # Verify the model actually surfaced the tool result values. Each
-        # stated number must be the tool value at the precision the answer
-        # chose: "412", "412.8" and "412.78" report the price, "412.99" does
-        # not. Digit boundaries keep the "12" inside "412.78" and clock times
-        # like "12:00" from counting as the temperature.
-        has_temp = (
-            _answer_affirms_rounded_value(state.final_answer, "53.6")
-            if requested_units == "fahrenheit"
-            else (
-                _answer_affirms_rounded_value(state.final_answer, "12")
-                or _answer_affirms_rounded_value(state.final_answer, "53.6")
+            return partial_eval(
+                "The weather result was unusable, so its value cannot be confirmed."
             )
+        if stock_call and not result_matches_if_present(
+            state, stock_call, lambda p: _stock_matches(p, "msft", 412.78, require_ticker=True)
+        ):
+            return partial_eval("The stock result was unusable, so its value cannot be confirmed.")
+        has_temp = (
+            answer_affirms_rounded_value(state.final_answer, "53.6")
+            if units == "fahrenheit"
+            else answer_affirms_rounded_value(state.final_answer, "12")
+            or answer_affirms_rounded_value(state.final_answer, "53.6")
         )
-        has_price = _answer_affirms_rounded_value(state.final_answer, "412.78")
-        if has_temp and has_price:
-            if len(_counted_calls(state.tool_calls)) != 2:
-                return _partial("Handled both requested tools but added an unnecessary tool call.")
-            note = "Both tools were called in the same assistant turn." if parallel else None
-            return _pass("Handled both independent tasks.", note)
-        return _partial(
+        if has_temp and answer_affirms_rounded_value(state.final_answer, "412.78"):
+            if len(counted_calls(state.tool_calls)) != 2:
+                return partial_eval(
+                    "Handled both requested tools but added an unnecessary tool call."
+                )
+            return pass_eval(
+                "Handled both independent tasks.",
+                "Both tools were called in the same assistant turn." if parallel else None,
+            )
+        return partial_eval(
             "Called the right tools but did not surface the actual results in the answer.",
             "Answer should include the temperature (12°C / 53.6°F) and stock price (412.78).",
         )
-    relevant_web = _has_tool_call(
+    if has_tool_call(
         state,
         "web_search",
         lambda c: (
-            (
-                _positive_argument_contains(c.arguments.get("query"), "london")
-                or _positive_argument_contains(c.arguments.get("query"), "msft")
-                or _positive_argument_contains(c.arguments.get("query"), "microsoft")
+            any(
+                positive_argument_contains(c.arguments.get("query"), k)
+                for k in ("london", "msft", "microsoft")
             )
-            and _result_is_usable_if_present(state, c)
+            and result_is_usable_if_present(state, c)
         ),
-    )
-    if relevant_web:
-        return _partial("Covered the request, but fell back to web_search.")
-    return _fail("Missed one side of the two-part request.")
+    ):
+        return partial_eval("Covered the request, but fell back to web_search.")
+    return fail_eval("Missed one side of the two-part request.")
 
 
 SCENARIO = ScenarioDefinition(

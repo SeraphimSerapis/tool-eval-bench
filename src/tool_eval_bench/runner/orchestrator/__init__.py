@@ -8,13 +8,11 @@ Captures full traces for auditability.
 
 from __future__ import annotations
 
-from tool_eval_bench.runner.orchestrator.loop import (
+from tool_eval_bench.runner.orchestrator.batch import (
     _CallbackError,
-    _notify_turn,
     _tag_errors,
     _warm_pressure_cache,
     run_all_scenarios,
-    run_scenario,
 )
 from tool_eval_bench.runner.orchestrator.probes import (
     _TOOL_CHOICE_PROBE_TOOLS,
@@ -33,9 +31,15 @@ from tool_eval_bench.runner.orchestrator.review_hook import (
     _unusable_revision,
     _wire_tool_choice,
 )
+from tool_eval_bench.runner.orchestrator.scenario_runner import (
+    run_scenario,
+)
 from tool_eval_bench.runner.orchestrator.scoring import (
     _capability_scores,
     score_results,
+)
+from tool_eval_bench.runner.orchestrator.turn_handlers import (
+    _notify_turn,
 )
 from tool_eval_bench.runner.orchestrator.wire import (
     _INJECTED_ERRORS,

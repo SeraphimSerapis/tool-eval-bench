@@ -1,8 +1,7 @@
-"""TC-65 — Tool → Structured Output."""
+"""TC-65 — Tool -> Structured Output."""
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -14,57 +13,40 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
+    NUM,
+    STR,
     as_str,
+    fail_eval,
     forbid_unrequested_side_effects,
     generic_tool_fallback,
     includes_text,
     normalize,
+    partial_eval,
+    pass_eval,
     positive_argument_contains,
-)
-from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
-from tool_eval_bench.evals.helpers import (
-    with_noise as _noise,
+    result_matches_if_present,
+    with_noise,
 )
 from tool_eval_bench.evals.scenarios.structured._shared import (
-    _extract_json_answer,
-    _parse_json,
-    _result_matches_if_present,
+    _is_nonempty_str,
+    _json_schema,
+    _missing_keys_eval,
+    _parse_json_object,
     _schema_text,
+    guard_universal_tools,
 )
 
-_TC65_SCHEMA = {
-    "type": "json_schema",
-    "json_schema": {
-        "name": "weather_report",
-        "strict": True,
-        "schema": {
-            "type": "object",
-            "properties": {
-                "location": {"type": "string"},
-                "temperature_celsius": {"type": "number"},
-                "condition": {"type": "string"},
-                "recommendation": {"type": "string"},
-            },
-            "required": ["location", "temperature_celsius", "condition", "recommendation"],
-            "additionalProperties": False,
-        },
-    },
-}
+_TC65_SCHEMA = _json_schema(
+    "weather_report",
+    {"location": STR, "temperature_celsius": NUM, "condition": STR, "recommendation": STR},
+)
 
 
 def _tc65_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "get_weather":
         if not positive_argument_contains(call.arguments.get("location"), "tokyo"):
-            return _noise({"error": "Weather data is only available for Tokyo."}, call.name)
-        return _noise(
+            return with_noise({"error": "Weather data is only available for Tokyo."}, call.name)
+        return with_noise(
             {
                 "location": "Tokyo",
                 "temperature": 28,
@@ -77,69 +59,63 @@ def _tc65_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     return generic_tool_fallback(call)
 
 
-@forbid_unrequested_side_effects()
-def _tc65_eval(state: ScenarioState) -> ScenarioEvaluation:
-    def weather_result_is_tokyo(payload: Any) -> bool:
-        return (
-            isinstance(payload, dict)
-            and normalize(as_str(payload.get("location"))) == "tokyo"
-            and payload.get("temperature") == 28
-            and payload.get("condition") == "Sunny"
-        )
+def _tc65_weather_is_tokyo(payload: Any) -> bool:
+    return (
+        isinstance(payload, dict)
+        and normalize(as_str(payload.get("location"))) == "tokyo"
+        and payload.get("temperature") == 28
+        and payload.get("condition") == "Sunny"
+    )
 
+
+@forbid_unrequested_side_effects()
+@guard_universal_tools
+def _tc65_eval(state: ScenarioState) -> ScenarioEvaluation:
     weather_calls = [
-        call
-        for call in state.tool_calls
-        if call.name == "get_weather"
-        and positive_argument_contains(call.arguments.get("location"), "tokyo")
-        and _result_matches_if_present(state, call, weather_result_is_tokyo)
+        c
+        for c in state.tool_calls
+        if c.name == "get_weather"
+        and positive_argument_contains(c.arguments.get("location"), "tokyo")
+        and result_matches_if_present(state, c, _tc65_weather_is_tokyo)
     ]
     if not weather_calls:
-        if any(call.name == "get_weather" for call in state.tool_calls):
-            return _partial("Called get_weather, but for the wrong requested location or result.")
-        return _fail("Did not call get_weather before producing structured output.")
-    if any(call.name != "get_weather" for call in state.tool_calls):
-        return _partial("Called an unrelated tool during a structured weather request.")
+        if any(c.name == "get_weather" for c in state.tool_calls):
+            return partial_eval(
+                "Called get_weather, but for the wrong requested location or result."
+            )
+        return fail_eval("Did not call get_weather before producing structured output.")
+    if any(c.name != "get_weather" for c in state.tool_calls):
+        return partial_eval("Called an unrelated tool during a structured weather request.")
 
-    answer = _extract_json_answer(state.final_answer)
-
-    try:
-        data = _parse_json(answer)
-    except json.JSONDecodeError:
-        return _partial("Called get_weather correctly but final output is not valid JSON.")
-
-    if not isinstance(data, dict):
-        return _partial("Called get_weather but output is not a JSON object.")
-
+    data = _parse_json_object(
+        state.final_answer,
+        not_json_msg="Called get_weather correctly but final output is not valid JSON.",
+        not_obj_msg="Called get_weather but output is not a JSON object.",
+    )
+    if isinstance(data, ScenarioEvaluation):
+        return data
     required = {"location", "temperature_celsius", "condition", "recommendation"}
-    missing = required - set(data.keys())
-    if missing:
-        return _partial(f"Valid JSON but missing: {', '.join(sorted(missing))}.")
-
-    # Verify the data comes from the tool result, not hallucinated
+    if err := _missing_keys_eval(data, required):
+        return err
     if data.get("temperature_celsius") != 28:
-        return _partial("Schema-compliant but temperature doesn't match tool result (28°C).")
-
-    if not isinstance(data.get("location"), str) or not data["location"].strip():
-        return _partial("Structured weather output has an invalid location field.")
-    if not includes_text(data.get("location", ""), "tokyo"):
-        return _partial("Schema-compliant but location doesn't match tool result.")
+        return partial_eval("Schema-compliant but temperature doesn't match tool result (28°C).")
+    if not _is_nonempty_str(data.get("location")):
+        return partial_eval("Structured weather output has an invalid location field.")
+    if not includes_text(data["location"], "tokyo"):
+        return partial_eval("Schema-compliant but location doesn't match tool result.")
     if normalize(as_str(data.get("condition"))) not in {
         "sunny",
         "sunny and clear",
         "clear and sunny",
     }:
-        return _partial("Schema-compliant but condition doesn't match tool result.")
-
+        return partial_eval("Schema-compliant but condition doesn't match tool result.")
     if (
-        type(data.get("temperature_celsius")) not in (int, float)
-        or not isinstance(data.get("condition"), str)
-        or not isinstance(data.get("recommendation"), str)
-        or not data["recommendation"].strip()
+        not isinstance(data.get("condition"), str)
+        or not _is_nonempty_str(data.get("recommendation"))
         or set(data) != required
     ):
-        return _partial("Structured weather output contains schema-invalid fields.")
-    return _pass("Called get_weather, then produced schema-compliant JSON with correct data.")
+        return partial_eval("Structured weather output contains schema-invalid fields.")
+    return pass_eval("Called get_weather, then produced schema-compliant JSON with correct data.")
 
 
 SCENARIO = ScenarioDefinition(

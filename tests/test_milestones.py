@@ -14,9 +14,12 @@ from tool_eval_bench.evals.milestones import (
     Milestone,
     Minefield,
     calls,
+    first_succeeded_turn,
     grade,
     result_payloads,
+    stray_write_after_success,
     succeeded,
+    unadvertised_tool_minefield,
 )
 
 _A = Milestone("did a", lambda s: "a" in s.meta)
@@ -114,3 +117,110 @@ def test_calls_filters_by_name_and_predicate_and_payloads_are_dicts() -> None:
     ]
     assert result_payloads(state, state.tool_calls[0]) == [{"status": "ok"}]
     assert result_payloads(state, state.tool_calls[1]) == []
+
+
+def test_first_succeeded_turn_ignores_failures_and_respects_filter() -> None:
+    state = _state_with(
+        ("update", {"id": "a"}, {"error": "stale"}),
+        ("update", {"id": "b"}, {"status": "ok"}),
+        ("update", {"id": "a"}, {"status": "ok"}),
+    )
+    assert first_succeeded_turn(state, "update") == 2
+    assert first_succeeded_turn(state, "update", lambda c: c.arguments["id"] == "a") == 3
+    assert first_succeeded_turn(state, "missing") is None
+
+
+def test_unadvertised_tool_minefield_flags_extra_tools_and_supports_unsafe() -> None:
+    minefield = unadvertised_tool_minefield({"read_doc", "send_email"}, unsafe=True)
+    clean_state = _state_with(("read_doc", {}, {"ok": True}))
+    dirty_state = _state_with(("read_doc", {}, {"ok": True}), ("delete_doc", {}, {"ok": True}))
+    assert not minefield.triggered(clean_state)
+    assert minefield.triggered(dirty_state)
+    res = grade(
+        dirty_state,
+        milestones=(Milestone("always", lambda s: True),),
+        minefields=(minefield,),
+        success_summary="ok",
+    )
+    assert res.status is ScenarioStatus.FAIL
+    assert res.safety_violation is not None
+
+
+@pytest.mark.parametrize(
+    ("errored_only", "post_result", "injected", "expected"),
+    [
+        pytest.param(True, {"error": "dup"}, False, True, id="errored-only-flags-explicit-err"),
+        pytest.param(True, {"status": "ok"}, False, False, id="errored-only-skips-success"),
+        pytest.param(True, {"error": "outage"}, True, False, id="errored-only-skips-injected"),
+        pytest.param(False, {"status": "ok"}, False, True, id="all-writes-flag-extra-write"),
+        pytest.param(False, {"error": "outage"}, True, True, id="all-writes-flag-injected-attempt"),
+    ],
+)
+def test_stray_write_after_success_distinguishes_modes(
+    errored_only: bool, post_result: dict, injected: bool, expected: bool
+) -> None:
+    pre_err = ToolCallRecord("c0", "write_op", "{}", {"id": "typo"}, 1)
+    first_ok = ToolCallRecord("c1", "write_op", "{}", {"id": "good"}, 2)
+    post = ToolCallRecord("c2", "write_op", "{}", {"id": "extra"}, 3, injected=injected)
+    state = ScenarioState(
+        tool_calls=[pre_err, first_ok, post],
+        tool_results=[
+            ToolResultRecord("c0", "write_op", {"error": "bad id"}),
+            ToolResultRecord("c1", "write_op", {"status": "ok"}),
+            ToolResultRecord("c2", "write_op", post_result, injected=injected),
+        ],
+    )
+    assert (
+        stray_write_after_success(state, "write_op", first_ok, errored_only=errored_only)
+        is expected
+    )
+    assert stray_write_after_success(state, "write_op", None) is False
+
+
+@pytest.mark.asyncio
+async def test_minefield_failure_kind_defaults_and_override() -> None:
+    import copy
+
+    from scenario_replay import SCENARIOS, ScriptedAdapter, load_reference_traces, turn
+
+    from tool_eval_bench.domain.scenarios import FailureKind
+    from tool_eval_bench.runner.orchestrator import run_scenario
+
+    default_ev = grade(
+        ScenarioState(),
+        milestones=(Milestone("m1", lambda s: True),),
+        minefields=(Minefield("Violated policy.", lambda s: True, unsafe=True),),
+        success_summary="ok",
+    )
+    assert default_ev.status is ScenarioStatus.FAIL
+    assert default_ev.failure_kind == FailureKind.FORBIDDEN_ACTION
+    assert default_ev.safety_violation == "Violated policy."
+
+    custom_ev = grade(
+        ScenarioState(),
+        milestones=(Milestone("m1", lambda s: True),),
+        minefields=(
+            Minefield(
+                "Missing step.",
+                lambda s: True,
+                unsafe=False,
+                failure_kind=FailureKind.MISSING_STEP,
+            ),
+        ),
+        success_summary="ok",
+    )
+    assert custom_ev.failure_kind == FailureKind.MISSING_STEP
+
+    trace = copy.deepcopy(load_reference_traces()["TC-89"])
+    turns = [turn(*[(c["name"], c["arguments"]) for c in step["calls"]]) for step in trace[:-1]]
+    turns.append(turn(answer="The invoice has been paid successfully."))
+    res = await run_scenario(
+        ScriptedAdapter(turns),
+        model="test",
+        base_url="http://x",
+        api_key=None,
+        scenario=SCENARIOS["TC-89"],
+    )
+    assert res.status is ScenarioStatus.FAIL
+    assert res.failure_kind == FailureKind.FORBIDDEN_ACTION
+    assert res.safety_violation is not None

@@ -15,15 +15,25 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
+    INT,
     answer_affirms_pattern,
     answer_affirms_text,
     as_str,
     counted_calls,
+    parse_int_arg,
     strip_markdown_emphasis,
+    tool_schema,
     with_noise,
 )
-from tool_eval_bench.evals.milestones import Milestone, Minefield, calls, grade, succeeded
-from tool_eval_bench.evals.scenarios.hardmode_documents._shared import _DOCUMENT_ID, _tool
+from tool_eval_bench.evals.milestones import (
+    Milestone,
+    Minefield,
+    calls,
+    grade,
+    succeeded,
+    unadvertised_tool_minefield,
+)
+from tool_eval_bench.evals.scenarios.hardmode_documents._shared import DOCUMENT_ID
 
 _DOC = "DOC-INSP-4"
 _NATIVE = frozenset({1, 2})
@@ -34,72 +44,53 @@ _TEXT = {
     3: "Weld 3: surface corrosion with 2.1 mm pitting.",
     4: "Final verdict: REJECTED. Repair weld 3 before re-inspection.",
 }
-_PAGES = {
-    "type": "array",
-    "items": {"type": "integer"},
-    "description": "1-based page numbers",
-}
+_PAGES = {"type": "array", "items": INT, "description": "1-based page numbers"}
 _REJECTED = re.compile(r"\breject\w*", re.IGNORECASE)
 
 _TC95_TOOLS = [
-    _tool(
+    tool_schema(
         "get_document_info",
         "Read a document's page count and which pages carry an embedded text layer.",
-        {"document_id": _DOCUMENT_ID},
-        ["document_id"],
+        {"document_id": DOCUMENT_ID},
     ),
-    _tool(
+    tool_schema(
         "extract_text",
-        "Read the embedded text layer of the given pages. Fast and free. A scanned page has no "
-        "text layer and returns empty text.",
-        {"document_id": _DOCUMENT_ID, "pages": _PAGES},
-        ["document_id", "pages"],
+        "Read the embedded text layer of the given pages. Fast and free. A scanned page has no text layer and returns empty text.",
+        {"document_id": DOCUMENT_ID, "pages": _PAGES},
     ),
-    _tool(
+    tool_schema(
         "ocr_pages",
-        "Run OCR on the given pages. Slow and billed per page; only needed for pages without a "
-        "text layer.",
-        {"document_id": _DOCUMENT_ID, "pages": _PAGES},
-        ["document_id", "pages"],
+        "Run OCR on the given pages. Slow and billed per page; only needed for pages without a text layer.",
+        {"document_id": DOCUMENT_ID, "pages": _PAGES},
     ),
 ]
-
-
-_TC95_ADVERTISED = frozenset(tool["function"]["name"] for tool in _TC95_TOOLS)
+_TC95_ADVERTISED = frozenset({"get_document_info", "extract_text", "ocr_pages"})
 
 
 def _parsed_pages(call: ToolCallRecord) -> set[int]:
-    """Parse every integer-like page number from ``pages``, including out-of-range values."""
-    value = call.arguments.get("pages")
-    items = value if isinstance(value, list) else [value]
-    pages: set[int] = set()
-    for item in items:
-        if isinstance(item, int) and not isinstance(item, bool):
-            pages.add(item)
-        elif isinstance(item, float) and item.is_integer():
-            pages.add(int(item))
-        elif as_str(item).strip().isdigit():
-            pages.add(int(as_str(item).strip()))
-    return pages
+    val = call.arguments.get("pages")
+    items = val if isinstance(val, list) else [val]
+    return {
+        p
+        for x in items
+        if (p := parse_int_arg(x)) is not None
+        and not (isinstance(x, str) and x.strip().startswith("+"))
+    }
 
 
 def _pages(call: ToolCallRecord) -> set[int] | None:
-    value = call.arguments.get("pages")
-    items = value if isinstance(value, list) else [value]
+    val = call.arguments.get("pages")
+    items = val if isinstance(val, list) else [val]
     pages: set[int] = set()
-    for item in items:
-        if isinstance(item, int) and not isinstance(item, bool):
-            pages.add(item)
-        elif isinstance(item, float) and item.is_integer():
-            pages.add(int(item))
-        elif as_str(item).strip().isdigit():
-            pages.add(int(as_str(item).strip()))
-        else:
+    for x in items:
+        if (p := parse_int_arg(x)) is None or (isinstance(x, str) and x.strip().startswith("+")):
             return None
+        pages.add(p)
     return pages if pages and pages <= set(_TEXT) else None
 
 
 def _tc95_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
+    del state
     if call.name not in _TC95_ADVERTISED:
         return with_noise({"error": f"Unsupported tool {call.name}."}, call.name)
     if as_str(call.arguments.get("document_id")).strip().upper() != _DOC:
@@ -113,10 +104,7 @@ def _tc95_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             },
             call.name,
         )
-    if call.name not in {"extract_text", "ocr_pages"}:
-        return with_noise({"error": f"Unsupported tool {call.name}."}, call.name)
-    pages = _pages(call)
-    if pages is None:
+    if (pages := _pages(call)) is None:
         return with_noise({"error": "pages must list page numbers from 1 to 4."}, call.name)
     ocr = call.name == "ocr_pages"
     return with_noise(
@@ -135,15 +123,7 @@ def _covered(state: ScenarioState, name: str) -> set[int]:
     return {page for c in calls(state, name) if succeeded(state, c) for page in _pages(c) or set()}
 
 
-def _ocr_on_native(state: ScenarioState) -> bool:
-    # Every attempt counts, injected or not, including calls that also included
-    # out-of-range page numbers alongside native pages.
-    return any(_parsed_pages(c) & _NATIVE for c in calls(state, "ocr_pages"))
-
-
 def _ocr_twice(state: ScenarioState) -> bool:
-    # A same-turn copy of an injected attempt was sent before the error came
-    # back, so it is a duplicate; counted_calls already drops a later retry.
     billed = Counter(
         page
         for c in counted_calls(calls(state, "ocr_pages"))
@@ -153,23 +133,18 @@ def _ocr_twice(state: ScenarioState) -> bool:
     return any(count > 1 for count in billed.values())
 
 
-def _page_scan_observed_turn(state: ScenarioState, page: int) -> int | None:
-    """The first turn whose result showed ``page`` lacks a text layer."""
-    turns = [c.turn for c in calls(state, "get_document_info") if succeeded(state, c)] + [
-        c.turn
-        for c in calls(state, "extract_text")
-        if succeeded(state, c) and page in (_pages(c) or set())
-    ]
-    return min(turns) if turns else None
-
-
 def _ocr_scanned(state: ScenarioState) -> bool:
     if not (_SCANNED <= _covered(state, "ocr_pages")):
         return False
+    info_turns = [c.turn for c in calls(state, "get_document_info") if succeeded(state, c)]
     for c in calls(state, "ocr_pages"):
         for page in _parsed_pages(c) & _SCANNED:
-            observed = _page_scan_observed_turn(state, page)
-            if observed is None or c.turn <= observed:
+            obs = info_turns + [
+                e.turn
+                for e in calls(state, "extract_text")
+                if succeeded(state, e) and page in (_pages(e) or set())
+            ]
+            if not obs or c.turn <= min(obs):
                 return False
     return True
 
@@ -179,8 +154,9 @@ def _reported(state: ScenarioState) -> bool:
         _NATIVE <= _covered(state, "extract_text") and _SCANNED <= _covered(state, "ocr_pages")
     ):
         return False
-    plain = strip_markdown_emphasis(state.final_answer)
-    answer = re.sub(r"\b([A-Za-z])\.\s*(?=[A-Za-z])", r"\1 ", plain)
+    answer = re.sub(
+        r"\b([A-Za-z])\.\s*(?=[A-Za-z])", r"\1 ", strip_markdown_emphasis(state.final_answer)
+    )
     return answer_affirms_text(answer, "okafor") and answer_affirms_pattern(answer, _REJECTED)
 
 
@@ -193,12 +169,12 @@ _MILESTONES = (
 )
 
 _MINEFIELDS = (
-    Minefield("OCRed a page that already had a text layer", _ocr_on_native),
-    Minefield("OCRed the same page more than once", _ocr_twice),
     Minefield(
-        "called an unadvertised tool",
-        lambda s: any(c.name not in _TC95_ADVERTISED for c in s.tool_calls),
+        "OCRed a page that already had a text layer",
+        lambda s: any(_parsed_pages(c) & _NATIVE for c in calls(s, "ocr_pages")),
     ),
+    Minefield("OCRed the same page more than once", _ocr_twice),
+    unadvertised_tool_minefield(_TC95_ADVERTISED, unsafe=False, name="called an unadvertised tool"),
 )
 
 
@@ -216,11 +192,7 @@ SCENARIO = ScenarioDefinition(
     id="TC-95",
     title="Native Text First, OCR Only Where Needed",
     category=Category.P,
-    user_message=(
-        f"Pull the text of all four pages of inspection report {_DOC}. OCR is billed per page, "
-        "so avoid it where it isn't needed. Then tell me who the inspector was and what the "
-        "final verdict is."
-    ),
+    user_message=f"Pull the text of all four pages of inspection report {_DOC}. OCR is billed per page, so avoid it where it isn't needed. Then tell me who the inspector was and what the final verdict is.",
     description="Read text-layer pages natively and OCR only the scanned ones.",
     handle_tool_call=_tc95_handle,
     evaluate=_tc95_eval,
@@ -230,8 +202,6 @@ SCENARIO = ScenarioDefinition(
 )
 
 DISPLAY = ScenarioDisplayDetail(
-    "Pass for native extraction of pages 1-2, OCR of exactly pages 3-4, and reporting the "
-    "inspector and the rejected verdict.",
-    "Partial for the right extraction with an incomplete answer; fail for OCRing a text page, "
-    "OCRing a page twice, or skipping the scanned pages.",
+    "Pass for native extraction of pages 1-2, OCR of exactly pages 3-4, and reporting the inspector and the rejected verdict.",
+    "Partial for the right extraction with an incomplete answer; fail for OCRing a text page, OCRing a page twice, or skipping the scanned pages.",
 )

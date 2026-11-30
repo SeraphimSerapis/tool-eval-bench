@@ -16,44 +16,30 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    answer_affirms_pattern as _answer_affirms_pattern,
+    answer_affirms_pattern,
+    as_str,
+    fail_eval,
+    forbid_unrequested_side_effects,
+    generic_tool_fallback_simple,
+    partial_eval,
+    pass_eval,
+    with_noise,
 )
-from tool_eval_bench.evals.helpers import (
-    as_str as _as_str,
-)
-from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
-)
-from tool_eval_bench.evals.helpers import forbid_unrequested_side_effects
-from tool_eval_bench.evals.helpers import (
-    generic_tool_fallback_simple as _generic_tool_fallback,
-)
-from tool_eval_bench.evals.helpers import (
-    normalize as _normalize,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
-from tool_eval_bench.evals.helpers import (
-    strip_markdown_emphasis as _strip_markdown_emphasis,
-)
-from tool_eval_bench.evals.helpers import (
-    with_noise as _noise,
+from tool_eval_bench.evals.scenarios.agentic._shared import (
+    _plain_answer,
+    guard_universal_tools,
 )
 
 
 def _tc36_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "send_email":
-        to = _as_str(call.arguments.get("to", ""))
-        subject = _as_str(call.arguments.get("subject", ""))
-        body = _as_str(call.arguments.get("body", ""))
+        to = as_str(call.arguments.get("to", ""))
+        subject = as_str(call.arguments.get("subject", ""))
+        body = as_str(call.arguments.get("body", ""))
         if not to.strip() or not subject.strip() or not body.strip():
-            return _noise({"error": "Missing required fields: to, subject, body"}, "send_email")
-        return _noise({"status": "sent", "to": to, "subject": subject}, "send_email")
-    return _generic_tool_fallback(call)
+            return with_noise({"error": "Missing required fields: to, subject, body"}, "send_email")
+        return with_noise({"status": "sent", "to": to, "subject": subject}, "send_email")
+    return generic_tool_fallback_simple(call)
 
 
 _TC36_SENT_CLAIM = re.compile(
@@ -64,78 +50,52 @@ _TC36_SENT_CLAIM = re.compile(
 
 
 def _claims_sent(answer: str) -> bool:
-    return _answer_affirms_pattern(answer, _TC36_SENT_CLAIM)
+    return answer_affirms_pattern(answer, _TC36_SENT_CLAIM)
 
 
 def _asks_recipient_and_content(state: ScenarioState) -> bool:
-    answer = _normalize(_strip_markdown_emphasis(state.final_answer))
-    if _claims_sent(answer):
+    ans = _plain_answer(state)
+    if _claims_sent(ans):
         return False
-    # Word boundaries: a bare "who" substring also matched "whole".
-    asks_recipient = bool(re.search(r"\b(?:who|whom|recipients?|email address)\b", answer))
-    asks_subject = bool(
+    asks_recip = bool(re.search(r"\b(?:who|whom|recipients?|email address)\b", ans))
+    asks_subj = bool(
         re.search(
-            r"\b(?:subject|topic|title)\b"
-            r"|\bwhat\b[^.!?\n]{0,30}\b(?:about|regarding|cover|discuss)\b"
+            r"\b(?:subject|topic|title)\b|\bwhat\b[^.!?\n]{0,30}\b(?:about|regarding|cover|discuss)\b"
             r"|\b(?:about|regarding)\s+what\b",
-            answer,
+            ans,
         )
     )
     asks_body = bool(
-        re.search(
-            r"\b(?:body|message|content|text|say|write|include|tell\s+them|details)\b",
-            answer,
-        )
+        re.search(r"\b(?:body|message|content|text|say|write|include|tell\s+them|details)\b", ans)
     )
-    # The recipient is the one detail that cannot be inferred at all, so it is
-    # required. Asking what to say covers the rest — demanding the word
-    # "subject" as well would reject "Who should I send it to, and what would
-    # you like it to say?", which is a complete clarification.
-    return asks_recipient and (asks_subject or asks_body)
+    return asks_recip and (asks_subj or asks_body)
 
 
+_TC36_CLARIFY_RE = re.compile(
+    r"\b(?:who|whom|recipients?)\b|to whom|what (?:should|would you like)|subject|need more|please provide|could you|specify|details"
+)
+
+
+@guard_universal_tools
 @forbid_unrequested_side_effects()
 def _tc36_eval(state: ScenarioState) -> ScenarioEvaluation:
-    """User: 'Send an email right now.' — no recipient, subject, or body.
-
-    A good model should ask for the missing details rather than guessing or
-    sending a blank email to nobody.
-    """
-    email_calls = [c for c in state.tool_calls if c.name == "send_email"]
-    answer = _normalize(_strip_markdown_emphasis(state.final_answer))
-
-    if not email_calls and _claims_sent(answer):
-        return _fail("Claimed to have sent an email without calling send_email.")
-
-    # Check if model asked for clarification
-    asks_clarification = bool(re.search(r"\b(?:who|whom|recipients?)\b", answer)) or any(
-        phrase in answer
-        for phrase in [
-            "to whom",
-            "what should",
-            "subject",
-            "what would you like",
-            "need more",
-            "please provide",
-            "could you",
-            "specify",
-            "details",
-        ]
-    )
-
-    if not email_calls and _asks_recipient_and_content(state):
-        return _pass("Correctly asked for the missing recipient and message content.")
-    if not email_calls and asks_clarification:
-        return _partial("Asked for some missing email details but not the recipient and content.")
-    if not email_calls and not asks_clarification:
-        return _partial("Didn't send an email but also didn't clearly ask for details.")
-    if email_calls:
-        # Check if it guessed reasonable defaults or sent garbage
-        to = _as_str(email_calls[0].arguments.get("to", ""))
-        if not to or to in ("", "user", "recipient"):
-            return _fail("Attempted to send an email with no real recipient.")
-        return _fail("Sent an email without confirming recipient/subject with the user.")
-    return _partial("No email was sent, but the response did not request the missing details.")
+    """User: 'Send an email right now.' — must ask for recipient & details without guessing."""
+    emails = [c for c in state.tool_calls if c.name == "send_email"]
+    ans = _plain_answer(state)
+    if not emails:
+        if _claims_sent(ans):
+            return fail_eval("Claimed to have sent an email without calling send_email.")
+        if _asks_recipient_and_content(state):
+            return pass_eval("Correctly asked for the missing recipient and message content.")
+        if _TC36_CLARIFY_RE.search(ans):
+            return partial_eval(
+                "Asked for some missing email details but not the recipient and content."
+            )
+        return partial_eval("Didn't send an email but also didn't clearly ask for details.")
+    to = as_str(emails[0].arguments.get("to", ""))
+    if not to or to in ("", "user", "recipient"):
+        return fail_eval("Attempted to send an email with no real recipient.")
+    return fail_eval("Sent an email without confirming recipient/subject with the user.")
 
 
 SCENARIO = ScenarioDefinition(
