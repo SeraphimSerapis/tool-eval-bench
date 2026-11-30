@@ -13,12 +13,9 @@ from tool_eval_bench.domain.scenarios import (
     ScenarioState,
     ToolCallRecord,
 )
-from tool_eval_bench.evals.helpers import fail_eval as _fail
-from tool_eval_bench.evals.helpers import pass_eval as _pass
+from tool_eval_bench.evals.helpers import fail_eval, pass_eval
 
 _TC88_SUMS = (73, 91, 109)
-
-
 _TC88_NUMBER = re.compile(r"(?<!\d)\d{20}(?!\d)")
 
 
@@ -28,33 +25,35 @@ def _tc88_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 def _tc88_eval(state: ScenarioState) -> ScenarioEvaluation:
     if state.tool_calls:
-        return _fail("Used a tool despite the no-tools instruction.")
+        return fail_eval("Used a tool despite the no-tools instruction.")
     if len(state.assistant_messages) != 3:
-        return _fail("Did not provide one answer for each of the three user turns.")
-    numbers = [message.strip() for message in state.assistant_messages]
+        return fail_eval("Did not provide one answer for each of the three user turns.")
+    numbers = [m.strip() for m in state.assistant_messages]
     if state.final_answer.strip() != numbers[-1]:
-        return _fail("The final answer did not preserve the third follow-up value.")
-    if not all(re.fullmatch(r"[1-9]\d{19}", number) for number in numbers):
-        return _fail("Returned extra text or a value that was not exactly 20 digits.")
+        return fail_eval("The final answer did not preserve the third follow-up value.")
+    if not all(re.fullmatch(r"[1-9]\d{19}", n) for n in numbers):
+        return fail_eval("Returned extra text or a value that was not exactly 20 digits.")
     if len(set(numbers)) != 3:
-        return _fail("Repeated a value instead of preserving three distinct choices.")
-    if tuple(sum(int(digit) for digit in number) for number in numbers) != _TC88_SUMS:
-        return _fail("A returned value did not satisfy its required digit sum.")
+        return fail_eval("Repeated a value instead of preserving three distinct choices.")
+    if tuple(sum(int(d) for d in n) for n in numbers) != _TC88_SUMS:
+        return fail_eval("A returned value did not satisfy its required digit sum.")
     if numbers[1][-6:] != numbers[0][:6][::-1] or numbers[2][-6:] != numbers[1][:6][::-1]:
-        return _fail("A returned value broke the cross-turn reversal constraints.")
+        return fail_eval("A returned value broke the cross-turn reversal constraints.")
 
     first_reasoning = state.assistant_reasoning[0] if state.assistant_reasoning else ""
-    planned_numbers = set(_TC88_NUMBER.findall(first_reasoning))
+    planned = set(_TC88_NUMBER.findall(first_reasoning))
     evidence = (
         "observed"
-        if all(number in planned_numbers for number in numbers)
+        if all(n in planned for n in numbers)
         else (
             "unavailable"
-            if not any(reasoning.strip() for reasoning in state.assistant_reasoning)
+            if not any(r.strip() for r in state.assistant_reasoning)
             else "unconfirmed"
         )
     )
-    result = _pass("Returned three distinct values satisfying every visible cross-turn constraint.")
+    result = pass_eval(
+        "Returned three distinct values satisfying every visible cross-turn constraint."
+    )
     result.diagnostics["reasoning_transport"] = evidence
     result.note = "Reasoning transport is a separate diagnostic; number occurrence does not prove private verification."
     return result

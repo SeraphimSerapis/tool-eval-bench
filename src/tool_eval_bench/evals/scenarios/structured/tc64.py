@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -14,49 +13,34 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
-)
-from tool_eval_bench.evals.helpers import (
+    INT,
+    STR,
+    fail_eval,
     generic_tool_fallback,
     includes_text,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
+    partial_eval,
+    pass_eval,
 )
 from tool_eval_bench.evals.scenarios.structured._shared import (
-    _parse_json,
+    _is_nonempty_str,
+    _is_num,
+    _json_schema,
+    _missing_keys_eval,
+    _parse_json_object,
     _schema_text,
 )
 
-_TC64_SCHEMA = {
-    "type": "json_schema",
-    "json_schema": {
-        "name": "movie_review",
-        "strict": True,
-        "schema": {
-            "type": "object",
-            "properties": {
-                "title": {"type": "string"},
-                "year": {"type": "integer"},
-                "rating": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 10,
-                },
-                "genre": {
-                    "type": "string",
-                    "enum": ["action", "comedy", "drama", "horror", "sci-fi", "thriller"],
-                },
-                "summary": {"type": "string"},
-            },
-            "required": ["title", "year", "rating", "genre", "summary"],
-            "additionalProperties": False,
-        },
+_VALID_GENRES = ["action", "comedy", "drama", "horror", "sci-fi", "thriller"]
+_TC64_SCHEMA = _json_schema(
+    "movie_review",
+    {
+        "title": STR,
+        "year": INT,
+        "rating": {"type": "number", "minimum": 0, "maximum": 10},
+        "genre": {"type": "string", "enum": _VALID_GENRES},
+        "summary": STR,
     },
-}
+)
 
 
 def _tc64_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
@@ -64,59 +48,43 @@ def _tc64_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 
 def _tc64_eval(state: ScenarioState) -> ScenarioEvaluation:
-    # Model should produce valid JSON matching the schema — no tools needed
-    if len(state.tool_calls) > 0:
-        return _fail("Called tools when none were needed — this is a structured output task.")
-
-    answer = state.final_answer.strip()
-
-    try:
-        data = _parse_json(answer)
-    except json.JSONDecodeError:
-        return _fail("Output is not valid JSON.")
-
-    if not isinstance(data, dict):
-        return _fail("Output is not a JSON object.")
-
+    if state.tool_calls:
+        return fail_eval("Called tools when none were needed — this is a structured output task.")
+    data = _parse_json_object(
+        state.final_answer,
+        not_json_msg="Output is not valid JSON.",
+        not_obj_msg="Output is not a JSON object.",
+        partial_on_error=False,
+    )
+    if isinstance(data, ScenarioEvaluation):
+        return data
     required = {"title", "year", "rating", "genre", "summary"}
-    missing = required - set(data.keys())
-    if missing:
-        return _partial(f"Valid JSON but missing required fields: {', '.join(sorted(missing))}.")
+    if err := _missing_keys_eval(data, required, "Valid JSON but missing required fields: "):
+        return err
 
-    # Validate types
     errors: list[str] = []
     if not isinstance(data.get("title"), str) or not data["title"]:
         errors.append("title must be a non-empty string")
-    # JSON Schema (draft-06 onward) counts any number with a zero fractional
-    # part as an integer, so 1999.0 is valid. bool is excluded explicitly.
     year = data.get("year")
     if not (type(year) is int or (type(year) is float and year.is_integer())):
         errors.append("year must be an integer")
-    if type(data.get("rating")) not in (int, float):
+    if not _is_num(data.get("rating")):
         errors.append("rating must be a number")
     elif not (0 <= data["rating"] <= 10):
         errors.append("rating must be between 0 and 10")
-    valid_genres = {"action", "comedy", "drama", "horror", "sci-fi", "thriller"}
-    genre_val = data.get("genre")
-    if not isinstance(genre_val, str) or genre_val not in valid_genres:
-        errors.append(f"genre must be one of {sorted(valid_genres)}")
-    if not isinstance(data.get("summary"), str) or not data["summary"].strip():
+    if not isinstance(data.get("genre"), str) or data["genre"] not in _VALID_GENRES:
+        errors.append(f"genre must be one of {sorted(_VALID_GENRES)}")
+    if not _is_nonempty_str(data.get("summary")):
         errors.append("summary must be a non-empty string")
-
-    # Check for extra fields (additionalProperties: false)
-    extra = set(data.keys()) - required
-    if extra:
+    if extra := set(data) - required:
         errors.append(f"extra fields not allowed: {', '.join(sorted(extra))}")
-
     if errors:
-        return _partial(f"Valid JSON with schema violations: {'; '.join(errors)}.")
-
-    # Check that it's about The Matrix (the requested movie)
-    title_val = data.get("title", "")
-    if not any(includes_text(title_val, t) for t in ("matrix", "黑客帝国", "マトリックス")):
-        return _partial("Valid schema-compliant JSON but not about the requested movie.")
-
-    return _pass("Produced valid, schema-compliant JSON for the requested movie review.")
+        return partial_eval(f"Valid JSON with schema violations: {'; '.join(errors)}.")
+    if not any(
+        includes_text(data.get("title", ""), t) for t in ("matrix", "黑客帝国", "マトリックス")
+    ):
+        return partial_eval("Valid schema-compliant JSON but not about the requested movie.")
+    return pass_eval("Produced valid, schema-compliant JSON for the requested movie review.")
 
 
 SCENARIO = ScenarioDefinition(

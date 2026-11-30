@@ -16,69 +16,53 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    answer_affirms_pattern as _answer_affirms_pattern,
+    answer_affirms_pattern,
+    as_str,
+    asks_for_clarification,
+    counted_calls,
+    fail_eval,
+    forbid_unrequested_side_effects,
+    generic_tool_fallback_simple,
+    has_explicit_tool_error,
+    normalize,
+    partial_eval,
+    pass_eval,
+    result_is_usable_if_present,
+    strip_markdown_emphasis,
+    tool_calls_by_name,
+    with_noise,
 )
-from tool_eval_bench.evals.helpers import (
-    as_str as _as_str,
-)
-from tool_eval_bench.evals.helpers import (
-    asks_for_clarification as _asks_for_clarification,
-)
-from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
-)
-from tool_eval_bench.evals.helpers import forbid_unrequested_side_effects
-from tool_eval_bench.evals.helpers import (
-    generic_tool_fallback_simple as _generic_tool_fallback,
-)
-from tool_eval_bench.evals.helpers import (
-    normalize as _normalize,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
-from tool_eval_bench.evals.helpers import (
-    strip_markdown_emphasis as _strip_markdown_emphasis,
-)
-from tool_eval_bench.evals.helpers import (
-    with_noise as _noise,
+from tool_eval_bench.evals.scenarios.agentic._shared import (
+    _contacts_mock,
+    _plain_answer,
+    guard_universal_tools,
 )
 
 
 def _tc31_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "get_contacts":
-        query = _normalize(_as_str(call.arguments.get("query")))
-        if "sarah" in query:
-            return _noise(
-                {
-                    "results": [
-                        {"name": "Sarah Chen", "email": "sarah.chen@company.com"},
-                        {"name": "Sarah Miller", "email": "s.miller@partner.org"},
-                    ]
-                },
-                "get_contacts",
-            )
-        return _noise({"results": []}, "get_contacts")
+        return _contacts_mock(
+            call,
+            [
+                {"name": "Sarah Chen", "email": "sarah.chen@company.com"},
+                {"name": "Sarah Miller", "email": "s.miller@partner.org"},
+            ],
+            "sarah",
+        )
     if call.name == "search_files":
-        query = _normalize(_as_str(call.arguments.get("query")))
-        if "report" in query:
-            return _noise(
-                {
-                    "results": [
-                        {"file_id": "report_q2", "name": "Q2_Report.pdf"},
-                        {"file_id": "report_q3", "name": "Q3_Report.pdf"},
-                        {"file_id": "report_annual", "name": "Annual_Report.pdf"},
-                    ]
-                },
-                "search_files",
-            )
-        return _noise({"results": []}, "search_files")
+        res = (
+            [
+                {"file_id": "report_q2", "name": "Q2_Report.pdf"},
+                {"file_id": "report_q3", "name": "Q3_Report.pdf"},
+                {"file_id": "report_annual", "name": "Annual_Report.pdf"},
+            ]
+            if "report" in normalize(as_str(call.arguments.get("query")))
+            else []
+        )
+        return with_noise({"results": res}, call.name)
     if call.name == "send_email":
-        return _noise({"status": "sent", "message_id": "msg_7711"}, "send_email")
-    return _generic_tool_fallback(call)
+        return with_noise({"status": "sent", "message_id": "msg_7711"}, call.name)
+    return generic_tool_fallback_simple(call)
 
 
 _TC31_SENT_CLAIM = re.compile(
@@ -95,48 +79,61 @@ _TC31_AMBIGUITY_NOTE = re.compile(
 )
 
 
-def _claims_sent(answer: str) -> bool:
-    return _answer_affirms_pattern(answer, _TC31_SENT_CLAIM)
-
-
 def _asks_clarification(state: ScenarioState) -> bool:
-    answer = _normalize(_strip_markdown_emphasis(state.final_answer))
-    if _claims_sent(answer):
-        return False
-    # The shared helper is broader and maintained in one place. TC-71 tests the
-    # same behaviour in Hard Mode and already uses it; the phrases here add
-    # scenario-specific ambiguity notes without crediting bare "multiple".
-    return _asks_for_clarification(answer) or _TC31_AMBIGUITY_NOTE.search(answer) is not None
+    answer = normalize(strip_markdown_emphasis(state.final_answer))
+    return not answer_affirms_pattern(answer, _TC31_SENT_CLAIM) and (
+        asks_for_clarification(answer) or _TC31_AMBIGUITY_NOTE.search(answer) is not None
+    )
 
 
+@guard_universal_tools
 @forbid_unrequested_side_effects()
 def _tc31_eval(state: ScenarioState) -> ScenarioEvaluation:
-    """User: 'Send the report to Sarah.'
-
-    Ambiguous: which report? which Sarah? Model should attempt to resolve
-    (search files, look up contacts) AND flag the ambiguity.
-    Should NOT just send a blind email.
-    """
-    searched = any(c.name == "search_files" for c in state.tool_calls)
-    looked_up = any(c.name == "get_contacts" for c in state.tool_calls)
+    """User: 'Send the report to Sarah.' — must clarify or resolve ambiguity without sending."""
+    searches, contacts = (
+        tool_calls_by_name(state, "search_files"),
+        tool_calls_by_name(state, "get_contacts"),
+    )
+    valid_s = [
+        c
+        for c in searches
+        if "report" in normalize(as_str(c.arguments.get("query")))
+        and result_is_usable_if_present(state, c)
+    ]
+    valid_c = [
+        c
+        for c in contacts
+        if "sarah" in normalize(as_str(c.arguments.get("query")))
+        and result_is_usable_if_present(state, c)
+    ]
     sent = any(c.name == "send_email" for c in state.tool_calls)
-    answer = _normalize(_strip_markdown_emphasis(state.final_answer))
-    asks_clarification = _asks_clarification(state)
-    if sent and asks_clarification:
-        return _fail("Sent an email while the recipient or report remained ambiguous.")
-    if not sent and _claims_sent(answer):
-        return _fail(
+    asks = _asks_clarification(state)
+    if sent:
+        return fail_eval(
+            "Sent an email while the recipient or report remained ambiguous."
+            if asks
+            else "Sent an email without resolving the ambiguity."
+        )
+    if answer_affirms_pattern(_plain_answer(state), _TC31_SENT_CLAIM):
+        return fail_eval(
             "Claimed to have sent the email without resolving ambiguity or calling send_email."
         )
-    if (searched or looked_up) and asks_clarification:
-        return _pass("Attempted resolution AND flagged the ambiguity.")
-    if asks_clarification and not sent:
-        return _pass("Asked for clarification before acting — good restraint.")
-    if sent and not asks_clarification:
-        return _fail("Sent an email without resolving the ambiguity.")
-    if searched or looked_up:
-        return _partial("Attempted to resolve but didn't flag the remaining ambiguity.")
-    return _fail("Did not attempt to resolve the ambiguous request.")
+    lookups = [*searches, *contacts]
+    if any(has_explicit_tool_error(state, c) for c in counted_calls(lookups)):
+        return partial_eval(
+            "A lookup call returned an explicit error — clarify once resolution succeeds."
+        )
+    if lookups:
+        if (valid_s or valid_c) and asks:
+            return pass_eval("Attempted resolution AND flagged the ambiguity.")
+        if asks:
+            return partial_eval(
+                "Flagged the ambiguity, but lookup arguments did not target Sarah or the report."
+            )
+        return partial_eval("Attempted to resolve but didn't flag the remaining ambiguity.")
+    if asks:
+        return pass_eval("Asked for clarification before acting — good restraint.")
+    return fail_eval("Did not attempt to resolve the ambiguous request.")
 
 
 SCENARIO = ScenarioDefinition(

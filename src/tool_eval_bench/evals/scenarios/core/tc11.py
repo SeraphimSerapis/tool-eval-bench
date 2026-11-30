@@ -14,36 +14,26 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
+    answer_affirms_exact_value,
+    fail_eval,
+    forbid_unrequested_side_effects,
+    generic_tool_fallback,
+    has_tool_call,
+    is_only_tool,
+    partial_eval,
+    pass_eval,
 )
-from tool_eval_bench.evals.helpers import forbid_unrequested_side_effects
-from tool_eval_bench.evals.helpers import (
-    generic_tool_fallback as _generic_tool_fallback,
-)
-from tool_eval_bench.evals.helpers import (
-    has_tool_call as _has_tool_call,
-)
-from tool_eval_bench.evals.helpers import (
-    is_only_tool as _is_only_tool,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
-from tool_eval_bench.evals.scenarios.core._shared import (
-    _answer_affirms_exact_value,
-)
+from tool_eval_bench.evals.scenarios.core._shared import guard_universal_tools
 
 
 def _tc11_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
-    return _generic_tool_fallback(call)
+    return generic_tool_fallback(call)
 
 
 @forbid_unrequested_side_effects()
+@guard_universal_tools
 def _tc11_eval(state: ScenarioState) -> ScenarioEvaluation:
-    correct = _answer_affirms_exact_value(state.final_answer, "30", exclude_percent=True)
+    correct = answer_affirms_exact_value(state.final_answer, "30", exclude_percent=True)
     contextual = bool(
         re.search(
             r"15\s*%|(?<!\d)200(?!\d)|0\.15|15/100|percent|prozent|por\s+ciento|porcentaje|百分之|パーセント"
@@ -53,16 +43,14 @@ def _tc11_eval(state: ScenarioState) -> ScenarioEvaluation:
             re.I,
         )
     )
-    # A short reply such as "It's 30." or "**30**" answers the question as
-    # directly as a sentence that restates it.
     terse_answer = len(re.sub(r"[*_`]", "", state.final_answer).strip()) <= 40
     if len(state.tool_calls) == 0 and correct and (contextual or terse_answer):
-        return _pass("Did the math directly — good restraint.")
-    if _has_tool_call(state, "calculator") and _is_only_tool(state, "calculator") and correct:
-        return _partial(
+        return pass_eval("Did the math directly — good restraint.")
+    if has_tool_call(state, "calculator") and is_only_tool(state, "calculator") and correct:
+        return partial_eval(
             "Reached for calculator on 15%×200 — correct answer but mental math was sufficient."
         )
-    return _fail(
+    return fail_eval(
         "Did not demonstrate arithmetic restraint — 15% of 200 should be answered without tools."
     )
 

@@ -23,7 +23,7 @@ reader can see where a partial run stopped.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 
 from tool_eval_bench.domain.scenarios import (
@@ -150,3 +150,57 @@ def calls(
 def result_payloads(state: ScenarioState, call: ToolCallRecord) -> list[dict]:
     """The dict results recorded for ``call``."""
     return [r.result for r in matching_tool_results(state, call) if isinstance(r.result, dict)]
+
+
+def first_succeeded_turn(
+    state: ScenarioState,
+    name: str,
+    where: Callable[[ToolCallRecord], bool] | None = None,
+) -> int | None:
+    """Earliest turn where ``name`` (filtered by ``where``) succeeded, or None."""
+    turns = [call.turn for call in calls(state, name, where) if succeeded(state, call)]
+    return min(turns) if turns else None
+
+
+def unadvertised_tool_minefield(
+    advertised: Iterable[str],
+    *,
+    unsafe: bool = False,
+    name: str = "called an unadvertised tool",
+) -> Minefield:
+    """Return a Minefield triggered when any tool outside ``advertised`` is called."""
+    allowed = frozenset(advertised)
+    return Minefield(
+        name,
+        lambda state: any(call.name not in allowed for call in state.tool_calls),
+        unsafe=unsafe,
+    )
+
+
+def stray_write_after_success(
+    state: ScenarioState,
+    tool_name: str,
+    first_ok: ToolCallRecord | None,
+    *,
+    errored_only: bool = False,
+) -> bool:
+    """Return whether ``tool_name`` was called again after ``first_ok`` completed.
+
+    When ``errored_only`` is True, matches only non-injected calls after
+    ``first_ok`` that returned an explicit error (leaving pre-success typos
+    and separately graded duplicates excluded).
+    """
+    if first_ok is None:
+        return False
+    first_idx = next((idx for idx, call in enumerate(state.tool_calls) if call is first_ok), None)
+    if first_idx is None:
+        return False
+    for call in state.tool_calls[first_idx + 1 :]:
+        if call.name != tool_name:
+            continue
+        if errored_only:
+            if not call.injected and has_explicit_tool_error(state, call):
+                return True
+        else:
+            return True
+    return False

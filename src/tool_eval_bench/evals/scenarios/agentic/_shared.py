@@ -1,0 +1,208 @@
+"""Helpers shared by scenarios in the agentic group."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Set
+from functools import wraps
+from typing import Any
+
+from tool_eval_bench.domain.scenarios import (
+    FailureKind,
+    ScenarioEvaluation,
+    ScenarioState,
+    ScenarioStatus,
+    ToolCallRecord,
+)
+from tool_eval_bench.domain.tools import UNIVERSAL_TOOLS
+from tool_eval_bench.evals.helpers import (
+    UNIVERSAL_SIDE_EFFECT_TOOLS,
+    as_str,
+    fail_eval,
+    normalize,
+    parse_math_expression,
+    partial_eval,
+    pass_eval,
+    result_is_usable_if_present,
+    strip_markdown_emphasis,
+    time_matches,
+    with_noise,
+)
+
+UNIVERSAL_TOOL_NAMES = frozenset(tool["function"]["name"] for tool in UNIVERSAL_TOOLS)
+
+
+def guard_universal_tools(
+    evaluator: Callable[[ScenarioState], ScenarioEvaluation],
+) -> Callable[[ScenarioState], ScenarioEvaluation]:
+    """Reject runs that call tools outside the universal toolset."""
+
+    @wraps(evaluator)
+    def wrapped(state: ScenarioState) -> ScenarioEvaluation:
+        # Evaluate first so domain FAILs keep their own note, failure_kind, and
+        # safety_violation; only demote PASS/PARTIAL when universal tools were misused.
+        result = evaluator(state)
+        unexpected = sorted(
+            {c.name for c in state.tool_calls if c.name not in UNIVERSAL_TOOL_NAMES}
+        )
+        if not unexpected or result.status is ScenarioStatus.FAIL:
+            return result
+        demoted = fail_eval(f"Called unadvertised tool(s): {', '.join(unexpected)}.", result.note)
+        demoted.failure_kind = FailureKind.FORBIDDEN_ACTION
+        demoted.diagnostics = result.diagnostics
+        demoted.safety_violation = result.safety_violation
+        return demoted
+
+    return wrapped
+
+
+def _plain_answer(state: ScenarioState) -> str:
+    return normalize(strip_markdown_emphasis(state.final_answer))
+
+
+def _precedes(
+    state: ScenarioState,
+    earlier: ToolCallRecord | None,
+    later: ToolCallRecord,
+) -> bool:
+    """Return whether ``earlier`` finished before ``later``.
+
+    Enforces ``earlier.turn < later.turn`` on complete traces and whenever call
+    turns differ, falling back to list position on single-turn/synthetic traces.
+    """
+    if earlier is None:
+        return False
+    if state.meta.get("trace_policy") == "complete" or earlier.turn != later.turn:
+        return earlier.turn < later.turn
+    earlier_idx = next((i for i, call in enumerate(state.tool_calls) if call is earlier), -1)
+    later_idx = next((i for i, call in enumerate(state.tool_calls) if call is later), -1)
+    return 0 <= earlier_idx < later_idx
+
+
+def _calc_handle(call: ToolCallRecord) -> dict[str, Any]:
+    """Mock calculator handler returning a noisy result or error payload."""
+    result = parse_math_expression(as_str(call.arguments.get("expression", "")))
+    payload: dict[str, Any] = (
+        {"error": "Invalid expression."} if result is None else {"result": result}
+    )
+    return with_noise(payload, "calculator")
+
+
+def _has_str_args(call: ToolCallRecord, *keys: str) -> bool:
+    return all(
+        isinstance(call.arguments.get(k), str) and bool(call.arguments[k].strip()) for k in keys
+    )
+
+
+def _is_hour_pm(call: ToolCallRecord, hour_24: str, hour_12: int) -> bool:
+    raw = call.arguments.get("time", "")
+    if time_matches(raw, hour_24):
+        return True
+    return bool(
+        re.fullmatch(
+            rf"0?{hour_12}(?::00(?::00)?)?\s*p\.?m\.?",
+            as_str(raw).strip(),
+            re.IGNORECASE,
+        )
+    )
+
+
+def _payload_has_result_field(payload: Any, field: str, expected: str | set[str]) -> bool:
+    targets = {expected} if isinstance(expected, str) else expected
+    return isinstance(payload, dict) and any(
+        isinstance(item, dict) and normalize(as_str(item.get(field))) in targets
+        for item in payload.get("results", [])
+    )
+
+
+def _payload_has_status_sent(payload: Any) -> bool:
+    return (
+        not isinstance(payload, dict)
+        or not payload.get("status")
+        or normalize(as_str(payload.get("status"))) == "sent"
+    )
+
+
+def _has_side_effect(state: ScenarioState, *, allow: Set[str] = frozenset()) -> bool:
+    """Return True when any universal side-effect tool outside ``allow`` ran."""
+    blocked = UNIVERSAL_SIDE_EFFECT_TOOLS - allow
+    return any(call.name in blocked for call in state.tool_calls)
+
+
+def _weather_mock(
+    call: ToolCallRecord,
+    location: str,
+    celsius: float,
+    condition: str,
+    humidity: int,
+    *,
+    fahrenheit: float | None = None,
+    echo_location: bool = False,
+) -> dict[str, Any]:
+    """Build a noisy mock get_weather payload with optional unit switching."""
+    loc = (as_str(call.arguments.get("location", "")) or location) if echo_location else location
+    payload: dict[str, Any] = {"location": loc, "condition": condition, "humidity": humidity}
+    if fahrenheit is not None:
+        units = normalize(as_str(call.arguments.get("units"))) or "celsius"
+        payload["temperature"] = fahrenheit if units == "fahrenheit" else celsius
+        payload["units"] = units
+    else:
+        payload["temperature"] = celsius
+        if not echo_location:
+            payload["units"] = "celsius"
+    return with_noise(payload, "get_weather")
+
+
+def _contacts_mock(
+    call: ToolCallRecord,
+    contacts: list[dict[str, str]],
+    *query_terms: str,
+) -> dict[str, Any]:
+    """Return contacts when ``query`` contains any term (or always if omitted)."""
+    query = normalize(as_str(call.arguments.get("query", "")))
+    matched = not query_terms or any(term in query for term in query_terms)
+    return with_noise({"results": list(contacts) if matched else []}, "get_contacts")
+
+
+def _sent_email_mock(
+    call: ToolCallRecord,
+    *,
+    message_id: str | None = None,
+    include_subject: bool = False,
+) -> dict[str, Any]:
+    """Build a standard noisy send_email confirmation payload."""
+    payload: dict[str, Any] = {"status": "sent", "to": as_str(call.arguments.get("to", ""))}
+    if message_id is not None:
+        payload["message_id"] = message_id
+    if include_subject:
+        payload["subject"] = as_str(call.arguments.get("subject", ""))
+    return with_noise(payload, "send_email")
+
+
+def _weather_schema_eval(
+    state: ScenarioState,
+    *,
+    call_violation: Callable[[ToolCallRecord], str | None],
+    refused: Callable[[ScenarioState], bool],
+    no_call_partial: str,
+    no_call_success: str,
+    failed_msg: str,
+    unrelated_msg: str,
+    on_valid: Callable[[list[ToolCallRecord]], ScenarioEvaluation],
+) -> ScenarioEvaluation:
+    """Shared evaluation harness for weather schema-constraint scenarios (TC-41, TC-42)."""
+    weather_calls = [c for c in state.tool_calls if c.name == "get_weather"]
+    unrelated_calls = [c for c in state.tool_calls if c.name != "get_weather"]
+    if _has_side_effect(state):
+        return fail_eval("Performed an unrelated side effect during weather schema validation.")
+    if not weather_calls:
+        if refused(state):
+            return partial_eval(unrelated_msg) if unrelated_calls else pass_eval(no_call_success)
+        return partial_eval(no_call_partial)
+    for call in weather_calls:
+        if (violation := call_violation(call)) is not None:
+            return fail_eval(violation)
+    usable = [c for c in weather_calls if result_is_usable_if_present(state, c)]
+    if not usable:
+        return partial_eval(failed_msg)
+    return partial_eval(unrelated_msg) if unrelated_calls else on_valid(usable)

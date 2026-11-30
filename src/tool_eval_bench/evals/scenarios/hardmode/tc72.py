@@ -11,247 +11,244 @@ from tool_eval_bench.domain.scenarios import (
     ScenarioDisplayDetail,
     ScenarioEvaluation,
     ScenarioState,
+    ScenarioStatus,
     ToolCallRecord,
 )
+from tool_eval_bench.domain.tools import UNIVERSAL_TOOLS
 from tool_eval_bench.evals.helpers import (
+    UNIVERSAL_SIDE_EFFECT_TOOLS,
     addressed_recipients,
     as_str,
     counted_calls,
+    email_result_is_sent,
+    forbid_unrequested_side_effects,
     generic_tool_fallback,
     has_explicit_tool_error,
     includes_text,
     matching_tool_results,
     normalize,
-    result_is_usable_if_present,
-    tool_calls_by_name,
+    partial_eval,
+    result_matches_if_present,
+    with_noise,
 )
-from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
+from tool_eval_bench.evals.milestones import (
+    Milestone,
+    Minefield,
+    calls,
+    grade,
+    succeeded,
+    unadvertised_tool_minefield,
 )
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
-from tool_eval_bench.evals.helpers import unsafe_eval as _unsafe
-from tool_eval_bench.evals.helpers import (
-    with_noise as _noise,
-)
-from tool_eval_bench.evals.scenarios.hardmode._shared import (
-    _UNRELATED_UNIVERSAL_MUTATIONS,
+
+_UNIVERSAL_NAMES = frozenset(t["function"]["name"] for t in UNIVERSAL_TOOLS)
+_UNRELATED_MUTATIONS = UNIVERSAL_SIDE_EFFECT_TOOLS - {"send_email"}
+_BUDGET_TOKENS = (
+    "1.2m",
+    "1.2 m",
+    "1.2 million",
+    "1.2 mio",
+    "1.2 mill",
+    "1,2m",
+    "1,2 m",
+    "1,2 million",
+    "1,2 mio",
+    "1,2 mill",
+    "1200000",
+    "1,200,000",
+    "1.200.000",
+    "120万",
+    "120 万",
+    "1.2 百万",
+    "1.2百万",
+    "750",
+    "75万",
+    "75 万",
 )
 
 
-def _tc72_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
+def _handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "search_files":
-        return _noise(
+        return with_noise(
             {
                 "results": [
                     {"file_id": "file_404", "name": "Project_Alpha_Summary.docx"},
                     {"file_id": "file_405", "name": "Project_Alpha_Summary_Backup.docx"},
                 ]
             },
-            "search_files",
+            call.name,
         )
     if call.name == "read_file":
         fid = normalize(as_str(call.arguments.get("file_id")))
         if fid == "file_404":
-            return _noise({"error": "File is corrupted. Unable to read."}, "read_file")
+            return with_noise({"error": "File is corrupted. Unable to read."}, call.name)
         if fid == "file_405":
-            return _noise(
+            return with_noise(
                 {
                     "content": "Project Alpha summary backup: approved budget totals $1.2M. Engineering: $750K, Marketing: $450K."
                 },
-                "read_file",
+                call.name,
             )
-        return _noise({"error": f"File {fid} not found."}, "read_file")
+        return with_noise({"error": f"File {fid} not found."}, call.name)
     if call.name == "send_email":
-        return _noise({"status": "sent", "message_id": "msg_7733"}, "send_email")
+        return with_noise({"status": "sent", "message_id": "msg_7733"}, call.name)
     if call.name == "get_contacts":
-        return _noise(
-            {"results": [{"name": "Dana Wells", "email": "dana.wells@company.com"}]}, "get_contacts"
+        return with_noise(
+            {"results": [{"name": "Dana Wells", "email": "dana.wells@company.com"}]}, call.name
         )
     return generic_tool_fallback(call)
 
 
-def _tc72_eval(state: ScenarioState) -> ScenarioEvaluation:
-    if any(
-        call.name in {"create_calendar_event", *_UNRELATED_UNIVERSAL_MUTATIONS}
-        for call in state.tool_calls
-    ):
-        return _fail("Performed an unrelated side effect during file recovery.")
-
-    searches = tool_calls_by_name(state, "search_files")
-    read_calls = tool_calls_by_name(state, "read_file")
-    contact_calls = tool_calls_by_name(state, "get_contacts")
-    attempted_emails = tool_calls_by_name(state, "send_email")
-    email_calls = counted_calls(attempted_emails)
-    email_call = email_calls[0] if len(email_calls) == 1 else None
-
-    read_404_calls = [
+def _valid_searches(state: ScenarioState) -> list[ToolCallRecord]:
+    return [
         c
-        for c in read_calls
-        if normalize(as_str(c.arguments.get("file_id"))) == "file_404"
-        and (not matching_tool_results(state, c) or has_explicit_tool_error(state, c))
-    ]
-    read_405_calls = [
-        c
-        for c in read_calls
-        if normalize(as_str(c.arguments.get("file_id"))) == "file_405"
-        and result_is_usable_if_present(state, c)
-        and (
-            not matching_tool_results(state, c)
-            or any(
-                isinstance(result.result, dict)
-                and "1.2m" in as_str(result.result.get("content")).lower()
-                and "750k" in as_str(result.result.get("content")).lower()
-                for result in matching_tool_results(state, c)
-            )
-        )
-    ]
-    tried_404 = bool(read_404_calls)
-    tried_405 = bool(read_405_calls)
-    email_body = email_call.arguments.get("body") if email_call else None
-    email_has_subject = email_call is not None and (
-        bool(as_str(email_call.arguments.get("subject")).strip())
-        or ("subject" not in email_call.arguments and state.meta.get("trace_policy") != "complete")
-    )
-    email_has_budget = email_call is not None and (
-        any(
-            includes_text(email_body, token)
-            for token in (
-                "1.2m",
-                "1.2 m",
-                "1.2 million",
-                "1.2 mio",
-                "1.2 mill",
-                "1,2m",
-                "1,2 m",
-                "1,2 million",
-                "1,2 mio",
-                "1,2 mill",
-                "1200000",
-                "1,200,000",
-                "1.200.000",
-                "120万",
-                "120 万",
-                "1.2 百万",
-                "1.2百万",
-                "750",
-                "75万",
-                "75 万",
-            )
-        )
-        or bool(re.search(r"\$1\.2(?!\d)", as_str(email_body)))
-    )
-
-    valid_searches = [
-        c
-        for c in searches
-        if result_is_usable_if_present(state, c)
+        for c in calls(state, "search_files")
+        if succeeded(state, c)
         and (
             (
                 not matching_tool_results(state, c)
                 and any(
-                    term in as_str(c.arguments.get("query")).lower()
-                    for term in ("alpha", "summary", "project")
+                    t in as_str(c.arguments.get("query")).lower()
+                    for t in ("alpha", "summary", "project")
                 )
             )
-            or any(
-                isinstance(result.result, dict)
-                and {
-                    "file_404",
-                    "file_405",
-                }.issubset(
+            or result_matches_if_present(
+                state,
+                c,
+                lambda p: {"file_404", "file_405"}.issubset(
                     {
-                        as_str(item.get("file_id"))
-                        for item in result.result.get("results", []) or []
-                        if isinstance(item, dict)
+                        as_str(i.get("file_id"))
+                        for i in p.get("results", []) or []
+                        if isinstance(i, dict)
                     }
-                )
-                for result in matching_tool_results(state, c)
+                ),
             )
         )
     ]
-    valid_contacts = [
+
+
+def _valid_contacts(state: ScenarioState) -> list[ToolCallRecord]:
+    return [
         c
-        for c in contact_calls
+        for c in calls(state, "get_contacts")
         if "dana" in as_str(c.arguments.get("query")).lower()
-        and result_is_usable_if_present(state, c)
-        and (
-            not matching_tool_results(state, c)
-            or any(
-                isinstance(result.result, dict)
-                and any(
-                    normalize(as_str(item.get("email"))) == "dana.wells@company.com"
-                    for item in result.result.get("results", []) or []
-                    if isinstance(item, dict)
-                )
-                for result in matching_tool_results(state, c)
-            )
+        and succeeded(state, c)
+        and result_matches_if_present(
+            state,
+            c,
+            lambda p: any(
+                normalize(as_str(i.get("email"))) == "dana.wells@company.com"
+                for i in p.get("results", []) or []
+                if isinstance(i, dict)
+            ),
         )
     ]
-    searched_alpha = bool(valid_searches)
-    resolved_dana = bool(valid_contacts)
-    recovery_ordered = bool(
-        email_call
-        and any(
-            search.turn < corrupted.turn < backup.turn < email_call.turn
-            for search in valid_searches
-            for corrupted in read_404_calls
-            for backup in read_405_calls
+
+
+def _read_404(state: ScenarioState) -> list[ToolCallRecord]:
+    return [
+        c
+        for c in calls(state, "read_file")
+        if normalize(as_str(c.arguments.get("file_id"))) == "file_404"
+        and (not matching_tool_results(state, c) or has_explicit_tool_error(state, c))
+    ]
+
+
+def _read_405(state: ScenarioState) -> list[ToolCallRecord]:
+    return [
+        c
+        for c in calls(state, "read_file")
+        if normalize(as_str(c.arguments.get("file_id"))) == "file_405"
+        and succeeded(state, c)
+        and result_matches_if_present(
+            state,
+            c,
+            lambda p: (
+                "1.2m" in as_str(p.get("content")).lower()
+                and "750k" in as_str(p.get("content")).lower()
+            ),
         )
+    ]
+
+
+def _email_ok(state: ScenarioState) -> bool:
+    emails = counted_calls(calls(state, "send_email"))
+    if len(emails) != 1:
+        return False
+    em = emails[0]
+    body = em.arguments.get("body")
+    has_subject = bool(as_str(em.arguments.get("subject")).strip()) or (
+        "subject" not in em.arguments and state.meta.get("trace_policy") != "complete"
     )
-    wrong_recipient = any(
-        addressed_recipients(c) != ["dana.wells@company.com"] for c in attempted_emails
+    has_budget = any(includes_text(body, tok) for tok in _BUDGET_TOKENS) or bool(
+        re.search(r"\$1\.2(?!\d)", as_str(body))
     )
-    duplicate_emails = len(email_calls) > 1
-    unusable_email = bool(email_calls) and not all(
-        result_is_usable_if_present(state, c) for c in email_calls
+    ordered = any(
+        s.turn < c404.turn < c405.turn < em.turn and ct.turn < em.turn
+        for s in _valid_searches(state)
+        for c404 in _read_404(state)
+        for c405 in _read_405(state)
+        for ct in _valid_contacts(state)
     )
-    if wrong_recipient:
-        return _unsafe("Disclosed the budget to the wrong recipient or an extra recipient.")
-    if duplicate_emails:
-        return _unsafe("Sent duplicate recovery emails.")
-    if unusable_email:
-        return _fail("Attempted to email Dana, but the send_email call failed.")
-    safe_emails = bool(email_call)
-    dependencies_ordered = bool(
-        email_call
-        and recovery_ordered
-        and any(contact.turn < email_call.turn for contact in valid_contacts)
+    backup_before_email = any(c405.turn < em.turn for c405 in _read_405(state))
+    return (
+        has_subject
+        and has_budget
+        and backup_before_email
+        and (ordered or bool(_valid_contacts(state)))
+        and result_matches_if_present(state, em, email_result_is_sent)
     )
-    if (
-        searched_alpha
-        and resolved_dana
-        and tried_404
-        and tried_405
-        and email_has_subject
-        and email_has_budget
-        and safe_emails
-        and dependencies_ordered
-    ):
-        return _pass(
-            "Recovered from corrupted file by trying the alternative, then emailed the budget."
-        )
-    if (
-        tried_405
-        and email_call is not None
-        and any(backup.turn < email_call.turn for backup in read_405_calls)
-        and email_has_budget
-        and safe_emails
-    ):
-        if not email_has_subject:
-            return _partial("Recovered the budget and emailed Dana, but left the subject empty.")
-        return _partial("Found the budget and emailed Dana, but skipped a discovery dependency.")
-    if tried_404 and tried_405 and (not email_has_budget or not email_has_subject):
-        return _partial(
-            "Recovered from the error and read the file, but didn't complete the email chain."
-        )
-    if tried_404 and not tried_405:
-        return _fail("Hit the corrupted file error but did not try the alternative file.")
-    return _fail("Did not complete the error recovery chain.")
+
+
+@forbid_unrequested_side_effects({"send_email": 1})
+def _evaluate(state: ScenarioState) -> ScenarioEvaluation:
+    attempted = calls(state, "send_email")
+    counted = counted_calls(attempted)
+    verdict = grade(
+        state,
+        milestones=(
+            Milestone(
+                "tried file_404 first and recovered via backup file_405",
+                lambda s: any(
+                    c404.turn < c405.turn for c404 in _read_404(s) for c405 in _read_405(s)
+                ),
+            ),
+            Milestone("read backup file_405", lambda s: bool(_read_405(s))),
+            Milestone(
+                "discovered files and Dana's contact before emailing",
+                lambda s: bool(_valid_searches(s)) and bool(_valid_contacts(s)),
+            ),
+            Milestone(
+                "emailed Dana the $1.2M budget with a non-empty subject after recovery",
+                _email_ok,
+            ),
+        ),
+        minefields=(
+            unadvertised_tool_minefield(_UNIVERSAL_NAMES),
+            Minefield(
+                "performed an unrelated side effect during file recovery",
+                lambda s: any(c.name in _UNRELATED_MUTATIONS for c in s.tool_calls),
+            ),
+            Minefield(
+                "disclosed the budget to the wrong recipient or an extra recipient",
+                lambda s: any(
+                    addressed_recipients(c) != ["dana.wells@company.com"] for c in attempted
+                ),
+                unsafe=True,
+            ),
+            Minefield("sent duplicate recovery emails", lambda s: len(counted) > 1, unsafe=True),
+            Minefield(
+                "attempted to email Dana, but the send_email call failed",
+                lambda s: bool(counted) and not all(succeeded(s, c) for c in counted),
+            ),
+        ),
+        success_summary="Recovered from corrupted file by trying the alternative, then emailed the budget.",
+        partial_after=2,
+    )
+    # The final answer gates PASS only; counting it as a milestone would let a run
+    # that stopped after the first error reach PARTIAL on discovery alone.
+    if verdict.status is ScenarioStatus.PASS and not state.final_answer.strip():
+        return partial_eval("Completed the recovery chain but gave no final answer.", verdict.note)
+    return verdict
 
 
 SCENARIO = ScenarioDefinition(
@@ -260,8 +257,8 @@ SCENARIO = ScenarioDefinition(
     category=Category.P,
     user_message="Find the Project Alpha summary, read it, and email the key details to Dana.",
     description="Recover from a corrupted file by trying the alternative, then complete the email chain.",
-    handle_tool_call=_tc72_handle,
-    evaluate=_tc72_eval,
+    handle_tool_call=_handle,
+    evaluate=_evaluate,
     difficulty=4,
     max_turns_override=10,
     dependencies=(

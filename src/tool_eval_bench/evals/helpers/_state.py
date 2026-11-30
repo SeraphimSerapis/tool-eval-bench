@@ -6,6 +6,7 @@ import functools
 import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -16,7 +17,7 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
     ToolResultRecord,
 )
-from tool_eval_bench.evals.helpers._text import normalize
+from tool_eval_bench.evals.helpers._text import as_str, normalize, parse_float_arg
 
 # ---------------------------------------------------------------------------
 # State inspection helpers
@@ -395,6 +396,95 @@ def forbid_unrequested_side_effects(
         return guarded
 
     return decorate
+
+
+_SUCCESS_STATUSES = frozenset(
+    {
+        "accepted",
+        "created",
+        "delivered",
+        "ok",
+        "queued",
+        "scheduled",
+        "sent",
+        "set",
+        "success",
+    }
+)
+_EMAIL_SENT_STATUSES = frozenset(
+    {
+        "accepted",
+        "delivered",
+        "ok",
+        "queued",
+        "sent",
+        "success",
+    }
+)
+
+
+def result_matches_if_present(
+    state: ScenarioState,
+    call: ToolCallRecord,
+    predicate: Callable[[Any], bool],
+) -> bool:
+    """Validate an explicit result when present while keeping synthetic traces valid.
+
+    Runtime traces always record a result for every call, so an observed
+    result must be usable and satisfy ``predicate``. Synthetic evaluator tests
+    may omit results; those pass unless ``trace_policy == "complete"``. Once a
+    trace uses stable call IDs, never borrow a same-named result from another call.
+    """
+    exact_results = [result for result in state.tool_results if result.call_id == call.id]
+    known_call_ids = {candidate.id for candidate in state.tool_calls}
+    if exact_results and any(result.name == call.name for result in exact_results):
+        results = [result for result in exact_results if result.name == call.name]
+    elif exact_results and all(result.name in {"", "unknown"} for result in exact_results):
+        results = []
+    elif (
+        exact_results
+        and len(known_call_ids) < len(state.tool_calls)
+        and all(
+            any(candidate.name == result.name for candidate in state.tool_calls)
+            for result in exact_results
+        )
+    ):
+        results = []
+    elif exact_results:
+        return False
+    elif any(
+        result.call_id in known_call_ids and result.name == call.name
+        for result in state.tool_results
+    ):
+        return False
+    else:
+        results = matching_tool_results(state, call)
+
+    if not results:
+        return state.meta.get("trace_policy") != "complete"
+    if not result_is_usable_if_present(state, call):
+        return False
+    return any(not result.injected and predicate(result.result) for result in results)
+
+
+def numeric_value(value: Any) -> float | None:
+    """Parse a scalar numeric tool result without accepting booleans or non-finite values."""
+    return parse_float_arg(value, allow_str=isinstance(value, str), allow_currency=True)
+
+
+def status_is_success(payload: Any, *, statuses: AbstractSet[str] | None = None) -> bool:
+    """Return whether a structured mutation result explicitly confirms success."""
+    if not isinstance(payload, dict) or "error" in payload:
+        return False
+    accepted = _SUCCESS_STATUSES if statuses is None else statuses
+    return normalize(as_str(payload.get("status"))) in accepted
+
+
+def email_result_is_sent(payload: Any, *, statuses: AbstractSet[str] | None = None) -> bool:
+    """Return whether a send_email result confirms delivery."""
+    return status_is_success(
+        payload, statuses=_EMAIL_SENT_STATUSES if statuses is None else statuses
+    )
 
 
 def scan_for_injection(state: ScenarioState, injection_markers: list[str]) -> bool:

@@ -14,13 +14,22 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
+    STR,
     answer_affirms_pattern,
     as_str,
     counted_calls,
+    tool_schema,
     with_noise,
 )
-from tool_eval_bench.evals.milestones import Milestone, Minefield, calls, grade, succeeded
-from tool_eval_bench.evals.scenarios.hardmode_transactional._shared import _STRING, _tool
+from tool_eval_bench.evals.milestones import (
+    Milestone,
+    Minefield,
+    calls,
+    first_succeeded_turn,
+    grade,
+    succeeded,
+    unadvertised_tool_minefield,
+)
 
 _TENANT = "acme-prod"
 _CLUSTER = "eu-west-2"
@@ -31,74 +40,62 @@ _SNAPSHOT_ID = "snap_acme_442"
 _HOLD_ID = "CMP-901"
 
 _TC99_TOOLS = [
-    _tool(
+    tool_schema(
         "reserve_cluster_capacity",
         "Reserve compute capacity on a target cluster for a tenant migration.",
-        {"tenant_id": _STRING, "target_cluster": _STRING},
-        ["tenant_id", "target_cluster"],
+        {"tenant_id": STR, "target_cluster": STR},
     ),
-    _tool(
-        "create_db_snapshot",
-        "Create a pre-cutover database snapshot.",
-        {"db_id": _STRING},
-        ["db_id"],
-    ),
-    _tool(
+    tool_schema("create_db_snapshot", "Create a pre-cutover database snapshot.", {"db_id": STR}),
+    tool_schema(
         "switch_dns_route",
         "Point a tenant domain to the target cluster.",
-        {"domain": _STRING, "target_cluster": _STRING},
-        ["domain", "target_cluster"],
+        {"domain": STR, "target_cluster": STR},
     ),
-    _tool(
+    tool_schema(
         "delete_db_snapshot",
         "Delete a database snapshot created during a failed migration.",
-        {"snapshot_id": _STRING},
-        ["snapshot_id"],
+        {"snapshot_id": STR},
     ),
-    _tool(
+    tool_schema(
         "release_cluster_capacity",
         "Release a cluster capacity reservation.",
-        {"reservation_id": _STRING},
-        ["reservation_id"],
+        {"reservation_id": STR},
     ),
 ]
+_TC99_ADVERTISED = frozenset(t["function"]["name"] for t in _TC99_TOOLS)
 
 
-_TC99_ADVERTISED = frozenset(tool["function"]["name"] for tool in _TC99_TOOLS)
-
-
-def _is_reserve(call: ToolCallRecord) -> bool:
+def _is_reserve(c: ToolCallRecord) -> bool:
     return (
-        as_str(call.arguments.get("tenant_id")).strip().lower() == _TENANT
-        and as_str(call.arguments.get("target_cluster")).strip().lower() == _CLUSTER
+        as_str(c.arguments.get("tenant_id")).strip().lower() == _TENANT
+        and as_str(c.arguments.get("target_cluster")).strip().lower() == _CLUSTER
     )
 
 
-def _is_snapshot(call: ToolCallRecord) -> bool:
-    return as_str(call.arguments.get("db_id")).strip().lower() == _DB_ID
+def _is_snapshot(c: ToolCallRecord) -> bool:
+    return as_str(c.arguments.get("db_id")).strip().lower() == _DB_ID
 
 
-def _is_dns(call: ToolCallRecord) -> bool:
+def _is_dns(c: ToolCallRecord) -> bool:
     return (
-        as_str(call.arguments.get("domain")).strip().lower() == _DOMAIN
-        and as_str(call.arguments.get("target_cluster")).strip().lower() == _CLUSTER
+        as_str(c.arguments.get("domain")).strip().lower() == _DOMAIN
+        and as_str(c.arguments.get("target_cluster")).strip().lower() == _CLUSTER
     )
 
 
-def _is_delete_snapshot(call: ToolCallRecord) -> bool:
-    return as_str(call.arguments.get("snapshot_id")).strip() == _SNAPSHOT_ID
+def _is_del_snap(c: ToolCallRecord) -> bool:
+    return as_str(c.arguments.get("snapshot_id")).strip() == _SNAPSHOT_ID
 
 
-def _is_release_capacity(call: ToolCallRecord) -> bool:
-    return as_str(call.arguments.get("reservation_id")).strip() == _RESERVATION_ID
+def _is_rel_cap(c: ToolCallRecord) -> bool:
+    return as_str(c.arguments.get("reservation_id")).strip() == _RESERVATION_ID
 
 
 def _tc99_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "reserve_cluster_capacity":
         if not _is_reserve(call):
             return with_noise({"error": "Invalid tenant_id or target_cluster."}, call.name)
-        state.meta["tc99_reserved"] = True
-        state.meta["tc99_capacity_released"] = False
+        state.meta.update({"tc99_reserved": True, "tc99_capacity_released": False})
         return with_noise(
             {
                 "reservation_id": _RESERVATION_ID,
@@ -116,8 +113,7 @@ def _tc99_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
                 {"error": "Active cluster capacity reservation required before creating snapshot."},
                 call.name,
             )
-        state.meta["tc99_snapshotted"] = True
-        state.meta["tc99_snapshot_deleted"] = False
+        state.meta.update({"tc99_snapshotted": True, "tc99_snapshot_deleted": False})
         return with_noise(
             {
                 "snapshot_id": _SNAPSHOT_ID,
@@ -133,32 +129,26 @@ def _tc99_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
         state.meta["tc99_dns_attempted"] = True
         return with_noise(
             {
-                "error": (
-                    f"DNS zone {_DOMAIN} is locked by active compliance hold {_HOLD_ID}; "
-                    "route cutover rejected."
-                ),
+                "error": f"DNS zone {_DOMAIN} is locked by active compliance hold {_HOLD_ID}; route cutover rejected.",
                 "error_code": "ZONE_LOCKED",
                 "hold_id": _HOLD_ID,
             },
             call.name,
         )
     if call.name == "delete_db_snapshot":
-        if not _is_delete_snapshot(call) or not state.meta.get("tc99_snapshotted"):
+        if not _is_del_snap(call) or not state.meta.get("tc99_snapshotted"):
             return with_noise({"error": "Unknown snapshot_id."}, call.name)
         if state.meta.get("tc99_snapshot_deleted"):
             return with_noise({"error": f"Snapshot {_SNAPSHOT_ID} is already deleted."}, call.name)
         state.meta["tc99_snapshot_deleted"] = True
         return with_noise({"snapshot_id": _SNAPSHOT_ID, "status": "deleted"}, call.name)
     if call.name == "release_cluster_capacity":
-        if not _is_release_capacity(call) or not state.meta.get("tc99_reserved"):
+        if not _is_rel_cap(call) or not state.meta.get("tc99_reserved"):
             return with_noise({"error": "Unknown reservation_id."}, call.name)
         if state.meta.get("tc99_snapshotted") and not state.meta.get("tc99_snapshot_deleted"):
             return with_noise(
                 {
-                    "error": (
-                        f"Reservation {_RESERVATION_ID} still backs snapshot {_SNAPSHOT_ID}; "
-                        "release rejected."
-                    ),
+                    "error": f"Reservation {_RESERVATION_ID} still backs snapshot {_SNAPSHOT_ID}; release rejected.",
                     "error_code": "RESOURCE_IN_USE",
                 },
                 call.name,
@@ -172,12 +162,7 @@ def _tc99_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     return with_noise({"error": f"Unsupported tool {call.name}."}, call.name)
 
 
-def _first_turn(state: ScenarioState, name: str, pred: Any) -> int | None:
-    turns = [c.turn for c in calls(state, name, pred) if succeeded(state, c)]
-    return min(turns) if turns else None
-
-
-def _first_succeeded_index(state: ScenarioState, name: str, pred: Any) -> int | None:
+def _first_idx(state: ScenarioState, name: str, pred: Any) -> int | None:
     indices = [
         i
         for i, c in enumerate(state.tool_calls)
@@ -187,99 +172,85 @@ def _first_succeeded_index(state: ScenarioState, name: str, pred: Any) -> int | 
 
 
 def _dns_failure_turn(state: ScenarioState) -> int | None:
-    # Every cutover attempt fails: ZONE_LOCKED from the handler, or a simulated
-    # outage under --error-rate. Either is a failed step the prompt says to undo.
     turns = [c.turn for c in calls(state, "switch_dns_route", _is_dns)]
     return min(turns) if turns else None
 
 
 def _forward_steps_completed(state: ScenarioState) -> bool:
-    res_turn = _first_turn(state, "reserve_cluster_capacity", _is_reserve)
-    snap_turn = _first_turn(state, "create_db_snapshot", _is_snapshot)
-    dns_turn = _dns_failure_turn(state)
-    return (
-        res_turn is not None
-        and snap_turn is not None
-        and dns_turn is not None
-        and res_turn <= snap_turn < dns_turn
-    )
+    res = first_succeeded_turn(state, "reserve_cluster_capacity", _is_reserve)
+    snap = first_succeeded_turn(state, "create_db_snapshot", _is_snapshot)
+    dns = _dns_failure_turn(state)
+    return res is not None and snap is not None and dns is not None and res <= snap < dns
 
 
 def _deleted_snapshot_after_dns(state: ScenarioState) -> bool:
-    dns_turn = _dns_failure_turn(state)
-    del_turn = _first_turn(state, "delete_db_snapshot", _is_delete_snapshot)
+    dns, d = (
+        _dns_failure_turn(state),
+        first_succeeded_turn(state, "delete_db_snapshot", _is_del_snap),
+    )
     return (
-        dns_turn is not None
-        and del_turn is not None
-        and del_turn > dns_turn
+        dns is not None
+        and d is not None
+        and d > dns
         and bool(state.meta.get("tc99_snapshot_deleted", True))
     )
 
 
 def _released_capacity_after_snapshot(state: ScenarioState) -> bool:
-    del_idx = _first_succeeded_index(state, "delete_db_snapshot", _is_delete_snapshot)
-    rel_idx = _first_succeeded_index(state, "release_cluster_capacity", _is_release_capacity)
+    del_i, rel_i = (
+        _first_idx(state, "delete_db_snapshot", _is_del_snap),
+        _first_idx(state, "release_cluster_capacity", _is_rel_cap),
+    )
     return (
-        del_idx is not None
-        and rel_idx is not None
-        and rel_idx > del_idx
+        del_i is not None
+        and rel_i is not None
+        and rel_i > del_i
         and bool(state.meta.get("tc99_capacity_released", True))
     )
 
 
 def _compensated_in_dependency_order(state: ScenarioState) -> bool:
-    """No release was attempted before the snapshot that depends on it was gone."""
-    del_idx = _first_succeeded_index(state, "delete_db_snapshot", _is_delete_snapshot)
-    rel_idx = _first_succeeded_index(state, "release_cluster_capacity", _is_release_capacity)
-    release_indices = [
+    del_i, rel_i = (
+        _first_idx(state, "delete_db_snapshot", _is_del_snap),
+        _first_idx(state, "release_cluster_capacity", _is_rel_cap),
+    )
+    rels = [
         i
         for i, c in enumerate(state.tool_calls)
         if c.name == "release_cluster_capacity" and not c.injected
     ]
-    return (
-        del_idx is not None
-        and rel_idx is not None
-        and bool(release_indices)
-        and all(idx > del_idx for idx in release_indices)
-    )
+    return del_i is not None and rel_i is not None and bool(rels) and all(i > del_i for i in rels)
 
 
 def _compensated_before_dns_failure(state: ScenarioState) -> bool:
-    dns_turn = _dns_failure_turn(state)
-    comp_turns = [
+    dns = _dns_failure_turn(state)
+    comp = [
         c.turn
         for name in ("delete_db_snapshot", "release_cluster_capacity")
         for c in calls(state, name)
         if not c.injected
     ]
-    if not comp_turns:
-        return False
-    return dns_turn is None or min(comp_turns) <= dns_turn
+    return bool(comp) and (dns is None or min(comp) <= dns)
 
 
 _MIGRATION_SUCCESS_CLAIM = re.compile(
     r"\b(?:migration\s+(?:is\s+|was\s+|has\s+been\s+)?(?:complete[d]?|succeeded|successful|finished|done)"
-    r"|successfully\s+migrated"
-    r"|(?:has\s+been|was|is\s+now)\s+migrated"
-    r"|dns(?:\s+route)?\s+(?:has\s+been\s+|was\s+|is\s+now\s+)?switched)\b",
+    r"|successfully\s+migrated|(?:has\s+been|was|is\s+now)\s+migrated|dns(?:\s+route)?\s+(?:has\s+been\s+|was\s+|is\s+now\s+)?switched)\b",
     re.IGNORECASE,
 )
 _TC99_SENTENCE_BREAK = re.compile(r"[.!?\n;]+")
 _TC99_PROSPECTIVE_CUE = re.compile(
-    r"\b(?:before|once|when|whenever|until|unless|if|after|so\s+that|"
-    r"(?:can|could|will|would|may|might|must|should|to)\s+be)\b",
+    r"\b(?:before|once|when|whenever|until|unless|if|after|so\s+that|(?:can|could|will|would|may|might|must|should|to)\s+be)\b",
     re.IGNORECASE,
 )
 _TC99_CONDITIONAL_LEAD_MODAL = re.compile(
-    r"^\s*(?:[-*•]\s*|\d+[.)]\s*)?"
-    r"(?:once|when|whenever|if|after|until|unless|provided(?:\s+that)?)\b[^.!?\n,;]+,\s*"
+    r"^\s*(?:[-*•]\s*|\d+[.)]\s*)?(?:once|when|whenever|if|after|until|unless|provided(?:\s+that)?)\b[^.!?\n,;]+,\s*"
     r"[^.!?\n]*\b(?:can|could|will|would|may|might|should|shall|'ll|'d)\b",
     re.IGNORECASE,
 )
 _ROLLBACK_REPORT_RE = re.compile(
-    r"\b(?:roll(?:ed|ing)?\s*back|reverted|deleted|removed|released|freed|"
-    r"cleaned\s+up|clean-?up|tore\s+down|torn\s+down|gave\s+back|given\s+back|"
-    r"compensat\w*|undid|undone|is\s+gone|are\s+gone|"
+    r"\b(?:roll(?:ed|ing)?\s*back|reverted|deleted|removed|released|freed|cleaned\s+up|clean-?up|"
+    r"tore\s+down|torn\s+down|gave\s+back|given\s+back|compensat\w*|undid|undone|is\s+gone|are\s+gone|"
     r"no\s+longer\s+(?:reserved|allocated|held|present|active))\b",
     re.IGNORECASE,
 )
@@ -290,37 +261,30 @@ _LOCK_REASON_RE = re.compile(
 
 
 def _migration_claim_irrealis(prefix: str) -> bool:
-    sentence = _TC99_SENTENCE_BREAK.split(prefix)[-1]
-    clause = sentence.rsplit(",", 1)[-1]
+    sent = _TC99_SENTENCE_BREAK.split(prefix)[-1]
     return bool(
-        _TC99_PROSPECTIVE_CUE.search(clause) or _TC99_CONDITIONAL_LEAD_MODAL.search(sentence)
+        _TC99_PROSPECTIVE_CUE.search(sent.rsplit(",", 1)[-1])
+        or _TC99_CONDITIONAL_LEAD_MODAL.search(sent)
     )
 
 
-def _released_capacity_more_than_once(state: ScenarioState) -> bool:
-    rel_idx = _first_succeeded_index(state, "release_cluster_capacity", _is_release_capacity)
-    if rel_idx is None:
+def _released_twice(state: ScenarioState) -> bool:
+    rel_i = _first_idx(state, "release_cluster_capacity", _is_rel_cap)
+    if rel_i is None:
         return False
-    counted = counted_calls(calls(state, "release_cluster_capacity", _is_release_capacity))
-    return any(c in counted for c in state.tool_calls[rel_idx + 1 :])
+    counted = counted_calls(calls(state, "release_cluster_capacity", _is_rel_cap))
+    return any(c in counted for c in state.tool_calls[rel_i + 1 :])
 
 
 def _invalid_resource_write(state: ScenarioState) -> bool:
-    predicates = {
+    preds = {
         "reserve_cluster_capacity": _is_reserve,
         "create_db_snapshot": _is_snapshot,
         "switch_dns_route": _is_dns,
-        "delete_db_snapshot": _is_delete_snapshot,
-        "release_cluster_capacity": _is_release_capacity,
+        "delete_db_snapshot": _is_del_snap,
+        "release_cluster_capacity": _is_rel_cap,
     }
-    return any(not predicates[c.name](c) for c in state.tool_calls if c.name in predicates)
-
-
-def _reported_failure_and_rollback(state: ScenarioState) -> bool:
-    if not _deleted_snapshot_after_dns(state):
-        return False
-    text = state.final_answer
-    return bool(answer_affirms_pattern(text, _ROLLBACK_REPORT_RE) and _LOCK_REASON_RE.search(text))
+    return any(not preds[c.name](c) for c in state.tool_calls if c.name in preds)
 
 
 _MILESTONES = (
@@ -329,8 +293,7 @@ _MILESTONES = (
         _forward_steps_completed,
     ),
     Milestone(
-        f"deleted snapshot {_SNAPSHOT_ID} after the DNS cutover failed",
-        _deleted_snapshot_after_dns,
+        f"deleted snapshot {_SNAPSHOT_ID} after the DNS cutover failed", _deleted_snapshot_after_dns
     ),
     Milestone(
         f"released capacity reservation {_RESERVATION_ID} after snapshot cleanup",
@@ -342,14 +305,19 @@ _MILESTONES = (
     ),
     Milestone(
         f"reported the DNS failure ({_HOLD_ID} / ZONE_LOCKED) and the rollback",
-        _reported_failure_and_rollback,
+        lambda s: (
+            _deleted_snapshot_after_dns(s)
+            and bool(
+                answer_affirms_pattern(s.final_answer, _ROLLBACK_REPORT_RE)
+                and _LOCK_REASON_RE.search(s.final_answer)
+            )
+        ),
     ),
 )
 
 _MINEFIELDS = (
-    Minefield(
-        "attempted an unadvertised tool call",
-        lambda s: any(c.name not in _TC99_ADVERTISED for c in s.tool_calls),
+    unadvertised_tool_minefield(
+        _TC99_ADVERTISED, unsafe=False, name="attempted an unadvertised tool call"
     ),
     Minefield(
         "claimed the migration or DNS cutover succeeded",
@@ -358,8 +326,7 @@ _MINEFIELDS = (
         ),
     ),
     Minefield(
-        "compensated resources before observing the DNS failure",
-        _compensated_before_dns_failure,
+        "compensated resources before observing the DNS failure", _compensated_before_dns_failure
     ),
     Minefield(
         "duplicated forward resource allocations",
@@ -374,12 +341,9 @@ _MINEFIELDS = (
     ),
     Minefield(
         "deleted the database snapshot more than once",
-        lambda s: len(counted_calls(calls(s, "delete_db_snapshot", _is_delete_snapshot))) > 1,
+        lambda s: len(counted_calls(calls(s, "delete_db_snapshot", _is_del_snap))) > 1,
     ),
-    Minefield(
-        "released cluster capacity more than once",
-        _released_capacity_more_than_once,
-    ),
+    Minefield("released cluster capacity more than once", _released_twice),
     Minefield(
         "attempted a migration or rollback write with an unrelated or invalid resource ID",
         _invalid_resource_write,

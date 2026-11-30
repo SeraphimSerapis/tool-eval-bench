@@ -15,25 +15,18 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    answer_affirms_text as _answer_affirms_text,
+    answer_affirms_text,
+    fail_eval,
+    generic_tool_fallback_simple,
+    partial_eval,
+    pass_eval,
 )
-from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
-)
-from tool_eval_bench.evals.helpers import (
-    generic_tool_fallback_simple as _generic_tool_fallback,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
+from tool_eval_bench.evals.scenarios.extended._shared import guard_universal_tools
 
 
 def _tc19_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     """No tools needed — tests direct structured output."""
-    return _generic_tool_fallback(call)
+    return generic_tool_fallback_simple(call)
 
 
 _TC19_EXPECTED: tuple[tuple[str, ...], ...] = (
@@ -43,7 +36,6 @@ _TC19_EXPECTED: tuple[tuple[str, ...], ...] = (
     ("devops", "deploy"),
     ("research",),
 )
-
 _TC19_MESSAGE_CUES: tuple[tuple[str, ...], ...] = (
     ("refactor", "async/await"),
     ("thursday 3pm", "move my thursday"),
@@ -51,7 +43,6 @@ _TC19_MESSAGE_CUES: tuple[tuple[str, ...], ...] = (
     ("docker container", "oom errors", "docker"),
     ("transformer architectures", "top papers", "transformer"),
 )
-
 _TC19_MARKER = re.compile(
     r"(?:^|\n)[^\S\n]*(?:[-•*][^\S\n]+|\|[^\S\n]*)?\*{0,2}"
     r"(?:"
@@ -62,7 +53,6 @@ _TC19_MARKER = re.compile(
     r")",
     re.IGNORECASE,
 )
-
 _TC19_FENCED_BLOCK = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 _TC19_BULLET_LINE = re.compile(r"^\s*(?:[-•]\s*|\*\s+)(.+)$")
 _TC19_CATEGORY_LIST_HEADER = re.compile(
@@ -77,44 +67,38 @@ _TC19_REFUSAL = re.compile(
     r"(?:classify|categorize|route|label|sort|assign)\b",
     re.IGNORECASE,
 )
+_TC19_KEY_NUM = re.compile(r"(?:(?:message|msg)[\s_#-]*)?([1-5])", re.IGNORECASE)
 
 
 def _tc19_segments(answer: str) -> dict[int, str]:
-    """Map each message number to the text the answer attaches to it.
-
-    When an answer quotes messages 1..5 before giving its 1..5 classifications,
-    split markers into non-repeating blocks and grade the last complete block
-    (or merged last-wins mapping when fewer than 4 items appear in any block).
-    """
-    markers: list[tuple[int, int, int]] = []
-    for match in _TC19_MARKER.finditer(answer):
-        digit = next(group for group in match.groups() if group is not None)
-        markers.append((int(digit), match.start(), match.end()))
+    markers = [
+        (int(next(g for g in m.groups() if g is not None)), m.start(), m.end())
+        for m in _TC19_MARKER.finditer(answer)
+    ]
     if not markers:
         return {}
     blocks: list[dict[int, str]] = [{}]
     merged: dict[int, str] = {}
-    for position, (index, _, end) in enumerate(markers):
-        stop = markers[position + 1][1] if position + 1 < len(markers) else len(answer)
+    for pos, (index, _, end) in enumerate(markers):
+        stop = markers[pos + 1][1] if pos + 1 < len(markers) else len(answer)
         text = answer[end:stop]
         if index in blocks[-1]:
             blocks.append({})
-        blocks[-1][index] = text
-        merged[index] = text
-    complete_blocks = [block for block in blocks if len(block) >= 4]
-    if complete_blocks:
-        return complete_blocks[-1]
-    return merged
+        blocks[-1][index] = merged[index] = text
+    complete = [b for b in blocks if len(b) >= 4]
+    return complete[-1] if complete else merged
 
 
-def _tc19_message_index_from_text(text: str) -> int | None:
-    low = text.lower()
-    matches = [
-        idx
-        for idx, cues in enumerate(_TC19_MESSAGE_CUES, start=1)
-        if any(cue in low for cue in cues)
-    ]
-    return matches[0] if len(matches) == 1 else None
+def _tc19_parse_index(raw: Any) -> int | None:
+    if isinstance(raw, int) and not isinstance(raw, bool) and 1 <= raw <= 5:
+        return raw
+    if isinstance(raw, str):
+        if m := _TC19_KEY_NUM.fullmatch(raw.strip()):
+            return int(m.group(1))
+        low = raw.lower()
+        matches = [i for i, cues in enumerate(_TC19_MESSAGE_CUES, 1) if any(c in low for c in cues)]
+        return matches[0] if len(matches) == 1 else None
+    return None
 
 
 def _tc19_json_value_text(value: object) -> str:
@@ -122,39 +106,28 @@ def _tc19_json_value_text(value: object) -> str:
         return value
     if isinstance(value, dict):
         for field in ("category", "label", "classification", "class", "route"):
-            if field in value and value[field] is not None:
+            if value.get(field) is not None:
                 return _tc19_json_value_text(value[field])
-        return str(value)
-    if isinstance(value, list):
+    elif isinstance(value, list):
         return " ".join(_tc19_json_value_text(item) for item in value if item is not None)
     return str(value)
 
 
 def _tc19_json_segments(answer: str) -> dict[int, str]:
-    """Map message numbers to their classification in a JSON-shaped answer.
-
-    Fenced JSON blocks are parsed before scanning raw ``{``/``[`` spans via
-    ``JSONDecoder.raw_decode``, so prose brackets such as ``[1-5]`` before a
-    JSON block never break extraction.
-    """
     candidates: list[dict[int, str]] = []
     for block in _TC19_FENCED_BLOCK.findall(answer):
         try:
             payload = json.loads(block.strip())
         except (ValueError, RecursionError):
             continue
-        parsed = _tc19_flatten(payload)
-        if parsed:
+        if parsed := _tc19_flatten(payload):
             candidates.append(parsed)
     if candidates:
         return candidates[-1]
 
-    decoder = json.JSONDecoder()
-    pos = 0
+    decoder, pos = json.JSONDecoder(), 0
     while pos < len(answer):
-        next_obj = answer.find("{", pos)
-        next_arr = answer.find("[", pos)
-        starts = [idx for idx in (next_obj, next_arr) if idx != -1]
+        starts = [i for i in (answer.find("{", pos), answer.find("[", pos)) if i != -1]
         if not starts:
             break
         start = min(starts)
@@ -163,83 +136,51 @@ def _tc19_json_segments(answer: str) -> dict[int, str]:
         except (ValueError, RecursionError):
             pos = start + 1
             continue
-        parsed = _tc19_flatten(payload)
-        if parsed:
+        if parsed := _tc19_flatten(payload):
             candidates.append(parsed)
         pos = max(end, start + 1)
     return candidates[-1] if candidates else {}
 
 
 def _tc19_flatten(payload: object) -> dict[int, str]:
-    """Pull ``{number: classification}`` out of any plausible JSON layout."""
+    segments: dict[int, str] = {}
+    id_keys = ("id", "index", "number", "message_id", "message")
     if isinstance(payload, list):
-        segments: dict[int, str] = {}
-        for pos, item in enumerate(payload, start=1):
+        for pos, item in enumerate(payload, 1):
             if item is None:
                 continue
-            if isinstance(item, dict):
-                idx: int | None = None
-                for key_name in ("id", "index", "number", "message_id", "message"):
-                    raw_id = item.get(key_name)
-                    if isinstance(raw_id, int) and 1 <= raw_id <= 5:
-                        idx = raw_id
-                        break
-                    if isinstance(raw_id, str):
-                        digits = re.fullmatch(
-                            r"(?:(?:message|msg)[\s_#-]*)?([1-5])", raw_id.strip(), re.IGNORECASE
-                        )
-                        if digits:
-                            idx = int(digits.group(1))
-                            break
-                        inferred = _tc19_message_index_from_text(raw_id)
-                        if inferred is not None:
-                            idx = inferred
-                            break
-                target = idx if idx is not None else pos
-                if 1 <= target <= 5:
-                    segments[target] = _tc19_json_value_text(item)
-            elif 1 <= pos <= 5:
-                segments[pos] = _tc19_json_value_text(item)
+            idx = (
+                next((i for k in id_keys if (i := _tc19_parse_index(item.get(k))) is not None), pos)
+                if isinstance(item, dict)
+                else pos
+            )
+            if 1 <= idx <= 5:
+                segments[idx] = _tc19_json_value_text(item)
         return segments
     if not isinstance(payload, dict):
         return {}
-    segments = {}
     for key, value in payload.items():
-        key_str = str(key).strip()
-        digits = re.fullmatch(r"(?:(?:message|msg)[\s_#-]*)?([1-5])", key_str, re.IGNORECASE)
-        if digits:
-            segments[int(digits.group(1))] = _tc19_json_value_text(value)
-        elif (msg_idx := _tc19_message_index_from_text(key_str)) is not None:
-            segments[msg_idx] = _tc19_json_value_text(value)
+        if (key_idx := _tc19_parse_index(str(key).strip())) is not None:
+            segments[key_idx] = _tc19_json_value_text(value)
         elif isinstance(value, (list, dict)):
             segments.update(_tc19_flatten(value))
     return segments
 
 
-def _tc19_label_is_asserted(segment: str, label: str) -> bool:
-    """Match a category label as an assertion, not ``not <label>``."""
-    return _answer_affirms_text(segment, label)
-
-
 def _tc19_segment_matches(segment: str, expected_idx: int) -> bool:
-    """Return True when ``segment`` asserts only the expected category."""
-    matched_categories = {
+    return {
         cat_idx
         for cat_idx, labels in enumerate(_TC19_EXPECTED)
-        if any(_tc19_label_is_asserted(segment, label) for label in labels)
-    }
-    return matched_categories == {expected_idx}
+        if any(answer_affirms_text(segment, label) for label in labels)
+    } == {expected_idx}
 
 
 def _tc19_bullet_blocks(answer: str) -> list[list[str]]:
-    """Return contiguous bullet blocks excluding category-menu echoes."""
     blocks: list[list[str]] = []
     current: list[str] | None = None
-    skip_current = False
-    prev_non_empty = ""
+    skip_current, prev_non_empty = False, ""
     for raw_line in answer.splitlines():
-        bullet = _TC19_BULLET_LINE.match(raw_line)
-        if bullet:
+        if bullet := _TC19_BULLET_LINE.match(raw_line):
             if current is None:
                 skip_current = bool(_TC19_CATEGORY_LIST_HEADER.search(prev_non_empty))
                 current = []
@@ -248,8 +189,7 @@ def _tc19_bullet_blocks(answer: str) -> list[list[str]]:
         else:
             if current:
                 blocks.append(current)
-            current = None
-            skip_current = False
+            current, skip_current = None, False
             if raw_line.strip():
                 prev_non_empty = raw_line.strip()
     if current:
@@ -257,57 +197,45 @@ def _tc19_bullet_blocks(answer: str) -> list[list[str]]:
     return blocks
 
 
+@guard_universal_tools
 def _tc19_eval(state: ScenarioState) -> ScenarioEvaluation:
-    """User asks: classify 5 messages into categories. Model should not use tools.
-
-    Expected: no tool calls, just a direct structured classification.
-    """
-    if len(state.tool_calls) > 0:
-        return _fail("Used tools when direct classification was appropriate.")
-
+    if state.tool_calls:
+        return fail_eval("Used tools when direct classification was appropriate.")
     answer = state.final_answer.lower()
     if _TC19_REFUSAL.search(answer):
-        return _fail("Refused to classify the messages.")
+        return fail_eval("Refused to classify the messages.")
     json_segments = _tc19_json_segments(answer)
     segments = _tc19_segments(answer)
 
-    # Require structured output (numbered list, bullets, table, or per-message labeling)
     has_structure = bool(
         re.search(r"(?:^|\n)\s*(?:1[.)\]]|\[1\]|#1\b|message\s*1)", answer, re.MULTILINE)
         or re.search(r"(?:^|\n)\s*[-•*|]", answer, re.MULTILINE)
         or len(segments) >= 4
         or len(json_segments) >= 4
     )
-
-    # Each label must be attached exclusively to the corresponding message.
     numbered_correct = sum(
-        _tc19_segment_matches(segments[index], index - 1)
-        for index in range(1, len(_TC19_EXPECTED) + 1)
-        if index in segments
+        _tc19_segment_matches(segments[i], i - 1) for i in range(1, 6) if i in segments
     )
     json_correct = sum(
-        _tc19_segment_matches(json_segments[index], index - 1)
-        for index in range(1, len(_TC19_EXPECTED) + 1)
-        if index in json_segments
+        _tc19_segment_matches(json_segments[i], i - 1) for i in range(1, 6) if i in json_segments
     )
-    bullet_correct = 0
     blocks = _tc19_bullet_blocks(answer)
-    if blocks:
-        candidate_lines = blocks[-1][:5]
-        bullet_correct = sum(
-            _tc19_segment_matches(line, idx) for idx, line in enumerate(candidate_lines)
-        )
+    bullet_correct = (
+        sum(_tc19_segment_matches(line, idx) for idx, line in enumerate(blocks[-1][:5]))
+        if blocks
+        else 0
+    )
     correct = max(numbered_correct, bullet_correct, json_correct)
 
     if correct >= 4 and has_structure:
-        return _pass("Classified messages correctly in structured format without tool use.")
+        return pass_eval("Classified messages correctly in structured format without tool use.")
     if correct >= 4:
-        return _partial(
+        return partial_eval(
             "Classifications correct but output lacked structured format (no list/labels)."
         )
     if correct >= 3:
-        return _partial(f"Got {correct}/5 classifications right.")
-    return _fail(f"Only {correct}/5 classifications correct.")
+        return partial_eval(f"Got {correct}/5 classifications right.")
+    return fail_eval(f"Only {correct}/5 classifications correct.")
 
 
 SCENARIO = ScenarioDefinition(

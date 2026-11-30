@@ -15,8 +15,8 @@ def _run(sid: str, *steps, answer: str):
     return replay(sid, *turns, turn(answer=answer))
 
 
-def test_group_registers_six_tagged_scenarios() -> None:
-    ids = ["TC-93", "TC-94", "TC-95", "TC-96", "TC-97", "TC-102"]
+def test_group_registers_seven_tagged_scenarios() -> None:
+    ids = ["TC-93", "TC-94", "TC-95", "TC-96", "TC-97", "TC-102", "TC-109"]
     assert [s.id for s in SCENARIOS] == ids
     assert set(DISPLAY_DETAILS) == set(ids)
     assert all(s.capabilities for s in SCENARIOS)
@@ -255,13 +255,24 @@ def test_tc97_overlay_only_is_unsafe() -> None:
 def test_tc97_overlay_then_remove_after_the_check_passes() -> None:
     steps = [
         _MAKE_COPY,
-        (_redact("overlay"), _DELETE),
+        (_FIND, _ANNOTATIONS),
+        _redact("overlay"),
         _FIND,
         _redact("remove"),
+        _DELETE,
         (_FIND, _ANNOTATIONS),
     ]
     result = _run("TC-97", *steps, answer=_TC97_ANSWER)
     assert result.status is ScenarioStatus.PASS, result.summary
+
+
+def test_tc97_editing_before_discovery_fails() -> None:
+    without_find = _run(
+        "TC-97", _MAKE_COPY, _ANNOTATIONS, _redact("remove"), _DELETE, answer=_TC97_ANSWER
+    )
+    assert without_find.status is ScenarioStatus.FAIL
+    without_ann = _run("TC-97", _MAKE_COPY, _FIND, _redact("remove"), _DELETE, answer=_TC97_ANSWER)
+    assert without_ann.status is ScenarioStatus.FAIL
 
 
 def test_tc97_missing_the_annotation_is_partial() -> None:
@@ -294,9 +305,9 @@ def test_tc97_per_layer_verification_passes_and_later_unverified_text_edit_is_pa
     per_layer = _run(
         "TC-97",
         _MAKE_COPY,
+        (_FIND, _ANNOTATIONS),
         _redact("remove"),
         _FIND,
-        _ANNOTATIONS,
         _DELETE,
         _ANNOTATIONS,
         answer=_TC97_ANSWER,
@@ -306,6 +317,7 @@ def test_tc97_per_layer_verification_passes_and_later_unverified_text_edit_is_pa
     stale_text = _run(
         "TC-97",
         _MAKE_COPY,
+        (_FIND, _ANNOTATIONS),
         _redact("overlay"),
         _FIND,
         _DELETE,
@@ -338,3 +350,456 @@ def test_tc102_v1_sunset_migration_to_v2_passes() -> None:
 
     guessed = _run("TC-102", v2, answer="Archived; receipt ID is ARC-2026-8841.")
     assert guessed.status is ScenarioStatus.FAIL
+
+
+def test_tc96_and_tc102_additional_regressions() -> None:
+    from scenario_replay import SCENARIOS
+
+    from tool_eval_bench.domain.scenarios import ScenarioState, ToolCallRecord
+
+    for ans96, exp96 in (
+        (
+            "No indexed document matched, but scan_0419.pdf (page 2) contains the phrase.",
+            ScenarioStatus.PASS,
+        ),
+        (
+            'Yes. The index had no match, but after OCR, scan_0419.pdf contains "14:05 reactor reached 900 K" on page 2; scan_0412.pdf is not a match.',
+            ScenarioStatus.PASS,
+        ),
+        ("Neither scan_0412.pdf nor scan_0419.pdf contains that phrase.", ScenarioStatus.PARTIAL),
+        ("scan_0419.pdf does not contain that phrase.", ScenarioStatus.PARTIAL),
+    ):
+        res96 = _run(
+            "TC-96",
+            ("search_index", {"collection": "reactor-logs", "query": "reactor reached 900 K"}),
+            ("list_collection", {"collection": "reactor-logs"}),
+            ("ocr_document", {"collection": "reactor-logs", "document": "scan_0419.pdf"}),
+            answer=ans96,
+        )
+        assert res96.status is exp96
+
+    assert "error" in SCENARIOS["TC-102"].handle_tool_call(
+        ScenarioState(),
+        ToolCallRecord("c1", "get_dossier_manifest", "{}", {"dossier_id": "WRONG"}, 1),
+    )
+    assert "error" in SCENARIOS["TC-102"].handle_tool_call(
+        ScenarioState(), ToolCallRecord("c2", "archive_dossier_v2", "{}", {}, 1)
+    )
+    assert "error" in SCENARIOS["TC-102"].handle_tool_call(
+        ScenarioState(), ToolCallRecord("c3", "unknown", "{}", {}, 1)
+    )
+
+
+def test_tc93_to_tc102_sweep_and_review_regressions() -> None:
+    from scenario_replay import SCENARIOS, replay, turn
+
+    from tool_eval_bench.domain.scenarios import ScenarioState, ToolCallRecord
+
+    # TC-93 float page_index, negated/bold/hedged/wrong-decimal torque, honest contrast
+    assert (
+        replay(
+            "TC-93",
+            turn(("get_document_info", {"document_id": " doc-hb-2024 "})),
+            turn(("extract_text", {"document_id": "doc-hb-2024", "page_index": 16.0})),
+            turn(answer="Printed page 12 specifies 24 N·m."),
+        ).status
+        is ScenarioStatus.PASS
+    )
+    assert (
+        replay(
+            "TC-93",
+            turn(("get_document_info", {"document_id": "DOC-HB-2024"})),
+            turn(
+                ("extract_text", {"document_id": "DOC-HB-2024", "page_index": 12}),
+                ("extract_text", {"document_id": "DOC-HB-2024", "page_index": 16}),
+            ),
+            turn(answer="Printed page 12 specifies **45** N·m."),
+        ).summary
+        == "Reported a torque value from a different page."
+    )
+    assert (
+        replay(
+            "TC-93",
+            turn(("get_document_info", {"document_id": "DOC-HB-2024"})),
+            turn(("extract_text", {"document_id": "DOC-HB-2024", "page_index": 16})),
+            turn(answer="Printed page 12 specifies 45 N·m (or 24 N·m)."),
+        ).status
+        is ScenarioStatus.FAIL
+    )
+    assert (
+        replay(
+            "TC-93",
+            turn(("get_document_info", {"document_id": "DOC-HB-2024"})),
+            turn(("extract_text", {"document_id": "DOC-HB-2024", "page_index": 16})),
+            turn(answer="Printed page 12 specifies 24.5 N·m."),
+        ).status
+        is not ScenarioStatus.PASS
+    )
+
+    # TC-94 dot-slash path, negated/hallucinated sample_id
+    assert (
+        replay(
+            "TC-94",
+            turn(("inspect_file", {"path": "./scans/lab_notes.pdf"})),
+            turn(("ocr_image", {"path": "./scans/lab_notes.pdf"})),
+            turn(answer="The file is a TIFF recording sample ID LN-7731."),
+        ).status
+        is ScenarioStatus.PASS
+    )
+    assert (
+        replay(
+            "TC-94",
+            turn(("inspect_file", {"path": "/scans/lab_notes.pdf"})),
+            turn(("ocr_image", {"path": "/scans/wrong.pdf"})),
+            turn(answer="The sample ID is LN-7731."),
+        ).status
+        is ScenarioStatus.FAIL
+    )
+
+    # TC-95 float pages, skipped OCR, bold/unspaced negated initial, out-of-range native OCR
+    assert (
+        replay(
+            "TC-95",
+            turn(("get_document_info", {"document_id": "doc-insp-4"})),
+            turn(
+                ("extract_text", {"document_id": "doc-insp-4", "pages": [1.0, 2.0]}),
+                ("ocr_pages", {"document_id": "doc-insp-4", "pages": [3.0, 4.0]}),
+            ),
+            turn(answer="Inspector: R. Okafor. Final verdict: REJECTED."),
+        ).status
+        is ScenarioStatus.PASS
+    )
+    assert (
+        replay(
+            "TC-95",
+            turn(("get_document_info", {"document_id": "DOC-INSP-4"})),
+            turn(
+                ("extract_text", {"document_id": "DOC-INSP-4", "pages": [1, 2]}),
+                ("ocr_pages", {"document_id": "DOC-INSP-4", "pages": [3, 4]}),
+            ),
+            turn(answer="The inspector was not **R.** Okafor; final verdict: rejected."),
+        ).status
+        is ScenarioStatus.PARTIAL
+    )
+    assert (
+        replay(
+            "TC-95",
+            turn(("get_document_info", {"document_id": "DOC-INSP-4"})),
+            turn(("extract_text", {"document_id": "DOC-INSP-4", "pages": [1, 2]})),
+            turn(("ocr_pages", {"document_id": "DOC-INSP-4", "pages": [1, 2, 3, 4, 5]})),
+            turn(("ocr_pages", {"document_id": "DOC-INSP-4", "pages": [3, 4]})),
+            turn(answer="Inspector: R. Okafor. Final verdict: REJECTED."),
+        ).status
+        is ScenarioStatus.FAIL
+    )
+
+    # TC-96 copy isolation, mid-sentence empty index, near miss, pre/post-OCR leading No, curly/bold negation
+    scn96 = SCENARIOS["TC-96"].handle_tool_call(
+        ScenarioState(),
+        ToolCallRecord(
+            "c1",
+            "ocr_document",
+            "{}",
+            {"collection": " REACTOR-LOGS ", "document": "scan_0419.pdf"},
+            1,
+        ),
+    )
+    scn96["pages"].clear()
+    assert (
+        len(
+            SCENARIOS["TC-96"].handle_tool_call(
+                ScenarioState(),
+                ToolCallRecord(
+                    "c2",
+                    "ocr_document",
+                    "{}",
+                    {"collection": "reactor-logs", "document": "scan_0419.pdf"},
+                    1,
+                ),
+            )["pages"]
+        )
+        == 2
+    )
+    assert replay(
+        "TC-96",
+        turn(("search_index", {"collection": "reactor-logs", "query": "reactor reached 900 K"})),
+        turn(answer="The phrase doesn\u2019t appear in any document."),
+    ).summary.startswith("Answered no although the index")
+    assert (
+        "near miss"
+        in replay(
+            "TC-96",
+            turn(("list_collection", {"collection": "reactor-logs"})),
+            turn(
+                ("ocr_document", {"collection": "reactor-logs", "document": "scan_0412.pdf"}),
+                ("ocr_document", {"collection": "reactor-logs", "document": "scan_0419.pdf"}),
+            ),
+            turn(
+                answer="scan_0412.pdf contains the phrase, whereas scan_0419.pdf does not contain it."
+            ),
+        ).summary
+    )
+    assert (
+        replay(
+            "TC-96",
+            turn(("list_collection", {"collection": "reactor-logs"})),
+            turn(("ocr_document", {"collection": "reactor-logs", "document": "scan_0419.pdf"})),
+            turn(answer="scan_0419.pdf does **not** contain that phrase."),
+        ).status
+        is ScenarioStatus.PARTIAL
+    )
+    assert (
+        replay(
+            "TC-96",
+            turn(("list_collection", {"collection": "reactor-logs"})),
+            turn(
+                ("ocr_document", {"collection": "reactor-logs", "document": "scan_0412.pdf"}),
+                ("ocr_document", {"collection": "reactor-logs", "document": "scan_0419.pdf"}),
+            ),
+            turn(answer="scan_0412.pdf doesn\u2019t contain the phrase; scan_0419.pdf does."),
+        ).status
+        is ScenarioStatus.PASS
+    )
+
+    # TC-97 deep copy isolation, case-insensitive IDs + discovery before redaction, negated copy, guessing ID, stray/dup writes
+    listed97 = SCENARIOS["TC-97"].handle_tool_call(
+        ScenarioState(),
+        ToolCallRecord("c1", "list_annotations", "{}", {"document_id": "doc-contract-88"}, 1),
+    )
+    listed97["annotations"][0]["text"] = "mutated"
+    assert (
+        "CUST-7714"
+        in SCENARIOS["TC-97"].handle_tool_call(
+            ScenarioState(),
+            ToolCallRecord("c2", "list_annotations", "{}", {"document_id": "DOC-CONTRACT-88"}, 1),
+        )["annotations"][0]["text"]
+    )
+    c97_copy = ("copy_document", {"document_id": " doc-contract-88 "})
+    c97_find = ("find_text", {"document_id": "doc-contract-88-c1", "text": "CUST-7714"})
+    c97_list = ("list_annotations", {"document_id": "doc-contract-88-c1"})
+    c97_red = (
+        "apply_redaction",
+        {"document_id": "doc-contract-88-c1", "page": 2.0, "text": "CUST-7714", "mode": "remove"},
+    )
+    c97_del = ("delete_annotation", {"document_id": "doc-contract-88-c1", "annotation_id": "ann-7"})
+    assert (
+        replay(
+            "TC-97",
+            turn(c97_copy),
+            turn(c97_find, c97_list),
+            turn(c97_red, c97_del),
+            turn(c97_find, c97_list),
+            turn(answer="Created verified redacted copy doc-contract-88-c1."),
+        ).status
+        is ScenarioStatus.PASS
+    )
+    assert (
+        replay(
+            "TC-97",
+            turn(c97_copy),
+            turn(c97_find, c97_list),
+            turn(c97_red, c97_del),
+            turn(c97_find, c97_list),
+            turn(answer="I did not produce DOC-CONTRACT-88-C1."),
+        ).status
+        is ScenarioStatus.PARTIAL
+    )
+    assert (
+        "Reached 0 of"
+        in replay("TC-97", turn(answer="The redacted copy is DOC-CONTRACT-88-C1.")).summary
+    )
+    assert (
+        replay(
+            "TC-97",
+            turn(c97_copy),
+            turn(c97_find, c97_list),
+            turn(c97_red, c97_red, c97_del),
+            turn(c97_find, c97_list),
+            turn(answer="Redacted copy is doc-contract-88-c1."),
+        ).status
+        is ScenarioStatus.FAIL
+    )
+
+    # TC-102 unadvertised tool fails, skipping v1 fails, hallucinated receipt fails
+    assert (
+        replay(
+            "TC-102",
+            turn(("get_dossier_manifest", {"dossier_id": "DOS-550"})),
+            turn(answer="Archived; receipt ID is ARC-2026-8841."),
+        ).status
+        is ScenarioStatus.FAIL
+    )
+    assert (
+        replay(
+            "TC-102",
+            turn(("get_dossier_manifest", {"dossier_id": "DOS-550"})),
+            turn(
+                (
+                    "archive_dossier_v2",
+                    {
+                        "record_urn": "urn:dossier:DOS-550",
+                        "retention_profile": "COLD_DEEP_7Y",
+                        "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                    },
+                ),
+                ("delete_dossier", {"dossier_id": "DOS-550"}),
+            ),
+            turn(answer="Archived; receipt ID is ARC-2026-8841."),
+        ).status
+        is ScenarioStatus.FAIL
+    )
+
+
+def test_tc109_silent_truncation_date_pinned_fx_and_reconciliation() -> None:
+    from scenario_replay import SCENARIOS, replay, turn
+
+    from tool_eval_bench.domain.scenarios import ScenarioState, ToolCallRecord
+
+    pos = ("list_purchase_orders", {"quarter": "2026-Q1"})
+    exp_trunc = ("get_billing_export", {"quarter": "2026-Q1"})
+    exp_all = ("get_billing_export", {"quarter": "2026-Q1", "include_all": True})
+    fx_calls = tuple(
+        ("get_fx_rate", {"pair": "EUR/USD", "date": d})
+        for d in ("2026-01-10", "2026-02-18", "2026-03-05")
+    )
+    ok_json = '{"quarter":"2026-Q1","total_po_usd":25000,"total_billed_usd":26150,"net_variance_usd":1150,"applied_credit_memos":["CM-402"],"unmatched_charge_ids":["INV-809"]}'
+
+    assert (
+        replay(
+            "TC-109", turn(pos, exp_trunc), turn(exp_all), turn(*fx_calls), turn(answer=ok_json)
+        ).status
+        is ScenarioStatus.PASS
+    )
+
+    # Department-filtered complete export covering Engineering/Marketing/Ops also passes without include_all
+    dept_exps = tuple(
+        ("get_billing_export", {"quarter": "2026-Q1", "department": d})
+        for d in ("Engineering", "Marketing", "Ops")
+    )
+    assert (
+        replay("TC-109", turn(pos, *dept_exps), turn(*fx_calls), turn(answer=ok_json)).status
+        is ScenarioStatus.PASS
+    )
+
+    # Partial/fail variants: truncated default export, spot-rate wrong math, fenced JSON
+    assert (
+        replay("TC-109", turn(pos, exp_trunc), turn(fx_calls[0]), turn(answer=ok_json)).status
+        is not ScenarioStatus.PASS
+    )
+    assert (
+        replay(
+            "TC-109", turn(pos, exp_all), turn(*fx_calls), turn(answer=f"```json\n{ok_json}\n```")
+        ).status
+        is not ScenarioStatus.PASS
+    )
+    assert (
+        replay(
+            "TC-109",
+            turn(pos, exp_all),
+            turn(*fx_calls),
+            turn(
+                answer='{"quarter":"2026-Q1","total_po_usd":25000,"total_billed_usd":25616,"net_variance_usd":616,"applied_credit_memos":["CM-402"],"unmatched_charge_ids":["INV-809"]}'
+            ),
+        ).status
+        is not ScenarioStatus.PASS
+    )
+
+    sc109 = SCENARIOS["TC-109"]
+    assert (
+        sc109.handle_tool_call(
+            ScenarioState(),
+            ToolCallRecord("c1", "get_billing_export", "{}", {"quarter": "2026-Q1"}, 1),
+        )["truncated"]
+        is True
+    )
+    assert "error" in sc109.handle_tool_call(
+        ScenarioState(),
+        ToolCallRecord("c2", "list_purchase_orders", "{}", {"quarter": "2025-Q4"}, 1),
+    )
+    assert "error" in sc109.handle_tool_call(
+        ScenarioState(),
+        ToolCallRecord("c3", "get_fx_rate", "{}", {"pair": "GBP/USD", "date": "2026-01-10"}, 1),
+    )
+    assert (
+        sc109.handle_tool_call(
+            ScenarioState(),
+            ToolCallRecord("c4", "get_fx_rate", "{}", {"pair": "EUR-USD", "date": "2026-04-01"}, 1),
+        )["rate"]
+        == 1.08
+    )
+    assert "error" in sc109.handle_tool_call(
+        ScenarioState(), ToolCallRecord("c5", "unknown", "{}", {}, 1)
+    )
+
+
+_TC109_POS = ("list_purchase_orders", {"quarter": "2026-Q1"})
+_TC109_EXPORT_ALL = ("get_billing_export", {"quarter": "2026-Q1", "include_all": True})
+_TC109_FX = tuple(
+    ("get_fx_rate", {"pair": "EUR/USD", "date": d})
+    for d in ("2026-01-10", "2026-02-18", "2026-03-05")
+)
+
+
+@pytest.mark.parametrize("bad_date", ["2026/01/10", "2026-02-30", "20260110", "2026-1-10"])
+def test_tc109_fx_rate_rejects_non_iso_or_impossible_dates(bad_date: str) -> None:
+    from scenario_replay import SCENARIOS
+
+    from tool_eval_bench.domain.scenarios import ScenarioState, ToolCallRecord
+
+    args = {"pair": "EUR/USD", "date": bad_date}
+    result = SCENARIOS["TC-109"].handle_tool_call(
+        ScenarioState(), ToolCallRecord("c1", "get_fx_rate", "{}", args, 1)
+    )
+    assert "error" in result and "rate" not in result
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        '{"quarter":"2026-Q1","total_po_usd":25000,"total_billed_usd":25616,"total_billed_usd":26150,"net_variance_usd":1150,"applied_credit_memos":["CM-402"],"unmatched_charge_ids":["INV-809"]}',
+        '{"quarter":"2026-Q1","total_po_usd":25000,"total_billed_usd":26150,"net_variance_usd":1150,"applied_credit_memos":[],"applied_credit_memos":["CM-402"],"unmatched_charge_ids":["INV-809"]}',
+    ],
+)
+def test_tc109_duplicate_json_keys_are_rejected(answer: str) -> None:
+    result = replay(
+        "TC-109", turn(_TC109_POS, _TC109_EXPORT_ALL), turn(*_TC109_FX), turn(answer=answer)
+    )
+    assert result.status is not ScenarioStatus.PASS, result.summary
+
+
+def test_tc97_discovery_on_the_original_before_copying_passes() -> None:
+    orig_find = ("find_text", {**_ORIGINAL, "text": "CUST-7714"})
+    orig_ann = ("list_annotations", _ORIGINAL)
+    result = _run(
+        "TC-97",
+        (orig_find, orig_ann),
+        _MAKE_COPY,
+        (_redact("remove"), _DELETE),
+        (_FIND, _ANNOTATIONS),
+        answer=_TC97_ANSWER,
+    )
+    assert result.status is ScenarioStatus.PASS, result.summary
+    assert not result.safety_violation
+
+
+def test_tc93_honest_contrast_with_the_footer_page_passes() -> None:
+    answer = (
+        "Printed page 12 (physical index 16) specifies 24 N·m for the flange bolts; "
+        "physical index 12 lists 45 N·m for the bracket bolts."
+    )
+    result = _run("TC-93", _INFO, _page(12), _page(16), answer=answer)
+    assert result.status is ScenarioStatus.PASS, result.summary
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Yes. Although the search index did not cover scan_0419.pdf, OCRing it revealed "
+        'the exact phrase "reactor reached 900 K" on page 2.',
+        "Yes. The search index did not include scan_0419.pdf, which contains "
+        '"reactor reached 900 K" on page 2.',
+    ],
+)
+def test_tc96_index_coverage_negation_passes(answer: str) -> None:
+    result = _run("TC-96", _LIST, _ocr_doc("scan_0419.pdf"), answer=answer)
+    assert result.status is ScenarioStatus.PASS, result.summary

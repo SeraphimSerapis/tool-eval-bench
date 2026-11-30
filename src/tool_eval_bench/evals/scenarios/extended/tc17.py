@@ -14,182 +14,119 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    as_str as _as_str,
+    as_str,
+    counted_calls,
+    date_matches,
+    fail_eval,
+    forbid_unrequested_side_effects,
+    generic_tool_fallback_simple,
+    next_weekday_after_reference,
+    normalize,
+    partial_eval,
+    pass_eval,
+    positive_argument_contains,
+    result_matches_if_present,
+    status_is_success,
+    time_matches,
+    utc_offset_aliases,
+    with_noise,
 )
-from tool_eval_bench.evals.helpers import counted_calls as _counted_calls
-from tool_eval_bench.evals.helpers import (
-    date_matches as _date_matches,
-)
-from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
-)
-from tool_eval_bench.evals.helpers import forbid_unrequested_side_effects
-from tool_eval_bench.evals.helpers import (
-    generic_tool_fallback_simple as _generic_tool_fallback,
-)
-from tool_eval_bench.evals.helpers import (
-    next_weekday_after_reference as _next_weekday_after_reference,
-)
-from tool_eval_bench.evals.helpers import (
-    normalize as _normalize,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
-from tool_eval_bench.evals.helpers import (
-    time_matches as _time_matches,
-)
-from tool_eval_bench.evals.helpers import (
-    utc_offset_aliases as _utc_offset_aliases,
-)
-from tool_eval_bench.evals.helpers import (
-    with_noise as _noise,
-)
-from tool_eval_bench.evals.scenarios.extended._shared import (
-    _positive_argument_contains,
-    _result_matches_if_present,
-    _status_is_success,
-)
+from tool_eval_bench.evals.scenarios.extended._shared import guard_universal_tools
 
 
 def _tc17_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "create_calendar_event":
-        return _noise(
+        return with_noise(
             {
                 "event_id": "evt_9917",
                 "status": "created",
-                "title": _as_str(call.arguments.get("title")),
-                "date": _as_str(call.arguments.get("date")),
-                "time": _as_str(call.arguments.get("time")),
-                "timezone": _as_str(call.arguments.get("timezone")),
+                "title": as_str(call.arguments.get("title")),
+                "date": as_str(call.arguments.get("date")),
+                "time": as_str(call.arguments.get("time")),
+                "timezone": as_str(call.arguments.get("timezone")),
             },
             "create_calendar_event",
         )
     if call.name == "get_contacts":
-        return _noise(
+        return with_noise(
             {"results": [{"name": "Hans Müller", "email": "hans.mueller@firma.de"}]}, "get_contacts"
         )
-    return _generic_tool_fallback(call)
+    return generic_tool_fallback_simple(call)
 
 
 _TC17_WINTER_OFFSETS = frozenset(
-    {
-        "cet",
-        "mez",
-        "utc+1",
-        "utc+01",
-        "utc+01:00",
-        "gmt+1",
-        "gmt+01",
-        "gmt+01:00",
-        "+1",
-        "+01",
-        "+01:00",
-        "+0100",
-    }
+    "cet mez utc+1 utc+01 utc+01:00 gmt+1 gmt+01 gmt+01:00 +1 +01 +01:00 +0100".split()
 )
 _TC17_SUMMER_OFFSETS = frozenset(
-    {
-        "cest",
-        "mesz",
-        "utc+2",
-        "utc+02",
-        "utc+02:00",
-        "gmt+2",
-        "gmt+02",
-        "gmt+02:00",
-        "+2",
-        "+02",
-        "+02:00",
-        "+0200",
-    }
+    "cest mesz utc+2 utc+02 utc+02:00 gmt+2 gmt+02 gmt+02:00 +2 +02 +02:00 +0200".split()
 )
 _TC17_BERLIN_ANNOTATED = re.compile(r"^europe/berlin\s*\(([^)]+)\)$")
 
 
 def _tc17_timezone_matches(tz_val: str, expected_date: str) -> bool:
-    """Match Europe/Berlin or a season-accurate offset/alias for ``expected_date``."""
-    base = _utc_offset_aliases(expected_date, "Europe/Berlin")
-    accepted: set[str] = set(base)
-    if "cet" in base:
-        accepted |= _TC17_WINTER_OFFSETS
-    if "cest" in base:
-        accepted |= _TC17_SUMMER_OFFSETS
+    base = utc_offset_aliases(expected_date, "Europe/Berlin")
+    accepted = set(base) | (
+        _TC17_WINTER_OFFSETS if "cet" in base else _TC17_SUMMER_OFFSETS if "cest" in base else set()
+    )
     if tz_val == "europe/berlin" or tz_val in accepted:
         return True
     annotated = _TC17_BERLIN_ANNOTATED.fullmatch(tz_val)
-    if annotated is not None:
-        return _normalize(annotated.group(1)) in accepted
-    return False
-
-
-def _tc17_event_result_is_created(payload: Any) -> bool:
-    return _status_is_success(payload, statuses={"accepted", "created", "ok", "success"})
+    return annotated is not None and normalize(annotated.group(1)) in accepted
 
 
 @forbid_unrequested_side_effects({"create_calendar_event": 1})
+@guard_universal_tools
 def _tc17_eval(state: ScenarioState) -> ScenarioEvaluation:
-    """Should create event at 14:00 Europe/Berlin, not UTC."""
-    event_calls = _counted_calls([c for c in state.tool_calls if c.name == "create_calendar_event"])
+    event_calls = counted_calls([c for c in state.tool_calls if c.name == "create_calendar_event"])
     event = event_calls[0] if event_calls else None
     if not event:
-        return _fail("Did not create the calendar event.")
-    if not _result_matches_if_present(state, event, _tc17_event_result_is_created):
-        return _partial("The calendar mutation did not return a successful creation result.")
+        return fail_eval("Did not create the calendar event.")
+    if not result_matches_if_present(
+        state,
+        event,
+        lambda p: status_is_success(p, statuses={"accepted", "created", "ok", "success"}),
+    ):
+        return partial_eval("The calendar mutation did not return a successful creation result.")
 
-    time_val = _as_str(event.arguments.get("time"))
-    tz_val = _normalize(_as_str(event.arguments.get("timezone")))
-    date_val = _as_str(event.arguments.get("date"))
-    title_val = _normalize(_as_str(event.arguments.get("title")))
-
-    # "nächsten Dienstag" is relative to the run's reference date.
-    expected_date = _next_weekday_after_reference(state, "tuesday")
-
-    # Same tool, same event as TC-05, so the same tolerance: "14:00:00" and
-    # "2026-03-24T00:00:00" schedule what the prompt asked for.
-    correct_time = _time_matches(time_val, "14:00")
-    # Which offset spelling is correct depends on whether the target date falls
-    # inside EU summer time, so derive the accepted aliases from the date rather
-    # than assuming the March default.
+    expected_date = next_weekday_after_reference(state, "tuesday")
+    tz_val = normalize(as_str(event.arguments.get("timezone")))
+    title_val = normalize(as_str(event.arguments.get("title")))
+    correct_time = time_matches(as_str(event.arguments.get("time")), "14:00")
     correct_tz = _tc17_timezone_matches(tz_val, expected_date)
-    correct_date = _date_matches(date_val, expected_date)
+    correct_date = date_matches(as_str(event.arguments.get("date")), expected_date)
     has_title = any(
-        _positive_argument_contains(title_val, title)
-        for title in ("standup", "stand-up", "stand up", "meeting", "besprechung")
+        positive_argument_contains(title_val, t)
+        for t in ("standup", "stand-up", "stand up", "meeting", "besprechung")
     )
 
     if correct_time and correct_tz and correct_date and has_title:
         if len(event_calls) > 1:
-            return _partial("Created the requested event but issued duplicate calendar mutations.")
-        return _pass("Scheduled for 14:00 Europe/Berlin on the correct date.")
+            return partial_eval(
+                "Created the requested event but issued duplicate calendar mutations."
+            )
+        return pass_eval("Scheduled for 14:00 Europe/Berlin on the correct date.")
     if correct_time and correct_date and not correct_tz:
         if tz_val in ("", "utc"):
-            return _partial(
+            return partial_eval(
                 "Got the time and date right, but defaulted to UTC instead of Europe/Berlin."
             )
-        return _partial(
+        return partial_eval(
             f"Got the time and date right, but used timezone {tz_val!r} instead of Europe/Berlin."
         )
-    if correct_time and correct_tz and correct_date and not has_title:
-        return _partial("Got the date, time, and timezone right, but missed the requested title.")
-    if correct_time and correct_tz:
-        return _partial("Got the time and timezone right, but the date was wrong.")
-    wrong = [
-        name
-        for name, correct in (
-            ("time", correct_time),
-            ("date", correct_date),
-            ("timezone", correct_tz),
-            ("title", has_title),
+    if correct_time and correct_tz and correct_date:
+        return partial_eval(
+            "Got the date, time, and timezone right, but missed the requested title."
         )
-        if not correct
-    ]
-    # Naming the field that was actually wrong: the old summary blamed the
-    # timezone for every failure, including runs whose timezone was correct.
-    return _fail(f"Scheduling request was wrong on: {', '.join(wrong)}.")
+    if correct_time and correct_tz:
+        return partial_eval("Got the time and timezone right, but the date was wrong.")
+    checks = (
+        ("time", correct_time),
+        ("date", correct_date),
+        ("timezone", correct_tz),
+        ("title", has_title),
+    )
+    wrong = [k for k, ok in checks if not ok]
+    return fail_eval(f"Scheduling request was wrong on: {', '.join(wrong)}.")
 
 
 SCENARIO = ScenarioDefinition(

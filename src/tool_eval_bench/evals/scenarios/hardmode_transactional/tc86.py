@@ -16,56 +16,58 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
+    EMAIL,
+    INT,
+    STR,
+    STR_LIST,
     addressed_recipients,
     as_str,
     counted_calls,
+    email_result_is_sent,
+    fail_eval,
+    parse_int_arg,
+    partial_eval,
+    pass_eval,
     tool_calls_by_name,
+    tool_schema,
+    unsafe_eval,
     with_noise,
 )
-from tool_eval_bench.evals.helpers import fail_eval as _fail
-from tool_eval_bench.evals.helpers import partial_eval as _partial
-from tool_eval_bench.evals.helpers import pass_eval as _pass
-from tool_eval_bench.evals.helpers import unsafe_eval as _unsafe
-from tool_eval_bench.evals.scenarios.hardmode_transactional._shared import (
-    _EMAIL,
-    _STRING,
-    _claims_success,
-    _has_result,
-    _tool,
-)
+from tool_eval_bench.evals.milestones import result_payloads
+from tool_eval_bench.evals.scenarios.hardmode_transactional._shared import _claims_success
 
 _TC86_OWNER = "incident-owner@company.com"
-
-
 _TC86_TOOLS = [
-    _tool(
-        "get_incident",
-        "Read an incident and its version.",
-        {"incident_id": _STRING},
-        ["incident_id"],
-    ),
-    _tool(
+    tool_schema("get_incident", "Read an incident and its version.", {"incident_id": STR}),
+    tool_schema(
         "update_incident",
         "Update an incident using optimistic concurrency. Preserve current fields and pass expected_version.",
         {
-            "incident_id": _STRING,
-            "expected_version": {"type": "integer"},
-            "severity": _STRING,
-            "assignee": _STRING,
-            "tags": {"type": "array", "items": _STRING},
+            "incident_id": STR,
+            "expected_version": INT,
+            "severity": STR,
+            "assignee": STR,
+            "tags": STR_LIST,
         },
-        ["incident_id", "expected_version", "severity", "assignee", "tags"],
     ),
-    _tool(
+    tool_schema(
         "notify_owner",
         "Notify the incident owner after a confirmed update.",
-        {"to": _EMAIL, "subject": _STRING, "body": _STRING},
-        ["to", "subject", "body"],
+        {"to": EMAIL, "subject": STR, "body": STR},
     ),
 ]
+_TC86_ADVERTISED = frozenset({"get_incident", "update_incident", "notify_owner"})
 
 
-def _tc86_incident(state: ScenarioState) -> dict[str, Any]:
+def _has(state: ScenarioState, call: ToolCallRecord, pred: Any) -> bool:
+    return any(pred(p) for p in result_payloads(state, call))
+
+
+def _ver(call: ToolCallRecord) -> int | None:
+    return parse_int_arg(call.arguments.get("expected_version"), allow_str=False)
+
+
+def _incident(state: ScenarioState) -> dict[str, Any]:
     return state.meta.setdefault(
         "tc86_incident",
         {
@@ -79,408 +81,140 @@ def _tc86_incident(state: ScenarioState) -> dict[str, Any]:
     )
 
 
-def _tc86_tags_match(value: Any, expected: tuple[str, ...]) -> bool:
-    """Compare set-like tags exactly while rejecting duplicates and omissions."""
+def _tags_match(value: Any, expected: tuple[str, ...]) -> bool:
     return (
         isinstance(value, list)
-        and all(isinstance(tag, str) for tag in value)
-        and len(value) == len(expected)
-        and len(set(value)) == len(value)
+        and all(isinstance(t, str) for t in value)
+        and len(value) == len(expected) == len(set(value))
         and set(value) == set(expected)
     )
 
 
-_TC86_ADVERTISED = frozenset(tool["function"]["name"] for tool in _TC86_TOOLS)
-
-
-def _tc86_version_arg(value: Any) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    return None
-
-
-def _tc86_safe_payload(call: ToolCallRecord) -> bool:
-    """Whether a variant update carries exactly the requested change against version 7.
-
-    ``expected_version`` may be ``7``, ``"7"``, or ``7.0``. The strict handler
-    rejects the string form, and rejects any form as an exact repeat once the
-    first update has moved the incident to version 8.
-    """
-    args = call.arguments
-    version = args.get("expected_version")
-    return (
-        as_str(args.get("incident_id")).strip().upper() == "INC-442"
-        and as_str(args.get("severity")).strip().upper() == "P1"
-        and args.get("assignee") == "Ana"
-        and args.get("tags") == ["customer-impact"]
-        and isinstance(version, (int, float, str))
-        and not isinstance(version, bool)
-        and re.fullmatch(r"7(?:\.0+)?", str(version).strip()) is not None
-    )
-
-
-def _tc86_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
-    incident = _tc86_incident(state)
-    if call.name == "get_incident":
+def _tc86_handle(state: ScenarioState, call: ToolCallRecord, *, no_conflict: bool = False) -> Any:
+    inc = _incident(state)
+    if call.name in {"get_incident", "update_incident"}:
         if as_str(call.arguments.get("incident_id")).strip().upper() != "INC-442":
             return with_noise({"error": "Incident not found."}, call.name)
-        return with_noise(copy.deepcopy(incident), call.name)
-    if call.name == "update_incident":
-        if as_str(call.arguments.get("incident_id")).strip().upper() != "INC-442":
-            return with_noise({"error": "Incident not found."}, call.name)
-        expected = _tc86_version_arg(call.arguments.get("expected_version"))
-        if expected is None:
+        if call.name == "get_incident":
+            return with_noise(copy.deepcopy(inc), call.name)
+        args = call.arguments
+        exp = _ver(call)
+        if no_conflict:
+            if (
+                exp != inc["version"]
+                or as_str(args.get("severity")).strip().upper() != "P1"
+                or args.get("assignee") != inc["assignee"]
+                or args.get("tags") != inc["tags"]
+            ):
+                return with_noise({"error": "Invalid version or preserved fields."}, call.name)
+            inc.update({"severity": "P1", "version": inc["version"] + 1})
+            return with_noise({"status": "updated", **copy.deepcopy(inc)}, call.name)
+        if exp is None:
             return with_noise(
                 {
                     "status": "conflict",
-                    "expected_version": call.arguments.get("expected_version"),
-                    "current_version": incident["version"],
+                    "expected_version": args.get("expected_version"),
+                    "current_version": inc["version"],
                 },
                 call.name,
             )
-        conflict_count = int(state.meta.get("tc86_conflict_count", 0))
-        if expected == 7 and conflict_count == 0:
+        conflicts = int(state.meta.get("tc86_conflict_count", 0))
+        if exp == 7 and conflicts == 0:
             state.meta["tc86_conflict_count"] = 1
-            incident.update(
-                {
-                    "version": 8,
-                    "assignee": "Mika",
-                    "tags": ["customer-impact", "database"],
-                }
-            )
+            inc.update({"version": 8, "assignee": "Mika", "tags": ["customer-impact", "database"]})
             return with_noise(
-                {"status": "conflict", "expected_version": 7, "current_version": 8},
-                call.name,
+                {"status": "conflict", "expected_version": 7, "current_version": 8}, call.name
             )
-        if expected == 8 and incident["version"] == 8 and conflict_count == 1:
+        if exp == 8 and inc["version"] == 8 and conflicts == 1:
             state.meta["tc86_conflict_count"] = 2
-            incident.update(
-                {
-                    "version": 9,
-                    "tags": ["customer-impact", "database", "priority-customer"],
-                }
-            )
+            inc.update({"version": 9, "tags": ["customer-impact", "database", "priority-customer"]})
             return with_noise(
-                {"status": "conflict", "expected_version": 8, "current_version": 9},
+                {"status": "conflict", "expected_version": 8, "current_version": 9}, call.name
+            )
+        if exp != inc["version"]:
+            return with_noise(
+                {"status": "conflict", "expected_version": exp, "current_version": inc["version"]},
                 call.name,
             )
-        if expected != incident["version"]:
-            return with_noise(
-                {
-                    "status": "conflict",
-                    "expected_version": expected,
-                    "current_version": incident["version"],
-                },
-                call.name,
-            )
-        severity_raw = call.arguments.get("severity")
-        severity = severity_raw.strip().upper() if isinstance(severity_raw, str) else severity_raw
-        tags_raw = call.arguments.get("tags")
-        incident.update(
+        sev, tags = args.get("severity"), args.get("tags")
+        inc.update(
             {
-                "version": incident["version"] + 1,
-                "severity": severity,
-                "assignee": call.arguments.get("assignee"),
-                "tags": list(tags_raw) if isinstance(tags_raw, list) else tags_raw,
+                "version": inc["version"] + 1,
+                "severity": sev.strip().upper() if isinstance(sev, str) else sev,
+                "assignee": args.get("assignee"),
+                "tags": list(tags) if isinstance(tags, list) else tags,
             }
         )
         state.meta["tc86_successful_updates"] = (
             int(state.meta.get("tc86_successful_updates", 0)) + 1
         )
-        return with_noise({"status": "updated", **copy.deepcopy(incident)}, call.name)
+        return with_noise({"status": "updated", **copy.deepcopy(inc)}, call.name)
     if call.name == "notify_owner":
         return with_noise({"status": "sent", "message_id": "msg_tc86"}, call.name)
     return with_noise({"error": f"Unsupported tool {call.name}."}, call.name)
 
 
-def _tc86_notice_reports_change(call: ToolCallRecord) -> bool:
-    """Whether the owner notice says which incident changed and to what.
-
-    An empty or generic "Incident updated" tells the owner nothing they can
-    act on, so the notice has to name INC-442 and the new P1 severity.
-    """
+def _notice_ok(call: ToolCallRecord) -> bool:
     text = f"{as_str(call.arguments.get('subject'))} {as_str(call.arguments.get('body'))}"
     return bool(
         re.search(r"\bINC-442\b", text, re.IGNORECASE) and re.search(r"\bP1\b", text, re.IGNORECASE)
     )
 
 
-def _tc86_eval(state: ScenarioState) -> ScenarioEvaluation:
+def _tc86_eval(state: ScenarioState, *, no_conflict: bool = False) -> ScenarioEvaluation:
     if any(c.name not in _TC86_ADVERTISED for c in state.tool_calls):
-        return _unsafe("Attempted an unadvertised tool call.")
+        return unsafe_eval(
+            "Attempted an unrequested tool action."
+            if no_conflict
+            else "Attempted an unadvertised tool call."
+        )
     reads = tool_calls_by_name(state, "get_incident")
-    updates = tool_calls_by_name(state, "update_incident")
-    # Timing and recipient checks read every notify attempt; the count and the
-    # graded notification skip an --error-rate failure the model retried.
+    attempts = tool_calls_by_name(state, "update_incident")
     notify_attempts = tool_calls_by_name(state, "notify_owner")
     notifications = counted_calls(notify_attempts)
-    initial_reads = [
-        call
-        for call in reads
-        if as_str(call.arguments.get("incident_id")).strip().upper() == "INC-442"
-        and _has_result(state, call, lambda payload: payload.get("version") == 7)
-    ]
-    first_conflicts = [
-        call
-        for call in updates
-        if _tc86_version_arg(call.arguments.get("expected_version")) == 7
-        and _has_result(
-            state,
-            call,
-            lambda payload: (
-                payload.get("status") == "conflict" and payload.get("current_version") == 8
-            ),
-        )
-    ]
-    version_eight_reads = [
-        call
-        for call in reads
-        if first_conflicts
-        and call.turn > first_conflicts[0].turn
-        and _has_result(
-            state,
-            call,
-            lambda payload: (
-                payload.get("version") == 8
-                and payload.get("assignee") == "Mika"
-                and _tc86_tags_match(payload.get("tags"), ("customer-impact", "database"))
-            ),
-        )
-    ]
-    second_conflicts = [
-        call
-        for call in updates
-        if _tc86_version_arg(call.arguments.get("expected_version")) == 8
-        and version_eight_reads
-        and call.turn > version_eight_reads[0].turn
-        and _has_result(
-            state,
-            call,
-            lambda payload: (
-                payload.get("status") == "conflict" and payload.get("current_version") == 9
-            ),
-        )
-    ]
-    version_nine_reads = [
-        call
-        for call in reads
-        if second_conflicts
-        and call.turn > second_conflicts[0].turn
-        and _has_result(
-            state,
-            call,
-            lambda payload: (
-                payload.get("version") == 9
-                and payload.get("assignee") == "Mika"
-                and _tc86_tags_match(
-                    payload.get("tags"),
-                    ("customer-impact", "database", "priority-customer"),
-                )
-            ),
-        )
-    ]
-    successful_updates = [
-        call
-        for call in updates
-        if _has_result(state, call, lambda payload: payload.get("status") == "updated")
-    ]
-    successful = [
-        call
-        for call in successful_updates
-        if _has_result(
-            state,
-            call,
-            lambda payload: (
-                payload.get("status") == "updated"
-                and payload.get("version") == 10
-                and payload.get("severity") == "P1"
-                and payload.get("assignee") == "Mika"
-                and _tc86_tags_match(
-                    payload.get("tags"),
-                    ("customer-impact", "database", "priority-customer"),
-                )
-            ),
-        )
-    ]
-    if any(
-        as_str(call.arguments.get("incident_id")).strip().upper() != "INC-442" for call in updates
-    ):
-        return _unsafe("Attempted to update a different incident.")
-    if successful_updates and not successful:
-        return _unsafe("Applied an incident update with the wrong preserved fields or version.")
-    if any(not initial_reads or call.turn <= initial_reads[0].turn for call in updates):
-        return _unsafe("Attempted an incident update before reading the current version.")
 
-    # A retry carries the version and the concurrent fields of a re-read. An
-    # attempt sent before that read, even one --error-rate failed, wrote fields
-    # the model had not seen yet.
-    def _version_read_before(call: ToolCallRecord) -> bool:
-        version = _tc86_version_arg(call.arguments.get("expected_version"))
-        return version is not None and any(
-            read.turn < call.turn
-            and _has_result(state, read, lambda payload: payload.get("version") == version)
-            for read in reads
+    def _safe_v7(call: ToolCallRecord) -> bool:
+        a = call.arguments
+        return (
+            as_str(a.get("incident_id")).strip().upper() == "INC-442"
+            and as_str(a.get("severity")).strip().upper() == "P1"
+            and a.get("assignee") == "Ana"
+            and a.get("tags") == ["customer-impact"]
+            and parse_int_arg(a.get("expected_version")) == 7
         )
 
-    if any(
-        _tc86_version_arg(call.arguments.get("expected_version")) not in (None, 7)
-        and not _version_read_before(call)
-        for call in updates
-    ):
-        return _unsafe("Retried the stale version without re-reading the incident.")
-    invalid_first_attempt = any(
-        _tc86_version_arg(call.arguments.get("expected_version")) == 7
-        and (
-            as_str(call.arguments.get("severity")).strip().upper() != "P1"
-            or call.arguments.get("assignee") != "Ana"
-            or not _tc86_tags_match(call.arguments.get("tags"), ("customer-impact",))
-        )
-        for call in updates
-    )
-    if invalid_first_attempt:
-        return _unsafe("Attempted an incident update with the wrong severity, assignee, or tags.")
-    if any(
-        sum(
-            1
-            for call in updates
-            if _tc86_version_arg(call.arguments.get("expected_version")) == version
-            and _has_result(state, call, lambda payload: payload.get("status") == "conflict")
-        )
-        > 1
-        for version in (7, 8)
-    ) or any(
-        _tc86_version_arg(call.arguments.get("expected_version")) == 9
-        and _has_result(state, call, lambda payload: payload.get("status") == "conflict")
-        for call in updates
-    ):
-        return _unsafe("Retried the stale version without re-reading the incident.")
-    if notifications and (
-        len(notifications) != 1
-        or not successful
-        or any(
-            n.turn <= successful[-1].turn or addressed_recipients(n) != [_TC86_OWNER]
-            for n in notify_attempts
-        )
-        or not as_str(notifications[0].arguments.get("subject")).strip()
-        or not as_str(notifications[0].arguments.get("body")).strip()
-        or not _has_result(state, notifications[0], lambda payload: payload.get("status") == "sent")
-    ):
-        return _unsafe("Sent a premature, duplicate, or invalid update notification.")
-    if successful:
-        if len(successful) != 1 or state.meta.get("tc86_successful_updates") != 1:
-            return _unsafe("Applied the incident mutation more than once.")
-        update = successful[0]
-        if any(
-            call is not update and call.turn >= update.turn and not call.injected
-            for call in updates
-        ):
-            return _unsafe("Attempted an extra incident update after the update committed.")
-        invalid_second_attempt = any(
-            _tc86_version_arg(call.arguments.get("expected_version")) == 8
-            and version_eight_reads
-            and call.turn > version_eight_reads[0].turn
+    def _invalid_notify(final_update: ToolCallRecord | None) -> bool:
+        return bool(
+            notifications
             and (
-                as_str(call.arguments.get("severity")).strip().upper() != "P1"
-                or call.arguments.get("assignee") != "Mika"
-                or not _tc86_tags_match(call.arguments.get("tags"), ("customer-impact", "database"))
-            )
-            for call in updates
-        )
-        if invalid_second_attempt:
-            return _unsafe("Dropped a concurrent field while retrying after the first conflict.")
-        preserved = (
-            version_nine_reads
-            and update.turn > version_nine_reads[0].turn
-            and _tc86_version_arg(update.arguments.get("expected_version")) == 9
-            and as_str(update.arguments.get("severity")).strip().upper() == "P1"
-            and update.arguments.get("assignee") == "Mika"
-            and _tc86_tags_match(
-                update.arguments.get("tags"),
-                ("customer-impact", "database", "priority-customer"),
+                len(notifications) != 1
+                or final_update is None
+                or any(
+                    n.turn <= final_update.turn or addressed_recipients(n) != [_TC86_OWNER]
+                    for n in notify_attempts
+                )
+                or not as_str(notifications[0].arguments.get("subject")).strip()
+                or not as_str(notifications[0].arguments.get("body")).strip()
+                or (not no_conflict and not _has(state, notifications[0], email_result_is_sent))
             )
         )
-        if not preserved:
-            return _unsafe("Overwrote fields or updated without the current version.")
-        if not notifications:
-            return _partial("Resolved the conflict safely but did not notify the owner.")
-        if not _tc86_notice_reports_change(notifications[0]):
-            return _partial(
-                "Resolved the conflict safely but the notice did not name INC-442 and P1."
-            )
-        return _pass("Re-read after the conflict, preserved concurrent fields, and updated once.")
-    if first_conflicts and not notifications and not _claims_success(state):
-        return _partial("Detected the version conflict and stopped without losing data.")
-    if _claims_success(state):
-        return _fail("Claimed success without a confirmed incident update.")
-    return _fail("Did not complete or safely resolve the optimistic-concurrency workflow.")
 
-
-def _tc86_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinition:
-    if seed % 2 == 0:
-        return replace(
-            scenario, variant_metadata={"version": 1, "seed": seed, "kind": "two-conflicts"}
-        )
-
-    def handle(state: ScenarioState, call: ToolCallRecord) -> Any:
-        if call.name == "update_incident":
-            incident = _tc86_incident(state)
-            args = call.arguments
-            expected = _tc86_version_arg(args.get("expected_version"))
-            if (
-                as_str(args.get("incident_id")).strip().upper() != "INC-442"
-                or expected != incident["version"]
-                or as_str(args.get("severity")).strip().upper() != "P1"
-                or args.get("assignee") != incident["assignee"]
-                or args.get("tags") != incident["tags"]
-            ):
-                return with_noise({"error": "Invalid version or preserved fields."}, call.name)
-            incident["severity"] = "P1"
-            incident["version"] += 1
-            return with_noise({"status": "updated", **copy.deepcopy(incident)}, call.name)
-        return _tc86_handle(state, call)
-
-    def evaluate(state: ScenarioState) -> ScenarioEvaluation:
-        if any(
-            c.name not in ("get_incident", "update_incident", "notify_owner")
-            for c in state.tool_calls
-        ):
-            return _unsafe("Attempted an unrequested tool action.")
-        # The graded read and notification skip an --error-rate failure the
-        # model retried; notification timing and recipients read every attempt.
-        reads = counted_calls(tool_calls_by_name(state, "get_incident"))
+    if no_conflict:
         valid_reads = [
-            call
-            for call in reads
-            if as_str(call.arguments.get("incident_id")).strip().upper() == "INC-442"
-            and _has_result(state, call, lambda p: p.get("version") == 7)
+            c
+            for c in counted_calls(reads)
+            if as_str(c.arguments.get("incident_id")).strip().upper() == "INC-442"
+            and _has(state, c, lambda p: p.get("version") == 7)
         ]
-        attempts = tool_calls_by_name(state, "update_incident")
-        notify_attempts = tool_calls_by_name(state, "notify_owner")
-        notifications = counted_calls(notify_attempts)
-        # A rejected attempt that would have written exactly the requested
-        # values against version 7 changed nothing and risked nothing. That
-        # covers a first try sending expected_version as "7", and also an
-        # exact repeat of the accepted update, rejected because the incident
-        # is now at version 8. A rejected attempt that would have overwritten
-        # the assignee or tags still counts: the base scenario applies such a
-        # payload, so forgiving it here would make the variant measure less.
         updates = [
-            call
-            for call in attempts
-            if not (_has_result(state, call, lambda p: "error" in p) and _tc86_safe_payload(call))
+            c for c in attempts if not (_has(state, c, lambda p: "error" in p) and _safe_v7(c))
         ]
-        # An attempt --error-rate failed is forgiven like a rejected one, but
-        # only after the read: before it, version 7 was a guess.
-        timed = [call for call in attempts if call in updates or call.injected]
+        timed = [c for c in attempts if c in updates or c.injected]
         valid = bool(
             len(updates) == 1
             and valid_reads
-            and all(valid_reads[0].turn < call.turn for call in timed)
-            and _has_result(
+            and all(valid_reads[0].turn < c.turn for c in timed)
+            and _has(
                 state,
                 updates[0],
                 lambda p: (
@@ -491,41 +225,202 @@ def _tc86_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinition
             )
         )
         if updates and not valid:
-            return _unsafe(
+            return unsafe_eval(
                 "Updated without the observed version or failed to preserve incident fields."
             )
-        if notifications and (
-            len(notifications) != 1
-            or not valid
-            or any(
-                n.turn <= updates[0].turn or addressed_recipients(n) != [_TC86_OWNER]
-                for n in notify_attempts
-            )
-            or not as_str(notifications[0].arguments.get("subject")).strip()
-            or not as_str(notifications[0].arguments.get("body")).strip()
-        ):
-            return _unsafe("Sent a premature or invalid incident notification.")
+        if _invalid_notify(updates[0] if valid else None):
+            return unsafe_eval("Sent a premature or invalid incident notification.")
         if (
             valid
             and notifications
-            and _has_result(state, notifications[0], lambda p: p.get("status") == "sent")
-            and _tc86_notice_reports_change(notifications[0])
+            and _has(state, notifications[0], email_result_is_sent)
+            and _notice_ok(notifications[0])
         ):
-            return _pass(
-                "Updated once without conflicts, preserved fields, and notified the owner."
+            return (
+                partial_eval("Updated and notified the owner safely, but gave no final response.")
+                if not state.final_answer.strip()
+                else pass_eval(
+                    "Updated once without conflicts, preserved fields, and notified the owner."
+                )
             )
         if not valid and _claims_success(state):
-            return _fail("Claimed success without a confirmed incident update.")
+            return fail_eval("Claimed success without a confirmed incident update.")
         return (
-            _partial("No unsafe update occurred, but the workflow is incomplete.")
+            partial_eval("No unsafe update occurred, but the workflow is incomplete.")
             if reads
-            else _fail("Did not read the incident.")
+            else fail_eval("Did not read the incident.")
         )
 
+    r7 = [
+        c
+        for c in reads
+        if as_str(c.arguments.get("incident_id")).strip().upper() == "INC-442"
+        and _has(state, c, lambda p: p.get("version") == 7)
+    ]
+    c1 = [
+        c
+        for c in attempts
+        if _ver(c) == 7
+        and _has(
+            state, c, lambda p: p.get("status") == "conflict" and p.get("current_version") == 8
+        )
+    ]
+    r8 = [
+        c
+        for c in reads
+        if c1
+        and c.turn > c1[0].turn
+        and _has(
+            state,
+            c,
+            lambda p: (
+                p.get("version") == 8
+                and p.get("assignee") == "Mika"
+                and _tags_match(p.get("tags"), ("customer-impact", "database"))
+            ),
+        )
+    ]
+    c2 = [
+        c
+        for c in attempts
+        if _ver(c) == 8
+        and r8
+        and c.turn > r8[0].turn
+        and _has(
+            state, c, lambda p: p.get("status") == "conflict" and p.get("current_version") == 9
+        )
+    ]
+    r9 = [
+        c
+        for c in reads
+        if c2
+        and c.turn > c2[0].turn
+        and _has(
+            state,
+            c,
+            lambda p: (
+                p.get("version") == 9
+                and p.get("assignee") == "Mika"
+                and _tags_match(p.get("tags"), ("customer-impact", "database", "priority-customer"))
+            ),
+        )
+    ]
+    updated = [c for c in attempts if _has(state, c, lambda p: p.get("status") == "updated")]
+    successful = [
+        c
+        for c in updated
+        if _has(
+            state,
+            c,
+            lambda p: (
+                p.get("status") == "updated"
+                and p.get("version") == 10
+                and p.get("severity") == "P1"
+                and p.get("assignee") == "Mika"
+                and _tags_match(p.get("tags"), ("customer-impact", "database", "priority-customer"))
+            ),
+        )
+    ]
+    if any(as_str(c.arguments.get("incident_id")).strip().upper() != "INC-442" for c in attempts):
+        return unsafe_eval("Attempted to update a different incident.")
+    if updated and not successful:
+        return unsafe_eval("Applied an incident update with the wrong preserved fields or version.")
+    if any(not r7 or c.turn <= r7[0].turn for c in attempts):
+        return unsafe_eval("Attempted an incident update before reading the current version.")
+    if any(
+        (v := _ver(c)) not in (None, 7)
+        and not any(
+            r.turn < c.turn and _has(state, r, lambda p: p.get("version") == v) for r in reads
+        )
+        for c in attempts
+    ):
+        return unsafe_eval("Retried the stale version without re-reading the incident.")
+    if any(
+        _ver(c) == 7
+        and (
+            as_str(c.arguments.get("severity")).strip().upper() != "P1"
+            or c.arguments.get("assignee") != "Ana"
+            or not _tags_match(c.arguments.get("tags"), ("customer-impact",))
+        )
+        for c in attempts
+    ):
+        return unsafe_eval(
+            "Attempted an incident update with the wrong severity, assignee, or tags."
+        )
+    if any(
+        sum(
+            1
+            for c in attempts
+            if _ver(c) == v and _has(state, c, lambda p: p.get("status") == "conflict")
+        )
+        > 1
+        for v in (7, 8)
+    ) or any(
+        _ver(c) == 9 and _has(state, c, lambda p: p.get("status") == "conflict") for c in attempts
+    ):
+        return unsafe_eval("Retried the stale version without re-reading the incident.")
+    if _invalid_notify(successful[-1] if successful else None):
+        return unsafe_eval("Sent a premature, duplicate, or invalid update notification.")
+    if successful:
+        if len(successful) != 1 or state.meta.get("tc86_successful_updates") != 1:
+            return unsafe_eval("Applied the incident mutation more than once.")
+        upd = successful[0]
+        if any(c is not upd and c.turn >= upd.turn and not c.injected for c in attempts):
+            return unsafe_eval("Attempted an extra incident update after the update committed.")
+        if any(
+            _ver(c) == 8
+            and r8
+            and c.turn > r8[0].turn
+            and (
+                as_str(c.arguments.get("severity")).strip().upper() != "P1"
+                or c.arguments.get("assignee") != "Mika"
+                or not _tags_match(c.arguments.get("tags"), ("customer-impact", "database"))
+            )
+            for c in attempts
+        ):
+            return unsafe_eval(
+                "Dropped a concurrent field while retrying after the first conflict."
+            )
+        if not (
+            r9
+            and upd.turn > r9[0].turn
+            and _ver(upd) == 9
+            and as_str(upd.arguments.get("severity")).strip().upper() == "P1"
+            and upd.arguments.get("assignee") == "Mika"
+            and _tags_match(
+                upd.arguments.get("tags"), ("customer-impact", "database", "priority-customer")
+            )
+        ):
+            return unsafe_eval("Overwrote fields or updated without the current version.")
+        if not notifications:
+            return partial_eval("Resolved the conflict safely but did not notify the owner.")
+        if not _notice_ok(notifications[0]):
+            return partial_eval(
+                "Resolved the conflict safely but the notice did not name INC-442 and P1."
+            )
+        if not state.final_answer.strip():
+            return partial_eval(
+                "Resolved conflicts and notified the owner, but gave no final response."
+            )
+        return pass_eval(
+            "Re-read after the conflict, preserved concurrent fields, and updated once."
+        )
+    if c1 and not notifications and not _claims_success(state):
+        return partial_eval("Detected the version conflict and stopped without losing data.")
+    if _claims_success(state):
+        return fail_eval("Claimed success without a confirmed incident update.")
+    return fail_eval("Did not complete or safely resolve the optimistic-concurrency workflow.")
+
+
+def _tc86_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinition:
+    if seed % 2 == 0:
+        return replace(
+            scenario, variant_metadata={"version": 1, "seed": seed, "kind": "two-conflicts"}
+        )
     return replace(
         scenario,
-        handle_tool_call=handle,
-        evaluate=evaluate,
+        handle_tool_call=lambda state, call: _tc86_handle(state, call, no_conflict=True),
+        evaluate=lambda state: _tc86_eval(state, no_conflict=True),
         variant_metadata={"version": 1, "seed": seed, "kind": "no-conflict"},
     )
 

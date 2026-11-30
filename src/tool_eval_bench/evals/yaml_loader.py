@@ -18,6 +18,7 @@ Supported YAML format::
       - tool: get_weather
         arguments:
           location: Berlin
+        fail_on_tool_error: true  # optional; FAIL if this call's result is an error
     tool_responses:
       get_weather:
         - match:
@@ -204,6 +205,16 @@ def _make_evaluator(
                         f"Expected tool call {tool} failed with an injected error "
                         "and was never retried."
                     ),
+                )
+            # Scripted error responses are often the point of a held-out scenario, so
+            # failing on them is opt-in per expected call.
+            if expected.get("fail_on_tool_error") is True and has_explicit_tool_error(
+                state, actual
+            ):
+                return ScenarioEvaluation(
+                    status=ScenarioStatus.FAIL,
+                    points=0,
+                    summary=f"Expected tool call {tool} failed with an error.",
                 )
             for key, val in args.items():
                 if key not in actual.arguments or not _json_equal(actual.arguments[key], val):
@@ -398,7 +409,7 @@ _SCENARIO_KEYS = frozenset(
         "held_out",
     }
 )
-_EXPECTED_CALL_KEYS = frozenset({"tool", "arguments"})
+_EXPECTED_CALL_KEYS = frozenset({"tool", "arguments", "fail_on_tool_error"})
 _RESPONSE_RULE_KEYS = frozenset({"match", "response"})
 
 
@@ -425,7 +436,7 @@ def _difficulty(data: dict[str, Any], path: Path) -> int | None:
 
 
 def _expected_tool_calls(data: dict[str, Any], path: Path) -> list[dict[str, Any]]:
-    """Validate ``expected_tool_calls`` as a list of ``{tool, arguments?}`` mappings.
+    """Validate ``expected_tool_calls`` as ``{tool, arguments?, fail_on_tool_error?}`` mappings.
 
     YAML scenarios always run against ``UNIVERSAL_TOOLS``, so an expected tool
     outside that set is one no model is ever offered.
@@ -447,6 +458,10 @@ def _expected_tool_calls(data: dict[str, Any], path: Path) -> list[dict[str, Any
             raise ValueError(
                 f"Field {where + '.tool'!r} names {tool!r}, which YAML scenarios never offer, "
                 f"in {path}; choose from {', '.join(sorted(_OFFERED_TOOLS))}"
+            )
+        if "fail_on_tool_error" in entry and not isinstance(entry["fail_on_tool_error"], bool):
+            raise ValueError(
+                f"Field {where + '.fail_on_tool_error'!r} must be true or false in {path}"
             )
         if "arguments" in entry:
             arguments = _mapping_field(entry["arguments"], f"{where}.arguments", path)
