@@ -262,8 +262,8 @@ def run_gsm8k_benchmark(
         plugin=GSM8KPlugin(),
         preloaded=items,
         run_kwargs={"n_shots": n_shots, "limit": limit, "shuffle": shuffle},
-        format_progress=lambda d, c, i: _qa_progress(d, c, i),
-        format_finish=lambda res: _qa_finish(res),
+        format_progress=_qa_progress,
+        format_finish=_qa_finish,
         print_summary=lambda res: console.print(
             f"  [bold]GSM8K Accuracy:[/] [bold magenta]{res.score:.1f}%[/] ({res.details['correct']}/{res.details['total']})"
         ),
