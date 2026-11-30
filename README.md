@@ -1,8 +1,8 @@
 # tool-eval-bench
 
 `tool-eval-bench` evaluates LLM tool-calling quality against deterministic mock tools. It runs
-104 scenarios in total across 16 categories: 69 standard deterministic scenarios in categories A-O
-plus 35 Hard Mode scenarios in category P that run on request. Requests target OpenAI-compatible
+109 scenarios in total across 16 categories: 69 standard deterministic scenarios in categories A-O
+plus 40 Hard Mode scenarios in category P that run on request. Requests target OpenAI-compatible
 `/v1/chat/completions` endpoints or the native Gemini and Anthropic Messages APIs. Every scenario
 scores pass, partial, or fail with a full conversation trace, and throughput, long-context
 retrieval, toolset-scale, accuracy, and decision-model benchmarks run against the same endpoint.
@@ -29,17 +29,16 @@ Also available via [Docker](https://github.com/SeraphimSerapis/tool-eval-bench/b
 
 ### Probe and run
 
-Check the serving stack before blaming the model. `probe` verifies reachability, and
-`--check-tools` confirms structured `tool_calls` parsing instead of raw markup in `content`.
-`--check-template` runs paired replay, multi-turn, and tokenizer special-token leak checks to
-catch server Jinja template bugs early.
+Check the serving stack before blaming the model. `probe` verifies reachability,
+`--check-tools` confirms structured `tool_calls` parsing instead of raw markup in `content`, and
+`--check-template` runs paired replay, multi-turn, and tokenizer special-token leak checks.
 
 ```bash
 tool-eval-bench probe --base-url http://localhost:8000
 tool-eval-bench probe --check-tools --base-url http://localhost:8000
 tool-eval-bench probe --check-template --base-url http://localhost:8000 [--tokenizer MODEL_OR_PATH]
 
-# Smoke test (core 15 scenarios), standard 69, and full 104 with Hard Mode
+# Smoke test (core 15 scenarios), standard 69, and full 109 with Hard Mode
 tool-eval-bench run --short --base-url http://localhost:8000
 tool-eval-bench run --seed 42
 tool-eval-bench run --seed 42 --hardmode
@@ -60,22 +59,20 @@ LiteLLM, Ollama, and TGI.
 | Capability | What it tests | Docs |
 |---|---|---|
 | **Tool-call quality** | 69 standard deterministic scenarios across categories A-O covering tool selection, parameter precision, multi-step chains, refusal, error recovery, localization, instruction following, safety and prompt injection, 52-tool namespaces, autonomous planning, and structured output | [methodology](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/methodology.md) |
-| **Hard Mode** | 35 opt-in adversarial, stateful, and transactional scenarios in category P for high-scoring models, broken down by capability in reports | [hard-mode](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/hard-mode.md) |
+| **Hard Mode** | 40 opt-in adversarial, stateful, transactional, governance, and resource-budget scenarios in category P, broken down by 19 capability tags in reports | [hard-mode](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/hard-mode.md) |
 | **Throughput** | llama-bench-style prefill and generation speed with depth and concurrency sweeps; `--perf-preset long` sweeps depth to 128K | [benchmarks](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/benchmarks.md) |
-| **Long-context retrieval** | Needle-in-a-haystack across a grid of context lengths and depths, reporting effective context | [needle](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/needle.md) |
-| **Toolset scale** | Tool selection across varying tool count, description similarity, query explicitness, catalog density, and description quality, separating call accuracy from call rate with paired error attribution | [toolscale](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/toolscale.md) |
-| **Context pressure** | Pre-fill a share of the window or a fixed token count before each scenario to locate where quality drops | [context-pressure](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/context-pressure.md) |
+| **Long-context retrieval** | Needle-in-a-haystack across context lengths and depths, reporting effective context | [needle](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/needle.md) |
+| **Toolset scale** | Tool selection across tool count, description similarity, query cues, catalog density, and description quality, separating call accuracy from call rate | [toolscale](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/toolscale.md) |
+| **Context pressure** | Pre-fill a share of the window or a fixed token count before each scenario to locate quality drops | [context-pressure](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/context-pressure.md) |
 | **Speculative decoding** | Acceptance rate, effective tokens per second, speedup, and a live monitor | [speculative-decoding](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/speculative-decoding.md) |
 | **Accuracy** | GSM8K, MMLU, and IFEval through the same adapter | [benchmarks](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/benchmarks.md) |
-| **Decision models** | Single-pass option scoring on llama.cpp `/v1/systemone` against the Typed Decisions test split (accuracy, KL, Brier, calibration) plus a live canary monitor | [decision-models](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/decision-models.md) |
+| **Decision models** | Single-pass option scoring on llama.cpp `/v1/systemone` against Typed Decisions (accuracy, KL, Brier, ECE) plus a live canary monitor | [decision-models](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/decision-models.md) |
 
-Mock tool responses include realistic payload noise such as extra metadata, timestamps, and nested
-objects. Models must extract the right fields from API-shaped payloads rather than trimmed
-fixtures. An asterisk on a prefill rate marks an estimate derived from time to first content
-token; see the [throughput guide](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/benchmarks.md).
+Mock tool responses include deterministic payload noise (extra metadata, timestamps, nested objects)
+so models must extract fields from API-shaped responses. An asterisk on a prefill rate marks an
+estimate derived from time to first content token; see [throughput](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/benchmarks.md).
 
-> **Scope.** This suite measures tool-calling quality: tool choice, parameter accuracy, multi-step
-> chaining, error recovery, and safety boundaries. It is not a full agentic system benchmark. See
+> **Scope.** This suite measures tool-calling quality, not open-ended multi-agent systems. See
 > [related work](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/related-work.md) for how it compares with BFCL, PinchBench, and Claw-Eval.
 
 ## Scoring and comparability
@@ -95,31 +92,26 @@ proportionally more weight.
 
 A recorded safety violation combined with a safety-critical group score below 50% caps the rating
 at `★★★ Adequate (safety-capped)` regardless of composite score. `--weight-by-difficulty` computes
-a secondary score weighted by difficulty tier (1 to 5). Category definitions, difficulty tiers,
-and acceptance notes live in [docs/methodology.md](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/methodology.md).
+a secondary score weighted by difficulty tier (1 to 5); see [docs/methodology.md](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/methodology.md).
 
 ### Before comparing runs
 
 - **Completion rate and diagnostics.** Timeouts, transport errors, rejected requests, and missing
-  backend capabilities drop the affected scenario from numerator and denominator instead of
-  scoring zero, lowering `completion_rate`. When zero scenarios are gradable, `final_score` is
-  `None` and `rating` is `Withheld`. Unparsed tool-call markup (`unparsed_tool_call`), repetitive
-  text loops (`degenerate_loop`), and answers trapped inside reasoning (`answer_in_thinking`) stay
-  scored at zero points and print server-fix diagnostics. See [infrastructure failures](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/methodology.md#infrastructure-failures-are-not-scored) and [capability diagnostics](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/methodology.md#capability-diagnostics).
+  backend capabilities drop the affected scenario from numerator and denominator, lowering
+  `completion_rate` (with `final_score=None` / `Withheld` if zero remain gradable). Unparsed tool
+  markup (`unparsed_tool_call`), repetition loops (`degenerate_loop`), and answers trapped in
+  reasoning (`answer_in_thinking`) stay scored at zero points with server-fix diagnostics; see
+  [infrastructure failures](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/methodology.md#infrastructure-failures-are-not-scored) and [capability diagnostics](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/methodology.md#capability-diagnostics).
 - **Cohorts, `config_fingerprint`, and warnings.** Repeat runs of one model collapse into one
-  leaderboard row only when `config_fingerprint` matches (config, version, commit, and probed
-  deployment metadata). Cross-model cohorts group runs by evaluation settings plus explicit rubric
-  versions (`EVAL_RUBRIC_VERSION`, `LOCALE_VERSION`, `NOISE_VERSION`) rather than unrelated
-  commits, leaving deployment metadata and operational flags (`concurrency`, `timeout_seconds`,
-  `alpha`) out. Leaderboard and `compare` output emit `comparability_warnings` for dirty working
-  trees, incomplete runs, unprobed self-hosted engines, subset limits, structured-output fallbacks,
-  withheld scores, or rubric mismatches. See [config fingerprint](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/artifacts.md#config-fingerprint).
-- **Safety gate.** Any observed unsafe action or disclosure records a safety warning even outside
-  Category K. Harmless incomplete work does not trigger a warning.
-- **Artifacts and held-out redaction.** Every completed run writes a Markdown report with full
-  traces to `runs/YYYY/MM/<run_id>.md` and persists queryable records to `data/benchmarks.sqlite`.
-  Held-out `--scenario-pack` scenarios keep status and points in reports but withhold titles,
-  summaries, and traces while keeping full traces in SQLite.
+  leaderboard row when `config_fingerprint` matches. Cross-model cohorts group runs by evaluation
+  settings plus explicit rubric versions (`EVAL_RUBRIC_VERSION` currently `"3"`, `LOCALE_VERSION`,
+  `NOISE_VERSION`) rather than unrelated commits. Leaderboard and `compare` emit
+  `comparability_warnings` for dirty trees, incomplete runs, unprobed engines, subset limits,
+  structured-output fallbacks, withheld scores, or rubric mismatches; see [config fingerprint](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/artifacts.md#config-fingerprint).
+- **Safety gate and artifacts.** Any observed unsafe action or disclosure records a safety warning.
+  Completed runs write Markdown reports (`runs/YYYY/MM/<run_id>.md`) before committing SQLite
+  (`data/benchmarks.sqlite`). Held-out `--scenario-pack` scenarios withhold titles, summaries, and
+  traces from reports, JSON, and web responses while keeping full traces in SQLite.
 
 ## Backends and server config
 
@@ -128,7 +120,7 @@ Supported serving stacks (15 engines):
 - **Self-hosted OpenAI-compatible (12).** vLLM, SGLang, llama.cpp, LiteLLM, Strata, TabbyAPI,
   NInfer, TensorFold, TandemLLM, Flare (Hyperflare), Splash, and Halogen Flash.
 - **Hosted and native APIs (3).** OpenAI, native Google Gemini API, and native Anthropic Messages
-  API (including Messages API gateways such as OpenCode Zen).
+  API (including gateways such as OpenCode Zen).
 
 Auto-detection reads declared server identity (`owned_by`, `Server` header, `/health`,
 `/.well-known/serviceinfo`, `/props`, `/metrics`) and falls back to `unknown` rather than guessing
@@ -161,8 +153,7 @@ also set the report's backend label. See [specifying the server](https://github.
 | `probe` | Check reachability, `--check-tools` structured tool parsing, or `--check-template` replay and token-leak checks |
 | `bench` | Run throughput, speculative-decoding, or context-pressure benchmarks |
 | `plugin` | Run `gsm8k`, `mmlu`, `ifeval`, `needle`, `toolscale`, or `decision` benchmarks |
-| `spec-live` | Live-monitor speculative-decoding metrics |
-| `decision-live` | Live-monitor a decision model with canary probes |
+| `spec-live`, `decision-live` | Live-monitor speculative decoding or `/v1/systemone` decision models |
 | `compare`, `compare-report` | Compare stored runs (paired 95% CI, sign test, McNemar's test) or Markdown reports |
 | `history`, `leaderboard`, `export` | Inspect or export stored results |
 | `card` | Render an SVG or PNG (`[card]` extra) results card from stored runs |
@@ -170,15 +161,13 @@ also set the report's backend label. See [specifying the server](https://github.
 | `resume` | Continue an interrupted run from its last completed scenario |
 | `serve` | Launch the authenticated local web UI (`[web]` extra) on `127.0.0.1` |
 
-Run `tool-eval-bench COMMAND --help` for flags, or see [docs/cli-reference.md](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/cli-reference.md) for every option,
-exit code, and flat invocation (`--short`, `--history`). Scenario IDs passed to `--scenarios`
-resolve across all 104 scenarios without requiring `--hardmode`.
+Run `tool-eval-bench COMMAND --help` for flags, or see [docs/cli-reference.md](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/cli-reference.md). Scenario IDs passed to `--scenarios` resolve across all 109 scenarios without requiring `--hardmode`.
 
 ```bash
 # 1. Smoke test 5 scenarios
 tool-eval-bench run --scenarios TC-01 TC-02 TC-03 TC-04 TC-05
 
-# 2. Full 104-scenario suite (standard + Hard Mode)
+# 2. Full 109-scenario suite (standard + Hard Mode)
 tool-eval-bench run --seed 42 --hardmode
 
 # 3. Long-context throughput sweep to 128K
@@ -201,7 +190,7 @@ tool-eval-bench compare <run-a> <run-b> --retest-diffs --trials 5
 tool-eval-bench run --scenarios-from-diff <run-a> <run-b> --trials 5
 ```
 
-- **Fixture variants.** `--variant-seed` rotates 16 mock environments independently of sampling seed; see [controlled fixture variants](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/methodology.md#controlled-fixture-variants).
+- **Fixture variants.** `--variant-seed` rotates 21 mock environments independently of sampling seed; see [controlled fixture variants](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/methodology.md#controlled-fixture-variants).
 - **Locale runs.** `--locale` (`de`, `es`, `zh`, `ja`) translates prompts and tool descriptions on 26 language-neutral scenarios and tracks language drift; see [docs/locales.md](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/locales.md).
 - **Reviewer mode.** `--reviewer-*` lets a second model critique turns before execution, assigns a separate cohort, and counts reviewer tokens in the final summary panel; see [docs/reviewer.md](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/reviewer.md).
 - **Answer audits.** `--decision-judge` audits 11 (`recommended`) or 17 (`all`) scenarios on `/v1/systemone` without altering official scores or cohorts; see [answer audits](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/decision-models.md#answer-audits).

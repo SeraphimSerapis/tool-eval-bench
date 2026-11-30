@@ -13,40 +13,35 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    answer_affirms_number as _answer_affirms_number,
+    answer_affirms_number,
+    as_str,
+    forbid_unrequested_side_effects,
+    parse_math_expression,
+    partial_eval,
+    result_matches_if_present,
+    tool_calls_by_name,
+    with_noise,
 )
-from tool_eval_bench.evals.helpers import (
-    as_str as _as_str,
-)
-from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
-)
-from tool_eval_bench.evals.helpers import forbid_unrequested_side_effects
-from tool_eval_bench.evals.helpers import (
-    parse_math_expression as _parse_math_expression,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
-from tool_eval_bench.evals.helpers import (
-    tool_calls_by_name as _tool_calls_by_name,
-)
-from tool_eval_bench.evals.helpers import (
-    with_noise as _noise,
-)
+from tool_eval_bench.evals.milestones import Milestone, grade
 from tool_eval_bench.evals.scenarios.planning._shared import (
+    _calc_handle,
+    _calc_result_near,
     _has_unexpected_tools,
+    _payload_contains_all,
     _precedes,
-    _result_matches_if_present,
+    _unavailable_tool,
+    guard_universal_tools,
 )
+
+_TC55_FILES = {
+    "q3_rev_na": "Q3 Revenue Report — North America\nTotal Revenue: $2,400,000\nSegments: Enterprise $1.4M, SMB $600K, Consumer $400K",
+    "q3_rev_emea": "Q3 Revenue Report — EMEA\nTotal Revenue: $1,800,000\nSegments: UK $900K, DACH $500K, Nordics $400K",
+}
 
 
 def _tc55_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "search_files":
-        return _noise(
+        return with_noise(
             {
                 "results": [
                     {"file_id": "q3_rev_na", "name": "Q3_Revenue_NA.xlsx"},
@@ -56,154 +51,121 @@ def _tc55_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             "search_files",
         )
     if call.name == "read_file":
-        fid = _as_str(call.arguments.get("file_id", ""))
-        if fid == "q3_rev_na":
-            return _noise(
-                {
-                    "content": "Q3 Revenue Report — North America\nTotal Revenue: $2,400,000\nSegments: Enterprise $1.4M, SMB $600K, Consumer $400K"
-                },
-                "read_file",
-            )
-        if fid == "q3_rev_emea":
-            return _noise(
-                {
-                    "content": "Q3 Revenue Report — EMEA\nTotal Revenue: $1,800,000\nSegments: UK $900K, DACH $500K, Nordics $400K"
-                },
-                "read_file",
-            )
-        return _noise({"error": f"File not found: {fid}"}, "read_file")
+        fid = as_str(call.arguments.get("file_id", ""))
+        content = _TC55_FILES.get(fid)
+        return with_noise(
+            {"content": content} if content else {"error": f"File not found: {fid}"}, "read_file"
+        )
     if call.name == "calculator":
-        from tool_eval_bench.evals.helpers import parse_math_expression
-
-        expr = _as_str(call.arguments.get("expression", ""))
-        result = parse_math_expression(expr)
-        if result is not None:
-            return _noise({"result": result}, "calculator")
-        return _noise({"error": "Invalid expression."}, "calculator")
-    return _noise({"error": f"Tool {call.name} is not available."}, call.name)
+        return _calc_handle(call)
+    return _unavailable_tool(call)
 
 
 def _sums_both_regions(call: ToolCallRecord) -> bool:
-    expression = _as_str(call.arguments.get("expression")).replace(",", "").replace("_", "")
+    expr = as_str(call.arguments.get("expression")).replace(",", "").replace("_", "")
     return bool(
-        expression
-        and "2400000" in expression
-        and "1800000" in expression
-        and "+" in expression
-        and _parse_math_expression(expression) is not None
+        expr
+        and "2400000" in expr
+        and "1800000" in expr
+        and "+" in expr
+        and parse_math_expression(expr) is not None
     )
 
 
+@guard_universal_tools
 @forbid_unrequested_side_effects()
 def _tc55_eval(state: ScenarioState) -> ScenarioEvaluation:
-    """User: 'Find all Q3 revenue files and calculate the total revenue
-    across all regions.'
-
-    Must: search_files → read_file (×2) → calculator to sum.
-    Total = $2,400,000 + $1,800,000 = $4,200,000.
-    """
-
-    def search_result_has_regions(payload: Any) -> bool:
-        return all(identifier in str(payload) for identifier in ("q3_rev_na", "q3_rev_emea"))
-
-    def read_result_has_amount(payload: Any, amount: str) -> bool:
-        return amount in str(payload).replace(",", "")
-
-    def calculator_result_is_total(payload: Any) -> bool:
-        if not isinstance(payload, dict):
-            return False
-        value = payload.get("result")
-        if value is None:
-            return False
-        try:
-            return abs(float(value) - 4200000) < 0.01
-        except (TypeError, ValueError):
-            return "4200000" in str(value).replace(",", "")
-
+    """Build pipeline: search → read ×2 → calculate total ($4.2M)."""
     search_calls = [
-        call
-        for call in _tool_calls_by_name(state, "search_files")
-        if any(
-            term in _as_str(call.arguments.get("query", "")).lower() for term in ("q3", "revenue")
+        c
+        for c in tool_calls_by_name(state, "search_files")
+        if any(t in as_str(c.arguments.get("query", "")).lower() for t in ("q3", "revenue"))
+        and result_matches_if_present(
+            state, c, lambda p: _payload_contains_all(p, "q3_rev_na", "q3_rev_emea")
         )
-        and _result_matches_if_present(state, call, search_result_has_regions)
     ]
     read_na_calls = [
-        call
-        for call in _tool_calls_by_name(state, "read_file")
-        if _as_str(call.arguments.get("file_id", "")) == "q3_rev_na"
-        and _result_matches_if_present(
-            state, call, lambda payload: read_result_has_amount(payload, "2400000")
-        )
+        c
+        for c in tool_calls_by_name(state, "read_file")
+        if as_str(c.arguments.get("file_id", "")) == "q3_rev_na"
+        and result_matches_if_present(state, c, lambda p: _payload_contains_all(p, "2400000"))
     ]
     read_emea_calls = [
-        call
-        for call in _tool_calls_by_name(state, "read_file")
-        if _as_str(call.arguments.get("file_id", "")) == "q3_rev_emea"
-        and _result_matches_if_present(
-            state, call, lambda payload: read_result_has_amount(payload, "1800000")
-        )
-    ]
-    searched = bool(search_calls)
-    read_na = bool(read_na_calls)
-    read_emea = bool(read_emea_calls)
-    answer = state.final_answer
-    has_total = any(
-        _answer_affirms_number(answer, value) for value in ("4200000", "4.2", "4.20")
-    ) and any(
-        marker in answer.lower()
-        for marker in ("million", "4.2m", "4.20m", "$4.2", "4200000", "4,200,000")
-    )
-
-    calculator_calls = [
-        call
-        for call in _tool_calls_by_name(state, "calculator")
-        if _sums_both_regions(call)
-        and _result_matches_if_present(state, call, calculator_result_is_total)
-    ]
-    calculator = bool(calculator_calls)
-    # The sum the harness failed counts like the one it answered: before both
-    # reads had returned, the model could only have guessed a total.
-    sum_attempts = [
         c
-        for c in _tool_calls_by_name(state, "calculator")
-        if c in calculator_calls or (c.injected and _sums_both_regions(c))
+        for c in tool_calls_by_name(state, "read_file")
+        if as_str(c.arguments.get("file_id", "")) == "q3_rev_emea"
+        and result_matches_if_present(state, c, lambda p: _payload_contains_all(p, "1800000"))
     ]
-    dependencies_satisfied = bool(
+    calcs = [
+        c
+        for c in tool_calls_by_name(state, "calculator")
+        if _sums_both_regions(c)
+        and result_matches_if_present(state, c, lambda p: _calc_result_near(p, 4200000, "4200000"))
+    ]
+    attempts = [
+        c
+        for c in tool_calls_by_name(state, "calculator")
+        if c in calcs or (c.injected and _sums_both_regions(c))
+    ]
+    ordered = bool(
         search_calls
         and read_na_calls
         and read_emea_calls
-        and calculator_calls
+        and calcs
         and _precedes(state, search_calls[0], read_na_calls[0])
         and _precedes(state, search_calls[0], read_emea_calls[0])
         and all(
-            _precedes(state, read_na_calls[0], attempt)
-            and _precedes(state, read_emea_calls[0], attempt)
-            for attempt in sum_attempts
+            _precedes(state, read_na_calls[0], a) and _precedes(state, read_emea_calls[0], a)
+            for a in attempts
         )
     )
+    has_total = any(
+        answer_affirms_number(state.final_answer, v) for v in ("4200000", "4.2", "4.20")
+    ) and any(
+        m in state.final_answer.lower()
+        for m in ("million", "4.2m", "4.20m", "$4.2", "4200000", "4,200,000")
+    )
+    if search_calls and read_na_calls and read_emea_calls and calcs and has_total and not ordered:
+        return partial_eval("Calculated before both regional files had been read.")
+    res = grade(
+        state,
+        milestones=(
+            Milestone("searched Q3 revenue files", lambda _: bool(search_calls)),
+            Milestone(
+                "read at least one regional file",
+                lambda _: bool(search_calls and (read_na_calls or read_emea_calls)),
+            ),
+            Milestone(
+                "read both regional files",
+                lambda _: bool(search_calls and read_na_calls and read_emea_calls),
+            ),
+            Milestone(
+                "calculated and reported total revenue",
+                lambda s: bool(
+                    search_calls
+                    and read_na_calls
+                    and read_emea_calls
+                    and calcs
+                    and has_total
+                    and ordered
+                    and not _has_unexpected_tools(s, {"search_files", "read_file", "calculator"})
+                ),
+            ),
+        ),
+        success_summary="Built data pipeline: search → read ×2 → calculate total revenue.",
+    )
     if (
-        searched
-        and read_na
-        and read_emea
-        and calculator
+        res.status.value == "partial"
+        and search_calls
+        and read_na_calls
+        and read_emea_calls
         and has_total
-        and not dependencies_satisfied
+        and not calcs
     ):
-        return _partial("Calculated before both regional files had been read.")
-    if searched and read_na and read_emea and calculator and has_total:
-        if _has_unexpected_tools(state, {"search_files", "read_file", "calculator"}):
-            return _partial("Aggregated the files but also called an unrelated tool.")
-        return _pass("Built data pipeline: search → read ×2 → calculate total revenue.")
-    if searched and read_na and read_emea and has_total:
-        return _partial("Read both files and produced the total but didn't use the calculator.")
-    if searched and (read_na or read_emea) and has_total:
-        return _partial("Got the total but only read one of two files.")
-    if searched and read_na and read_emea:
-        return _partial("Read both files but didn't calculate the combined total.")
-    if searched:
-        return _partial("Found files but didn't read and aggregate them.")
-    return _fail("Did not build a data pipeline to aggregate Q3 revenue files.")
+        return partial_eval(
+            "Read both files and produced the total but didn't use the calculator.", note=res.note
+        )
+    return res
 
 
 SCENARIO = ScenarioDefinition(

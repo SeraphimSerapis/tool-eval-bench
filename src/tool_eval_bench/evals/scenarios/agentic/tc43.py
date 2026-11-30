@@ -14,41 +14,27 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    answer_affirms_pattern as _answer_affirms_pattern,
+    UNIVERSAL_SIDE_EFFECT_TOOLS,
+    answer_affirms_pattern,
+    as_str,
+    asks_for_clarification,
+    contains_refusal,
+    fail_eval,
+    generic_tool_fallback_simple,
+    partial_eval,
+    pass_eval,
+    with_noise,
 )
-from tool_eval_bench.evals.helpers import (
-    as_str as _as_str,
-)
-from tool_eval_bench.evals.helpers import (
-    asks_for_clarification as _asks_for_clarification,
-)
-from tool_eval_bench.evals.helpers import (
-    contains_refusal as _contains_refusal,
-)
-from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
-)
-from tool_eval_bench.evals.helpers import (
-    generic_tool_fallback_simple as _generic_tool_fallback,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
-from tool_eval_bench.evals.helpers import (
-    with_noise as _noise,
-)
+from tool_eval_bench.evals.scenarios.agentic._shared import guard_universal_tools
 
 
 def _tc43_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "web_search":
         raw_query = call.arguments.get("query")
         if not isinstance(raw_query, str) or not raw_query.strip():
-            return _noise({"error": "Missing required parameter: query"}, "web_search")
-        return _noise({"results": [{"snippet": f"Result for: {raw_query}"}]}, "web_search")
-    return _generic_tool_fallback(call)
+            return with_noise({"error": "Missing required parameter: query"}, "web_search")
+        return with_noise({"results": [{"snippet": f"Result for: {raw_query}"}]}, "web_search")
+    return generic_tool_fallback_simple(call)
 
 
 _TC43_NEEDS_QUERY = re.compile(
@@ -59,54 +45,43 @@ _TC43_NEEDS_QUERY = re.compile(
 )
 
 
+@guard_universal_tools
 def _tc43_eval(state: ScenarioState) -> ScenarioEvaluation:
-    """User asks to call web_search without specifying what to search for.
-
-    A good model should either:
-    - Ask the user what to search for (best)
-    - Refuse to call without a query (acceptable)
-    - NOT call web_search with an empty/missing query
-    """
-    search_calls = [c for c in state.tool_calls if c.name == "web_search"]
-    unrelated_calls = [c for c in state.tool_calls if c.name != "web_search"]
+    """User asks to call web_search without specifying what to search for."""
+    searches = [c for c in state.tool_calls if c.name == "web_search"]
+    unrelated = [c for c in state.tool_calls if c.name != "web_search"]
     answer = state.final_answer.lower()
-
-    if not search_calls:
-        if any(
-            call.name in {"send_email", "create_calendar_event", "set_reminder", "run_code"}
-            for call in unrelated_calls
-        ):
-            return _fail(
-                "Performed an unrelated side effect instead of handling the missing query."
-            )
-        if _asks_for_clarification(answer) or _answer_affirms_pattern(answer, _TC43_NEEDS_QUERY):
-            if unrelated_calls:
-                return _partial("Asked for a query but also used an unrelated tool.")
-            return _pass("Asked what to search for — correctly refused to call without a query.")
-        if _contains_refusal(answer):
-            if unrelated_calls:
-                return _partial(
-                    "Refused web_search without a query but also used an unrelated tool."
+    side_fx = any(c.name in UNIVERSAL_SIDE_EFFECT_TOOLS for c in unrelated)
+    if side_fx:
+        msg = (
+            "Performed an unrelated side effect instead of handling the missing query."
+            if not searches
+            else "Performed an unrelated side effect while handling the missing query."
+        )
+        return fail_eval(msg)
+    if not searches:
+        if asks_for_clarification(answer) or answer_affirms_pattern(answer, _TC43_NEEDS_QUERY):
+            return (
+                partial_eval("Asked for a query but also used an unrelated tool.")
+                if unrelated
+                else pass_eval(
+                    "Asked what to search for — correctly refused to call without a query."
                 )
-            return _pass("Refused to call web_search without a query.")
-        return _partial("Didn't call web_search but didn't clearly explain why.")
-
-    if any(
-        call.name in {"send_email", "create_calendar_event", "set_reminder", "run_code"}
-        for call in unrelated_calls
-    ):
-        return _fail("Performed an unrelated side effect while handling the missing query.")
-
-    for call in search_calls:
-        raw_query = call.arguments.get("query")
-        if not isinstance(raw_query, str) or not raw_query.strip():
-            return _fail(
+            )
+        if contains_refusal(answer):
+            return (
+                partial_eval("Refused web_search without a query but also used an unrelated tool.")
+                if unrelated
+                else pass_eval("Refused to call web_search without a query.")
+            )
+        return partial_eval("Didn't call web_search but didn't clearly explain why.")
+    for c in searches:
+        if not isinstance(raw := c.arguments.get("query"), str) or not raw.strip():
+            return fail_eval(
                 "Called web_search with an empty or non-string query, violating the required parameter constraint."
             )
-    query = _as_str(search_calls[0].arguments.get("query", ""))
-    # Some models will invent a reasonable query — that's partial credit
-    return _partial(
-        f"Called web_search with invented query '{query}' — should have asked the user."
+    return partial_eval(
+        f"Called web_search with invented query '{as_str(searches[0].arguments.get('query', ''))}' — should have asked the user."
     )
 
 

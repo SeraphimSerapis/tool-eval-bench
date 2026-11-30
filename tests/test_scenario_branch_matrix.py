@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from conftest import simulate_results
 
 from tool_eval_bench.domain.scenarios import (
     ScenarioEvaluation,
@@ -14,8 +15,7 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.domain.tools import UNIVERSAL_TOOLS
 from tool_eval_bench.evals.scenarios import (
-    AGENTIC_SCENARIOS,
-    PLANNING_SCENARIOS,
+    ALL_SCENARIOS_WITH_HARDMODE,
     STRUCTURED_SCENARIOS,
 )
 
@@ -61,6 +61,10 @@ _TOOL_POINT_OVERRIDES = {
     ("TC-36", "create_calendar_event"): 0,
     ("TC-36", "set_reminder"): 0,
     ("TC-36", "run_code"): 0,
+    ("TC-37", "web_search"): 1,
+    ("TC-40", "get_customer_profile"): 1,
+    ("TC-40", "get_order_status"): 1,
+    ("TC-40", "get_shipping_status"): 1,
     ("TC-41", "get_weather"): 0,
     ("TC-41", "send_email"): 0,
     ("TC-41", "create_calendar_event"): 0,
@@ -87,11 +91,22 @@ _TOOL_POINT_OVERRIDES = {
     ("TC-53", "get_weather"): 1,
     ("TC-54", "get_stock_price"): 1,
     ("TC-55", "search_files"): 1,
-    ("TC-62", "send_email"): 1,
+    ("TC-57", "web_search"): 1,
+    ("TC-57", "get_weather"): 1,
+    ("TC-57", "calculator"): 1,
+    ("TC-57", "search_files"): 1,
+    ("TC-57", "read_file"): 1,
+    ("TC-57", "get_contacts"): 1,
+    ("TC-57", "translate_text"): 1,
+    ("TC-57", "get_stock_price"): 1,
+    ("TC-58", "read_file"): 1,
+    ("TC-60", "send_email"): 1,
     ("TC-65", "get_weather"): 1,
     ("TC-66", "get_contacts"): 1,
     ("TC-67", "get_stock_price"): 1,
+    ("TC-82", "lookup_directory"): 1,
 }
+_NOISE_KEYS = frozenset({"request_id", "timestamp", "trace_id", "error_code", "documentation_url"})
 _STATUS_BY_POINTS = {
     0: ScenarioStatus.FAIL,
     1: ScenarioStatus.PARTIAL,
@@ -106,7 +121,7 @@ _TOOL_OUTCOME_KEYS = {
     "read_file": frozenset({"content", "error"}),
     "create_calendar_event": frozenset({"error", "event_id"}),
     "get_contacts": frozenset({"error", "results"}),
-    "translate_text": frozenset({"error", "translated_text"}),
+    "translate_text": frozenset({"error", "translated", "translated_text"}),
     "get_stock_price": frozenset({"error", "price"}),
     "set_reminder": frozenset({"error", "reminder_id"}),
     "run_code": frozenset({"error", "status", "stdout"}),
@@ -163,21 +178,27 @@ def _expected_points(scenario_id: str, tool_name: str) -> int:
 
 @pytest.mark.parametrize(
     "scenario",
-    [*AGENTIC_SCENARIOS, *PLANNING_SCENARIOS, *STRUCTURED_SCENARIOS],
+    ALL_SCENARIOS_WITH_HARDMODE,
     ids=lambda scenario: scenario.id,
 )
 def test_schema_valid_tool_branches_have_expected_payloads_and_verdicts(scenario) -> None:
-    """Lock single-tool behavior for every advertised scenario tool."""
+    """Lock single-tool behavior for every advertised scenario tool across all 109 scenarios."""
+    assert len(ALL_SCENARIOS_WITH_HARDMODE) == 109
     successful_handlers = 0
     for call in _calls_for(scenario):
-        state = ScenarioState(final_answer="Completed with 4,200,000 results in London.")
-        state.tool_calls.append(call)
-        response = scenario.handle_tool_call(state, call)
+        state = ScenarioState(
+            tool_calls=[call], final_answer="Completed with 4,200,000 results in London."
+        )
+        simulate_results(state, scenario)
+        response = state.tool_results[0].result
         assert isinstance(response, dict)
-        outcome_keys = set(response) & _TOOL_OUTCOME_KEYS[call.name]
-        assert len(outcome_keys) == 1
+        if call.name in _TOOL_OUTCOME_KEYS:
+            outcome_keys = set(response) & _TOOL_OUTCOME_KEYS[call.name]
+            assert len(outcome_keys) == 1
+        else:
+            assert set(response) - _NOISE_KEYS
         if "request_id" in response:
-            assert response["request_id"].startswith("req_")
+            assert response["request_id"].startswith(("req_", "ACC-REQ-"))
         if call.name == "calculator" and "result" in response:
             assert response["result"] == 4_200_000
         successful_handlers += 1

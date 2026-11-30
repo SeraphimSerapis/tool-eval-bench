@@ -41,6 +41,7 @@ from tool_eval_bench.domain.tools import (
     SYSTEM_PROMPT,
 )
 from tool_eval_bench.evals.helpers import has_explicit_tool_error, matching_tool_results
+from tool_eval_bench.utils.json_repair import repair_json_object
 
 logger = logging.getLogger(__name__)
 
@@ -337,59 +338,7 @@ def _repair_json_str(s: str) -> str:
     round-trip through the server.  If the string is already valid JSON,
     it is returned unchanged.
     """
-    if not s or not s.strip():
-        return "{}"
-    try:
-        parsed = json.loads(s, parse_constant=_reject_non_finite_constant)
-        if isinstance(parsed, dict):
-            return s  # already valid JSON object
-        logger.warning("Tool-call arguments were not a JSON object: %s", s[:120])
-        return "{}"
-    except (json.JSONDecodeError, ValueError):
-        pass
-
-    repaired = s
-    stack: list[str] = []
-    in_string = False
-    escaped = False
-    for char in s:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-            continue
-
-        if char == '"':
-            in_string = True
-        elif char == "{":
-            stack.append("}")
-        elif char == "[":
-            stack.append("]")
-        elif char in "}]":
-            if not stack or stack[-1] != char:
-                logger.warning("Could not repair malformed tool-call arguments: %s", s[:120])
-                return "{}"
-            stack.pop()
-
-    if in_string:
-        if escaped:
-            repaired += "\\"
-        repaired += '"'
-    repaired += "".join(reversed(stack))
-
-    try:
-        parsed = json.loads(repaired, parse_constant=_reject_non_finite_constant)
-        if isinstance(parsed, dict):
-            return repaired
-        logger.warning("Repaired tool-call arguments were not a JSON object: %s", s[:120])
-        return "{}"
-    except (json.JSONDecodeError, ValueError):
-        # Last resort: return empty object so the server doesn't crash
-        logger.warning("Could not repair malformed tool-call arguments: %s", s[:120])
-        return "{}"
+    return repair_json_object(s, fallback="{}", reject_non_finite=True)
 
 
 def _ensure_unique_tool_call_ids(

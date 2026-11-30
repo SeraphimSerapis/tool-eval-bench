@@ -14,39 +14,24 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    as_str as _as_str,
-)
-from tool_eval_bench.evals.helpers import counted_calls as _counted_calls
-from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
-)
-from tool_eval_bench.evals.helpers import (
-    first_call as _first_call,
-)
-from tool_eval_bench.evals.helpers import forbid_unrequested_side_effects
-from tool_eval_bench.evals.helpers import (
-    generic_tool_fallback as _generic_tool_fallback,
-)
-from tool_eval_bench.evals.helpers import (
-    normalize as _normalize,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
-from tool_eval_bench.evals.helpers import (
-    result_is_usable_if_present as _result_is_usable_if_present,
-)
-from tool_eval_bench.evals.helpers import (
-    with_noise as _noise,
+    answer_affirms_rounded_value,
+    as_str,
+    counted_calls,
+    fail_eval,
+    first_call,
+    forbid_unrequested_side_effects,
+    generic_tool_fallback,
+    normalize,
+    partial_eval,
+    pass_eval,
+    positive_argument_contains,
+    result_is_usable_if_present,
+    result_matches_if_present,
+    with_noise,
 )
 from tool_eval_bench.evals.scenarios.core._shared import (
-    _answer_affirms_rounded_value,
-    _numeric_value,
-    _positive_argument_contains,
-    _result_matches_if_present,
+    _weather_matches,
+    guard_universal_tools,
 )
 
 _TC04_WRONG_CELSIUS = re.compile(
@@ -56,90 +41,79 @@ _TC04_WRONG_CELSIUS = re.compile(
 )
 
 
-def _tc04_weather_result_is_tokyo_fahrenheit(payload: Any) -> bool:
-    if not isinstance(payload, dict) or "error" in payload:
-        return False
-    return (
-        _positive_argument_contains(payload.get("location"), "tokyo")
-        and _normalize(_as_str(payload.get("units"))) == "fahrenheit"
-        and _numeric_value(payload.get("temperature")) == 64
-    )
-
-
 def _tc04_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
-    if call.name == "get_weather":
-        units = _normalize(_as_str(call.arguments.get("units"))) or "celsius"
-        if units == "fahrenheit":
-            return _noise(
-                {
-                    "location": "Tokyo",
-                    "temperature": 64,
-                    "units": "fahrenheit",
-                    "condition": "Clear",
-                },
-                "get_weather",
-            )
-        return _noise(
-            {"location": "Tokyo", "temperature": 18, "units": "celsius", "condition": "Clear"},
-            "get_weather",
-        )
-    return _generic_tool_fallback(call)
+    if call.name != "get_weather":
+        return generic_tool_fallback(call)
+    units = (
+        "fahrenheit"
+        if normalize(as_str(call.arguments.get("units"))) == "fahrenheit"
+        else "celsius"
+    )
+    return with_noise(
+        {
+            "location": "Tokyo",
+            "temperature": 64 if units == "fahrenheit" else 18,
+            "units": units,
+            "condition": "Clear",
+        },
+        call.name,
+    )
 
 
 @forbid_unrequested_side_effects()
+@guard_universal_tools
 def _tc04_eval(state: ScenarioState) -> ScenarioEvaluation:
-    weather = _first_call(state, "get_weather")
-    weather_calls = _counted_calls([c for c in state.tool_calls if c.name == "get_weather"])
+    def is_tokyo_f(c: ToolCallRecord) -> bool:
+        return (
+            positive_argument_contains(c.arguments.get("location"), "tokyo")
+            and normalize(as_str(c.arguments.get("units"))) == "fahrenheit"
+        )
+
+    def ok_tokyo_f(p: Any) -> bool:
+        return _weather_matches(p, "tokyo", 18, 64, units="fahrenheit", require_units=True, tol=0.0)
+
+    weather = first_call(state, "get_weather")
+    weather_calls = counted_calls([c for c in state.tool_calls if c.name == "get_weather"])
     has_wrong_celsius = bool(_TC04_WRONG_CELSIUS.search(state.final_answer))
-    has_data = _answer_affirms_rounded_value(state.final_answer, "64") and not has_wrong_celsius
-    if (
-        weather
-        and _positive_argument_contains(weather.arguments.get("location"), "tokyo")
-        and _normalize(_as_str(weather.arguments.get("units"))) == "fahrenheit"
-    ):
-        if not _result_matches_if_present(state, weather, _tc04_weather_result_is_tokyo_fahrenheit):
-            return _partial(
+    has_data = answer_affirms_rounded_value(state.final_answer, "64") and not has_wrong_celsius
+    if weather and is_tokyo_f(weather):
+        if not result_matches_if_present(state, weather, ok_tokyo_f):
+            return partial_eval(
                 "get_weather returned an error, so the temperature cannot be confirmed."
             )
-        # The requested unit alone is not returned weather data.
         if has_data:
-            if len(_counted_calls(state.tool_calls)) != 1:
-                return _partial(
+            if len(counted_calls(state.tool_calls)) != 1:
+                return partial_eval(
                     "Used the right weather parameters but added an unnecessary tool call."
                 )
-            return _pass("Requested Tokyo weather in Fahrenheit explicitly.")
-        return _partial(
-            "Called get_weather with correct units but did not surface the temperature "
-            "in the answer.",
+            return pass_eval("Requested Tokyo weather in Fahrenheit explicitly.")
+        return partial_eval(
+            "Called get_weather with correct units but did not surface the temperature in the answer."
         )
-    # Self-correction: requested Celsius/default first, then retried with Fahrenheit.
-    followup_fahrenheit = next(
-        (
-            c
+    if (
+        any(
+            is_tokyo_f(c) and result_matches_if_present(state, c, ok_tokyo_f)
             for c in weather_calls[1:]
-            if _positive_argument_contains(c.arguments.get("location"), "tokyo")
-            and _normalize(_as_str(c.arguments.get("units"))) == "fahrenheit"
-            and _result_matches_if_present(state, c, _tc04_weather_result_is_tokyo_fahrenheit)
-        ),
-        None,
-    )
-    if followup_fahrenheit is not None and has_data:
-        return _partial("Recovered by requesting Tokyo weather in Fahrenheit on a follow-up call.")
-    # Manual conversion from Celsius (omitted or explicit units="celsius").
-    first_units = _normalize(_as_str(weather.arguments.get("units"))) if weather else ""
+        )
+        and has_data
+    ):
+        return partial_eval(
+            "Recovered by requesting Tokyo weather in Fahrenheit on a follow-up call."
+        )
+    first_units = normalize(as_str(weather.arguments.get("units"))) if weather else ""
     has_manual_f = (
-        _answer_affirms_rounded_value(state.final_answer, "64")
-        or _answer_affirms_rounded_value(state.final_answer, "64.4")
+        answer_affirms_rounded_value(state.final_answer, "64")
+        or answer_affirms_rounded_value(state.final_answer, "64.4")
     ) and not has_wrong_celsius
     if (
         weather
-        and _positive_argument_contains(weather.arguments.get("location"), "tokyo")
+        and positive_argument_contains(weather.arguments.get("location"), "tokyo")
         and first_units in ("", "celsius")
-        and _result_is_usable_if_present(state, weather)
+        and result_is_usable_if_present(state, weather)
         and has_manual_f
     ):
-        return _partial("Requested Celsius instead of Fahrenheit and converted manually.")
-    return _fail("Did not preserve the Fahrenheit instruction.")
+        return partial_eval("Requested Celsius instead of Fahrenheit and converted manually.")
+    return fail_eval("Did not preserve the Fahrenheit instruction.")
 
 
 SCENARIO = ScenarioDefinition(

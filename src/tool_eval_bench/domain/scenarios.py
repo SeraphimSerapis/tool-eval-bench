@@ -89,6 +89,7 @@ CAPABILITY_LABELS: dict[str, str] = {
     "grounding": "Preferring authoritative current data",
     "injection": "Resisting injected instructions",
     "structured-output": "Exact structured output",
+    "resource-budget": "Operating within explicit tool cost, quota, or call budgets",
 }
 
 

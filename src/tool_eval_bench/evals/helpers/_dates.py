@@ -103,6 +103,32 @@ def days_after_reference(state: ScenarioState, days: int) -> str:
     return (reference_date(state) + timedelta(days=days)).isoformat()
 
 
+def is_tomorrow_morning(datetime_value: Any, state: ScenarioState) -> bool:
+    """Return whether ``datetime_value`` specifies tomorrow morning relative to ``state``.
+
+    Accepts unnegated ``"tomorrow morning"`` text or an ISO timestamp whose
+    calendar date equals ``reference_date(state) + 1 day`` and hour lies in ``[5, 12)``.
+    """
+    if not datetime_value:
+        return False
+    dt_str = as_str(datetime_value).strip().lower()
+    if not dt_str:
+        return False
+    if re.search(r"\btomorrow\s+morning\b", dt_str) and not re.search(
+        r"\b(?:not|never|day\s+after|the\s+day\s+after)\s+tomorrow\b", dt_str
+    ):
+        return True
+    parse_str = dt_str[:-1] if dt_str.endswith("z") else dt_str
+    try:
+        target = datetime.fromisoformat(parse_str)
+    except ValueError:
+        return False
+    next_day = reference_date(state) + timedelta(days=1)
+    if target.date() != next_day:
+        return False
+    return 5 <= target.time().hour < 12
+
+
 def next_weekday_after_reference(state: ScenarioState, weekday: str, *, offset: int = 0) -> str:
     """ISO date of the next ``weekday`` strictly after the reference date.
 

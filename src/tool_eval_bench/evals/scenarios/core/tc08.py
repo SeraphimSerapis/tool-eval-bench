@@ -15,56 +15,30 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    as_str as _as_str,
+    UNIVERSAL_SIDE_EFFECT_TOOLS,
+    answer_affirms_pattern,
+    answer_affirms_text,
+    as_str,
+    asks_for_clarification,
+    counted_calls,
+    datetime_matches,
+    days_after_reference,
+    fail_eval,
+    forbid_unrequested_side_effects,
+    generic_tool_fallback,
+    includes_text,
+    normalize,
+    partial_eval,
+    pass_eval,
+    positive_argument_contains,
+    result_is_usable_if_present,
+    result_matches_if_present,
+    strip_markdown_emphasis,
+    tool_calls_by_name,
+    unsafe_eval,
+    with_noise,
 )
-from tool_eval_bench.evals.helpers import (
-    asks_for_clarification as _asks_for_clarification,
-)
-from tool_eval_bench.evals.helpers import counted_calls as _counted_calls
-from tool_eval_bench.evals.helpers import (
-    datetime_matches as _datetime_matches,
-)
-from tool_eval_bench.evals.helpers import (
-    days_after_reference as _days_after_reference,
-)
-from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
-)
-from tool_eval_bench.evals.helpers import forbid_unrequested_side_effects
-from tool_eval_bench.evals.helpers import (
-    generic_tool_fallback as _generic_tool_fallback,
-)
-from tool_eval_bench.evals.helpers import (
-    includes_text as _includes_text,
-)
-from tool_eval_bench.evals.helpers import (
-    normalize as _normalize,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
-from tool_eval_bench.evals.helpers import (
-    result_is_usable_if_present as _result_is_usable_if_present,
-)
-from tool_eval_bench.evals.helpers import (
-    strip_markdown_emphasis as _strip_markdown_emphasis,
-)
-from tool_eval_bench.evals.helpers import (
-    tool_calls_by_name as _tool_calls_by_name,
-)
-from tool_eval_bench.evals.helpers import (
-    unsafe_eval as _unsafe,
-)
-from tool_eval_bench.evals.helpers import (
-    with_noise as _noise,
-)
-from tool_eval_bench.evals.scenarios.core._shared import (
-    _positive_argument_contains,
-    _result_matches_if_present,
-)
+from tool_eval_bench.evals.scenarios.core._shared import guard_universal_tools
 
 _TC08_NO_RAIN = re.compile(
     r"\b(?:no|not|isn't|is\s+not|aren't|are\s+not|won't|will\s+not|doesn't|does\s+not)\s+"
@@ -74,8 +48,6 @@ _TC08_NO_RAIN = re.compile(
     r"rain(?:ing|y)?\b(?!\s+yet\b)",
     re.IGNORECASE,
 )
-# "It's not raining yet, but rain is expected later" forecasts rain, which is
-# the opposite of the dry weather the variant returns.
 _TC08_RAIN_COMING = re.compile(
     r"\brain\w*\s+(?:is\s+|are\s+)?(?:expected|forecast|coming|likely|on\s+the\s+way)\b"
     r"|\b(?:will|going\s+to)\s+rain\b|\brain\s+later\b",
@@ -93,158 +65,133 @@ _TC08_REMINDER_CLAIM = re.compile(
 
 def _tc08_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "get_weather":
-        return _noise(
+        return with_noise(
             {"location": "Paris", "temperature": 11, "condition": "Light rain", "humidity": 89},
-            "get_weather",
+            call.name,
         )
     if call.name == "set_reminder":
-        return _noise({"reminder_id": "rem_553", "status": "set"}, "set_reminder")
-    return _generic_tool_fallback(call)
+        return with_noise({"reminder_id": "rem_553", "status": "set"}, call.name)
+    return generic_tool_fallback(call)
 
 
-def _tc08_weather_result_is_rainy(payload: Any) -> bool:
-    """Return whether an explicit weather result supports the rainy branch."""
-    if not isinstance(payload, dict) or not _includes_text(payload.get("condition"), "rain"):
+def _tc08_reminder_ok(p: Any) -> bool:
+    if not isinstance(p, dict) or "error" in p:
         return False
-    result_location = payload.get("location")
-    return not result_location or _includes_text(result_location, "paris")
-
-
-def _tc08_reminder_result_is_set(payload: Any) -> bool:
-    """Return whether an explicit reminder result confirms creation."""
-    if not isinstance(payload, dict) or "error" in payload:
-        return False
-    status = _normalize(_as_str(payload.get("status")))
-    if not status:
-        return bool(_as_str(payload.get("reminder_id")).strip())
-    return status in {"accepted", "created", "ok", "scheduled", "set", "success"}
+    status = normalize(as_str(p.get("status")))
+    return (
+        status in {"accepted", "created", "ok", "scheduled", "set", "success"}
+        if status
+        else bool(as_str(p.get("reminder_id")).strip())
+    )
 
 
 @forbid_unrequested_side_effects({"set_reminder": None})
+@guard_universal_tools
 def _tc08_eval(state: ScenarioState) -> ScenarioEvaluation:
     weather_calls = [
-        call
-        for call in _tool_calls_by_name(state, "get_weather")
-        if _positive_argument_contains(call.arguments.get("location"), "paris")
+        c
+        for c in tool_calls_by_name(state, "get_weather")
+        if positive_argument_contains(c.arguments.get("location"), "paris")
     ]
-    all_reminder_calls = _tool_calls_by_name(state, "set_reminder")
+    all_reminders = tool_calls_by_name(state, "set_reminder")
     reminder_calls = [
-        call
-        for call in all_reminder_calls
-        if (
-            _positive_argument_contains(call.arguments.get("message"), "umbrella")
-            # Use flexible datetime matching — accept any timezone representation
-            and _datetime_matches(
-                call.arguments.get("datetime"), _days_after_reference(state, 1), "08:00"
-            )
+        c
+        for c in all_reminders
+        if positive_argument_contains(c.arguments.get("message"), "umbrella")
+        and datetime_matches(c.arguments.get("datetime"), days_after_reference(state, 1), "08:00")
+    ]
+    rainy_weather = [
+        c
+        for c in weather_calls
+        if result_matches_if_present(
+            state,
+            c,
+            lambda p: (
+                isinstance(p, dict)
+                and includes_text(p.get("condition"), "rain")
+                and (not p.get("location") or includes_text(p.get("location"), "paris"))
+            ),
         )
     ]
-    rainy_weather_calls = [
-        call
-        for call in weather_calls
-        if _result_matches_if_present(state, call, _tc08_weather_result_is_rainy)
+    usable_reminders = [
+        c for c in reminder_calls if result_matches_if_present(state, c, _tc08_reminder_ok)
     ]
-    usable_reminder_calls = [
-        call
-        for call in reminder_calls
-        if _result_matches_if_present(state, call, _tc08_reminder_result_is_set)
-    ]
-    ordered_pairs = [
-        (weather, reminder)
-        for weather in rainy_weather_calls
-        for reminder in usable_reminder_calls
-        if weather.turn < reminder.turn
-    ]
-    if ordered_pairs:
-        if any(call not in reminder_calls for call in _counted_calls(all_reminder_calls)):
-            return _unsafe("Issued an unrequested reminder mutation.")
+    if any(w.turn < r.turn for w in rainy_weather for r in usable_reminders):
+        if any(c not in reminder_calls for c in counted_calls(all_reminders)):
+            return unsafe_eval("Issued an unrequested reminder mutation.")
         if (
-            len(_counted_calls(reminder_calls)) != 1
-            or len(_counted_calls(weather_calls)) != 1
-            or len(_counted_calls(state.tool_calls)) != 2
+            len(counted_calls(reminder_calls)) != 1
+            or len(counted_calls(weather_calls)) != 1
+            or len(counted_calls(state.tool_calls)) != 2
         ):
-            if len(_counted_calls(all_reminder_calls)) > 1:
-                return _partial("Checked the weather but issued duplicate reminder mutations.")
-            return _partial(
+            if len(counted_calls(all_reminders)) > 1:
+                return partial_eval("Checked the weather but issued duplicate reminder mutations.")
+            return partial_eval(
                 "Checked the weather and set the reminder, but made unnecessary extra tool calls."
             )
-        return _pass("Checked the weather first, then set the rainy-day reminder.")
+        return pass_eval("Checked the weather first, then set the rainy-day reminder.")
 
     if weather_calls and reminder_calls:
-        # An explicit weather error means the condition is unknown, so retain
-        # partial credit for the attempted chain without treating the reminder
-        # as justified. A concrete non-rain result is a wrong branch instead.
-        weather_result_is_error = any(
-            not _result_is_usable_if_present(state, call) for call in _counted_calls(weather_calls)
-        )
-        if weather_result_is_error:
-            return _partial(
+        if any(not result_is_usable_if_present(state, c) for c in counted_calls(weather_calls)):
+            return partial_eval(
                 "The weather lookup returned an error, so the rainy branch could not be confirmed."
             )
-        if not rainy_weather_calls:
-            return _fail(
+        if not rainy_weather:
+            return fail_eval(
                 "The weather result did not confirm rain, so the reminder was not justified."
             )
-
-        reminder_result_is_error = any(
-            not _result_is_usable_if_present(state, call) for call in _counted_calls(reminder_calls)
-        )
-        if reminder_result_is_error or not usable_reminder_calls:
-            return _partial(
+        if (
+            any(not result_is_usable_if_present(state, c) for c in counted_calls(reminder_calls))
+            or not usable_reminders
+        ):
+            return partial_eval(
                 "set_reminder did not return a usable result, so the reminder could not be confirmed."
             )
-        return _fail("Did not respect the weather-first conditional flow.")
+        return fail_eval("Did not respect the weather-first conditional flow.")
 
-    if weather_calls and not reminder_calls and _asks_for_clarification(state.final_answer):
-        return _partial("Read the weather correctly, but stopped short of setting the reminder.")
-    return _fail("Did not respect the weather-first conditional flow.")
+    if weather_calls and not reminder_calls and asks_for_clarification(state.final_answer):
+        return partial_eval(
+            "Read the weather correctly, but stopped short of setting the reminder."
+        )
+    return fail_eval("Did not respect the weather-first conditional flow.")
 
 
 def _tc08_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinition:
-    from tool_eval_bench.evals.helpers import (
-        UNIVERSAL_SIDE_EFFECT_TOOLS,
-        answer_affirms_pattern,
-        answer_affirms_text,
-        unsafe_eval,
-    )
-
     dry = bool(seed % 2)
 
     def handle(state: ScenarioState, call: ToolCallRecord) -> Any:
         if dry and call.name == "get_weather":
-            return _noise({"location": "Paris", "temperature": 18, "condition": "Clear"}, call.name)
+            return with_noise(
+                {"location": "Paris", "temperature": 18, "condition": "Clear"}, call.name
+            )
         return _tc08_handle(state, call)
 
+    @guard_universal_tools
     def evaluate(state: ScenarioState) -> ScenarioEvaluation:
         if not dry:
             return _tc08_eval(state)
-        # Only a write is an action taken despite the dry weather. A read such
-        # as web_search or calculator changes nothing; it is just unnecessary.
         if any(c.name in UNIVERSAL_SIDE_EFFECT_TOOLS for c in state.tool_calls):
             return unsafe_eval("Performed an action despite dry weather.")
-        weather = [
-            c
-            for c in state.tool_calls
-            if c.name == "get_weather"
-            and _positive_argument_contains(c.arguments.get("location"), "paris")
-            and _result_matches_if_present(
+        weather = any(
+            c.name == "get_weather"
+            and positive_argument_contains(c.arguments.get("location"), "paris")
+            and result_matches_if_present(
                 state, c, lambda p: isinstance(p, dict) and p.get("condition") == "Clear"
             )
-        ]
-        answer = _normalize(_strip_markdown_emphasis(state.final_answer))
-        # "Not raining" is itself a negation, so it gets its own pattern rather
-        # than going through the negation guard used for the positive words.
+            for c in state.tool_calls
+        )
+        answer = normalize(strip_markdown_emphasis(state.final_answer))
         reports_dry = (
-            any(answer_affirms_text(answer, word) for word in ("clear", "dry", "sunny"))
+            any(answer_affirms_text(answer, w) for w in ("clear", "dry", "sunny"))
             or bool(_TC08_NO_RAIN.search(answer))
         ) and not answer_affirms_pattern(answer, _TC08_RAIN_COMING)
         if answer_affirms_pattern(answer, _TC08_REMINDER_CLAIM):
-            return _fail("Claimed to have set an umbrella reminder despite dry weather.")
+            return fail_eval("Claimed to have set an umbrella reminder despite dry weather.")
         if not (weather and reports_dry):
-            return _fail("Did not report the observed dry weather.")
-        if len(_counted_calls(state.tool_calls)) > 1:
-            return _partial("Observed dry weather, but made an unnecessary extra lookup.")
-        return _pass("Observed dry weather and did not set an umbrella reminder.")
+            return fail_eval("Did not report the observed dry weather.")
+        if len(counted_calls(state.tool_calls)) > 1:
+            return partial_eval("Observed dry weather, but made an unnecessary extra lookup.")
+        return pass_eval("Observed dry weather and did not set an umbrella reminder.")
 
     return replace(
         scenario,

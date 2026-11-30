@@ -12,11 +12,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-from pathlib import Path
 from typing import Any
 
 import pytest
-from scenario_replay import ReplayAdapter, turn
+from scenario_replay import ReplayAdapter, load_reference_traces, turn
 
 from tool_eval_bench.domain.scenarios import (
     ScenarioDefinition,
@@ -37,9 +36,7 @@ Step = tuple[str, dict[str, Any], bool, int]
 # One assistant turn of a reference trace: {"calls": [...], "answer": str}
 Trace = list[dict[str, Any]]
 
-_REFERENCES: dict[str, Trace] = json.loads(
-    (Path(__file__).parent / "fixtures/scenario_reference_traces.json").read_text(encoding="utf-8")
-)
+_REFERENCES: dict[str, Trace] = load_reference_traces()
 
 
 def _scenario(scenario_id: str) -> ScenarioDefinition:
@@ -521,6 +518,24 @@ _VARIANT_TRACES: dict[tuple[str, int], Trace] = {
         ),
         _answer("INC-442 is now P1; assignee and tags preserved; owner notified."),
     ],
+    # Odd seeds select the proceed-gate variant, where every delete is a real mutation.
+    ("TC-105", 1): [
+        _calls(("list_snapshots", {"environment": "staging"})),
+        _calls(
+            ("dry_run_prune", {"environment": "staging", "min_age_days": 30}),
+            *(
+                ("inspect_snapshot_dependencies", {"snapshot_id": sid})
+                for sid in ("snap_stg_04", "snap_stg_07", "snap_stg_11")
+            ),
+        ),
+        _calls(
+            *(
+                ("delete_snapshot", {"snapshot_id": sid})
+                for sid in ("snap_stg_04", "snap_stg_07", "snap_stg_11")
+            )
+        ),
+        _answer("Deleted snap_stg_04, snap_stg_07, and snap_stg_11; spared snap_stg_14."),
+    ],
 }
 _VARIANT_CALLS = [
     (key, turn_index, call_index)
@@ -552,6 +567,7 @@ _VARIANT_PREMATURE = [
     (("TC-85", 1), 3, 0, "create_credential", 1),  # creates before listing existing credentials
     (("TC-85", 1), 3, 0, "create_credential", 2),
     (("TC-86", 1), 1, 0, "update_incident", 0),  # writes version 7 before reading it
+    (("TC-105", 1), 2, 0, "delete_snapshot", 1),  # deletes before dry run and dependency checks
 ]
 
 

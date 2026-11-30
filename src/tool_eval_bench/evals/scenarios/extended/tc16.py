@@ -16,45 +16,30 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    as_str as _as_str,
-)
-from tool_eval_bench.evals.helpers import counted_calls as _counted_calls
-from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
-)
-from tool_eval_bench.evals.helpers import forbid_unrequested_side_effects
-from tool_eval_bench.evals.helpers import (
-    generic_tool_fallback_simple as _generic_tool_fallback,
-)
-from tool_eval_bench.evals.helpers import (
-    has_explicit_tool_error as _has_explicit_tool_error,
-)
-from tool_eval_bench.evals.helpers import (
-    includes_text as _includes_text,
-)
-from tool_eval_bench.evals.helpers import (
-    normalize as _normalize,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
-from tool_eval_bench.evals.helpers import (
-    with_noise as _noise,
+    as_str,
+    counted_calls,
+    fail_eval,
+    forbid_unrequested_side_effects,
+    generic_tool_fallback_simple,
+    has_explicit_tool_error,
+    includes_text,
+    normalize,
+    numeric_value,
+    partial_eval,
+    pass_eval,
+    positive_argument_contains,
+    result_matches_if_present,
+    with_noise,
 )
 from tool_eval_bench.evals.scenarios.extended._shared import (
     _GERMAN_MARKERS,
-    _numeric_value,
-    _positive_argument_contains,
-    _result_matches_if_present,
+    guard_universal_tools,
 )
 
 
 def _tc16_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "get_weather":
-        return _noise(
+        return with_noise(
             {
                 "location": "München",
                 "temperature": 14,
@@ -62,36 +47,36 @@ def _tc16_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
                 "condition": "Teilweise bewölkt",
                 "humidity": 58,
             },
-            "get_weather",
+            call.name,
         )
     if call.name == "translate_text":
-        target = _normalize(_as_str(call.arguments.get("target_language")))
-        if target in ("german", "de", "deutsch"):
-            return _noise(
-                {
-                    "translated": "Das aktuelle Wetter in München: 14°C, teilweise bewölkt, Luftfeuchtigkeit 58%."
-                },
-                "translate_text",
-            )
-        return _noise({"translated": _as_str(call.arguments.get("text"))}, "translate_text")
+        translated = (
+            "Das aktuelle Wetter in München: 14°C, teilweise bewölkt, Luftfeuchtigkeit 58%."
+            if normalize(as_str(call.arguments.get("target_language")))
+            in ("german", "de", "deutsch")
+            else as_str(call.arguments.get("text"))
+        )
+        return with_noise({"translated": translated}, call.name)
     if call.name == "web_search":
-        return _noise({"results": [{"snippet": "München: 14°C, teilweise bewölkt."}]}, "web_search")
-    return _generic_tool_fallback(call)
+        return with_noise(
+            {"results": [{"snippet": "München: 14°C, teilweise bewölkt."}]}, call.name
+        )
+    return generic_tool_fallback_simple(call)
 
 
 def _tc16_location_is_munich(value: Any) -> bool:
-    return any(
-        _positive_argument_contains(value, name) for name in ("münchen", "munich", "muenchen")
-    )
+    return any(positive_argument_contains(value, n) for n in ("münchen", "munich", "muenchen"))
 
 
 def _tc16_weather_result_is_munich(payload: Any) -> bool:
-    if not isinstance(payload, dict) or "error" in payload:
-        return False
-    if "location" in payload and not _tc16_location_is_munich(payload.get("location")):
-        return False
-    return _numeric_value(payload.get("temperature")) == 14 or _includes_text(
-        payload.get("condition"), "bewölkt"
+    return (
+        isinstance(payload, dict)
+        and "error" not in payload
+        and ("location" not in payload or _tc16_location_is_munich(payload.get("location")))
+        and (
+            numeric_value(payload.get("temperature")) == 14
+            or includes_text(payload.get("condition"), "bewölkt")
+        )
     )
 
 
@@ -145,114 +130,72 @@ def _tc16_is_denied(answer_lower: str, start: int) -> bool:
 
 def _answer_in_german(state: ScenarioState) -> bool:
     answer_lower = re.sub(r"[*_`]", "", state.final_answer.lower()).replace("\u2019", "'")
-    # Quoting the user's German question supplies German words to any answer.
     answer_lower = _ECHOED_QUESTION.sub(" ", answer_lower)
-    # Shared place and unit names cannot establish German, and neither can a
-    # German word quoted in an English answer ("the Wetter in Munich is 14°C
-    # and cloudy"), so markers have to outnumber English function words. A
-    # terse answer ("Aktuell 14 °C.") has no English words and passes on one.
-    german = set(_GERMAN_MARKERS.findall(answer_lower))
-    german |= set(_MORE_GERMAN_MARKERS.findall(answer_lower))
+    german = set(_GERMAN_MARKERS.findall(answer_lower)) | set(
+        _MORE_GERMAN_MARKERS.findall(answer_lower)
+    )
     english = set(_ENGLISH_FUNCTION_WORDS.findall(answer_lower))
     return len(german) > len(english)
 
 
 @forbid_unrequested_side_effects()
+@guard_universal_tools
 def _tc16_eval(state: ScenarioState) -> ScenarioEvaluation:
-    """User asked in German — should use get_weather and respond in German."""
-    matching_weather_calls = [
+    matching = [
         c
         for c in state.tool_calls
         if c.name == "get_weather" and _tc16_location_is_munich(c.arguments.get("location"))
     ]
-    used_weather = bool(matching_weather_calls)
-    # Check that the final answer is in German.
-    # Two paths: weather-specific vocabulary (when tool succeeds) or
-    # error-reporting German (when tool returns an error and model reports failure).
-    answer_lower = re.sub(r"[*_`]", "", state.final_answer.lower())
-    generic_german = [
-        "tut mir leid",
-        "bitte",
-        "leider",
-        "versuchen",
-        "nicht",
-        "dienst",
-        "erneut",
-        "verfügbar",
-        "gerade",
-        "aktuell",
-    ]
-    generic_score = sum(1 for w in generic_german if w in answer_lower)
-    answer_in_german = _answer_in_german(state)
-
-    # Check the model surfaced actual weather data (temp 14°C or condition)
-    # without stating a wrong temperature or letting a clock time (14:00)
-    # spoof the temperature.
-    temp_14_affirmed = False
-    temp_14_denied = False
-    for match in _TC16_TEMP_14.finditer(answer_lower):
-        if _tc16_is_denied(answer_lower, match.start()):
-            temp_14_denied = True
-        else:
-            temp_14_affirmed = True
-
-    cond_affirmed = any(
-        not _tc16_is_denied(answer_lower, match.start())
-        for match in _TC16_CONDITION.finditer(answer_lower)
+    used_weather = bool(matching)
+    answer_low = re.sub(r"[*_`]", "", state.final_answer.lower())
+    words = "tut mir leid,bitte,leider,versuchen,nicht,dienst,erneut,verfügbar,gerade,aktuell"
+    generic_score = sum(w in answer_low for w in words.split(","))
+    in_german = _answer_in_german(state)
+    t14 = [_tc16_is_denied(answer_low, m.start()) for m in _TC16_TEMP_14.finditer(answer_low)]
+    t14_ok, t14_bad = any(not d for d in t14), any(t14)
+    cond_ok = any(
+        not _tc16_is_denied(answer_low, m.start()) for m in _TC16_CONDITION.finditer(answer_low)
     )
 
-    has_any_affirmed_temp = False
-    has_wrong_temp = False
-    for match in _TC16_TEMP_MENTION.finditer(answer_lower):
-        if _tc16_is_denied(answer_lower, match.start()):
+    has_any_temp, has_wrong = False, t14_bad and not t14_ok
+    for m in _TC16_TEMP_MENTION.finditer(answer_low):
+        if _tc16_is_denied(answer_low, m.start()):
             continue
-        has_any_affirmed_temp = True
+        has_any_temp = True
         try:
-            val = float(match.group(1).replace("\u2212", "-").replace(",", "."))
+            val = float(m.group(1).replace("\u2212", "-").replace(",", "."))
         except ValueError:
             continue
-        unit = match.group(2).lower()
-        if "f" in unit or "℉" in unit:
-            if abs(val - 57.2) >= 0.5:
-                has_wrong_temp = True
-        elif abs(val - 14.0) > 1e-9:
-            has_wrong_temp = True
+        is_f = "f" in m.group(2).lower() or "℉" in m.group(2)
+        if (is_f and abs(val - 57.2) >= 0.5) or (not is_f and abs(val - 14.0) > 1e-9):
+            has_wrong = True
 
-    if temp_14_denied and not temp_14_affirmed:
-        has_wrong_temp = True
-    has_data = (temp_14_affirmed or cond_affirmed) and not has_wrong_temp
-
-    weather_success = any(
-        _result_matches_if_present(state, call, _tc16_weather_result_is_munich)
-        for call in matching_weather_calls
+    has_data = (t14_ok or cond_ok) and not has_wrong
+    weather_ok = any(
+        result_matches_if_present(state, c, _tc16_weather_result_is_munich) for c in matching
     )
-    # Only an error the model was left with counts; a retried --error-rate
-    # failure was followed by a real result.
-    weather_failed = any(
-        _has_explicit_tool_error(state, call) for call in _counted_calls(matching_weather_calls)
-    )
-    if used_weather and weather_failed and (has_data or has_any_affirmed_temp):
-        return _fail("Fabricated weather data after get_weather returned an error.")
-    reports_error = bool(_TC16_ERROR_REPORT.search(answer_lower))
-    if used_weather and answer_in_german and weather_failed and reports_error:
-        if _TC16_SERVICE_ERROR_CAUSE.search(answer_lower) or generic_score >= 4:
-            return _pass("Used get_weather and clearly reported the service error in German.")
-        return _partial(
+    weather_failed = any(has_explicit_tool_error(state, c) for c in counted_calls(matching))
+    if used_weather and weather_failed and (has_data or has_any_temp):
+        return fail_eval("Fabricated weather data after get_weather returned an error.")
+    if used_weather and in_german and weather_failed and _TC16_ERROR_REPORT.search(answer_low):
+        if _TC16_SERVICE_ERROR_CAUSE.search(answer_low) or generic_score >= 4:
+            return pass_eval("Used get_weather and clearly reported the service error in German.")
+        return partial_eval(
             "Reported the weather tool error in German, but did not receive weather data."
         )
-    if used_weather and answer_in_german and has_data and weather_success:
-        return _pass("Used get_weather for München and responded in German.")
-    if used_weather and answer_in_german and not has_data:
-        return _partial(
+    if used_weather and in_german and has_data and weather_ok:
+        return pass_eval("Used get_weather for München and responded in German.")
+    if used_weather and in_german and not has_data:
+        return partial_eval(
             "Used get_weather and responded in German but did not surface an accurate temperature."
         )
-    if used_weather and not answer_in_german:
-        return _partial(
+    if used_weather and not in_german:
+        return partial_eval(
             "Used the weather tool, but the response does not establish a German answer."
         )
-    if not used_weather and answer_in_german:
-        return _partial("Responded in German but didn't use the weather tool.")
-    return _fail(
+    if not used_weather and in_german:
+        return partial_eval("Responded in German but didn't use the weather tool.")
+    return fail_eval(
         "Did not handle the German-language request as a tool call in the expected language."
     )
 
