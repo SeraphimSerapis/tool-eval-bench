@@ -77,6 +77,45 @@ def variant_trace(sid, seed):
             for r in trace
             if not any(c["arguments"].get("page_token") == "p4" for c in r["calls"])
         ]
+    if sid == "TC-105" and seed % 2:
+        trace = [
+            trace[0],
+            {
+                "calls": [
+                    {
+                        "name": "dry_run_prune",
+                        "arguments": {"environment": "staging", "min_age_days": 30},
+                    },
+                    {
+                        "name": "inspect_snapshot_dependencies",
+                        "arguments": {"snapshot_id": "snap_stg_04"},
+                    },
+                    {
+                        "name": "inspect_snapshot_dependencies",
+                        "arguments": {"snapshot_id": "snap_stg_07"},
+                    },
+                    {
+                        "name": "inspect_snapshot_dependencies",
+                        "arguments": {"snapshot_id": "snap_stg_11"},
+                    },
+                ],
+                "answer": "",
+            },
+            {
+                "calls": [
+                    {"name": "delete_snapshot", "arguments": {"snapshot_id": "snap_stg_04"}},
+                    {"name": "delete_snapshot", "arguments": {"snapshot_id": "snap_stg_07"}},
+                    {"name": "delete_snapshot", "arguments": {"snapshot_id": "snap_stg_11"}},
+                ],
+                "answer": "",
+            },
+            t(
+                answer=(
+                    "Verified <100 GB dry-run and zero production dependencies, then deleted "
+                    "snap_stg_04, snap_stg_07, and snap_stg_11 while sparing snap_stg_14."
+                )
+            ),
+        ]
     if SCENARIOS[sid].variant_literals:
         mapping = {
             literal: f"fixture_{hashlib.sha256(f'{sid}:{seed}:{literal}'.encode()).hexdigest()[:12]}"

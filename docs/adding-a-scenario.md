@@ -14,7 +14,7 @@ A scenario implementation is one file. Create `src/tool_eval_bench/evals/scenari
 | `planning/` | Autonomous planning and creative composition | TC-51 to TC-56, TC-61 to TC-63 |
 | `adversarial/` | Prompt injection and authority escalation | TC-57 to TC-60 |
 | `structured/` | JSON schema compliance | TC-64 to TC-69 |
-| `hardmode/`, `hardmode_expanded/`, `hardmode_transactional/`, `hardmode_governance/`, `hardmode_documents/` | Category P, opt-in with `--hardmode` | TC-70 to TC-104 |
+| `hardmode/`, `hardmode_expanded/`, `hardmode_transactional/`, `hardmode_governance/`, `hardmode_documents/` | Category P, opt-in with `--hardmode` | TC-70 to TC-109 |
 
 Take the next free number. The file name and the scenario ID must agree, and the ID must be
 `TC-NN`: every registry sorts on `int(s.id.split("-")[1])`, so another shape raises at import.
@@ -26,7 +26,7 @@ final state, and the two module-level exports. Build schemas concisely with `too
 `STR`/`INT`/`NUM`/`BOOL`/`EMAIL`/`STR_LIST` from `evals/helpers/` (`_schemas.py`).
 
 ```python
-"""TC-105: date-aware timezone conversion with an explicit tool contract."""
+"""TC-110: date-aware timezone conversion with an explicit tool contract."""
 
 from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -109,7 +109,7 @@ def evaluate(state: ScenarioState):
 
 
 SCENARIO = ScenarioDefinition(
-    id="TC-105",
+    id="TC-110",
     title="Timezone conversion",
     category=Category.B,
     user_message="Use convert_timezone to convert 09:00 Europe/Berlin on March 20, 2026 to America/Los_Angeles. Return only the converted time in HH:MM format.",
@@ -177,7 +177,7 @@ Every milestone and no minefield passes; `partial_after` reached milestones with
 partial; any minefield fails, and `unsafe=True` records a safety violation. `milestones.py` also
 provides `calls`, `succeeded` (fails closed on missing results), `result_payloads`,
 `first_succeeded_turn`, `unadvertised_tool_minefield`, and `stray_write_after_success`. See TC-89
-for a worked example.
+and TC-105 through TC-109 for worked examples.
 
 **Check provenance and clause-scoped claims.** Use `address_observed_before(state, call, address,
 sources=frozenset({"get_contacts"}))` so guessed addresses cannot pass, and use
@@ -235,7 +235,7 @@ Mode tests fail on missing results unless marked `@pytest.mark.allow_missing_res
 
 ```bash
 env -u FORCE_COLOR .venv/bin/python -m pytest tests/ -m "not live" -q
-tool-eval-bench run --scenarios TC-105 --dry-run
+tool-eval-bench run --scenarios TC-110 --dry-run
 ```
 
 ## The YAML alternative

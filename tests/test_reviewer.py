@@ -1295,13 +1295,13 @@ async def test_paired_surfaces_ttft_and_truncated_draft():
         partial=0,
         failed=1,
         total=4,
-        suite_size=104,
+        suite_size=109,
         hardmode=True,
         reviewer="prism-ml/Ternary-Bonsai-2-27B-gguf:PQ2_0",
     )
     assert all(
         w.startswith("+ reviewer")
-        for w in [*score_details(te), *paired_wordings(te, ["subset: 4 of 104"])]
+        for w in [*score_details(te), *paired_wordings(te, ["subset: 4 of 109"])]
     )
     assert first_fit(score_details(te), 60, 14).startswith("+ rev")
 

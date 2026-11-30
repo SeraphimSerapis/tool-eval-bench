@@ -8,6 +8,7 @@ and 19.  Prose cannot be type-checked, so it is asserted instead.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,8 @@ ROOT = Path(__file__).parents[1]
 #: Prose files that quote registry sizes.  Update when a document moves.
 DOCUMENTED_SOURCES = (
     ROOT / "docs" / "cli-reference.md",
+    ROOT / "docs" / "methodology.md",
+    ROOT / "docs" / "hard-mode.md",
     ROOT / "README.md",
     ROOT / "AGENTS.md",
 )
@@ -41,11 +44,18 @@ def test_documented_sources_are_present() -> None:
 @pytest.mark.parametrize(
     ("pattern", "expected", "label"),
     [
-        (r"(\d+)\s+categories", CATEGORY_COUNT, "category count"),
+        (r"across\s+(\d+)\s+categories", CATEGORY_COUNT, "category count"),
+        (r"(\d+)\s+categories\s*\(A[–-]O\)", CATEGORY_COUNT - 1, "standard category count"),
         (r"(\d+)\s+Hard Mode scenarios", HARDMODE_COUNT, "Hard Mode scenario count"),
+        (
+            r"Category P contains\s+(\d+)\s+deterministic\s+scenarios",
+            HARDMODE_COUNT,
+            "Hard Mode scenario count",
+        ),
         (r"(\d+)\s+standard deterministic scenarios", STANDARD_COUNT, "standard scenario count"),
-        (r"(\d+)\s+deterministic\s+scenarios", STANDARD_COUNT, "standard scenario count"),
+        (r"(?:standard|default)\s+(\d+)-scenario", STANDARD_COUNT, "standard scenario count"),
         (r"(\d+)\s+scenarios\s+in\s+total", TOTAL_COUNT, "total scenario count"),
+        (r"raising the total from\s+\d+\s+to\s+(\d+)", TOTAL_COUNT, "total scenario count"),
     ],
 )
 def test_prose_counts_match_the_registry(pattern: str, expected: int, label: str) -> None:
@@ -57,3 +67,14 @@ def test_prose_counts_match_the_registry(pattern: str, expected: int, label: str
             assert quoted == expected, (
                 f"{path.name} quotes {quoted} for the {label}; the registry has {expected}"
             )
+
+
+def test_methodology_difficulty_table_matches_the_registry() -> None:
+    """The per-tier counts in the methodology difficulty table must match the registry."""
+    doc = (ROOT / "docs" / "methodology.md").read_text(encoding="utf-8")
+    documented = {
+        int(tier): int(count)
+        for tier, count in re.findall(r"^\| ([1-5]) \| [A-Za-z ]+ \| (\d+) \|", doc, re.MULTILINE)
+    }
+    assert documented, "methodology.md difficulty table not found"
+    assert documented == dict(Counter(s.difficulty for s in ALL_SCENARIOS_WITH_HARDMODE))

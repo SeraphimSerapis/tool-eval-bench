@@ -1,8 +1,8 @@
 # AGENTS.md
 
-Single-assistant deterministic tool-call benchmark covering 104 scenarios in total across 16
-categories: 69 standard deterministic scenarios (TC-01 to TC-69, categories A-O) plus 35 Hard Mode
-scenarios (TC-70 to TC-104, category P, opt-in via `--hardmode`, `--hardmode-only`, or explicit
+Single-assistant deterministic tool-call benchmark covering 109 scenarios in total across 16
+categories: 69 standard deterministic scenarios (TC-01 to TC-69, categories A-O) plus 40 Hard Mode
+scenarios (TC-70 to TC-109, category P, opt-in via `--hardmode`, `--hardmode-only`, or explicit
 `--scenarios` IDs). Also runs throughput, speculative-decoding, and context-pressure modes plus 6
 plugins (`decision`, `gsm8k`, `ifeval`, `mmlu`, `needle`, `toolscale`).
 
@@ -12,12 +12,15 @@ plugins (`decision`, `gsm8k`, `ifeval`, `mmlu`, `needle`, `toolscale`).
 
 | Layer | Allowed internal imports | Module layout notes |
 |---|---|---|
-| `domain` | `domain` | Core types, `engines.py`, `rubric.py`, `redaction.py`. |
-| `evals`, `plugins`, `storage`, `utils` | `domain` (+ self) | `evals/helpers/` splits shared helpers; `storage/reports/card/_*` renders card panels; `plugins/toolscale/{plugin,aggregate,report}.py` separates orchestration, aggregation, and rendering. |
-| `adapters` | `domain`, `utils` | Wire adapters for OpenAI-compatible, native Gemini, and native Anthropic APIs. |
-| `runner` | `domain`, `evals`, `utils` | `runner/orchestrator/` owns scenario loop, probes, scoring, review hooks, and wire helpers; `runner/spec_detection.py` imports no other `runner` module; `runner/throughput.py` stays decoupled from `runner/speculative.py`; `runner/service.py` is the sole allowlisted compatibility re-export of `application.service`. |
-| `application` | `adapters`, `domain`, `evals`, `runner`, `storage`, `utils` | Composes adapters, orchestration, finalization, queries, deletion, and leaderboards. |
-| `cli`, `web` | Delivery layers (`FORBIDDEN_MODULES` bars `storage.db`) | `cli/dispatch.py` and sibling CLI phase modules plus `web/` route all DB reads and deletes through `application/run_queries.py` and `application/run_deletion.py`; `storage.reports` rendering is allowed. |
+| `domain` | `domain` | Core types, `engines.py`, `rubric.py`, `redaction.py`, `wire_hygiene.py`, `loop_detection.py`. |
+| `evals` | `domain` (+ self) | `evals/helpers/{_text,_intent,_state,_dates,_mocks,_schemas,_claims}.py`; `evals/milestones.py`. |
+| `plugins` | `domain` (+ self) | `plugins/_runner.py`, `hf_utils.py`, `toolscale/{plugin,aggregate,report}.py`. |
+| `storage` | `domain` (+ self) | `storage/_migrations.py`, `db.py`, `reports/{_common,mode,scenario,summary}.py`, `reports/card/{_allocator,_header,_layout,_panels,...}.py`. |
+| `utils` | `domain` (+ self) | `utils/{sse,json_repair,prometheus,model_discovery,engine_probe,quantization,fingerprint,metadata,urls,tokenizers}.py`. |
+| `adapters` | `domain`, `utils` | Wire adapters for OpenAI-compatible, native Gemini, native Anthropic, and `/v1/systemone`. |
+| `runner` | `domain`, `evals`, `utils` | `runner/orchestrator/{scenario_runner,turn_handlers,batch,probes,review_hook,scoring,wire}.py`; `runner/{throughput,throughput_prompt,spec_live,spec_metrics,spec_detection,speculative}.py`; `spec_detection.py` imports no other `runner` module; `throughput.py` stays decoupled from `speculative.py`; `service.py` is the sole allowlisted compatibility re-export of `application.service`. |
+| `application` | `adapters`, `domain`, `evals`, `runner`, `storage`, `utils` | Composes orchestration, `finalization.py`, `mode_runs.py`, `comparison.py`, `decision_audit.py`, `run_queries.py`, `run_deletion.py`, `leaderboard.py`, `card_data.py`. |
+| `cli`, `web` | Delivery layers (`FORBIDDEN_MODULES` bars `storage.db`) | `cli/{dispatch,legacy_parser,parser,scored_runners,_live_tty,...}.py` and `web/{app,routes,launcher,probe,live,sanitize,security}.py` + `web/static/{launcher,runs_rail,inspector,...}.js`; `compare_reports/_html.py` shares HTML comparisons; all DB reads/deletes go through `application/run_queries.py` and `application/run_deletion.py`; `storage.reports` rendering is allowed. |
 
 Context pointers (read the target before editing that branch):
 
@@ -38,10 +41,14 @@ Context pointers (read the target before editing that branch):
 - **Persisted run config.** Declare every persisted run key once in `application/run_config.py`
   (`RUN_CONFIG_FIELDS`) with explicit presence, fingerprint, cohort, and resume rules
   (`tests/test_run_config_schema.py`).
-- **CLI arguments and schema snapshots.** Register public commands in `cli/command_registry.py`
-  and mirror every public parser flag in `schema.py` (`ARGS_SCHEMA`, bump `SCHEMA_VERSION`), then
+- **CLI arguments and schema snapshots.** Declare CLI flags once via `ArgSpec` / `ARG_GROUPS` in
+  `cli/legacy_parser.py`, which generates both `make_parser()` and `schema.py::ARGS_SCHEMA`;
+  register public commands in `cli/command_registry.py`, bump `SCHEMA_VERSION` in `schema.py`, and
   regenerate snapshots with `.venv/bin/python scripts/update_compat_snapshots.py`
   (`tests/test_api.py`).
+- **Stdlib `.env` and pruned `[dev]`.** `cli/helpers.py::load_dotenv_file()` loads `.env` using
+  stdlib only (no `python-dotenv`). `pre-commit` and `towncrier` are not in `[dev]`; invoke them
+  via `uvx pre-commit` / `uvx towncrier` (or `uv tool install`).
 - **Persistence order and redaction.** Write the Markdown report (`runs/YYYY/MM/`) before
   committing SQLite (`application/finalization.py`, `application/mode_runs.py`). Redact URLs and
   secrets via `domain/redaction.py`. Withhold held-out `--scenario-pack` titles, summaries, and
@@ -51,7 +58,8 @@ Context pointers (read the target before editing that branch):
   HTML sinks (`innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`; enforced by
   `tests/test_web_history.py` and `tests/test_web_security.py`).
 - **Documented counts.** `tests/test_documented_counts.py` asserts exact scenario and category
-  counts in `README.md`, `AGENTS.md`, and `docs/cli-reference.md`.
+  counts in `README.md`, `AGENTS.md`, `docs/cli-reference.md`, `docs/methodology.md`, and
+  `docs/hard-mode.md`.
 
 ## Rubric AST gate (`src/tool_eval_bench/domain/rubric.py`)
 

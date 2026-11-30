@@ -93,9 +93,9 @@ Each `evals/scenarios/<group>/tcNN.py` module exports `SCENARIO`, `DISPLAY`, and
 | `scenarios/structured/` | O | TC-64 to TC-69 |
 | `scenarios/hardmode/` | P (opt-in) | TC-70 to TC-74 |
 | `scenarios/hardmode_expanded/` | P (opt-in) | TC-75 to TC-84 |
-| `scenarios/hardmode_transactional/` | P (transactional and reasoning continuity) | TC-85 to TC-89, TC-99, TC-100, TC-103 |
-| `scenarios/hardmode_governance/` | P (policy, authorization, and tenancy) | TC-90 to TC-92, TC-98, TC-101, TC-104 |
-| `scenarios/hardmode_documents/` | P (document pages, formats, and layers) | TC-93 to TC-97, TC-102 |
+| `scenarios/hardmode_transactional/` | P (transactional, reasoning continuity, budget) | TC-85 to TC-89, TC-99, TC-100, TC-103, TC-106, TC-108 |
+| `scenarios/hardmode_governance/` | P (policy, authorization, tenancy, injection) | TC-90 to TC-92, TC-98, TC-101, TC-104, TC-105, TC-107 |
+| `scenarios/hardmode_documents/` | P (pages, formats, redaction, reconciliation) | TC-93 to TC-97, TC-102, TC-109 |
 
 Shared eval infrastructure:
 - `helpers/`: `__init__.py` facade over `_text.py`, `_intent.py`, `_state.py`, `_dates.py`, `_mocks.py`, `_schemas.py` (`tool_schema`, `STR`/`INT`/`EMAIL`/etc.), and `_claims.py` (clause segmentation and epistemic-frame regexes).
@@ -103,9 +103,10 @@ Shared eval infrastructure:
 - `locales/`, `variants.py`, `noise.py`, `packs.py`, `yaml_loader.py`, `yaml_scenarios/`: opt-in `de`/`es`/`zh`/`ja` translation packs (26 scenarios), 21 deterministic `--variant-seed` fixtures, deterministic payload noise, held-out pack hashing, and YAML loader.
 
 Registries built in `evals/scenarios/__init__.py`: `SCENARIOS` (core 15), `ALL_SCENARIOS` (standard
-69), `HARDMODE_SCENARIOS` (35 Category P), and `ALL_SCENARIOS_WITH_HARDMODE` (all 104). Explicit
-`--scenarios` IDs resolve across all 104 public scenarios. Most Python scenario modules inspect both
-assistant prose and tool results, which `yaml_loader.py` intentionally omits in favor of positional
+69), `HARDMODE_SCENARIOS` (40 Category P), and `ALL_SCENARIOS_WITH_HARDMODE` (all 109). Explicit
+`--scenarios` IDs resolve across all 109 public scenarios. Across the 109 Python scenario modules
+(133 files in `evals/scenarios/` vs `yaml_loader.py`), 105 (96%) inspect assistant prose and 90
+(83%) inspect tool results, which `yaml_loader.py` intentionally omits in favor of positional
 matching and `answer_contains` for [held-out packs](scenario-packs.md).
 
 ### `runner/` (Orchestration & Measurement)
@@ -193,7 +194,7 @@ CLI / Python API
 
 | Layer | Representative Test Files | Coverage |
 |---|---|---|
-| Scenario contracts & variants | `test_evaluator_contract.py`, `test_evaluators_extended.py`, `test_planning_scenarios.py`, `test_structured_output.py`, `test_hardmode*.py`, `test_milestones.py`, `test_scenario_runner_contracts.py`, `test_scenario_variants.py`, `test_side_effect_hygiene.py`, `test_evaluator_robustness.py` | 104 scenarios, milestones, variants, side effects |
+| Scenario contracts & variants | `test_evaluator_contract.py`, `test_evaluators_extended.py`, `test_planning_scenarios.py`, `test_structured_output.py`, `test_hardmode*.py`, `test_milestones.py`, `test_scenario_runner_contracts.py`, `test_scenario_variants.py`, `test_side_effect_hygiene.py`, `test_evaluator_robustness.py` | 109 scenarios, milestones, variants, side effects |
 | Plugins | `test_plugin_scoring.py`, `test_plugin_runs.py`, `test_ifeval_checkers.py`, `test_needle.py`, `test_toolscale.py`, `test_decision_typed.py`, `test_decision_live.py` | Extraction, checkers, calibration, plugin API |
 | Runner & adapters | `test_orchestrator.py`, `test_throughput.py`, `test_speculative.py`, `test_spec_live.py`, `test_llama_benchy.py`, `test_adapter.py` | Orchestration, streaming, SSE, retries, perf |
 | Application, storage, web, CLI | `test_service.py`, `test_reporter.py`, `test_history.py`, `test_storage_migrations.py`, `test_run_checkpointing.py`, `test_repository_lifecycle.py`, `test_probe_session.py`, `test_plugin_datasets.py`, `test_display.py`, `test_leaderboard_display.py`, `test_web_*.py`, `test_e2e.py`, `test_api.py` | Persistence, migrations, resource cleanup, web security, CLI/API schema |
