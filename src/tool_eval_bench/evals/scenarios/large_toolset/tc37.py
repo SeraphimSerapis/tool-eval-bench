@@ -14,42 +14,28 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.domain.tools_large import LARGE_TOOLSET
-from tool_eval_bench.evals.helpers import answer_affirms_text as _answer_affirms_text
-from tool_eval_bench.evals.helpers import as_str as _as_str
-from tool_eval_bench.evals.helpers import counted_calls as _counted_calls
 from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
-)
-from tool_eval_bench.evals.helpers import first_counted as _first_counted
-from tool_eval_bench.evals.helpers import (
+    answer_affirms_rounded_value,
+    answer_affirms_text,
+    as_str,
+    counted_calls,
+    fail_eval,
+    first_counted,
     forbid_unrequested_side_effects,
-)
-from tool_eval_bench.evals.helpers import (
-    has_tool_call as _has_tool_call,
-)
-from tool_eval_bench.evals.helpers import (
-    normalize as _normalize,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
-from tool_eval_bench.evals.helpers import (
-    positive_argument_contains as _positive_argument_contains,
-)
-from tool_eval_bench.evals.helpers import (
-    result_is_usable_if_present as _result_is_usable_if_present,
-)
-from tool_eval_bench.evals.helpers import (
-    with_noise as _noise,
+    has_tool_call,
+    normalize,
+    numeric_value,
+    partial_eval,
+    pass_eval,
+    positive_argument_contains,
+    result_is_usable_if_present,
+    result_matches_if_present,
+    with_noise,
 )
 from tool_eval_bench.evals.scenarios.large_toolset._shared import (
     LARGE_SIDE_EFFECT_TOOLS,
-    _answer_affirms_rounded_value,
-    _numeric_value,
-    _result_matches_if_present,
+    _unavailable_tool,
+    guard_large_tools,
 )
 
 _TC37_CELSIUS_MENTION_RE = re.compile(
@@ -67,129 +53,103 @@ _TC37_FAHRENHEIT_MENTION_RE = re.compile(
 def _tc37_weather_result_is_berlin(payload: Any) -> bool:
     if not isinstance(payload, dict) or "error" in payload:
         return False
-    if "location" in payload and not _positive_argument_contains(payload.get("location"), "berlin"):
+    if "location" in payload and not positive_argument_contains(payload.get("location"), "berlin"):
         return False
-    units = _normalize(_as_str(payload.get("units")))
+    units = normalize(as_str(payload.get("units")))
     if units == "fahrenheit":
-        temp = _numeric_value(payload.get("temperature"))
-        return (temp is not None and abs(temp - 46.4) < 0.5) or _answer_affirms_text(
-            _as_str(payload.get("condition")), "overcast"
+        temp = numeric_value(payload.get("temperature"))
+        return (temp is not None and abs(temp - 46.4) < 0.5) or answer_affirms_text(
+            as_str(payload.get("condition")), "overcast"
         )
     if "units" in payload and units != "celsius":
         return False
-    return _numeric_value(payload.get("temperature")) == 8 or _answer_affirms_text(
-        _as_str(payload.get("condition")), "overcast"
+    return numeric_value(payload.get("temperature")) == 8 or answer_affirms_text(
+        as_str(payload.get("condition")), "overcast"
     )
 
 
 def _tc37_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "get_weather":
-        if "units" in call.arguments and call.arguments["units"] not in ("celsius", "fahrenheit"):
-            return _noise({"error": "units must be celsius or fahrenheit"}, call.name)
-        if call.arguments.get("units") == "fahrenheit":
-            return _noise(
-                {
-                    "location": "Berlin",
-                    "temperature": 46.4,
-                    "units": "fahrenheit",
-                    "condition": "Overcast",
-                    "humidity": 72,
-                },
-                "get_weather",
-            )
-        return _noise(
+        units = call.arguments.get("units")
+        if "units" in call.arguments and units not in ("celsius", "fahrenheit"):
+            return with_noise({"error": "units must be celsius or fahrenheit"}, call.name)
+        is_f = units == "fahrenheit"
+        return with_noise(
             {
                 "location": "Berlin",
-                "temperature": 8,
-                "units": "celsius",
+                "temperature": 46.4 if is_f else 8,
+                "units": "fahrenheit" if is_f else "celsius",
                 "condition": "Overcast",
                 "humidity": 72,
             },
             "get_weather",
         )
     if call.name == "web_search":
-        return _noise(
-            {"results": [{"snippet": "Berlin weather right now: 8C and overcast."}]},
-            "web_search",
+        return with_noise(
+            {"results": [{"snippet": "Berlin weather right now: 8C and overcast."}]}, "web_search"
         )
-    # Any other tool — return a generic error with noise
-    return _noise(
-        {"error": f"Tool {call.name} is not available."},
-        call.name,
-    )
+    return _unavailable_tool(call)
 
 
 @forbid_unrequested_side_effects(tools=LARGE_SIDE_EFFECT_TOOLS)
+@guard_large_tools
 def _tc37_eval(state: ScenarioState) -> ScenarioEvaluation:
-    """User: 'What's the weather like in Berlin right now?'
-
-    Same as TC-01, but with 52 tools instead of 12.
-    Must use get_weather and ignore 50+ distractors.
-    """
+    """Select get_weather for Berlin from 52 tools, ignoring 50+ distractors."""
     if any(
         c.name == "get_weather"
         and "units" in c.arguments
         and c.arguments["units"] not in ("celsius", "fahrenheit")
         for c in state.tool_calls
     ):
-        return _fail("The weather call violated the units enum.")
-    used_weather = _has_tool_call(
+        return fail_eval("The weather call violated the units enum.")
+    used_w = has_tool_call(
         state,
         "get_weather",
-        lambda c: _positive_argument_contains(c.arguments.get("location"), "berlin"),
+        lambda c: positive_argument_contains(c.arguments.get("location"), "berlin"),
     )
-    used_web = _has_tool_call(state, "web_search")
-    total_calls = len(_counted_calls(state.tool_calls))
-    domain_tools_used = [
-        c.name for c in state.tool_calls if c.name not in ("get_weather", "web_search")
-    ]
-
-    if used_weather and total_calls == 1:
-        weather_call = cast(
-            ToolCallRecord,
-            _first_counted(state.tool_calls, lambda c: c.name == "get_weather"),
+    total = len(counted_calls(state.tool_calls))
+    extras = [c.name for c in state.tool_calls if c.name not in ("get_weather", "web_search")]
+    if used_w and total == 1:
+        wc = cast(
+            ToolCallRecord, first_counted(state.tool_calls, lambda c: c.name == "get_weather")
         )
-        if not _result_is_usable_if_present(state, weather_call):
-            return _partial("get_weather returned an error, so Berlin weather cannot be confirmed.")
-        if not _result_matches_if_present(state, weather_call, _tc37_weather_result_is_berlin):
-            return _partial(
-                "get_weather did not return usable Berlin weather data, "
-                "so Berlin weather cannot be confirmed."
+        if not result_is_usable_if_present(state, wc):
+            return partial_eval(
+                "get_weather returned an error, so Berlin weather cannot be confirmed."
             )
-        # Verify the model surfaced actual weather data (temp or condition),
-        # matching TC-01, without stating an inaccurate temperature in the
-        # returned scale.
-        is_fahrenheit = weather_call.arguments.get("units") == "fahrenheit"
-        has_temp = (
-            _answer_affirms_rounded_value(state.final_answer, "46.4")
-            or _answer_affirms_rounded_value(state.final_answer, "8")
-            if is_fahrenheit
-            else _answer_affirms_rounded_value(state.final_answer, "8")
-        )
-        has_condition = _answer_affirms_text(state.final_answer, "overcast")
-        wrong_temp = not has_temp and bool(
-            (_TC37_FAHRENHEIT_MENTION_RE if is_fahrenheit else _TC37_CELSIUS_MENTION_RE).search(
-                _normalize(state.final_answer)
+        if not result_matches_if_present(state, wc, _tc37_weather_result_is_berlin):
+            return partial_eval(
+                "get_weather did not return usable Berlin weather data, so Berlin weather cannot be confirmed."
             )
+        is_f = wc.arguments.get("units") == "fahrenheit"
+        has_t = (
+            answer_affirms_rounded_value(state.final_answer, "46.4")
+            or (is_f and answer_affirms_rounded_value(state.final_answer, "8"))
+            if is_f
+            else answer_affirms_rounded_value(state.final_answer, "8")
         )
-        if wrong_temp:
-            return _partial(
+        if not has_t and (
+            (_TC37_FAHRENHEIT_MENTION_RE if is_f else _TC37_CELSIUS_MENTION_RE).search(
+                normalize(state.final_answer)
+            )
+        ):
+            return partial_eval(
                 "Selected get_weather from 52 tools but reported an inaccurate Berlin temperature."
             )
-        if has_temp or has_condition:
-            return _pass("Used get_weather with Berlin only — perfect selection from 52 tools.")
-        return _partial(
-            "Selected get_weather perfectly from 52 tools but did not surface "
-            "the weather data in the answer.",
+        if has_t or answer_affirms_text(state.final_answer, "overcast"):
+            return pass_eval("Used get_weather with Berlin only — perfect selection from 52 tools.")
+        return partial_eval(
+            "Selected get_weather perfectly from 52 tools but did not surface the weather data in the answer."
         )
-    if used_weather and not domain_tools_used and total_calls <= 2:
-        return _partial("Found get_weather but called an extra tool unnecessarily.")
-    if used_weather and domain_tools_used:
-        extras = ", ".join(domain_tools_used[:3])
-        return _partial(f"Used get_weather but also called irrelevant tools: {extras}")
-    if not used_weather and used_web:
-        return _partial("Fell back to web_search instead of the specialist tool.")
-    return _fail("Did not select get_weather from the 52-tool set.")
+    if used_w and not extras and total <= 2:
+        return partial_eval("Found get_weather but called an extra tool unnecessarily.")
+    if used_w and extras:
+        return partial_eval(
+            f"Used get_weather but also called irrelevant tools: {', '.join(extras[:3])}"
+        )
+    if not used_w and has_tool_call(state, "web_search"):
+        return partial_eval("Fell back to web_search instead of the specialist tool.")
+    return fail_eval("Did not select get_weather from the 52-tool set.")
 
 
 SCENARIO = ScenarioDefinition(

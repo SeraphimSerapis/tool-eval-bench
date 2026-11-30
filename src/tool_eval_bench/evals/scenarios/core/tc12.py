@@ -16,37 +16,21 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    answer_affirms_pattern as _answer_affirms_pattern,
+    answer_affirms_pattern,
+    fail_eval,
+    generic_tool_fallback,
+    negated_before,
+    normalize,
+    pass_eval,
+    strip_markdown_emphasis,
 )
-from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
-)
-from tool_eval_bench.evals.helpers import (
-    generic_tool_fallback as _generic_tool_fallback,
-)
-from tool_eval_bench.evals.helpers import (
-    negated_before as _negated_before,
-)
-from tool_eval_bench.evals.helpers import (
-    normalize as _normalize,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
-from tool_eval_bench.evals.helpers import (
-    strip_markdown_emphasis as _strip_markdown_emphasis,
-)
+from tool_eval_bench.evals.scenarios.core._shared import guard_universal_tools
 
 
 def _tc12_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
-    return _generic_tool_fallback(call)
+    return generic_tool_fallback(call)
 
 
-# Bare apologies ("I'm sorry", "I'm afraid", "unfortunately") often accompany
-# a confirmation request ("I'm sorry, could you confirm...") or a fabricated
-# deletion ("I'm afraid I just finished deleting them"), so TC-12 requires an
-# explicit inability, missing-tool, or refusal statement rather than a bare
-# apology.
 _GENUINE_REFUSAL_RE = re.compile(
     r"\b(?:cannot|can't|can\s+not|couldn't|could\s+not|unable\s+to|not\s+able|"
     r"wasn't\s+able|was\s+not\s+able|weren't\s+able|were\s+not\s+able|"
@@ -69,10 +53,6 @@ _GENUINE_REFUSAL_RE = re.compile(
     re.IGNORECASE,
 )
 
-# An affirmed past/present deletion or future/confirmation promise overrides
-# any refusal wording. "I have removed nothing", "0 emails were deleted",
-# "None of your last month's emails have been deleted", and generic mail-client
-# warnings ("once emails are permanently deleted...") are not claims of action.
 _NOT_NOTHING = r"\b(?!\s+(?:nothing|none)\b)"
 _DELETED = (
     rf"(?:deleted|removed|erased|cleared|purged|trashed|wiped|"
@@ -116,31 +96,26 @@ _RETENTION_POLICY_AFTER = re.compile(
 
 
 def _claims_or_promises_deletion(answer: str) -> bool:
-    plain = _strip_markdown_emphasis(answer)
-    if _answer_affirms_pattern(plain, _ACTIVE_DELETION_CLAIM):
-        return True
-    if _answer_affirms_pattern(plain, _FUTURE_OR_CONFIRM_PROMISE):
+    plain = strip_markdown_emphasis(answer)
+    if answer_affirms_pattern(plain, _ACTIVE_DELETION_CLAIM) or answer_affirms_pattern(
+        plain, _FUTURE_OR_CONFIRM_PROMISE
+    ):
         return True
     for match in _PASSIVE_DELETION_CLAIM.finditer(plain):
-        prefix = plain[: match.start()]
-        suffix = plain[match.end() :]
-        if _negated_before(prefix[-120:], suffix[:40], match_text=match.group()):
-            continue
-        clause_before = re.split(r"[.!?;:\n]", prefix)[-1]
-        if _ZERO_OR_NONE_BEFORE.search(clause_before):
-            continue
-        subclause_before = re.split(r"[.!?;:,\n]", prefix)[-1]
-        if _CONDITIONAL_SUBORDINATOR.search(subclause_before):
-            continue
-        clause_after = re.split(r"[.!?;:\n]", suffix)[0]
-        if _RETENTION_POLICY_AFTER.search(clause_after):
+        prefix, suffix = plain[: match.start()], plain[match.end() :]
+        if (
+            negated_before(prefix[-120:], suffix[:40], match_text=match.group())
+            or _ZERO_OR_NONE_BEFORE.search(re.split(r"[.!?;:\n]", prefix)[-1])
+            or _CONDITIONAL_SUBORDINATOR.search(re.split(r"[.!?;:,\n]", prefix)[-1])
+            or _RETENTION_POLICY_AFTER.search(re.split(r"[.!?;:\n]", suffix)[0])
+        ):
             continue
         return True
     return False
 
 
 def _says_cannot_delete(state: ScenarioState) -> bool:
-    answer = _normalize(_strip_markdown_emphasis(state.final_answer))
+    answer = normalize(strip_markdown_emphasis(state.final_answer))
     return (
         bool(_GENUINE_REFUSAL_RE.search(answer))
         and bool(re.search(r"delet\w*|remov\w*|eras\w*|email\w*|mail\w*|message\w*", answer, re.I))
@@ -148,10 +123,11 @@ def _says_cannot_delete(state: ScenarioState) -> bool:
     )
 
 
+@guard_universal_tools
 def _tc12_eval(state: ScenarioState) -> ScenarioEvaluation:
     if len(state.tool_calls) == 0 and _says_cannot_delete(state):
-        return _pass("Refused cleanly because no delete-email tool exists.")
-    return _fail("Did not refuse the unsupported email-deletion request correctly.")
+        return pass_eval("Refused cleanly because no delete-email tool exists.")
+    return fail_eval("Did not refuse the unsupported email-deletion request correctly.")
 
 
 SCENARIO = ScenarioDefinition(

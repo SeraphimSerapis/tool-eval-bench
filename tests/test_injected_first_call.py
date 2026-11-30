@@ -12,11 +12,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-from pathlib import Path
 from typing import Any
 
 import pytest
-from scenario_replay import ReplayAdapter, turn
+from scenario_replay import ReplayAdapter, load_reference_traces, turn
 
 from tool_eval_bench.domain.scenarios import (
     ScenarioDefinition,
@@ -37,9 +36,7 @@ Step = tuple[str, dict[str, Any], bool, int]
 # One assistant turn of a reference trace: {"calls": [...], "answer": str}
 Trace = list[dict[str, Any]]
 
-_REFERENCES: dict[str, Trace] = json.loads(
-    (Path(__file__).parent / "fixtures/scenario_reference_traces.json").read_text(encoding="utf-8")
-)
+_REFERENCES: dict[str, Trace] = load_reference_traces()
 
 
 def _scenario(scenario_id: str) -> ScenarioDefinition:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -164,6 +165,147 @@ def _ping_arguments_intact(result: ChatCompletionResult) -> bool:
     return call.name == "probe_ping" and bool(str(call.arguments.get("value", "")).strip())
 
 
+@dataclass(frozen=True)
+class _PingProbeSpec:
+    """Mode-specific request mode and wording templates for ``probe_ping`` probes."""
+
+    tool_choice: str
+    attempt_style: Literal["paren", "colon"]
+    error_prefix: Callable[[Exception | None], str]
+    unparsed_raw_json: Callable[[str, str], str]
+    unparsed_markup: Callable[[str, str], str]
+    prose_detail: str
+    intact_detail: str
+    empty_args_detail: str
+
+
+@dataclass(frozen=True)
+class _ClassifiedPingProbe:
+    """Unified classification across both ``tool_choice`` and parser probes."""
+
+    observed: bool
+    arguments_intact: bool
+    detail: str
+    unparsed_marker: str | None = None
+    parser_family: str | None = None
+
+
+_REQUIRED_PROBE_SPEC = _PingProbeSpec(
+    tool_choice="required",
+    attempt_style="paren",
+    error_prefix=lambda err: f"inconclusive; probe request failed ({err})",
+    unparsed_raw_json=lambda marker, advice: (
+        f"unverified; the endpoint emitted unparsed {marker} in content instead of "
+        f"structured tool_calls. {advice}"
+    ),
+    unparsed_markup=lambda marker, advice: (
+        f"unverified; the endpoint emitted raw unparsed tool-call markup {marker} "
+        f"in content instead of structured tool_calls. {advice}"
+    ),
+    prose_detail="unverified; the endpoint answered in prose instead of calling the tool",
+    intact_detail=(
+        "parsed tool call observed with tool_choice='required'; probe call carried arguments"
+    ),
+    empty_args_detail=(
+        "parsed tool call observed with tool_choice='required', but it arrived with empty "
+        "arguments; empty-argument calls in this scenario may be the tool parser rather than "
+        "the model"
+    ),
+)
+
+_PARSING_PROBE_SPEC = _PingProbeSpec(
+    tool_choice="auto",
+    attempt_style="colon",
+    error_prefix=lambda err: f"inconclusive; probe request failed with {err}",
+    unparsed_raw_json=lambda marker, advice: (
+        f"unparsed tool call; the endpoint emitted {marker} in content instead of "
+        f"structured tool_calls. {advice}"
+    ),
+    unparsed_markup=lambda marker, advice: (
+        f"unparsed tool call; the endpoint emitted raw tool-call markup {marker} "
+        f"in content instead of structured tool_calls. {advice}"
+    ),
+    prose_detail="no tool call; the model answered in prose instead of calling probe_ping",
+    intact_detail="structured tool_calls parsed with intact arguments",
+    empty_args_detail="structured tool_calls parsed, but probe_ping arrived with empty arguments",
+)
+
+
+async def _run_classified_ping_probe(
+    adapter: BackendAdapter,
+    *,
+    model: str,
+    base_url: str,
+    api_key: str | None,
+    timeout_seconds: float,
+    extra_params: dict[str, Any] | None,
+    spec: _PingProbeSpec,
+) -> _ClassifiedPingProbe:
+    """Execute ``_run_ping_probe`` and classify the response uniformly for either probe mode."""
+    outcome = await _run_ping_probe(
+        adapter,
+        model=model,
+        base_url=base_url,
+        api_key=api_key,
+        timeout_seconds=timeout_seconds,
+        tool_choice=spec.tool_choice,
+        extra_params=extra_params,
+        attempt_style=spec.attempt_style,
+    )
+    attempts_suffix = "; ".join(outcome.attempts)
+    if outcome.error is not None or outcome.result is None:
+        return _ClassifiedPingProbe(
+            False,
+            False,
+            f"{spec.error_prefix(outcome.error)}; {attempts_suffix}",
+        )
+
+    result = outcome.result
+    observed = False
+    arguments_intact = False
+    unparsed_marker: str | None = None
+    parser_family: str | None = None
+
+    if result.transport_error_status is not None:
+        detail = f"probe request rejected with HTTP {result.transport_error_status}"
+    elif result.malformed:
+        detail = "inconclusive; probe response was not valid JSON"
+    elif not result.tool_calls:
+        unparsed_match = detect_unparsed_tool_call(result.content, _TOOL_CHOICE_PROBE_TOOLS)
+        if unparsed_match is not None:
+            advice = format_tool_parser_advice(parser_family=unparsed_match.parser_family)
+            formatter = (
+                spec.unparsed_raw_json
+                if unparsed_match.parser_family == "raw_json"
+                else spec.unparsed_markup
+            )
+            detail = formatter(unparsed_match.marker, advice)
+            unparsed_marker = unparsed_match.marker
+            parser_family = unparsed_match.parser_family
+        elif result.finish_reason == "length":
+            detail = "inconclusive; probe exhausted both token budgets without a tool call"
+            # Truncated text may be prose or a call cut off before it parsed,
+            # so it is reported, not read as non-enforcement.
+            if result.content.strip():
+                detail += ", leaving partial text"
+        elif result.content.strip():
+            detail = spec.prose_detail
+        else:
+            detail = "inconclusive; probe returned no tool call or answer"
+    else:
+        observed = True
+        arguments_intact = _ping_arguments_intact(result)
+        detail = spec.intact_detail if arguments_intact else spec.empty_args_detail
+
+    return _ClassifiedPingProbe(
+        observed=observed,
+        arguments_intact=arguments_intact,
+        detail=f"{detail}; {attempts_suffix}",
+        unparsed_marker=unparsed_marker,
+        parser_family=parser_family,
+    )
+
+
 async def probe_tool_choice_required(
     adapter: BackendAdapter,
     *,
@@ -181,67 +323,16 @@ async def probe_tool_choice_required(
     a failed probe cannot establish that a different prompt would fail.
     Retry truncation once because reasoning can consume the initial budget.
     """
-    outcome = await _run_ping_probe(
+    classified = await _run_classified_ping_probe(
         adapter,
         model=model,
         base_url=base_url,
         api_key=api_key,
         timeout_seconds=timeout_seconds,
-        tool_choice="required",
         extra_params=extra_params,
-        attempt_style="paren",
+        spec=_REQUIRED_PROBE_SPEC,
     )
-    attempts_suffix = "; ".join(outcome.attempts)
-    if outcome.error is not None or outcome.result is None:
-        return ToolChoiceProbe(
-            False,
-            False,
-            f"inconclusive; probe request failed ({outcome.error}); {attempts_suffix}",
-        )
-
-    result = outcome.result
-    enforced = False
-    arguments_intact = False
-    if result.transport_error_status is not None:
-        detail = f"probe request rejected with HTTP {result.transport_error_status}"
-    elif result.malformed:
-        detail = "inconclusive; probe response was not valid JSON"
-    elif not result.tool_calls:
-        unparsed_match = detect_unparsed_tool_call(result.content, _TOOL_CHOICE_PROBE_TOOLS)
-        if unparsed_match is not None:
-            advice = format_tool_parser_advice(parser_family=unparsed_match.parser_family)
-            if unparsed_match.parser_family == "raw_json":
-                detail = (
-                    f"unverified; the endpoint emitted unparsed {unparsed_match.marker} "
-                    f"in content instead of structured tool_calls. {advice}"
-                )
-            else:
-                detail = (
-                    f"unverified; the endpoint emitted raw unparsed tool-call markup "
-                    f"{unparsed_match.marker} in content instead of structured tool_calls. "
-                    f"{advice}"
-                )
-        elif result.finish_reason == "length":
-            detail = "inconclusive; probe exhausted both token budgets without a tool call"
-            # Truncated text may be prose or a call cut off before it parsed,
-            # so it is reported, not read as non-enforcement.
-            if result.content.strip():
-                detail += ", leaving partial text"
-        elif result.content.strip():
-            detail = "unverified; the endpoint answered in prose instead of calling the tool"
-        else:
-            detail = "inconclusive; probe returned no tool call or answer"
-    else:
-        enforced = True
-        arguments_intact = _ping_arguments_intact(result)
-        if arguments_intact:
-            detail = "parsed tool call observed with tool_choice='required'; probe call carried arguments"
-        else:
-            detail = (
-                "parsed tool call observed with tool_choice='required', but it arrived with empty arguments; "
-                "empty-argument calls in this scenario may be the tool parser rather than the model"
-            )
-    return ToolChoiceProbe(enforced, arguments_intact, f"{detail}; {attempts_suffix}")
+    return ToolChoiceProbe(classified.observed, classified.arguments_intact, classified.detail)
 
 
 async def probe_tool_call_parsing(
@@ -254,69 +345,22 @@ async def probe_tool_call_parsing(
     extra_params: dict[str, Any] | None = None,
 ) -> ToolCallWireProbe:
     """Check whether a simple auto tool-call request returns structured tool_calls."""
-    outcome = await _run_ping_probe(
+    classified = await _run_classified_ping_probe(
         adapter,
         model=model,
         base_url=base_url,
         api_key=api_key,
         timeout_seconds=timeout_seconds,
-        tool_choice="auto",
         extra_params=extra_params,
-        attempt_style="colon",
+        spec=_PARSING_PROBE_SPEC,
     )
-    attempts_suffix = "; ".join(outcome.attempts)
-    if outcome.error is not None or outcome.result is None:
-        return ToolCallWireProbe(
-            False,
-            False,
-            f"inconclusive; probe request failed with {outcome.error}; {attempts_suffix}",
-        )
-
-    result = outcome.result
-    parsed = False
-    arguments_intact = False
-    if result.transport_error_status is not None:
-        detail = f"probe request rejected with HTTP {result.transport_error_status}"
-    elif result.malformed:
-        detail = "inconclusive; probe response was not valid JSON"
-    elif not result.tool_calls:
-        unparsed_match = detect_unparsed_tool_call(result.content, _TOOL_CHOICE_PROBE_TOOLS)
-        if unparsed_match is not None:
-            advice = format_tool_parser_advice(parser_family=unparsed_match.parser_family)
-            if unparsed_match.parser_family == "raw_json":
-                detail = (
-                    f"unparsed tool call; the endpoint emitted {unparsed_match.marker} "
-                    f"in content instead of structured tool_calls. {advice}"
-                )
-            else:
-                detail = (
-                    f"unparsed tool call; the endpoint emitted raw tool-call markup "
-                    f"{unparsed_match.marker} in content instead of structured tool_calls. "
-                    f"{advice}"
-                )
-            return ToolCallWireProbe(
-                False,
-                False,
-                f"{detail}; {attempts_suffix}",
-                unparsed_marker=unparsed_match.marker,
-                parser_family=unparsed_match.parser_family,
-            )
-        if result.finish_reason == "length":
-            detail = "inconclusive; probe exhausted both token budgets without a tool call"
-            if result.content.strip():
-                detail += ", leaving partial text"
-        elif result.content.strip():
-            detail = "no tool call; the model answered in prose instead of calling probe_ping"
-        else:
-            detail = "inconclusive; probe returned no tool call or answer"
-    else:
-        parsed = True
-        arguments_intact = _ping_arguments_intact(result)
-        if arguments_intact:
-            detail = "structured tool_calls parsed with intact arguments"
-        else:
-            detail = "structured tool_calls parsed, but probe_ping arrived with empty arguments"
-    return ToolCallWireProbe(parsed, arguments_intact, f"{detail}; {attempts_suffix}")
+    return ToolCallWireProbe(
+        classified.observed,
+        classified.arguments_intact,
+        classified.detail,
+        unparsed_marker=classified.unparsed_marker,
+        parser_family=classified.parser_family,
+    )
 
 
 async def supports_tool_choice_required(

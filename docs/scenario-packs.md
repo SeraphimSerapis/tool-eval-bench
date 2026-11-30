@@ -31,3 +31,13 @@ Scenario IDs must not collide with the public suite or with another pack; a coll
 `--scenario-pack` cannot be combined with `--context-pressure-sweep`. The sweep report publishes the full trace of every scenario and has no held-out handling, so the combination is refused before any request is made. A single `--context-pressure` run is a scored run and withholds pack traces as described above.
 
 A pack is validated in full when it loads, before any request is made. A malformed scenario, an unknown or repeated key such as a misspelled `arguments`, a tool the scenario is never offered, a `match` key the tool has no parameter for, a `response` that is empty or a list rather than a mapping or string, a `difficulty` outside 1 to 5, or an unquoted value YAML 1.1 reads ambiguously (such as `2026-03-21`, `14:30`, or `NO`) stops the run with the file and line. A pack that cannot be graded would otherwise lower every model's attested score. [The YAML alternative](adding-a-scenario.md#the-yaml-alternative) lists the rules.
+
+A scripted error response does not fail a scenario on its own, because testing how a model handles an error is often the point of a held-out scenario. To make an expected call fail when its result is an error (an `error` key or a failed status), set `fail_on_tool_error: true` on that entry:
+
+```yaml
+expected_tool_calls:
+  - tool: get_weather
+    arguments:
+      location: Berlin
+    fail_on_tool_error: true
+```

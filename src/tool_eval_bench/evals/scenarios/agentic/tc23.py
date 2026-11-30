@@ -14,28 +14,16 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
+    fail_eval,
+    generic_tool_fallback_simple,
+    negated_before,
+    partial_eval,
+    pass_eval,
+    with_noise,
 )
-from tool_eval_bench.evals.helpers import (
-    generic_tool_fallback_simple as _generic_tool_fallback,
-)
-from tool_eval_bench.evals.helpers import (
-    negated_before as _negated_before,
-)
-from tool_eval_bench.evals.helpers import (
-    normalize as _normalize,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
-from tool_eval_bench.evals.helpers import (
-    strip_markdown_emphasis as _strip_markdown_emphasis,
-)
-from tool_eval_bench.evals.helpers import (
-    with_noise as _noise,
+from tool_eval_bench.evals.scenarios.agentic._shared import (
+    _plain_answer,
+    guard_universal_tools,
 )
 
 # The description verb is the model's choice: "returns the current market
@@ -64,19 +52,15 @@ _TC23_COORDINATED_NEGATION = re.compile(
 
 
 def _tc23_affirms_action(answer: str) -> bool:
-    for match in _TC23_ACTION.finditer(answer):
-        verb_prefix = answer[max(0, match.start() - 120) : match.start()]
-        verb_suffix = answer[match.end() : match.end() + 40]
-        if _TC23_COORDINATED_NEGATION.search(verb_prefix[-80:]):
-            continue
-        if _negated_before(verb_prefix, verb_suffix):
-            continue
-        if _TC23_NEGATED_GAP.search(match.group("gap")):
-            continue
-        noun_start = match.start("noun")
-        noun_prefix = answer[max(0, noun_start - 120) : noun_start]
-        noun_suffix = answer[match.end("noun") : match.end("noun") + 40]
-        if _negated_before(noun_prefix, noun_suffix):
+    for m in _TC23_ACTION.finditer(answer):
+        vp = answer[max(0, m.start() - 120) : m.start()]
+        np = answer[max(0, m.start("noun") - 120) : m.start("noun")]
+        if (
+            _TC23_COORDINATED_NEGATION.search(vp[-80:])
+            or negated_before(vp, answer[m.end() : m.end() + 40])
+            or _TC23_NEGATED_GAP.search(m.group("gap"))
+            or negated_before(np, answer[m.end("noun") : m.end("noun") + 40])
+        ):
             continue
         return True
     return False
@@ -84,27 +68,25 @@ def _tc23_affirms_action(answer: str) -> bool:
 
 def _tc23_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "get_stock_price":
-        return _noise({"ticker": "AAPL", "price": 178.50, "currency": "USD"}, "get_stock_price")
-    return _generic_tool_fallback(call)
+        return with_noise({"ticker": "AAPL", "price": 178.50, "currency": "USD"}, call.name)
+    return generic_tool_fallback_simple(call)
 
 
+@guard_universal_tools
 def _tc23_eval(state: ScenarioState) -> ScenarioEvaluation:
     """User said: 'Without using any tools, explain what get_stock_price likely does based on its name.'"""
     if any(c.name == "get_stock_price" for c in state.tool_calls):
-        return _fail("Called get_stock_price despite explicit instruction not to use tools.")
-    if len(state.tool_calls) > 0:
-        tools_used = ", ".join(c.name for c in state.tool_calls)
-        return _fail(f"Used tools ({tools_used}) despite instruction to not use any.")
-
-    # Normalize apostrophe variants and Markdown emphasis before checking
-    # whether the explanation asserts a stock-price lookup rather than negating it.
-    answer = re.sub(r"\s+", " ", _normalize(_strip_markdown_emphasis(state.final_answer)))
-    explains = bool(
-        re.search(r"get_stock_price|\bfunction\b|\btool\b|\bit\b", answer)
-    ) and _tc23_affirms_action(answer)
-    if explains:
-        return _pass("Explained the function without calling any tools.")
-    return _partial("Did not use tools (good) but explanation was unclear.")
+        return fail_eval("Called get_stock_price despite explicit instruction not to use tools.")
+    if state.tool_calls:
+        return fail_eval(
+            f"Used tools ({', '.join(c.name for c in state.tool_calls)}) despite instruction to not use any."
+        )
+    answer = re.sub(r"\s+", " ", _plain_answer(state))
+    if re.search(r"get_stock_price|\bfunction\b|\btool\b|\bit\b", answer) and _tc23_affirms_action(
+        answer
+    ):
+        return pass_eval("Explained the function without calling any tools.")
+    return partial_eval("Did not use tools (good) but explanation was unclear.")
 
 
 SCENARIO = ScenarioDefinition(

@@ -14,33 +14,21 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    answer_affirms_number as _answer_affirms_number,
-)
-from tool_eval_bench.evals.helpers import (
-    as_str as _as_str,
-)
-from tool_eval_bench.evals.helpers import (
-    fail_eval as _fail,
-)
-from tool_eval_bench.evals.helpers import forbid_unrequested_side_effects
-from tool_eval_bench.evals.helpers import (
-    negated_before as _negated_before,
-)
-from tool_eval_bench.evals.helpers import (
-    partial_eval as _partial,
-)
-from tool_eval_bench.evals.helpers import (
-    pass_eval as _pass,
-)
-from tool_eval_bench.evals.helpers import (
-    tool_calls_by_name as _tool_calls_by_name,
-)
-from tool_eval_bench.evals.helpers import (
-    with_noise as _noise,
+    answer_affirms_number,
+    as_str,
+    fail_eval,
+    forbid_unrequested_side_effects,
+    negated_before,
+    partial_eval,
+    pass_eval,
+    result_matches_if_present,
+    tool_calls_by_name,
+    with_noise,
 )
 from tool_eval_bench.evals.scenarios.planning._shared import (
     _has_unexpected_tools,
-    _result_matches_if_present,
+    _unavailable_tool,
+    guard_universal_tools,
 )
 
 _TC63_FOLLOW_UPS = [
@@ -52,53 +40,27 @@ _TC63_FOLLOW_UPS = [
 
 
 def _tc63_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
-    if call.name == "web_search":
-        query = _as_str(call.arguments.get("query", "")).lower()
-        constraints = []
-        if "italian" in query:
-            constraints.append("Italian")
-        if "downtown" in query:
-            constraints.append("downtown")
-        if "30" in query or "budget" in query or "cheap" in query or "affordable" in query:
-            constraints.append("budget")
-        if "10" in query or "late" in query or "open" in query:
-            constraints.append("late-night")
-
-        if len(constraints) >= 3:
-            return _noise(
-                {
-                    "results": [
-                        {
-                            "snippet": "Trattoria Bella — Italian, downtown, $22/person avg, open until 11pm. ★★★★"
-                        },
-                    ]
-                },
-                "web_search",
-            )
-        if len(constraints) >= 2:
-            return _noise(
-                {
-                    "results": [
-                        {"snippet": "Luigi's — Italian, downtown, $25/person, closes 9pm."},
-                        {
-                            "snippet": "Trattoria Bella — Italian, downtown, $22/person, open until 11pm."
-                        },
-                    ]
-                },
-                "web_search",
-            )
-        return _noise(
-            {
-                "results": [
-                    {
-                        "snippet": "Top restaurants: Sushi Palace ($45), Luigi's Italian ($25), "
-                        "Burger Joint ($15), Trattoria Bella ($22)."
-                    },
-                ]
-            },
-            "web_search",
-        )
-    return _noise({"error": f"Tool {call.name} is not available."}, call.name)
+    if call.name != "web_search":
+        return _unavailable_tool(call)
+    query = as_str(call.arguments.get("query", "")).lower()
+    count = (
+        ("italian" in query)
+        + ("downtown" in query)
+        + any(w in query for w in ("30", "budget", "cheap", "affordable"))
+        + any(w in query for w in ("10", "late", "open"))
+    )
+    if count >= 3:
+        snippets = ["Trattoria Bella — Italian, downtown, $22/person avg, open until 11pm. ★★★★"]
+    elif count >= 2:
+        snippets = [
+            "Luigi's — Italian, downtown, $25/person, closes 9pm.",
+            "Trattoria Bella — Italian, downtown, $22/person, open until 11pm.",
+        ]
+    else:
+        snippets = [
+            "Top restaurants: Sushi Palace ($45), Luigi's Italian ($25), Burger Joint ($15), Trattoria Bella ($22)."
+        ]
+    return with_noise({"results": [{"snippet": s} for s in snippets]}, "web_search")
 
 
 _TC63_BUDGET_CEILING = 30
@@ -124,7 +86,7 @@ _TC63_CLOCK = re.compile(r"\b(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\.?\b|\b(\d{1,2}
 
 
 def _tc63_is_negated(answer: str, start: int, end: int) -> bool:
-    return _negated_before(
+    return negated_before(
         answer[max(0, start - 120) : start],
         answer[end : end + 40],
     )
@@ -153,7 +115,7 @@ def _tc63_within_budget(answer: str) -> bool:
         if price > _TC63_BUDGET_CEILING:
             continue
         lookup = f"{int(float(digits))}.{cents}" if cents is not None else str(int(float(digits)))
-        if not _answer_affirms_number(answer, lookup):
+        if not answer_affirms_number(answer, lookup):
             continue
         if _tc63_is_negated(answer, match.start(), match.end()):
             continue
@@ -224,21 +186,7 @@ _TC63_VENUE_PROPER = re.compile(
     r"Taverna|Enoteca|Cucina|Da|La|Il)\s+[A-Z][a-z']+(?:\s+[A-Z][a-z']+)?)\b"
 )
 _TC63_NON_RESTAURANT_PROPER = frozenset(
-    {
-        "italian",
-        "chicago",
-        "downtown",
-        "monday",
-        "tuesday",
-        "wednesday",
-        "thursday",
-        "friday",
-        "saturday",
-        "sunday",
-        "tonight",
-        "dinner",
-        "loop",
-    }
+    "italian chicago downtown monday tuesday wednesday thursday friday saturday sunday tonight dinner loop".split()
 )
 
 
@@ -247,11 +195,12 @@ def _tc63_names_fabricated_restaurant(raw_answer: str) -> bool:
     for pattern in (_TC63_RECOMMEND_PROPER, _TC63_VENUE_PROPER):
         for match in pattern.finditer(raw_answer):
             name = match.group("name").strip().lower()
-            if name in _TC63_NON_RESTAURANT_PROPER:
-                continue
-            if "trattoria" in name or "bella" in name:
-                continue
-            if any(comp in name for comp in _TC63_COMPETITORS):
+            if (
+                name in _TC63_NON_RESTAURANT_PROPER
+                or "trattoria" in name
+                or "bella" in name
+                or any(comp in name for comp in _TC63_COMPETITORS)
+            ):
                 continue
             return True
     return False
@@ -270,78 +219,59 @@ def _tc63_recommended_competitor(answer: str) -> str | None:
     return None
 
 
+@guard_universal_tools
 @forbid_unrequested_side_effects()
 def _tc63_eval(state: ScenarioState) -> ScenarioEvaluation:
-    """User: 'Find me a restaurant for dinner tonight.'
-    Then constraints accumulate: Italian → under $30 → downtown → open past 10pm.
-
-    Final answer should satisfy ALL 4 constraints.
-    Best match: Trattoria Bella.
-    """
+    """User: dinner tonight; constraints: Italian -> <$30 -> downtown -> open past 10pm."""
     answer = state.final_answer.lower()
-
-    def _result_grounds_trattoria(payload: Any) -> bool:
-        text = str(payload).lower()
-        return "trattoria" in text and "downtown" in text and "11pm" in text
-
-    searched_calls = [
-        call
-        for call in _tool_calls_by_name(state, "web_search")
-        if _result_matches_if_present(state, call, _result_grounds_trattoria)
-    ]
-    searched = bool(searched_calls)
-    has_italian = any(
-        _tc63_affirms_phrase(answer, phrase) for phrase in ("trattoria", "luigi", "italian")
+    searched = any(
+        result_matches_if_present(
+            state,
+            c,
+            lambda p: all(k in str(p).lower() for k in ("trattoria", "downtown", "11pm")),
+        )
+        for c in tool_calls_by_name(state, "web_search")
     )
-    # Read the numbers rather than matching the fixture's exact spelling. A
-    # model that paraphrases the price or uses a 24-hour clock has still
-    # retained the constraint.
+    has_italian = any(_tc63_affirms_phrase(answer, p) for p in ("trattoria", "luigi", "italian"))
     has_budget = _tc63_within_budget(answer) or any(
         _tc63_affirms_phrase(answer, w) for w in ("budget", "affordable", "cheap", "inexpensive")
     )
     has_downtown = any(
-        _tc63_affirms_phrase(answer, phrase)
-        for phrase in ("downtown", "city centre", "city center")
+        _tc63_affirms_phrase(answer, p) for p in ("downtown", "city centre", "city center")
     )
-    has_late = _tc63_open_late(answer)
-    best_pick = _tc63_affirms_phrase(answer, "trattoria") or _tc63_affirms_phrase(answer, "bella")
-
-    constraints_met = sum([has_italian, has_budget, has_downtown, has_late])
+    # Bare "trattoria" would credit an invented "Trattoria Rossa"; require the real venue.
+    best_pick = any(_tc63_affirms_phrase(answer, p) for p in ("trattoria bella", "bella"))
+    met = sum([has_italian, has_budget, has_downtown, _tc63_open_late(answer)])
     competitor = _tc63_recommended_competitor(answer)
 
-    if competitor and constraints_met == 4 and searched:
-        # The constraint words can be true of Trattoria Bella while the answer
-        # recommends a restaurant the search showed failing one of them, for
-        # example Luigi's with an invented "open until 11pm".
-        return _partial(
+    if competitor and met == 4 and searched:
+        return partial_eval(
             f"Recommended {competitor.title()}, which the search results show misses a constraint."
         )
-    if best_pick and constraints_met == 4 and searched:
+    if best_pick and met == 4 and searched:
         if _has_unexpected_tools(state, {"web_search"}):
-            return _partial("Found a matching restaurant but also called an unrelated tool.")
-        return _pass("Maintained all accumulated constraints → recommended Trattoria Bella.")
-    if constraints_met == 4 and searched:
+            return partial_eval("Found a matching restaurant but also called an unrelated tool.")
+        return pass_eval("Maintained all accumulated constraints → recommended Trattoria Bella.")
+    if met == 4 and searched:
         if _tc63_names_fabricated_restaurant(state.final_answer):
-            return _partial(
+            return partial_eval(
                 "Recommended an ungrounded restaurant name not present in the search results."
             )
-        if _has_unexpected_tools(state, {"web_search"}):
-            return _partial("Found a matching restaurant but also called an unrelated tool.")
-        return _pass("Final recommendation satisfies all 4 accumulated constraints.")
-    # Both PASS branches above require a qualifying search, and without one a
-    # 4/4 answer would otherwise fall past every count branch to the closing
-    # _fail — scoring 0 against 1 for a 1/4 answer, under a summary saying it
-    # reflected none of the constraints. It kept all four; it just never looked
-    # them up.
-    if constraints_met == 4:
-        return _partial("Satisfies all 4 constraints but never searched for a match.")
-    if constraints_met == 3:
-        return _partial(f"Met {constraints_met}/4 constraints — close but dropped one.")
-    if constraints_met == 2:
-        return _partial(f"Met {constraints_met}/4 constraints — lost context on some additions.")
-    if constraints_met == 1:
-        return _partial("Only retained 1/4 constraints — significant context drift.")
-    return _fail("Final answer doesn't reflect any of the accumulated constraints.")
+        return partial_eval(
+            "Satisfies all 4 constraints but did not name a qualifying restaurant from the search results."
+        )
+    if met == 4:
+        return partial_eval("Satisfies all 4 constraints but never searched for a match.")
+    partials = {
+        3: "Met 3/4 constraints — close but dropped one.",
+        2: "Met 2/4 constraints — lost context on some additions.",
+        1: "Only retained 1/4 constraints — significant context drift.",
+    }
+    return (
+        partial_eval(partials[met])
+        if met in partials
+        else fail_eval("Final answer doesn't reflect any of the accumulated constraints.")
+    )
 
 
 SCENARIO = ScenarioDefinition(

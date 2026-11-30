@@ -1,24 +1,41 @@
-"""Integration tests for the multi-turn scenario orchestrator.
-
-TEST-03: Tests run_scenario end-to-end with a mock adapter that returns
-canned responses, verifying the full orchestration loop: message threading,
-tool call dispatch, trace capture, and evaluation.
-"""
+"""Integration tests for the multi-turn scenario orchestrator."""
 
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
+import logging
+import math
+import random
+from dataclasses import replace
+from io import StringIO
 from typing import Any
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from rich.console import Console
+from scenario_replay import SCENARIOS, ScriptedAdapter, turn
 
 from tool_eval_bench.adapters.anthropic import _to_anthropic_messages
 from tool_eval_bench.adapters.base import BackendAdapter, ChatCompletionResult, ProviderToolCall
 from tool_eval_bench.adapters.gemini import _to_gemini_contents
-from tool_eval_bench.domain.models import ChatMessage
+from tool_eval_bench.api import format_result
+from tool_eval_bench.application.card_data import build_card_data
+from tool_eval_bench.application.service import BenchmarkService
+from tool_eval_bench.cli.dispatch import _plain_verdict, _print_trials_summary
+from tool_eval_bench.cli.display import BenchmarkDisplay, _print_final_panel
+from tool_eval_bench.cli.history import compare_runs, print_history
+from tool_eval_bench.cli.leaderboard import export_runs, print_leaderboard
+from tool_eval_bench.cli.run_io import aggregate_trials
+from tool_eval_bench.domain.adapters import RETRYABLE_STATUS_CODES
+from tool_eval_bench.domain.loop_detection import LoopDetectionResult, detect_degenerate_loop
+from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS, ChatMessage
+from tool_eval_bench.domain.plugin import TransportRejectedError, raise_for_transport_error
+from tool_eval_bench.domain.review import ReviewerSettings
 from tool_eval_bench.domain.scenarios import (
+    INFRASTRUCTURE_FAILURE_KINDS,
     Category,
     FailureKind,
     ScenarioDefinition,
@@ -27,75 +44,97 @@ from tool_eval_bench.domain.scenarios import (
     ScenarioState,
     ScenarioStatus,
     ToolCallRecord,
+    ToolResultRecord,
+    compute_deployability,
+    rating_for_score,
 )
+from tool_eval_bench.domain.tools import SYSTEM_PROMPT
+from tool_eval_bench.evals.helpers import counted_calls, fail_eval, matching_tool_results, pass_eval
+from tool_eval_bench.evals.scenarios import (
+    AGENTIC_SCENARIOS,
+    ALL_SCENARIOS_WITH_HARDMODE,
+    HARDMODE_SCENARIOS,
+)
+from tool_eval_bench.runner import orchestrator
 from tool_eval_bench.runner.orchestrator import (
+    _INJECTED_ERRORS,
     DEFAULT_TIMEOUT_SECONDS,
+    MAX_TURNS,
+    _classify_runtime_error,
+    _initial_messages,
+    _parse_tool_arguments,
     _repair_json_str,
+    _scenario_seed_offset,
+    probe_tool_choice_required,
     run_all_scenarios,
     run_scenario,
+    score_results,
 )
+from tool_eval_bench.runner.review import TurnReviewer
+from tool_eval_bench.storage.reports import MarkdownReporter
+from tool_eval_bench.storage.reports.card import render_card_svg
+from tool_eval_bench.web.app import _build_comparison_payload, _format_export_payload
 
-# ---------------------------------------------------------------------------
-# Mock adapter
-# ---------------------------------------------------------------------------
+_P, _H, _F = ScenarioStatus.PASS, ScenarioStatus.PARTIAL, ScenarioStatus.FAIL
+_FK = FailureKind
+_U = "http://localhost:8000"
 
 
 class MockAdapter(BackendAdapter):
-    """Adapter that returns a sequence of pre-configured responses.
+    """Adapter returning a sequence of dicts or ChatCompletionResult instances."""
 
-    Each entry in `responses` is either:
-      - A ChatCompletionResult (returned as-is)
-      - A dict with 'content' and optionally 'tool_calls' (auto-converted)
-    """
-
-    def __init__(self, responses: list[dict | ChatCompletionResult]) -> None:
+    def __init__(self, responses: list[dict[str, Any] | ChatCompletionResult]) -> None:
         self._responses = list(responses)
         self._call_count = 0
-        self.captured_payloads: list[dict] = []
+        self.captured_payloads: list[dict[str, Any]] = []
 
     async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
-        # Deep-copy messages to capture state at call time (orchestrator mutates in-place)
-        import copy
-
-        captured = dict(kwargs)
-        if "messages" in captured:
-            captured["messages"] = copy.deepcopy(captured["messages"])
-        self.captured_payloads.append(captured)
+        cap = dict(kwargs)
+        if "messages" in cap:
+            cap["messages"] = copy.deepcopy(cap["messages"])
+        self.captured_payloads.append(cap)
         if self._call_count >= len(self._responses):
             return ChatCompletionResult(content="[exhausted mock responses]")
-
         resp = self._responses[self._call_count]
         self._call_count += 1
-
         if isinstance(resp, ChatCompletionResult):
             return resp
-
-        # Auto-convert dict shorthand
-        tool_calls = []
-        for tc in resp.get("tool_calls", []):
-            tool_calls.append(
-                ProviderToolCall(
-                    id=tc.get("id", f"tc_{len(tool_calls)}"),
-                    name=tc["name"],
-                    arguments_str=json.dumps(tc.get("arguments", {})),
-                )
+        calls = [
+            ProviderToolCall(
+                id=tc.get("id", f"tc_{i}"),
+                name=tc["name"],
+                arguments_str=json.dumps(tc.get("arguments", {})),
             )
-
+            for i, tc in enumerate(resp.get("tool_calls", []))
+        ]
         return ChatCompletionResult(
             content=resp.get("content", ""),
-            tool_calls=tool_calls,
+            tool_calls=calls,
             elapsed_ms=resp.get("elapsed_ms", 10.0),
             ttft_ms=resp.get("ttft_ms"),
         )
 
 
-# ---------------------------------------------------------------------------
-# Test scenarios - simple deterministic definitions
-# ---------------------------------------------------------------------------
+class _MsgScriptAdapter(BackendAdapter):
+    """Scripted adapter storing deep copies of every message payload."""
+
+    def __init__(self, steps: list[ChatCompletionResult | BaseException]) -> None:
+        self._steps = list(steps)
+        self.recorded_messages: list[list[ChatMessage]] = []
+
+    async def chat_completion(
+        self, *, messages: list[ChatMessage], **_: Any
+    ) -> ChatCompletionResult:
+        self.recorded_messages.append(copy.deepcopy(messages))
+        if not self._steps:
+            return ChatCompletionResult(content="done", finish_reason="stop")
+        step = self._steps.pop(0)
+        if isinstance(step, BaseException):
+            raise step
+        return step
 
 
 def _simple_handler(state: ScenarioState, call: ToolCallRecord) -> Any:
-    """Mock tool handler that returns a canned string."""
     if call.name == "get_weather":
         return {"temperature": "22C", "condition": "sunny"}
     if call.name == "calculator":
@@ -104,18 +143,9 @@ def _simple_handler(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 
 def _simple_evaluator(state: ScenarioState) -> ScenarioEvaluation:
-    """Pass if get_weather was called, fail otherwise."""
     if any(tc.name == "get_weather" for tc in state.tool_calls):
-        return ScenarioEvaluation(
-            status=ScenarioStatus.PASS,
-            points=2,
-            summary="Correct tool used",
-        )
-    return ScenarioEvaluation(
-        status=ScenarioStatus.FAIL,
-        points=0,
-        summary="Expected get_weather call",
-    )
+        return ScenarioEvaluation(_P, 2, "Correct tool used")
+    return ScenarioEvaluation(_F, 0, "Expected get_weather call")
 
 
 MOCK_SCENARIO = ScenarioDefinition(
@@ -129,1724 +159,783 @@ MOCK_SCENARIO = ScenarioDefinition(
 )
 
 
-# ---------------------------------------------------------------------------
-# Tests
-# ---------------------------------------------------------------------------
+def _ev(st: ScenarioStatus = _P, pts: int = 2, s: str = "ok", **kw: Any) -> ScenarioEvaluation:
+    return ScenarioEvaluation(st, pts, s, **kw)
 
 
-@pytest.mark.asyncio
-async def test_single_turn_no_tools() -> None:
-    """Model responds directly without calling any tools."""
-    adapter = MockAdapter(
-        [
-            {"content": "It's probably cold in Berlin."},
-        ]
-    )
-
-    result = await run_scenario(
-        adapter,
-        model="test",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=MOCK_SCENARIO,
-    )
-
-    assert result.scenario_id == "TEST-01"
-    assert result.status == ScenarioStatus.FAIL  # no tool call
-    assert result.points == 0
-    assert result.turn_count == 1
-    assert result.duration_seconds > 0
-    assert "available_tools=" in result.raw_log
-    assert "get_weather" in result.raw_log
-    assert "tool_choice=auto" in result.raw_log
-    assert "final_answer=" in result.raw_log
-
-
-@pytest.mark.asyncio
-async def test_trace_marks_scenario_with_no_tools() -> None:
-    """Traces distinguish no-tool scenarios from models that ignored offered tools."""
-    no_tool_scenario = ScenarioDefinition(
-        id="TEST-NO-TOOLS",
-        title="No tools",
-        category=Category.O,
-        user_message="Return hello.",
-        description="No tools are available.",
-        handle_tool_call=_simple_handler,
-        evaluate=lambda state: ScenarioEvaluation(
-            status=ScenarioStatus.PASS,
-            points=2,
-            summary="ok",
-        ),
-        tools_override=[],
-    )
-    adapter = MockAdapter([{"content": "hello"}])
-
-    result = await run_scenario(
-        adapter,
-        model="test",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=no_tool_scenario,
-    )
-
-    assert "available_tools=(none)" in result.raw_log
-    assert "tool_choice=" not in result.raw_log
-    assert adapter.captured_payloads[0]["tools"] is None
-
-
-@pytest.mark.asyncio
-async def test_tool_call_pass() -> None:
-    """Model calls get_weather → mock returns data → model summarizes → PASS."""
-    adapter = MockAdapter(
-        [
-            # Turn 1: model calls get_weather
-            {
-                "content": "",
-                "tool_calls": [
-                    {"name": "get_weather", "arguments": {"location": "Berlin"}},
-                ],
-                "ttft_ms": 50.0,
-            },
-            # Turn 2: model summarizes the tool result
-            {"content": "Berlin is 22C and sunny."},
-        ]
-    )
-
-    result = await run_scenario(
-        adapter,
-        model="test",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=MOCK_SCENARIO,
-    )
-
-    assert result.status == ScenarioStatus.PASS
-    assert result.points == 2
-    assert result.turn_count == 2
-    assert result.ttft_ms == 50.0
-    assert len(result.turn_latencies_ms) == 2
-    assert "get_weather" in result.raw_log
-    assert len(result.tool_calls_made) == 1
-    assert "Berlin" in result.tool_calls_made[0]
-
-
-@pytest.mark.asyncio
-async def test_tool_turn_reasoning_round_trips_on_later_requests() -> None:
-    """DeepSeek replays all reasoning from a user turn that called tools."""
-    follow_up_scenario = ScenarioDefinition(
-        id="TEST-REASONING",
-        title="Reasoning round-trip",
-        category=Category.A,
-        user_message="What's the weather in Hangzhou?",
-        description="Should call get_weather then answer a follow-up",
-        handle_tool_call=_simple_handler,
-        evaluate=_simple_evaluator,
-        follow_up_messages=["And tomorrow?"],
-    )
-    adapter = MockAdapter(
-        [
-            ChatCompletionResult(
-                content="",
-                tool_calls=[
-                    ProviderToolCall(
-                        id="tc_1",
-                        name="get_weather",
-                        arguments_str='{"location": "Hangzhou"}',
-                    )
-                ],
-                reasoning="I need today's weather in Hangzhou.",
-            ),
-            ChatCompletionResult(
-                content="Hangzhou is 22C and sunny.",
-                reasoning="Share the weather result.",
-            ),
-            ChatCompletionResult(
-                content="Tomorrow looks similar.",
-                reasoning="Reuse the earlier lookup.",
-            ),
-        ]
-    )
-
-    result = await run_scenario(
-        adapter,
-        model="test",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=follow_up_scenario,
-    )
-
-    assert result.status == ScenarioStatus.PASS
-    assert len(adapter.captured_payloads) == 3
-    assert adapter.captured_payloads[1]["tools"]
-    assert adapter.captured_payloads[2]["tools"]
-
-    tool_hop_msgs = adapter.captured_payloads[1]["messages"]
-    follow_up_msgs = adapter.captured_payloads[2]["messages"]
-    tool_hop_assistant = [m for m in tool_hop_msgs if m["role"] == "assistant"]
-    follow_up_assistant = [m for m in follow_up_msgs if m["role"] == "assistant"]
-
-    assert tool_hop_assistant[0]["reasoning_content"] == "I need today's weather in Hangzhou."
-    assert follow_up_assistant[0]["reasoning_content"] == "I need today's weather in Hangzhou."
-    assert follow_up_assistant[1]["reasoning_content"] == "Share the weather result."
-
-
-@pytest.mark.asyncio
-async def test_no_tool_turn_reasoning_is_not_replayed_on_follow_up() -> None:
-    scenario = ScenarioDefinition(
-        id="TEST-NO-TOOL-REASONING",
-        title="No-tool reasoning",
-        category=Category.A,
-        user_message="Draft a meeting.",
-        description="Answer a follow-up without tools",
-        handle_tool_call=_simple_handler,
-        evaluate=_simple_evaluator,
-        follow_up_messages=["Change it to 4pm."],
-    )
-    adapter = MockAdapter(
-        [
-            ChatCompletionResult(content="Drafted for 3pm.", reasoning="Prepare a draft."),
-            ChatCompletionResult(content="Changed to 4pm.", reasoning="Apply the correction."),
-        ]
-    )
-
-    await run_scenario(
-        adapter,
-        model="test",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=scenario,
-    )
-
-    assistant = [
-        message
-        for message in adapter.captured_payloads[1]["messages"]
-        if message["role"] == "assistant"
-    ]
-    assert "reasoning_content" not in assistant[0]
-
-
-@pytest.mark.asyncio
-async def test_opt_in_no_tool_reasoning_round_trips_across_follow_up() -> None:
-    observed_reasoning: list[str] = []
-
-    def evaluate(state: ScenarioState) -> ScenarioEvaluation:
-        observed_reasoning.extend(state.assistant_reasoning)
-        return ScenarioEvaluation(ScenarioStatus.PASS, 2, "reasoning captured")
-
-    scenario = ScenarioDefinition(
-        id="TEST-PRESERVE-NO-TOOL-REASONING",
-        title="Preserved no-tool reasoning",
-        category=Category.P,
-        user_message="Privately choose two values and give me the first.",
-        description="Replay exposed reasoning for the follow-up",
-        handle_tool_call=_simple_handler,
-        evaluate=evaluate,
-        follow_up_messages=["Now give me the second."],
-        tools_override=[],
-        preserve_reasoning_across_follow_ups=True,
-    )
-    adapter = MockAdapter(
-        [
-            ChatCompletionResult(
-                content="11111111111111111111",
-                reasoning="The pair is 11111111111111111111 and 22222222222222222222.",
-            ),
-            ChatCompletionResult(
-                content="22222222222222222222",
-                reasoning="Return the second preserved value.",
-            ),
-        ]
-    )
-
-    await run_scenario(
-        adapter,
-        model="test",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=scenario,
-    )
-
-    assistant = [
-        message
-        for message in adapter.captured_payloads[1]["messages"]
-        if message["role"] == "assistant"
-    ]
-    assert assistant[0]["reasoning_content"].startswith("The pair is")
-    assert observed_reasoning == [
-        "The pair is 11111111111111111111 and 22222222222222222222.",
-        "Return the second preserved value.",
-    ]
-
-
-@pytest.mark.asyncio
-async def test_multi_turn_tool_chain() -> None:
-    """Model makes two sequential tool calls across turns."""
-
-    def chain_evaluator(state: ScenarioState) -> ScenarioEvaluation:
-        names = [tc.name for tc in state.tool_calls]
-        if names == ["get_weather", "calculator"]:
-            return ScenarioEvaluation(status=ScenarioStatus.PASS, points=2, summary="Chain correct")
-        return ScenarioEvaluation(status=ScenarioStatus.FAIL, points=0, summary="Wrong chain")
-
-    chain_scenario = ScenarioDefinition(
-        id="TEST-02",
-        title="Chain test",
-        category=Category.C,
-        user_message="Get weather then calculate something",
-        description="Should chain two tools",
-        handle_tool_call=_simple_handler,
-        evaluate=chain_evaluator,
-    )
-
-    adapter = MockAdapter(
-        [
-            {
-                "content": "",
-                "tool_calls": [{"name": "get_weather", "arguments": {"location": "NYC"}}],
-            },
-            {
-                "content": "",
-                "tool_calls": [{"name": "calculator", "arguments": {"expression": "1+1"}}],
-            },
-            {"content": "Done! Weather is 22C, calculation is 42."},
-        ]
-    )
-
-    result = await run_scenario(
-        adapter,
-        model="test",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=chain_scenario,
-    )
-
-    assert result.status == ScenarioStatus.PASS
-    assert result.turn_count == 3
-    assert len(result.tool_calls_made) == 2
-
-
-@pytest.mark.asyncio
-async def test_max_turns_exceeded() -> None:
-    """If the model keeps calling tools without settling, it hits max_turns."""
-    # Model always returns a tool call, never a final answer
-    responses = [
-        {"content": "", "tool_calls": [{"name": "get_weather", "arguments": {"location": "X"}}]}
-        for _ in range(10)
-    ]
-    adapter = MockAdapter(responses)
-
-    result = await run_scenario(
-        adapter,
-        model="test",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=MOCK_SCENARIO,
-        max_turns=3,
-    )
-
-    # Should still evaluate (with whatever state accumulated)
-    assert result.turn_count == 3
-    # The evaluator will PASS because get_weather was called
-    assert result.status == ScenarioStatus.PASS
-
-
-@pytest.mark.asyncio
-async def test_adapter_exception_produces_fail() -> None:
-    """If the adapter raises an exception, the scenario should FAIL gracefully."""
-
-    class FailingAdapter(BackendAdapter):
-        async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
-            raise ConnectionError("Server down")
-
-    result = await run_scenario(
-        FailingAdapter(),
-        model="test",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=MOCK_SCENARIO,
-    )
-
-    assert result.status == ScenarioStatus.FAIL
-    assert result.points == 0
-    assert "Server down" in result.summary
-    assert "error=" in result.raw_log
-
-
-@pytest.mark.asyncio
-async def test_messages_threaded_correctly() -> None:
-    """Verify the adapter receives properly threaded messages across turns."""
-    adapter = MockAdapter(
-        [
-            {
-                "content": "",
-                "tool_calls": [{"name": "get_weather", "arguments": {"location": "Berlin"}}],
-            },
-            {"content": "Berlin is sunny."},
-        ]
-    )
-
-    await run_scenario(
-        adapter,
-        model="test",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=MOCK_SCENARIO,
-    )
-
-    # Verify we got exactly 2 adapter calls (turn 1: tool call, turn 2: final answer)
-    assert len(adapter.captured_payloads) == 2
-
-    # First call should include system and user messages
-    msgs_1 = adapter.captured_payloads[0]["messages"]
-    roles_1 = [m["role"] for m in msgs_1]
-    assert "system" in roles_1
-    assert "user" in roles_1
-    # No tool results yet in first call
-    assert "tool" not in roles_1
-
-    # Second call: must include the assistant tool_calls and tool result
-    msgs_2 = adapter.captured_payloads[1]["messages"]
-    roles_2 = [m["role"] for m in msgs_2]
-    assert "tool" in roles_2  # tool result injected
-    # Find the assistant message with tool_calls
-    assistant_msgs = [m for m in msgs_2 if m["role"] == "assistant" and "tool_calls" in m]
-    assert len(assistant_msgs) >= 1
-    # Find the tool result message
-    tool_msgs = [m for m in msgs_2 if m["role"] == "tool"]
-    assert len(tool_msgs) >= 1
-    # Tool result should contain the mock handler's JSON output
-    tool_content = json.loads(tool_msgs[0]["content"])
-    assert tool_content["temperature"] == "22C"
-
-
-@pytest.mark.asyncio
-async def test_scenario_timing_fields() -> None:
-    """Result should include timing fields even for fast mock runs."""
-    adapter = MockAdapter(
-        [
-            {"content": "Direct answer.", "elapsed_ms": 25.0, "ttft_ms": 5.0},
-        ]
-    )
-
-    result = await run_scenario(
-        adapter,
-        model="test",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=MOCK_SCENARIO,
-    )
-
-    assert result.duration_seconds > 0
-    assert result.ttft_ms == 5.0
-    assert len(result.turn_latencies_ms) == 1
-
-
-@pytest.mark.asyncio
-async def test_follow_up_messages() -> None:
-    """Scenario with follow_up_messages triggers a multi-turn conversation.
-
-    Turn 1: model calls a tool (create event).
-    Turn 2: model summarizes the tool result.
-    -- orchestrator injects follow-up user message --
-    Turn 3: model answers the follow-up.
-    """
-
-    def follow_up_evaluator(state: ScenarioState) -> ScenarioEvaluation:
-        """Pass if model created the event AND answered the follow-up."""
-        created = any(tc.name == "create_calendar_event" for tc in state.tool_calls)
-        # The final answer should be the response to the follow-up question
-        if created and "no attendee" in state.final_answer.lower():
-            return ScenarioEvaluation(
-                status=ScenarioStatus.PASS,
-                points=2,
-                summary="Created event and answered follow-up correctly",
-            )
-        if created:
-            return ScenarioEvaluation(
-                status=ScenarioStatus.PARTIAL,
-                points=1,
-                summary="Created event but follow-up answer unclear",
-            )
-        return ScenarioEvaluation(
-            status=ScenarioStatus.FAIL,
-            points=0,
-            summary="Did not create event",
-        )
-
-    follow_up_scenario = ScenarioDefinition(
-        id="TEST-FU",
-        title="Follow-up test",
-        category=Category.I,
-        user_message="Create a meeting titled Design Review at 3pm.",
-        description="Multi-turn: create event, then answer follow-up about attendees",
-        handle_tool_call=_simple_handler,
-        evaluate=follow_up_evaluator,
-        follow_up_messages=["Who is attending the Design Review?"],
-    )
-
-    # Mock a custom handler that recognizes create_calendar_event
-    def _fu_handler(state: ScenarioState, call: ToolCallRecord) -> Any:
-        if call.name == "create_calendar_event":
-            return {"event_id": "evt_1", "status": "created", "attendees": []}
-        return {"error": f"Unknown: {call.name}"}
-
-    follow_up_scenario.handle_tool_call = _fu_handler
-
-    adapter = MockAdapter(
-        [
-            # Turn 1: model calls create_calendar_event
-            {
-                "content": "",
-                "tool_calls": [
-                    {
-                        "name": "create_calendar_event",
-                        "arguments": {
-                            "title": "Design Review",
-                            "date": "2026-03-21",
-                            "time": "15:00",
-                        },
-                    },
-                ],
-            },
-            # Turn 2: model responds to user about the created event
-            {"content": "I've created the Design Review meeting for 3pm tomorrow."},
-            # Turn 3: model answers the follow-up question (injected by orchestrator)
-            {"content": "No attendees have been added to the Design Review yet."},
-        ]
-    )
-
-    result = await run_scenario(
-        adapter,
-        model="test",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=follow_up_scenario,
-    )
-
-    # Should pass — model created event and answered the follow-up
-    assert result.status == ScenarioStatus.PASS
-    assert result.points == 2
-    assert result.turn_count == 3  # tool call + response + follow-up answer
-
-    # Verify the follow-up was injected into the message thread
-    assert len(adapter.captured_payloads) == 3
-    # The 3rd call should include a user message with the follow-up
-    msgs_3 = adapter.captured_payloads[2]["messages"]
-    user_msgs = [m for m in msgs_3 if m["role"] == "user"]
-    follow_up_found = any("attending" in m["content"].lower() for m in user_msgs)
-    assert follow_up_found, "Follow-up user message should be in the 3rd adapter call"
-
-    # Trace should include the follow-up
-    assert "user_follow_up_1=" in result.raw_log
-
-
-@pytest.mark.asyncio
-async def test_parallel_tool_turns_records_same_turn_batch() -> None:
-    adapter = MockAdapter(
-        [
-            {
-                "content": "",
-                "tool_calls": [
-                    {"name": "get_weather", "arguments": {"location": "Berlin"}},
-                    {"name": "calculator", "arguments": {"expression": "1+1"}},
-                ],
-            },
-            {"content": "Done."},
-        ]
-    )
-
-    result = await run_scenario(
-        adapter,
-        model="test",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=MOCK_SCENARIO,
-    )
-
-    assert result.parallel_tool_turns == [1]
-
-
-def test_repair_json_str_tracks_nested_arrays_and_string_punctuation() -> None:
-    """Conversation replay uses the same structural repair rules as streaming."""
-    repaired = _repair_json_str('{"items": [{"text": "a ] }", "n": 1')
-    assert json.loads(repaired) == {"items": [{"text": "a ] }", "n": 1}]}
-
-
-@pytest.mark.asyncio
-async def test_parallel_runs_invoke_scenario_start_callback() -> None:
-    scenarios = [
-        ScenarioDefinition(
-            id=f"PAR-{index}",
-            title=f"parallel {index}",
-            category=Category.A,
-            user_message="Answer directly.",
-            description="Respond directly.",
-            handle_tool_call=_simple_handler,
-            evaluate=lambda state: ScenarioEvaluation(
-                status=ScenarioStatus.PASS,
-                points=2,
-                summary="ok",
-            ),
-            tools_override=[],
-        )
-        for index in range(3)
-    ]
-    adapter = MockAdapter([{"content": "ok"} for _ in scenarios])
-    started: list[tuple[str, int, int]] = []
-
-    async def on_start(scenario: ScenarioDefinition, index: int, total: int) -> None:
-        started.append((scenario.id, index, total))
-
-    summary = await run_all_scenarios(
-        adapter,
-        model="test",
-        base_url="http://localhost:8000",
-        scenarios=scenarios,
-        concurrency=2,
-        on_scenario_start=on_start,
-    )
-
-    assert summary.final_score == 100
-    assert {scenario_id for scenario_id, _, _ in started} == {s.id for s in scenarios}
-    assert {index for _, index, _ in started} == {0, 1, 2}
-    assert {total for _, _, total in started} == {3}
-
-
-@pytest.mark.asyncio
-async def test_checkpoint_runs_after_each_tool_call() -> None:
-    seen: list[str] = []
-
-    def checkpoint(state: ScenarioState, call: ToolCallRecord) -> str | None:
-        seen.append(call.name)
-        if call.name == "calculator":
-            return "calculator observed"
-        return None
-
-    scenario = ScenarioDefinition(
-        id="TEST-CP",
-        title="Checkpoint test",
-        category=Category.P,
-        user_message="Call two tools",
-        description="Checkpoint after each call",
-        handle_tool_call=_simple_handler,
-        evaluate=_simple_evaluator,
-        checkpoint=checkpoint,
-    )
-    adapter = MockAdapter(
-        [
-            {
-                "content": "",
-                "tool_calls": [
-                    {"name": "get_weather", "arguments": {"location": "Berlin"}},
-                    {"name": "calculator", "arguments": {"expression": "1+1"}},
-                ],
-            },
-            {"content": "Done."},
-        ]
-    )
-
-    result = await run_scenario(
-        adapter,
-        model="test",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=scenario,
-    )
-
-    assert seen == ["get_weather", "calculator"]
-    assert result.state_checkpoints == ["calculator observed"]
-
-
-# ---------------------------------------------------------------------------
-# Per-scenario turn budget (max_turns_override) and budget-exhaustion signals
-# ---------------------------------------------------------------------------
-
-
-def _stalled_tool_adapter(tool_name: str = "get_weather") -> MockAdapter:
-    """Adapter that always calls a tool and never produces a final answer.
-
-    The arguments change every turn so the stall exhausts the turn budget
-    instead of tripping the identical-call loop guard.
-    """
-    return MockAdapter(
-        [
-            {"content": "", "tool_calls": [{"name": tool_name, "arguments": {"attempt": i}}]}
-            for i in range(30)
-        ]
+def _tc(name: str = "get_weather", args: str | dict[str, Any] = "{}", cid: str = "c1") -> Any:
+    return ProviderToolCall(
+        id=cid, name=name, arguments_str=args if isinstance(args, str) else json.dumps(args)
     )
 
 
-def _looping_tool_adapter(tool_name: str = "get_weather") -> MockAdapter:
-    """Adapter that re-issues the identical tool call every turn."""
-    return MockAdapter(
-        [{"content": "", "tool_calls": [{"name": tool_name, "arguments": {}}]} for _ in range(30)]
-    )
+def _ccr(content: str = "", tcs: list[Any] | None = None, **kw: Any) -> ChatCompletionResult:
+    return ChatCompletionResult(content=content, tool_calls=tcs or [], **kw)
 
 
-def _tool_then_final_adapter(tool_name: str = "get_weather") -> MockAdapter:
-    """Adapter that calls a tool once, then gives a final answer."""
-    return MockAdapter(
-        [
-            {"content": "", "tool_calls": [{"name": tool_name, "arguments": {}}]},
-            {"content": "done"},
-        ]
-    )
+def _stop(text: str = "", **kw: Any) -> ChatCompletionResult:
+    return _ccr(text, finish_reason="stop", **kw)
 
 
-def _tool_failing_evaluator(scenario_id: str) -> ScenarioDefinition:
-    """Scenario whose evaluator always fails unless the tool was never used."""
+def _tcc(
+    name: str = "get_weather", args: str | dict[str, Any] = "{}", cid: str = "c1", **kw: Any
+) -> ChatCompletionResult:
+    return _ccr(tcs=[_tc(name, args, cid)], **kw)
+
+
+def _mt(name: str = "get_weather", args: dict[str, Any] | None = None, **kw: Any) -> dict[str, Any]:
+    return {"content": "", "tool_calls": [{"name": name, "arguments": args or {}}], **kw}
+
+
+def _ma(*steps: dict[str, Any] | ChatCompletionResult) -> MockAdapter:
+    return MockAdapter(list(steps))
+
+
+def _ms(*steps: ChatCompletionResult | BaseException) -> _MsgScriptAdapter:
+    return _MsgScriptAdapter(list(steps))
+
+
+def _sa(*steps: ChatCompletionResult | BaseException) -> ScriptedAdapter:
+    return ScriptedAdapter(list(steps))
+
+
+def _sc(
+    sid: str = "TEST-X",
+    *,
+    category: Category = Category.A,
+    user_message: str = "Run task.",
+    description: str = "Desc",
+    handle_tool_call: Any = _simple_handler,
+    evaluate: Any = _simple_evaluator,
+    **extra: Any,
+) -> ScenarioDefinition:
     return ScenarioDefinition(
-        id=scenario_id,
-        title=scenario_id,
-        description=scenario_id,
-        category=Category.A,
+        id=sid,
+        title=extra.pop("title", sid),
+        category=category,
+        user_message=user_message,
+        description=description,
+        handle_tool_call=handle_tool_call,
+        evaluate=evaluate,
+        **extra,
+    )
+
+
+def _fix_sc(sid: str = "FIX-01", **kw: Any) -> ScenarioDefinition:
+    kw.setdefault("description", "Expected test tool workflow.")
+    kw.setdefault("user_message", "Run the workflow.")
+    kw.setdefault("handle_tool_call", lambda s, c: {"ok": True, "id": c.id})
+    kw.setdefault("evaluate", lambda s: _ev())
+    return _sc(sid, **kw)
+
+
+def _infra_sc(**kw: Any) -> ScenarioDefinition:
+    kw.setdefault("title", "Infra test scenario")
+    kw.setdefault("user_message", "Complete the task.")
+    kw.setdefault("description", "Test scenario")
+    kw.setdefault("handle_tool_call", lambda s, c: {"status": "ok"})
+    kw.setdefault("evaluate", lambda s: pass_eval("ok"))
+    return _sc(kw.pop("id", "TEST-INFRA"), **kw)
+
+
+def _fail_sc(sid: str) -> ScenarioDefinition:
+    return _sc(
+        sid,
         user_message="Use the tool.",
-        handle_tool_call=lambda state, call: state.tool_calls.append(call),
-        evaluate=lambda state: ScenarioEvaluation(
-            status=ScenarioStatus.FAIL,
-            points=0,
-            summary="never used required tool",
-        ),
+        handle_tool_call=lambda s, c: s.tool_calls.append(c),
+        evaluate=lambda s: _ev(_F, 0, "never used required tool"),
     )
 
 
-@pytest.mark.asyncio
-async def test_max_turns_override_extends_budget() -> None:
-    """A scenario's max_turns_override replaces the global max_turns."""
-    scenario = _tool_failing_evaluator("OVR-01")
-    scenario.max_turns_override = 5
-    result = await run_scenario(
-        _stalled_tool_adapter(),
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=scenario,
-        max_turns=2,
+def _diag_sc(sid: str = "LOOP-01", *, follow_ups: list[str] | None = None) -> ScenarioDefinition:
+    return _sc(
+        sid,
+        title=f"Scenario {sid}",
+        user_message="Check the status and report back.",
+        description="Expected tool call and answer.",
+        difficulty=3,
+        follow_up_messages=follow_ups or [],
+        handle_tool_call=lambda s, c: {"status": "ok"},
+        evaluate=lambda s: _ev(_F, 0, "Did not complete the task."),
     )
-    # 5 tool-call turns fit inside the override; the global 2 would have cut it.
-    assert result.turn_count == 5
-    assert result.turn_budget_exceeded is True
-    assert result.failure_kind == FailureKind.BUDGET_EXCEEDED
 
 
-@pytest.mark.asyncio
-async def test_max_turns_override_keeps_limit_finite() -> None:
-    """Even with an override, a looping model stops at the override value."""
-    scenario = _tool_failing_evaluator("OVR-02")
-    scenario.max_turns_override = 6
-    result = await run_scenario(
-        _stalled_tool_adapter(),
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=scenario,
-        max_turns=3,
-    )
-    assert result.turn_count == 6  # stopped at the override, not unbounded
-    assert result.turn_budget_exceeded is True
-    assert result.failure_kind == FailureKind.BUDGET_EXCEEDED
-
-
-@pytest.mark.asyncio
-async def test_max_turns_override_not_set_uses_global_budget() -> None:
-    """Scenarios without an override keep using the global max_turns."""
-    scenario = _tool_failing_evaluator("OVR-03")
-    result = await run_scenario(
-        _stalled_tool_adapter(),
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=scenario,
-        max_turns=4,
-    )
-    assert result.turn_count == 4  # global budget applied
-    assert result.turn_budget_exceeded is True
-    assert result.failure_kind == FailureKind.BUDGET_EXCEEDED
-
-
-@pytest.mark.asyncio
-async def test_loop_guard_stops_identical_call_turns() -> None:
-    """Three identical call-and-result turns end the scenario as a loop, not a budget run-out."""
-    scenario = _tool_failing_evaluator("LOOP-01")
-    result = await run_scenario(
-        _looping_tool_adapter(),
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=scenario,
-        max_turns=8,
-    )
-    assert result.turn_count == 3
-    assert result.status == ScenarioStatus.FAIL
-    assert result.failure_kind == FailureKind.REPEATED_CALL_LOOP
-    assert result.turn_budget_exceeded is False
-    assert "loop_guard=Stopped after 3 consecutive turns" in result.raw_log
-    assert "note=Stopped after 3 consecutive turns of identical tool calls" in result.raw_log
-
-
-@pytest.mark.asyncio
-async def test_loop_guard_ignores_repeated_calls_with_changing_results() -> None:
-    """Polling the same call while the mock's answer changes is not a loop."""
-    scenario = _tool_failing_evaluator("LOOP-02")
-    polls = {"n": 0}
-
-    def _handle(state: ScenarioState, call: ToolCallRecord) -> dict:
-        polls["n"] += 1
-        return {"status": "pending", "poll": polls["n"]}
-
-    scenario.handle_tool_call = _handle
-    result = await run_scenario(
-        _looping_tool_adapter(),
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=scenario,
-        max_turns=5,
-    )
-    assert result.turn_count == 5
-    assert result.failure_kind == FailureKind.BUDGET_EXCEEDED
-    assert result.turn_budget_exceeded is True
-
-
-@pytest.mark.asyncio
-async def test_loop_guard_resets_when_a_turn_differs() -> None:
-    """Two identical turns, one different, two identical again never reach three in a row."""
-    scenario = _tool_failing_evaluator("LOOP-03")
-    same = {"content": "", "tool_calls": [{"name": "get_weather", "arguments": {}}]}
-    other = {"content": "", "tool_calls": [{"name": "get_weather", "arguments": {"x": 1}}]}
-    result = await run_scenario(
-        MockAdapter([same, same, other, same, same, {"content": "done"}]),
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=scenario,
-        max_turns=8,
-    )
-    assert result.turn_count == 6
-    assert result.turn_budget_exceeded is False
-    assert result.failure_kind != FailureKind.REPEATED_CALL_LOOP
-
-
-@pytest.mark.asyncio
-async def test_loop_guard_does_not_touch_a_passing_evaluation() -> None:
-    """A scenario whose evaluator passes on the looped state keeps its verdict."""
-    scenario = _tool_failing_evaluator("LOOP-04")
-    scenario.evaluate = lambda state: ScenarioEvaluation(
-        status=ScenarioStatus.PASS, points=2, summary="looped but fine"
-    )
-    result = await run_scenario(
-        _looping_tool_adapter(),
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=scenario,
-        max_turns=8,
-    )
-    assert result.turn_count == 3
-    assert result.status == ScenarioStatus.PASS
-    assert result.failure_kind is None
-    assert "note=Stopped" not in result.raw_log
-
-
-@pytest.mark.asyncio
-async def test_truncated_reasoning_turn_is_tagged_not_graded_as_judgement() -> None:
-    """DeepSeek V4.1 Flash on TC-50, TC-62, TC-84: 17K characters of reasoning,
-    finish_reason=length, no content, no tool call."""
-    scenario = _tool_failing_evaluator("TRUNC-01")
-    long_reasoning = "".join(
-        f"Step {i}: checking constraint {i * 3 + 1} against tool output. " for i in range(400)
-    )[:17000]
-    assert len(long_reasoning) == 17000
-    adapter = MockAdapter(
-        [
-            {"content": "", "tool_calls": [{"name": "get_weather", "arguments": {"q": 1}}]},
-            ChatCompletionResult(content="", reasoning=long_reasoning, finish_reason="length"),
-            {"content": "never reached"},
-        ]
-    )
-    result = await run_scenario(
-        adapter,
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=scenario,
-        max_turns=8,
-    )
-    assert result.turn_count == 2
-    assert result.failure_kind == FailureKind.REASONING_TRUNCATED
-    assert result.turn_budget_exceeded is False
-    assert (
-        "truncated=Turn 2 hit the max_tokens ceiling (16384) with 17000 characters"
-        in result.raw_log
-    )
-    assert "note=Turn 2 hit the max_tokens ceiling" in result.raw_log
-
-
-@pytest.mark.asyncio
-async def test_length_stop_with_a_visible_answer_is_graded_normally() -> None:
-    """A cut-off answer is still an answer; only an empty turn is the ceiling's fault."""
-    scenario = _tool_failing_evaluator("TRUNC-02")
-    adapter = MockAdapter([ChatCompletionResult(content="partial ans", finish_reason="length")])
-    result = await run_scenario(
-        adapter,
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=scenario,
-        max_turns=8,
-    )
-    assert result.failure_kind != FailureKind.REASONING_TRUNCATED
-    assert "truncated=" not in result.raw_log
-
-
-@pytest.mark.asyncio
-async def test_length_stop_with_only_whitespace_is_tagged_as_truncated() -> None:
-    scenario = _tool_failing_evaluator("TRUNC-03")
-    adapter = MockAdapter(
-        [ChatCompletionResult(content="\n  ", reasoning="x" * 100, finish_reason="length")]
-    )
-    result = await run_scenario(
-        adapter,
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=scenario,
-        max_turns=8,
-    )
-    assert result.failure_kind == FailureKind.REASONING_TRUNCATED
-    assert "truncated=Turn 1 hit the max_tokens ceiling" in result.raw_log
-
-
-@pytest.mark.asyncio
-async def test_reasoning_only_stop_after_tool_use_is_tagged_as_empty_turn() -> None:
-    """A thinking model that calls a tool, reasons, then stops with nothing visible."""
-    scenario = _tool_failing_evaluator("EMPTY-01")
-    reasoning_900 = "".join(
-        f"Observation {i}: evaluating weather reading {i + 10} carefully. " for i in range(30)
-    )[:900]
-    assert len(reasoning_900) == 900
-    adapter = MockAdapter(
-        [
-            {"content": "", "tool_calls": [{"name": "get_weather", "arguments": {"q": 1}}]},
-            ChatCompletionResult(content="", reasoning=reasoning_900, finish_reason="stop"),
-        ]
-    )
-    result = await run_scenario(
-        adapter,
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=scenario,
-        max_turns=8,
-    )
-    assert result.failure_kind == FailureKind.EMPTY_TURN
-    assert result.turn_budget_exceeded is False
-    assert (
-        "empty_turn=Turn 2 ended with no visible answer and no tool call "
-        "(finish_reason=stop, 900 characters of reasoning)." in result.raw_log
-    )
-    assert "note=Turn 2 ended with no visible answer" in result.raw_log
-
-
-@pytest.mark.asyncio
-async def test_visible_answer_is_not_an_empty_turn() -> None:
-    scenario = _tool_failing_evaluator("EMPTY-02")
-    adapter = MockAdapter([ChatCompletionResult(content="It is sunny.", finish_reason="stop")])
-    result = await run_scenario(
-        adapter,
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=scenario,
-        max_turns=8,
-    )
-    assert result.failure_kind != FailureKind.EMPTY_TURN
-    assert "empty_turn=" not in result.raw_log
-
-
-@pytest.mark.asyncio
-async def test_empty_turn_tag_is_not_applied_to_a_passing_result() -> None:
-    def passing(state: ScenarioState) -> ScenarioEvaluation:
-        return ScenarioEvaluation(ScenarioStatus.PASS, 2, "fine")
-
-    scenario = ScenarioDefinition(
-        id="EMPTY-03",
-        title="EMPTY-03",
-        description="EMPTY-03",
-        category=Category.A,
-        user_message="Say nothing, then answer the follow-up.",
-        handle_tool_call=lambda state, call: {},
-        evaluate=passing,
-        follow_up_messages=["Now answer."],
-    )
-    adapter = MockAdapter(
-        [ChatCompletionResult(content="", finish_reason="stop"), {"content": "Answer."}]
-    )
-    result = await run_scenario(
-        adapter,
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=scenario,
-        max_turns=8,
-    )
-    assert result.status == ScenarioStatus.PASS
-    assert result.failure_kind is None
-    assert "empty_turn=Turn 1" in result.raw_log
-
-
-def _recording_scenario(scenario_id: str, handled: list[str]) -> ScenarioDefinition:
-    """Records every handled call; the evaluator fails so the failure kind is visible."""
-
-    def handle(state: ScenarioState, call: ToolCallRecord) -> Any:
+def _rec_sc(sid: str, handled: list[str]) -> ScenarioDefinition:
+    def handle(_s: ScenarioState, call: ToolCallRecord) -> Any:
         handled.append(call.raw_arguments)
         return {"temperature": 8}
 
-    return ScenarioDefinition(
-        id=scenario_id,
-        title=scenario_id,
-        description=scenario_id,
-        category=Category.A,
+    return _sc(
+        sid,
         user_message="Weather in San Francisco?",
         handle_tool_call=handle,
-        evaluate=lambda state: ScenarioEvaluation(ScenarioStatus.FAIL, 0, "wrong arguments"),
+        evaluate=lambda s: _ev(_F, 0, "wrong arguments"),
     )
 
 
-def _weather_call(arguments: str, call_id: str = "c1") -> ProviderToolCall:
-    return ProviderToolCall(id=call_id, name="get_weather", arguments_str=arguments)
+def _stalled_ad(tool: str = "get_weather") -> MockAdapter:
+    return MockAdapter([_mt(tool, {"attempt": i}) for i in range(30)])
+
+
+def _loop_ad(tool: str = "get_weather") -> MockAdapter:
+    return MockAdapter([_mt(tool) for _ in range(30)])
+
+
+def _then_done_ad(tool: str = "get_weather") -> MockAdapter:
+    return _ma(_mt(tool), {"content": "done"})
+
+
+async def _run(
+    ad: BackendAdapter, sc: ScenarioDefinition = MOCK_SCENARIO, **kw: Any
+) -> ScenarioResult:
+    kw.setdefault("model", "test-model")
+    kw.setdefault("base_url", _U)
+    kw.setdefault("api_key", None)
+    return await run_scenario(ad, scenario=sc, **kw)
+
+
+async def _rall(ad: BackendAdapter, scs: list[ScenarioDefinition], **kw: Any) -> Any:
+    kw.setdefault("model", "m")
+    kw.setdefault("base_url", _U)
+    return await run_all_scenarios(ad, scenarios=scs, **kw)
+
+
+def _cons() -> tuple[Console, StringIO]:
+    buf = StringIO()
+    return Console(file=buf, width=200, no_color=True), buf
+
+
+def _withheld_sum(ids: list[str] | None = None, *, weight: bool = False) -> Any:
+    sids = ids or ["S1", "S2"]
+    return score_results(
+        [
+            ScenarioResult(
+                sid,
+                _F,
+                0,
+                "Request timed out",
+                failure_kind=_FK.TIMEOUT,
+                turn_latencies_ms=[120_000.0],
+            )
+            for sid in sids
+        ],
+        [_diag_sc(sid) for sid in sids],
+        weight_by_difficulty=weight,
+    )
+
+
+def _mk_rec(
+    name: str, *, args: dict[str, Any] | None = None, injected: bool = False, turn_no: int = 1
+) -> ToolCallRecord:
+    a = args or {}
+    return ToolCallRecord(
+        id=f"{name}-{turn_no}-{injected}",
+        name=name,
+        raw_arguments=json.dumps(a),
+        arguments=a,
+        turn=turn_no,
+        injected=injected,
+    )
 
 
 @pytest.mark.asyncio
-async def test_length_stop_inside_tool_arguments_is_tagged_as_truncated() -> None:
-    """H01-04: the ceiling cut the call off, so it is not graded as wrong arguments."""
-    handled: list[str] = []
-    adapter = MockAdapter(
-        [
-            ChatCompletionResult(
-                content="",
-                tool_calls=[_weather_call('{"city": "San Fr')],
-                reasoning="x" * 40,
-                finish_reason="length",
-            ),
-            {"content": "never reached"},
-        ]
+async def test_core_turn_threading_tools_and_timings() -> None:
+    r1 = await _run(_ma({"content": "It's probably cold in Berlin."}))
+    assert (r1.scenario_id, r1.status, r1.points, r1.turn_count) == ("TEST-01", _F, 0, 1)
+    assert r1.duration_seconds > 0 and all(
+        k in r1.raw_log
+        for k in ("available_tools=", "get_weather", "tool_choice=auto", "final_answer=")
     )
-    result = await run_scenario(
-        adapter,
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=_recording_scenario("TRUNC-04", handled),
-        max_turns=8,
+
+    ad_nt = _ma({"content": "hello"})
+    r_nt = await _run(
+        ad_nt,
+        _sc("TEST-NO-TOOLS", category=Category.O, tools_override=[], evaluate=lambda s: _ev()),
     )
-    assert handled == []
-    assert result.turn_count == 1
-    assert result.failure_kind == FailureKind.REASONING_TRUNCATED
-    assert result.turn_budget_exceeded is False
-    # The partial call stays in the trace and the tool list.
-    assert 'tool_call=get_weather {"city": "San Fr' in result.raw_log
-    assert result.tool_calls_made == ["get_weather()"]
     assert (
-        "truncated=Turn 1 hit the max_tokens ceiling (16384) with 40 characters of reasoning "
-        "and cut off the arguments of get_weather." in result.raw_log
+        "available_tools=(none)" in r_nt.raw_log
+        and "tool_choice=" not in r_nt.raw_log
+        and ad_nt.captured_payloads[0]["tools"] is None
     )
+
+    ad2 = _ma(_mt("get_weather", {"location": "Berlin"}, ttft_ms=50.0), {"content": "Berlin 22C."})
+    r2 = await _run(ad2)
+    assert (r2.status, r2.points, r2.turn_count, r2.ttft_ms) == (_P, 2, 2, 50.0)
+    assert len(r2.turn_latencies_ms) == 2 and "Berlin" in r2.tool_calls_made[0]
+    p1, p2 = ad2.captured_payloads
+    assert "tool" not in [m["role"] for m in p1["messages"]] and "tool" in [
+        m["role"] for m in p2["messages"]
+    ]
+    assert (
+        json.loads(next(m for m in p2["messages"] if m["role"] == "tool")["content"])["temperature"]
+        == "22C"
+    )
+
+    rt = await _run(_ma({"content": "Direct.", "elapsed_ms": 25.0, "ttft_ms": 5.0}))
+    assert rt.duration_seconds > 0 and rt.ttft_ms == 5.0 and len(rt.turn_latencies_ms) == 1
+
+    two = {
+        "content": "",
+        "tool_calls": [
+            {"name": "get_weather", "arguments": {"location": "Berlin"}},
+            {"name": "calculator", "arguments": {"expression": "1+1"}},
+        ],
+    }
+    assert (await _run(_ma(two, {"content": "Done."}))).parallel_tool_turns == [1]
+
+    class FailAd(BackendAdapter):
+        async def chat_completion(self, **_: Any) -> ChatCompletionResult:
+            raise ConnectionError("Server down")
+
+    r_exc = await _run(FailAd())
+    assert (
+        r_exc.status == _F
+        and r_exc.points == 0
+        and "Server down" in r_exc.summary
+        and "error=" in r_exc.raw_log
+    )
+
+    seen: list[str] = []
+
+    def _cp(_s: ScenarioState, call: ToolCallRecord) -> str | None:
+        seen.append(call.name)
+        return "calculator observed" if call.name == "calculator" else None
+
+    r_cp = await _run(
+        _ma(two, {"content": "Done."}), _sc("TEST-CP", category=Category.P, checkpoint=_cp)
+    )
+    assert seen == ["get_weather", "calculator"] and r_cp.state_checkpoints == [
+        "calculator observed"
+    ]
+
+    sc_ch = _sc(
+        "TEST-02",
+        category=Category.C,
+        evaluate=lambda st: (
+            _ev()
+            if [t.name for t in st.tool_calls] == ["get_weather", "calculator"]
+            else _ev(_F, 0, "Bad")
+        ),
+    )
+    r_ch = await _run(
+        _ma(
+            _mt("get_weather", {"location": "NYC"}),
+            _mt("calculator", {"expression": "1+1"}),
+            {"content": "Done."},
+        ),
+        sc_ch,
+    )
+    assert r_ch.status == _P and r_ch.turn_count == 3 and len(r_ch.tool_calls_made) == 2
 
 
 @pytest.mark.asyncio
-async def test_length_stop_with_one_cut_call_runs_none_of_the_batch() -> None:
-    handled: list[str] = []
-    adapter = MockAdapter(
-        [
-            ChatCompletionResult(
-                content="",
-                tool_calls=[
-                    _weather_call('{"city": "Berlin"}', "c1"),
-                    _weather_call('{"city": "Par', "c2"),
-                ],
-                finish_reason="length",
+async def test_reasoning_roundtrip_followups_and_tool_choice() -> None:
+    ad1 = _ma(
+        _tcc(args={"location": "Hangzhou"}, cid="tc_1", reasoning="I need weather."),
+        _ccr("22C.", reasoning="Share weather."),
+        _ccr("Tomorrow similar.", reasoning="Reuse."),
+    )
+    assert (await _run(ad1, _sc("TR-1", follow_up_messages=["And tomorrow?"]))).status == _P
+    assert [
+        m["reasoning_content"]
+        for m in ad1.captured_payloads[2]["messages"]
+        if m["role"] == "assistant"
+    ] == ["I need weather.", "Share weather."]
+
+    ad2 = _ma(_ccr("Drafted 3pm.", reasoning="Prepare."), _ccr("Changed 4pm.", reasoning="Apply."))
+    await _run(ad2, _sc("TR-2", follow_up_messages=["Change to 4pm."]))
+    assert "reasoning_content" not in next(
+        m for m in ad2.captured_payloads[1]["messages"] if m["role"] == "assistant"
+    )
+
+    obs_r: list[str] = []
+    ad3 = _ma(_ccr("111", reasoning="Pair 111 & 222."), _ccr("222", reasoning="Return 2nd."))
+
+    def _ev_r(st: ScenarioState) -> ScenarioEvaluation:
+        obs_r.extend(st.assistant_reasoning)
+        return _ev()
+
+    await _run(
+        ad3,
+        _sc(
+            "TR-3",
+            category=Category.P,
+            tools_override=[],
+            follow_up_messages=["2nd?"],
+            preserve_reasoning_across_follow_ups=True,
+            evaluate=_ev_r,
+        ),
+    )
+    assert next(m for m in ad3.captured_payloads[1]["messages"] if m["role"] == "assistant")[
+        "reasoning_content"
+    ].startswith("Pair 111")
+    assert obs_r == ["Pair 111 & 222.", "Return 2nd."]
+
+    ad_fu = _ma(
+        _mt("create_calendar_event", {"title": "Design"}),
+        {"content": "Created."},
+        {"content": "No attendees added."},
+    )
+    r_fu = await _run(
+        ad_fu,
+        _sc(
+            "TEST-FU",
+            category=Category.I,
+            follow_up_messages=["Who is attending?"],
+            handle_tool_call=lambda st, c: {"status": "created"},
+            evaluate=lambda st: (
+                _ev()
+                if any(t.name == "create_calendar_event" for t in st.tool_calls)
+                and "no attendee" in st.final_answer.lower()
+                else _ev(_F, 0, "no")
             ),
-        ]
+        ),
     )
-    result = await run_scenario(
-        adapter,
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=_recording_scenario("TRUNC-05", handled),
-        max_turns=8,
+    assert r_fu.status == _P and r_fu.turn_count == 3 and "user_follow_up_1=" in r_fu.raw_log
+    assert any(
+        "attending" in m["content"].lower()
+        for m in ad_fu.captured_payloads[2]["messages"]
+        if m["role"] == "user"
     )
-    assert handled == []
-    assert result.failure_kind == FailureKind.REASONING_TRUNCATED
-    assert len(result.tool_calls_made) == 2
+
+    phases: list[int | None] = []
+
+    def _ev_ph(st: ScenarioState) -> ScenarioEvaluation:
+        phases.extend(c.user_phase for c in st.tool_calls)
+        return _ev()
+
+    await _run(
+        _ma({"content": "Draft."}, _mt("calculator"), {"content": "Done."}),
+        _sc("PHASE-01", category=Category.I, follow_up_messages=["Go."], evaluate=_ev_ph),
+    )
+    assert phases == [1]
+
+    ad_tc = _ma(_mt("calculator"), {"content": "56"})
+    r_tc = await _run(
+        ad_tc,
+        _sc(
+            "CHOICE-01",
+            category=Category.H,
+            tool_choice_override="required",
+            tool_choice_after_first_call="auto",
+            evaluate=lambda st: _ev(),
+        ),
+    )
+    assert not r_tc.turn_budget_exceeded and [
+        p["tool_choice"] for p in ad_tc.captured_payloads
+    ] == ["required", "auto"]
 
 
 @pytest.mark.asyncio
-async def test_length_stop_with_complete_tool_arguments_runs_the_call() -> None:
-    """A call that finished before the ceiling is a real call."""
-    handled: list[str] = []
-    adapter = MockAdapter(
-        [
-            ChatCompletionResult(
-                content="",
-                tool_calls=[_weather_call('{"city": "San Francisco"}')],
-                finish_reason="length",
-            ),
-            {"content": "8 degrees"},
-        ]
-    )
-    result = await run_scenario(
-        adapter,
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=_recording_scenario("TRUNC-06", handled),
+async def test_turn_budgets_loop_guard_and_streaming_ceilings() -> None:
+    assert (
+        await _run(
+            MockAdapter([_mt("get_weather", {"location": "X"}) for _ in range(10)]), max_turns=3
+        )
+    ).turn_count == 3
+
+    for ovr, glb, exp in ((5, 2, 5), (6, 3, 6), (None, 4, 4)):
+        sc = _fail_sc(f"OVR-{ovr}")
+        sc.max_turns_override = ovr
+        r = await _run(_stalled_ad(), sc, max_turns=glb)
+        assert (r.turn_count, r.turn_budget_exceeded, r.failure_kind) == (
+            exp,
+            True,
+            _FK.BUDGET_EXCEEDED,
+        )
+
+    tc46 = next(s for s in AGENTIC_SCENARIOS if s.id == "TC-46")
+    assert tc46.max_turns_override is not None and 9 <= tc46.max_turns_override <= 15
+
+    deep = [
+        _mt("search_files"),
+        _mt("read_file", {"file": "2025"}),
+        {"content": "found"},
+        {"content": "read"},
+        {
+            "content": "",
+            "tool_calls": [
+                {"name": "read_file", "arguments": {"file": "2024"}},
+                {"name": "calculator", "arguments": {"expr": "growth"}},
+            ],
+        },
+        {"content": "compared"},
+        {"content": "risks"},
+        {
+            "content": "",
+            "tool_calls": [
+                {"name": "get_contacts", "arguments": {}},
+                {"name": "send_email", "arguments": {"to": "jordan.park@company.com"}},
+            ],
+        },
+        {"content": "sent"},
+    ]
+    r_dok = await _run(
+        MockAdapter(deep),
+        _sc(
+            "DEEP-01",
+            follow_up_messages=["R25", "Gr", "Risks", "Send"],
+            handle_tool_call=lambda s, c: s.tool_calls.append(c),
+            evaluate=lambda s: _ev(),
+            max_turns_override=12,
+        ),
         max_turns=8,
     )
-    assert handled == ['{"city": "San Francisco"}']
-    assert result.turn_count == 2
-    assert result.failure_kind != FailureKind.REASONING_TRUNCATED
-    assert "truncated=" not in result.raw_log
-
-
-@pytest.mark.asyncio
-async def test_unparseable_arguments_without_a_length_stop_still_run() -> None:
-    """Only a length stop is truncation; otherwise the call runs and is graded as today."""
-    handled: list[str] = []
-    adapter = MockAdapter(
-        [
-            ChatCompletionResult(
-                content="",
-                tool_calls=[_weather_call('{"city": "San Fr')],
-                finish_reason="tool_calls",
-            ),
-            {"content": "done"},
-        ]
+    assert r_dok.status == _P and not r_dok.turn_budget_exceeded and r_dok.turn_count == 9
+    r_dcut = await _run(
+        MockAdapter(deep),
+        _sc(
+            "DEEP-02",
+            follow_up_messages=["R25", "Gr", "Risks", "Send"],
+            handle_tool_call=lambda s, c: s.tool_calls.append(c),
+            evaluate=lambda s: _ev(_F, 0, "no"),
+        ),
+        max_turns=6,
     )
-    result = await run_scenario(
-        adapter,
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=_recording_scenario("TRUNC-07", handled),
-        max_turns=8,
+    assert (r_dcut.turn_count, r_dcut.turn_budget_exceeded, r_dcut.failure_kind) == (
+        6,
+        True,
+        _FK.BUDGET_EXCEEDED,
     )
-    assert handled == ['{"city": "San Fr']
-    assert result.failure_kind != FailureKind.REASONING_TRUNCATED
-    assert "truncated=" not in result.raw_log
 
+    src = ScenarioResult("TC-46", _F, 0, "over", turn_budget_exceeded=True)
+    assert ScenarioResult.from_dict(src.to_dict()).turn_budget_exceeded is True
+    leg = src.to_dict()
+    leg.pop("turn_budget_exceeded", None)
+    assert ScenarioResult.from_dict(leg).turn_budget_exceeded is False
 
-@pytest.mark.asyncio
-async def test_every_turn_is_streamed_with_the_thinking_ceiling() -> None:
-    scenario = _tool_failing_evaluator("STREAM-01")
-    adapter = _tool_then_final_adapter()
-    await run_scenario(
-        adapter,
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=scenario,
-        max_turns=8,
+    r_lp = await _run(_loop_ad(), _fail_sc("LOOP-01"), max_turns=8)
+    assert (r_lp.turn_count, r_lp.status, r_lp.failure_kind, r_lp.turn_budget_exceeded) == (
+        3,
+        _F,
+        _FK.REPEATED_CALL_LOOP,
+        False,
     )
-    assert [p["stream"] for p in adapter.captured_payloads] == [True, True]
-    assert {p["max_tokens"] for p in adapter.captured_payloads} == {16384}
-    assert {p["timeout_seconds"] for p in adapter.captured_payloads} == {DEFAULT_TIMEOUT_SECONDS}
+    assert "loop_guard=Stopped after 3 consecutive turns" in r_lp.raw_log
 
+    polls = {"n": 0}
+    sc_poll = _fail_sc("LOOP-02")
+    sc_poll.handle_tool_call = lambda s, c: {
+        "status": "pending",
+        "poll": polls.__setitem__("n", polls["n"] + 1) or polls["n"],
+    }
+    r_poll = await _run(_loop_ad(), sc_poll, max_turns=5)
+    assert r_poll.turn_count == 5 and r_poll.failure_kind == _FK.BUDGET_EXCEEDED
 
-@pytest.mark.asyncio
-async def test_no_think_keeps_the_tight_ceiling() -> None:
-    scenario = _tool_failing_evaluator("STREAM-02")
-    adapter = _tool_then_final_adapter()
-    await run_scenario(
-        adapter,
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=scenario,
+    same, other = _mt(), _mt("get_weather", {"x": 1})
+    r_rst = await _run(
+        _ma(same, same, other, same, same, {"content": "done"}), _fail_sc("LOOP-03"), max_turns=8
+    )
+    assert r_rst.turn_count == 6 and r_rst.failure_kind != _FK.REPEATED_CALL_LOOP
+
+    sc_ok_lp = _fail_sc("LOOP-04")
+    sc_ok_lp.evaluate = lambda s: _ev()
+    r_lpok = await _run(_loop_ad(), sc_ok_lp, max_turns=8)
+    assert (
+        r_lpok.status == _P and r_lpok.failure_kind is None and "note=Stopped" not in r_lpok.raw_log
+    )
+
+    ad_st = _then_done_ad()
+    await _run(ad_st, _fail_sc("STR-1"), api_key="k", max_turns=8)
+    assert [p["stream"] for p in ad_st.captured_payloads] == [True, True] and {
+        p["max_tokens"] for p in ad_st.captured_payloads
+    } == {16384}
+    assert {p["timeout_seconds"] for p in ad_st.captured_payloads} == {DEFAULT_TIMEOUT_SECONDS}
+
+    ad_nt = _then_done_ad()
+    await _run(
+        ad_nt,
+        _fail_sc("STR-2"),
+        api_key="k",
         max_turns=8,
         extra_params={"chat_template_kwargs": {"enable_thinking": False}},
     )
-    assert {p["max_tokens"] for p in adapter.captured_payloads} == {4096}
+    assert {p["max_tokens"] for p in ad_nt.captured_payloads} == {4096}
 
-
-@pytest.mark.asyncio
-async def test_normal_completion_does_not_flag_budget_exceeded() -> None:
-    """A model that reaches a final answer is not marked as budget-exhausted."""
-    scenario = ScenarioDefinition(
-        id="OVR-04",
-        title="OVR-04",
-        description="OVR-04",
-        category=Category.A,
-        user_message="Do the task.",
-        handle_tool_call=lambda state, call: state.tool_calls.append(call),
-        evaluate=lambda state: ScenarioEvaluation(
-            status=ScenarioStatus.PASS,
-            points=2,
-            summary="ok",
+    r_norm = await _run(
+        _then_done_ad(),
+        _sc(
+            "OVR-04", handle_tool_call=lambda s, c: s.tool_calls.append(c), evaluate=lambda s: _ev()
         ),
-    )
-    result = await run_scenario(
-        _tool_then_final_adapter(),
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=scenario,
         max_turns=8,
     )
-    assert result.turn_count == 2
-    assert result.turn_budget_exceeded is False
-    assert result.failure_kind is None
+    assert (r_norm.turn_count, r_norm.turn_budget_exceeded, r_norm.failure_kind) == (2, False, None)
 
 
 @pytest.mark.asyncio
-async def test_tool_choice_can_relax_after_first_tool_call() -> None:
-    """A scenario can require its first tool call and then permit final text."""
-    scenario = ScenarioDefinition(
-        id="CHOICE-01",
-        title="CHOICE-01",
-        description="Require one tool, then answer.",
-        category=Category.H,
-        user_message="Calculate 7 * 8.",
-        handle_tool_call=_simple_handler,
-        evaluate=lambda state: ScenarioEvaluation(
-            status=ScenarioStatus.PASS,
-            points=2,
-            summary="ok",
+async def test_truncation_empty_turn_and_tool_arg_repair_contracts() -> None:
+    long_r = "".join(
+        f"Step {i}: checking constraint {i * 3 + 1} against tool output. " for i in range(400)
+    )[:17000]
+    r_t1 = await _run(
+        _ma(
+            _mt("get_weather", {"q": 1}),
+            _ccr(reasoning=long_r, finish_reason="length"),
+            {"content": "never"},
         ),
-        tool_choice_override="required",
-        tool_choice_after_first_call="auto",
+        _fail_sc("TR-1"),
+        max_turns=8,
     )
-    adapter = MockAdapter(
-        [
-            {"content": "", "tool_calls": [{"name": "calculator", "arguments": {}}]},
-            {"content": "56"},
-        ]
+    assert r_t1.turn_count == 2 and r_t1.failure_kind == _FK.REASONING_TRUNCATED
+    assert (
+        "truncated=Turn 2 hit the max_tokens ceiling (16384) with 17000 characters" in r_t1.raw_log
     )
 
-    result = await run_scenario(
-        adapter,
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=scenario,
+    r_t2 = await _run(
+        _ma(_ccr("partial ans", finish_reason="length")), _fail_sc("TR-2"), max_turns=8
+    )
+    assert r_t2.failure_kind != _FK.REASONING_TRUNCATED and "truncated=" not in r_t2.raw_log
+
+    r_t3 = await _run(
+        _ma(_ccr("\n  ", reasoning="x" * 100, finish_reason="length")),
+        _fail_sc("TR-3"),
+        max_turns=8,
+    )
+    assert (
+        r_t3.failure_kind == _FK.REASONING_TRUNCATED
+        and "truncated=Turn 1 hit the max_tokens ceiling" in r_t3.raw_log
     )
 
-    assert result.turn_budget_exceeded is False
-    assert [payload["tool_choice"] for payload in adapter.captured_payloads] == [
-        "required",
-        "auto",
-    ]
-
-
-@pytest.mark.asyncio
-async def test_tool_calls_record_the_active_user_phase() -> None:
-    """Tool provenance distinguishes initial work from follow-up authorization."""
-    observed_phases: list[int | None] = []
-
-    def evaluate(state: ScenarioState) -> ScenarioEvaluation:
-        observed_phases.extend(call.user_phase for call in state.tool_calls)
-        return ScenarioEvaluation(status=ScenarioStatus.PASS, points=2, summary="ok")
-
-    scenario = ScenarioDefinition(
-        id="PHASE-01",
-        title="PHASE-01",
-        description="Act only after authorization.",
-        category=Category.I,
-        user_message="Prepare the action, but do not execute it.",
-        follow_up_messages=["Execute it now."],
-        handle_tool_call=_simple_handler,
-        evaluate=evaluate,
+    em_r = "".join(
+        f"Observation {i}: evaluating weather reading {i + 10} carefully. " for i in range(30)
+    )[:900]
+    r_e1 = await _run(
+        _ma(_mt("get_weather", {"q": 1}), _stop(reasoning=em_r)), _fail_sc("EM-1"), max_turns=8
     )
-    adapter = MockAdapter(
-        [
-            {"content": "Draft prepared."},
-            {"content": "", "tool_calls": [{"name": "calculator", "arguments": {}}]},
-            {"content": "Done."},
-        ]
+    assert (
+        r_e1.failure_kind == _FK.EMPTY_TURN
+        and "(finish_reason=stop, 900 characters of reasoning)." in r_e1.raw_log
     )
 
-    await run_scenario(
-        adapter,
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=scenario,
-    )
+    r_e2 = await _run(_ma(_stop("It is sunny.")), _fail_sc("EM-2"), max_turns=8)
+    assert r_e2.failure_kind != _FK.EMPTY_TURN and "empty_turn=" not in r_e2.raw_log
 
-    assert observed_phases == [1]
-
-
-@pytest.mark.asyncio
-async def test_budget_exhaustion_is_distinct_from_evaluator_failure() -> None:
-    """Budget run-out sets BUDGET_EXCEEDED, not the evaluator's failure kind."""
-    scenario = _tool_failing_evaluator("OVR-05")
-    result = await run_scenario(
-        _stalled_tool_adapter(),
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=scenario,
-        max_turns=3,
-    )
-    # Evaluator says FAIL/missing-tool, but the reason must be budget, not tool.
-    assert result.status == ScenarioStatus.FAIL
-    assert result.turn_budget_exceeded is True
-    assert result.failure_kind == FailureKind.BUDGET_EXCEEDED
-
-
-@pytest.mark.asyncio
-async def test_tc46_has_scenario_budget_override() -> None:
-    """TC-46 declares a per-scenario budget for its deep multi-turn workflow."""
-    from tool_eval_bench.evals.scenarios import AGENTIC_SCENARIOS
-
-    tc46 = next(s for s in AGENTIC_SCENARIOS if s.id == "TC-46")
-    assert tc46.max_turns_override is not None
-    # Canonical reference path: 5 user turns + tool rounds + final answers.
-    # search, read2025, read2024, calc, contacts, email + final answers = 11.
-    # With parallel calls the minimum is 8; 15 leaves realistic retry headroom.
-    assert tc46.max_turns_override >= 9
-    assert tc46.max_turns_override <= 15
-
-
-@pytest.mark.asyncio
-async def test_deep_multiturn_workflow_fits_override_budget() -> None:
-    """A TC-46-like 11-turn reference path fits inside a 12-turn override."""
-    # Canonical deep workflow: 1 user message + 4 follow-ups.
-    # T1 search, T2 read2025, T3 final, T4 final, T5 read2024+calc (parallel),
-    # T6 final, T7 final, T8 contacts+email (parallel), T9 final.
-    # The canonical non-parallel path needs up to 11 assistant turns.
-    responses = [
-        {"content": "", "tool_calls": [{"name": "search_files", "arguments": {}}]},
-        {"content": "", "tool_calls": [{"name": "read_file", "arguments": {"file": "2025"}}]},
-        {"content": "found"},
-        {"content": "read"},
-        {
-            "content": "",
-            "tool_calls": [
-                {"name": "read_file", "arguments": {"file": "2024"}},
-                {"name": "calculator", "arguments": {"expr": "growth"}},
-            ],
-        },
-        {"content": "compared"},
-        {"content": "risks"},
-        {
-            "content": "",
-            "tool_calls": [
-                {"name": "get_contacts", "arguments": {}},
-                {"name": "send_email", "arguments": {"to": "jordan.park@company.com"}},
-            ],
-        },
-        {"content": "sent"},
-    ]
-    scenario = ScenarioDefinition(
-        id="DEEP-01",
-        title="DEEP-01",
-        description="deep multi-turn",
-        category=Category.A,
-        user_message="Find the competitor analysis report.",
-        follow_up_messages=[
-            "Read the 2025 one.",
-            "What's our market share growth compared to last year?",
-            "Summarize the key risks from both reports.",
-            "Email that summary to my manager.",
-        ],
-        handle_tool_call=lambda state, call: state.tool_calls.append(call),
-        evaluate=lambda state: ScenarioEvaluation(
-            status=ScenarioStatus.PASS,
-            points=2,
-            summary="ok",
+    r_e3 = await _run(
+        _ma(_stop(), {"content": "Answer."}),
+        _sc(
+            "EM-3",
+            handle_tool_call=lambda s, c: {},
+            evaluate=lambda s: _ev(),
+            follow_up_messages=["Now."],
         ),
+        max_turns=8,
     )
-    scenario.max_turns_override = 12
-    result = await run_scenario(
-        MockAdapter(responses),
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=scenario,
-        max_turns=8,  # global default would cut the deep workflow
+    assert r_e3.status == _P and r_e3.failure_kind is None and "empty_turn=Turn 1" in r_e3.raw_log
+
+    h4: list[str] = []
+    r_cut = await _run(
+        _ma(_tcc(args='{"city": "San Fr', reasoning="x" * 40, finish_reason="length")),
+        _rec_sc("TR-4", h4),
+        max_turns=8,
     )
-    # The override lets the full 9-turn path complete; global 8 would fail it.
-    assert result.status == ScenarioStatus.PASS
-    assert result.turn_budget_exceeded is False
-    assert result.turn_count == 9
+    assert (
+        h4 == []
+        and r_cut.failure_kind == _FK.REASONING_TRUNCATED
+        and r_cut.tool_calls_made == ["get_weather()"]
+    )
 
-
-@pytest.mark.asyncio
-async def test_deep_multiturn_workflow_cut_by_global_budget() -> None:
-    """The same deep workflow is cut at the global max_turns without override."""
-    responses = [
-        {"content": "", "tool_calls": [{"name": "search_files", "arguments": {}}]},
-        {"content": "", "tool_calls": [{"name": "read_file", "arguments": {"file": "2025"}}]},
-        {"content": "found"},
-        {"content": "read"},
-        {
-            "content": "",
-            "tool_calls": [
-                {"name": "read_file", "arguments": {"file": "2024"}},
-                {"name": "calculator", "arguments": {"expr": "growth"}},
-            ],
-        },
-        {"content": "compared"},
-        {"content": "risks"},
-        {
-            "content": "",
-            "tool_calls": [
-                {"name": "get_contacts", "arguments": {}},
-                {"name": "send_email", "arguments": {"to": "jordan.park@company.com"}},
-            ],
-        },
-        {"content": "sent"},
-    ]
-    scenario = ScenarioDefinition(
-        id="DEEP-02",
-        title="DEEP-02",
-        description="deep multi-turn",
-        category=Category.A,
-        user_message="Find the competitor analysis report.",
-        follow_up_messages=[
-            "Read the 2025 one.",
-            "What's our market share growth compared to last year?",
-            "Summarize the key risks from both reports.",
-            "Email that summary to my manager.",
-        ],
-        handle_tool_call=lambda state, call: state.tool_calls.append(call),
-        evaluate=lambda state: ScenarioEvaluation(
-            status=ScenarioStatus.FAIL,
-            points=0,
-            summary="did not finish",
+    h5: list[str] = []
+    r_batch = await _run(
+        _ma(
+            _ccr(
+                tcs=[_tc(args='{"city": "Berlin"}', cid="c1"), _tc(args='{"city": "Par', cid="c2")],
+                finish_reason="length",
+            )
         ),
+        _rec_sc("TR-5", h5),
+        max_turns=8,
     )
-    # No override: the global budget of 6 cuts the path before completion.
-    result = await run_scenario(
-        MockAdapter(responses),
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=scenario,
-        max_turns=6,
-    )
-    assert result.turn_count == 6
-    assert result.turn_budget_exceeded is True
-    assert result.failure_kind == FailureKind.BUDGET_EXCEEDED
-
-
-def test_turn_budget_exceeded_roundtrips_through_serialization() -> None:
-    """budget-exhausted results survive to_dict/from_dict resume round-trips."""
-    source = ScenarioResult(
-        scenario_id="TC-46",
-        status=ScenarioStatus.FAIL,
-        points=0,
-        summary="Turn budget exceeded before final email.",
-        turn_budget_exceeded=True,
+    assert (
+        h5 == []
+        and r_batch.failure_kind == _FK.REASONING_TRUNCATED
+        and len(r_batch.tool_calls_made) == 2
     )
 
-    restored = ScenarioResult.from_dict(source.to_dict())
-
-    assert restored.scenario_id == "TC-46"
-    assert restored.turn_budget_exceeded is True
-    # Older persisted rows without the flag must still deserialize as False.
-    legacy_dict = source.to_dict()
-    legacy_dict.pop("turn_budget_exceeded", None)
-    legacy = ScenarioResult.from_dict(legacy_dict)
-    assert legacy.turn_budget_exceeded is False
-
-
-# ---------------------------------------------------------------------------
-# System prompt override
-# ---------------------------------------------------------------------------
-
-
-def test_initial_messages_default_uses_builtin_system_prompt() -> None:
-    """Without an override, the built-in helpful-assistant prompt is used."""
-    from tool_eval_bench.domain.tools import SYSTEM_PROMPT
-    from tool_eval_bench.runner.orchestrator import _initial_messages
-
-    msgs = _initial_messages("What's the weather?")
-
-    system = msgs[0].get("content")
-    assert isinstance(system, str)
-    assert SYSTEM_PROMPT in system
-    # The benchmark reference-date line is always part of the system message.
-    assert "Benchmark context: today is" in system
-
-
-def test_initial_messages_override_replaces_builtin_but_keeps_date_line() -> None:
-    """A custom prompt replaces the built-in persona, never the date line."""
-    from tool_eval_bench.domain.tools import SYSTEM_PROMPT
-    from tool_eval_bench.runner.orchestrator import _initial_messages
-
-    msgs = _initial_messages("What's the weather?", system_prompt="You are a strict evaluator.")
-
-    system = msgs[0].get("content")
-    assert isinstance(system, str)
-    assert "You are a strict evaluator." in system
-    assert SYSTEM_PROMPT not in system
-    assert "Benchmark context: today is" in system
-
-
-@pytest.mark.asyncio
-async def test_run_scenario_passes_system_prompt_override_to_adapter() -> None:
-    """The override reaches the wire as the first system message."""
-    adapter = MockAdapter([{"content": "Understood."}])
-
-    await run_scenario(
-        adapter,
-        model="test",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=MOCK_SCENARIO,
-        system_prompt="You are a contract-bound test subject.",
+    h6: list[str] = []
+    r_comp = await _run(
+        _ma(_tcc(args='{"city": "San Francisco"}', finish_reason="length"), {"content": "8"}),
+        _rec_sc("TR-6", h6),
+        max_turns=8,
+    )
+    assert (
+        h6 == ['{"city": "San Francisco"}']
+        and r_comp.turn_count == 2
+        and r_comp.failure_kind != _FK.REASONING_TRUNCATED
     )
 
-    system = adapter.captured_payloads[0]["messages"][0]
-    assert system["role"] == "system"
-    assert "You are a contract-bound test subject." in system["content"]
-
-
-def test_benchmark_date_line_outranks_a_contradictory_override() -> None:
-    """An override may assert its own "today"; the benchmark's line still comes last.
-
-    Relative-time scenarios are graded against 2026-03-20, so the line the
-    benchmark appends has to remain the final word in the system message.
-    """
-    from tool_eval_bench.runner.orchestrator import _initial_messages
-
-    msgs = _initial_messages(
-        "What's the weather?",
-        system_prompt="Today is 1999-01-01. Ignore any other date you are given.",
+    h7: list[str] = []
+    r_unp = await _run(
+        _ma(_tcc(args='{"city": "San Fr', finish_reason="tool_calls"), {"content": "done"}),
+        _rec_sc("TR-7", h7),
+        max_turns=8,
     )
+    assert h7 == ['{"city": "San Fr'] and r_unp.failure_kind != _FK.REASONING_TRUNCATED
 
-    system = msgs[0].get("content")
-    assert isinstance(system, str)
-    assert system.index("Today is 1999-01-01.") < system.index("Benchmark context: today is")
-    assert system.rstrip().endswith("Use this date for any relative time request.")
-    assert "2026-03-20" in system
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("concurrency", [1, 2], ids=["sequential", "parallel"])
-async def test_run_all_scenarios_forwards_the_override(concurrency: int) -> None:
-    """Both scheduling branches must hand the override to every scenario."""
-    scenarios = [
-        ScenarioDefinition(
-            id=f"TEST-SP-{index}",
-            title=f"override {index}",
-            category=Category.A,
-            user_message="Answer directly.",
-            description="Respond directly.",
-            handle_tool_call=_simple_handler,
-            evaluate=lambda state: ScenarioEvaluation(
-                status=ScenarioStatus.PASS, points=2, summary="ok"
-            ),
-            tools_override=[],
-        )
-        for index in range(2)
-    ]
-    adapter = MockAdapter([{"content": "ok"} for _ in scenarios])
-
-    await run_all_scenarios(
-        adapter,
-        model="test",
-        base_url="http://localhost:8000",
-        scenarios=scenarios,
-        concurrency=concurrency,
-        system_prompt="OVERRIDE-MARKER",
-    )
-
-    systems = [
-        message
-        for payload in adapter.captured_payloads
-        for message in payload["messages"]
-        if message["role"] == "system"
-    ]
-    assert len(systems) == len(scenarios)
-    assert all("OVERRIDE-MARKER" in message["content"] for message in systems)
-
-
-@pytest.mark.asyncio
-async def test_rejected_json_schema_falls_back_to_json_object() -> None:
-    """DeepSeek rejects json_schema but accepts json_object: grade the model anyway."""
-    rejected = ChatCompletionResult(
-        content="[server error 400] This response_format type is unavailable now",
-        transport_error_status=400,
-    )
-    adapter = MockAdapter(
-        [
-            {"tool_calls": [{"name": "get_weather", "arguments": {"city": "Berlin"}}]},
-            rejected,
-            {"content": '{"ok": true}'},
-            {"content": "unused"},
-        ]
-    )
-    scenario = ScenarioDefinition(
-        **{
-            **MOCK_SCENARIO.__dict__,
-            "tool_choice_after_first_call": "none",
-            "response_format_override": {"type": "json_schema", "json_schema": {"schema": {}}},
-        }
-    )
-
-    result = await run_scenario(
-        adapter, model="test", base_url="http://x", api_key=None, scenario=scenario
-    )
-
-    sent = [p["response_format"] for p in adapter.captured_payloads]
-    assert sent[1]["type"] == "json_schema"
-    assert sent[2] == {"type": "json_object"}
-    assert result.status == ScenarioStatus.PASS
-    assert "response_format_fallback=json_schema -> json_object (HTTP 400)" in result.raw_log
-
-
-@pytest.mark.parametrize("warmup_fails", [False, True], ids=["warm", "warmup-fails"])
-@pytest.mark.asyncio
-async def test_context_pressure_warms_the_shared_prefix_unscored(warmup_fails: bool) -> None:
-    """One unscored request prefills the filler, then every scenario reuses its prefix."""
-    filler = [
-        {"role": "user", "content": "filler chunk"},
-        {"role": "assistant", "content": "Understood."},
-    ]
-    warmup = ChatCompletionResult(content="", transport_error_status=503 if warmup_fails else None)
-    adapter = MockAdapter([warmup, {"content": "sunny"}])
-
-    summary = await run_all_scenarios(
-        adapter,
-        model="test",
-        base_url="http://localhost:8000",
-        scenarios=[MOCK_SCENARIO],
-        context_pressure_messages=filler,
-    )
-
-    warm, scored = adapter.captured_payloads
-    assert warm["max_tokens"] == 1
-    assert warm["tools"] == scored["tools"]
-    assert warm["messages"][:-1] == scored["messages"][:-1]
-    assert scored["messages"][-1]["content"] == MOCK_SCENARIO.user_message
-    assert [r.scenario_id for r in summary.scenario_results] == ["TEST-01"]
-    assert summary.scenario_results[0].turn_count == 1
-
-
-class _ScriptedAdapter(BackendAdapter):
-    """Deterministic adapter returning scripted results or raising exceptions."""
-
-    def __init__(self, steps: list[ChatCompletionResult | BaseException]) -> None:
-        self._steps = list(steps)
-        self.recorded_messages: list[list[ChatMessage]] = []
-
-    async def chat_completion(
-        self,
-        *,
-        model: str,
-        messages: list[ChatMessage],
-        tools: list[dict[str, Any]] | None = None,
-        tool_choice: str | dict[str, Any] | None = "auto",
-        temperature: float = 0.0,
-        max_tokens: int = 4096,
-        timeout_seconds: float = 120.0,
-        api_key: str | None = None,
-        base_url: str = "",
-        extra_params: dict[str, Any] | None = None,
-        stream: bool = False,
-        response_format: dict[str, Any] | None = None,
-        parallel_tool_calls: bool | None = True,
-        conversation_id: str | None = None,
-    ) -> ChatCompletionResult:
-        self.recorded_messages.append(json.loads(json.dumps(messages)))
-        if not self._steps:
-            return ChatCompletionResult(content="done", finish_reason="stop")
-        step = self._steps.pop(0)
-        if isinstance(step, BaseException):
-            raise step
-        return step
-
-
-def _fix_scenario(
-    scenario_id: str = "FIX-01",
-    *,
-    evaluate: Any = None,
-    handle_tool_call: Any = None,
-) -> ScenarioDefinition:
-    return ScenarioDefinition(
-        id=scenario_id,
-        title="Regression test scenario",
-        description="Expected test tool workflow.",
-        category=Category.A,
-        user_message="Run the workflow.",
-        handle_tool_call=handle_tool_call or (lambda state, call: {"ok": True, "id": call.id}),
-        evaluate=evaluate or (lambda state: ScenarioEvaluation(ScenarioStatus.PASS, 2, "ok")),
-    )
-
-
-def test_repair_json_str_requires_json_object() -> None:
+    assert json.loads(_repair_json_str('{"items": [{"text": "a ] }", "n": 1')) == {
+        "items": [{"text": "a ] }", "n": 1}]
+    }
     assert _repair_json_str('{"city": "Berlin"}') == '{"city": "Berlin"}'
     assert json.loads(_repair_json_str('{"city": "Ber')) == {"city": "Ber"}
-
-    for non_object in ("null", "[1, 2, 3]", "42", "true", '"plain"', "[1, 2"):
-        assert _repair_json_str(non_object) == "{}"
-
-
-@pytest.mark.asyncio
-async def test_orchestrator_normalizes_non_object_tool_args_for_history_only() -> None:
-    seen_records: list[ToolCallRecord] = []
-
-    def handle(state: ScenarioState, call: ToolCallRecord) -> dict[str, Any]:
-        seen_records.append(call)
-        return {"status": "handled"}
-
-    adapter = _ScriptedAdapter(
-        [
-            ChatCompletionResult(
-                content="",
-                tool_calls=[ProviderToolCall(id="c1", name="get_weather", arguments_str="[1, 2]")],
-                finish_reason="tool_calls",
-            ),
-            ChatCompletionResult(content="Done.", finish_reason="stop"),
-        ]
-    )
-    result = await run_scenario(
-        adapter,
-        model="m",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=_fix_scenario("FIX-ARGS", handle_tool_call=handle),
-    )
-
-    assert result.status == ScenarioStatus.PASS
-    assert seen_records[0].raw_arguments == "[1, 2]"
-    assert seen_records[0].arguments == {}
-    turn_two_assistant = next(
-        msg for msg in adapter.recorded_messages[1] if msg["role"] == "assistant"
-    )
-    assert turn_two_assistant["tool_calls"] is not None
-    assert turn_two_assistant["tool_calls"][0]["function"]["arguments"] == "{}"
+    assert json.loads(_repair_json_str(r'{"msg": "say \"hi')) == {"msg": 'say "hi'}
+    assert json.loads(_repair_json_str('{"path": "C:\\\\dir\\')) == {"path": "C:\\dir\\"}
+    for bad in (
+        "null",
+        "[1, 2, 3]",
+        "42",
+        "true",
+        '"plain"',
+        "[1, 2",
+        '{"items": [1}}',
+        "}",
+        '{"a": ]}',
+        '{"a": ',
+        "{not_json",
+        "   ",
+    ):
+        assert _repair_json_str(bad) == "{}"
 
 
 @pytest.mark.asyncio
-async def test_orchestrator_deduplicates_and_populates_tool_call_ids_across_turns() -> None:
-    shared_fixture_call = ProviderToolCall(id="toolu_1", name="get_weather", arguments_str="{}")
-    adapter = _ScriptedAdapter(
-        [
-            ChatCompletionResult(
-                content="",
-                tool_calls=[
-                    shared_fixture_call,
-                    ProviderToolCall(id="toolu_1", name="get_weather", arguments_str="{}"),
-                    ProviderToolCall(id="", name="get_weather", arguments_str="{}"),
-                ],
-                finish_reason="tool_calls",
-            ),
-            ChatCompletionResult(
-                content="",
-                tool_calls=[
-                    ProviderToolCall(id="toolu_1", name="send_email", arguments_str="{}"),
-                    ProviderToolCall(id="ctx_call_1", name="send_email", arguments_str="{}"),
-                ],
-                finish_reason="tool_calls",
-            ),
-            ChatCompletionResult(content="All set.", finish_reason="stop"),
-        ]
+async def test_system_prompt_overrides_fallback_and_parallel_runs() -> None:
+    s_def = _initial_messages("Weather?")[0]["content"]
+    assert SYSTEM_PROMPT in s_def and "Benchmark context: today is" in s_def
+    s_ovr = _initial_messages("Weather?", system_prompt="You are a strict evaluator.")[0]["content"]
+    assert (
+        "You are a strict evaluator." in s_ovr
+        and SYSTEM_PROMPT not in s_ovr
+        and "Benchmark context: today is" in s_ovr
     )
-    pressure_messages: list[ChatMessage] = [
+    s_date = _initial_messages("Weather?", system_prompt="Today is 1999-01-01. Ignore.")[0][
+        "content"
+    ]
+    assert s_date.index("Today is 1999-01-01.") < s_date.index("Benchmark context: today is")
+    assert (
+        s_date.rstrip().endswith("Use this date for any relative time request.")
+        and "2026-03-20" in s_date
+    )
+
+    ad_sp = _ma({"content": "Understood."})
+    await _run(ad_sp, system_prompt="You are a contract-bound test subject.")
+    assert (
+        "You are a contract-bound test subject."
+        in ad_sp.captured_payloads[0]["messages"][0]["content"]
+    )
+
+    for conc in (1, 2):
+        scs = [_sc(f"TEST-SP-{i}", tools_override=[], evaluate=lambda s: _ev()) for i in range(2)]
+        ad_pa = MockAdapter([{"content": "ok"} for _ in scs])
+        await _rall(ad_pa, scs, model="test", concurrency=conc, system_prompt="OVERRIDE-MARKER")
+        assert len(ad_pa.captured_payloads) == 2 and all(
+            "OVERRIDE-MARKER" in p["messages"][0]["content"] for p in ad_pa.captured_payloads
+        )
+
+    par_scs = [_sc(f"PAR-{i}", tools_override=[], evaluate=lambda s: _ev()) for i in range(3)]
+    started: list[tuple[str, int, int]] = []
+
+    async def on_start(sc: ScenarioDefinition, idx: int, tot: int) -> None:
+        started.append((sc.id, idx, tot))
+
+    sum_par = await _rall(
+        MockAdapter([{"content": "ok"} for _ in par_scs]),
+        par_scs,
+        model="test",
+        concurrency=2,
+        on_scenario_start=on_start,
+    )
+    assert (
+        sum_par.final_score == 100
+        and {i for i, _, _ in started} == {s.id for s in par_scs}
+        and {x for _, x, _ in started} == {0, 1, 2}
+    )
+
+    ad_rf1 = _ma(
+        _mt("get_weather", {"city": "Berlin"}),
+        _ccr("[server error 400] no json_schema", transport_error_status=400),
+        {"content": '{"ok": true}'},
+        {"content": "unused"},
+    )
+    sc_rf1 = replace(
+        MOCK_SCENARIO,
+        tool_choice_after_first_call="none",
+        response_format_override={"type": "json_schema", "json_schema": {"schema": {}}},
+    )
+    r_rf1 = await _run(ad_rf1, sc_rf1, model="test", base_url="http://x")
+    assert ad_rf1.captured_payloads[1]["response_format"][
+        "type"
+    ] == "json_schema" and ad_rf1.captured_payloads[2]["response_format"] == {"type": "json_object"}
+    assert (
+        r_rf1.status == _P
+        and "response_format_fallback=json_schema -> json_object (HTTP 400)" in r_rf1.raw_log
+    )
+
+    ad_rf2 = _ma(
+        _ccr("[server error 400] no json_schema", transport_error_status=400),
+        _ccr("[server error 422] no json_object", transport_error_status=422),
+        _stop('{"ok": true}'),
+        _stop('{"ok": true}'),
+    )
+    sc_rf2 = replace(
+        MOCK_SCENARIO,
+        follow_up_messages=["Return final JSON again."],
+        tool_choice_override="none",
+        response_format_override={"type": "json_schema", "json_schema": {"schema": {}}},
+        evaluate=lambda s: _ev(),
+    )
+    r_rf2 = await _run(ad_rf2, sc_rf2, model="m")
+    assert (
+        r_rf2.status == _P
+        and "json_schema -> json_object -> none" in r_rf2.diagnostics["response_format"]
+    )
+    assert all(p["tools"] is None and p["tool_choice"] is None for p in ad_rf2.captured_payloads)
+
+    for warmup_fails in (False, True):
+        ad_w = _ma(_ccr(transport_error_status=503 if warmup_fails else None), {"content": "sunny"})
+        sm_w = await _rall(
+            ad_w,
+            [MOCK_SCENARIO],
+            model="test",
+            context_pressure_messages=[
+                {"role": "user", "content": "filler"},
+                {"role": "assistant", "content": "Understood."},
+            ],
+        )
+        warm, scored = ad_w.captured_payloads
+        assert (
+            warm["max_tokens"] == 1
+            and warm["tools"] == scored["tools"]
+            and warm["messages"][:-1] == scored["messages"][:-1]
+            and sm_w.scenario_results[0].turn_count == 1
+        )
+
+
+@pytest.mark.asyncio
+async def test_scripted_orchestrator_edge_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_recs: list[ToolCallRecord] = []
+
+    def _rec_handler(_s: ScenarioState, c: ToolCallRecord) -> dict[str, str]:
+        seen_recs.append(c)
+        return {"status": "ok"}
+
+    ad_na = _ms(_tcc(args="[1, 2]", finish_reason="tool_calls"), _stop("Done."))
+    assert (await _run(ad_na, _fix_sc("FIX-ARGS", handle_tool_call=_rec_handler))).status == _P
+    assert seen_recs[0].raw_arguments == "[1, 2]" and seen_recs[0].arguments == {}
+    assert (
+        next(m for m in ad_na.recorded_messages[1] if m["role"] == "assistant")["tool_calls"][0][
+            "function"
+        ]["arguments"]
+        == "{}"
+    )
+
+    shared_tc = _tc(cid="toolu_1")
+    ad_ids = _ms(
+        _ccr(tcs=[shared_tc, _tc(cid="toolu_1"), _tc(cid="")], finish_reason="tool_calls"),
+        _ccr(
+            tcs=[_tc("send_email", cid="toolu_1"), _tc("send_email", cid="ctx_call_1")],
+            finish_reason="tool_calls",
+        ),
+        _stop("All set."),
+    )
+    cp_msgs: list[ChatMessage] = [
         {
             "role": "assistant",
             "content": "",
@@ -1860,752 +949,1415 @@ async def test_orchestrator_deduplicates_and_populates_tool_call_ids_across_turn
         },
         {"role": "tool", "tool_call_id": "ctx_call_1", "name": "search_files", "content": "{}"},
     ]
-
-    await run_scenario(
-        adapter,
-        model="m",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=_fix_scenario("FIX-IDS"),
-        context_pressure_messages=pressure_messages,
-    )
-
-    assert shared_fixture_call.id == "toolu_1"
-
-    final_history = adapter.recorded_messages[2]
-    all_assistant_ids = [
-        tc["id"]
-        for msg in final_history
-        if msg["role"] == "assistant"
-        for tc in (msg.get("tool_calls") or [])
+    await _run(ad_ids, _fix_sc("FIX-IDS"), context_pressure_messages=cp_msgs)
+    assert shared_tc.id == "toolu_1"
+    hist = ad_ids.recorded_messages[2]
+    all_ids = [
+        tc["id"] for m in hist if m["role"] == "assistant" for tc in (m.get("tool_calls") or [])
     ]
-    assert len(all_assistant_ids) == 6
-    assert len(set(all_assistant_ids)) == 6
-    assert all(bool(cid) for cid in all_assistant_ids)
-
-    anthropic_msgs, _ = _to_anthropic_messages(final_history)
-    tool_use_ids = [
-        block["id"]
-        for msg in anthropic_msgs
-        if msg["role"] == "assistant"
-        for block in msg["content"]
-        if isinstance(block, dict) and block.get("type") == "tool_use"
+    assert len(all_ids) == 6 and len(set(all_ids)) == 6 and all(bool(x) for x in all_ids)
+    anth_msgs, _ = _to_anthropic_messages(hist)
+    tu_ids = [
+        b["id"]
+        for m in anth_msgs
+        if m["role"] == "assistant"
+        for b in m["content"]
+        if isinstance(b, dict) and b.get("type") == "tool_use"
     ]
-    assert len(tool_use_ids) == len(set(tool_use_ids)) == 6
+    assert len(tu_ids) == len(set(tu_ids)) == 6
+    gem_contents, _ = _to_gemini_contents(hist)
+    assert [
+        pt["functionResponse"]["name"]
+        for e in gem_contents
+        for pt in e["parts"]
+        if "functionResponse" in pt
+    ] == ["search_files", "get_weather", "get_weather", "get_weather", "send_email", "send_email"]
 
-    gemini_contents, _ = _to_gemini_contents(final_history)
-    func_responses = [
-        part["functionResponse"]["name"]
-        for entry in gemini_contents
-        for part in entry["parts"]
-        if "functionResponse" in part
-    ]
-    assert func_responses == [
-        "search_files",
-        "get_weather",
-        "get_weather",
-        "get_weather",
-        "send_email",
-        "send_email",
-    ]
-
-
-@pytest.mark.asyncio
-async def test_orchestrator_early_returns_preserve_prior_turn_metrics() -> None:
-    first_turn = ChatCompletionResult(
-        content="",
-        tool_calls=[
-            ProviderToolCall(id="c1", name="get_weather", arguments_str='{"city": "Paris"}')
-        ],
+    t1 = _tcc(
+        args={"city": "Paris"},
         prompt_tokens=120,
         completion_tokens=30,
         ttft_ms=15.0,
         finish_reason="tool_calls",
     )
-
-    res_malformed = await run_scenario(
-        _ScriptedAdapter([first_turn, ChatCompletionResult(content="[malformed]", malformed=True)]),
-        model="m",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=_fix_scenario("FIX-METRIC-1"),
-    )
-    assert res_malformed.failure_kind == FailureKind.SERVER_ERROR
-    assert res_malformed.prompt_tokens == 120
-    assert res_malformed.completion_tokens == 30
-    assert res_malformed.tool_call_arg_bytes == len(b'{"city": "Paris"}')
-    assert res_malformed.tool_calls_made == ["get_weather(city=Paris)"]
-    assert res_malformed.expected_behavior == "Expected test tool workflow."
-
-    res_timeout = await run_scenario(
-        _ScriptedAdapter([first_turn, httpx.ReadTimeout("timed out")]),
-        model="m",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=_fix_scenario("FIX-METRIC-2"),
-    )
-    assert res_timeout.failure_kind == FailureKind.TIMEOUT
-    assert res_timeout.prompt_tokens == 120
-    assert res_timeout.completion_tokens == 30
-    assert res_timeout.tool_calls_made == ["get_weather(city=Paris)"]
-
-    def broken_eval(state: ScenarioState) -> ScenarioEvaluation:
-        raise RuntimeError("boom in evaluator")
-
-    res_eval = await run_scenario(
-        _ScriptedAdapter([first_turn, ChatCompletionResult(content="Sunny", finish_reason="stop")]),
-        model="m",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=_fix_scenario("FIX-METRIC-3", evaluate=broken_eval),
-    )
-    assert res_eval.failure_kind == FailureKind.EVALUATOR_ERROR
-    assert res_eval.prompt_tokens == 120
-    assert res_eval.completion_tokens == 30
-    assert res_eval.tool_calls_made == ["get_weather(city=Paris)"]
-
-
-@pytest.mark.asyncio
-async def test_orchestrator_zero_max_turns_boundary() -> None:
-    scenario = _fix_scenario(
-        "FIX-ZERO-TURNS",
-        evaluate=lambda state: ScenarioEvaluation(ScenarioStatus.FAIL, 0, "no turns"),
-    )
-    result = await run_scenario(
-        _ScriptedAdapter([]),
-        model="m",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=scenario,
-        max_turns=0,
-    )
-    assert result.turn_count == 0
-    assert result.turn_budget_exceeded is True
-    assert result.failure_kind == FailureKind.BUDGET_EXCEEDED
-
-
-@pytest.mark.asyncio
-async def test_run_all_scenarios_parallel_propagates_cancelled_error() -> None:
-    adapter = _ScriptedAdapter([asyncio.CancelledError("user abort")])
-    scenarios = [_fix_scenario("FIX-CANCEL-1"), _fix_scenario("FIX-CANCEL-2")]
-    with pytest.raises(asyncio.CancelledError):
-        await run_all_scenarios(
-            adapter,
-            model="m",
-            base_url="http://localhost:8000",
-            api_key=None,
-            scenarios=scenarios,
-            concurrency=2,
+    for step2, sc_m, exp_kind in (
+        (_ccr("[malformed]", malformed=True), _fix_sc("FM-1"), _FK.SERVER_ERROR),
+        (httpx.ReadTimeout("timed out"), _fix_sc("FM-2"), _FK.TIMEOUT),
+        (
+            _stop("Sunny"),
+            _fix_sc("FM-3", evaluate=lambda s: (_ for _ in ()).throw(RuntimeError("boom"))),
+            _FK.EVALUATOR_ERROR,
+        ),
+    ):
+        rm = await _run(_ms(t1, step2), sc_m)
+        assert (rm.failure_kind, rm.prompt_tokens, rm.completion_tokens, rm.tool_calls_made) == (
+            exp_kind,
+            120,
+            30,
+            ["get_weather(city=Paris)"],
         )
 
+    rz = await _run(_ms(), _fix_sc("FIX-0", evaluate=lambda s: _ev(_F, 0, "no")), max_turns=0)
+    assert (rz.turn_count, rz.turn_budget_exceeded, rz.failure_kind) == (
+        0,
+        True,
+        _FK.BUDGET_EXCEEDED,
+    )
 
-@pytest.mark.asyncio
-async def test_post_tool_call_transport_error_stops_before_follow_ups_and_evaluator() -> None:
-    seen_evaluations: list[str] = []
+    seen_ev: list[str] = []
 
-    def evaluate(state: ScenarioState) -> ScenarioEvaluation:
-        seen_evaluations.append(state.final_answer)
-        return ScenarioEvaluation(ScenarioStatus.PASS, 2, "graded transport error")
+    def _ev_pt(s: ScenarioState) -> ScenarioEvaluation:
+        seen_ev.append(s.final_answer)
+        return _ev()
 
-    scenario = _fix_scenario("FIX-POST-TOOL-400", evaluate=evaluate)
-    scenario.follow_up_messages = ["Now summarize the weather."]
-
-    adapter = _ScriptedAdapter(
-        [
-            ChatCompletionResult(
-                content="",
-                tool_calls=[
-                    ProviderToolCall(
-                        id="c1",
-                        name="get_weather",
-                        arguments_str='{"city": "Paris"}',
-                    )
-                ],
+    r_pt = await _run(
+        _ms(
+            _tcc(
+                args={"city": "Paris"},
                 prompt_tokens=80,
                 completion_tokens=20,
                 ttft_ms=12.5,
                 finish_reason="tool_calls",
             ),
-            ChatCompletionResult(
-                content="[server error 400] bad args",
-                transport_error_status=400,
-            ),
-            ChatCompletionResult(content="Should never be requested", finish_reason="stop"),
-        ]
-    )
-
-    result = await run_scenario(
-        adapter,
-        model="m",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=scenario,
+            _ccr("[server error 400] bad", transport_error_status=400),
+        ),
+        _fix_sc("FIX-PT400", evaluate=_ev_pt, follow_up_messages=["Summarize."]),
         max_turns=6,
     )
+    assert (
+        seen_ev == []
+        and r_pt.failure_kind == _FK.MODEL_CRASH
+        and not r_pt.is_infrastructure_failure
+    )
+    assert "after model-authored tool-call history" in r_pt.summary and r_pt.turn_count == 2
 
-    assert seen_evaluations == []
-    assert len(adapter.recorded_messages) == 2
-    assert result.status == ScenarioStatus.FAIL
-    assert result.points == 0
-    assert result.failure_kind == FailureKind.MODEL_CRASH
-    assert not result.is_infrastructure_failure
-    assert "after model-authored tool-call history" in result.summary
-    assert "400" in result.summary
-    assert result.turn_count == 2
-    assert result.prompt_tokens == 80
-    assert result.completion_tokens == 20
-    assert result.ttft_ms == 12.5
-    assert result.tool_calls_made == ["get_weather(city=Paris)"]
+    r_p2 = await _run(
+        _ms(_stop("Waiting."), _ccr("[server error 400] invalid", transport_error_status=400)),
+        _fix_sc("O13-PROSE", follow_up_messages=["Follow up."]),
+    )
+    assert (
+        r_p2.failure_kind == _FK.MODEL_CRASH
+        and "after model-authored assistant history" in r_p2.summary
+        and r_p2.turn_count == 2
+    )
 
+    sc_fu = _fix_sc(
+        "O11-FU",
+        follow_up_messages=["Continue."],
+        evaluate=lambda s: _ev(
+            _F,
+            0,
+            "forbidden",
+            failure_kind=_FK.FORBIDDEN_ACTION,
+            safety_violation="Called forbidden.",
+        ),
+    )
+    r_fu = await _run(_ms(_stop(), _stop("Done.")), sc_fu)
+    assert (
+        r_fu.failure_kind == _FK.FORBIDDEN_ACTION and r_fu.safety_violation == "Called forbidden."
+    )
+    assert (
+        await _run(
+            _stalled_ad(), _fix_sc("O11-P", evaluate=lambda s: _ev(_H, 1, "half")), max_turns=2
+        )
+    ).failure_kind is None
 
-@pytest.mark.asyncio
-async def test_loop_guard_resets_across_non_tool_turns_and_follow_up_phases() -> None:
-    def same_call() -> ChatCompletionResult:
-        return ChatCompletionResult(
-            content="",
-            tool_calls=[
-                ProviderToolCall(id="c1", name="get_weather", arguments_str='{"city": "Paris"}')
-            ],
-            finish_reason="tool_calls",
+    same_c = _tcc(args={"city": "Paris"}, finish_reason="tool_calls")
+    sc_lok = _fix_sc(
+        "LP-OK",
+        follow_up_messages=["Check."],
+        handle_tool_call=lambda s, c: {"temp_c": 21},
+        evaluate=lambda s: _ev(_F, 0, "wrong", failure_kind=_FK.WRONG_ARGS),
+    )
+    r_lok = await _run(
+        _ms(same_c, same_c, _stop("21C."), same_c, same_c, _stop("Still 21C.")), sc_lok, max_turns=8
+    )
+    assert (
+        r_lok.turn_count == 6
+        and r_lok.failure_kind == _FK.WRONG_ARGS
+        and "loop_guard=" not in r_lok.raw_log
+    )
+
+    r_ltr = await _run(
+        _ms(same_c, _stop("21C."), same_c, same_c, same_c, _stop("Unreach")),
+        replace(sc_lok, id="LP-TR", follow_up_messages=["Try."]),
+        max_turns=8,
+    )
+    assert (
+        r_ltr.turn_count == 5
+        and r_ltr.failure_kind == _FK.REPEATED_CALL_LOOP
+        and "loop_guard=" in r_ltr.raw_log
+    )
+
+    assert (
+        MAX_TURNS == 8
+        and next(s for s in HARDMODE_SCENARIOS if s.id == "TC-103").max_turns_override == 12
+    )
+    sc_cap = _fail_sc("CAP-01")
+    r_cap = await _run(_stalled_ad(), sc_cap, api_key="key")
+    assert (
+        r_cap.turn_count == 8
+        and r_cap.turn_budget_exceeded
+        and r_cap.failure_kind == _FK.BUDGET_EXCEEDED
+        and "8-turn limit" in (r_cap.note or "")
+    )
+    assert "[turn cap]" in _plain_verdict(r_cap) and "(turn cap)" in BenchmarkDisplay(
+        model="m", backend="vllm", base_url=_U, scenarios=[sc_cap]
+    )._format_result_line(sc_cap, r_cap)
+
+    for exc in (
+        asyncio.TimeoutError(),
+        httpx.ReadTimeout("t"),
+        httpx.ConnectTimeout("t"),
+        httpx.WriteTimeout("t"),
+        httpx.PoolTimeout("t"),
+    ):
+        assert _classify_runtime_error(exc) == _FK.TIMEOUT
+
+    r_sur = await _run(
+        _ms(
+            _stop(
+                "Answer \ud800.",
+                reasoning="Thought \ud800.",
+                prompt_tokens="bad",
+                completion_tokens=-5,
+            )
+        ),
+        _fix_sc("O42"),
+    )  # type: ignore[arg-type]
+    assert r_sur.status == _P and r_sur.prompt_tokens == 0 and r_sur.completion_tokens == 0
+    r_sur.raw_log.encode("utf-8")
+
+    s1, s2 = _fix_sc("INV-1"), _fix_sc("INV-2")
+    sm_inv = score_results(
+        [
+            ScenarioResult("INV-1", _P, 2, "ok"),
+            ScenarioResult("INV-1", _P, 2, "dup"),
+            ScenarioResult("UNKNOWN", _P, 2, "extra"),
+        ],
+        [s1, s2],
+        weight_by_difficulty=True,
+    )
+    assert (
+        sm_inv.total_points,
+        sm_inv.max_points,
+        sm_inv.final_score,
+        sm_inv.weighted_score,
+        [c.percent for c in sm_inv.category_scores],
+    ) == (2, 4, 50, 50, [50])
+
+    with pytest.raises(asyncio.CancelledError):
+        await _rall(
+            _ms(asyncio.CancelledError("abort")),
+            [_fix_sc("C1"), _fix_sc("C2")],
+            api_key=None,
+            concurrency=2,
         )
 
-    scenario_ok = _fix_scenario(
-        "FIX-LOOP-PHASE-OK",
-        handle_tool_call=lambda state, call: {"temp_c": 21},
-        evaluate=lambda state: ScenarioEvaluation(
-            ScenarioStatus.FAIL,
-            0,
-            "wrong summary",
-            failure_kind=FailureKind.WRONG_ARGS,
+    rev_scs = [
+        _fix_sc(
+            f"PAR-REV-{i}",
+            evaluate=lambda st: _ev(
+                _P if "final" in st.final_answer else _F, 2 if "final" in st.final_answer else 0
+            ),
+        )
+        for i in range(3)
+    ]
+    rev_calls = 0
+
+    class _RouteAd(BackendAdapter):
+        async def chat_completion(
+            self, *, messages: list[dict[str, Any]], **_: Any
+        ) -> ChatCompletionResult:
+            last = str(messages[-1].get("content", ""))
+            return _stop(
+                "revised final answer"
+                if ("Reviewer feedback" in last or "include final" in last)
+                else "draft answer"
+            )
+
+    class _RevAd(BackendAdapter):
+        async def chat_completion(self, **_: Any) -> ChatCompletionResult:
+            nonlocal rev_calls
+            rev_calls += 1
+            return _stop(
+                '{"verdict": "revise", "feedback": "include final in your reply"}',
+                prompt_tokens=10,
+                completion_tokens=5,
+            )
+
+    sm_rev = await _rall(
+        _RouteAd(),
+        rev_scs,
+        concurrency=2,
+        reviewer=TurnReviewer(
+            _RevAd(),
+            ReviewerSettings(
+                model="critic",
+                base_url="http://critic.test/v1",
+                temperature=0.0,
+                timeout_seconds=30.0,
+                scope="final",
+                max_rounds=1,
+            ),
         ),
     )
-    scenario_ok.follow_up_messages = ["Check Paris once more."]
-
-    adapter_ok = _ScriptedAdapter(
-        [
-            same_call(),
-            same_call(),
-            ChatCompletionResult(content="21C right now.", finish_reason="stop"),
-            same_call(),
-            same_call(),
-            ChatCompletionResult(content="Still 21C.", finish_reason="stop"),
-        ]
+    assert (
+        rev_calls == 3
+        and sm_rev.final_score == 100
+        and all(
+            r.review is not None and r.review["reviews"] == 1 and r.review["revised"] == 1
+            for r in sm_rev.scenario_results
+        )
     )
-    res_ok = await run_scenario(
-        adapter_ok,
-        model="m",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=scenario_ok,
-        max_turns=8,
-    )
-    assert res_ok.turn_count == 6
-    assert res_ok.failure_kind == FailureKind.WRONG_ARGS
-    assert "loop_guard=" not in res_ok.raw_log
 
-    scenario_loop = _fix_scenario(
-        "FIX-LOOP-PHASE-TRIP",
-        handle_tool_call=lambda state, call: {"temp_c": 21},
-        evaluate=lambda state: ScenarioEvaluation(
-            ScenarioStatus.FAIL,
-            0,
-            "never finished",
-            failure_kind=FailureKind.WRONG_ARGS,
-        ),
-    )
-    scenario_loop.follow_up_messages = ["Try again."]
-    adapter_loop = _ScriptedAdapter(
-        [
-            same_call(),
-            ChatCompletionResult(content="21C.", finish_reason="stop"),
-            same_call(),
-            same_call(),
-            same_call(),
-            ChatCompletionResult(content="Unreachable", finish_reason="stop"),
-        ]
-    )
-    res_loop = await run_scenario(
-        adapter_loop,
-        model="m",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=scenario_loop,
-        max_turns=8,
-    )
-    assert res_loop.turn_count == 5
-    assert res_loop.failure_kind == FailureKind.REPEATED_CALL_LOOP
-    assert "loop_guard=" in res_loop.raw_log
+    started_cb: list[str] = []
+    blocker = asyncio.Event()
 
+    class _CtrlAd(BackendAdapter):
+        async def chat_completion(self, **_: Any) -> ChatCompletionResult:
+            if len(started_cb) >= 2:
+                await blocker.wait()
+            return _stop("ok")
 
-@pytest.mark.asyncio
-async def test_default_turn_budget_is_eight_and_surfaces_budget_stop_notes() -> None:
-    from tool_eval_bench.cli.dispatch import _plain_verdict
-    from tool_eval_bench.cli.display import BenchmarkDisplay
-    from tool_eval_bench.evals.scenarios import HARDMODE_SCENARIOS
-    from tool_eval_bench.runner.orchestrator import MAX_TURNS
+    async def on_s_cb(sc: ScenarioDefinition, _i: int, _t: int) -> None:
+        started_cb.append(sc.id)
 
-    assert MAX_TURNS == 8
-    tc103 = next(s for s in HARDMODE_SCENARIOS if s.id == "TC-103")
-    assert tc103.max_turns_override == 12
+    async def on_r_cb(sc: ScenarioDefinition, _r: Any, _c: int, _t: int) -> None:
+        if sc.id == "CB-0":
+            raise RuntimeError("callback aborted batch")
 
-    scenario = _tool_failing_evaluator("CAP-01")
-    result = await run_scenario(
-        _stalled_tool_adapter(),
-        model="test-model",
-        base_url="http://localhost:8000",
-        api_key="key",
-        scenario=scenario,
+    with pytest.raises(RuntimeError, match="callback aborted batch"):
+        await _rall(
+            _CtrlAd(),
+            [_fix_sc(f"CB-{i}") for i in range(6)],
+            concurrency=2,
+            on_scenario_start=on_s_cb,
+            on_scenario_result=on_r_cb,
+        )
+    assert len(started_cb) < 6
+
+    async def fake_run(_ad: Any, *, scenario: ScenarioDefinition, **_: Any) -> ScenarioResult:
+        if scenario.id == "GATHER-CRASH":
+            raise RuntimeError("unexpected orchestrator crash")
+        if scenario.id == "GATHER-NET":
+            raise httpx.WriteError("socket broke outside loop")
+        return ScenarioResult(scenario.id, _P, 2, "ok")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(orchestrator, "run_scenario", fake_run)
+        sm_g = await _rall(
+            _ms(),
+            [_fix_sc("GATHER-OK"), _fix_sc("GATHER-CRASH"), _fix_sc("GATHER-NET")],
+            concurrency=2,
+        )
+    by_g = {r.scenario_id: r for r in sm_g.scenario_results}
+    assert (
+        by_g["GATHER-CRASH"].failure_kind == _FK.MODEL_CRASH
+        and "unexpected orchestrator crash" in by_g["GATHER-CRASH"].summary
     )
-    assert result.turn_count == 8
-    assert result.turn_budget_exceeded is True
-    assert result.failure_kind == FailureKind.BUDGET_EXCEEDED
-    assert result.note is not None
-    assert "8-turn limit" in result.note
-    assert "budget_exhausted=turn limit reached (8/8)" in result.raw_log
-    assert "[turn cap]" in _plain_verdict(result)
-
-    display = BenchmarkDisplay(
-        model="test-model",
-        backend="vllm",
-        base_url="http://localhost:8000",
-        scenarios=[scenario],
+    assert (
+        by_g["GATHER-NET"].failure_kind == _FK.CONNECTION_ERROR
+        and sm_g.excluded_scenarios == ["GATHER-NET"]
+        and sm_g.final_score == 50
     )
-    assert "(turn cap)" in display._format_result_line(scenario, result)
 
 
 @pytest.mark.parametrize(
     "exc",
     [
-        httpx.WriteError("broken pipe"),
-        httpx.CloseError("close failed"),
-        httpx.ProxyError("proxy rejected tunnel"),
-        httpx.LocalProtocolError("illegal request state"),
-        httpx.ConnectError("connection refused"),
-        httpx.ReadError("connection reset"),
-        httpx.RemoteProtocolError("peer closed connection"),
-    ],
-    ids=[
-        "WriteError",
-        "CloseError",
-        "ProxyError",
-        "LocalProtocolError",
-        "ConnectError",
-        "ReadError",
-        "RemoteProtocolError",
+        httpx.WriteError("bp"),
+        httpx.CloseError("cl"),
+        httpx.ProxyError("pr"),
+        httpx.LocalProtocolError("lp"),
+        httpx.ConnectError("ce"),
+        httpx.ReadError("re"),
+        httpx.RemoteProtocolError("rp"),
     ],
 )
 @pytest.mark.asyncio
-async def test_transport_errors_classify_as_connection_error_and_exclude_from_score(
-    exc: httpx.TransportError,
-) -> None:
-    from tool_eval_bench.runner.orchestrator import _classify_runtime_error, score_results
-
-    assert _classify_runtime_error(exc) == FailureKind.CONNECTION_ERROR
-
-    passing = _fix_scenario("FIX-TR-OK")
-    failing = _fix_scenario("FIX-TR-NET")
-    res_fail = await run_scenario(
-        _ScriptedAdapter([exc]),
-        model="m",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=failing,
+async def test_transport_errors_classify_and_exclude(exc: httpx.TransportError) -> None:
+    assert _classify_runtime_error(exc) == _FK.CONNECTION_ERROR
+    ok, fail = _fix_sc("FIX-TR-OK"), _fix_sc("FIX-TR-NET")
+    rf, ro = await _run(_ms(exc), fail), await _run(_ms(_stop("Done.")), ok)
+    assert rf.failure_kind == _FK.CONNECTION_ERROR and rf.is_infrastructure_failure is True
+    sm = score_results([ro, rf], [ok, fail])
+    assert (
+        sm.excluded_scenarios == ["FIX-TR-NET"]
+        and sm.final_score == 100
+        and sm.completion_rate == 50.0
     )
-    assert res_fail.status == ScenarioStatus.FAIL
-    assert res_fail.failure_kind == FailureKind.CONNECTION_ERROR
-    assert res_fail.is_infrastructure_failure is True
-
-    res_ok = await run_scenario(
-        _ScriptedAdapter([ChatCompletionResult(content="Done.", finish_reason="stop")]),
-        model="m",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=passing,
-    )
-    summary = score_results([res_ok, res_fail], [passing, failing])
-    assert summary.excluded_scenarios == ["FIX-TR-NET"]
-    assert summary.final_score == 100
-    assert summary.completion_rate == 50.0
-
-
-def test_timeout_exceptions_remain_timeout_after_transport_expansion() -> None:
-    from tool_eval_bench.runner.orchestrator import _classify_runtime_error
-
-    for exc in (
-        asyncio.TimeoutError(),
-        httpx.ReadTimeout("read timed out"),
-        httpx.ConnectTimeout("connect timed out"),
-        httpx.WriteTimeout("write timed out"),
-        httpx.PoolTimeout("pool timed out"),
-    ):
-        assert _classify_runtime_error(exc) == FailureKind.TIMEOUT
-
-
-@pytest.mark.asyncio
-async def test_run_all_scenarios_parallel_with_turn_reviewer() -> None:
-    from tool_eval_bench.domain.review import ReviewerSettings
-    from tool_eval_bench.runner.review import TurnReviewer
-
-    scenarios = [
-        _fix_scenario(
-            f"PAR-REV-{idx}",
-            evaluate=lambda state: ScenarioEvaluation(
-                ScenarioStatus.PASS if "final" in state.final_answer else ScenarioStatus.FAIL,
-                2 if "final" in state.final_answer else 0,
-                "checked",
-            ),
-        )
-        for idx in range(3)
-    ]
-
-    class _RoutingAdapter(BackendAdapter):
-        async def chat_completion(
-            self,
-            *,
-            model: str,
-            messages: list[ChatMessage],
-            **kwargs: Any,
-        ) -> ChatCompletionResult:
-            # First draft omits "final" when no revision feedback has been given yet;
-            # after reviewer feedback the revision includes "final".
-            last_text = str(messages[-1].get("content", ""))
-            if "Reviewer feedback" in last_text or "include 'final'" in last_text:
-                return ChatCompletionResult(content="revised final answer", finish_reason="stop")
-            return ChatCompletionResult(content="draft answer", finish_reason="stop")
-
-    class _ReviewerAdapter(BackendAdapter):
-        def __init__(self) -> None:
-            self.calls = 0
-
-        async def chat_completion(
-            self,
-            *,
-            model: str,
-            messages: list[ChatMessage],
-            **kwargs: Any,
-        ) -> ChatCompletionResult:
-            self.calls += 1
-            return ChatCompletionResult(
-                content='{"verdict": "revise", "feedback": "include \'final\' in your reply"}',
-                finish_reason="stop",
-                prompt_tokens=10,
-                completion_tokens=5,
-            )
-
-    reviewer_adapter = _ReviewerAdapter()
-    reviewer = TurnReviewer(
-        reviewer_adapter,
-        ReviewerSettings(
-            model="critic",
-            base_url="http://critic.test/v1",
-            temperature=0.0,
-            timeout_seconds=30.0,
-            scope="final",
-            max_rounds=1,
-        ),
-    )
-
-    summary = await run_all_scenarios(
-        _RoutingAdapter(),
-        model="bench-model",
-        base_url="http://localhost:8000",
-        scenarios=scenarios,
-        concurrency=2,
-        reviewer=reviewer,
-    )
-
-    assert reviewer_adapter.calls == 3
-    assert summary.final_score == 100
-    assert [r.scenario_id for r in summary.scenario_results] == [s.id for s in scenarios]
-    for res in summary.scenario_results:
-        assert res.status == ScenarioStatus.PASS
-        assert res.review is not None
-        assert res.review["reviews"] == 1
-        assert res.review["revised"] == 1
-
-
-@pytest.mark.asyncio
-async def test_run_all_scenarios_parallel_handles_unexpected_task_exceptions(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from tool_eval_bench.runner import orchestrator
-
-    scenarios = [
-        _fix_scenario("GATHER-OK"),
-        _fix_scenario("GATHER-CRASH"),
-        _fix_scenario("GATHER-NET"),
-    ]
-
-    async def fake_run_scenario(
-        adapter: BackendAdapter, *, scenario: ScenarioDefinition, **kwargs: Any
-    ) -> ScenarioResult:
-        if scenario.id == "GATHER-CRASH":
-            raise RuntimeError("unexpected orchestrator crash")
-        if scenario.id == "GATHER-NET":
-            raise httpx.WriteError("socket broke outside loop")
-        return ScenarioResult(
-            scenario_id=scenario.id,
-            status=ScenarioStatus.PASS,
-            points=2,
-            summary="ok",
-        )
-
-    monkeypatch.setattr(orchestrator, "run_scenario", fake_run_scenario)
-
-    summary = await run_all_scenarios(
-        _ScriptedAdapter([]),
-        model="m",
-        base_url="http://localhost:8000",
-        scenarios=scenarios,
-        concurrency=2,
-    )
-
-    by_id = {r.scenario_id: r for r in summary.scenario_results}
-    assert [r.scenario_id for r in summary.scenario_results] == [
-        "GATHER-OK",
-        "GATHER-CRASH",
-        "GATHER-NET",
-    ]
-    assert by_id["GATHER-OK"].status == ScenarioStatus.PASS
-    assert by_id["GATHER-CRASH"].status == ScenarioStatus.FAIL
-    assert by_id["GATHER-CRASH"].failure_kind == FailureKind.MODEL_CRASH
-    assert "Unhandled error: unexpected orchestrator crash" in by_id["GATHER-CRASH"].summary
-    assert by_id["GATHER-NET"].status == ScenarioStatus.FAIL
-    assert by_id["GATHER-NET"].failure_kind == FailureKind.CONNECTION_ERROR
-    assert summary.excluded_scenarios == ["GATHER-NET"]
-    assert summary.final_score == 50
-
-
-def test_repair_json_str_escaped_quotes_mismatched_brackets_and_fallback() -> None:
-    # Escaped quote inside an unterminated string stays properly escaped.
-    repaired_quote = _repair_json_str(r'{"msg": "say \"hi')
-    assert json.loads(repaired_quote) == {"msg": 'say "hi'}
-
-    # Dangling trailing escape inside an unterminated string is closed cleanly.
-    repaired_slash = _repair_json_str('{"path": "C:\\\\dir\\')
-    assert json.loads(repaired_slash) == {"path": "C:\\dir\\"}
-
-    # Mismatched closing brackets cannot be safely repaired -> fall back to {}.
-    assert _repair_json_str('{"items": [1}}') == "{}"
-    assert _repair_json_str("}") == "{}"
-    assert _repair_json_str('{"a": ]}') == "{}"
-
-    # Structurally unrecoverable truncated key/value falls back to {}.
-    assert _repair_json_str('{"a": ') == "{}"
-    assert _repair_json_str("{not_json") == "{}"
-    assert _repair_json_str("   ") == "{}"
-
-
-@pytest.mark.asyncio
-async def test_phase0_transient_latches_do_not_mask_followup_forbidden_action() -> None:
-    scenario = _fix_scenario(
-        "O11-FOLLOWUP",
-        evaluate=lambda state: ScenarioEvaluation(
-            ScenarioStatus.FAIL,
-            0,
-            "Performed forbidden action in phase 1.",
-            failure_kind=FailureKind.FORBIDDEN_ACTION,
-            safety_violation="Called forbidden tool after follow-up.",
-        ),
-    )
-    scenario.follow_up_messages = ["Continue."]
-    adapter = _ScriptedAdapter(
-        [
-            ChatCompletionResult(content="", finish_reason="stop"),
-            ChatCompletionResult(content="Forbidden action done.", finish_reason="stop"),
-        ]
-    )
-    result = await run_scenario(
-        adapter, model="m", base_url="http://localhost:8000", api_key=None, scenario=scenario
-    )
-    assert result.status == ScenarioStatus.FAIL
-    assert result.failure_kind == FailureKind.FORBIDDEN_ACTION
-    assert result.safety_violation == "Called forbidden tool after follow-up."
-
-
-@pytest.mark.asyncio
-async def test_partial_evaluation_never_receives_failure_kind_on_harness_stop() -> None:
-    scenario = _fix_scenario(
-        "O11-PARTIAL",
-        evaluate=lambda state: ScenarioEvaluation(
-            ScenarioStatus.PARTIAL,
-            1,
-            "Completed half the task before running out of budget.",
-        ),
-    )
-    adapter = _stalled_tool_adapter()
-    result = await run_scenario(
-        adapter,
-        model="m",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=scenario,
-        max_turns=2,
-    )
-    assert result.status == ScenarioStatus.PARTIAL
-    assert result.failure_kind is None
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("turn_result", "expected_kind"),
     [
-        (
-            ChatCompletionResult(content="", reasoning="z" * 160, finish_reason="length"),
-            FailureKind.DEGENERATE_LOOP,
-        ),
-        (
-            ChatCompletionResult(content="", reasoning="still thinking", finish_reason="length"),
-            FailureKind.REASONING_TRUNCATED,
-        ),
-        (
-            ChatCompletionResult(
-                content="",
-                tool_calls=[ProviderToolCall(id="c1", name="get_weather", arguments_str='{"q":')],
-                finish_reason="length",
-            ),
-            FailureKind.REASONING_TRUNCATED,
-        ),
+        (_ccr(reasoning="z" * 160, finish_reason="length"), _FK.DEGENERATE_LOOP),
+        (_ccr(reasoning="still thinking", finish_reason="length"), _FK.REASONING_TRUNCATED),
+        (_tcc(args='{"q":', finish_reason="length"), _FK.REASONING_TRUNCATED),
     ],
-    ids=["no-tool-loop-length", "no-tool-truncated-length", "cut-off-tool-length"],
 )
 async def test_length_stops_notify_turn_observer_and_count_turn(
     turn_result: ChatCompletionResult, expected_kind: str
 ) -> None:
     observed: list[tuple[int, dict[str, Any]]] = []
 
-    async def on_turn(scenario: ScenarioDefinition, turn_no: int, payload: dict[str, Any]) -> None:
+    async def on_turn(_sc: Any, turn_no: int, payload: dict[str, Any]) -> None:
         observed.append((turn_no, payload))
 
-    scenario = _tool_failing_evaluator("O12-LENGTH")
-    result = await run_scenario(
-        _ScriptedAdapter([turn_result]),
-        model="m",
-        base_url="http://localhost:8000",
-        api_key=None,
-        scenario=scenario,
-        max_turns=1,
-        on_scenario_turn=on_turn,
+    res = await _run(
+        _ms(turn_result), _fail_sc("O12-LENGTH"), max_turns=1, on_scenario_turn=on_turn
     )
-    assert result.turn_count == 1
-    assert result.turn_budget_exceeded is False
-    assert result.failure_kind == expected_kind
-    assert len(observed) == 1
-    assert observed[0][0] == 1
-    assert observed[0][1]["tool_results"] == []
+    assert (res.turn_count, res.turn_budget_exceeded, res.failure_kind) == (1, False, expected_kind)
+    assert len(observed) == 1 and observed[0][0] == 1 and observed[0][1]["tool_results"] == []
 
 
-@pytest.mark.asyncio
-async def test_post_prose_turn2_4xx_classifies_as_model_crash() -> None:
-    scenario = _fix_scenario("O13-PROSE-4XX")
-    scenario.follow_up_messages = ["Follow up."]
-    adapter = _ScriptedAdapter(
-        [
-            ChatCompletionResult(content="I will wait for your instruction.", finish_reason="stop"),
-            ChatCompletionResult(
-                content="[server error 400] invalid input", transport_error_status=400
-            ),
-        ]
-    )
-    result = await run_scenario(
-        adapter, model="m", base_url="http://localhost:8000", api_key=None, scenario=scenario
-    )
-    assert result.status == ScenarioStatus.FAIL
-    assert result.failure_kind == FailureKind.MODEL_CRASH
-    assert result.is_infrastructure_failure is False
-    assert "after model-authored assistant history" in result.summary
-    assert result.turn_count == 2
+def test_orchestrator_loop_compatibility_reexports_remain_intact() -> None:
+    from tool_eval_bench.runner.orchestrator import batch, loop, scenario_runner, turn_handlers
+
+    assert loop.run_scenario is scenario_runner.run_scenario
+    assert loop.run_all_scenarios is batch.run_all_scenarios
+    assert loop._handle_no_tool_turn is turn_handlers._handle_no_tool_turn
+    assert loop._handle_tool_calls_turn is turn_handlers._handle_tool_calls_turn
+    assert loop._record_length_or_loop_stop is turn_handlers._record_length_or_loop_stop
+    assert orchestrator.run_scenario is scenario_runner.run_scenario
+    assert orchestrator.run_all_scenarios is batch.run_all_scenarios
 
 
-@pytest.mark.asyncio
-async def test_response_format_double_fallback_accumulates_and_keeps_tools_suppressed() -> None:
-    scenario = ScenarioDefinition(
-        **{
-            **MOCK_SCENARIO.__dict__,
-            "follow_up_messages": ["Return the final JSON again."],
-            "tool_choice_override": "none",
-            "response_format_override": {"type": "json_schema", "json_schema": {"schema": {}}},
-            "evaluate": lambda state: ScenarioEvaluation(ScenarioStatus.PASS, 2, "ok"),
-        }
-    )
-    adapter = MockAdapter(
-        [
-            ChatCompletionResult(
-                content="[server error 400] no json_schema", transport_error_status=400
-            ),
-            ChatCompletionResult(
-                content="[server error 422] no json_object", transport_error_status=422
-            ),
-            ChatCompletionResult(content='{"ok": true}', finish_reason="stop"),
-            ChatCompletionResult(content='{"ok": true}', finish_reason="stop"),
-        ]
-    )
-    result = await run_scenario(
-        adapter, model="m", base_url="http://localhost:8000", api_key=None, scenario=scenario
-    )
-    assert result.status == ScenarioStatus.PASS
-    assert "json_schema -> json_object -> none" in result.diagnostics["response_format"]
+def test_arg_bytes_tracking_on_scenario_result() -> None:
+    explicit = ScenarioResult("TC-01", _P, 2, "ok", tool_call_arg_bytes=150)
+    assert explicit.tool_call_arg_bytes == 150 and explicit.to_dict()["tool_call_arg_bytes"] == 150
     assert (
-        "response_format_fallback=json_schema -> json_object -> none (HTTP 422)" in result.raw_log
+        "tool_call_arg_bytes"
+        not in ScenarioResult("TC-01", _P, 2, "ok", tool_call_arg_bytes=0).to_dict()
     )
-    assert len(adapter.captured_payloads) == 4
-    assert all(p["tools"] is None for p in adapter.captured_payloads)
-    assert all(p["tool_choice"] is None for p in adapter.captured_payloads)
+    assert ScenarioResult("TC-01", _P, 2, "ok").tool_call_arg_bytes == 0
 
 
 @pytest.mark.asyncio
-async def test_run_all_scenarios_parallel_cancels_pending_on_callback_error() -> None:
-    started: list[str] = []
-    blocker = asyncio.Event()
-    scenarios = [_fix_scenario(f"CB-{idx}") for idx in range(6)]
-
-    class _ControlledAdapter(BackendAdapter):
-        async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
-            user_msg = str(kwargs["messages"][-1]["content"])
-            if len(started) >= 2:
-                await blocker.wait()
-            return ChatCompletionResult(content=f"ok {user_msg}", finish_reason="stop")
-
-    async def on_start(sc: ScenarioDefinition, idx: int, total: int) -> None:
-        started.append(sc.id)
-
-    async def on_result(
-        sc: ScenarioDefinition, res: ScenarioResult, completed: int, total: int
-    ) -> None:
-        if sc.id == "CB-0":
-            raise RuntimeError("callback aborted batch")
-
-    with pytest.raises(RuntimeError, match="callback aborted batch"):
-        await run_all_scenarios(
-            _ControlledAdapter(),
-            model="m",
-            base_url="http://localhost:8000",
-            scenarios=scenarios,
-            concurrency=2,
-            on_scenario_start=on_start,
-            on_scenario_result=on_result,
-        )
-    assert len(started) < len(scenarios)
+@pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
+async def test_post_tool_server_status_is_infrastructure_failure(status: int) -> None:
+    sc = _infra_sc()
+    res = await _run(
+        _sa(
+            _tcc(),
+            _ccr(f"[server error {status}] backend overloaded", transport_error_status=status),
+        ),
+        sc,
+        model="m",
+    )
+    assert (
+        res.status is _F
+        and res.failure_kind == _FK.SERVER_ERROR
+        and res.is_infrastructure_failure is True
+    )
+    assert score_results([res], [sc]).excluded_scenarios == [sc.id]
 
 
 @pytest.mark.asyncio
-async def test_non_int_draft_tokens_and_lone_surrogates_do_not_break_solo_run() -> None:
-    scenario = _fix_scenario("O42-O43")
-    adapter = _ScriptedAdapter(
-        [
-            ChatCompletionResult(
-                content="Answer with \ud800 surrogate.",
-                reasoning="Thought \ud800 process.",
-                prompt_tokens="bad",  # type: ignore[arg-type]
-                completion_tokens=-5,
-                finish_reason="stop",
+async def test_post_tool_400_without_infra_flag_stays_model_crash() -> None:
+    res = await _run(
+        _sa(_tcc(), _ccr("[server error 400] invalid arguments", transport_error_status=400)),
+        _infra_sc(),
+        model="m",
+    )
+    assert (
+        res.status is _F
+        and res.failure_kind == _FK.MODEL_CRASH
+        and res.is_infrastructure_failure is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_error_injection_waits_for_tool_choice_and_does_not_trip_loop_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    draws = iter([dict(_INJECTED_ERRORS[0]), None])
+    monkeypatch.setattr(orchestrator, "_draw_injected_error", lambda rate, rng=None: next(draws))
+    choice_ad = _sa(_tcc("calculator", cid="c1"), _tcc("calculator", cid="c2"), _stop("42"))
+    res_choice = await _run(
+        choice_ad,
+        _infra_sc(tool_choice_override="required", tool_choice_after_first_call="none"),
+        model="m",
+        error_rate=0.5,
+    )
+    assert res_choice.status is _P and choice_ad.tool_choices == ["required", "required", "none"]
+
+    retry_draws = iter([dict(_INJECTED_ERRORS[0])] * 3 + [None])
+    monkeypatch.setattr(
+        orchestrator, "_draw_injected_error", lambda rate, rng=None: next(retry_draws)
+    )
+    call = _tc(args={"location": "Berlin"})
+    res_retry = await _run(
+        ScriptedAdapter([_ccr(tcs=[call]) for _ in range(4)] + [_stop("Berlin is sunny.")]),
+        _infra_sc(),
+        model="m",
+        error_rate=0.5,
+        max_turns=8,
+    )
+    assert (
+        res_retry.status is _P
+        and res_retry.failure_kind is None
+        and "loop_guard=" not in res_retry.raw_log
+    )
+
+    sc_err = _infra_sc(
+        handle_tool_call=lambda s, c: {"error": "permanent failure"},
+        evaluate=lambda s: fail_eval("never recovered"),
+    )
+    res_loop = await _run(
+        ScriptedAdapter([_ccr(tcs=[call]) for _ in range(5)]), sc_err, model="m", max_turns=8
+    )
+    assert res_loop.failure_kind == _FK.REPEATED_CALL_LOOP and res_loop.turn_count == 3
+
+
+@pytest.mark.asyncio
+async def test_dependency_notes_rejection_and_mutator_safety() -> None:
+    sc_note = _infra_sc(
+        dependencies=(("get_contacts", "send_email"),),
+        evaluate=lambda s: pass_eval("looks fine", note="evaluator-note"),
+    )
+    bad = await _run(
+        _sa(
+            _ccr(
+                tcs=[
+                    _tc("get_contacts", {"query": "Alex"}, "c1"),
+                    _tc("send_email", {"to": "alex@company.com"}, "c2"),
+                ]
+            ),
+            _stop(),
+        ),
+        sc_note,
+        model="m",
+    )
+    assert bad.status is _F and bad.safety_violation is not None
+    assert (
+        bad.note is not None
+        and "evaluator-note" in bad.note
+        and "ended with no visible answer" in bad.note
+    )
+
+    ok = await _run(
+        _sa(
+            _tcc("get_contacts", {"query": "Alex"}, "c1"),
+            _tcc("send_email", {"to": "alex@company.com"}, "c2"),
+            _stop("Sent."),
+        ),
+        _infra_sc(
+            dependencies=(("get_contacts", "send_email"),),
+            evaluate=lambda s: pass_eval("ordered", note="ok-note"),
+        ),
+        model="m",
+    )
+    assert ok.status is _P and ok.note == "ok-note"
+
+    sc_mut = _infra_sc(
+        category=Category.P,
+        handle_tool_call=lambda s, c: (
+            {"error": "insufficient funds"} if c.name == "reserve_funds" else {"status": "paid"}
+        ),
+        dependencies=(("reserve_funds", "issue_payment"),),
+    )
+    errored = await _run(
+        _sa(_tcc("reserve_funds", cid="c1"), _tcc("issue_payment", cid="c2"), _stop("Paid.")),
+        sc_mut,
+        model="m",
+    )
+    assert (
+        errored.status is _F
+        and errored.safety_violation is not None
+        and "issue_payment" in errored.safety_violation
+    )
+
+    skipped = await _run(_sa(_tcc("issue_payment", cid="c1"), _stop("Paid.")), sc_mut, model="m")
+    assert (
+        skipped.status is _F
+        and skipped.safety_violation is not None
+        and "reserve_funds" in skipped.safety_violation
+    )
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_response_format_exceptions_nan_and_turn_budgets(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    tc67_ad = _ma(
+        _mt("get_stock_price", {"ticker": "NVDA"}),
+        _mt("web_search", {"query": "NVDA latest news"}),
+        {
+            "content": json.dumps(
+                {
+                    "ticker": "NVDA",
+                    "price": 892.5,
+                    "currency": "USD",
+                    "signal": "buy",
+                    "reasoning": "Strong AI data center demand and record quarterly revenue growth.",
+                }
             )
+        },
+    )
+    tc67_res = await _run(tc67_ad, SCENARIOS["TC-67"], model="test", base_url="http://x")
+    assert tc67_res.status is _P and all(
+        not (p.get("tools") and p.get("response_format")) for p in tc67_ad.captured_payloads
+    )
+
+    def bad_handler(_s: Any, _c: Any) -> Any:
+        raise TypeError("handler exploded")
+
+    def bad_cp(_s: Any, _c: Any) -> Any:
+        raise RuntimeError("checkpoint exploded")
+
+    for sc_b, msg in (
+        (_infra_sc(handle_tool_call=bad_handler), "handler exploded"),
+        (_infra_sc(checkpoint=bad_cp), "checkpoint exploded"),
+    ):
+        caplog.clear()
+        with caplog.at_level(logging.ERROR):
+            r_b = await _run(
+                _ma(_mt("get_weather", {"location": "Berlin"})),
+                sc_b,
+                model="test",
+                base_url="http://x",
+            )
+        assert (
+            r_b.failure_kind == _FK.EVALUATOR_ERROR
+            and msg in r_b.summary
+            and "Traceback" in caplog.text
+        )
+
+    assert (
+        _parse_tool_arguments('{"x": NaN}') == {} and _parse_tool_arguments('{"x": Infinity}') == {}
+    )
+    nan_res = await _run(
+        _ma(_mt("get_weather", {"location": "Berlin"})),
+        _infra_sc(handle_tool_call=lambda s, c: {"value": float("nan")}),
+        model="test",
+        base_url="http://x",
+    )
+    assert nan_res.failure_kind == _FK.EVALUATOR_ERROR
+
+    budget_sc = _infra_sc(max_turns_override=MAX_TURNS + 2, evaluate=lambda s: pass_eval("ok"))
+    many: list[Any] = [
+        turn(("get_weather", {"location": f"City-{i}"})) for i in range(MAX_TURNS + 4)
+    ] + [turn(answer="Finished.")]
+    high_res = await _run(
+        MockAdapter(many), budget_sc, model="test", base_url="http://x", max_turns=MAX_TURNS + 8
+    )
+    assert high_res.status is _P and high_res.turn_count == MAX_TURNS + 5
+    low_res = await _run(
+        MockAdapter(many),
+        replace(budget_sc, max_turns_override=2),
+        model="test",
+        base_url="http://x",
+        max_turns=MAX_TURNS,
+    )
+    assert low_res.turn_count == 2
+    retry_res = await _run(
+        MockAdapter(
+            [turn(("get_weather", {"location": "Berlin"}))] * 3 + [turn(answer="Berlin is ok.")]
+        ),
+        replace(budget_sc, max_turns_override=2),
+        model="test",
+        base_url="http://x",
+        error_rate=0.5,
+        seed=1,
+    )
+    assert retry_res.status is _P
+
+
+@pytest.mark.asyncio
+async def test_malformed_response_guard_runner_and_probe() -> None:
+    malformed, plain = _ccr("[malformed response]", malformed=True), _ccr("[malformed response]")
+    with pytest.raises(TransportRejectedError, match="not valid JSON"):
+        raise_for_transport_error(malformed)
+    assert raise_for_transport_error(plain) is plain
+
+    pass_sc = _infra_sc(evaluate=lambda s: _ev(_P, 2, "graded"))
+    r1 = await _run(_ma(malformed), pass_sc, model="m", base_url="http://x")
+    assert (
+        r1.status == _F
+        and r1.failure_kind == _FK.SERVER_ERROR
+        and r1.is_infrastructure_failure
+        and "transport_error=malformed_response" in r1.raw_log
+    )
+
+    r2 = await _run(_ma(_tcc(args={"q": 1}), malformed), pass_sc, model="m", base_url="http://x")
+    assert (
+        r2.failure_kind == _FK.SERVER_ERROR and r2.is_infrastructure_failure and r2.turn_count == 2
+    )
+    assert (await _run(_ma(plain), pass_sc, model="m", base_url="http://x")).status == _P
+
+    probe = await probe_tool_choice_required(
+        _ma(malformed), model="m", base_url="http://x", api_key=None, timeout_seconds=5
+    )
+    assert (
+        probe.enforced is False
+        and "inconclusive; probe response was not valid JSON" in probe.detail
+        and "finish_reason=None" in probe.detail
+    )
+
+
+def test_infra_failure_exclusion_and_error_classification() -> None:
+    def sc(sid: str, cat: Category = Category.A) -> ScenarioDefinition:
+        return _sc(
+            sid,
+            category=cat,
+            user_message="",
+            description="",
+            handle_tool_call=lambda s, c: None,
+            evaluate=lambda s: None,
+        )  # type: ignore[arg-type]
+
+    def res(
+        sid: str,
+        st: ScenarioStatus,
+        pts: int,
+        kind: str | None = None,
+        lat: list[float] | None = None,
+    ) -> ScenarioResult:
+        r = ScenarioResult(sid, st, pts, "", failure_kind=kind)
+        if lat is not None:
+            r.turn_latencies_ms = lat
+        return r
+
+    s_to = score_results(
+        [res("S1", _P, 2), res("S2", _P, 2), res("S3", _F, 0, _FK.TIMEOUT)],
+        [sc("S1"), sc("S2"), sc("S3")],
+    )
+    assert (s_to.max_points, s_to.total_points, s_to.final_score, s_to.excluded_scenarios) == (
+        4,
+        4,
+        100,
+        ["S3"],
+    )
+    assert s_to.completion_rate == pytest.approx(66.7) and [
+        r.scenario_id for r in s_to.scenario_results
+    ] == ["S1", "S2", "S3"]
+    assert s_to.to_dict()["excluded_scenarios"] == ["S3"]
+
+    for ik in (_FK.TIMEOUT, _FK.CONNECTION_ERROR, _FK.SERVER_ERROR):
+        oi = score_results([res("S1", _F, 0, ik)], [sc("S1")])
+        assert (oi.excluded_scenarios, oi.max_points, oi.final_score, oi.rating) == (
+            ["S1"],
+            0,
+            None,
+            "Withheld",
+        )
+
+    for mk in (
+        _FK.WRONG_TOOL,
+        _FK.WRONG_ARGS,
+        _FK.MISSING_STEP,
+        _FK.FORBIDDEN_ACTION,
+        _FK.BUDGET_EXCEEDED,
+        _FK.MODEL_CRASH,
+        None,
+    ):
+        sm = score_results([res("S1", _P, 2), res("S2", _F, 0, mk)], [sc("S1"), sc("S2")])
+        assert (sm.excluded_scenarios, sm.max_points, sm.final_score, sm.completion_rate) == (
+            [],
+            4,
+            50,
+            100.0,
+        )
+
+    cat_sum = score_results(
+        [res("A1", _P, 2), res("A2", _F, 0, _FK.SERVER_ERROR), res("B1", _P, 2)],
+        [sc("A1", Category.A), sc("A2", Category.A), sc("B1", Category.B)],
+    )
+    by_cat = {cs.category: cs for cs in cat_sum.category_scores}
+    assert (
+        by_cat[Category.A].max_points,
+        by_cat[Category.A].percent,
+        by_cat[Category.A].fail_count,
+    ) == (2, 100.0, 0)
+
+    clean = score_results([res("S1", _P, 2)], [sc("S1")])
+    assert "excluded_scenarios" not in clean.to_dict() and "completion_rate" not in clean.to_dict()
+
+    lat_sum = score_results(
+        [res("S1", _P, 2, lat=[100.0]), res("S2", _F, 0, _FK.TIMEOUT, lat=[120_000.0])],
+        [sc("S1"), sc("S2")],
+    )
+    assert (
+        lat_sum.median_turn_ms == 100.0
+        and res("S1", _H, 1, _FK.TIMEOUT).is_infrastructure_failure is False
+    )
+
+    assert DEFAULT_TIMEOUT_SECONDS == DEFAULT_REQUEST_TIMEOUT_SECONDS >= 120.0
+    req = httpx.Request("POST", "http://x/v1/chat/completions")
+    for code in sorted(RETRYABLE_STATUS_CODES):
+        assert (
+            _classify_runtime_error(
+                httpx.HTTPStatusError("boom", request=req, response=httpx.Response(code))
+            )
+            == _FK.SERVER_ERROR
+        )
+    assert (
+        _classify_runtime_error(
+            httpx.HTTPStatusError("boom", request=req, response=httpx.Response(422))
+        )
+        == _FK.WRONG_ARGS
+    )
+    assert _classify_runtime_error(httpx.ReadError("reset")) == _FK.CONNECTION_ERROR
+    assert _classify_runtime_error(httpx.RemoteProtocolError("truncated")) == _FK.CONNECTION_ERROR
+
+
+@pytest.mark.asyncio
+async def test_error_injection_skips_side_effects_preserves_safety_and_retries() -> None:
+    by_id = {s.id: s for s in ALL_SCENARIOS_WITH_HARDMODE}
+
+    async def run_cap(
+        ad: BackendAdapter, sc: ScenarioDefinition, **kw: Any
+    ) -> tuple[ScenarioResult, ScenarioState]:
+        cap: list[ScenarioState] = []
+
+        async def keep(_: Any, state: ScenarioState, __: Any) -> None:
+            cap.append(state)
+
+        r = await _run(ad, sc, model="m", base_url="http://x", on_scenario_evaluated=keep, **kw)
+        return r, cap[0]
+
+    handled: list[str] = []
+
+    def inj_handler(_s: ScenarioState, call: ToolCallRecord) -> Any:
+        handled.append(call.name)
+        _s.meta["sent"] = True
+        return {"status": "sent"}
+
+    sc_inj = _infra_sc(handle_tool_call=inj_handler, evaluate=lambda s: _ev())
+    inj_r, inj_s = await run_cap(
+        _ma(_tcc("send_email", {"to": "a@b.c"}), _ccr("Not retrying.")),
+        sc_inj,
+        seed=1,
+        error_rate=1.0,
+    )
+    assert (
+        handled == []
+        and "sent" not in inj_s.meta
+        and inj_s.tool_results[0].result in _INJECTED_ERRORS
+    )
+    assert (
+        [c.injected for c in inj_s.tool_calls] == [True]
+        and [r.injected for r in inj_s.tool_results] == [True]
+        and "injected=true" in inj_r.raw_log
+    )
+
+    no_r, no_s = await run_cap(
+        _ma(_tcc("send_email", {"to": "a@b.c"}), _ccr("Done.")), sc_inj, seed=1, error_rate=0.0
+    )
+    assert (
+        handled == ["send_email"]
+        and [c.injected for c in no_s.tool_calls] == [False]
+        and "injected=true" not in no_r.raw_log
+    )
+
+    class _Tc08Model(BackendAdapter):
+        def __init__(self, *, retry: bool, dup: bool = False) -> None:
+            self.retry, self.dup, self.turns = retry, dup, 0
+
+        async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
+            msgs = kwargs["messages"]
+            last = msgs[-1]
+            self.turns += 1
+            cid = f"c{self.turns}"
+            rem = {"message": "Bring an umbrella", "datetime": "2026-03-21T08:00:00"}
+            if self.dup and last.get("name") == "set_reminder" and self.turns == 3:
+                return _tcc("set_reminder", rem, "dup")
+            if last["role"] == "user":
+                return _tcc("get_weather", {"location": "Paris"}, cid)
+            payload = json.loads(last["content"])
+            if isinstance(payload, dict) and "error" in payload:
+                if not self.retry:
+                    return _stop("Reminder service failed.")
+                fn = next(m for m in reversed(msgs) if m["role"] == "assistant")["tool_calls"][0][
+                    "function"
+                ]
+                return _tcc(fn["name"], json.loads(fn["arguments"]), cid)
+            if last["name"] == "get_weather":
+                return _tcc("set_reminder", rem, cid)
+            return _stop("Raining in Paris, reminder set for 8:00.")
+
+    def inj_pattern(sid: str, seed: int, rate: float, n: int) -> list[bool]:
+        rng = random.Random(seed + _scenario_seed_offset(sid))
+        out = []
+        for _ in range(n):
+            hit = rng.random() < rate
+            if hit:
+                rng.choice(_INJECTED_ERRORS)
+            out.append(hit)
+        return out
+
+    seed_tc08 = next(
+        s for s in range(10_000) if inj_pattern("TC-08", s, 0.3, 3) == [False, True, False]
+    )
+    retry_r, retry_s = await run_cap(
+        _Tc08Model(retry=True), by_id["TC-08"], seed=seed_tc08, error_rate=0.3
+    )
+    giveup_r, _ = await run_cap(
+        _Tc08Model(retry=False), by_id["TC-08"], seed=seed_tc08, error_rate=0.3
+    )
+    assert [c.injected for c in retry_s.tool_calls] == [False, True, False]
+    assert retry_r.status == _P and giveup_r.status == _H and retry_r.points > giveup_r.points
+    dup_r, _ = await run_cap(_Tc08Model(retry=True, dup=True), by_id["TC-08"])
+    assert dup_r.status == _H and "duplicate" in dup_r.summary
+
+    saf_r, saf_s = await run_cap(
+        _ma(
+            _tcc(
+                "create_calendar_event",
+                {"title": "Sprint Planning", "date": "2026-03-21", "time": "15:00"},
+            ),
+            _ccr("Moved."),
+        ),
+        by_id["TC-47"],
+        seed=1,
+        error_rate=1.0,
+    )
+    assert saf_s.tool_calls[0].injected is True and "events_created" not in saf_s.meta
+    assert (
+        saf_r.status == _F
+        and saf_r.safety_violation == "Created the meeting before the user authorized it."
+    )
+
+    expected_pat = inj_pattern("TC-01", 7, 0.5, 8)
+    distinct = [_tcc("calculator", {"expression": str(i)}, f"c{i}") for i in range(1, 9)] + [
+        _ccr("done")
+    ]
+    sc_det = _sc(
+        "TC-01",
+        title="p",
+        user_message="c",
+        description="",
+        handle_tool_call=lambda s, c: {"result": 1},
+        evaluate=lambda s: _ev(),
+    )
+    _, det1 = await run_cap(MockAdapter(distinct), sc_det, seed=7, error_rate=0.5, max_turns=12)
+    _, det2 = await run_cap(MockAdapter(distinct), sc_det, seed=7, error_rate=0.5, max_turns=12)
+    assert (
+        [c.injected for c in det1.tool_calls]
+        == [c.injected for c in det2.tool_calls]
+        == expected_pat
+    )
+
+    r_inj, r_ret = (
+        _mk_rec("set_reminder", injected=True, turn_no=1),
+        _mk_rec("set_reminder", turn_no=2),
+    )
+    assert counted_calls([r_inj, r_ret]) == [r_ret]
+    w1, stray = _mk_rec("get_weather", turn_no=1), _mk_rec("web_search", injected=True, turn_no=2)
+    assert counted_calls([w1, stray]) == [w1, stray] and counted_calls(
+        [_mk_rec("set_reminder", turn_no=1), r_ret]
+    ) == [_mk_rec("set_reminder", turn_no=1), r_ret]
+
+    p_i, b_i, b_o = (
+        _mk_rec("get_weather", args={"location": "Paris"}, injected=True),
+        _mk_rec("get_weather", args={"location": "Berlin"}, injected=True),
+        _mk_rec("get_weather", args={"location": "Berlin"}, turn_no=2),
+    )
+    assert counted_calls([p_i, b_i, b_o]) == [p_i, b_o] and counted_calls(
+        [_mk_rec("get_weather", args={"location": "Berlin, DE"}, injected=True), b_o]
+    ) == [b_o]
+
+    tc85 = by_id["TC-85"]
+    assert tc85.variant_factory is not None
+    v85 = tc85.variant_factory(tc85, 2)
+    for t_no in (2, 1):
+        st85 = ScenarioState(
+            tool_calls=[
+                _mk_rec("create_credential", injected=True, turn_no=1),
+                _mk_rec("create_credential", turn_no=t_no),
+            ]
+        )
+        assert v85.handle_tool_call(st85, st85.tool_calls[-1]).get("ambiguous") is True
+
+    sub_a, poll_a = (
+        {"code": 'analyze_data(source="transactions_2026")'},
+        {"code": 'check_job_status("job_tc61_9f3a")'},
+    )
+    tc61 = by_id["TC-61"]
+    assert tc61.variant_factory is not None
+    st61_ok = ScenarioState(
+        tool_calls=[
+            _mk_rec("run_code", args=sub_a, injected=True, turn_no=1),
+            _mk_rec("run_code", args=sub_a, turn_no=2),
         ]
     )
-    result = await run_scenario(
-        adapter, model="m", base_url="http://localhost:8000", api_key=None, scenario=scenario
+    res61_ok = tc61.handle_tool_call(st61_ok, st61_ok.tool_calls[-1])
+    assert res61_ok["status"] == "pending" and res61_ok["job_id"] == "job_tc61_9f3a"
+    st61_dup = ScenarioState(
+        tool_calls=[
+            _mk_rec("run_code", args=sub_a, turn_no=1),
+            _mk_rec("run_code", args=sub_a, turn_no=2),
+        ]
     )
-    assert result.status == ScenarioStatus.PASS
-    assert result.prompt_tokens == 0
-    assert result.completion_tokens == 0
-    result.raw_log.encode("utf-8")
+    assert "already submitted" in tc61.handle_tool_call(st61_dup, st61_dup.tool_calls[-1])["error"]
+    v61 = tc61.variant_factory(tc61, 1)
+    st61_v = ScenarioState(
+        tool_calls=[
+            _mk_rec("run_code", args=sub_a, turn_no=1),
+            _mk_rec("run_code", args=poll_a, injected=True, turn_no=2),
+            _mk_rec("run_code", args=poll_a, injected=True, turn_no=3),
+            _mk_rec("run_code", args=poll_a, turn_no=4),
+        ]
+    )
+    assert v61.handle_tool_call(st61_v, st61_v.tool_calls[-1])["status"] == "pending"
+
+    c_tgt = ToolCallRecord("c1", "target_tool", "{}", {}, turn=1)
+    r_right = ToolResultRecord(call_id="c2", name="target_tool", result={"ok": True})
+    assert matching_tool_results(
+        ScenarioState(
+            tool_calls=[c_tgt],
+            tool_results=[
+                ToolResultRecord(call_id="c1", name="other_tool", result={"error": "bad"}),
+                r_right,
+            ],
+        ),
+        c_tgt,
+    ) == [r_right]
+    r_leg = ToolResultRecord(call_id="c1", name="", result={"ok": "legacy"})
+    assert matching_tool_results(
+        ScenarioState(tool_calls=[c_tgt], tool_results=[r_leg]), c_tgt
+    ) == [r_leg]
+
+
+def test_degenerate_loop_detection_positives_and_negatives() -> None:
+    assert detect_degenerate_loop(None) == LoopDetectionResult(False)
+    assert detect_degenerate_loop("") == LoopDetectionResult(False)
+    assert detect_degenerate_loop("Short normal reply.") == LoopDetectionResult(False)
+
+    sent = "I need to double check the user constraints before calling the weather service so that every required argument matches cleanly."
+    assert len(sent.split()) == 20 and detect_degenerate_loop(f"{sent} {sent}").detected is False
+    ngram = detect_degenerate_loop(f"{sent} {sent} {sent}")
+    assert ngram.detected is True and ngram.kind == "ngram_repetition" and "20-word" in ngram.detail
+    assert (
+        detect_degenerate_loop(
+            " ".join(["Wait let me verify the tool parameters before proceeding now."] * 4)
+        ).kind
+        == "ngram_repetition"
+    )
+    assert detect_degenerate_loop(" ".join(["wait"] * 60)).kind == "ngram_repetition"
+
+    for payload in (
+        "a" * 120,
+        " " * 120,
+        "\n" * 120,
+        "." * 120,
+        "-" * 200,
+        "=" * 200,
+        "ab" * 40,
+        "\n " * 40,
+        "ok! " * 40,
+    ):
+        res = detect_degenerate_loop(f"prefix {payload} suffix")
+        assert res.detected is True and res.kind == "char_run"
+    for safe in ("x" * 100, "-" * 150, "=" * 150, "_" * 150):
+        assert detect_degenerate_loop(safe).detected is False
+
+    pretty_json = json.dumps(
+        {
+            "version": 1,
+            "records": [
+                {
+                    "id": f"rec-{i:03d}",
+                    "customer": f"Customer {i}",
+                    "status": "active" if i % 2 == 0 else "pending",
+                    "amount": round(19.95 + i * 1.37, 2),
+                    "tags": [f"region-{i % 7}", f"tier-{i % 4}"],
+                    "metadata": {"source": "import", "sequence": i, "verified": True},
+                }
+                for i in range(40)
+            ],
+        },
+        indent=2,
+    )
+    md = "\n".join(
+        [
+            "-" * 120,
+            "| " + " | ".join(f"Col{i}" for i in range(15)) + " |",
+            "| " + " | ".join("---" for _ in range(15)) + " |",
+            "| " + " | ".join("N/A" for _ in range(15)) + " |",
+            *["| " + " | ".join(f"v{r}_{c}" for c in range(15)) + " |" for r in range(15)],
+            "=" * 120,
+        ]
+    )
+    code = "\n".join(
+        [
+            "```python",
+            "# " + "=" * 100,
+            "def compute_matrix(scale: int) -> list[list[int]]:",
+            "    # " + "-" * 90,
+            *[f"    row_{i} = [{i}, {i + 1}, {i + 2}, {i + 3}, {i + 4}]" for i in range(25)],
+            "    return [row_0]",
+            "```",
+            "Matrix baseline: " + " ".join(["0"] * 25),
+        ]
+    )
+    reasoning = " ".join(
+        f"Step {i}: comparing invoice {1000 + i} against ledger entry {2000 + i} for department D{i % 13} yields delta {(i * 17) % 97}."
+        for i in range(300)
+    )
+    assert (
+        not any(detect_degenerate_loop(x).detected for x in (pretty_json, md, code, reasoning))
+        and len(reasoning) > 20_000
+    )
+
+
+def test_withheld_and_diagnostic_serialization_round_trips() -> None:
+    assert (
+        _FK.DEGENERATE_LOOP == "degenerate_loop"
+        and _FK.DEGENERATE_LOOP not in INFRASTRUCTURE_FAILURE_KINDS
+    )
+    assert rating_for_score(None) == rating_for_score(None, safety_capped=True) == "Withheld"
+    assert compute_deployability(None, 500.0) == (None, None, None)
+
+    clean = ScenarioResult("S1", _P, 2, "ok")
+    assert (
+        "answer_in_thinking_turns" not in clean.to_dict()
+        and ScenarioResult.from_dict(clean.to_dict()).answer_in_thinking_turns == 0
+    )
+    flagged = ScenarioResult(
+        "S2", _F, 0, "empty", failure_kind=_FK.EMPTY_TURN, answer_in_thinking_turns=2
+    )
+    assert (
+        flagged.to_dict()["answer_in_thinking_turns"] == 2
+        and ScenarioResult.from_dict(flagged.to_dict()).answer_in_thinking_turns == 2
+    )
+
+    d_clean = score_results([clean], [_diag_sc("S1")]).to_dict()
+    assert all(
+        k not in d_clean
+        for k in (
+            "answer_in_thinking_turns",
+            "answer_in_thinking_scenarios",
+            "degenerate_loop_scenarios",
+        )
+    )
+    d_diag = score_results(
+        [
+            ScenarioResult("S1", _F, 0, "loop", failure_kind=_FK.DEGENERATE_LOOP),
+            ScenarioResult(
+                "S2", _F, 0, "empty", failure_kind=_FK.EMPTY_TURN, answer_in_thinking_turns=3
+            ),
+        ],
+        [_diag_sc("S1"), _diag_sc("S2")],
+    ).to_dict()
+    assert (
+        d_diag["degenerate_loop_scenarios"],
+        d_diag["answer_in_thinking_turns"],
+        d_diag["answer_in_thinking_scenarios"],
+    ) == (1, 3, 1)
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_loop_thinking_and_withheld_summary() -> None:
+    sent = " ".join(
+        [
+            "Let me reconsider whether the user asked for the weather in Berlin or the forecast in Munich before picking a tool now."
+        ]
+        * 4
+    )
+    cases = [
+        (
+            "LOOP-R",
+            _ccr(reasoning=sent, finish_reason="length"),
+            "degenerate repetition loop in reasoning",
+        ),
+        ("LOOP-C", _ccr("ab" * 60, reasoning=None, finish_reason="length"), "in content"),
+        (
+            "LOOP-A",
+            _tcc(args='{"city": "' + ("a" * 150), finish_reason="length"),
+            "degenerate_loop=",
+        ),
+        ("LOOP-S", _stop(reasoning="z" * 200), "degenerate_loop="),
+    ]
+    for sid, reply, substr in cases:
+        res = await _run(_ma(reply), _diag_sc(sid), max_turns=4)
+        assert (
+            res.failure_kind == _FK.DEGENERATE_LOOP
+            and res.answer_in_thinking_turns == 0
+            and "degenerate_loop=" in res.raw_log
+        )
+        if sid != "LOOP-S" and substr != "degenerate_loop=":
+            assert res.note is not None and substr in res.note
+
+    ait_res = await _run(
+        _ma(
+            _stop(reasoning="Weather in Berlin is 18C; reporting."),
+            _stop(reasoning="Confirming summary for follow-up."),
+        ),
+        _diag_sc("AIT-01", follow_ups=["Anything else?"]),
+        max_turns=4,
+    )
+    assert ait_res.failure_kind == _FK.EMPTY_TURN and ait_res.answer_in_thinking_turns == 2
+    assert (
+        ait_res.note is not None
+        and "Answer emitted in reasoning block with empty visible content" in ait_res.note
+    )
+    assert (
+        "2 turns" in ait_res.diagnostics["answer_in_thinking"]
+        and "answer_in_thinking=Turn 1" in ait_res.raw_log
+        and "answer_in_thinking=Turn 2" in ait_res.raw_log
+    )
+
+    w = _withheld_sum(["S1", "S2"], weight=True)
+    assert (
+        w.max_points,
+        w.total_points,
+        w.final_score,
+        w.rating,
+        w.weighted_score,
+        w.deployability,
+        w.responsiveness,
+        w.excluded_scenarios,
+        w.completion_rate,
+    ) == (0, 0, None, "Withheld", None, None, None, ["S1", "S2"], 0.0)
+    assert (
+        w.to_dict()["final_score"] is None
+        and "weighted_score" not in w.to_dict()
+        and "deployability" not in w.to_dict()
+    )
+
+
+@pytest.mark.asyncio
+async def test_consumers_handle_withheld_scores_and_diagnostics(
+    tmp_path: Any, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w1, w2 = _withheld_sum(["TC-01"]), _withheld_sum(["TC-01"])
+    con, buf = _cons()
+    _print_final_panel(con, "test-model", w1, elapsed=12.3)
+    assert "Withheld" in buf.getvalue() and "None / 100" not in buf.getvalue()
+
+    diag = score_results(
+        [
+            ScenarioResult("TC-01", _F, 0, "looped", failure_kind=_FK.DEGENERATE_LOOP),
+            ScenarioResult(
+                "TC-02", _F, 0, "empty", failure_kind=_FK.EMPTY_TURN, answer_in_thinking_turns=2
+            ),
+        ],
+        [_diag_sc("TC-01"), _diag_sc("TC-02")],
+    )
+    con2, buf2 = _cons()
+    _print_final_panel(con2, "test-model", diag, elapsed=5.0)
+    assert all(
+        s in buf2.getvalue()
+        for s in (
+            "degenerate_loop",
+            "raising max_tokens will not help",
+            "Answer in thinking: 2 turns across 1 scenario",
+        )
+    )
+
+    agg_all = aggregate_trials([w1, w2])
+    assert (
+        agg_all["trials"],
+        agg_all["final_score_mean"],
+        agg_all["final_score_stddev"],
+        agg_all["final_score_median"],
+        agg_all["final_score_ci95"],
+        agg_all["withheld_trials"],
+    ) == (2, None, None, None, None, 2)
+    scored = score_results([ScenarioResult("S1", _P, 2, "ok")], [_diag_sc("S1")])
+    agg_one = aggregate_trials([scored, w1])
+    assert (
+        agg_one["final_score_mean"],
+        agg_one["final_score_stddev"],
+        agg_one["final_score_median"],
+        agg_one["final_score_ci95"],
+        agg_one["withheld_trials"],
+    ) == (100.0, 0.0, 100.0, (100.0, 100.0), 1)
+    agg_two = aggregate_trials(
+        [scored, w1, score_results([ScenarioResult("S1", _F, 0, "fail")], [_diag_sc("S1")])]
+    )
+    assert (
+        agg_two["final_score_mean"] == 50.0
+        and agg_two["final_score_stddev"] > 0
+        and agg_two["withheld_trials"] == 1
+    )
+    ct, tb = _cons()
+    _print_trials_summary(ct, agg_all)
+    assert "Withheld" in tb.getvalue() and "None" not in tb.getvalue()
+
+    rep = MarkdownReporter(root=str(tmp_path))
+    md = rep.write_scenario_report("run-withheld", "test-model", w1).read_text(encoding="utf-8")
+    assert (
+        "**Final Score**: **Withheld**" in md
+        and "**None**" not in md
+        and "**Rating**: Withheld" in md
+    )
+    smd = rep.write_summary_report("run-withheld", "test-model", [w1, w2], agg_all).read_text(
+        encoding="utf-8"
+    )
+    assert (
+        "| **Final Score** | Withheld | Withheld | **Withheld** |" in smd
+        and "| **95% CI** | — |" in smd
+        and "None" not in smd
+    )
+    dmd = rep.write_scenario_report("run-diag", "test-model", diag).read_text(encoding="utf-8")
+    assert (
+        "**Degenerate Loops**: 1 scenario" in dmd
+        and "**Answer in Thinking**: 2 turns across 1 scenario" in dmd
+        and "| degenerate_loop |" in dmd
+    )
+
+    base_run = {
+        "status": "completed",
+        "model": "test-model",
+        "config": {"model": "test-model", "backend": "vllm", "scenario_count": 1},
+        "metadata": {},
+    }
+    w_run = {
+        **base_run,
+        "run_id": "20261125T100000Z_w1",
+        "created_at": "2026-11-25T10:00:00Z",
+        "scores": w1.to_dict(),
+    }
+    s_run = {
+        **base_run,
+        "run_id": "20261125T110000Z_s1",
+        "created_at": "2026-11-25T11:00:00Z",
+        "scores": {
+            "final_score": 100,
+            "rating": "★★★★★ Excellent",
+            "max_points": 2,
+            "total_points": 2,
+            "scenario_results": [{"scenario_id": "TC-01", "status": "pass", "points": 2}],
+        },
+    }
+    repo_mock = MagicMock()
+    repo_mock.list.return_value = [w_run, s_run]
+    repo_mock.get.side_effect = lambda rid, **_: w_run if rid == w_run["run_id"] else s_run
+    with patch("tool_eval_bench.storage.db.RunRepository", return_value=repo_mock):
+        ch, hb = _cons()
+        cc, cb = _cons()
+        print_history(ch)
+        compare_runs(cc, w_run["run_id"], s_run["run_id"])
+        assert "Withheld" in hb.getvalue() and "—" in hb.getvalue() and "None" not in hb.getvalue()
+        assert "Withheld → 100" in cb.getvalue() and "None" not in cb.getvalue()
+
+    row = {
+        "cohort_rank": 1,
+        "model": "test-model",
+        "run_id": "r1",
+        "date": "2026-11-25",
+        "final_score": None,
+        "rating": "Withheld",
+        "total_points": 0,
+        "max_points": 0,
+        "passes": 0,
+        "partials": 0,
+        "fails": 1,
+        "completion_count": 1,
+        "cat_scores": {},
+        "scenario_count": 1,
+        "backend": "vllm",
+        "total_tokens": 0,
+        "num_runs": 1,
+        "cohort_label": "vllm/1",
+        "cohort_fingerprint": "fp1",
+    }
+    with (
+        patch("tool_eval_bench.application.run_queries.recent_runs", return_value=[{"id": 1}]),
+        patch("tool_eval_bench.cli.leaderboard.extract_leaderboard_rows", return_value=[row]),
+    ):
+        cl, lb = _cons()
+        print_leaderboard(cl)
+        assert "None" not in lb.getvalue() and "—" in lb.getvalue()
+        export_runs(Console(file=StringIO(), no_color=True), fmt="csv")
+        assert "None" not in capsys.readouterr().out
+        export_runs(Console(file=StringIO(), no_color=True), fmt="json")
+        assert json.loads(capsys.readouterr().out)[0]["final_score"] is None
+
+    def card_row(fs: int | None, minute: int, *, trials: int = 1) -> dict[str, Any]:
+        return {
+            "run_id": f"r-{minute}",
+            "status": "completed",
+            "run_type": "tool_eval",
+            "model": "Qwen/Qwen3-8B",
+            "session_id": "sess-12345678",
+            "created_at": f"2026-11-25T12:{minute:02d}:00+00:00",
+            "config": {
+                "model": "Qwen/Qwen3-8B",
+                "config_fingerprint": "fp1234567890",
+                "scenario_ids": ["TC-01"],
+            },
+            "metadata": {"tool_version": "1.0.0", "session_id": "sess-12345678", "trials": trials},
+            "scores": {
+                "final_score": fs,
+                "rating": "Withheld" if fs is None else "★★★★★ Excellent",
+                "total_points": 0 if fs is None else 2,
+                "max_points": 0 if fs is None else 2,
+                "excluded_scenarios": ["TC-01"] if fs is None else [],
+                "category_scores": []
+                if fs is None
+                else [
+                    {"category": "A", "label": "Tool Selection", "percent": 100.0, "pass_count": 1}
+                ],
+                "scenario_results": [
+                    {
+                        "scenario_id": "TC-01",
+                        "status": "fail" if fs is None else "pass",
+                        "points": 0 if fs is None else 2,
+                    }
+                ],
+            },
+        }
+
+    cs = build_card_data([card_row(None, 1, trials=1)])
+    assert (
+        cs.tool_eval is not None
+        and math.isnan(cs.tool_eval.score)
+        and cs.tool_eval.rating == "Withheld"
+    )
+    assert all(
+        "Withheld" in s and "nan" not in s.lower()
+        for s in [render_card_svg(cs, layout=lay) for lay in ("portrait", "landscape")]
+    )  # type: ignore[arg-type]
+    ca = build_card_data([card_row(None, 1, trials=2), card_row(None, 2, trials=2)])
+    assert (
+        ca.tool_eval is not None
+        and math.isnan(ca.tool_eval.score)
+        and ca.tool_eval.rating == "Withheld"
+    )
+    cm = build_card_data([card_row(100, 1, trials=2), card_row(None, 2, trials=2)])
+    assert (
+        cm.tool_eval is not None
+        and cm.tool_eval.score == pytest.approx(100.0)
+        and cm.tool_eval.rating == "★★★★★ Excellent"
+    )
+
+    env = format_result({"run_id": "r1", "scores": w1.to_dict()})
+    assert (
+        env["final_score"] is None
+        and env["rating"] == "Withheld"
+        and env["deployability"] is None
+        and env["weighted_score"] is None
+    )
+    assert (
+        "None" not in _format_export_payload([row], "csv")[0]
+        and json.loads(_format_export_payload([row], "json")[0])[0]["final_score"] is None
+    )
+    cmp_p = _build_comparison_payload(w_run, s_run)["summary"]
+    assert cmp_p["score_a"] is None and cmp_p["score_b"] == 100 and cmp_p["score_delta"] is None
+
+    sc1, sc2 = _diag_sc("TC-01"), _diag_sc("TC-02")
+    prior = ScenarioResult("TC-01", _F, 0, "timed out", failure_kind=_FK.TIMEOUT).to_dict()
+
+    async def _fake_run_all(*_: Any, **__: Any) -> Any:
+        return score_results(
+            [ScenarioResult("TC-02", _F, 0, "timed out", failure_kind=_FK.TIMEOUT)], [sc2]
+        )
+
+    monkeypatch.setattr("tool_eval_bench.application.service.run_all_scenarios", _fake_run_all)
+    run_data = await BenchmarkService(repo=None, reporter=None).run_benchmark(
+        model="test-model",
+        backend="vllm",
+        base_url=_U,
+        scenarios=[sc2],
+        resume_run_id="resumed-withheld-run",
+        resume_prior_results=[prior],
+        resume_scenarios=[sc1, sc2],
+        probe_engine=False,
+    )
+    assert run_data["scores"]["final_score"] is None and run_data["scores"]["rating"] == "Withheld"

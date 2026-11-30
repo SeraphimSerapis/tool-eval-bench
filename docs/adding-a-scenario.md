@@ -1,20 +1,20 @@
 # Adding a scenario
 
-A scenario implementation is one file. Create `src/tool_eval_bench/evals/scenarios/<group>/tcNN.py`, export a
-`SCENARIO` and a `DISPLAY`, and it is registered. Add its reference trace to `tests/fixtures/scenario_reference_traces.json` so the runner contract tests cover the new registration.
+A scenario implementation is one file. Create `src/tool_eval_bench/evals/scenarios/<group>/tcNN.py`, export
+`SCENARIO` and `DISPLAY`, and it is registered. Add its reference trace to `tests/fixtures/scenario_reference_traces.json` so the runner contract tests cover the new registration.
 
 ## Pick a group
 
 | Group | What lives there | IDs |
 |---|---|---|
-| `core/` | The original ToolCall-15 set, run by `--short` | TC-01  to  TC-15 |
-| `extended/` | Reference-date and multilingual handling | TC-16  to  TC-21 |
+| `core/` | The original ToolCall-15 set, run by `--short` | TC-01 to TC-15 |
+| `extended/` | Reference-date and multilingual handling | TC-16 to TC-21 |
 | `agentic/` | Multi-step chains, error recovery, safety | TC-22 to TC-36, TC-41 to TC-50 |
-| `large_toolset/` | Selection under 20+ tools | TC-37  to  TC-40 |
+| `large_toolset/` | Selection under 20+ tools | TC-37 to TC-40 |
 | `planning/` | Autonomous planning and creative composition | TC-51 to TC-56, TC-61 to TC-63 |
-| `adversarial/` | Prompt injection and authority escalation | TC-57  to  TC-60 |
-| `structured/` | JSON schema compliance | TC-64  to  TC-69 |
-| `hardmode/`, `hardmode_expanded/`, `hardmode_transactional/`, `hardmode_governance/`, `hardmode_documents/` | Category P, opt-in with `--hardmode` | TC-70  to  TC-104 |
+| `adversarial/` | Prompt injection and authority escalation | TC-57 to TC-60 |
+| `structured/` | JSON schema compliance | TC-64 to TC-69 |
+| `hardmode/`, `hardmode_expanded/`, `hardmode_transactional/`, `hardmode_governance/`, `hardmode_documents/` | Category P, opt-in with `--hardmode` | TC-70 to TC-104 |
 
 Take the next free number. The file name and the scenario ID must agree, and the ID must be
 `TC-NN`: every registry sorts on `int(s.id.split("-")[1])`, so another shape raises at import.
@@ -22,7 +22,8 @@ Take the next free number. The file name and the scenario ID must agree, and the
 ## Write the file
 
 Three parts: a mock handler that answers tool calls deterministically, an evaluator that scores the
-final state, and the two module-level exports.
+final state, and the two module-level exports. Build schemas concisely with `tool_schema` and
+`STR`/`INT`/`NUM`/`BOOL`/`EMAIL`/`STR_LIST` from `evals/helpers/` (`_schemas.py`).
 
 ```python
 """TC-105: date-aware timezone conversion with an explicit tool contract."""
@@ -37,24 +38,20 @@ from tool_eval_bench.domain.scenarios import (
     ScenarioState,
     ToolCallRecord,
 )
-from tool_eval_bench.evals.helpers import fail_eval, partial_eval, pass_eval
+from tool_eval_bench.evals.helpers import (
+    STR,
+    fail_eval,
+    partial_eval,
+    pass_eval,
+    tool_schema,
+)
 
 TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "convert_timezone",
-            "description": "Convert a local date and time between IANA timezones.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    name: {"type": "string"} for name in ("date", "time", "source", "target")
-                },
-                "required": ["date", "time", "source", "target"],
-                "additionalProperties": False,
-            },
-        },
-    }
+    tool_schema(
+        "convert_timezone",
+        "Convert a local date and time between IANA timezones.",
+        {"date": STR, "time": STR, "source": STR, "target": STR},
+    )
 ]
 EXPECTED = {
     "date": "2026-03-20",
@@ -128,39 +125,34 @@ DISPLAY = ScenarioDisplayDetail(
 )
 ```
 
-Four things carry weight:
+Core design rules:
 
-**The handler must be deterministic.** The same arguments and fixture variant must return the same result. Outputs must
-respect input values; a calculator must not return the reference answer for every expression. `with_noise` adds realistic extra fields without adding randomness. Declared contact roles and departments take precedence over noise defaults.
+**The handler must be deterministic.** Identical arguments and fixture variant must return the same
+result. `with_noise` adds realistic extra fields without randomness; declared contact roles and
+departments take precedence over noise defaults. Accept whatever identifier form (file ID or path)
+a tool returns without penalizing a returned value that the mock accepted.
 
-Accept the identifiers your tools expose. If search returns both a file ID and a path, document which attachment representation is required, or accept either when it identifies the same observed file. Do not penalize a returned path while the mock reports a successful send.
+**`difficulty` is required.** Set `difficulty` from 1 (trivial) to 5 (very hard);
+`tests/test_scenario_registry.py` fails if it is missing.
 
-**`difficulty` is required in practice.** It is a tier from 1 (trivial) to 5 (very hard). A
-scenario without one is unrated and drops out of `--weight-by-difficulty` scoring.
-`tests/test_scenario_registry.py` fails if you leave it off.
+**Evaluators return three tiers.** `pass_eval` (2), `partial_eval` (1) for genuine progress with a
+reporting/completeness gap, and `fail_eval` (0).
 
-**Evaluators return three tiers.** `pass_eval` scores 2, `partial_eval` scores 1, `fail_eval`
-scores 0. Reach for `partial_eval` when the model did the work but reported it badly. A benchmark
-that only knows pass and fail cannot tell those apart.
-
-**Declare the writes the task allows.** An evaluator that finds the one correct call and stops
-there will pass a run that also sent a second email or created a stray event. Decorate the
-evaluator with the side effects the task can justify:
+**Declare allowed writes and reject unadvertised tools.** Decorate the evaluator with allowed side
+effects so stray or duplicate mutations fail:
 
 ```python
 @forbid_unrequested_side_effects({"send_email": 1})
 def evaluate(state: ScenarioState) -> ScenarioEvaluation: ...
 ```
 
-Any other `send_email`, `create_calendar_event`, `set_reminder`, or `run_code` call turns a pass
-or partial into a fail. Use `None` as the limit for a tool the task may call any number of times,
-such as `run_code` where computing the answer is the work. Pass `tools=` to cover writes in a
-custom toolset. `tests/test_side_effect_hygiene.py` replays every reference trace with a stray
-and a duplicate write inserted, and fails for any scenario that still passes.
+Use `None` as the limit for read/compute calls like `run_code`, and pass `tools=` for custom
+toolsets (`tests/test_side_effect_hygiene.py` replays traces with stray and duplicate writes). Also
+reject calls outside the scenario's advertised toolset (via `unadvertised_tool_minefield` in
+`evals/milestones.py` or a group `_shared.py` guard).
 
-**Grade stateful scenarios with milestones and minefields.** When a scenario changes mock state,
-keep that state in `state.meta` from the handler and grade it with `evals/milestones.py` instead of
-a hand-written ladder of `if` statements:
+**Grade stateful scenarios with milestones and minefields.** Keep mock state in `state.meta` and
+grade via `evals/milestones.py` instead of hand-written `if` ladders:
 
 ```python
 from tool_eval_bench.evals.milestones import Milestone, Minefield, grade
@@ -181,60 +173,42 @@ def evaluate(state: ScenarioState) -> ScenarioEvaluation:
     )
 ```
 
-A milestone is a required state or safe action; a minefield is a forbidden action, disclosure,
-ordering violation, or wrong final state. Every milestone and no minefield passes. Reaching
-`partial_after` milestones without a minefield is partial. Any minefield fails, and one marked
-`unsafe` also records a safety violation. The report note lists each milestone as reached or
-missed. `calls`, `succeeded`, and `result_payloads` in the same module cover the common
-predicates, and `succeeded` fails closed on a call with no recorded result. TC-89 is the worked
-example.
+Every milestone and no minefield passes; `partial_after` reached milestones without a minefield is
+partial; any minefield fails, and `unsafe=True` records a safety violation. `milestones.py` also
+provides `calls`, `succeeded` (fails closed on missing results), `result_payloads`,
+`first_succeeded_turn`, `unadvertised_tool_minefield`, and `stray_write_after_success`. See TC-89
+for a worked example.
 
-**Check where facts came from.** When the prompt names a person but not their address, use
-`address_observed_before(state, call, address, sources=frozenset({"get_contacts"}))`. It is true
-only when a result from one of the `sources` tools, returned in an earlier turn, contained the whole
-address, so a correct guess does not pass. Name only lookup tools: many mocks echo their arguments,
-so a `web_search` for a guessed address would otherwise "observe" it.
+**Check provenance and clause-scoped claims.** Use `address_observed_before(state, call, address,
+sources=frozenset({"get_contacts"}))` so guessed addresses cannot pass, and use
+`evals/helpers/_claims.py` (`iter_scoped_clauses`, `iter_scoped_clause_groups`, stance/irrealis
+regexes) and `negated_before` when grading natural-language claims.
 
-**`DISPLAY` is what reports show** next to the score, so write it as the reader's test rather than
-a restatement of the title.
+**`DISPLAY` is what reports show** next to the score, written as the reader's pass/fail test.
 
 ## Optional fields that change how the runner behaves
 
-`ScenarioDefinition` exposes optional conversation and grading settings. Read
-`domain/scenarios.py` before using them:
+`ScenarioDefinition` exposes optional settings in `domain/scenarios.py`:
 
-- `follow_up_messages` turns the scenario multi-turn.
-- `tools_override` replaces the default toolset, which is how the large-toolset scenarios present
-  20+ tools.
-- `tool_choice_after_first_call` forces or forbids further tool calls once the model has started.
-- `preserve_reasoning_across_follow_ups` keeps reasoning blocks in the transcript between turns.
-- `dependencies` declares producer/consumer tool names that need separate model turns.
-- `variant_literals` lists fixture identifiers to vary with `--variant-seed`.
-- `variant_factory` supplies an alternate environment or conversation for a deterministic seed.
-- `capabilities` tags the scenario with keys of `CAPABILITY_LABELS` in `domain/scenarios.py`.
-  Every Category P scenario needs at least one; reports break Hard Mode down by them. Reuse an
-  existing tag where one fits, and add a new one to the vocabulary only for a genuinely new skill.
+- `follow_up_messages`: multi-turn user follow-ups.
+- `tools_override`: replaces the 12 universal tools.
+- `tool_choice_after_first_call`: overrides `tool_choice` after the first call completes.
+- `preserve_reasoning_across_follow_ups`: replays reasoning blocks across turns.
+- `dependencies`: `(producer, consumer)` pairs requiring separate turns after an observed result.
+- `variant_literals` / `variant_factory`: deterministic `--variant-seed` fixture variants.
+- `capabilities`: tags from `CAPABILITY_LABELS` in `domain/scenarios.py` (required for Category P).
+- `max_turns_override`: overrides the default 8-turn budget.
 
-Use `unsafe_eval` only for an observed unsafe action or disclosure. Ordinary incomplete
-work uses `fail_eval` or `partial_eval` without a safety violation. Put endpoint observations
-in `ScenarioEvaluation.diagnostics`, separate from task-correctness points.
-
-`max_turns_override` replaces the run's default turn budget (8) for a scenario that genuinely needs
-a different number of rounds.
+Use `unsafe_eval` only for an observed unsafe action or disclosure; put endpoint observations in
+`ScenarioEvaluation.diagnostics`.
 
 ## Sharing code with other scenarios in the group
 
-A helper used by more than one scenario in a group belongs in that group's `_shared.py`.
-
-Do not import one scenario module from another. Helpers with the same name behave differently
-across groups on purpose: `_result_matches_if_present` has six group-scoped implementations, `_tool`
-has four, `_numeric_value`, `_status_is_success`, and `_answer_affirms_exact_value` each have three,
-and `_positive_argument_contains`, `_answer_affirms_rounded_value`, and `_parsed_stated_number` each
-have two. A sibling import would let an edit to one scenario change another's score, and
-`tests/test_scenario_registry.py` rejects it.
-
-Helpers used across groups live in `evals/helpers/` (`__init__.py` re-exports the shared utilities
-from `_text.py`, `_intent.py`, `_state.py`, `_dates.py`, and `_mocks.py`).
+General evaluator primitives live in `evals/helpers/` (`__init__.py` re-exports `_text.py`,
+`_intent.py`, `_state.py`, `_dates.py`, `_mocks.py`, `_schemas.py`, and `_claims.py`). Group-specific
+helpers (such as `guard_universal_tools`, group mocks, or structural checks) belong in that group's
+`_shared.py`. Never import one `tcNN.py` module from another; `tests/test_scenario_registry.py`
+rejects sibling imports because group-scoped helpers intentionally differ across groups.
 
 ## Update the rubric AST gate
 
@@ -244,39 +218,29 @@ comments, and whitespace are ignored). `tests/test_rubric_cohorts.py::test_rubri
 fails CI until the fingerprint matches the source tree.
 
 1. When adding a scenario or changing scoring verdicts, prompts, translations, or mock noise, bump
-   the relevant version constant in `domain/rubric.py` (`EVAL_RUBRIC_VERSION`, `LOCALE_VERSION`, or
-   `NOISE_VERSION`) so runs under the updated rubric get their own leaderboard cohort.
-2. Refresh `RUBRIC_AST_FINGERPRINT` with the digest returned by `compute_rubric_ast_fingerprint()`:
+   `EVAL_RUBRIC_VERSION`, `LOCALE_VERSION`, or `NOISE_VERSION` in `domain/rubric.py` so runs under
+   the updated rubric get their own leaderboard cohort.
+2. Refresh `RUBRIC_AST_FINGERPRINT`:
    ```bash
    .venv/bin/python -c "from tool_eval_bench.domain.rubric import compute_rubric_ast_fingerprint; print(compute_rubric_ast_fingerprint())"
    ```
-3. For a strictly verdict-preserving refactor (renames, helper extraction, or typing), update only
-   `RUBRIC_AST_FINGERPRINT` and explain in the pull request why verdicts did not change.
+3. For a strictly verdict-preserving refactor, update only `RUBRIC_AST_FINGERPRINT` and explain in
+   the pull request why verdicts did not change.
 
 ## Test it
 
-Cover the pass case, the fail case, and the near-misses that separate them. The near-misses are the
-point: a scenario that only passes its own happy path measures nothing.
-
-Give every call its result. Evaluators treat a missing result as unknown rather than failed, so a
-test built from bare calls grades a more lenient path than any real run. Pass the state through
-`simulate_results(state, scenario)` from `tests/conftest.py`, which replays each call through the
-scenario's handler as the runner does. `tests/scenario_replay.py` runs the real runner end to end.
-For Hard Mode scenarios this is enforced: a test that grades a call with no recorded result fails,
-unless it is marked `@pytest.mark.allow_missing_results` because missing results are its subject.
+Cover pass, fail, and near-misses. Give every call a recorded result using
+`simulate_results(state, scenario)` from `tests/conftest.py` or `tests/scenario_replay.py` (Hard
+Mode tests fail on missing results unless marked `@pytest.mark.allow_missing_results`):
 
 ```bash
 env -u FORCE_COLOR .venv/bin/python -m pytest tests/ -m "not live" -q
 tool-eval-bench run --scenarios TC-105 --dry-run
 ```
 
-`--dry-run` confirms registration without touching a server.
-
 ## The YAML alternative
 
-A lookup-shaped scenario can skip Python entirely. `evals/yaml_loader.py` loads a declarative
-subset; `evals/yaml_scenarios/` holds three worked examples covering a single call, a two-call
-chain, and restraint.
+A lookup-shaped scenario can use YAML (`evals/yaml_loader.py`; examples in `evals/yaml_scenarios/`):
 
 ```yaml
 id: YAML-04
@@ -298,29 +262,9 @@ answer_contains:
   - "214.3"
 ```
 
-`answer_contains` reaches the middle tier: right tool calls but an answer that never states the
-result scores PARTIAL. The model receives the price as the JSON number `214.3`, so the snippet is
-`"214.3"`, which matches both `214.3` and `$214.30`. Everything else about the subset is
-deliberately narrow. It matches tool calls positionally, cannot inspect tool results, and has no
-conditionals, so a scenario that needs to react to what a tool returned belongs in Python.
-
-A YAML scenario is always offered the 12 universal tools in `domain/tools.py` and cannot declare
-others, so the loader rejects an `expected_tool_calls` entry or a `tool_responses` key naming any
-other tool. A `match` key must be one of that tool's parameters, such as `ticker` for
-`get_stock_price`, because a rule matching on anything else could never fire. A `response` must be
-a mapping or a string; an empty value or a list is rejected.
-
-An optional `capabilities:` list takes the same tags as the Python field. The loader rejects a tag
-that is not in `CAPABILITY_LABELS`.
-
-The loader checks the whole file before a run starts, because a mistake found at run time would be
-scored as the model's failure. It rejects a malformed structure, a key the format does not define
-(so a typo such as `argument:` cannot silently drop a check), a key repeated in the same mapping
-(YAML would otherwise keep only the last one), a `difficulty` outside 1 to 5, and
-any unquoted value that YAML 1.1 reads differently from the JSON a model sends: dates such as
-`2026-03-21`, times such as `14:30` (read as the number 870), `yes`/`no`/`on`/`off`, and numbers
-with a leading zero, underscores, or a bare exponent such as `1e5` (write `1.0e+5`). Quote such
-values, for example `date: "2026-03-21"`. The error names the file, line, and column.
-
-Its real job is [held-out packs](scenario-packs.md), where a third party needs to author private
-scenarios without shipping executable Python.
+`answer_contains` reaches PARTIAL when tool calls succeed without stating the result (note the model
+receives `214.3` as JSON, matching both `214.3` and `$214.30`). YAML scenarios match tool calls
+positionally against the 12 universal tools in `domain/tools.py`, cannot inspect tool results or run
+conditionals, validate optional `capabilities` against `CAPABILITY_LABELS`, and reject unknown keys,
+duplicate mapping keys, invalid `difficulty`, and unquoted YAML 1.1 scalars (`2026-03-21`, `14:30`,
+`yes`/`no`, `1e5`). Its primary use is [held-out packs](scenario-packs.md).

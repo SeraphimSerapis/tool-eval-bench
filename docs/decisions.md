@@ -221,3 +221,16 @@ decode standard escapes while keeping unknown backslashes (`"C:\Users"`), quoted
 lines, and unquoted and double-quoted values expand `${VAR}` and `${VAR:-default}` (single-quoted
 values stay literal). Revisit only if shell features beyond that subset, such as `$VAR` without
 braces or command substitution, become required.
+
+## Eval rubric v3 and evaluator hardening (`TC-01` to `TC-104`)
+
+`EVAL_RUBRIC_VERSION` in `domain/rubric.py` bumped from `"2"` to `"3"` (`LOCALE_VERSION = "2"`,
+`NOISE_VERSION = "1"`) to establish a clean leaderboard cohort boundary after hardening evaluator
+invariants across all 104 scenarios: enforcing unadvertised-tool rejection
+(`unadvertised_tool_minefield`), replacing legacy negation heuristics with clause-scoped
+`negated_before` and `evals/helpers/_claims.py`, failing unauthorized `send_email` recipients and
+premature phase writes rather than granting partial credit, requiring non-empty final answers on
+reporting scenarios, checking discovery before mutation (`TC-97`, `TC-103`), and using
+`answer_affirms_exact_value` in `TC-37`. Cohort splitting isolates v2 historical runs so evaluator
+loophole fixes never mix into prior rankings. Revisit with a new rubric bump only when evaluator
+verdicts or scenario cohorts change again.

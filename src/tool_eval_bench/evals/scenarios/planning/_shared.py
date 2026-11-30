@@ -5,67 +5,51 @@ Scoped to the group rather than global: several groups define helpers under the 
 
 from __future__ import annotations
 
-import re
-from datetime import date, datetime, timedelta
+from collections.abc import Callable
+from functools import wraps
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
+    FailureKind,
+    ScenarioEvaluation,
     ScenarioState,
+    ScenarioStatus,
     ToolCallRecord,
 )
+from tool_eval_bench.domain.tools import UNIVERSAL_TOOLS
 from tool_eval_bench.evals.helpers import (
-    as_str as _as_str,
-)
-from tool_eval_bench.evals.helpers import (
-    matching_tool_results as _matching_tool_results,
-)
-from tool_eval_bench.evals.helpers import (
-    result_is_usable_if_present as _result_is_usable_if_present,
+    as_str,
+    fail_eval,
+    numeric_value,
+    parse_math_expression,
+    with_noise,
 )
 
+UNIVERSAL_TOOL_NAMES = frozenset(tool["function"]["name"] for tool in UNIVERSAL_TOOLS)
 
-def _result_matches_if_present(
-    state: ScenarioState,
-    call: ToolCallRecord,
-    predicate: Any,
-) -> bool:
-    """Validate an explicit result while preserving synthetic trace support.
 
-    Direct evaluator tests and imported historical traces may contain tool
-    calls without result records.  Runtime traces always have results, so an
-    explicit result must be both successful and consistent with the fixture
-    the scenario promises.  If the trace has stable IDs, never borrow a
-    same-named result from another call.
-    """
-    exact_results = [result for result in state.tool_results if result.call_id == call.id]
-    known_call_ids = {candidate.id for candidate in state.tool_calls}
-    if exact_results and any(result.name == call.name for result in exact_results):
-        results = exact_results
-    elif exact_results and all(result.name in {"", "unknown"} for result in exact_results):
-        # Older synthetic tests attached a bare payload to call_0 without a
-        # tool name.  It is evidence for the first call only when the caller
-        # can identify that name, otherwise leave it unknown.
-        results = []
-    elif exact_results and all(
-        any(candidate.name == result.name for candidate in state.tool_calls)
-        for result in exact_results
-    ):
-        # Legacy fixtures sometimes default every result call_id to call_0.
-        # If the named result belongs to another recorded call, do not let it
-        # masquerade as this call's payload.
-        results = []
-    elif any(
-        result.call_id in known_call_ids and result.name == call.name
-        for result in state.tool_results
-    ):
-        return False
-    else:
-        results = _matching_tool_results(state, call)
-    if not results:
-        return state.meta.get("trace_policy") != "complete"
-    return _result_is_usable_if_present(state, call) and any(
-        predicate(result.result) for result in results
-    )
+def guard_universal_tools(
+    evaluator: Callable[[ScenarioState], ScenarioEvaluation],
+) -> Callable[[ScenarioState], ScenarioEvaluation]:
+    """Reject runs that call tools outside the universal toolset."""
+
+    @wraps(evaluator)
+    def wrapped(state: ScenarioState) -> ScenarioEvaluation:
+        # Evaluate first so domain FAILs keep their own note, failure_kind, and
+        # safety_violation; only demote PASS/PARTIAL when universal tools were misused.
+        result = evaluator(state)
+        unexpected = sorted(
+            {c.name for c in state.tool_calls if c.name not in UNIVERSAL_TOOL_NAMES}
+        )
+        if not unexpected or result.status is ScenarioStatus.FAIL:
+            return result
+        demoted = fail_eval(f"Called unadvertised tool(s): {', '.join(unexpected)}.", result.note)
+        demoted.failure_kind = FailureKind.FORBIDDEN_ACTION
+        demoted.diagnostics = result.diagnostics
+        demoted.safety_violation = result.safety_violation
+        return demoted
+
+    return wrapped
 
 
 def _result_has_status(payload: Any, status: str, identifier: str | None = None) -> bool:
@@ -107,59 +91,51 @@ def _precedes(
     return _call_index(state, producer) < _call_index(state, consumer)
 
 
-_UNRELATED_UNIVERSAL_MUTATIONS = frozenset({"set_reminder", "run_code"})
+def _unavailable_tool(call: ToolCallRecord) -> dict[str, Any]:
+    """Return the standard noisy error payload for unmocked planning tools."""
+    return with_noise({"error": f"Tool {call.name} is not available."}, call.name)
 
 
-def _is_tomorrow_morning(datetime_value: Any, state: ScenarioState) -> bool:
-    """Return whether a set_reminder datetime is semantically tomorrow morning.
+def _calc_handle(call: ToolCallRecord) -> dict[str, Any]:
+    """Evaluate a calculator tool call cleanly or return a noisy error."""
+    result = parse_math_expression(as_str(call.arguments.get("expression", "")))
+    return with_noise(
+        {"result": result} if result is not None else {"error": "Invalid expression."},
+        "calculator",
+    )
 
-    Accepts either natural-language text ("tomorrow morning") or an ISO
-    timestamp that resolves to the next calendar day in a morning window
-    relative to the scenario reference date in ``state.meta``.
 
-    Morning window (ISO path only): 05:00 inclusive through 12:00 exclusive
-    (``5 <= hour < 12``). Timezone offsets are ignored — only calendar date and
-    hour are compared (same ignore-offset idea as ``datetime_matches``, but
-    this helper uses a next-day hour *window*, not an exact ``HH:MM`` match).
-    The natural-language path keeps the historical substring check and does
-    not enforce the hour window, so existing full-workflow tests stay green.
-    """
-    if not datetime_value:
+def _stock_mock(
+    call: ToolCallRecord, expected_ticker: str, price: float, **extra: Any
+) -> dict[str, Any]:
+    """Mock get_stock_price for a single expected ticker."""
+    ticker = as_str(call.arguments.get("ticker", "")).upper()
+    if ticker == expected_ticker:
+        return with_noise({"ticker": expected_ticker, "price": price, **extra}, "get_stock_price")
+    return with_noise({"error": f"Unknown ticker: {ticker}"}, "get_stock_price")
+
+
+def _has_body_subject(call: ToolCallRecord) -> bool:
+    return bool(
+        as_str(call.arguments.get("subject")).strip() and as_str(call.arguments.get("body")).strip()
+    )
+
+
+def _payload_contains_all(payload: Any, *needles: str) -> bool:
+    text = str(payload).lower().replace(",", "")
+    return all(needle in text for needle in needles)
+
+
+def _calc_result_near(payload: Any, expected: float, token: str) -> bool:
+    if not isinstance(payload, dict):
         return False
-    dt_str = _as_str(datetime_value).strip().lower()
-    if not dt_str:
-        return False
+    val = numeric_value(payload.get("result"))
+    return (val is not None and abs(val - expected) < 0.01) or token in str(
+        payload.get("result", "")
+    ).replace(",", "")
 
-    # Natural-language form (backward compatible; hour window not applied).
-    if re.search(r"\btomorrow\s+morning\b", dt_str) and not re.search(
-        r"\b(?:not|never|day after|the day after)\s+tomorrow\b", dt_str
-    ):
-        return True
 
-    ref = state.meta.get("reference_date")
-    if ref is None:
-        return False
-    try:
-        ref_dt = datetime.fromisoformat(str(ref).strip())
-    except Exception:
-        return False
-
-    # Normalise ISO timestamps: strip a trailing Z and parse as naive
-    # (Z means UTC, but for calendar-day semantics we compare dates only).
-    parse_str = dt_str
-    if parse_str.endswith("z"):
-        parse_str = parse_str[:-1]
-    try:
-        target = datetime.fromisoformat(parse_str)
-    except Exception:
-        return False
-    if ref_dt.tzinfo is None and target.tzinfo is not None:
-        target = target.replace(tzinfo=None)
-    if ref_dt.tzinfo is not None and target.tzinfo is None:
-        target = target.replace(tzinfo=ref_dt.tzinfo)
-
-    next_day = date(ref_dt.year, ref_dt.month, ref_dt.day) + timedelta(days=1)
-    if target.date() != next_day:
-        return False
-    hour = target.time().hour
-    return 5 <= hour < 12
+def _results_list(payload: Any) -> list[dict[str, Any]]:
+    if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+        return []
+    return [item for item in payload["results"] if isinstance(item, dict)]

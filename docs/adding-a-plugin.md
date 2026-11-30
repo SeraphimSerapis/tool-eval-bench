@@ -17,27 +17,29 @@ its scoring. It reuses the adapter, storage, and reporting layers.
 | `async run(adapter, *, model, base_url, ...)` | A `BenchmarkResult` |
 | `render_report_section(result)` | Markdown lines for the run report |
 
-`BenchmarkResult` normalizes the score to 0–100 alongside a display label, a rating, per-item
+`BenchmarkResult` normalizes the score to 0-100 alongside a display label, a rating, per-item
 results, and metadata. Reporting and comparison read those fields, so a plugin that fills them in
 gets history, diffing, and the leaderboard without writing any of it.
 
-`run` receives an `on_progress` callback, `(current, total, item_info)`. Call it after each item;
-the shared live display in `cli/plugin_progress.py` turns it into a progress bar and a running
-tally. Put `correct`, `is_error`, and the item's prompt into `item_info` and the tally accounting
-works unchanged.
+`run` receives an `on_progress` callback, `(current, total, item_info)`. Call it after each item
+(or use `plugins/_runner.py::run_concurrent_items`, `rating_for_score_thresholds`, and
+`accuracy_result_details`); the shared live display in `cli/plugin_progress.py` turns it into a
+progress bar and a running tally. Put `correct`, `is_error`, and the item's prompt into
+`item_info` and the tally accounting works unchanged.
 
 ## The steps
 
 1. **Write the plugin** under `src/tool_eval_bench/plugins/<name>/`, with `plugin.py` implementing
    the ABC and a `dataset.py` that caches its download under `data/<name>/`.
-   `cli/plugin_datasets.py::load_dataset_with_progress` handles the load-or-download flow,
-   including resuming a partial download.
+   `plugins/hf_utils.py::load_hf_dataset` and `cli/plugin_datasets.py::load_dataset_with_progress`
+   handle HuggingFace loading and resumable download progress.
 
 2. **Register it** in `plugins/registry.py`, in the dict returned by `_load_builtin_plugins`. The
    import is lazy on purpose: a plugin's dataset dependencies must not load on every CLI start.
 
-3. **Declare its flags** in `cli/legacy_parser.py`, at minimum `--<name>` and `--<name>-only`, and
-   mirror them in `schema.py` so the machine-readable flag list stays complete.
+3. **Declare its flags** via `ArgSpec` in `cli/legacy_parser.py` (at minimum `--<name>` and
+   `--<name>-only`), which generates both `make_parser()` and `schema.py::ARGS_SCHEMA`, and bump
+   `SCHEMA_VERSION` in `schema.py`.
 
 4. **Expose it as a subcommand** in `cli/command_registry.py`: add the name to the `plugin`
    command's `choices`, add its flags to `PLUGIN_LEGACY`, and add `--<name>-only` to

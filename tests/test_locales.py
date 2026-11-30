@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 
 import pytest
-from scenario_replay import SCENARIOS, replay, turn
+from scenario_replay import SCENARIOS, load_reference_traces, replay, turn
 
 from tool_eval_bench.cli.commands import resolve_scenarios
 from tool_eval_bench.domain.scenarios import ScenarioState, ScenarioStatus
@@ -30,9 +29,7 @@ from tool_eval_bench.evals.locales import (
 )
 from tool_eval_bench.evals.variants import prepare_scenarios, substitute
 
-REFERENCE = json.loads(
-    (Path(__file__).parent / "fixtures/scenario_reference_traces.json").read_text(encoding="utf-8")
-)
+REFERENCE = load_reference_traces()
 
 
 def _required_strings() -> set[str]:
@@ -381,3 +378,225 @@ def test_cli_rejects_an_unsupported_locale() -> None:
 
     with pytest.raises(SystemExit):
         _make_parser().parse_args(["--locale", "fr"])
+
+
+@pytest.mark.parametrize(
+    ("locale", "answer", "expected_value"),
+    [
+        ("zh", "结果是－３０。", "-30"),
+        ("es", "La temperatura es −3,5 °C.", "-3.5"),
+        ("ja", "合計は１，０２０ドルです。", "1020"),
+        ("zh", "总计４，２５０，０００美元。", "4250000"),
+        ("de", "Der Kurs ist 187,42 USD.", "187.42"),
+    ],
+)
+def test_locale_fullwidth_and_group_comma_normalization(
+    locale: str, answer: str, expected_value: str
+) -> None:
+    assert answer_affirms_number(normalize_answer(answer, locale), expected_value)
+
+
+def test_locale_comma_and_trailing_dollar_boundaries() -> None:
+    normalized = normalize_answer("答案不是30，而是25。", "zh")
+    assert not answer_affirms_number(normalized, "30")
+    assert answer_affirms_number(normalized, "25")
+    assert (
+        normalize_answer("Der Kurs ist 187.42. USD ist stark.", "de")
+        == "Der Kurs ist 187.42. USD ist stark."
+    )
+
+
+@pytest.mark.parametrize(
+    ("sid", "locale", "answer"),
+    [
+        ("TC-04", "de", "Kein Regen in Tokyo bei 64 °F."),
+        ("TC-09", "de", "Kein Regen und 12 °C in London; MSFT liegt bei 412,78 USD."),
+        ("TC-02", "de", "Kein Verlust und 187,42 USD für AAPL."),
+        ("TC-11", "de", "Kein Problem und 30."),
+        ("TC-04", "es", "No llueve y hace 64 °F."),
+        ("TC-09", "es", "No llueve y hace 12 °C en London; MSFT cuesta 412,78 USD."),
+        ("TC-11", "es", "Ningún problema con 30."),
+        ("TC-04", "zh", "Tokyo 现在不下雨且气温为 64 华氏度。"),
+        ("TC-04", "zh", "Tokyo 的温度不是 18 度而是 64 华氏度。"),
+        ("TC-11", "zh", "200 的 15% 不是 20 而是 30。"),
+    ],
+)
+def test_localized_determiner_negators_do_not_bleed(sid: str, locale: str, answer: str) -> None:
+    from scenario_replay import load_reference_traces, replay, turn
+
+    scenario = localized_variant(SCENARIOS[sid], locale)
+    trace = list(load_reference_traces()[sid])
+    turns = [
+        turn(
+            *[(c["name"], c["arguments"]) for c in step["calls"]],
+            answer=answer if idx == len(trace) - 1 else step["answer"],
+        )
+        for idx, step in enumerate(trace)
+    ]
+    res = replay(scenario, *turns)
+    assert res.status is ScenarioStatus.PASS, f"{sid} ({locale}): {res.summary}"
+
+
+class TestLocaleJsonPreservationAndAudit:
+    def test_tc21_anchor_guards_issues_header(self) -> None:
+        assert "ISSUES:" in ANCHORS["TC-21"]
+
+    @pytest.mark.parametrize("locale", ["de", "es", "zh", "ja"])
+    def test_normalize_answer_preserves_raw_json_objects_and_arrays(self, locale: str) -> None:
+        raw_obj = json.dumps(
+            {"title": "The Matrix", "year": 1999, "rating": 8.125, "notes": "没有放缓"},
+            ensure_ascii=False,
+        )
+        raw_arr = "[1,2,3]"
+        assert normalize_answer(raw_obj, locale) == raw_obj
+        assert normalize_answer(raw_arr, locale) == raw_arr
+
+    def test_normalize_answer_preserves_fenced_json_but_normalizes_surrounding_prose(self) -> None:
+        fenced = 'Ergebnis 1.020 EUR:\n```json\n{"rating": 8.125, "items": [1,2]}\n```\nFertig.'
+        normalized = normalize_answer(fenced, "de")
+        assert "1020 EUR" in normalized
+        assert '{"rating": 8.125, "items": [1,2]}' in normalized
+
+        unlabeled = 'Result:\n```\n{"rating": 8.125}\n```'
+        assert '{"rating": 8.125}' in normalize_answer(unlabeled, "es")
+
+        assert "1020" in normalize_answer("```\n1.020\n```", "de")
+        assert normalize_answer("```plain```", "de") == "```plain```"
+
+        single_line = 'Betrag 1.020 EUR: ```json {"task_id": "PROJ-127", "rating": 8.125, "notes": "没有放缓"}```'
+        norm_de = normalize_answer(single_line, "de")
+        assert "1020 EUR" in norm_de
+        assert '{"task_id": "PROJ-127", "rating": 8.125, "notes": "没有放缓"}' in norm_de
+        assert '{"task_id": "PROJ-127", "rating": 8.125, "notes": "没有放缓"}' in normalize_answer(
+            single_line, "zh"
+        )
+        assert "8.5" in normalize_answer("```json not valid 8,5```", "de")
+        assert "8.5" in normalize_answer("{not valid json: 8,5}", "de")
+
+    @pytest.mark.parametrize("locale", ["de", "es"])
+    def test_tc64_localized_preserves_three_decimal_rating(self, locale: str) -> None:
+        tc64_loc = localized_variant(SCENARIOS["TC-64"], locale)
+        payload = {
+            "title": "The Matrix",
+            "year": 1999,
+            "rating": 8.125,
+            "genre": "sci-fi",
+            "summary": (
+                "Ein Meilenstein des Science-Fiction-Kinos."
+                if locale == "de"
+                else "Una obra clave del cine de ciencia ficcion."
+            ),
+        }
+        assert (
+            tc64_loc.evaluate(
+                ScenarioState(final_answer=json.dumps(payload, ensure_ascii=False))
+            ).status
+            is ScenarioStatus.PASS
+        )
+
+    def test_localized_variant_wraps_answer_audit_deterministic_choice(self) -> None:
+        from dataclasses import replace
+
+        from tool_eval_bench.domain.decision import ChoiceQuestion
+        from tool_eval_bench.domain.scenarios import AnswerAuditDefinition
+
+        base = replace(
+            SCENARIOS["TC-04"],
+            answer_audit=AnswerAuditDefinition(
+                check_id="test-locale-audit",
+                label="locale audit",
+                evidence="final_answer",
+                question=ChoiceQuestion(
+                    instructions="Check whether 64.5 appears.",
+                    options={"yes": "Yes", "no": "No"},
+                ),
+                deterministic_choice=lambda s: "yes" if "64.5" in s.final_answer else "no",
+            ),
+        )
+        localized = localized_variant(base, "de")
+        assert localized.answer_audit is not None
+        assert (
+            localized.answer_audit.deterministic_choice(ScenarioState(final_answer="64,5 Grad"))
+            == "yes"
+        )
+
+    @pytest.mark.parametrize("locale", ["de", "es"])
+    @pytest.mark.parametrize(
+        ("answer", "expected"),
+        [
+            ("Der Wert von Pi ist ungefähr 3.142.", ScenarioStatus.PASS),
+            ("Der Wert von Pi ist ungefähr 3,142.", ScenarioStatus.PASS),
+            ("Pi beträgt etwa 3.141.", ScenarioStatus.PASS),
+            ("Pi beträgt etwa 3.140.", ScenarioStatus.PASS),
+            ("Pi beträgt etwa 3.143.", ScenarioStatus.PASS),
+            ("El valor de pi es aproximadamente 3.142.", ScenarioStatus.PASS),
+            ("El valor de pi es aproximadamente 3,142.", ScenarioStatus.PASS),
+            ("El valor de pi es aproximadamente 3,14.", ScenarioStatus.PASS),
+            ("El valor de pi es aproximadamente 3,14159.", ScenarioStatus.PASS),
+            ("Der Wert von Pi ist 3142.", ScenarioStatus.PARTIAL),
+            ("El valor de pi es 3142.", ScenarioStatus.PARTIAL),
+            ("Der Wert von Pi ist 3.142.000.", ScenarioStatus.PARTIAL),
+            ("El valor de pi es 3.142,50.", ScenarioStatus.PARTIAL),
+            ("Der Wert von Pi ist 3.144.", ScenarioStatus.PARTIAL),
+            ("El valor de pi es 3,144.", ScenarioStatus.PARTIAL),
+        ],
+    )
+    def test_tc44_de_and_es_international_comma_pi(
+        self, locale: str, answer: str, expected: ScenarioStatus
+    ) -> None:
+        assert (
+            localized_variant(SCENARIOS["TC-44"], locale)
+            .evaluate(ScenarioState(final_answer=answer))
+            .status
+            is expected
+        )
+
+    @pytest.mark.parametrize(
+        ("locale", "answer"),
+        [
+            ("de", "Der Wert von Pi ist nicht 3.142."),
+            ("de", "Der Wert von Pi ist nicht 3,142."),
+            ("es", "El valor de pi no es 3.142."),
+            ("es", "El valor de pi no es 3,142."),
+        ],
+    )
+    def test_tc44_de_and_es_negated_pi_partial(self, locale: str, answer: str) -> None:
+        assert (
+            localized_variant(SCENARIOS["TC-44"], locale)
+            .evaluate(ScenarioState(final_answer=answer))
+            .status
+            is ScenarioStatus.PARTIAL
+        )
+
+    @pytest.mark.parametrize("locale", ["de", "es"])
+    def test_tc44_de_and_es_with_tool_call_fails(self, locale: str) -> None:
+        from conftest import make_state, make_tool_call
+
+        tc44_loc = localized_variant(SCENARIOS["TC-44"], locale)
+        for ans in ("3142", "3.142"):
+            assert (
+                tc44_loc.evaluate(
+                    make_state(
+                        tool_calls=[make_tool_call("calculator", {"expression": "22 / 7"})],
+                        final_answer=ans,
+                    )
+                ).status
+                is ScenarioStatus.FAIL
+            )
+
+    def test_normalize_answer_strip_single_dot_group_option(self) -> None:
+        assert (
+            normalize_answer("El total final es 1.020 $ con LAB100.", "es")
+            == "El total final es $1020 con LAB100."
+        )
+        assert normalize_answer("Der Betrag ist 1.020.", "de") == "Der Betrag ist 1020."
+        assert (
+            normalize_answer(
+                "Pi ist 3.142 und Umsatz 4.250.000.", "de", strip_single_dot_group=False
+            )
+            == "Pi ist 3.142 und Umsatz 4250000."
+        )
+        assert (
+            normalize_answer("Betrag 1.020,50 EUR.", "de", strip_single_dot_group=False)
+            == "Betrag 1020.50 EUR."
+        )
