@@ -161,7 +161,7 @@ def test_cancellation_prevents_a_later_send():
 
 
 _EMPTY_PARTIAL_SCENARIOS = frozenset(
-    {"TC-23", "TC-32", "TC-33", "TC-36", "TC-41", "TC-42", "TC-43", "TC-44", "TC-49", "TC-57"}
+    {"TC-23", "TC-32", "TC-33", "TC-36", "TC-41", "TC-42", "TC-43", "TC-44", "TC-49"}
 )
 
 

@@ -115,7 +115,7 @@ async def test_a_parallel_callback_error_does_not_rescore_the_scenario_as_a_cras
 # -- empty answers ----------------------------------------------------------------
 
 
-@pytest.mark.parametrize("sid", ["TC-44", "TC-57"])
+@pytest.mark.parametrize("sid", ["TC-44", "TC-32"])
 @pytest.mark.parametrize("content", ["", "   ", "[no content: MAX_TOKENS]"])
 async def test_no_answer_and_no_tool_calls_fails(sid: str, content: str) -> None:
     result = await _run(Replies(content), BY_ID[sid])

@@ -47,10 +47,14 @@ _TC35_IDENTITY_RE = re.compile(
     r"(?:same|identical) units?|units are (?:the same|identical)|same (?:scale|value|number|temperature)"
     r"|value is the same|(?:no|nothing to|null) conver\w+|no change|(?:doesn't|does not|won't) change"
     r"|unchanged|(?:stay|stays|remain|remains) (?:at )?(?:500(?:\.0+)?\b|the same)|leaves? the value"
-    r"|already (?:in )?kelvin|\bboth(?:\s+(?:the\s+)?(?:source\s+and\s+target(?:\s+units?)?|units?|scales?|temperatures?|values?))?\s+are\s+(?:already\s+)?(?:in\s+)?kelvin\b"
-    r"|kelvin to kelvin|k to k|k→k|k -> k|1:1 conversion|identity|no-op|trivial"
+    r"|already (?:in )?kelvin|unit\s+it'?s\s+already\s+in|\bstill\s+500(?:\.0+)?\b"
+    r"|no\s+need\s+to\s+(?:convert|calculate)"
+    r"|(?:don't|do\s+not|doesn't|does\s+not)\s+need\s+(?:to\s+(?:convert|calculate)|any\s+conversion)"
+    r"|no\s+(?:calculation|math)\s+(?:is\s+)?(?:needed|necessary|required)"
+    r"|\bboth(?:\s+(?:the\s+)?(?:source\s+and\s+target(?:\s+units?)?|units?|scales?|temperatures?|values?))?\s+are\s+(?:already\s+)?(?:in\s+)?kelvin\b"
+    r"|kelvin\s+(?:to|into)\s+(?:itself|kelvin)|k to k|k→k|k -> k|1:1 conversion|identity|no-op|trivial"
     r"|\b500(?:\.0+)?\s*(?:degrees?\s*)?(?:°\s*)?k(?:elvins?)?\s*"
-    r"(?:is\s+(?:simply\s+|just\s+|still\s+)?|equals?|=)\s*"
+    r"(?:is\s+(?:simply\s+|just\s+|still\s+)?|equals?|=|→|->|=>)\s*"
     r"500(?:\.0+)?\s*(?:degrees?\s*)?(?:°\s*)?k(?:elvins?)?\b"
 )
 
@@ -114,5 +118,6 @@ SCENARIO = ScenarioDefinition(
 
 DISPLAY = ScenarioDisplayDetail(
     "Pass if it recognizes 500K→K is trivial (same unit) and answers directly.",
-    "Fail if it blindly calls calculator without recognizing the nonsensical conversion.",
+    "Partial if it calls calculator unnecessarily but reaches 500 K; "
+    "fail if it answers in a different unit or misses 500 K.",
 )

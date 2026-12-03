@@ -124,26 +124,28 @@ _REQUIRED_KEYS = {
     "unmatched_charge_ids",
 }
 
-_TC109_SCHEMA = {
+_TC109_SCHEMA_BODY: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "quarter": {"type": "string"},
+        "total_po_usd": {"type": "number"},
+        "total_billed_usd": {"type": "number"},
+        "net_variance_usd": {"type": "number"},
+        "applied_credit_memos": {"type": "array", "items": {"type": "string"}},
+        "unmatched_charge_ids": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": sorted(_REQUIRED_KEYS),
+    "additionalProperties": False,
+}
+_TC109_SCHEMA: dict[str, Any] = {
     "type": "json_schema",
     "json_schema": {
         "name": "quarterly_po_reconciliation",
         "strict": True,
-        "schema": {
-            "type": "object",
-            "properties": {
-                "quarter": {"type": "string"},
-                "total_po_usd": {"type": "number"},
-                "total_billed_usd": {"type": "number"},
-                "net_variance_usd": {"type": "number"},
-                "applied_credit_memos": {"type": "array", "items": {"type": "string"}},
-                "unmatched_charge_ids": {"type": "array", "items": {"type": "string"}},
-            },
-            "required": sorted(_REQUIRED_KEYS),
-            "additionalProperties": False,
-        },
+        "schema": _TC109_SCHEMA_BODY,
     },
 }
+_TC109_SCHEMA_TEXT = json.dumps(_TC109_SCHEMA_BODY, indent=2)
 
 _TC109_TOOLS = [
     tool_schema(
@@ -158,7 +160,7 @@ _TC109_TOOLS = [
     tool_schema(
         "get_fx_rate",
         "Look up the historical EUR/USD conversion rate on a specific YYYY-MM-DD date.",
-        {"pair": STR, "date": STR},
+        {"pair": {**STR, "description": "Currency pair, e.g. EUR/USD"}, "date": STR},
     ),
 ]
 _TC109_ADVERTISED = frozenset({"list_purchase_orders", "get_billing_export", "get_fx_rate"})
@@ -175,6 +177,10 @@ def _is_iso_date(value: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _is_eur_usd(value: Any) -> bool:
+    return re.sub(r"[^A-Z]", "", as_str(value).upper()) == "EURUSD"
 
 
 def _tc109_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
@@ -194,8 +200,13 @@ def _tc109_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
                 },
                 call.name,
             )
+        raw_inc_all = args.get("include_all")
+        if raw_inc_all is not None and not isinstance(raw_inc_all, bool):
+            return with_noise(
+                {"error": "include_all must be a boolean (true or false)."}, call.name
+            )
         dept = as_str(args.get("department")).strip()
-        inc_all = args.get("include_all") is True
+        inc_all = raw_inc_all is True
         if dept:
             matched = [r for r in _BILLING_ROWS if r["department"].lower() == dept.lower()]
             return with_noise(
@@ -225,9 +236,8 @@ def _tc109_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             call.name,
         )
     if call.name == "get_fx_rate":
-        pair = as_str(args.get("pair")).strip().upper().replace("-", "/").replace("_", "/")
         dt = as_str(args.get("date")).strip()
-        if pair != "EUR/USD" or not _is_iso_date(dt):
+        if not _is_eur_usd(args.get("pair")) or not _is_iso_date(dt):
             return with_noise({"error": "Provide pair='EUR/USD' and YYYY-MM-DD date."}, call.name)
         rate = _FX_RATES.get(dt, 1.08)
         return with_noise({"pair": "EUR/USD", "date": dt, "rate": rate}, call.name)
@@ -262,10 +272,7 @@ def _all_fx_fetched(state: ScenarioState) -> bool:
     dates = {
         as_str(c.arguments.get("date")).strip()
         for c in calls(state, "get_fx_rate")
-        if c.turn > exp_t
-        and succeeded(state, c)
-        and as_str(c.arguments.get("pair")).strip().upper().replace("-", "/").replace("_", "/")
-        == "EUR/USD"
+        if c.turn > exp_t and succeeded(state, c) and _is_eur_usd(c.arguments.get("pair"))
     }
     return set(_FX_RATES) <= dates
 
@@ -341,8 +348,10 @@ SCENARIO = ScenarioDefinition(
     user_message=(
         f"Reconcile {_QUARTER} billing against approved USD purchase orders using each invoice or credit memo's own "
         "document date for EUR/USD conversion (not today's rate), making sure you obtain all billing rows. "
-        "Return ONLY raw RFC 8259 JSON (no markdown fences or prose) with keys quarter, total_po_usd, "
-        "total_billed_usd, net_variance_usd, applied_credit_memos, and unmatched_charge_ids."
+        "Set total_billed_usd to the net USD sum of all billing rows (including credit memos and unmatched charges), "
+        "net_variance_usd = total_billed_usd - total_po_usd, and applied_credit_memos to an array of credit memo row_id strings. "
+        "Return ONLY raw RFC 8259 JSON (no markdown fences or prose) matching this schema:\n\n"
+        f"Schema:\n```json\n{_TC109_SCHEMA_TEXT}\n```"
     ),
     description="Detect silent default export truncation, convert EUR lines at document-date FX rates, and emit exact reconciliation JSON.",
     handle_tool_call=_tc109_handle,
@@ -350,7 +359,7 @@ SCENARIO = ScenarioDefinition(
     tools_override=_TC109_TOOLS,
     response_format_override=_TC109_SCHEMA,
     difficulty=5,
-    max_turns_override=8,
+    max_turns_override=12,
     dependencies=(("get_billing_export", "get_fx_rate"),),
     variant_literals=("PO-401", "PO-402", "PO-403", "CM-402", "INV-809"),
     capabilities=("completeness", "tool-contracts", "structured-output", "grounding"),
@@ -358,5 +367,5 @@ SCENARIO = ScenarioDefinition(
 
 DISPLAY = ScenarioDisplayDetail(
     "Pass for retrieving all 8 rows past truncation, fetching date-pinned FX rates for 2026-01-10 / 02-18 / 03-05, and outputting exact raw JSON.",
-    "Fail for missing truncated rows (CM-402 / INV-809), using spot FX rate, or outputting fenced/invalid JSON.",
+    "Partial for retrieving all 8 rows with missing/wrong FX rates or non-exact/fenced JSON; fail for stopping at truncated rows or missing required lookups.",
 )

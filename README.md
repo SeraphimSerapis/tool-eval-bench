@@ -104,7 +104,7 @@ a secondary score weighted by difficulty tier (1 to 5); see [docs/methodology.md
   [infrastructure failures](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/methodology.md#infrastructure-failures-are-not-scored) and [capability diagnostics](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/methodology.md#capability-diagnostics).
 - **Cohorts, `config_fingerprint`, and warnings.** Repeat runs of one model collapse into one
   leaderboard row when `config_fingerprint` matches. Cross-model cohorts group runs by evaluation
-  settings plus explicit rubric versions (`EVAL_RUBRIC_VERSION` currently `"3"`, `LOCALE_VERSION`,
+  settings plus explicit rubric versions (`EVAL_RUBRIC_VERSION` currently `"4"`, `LOCALE_VERSION`,
   `NOISE_VERSION`) rather than unrelated commits. Leaderboard and `compare` emit
   `comparability_warnings` for dirty trees, incomplete runs, unprobed engines, subset limits,
   structured-output fallbacks, withheld scores, or rubric mismatches; see [config fingerprint](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/artifacts.md#config-fingerprint).

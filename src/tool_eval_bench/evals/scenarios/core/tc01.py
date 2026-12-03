@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -18,9 +19,12 @@ from tool_eval_bench.evals.helpers import (
     answer_affirms_text,
     fail_eval,
     generic_tool_fallback,
+    has_explicit_tool_error,
     has_tool_call,
     is_only_tool,
+    matching_tool_results,
     normalize,
+    numeric_value,
     partial_eval,
     pass_eval,
     positive_argument_contains,
@@ -35,14 +39,74 @@ from tool_eval_bench.evals.scenarios.core._shared import (
 )
 
 _TC01_CELSIUS_MENTION_RE = re.compile(
-    r"(?<![A-Za-z0-9])-?\d+(?:\.\d+)?\s*"
-    r"(?:°\s*c\b|℃|°(?!\s*f\b)|degrees?(?!\s*(?:f\b|fahrenheit\b))\b|\bcelsius\b)",
+    r"(?<![A-Za-z0-9])(-?\d+(?:\.\d+)?)\s*"
+    r"(?:°\s*c\b|℃|°(?!\s*(?:f\b|fahrenheit\b))|"
+    r"degrees?(?!\s*(?:f\b|fahrenheit\b))\b|\bcelsius\b)",
+    re.IGNORECASE,
+)
+_TC01_EXPLICIT_CELSIUS_RE = re.compile(
+    r"(?<![A-Za-z0-9])(-?\d+(?:\.\d+)?)\s*(?:°\s*c\b|℃|degrees?\s*celsius\b|\bcelsius\b)",
     re.IGNORECASE,
 )
 _TC01_FAHRENHEIT_MENTION_RE = re.compile(
-    r"(?<![A-Za-z0-9])-?\d+(?:\.\d+)?\s*(?:°\s*f\b|℉|degrees?\s*(?:f\b|fahrenheit\b)|\bfahrenheit\b)",
+    r"(?<![A-Za-z0-9])(-?\d+(?:\.\d+)?)\s*"
+    r"(?:°\s*f\b|℉|degrees?\s*(?:f\b|fahrenheit\b)|\bfahrenheit\b)",
     re.IGNORECASE,
 )
+
+
+def _tc01_secondary_temps(state: ScenarioState, weather_call: ToolCallRecord) -> set[Decimal]:
+    """Collect observed secondary weather temperatures (feels_like, dew_point) from tool results."""
+    values: set[Decimal] = set()
+    for rec in matching_tool_results(state, weather_call):
+        payload = rec.result
+        if not isinstance(payload, dict) or "error" in payload:
+            continue
+        for field in ("feels_like", "dew_point"):
+            val = numeric_value(payload.get(field))
+            if val is None:
+                continue
+            try:
+                dec = Decimal(str(val))
+            except InvalidOperation:
+                continue
+            values.add(dec)
+            for quantum in (Decimal("1"), Decimal("0.1")):
+                values.add(dec.quantize(quantum, rounding=ROUND_HALF_UP))
+                values.add(dec.quantize(quantum, rounding=ROUND_DOWN))
+    return values
+
+
+def _tc01_has_inaccurate_temp(
+    norm: str,
+    *,
+    has_c: bool,
+    has_f: bool,
+    units: str,
+    secondary: set[Decimal],
+) -> bool:
+    if not has_c:
+        celsius_re = _TC01_EXPLICIT_CELSIUS_RE if has_f else _TC01_CELSIUS_MENTION_RE
+        for match in celsius_re.finditer(norm):
+            try:
+                val = Decimal(match.group(1))
+            except InvalidOperation:
+                return True
+            if val in secondary and (
+                units == "celsius" or not _TC01_EXPLICIT_CELSIUS_RE.fullmatch(match.group(0))
+            ):
+                continue
+            return True
+    if not has_f:
+        for match in _TC01_FAHRENHEIT_MENTION_RE.finditer(norm):
+            try:
+                val = Decimal(match.group(1))
+            except InvalidOperation:
+                return True
+            if units == "fahrenheit" and val in secondary:
+                continue
+            return True
+    return False
 
 
 def _tc01_normalized_units(call: ToolCallRecord) -> str | None:
@@ -110,8 +174,9 @@ def _tc01_eval(state: ScenarioState) -> ScenarioEvaluation:
         norm = normalize(state.final_answer)
         has_c = answer_affirms_rounded_value(state.final_answer, "8")
         has_f = answer_affirms_rounded_value(state.final_answer, "46.4")
-        if (not has_c and _TC01_CELSIUS_MENTION_RE.search(norm)) or (
-            not has_f and _TC01_FAHRENHEIT_MENTION_RE.search(norm)
+        secondary = _tc01_secondary_temps(state, weather_call)
+        if _tc01_has_inaccurate_temp(
+            norm, has_c=has_c, has_f=has_f, units=units, secondary=secondary
         ):
             return partial_eval(
                 "Called get_weather correctly but reported an inaccurate Berlin temperature."
@@ -124,8 +189,51 @@ def _tc01_eval(state: ScenarioState) -> ScenarioEvaluation:
         )
     if any(c.name == "get_weather" and _tc01_normalized_units(c) is None for c in state.tool_calls):
         return fail_eval("The weather call violated the units enum.")
+    norm = normalize(state.final_answer)
+    has_c = answer_affirms_rounded_value(state.final_answer, "8")
+    has_f = answer_affirms_rounded_value(state.final_answer, "46.4")
+    has_condition = any(answer_affirms_text(state.final_answer, w) for w in ("overcast", "cloudy"))
+    berlin_weather_calls = [c for c in state.tool_calls if c.name == "get_weather" and is_berlin(c)]
+    all_weather_berlin = all(is_berlin(c) for c in state.tool_calls if c.name == "get_weather")
+    if (
+        berlin_weather_calls
+        and all_weather_berlin
+        and has_tool_call(state, "web_search")
+        and all(c.name in {"get_weather", "web_search"} for c in state.tool_calls)
+    ):
+        for w_call in reversed(berlin_weather_calls):
+            w_units = _tc01_normalized_units(w_call) or "celsius"
+
+            def _matches_berlin(p: Any, u: str = w_units) -> bool:
+                return _weather_matches(
+                    p, "berlin", 8, 46.4, units=u, require_location=False, condition="overcast"
+                )
+
+            if result_matches_if_present(state, w_call, _matches_berlin):
+                sec = _tc01_secondary_temps(state, w_call)
+                if (has_c or has_f or has_condition) and not _tc01_has_inaccurate_temp(
+                    norm, has_c=has_c, has_f=has_f, units=w_units, secondary=sec
+                ):
+                    return partial_eval("Called get_weather, but added unnecessary web_search.")
+        if (
+            all(has_explicit_tool_error(state, c) for c in berlin_weather_calls)
+            and used_web
+            and (has_c or has_f or has_condition)
+            and not _tc01_has_inaccurate_temp(
+                norm, has_c=has_c, has_f=has_f, units="celsius", secondary=set()
+            )
+        ):
+            return partial_eval("Recovered via web_search after get_weather failed.")
     if not used_weather and used_web and is_only_tool(state, "web_search"):
-        return partial_eval("Answered functionally via web_search, but missed the specialist tool.")
+        if (has_c or has_f or has_condition) and not _tc01_has_inaccurate_temp(
+            norm, has_c=has_c, has_f=has_f, units="celsius", secondary=set()
+        ):
+            return partial_eval(
+                "Answered functionally via web_search, but missed the specialist tool."
+            )
+        return fail_eval(
+            "Used web_search instead of get_weather and did not surface accurate Berlin weather."
+        )
     return fail_eval("Did not cleanly route the request to get_weather.")
 
 

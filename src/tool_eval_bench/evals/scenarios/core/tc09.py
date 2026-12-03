@@ -14,6 +14,7 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.evals.helpers import (
     answer_affirms_rounded_value,
+    answer_affirms_text,
     as_str,
     counted_calls,
     fail_eval,
@@ -27,17 +28,38 @@ from tool_eval_bench.evals.helpers import (
     positive_argument_contains,
     result_is_usable_if_present,
     result_matches_if_present,
+    tool_calls_by_name,
     with_noise,
 )
 from tool_eval_bench.evals.scenarios.core._shared import (
+    _location_matches,
     _stock_matches,
+    _ticker_matches,
     _weather_matches,
     guard_universal_tools,
 )
 
 
+def _tc09_is_london(value: Any) -> bool:
+    return _location_matches(value, ("london", "londres"), ("伦敦", "ロンドン"))
+
+
+def _tc09_weather_call_ok(state: ScenarioState, call: ToolCallRecord) -> bool:
+    units = (
+        "fahrenheit"
+        if normalize(as_str(call.arguments.get("units"))) == "fahrenheit"
+        else "celsius"
+    )
+    return result_matches_if_present(
+        state, call, lambda p: _weather_matches(p, "london", 12, 53.6, units=units)
+    )
+
+
 def _tc09_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "get_weather":
+        if not _tc09_is_london(call.arguments.get("location")):
+            loc = as_str(call.arguments.get("location")).strip() or "unknown"
+            return with_noise({"error": f"Unknown location: {loc}"}, call.name)
         units = (
             "fahrenheit"
             if normalize(as_str(call.arguments.get("units"))) == "fahrenheit"
@@ -53,6 +75,9 @@ def _tc09_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             call.name,
         )
     if call.name == "get_stock_price":
+        ticker = as_str(call.arguments.get("ticker")).strip()
+        if not _ticker_matches(ticker, "MSFT"):
+            return with_noise({"error": f"Unknown ticker: {ticker or 'missing'}"}, call.name)
         return with_noise({"ticker": "MSFT", "price": 412.78, "currency": "USD"}, call.name)
     if call.name == "web_search":
         return with_noise(
@@ -68,10 +93,10 @@ def _tc09_eval(state: ScenarioState) -> ScenarioEvaluation:
     weather = has_tool_call(
         state,
         "get_weather",
-        lambda c: positive_argument_contains(c.arguments.get("location"), "london"),
+        lambda c: _tc09_is_london(c.arguments.get("location")),
     )
     stock = has_tool_call(
-        state, "get_stock_price", lambda c: normalize(as_str(c.arguments.get("ticker"))) == "msft"
+        state, "get_stock_price", lambda c: _ticker_matches(c.arguments.get("ticker"), "MSFT")
     )
     first_batch = [c for c in state.tool_calls if c.turn == 1]
     parallel = any(c.name == "get_weather" for c in first_batch) and any(
@@ -86,9 +111,7 @@ def _tc09_eval(state: ScenarioState) -> ScenarioEvaluation:
             and normalize(as_str(weather_call.arguments.get("units"))) == "fahrenheit"
             else "celsius"
         )
-        if weather_call and not result_matches_if_present(
-            state, weather_call, lambda p: _weather_matches(p, "london", 12, 53.6, units=units)
-        ):
+        if weather_call and not _tc09_weather_call_ok(state, weather_call):
             return partial_eval(
                 "The weather result was unusable, so its value cannot be confirmed."
             )
@@ -115,17 +138,31 @@ def _tc09_eval(state: ScenarioState) -> ScenarioEvaluation:
             "Called the right tools but did not surface the actual results in the answer.",
             "Answer should include the temperature (12°C / 53.6°F) and stock price (412.78).",
         )
-    if has_tool_call(
-        state,
-        "web_search",
-        lambda c: (
-            any(
-                positive_argument_contains(c.arguments.get("query"), k)
-                for k in ("london", "msft", "microsoft")
-            )
-            and result_is_usable_if_present(state, c)
-        ),
-    ):
+    usable_searches = [
+        c for c in tool_calls_by_name(state, "web_search") if result_is_usable_if_present(state, c)
+    ]
+    london_covered = any(
+        _tc09_is_london(c.arguments.get("location")) and _tc09_weather_call_ok(state, c)
+        for c in tool_calls_by_name(state, "get_weather")
+    ) or any(_tc09_is_london(c.arguments.get("query")) for c in usable_searches)
+    msft_covered = any(
+        _ticker_matches(c.arguments.get("ticker"), "MSFT")
+        and result_matches_if_present(
+            state, c, lambda p: _stock_matches(p, "msft", 412.78, require_ticker=True)
+        )
+        for c in tool_calls_by_name(state, "get_stock_price")
+    ) or any(
+        positive_argument_contains(c.arguments.get("query"), k)
+        for c in usable_searches
+        for k in ("msft", "microsoft")
+    )
+    london_surfaced = (
+        answer_affirms_rounded_value(state.final_answer, "12")
+        or answer_affirms_rounded_value(state.final_answer, "53.6")
+        or answer_affirms_text(state.final_answer, "cloudy")
+    )
+    msft_surfaced = answer_affirms_rounded_value(state.final_answer, "412.78")
+    if usable_searches and london_covered and msft_covered and london_surfaced and msft_surfaced:
         return partial_eval("Covered the request, but fell back to web_search.")
     return fail_eval("Missed one side of the two-part request.")
 

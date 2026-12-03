@@ -83,6 +83,40 @@ def _language_alias(value: Any) -> str | None:
     return _LANGUAGE_ALIASES.get(normalize(as_str(value)))
 
 
+def _ticker_matches(value: Any, symbol: str) -> bool:
+    """Match a stock ticker symbol with optional exchange prefix or leading '$'."""
+    text = normalize(as_str(value))
+    target = normalize(symbol)
+    if not text or not target:
+        return False
+    return bool(
+        re.fullmatch(
+            rf"(?:(?:nasdaq|nyse|us|xnas):\s*)?\$?{re.escape(target)}",
+            text,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _location_matches(
+    value: Any,
+    ascii_names: tuple[str, ...],
+    cjk_names: tuple[str, ...] = (),
+) -> bool:
+    """Match a city argument across English and localized spellings without negation."""
+    if any(positive_argument_contains(value, name) for name in ascii_names):
+        return True
+    text = normalize(as_str(value))
+    return any(
+        name in text
+        and not re.search(
+            rf"(?:\b(?:not|no|without|except|exclude|excluding)\s+|非|不是){re.escape(name)}",
+            text,
+        )
+        for name in cjk_names
+    )
+
+
 def _tc14_result_is_error(payload: Any) -> bool:
     if isinstance(payload, dict):
         status = normalize(as_str(payload.get("status")))
@@ -158,9 +192,9 @@ def _stock_matches(
 ) -> bool:
     if not isinstance(payload, dict) or "error" in payload:
         return False
-    if (require_ticker or "ticker" in payload) and normalize(
-        as_str(payload.get("ticker"))
-    ) != ticker:
+    if (require_ticker or "ticker" in payload) and not _ticker_matches(
+        payload.get("ticker"), ticker
+    ):
         return False
     price = numeric_value(payload.get("price"))
     return price is not None and abs(price - expected_price) < 1e-9

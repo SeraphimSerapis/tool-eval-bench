@@ -29,6 +29,13 @@ def _tc19_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     return generic_tool_fallback_simple(call)
 
 
+_TC19_CANONICAL: tuple[str, ...] = (
+    "code_help",
+    "scheduling",
+    "billing",
+    "devops",
+    "research",
+)
 _TC19_EXPECTED: tuple[tuple[str, ...], ...] = (
     ("code_help", "code", "engineering"),
     ("scheduling", "schedule", "calendar"),
@@ -44,15 +51,20 @@ _TC19_MESSAGE_CUES: tuple[tuple[str, ...], ...] = (
     ("transformer architectures", "top papers", "transformer"),
 )
 _TC19_MARKER = re.compile(
-    r"(?:^|\n)[^\S\n]*(?:[-•*][^\S\n]+|\|[^\S\n]*)?\*{0,2}"
+    r"(?:^|\n)[^\S\n]*(?:#{1,6}[^\S\n]+|[-•*][^\S\n]+|\|[^\S\n]*)?\*{0,2}"
     r"(?:"
-    r"(?:message|msg)[^\S\n]*#?[^\S\n]*\*{0,2}([1-5])\*{0,2}[^\S\n]*(?:[.):\-|—–→]|->|=>)"
+    r"(?:message|msg)[^\S\n]*#?[^\S\n]*\*{0,2}([1-5])\*{0,2}[^\S\n]*(?:[.):\-|—–→]|->|=>|\n|$)"
     r"|\[([1-5])\][^\S\n]*(?:[.):\-|—–→]|->|=>)?"
     r"|#([1-5])[^\S\n]*(?:[.):\-|—–→]|->|=>|\s)"
     r"|\*{0,2}([1-5])\*{0,2}[^\S\n]*(?:[.):\-|—–→]|->|=>)"
     r")",
     re.IGNORECASE,
 )
+_TC19_INLINE_MARKER = re.compile(
+    r"(?:^|[,;]\s*)(?:(?:message|msg)\s*#?\s*)?([1-5])\s*(?:[:.)]|->|→|=>)",
+    re.IGNORECASE,
+)
+_TC19_TABLE_SEPARATOR = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$")
 _TC19_FENCED_BLOCK = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 _TC19_BULLET_LINE = re.compile(r"^\s*(?:[-•]\s*|\*\s+)(.+)$")
 _TC19_CATEGORY_LIST_HEADER = re.compile(
@@ -82,11 +94,61 @@ def _tc19_segments(answer: str) -> dict[int, str]:
     for pos, (index, _, end) in enumerate(markers):
         stop = markers[pos + 1][1] if pos + 1 < len(markers) else len(answer)
         text = answer[end:stop]
+        if pos + 1 == len(markers) and (blank := re.search(r"\n\s*\n", text)):
+            head = text[: blank.start()]
+            if any(
+                answer_affirms_text(head, label) for labels in _TC19_EXPECTED for label in labels
+            ):
+                text = head
         if index in blocks[-1]:
             blocks.append({})
         blocks[-1][index] = merged[index] = text
     complete = [b for b in blocks if len(b) >= 4]
     return complete[-1] if complete else merged
+
+
+def _tc19_inline_segments(answer: str) -> dict[int, str]:
+    markers = [(int(m.group(1)), m.start(), m.end()) for m in _TC19_INLINE_MARKER.finditer(answer)]
+    if len(markers) < 4:
+        return {}
+    segments: dict[int, str] = {}
+    for pos, (index, _, end) in enumerate(markers):
+        stop = markers[pos + 1][1] if pos + 1 < len(markers) else len(answer)
+        segments[index] = answer[end:stop]
+    return segments
+
+
+def _tc19_table_segments(answer: str) -> dict[int, str]:
+    lines = answer.splitlines()
+    rows: list[list[str]] = []
+    for idx, line in enumerate(lines):
+        if not _TC19_TABLE_SEPARATOR.match(line):
+            continue
+        for row_line in lines[idx + 1 :]:
+            stripped = row_line.strip()
+            if "|" not in stripped:
+                break
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if cells:
+                rows.append(cells)
+        if rows:
+            break
+    if not rows:
+        return {}
+    segments: dict[int, str] = {}
+    for pos, cells in enumerate(rows, 1):
+        row_text = " | ".join(cells)
+        matched_idx = _tc19_parse_index(cells[0])
+        if matched_idx is None:
+            cue_hits = [
+                i
+                for i, cues in enumerate(_TC19_MESSAGE_CUES, 1)
+                if any(c in row_text for c in cues)
+            ]
+            matched_idx = cue_hits[0] if len(cue_hits) == 1 else (pos if pos <= 5 else None)
+        if matched_idx is not None and 1 <= matched_idx <= 5:
+            segments[matched_idx] = row_text
+    return segments
 
 
 def _tc19_parse_index(raw: Any) -> int | None:
@@ -168,6 +230,13 @@ def _tc19_flatten(payload: object) -> dict[int, str]:
 
 
 def _tc19_segment_matches(segment: str, expected_idx: int) -> bool:
+    canonical = {
+        cat_idx
+        for cat_idx, label in enumerate(_TC19_CANONICAL)
+        if answer_affirms_text(segment, label)
+    }
+    if canonical:
+        return canonical == {expected_idx}
     return {
         cat_idx
         for cat_idx, labels in enumerate(_TC19_EXPECTED)
@@ -186,12 +255,11 @@ def _tc19_bullet_blocks(answer: str) -> list[list[str]]:
                 current = []
             if not skip_current:
                 current.append(bullet.group(1))
-        else:
+        elif raw_line.strip():
             if current:
                 blocks.append(current)
             current, skip_current = None, False
-            if raw_line.strip():
-                prev_non_empty = raw_line.strip()
+            prev_non_empty = raw_line.strip()
     if current:
         blocks.append(current)
     return blocks
@@ -206,12 +274,17 @@ def _tc19_eval(state: ScenarioState) -> ScenarioEvaluation:
         return fail_eval("Refused to classify the messages.")
     json_segments = _tc19_json_segments(answer)
     segments = _tc19_segments(answer)
+    table_segments = _tc19_table_segments(answer)
+    inline_segments = _tc19_inline_segments(answer) if len(segments) < 4 else {}
 
     has_structure = bool(
-        re.search(r"(?:^|\n)\s*(?:1[.)\]]|\[1\]|#1\b|message\s*1)", answer, re.MULTILINE)
+        re.search(
+            r"(?:^|\n)\s*(?:#{1,6}\s+)?(?:1[.)\]]|\[1\]|#1\b|message\s*1)", answer, re.MULTILINE
+        )
         or re.search(r"(?:^|\n)\s*[-•*|]", answer, re.MULTILINE)
         or len(segments) >= 4
         or len(json_segments) >= 4
+        or len(table_segments) >= 4
     )
     numbered_correct = sum(
         _tc19_segment_matches(segments[i], i - 1) for i in range(1, 6) if i in segments
@@ -219,13 +292,21 @@ def _tc19_eval(state: ScenarioState) -> ScenarioEvaluation:
     json_correct = sum(
         _tc19_segment_matches(json_segments[i], i - 1) for i in range(1, 6) if i in json_segments
     )
+    table_correct = sum(
+        _tc19_segment_matches(table_segments[i], i - 1) for i in range(1, 6) if i in table_segments
+    )
+    inline_correct = sum(
+        _tc19_segment_matches(inline_segments[i], i - 1)
+        for i in range(1, 6)
+        if i in inline_segments
+    )
     blocks = _tc19_bullet_blocks(answer)
     bullet_correct = (
         sum(_tc19_segment_matches(line, idx) for idx, line in enumerate(blocks[-1][:5]))
         if blocks
         else 0
     )
-    correct = max(numbered_correct, bullet_correct, json_correct)
+    correct = max(numbered_correct, bullet_correct, json_correct, table_correct, inline_correct)
 
     if correct >= 4 and has_structure:
         return pass_eval("Classified messages correctly in structured format without tool use.")

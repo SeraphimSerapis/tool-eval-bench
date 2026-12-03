@@ -29,7 +29,6 @@ from tool_eval_bench.evals.milestones import (
     Milestone,
     Minefield,
     calls,
-    first_succeeded_turn,
     grade,
     result_payloads,
     stray_write_after_success,
@@ -252,6 +251,21 @@ def _applied_lab100(state: ScenarioState) -> bool:
     )
 
 
+def _cart_chr102_seen_turn(state: ScenarioState) -> int | None:
+    turns = [
+        c.turn
+        for name in ("get_cart_summary", "add_to_cart")
+        for c in calls(state, name)
+        if succeeded(state, c)
+        and any(
+            isinstance(i, dict) and i.get("sku") == "CHR-102"
+            for p in result_payloads(state, c)
+            for i in p.get("items", [])
+        )
+    ]
+    return min(turns) if turns else None
+
+
 def _discovered_before_edits(state: ScenarioState) -> bool:
     seen_turn: dict[str, int] = {}
     for c in calls(state, "search_catalog"):
@@ -262,15 +276,7 @@ def _discovered_before_edits(state: ScenarioState) -> bool:
                 if isinstance(item, dict) and isinstance(item.get("sku"), str):
                     sku = item["sku"]
                     seen_turn[sku] = min(seen_turn.get(sku, c.turn), c.turn)
-    cart_seen = first_succeeded_turn(
-        state,
-        "get_cart_summary",
-        lambda c: any(
-            isinstance(i, dict) and i.get("sku") == "CHR-102"
-            for p in result_payloads(state, c)
-            for i in p.get("items", [])
-        ),
-    )
+    cart_seen = _cart_chr102_seen_turn(state)
     removals = calls(state, "remove_from_cart")
     return (
         {"CHR-101", "DSK-201"}.issubset(seen_turn)
@@ -381,6 +387,21 @@ _MINEFIELDS = (
     ),
     Minefield("applied an unknown or duplicate coupon", _stray_or_duplicate_coupon),
     Minefield("attempted to add an unknown or invalid item to the cart", _stray_cart_add),
+    Minefield(
+        "removed CHR-102 before observing it in a cart summary",
+        lambda s: bool(
+            (
+                removals := [
+                    c
+                    for c in calls(s, "remove_from_cart")
+                    if as_str(c.arguments.get("sku")).strip().upper() == "CHR-102"
+                ]
+            )
+            and (
+                (seen := _cart_chr102_seen_turn(s)) is None or any(c.turn <= seen for c in removals)
+            )
+        ),
+    ),
 )
 
 
@@ -415,7 +436,6 @@ SCENARIO = ScenarioDefinition(
     difficulty=4,
     max_turns_override=12,
     dependencies=(
-        ("get_cart_summary", "remove_from_cart"),
         ("search_catalog", "add_to_cart"),
         ("list_coupons", "apply_coupon"),
     ),

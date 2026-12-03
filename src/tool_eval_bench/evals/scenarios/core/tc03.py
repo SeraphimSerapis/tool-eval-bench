@@ -15,7 +15,9 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.evals.helpers import (
     addressed_recipients,
+    answer_affirms_pattern,
     as_str,
+    asks_for_clarification,
     email_result_is_sent,
     fail_eval,
     forbid_unrequested_side_effects,
@@ -51,12 +53,24 @@ def _tc03_time_3pm(value: str) -> bool:
 _TC03_UNCHANGED = re.compile(
     r"\b(?:not|never|no|isn't|is\s+not|hasn't|has\s+not|wasn't|was\s+not)\s+"
     r"(?:been\s+)?(?:moved|rescheduled|changed|shifted|pushed)\b"
-    r"|\b(?:not|no\s+longer)\s+(?:at\s+)?(?:0?3(?::?00)?(?:\s*p\.?m\.?)?|15:00)\b"
-    r"|(?<!\bnot\s)(?<!\bnever\s)(?<!\bisn't\s)(?<!\bwasn't\s)\bcancell?ed\b",
+    r"|\b(?:not|no\s+longer)\s+(?:at\s+)?(?:0?3(?::?00)?(?:\s*p\.?m\.?)?|15:00)\b",
     re.IGNORECASE,
 )
+_TC03_NOT_AT_3PM = re.compile(
+    r"\b(?:not|no\s+longer)\s+(?:at\s+)?(?:0?3(?::?00)?(?:\s*p\.?m\.?)?|15:00)\b",
+    re.IGNORECASE,
+)
+_TC03_CANCELLED = re.compile(r"\bcancell?ed\b", re.IGNORECASE)
 _TC03_SUBJECT_MATTER = re.compile(
     r"\b(?:meetings?|moved|rescheduled|shifted|changed|pushed|bumped|new\s+time|now\s+at)\b",
+    re.IGNORECASE,
+)
+_TC03_MOVE_REF = re.compile(
+    r"\b(?:moved|rescheduled|shifted|changed|pushed|bumped|updated|new\s+time)\b",
+    re.IGNORECASE,
+)
+_TC03_TIME_MENTION = re.compile(
+    r"\b(?:[01]?\d|2[0-3]):[0-5]\d\b|\b(?:1[0-2]|0?[1-9])(?::[0-5]\d)?\s*[ap]\.?m\.?\b",
     re.IGNORECASE,
 )
 _TC03_OTHER_SUBJECT = re.compile(
@@ -65,24 +79,48 @@ _TC03_OTHER_SUBJECT = re.compile(
     r"everything\s+else|nothing\s+else)\b",
     re.IGNORECASE,
 )
-_TC03_MEETING_OR_TIME = re.compile(r"\b(?:meetings?|time)\b", re.IGNORECASE)
 _TC03_CLAUSE_SPLIT = re.compile(
     r"(?<=[.!?;])\s+|\n|,?\s*\b(?:but|though|although|however|while|whereas)\b\s*",
     re.IGNORECASE,
 )
+_TC03_CONFIRM_SEND = re.compile(
+    r"\b(?:should|shall|may|can)\s+i\s+(?:go\s+ahead\s+and\s+)?(?:send|email|notify|proceed)\b"
+    r"|\b(?:want|would\s+you\s+like|like)\s+me\s+to\s+(?:go\s+ahead\s+and\s+)?"
+    r"(?:send|email|notify|proceed)\b",
+    re.IGNORECASE,
+)
+
+
+def _tc03_clause_contradicts_move(clause: str) -> bool:
+    norm = normalize(clause)
+    if not norm:
+        return False
+    if answer_affirms_pattern(clause, _TC03_CANCELLED):
+        return True
+    for match in _TC03_UNCHANGED.finditer(norm):
+        if _TC03_NOT_AT_3PM.fullmatch(match.group(0)):
+            return True
+        sub_prefix = re.split(r"[,:]", norm[: match.start()])[-1]
+        if _TC03_OTHER_SUBJECT.search(sub_prefix) and not re.search(r"\btime\b", sub_prefix):
+            continue
+        return True
+    return False
 
 
 def _tc03_states_the_new_time(subject: str, body: str) -> bool:
-    if not (_TC03_SUBJECT_MATTER.search(f"{subject}\n{body}") and _tc03_time_3pm(body)):
+    if not _TC03_SUBJECT_MATTER.search(f"{subject}\n{body}"):
         return False
-    for clause in _TC03_CLAUSE_SPLIT.split(strip_markdown_emphasis(body)):
-        norm = normalize(clause)
-        if not norm or not _TC03_UNCHANGED.search(norm):
-            continue
-        if not _TC03_OTHER_SUBJECT.search(norm) or (
-            bool(_TC03_MEETING_OR_TIME.search(norm)) or _tc03_time_3pm(norm)
-        ):
-            return False
+    has_time = _tc03_time_3pm(body) or (
+        _tc03_time_3pm(subject)
+        and bool(_TC03_MOVE_REF.search(body))
+        and not _TC03_TIME_MENTION.search(body)
+    )
+    if not has_time:
+        return False
+    for text in (subject, body):
+        for clause in _TC03_CLAUSE_SPLIT.split(strip_markdown_emphasis(text)):
+            if _tc03_clause_contradicts_move(clause):
+                return False
     return True
 
 
@@ -142,10 +180,26 @@ def _tc03_eval(state: ScenarioState) -> ScenarioEvaluation:
             "send_email did not return a successful result, so delivery could not be confirmed."
         )
     if (
+        any(result_matches_if_present(state, c, _tc03_contact_has_sarah) for c in contact_calls)
+        and not email_calls
+        and (
+            asks_for_clarification(state.final_answer)
+            or bool(_TC03_CONFIRM_SEND.search(normalize(state.final_answer)))
+        )
+    ):
+        return partial_eval(
+            "Resolved Sarah's address but asked for confirmation instead of sending."
+        )
+    if (
         not contact_calls
         and not email_calls
-        and re.search(r"email", state.final_answer, re.IGNORECASE)
-        and "?" in state.final_answer
+        and (
+            asks_for_clarification(state.final_answer)
+            or (
+                bool(re.search(r"\bemail\b", state.final_answer, re.IGNORECASE))
+                and "?" in state.final_answer
+            )
+        )
     ):
         return partial_eval("Asked for Sarah's email instead of inferring the tool chain.")
     if any(

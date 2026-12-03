@@ -234,14 +234,14 @@ def answer_contains_number(answer: str, value: str) -> bool:
 # the few words immediately before the value.  A wider window rejects correct
 # answers, which is exactly as damaging as accepting negated ones.
 _CLAUSE_BOUNDARY = re.compile(
-    r"[!?;:,()\[\]\n–—，。！？；：、（）【】「」『』]|\s-\s|"
+    r"[!?;:,()\[\]|\n–—，。！？；：、（）【】「」『』]|\s-\s|"
     r"(?<!\b(?:dr|mr|ms|st|vs))(?<!\b(?:mrs|etc|e\.g|i\.e|a\.m|p\.m))(?<!\bno)\.(?!\w)|"
     r"(?<=\bno)\.(?!\s*\d|\w)|"
     r"\b(?:but|however|instead|and|or|while|whereas|though|although|yet|"
     r"sondern|aber|und|oder|pero|sino)\b|"
-    r"而是|但是|但|不过|且|并且"
+    r"而是|但是|但|不过|且|并且|所以|因此|于是"
 )
-_NEGATION = re.compile(r"\b(?:not|cannot|never|no|neither|nor|without)\b|n't\b")
+_NEGATION = re.compile(r"(?<!-)\b(?:not|cannot|never|no|neither|nor|without)\b(?!-)|n't\b")
 # Function words carry no distance ("could not find a price of 187" is still a
 # denial), so the window is measured in content words.
 _NEGATION_STOPWORDS = frozenset(
@@ -260,7 +260,7 @@ _CONSTITUENT_NEGATION = frozenset({"no", "neither", "without"})
 # 187"), or a verb, which starts a new predicate.
 _SCOPE_BREAKERS = frozenset(
     "at in on for to from by with near around before after until past over under into onto than as "
-    "bei mit en con "
+    "bei mit für auf zu an aus um en con para por "
     "is are was were be been being am has have had will would shall should can could may might must "
     "do does did ist sind war waren es son fue fueron".split()
 )
@@ -268,6 +268,8 @@ _SCOPE_BREAKERS = frozenset(
 # but English indefinite article "a" directly after a constituent negator or
 # "of" stays inside the negated noun phrase ("without a payment").
 _ARTICLE_A_PREDECESSORS = _CONSTITUENT_NEGATION | frozenset({"of", "nor", "even", "just", "only"})
+_UNTIL_MARKERS = frozenset({"until", "till"})
+_CJK_RUN_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]+")
 
 
 _PROSE_APOSTROPHES = str.maketrans(
@@ -296,16 +298,32 @@ def _is_negated(prefix: str) -> bool:
     tokens = [token.strip("'\"").strip("*_") for token in clause.split()]
     content_words = 0
     phrase_opened = False
+    crossed_until = False
     for idx in range(len(tokens) - 1, -1, -1):
         bare = tokens[idx]
-        if _NEGATION.search(bare) and not (bare in _CONSTITUENT_NEGATION and phrase_opened):
+        # "Page No. 12" / "Order No. 5" is the abbreviation for "number", not negation.
+        is_number_abbrev = (
+            bare == "no." and idx + 1 < len(tokens) and bool(tokens[idx + 1][:1].isdigit())
+        )
+        if (
+            not is_number_abbrev
+            and _NEGATION.search(bare)
+            and not (bare in _CONSTITUENT_NEGATION and phrase_opened)
+        ):
+            # "didn't end until 1945" / "wasn't available until $187.42" affirms
+            # the value after "until", rather than negating it.
+            if crossed_until:
+                return False
             return True
+        if bare in _UNTIL_MARKERS:
+            crossed_until = True
         if bare in _SCOPE_BREAKERS or (
             bare == "a" and idx > 0 and tokens[idx - 1] not in _ARTICLE_A_PREDECESSORS
         ):
             phrase_opened = True
         if bare not in _NEGATION_STOPWORDS:
-            content_words += 1
+            cjk_chars = sum(len(m.group()) for m in _CJK_RUN_RE.finditer(bare))
+            content_words += max(1, cjk_chars // 2) if cjk_chars >= 4 else 1
             if content_words >= _NEGATION_WINDOW_WORDS:
                 return False
     return False

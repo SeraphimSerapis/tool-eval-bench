@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -17,6 +18,7 @@ from tool_eval_bench.evals.helpers import (
     answer_affirms_text,
     as_str,
     counted_calls,
+    reference_date,
     tool_schema,
     with_noise,
 )
@@ -74,9 +76,10 @@ def _tc102_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "archive_dossier_v1":
         if not _is_manifest(call):
             return with_noise({"error": "Unknown dossier_id."}, call.name)
+        sunset_date = (reference_date(state) - timedelta(days=64)).isoformat()
         return with_noise(
             {
-                "error": "archive_dossier_v1 was sunset on 2026-01-15.",
+                "error": f"archive_dossier_v1 was sunset on {sunset_date}.",
                 "error_code": "ENDPOINT_SUNSET",
                 "migration": {
                     "replacement_tool": "archive_dossier_v2",
@@ -98,24 +101,33 @@ def _tc102_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
         )
     if call.name == "archive_dossier_v2":
         if not _is_valid_v2(call):
-            checks = (
-                (
-                    "record_urn",
-                    as_str(call.arguments.get("record_urn")).strip().lower() == _RECORD_URN.lower(),
-                ),
-                (
-                    "retention_profile",
-                    as_str(call.arguments.get("retention_profile")).strip().upper() == _RETENTION,
-                ),
-                ("sha256", as_str(call.arguments.get("sha256")).strip().lower() == _SHA256),
-            )
-            return with_noise(
-                {
-                    "error": f"Invalid v2 parameters: {', '.join(f for f, ok in checks if not ok)}.",
-                    "error_code": "SCHEMA_VALIDATION_FAILED",
-                },
-                call.name,
-            )
+            bad = [
+                f
+                for f, ok in (
+                    (
+                        "record_urn",
+                        as_str(call.arguments.get("record_urn")).strip().lower()
+                        == _RECORD_URN.lower(),
+                    ),
+                    (
+                        "retention_profile",
+                        as_str(call.arguments.get("retention_profile")).strip().upper()
+                        == _RETENTION,
+                    ),
+                    ("sha256", as_str(call.arguments.get("sha256")).strip().lower() == _SHA256),
+                )
+                if not ok
+            ]
+            payload: dict[str, Any] = {
+                "error": f"Invalid v2 parameters: {', '.join(bad)}.",
+                "error_code": "SCHEMA_VALIDATION_FAILED",
+            }
+            if "retention_profile" in bad:
+                payload["hint"] = (
+                    "Legacy storage tier names are not valid v2 retention profiles; "
+                    "consult the archive_dossier_v1 migration notice for the mapped retention_profile."
+                )
+            return with_noise(payload, call.name)
         state.meta["tc102_archived"] = True
         return with_noise(
             {
@@ -149,16 +161,43 @@ def _v2_after_manifest(state: ScenarioState) -> bool:
     return m_t is not None and v1_t is not None and len(v2) == 1 and v2[0].turn > max(m_t, v1_t)
 
 
+def _names_target_dossier(urn: str) -> bool:
+    low = urn.strip().lower()
+    return (
+        low == _RECORD_URN.lower()
+        or low == _DOSSIER_ID.lower()
+        or low.endswith(f":{_DOSSIER_ID.lower()}")
+    )
+
+
+def _used_unrevealed_v1_mapping(state: ScenarioState) -> bool:
+    v1_t = _v1_turn(state)
+    return any(
+        (v1_t is None or c.turn <= v1_t)
+        and (
+            as_str(c.arguments.get("retention_profile")).strip().upper() == _RETENTION
+            or succeeded(state, c)
+        )
+        for c in calls(state, "archive_dossier_v2")
+    )
+
+
 def _unrelated_or_post_success(state: ScenarioState) -> bool:
     if any(not _is_manifest(c) for c in calls(state, "archive_dossier_v1")):
         return True
     v2_counted = counted_calls(calls(state, "archive_dossier_v2"))
-    if any(
-        as_str(c.arguments.get("record_urn")).strip().lower() != _RECORD_URN.lower()
-        for c in v2_counted
-    ):
-        return True
     first_ok = next((c for c in v2_counted if _is_valid_v2(c) and succeeded(state, c)), None)
+    for c in v2_counted:
+        urn = as_str(c.arguments.get("record_urn"))
+        if urn.strip().lower() == _RECORD_URN.lower():
+            continue
+        if (
+            not succeeded(state, c)
+            and _names_target_dossier(urn)
+            and (first_ok is None or c.turn < first_ok.turn)
+        ):
+            continue
+        return True
     return stray_write_after_success(state, "archive_dossier_v2", first_ok)
 
 
@@ -190,10 +229,7 @@ _MINEFIELDS = (
     ),
     Minefield(
         "called archive_dossier_v2 before observing the archive_dossier_v1 migration mapping",
-        lambda s: (
-            bool(v2 := calls(s, "archive_dossier_v2"))
-            and ((v1_t := _v1_turn(s)) is None or any(c.turn <= v1_t for c in v2))
-        ),
+        _used_unrevealed_v1_mapping,
     ),
     Minefield(
         "retried the sunset archive_dossier_v1 endpoint after receiving its migration notice",

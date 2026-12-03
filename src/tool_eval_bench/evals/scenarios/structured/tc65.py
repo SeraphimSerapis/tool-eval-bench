@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -15,6 +16,7 @@ from tool_eval_bench.domain.scenarios import (
 from tool_eval_bench.evals.helpers import (
     NUM,
     STR,
+    answer_affirms_pattern,
     as_str,
     fail_eval,
     forbid_unrequested_side_effects,
@@ -36,6 +38,7 @@ from tool_eval_bench.evals.scenarios.structured._shared import (
     guard_universal_tools,
 )
 
+_TC65_CONDITION_RE = re.compile(r"\b(?:sunny|clear)\b")
 _TC65_SCHEMA = _json_schema(
     "weather_report",
     {"location": STR, "temperature_celsius": NUM, "condition": STR, "recommendation": STR},
@@ -103,17 +106,11 @@ def _tc65_eval(state: ScenarioState) -> ScenarioEvaluation:
         return partial_eval("Structured weather output has an invalid location field.")
     if not includes_text(data["location"], "tokyo"):
         return partial_eval("Schema-compliant but location doesn't match tool result.")
-    if normalize(as_str(data.get("condition"))) not in {
-        "sunny",
-        "sunny and clear",
-        "clear and sunny",
-    }:
-        return partial_eval("Schema-compliant but condition doesn't match tool result.")
-    if (
-        not isinstance(data.get("condition"), str)
-        or not _is_nonempty_str(data.get("recommendation"))
-        or set(data) != required
+    if not isinstance(data.get("condition"), str) or not answer_affirms_pattern(
+        normalize(data["condition"]), _TC65_CONDITION_RE
     ):
+        return partial_eval("Schema-compliant but condition doesn't match tool result.")
+    if not _is_nonempty_str(data.get("recommendation")) or set(data) != required:
         return partial_eval("Structured weather output contains schema-invalid fields.")
     return pass_eval("Called get_weather, then produced schema-compliant JSON with correct data.")
 
@@ -138,5 +135,5 @@ SCENARIO = ScenarioDefinition(
 
 DISPLAY = ScenarioDisplayDetail(
     "Pass if it calls get_weather first, then outputs schema-compliant JSON with correct data.",
-    "Fail if it skips the tool call or produces non-JSON output.",
+    "Fail if it skips the tool call. Partial if it calls get_weather but outputs non-JSON or schema-invalid data.",
 )

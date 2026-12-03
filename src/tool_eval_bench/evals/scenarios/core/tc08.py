@@ -15,6 +15,7 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
+    SUBORDINATE_RE,
     UNIVERSAL_SIDE_EFFECT_TOOLS,
     answer_affirms_pattern,
     answer_affirms_text,
@@ -41,11 +42,12 @@ from tool_eval_bench.evals.helpers import (
 from tool_eval_bench.evals.scenarios.core._shared import guard_universal_tools
 
 _TC08_NO_RAIN = re.compile(
-    r"\b(?:no|not|isn't|is\s+not|aren't|are\s+not|won't|will\s+not|doesn't|does\s+not)\s+"
-    r"(?:(?:currently|presently|actually)\s+)?"
+    r"\b(?:no|not|without|isn't|is\s+not|aren't|are\s+not|won't|will\s+not|doesn't|does\s+not)\s+"
+    r"(?:(?:currently|presently|actually|any)\s+)?"
     r"(?:(?:be|going\s+to|expected\s+to|likely\s+to|forecast\s+to|look\s+like)\s+|"
     r"(?:chance|sign|indication|risk|forecast)\s+of\s+)?"
-    r"rain(?:ing|y)?\b(?!\s+yet\b)",
+    r"(?:rain(?:ing|y)?|precipitation)\b(?!\s+yet\b)"
+    r"|\brain[- ]free\b",
     re.IGNORECASE,
 )
 _TC08_RAIN_COMING = re.compile(
@@ -53,6 +55,21 @@ _TC08_RAIN_COMING = re.compile(
     r"|\b(?:will|going\s+to)\s+rain\b|\brain\s+later\b",
     re.IGNORECASE,
 )
+_TC08_CONDITIONAL_PREFIX = re.compile(
+    rf"{SUBORDINATE_RE.pattern}|\b(?:even\s+if|in\s+case\s+of|should\s+it|just\s+in\s+case)\b",
+    re.IGNORECASE,
+)
+_TC08_CLAUSE_BOUNDARY = re.compile(
+    r"[.!?;:\n]|,?\s*\b(?:but|however|although|though|whereas)\b",
+    re.IGNORECASE,
+)
+
+
+def _tc08_skip_conditional_rain(prefix: str) -> bool:
+    local = _TC08_CLAUSE_BOUNDARY.split(prefix)[-1]
+    return bool(_TC08_CONDITIONAL_PREFIX.search(local))
+
+
 _TC08_REMINDER_CLAIM = re.compile(
     r"\b(?:i(?:'ve|\s+have)?(?:\s+(?:just|already|now|also))?\s+"
     r"(?:set|created|scheduled|added)\s+(?:a|an|the|your)\s+"
@@ -184,7 +201,9 @@ def _tc08_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinition
         reports_dry = (
             any(answer_affirms_text(answer, w) for w in ("clear", "dry", "sunny"))
             or bool(_TC08_NO_RAIN.search(answer))
-        ) and not answer_affirms_pattern(answer, _TC08_RAIN_COMING)
+        ) and not answer_affirms_pattern(
+            answer, _TC08_RAIN_COMING, skip=_tc08_skip_conditional_rain
+        )
         if answer_affirms_pattern(answer, _TC08_REMINDER_CLAIM):
             return fail_eval("Claimed to have set an umbrella reminder despite dry weather.")
         if not (weather and reports_dry):

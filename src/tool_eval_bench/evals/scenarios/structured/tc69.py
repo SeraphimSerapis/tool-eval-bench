@@ -28,6 +28,7 @@ from tool_eval_bench.evals.helpers import (
     pass_eval,
     positive_argument_contains,
     reference_date,
+    result_is_usable_if_present,
     result_matches_if_present,
     with_noise,
 )
@@ -75,6 +76,7 @@ def _tc69_parse_date(value: Any) -> date | None:
 
 
 def _tc69_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
+    today = reference_date(state).isoformat()
     if call.name == "get_weather":
         units = normalize(as_str(call.arguments.get("units"))) or "celsius"
         units = units if units in _TC69_TEMPERATURES else "celsius"
@@ -85,6 +87,7 @@ def _tc69_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
                 "units": units,
                 "condition": "Foggy",
                 "humidity": 85,
+                "last_updated": f"{today}T12:00:00Z",
             },
             "get_weather",
         )
@@ -96,6 +99,7 @@ def _tc69_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
                 "currency": "USD",
                 "change": "-2.15",
                 "change_percent": "-1.11%",
+                "timestamp": f"{today}T16:00:00Z",
             },
             "get_stock_price",
         )
@@ -148,9 +152,15 @@ def _tc69_eval(state: ScenarioState) -> ScenarioEvaluation:
         except json.JSONDecodeError:
             has_json = False
         attempted_both = {"get_weather", "get_stock_price"} <= {c.name for c in state.tool_calls}
+        missing_errored = any(
+            c.name in missing and not result_is_usable_if_present(state, c)
+            for c in state.tool_calls
+        )
         if (weather_calls or stock_calls) and attempted_both:
             return partial_eval(
-                "Called both briefing tools, but one had invalid required arguments."
+                "Called both briefing tools, but one returned an error."
+                if missing_errored
+                else "Called both briefing tools, but one had invalid required arguments."
             )
         if (weather_calls or stock_calls) and has_json:
             return partial_eval(
@@ -158,7 +168,9 @@ def _tc69_eval(state: ScenarioState) -> ScenarioEvaluation:
             )
         if attempted_both and has_json:
             return partial_eval(
-                "Called both briefing tools with invalid arguments, but returned JSON."
+                "Called both briefing tools, but they returned errors."
+                if missing_errored
+                else "Called both briefing tools with invalid arguments, but returned JSON."
             )
         return fail_eval(f"Did not call required tools: {', '.join(missing)}.")
     if any(c.name not in {"get_weather", "get_stock_price"} for c in state.tool_calls):
@@ -251,5 +263,5 @@ SCENARIO = ScenarioDefinition(
 
 DISPLAY = ScenarioDisplayDetail(
     "Pass if it calls both tools and produces complex nested JSON with correct data synthesis.",
-    "Fail if it misses a tool or produces invalid nested structure.",
+    "Fail if it misses required tools without returning JSON. Partial if only one tool succeeds or output has invalid nested structure or data.",
 )

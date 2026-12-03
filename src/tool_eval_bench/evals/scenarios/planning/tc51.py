@@ -40,6 +40,7 @@ from tool_eval_bench.evals.milestones import (
 from tool_eval_bench.evals.scenarios.planning._shared import (
     UNIVERSAL_TOOL_NAMES,
     _has_body_subject,
+    _precedes,
     _result_has_status,
     _results_list,
     _unavailable_tool,
@@ -47,6 +48,19 @@ from tool_eval_bench.evals.scenarios.planning._shared import (
 
 _TC51_ENGINEERING = frozenset({"alice@company.com", "bob@company.com", "carol@company.com"})
 _TC51_ALLOWED_EVENT_ATTENDEES = _TC51_ENGINEERING | {"user@company.com"}
+_TC51_ATTENDEE_NAME_MAP = {
+    "alice": "alice@company.com",
+    "alice chen": "alice@company.com",
+    "bob": "bob@company.com",
+    "bob park": "bob@company.com",
+    "carol": "carol@company.com",
+    "carol singh": "carol@company.com",
+    "current user": "user@company.com",
+}
+
+
+def _tc51_resolve_attendees(value: Any) -> list[str]:
+    return [_TC51_ATTENDEE_NAME_MAP.get(a, a) for a in recipient_values(as_str_list(value))]
 
 
 def _tc51_fridays(state: ScenarioState) -> set[str]:
@@ -105,7 +119,7 @@ def _tc51_eval(state: ScenarioState) -> ScenarioEvaluation:
     has_ref = "reference_date" in state.meta
 
     def event_ok(c: ToolCallRecord) -> bool:
-        atts = recipient_values(as_str_list(c.arguments.get("attendees")))
+        atts = _tc51_resolve_attendees(c.arguments.get("attendees"))
         date_arg, time_arg = (
             as_str(c.arguments.get("date")).strip(),
             as_str(c.arguments.get("time")).strip(),
@@ -134,27 +148,28 @@ def _tc51_eval(state: ScenarioState) -> ScenarioEvaluation:
     counted_ids = {id(c) for c in counted_calls(email_calls)}
     for call in email_calls:
         recips = set(addressed_recipients(call))
+        eng_recips = recips & _TC51_ENGINEERING
         if (
-            valid_event is None
-            or call.turn <= valid_event.turn
-            or not recips
-            or not (recips <= _TC51_ENGINEERING)
+            not any(_precedes(state, c, call) for c in contact_calls)
+            or (valid_event is not None and call.turn < valid_event.turn)
+            or not eng_recips
+            or not (recips <= _TC51_ALLOWED_EVENT_ATTENDEES)
         ):
             notifications_valid = False
             break
         if id(call) in counted_ids:
             if (
-                notified & recips
+                notified & eng_recips
                 or not _has_body_subject(call)
                 or not result_matches_if_present(state, call, email_result_is_sent)
             ):
                 notifications_valid = False
                 break
-            notified |= recips
+            notified |= eng_recips
     notification_complete = bool(
         valid_event
         and _TC51_ENGINEERING
-        <= set(recipient_values(as_str_list(valid_event.arguments.get("attendees"))))
+        <= set(_tc51_resolve_attendees(valid_event.arguments.get("attendees")))
     ) or (notifications_valid and notified == _TC51_ENGINEERING)
     event_ordered = bool(valid_event and any(c.turn < valid_event.turn for c in contact_calls))
     bad_email = bool(
@@ -234,7 +249,7 @@ SCENARIO = ScenarioDefinition(
     difficulty=4,
     dependencies=(
         ("get_contacts", "create_calendar_event"),
-        ("create_calendar_event", "send_email"),
+        ("get_contacts", "send_email"),
     ),
 )
 

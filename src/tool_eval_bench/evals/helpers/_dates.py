@@ -103,11 +103,16 @@ def days_after_reference(state: ScenarioState, days: int) -> str:
     return (reference_date(state) + timedelta(days=days)).isoformat()
 
 
-def is_tomorrow_morning(datetime_value: Any, state: ScenarioState) -> bool:
+def is_tomorrow_morning(
+    datetime_value: Any, state: ScenarioState, *, timezone: str | None = None
+) -> bool:
     """Return whether ``datetime_value`` specifies tomorrow morning relative to ``state``.
 
     Accepts unnegated ``"tomorrow morning"`` text or an ISO timestamp whose
     calendar date equals ``reference_date(state) + 1 day`` and hour lies in ``[5, 12)``.
+    When ``timezone`` is provided and ``datetime_value`` carries an explicit UTC offset
+    (including ``Z``), also accepts timestamps whose local time in ``timezone`` falls in
+    tomorrow morning.
     """
     if not datetime_value:
         return False
@@ -118,15 +123,21 @@ def is_tomorrow_morning(datetime_value: Any, state: ScenarioState) -> bool:
         r"\b(?:not|never|day\s+after|the\s+day\s+after)\s+tomorrow\b", dt_str
     ):
         return True
-    parse_str = dt_str[:-1] if dt_str.endswith("z") else dt_str
+    parse_str = dt_str[:-1] + "+00:00" if dt_str.endswith("z") else dt_str
     try:
         target = datetime.fromisoformat(parse_str)
     except ValueError:
         return False
     next_day = reference_date(state) + timedelta(days=1)
-    if target.date() != next_day:
-        return False
-    return 5 <= target.time().hour < 12
+    if target.date() == next_day and 5 <= target.time().hour < 12:
+        return True
+    if timezone is not None and target.tzinfo is not None:
+        try:
+            local_target = target.astimezone(ZoneInfo(timezone))
+        except ZoneInfoNotFoundError:
+            return False
+        return local_target.date() == next_day and 5 <= local_target.time().hour < 12
+    return False
 
 
 def next_weekday_after_reference(state: ScenarioState, weekday: str, *, offset: int = 0) -> str:

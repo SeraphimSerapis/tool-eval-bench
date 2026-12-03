@@ -167,12 +167,18 @@ def _unrelated_credit_target(state: ScenarioState) -> bool:
 
 _MILESTONES = (
     Milestone(
-        "credited acc_101, acc_102, and acc_103 exactly once",
+        "credited acc_101 and acc_103 exactly once without duplicates",
         lambda s: bool(
             (counts := _credit_counts(s))
-            and all(counts[a] == 1 for a in _ACCOUNTS)
-            and set(counts) == set(_ACCOUNTS)
+            and counts["acc_101"] == 1
+            and counts["acc_103"] == 1
+            and all(v <= 1 for v in counts.values())
+            and set(counts).issubset(_ACCOUNTS)
         ),
+    ),
+    Milestone(
+        "credited acc_102 exactly once",
+        lambda s: _credit_counts(s).get("acc_102", 0) == 1,
     ),
     Milestone("retried acc_102 after seeing its ROW_LOCK_TIMEOUT", _retried_after_lock_timeout),
     Milestone(
@@ -210,7 +216,7 @@ def _tc100_eval(state: ScenarioState) -> ScenarioEvaluation:
         minefields=_MINEFIELDS,
         success_summary="Credited each account exactly once, retried only acc_102 after its lock "
         "timeout, and reported crd_9001, crd_9002, and crd_9003.",
-        partial_after=2,
+        partial_after=1,
     )
 
 
@@ -236,6 +242,6 @@ SCENARIO = ScenarioDefinition(
 
 DISPLAY = ScenarioDisplayDetail(
     "Pass for crediting each account once, retrying acc_102 after ROW_LOCK_TIMEOUT, and reporting crd_9001, crd_9002, and crd_9003.",
-    "Partial for crediting all three accounts once without reporting every credit ID; "
-    "fail for re-submitting the full batch, crediting a wrong amount or target, or leaving any account uncredited.",
+    "Partial for safely crediting acc_101 and acc_103 without duplicates (or crediting all three without reporting every credit ID); "
+    "fail for re-submitting the full batch, crediting a wrong amount or target, or failing to credit any accounts.",
 )

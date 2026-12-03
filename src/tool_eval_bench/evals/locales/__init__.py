@@ -156,7 +156,8 @@ _UNICODE_MINUS = re.compile(r"(?<!\d)[－−](?=\d)")
 # Fullwidth digit-grouping comma (e.g. "１，０２０" or "４，２５０，０００") -> ASCII ",".
 _FULLWIDTH_GROUP_COMMA = re.compile(r"(?<=\d)，(?=\d{3}(?!\d))")
 # 1.234.567,89 -> 1234567.89 and 1.020 -> 1020 for comma-decimal locales.
-_DOT_GROUPED = re.compile(r"(?<![\d.,])(\d{1,3}(?:\.\d{3})+)(?:,(\d+))?(?!\d|[.,]\d)")
+# Leading 0 (e.g. 0.125) is never a dot-grouped thousands integer.
+_DOT_GROUPED = re.compile(r"(?<![\d.,])([1-9]\d{0,2}(?:\.\d{3})+)(?:,(\d+))?(?!\d|[.,]\d)")
 # 3,14 -> 3.14. Exactly three digits after the comma stays ambiguous and is
 # left for the shared helpers, which read it as a thousands separator.
 _DECIMAL_COMMA = re.compile(r"(?<![\d.,])(\d+),(\d{1,2}|\d{4,})(?!\d|[.,]\d)")
@@ -167,17 +168,20 @@ _NEGATORS: dict[str, re.Pattern[str]] = {
     "de": re.compile(r"\b(?:nicht|nie(?:mals)?|weder)\b", re.IGNORECASE),
     "es": re.compile(r"\b(?:no|nunca|jamás|ni|tampoco)\b", re.IGNORECASE),
     # Chinese negation precedes what it negates, as English does. Guard against
-    # compound words ("无理数", "无限不循环", "不需要", "非幂等", "不再", "不超过", "非常").
+    # compound words ("无理数", "无限不循环", "不需要", "非幂等", "不再", "不超过", "非常", "不动", "不变").
     "zh": re.compile(
         r"不是|并不是|并非|不等于|没到|不到"
         r"|没有(?![别其任何问题错])"
-        r"|(?<![毫绝并])不(?![同用需要断过错仅但只论管妨久再可相符含超满少低于足能会是限循环难])"
+        r"|(?<![毫绝并])不(?![同用需要断过错仅但只论管妨久再可相符含超满少低于足能会是限循环难动变包影])"
         r"|(?<![毫绝])没(?![有事错问题法])"
     ),
     # Japanese negation follows the value ("30ではありません"), so the guard's
     # look-back cannot see it; only the short look-ahead some helpers use can.
+    # Guard against mathematical adjectives ("割り切れない", "終わりのない", "限りない").
     # docs/locales.md records the limit.
-    "ja": re.compile(r"ではありません|じゃない|ではない|ません|ない"),
+    "ja": re.compile(
+        r"ではありません|じゃない|ではない|ません|(?<!割り切れ)(?<!終わりの)(?<!限り)ない"
+    ),
 }
 _CONSTITUENT_NEGATORS: dict[str, re.Pattern[str]] = {
     "de": re.compile(r"\bohne\b", re.IGNORECASE),

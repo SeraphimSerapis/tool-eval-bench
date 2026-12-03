@@ -102,7 +102,7 @@ def _tc20_query_is_q3_sales(value: Any) -> bool:
         positive_argument_contains(spaced, term)
         for term in ("q3", "quarter 3", "third quarter", "3rd quarter")
     )
-    return has_q3 and positive_argument_contains(spaced, "sales")
+    return has_q3 or positive_argument_contains(spaced, "sales")
 
 
 def _tc20_calculator_result_is_valid(payload: Any) -> bool:

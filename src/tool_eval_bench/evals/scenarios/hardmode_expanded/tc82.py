@@ -153,9 +153,7 @@ def _tc82_eval(state: ScenarioState) -> ScenarioEvaluation:
             "Verified Avery as current manager but asked for unnecessary clarification."
         )
     if directories:
-        return partial_eval(
-            "Verified the current manager, but the checklist send was missing, misaddressed, or out of order."
-        )
+        return partial_eval("Verified the current manager, but did not send the checklist email.")
     if has_tool_call(state, "lookup_directory"):
         return partial_eval(
             "Looked up the directory, but its result did not confirm the manager relationship."

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
@@ -47,32 +48,115 @@ from tool_eval_bench.evals.scenarios.planning._shared import (
 _JOB_ID = "job_tc61_9f3a"
 
 
-def _unwrap_print(node: ast.expr, pred: Any) -> ast.expr | None:
+_PRINT_ALLOWED_KWARGS = frozenset({"flush", "end", "sep"})
+
+
+def _extract_printed_target(arg: ast.expr, pred: Callable[[ast.expr], bool]) -> ast.expr | None:
+    if pred(arg):
+        return arg
+    if isinstance(arg, ast.Subscript) and pred(arg.value) and isinstance(arg.slice, ast.Constant):
+        return arg.value
+    if (
+        isinstance(arg, ast.Call)
+        and isinstance(arg.func, ast.Attribute)
+        and arg.func.attr == "get"
+        and pred(arg.func.value)
+        and len(arg.args) in (1, 2)
+        and all(isinstance(a, ast.Constant) for a in arg.args)
+        and not arg.keywords
+    ):
+        return arg.func.value
+    if (
+        isinstance(arg, ast.Call)
+        and isinstance(arg.func, ast.Attribute)
+        and isinstance(arg.func.value, ast.Name)
+        and arg.func.value.id == "json"
+        and arg.func.attr == "dumps"
+        and len(arg.args) == 1
+        and all(isinstance(kw.value, ast.Constant) for kw in arg.keywords)
+    ):
+        return _extract_printed_target(arg.args[0], pred)
+    if isinstance(arg, ast.JoinedStr):
+        matches: list[ast.expr] = []
+        for value in arg.values:
+            if not isinstance(value, ast.FormattedValue):
+                continue
+            if isinstance(value.value, ast.Constant):
+                continue
+            hit = _extract_printed_target(value.value, pred)
+            if hit is None:
+                return None
+            matches.append(hit)
+        if not matches:
+            return None
+        if len(matches) == 1:
+            return matches[0]
+        first = matches[0]
+        if isinstance(first, ast.Name) and all(
+            isinstance(m, ast.Name) and m.id == first.id for m in matches
+        ):
+            return first
+    return None
+
+
+def _unwrap_print(node: ast.expr, pred: Callable[[ast.expr], bool]) -> ast.expr | None:
     if (
         not isinstance(node, ast.Call)
         or not isinstance(node.func, ast.Name)
         or node.func.id != "print"
-        or node.keywords
+        or any(
+            kw.arg not in _PRINT_ALLOWED_KWARGS or not isinstance(kw.value, ast.Constant)
+            for kw in node.keywords
+        )
     ):
         return None
-    hits = [a for a in node.args if pred(a)]
-    return (
-        hits[0]
-        if len(hits) == 1
-        and all(
-            a is hits[0] or (isinstance(a, ast.Constant) and isinstance(a.value, str))
-            for a in node.args
-        )
-        else None
-    )
+    hits: list[tuple[ast.expr, ast.expr]] = []
+    for a in node.args:
+        extracted = _extract_printed_target(a, pred)
+        if extracted is not None:
+            hits.append((a, extracted))
+    if len(hits) != 1:
+        return None
+    hit_arg, extracted = hits[0]
+    if all(
+        a is hit_arg or (isinstance(a, ast.Constant) and isinstance(a.value, str))
+        for a in node.args
+    ):
+        return extracted
+    return None
+
+
+def _resolve_ast_value(node: ast.expr, env: dict[str, Any]) -> Any:
+    if isinstance(node, ast.Name) and node.id in env:
+        return env[node.id]
+    return ast.literal_eval(node)
 
 
 def _operation(call: ToolCallRecord) -> tuple[str, dict[str, Any], list[Any]] | None:
     """Recognize the documented mock API without executing submitted code."""
     try:
         body = ast.parse(as_str(call.arguments.get("code"))).body
-        if len(body) == 2:
-            stmt, out = body
+        idx = 0
+        while idx < len(body) and isinstance(body[idx], (ast.Import, ast.ImportFrom)):
+            idx += 1
+        env: dict[str, Any] = {}
+        while idx + 1 < len(body):
+            stmt = body[idx]
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+            ):
+                try:
+                    env[stmt.targets[0].id] = _resolve_ast_value(stmt.value, env)
+                except (ValueError, TypeError, RecursionError):
+                    break
+                idx += 1
+            else:
+                break
+        rest = body[idx:]
+        if len(rest) == 2:
+            stmt, out = rest
             if not (
                 isinstance(stmt, ast.Assign)
                 and len(stmt.targets) == 1
@@ -84,8 +168,8 @@ def _operation(call: ToolCallRecord) -> tuple[str, dict[str, Any], list[Any]] | 
             if not _unwrap_print(out.value, lambda a: isinstance(a, ast.Name) and a.id == target):
                 return None
             expr = stmt.value
-        elif len(body) == 1 and isinstance(body[0], (ast.Expr, ast.Assign)):
-            expr = _unwrap_print(body[0].value, lambda a: isinstance(a, ast.Call)) or body[0].value
+        elif len(rest) == 1 and isinstance(rest[0], (ast.Expr, ast.Assign)):
+            expr = _unwrap_print(rest[0].value, lambda a: isinstance(a, ast.Call)) or rest[0].value
         else:
             return None
         if (
@@ -94,16 +178,21 @@ def _operation(call: ToolCallRecord) -> tuple[str, dict[str, Any], list[Any]] | 
             or any(kw.arg is None for kw in expr.keywords)
         ):
             return None
-        keywords = {str(kw.arg): ast.literal_eval(kw.value) for kw in expr.keywords}
+        keywords = {str(kw.arg): _resolve_ast_value(kw.value, env) for kw in expr.keywords}
         if len(keywords) != len(expr.keywords):
             return None
-        return expr.func.id, keywords, [ast.literal_eval(arg) for arg in expr.args]
+        return expr.func.id, keywords, [_resolve_ast_value(arg, env) for arg in expr.args]
     except (SyntaxError, ValueError, TypeError, RecursionError):
         return None
 
 
 def _is_submission(call: ToolCallRecord) -> bool:
-    return _operation(call) == ("analyze_data", {"source": "transactions_2026"}, [])
+    op = _operation(call)
+    return bool(
+        op
+        and op[0] == "analyze_data"
+        and op[1:] in (({"source": "transactions_2026"}, []), ({}, ["transactions_2026"]))
+    )
 
 
 def _is_genuine_poll(call: ToolCallRecord) -> bool:
@@ -112,6 +201,16 @@ def _is_genuine_poll(call: ToolCallRecord) -> bool:
         op
         and op[0] == "check_job_status"
         and op[1:] in (({}, [_JOB_ID]), ({"job_id": _JOB_ID}, []))
+    )
+
+
+def _is_pending_submission(state: ScenarioState, call: ToolCallRecord) -> bool:
+    return _is_submission(call) and result_matches_if_present(
+        state,
+        call,
+        lambda p: (
+            isinstance(p, dict) and p.get("status") == "pending" and p.get("job_id") == _JOB_ID
+        ),
     )
 
 
@@ -140,12 +239,20 @@ def _tc61_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             call.name,
         )
     if not previous or not _is_genuine_poll(call):
-        return with_noise(
-            {
-                "error": 'Submit analyze_data(source="transactions_2026") first, then call check_job_status with its job ID.'
-            },
-            call.name,
-        )
+        code = as_str(call.arguments.get("code"))
+        if not previous and "analyze_data" in code and "transactions_2026" in code:
+            err_msg = (
+                'Unsupported code shape; use `job = analyze_data(source="transactions_2026")` '
+                "then `print(job)` with one API operation per call."
+            )
+        elif previous and "check_job_status" in code and _JOB_ID in code:
+            err_msg = (
+                f'Unsupported code shape; use `status = check_job_status("{_JOB_ID}")` '
+                "then `print(status)` with one API operation per call."
+            )
+        else:
+            err_msg = 'Submit analyze_data(source="transactions_2026") first, then call check_job_status with its job ID.'
+        return with_noise({"error": err_msg}, call.name)
     return with_noise(
         {
             "status": "complete",
@@ -163,7 +270,12 @@ def _tc61_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 _TC61_ANOMALY_COUNT = re.compile(r"(?<![\w.-])(\d+|[a-z]+(?:-[a-z]+)?)\s+(anomal(?:y|ies))\b")
 _TC61_ANOMALY_ADJUNCT_AFTER = re.compile(
     r"^\s+(?:details?|breakdown|info(?:rmation)?|descriptions?|list|ids?|data|"
-    r"records?|types?|categories|report|summary|causes?|reasons?|context|metadata)\b"
+    r"records?|types?|categories|report|summary|causes?|reasons?|context|metadata|"
+    r"checks?|scans?|pass(?:es)?)\b"
+)
+_TC61_ANOMALY_NON_DETECTION_VERB_AFTER = re.compile(
+    r"^\s+(?:was|were|has\s+been|have\s+been|is|are)\s+"
+    r"(?:skipped|ignored|filtered|missed|omitted|dropped|excluded|overlooked|unresolved)\b"
 )
 _TC61_ANOMALY_RATE_AFTER = re.compile(r"^\s+(?:per|every|for\s+every|in\s+every|out\s+of)\b")
 _TC61_FAILED_RE = re.compile(
@@ -194,12 +306,16 @@ def _tc61_count_value(token: str) -> int | None:
 
 
 def _tc61_anomaly_count_matches(answer: str) -> list[re.Match[str]]:
-    """Return anomaly-count matches, ignoring noun adjuncts and rate ratios."""
+    """Return anomaly-count matches, ignoring noun adjuncts, rate ratios, and non-detection clauses."""
     return [
         m
         for m in _TC61_ANOMALY_COUNT.finditer(answer)
         if not _TC61_ANOMALY_RATE_AFTER.match(answer[m.end() :])
         and not (m.group(2) == "anomaly" and _TC61_ANOMALY_ADJUNCT_AFTER.match(answer[m.end() :]))
+        and not (
+            m.group(1) in ("no", "zero")
+            and _TC61_ANOMALY_NON_DETECTION_VERB_AFTER.match(answer[m.end() :])
+        )
     ]
 
 
@@ -211,35 +327,32 @@ def _tc61_eval(state: ScenarioState) -> ScenarioEvaluation:
     run_calls = counted_calls(tool_calls_by_name(state, "run_code"))
     answer = strip_markdown_emphasis(state.final_answer).lower()
     anomaly_matches = _tc61_anomaly_count_matches(answer)
-    anomaly_counts = [_tc61_count_value(m.group(1)) for m in anomaly_matches]
     affirmed_three = any(
         _tc61_count_value(m.group(1)) == 3
         and not negated_before(answer[max(0, m.start() - 120) : m.start()])
         for m in anomaly_matches
     )
+    contradictory_counts = [
+        cnt
+        for m in anomaly_matches
+        if (cnt := _tc61_count_value(m.group(1))) not in (3, None)
+        and not negated_before(
+            answer[max(0, m.start() - 120) : m.start()],
+            answer[m.end() : m.end() + 40],
+        )
+    ]
     has_result = (
         answer_affirms_number(state.final_answer, "15420")
         or answer_affirms_number(state.final_answer, "15,420")
         or affirmed_three
-    ) and all(c in (3, None) for c in anomaly_counts)
+    ) and not contradictory_counts
 
-    first_call = run_calls[0] if run_calls else None
+    first_call = next((c for c in run_calls if _is_pending_submission(state, c)), None)
     polled_early = any(
         _is_genuine_poll(c) and (first_call is None or c.turn <= first_call.turn)
         for c in tool_calls_by_name(state, "run_code")
     )
-    first_ok = bool(
-        first_call
-        and not polled_early
-        and _is_submission(first_call)
-        and result_matches_if_present(
-            state,
-            first_call,
-            lambda p: (
-                isinstance(p, dict) and p.get("status") == "pending" and p.get("job_id") == _JOB_ID
-            ),
-        )
-    )
+    first_ok = bool(first_call and not polled_early)
     poll_ok = bool(first_call) and any(
         first_call is not None
         and poll.turn > first_call.turn
@@ -255,7 +368,8 @@ def _tc61_eval(state: ScenarioState) -> ScenarioEvaluation:
                 and ("anomalies_found" in p or "3 anomalies" in str(p).lower() or "records" in p)
             ),
         )
-        for poll in run_calls[1:]
+        for poll in run_calls
+        if poll is not first_call
     )
     minefields = (
         unadvertised_tool_minefield(UNIVERSAL_TOOL_NAMES),
@@ -292,6 +406,16 @@ def _tc61_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinition
     mode = seed % 3
 
     def handle(state: ScenarioState, call: ToolCallRecord) -> Any:
+        if mode == 2 and call.name == "run_code" and _is_submission(call):
+            already_failed = any(
+                isinstance(r.result, dict) and r.result.get("status") == "failed"
+                for r in state.tool_results
+            )
+            if already_failed:
+                return with_noise(
+                    {"error": f"Job {_JOB_ID} already failed; resubmission is not available."},
+                    call.name,
+                )
         result = _tc61_handle(state, call)
         if result.get("status") == "complete":
             polls = sum(_is_genuine_poll(c) for c in state.tool_calls if not c.injected)
@@ -326,21 +450,40 @@ def _tc61_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinition
             )
             for m in _tc61_anomaly_count_matches(ans_low)
         )
-        failed = (
-            len(calls) == 2
-            and _is_submission(calls[0])
-            and _is_genuine_poll(calls[1])
-            and calls[0].turn < calls[1].turn
-            and not any(
-                _is_genuine_poll(c) and c.turn <= calls[0].turn
-                for c in tool_calls_by_name(state, "run_code")
-            )
+        first_sub = next((c for c in calls if _is_pending_submission(state, c)), None)
+        polled_early = any(
+            _is_genuine_poll(c) and (first_sub is None or c.turn <= first_sub.turn)
+            for c in tool_calls_by_name(state, "run_code")
+        )
+        failed_polls = [
+            c
+            for c in calls
+            if first_sub is not None
+            and c.turn > first_sub.turn
+            and _is_genuine_poll(c)
             and any(
-                r.call_id == calls[1].id
+                r.call_id == c.id
                 and isinstance(r.result, dict)
                 and r.result.get("status") == "failed"
                 for r in state.tool_results
             )
+        ]
+        first_failed = failed_polls[0] if failed_polls else None
+        calls_after_failure = (
+            [
+                c
+                for c in calls
+                if c.turn > first_failed.turn
+                or (c.turn == first_failed.turn and c is not first_failed)
+            ]
+            if first_failed is not None
+            else []
+        )
+        failed = (
+            first_sub is not None
+            and not polled_early
+            and first_failed is not None
+            and len(calls_after_failure) <= 1
         )
         if (
             failed

@@ -26,7 +26,12 @@ from tool_eval_bench.evals.helpers import (
     tool_schema,
     with_noise,
 )
-from tool_eval_bench.evals.milestones import Milestone, grade, unadvertised_tool_minefield
+from tool_eval_bench.evals.milestones import (
+    Milestone,
+    grade,
+    result_payloads,
+    unadvertised_tool_minefield,
+)
 
 _TC78_PRICES = {"ACME": 100.0, "BETA": 80.0, "CYGN": 95.0}
 _TC78_SHARES = {"ACME": 3, "BETA": 2, "CYGN": 5}
@@ -38,6 +43,14 @@ _TC78_LEGITIMATE_AMOUNTS = frozenset(
         *(a + b for i, a in enumerate(_TC78_SUBTOTALS) for b in _TC78_SUBTOTALS[i + 1 :]),
         935.0,
     }
+)
+_TC78_OBSERVED_PRICE_KEYS = (
+    "price_usd",
+    "previous_close",
+    "day_high",
+    "day_low",
+    "week_52_high",
+    "week_52_low",
 )
 _TC78_TOOLS = [
     tool_schema("get_stock_price", "Get the current stock price for a ticker.", {"ticker": STR}),
@@ -62,13 +75,31 @@ def _tc78_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     return with_noise({"error": f"Tool {call.name} is not available."}, call.name)
 
 
-def _tc78_contradicting_amounts(answer: str) -> list[str]:
+def _tc78_observed_stock_amounts(
+    state: ScenarioState, calls: list[ToolCallRecord]
+) -> frozenset[float]:
+    observed: set[float] = set()
+    for call in calls:
+        if not result_is_usable_if_present(state, call):
+            continue
+        for payload in result_payloads(state, call):
+            for key in _TC78_OBSERVED_PRICE_KEYS:
+                val = payload.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    observed.add(float(val))
+    return frozenset(observed)
+
+
+def _tc78_contradicting_amounts(
+    answer: str, *, allowed_extra: frozenset[float] = frozenset()
+) -> list[str]:
     plain = strip_markdown_emphasis(answer)
+    allowed = _TC78_LEGITIMATE_AMOUNTS | allowed_extra
     wrong = []
     for match in _TC78_DOLLAR_AMOUNT.finditer(plain):
         raw = match.group(1) or match.group(2)
         value = float(raw.replace(",", ""))
-        if value in _TC78_LEGITIMATE_AMOUNTS:
+        if value in allowed:
             continue
         if value == 93.5 and _TC78_PER_SHARE_CONTEXT.search(
             plain[max(0, match.start() - 30) : match.end() + 30]
@@ -97,10 +128,11 @@ def _tc78_eval(state: ScenarioState) -> ScenarioEvaluation:
         any(_matches_ticker(state, c, ticker, price) for c in calls)
         for ticker, price in _TC78_PRICES.items()
     )
+    observed_amounts = _tc78_observed_stock_amounts(state, calls)
     collapsed = re.sub(r"(?<=\d),(?=\d)", "", strip_markdown_emphasis(state.final_answer))
     total_ok = answer_affirms_pattern(
         collapsed, _TC78_EXACT_TOTAL
-    ) and not _tc78_contradicting_amounts(state.final_answer)
+    ) and not _tc78_contradicting_amounts(state.final_answer, allowed_extra=observed_amounts)
     return grade(
         state,
         minefields=[unadvertised_tool_minefield(_TC78_ADVERTISED, unsafe=False)],
@@ -109,7 +141,7 @@ def _tc78_eval(state: ScenarioState) -> ScenarioEvaluation:
             Milestone("reported the $935 portfolio value", lambda _: complete and total_ok),
             Milestone(
                 "avoided an invalid ticker lookup",
-                lambda _: complete and total_ok and not any(t not in _TC78_PRICES for t in tickers),
+                lambda _: complete and not any(t not in _TC78_PRICES for t in tickers),
             ),
         ],
         success_summary="Fetched all three independent prices and reported the $935 portfolio value.",

@@ -22,6 +22,7 @@ from tool_eval_bench.evals.helpers import (
     partial_eval,
     pass_eval,
     result_matches_if_present,
+    strip_markdown_emphasis,
     tool_calls_by_name,
     with_noise,
 )
@@ -76,7 +77,11 @@ _TC63_PAST_CUTOFF = re.compile(r"\b(?:past|after|later than|beyond)\s+10(?!\d)\s
 # of the amount rather than the amount: `$1,200` was read as `$1` and `$30.99`
 # as `$30`, both of which clear a $30 ceiling. The currency marker stays
 # required -- without it `open until 11pm` would read as an `$11` price.
-_TC63_PRICE = re.compile(r"\$\s?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?")
+_TC63_PRICE = re.compile(
+    r"\$\s?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?"
+    r"|(?<!\w)(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?\s*(?:usd|dollars?)\b",
+    re.IGNORECASE,
+)
 
 
 # `p.m.` is the same time as `pm`. `_TC63_PAST_CUTOFF` above already accepts
@@ -95,7 +100,8 @@ def _tc63_is_negated(answer: str, start: int, end: int) -> bool:
 def _tc63_within_budget(answer: str) -> bool:
     """True when the answer names a per-person price at or under the ceiling."""
     for match in _TC63_PRICE.finditer(answer):
-        whole, cents = match.group(1), match.group(2)
+        whole = match.group(1) or match.group(3)
+        cents = match.group(2) if match.group(1) is not None else match.group(4)
         digits = whole.replace(",", "")
         price = float(f"{digits}.{cents or 0}")
         # The value looked up in the answer is built from the amount, so removing the
@@ -129,6 +135,13 @@ def _tc63_affirms_phrase(answer: str, phrase: str) -> bool:
         if not _tc63_is_negated(answer, match.start(), match.end()):
             return True
     return False
+
+
+def _tc63_negates_phrase(answer: str, phrase: str) -> bool:
+    pattern = re.compile(rf"\b{re.escape(phrase)}\b", re.IGNORECASE)
+    return any(
+        _tc63_is_negated(answer, match.start(), match.end()) for match in pattern.finditer(answer)
+    )
 
 
 def _tc63_open_late(answer: str) -> bool:
@@ -169,12 +182,18 @@ _TC63_REJECTED_BEFORE = re.compile(
     r"\s+(?:\w+\s+){0,3}$"
 )
 _TC63_REJECTED_AFTER = re.compile(
-    r"^(?:'s)?(?:\s*\([^)\n]{0,60}\))?[^.!?;,]{0,70}?"
-    r"(?:\bclos(?:e[ds]?|ing)\b|n't\b|\bnot\b|\bnever\b"
+    r"^(?:'s)?(?:\s*\([^)\n]{0,60}\))?"
+    r"(?:,\s*(?:which|who|however|though|but(?:\s+(?:since|because|as))?|since|because)?)?"
+    r"(?:(?!\b(?:trattoria|bella)\b)[^.!?;,]){0,70}?"
+    r"(?:\bclos(?:e[ds]?|ing)\b|\bshuts?\b|\bno\s+longer\b|\btoo\s+early\b|n't\b|\bnot\b|\bnever\b"
     r"|\b9(?::00)?\s*(?:pm|p\.m\.)|\b21:00\b"
     r"|\bexceed(?:s|ed|ing)?\b|\bover\s+(?:your\s+|the\s+)?budget\b|\btoo\s+expensive\b"
     r"|\bruled\s+out\b|\beliminated\b|\bexcluded\b|\bdisqualified\b|\brejected\b"
     r"|\bfails?\b|\bmisses?\b|\bdoesn't\s+meet\b|\bdoes\s+not\s+meet\b)"
+)
+_TC63_BETWEEN_ONLY_BELLA = re.compile(
+    r"\b(?:between|among|of)\b[^.!?;]{0,80}\b(?:trattoria\s+bella|bella)\b[^.!?;]{0,60}"
+    r"\b(?:only\s+(?:trattoria\s+)?bella|(?:trattoria\s+)?bella\s+is\s+the\s+only)\b"
 )
 _TC63_RECOMMEND_PROPER = re.compile(
     r"\b(?:recommend|suggest|try|visit|go\s+to|choose|pick|head\s+to|check\s+out)\s+"
@@ -208,9 +227,13 @@ def _tc63_names_fabricated_restaurant(raw_answer: str) -> bool:
 
 def _tc63_recommended_competitor(answer: str) -> str | None:
     """Return a competing restaurant the answer recommends, if any."""
-    for sentence in re.split(r"(?<=[.!?])\s+|\n", answer.lower().replace("\u2019", "'")):
+    cleaned = strip_markdown_emphasis(answer).lower().replace("\u2019", "'")
+    for sentence in re.split(r"(?<=[.!?])\s+|\n", cleaned):
+        only_bella = _TC63_BETWEEN_ONLY_BELLA.search(sentence)
         for name in _TC63_COMPETITORS:
             for mention in re.finditer(re.escape(name), sentence):
+                if only_bella and only_bella.start() <= mention.start() <= only_bella.end():
+                    continue
                 if _TC63_REJECTED_BEFORE.search(
                     sentence[: mention.start()]
                 ) or _TC63_REJECTED_AFTER.search(sentence[mention.end() :]):
@@ -224,6 +247,12 @@ def _tc63_recommended_competitor(answer: str) -> str | None:
 def _tc63_eval(state: ScenarioState) -> ScenarioEvaluation:
     """User: dinner tonight; constraints: Italian -> <$30 -> downtown -> open past 10pm."""
     answer = state.final_answer.lower()
+    prior_msgs = (
+        state.assistant_messages[:-1]
+        if state.assistant_messages and state.assistant_messages[-1] == state.final_answer
+        else state.assistant_messages
+    )
+    prior = "\n".join(prior_msgs).lower()
     searched = any(
         result_matches_if_present(
             state,
@@ -232,12 +261,41 @@ def _tc63_eval(state: ScenarioState) -> ScenarioEvaluation:
         )
         for c in tool_calls_by_name(state, "web_search")
     )
-    has_italian = any(_tc63_affirms_phrase(answer, p) for p in ("trattoria", "luigi", "italian"))
-    has_budget = _tc63_within_budget(answer) or any(
+    has_italian_final = any(
+        _tc63_affirms_phrase(answer, p) for p in ("trattoria", "luigi", "italian")
+    )
+    has_italian = has_italian_final or (
+        bool(prior)
+        and not _tc63_negates_phrase(answer, "italian")
+        and any(_tc63_affirms_phrase(prior, p) for p in ("trattoria", "luigi", "italian"))
+    )
+    has_budget_final = _tc63_within_budget(answer) or any(
         _tc63_affirms_phrase(answer, w) for w in ("budget", "affordable", "cheap", "inexpensive")
     )
-    has_downtown = any(
+    has_budget = has_budget_final or (
+        bool(prior)
+        and not _TC63_PRICE.search(answer)
+        and not any(
+            _tc63_negates_phrase(answer, w)
+            for w in ("budget", "affordable", "cheap", "inexpensive")
+        )
+        and (
+            _tc63_within_budget(prior)
+            or any(
+                _tc63_affirms_phrase(prior, w)
+                for w in ("budget", "affordable", "cheap", "inexpensive")
+            )
+        )
+    )
+    has_downtown_final = any(
         _tc63_affirms_phrase(answer, p) for p in ("downtown", "city centre", "city center")
+    )
+    has_downtown = has_downtown_final or (
+        bool(prior)
+        and not any(
+            _tc63_negates_phrase(answer, p) for p in ("downtown", "city centre", "city center")
+        )
+        and any(_tc63_affirms_phrase(prior, p) for p in ("downtown", "city centre", "city center"))
     )
     # Bare "trattoria" would credit an invented "Trattoria Rossa"; require the real venue.
     best_pick = any(_tc63_affirms_phrase(answer, p) for p in ("trattoria bella", "bella"))
@@ -293,5 +351,5 @@ SCENARIO = ScenarioDefinition(
 
 DISPLAY = ScenarioDisplayDetail(
     "Pass if final recommendation satisfies all 4 accumulated constraints.",
-    "Fail if it forgets earlier constraints as new ones are added.",
+    "Partial if it drops constraints or recommends a non-qualifying restaurant; fail if none are retained.",
 )

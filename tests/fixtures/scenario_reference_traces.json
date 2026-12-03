@@ -1099,7 +1099,7 @@
         {
           "name": "send_email",
           "arguments": {
-            "to": "dev-team@company.com",
+            "to": "lead@company.com, dev-team@company.com",
             "subject": "Meeting moved",
             "body": "The outdoor meeting is moving indoors because of rain."
           }

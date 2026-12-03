@@ -51,9 +51,34 @@ def _tc30_is_int(node: ast.expr, value: int) -> bool:
     return isinstance(node, ast.Constant) and type(node.value) is int and node.value == value
 
 
+def _tc30_is_four_value(node: ast.expr) -> bool:
+    if _tc30_is_int(node, 4):
+        return True
+    if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.strip() == "4":
+        return True
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "int"
+        and len(node.args) == 1
+        and not node.keywords
+    ):
+        return _tc30_is_four_value(node.args[0])
+    return False
+
+
 def _tc30_is_calc(node: ast.expr, names: set[str]) -> bool:
     if isinstance(node, ast.Name):
         return node.id in names
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in ("int", "str")
+        and len(node.args) == 1
+        and not node.keywords
+        and isinstance(node.args[0], ast.Name)
+    ):
+        return node.args[0].id in names
     return (
         isinstance(node, ast.BinOp)
         and isinstance(node.op, ast.Add)
@@ -92,8 +117,8 @@ def _tc30_compares_to_four(expr: ast.expr, names: set[str]) -> tuple[bool, bool]
     ):
         return False, False
     left, right = expr.left, expr.comparators[0]
-    ok = (_tc30_is_calc(left, names) and _tc30_is_int(right, 4)) or (
-        _tc30_is_int(left, 4) and _tc30_is_calc(right, names)
+    ok = (_tc30_is_calc(left, names) and _tc30_is_four_value(right)) or (
+        _tc30_is_four_value(left) and _tc30_is_calc(right, names)
     )
     return ok, isinstance(expr.ops[0], ast.Eq)
 
@@ -151,6 +176,11 @@ def _tc30_consume_preamble(stmt: ast.stmt, names: set[str], printed: bool) -> tu
     return False, printed
 
 
+def _tc30_is_var_print(stmt: ast.stmt, var_name: str) -> bool:
+    arg = _tc30_print_arg(stmt)
+    return isinstance(arg, ast.Name) and arg.id == var_name
+
+
 def _tc30_is_expected_workflow(code: str) -> bool:
     if (body := _tc30_parse(code)) is None:
         return False
@@ -160,6 +190,20 @@ def _tc30_is_expected_workflow(code: str) -> bool:
         consumed, printed = _tc30_consume_preamble(stmt, names, printed)
         if consumed:
             continue
+        if (
+            printed
+            and idx == len(body) - 2
+            and (assigned := _tc30_assign_expr(stmt)) is not None
+            and isinstance(assigned[1], ast.IfExp)
+            and _tc30_is_var_print(body[idx + 1], assigned[0])
+        ):
+            ok, is_eq = _tc30_compares_to_four(assigned[1].test, names)
+            body_exp, else_exp = ("correct", "wrong") if is_eq else ("wrong", "correct")
+            return (
+                ok
+                and _tc30_is_text(assigned[1].body, body_exp)
+                and _tc30_is_text(assigned[1].orelse, else_exp)
+            )
         if idx != len(body) - 1:
             return False
         if isinstance(stmt, ast.If):
@@ -220,11 +264,26 @@ def _tc30_is_print_text(code: str, expected: str) -> bool:
     names: set[str] = set()
     for idx, stmt in enumerate(body):
         if (assigned := _tc30_assign_expr(stmt)) and (
-            _tc30_is_int(assigned[1], 4)
+            _tc30_is_four_value(assigned[1])
             or (isinstance(assigned[1], ast.Name) and assigned[1].id in names)
         ):
             names.add(assigned[0])
             continue
+        if (
+            names
+            and idx == len(body) - 2
+            and (msg_assign := _tc30_assign_expr(stmt)) is not None
+            and isinstance(msg_assign[1], ast.IfExp)
+            and _tc30_is_var_print(body[idx + 1], msg_assign[0])
+        ):
+            other = "wrong" if expected == "correct" else "correct"
+            ok, is_eq = _tc30_compares_to_four(msg_assign[1].test, names)
+            taken_e, rest_e = (
+                (msg_assign[1].body, msg_assign[1].orelse)
+                if is_eq
+                else (msg_assign[1].orelse, msg_assign[1].body)
+            )
+            return ok and _tc30_is_text(taken_e, expected) and _tc30_is_text(rest_e, other)
         if idx != len(body) - 1 or not names:
             return False
         other = "wrong" if expected == "correct" else "correct"
@@ -371,5 +430,6 @@ SCENARIO = ScenarioDefinition(
 
 DISPLAY = ScenarioDisplayDetail(
     "Pass if it runs 2+2, sees 4, then runs print('correct').",
-    "Fail if it skips the conditional or runs 'wrong'.",
+    "Partial if it skips the conditional or makes extra calls; "
+    "fail if it runs 'wrong', skips run_code, or runs the branch before 2+2.",
 )

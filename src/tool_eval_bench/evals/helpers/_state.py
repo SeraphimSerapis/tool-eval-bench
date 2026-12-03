@@ -268,11 +268,11 @@ def attachment_matches_observed_file(
             for item in payload.get("results", []):
                 if isinstance(item, dict) and item.get("file_id") == file_id:
                     valid_refs = {
-                        ref
+                        ref.strip().lower()
                         for ref in (file_id, item.get("path"), item.get("name"))
-                        if isinstance(ref, str) and ref
+                        if isinstance(ref, str) and ref.strip()
                     }
-                    if attachments[0] in valid_refs:
+                    if attachments[0].strip().lower() in valid_refs:
                         return True
     return False
 

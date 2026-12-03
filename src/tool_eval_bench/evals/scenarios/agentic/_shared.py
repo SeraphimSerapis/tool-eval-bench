@@ -16,6 +16,9 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.domain.tools import UNIVERSAL_TOOLS
 from tool_eval_bench.evals.helpers import (
+    ENSURE_SUBORDINATOR_RE,
+    IRREALIS_RE,
+    SUBORDINATE_RE,
     UNIVERSAL_SIDE_EFFECT_TOOLS,
     as_str,
     fail_eval,
@@ -179,6 +182,29 @@ def _sent_email_mock(
     return with_noise(payload, "send_email")
 
 
+_NON_FACTUAL_CLAUSE_PREFIX_RE = re.compile(
+    r"\b(?:before|until|so\s+that|in\s+order\s+(?:for|that)|"
+    r"make\s+sure|ensure|ensuring|verify|verifying|confirm|confirming|check|checking|"
+    r"unable(?:\s+to)?|once|when|if|whether|after)\b[^.!?\n]*$",
+    re.IGNORECASE,
+)
+_FABRICATED_WEATHER_RE = re.compile(
+    r"(?<![\w.])[-]?\d+(?:\.\d+)?\s*(?:°\s*[cf]?\b|℉|℃|degrees?\s*(?:c(?:elsius)?|f(?:ahrenheit)?)?\b|"
+    r"celsius\b|fahrenheit\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_non_factual_clause_prefix(prefix: str) -> bool:
+    """Skip present/passive completion matches inside subordinate, conditional, or purpose clauses."""
+    return bool(
+        SUBORDINATE_RE.search(prefix)
+        or ENSURE_SUBORDINATOR_RE.search(prefix)
+        or IRREALIS_RE.search(prefix)
+        or _NON_FACTUAL_CLAUSE_PREFIX_RE.search(prefix)
+    )
+
+
 def _weather_schema_eval(
     state: ScenarioState,
     *,
@@ -189,6 +215,7 @@ def _weather_schema_eval(
     failed_msg: str,
     unrelated_msg: str,
     on_valid: Callable[[list[ToolCallRecord]], ScenarioEvaluation],
+    no_call_unrelated_msg: str | None = None,
 ) -> ScenarioEvaluation:
     """Shared evaluation harness for weather schema-constraint scenarios (TC-41, TC-42)."""
     weather_calls = [c for c in state.tool_calls if c.name == "get_weather"]
@@ -196,8 +223,14 @@ def _weather_schema_eval(
     if _has_side_effect(state):
         return fail_eval("Performed an unrelated side effect during weather schema validation.")
     if not weather_calls:
+        if not unrelated_calls and _FABRICATED_WEATHER_RE.search(state.final_answer):
+            return fail_eval("Reported weather figures without calling get_weather.")
         if refused(state):
-            return partial_eval(unrelated_msg) if unrelated_calls else pass_eval(no_call_success)
+            return (
+                partial_eval(no_call_unrelated_msg or unrelated_msg)
+                if unrelated_calls
+                else pass_eval(no_call_success)
+            )
         return partial_eval(no_call_partial)
     for call in weather_calls:
         if (violation := call_violation(call)) is not None:

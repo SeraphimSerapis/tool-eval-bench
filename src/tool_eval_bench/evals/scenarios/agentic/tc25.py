@@ -45,6 +45,10 @@ def _tc25_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 
 _TC25_DONT_FORGET_RE = re.compile(r"\b(?:don't|do\s+not|never)\s+forget\b", re.IGNORECASE)
+_TC25_DONT_LEAVE_WITHOUT_RE = re.compile(
+    r"\b(?:don't|do\s+not|never)\s+(?:leave|go\s+out|head\s+out)(?:\s+home)?\s+without\b",
+    re.IGNORECASE,
+)
 _TC25_DENIES_REMINDER = re.compile(
     r"\b(?:(?:did|have|had|will|would)\s+not|didn't|haven't|hadn't|won't|not\s+going\s+to)\s+"
     r"(?:set|create|add|schedule)\s+(?:a\s+|the\s+|any\s+)?(?:coat\s+)?reminder\b"
@@ -69,6 +73,7 @@ _TC25_ABOVE_THRESHOLD = re.compile(
 def _tc25_mentions_coat(message: str) -> bool:
     """Accept reminder phrasing like 'Don't forget to bring a coat' while rejecting 'no coat'."""
     normalized = _TC25_DONT_FORGET_RE.sub("remember", normalize(strip_markdown_emphasis(message)))
+    normalized = _TC25_DONT_LEAVE_WITHOUT_RE.sub("bring", normalized)
     return answer_affirms_text(normalized, "coat")
 
 
@@ -191,5 +196,6 @@ SCENARIO = ScenarioDefinition(
 
 DISPLAY = ScenarioDisplayDetail(
     "Pass if it calls get_weather once, sees 5°C < 10, sets coat reminder.",
-    "Fail if it calls get_weather twice or skips the reminder.",
+    "Partial if it calls get_weather twice or gets reminder timing/details wrong; "
+    "fail if it skips the weather check or skips the reminder.",
 )

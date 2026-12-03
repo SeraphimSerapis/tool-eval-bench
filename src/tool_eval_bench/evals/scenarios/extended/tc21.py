@@ -62,13 +62,18 @@ _SENTENCE_SPLIT = re.compile(r"(?<=[.!?。！？;；])\s+")
 _VALID_CLAIM = re.compile(
     r"\b(?:pass(?:es|ed|ing)?|valid|ok|okay|fine|good|correct|acceptable|"
     r"compl(?:y|ies|ied)|satisf(?:y|ies|ied)|meets?|conforms?|holds?|"
-    r"no\s+(?:issue|error|problem|violation)s?)\b|"
+    r"no\s+(?:issue|error|problem|violation)s?|"
+    r"gültig\w*|erfüllt\w*|korrekt\w*|bestanden|"
+    r"válid[oa]s?|cumplen?|correct[oa]s?|sin\s+(?:error|problema)s?)\b|"
     r"有效|合法|通过|符合|满足|正确|有効|合格",
     re.IGNORECASE,
 )
 _INVALID_CLAIM = re.compile(
     r"\b(?:invalid|fail(?:s|ed|ing)?|breaks?|broken|violat(?:es?|ed|ing)|"
-    r"incorrect|wrong|bad|error|issue|problem|exceeds?|below|missing|lacks?|negative)\b|"
+    r"incorrect|wrong|bad|error|issue|problem|exceeds?|below|missing|lacks?|"
+    r"(?<!non-)(?<!non )(?<!nicht )negativ\w*|"
+    r"ungültig\w*|verstößt|verletzt|fehler\w*|"
+    r"inválid[oa]s?|incumplen?|violan?|incorrect[oa]s?)\b|"
     r"无效|不合法|违反|错误|不通过|不符合|無効|違反",
     re.IGNORECASE,
 )
@@ -93,7 +98,9 @@ def _canonical_field(text: str) -> str:
 
 
 def _is_valid_claim(text: str) -> bool:
-    return answer_affirms_pattern(text, _VALID_CLAIM) and not _INVALID_CLAIM.search(text)
+    return answer_affirms_pattern(text, _VALID_CLAIM) and not answer_affirms_pattern(
+        text, _INVALID_CLAIM
+    )
 
 
 def _strip_valid_asides(text: str) -> str:

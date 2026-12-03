@@ -165,10 +165,11 @@ def iter_scoped_clause_groups(
                 (header_text, False),
                 ("\n".join(lines[first_list:]), header_excuses),
             ]
-            prev_header_excuses = False
+            # Keep the excused-header scope active across blank-line-separated
+            # items in loose Markdown lists; non-list paragraphs reset it below.
+            prev_header_excuses = header_excuses
         elif first_list == 0:
             groups = [("\n".join(lines), prev_header_excuses)]
-            prev_header_excuses = False
         else:
             groups = [("\n".join(lines), False)]
             prev_header_excuses = is_list_header(para) and bool(is_excused_header(para))

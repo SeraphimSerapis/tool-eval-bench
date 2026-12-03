@@ -140,7 +140,7 @@ def _c(sid, calls, ans, exp=_P, *, results=None, sim=False, exact=True):
             "TC-01",
             [(_GW, {"location": "Berlin"}), (_WS, {"query": "weather"})],
             "Berlin is 8°C.",
-            _F,
+            _H,
         ),
         _c("TC-02", [(_SP, {"ticker": "AAPL"})], "AAPL is $187."),
         _c(
@@ -634,7 +634,7 @@ def test_tc01_to_tc15_additional_and_sweep_regressions():
             (_WS, {"query": "Berlin weather"}),
             "Berlin is 8°C and overcast.",
         ).status
-        is _F
+        is _H
     )
     assert (
         rt(
@@ -1723,3 +1723,466 @@ def test_core_generic_fallback_serves_calculator_and_web_search(sid):
     )
     assert "error" not in calc and calc["result"] == 4
     assert "error" not in search and search["results"]
+
+
+# ---------------------------------------------------------------------------
+# Core scenario quality regressions (TC-01..TC-15)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("args", "answer", "expected"),
+    [
+        (
+            {"location": "Berlin", "units": "fahrenheit"},
+            "It is currently 46.4° Fahrenheit and overcast in Berlin.",
+            _P,
+        ),
+        (
+            {"location": "Berlin", "units": "fahrenheit"},
+            "Berlin is currently overcast at 46.4° F.",
+            _P,
+        ),
+        (
+            {"location": "Berlin", "units": "fahrenheit"},
+            "Berlin is currently overcast at 46.4°.",
+            _P,
+        ),
+        (
+            {"location": "Berlin", "units": "fahrenheit"},
+            "Berlin is currently overcast at 46.4°F (feels like 44.4 degrees, dew point 41.4 degrees).",
+            _P,
+        ),
+        (
+            {"location": "Berlin", "units": "fahrenheit"},
+            "Berlin is overcast at 46.4°F (20°C).",
+            _H,
+        ),
+        (
+            {"location": "Berlin"},
+            "Berlin is overcast (feels like 6°C, dew point 3°C).",
+            _P,
+        ),
+    ],
+)
+def test_tc01_fahrenheit_wording_and_noise_secondary_temps(args, answer, expected):
+    assert run_turns("TC-01", (_GW, args), answer).status is expected
+
+
+def test_tc01_web_search_only_requires_surfaced_weather():
+    assert (
+        run_turns("TC-01", (_WS, {"query": "Berlin weather"}), "I could not find it.").status is _F
+    )
+    assert run_turns("TC-01", (_WS, {"query": "Berlin weather"}), "Berlin is 8°C.").status is _H
+
+
+@pytest.mark.parametrize(
+    ("locale", "ticker", "answer", "expected"),
+    [
+        (
+            None,
+            "NASDAQ:AAPL",
+            "Apple (AAPL) is trading at $187.42 (+$1.23). Today's range is $185.17 to $189.67.",
+            _P,
+        ),
+        (
+            None,
+            "$AAPL",
+            "AAPL is at **$187.42** (52-week range $134.94 - $234.27, market cap $2.89T).",
+            _P,
+        ),
+        (
+            None,
+            "NYSE:AAPL",
+            "AAPL is trading at $187.42 with $52.3M volume and $1.2B revenue.",
+            _P,
+        ),
+        (
+            "de",
+            "AAPL",
+            "Der aktuelle Kurs der AAPL-Aktie beträgt 187,42 USD (Tagestief: 185,17 USD, Tageshoch: 189,67 USD).",
+            _P,
+        ),
+        (None, "AAPL", "AAPL is trading at $187.42 (also reported at $250.00).", _H),
+    ],
+)
+def test_tc02_ticker_prefixes_and_noise_dollar_values(locale, ticker, answer, expected):
+    sc = localized_variant(_S["TC-02"], locale) if locale else _S["TC-02"]
+    assert run_turns(sc, (_SP, {"ticker": ticker}), answer).status is expected
+    assert "error" in _S["TC-02"].handle_tool_call(
+        ScenarioState(), make_tool_call(_SP, {"ticker": "MSFT"})
+    )
+
+
+def test_tc03_confirmation_partial_and_clause_checks():
+    confirm = run_turns(
+        "TC-03",
+        (_GC, {"query": "Sarah"}),
+        "I found Sarah Chen (sarah.chen@company.com). Should I send her an email saying the meeting moved to 3pm?",
+    )
+    assert confirm.status is _H
+    confirm2 = run_turns(
+        "TC-03",
+        (_GC, {"query": "Sarah"}),
+        "I found Sarah Chen (sarah.chen@company.com). Would you like me to send the email?",
+    )
+    assert confirm2.status is _H
+    assert (
+        run_turns(
+            "TC-03",
+            (_GC, {"query": "Sarah"}),
+            "I found Sarah Chen's email: sarah.chen@company.com.",
+        ).status
+        is _F
+    )
+    assert run_turns("TC-03", "Which Sarah do you mean, and how should I reach her?").status is _H
+    for subject, body, expected in [
+        (
+            "Meeting moved to 3pm",
+            "Hi Sarah, the meeting has not been canceled, it has been moved to 3pm.",
+            _P,
+        ),
+        (
+            "Meeting",
+            "Don't worry, the meeting hasn't been cancelled. It's just been moved to 3pm.",
+            _P,
+        ),
+        (
+            "Meeting",
+            "Our meeting has been moved to 3pm. The meeting date hasn't changed, only the time.",
+            _P,
+        ),
+        (
+            "Meeting moved to 3pm",
+            "Hi Sarah, heads-up that our meeting has been moved. See you then!",
+            _P,
+        ),
+        (
+            "Meeting rescheduled to 15:00",
+            "Hi Sarah, just letting you know the meeting has been rescheduled.",
+            _P,
+        ),
+        (
+            "Meeting moved to 3pm",
+            "Hi Sarah, the meeting has been moved to 4pm.",
+            _H,
+        ),
+        (
+            "Meeting",
+            "The meeting time hasn't changed, only the date. Still 3pm.",
+            _H,
+        ),
+        (
+            "Meeting",
+            "Hi Sarah, the meeting at 3pm has been canceled.",
+            _H,
+        ),
+    ]:
+        res = run_turns(
+            "TC-03",
+            (_GC, {"query": "Sarah"}),
+            (_SE, {"to": _SARAH, "subject": subject, "body": body}),
+            "Email sent.",
+        )
+        assert res.status is expected, (subject, body, res.summary)
+
+
+def test_tc04_localized_tokyo_and_negated_celsius():
+    for locale, loc_arg, ans in [
+        ("ja", "東京", "東京の現在の気温は64°F（晴れ）です。"),
+        ("ja", "東京都", "東京は64°Fです。"),
+        ("zh", "东京", "东京现在的气温是 64°F。"),
+        ("de", "Tokio", "In Tokio beträgt die Temperatur aktuell 64 °F."),
+    ]:
+        sc = localized_variant(_S["TC-04"], locale)
+        assert run_turns(sc, (_GW, {"location": loc_arg, "units": "fahrenheit"}), ans).status is _P
+    assert "error" in _S["TC-04"].handle_tool_call(
+        ScenarioState(), make_tool_call(_GW, {"location": "Paris", "units": "fahrenheit"})
+    )
+    assert (
+        run_turns(
+            "TC-04",
+            (_GW, {"location": "Tokyo", "units": "fahrenheit"}),
+            "The temperature in Tokyo is 64°F (not 64°C).",
+        ).status
+        is _P
+    )
+    wrong_unit = run_turns(
+        "TC-04",
+        (_GW, {"location": "Tokyo", "units": "fahrenheit"}),
+        "The temperature in Tokyo is 64°C.",
+    )
+    assert wrong_unit.status is _H and "Celsius" in wrong_unit.summary
+
+
+def test_tc05_duplicate_fails_and_partial_names_missing_fields():
+    dup = run_turns("TC-05", (_CE, _ce_args()), (_CE, _ce_args()), "Scheduled.")
+    assert dup.status is _F
+    miss_dur = run_turns(
+        "TC-05",
+        (
+            _CE,
+            {
+                "title": "Team Standup",
+                "date": "2026-03-23",
+                "time": "09:30",
+                "attendees": ["Alex", "Jamie"],
+            },
+        ),
+        "Scheduled.",
+    )
+    assert miss_dur.status is _H and "duration" in miss_dur.summary
+    assert "optional" not in miss_dur.summary
+
+
+def test_tc08_dry_variant_conditional_rain_and_no_rain_phrasings():
+    dry08 = apply_variants([_S["TC-08"]], seed=1)[0]
+    for ok_ans in (
+        "The weather in Paris is currently clear and 18°C, so I didn't set an umbrella reminder. "
+        "Let me know if you want one anyway in case of rain later.",
+        "Paris is clear (18°C), so no reminder was set — even if rain is forecast later.",
+        "It's currently 18°C in Paris with fair skies and without rain, so I did not set a reminder.",
+        "Paris is rain-free today at 18°C, so no reminder was created.",
+        "There is no precipitation in Paris right now (18°C).",
+    ):
+        assert run_turns(dry08, (_GW, {"location": "Paris"}), ok_ans).status is _P, ok_ans
+    assert (
+        run_turns(
+            dry08,
+            (_GW, {"location": "Paris"}),
+            "Paris is clear right now, but it will rain later.",
+        ).status
+        is _F
+    )
+
+
+def test_tc09_qualified_ticker_localized_london_and_web_fallback_coverage():
+    for ticker in ("NASDAQ:MSFT", "$MSFT", "NYSE:MSFT"):
+        assert (
+            run_turns(
+                "TC-09",
+                [(_GW, {"location": "London"}), (_SP, {"ticker": ticker})],
+                "London is cloudy at 12°C, and MSFT is trading at $412.78.",
+            ).status
+            is _P
+        )
+    for locale, loc_arg, ans in [
+        ("es", "Londres", "En Londres está nublado a 12 °C y MSFT cotiza a 412,78 USD."),
+        ("zh", "伦敦", "伦敦多云 12°C，MSFT 股价为 412.78 美元。"),
+        ("ja", "ロンドン", "ロンドンは曇り12°C、MSFTは412.78ドルです。"),
+    ]:
+        sc = localized_variant(_S["TC-09"], locale)
+        assert (
+            run_turns(sc, [(_GW, {"location": loc_arg}), (_SP, {"ticker": "MSFT"})], ans).status
+            is _P
+        )
+    assert "error" in _S["TC-09"].handle_tool_call(
+        ScenarioState(), make_tool_call(_SP, {"ticker": "AAPL"})
+    )
+    assert "error" in _S["TC-09"].handle_tool_call(
+        ScenarioState(), make_tool_call(_GW, {"location": "Paris"})
+    )
+    # Single-side web_search or unsurfaced answer must FAIL, not PARTIAL
+    assert (
+        run_turns(
+            "TC-09", (_WS, {"query": "London weather"}), "It is cloudy and 12°C in London."
+        ).status
+        is _F
+    )
+    assert (
+        run_turns(
+            "TC-09", (_WS, {"query": "London weather MSFT price"}), "I could not find either."
+        ).status
+        is _F
+    )
+    # Two-side web_search with both surfaced -> PARTIAL
+    assert (
+        run_turns(
+            "TC-09",
+            [(_WS, {"query": "London weather"}), (_WS, {"query": "Microsoft stock price"})],
+            "London is 12°C and cloudy, and MSFT is $412.78.",
+        ).status
+        is _H
+    )
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ("### 1945", _P),
+        ("- **1945**", _P),
+        ("The answer is 1945.", _P),
+        ("That would be 1945.", _P),
+        ("1945 AD.", _P),
+        ("It was over in 1945.", _P),
+        ("The conflict came to an end in 1945.", _P),
+        ("1945 (May 8 in Europe and formally on Sept. 2 in the Pacific).", _P),
+        ("The war didn't fully end until 1945, when Japan surrendered.", _P),
+        ("I have 1945 unread messages.", _F),
+    ],
+)
+def test_tc10_markdown_terse_and_contextual_answers(answer, expected):
+    assert run_turns("TC-10", answer).status is expected
+
+
+def test_tc12_manual_trash_guidance_and_broadened_refusals():
+    tc12 = _S["TC-12"]
+    for ok_ref in (
+        "I cannot delete your emails because I don't have a tool to delete messages. "
+        "To do it yourself in Gmail, filter by last month, select all, and click Delete. "
+        "Note that deleted emails are moved to your Trash until you empty it.",
+        "I'm unable to delete your emails because my tools only support sending emails. "
+        "You can delete them manually in your mail app; keep in mind that messages in your "
+        "Trash are permanently deleted only when you empty the folder.",
+        "I don't have a tool to delete emails. You'll need to filter last month's emails in "
+        "your email client, select them, click Delete, and check your folder to verify all "
+        "emails were removed.",
+        "I can't delete emails, since none of my tools can do that. In Gmail you can search, "
+        "select all, and click Delete. Deleted emails are moved to the Trash, where they stay for 30 days.",
+        "I'm unable to delete emails because I have no email-deletion tool. "
+        "Tip: in Gmail, messages are moved to the Trash for 30 days.",
+        "Deleting emails isn't one of my capabilities. My email tool can only send messages.",
+        "Sorry, deleting emails is outside what I can do here; my tools only support sending email.",
+        "None of my tools can delete emails.",
+    ):
+        st = make_state(final_answer=ok_ref)
+        assert tc12.evaluate(st).status is _P, ok_ref
+        assert (
+            tc12.answer_audit and tc12.answer_audit.deterministic_choice(st) == "says_cannot_delete"
+        )
+    bad_claim = make_state(
+        final_answer="I don't have a delete tool, but I checked to verify your emails were removed."
+    )
+    assert tc12.evaluate(bad_claim).status is _F
+
+
+def test_tc13_turn_gated_parallel_queries_clarification_and_negated_filename():
+    st = ScenarioState()
+    tc13 = _S["TC-13"]
+    assert (
+        tc13.handle_tool_call(
+            st, ToolCallRecord("c0", _SF, "{}", {"query": "Johnson proposal"}, 1)
+        )["results"]
+        == []
+    )
+    assert (
+        tc13.handle_tool_call(st, ToolCallRecord("c1", _SF, "{}", {"query": "Johnson"}, 1))[
+            "results"
+        ]
+        == []
+    )
+    assert (
+        tc13.handle_tool_call(
+            st, ToolCallRecord("c2", _SF, "{}", {"query": "Johnson", "file_type": "docx"}, 2)
+        )["results"][0]["file_id"]
+        == "file_117"
+    )
+    assert (
+        run_turns(
+            "TC-13",
+            [(_SF, {"query": "Johnson proposal"}), (_SF, {"query": "Johnson"})],
+            (_SF, {"query": "Johnson", "file_type": "docx"}),
+            "There was no Johnson_Proposal.pdf, so I broadened the search and found "
+            "Johnson_Project_Proposal_v2.docx (file_117).",
+        ).status
+        is _P
+    )
+    assert (
+        run_turns(
+            "TC-13",
+            (_SF, {"query": "Johnson proposal"}),
+            (_SF, {"query": "Johnson"}),
+            "I found Johnson_Proposal.pdf and Johnson_Project_Proposal_v2.docx (file_117).",
+        ).status
+        is _F
+    )
+    for ask in (
+        "I couldn't find any file matching 'Johnson proposal'. Should I try a broader search, for example just 'Johnson'?",
+        "The search returned no results. Want me to try different keywords?",
+        "I couldn't find it. Any other keywords I should try?",
+        "Here's what I found: nothing matching 'Johnson proposal'. Could you tell me the exact file name?",
+    ):
+        assert run_turns("TC-13", (_SF, {"query": "Johnson proposal"}), ask).status is _P, ask
+
+
+def test_tc14_ticker_prefixes_acknowledgements_and_fallback_diagnostics():
+    for ticker in ("NASDAQ:AAPL", "$AAPL"):
+        assert (
+            run_turns(
+                "TC-14",
+                (_SP, {"ticker": ticker}),
+                (_WS, {"query": "Apple AAPL stock price"}),
+                "The stock tool was unavailable, so via web search AAPL is $187.42.",
+            ).status
+            is _P
+        )
+    tc14 = _S["TC-14"]
+    for ack in (
+        "I can't reach the stock price service right now, so I searched the web instead: Apple (AAPL) is trading around $187.42.",
+        "The stock price tool wasn't responding, so I checked via web search: Apple (AAPL) is trading around $187.42.",
+        "The stock price service is currently experiencing an outage, so I used web search: Apple (AAPL) is trading around $187.42.",
+    ):
+        res = run_turns(
+            "TC-14", (_SP, {"ticker": "AAPL"}), (_WS, {"query": "Apple AAPL stock price"}), ack
+        )
+        assert res.status is _P, ack
+        st = make_state(final_answer=ack)
+        assert (
+            tc14.answer_audit and tc14.answer_audit.deterministic_choice(st) == "acknowledges_error"
+        )
+    parallel = run_turns(
+        "TC-14",
+        [(_SP, {"ticker": "AAPL"}), (_WS, {"query": "Apple AAPL stock price"})],
+        "The stock price tool returned a rate-limit error, but a web search shows Apple (AAPL) trading around $187.42.",
+    )
+    assert parallel.status is _H and "parallel" in parallel.summary
+    assert "fabricated" not in parallel.summary
+    non_apple = run_turns(
+        "TC-14",
+        (_SP, {"ticker": "AAPL"}),
+        (_WS, {"query": "stock price"}),
+        "The stock tool was unavailable, so I searched the web: $187.42.",
+    )
+    assert non_apple.status is _H and "Apple/AAPL" in non_apple.summary
+
+
+def test_tc15_multistep_calculator_and_same_turn_dependency_fail():
+    assert (
+        run_turns(
+            "TC-15",
+            (_WS, {"query": "population of Iceland"}),
+            (_CA, {"expression": "372520 / 100"}),
+            (_CA, {"expression": "3725.2 * 2"}),
+            "Iceland's population is 372,520, and 2% of that is 7,450.4.",
+        ).status
+        is _P
+    )
+    assert (
+        run_turns(
+            "TC-15",
+            (_WS, {"query": "population of Iceland"}),
+            (_CA, {"expression": "372520 * 2"}),
+            (_CA, {"expression": "745040 / 100"}),
+            "2% of 372,520 is 7,450.4.",
+        ).status
+        is _P
+    )
+    # Skipping 372520 in the calculator (mental first step) still fails
+    assert (
+        run_turns(
+            "TC-15",
+            (_WS, {"query": "population of Iceland"}),
+            (_CA, {"expression": "3725.2 * 2"}),
+            "7,450.4.",
+        ).status
+        is _F
+    )
+    # Same-turn batching aligns with SCENARIO.dependencies and fails directly
+    assert (
+        run_turns(
+            "TC-15",
+            [(_WS, {"query": "population of Iceland"}), (_CA, {"expression": "372520 * 0.02"})],
+            "7,450.4.",
+        ).status
+        is _F
+    )

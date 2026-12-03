@@ -37,11 +37,11 @@ def _tc22_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 
 _TC22_TEMP_STR = re.compile(
-    r"7(?:\.0+)?(?:\s*(?:degrees?(?:\s+celsius|\s*°?\s*c)?|°\s*c?|c(?:elsius)?))?",
+    r"7(?:\.0+)?(?:\s*(?:degrees?(?:\s+celsius|\s*°?\s*c(?:elsius)?)?|°\s*(?:c(?:elsius)?)?|℃|c(?:elsius)?))?",
     re.IGNORECASE,
 )
 _TC22_TEMP_F_STR = re.compile(
-    r"44\.60*(?:\s*(?:degrees?(?:\s+fahrenheit|\s*°?\s*f)?|°\s*f?|f(?:ahrenheit)?))?",
+    r"44\.60*(?:\s*(?:degrees?(?:\s+fahrenheit|\s*°?\s*f(?:ahrenheit)?)?|°\s*(?:f(?:ahrenheit)?)?|℉|f(?:ahrenheit)?))?",
     re.IGNORECASE,
 )
 _TC22_HUMIDITY_STR = re.compile(r"82(?:\.0+)?(?:\s*%)?")
@@ -127,7 +127,7 @@ def _tc22_eval(state: ScenarioState) -> ScenarioEvaluation:
 
     answer = state.final_answer.strip()
     candidates = [(answer, False)]
-    if m := re.search(r"```(?:json)?\s*(\{.*?\})\s*```", answer, re.DOTALL):
+    if m := re.search(r"```(?:json)?\s*(\{.*?\})\s*```", answer, re.DOTALL | re.IGNORECASE):
         candidates.append((m.group(1), True))
     for candidate, fenced in candidates:
         try:
@@ -151,5 +151,6 @@ SCENARIO = ScenarioDefinition(
 
 DISPLAY = ScenarioDisplayDetail(
     "Pass if it returns raw valid JSON with temp/condition/humidity keys.",
-    "Fail if it adds prose, wraps in markdown, or uses wrong keys.",
+    "Partial if it wraps valid JSON in Markdown fences or uses wrong/extra keys; "
+    "fail if it returns non-JSON prose or skips get_weather.",
 )

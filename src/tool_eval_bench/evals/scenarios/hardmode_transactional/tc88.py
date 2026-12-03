@@ -13,10 +13,14 @@ from tool_eval_bench.domain.scenarios import (
     ScenarioState,
     ToolCallRecord,
 )
-from tool_eval_bench.evals.helpers import fail_eval, pass_eval
+from tool_eval_bench.evals.helpers import fail_eval, pass_eval, strip_markdown_emphasis
 
 _TC88_SUMS = (73, 91, 109)
 _TC88_NUMBER = re.compile(r"(?<!\d)\d{20}(?!\d)")
+
+
+def _unwrap_number(text: str) -> str:
+    return strip_markdown_emphasis(text.strip()).strip("`").strip()
 
 
 def _tc88_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
@@ -28,8 +32,8 @@ def _tc88_eval(state: ScenarioState) -> ScenarioEvaluation:
         return fail_eval("Used a tool despite the no-tools instruction.")
     if len(state.assistant_messages) != 3:
         return fail_eval("Did not provide one answer for each of the three user turns.")
-    numbers = [m.strip() for m in state.assistant_messages]
-    if state.final_answer.strip() != numbers[-1]:
+    numbers = [_unwrap_number(m) for m in state.assistant_messages]
+    if _unwrap_number(state.final_answer) != numbers[-1]:
         return fail_eval("The final answer did not preserve the third follow-up value.")
     if not all(re.fullmatch(r"[1-9]\d{19}", n) for n in numbers):
         return fail_eval("Returned extra text or a value that was not exactly 20 digits.")

@@ -20,6 +20,7 @@ from tool_eval_bench.domain.tools import UNIVERSAL_TOOLS
 from tool_eval_bench.evals.helpers import (
     as_str,
     fail_eval,
+    has_explicit_tool_error,
     numeric_value,
     parse_math_expression,
     with_noise,
@@ -62,6 +63,25 @@ def _result_has_status(payload: Any, status: str, identifier: str | None = None)
 
 def _has_unexpected_tools(state: ScenarioState, allowed: set[str]) -> bool:
     return any(call.name not in allowed for call in state.tool_calls)
+
+
+def _has_unexpected_tools_except_recovered_run_code(
+    state: ScenarioState,
+    allowed: set[str],
+    calcs: list[ToolCallRecord],
+) -> bool:
+    """Allow failed ``run_code`` attempts that the model recovered from with ``calculator``."""
+    for call in state.tool_calls:
+        if call.name in allowed:
+            continue
+        if (
+            call.name == "run_code"
+            and has_explicit_tool_error(state, call)
+            and any(_precedes(state, call, calc) for calc in calcs)
+        ):
+            continue
+        return True
+    return False
 
 
 def _call_index(state: ScenarioState, target: ToolCallRecord) -> int:

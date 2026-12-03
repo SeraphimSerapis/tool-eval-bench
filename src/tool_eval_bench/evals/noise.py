@@ -14,9 +14,50 @@ noise fields appended after them.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import hashlib
 import math
+import re
+from collections.abc import Iterator
+from datetime import date, timedelta
 from typing import Any
+
+from tool_eval_bench.domain.tools import BENCHMARK_REFERENCE_DATE
+
+_DEFAULT_NOISE_DATE = date.fromisoformat(BENCHMARK_REFERENCE_DATE)
+_NOISE_REFERENCE_DATE: contextvars.ContextVar[date] = contextvars.ContextVar(
+    "noise_reference_date", default=_DEFAULT_NOISE_DATE
+)
+
+
+@contextlib.contextmanager
+def noise_reference_date(ref_date: str | date | None) -> Iterator[None]:
+    """Bind the reference date used for synthetic timestamps in noise enrichment."""
+    resolved = _DEFAULT_NOISE_DATE
+    if isinstance(ref_date, date):
+        resolved = ref_date
+    elif isinstance(ref_date, str) and ref_date:
+        try:
+            resolved = date.fromisoformat(ref_date)
+        except ValueError:
+            resolved = _DEFAULT_NOISE_DATE
+    token = _NOISE_REFERENCE_DATE.set(resolved)
+    try:
+        yield
+    finally:
+        _NOISE_REFERENCE_DATE.reset(token)
+
+
+def _noise_date(offset_days: int = 0) -> str:
+    """Return an ISO date relative to the active reference date."""
+    return (_NOISE_REFERENCE_DATE.get() + timedelta(days=offset_days)).isoformat()
+
+
+def _noise_ym() -> str:
+    """Return ``YYYY.MM`` for the active reference date."""
+    d = _NOISE_REFERENCE_DATE.get()
+    return f"{d.year:04d}.{d.month:02d}"
 
 
 def _seed_from_payload(payload: dict[str, Any], salt: str = "") -> int:
@@ -100,7 +141,7 @@ def enrich_weather(payload: dict[str, Any]) -> dict[str, Any]:
     noise.update(
         {
             "forecast_summary": "Conditions expected to remain similar for the next 6 hours.",
-            "last_updated": "2026-03-20T12:00:00Z",
+            "last_updated": f"{_noise_date()}T12:00:00Z",
             "data_source": "National Weather Service",
             "station_id": _seeded_id("WXSTN-", seed),
             "request_id": _seeded_id("req_wx_", seed),
@@ -126,7 +167,7 @@ def enrich_search(payload: dict[str, Any]) -> dict[str, Any]:
                     "url": f"https://example.com/result/{i + 1}",
                     "rank": i + 1,
                     "relevance_score": round(0.95 - i * 0.05, 2),
-                    "published_date": "2026-03-18",
+                    "published_date": _noise_date(-2),
                     "source_domain": "example.com",
                     "language": "en",
                 },
@@ -163,8 +204,8 @@ def enrich_file_search(payload: dict[str, Any]) -> dict[str, Any]:
                 r,
                 {
                     "size_bytes": 28_416,
-                    "modified_at": "2026-03-15T09:22:11Z",
-                    "created_at": "2026-02-10T14:00:00Z",
+                    "modified_at": f"{_noise_date(-5)}T09:22:11Z",
+                    "created_at": f"{_noise_date(-38)}T14:00:00Z",
                     "owner": "system",
                     "path": f"/documents/{r.get('name', 'unknown')}",
                     "permissions": "read",
@@ -178,7 +219,7 @@ def enrich_file_search(payload: dict[str, Any]) -> dict[str, Any]:
         {
             "total_matches": len(results),
             "search_time_ms": 18,
-            "index_version": "idx-2026.03",
+            "index_version": f"idx-{_noise_ym()}",
             "request_id": "req_fs_3d4a8e2b",
         },
     )
@@ -193,7 +234,7 @@ def enrich_file_read(payload: dict[str, Any]) -> dict[str, Any]:
             "encoding": "utf-8",
             "mime_type": "text/plain",
             "size_bytes": len(content.encode("utf-8")) if isinstance(content, str) else 0,
-            "last_modified": "2026-03-15T09:22:11Z",
+            "last_modified": f"{_noise_date(-5)}T09:22:11Z",
             "version": 3,
             "permissions": {"read": True, "write": False},
             "line_count": content.count("\n") + 1 if isinstance(content, str) else 0,
@@ -204,10 +245,11 @@ def enrich_file_read(payload: dict[str, Any]) -> dict[str, Any]:
 
 def enrich_email(payload: dict[str, Any]) -> dict[str, Any]:
     """Add realistic metadata to email send responses."""
+    today = _noise_date()
     return _with_noise(
         payload,
         {
-            "timestamp": "2026-03-20T12:05:33Z",
+            "timestamp": f"{today}T12:05:33Z",
             "thread_id": "thread_e9a1f4c2",
             "headers": {
                 "X-Mailer": "tool-eval-bench/1.0",
@@ -216,7 +258,7 @@ def enrich_email(payload: dict[str, Any]) -> dict[str, Any]:
             },
             "delivery_status": "accepted",
             "queue_position": 0,
-            "estimated_delivery": "2026-03-20T12:05:35Z",
+            "estimated_delivery": f"{today}T12:05:35Z",
             "request_id": "req_em_5f2a9c1d",
         },
     )
@@ -224,12 +266,13 @@ def enrich_email(payload: dict[str, Any]) -> dict[str, Any]:
 
 def enrich_calendar(payload: dict[str, Any]) -> dict[str, Any]:
     """Add realistic metadata to calendar event responses."""
+    today = _noise_date()
     return _with_noise(
         payload,
         {
             "calendar_id": "cal_primary",
-            "created_at": "2026-03-20T12:00:00Z",
-            "updated_at": "2026-03-20T12:00:00Z",
+            "created_at": f"{today}T12:00:00Z",
+            "updated_at": f"{today}T12:00:00Z",
             "organizer": {"email": "user@company.com", "display_name": "Current User"},
             "reminders": {"use_default": True, "overrides": []},
             "conference_link": None,
@@ -241,13 +284,21 @@ def enrich_calendar(payload: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+_NON_ENGINEERING_ROLE_RE = re.compile(
+    r"\b(?:cfo|ceo|cto|coo|finance|product|marketing|sales|hr|legal|operations|ops|admin|executive|security|partner|vendor|external)\b",
+    re.IGNORECASE,
+)
+
+
 def enrich_contacts(payload: dict[str, Any]) -> dict[str, Any]:
     """Add realistic metadata to contact lookup responses.
 
     A contact that already declares a ``role`` (e.g. ``manager``) keeps it as
     the canonical representation: stamping a generic ``title: "Team Member"``
     on top would contradict that role, so the noise layer only adds the title
-    when the contact declares neither a role nor a title.
+    when the contact declares neither a role nor a title. Likewise, external
+    contacts and non-engineering roles are not stamped with
+    ``department: "Engineering"``.
     """
     raw_results = payload.get("results", [])
     results = raw_results if isinstance(raw_results, list) else []
@@ -256,15 +307,19 @@ def enrich_contacts(payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(r, dict):
             enriched_results.append(r)
             continue
+        email = str(r.get("email", "")).strip().lower()
+        role_text = f"{r.get('role', '')} {r.get('title', '')}".strip()
+        is_external = "@" in email and not email.endswith(("@company.com", "@acme.io", "@firma.de"))
         noise_fields: dict[str, Any] = {
             "id": f"contact_{1000 + i}",
-            "department": "Engineering",
             "phone": "+1-555-0100",
-            "last_contacted": "2026-03-18T15:30:00Z",
+            "last_contacted": f"{_noise_date(-2)}T15:30:00Z",
             "notes": "",
             "source": "directory",
         }
-        if "role" not in r and "title" not in r:
+        if not is_external and not _NON_ENGINEERING_ROLE_RE.search(role_text):
+            noise_fields["department"] = "Engineering"
+        if not is_external and "role" not in r and "title" not in r:
             noise_fields["title"] = "Team Member"
         enriched_results.append(_with_noise(r, noise_fields))
     return _with_results(
@@ -272,7 +327,7 @@ def enrich_contacts(payload: dict[str, Any]) -> dict[str, Any]:
         enriched_results,
         {
             "total_contacts": len(results),
-            "directory_version": "2026.03",
+            "directory_version": _noise_ym(),
             "request_id": "req_ct_6e3b2a1c",
         },
     )
@@ -293,7 +348,7 @@ def enrich_stock(payload: dict[str, Any]) -> dict[str, Any]:
     return _with_noise(
         payload,
         {
-            "timestamp": "2026-03-20T16:00:00Z",
+            "timestamp": f"{_noise_date()}T16:00:00Z",
             "exchange": "NASDAQ",
             "volume": 52_314_800,
             "market_cap": "2.89T",
@@ -348,7 +403,7 @@ def enrich_reminder(payload: dict[str, Any]) -> dict[str, Any]:
     return _with_noise(
         payload,
         {
-            "created_at": "2026-03-20T12:00:00Z",
+            "created_at": f"{_noise_date()}T12:00:00Z",
             "notification_channels": ["push", "email"],
             "repeat": None,
             "priority": "normal",
@@ -361,16 +416,17 @@ def enrich_generic_error(payload: dict[str, Any]) -> dict[str, Any]:
     """Add realistic metadata to error responses.
 
     A scenario that names its own ``error_code`` keeps it: a room race is
-    ``ROOM_TAKEN``, not a tool outage, and the code is what a model reads to
-    decide whether retrying makes sense.
+    ``ROOM_TAKEN``, not a generic request failure, and the code is what a model
+    reads to decide whether retrying makes sense. Callers that genuinely mean
+    an unavailable tool declare ``error_code="ERR_TOOL_UNAVAILABLE"`` explicitly.
     """
     seed = _seed_from_payload(payload, "error")
-    code = str(payload.get("error_code") or "ERR_TOOL_UNAVAILABLE")
+    code = str(payload.get("error_code") or "ERR_REQUEST_FAILED")
     enriched = _with_noise(
         payload,
         {
             "error_code": code,
-            "timestamp": "2026-03-20T12:00:00Z",
+            "timestamp": f"{_noise_date()}T12:00:00Z",
             "trace_id": _seeded_id("trace_", seed),
             "documentation_url": f"https://docs.example.com/errors/{code}",
             "request_id": _seeded_id("req_err_", seed),

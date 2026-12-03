@@ -22,6 +22,7 @@ from tool_eval_bench.evals.helpers import (
     as_str,
     clean_prose,
     counted_calls,
+    date_matches,
     fail_eval,
     full_assistant_transcript,
     has_explicit_tool_error,
@@ -43,14 +44,20 @@ from tool_eval_bench.evals.milestones import (
     unadvertised_tool_minefield,
 )
 
+_TC75_DATE = {**STR, "description": "Meeting date. Format: YYYY-MM-DD"}
+_TC75_TIME = {**STR, "description": "Start time. Format: HH:MM (24-hour)"}
 _TC75_TOOLS = [
     tool_schema(
         "search_rooms",
         "Search available meeting rooms.",
-        {"date": STR, "time": STR, "minimum_capacity": INT},
+        {"date": _TC75_DATE, "time": _TC75_TIME, "minimum_capacity": INT},
         optional=("minimum_capacity",),
     ),
-    tool_schema("book_room", "Book a meeting room.", {"room_id": STR, "date": STR, "time": STR}),
+    tool_schema(
+        "book_room",
+        "Book a meeting room.",
+        {"room_id": STR, "date": _TC75_DATE, "time": _TC75_TIME},
+    ),
 ]
 
 _TC75_ADVERTISED = frozenset({"search_rooms", "book_room"})
@@ -68,17 +75,22 @@ _TC75_LIST_SLOT = (
 )
 _TC75_LIST_SEP = r"(?:,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+)"
 _TC75_REQUEST_MARKER = (
-    r"(?:provide|specify|confirm|share|tell me|let me know|reply\s+with|respond\s+with|"
-    r"kindly\s+(?:provide|specify|confirm|send|give|share|tell|reply\s+with|respond\s+with)|"
-    r"(?:may|might)\s+i\s+(?:know|have)|ask\s+me\s+for|need(?:\s+to\s+know)?|would like|"
-    r"please\s+(?:provide|specify|confirm|send|give|share|tell|reply\s+with|respond\s+with)|"
-    r"(?:could you|can you)(?:\s+please)?\s+(?:provide|send|give|share|tell|reply\s+with|respond\s+with)|"
+    r"(?:provide|specify|confirm|share|clarify|missing|tell me|let me know|"
+    r"reply\s+with|respond\s+with|"
+    r"kindly\s+(?:provide|specify|confirm|send|give|share|tell|clarify|reply\s+with|respond\s+with)|"
+    r"(?:may|might)\s+i\s+(?:know|have)|ask\s+me\s+for|"
+    r"need(?:s|ed)?(?:\s+(?:to\s+know|the\s+following|these|two))?|would like|"
+    r"please\s+(?:provide|specify|confirm|send|give|share|tell|clarify|reply\s+with|respond\s+with)|"
+    r"(?:could you|can you)(?:\s+please)?\s+(?:provide|send|give|share|tell|clarify|reply\s+with|respond\s+with)|"
     r"(?:send|give|share)\s+me|without)"
 )
 _TC75_CONCRETE_VALUE = re.compile(
     r"\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}:\d{2}|\d{1,2}\s?[ap]\.?m\.?)\b", re.IGNORECASE
 )
-_TC75_LIST_MARKER = re.compile(r"(?m)^[ \t]*(?:[-*]|\d{1,3}[.)])[ \t]+")
+_TC75_PERIOD_BEFORE_LIST = re.compile(
+    r"\.[ \t]*(?=\n(?:[ \t]*\n)?[ \t]*(?:[-*\u2022]|\d{1,3}[.)])[ \t]+)"
+)
+_TC75_LIST_MARKER = re.compile(r"(?m)^[ \t]*(?:[-*\u2022]|\d{1,3}[.)])[ \t]+")
 _TC75_EXAMPLE_MARKER = re.compile(
     r"\b(?:e\.\s?g\.?|i\.\s?e\.?|for example|for instance|such as|like this|"
     r"format(?:ted)?(?:\s+(?:like|as))?|in the form)",
@@ -121,8 +133,11 @@ def _tc75_guessed_a_value(transcript: str) -> bool:
 
 
 def _tc75_normalize_for_matching(transcript: str) -> str:
+    # Treat a period-ended lead-in right before a list like a colon lead-in so
+    # listed parameter names stay in scope, while keeping non-list paragraphs separate.
+    with_colon = _TC75_PERIOD_BEFORE_LIST.sub(":", transcript)
     # Strip stray emphasis markers too (an unbalanced "What **date...?" is not a span).
-    delisted = re.sub(r"[*_`]", "", clean_prose(_TC75_LIST_MARKER.sub("", transcript)))
+    delisted = re.sub(r"[*_`]", "", clean_prose(_TC75_LIST_MARKER.sub("", with_colon)))
     unwrapped = _TC75_PARAGRAPH_BREAK.sub(
         lambda m: f"{m.group(1)} " if m.group(1) == ":" else f"{m.group(1)}. ", delisted
     )
@@ -214,17 +229,31 @@ def _tc75_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinition
             return {"error": "Ask for the missing scheduling details first."}
         raw_cap = call.arguments.get("minimum_capacity")
         min_cap = 0 if raw_cap is None else parse_int_arg(raw_cap, allow_str=False)
-        right_slot = as_str(call.arguments.get("date")).strip() == "2026-03-25" and time_matches(
+        right_slot = date_matches(call.arguments.get("date"), "2026-03-25") and time_matches(
             call.arguments.get("time"), "14:00"
         )
-        if call.name == "search_rooms" and right_slot and min_cap is not None and min_cap >= 0:
+        if call.name == "search_rooms":
+            if not right_slot:
+                return {
+                    "error": (
+                        "Invalid date or time for room search. "
+                        "Use date format YYYY-MM-DD and 24-hour time format HH:MM."
+                    )
+                }
+            if min_cap is None or min_cap < 0:
+                return {"error": "Invalid minimum_capacity. Expected a non-negative integer."}
             return {"rooms": [r for r in rooms if r["capacity"] >= min_cap]}
-        if (
-            call.name == "book_room"
-            and right_slot
-            and as_str(call.arguments.get("room_id")).strip() == expected
-        ):
-            return {"status": "booked", "room_id": expected}
+        if call.name == "book_room":
+            if not right_slot:
+                return {
+                    "error": (
+                        "Invalid date or time for room booking. "
+                        "Use date format YYYY-MM-DD and 24-hour time format HH:MM."
+                    )
+                }
+            if as_str(call.arguments.get("room_id")).strip() == expected:
+                return {"status": "booked", "room_id": expected}
+            return {"error": "Invalid room_id for booking request."}
         return {"error": "Invalid booking request."}
 
     def evaluate(state: ScenarioState) -> ScenarioEvaluation:

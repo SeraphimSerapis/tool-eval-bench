@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import functools
 import json
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -44,6 +45,11 @@ def guard_universal_tools(
     return wrapped
 
 
+_FENCE_BLOCK_RE = re.compile(r"```(.*?)```", re.DOTALL)
+_FENCE_JSON_TAG_RE = re.compile(r"^(?:json\b)?\s*", re.IGNORECASE)
+_WRAPPED_JSON_MSG = "Valid JSON, but wrapped in Markdown fences or prose."
+
+
 def _reject_json_constant(token: str) -> Any:
     raise json.JSONDecodeError(f"Non-standard JSON constant: {token}", token, 0)
 
@@ -51,6 +57,42 @@ def _reject_json_constant(token: str) -> Any:
 def _parse_json(text: str) -> Any:
     """Parse RFC 8259 JSON, rejecting non-standard NaN and Infinity tokens."""
     return json.loads(text, parse_constant=_reject_json_constant)
+
+
+def _extract_fenced_json_object(answer: str) -> dict[str, Any] | None:
+    """Return the first JSON object wrapped in a Markdown code fence, if any."""
+    for match in _FENCE_BLOCK_RE.finditer(answer):
+        body = match.group(1).strip()
+        if not body.startswith("{"):
+            body = _FENCE_JSON_TAG_RE.sub("", body, count=1).strip()
+            if not body.startswith("{"):
+                continue
+        try:
+            parsed = _parse_json(body)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _extract_embedded_json_object(answer: str) -> dict[str, Any] | None:
+    """Return the last balanced top-level JSON object in non-fenced prose, if any."""
+    if "```" in answer:
+        return None
+    decoder = json.JSONDecoder(parse_constant=_reject_json_constant)
+    last_obj: dict[str, Any] | None = None
+    idx = 0
+    while (start := answer.find("{", idx)) != -1:
+        try:
+            parsed, end = decoder.raw_decode(answer, start)
+        except json.JSONDecodeError:
+            idx = start + 1
+            continue
+        if isinstance(parsed, dict):
+            last_obj = parsed
+        idx = end
+    return last_obj
 
 
 def _parse_json_object(
@@ -64,6 +106,8 @@ def _parse_json_object(
     try:
         data = _parse_json(answer.strip())
     except json.JSONDecodeError:
+        if partial_on_error and _extract_fenced_json_object(answer) is not None:
+            return partial_eval(_WRAPPED_JSON_MSG)
         return err(not_json_msg)
     if not isinstance(data, dict):
         return err(not_obj_msg)

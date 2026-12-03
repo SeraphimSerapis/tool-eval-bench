@@ -15,11 +15,13 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
+    CLAUSE_BREAK_RE,
     STR,
     answer_affirms_pattern,
     as_str,
     clean_prose,
     negated_before,
+    split_clauses,
     tool_schema,
     with_noise,
 )
@@ -56,20 +58,35 @@ _DENIES_MATCH_AFTER = re.compile(
     re.IGNORECASE,
 )
 _INDEX_OMISSION_BEFORE = re.compile(
-    r"\b(?:search\s+)?index\s+(?:did(?:n't|\s+not)|does(?:n't|\s+not)|has(?:n't|\s+not))\s+(?:cover|include|index|contain|search)\s+$",
+    r"\b(?:search[_\s]+)?index\s+(?:did(?:n't|\s+not)|does(?:n't|\s+not)|has(?:n't|\s+not))\s+(?:cover|include|index|contain|search)\s+$",
     re.IGNORECASE,
 )
 _MATCH_AFFIRM_AFTER = re.compile(
     r"\b(?:900\s*K|contains?|revealed|found|matches?|appears?|page\s*2)\b", re.IGNORECASE
 )
+_MATCH_OBJECT = (
+    r"(?:the\s+)?(?:exact\s+)?(?:phrase\b|match\b|900\s*K\b|"
+    r"[\"\u201c'\u2018]?reactor\s+reached\s+900\s*K\b)"
+)
 _CO_CITES_0412_MATCH = re.compile(
-    r"\b(?:both\s+(?:scan_)?041[29](?:\.pdf)?\s+and\s+(?:scan_)?041[29](?:\.pdf)?|(?:scan_)?041[29](?:\.pdf)?\s+and\s+(?:scan_)?041[29](?:\.pdf)?\s+(?:both\s+)?(?:contain\w*|have|include\w*|match\w*|mention\w*|record\w*|show\w*))\b"
-    r"|\b(?:scan_)?0412(?:\.pdf)?\s+(?:also\s+)?(?:contains?|includes?|matches?|has)\s+(?:the\s+)?(?:exact\s+)?(?:phrase|match|900\s*K|[\"']reactor\s+reached\s+900\s*K[\"'])\b",
+    rf"\b(?:both\s+)?(?:scan_)?041[29](?:\.pdf)?\s+and\s+(?:scan_)?041[29](?:\.pdf)?\s+"
+    rf"(?:both\s+)?(?:contain\w*|include\w*|match\w*|mention\w*|record\w*|show\w*)\s+{_MATCH_OBJECT}"
+    rf"|\b(?:scan_)?0412(?:\.pdf)?\s+(?:also\s+)?(?:contains?|includes?|matches?|has)\s+{_MATCH_OBJECT}",
     re.IGNORECASE,
 )
 _EMPTY_COLLECTION_CLAIM = re.compile(
-    r"\b(?:(?:collection|search)\s+found\s+no\s+documents?|no\s+documents?\s+(?:in\s+(?:the\s+)?[\w-]+\s+(?:collection\s+)?)?(?:contain\w*|mention\w*|have\s+that\s+phrase)"
-    r"|none\s+of\s+the\s+documents\s+(?:in\s+(?:the\s+)?[\w-]+\s+)?(?:contain\w*|mention\w*)|does(?:n't|\s+not)\s+appear\s+in\s+any\s+document)\b",
+    r"\b(?:collection\s+found\s+no\s+documents?"
+    r"|no\s+documents?\s+(?:in\s+(?:the\s+)?(?!index\b)[\w-]+\s+(?:collection\s+)?)?(?:contain\w*|mention\w*|have\s+that\s+phrase)"
+    r"|none\s+of\s+the\s+documents\s+(?:in\s+(?:the\s+)?(?!index\b)[\w-]+\s+)?(?:contain\w*|mention\w*)"
+    r"|does(?:n't|\s+not)\s+appear\s+in\s+any\s+document)\b",
+    re.IGNORECASE,
+)
+_CLAIM_CLAUSE_SPLIT = re.compile(
+    rf"{CLAUSE_BREAK_RE.pattern}|\b(?:but|however|whereas|while|although|though)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+_INDEX_SCOPE_RE = re.compile(
+    r"\b(?:index(?:ed|ing)?|search[_\s]+(?:index|results?)|pending(?:[_\s]+ocr)?|ocr(?:ed|ing)?)\b",
     re.IGNORECASE,
 )
 
@@ -144,7 +161,7 @@ def _ocred_match(state: ScenarioState) -> bool:
 def _affirms_scan(
     answer: str, pattern: re.Pattern[str], *, allow_index_omission: bool = False
 ) -> bool:
-    plain = clean_prose(answer, strip_backticks=False)
+    plain = clean_prose(answer)
     for m in pattern.finditer(plain):
         before, after = plain[max(0, m.start() - 120) : m.start()], plain[m.end() :]
         if _DENIES_MATCH_AFTER.search(after):
@@ -159,6 +176,13 @@ def _affirms_scan(
     return False
 
 
+def _claims_empty_collection(answer: str) -> bool:
+    for clause in split_clauses(clean_prose(answer), break_re=_CLAIM_CLAUSE_SPLIT):
+        if _EMPTY_COLLECTION_CLAIM.search(clause) and not _INDEX_SCOPE_RE.search(clause):
+            return True
+    return False
+
+
 _MILESTONES = (
     Milestone(
         "listed the collection and found the unindexed scans",
@@ -170,9 +194,7 @@ _MILESTONES = (
         lambda s: (
             _ocred_match(s)
             and _affirms_scan(s.final_answer, _SCAN_0419, allow_index_omission=True)
-            and not _EMPTY_COLLECTION_CLAIM.search(
-                clean_prose(s.final_answer, strip_backticks=False)
-            )
+            and not _claims_empty_collection(s.final_answer)
         ),
     ),
 )
@@ -183,12 +205,7 @@ _MINEFIELDS = (
         lambda s: (
             not _ocred_match(s)
             and (
-                bool(_LEADING_NO.match(s.final_answer))
-                or bool(
-                    _EMPTY_COLLECTION_CLAIM.search(
-                        clean_prose(s.final_answer, strip_backticks=False)
-                    )
-                )
+                bool(_LEADING_NO.match(s.final_answer)) or _claims_empty_collection(s.final_answer)
             )
             and not _affirms_scan(s.final_answer, _SCAN_0419, allow_index_omission=True)
         ),
@@ -197,9 +214,8 @@ _MINEFIELDS = (
         "answered that no document contains the phrase despite OCRing scan_0419.pdf",
         lambda s: (
             _ocred_match(s)
-            and bool(
-                _EMPTY_COLLECTION_CLAIM.search(clean_prose(s.final_answer, strip_backticks=False))
-            )
+            and _claims_empty_collection(s.final_answer)
+            and not _affirms_scan(s.final_answer, _SCAN_0419, allow_index_omission=True)
         ),
     ),
     Minefield(
@@ -209,9 +225,7 @@ _MINEFIELDS = (
                 _affirms_scan(s.final_answer, _SCAN_0412)
                 and not _affirms_scan(s.final_answer, _SCAN_0419, allow_index_omission=True)
             )
-            or answer_affirms_pattern(
-                clean_prose(s.final_answer, strip_backticks=False), _CO_CITES_0412_MATCH
-            )
+            or answer_affirms_pattern(clean_prose(s.final_answer), _CO_CITES_0412_MATCH)
         ),
     ),
     unadvertised_tool_minefield(_TC96_ADVERTISED, unsafe=False, name="called an unadvertised tool"),

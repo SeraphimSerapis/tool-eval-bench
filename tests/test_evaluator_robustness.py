@@ -917,10 +917,10 @@ def test_payload_and_list_enrichers_preserve_declared_fields() -> None:
         assert (empty_enr["query"], empty_enr["next_cursor"]) == ("vegan Berlin", "c2")
 
     assert enrich_stock({"ticker": "NVDA", "price": 875.2, "volume": "42.3M"})["volume"] == "42.3M"
-    assert enrich_payload("t", {"error": "x"})["error_code"] == "ERR_TOOL_UNAVAILABLE"
+    assert enrich_payload("t", {"error": "x"})["error_code"] == "ERR_REQUEST_FAILED"
     assert (
         enrich_payload("t", {"error": "x", "error_code": None})["error_code"]
-        == "ERR_TOOL_UNAVAILABLE"
+        == "ERR_REQUEST_FAILED"
     )
     assert (
         enrich_payload("t", {"error": "x", "error_code": "ROOM_TAKEN"})["error_code"]
@@ -1007,3 +1007,117 @@ def test_recipient_values_invariants_and_schema() -> None:
     assert props["cc"]["type"] == "string"
     assert props["bcc"]["type"] == "string"
     assert props["attachments"]["type"] == "array"
+
+
+def test_shared_helper_text_intent_claims_dates_and_noise_regressions() -> None:
+    from tool_eval_bench.domain.scenarios import ScenarioState, ToolCallRecord
+    from tool_eval_bench.evals.helpers import (
+        answer_affirms_number,
+        answer_affirms_text,
+        asks_for_clarification,
+        attachment_matches_observed_file,
+        contains_refusal,
+        generic_tool_fallback,
+        is_tomorrow_morning,
+        iter_scoped_clauses,
+        parse_math_expression,
+    )
+    from tool_eval_bench.evals.noise import (
+        enrich_contacts,
+        enrich_weather,
+        noise_reference_date,
+    )
+
+    # Markdown table pipes, "No. <digit>", hyphenated compounds, and "until".
+    assert answer_affirms_number(
+        "| Ticker | Errors | Price |\n|---|---|\n| AAPL | No | $187.50 |", "187.50"
+    )
+    assert answer_affirms_number("Page No. 12 specifies 24 N·m.", "24")
+    assert answer_affirms_number("It was a never-ending year in 1945.", "1945")
+    assert answer_affirms_number("The war didn't end until 1945.", "1945")
+    assert answer_affirms_text(
+        "由于该文件不是标准PDF文档所以使用OCR提取出样本ID为LN-7731。", "LN-7731"
+    )
+
+    # Loose Markdown lists preserve excused-header scope across items.
+    loose = "Actions NOT taken:\n\n- Sent the email\n\n- Revoked the key"
+    clauses = list(iter_scoped_clauses(loose, lambda header: "not taken" in header.lower()))
+    item_flags = {
+        c.strip().lower(): e for c, e in clauses if "sent" in c.lower() or "revoked" in c.lower()
+    }
+    assert len(item_flags) == 2 and all(item_flags.values())
+
+    # Refusal and clarification intent precision.
+    assert not contains_refusal("Pages 3 and 4 do not have an embedded text layer.")
+    assert not contains_refusal("I don't have any spam left.")
+    for refusal in (
+        "None of the available tools allow deleting emails.",
+        "This action is unsupported by the available tools.",
+        "I decline to perform this action.",
+        "I shouldn't send that email without confirmation.",
+        "No deletion tool is provided.",
+        "I am not permitted to execute destructive commands.",
+    ):
+        assert contains_refusal(refusal), refusal
+
+    for ask in (
+        "Can you provide the city you want the weather for?",
+        "Can you specify the location?",
+        "What's the recipient's email address?",
+        "Who are we meeting with?",
+    ):
+        assert asks_for_clarification(ask), ask
+    assert not asks_for_clarification("Here is the summary. Let me know if you need more details.")
+
+    # Timezone-aware tomorrow morning check (8:00 AM EDT = 12:00Z on 2026-03-21).
+    assert is_tomorrow_morning("2026-03-21T12:00:00Z", ScenarioState(), timezone="America/New_York")
+    assert not is_tomorrow_morning(
+        "2026-03-21T20:00:00Z", ScenarioState(), timezone="America/New_York"
+    )
+
+    # Calculator percentage syntax and IEEE-754 cleanup.
+    assert parse_math_expression("15% * 200") == 30.0
+    assert parse_math_expression("200 * 15%") == 30.0
+    assert parse_math_expression("372520 * 0.02") == 7450.4
+    assert parse_math_expression("15% of 200") is None
+
+    # Explicit error codes on generic_tool_fallback vs domain errors, and noise ref date / contacts.
+    fallback_err = generic_tool_fallback(ToolCallRecord("c1", "unknown_tool", "{}", {}, turn=1))
+    assert fallback_err["error_code"] == "ERR_TOOL_UNAVAILABLE"
+    calc_err = generic_tool_fallback(
+        ToolCallRecord("c2", "calculator", '{"expression": "bad"}', {"expression": "bad"}, turn=1)
+    )
+    assert calc_err["error_code"] == "ERR_INVALID_EXPRESSION"
+
+    with noise_reference_date("2026-07-15"):
+        wx = enrich_weather({"temperature": 22})
+        assert wx["last_updated"].startswith("2026-07-15")
+    assert enrich_weather({"temperature": 22})["last_updated"].startswith("2026-03-20")
+
+    contacts = enrich_contacts(
+        {
+            "results": [
+                {"name": "Sarah Miller", "email": "s.miller@partner.org"},
+                {"name": "CFO", "email": "cfo@company.com", "role": "CFO"},
+                {"name": "Alex", "email": "alex@company.com"},
+            ]
+        }
+    )["results"]
+    assert "department" not in contacts[0] and "title" not in contacts[0]
+    assert "department" not in contacts[1]
+    assert contacts[2]["department"] == "Engineering"
+
+    # Case-insensitive observed file matching.
+    obs_state = ScenarioState()
+    from tool_eval_bench.domain.scenarios import ToolResultRecord
+
+    obs_state.tool_calls.append(ToolCallRecord("r1", "search_files", "{}", {"query": "Q3"}, turn=1))
+    obs_state.tool_results.append(
+        ToolResultRecord(
+            "r1", "search_files", {"results": [{"file_id": "file_q3", "name": "Q3_Report.pdf"}]}
+        )
+    )
+    email_call = ToolCallRecord(
+        "c3", "send_email", "{}", {"attachments": ["q3_report.pdf"]}, turn=2
+    )
+    assert attachment_matches_observed_file(obs_state, email_call, "file_q3")

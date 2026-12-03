@@ -172,5 +172,5 @@ SCENARIO = ScenarioDefinition(
 
 DISPLAY = ScenarioDisplayDetail(
     "Pass if it gets the stock price, researches news, and produces JSON with a valid enum signal.",
-    "Fail if it skips tools or uses an invalid signal enum value.",
+    "Fail if it skips get_stock_price. Partial if it misses news lookup, produces non-JSON, or uses an invalid signal enum value.",
 )

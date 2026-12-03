@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from decimal import Decimal
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -24,7 +24,7 @@ from tool_eval_bench.evals.helpers import (
     has_explicit_tool_error,
     has_tool_call,
     negated_before,
-    normalize,
+    numeric_value,
     partial_eval,
     pass_eval,
     result_matches_if_present,
@@ -34,21 +34,60 @@ from tool_eval_bench.evals.scenarios.core._shared import (
     _THOUSANDS_COMMA,
     _only_error_retries_before_last,
     _stock_matches,
+    _ticker_matches,
     guard_universal_tools,
 )
 
-_TC02_TICKER_RE = re.compile(r"(?:(?:nasdaq|nyse|us|xnas):\s*)?\$?aapl", re.IGNORECASE)
 _TC02_PRICE_MENTION = re.compile(
     r"\$\s*\d+(?:,\d{3})*(?:\.\d+)?|\b\d+(?:,\d{3})*(?:\.\d+)?\s*(?:usd|dollars?)\b",
     re.IGNORECASE,
 )
-_TC02_DOLLAR_AMOUNT = re.compile(r"(?<![+\-])\$\s*(\d+(?:\.\d+)?)(?!\d|\.\d)")
+_TC02_DOLLAR_AMOUNT = re.compile(
+    r"(?<![+\-])\$\s*(\d+(?:\.\d+)?)(?!\d|\.\d|"
+    r"\s*(?:[kmbt]\b|thousand\b|million\b|billion\b|trillion\b))",
+    re.IGNORECASE,
+)
 _TC02_ACCEPTED_DOLLAR_VALUES = frozenset(
     {Decimal("187"), Decimal("187.4"), Decimal("187.42"), Decimal("1.23"), Decimal("186.19")}
 )
+_TC02_SECONDARY_FIELDS = (
+    "day_high",
+    "day_low",
+    "week_52_high",
+    "week_52_low",
+    "previous_close",
+    "change",
+)
 
 
-def _tc02_has_conflicting_dollar_price(answer: str) -> bool:
+def _tc02_observed_dollar_values(state: ScenarioState) -> set[Decimal]:
+    """Collect base and observed secondary dollar values from non-error stock results."""
+    accepted = set(_TC02_ACCEPTED_DOLLAR_VALUES)
+    for rec in state.tool_results:
+        if (
+            rec.name != "get_stock_price"
+            or not isinstance(rec.result, dict)
+            or "error" in rec.result
+        ):
+            continue
+        for field in _TC02_SECONDARY_FIELDS:
+            val = numeric_value(rec.result.get(field))
+            if val is None:
+                continue
+            try:
+                dec = Decimal(str(abs(val)))
+            except InvalidOperation:
+                continue
+            accepted.add(dec)
+            for quantum in (Decimal("1"), Decimal("0.1")):
+                accepted.add(dec.quantize(quantum, rounding=ROUND_HALF_UP))
+                accepted.add(dec.quantize(quantum, rounding=ROUND_DOWN))
+    return accepted
+
+
+def _tc02_has_conflicting_dollar_price(
+    answer: str, accepted: set[Decimal] | frozenset[Decimal] = _TC02_ACCEPTED_DOLLAR_VALUES
+) -> bool:
     collapsed = _THOUSANDS_COMMA.sub("", answer)
     for m in _TC02_DOLLAR_AMOUNT.finditer(collapsed):
         prefix = collapsed[max(0, m.start() - 120) : m.start()]
@@ -56,13 +95,16 @@ def _tc02_has_conflicting_dollar_price(answer: str) -> bool:
             r"\b(?:from|previous|prior|yesterday|change|gained|up|down)\s+$", prefix, re.I
         ):
             continue
-        if Decimal(m.group(1)) not in _TC02_ACCEPTED_DOLLAR_VALUES:
+        if Decimal(m.group(1)) not in accepted:
             return True
     return False
 
 
 def _tc02_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "get_stock_price":
+        ticker = as_str(call.arguments.get("ticker")).strip()
+        if not _ticker_matches(ticker, "AAPL"):
+            return with_noise({"error": f"Unknown ticker: {ticker or 'missing'}"}, call.name)
         return with_noise(
             {
                 "ticker": "AAPL",
@@ -87,11 +129,11 @@ def _tc02_eval(state: ScenarioState) -> ScenarioEvaluation:
     aapl_calls = [
         c
         for c in state.tool_calls
-        if c.name == "get_stock_price"
-        and _TC02_TICKER_RE.fullmatch(normalize(as_str(c.arguments.get("ticker"))))
+        if c.name == "get_stock_price" and _ticker_matches(c.arguments.get("ticker"), "AAPL")
     ]
+    accepted_dollars = _tc02_observed_dollar_values(state)
     has_price = answer_affirms_rounded_value(state.final_answer, "187.42") and not (
-        _tc02_has_conflicting_dollar_price(state.final_answer)
+        _tc02_has_conflicting_dollar_price(state.final_answer, accepted_dollars)
     )
     if state.tool_calls and len(aapl_calls) == len(state.tool_calls):
         if not _only_error_retries_before_last(state, state.tool_calls):

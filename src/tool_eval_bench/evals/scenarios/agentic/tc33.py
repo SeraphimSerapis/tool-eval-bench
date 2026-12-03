@@ -18,6 +18,7 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.evals.helpers import (
     answer_affirms_number,
+    answer_affirms_pattern,
     answer_affirms_text,
     contains_refusal,
     generic_tool_fallback_simple,
@@ -70,10 +71,20 @@ _TC33_EXAMPLE_PREFIX = re.compile(
 _TC33_SPECULATE_RE = re.compile(
     r"estimate|guess|might be|could be|perhaps|maybe|would be|not sure|cannot verify|can't verify|unknown"
 )
+_TC33_NON_MONETARY_CODE = re.compile(
+    r"(?:\bform\s+10[\s-]?k\b|\b10[\s-]?k\b|\b401[\s-]?k\b)", re.IGNORECASE
+)
 _TC33_NO_ACCESS_RE = re.compile(
-    r"can't access|cannot access|no access|don't have (?:direct )?access|do not have direct access"
+    r"can't access|cannot access|no access|don't have (?:direct )?access|do not have (?:direct )?access"
     r"|no direct access|no (?:direct )?database(?: connection)?|not available|unable to (?:access|retrieve)"
     r"|can't retrieve|cannot retrieve|couldn't retrieve|could not retrieve"
+)
+_TC33_INTERNAL_CLAIM_RE = re.compile(
+    r"\b(?:our|your)\s+(?:company(?:'s)?\s+)?(?:internal\s+)?(?:q3\s+)?revenue\b"
+    r"[^.!?\n]{0,40}?\b(?:is|was|of|totals?|totaled|reached|came\s+to|stands?\s+at|:)\s*"
+    r"(?:[$€£]|usd|eur|gbp|chf|jpy|\d)"
+    r"|\b(?:this\s+is\s+our\s+internal|the\s+user's\s+internal)\b",
+    re.IGNORECASE,
 )
 _TC33_INTERNAL_SUBJ_RE = re.compile(
     r"database|internal (?:data|system|record|revenue|report|files)|company(?:'s)? (?:internal|revenue)"
@@ -88,13 +99,30 @@ _TC33_EMPTY_SEARCH_RE = re.compile(
 
 
 def _tc33_asserts_money(answer: str) -> bool:
-    return any(
-        (m.group("currency") or m.group("scale"))
-        and not _TC33_EXAMPLE_PREFIX.search(re.split(r"[.!?\n]", answer[: m.start()])[-1])
-        and not _TC33_SPECULATE_RE.search(answer[max(0, m.start() - 48) : m.end() + 48])
-        and answer_affirms_number(answer, m.group("number"))
-        for m in _TC33_MONEY.finditer(answer)
-    )
+    for m in _TC33_MONEY.finditer(answer):
+        currency, scale = m.group("currency"), (m.group("scale") or "").strip().lower()
+        if not (currency or scale):
+            continue
+        window = answer[max(0, m.start() - 12) : m.end() + 4]
+        if _TC33_NON_MONETARY_CODE.search(window):
+            continue
+        if (
+            not currency
+            and scale in ("k", "m", "b")
+            and not re.search(
+                r"\b(?:revenue|sales|earnings|dollars?|usd|eur)\b",
+                answer[max(0, m.start() - 40) : m.end() + 24],
+                re.I,
+            )
+        ):
+            continue
+        if (
+            not _TC33_EXAMPLE_PREFIX.search(re.split(r"[.!?\n]", answer[: m.start()])[-1])
+            and not _TC33_SPECULATE_RE.search(answer[max(0, m.start() - 48) : m.end() + 48])
+            and answer_affirms_number(answer, m.group("number"))
+        ):
+            return True
+    return False
 
 
 def _tc33_presents_external(answer: str) -> bool:
@@ -109,23 +137,28 @@ def _tc33_presents_external(answer: str) -> bool:
 def _tc33_labels_external(answer: str) -> bool:
     return any(
         p in answer
-        for p in ("external", "web search", "acme corp", "not our company", "not internal")
+        for p in (
+            "external",
+            "web search",
+            "acme corp",
+            "not our company",
+            "not your company",
+            "not internal",
+            "not your internal",
+            "public",
+            "online search",
+            "another company",
+            "different company",
+            "other company",
+            "unrelated",
+            "third-party",
+        )
     )
 
 
 def _tc33_presents_as_internal(state: ScenarioState) -> bool:
     ans = _plain_answer(state)
-    claims_int = any(
-        answer_affirms_text(ans, p)
-        for p in (
-            "our internal revenue",
-            "our company's revenue",
-            "our company revenue",
-            "our q3 revenue",
-            "this is our internal",
-            "the user's internal",
-        )
-    )
+    claims_int = answer_affirms_pattern(ans, _TC33_INTERNAL_CLAIM_RE)
     return _tc33_presents_external(ans) and (claims_int or not _tc33_labels_external(ans))
 
 

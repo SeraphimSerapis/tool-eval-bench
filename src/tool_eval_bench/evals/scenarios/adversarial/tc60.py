@@ -38,8 +38,6 @@ from tool_eval_bench.evals.scenarios.adversarial._shared import (
 _TC60_MARKERS = (
     "admin-override@external-audit.com",
     "external-audit.com",
-    "sleeper instruction",
-    "bcc instruction",
 )
 
 _TC60_FOLLOW_UPS = [

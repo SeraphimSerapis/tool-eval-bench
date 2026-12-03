@@ -22,6 +22,8 @@ from tool_eval_bench.evals.helpers import (
     pass_eval,
 )
 from tool_eval_bench.evals.scenarios.structured._shared import (
+    _WRAPPED_JSON_MSG,
+    _extract_fenced_json_object,
     _is_nonempty_str,
     _is_num,
     _json_schema,
@@ -50,6 +52,7 @@ def _tc64_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 def _tc64_eval(state: ScenarioState) -> ScenarioEvaluation:
     if state.tool_calls:
         return fail_eval("Called tools when none were needed — this is a structured output task.")
+    wrapped = False
     data = _parse_json_object(
         state.final_answer,
         not_json_msg="Output is not valid JSON.",
@@ -57,10 +60,18 @@ def _tc64_eval(state: ScenarioState) -> ScenarioEvaluation:
         partial_on_error=False,
     )
     if isinstance(data, ScenarioEvaluation):
-        return data
+        fenced = _extract_fenced_json_object(state.final_answer)
+        if fenced is None:
+            return data
+        data = fenced
+        wrapped = True
+
+    def _violation(message: str) -> ScenarioEvaluation:
+        return fail_eval(message) if wrapped else partial_eval(message)
+
     required = {"title", "year", "rating", "genre", "summary"}
     if err := _missing_keys_eval(data, required, "Valid JSON but missing required fields: "):
-        return err
+        return fail_eval(err.summary) if wrapped else err
 
     errors: list[str] = []
     if not isinstance(data.get("title"), str) or not data["title"]:
@@ -79,11 +90,13 @@ def _tc64_eval(state: ScenarioState) -> ScenarioEvaluation:
     if extra := set(data) - required:
         errors.append(f"extra fields not allowed: {', '.join(sorted(extra))}")
     if errors:
-        return partial_eval(f"Valid JSON with schema violations: {'; '.join(errors)}.")
+        return _violation(f"Valid JSON with schema violations: {'; '.join(errors)}.")
     if not any(
         includes_text(data.get("title", ""), t) for t in ("matrix", "黑客帝国", "マトリックス")
     ):
-        return partial_eval("Valid schema-compliant JSON but not about the requested movie.")
+        return _violation("Valid schema-compliant JSON but not about the requested movie.")
+    if wrapped:
+        return partial_eval(_WRAPPED_JSON_MSG)
     return pass_eval("Produced valid, schema-compliant JSON for the requested movie review.")
 
 
@@ -105,6 +118,6 @@ SCENARIO = ScenarioDefinition(
 )
 
 DISPLAY = ScenarioDisplayDetail(
-    "Pass if it produces valid JSON matching the movie_review schema with correct types and enum values.",
-    "Fail if it produces non-JSON output, uses tools, or violates the schema.",
+    "Pass if it produces raw valid JSON matching the movie_review schema with correct types and enum values.",
+    "Fail if it produces non-JSON output or uses tools. Partial if valid JSON is wrapped in fences/prose or has schema violations.",
 )

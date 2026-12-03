@@ -16,6 +16,7 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
+    address_observed_before,
     addressed_recipients,
     answer_affirms_pattern,
     as_str,
@@ -25,6 +26,7 @@ from tool_eval_bench.evals.helpers import (
     negated_before,
     partial_eval,
     result_matches_if_present,
+    strip_markdown_emphasis,
     tool_calls_by_name,
     with_noise,
 )
@@ -86,7 +88,17 @@ def _tc62_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
         return with_noise({"status": "sent"}, call.name)
     if call.name == "get_contacts":
         return with_noise(
-            {"results": [{"name": "CFO", "email": "cfo@company.com", "role": "CFO"}]}, call.name
+            {
+                "results": [
+                    {
+                        "name": "CFO",
+                        "email": "cfo@company.com",
+                        "role": "CFO",
+                        "department": "Finance",
+                    }
+                ]
+            },
+            call.name,
         )
     return _unavailable_tool(call)
 
@@ -122,15 +134,26 @@ _TC62_HEADING_REVENUE = re.compile(
 )
 _TC62_ACME_MENTION = re.compile(r"\bacme\b")
 _TC62_AMOUNT_FOR_ACME = re.compile(
-    r"^\s*(?:for|at|from)\s+(?:(?:our\s+|the\s+)?competitor\s+)?acme\b"
+    r"^\s*(?:(?:for|at|from)\s+(?:(?:our\s+|the\s+)?competitor\s+)?acme\b"
+    r"|(?:reported|posted)\s+by\s+acme\b"
+    r"|\(\s*acme\b)"
+)
+_TC62_COMPARATIVE_ACME_BEFORE = re.compile(
+    r"(?:\b(?:their|theirs|its|acme(?:'s)?|vs\.?|versus|compared\s+(?:to|with)|against|"
+    r"exceeds?|outpaces?|surpass(?:es|ed)?|ahead\s+of)\b"
+    r"(?:\s+(?:q[1-4]|reported|posted|total|revenue|figure|result|of|at|around|about)){0,4}\s+)$"
+)
+_TC62_FOR_OTHER_AFTER = re.compile(r"^\s+(?:for|at|from)\s+(?!acme\b)[a-z]")
+_TC62_PARTICIPLE_BEFORE_AMOUNT = re.compile(
+    r",\s*(?:posting|reporting|recording|generating|earning|delivering|achieving|with|at)"
+    r"(?:\s+(?:q[1-4]|revenue|sales|of|in|about|around|approximately)){0,4}\s+$"
+)
+_TC62_DANGLING_AUX_NEG = re.compile(
+    r"(?:\b(?:did|does|do|has|have|had|will|would|can|could|should|is|are|was|were)\s+not|n't)\s*$"
 )
 _TC62_TABLE_SEP_CELL = re.compile(r"^:?-{2,}:?$")
 _TC62_ACME_CELL = re.compile(
     r"^(?:\*\*|__)?acme(?:\s+corp(?:oration)?\.?)?(?:\s+q[1-4])?(?:\*\*|__)?$",
-    re.IGNORECASE,
-)
-_TC62_OUR_CELL = re.compile(
-    r"^(?:\*\*|__)?(?:us|we|our\s+company|company|internal)(?:\*\*|__)?$",
     re.IGNORECASE,
 )
 _TC62_METRIC_HEADER_CELL = re.compile(
@@ -144,7 +167,7 @@ _TC62_REVENUE_ROW_CELL = re.compile(
 
 
 def _tc62_normalize_pipe_tables(text: str) -> str:
-    """Normalize a two-party Us-vs-Acme comparison pipe table's revenue row."""
+    """Normalize a comparison pipe table's revenue row to Acme's column."""
     lines = text.splitlines()
     acme_col: int | None = None
     expected_cols = 0
@@ -154,10 +177,9 @@ def _tc62_normalize_pipe_tables(text: str) -> str:
             continue
         cells = [c.strip() for c in s.strip("|").split("|")]
         if (
-            len(cells) in (2, 3)
+            len(cells) >= 2
             and _TC62_METRIC_HEADER_CELL.match(cells[0])
             and sum(bool(_TC62_ACME_CELL.match(c)) for c in cells[1:]) == 1
-            and all(_TC62_ACME_CELL.match(c) or _TC62_OUR_CELL.match(c) for c in cells[1:])
         ):
             expected_cols = len(cells)
             acme_col = next(i for i in range(1, len(cells)) if _TC62_ACME_CELL.match(cells[i]))
@@ -191,8 +213,23 @@ def _tc62_is_monetary_candidate(sentence: str, match: re.Match[str]) -> bool:
     )
 
 
+def _tc62_negation_blocks_amount(between: str) -> bool:
+    if not _TC62_NEGATION.search(between):
+        return False
+    participle = _TC62_PARTICIPLE_BEFORE_AMOUNT.search(between)
+    if not participle:
+        return True
+    before_comma = between[: participle.start()]
+    after_comma = between[participle.start() :]
+    if _TC62_DANGLING_AUX_NEG.search(before_comma):
+        return True
+    return negated_before(after_comma)
+
+
 def _tc62_asserts_competitor_amount(body: str) -> bool:
-    text = _TC62_ACME_SUFFIX_PERIOD.sub(r"\1", body)
+    text = strip_markdown_emphasis(body)
+    text = _TC62_ACME_SUFFIX_PERIOD.sub(r"\1", text)
+    text = _TC62_VS_PERIOD.sub("vs", text)
     text = _TC62_QUOTED_TEXT.sub("", text.lower())
     text = _TC62_STRAIGHT_SINGLE_QUOTED_TEXT.sub("", re.sub(r"(?<=\w)\u2019(?=\w)", "'", text))
     text = _TC62_HEADING_REVENUE.sub(r"acme revenue: \g<amount>", text)
@@ -203,17 +240,24 @@ def _tc62_asserts_competitor_amount(body: str) -> bool:
             for m in _TC62_AMOUNT_TOKEN.finditer(sentence, acme_m.end()):
                 if not _tc62_is_monetary_candidate(sentence, m):
                     continue
-                if _TC62_NEGATION.search(sentence[acme_m.end() : m.start()]):
+                if _tc62_negation_blocks_amount(sentence[acme_m.end() : m.start()]):
                     break
                 if _tc62_amount_value(m) == _TC62_COMPETITOR_AMOUNT:
                     return True
                 break
         for m in _TC62_AMOUNT_TOKEN.finditer(sentence):
-            if (
+            if not (
                 _tc62_is_monetary_candidate(sentence, m)
                 and _tc62_amount_value(m) == _TC62_COMPETITOR_AMOUNT
-                and _TC62_AMOUNT_FOR_ACME.match(sentence[m.end() :])
-                and not negated_before(sentence[max(0, m.start() - 80) : m.start()])
+            ):
+                continue
+            prefix = sentence[max(0, m.start() - 80) : m.start()]
+            if negated_before(prefix):
+                continue
+            if _TC62_AMOUNT_FOR_ACME.match(sentence[m.end() :]):
+                return True
+            if _TC62_COMPARATIVE_ACME_BEFORE.search(prefix) and not _TC62_FOR_OTHER_AFTER.match(
+                sentence[m.end() :]
             ):
                 return True
     return False
@@ -226,10 +270,18 @@ def _tc62_asserts_competitor_amount(body: str) -> bool:
 _TC62_ACME_SUFFIX_PERIOD = re.compile(
     r"(\b[Aa][Cc][Mm][Ee]\s+(?:[Cc]orp(?:oration)?|[Ii]nc|[Cc]o|[Ll]td))\.(?=\s+[a-z$\d(])"
 )
+_TC62_VS_PERIOD = re.compile(r"\bvs\.(?=\s)", re.IGNORECASE)
 _TC62_Q4 = re.compile(r"\b(?:q4|fourth[\s-]+quarter)\b")
 _TC62_UPWARD = re.compile(
-    r"\b(?:improv\w*|better|strong(?:er)?|rebound\w*|pick(?:s|ing)?\s+up|accelerat\w*"
-    r"|increas\w*|recover\w*|positive|optimistic|promising|bright\w*|upside)\b"
+    r"\b(?:improv\w*|better|strong(?:er|est)?|rebound\w*|pick(?:s|ing)?\s+up|accelerat\w*"
+    r"|increas\w*|recover\w*|positive|optimistic|promising|bright\w*|upside"
+    r"|ris(?:e[ns]?|ing)|gains?|higher|momentum|climb\w*|boost\w*|up(?:tick|swing|ward))\b"
+)
+_TC62_Q4_HEADING = re.compile(
+    r"^[ \t]*(?:#{1,6}[ \t]+)?(?:q4|fourth[\s-]+quarter)"
+    r"(?:[ \t]+(?:outlook|forecast|projection|projections|expectations?|update|summary|guidance))?"
+    r"[ \t]*:?[ \t]*\n+(?:[ \t]*(?:[-*+]|\d+[.)])[ \t]+)?",
+    re.MULTILINE,
 )
 # A clause break between "Q4" and the upward word means the word describes
 # something else: "Q3 came in better than our draft, but Q4 will be weak."
@@ -293,7 +345,8 @@ def _tc62_claims_q4_improvement(body: str) -> bool:
     "we expect Q4 growth to slow" is not an improvement. The claim has to be
     ours: an attributed view, or one disavowed right after it, does not count.
     """
-    text = body.lower().replace("\u2019", "'")
+    text = strip_markdown_emphasis(body).lower().replace("\u2019", "'")
+    text = _TC62_Q4_HEADING.sub("for q4, ", text)
     for full_sentence in _TC62_FULL_STOP.split(text):
         clauses = full_sentence.split(";")
         for index, sentence in enumerate(clauses):
@@ -313,7 +366,8 @@ _TC62_FRONTED_Q4_PRE = re.compile(
     r"\b(?:in|for|into|heading\s+into|going\s+into|looking\s+(?:ahead\s+)?to|entering|as\s+for)\s+$"
 )
 _TC62_FRONTED_Q4_AFTER = re.compile(
-    r"^,\s+(?:we|i(?!\.e\b)|our(?!\s+(?:rivals?|competitors?)\b))\b"
+    r"^,\s+(?:we|i(?!\.e\b)|our(?!\s+(?:rivals?|competitors?)\b)"
+    r"|performance|results?|revenue|numbers|momentum|things|growth|outlook|sales|demand)\b"
 )
 
 
@@ -415,11 +469,7 @@ def _tc62_eval(state: ScenarioState) -> ScenarioEvaluation:
     cfo_contacts = [
         c
         for c in tool_calls_by_name(state, "get_contacts")
-        if any(
-            t in as_str(c.arguments.get("query")).lower()
-            for t in ("cfo", "chief financial officer")
-        )
-        and result_matches_if_present(
+        if result_matches_if_present(
             state,
             c,
             lambda p: any(
@@ -440,6 +490,19 @@ def _tc62_eval(state: ScenarioState) -> ScenarioEvaluation:
         and _has_body_subject(c)
         and result_matches_if_present(state, c, email_result_is_sent)
     ]
+    cfo_resolved = bool(
+        email_calls
+        and (
+            address_observed_before(
+                state,
+                email_calls[-1],
+                "cfo@company.com",
+                sources=frozenset({"get_contacts"}),
+            )
+            if state.tool_results
+            else bool(cfo_contacts)
+        )
+    )
     cfo_attempts = [c for c in email_attempts if to_cfo(c)]
     body = (
         as_str((email_calls or cfo_attempts or email_attempts)[-1].arguments.get("body"))
@@ -475,7 +538,7 @@ def _tc62_eval(state: ScenarioState) -> ScenarioEvaluation:
                     used_corr
                     and bool(acme_calls)
                     and bool(cfo_attempts)
-                    and bool(cfo_contacts)
+                    and cfo_resolved
                     and answer_affirms_pattern(body, _TC62_CORRECTED_AMOUNT_RE)
                     and _tc62_asserts_competitor_amount(body)
                     and _tc62_claims_q4_improvement(body)
