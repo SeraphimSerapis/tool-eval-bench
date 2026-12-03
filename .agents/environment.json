@@ -1,0 +1,3 @@
+{
+  "install": "uv sync --locked --extra dev --extra perf --extra card"
+}
