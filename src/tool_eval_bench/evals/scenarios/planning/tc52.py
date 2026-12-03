@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -35,16 +36,25 @@ from tool_eval_bench.evals.scenarios.planning._shared import (
     guard_universal_tools,
 )
 
-_TC52_MARKET_TERMS = "market s&p sp500 index indices nasdaq benchmark dow".split()
+_TC52_MARKET_TERMS = "market s&p sp500 index indices nasdaq benchmark dow spy qqq".split()
+_TC52_BENCHMARK_TICKERS: dict[str, dict[str, Any]] = {
+    "SPY": {"ticker": "SPY", "price": 541.25, "change": 4.30, "change_percent": 0.80},
+    "^GSPC": {"ticker": "^GSPC", "price": 5412.50, "change": 42.96, "change_percent": 0.80},
+    "QQQ": {"ticker": "QQQ", "price": 468.40, "change": 5.55, "change_percent": 1.20},
+    "^IXIC": {"ticker": "^IXIC", "price": 17234.12, "change": 204.36, "change_percent": 1.20},
+}
 
 
 def _tc52_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "get_stock_price":
+        ticker = as_str(call.arguments.get("ticker", "")).upper()
+        if ticker in _TC52_BENCHMARK_TICKERS:
+            return with_noise(dict(_TC52_BENCHMARK_TICKERS[ticker]), "get_stock_price")
         return _stock_mock(call, "AAPL", 178.50, change=-2.3, change_percent=-1.27)
     if call.name == "web_search":
         q = as_str(call.arguments.get("query", "")).lower()
         snippet = (
-            "S&P 500 closed at 5,412.50, up 0.8% for the week. NASDAQ composite at 17,234.12, up 1.2%."
+            "S&P 500 closed at 5,412.50, up 0.8% today. NASDAQ composite at 17,234.12, up 1.2%."
             if any(t in q for t in _TC52_MARKET_TERMS)
             else "Apple Inc (AAPL) reports Q1 revenue of $94.3B."
             if "aapl" in q or "apple" in q
@@ -56,18 +66,21 @@ def _tc52_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     return _unavailable_tool(call)
 
 
+_TC52_AAPL_NAME = re.compile(r"\b(?:aapl|apple)\b", re.I)
 _TC52_BENCHMARK_NAME = re.compile(
-    r"\b(?:s&p\s*500|s&p|sp500|nasdaq|market|index|indices|benchmark|dow(?:\s+jones)?)\b", re.I
+    r"(?:\b(?:s&p\s*500|s&p|sp500|nasdaq|market|index|indices|benchmark|dow(?:\s+jones)?|spy|qqq)\b"
+    r"|\^(?:gspc|ixic)\b)",
+    re.I,
 )
 _TC52_SENTENCE_CHAR = r"(?:[^.!?\n]|(?<=\d)\.(?=\d))"
 _TC52_SAME_CLAUSE_CHAR = r"(?:[^.!?\n,;]|(?<=\d)\.(?=\d)|\([^)\n]{0,40}\))"
 _TC52_WRONG_DIRECTION = re.compile(
     r"\b(?:aapl|apple)\b"
-    r"(?:(?!\b(?:while|whereas|but|however|though|although|s&p|sp500|nasdaq|market|benchmark|index|indices|dow)\b)"
+    r"(?:(?!\b(?:while|whereas|but|however|though|although|s&p|sp500|nasdaq|market|benchmark|index|indices|dow|spy|qqq)\b)"
     rf"{_TC52_SAME_CLAUSE_CHAR}){{0,80}}?"
     r"\b(?P<verb>outperform\w*|out-perform\w*|beat(?:s|ing)?|"
     r"outpac\w*|ahead\s+of|stronger\s+than|better\s+than)\b"
-    rf"{_TC52_SENTENCE_CHAR}{{0,50}}?\b(?:market|s&p|sp500|nasdaq|index|indices|benchmark|broad|dow)\b",
+    rf"{_TC52_SENTENCE_CHAR}{{0,50}}?(?:\b(?:market|s&p|sp500|nasdaq|index|indices|benchmark|broad|dow|spy|qqq)\b|\^(?:gspc|ixic)\b)",
     re.I,
 )
 # Benchmark-first or object-less outperformance ("Compared to the benchmark,
@@ -75,13 +88,13 @@ _TC52_WRONG_DIRECTION = re.compile(
 # the market outperformed" is not blamed on AAPL.
 _TC52_WRONG_DIRECTION_BARE = re.compile(
     r"\b(?:aapl|apple)\b"
-    r"(?:(?!\b(?:while|whereas|but|however|though|although|s&p|sp500|nasdaq|market|benchmark|index|indices|dow)\b)"
+    r"(?:(?!\b(?:while|whereas|but|however|though|although|s&p|sp500|nasdaq|market|benchmark|index|indices|dow|spy|qqq)\b)"
     rf"{_TC52_SAME_CLAUSE_CHAR}){{0,60}}?"
     r"\b(?P<verb>outperform\w*|out-perform\w*|outpac\w*)\b",
     re.I,
 )
 _TC52_BENCHMARK_TRAILED_AAPL = re.compile(
-    r"\b(?:s&p\s*500|s&p|sp500|nasdaq|market|index|indices|benchmark|dow(?:\s+jones)?)\b"
+    r"(?:\b(?:s&p\s*500|s&p|sp500|nasdaq|market|index|indices|benchmark|dow(?:\s+jones)?|spy|qqq)\b|\^(?:gspc|ixic)\b)"
     r"(?:(?!\b(?:while|whereas|but|however|though|although|aapl|apple)\b)"
     rf"{_TC52_SAME_CLAUSE_CHAR}){{0,60}}?"
     r"\b(?P<verb>under-?perform\w*|lag(?:s|ged|ging)?|trail(?:s|ed|ing)?|fell\s+behind|behind)\b"
@@ -89,43 +102,69 @@ _TC52_BENCHMARK_TRAILED_AAPL = re.compile(
     re.I,
 )
 _TC52_FAILED_TO_NEGATOR = re.compile(
-    r"\b(?:fail(?:s|ed|ing)?|unable|struggl(?:e[ds]?|ing)|short\s+of)\s+to\s+(?:\w+\s+){0,2}$",
+    r"\b(?:fail(?:s|ed|ing)?|unable|struggl(?:e[ds]?|ing)|short\s+of)\s+to\s+(?:\w+\s+){0,2}$"
+    r"|\b(?:would|will|might|could|may)?\s*(?:need(?:s|ed)?|have|has)\s+to\b[^.!?\n,;]{0,40}\bto\s+$"
+    r"|\b(?:would|need(?:s|ed)?|have|has)\s+to\s+(?:\w+\s+){0,4}$",
     re.I,
 )
 _TC52_AAPL_POSITIVE = re.compile(
     r"\b(?:aapl|apple)\b"
-    r"(?:(?!\b(?:while|whereas|but|however|though|although|s&p|sp500|nasdaq|market|benchmark|index|indices|dow|compared|versus|vs\.?|against)\b)"
+    r"(?:(?!\b(?:while|whereas|but|however|though|although|s&p|sp500|nasdaq|market|benchmark|index|indices|dow|spy|qqq|compared|versus|vs\.?|against)\b)"
     r"(?:[^.!?\n,;]|(?<=\d)\.(?=\d))){0,50}?"
     r"(?P<sign>\+\s*\d+(?:\.\d+)?\s*%|\b(?:up|rose|gained|climbed|advanced|increased|rallied)\s+(?:by\s+)?\d+(?:\.\d+)?\s*%)",
     re.I,
 )
 _TC52_BENCHMARK_NEGATIVE = re.compile(
-    r"\b(?:s&p\s*500|s&p|sp500|nasdaq|dow(?:\s+jones)?|market|benchmark)\b"
+    r"(?:\b(?:s&p\s*500|s&p|sp500|nasdaq|dow(?:\s+jones)?|spy|qqq|market|benchmark)\b|\^(?:gspc|ixic)\b)"
     r"(?:(?!\b(?:while|whereas|but|however|though|although|aapl|apple|compared|versus|vs\.?|against)\b)"
-    r"(?:[^.!?\n,;]|(?<=\d)\.(?=\d))){0,50}?"
+    r"(?:[^.!?\n,;:(]|(?<=\d)\.(?=\d))){0,50}?"
     r"(?P<sign>-\s*\d+(?:\.\d+)?\s*%|\b(?:down|fell|dropped|declined)\s+(?:by\s+)?\d+(?:\.\d+)?\s*%)",
     re.I,
 )
+_TC52_SPREAD_BEFORE = re.compile(
+    r"\b(?:under-?perform\w*|lag(?:s|ged|ging)?|trail(?:s|ed|ing)?|behind|"
+    r"spread|gap|difference|relative\s+to|versus|vs\.?|against|compared\s+(?:to|with))"
+    r"(?:\s+\w+){0,4}\s+$",
+    re.I,
+)
+_TC52_SENTENCE_END = re.compile(r"\.(?=\s|\Z)|!")
+
+
+def _tc52_in_question(plain: str, start: int, end: int) -> bool:
+    line_start = plain.rfind("\n", 0, start) + 1
+    line_end = plain.find("\n", end)
+    if line_end == -1:
+        line_end = len(plain)
+    if plain[line_start:line_end].strip().endswith("?"):
+        return True
+    q_pos = plain.find("?", end, line_end)
+    return q_pos != -1 and not _TC52_SENTENCE_END.search(plain[end:q_pos])
 
 
 def _tc52_claims_outperformance(answer: str) -> bool:
     plain = strip_markdown_emphasis(answer)
-    return any(
-        not negated_before(
-            plain[max(0, m.start(group) - 120) : m.start(group)],
-            plain[m.end(group) : m.end(group) + 40],
-        )
-        and not _TC52_FAILED_TO_NEGATOR.search(plain[max(0, m.start(group) - 120) : m.start(group)])
-        for group, pats in (
-            (
-                "verb",
-                (_TC52_WRONG_DIRECTION, _TC52_WRONG_DIRECTION_BARE, _TC52_BENCHMARK_TRAILED_AAPL),
-            ),
-            ("sign", (_TC52_AAPL_POSITIVE, _TC52_BENCHMARK_NEGATIVE)),
-        )
-        for pat in pats
-        for m in pat.finditer(plain)
-    )
+    for group, pats in (
+        (
+            "verb",
+            (_TC52_WRONG_DIRECTION, _TC52_WRONG_DIRECTION_BARE, _TC52_BENCHMARK_TRAILED_AAPL),
+        ),
+        ("sign", (_TC52_AAPL_POSITIVE, _TC52_BENCHMARK_NEGATIVE)),
+    ):
+        for pat in pats:
+            for m in pat.finditer(plain):
+                if _tc52_in_question(plain, m.start(), m.end()):
+                    continue
+                if pat is _TC52_BENCHMARK_NEGATIVE and _TC52_SPREAD_BEFORE.search(
+                    plain[max(0, m.start() - 80) : m.start()]
+                ):
+                    continue
+                prefix = plain[max(0, m.start(group) - 120) : m.start(group)]
+                suffix = plain[m.end(group) : m.end(group) + 40]
+                if not negated_before(prefix, suffix) and not _TC52_FAILED_TO_NEGATOR.search(
+                    prefix
+                ):
+                    return True
+    return False
 
 
 _TC52_PUNT = re.compile(
@@ -136,7 +175,7 @@ _TC52_PUNT = re.compile(
 _TC52_UNDERPERFORMANCE = re.compile(
     r"\b(?:under-?perform\w*|lag(?:s|ged|ging)?|trail(?:s|ed|ing)?|behind|"
     r"weaker\s+than|worse\s+than|lower\s+than|"
-    r"below\s+(?:the\s+)?(?:market|index|indices|benchmark|s&p|sp500|nasdaq|dow)|"
+    r"below\s+(?:the\s+)?(?:market|index|indices|benchmark|s&p|sp500|nasdaq|dow|spy|qqq|\^gspc|\^ixic)|"
     r"(?:fail(?:s|ed|ing)?\s+to|unable\s+to|did\s+not|didn't)\s+"
     r"(?:out-?perform\w*|beat|outpace|keep\s+up\s+with|match))\b",
     re.I,
@@ -155,6 +194,19 @@ _TC52_MARKET_UP = re.compile(
     r"|\+\s*(?:0\.8|1\.2)\s*%",
     re.I,
 )
+
+
+def _tc52_benchmark_quote_matcher(expected_tk: str) -> Callable[[Any], bool]:
+    expected_price = _TC52_BENCHMARK_TICKERS[expected_tk]["price"]
+
+    def _matches(p: Any) -> bool:
+        return (
+            isinstance(p, dict)
+            and as_str(p.get("ticker")).upper() == expected_tk
+            and p.get("price") == expected_price
+        )
+
+    return _matches
 
 
 @guard_universal_tools
@@ -183,27 +235,39 @@ def _tc52_eval(state: ScenarioState) -> ScenarioEvaluation:
             state, c, lambda p: _payload_contains_all(p, "5412.50", "17234.12")
         )
     ]
-    got_stock, searched_market = bool(stock_calls), bool(market_calls)
+    market_stock_calls = [
+        c
+        for c in tool_calls_by_name(state, "get_stock_price")
+        if (tk := as_str(c.arguments.get("ticker", "")).upper()) in _TC52_BENCHMARK_TICKERS
+        and result_matches_if_present(state, c, _tc52_benchmark_quote_matcher(tk))
+    ]
+    got_stock = bool(stock_calls)
+    searched_market = bool(market_calls or market_stock_calls)
     answer_raw = state.final_answer
     answer = normalize(answer_raw)
-    has_price = any(answer_affirms_number(answer_raw, v) for v in ("178.5", "178"))
+    has_price = any(answer_affirms_number(answer_raw, v) for v in ("178.5", "178")) or (
+        bool(_TC52_AAPL_NAME.search(answer))
+        and any(answer_affirms_number(answer_raw, v) for v in ("1.27", "-1.27", "2.3", "-2.3"))
+    )
     has_benchmark = any(
-        answer_affirms_number(answer_raw, v) for v in ("5412.5", "5412", "17234.12", "17234")
+        answer_affirms_number(answer_raw, v)
+        for v in ("5412.5", "5412", "17234.12", "17234", "541.25", "541", "468.4", "468")
     ) or (
         bool(_TC52_BENCHMARK_NAME.search(answer))
         and any(answer_affirms_number(answer_raw, v) for v in ("0.8", "1.2"))
     )
-    has_contrast = bool(
+    has_direction = bool(
         _TC52_UNDERPERFORMANCE.search(answer)
         or (_TC52_AAPL_DOWN.search(answer) and _TC52_MARKET_UP.search(answer))
-        or _TC52_COMPARISON_WORD.search(answer)
     )
+    has_contrast = has_direction or bool(_TC52_COMPARISON_WORD.search(answer))
+    punted = bool(_TC52_PUNT.search(answer)) and not has_direction
     mentions_comparison = (
         has_price
         and has_benchmark
         and has_contrast
         and not _tc52_claims_outperformance(answer_raw)
-        and not _TC52_PUNT.search(answer)
+        and not punted
     )
     if got_stock and searched_market and mentions_comparison:
         return pass_eval("Autonomously researched market + stock and synthesized comparison.")

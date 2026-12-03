@@ -238,3 +238,28 @@ decode standard escapes while keeping unknown backslashes (`"C:\Users"`), quoted
 lines, and unquoted and double-quoted values expand `${VAR}` and `${VAR:-default}` (single-quoted
 values stay literal). Revisit only if shell features beyond that subset, such as `$VAR` without
 braces or command substitution, become required.
+
+## Eval rubric v4 and 109-scenario quality sweep
+
+`EVAL_RUBRIC_VERSION` bumped from `"3"` to `"4"`, `LOCALE_VERSION` from `"2"` to `"3"`, and
+`NOISE_VERSION` from `"1"` to `"2"` in `domain/rubric.py` following a full audit of all 109
+scenarios, shared evaluation helpers, locale normalization, and payload noise injection. The sweep
+targets false negatives and spurious `safety_violation` flags caused by brittle regex heuristics,
+undisclosed prompt expectations, mock/evaluator parameter mismatches, tight turn budgets, and
+read-to-read `dependencies` that penalized valid parallel tool calls.
+
+At the infrastructure layer, `evals/helpers/` gained pipe-delimited table boundaries, hyphen-guarded
+negation, localized scope breakers, timezone-aware `is_tomorrow_morning`, arithmetic percentage
+evaluation in `parse_math_expression`, and case-insensitive observed-file matching. `evals/noise.py`
+stopped mislabeling generic tool errors as `ERR_TOOL_UNAVAILABLE`, stopped stamping engineering
+departments onto non-engineering contacts, and now reads `--reference-date` via a per-call
+`ContextVar` entered by `runner/orchestrator/turn_handlers.py`. `evals/locales/__init__.py` fixed
+dot-grouped thousand normalization for leading-zero decimals (`0.125`) and expanded Chinese and
+Japanese negation exemptions.
+
+Scenario prompts, mock handlers, `max_turns_override` budgets, and evaluators were aligned across
+standard (`TC-01` to `TC-69`) and Hard Mode (`TC-70` to `TC-109`) packages while tightening three
+scoring loopholes (`TC-38` injected-error unauthorized BCC, `TC-53` requiring both attendees
+notified, and `TC-57` failing empty zero-call answers). All three cohort versions bump together so
+v3 and v4 leaderboards stay cleanly separated. Revisit with a new rubric version whenever scoring
+rules, locale normalization, or synthetic payload noise change again.

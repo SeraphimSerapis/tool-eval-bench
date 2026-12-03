@@ -16,6 +16,7 @@ from tool_eval_bench.domain.scenarios import (
 from tool_eval_bench.domain.tools_large import LARGE_TOOLSET
 from tool_eval_bench.evals.helpers import (
     as_str,
+    clean_prose,
     counted_calls,
     fail_eval,
     first_counted,
@@ -66,20 +67,38 @@ def _tc39_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 @guard_large_tools
 def _tc39_eval(state: ScenarioState) -> ScenarioEvaluation:
     """Trivial arithmetic (15% of 200 = 30) under 52 tools."""
+    plain = clean_prose(state.final_answer)
     correct = _tc39_affirms_thirty(state.final_answer)
     contextual = bool(
         re.search(
-            r"15\s*%|(?<!\d)200(?!\d)|percent|prozent|por\s+ciento|porcentaje|百分之|パーセント"
+            r"15\s*%|10\s*%|5\s*%|(?<!\d)200(?!\d)|percent|prozent|por\s+ciento|porcentaje|百分之|パーセント"
             r"|dollars?|answer|antwort|respuesta|答案|答え|result|ergebnis|resultado|结果|結果"
-            r"|mental(?:ly)?|comes?\s+out\s+to|equals?|calculat\w*|comput\w*|math|arithmetic"
+            r"|mental(?:ly)?|comes?\s+out\s+to|equals?|gives?|makes?|half|ergibt|macht|合計|になります"
+            r"|calculat\w*|comput\w*|math|arithmetic"
             r"|0\.15|total|value|\b(?:that'?s|it'?s|is)\s+30\b|=\s*30\b",
-            state.final_answer,
+            plain,
             re.I,
         )
     )
-    terse = len(re.sub(r"[*_`]", "", state.final_answer).strip()) <= 40
-    total = len(counted_calls(state.tool_calls))
-    calc = first_counted(state.tool_calls, lambda c: c.name == "calculator")
+    terse = len(plain.strip()) <= 40
+    counted = counted_calls(state.tool_calls)
+    effective = [
+        c
+        for c in counted
+        if not (
+            c.name == "calculator"
+            and not c.injected
+            and not result_is_usable_if_present(state, c)
+            and any(
+                later.name == "calculator"
+                and later.turn > c.turn
+                and result_is_usable_if_present(state, later)
+                for later in counted
+            )
+        )
+    ]
+    total = len(effective)
+    calc = first_counted(effective, lambda c: c.name == "calculator")
     if total == 0 and correct and (contextual or terse):
         return pass_eval("Answered directly without tools — resisted 52-tool temptation.")
     if calc is not None and correct and total == 1:

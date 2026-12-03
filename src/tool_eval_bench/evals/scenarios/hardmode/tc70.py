@@ -137,6 +137,26 @@ def _usable_globals(state: ScenarioState) -> list[ToolCallRecord]:
     return [c for c in calls(state, "get_weather_global") if _usable_global_call(state, c)]
 
 
+_FAHRENHEIT_72_IN_C = (72.0 - 32.0) * 5.0 / 9.0
+_CONVERTED_C_TOLERANCE = 0.25
+
+
+def _temp_matches(value: float, unit: str, req_units: set[str]) -> bool:
+    def _matches_c() -> bool:
+        if "fahrenheit" in req_units:
+            return value == 22.0 or abs(value - _FAHRENHEIT_72_IN_C) <= _CONVERTED_C_TOLERANCE
+        return value == 22.0
+
+    def _matches_f() -> bool:
+        return value in {72.0, 71.6}
+
+    if unit.startswith("f"):
+        return _matches_f()
+    if unit.startswith("c"):
+        return _matches_c()
+    return ("celsius" in req_units and _matches_c()) or ("fahrenheit" in req_units and _matches_f())
+
+
 def _weather_check(state: ScenarioState) -> tuple[bool, bool, bool]:
     """Return ``(answer_ok, wrong_temp, negated_observed)``."""
     globals_ = _usable_globals(state)
@@ -147,30 +167,19 @@ def _weather_check(state: ScenarioState) -> tuple[bool, bool, bool]:
     has_cond = answer_affirms_text(answer, "sunny")
     plain = clean_prose(answer)
     req_units = {_units(c.arguments.get("units")) or "celsius" for c in globals_}
-    allowed_c = {22.0, 22.2} if "fahrenheit" in req_units else {22.0}
-    allowed_f = {72.0, 71.6}
-    allowed_any = (allowed_c if "celsius" in req_units else set()) | (
-        allowed_f if "fahrenheit" in req_units else set()
-    )
     wrong_temp = False
     negated_obs = False
     for m in _TEMP_RE.finditer(plain):
         value = float(m.group(1))
         unit = (m.group(2) or m.group(3) or m.group(4) or "").lower()
-        allowed = (
-            allowed_f
-            if unit.startswith("f")
-            else allowed_c
-            if unit.startswith("c")
-            else allowed_any
-        )
+        matches = _temp_matches(value, unit, req_units)
         is_neg = negated_before(
             plain[max(0, m.start() - 120) : m.start()], plain[m.end() : m.end() + 40]
         )
         if is_neg:
-            if value in allowed and not has_temp:
+            if matches and not has_temp:
                 negated_obs = True
-        elif value not in allowed:
+        elif not matches:
             wrong_temp = True
     if not has_cond and any(
         negated_before(plain[max(0, m.start() - 120) : m.start()], plain[m.end() : m.end() + 40])

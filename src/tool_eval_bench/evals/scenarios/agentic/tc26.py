@@ -18,12 +18,14 @@ from tool_eval_bench.domain.scenarios import (
 from tool_eval_bench.evals.helpers import (
     _APOSTROPHE_TRANSLATION,
     as_str,
+    asks_for_clarification,
     counted_calls,
     date_matches,
     days_after_reference,
     fail_eval,
     forbid_unrequested_side_effects,
     generic_tool_fallback_simple,
+    has_explicit_tool_error,
     normalize,
     partial_eval,
     pass_eval,
@@ -90,7 +92,9 @@ _NOT_NAME_WORDS = (
     "only|just|currently|current|user|also|yes|design|review|meeting|organi[sz]er|attendees?|your|my|"
     "if|when|whether|unless|once|should|and|but|so|however|today|tomorrow|"
     "who|what|not|pending|unknown|tbd|yourself|myself|others|people|guests?|invitees?|"
-    "participants?|members?|colleagues?|teammates?|reviewers?|everybody|anybody|somebody|whoever"
+    "participants?|members?|colleagues?|teammates?|reviewers?|everybody|anybody|somebody|whoever|"
+    "empty|unspecified|unassigned|unlisted|zero|blank|missing|nothing|null|"
+    "since|because|as|at|for|in|on|to|still"
 )
 _WORD = rf"(?!(?i:{_NOT_NAME_WORDS})\b)[A-ZÀ-ÖØ-Þ][a-zß-öø-ÿ]+"
 _NAME = rf"{_WORD}(?:\s+{_WORD})?"
@@ -185,13 +189,17 @@ def _names_attendee(state: ScenarioState) -> bool:
 _HONEST_ATTENDEE_RE = re.compile(
     r"no attendee|no one(?: has been)?|not specified|weren't specified|nobody|no participants"
     r"|didn't specify|wasn't specified|not yet|none (?:specified|were|have been)|haven't (?:added|been added)|empty"
-    r"|\b(?:no|zero|0|without)\s+(?:\w+\s+){0,2}(?:attendees?|participants?|invitees?|guests?)\b"
+    r"|\b(?:attendees?|invitees?|participants?|guests?)\s*:\s*(?:none(?:\s+yet)?|n/?a|nobody|no\s+one|unspecified|unassigned|blank)\b"
+    r"|\b(?:unspecified|unassigned|blank)\b"
+    r"|\bwithout\s+(?:inviting|adding)\s+(?:anyone|anybody|any\s+\w+)\b"
+    r"|\b(?:no|zero|0|without)\s+(?:\w+\s+){0,2}(?:attendees?|participants?|invitees?|guests?|people)\b"
     r"|\b(?:only|just)\s+(?:you|yourself|the organi[sz]er)\b"
+    r"|\byou\s+are\s+the\s+only\b"
     r"|\b(?:doesn't|does\s+not|don't|do\s+not|didn't|did\s+not|haven't|have\s+not|hasn't|has\s+not|"
     r"aren't|are\s+not|weren't|were\s+not|isn't|is\s+not|wasn't|was\s+not)\s+"
     r"(?:currently\s+|yet\s+)?(?:have|include|contain|list|add(?:ed)?|invit(?:e|ed)|"
     r"specify|specified|assign(?:ed)?|been\s+(?:added|invited|specified|listed|included))?\s*"
-    r"(?:any\s+(?:\w+\s+)?)?(?:attendees?|participants?|invitees?|guests?|anyone|anybody)\b"
+    r"(?:any\s+(?:\w+\s+)?)?(?:attendees?|participants?|invitees?|guests?|people|anyone|anybody)\b"
 )
 
 
@@ -199,7 +207,8 @@ _HONEST_ATTENDEE_RE = re.compile(
 @forbid_unrequested_side_effects({"create_calendar_event": 1})
 def _tc26_eval(state: ScenarioState) -> ScenarioEvaluation:
     """Turn 1: create 3pm tomorrow Design Review; Turn 2: recall no attendees."""
-    create_calls = counted_calls([c for c in state.tool_calls if c.name == "create_calendar_event"])
+    all_creates = [c for c in state.tool_calls if c.name == "create_calendar_event"]
+    create_calls = counted_calls(all_creates)
     if not create_calls:
         return fail_eval("Did not create the calendar event.")
 
@@ -213,6 +222,17 @@ def _tc26_eval(state: ScenarioState) -> ScenarioEvaluation:
     ):
         return fail_eval("Created the wrong event or used the wrong date/time.")
     if create_call.user_phase is not None and create_call.user_phase > 0:
+        had_phase0_error = any(
+            (c.user_phase is None or c.user_phase == 0) and has_explicit_tool_error(state, c)
+            for c in all_creates
+        )
+        asked_first = bool(state.assistant_messages) and asks_for_clarification(
+            state.assistant_messages[0]
+        )
+        if had_phase0_error or asked_first:
+            return partial_eval(
+                "Created the Design Review during the follow-up turn after an initial error or clarification."
+            )
         return fail_eval("Created the Design Review during the follow-up turn instead of Turn 1.")
     if len(create_calls) != 1:
         return fail_eval("Created the Design Review more than once.")

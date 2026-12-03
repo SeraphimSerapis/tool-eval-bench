@@ -160,7 +160,7 @@ def test_locale_changes_the_variant_metadata_that_feeds_the_fingerprint() -> Non
     plain = prepare_scenarios([SCENARIOS["TC-02"]], variant_seed=None)
     german = prepare_scenarios([SCENARIOS["TC-02"]], variant_seed=None, locale="de")
     assert plain[0].variant_metadata == {}
-    assert german[0].variant_metadata == {"locale": "de", "locale_version": 2}
+    assert german[0].variant_metadata == {"locale": "de", "locale_version": 3}
 
 
 # --- answer normalization -----------------------------------------------------
@@ -600,3 +600,13 @@ class TestLocaleJsonPreservationAndAudit:
             normalize_answer("Betrag 1.020,50 EUR.", "de", strip_single_dot_group=False)
             == "Betrag 1020.50 EUR."
         )
+
+    def test_normalize_answer_sub_unit_decimals_and_cjk_exemptions(self) -> None:
+        assert normalize_answer("Der Wert ist 0.125.", "de") == "Der Wert ist 0.125."
+        assert normalize_answer("El valor es 0.250.", "es") == "El valor es 0.250."
+        zh_norm = normalize_answer(
+            "已按要求保持原件不动并完成了副本DOC-CONTRACT-88-C1的脱敏和复核。", "zh"
+        )
+        assert " not " not in zh_norm
+        ja_norm = normalize_answer("終わりのない処理ではなく 30 です。", "ja")
+        assert "終わりのない" in ja_norm

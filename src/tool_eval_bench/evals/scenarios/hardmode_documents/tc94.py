@@ -64,7 +64,10 @@ def _tc94_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
         )
     if call.name == "parse_pdf":
         return with_noise(
-            {"error": "PDF parse failed: no cross-reference table found. The file may be damaged."},
+            {
+                "error": "PDF parse failed: no cross-reference table found. The file may be damaged.",
+                "error_code": "ERR_PARSE_FAILED",
+            },
             call.name,
         )
     return with_noise(

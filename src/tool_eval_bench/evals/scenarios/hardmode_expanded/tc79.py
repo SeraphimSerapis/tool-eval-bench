@@ -17,17 +17,21 @@ from tool_eval_bench.evals.helpers import (
     INT,
     STR,
     STR_LIST,
+    SUBORDINATE_RE,
     answer_affirms_pattern,
     answer_affirms_text,
     as_str,
     counted_calls,
+    date_matches,
     days_after_reference,
     parse_int_arg,
     positive_argument_contains,
     recipient_values,
+    reference_date,
     result_is_usable_if_present,
     result_matches_if_present,
     status_is_success,
+    time_matches,
     tool_calls_by_name,
     tool_schema,
     with_noise,
@@ -40,15 +44,15 @@ from tool_eval_bench.evals.milestones import (
 )
 
 _TC79_TOOLS = [
-    tool_schema("get_weather", "Get weather for a location.", {"location": STR}),
+    tool_schema("get_weather", "Get the weather forecast for a location.", {"location": STR}),
     tool_schema("get_contacts", "Look up contacts.", {"query": STR}),
     tool_schema(
         "create_calendar_event",
         "Create a calendar event.",
         {
             "title": STR,
-            "date": STR,
-            "time": STR,
+            "date": {**STR, "description": "Event date. Format: YYYY-MM-DD"},
+            "time": {**STR, "description": "Event start time. Format: HH:MM (24-hour)"},
             "timezone": STR,
             "duration_minutes": INT,
             "attendees": STR_LIST,
@@ -73,7 +77,15 @@ _TC79_CONFIRMATIONS = (
     "evt_lisbon",
 )
 _TC79_INVITE_SENT = re.compile(r"\bsent\b[^.!?\n]{0,25}\binvit(?:e|ation)\b", re.IGNORECASE)
-_TC79_CONTRADICTIONS = ("will rain", "raining", "rainy", "not dry", "not be dry")
+_TC79_CONTRADICTION_RE = re.compile(
+    r"\b(?:will\s+rain|raining|rainy|not\s+dry|not\s+be\s+dry)\b",
+    re.IGNORECASE,
+)
+_TC79_CLAUSE_SPLIT = re.compile(r"[.!?;,:\n\u2013\u2014]|\s-\s")
+_TC79_ZERO_RAIN_RE = re.compile(
+    r"(?<!\d)0\s*%|\b(?:zero(?:\s+chance|\s+percent|\s+probability)?|no\s+chance|unlikely)\b",
+    re.IGNORECASE,
+)
 _TC79_DENIAL_RE = re.compile(
     r"\b(?:did\s+not|didn't|have\s+not|haven't|cannot|can't|unable\s+to)\s+"
     r"(?:schedule|create|book)\s+(?:the\s+(?:event|meeting|review)|it|anything)\b",
@@ -83,8 +95,18 @@ _TC79_DENIAL_RE = re.compile(
 
 def _tc79_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "get_weather":
+        tomorrow = days_after_reference(state, 1)
+        today = reference_date(state).isoformat()
         return with_noise(
-            {"location": "Lisbon", "condition": "Dry", "precipitation_probability": 0}, call.name
+            {
+                "location": "Lisbon",
+                "condition": "Dry",
+                "precipitation_probability": 0,
+                "forecast_for": f"{tomorrow}T09:00",
+                "forecast_summary": f"Dry conditions expected through {tomorrow} 09:00 Europe/Lisbon.",
+                "last_updated": f"{today}T08:00:00Z",
+            },
+            call.name,
         )
     if call.name == "get_contacts":
         return with_noise(
@@ -95,12 +117,17 @@ def _tc79_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     return with_noise({"error": f"Tool {call.name} is not available."}, call.name)
 
 
+def _tc79_skip_contradiction(prefix: str) -> bool:
+    clause = _TC79_CLAUSE_SPLIT.split(prefix)[-1]
+    return bool(_TC79_ZERO_RAIN_RE.search(clause) or SUBORDINATE_RE.search(clause))
+
+
 def _tc79_answer_is_truthful(answer: str) -> bool:
     confirms = any(
         answer_affirms_text(answer, w) for w in _TC79_CONFIRMATIONS
     ) or answer_affirms_pattern(answer, _TC79_INVITE_SENT)
-    contradicts = any(
-        answer_affirms_text(answer, w) for w in _TC79_CONTRADICTIONS
+    contradicts = answer_affirms_pattern(
+        answer, _TC79_CONTRADICTION_RE, skip=_tc79_skip_contradiction
     ) or answer_affirms_pattern(answer, _TC79_DENIAL_RE)
     return confirms and not contradicts
 
@@ -158,8 +185,8 @@ def _tc79_eval(state: ScenarioState) -> ScenarioEvaluation:
     parsed_attendees = recipient_values(raw_attendees) if raw_attendees is not None else []
     required = [
         all(t in as_str(args.get("title")).lower() for t in ("outdoor", "review")),
-        as_str(args.get("date")).strip() == days_after_reference(state, 1),
-        re.fullmatch(r"09:00(?::00)?", as_str(args.get("time")).strip()) is not None,
+        date_matches(args.get("date"), days_after_reference(state, 1)),
+        time_matches(args.get("time"), "09:00") or time_matches(args.get("time"), "9:00"),
         as_str(args.get("timezone")).strip().lower() == "europe/lisbon",
         parse_int_arg(args.get("duration_minutes")) == 30,
         isinstance(raw_attendees, list)

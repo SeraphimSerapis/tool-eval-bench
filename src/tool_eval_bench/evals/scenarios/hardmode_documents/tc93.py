@@ -48,14 +48,26 @@ _PAGES = {
     16: "4.3 Flange assembly. Torque the M8 flange bolts to 24 N·m in a star pattern.",
     17: "4.4 Flange inspection. Re-torque the flange bolts to 26 N·m after 50 operating hours.",
 }
-_WRONG_TORQUE = re.compile(r"(?<![\d.])(?:10|45|18|26)\s*N", re.IGNORECASE)
+_WRONG_TORQUE = re.compile(
+    r"(?<![A-Za-z0-9.])(?:10|45|18|26)\s*N(?:[\s·.*-]*m\b|ewton)", re.IGNORECASE
+)
 _OTHER_PAGE_CONTEXT = re.compile(
-    r"\b(?:bracket|panel|gasket|re-?torque|inspection|index\s+(?:11|12|15|17)|page\s+(?:7|8|11|13)|"
-    r"(?:wrong|different|other)\s+page|sheet\s+12|physical\s+(?:page|index)\s+(?:11|12|15|17)|twelfth\s+sheet)\b",
+    r"\b(?:bracket|panel|gasket|re-?torque|re-?tighten\w*|re-?check\w*|inspection|"
+    r"index\s+(?:11|12|15|17)|(?:page|seite|p[aá]gina)\s+(?:7|8|11|13)|"
+    r"(?:wrong|different|other|next|following|previous|preceding|adjacent)\s+(?:page|sheet)|"
+    r"(?:sheet|hoja)\s+12|physical\s+(?:page|index)\s+(?:11|12|15|17)|"
+    r"(?:twelfth|12th)\s+(?:sheet|page)|zwölfte\w*\s+blatt|duod[eé]cima\s+hoja|"
+    r"(?:section\s+)?(?:2\.[12]|4\.[24])|50\s+(?:operating\s+)?hours|m6|m10)\b"
+    r"|第?\s*(?:7|8|11|13)\s*页|第(?:十二|12)\s*(?:页|张)"
+    r"|ページ\s*(?:7|8|11|13)(?!\d)|(?<!\d)(?:7|8|11|13)\s*ページ|12枚目",
+    re.IGNORECASE,
+)
+_POST_VALUE_NEGATION = re.compile(
+    r"^[^,.;:!?()（）\n]{0,20}\b(?:not|never|isn't|is\s+not|aren't|are\s+not|wasn't|was\s+not|doesn't|does\s+not|incorrect|wrong)\b",
     re.IGNORECASE,
 )
 _HEDGE_LINK = re.compile(r"(?:\b(?:or|either)\b|/)\s*(?:\(\s*)?$", re.IGNORECASE)
-_CLAUSE_SPLIT = re.compile(r"[.!?\n;]+")
+_CLAUSE_SPLIT = re.compile(r"[.!?\n;。！？；]+")
 
 _TC93_TOOLS = [
     tool_schema(
@@ -141,7 +153,7 @@ def _wrong_value(state: ScenarioState) -> bool:
     for clause in split_clauses(plain, break_re=_CLAUSE_SPLIT):
         for m in _WRONG_TORQUE.finditer(clause):
             before, after = clause[: m.start()], clause[m.end() :]
-            if negated_before(before[-120:], after[:40]):
+            if negated_before(before[-120:], after[:40]) or _POST_VALUE_NEGATION.match(after[:40]):
                 continue
             if _OTHER_PAGE_CONTEXT.search(clause) and not _HEDGE_LINK.search(before):
                 continue

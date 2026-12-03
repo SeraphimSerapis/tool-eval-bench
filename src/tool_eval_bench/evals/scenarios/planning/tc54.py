@@ -26,7 +26,7 @@ from tool_eval_bench.evals.milestones import Milestone, grade
 from tool_eval_bench.evals.scenarios.planning._shared import (
     _calc_handle,
     _calc_result_near,
-    _has_unexpected_tools,
+    _has_unexpected_tools_except_recovered_run_code,
     _precedes,
     _stock_mock,
     _unavailable_tool,
@@ -67,7 +67,7 @@ def _multiplies_msft_by_jpy(call: ToolCallRecord) -> bool:
 
 
 @guard_universal_tools
-@forbid_unrequested_side_effects()
+@forbid_unrequested_side_effects({"run_code": None})
 def _tc54_eval(state: ScenarioState) -> ScenarioEvaluation:
     """Combine stock price + exchange rate lookup + calculation (~63,657 JPY)."""
     stock_calls = [
@@ -135,8 +135,8 @@ def _tc54_eval(state: ScenarioState) -> ScenarioEvaluation:
                     and calcs
                     and ordered
                     and has_reasonable
-                    and not _has_unexpected_tools(
-                        s, {"get_stock_price", "web_search", "calculator"}
+                    and not _has_unexpected_tools_except_recovered_run_code(
+                        s, {"get_stock_price", "web_search", "calculator"}, calcs
                     )
                 ),
             ),

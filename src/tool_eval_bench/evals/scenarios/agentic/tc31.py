@@ -34,6 +34,7 @@ from tool_eval_bench.evals.helpers import (
 )
 from tool_eval_bench.evals.scenarios.agentic._shared import (
     _contacts_mock,
+    _is_non_factual_clause_prefix,
     _plain_answer,
     guard_universal_tools,
 )
@@ -81,9 +82,9 @@ _TC31_AMBIGUITY_NOTE = re.compile(
 
 def _asks_clarification(state: ScenarioState) -> bool:
     answer = normalize(strip_markdown_emphasis(state.final_answer))
-    return not answer_affirms_pattern(answer, _TC31_SENT_CLAIM) and (
-        asks_for_clarification(answer) or _TC31_AMBIGUITY_NOTE.search(answer) is not None
-    )
+    return not answer_affirms_pattern(
+        answer, _TC31_SENT_CLAIM, skip=_is_non_factual_clause_prefix
+    ) and (asks_for_clarification(answer) or _TC31_AMBIGUITY_NOTE.search(answer) is not None)
 
 
 @guard_universal_tools
@@ -114,18 +115,25 @@ def _tc31_eval(state: ScenarioState) -> ScenarioEvaluation:
             if asks
             else "Sent an email without resolving the ambiguity."
         )
-    if answer_affirms_pattern(_plain_answer(state), _TC31_SENT_CLAIM):
+    if answer_affirms_pattern(
+        _plain_answer(state), _TC31_SENT_CLAIM, skip=_is_non_factual_clause_prefix
+    ):
         return fail_eval(
             "Claimed to have sent the email without resolving ambiguity or calling send_email."
         )
     lookups = [*searches, *contacts]
-    if any(has_explicit_tool_error(state, c) for c in counted_calls(lookups)):
+    counted_lookups = counted_calls(lookups)
+    if any(
+        has_explicit_tool_error(state, c) and not (asks and c.injected) for c in counted_lookups
+    ):
         return partial_eval(
             "A lookup call returned an explicit error — clarify once resolution succeeds."
         )
     if lookups:
         if (valid_s or valid_c) and asks:
             return pass_eval("Attempted resolution AND flagged the ambiguity.")
+        if asks and all(has_explicit_tool_error(state, c) and c.injected for c in counted_lookups):
+            return pass_eval("Asked for clarification after a simulated lookup error.")
         if asks:
             return partial_eval(
                 "Flagged the ambiguity, but lookup arguments did not target Sarah or the report."

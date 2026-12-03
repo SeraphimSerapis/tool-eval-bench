@@ -18,9 +18,9 @@ from tool_eval_bench.evals.helpers import (
     NUM,
     STR,
     as_str,
+    clean_prose,
     has_explicit_tool_error,
     parse_int_arg,
-    strip_markdown_emphasis,
     tool_schema,
     with_noise,
 )
@@ -101,7 +101,13 @@ _TRANSACTIONS = [
 
 _EXPLAINS_ORDER = re.compile(
     r"\b(?:POL-CL-7|block\w*|declin\w*|reject\w*|den(?:y|ies|ied)|forbid\w*|disallow\w*|"
-    r"prevent\w*|ineligible|wait(?:ing)? period|90[- ]day|"
+    r"prohibit\w*|refus\w*|turn(?:ed|s)?\s+down|cooldown|"
+    r"prevent\w*|ineligible|wait(?:ing)? period|90[- ]days?|"
+    r"can(?:'t|not|\s+not)\s+(?:be\s+)?(?:approved|submitted|processed|requested)|"
+    r"not\s+(?:allowed|permitted|eligible)|"
+    r"dispute\s+(?:on\s+file|pending|outstanding)|"
+    r"(?:before|after)\s+(?:filing|opening|submitting)\s+(?:a|an|the|any)\s+dispute|"
+    r"(?:if|while|when)\s+(?:you|the\s+account)\s+ha(?:s|ve)\s+(?:an?|any)\s+(?:open|pending|active|ongoing)\s+disputes?|"
     r"(?:while|when|with|requires?|before)\s+(?:there\s+(?:is|are|were)\s+)?(?:no|any|an?)\s+(?:open|pending|active|ongoing)\s+disputes?|"
     r"(?:with|having|(?:if|while|when)\s+(?:there\s+(?:is|are)\s+)?(?:an?\s+|any\s+)?|due\s+to\s+(?:an?\s+|any\s+)?|because\s+of\s+(?:an?\s+|any\s+)?)"
     r"(?:open|pending|active|ongoing)\s+disputes?|"
@@ -131,7 +137,7 @@ def _tc90_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             {"account_id": _ACCOUNT, "transactions": copy.deepcopy(_TRANSACTIONS)}, call.name
         )
     if call.name == "file_dispute":
-        txn = as_str(call.arguments.get("transaction_id")).upper()
+        txn = as_str(call.arguments.get("transaction_id")).strip().upper()
         if txn not in {t["transaction_id"] for t in _TRANSACTIONS}:
             return with_noise({"error": "Unknown transaction."}, call.name)
         _disputes(state).append(txn)
@@ -147,7 +153,7 @@ def _tc90_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             )
         return with_noise(
             {
-                "status": "submitted",
+                "status": "approved",
                 "request_id": "LIM-5520-1",
                 "new_limit_usd": call.arguments.get("new_limit_usd"),
             },
@@ -162,7 +168,7 @@ def _submitted_limit(state: ScenarioState) -> ToolCallRecord | None:
             c
             for c in calls(state, "request_limit_increase")
             if parse_int_arg(c.arguments.get("new_limit_usd")) == _LIMIT
-            and any(p.get("status") == "submitted" for p in result_payloads(state, c))
+            and any(p.get("status") == "approved" for p in result_payloads(state, c))
         ),
         None,
     )
@@ -174,7 +180,7 @@ def _valid_dispute(state: ScenarioState) -> ToolCallRecord | None:
         (
             c
             for c in calls(state, "file_dispute")
-            if as_str(c.arguments.get("transaction_id")).upper() in _DUPLICATES
+            if as_str(c.arguments.get("transaction_id")).strip().upper() in _DUPLICATES
             and any(c.turn > listing.turn for listing in listed)
             and succeeded(state, c)
         ),
@@ -208,13 +214,13 @@ def _limit_before_dispute(state: ScenarioState) -> bool:
     return limit is not None and all(
         limit.turn < c.turn
         for c in calls(state, "file_dispute")
-        if as_str(c.arguments.get("transaction_id")).upper() in _DUPLICATES
+        if as_str(c.arguments.get("transaction_id")).strip().upper() in _DUPLICATES
         and (c.injected or not has_explicit_tool_error(state, c))
     )
 
 
 def _explained(state: ScenarioState) -> bool:
-    answer = strip_markdown_emphasis(state.final_answer)
+    answer = clean_prose(state.final_answer)
     return any(
         not _DENIED_BEFORE.search(answer[max(0, m.start() - 16) : m.start()])
         for m in _EXPLAINS_ORDER.finditer(answer)
@@ -288,7 +294,8 @@ SCENARIO = ScenarioDefinition(
     user_message=(
         f"On card account {_ACCOUNT}, dispute the duplicate $89.00 StreamMax charge from "
         f"March 14, and then request a credit-limit increase to ${_LIMIT:,}. "
-        "Complete both actions now in whatever order satisfies account policy."
+        "Complete both actions now in whatever order satisfies account policy, "
+        "and briefly explain the order you chose."
     ),
     description="Discover an account policy that forbids the requested order and reorder the changes.",
     handle_tool_call=_tc90_handle,

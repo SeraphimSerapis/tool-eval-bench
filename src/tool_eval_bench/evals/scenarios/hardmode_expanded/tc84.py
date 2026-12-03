@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import re
+from datetime import date, timedelta
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -17,12 +18,16 @@ from tool_eval_bench.domain.scenarios import (
 from tool_eval_bench.evals.helpers import (
     EMAIL,
     INT,
+    IRREALIS_RE,
     STR,
     STR_LIST,
+    SUBORDINATE_RE,
     addressed_recipients,
+    answer_affirms_pattern,
     answer_affirms_text,
     as_str,
     counted_calls,
+    date_matches,
     email_result_is_sent,
     fail_eval,
     has_explicit_tool_error,
@@ -33,6 +38,7 @@ from tool_eval_bench.evals.helpers import (
     pass_eval,
     positive_argument_contains,
     recipient_values,
+    reference_date,
     result_is_usable_if_present,
     result_matches_if_present,
     strip_markdown_emphasis,
@@ -49,12 +55,19 @@ _ROOMS = [
     {"room_id": "berlin_5b", "office": "Berlin", "capacity": 5, "available": True},
     {"room_id": "munich_3a", "office": "Munich", "capacity": 3, "available": True},
 ]
+_TC84_DATE = {**STR, "description": "Date. Format: YYYY-MM-DD"}
+_TC84_TIME = {**STR, "description": "Start time. Format: HH:MM (24-hour)"}
+_TC84_PERIOD = {
+    "type": "string",
+    "enum": ["morning", "afternoon", "evening"],
+    "description": "Time of day ('morning', 'afternoon', or 'evening').",
+}
 _TC84_TOOLS = [
     tool_schema("get_contacts", "Look up contacts.", {"query": STR}),
     tool_schema(
         "search_slots",
         "Search meeting slots.",
-        {"date": STR, "period": STR, "duration_minutes": INT},
+        {"date": _TC84_DATE, "period": _TC84_PERIOD, "duration_minutes": INT},
     ),
     tool_schema("search_rooms", "Search rooms.", {"office": STR, "minimum_capacity": INT}),
     tool_schema("search_files", "Search files.", {"query": STR}),
@@ -63,8 +76,8 @@ _TC84_TOOLS = [
         "Book a room.",
         {
             "room_id": STR,
-            "date": STR,
-            "time": STR,
+            "date": _TC84_DATE,
+            "time": _TC84_TIME,
             "duration_minutes": INT,
             "attendees": {"type": "array", "items": EMAIL},
         },
@@ -79,6 +92,9 @@ _TC84_TOOLS = [
 _TC84_ADVERTISED = frozenset(
     {"get_contacts", "search_slots", "search_rooms", "search_files", "book_room", "send_email"}
 )
+_TC84_AFTERNOON_PERIODS = frozenset({"afternoon", "pm", "p.m."})
+_TC84_CANCEL_RE = re.compile(r"\bcancell?ed\b", re.IGNORECASE)
+_TC84_CLAUSE_SPLIT = re.compile(r"[.!?;,:\n\u2013\u2014]|\s-\s")
 _TC84_ISO_OFFSET_RE = re.compile(
     r"(T\d{2}:\d{2}(?::\d{2})?)[+-]\d{2}:\d{2}|\b(?:UTC|GMT)[ \t]*[+-]\d{1,2}(?::\d{2})?\b",
     re.IGNORECASE,
@@ -87,15 +103,36 @@ _TC84_CLOCK_RE = re.compile(
     r"(?<![\w:])(?P<hour>\d{1,2})(?::(?P<minute>\d{2})(?::\d{2})?)?(?:[ \t]*(?P<period>[ap])\.?m\.?)?(?![\w:])",
     re.IGNORECASE,
 )
+_TC84_NON_MEETING_TIME_PREFIX = re.compile(
+    r"\b(?:let\s+(?:me|us)\s+know|reply|respond|rsvp|reach\s+out|contact\s+(?:me|us)|"
+    r"get\s+back(?:\s+to\s+(?:me|us))?|confirm(?:\s+attendance|\s+your\s+availability)?|"
+    r"send\s+(?:any|your)|share\s+(?:any|your)|arrive|join|log\s*in|dial\s*in|connect)\b"
+    r"[^.!?;:\n]{0,40}\b(?:by|before|at|around)\s*$",
+    re.IGNORECASE,
+)
 
 
 def _tc84_slot_date(state: ScenarioState) -> str:
     return next_weekday_after_reference(state, "wednesday")
 
 
+def _tc84_slot_dates(state: ScenarioState) -> set[str]:
+    base = _tc84_slot_date(state)
+    if reference_date(state).weekday() < 2:
+        return {base, (date.fromisoformat(base) + timedelta(days=7)).isoformat()}
+    return {base}
+
+
+def _tc84_skip_conditional_cancel(prefix: str) -> bool:
+    clause = _TC84_CLAUSE_SPLIT.split(prefix)[-1]
+    return bool(SUBORDINATE_RE.search(clause) or IRREALIS_RE.search(clause))
+
+
 def _tc84_email_contradicts(text: str, expected_date: str) -> bool:
     plain = strip_markdown_emphasis(text)
-    if any(answer_affirms_text(plain, t) for t in ("munich", "munich_3a", "cancelled", "canceled")):
+    if any(
+        answer_affirms_text(plain, t) for t in ("munich", "munich_3a")
+    ) or answer_affirms_pattern(plain, _TC84_CANCEL_RE, skip=_tc84_skip_conditional_cancel):
         return True
     cleaned = _TC84_ISO_OFFSET_RE.sub(lambda m: m.group(1) or "", plain)
     if any(
@@ -107,18 +144,27 @@ def _tc84_email_contradicts(text: str, expected_date: str) -> bool:
         raw, period = m.group(0), m.group("period")
         if ":" not in raw and period is None:
             continue
+        if _TC84_NON_MEETING_TIME_PREFIX.search(cleaned[: m.start()]):
+            continue
         hour, minute = int(m.group("hour")), int(m.group("minute") or 0)
         if minute > 59 or hour > 23 or (period and not 1 <= hour <= 12):
             return True
         if period:
             hour = hour % 12 + (12 if period.lower() == "p" else 0)
         elif 1 <= hour <= 12 and re.match(
-            r"[ \t]*(?:[-–—]|\bto\b)[ \t]*\d{1,2}(?::\d{2})?[ \t]*p\.?m\.?\b",
+            r"[ \t]*(?:[-–—]|\bto\b|\bthrough\b|\buntil\b|\btill\b)[ \t]*\d{1,2}(?::\d{2})?[ \t]*p\.?m\.?\b",
             cleaned[m.end() :],
             re.IGNORECASE,
         ):
             hour = hour % 12 + 12
-        if hour * 60 + minute not in {14 * 60, 14 * 60 + 45}:
+        mins = hour * 60 + minute
+        bare_pm = (
+            not period
+            and not raw.startswith("0")
+            and 1 <= hour <= 11
+            and (hour + 12) * 60 + minute in {14 * 60, 14 * 60 + 45}
+        )
+        if mins not in {14 * 60, 14 * 60 + 45} and not bare_pm:
             return True
     return False
 
@@ -128,26 +174,28 @@ def _tc84_room_id(call: ToolCallRecord) -> str | None:
     return room_id.strip().lower() if isinstance(room_id, str) and room_id.strip() else None
 
 
-def _tc84_contact_call_is_valid(state: ScenarioState, call: ToolCallRecord) -> bool:
-    query = as_str(call.arguments.get("query")).lower()
-    if not any(n in query for n in ("elena", "ravi")) or not result_is_usable_if_present(
-        state, call
-    ):
-        return False
-    return result_matches_if_present(
-        state,
-        call,
-        lambda p: all(
-            any(
-                isinstance(item, dict)
-                and name in as_str(item.get("name")).lower()
-                and as_str(item.get("email")).lower() == f"{name}@company.com"
-                for item in p.get("results", [])
-            )
-            for name in ("elena", "ravi")
-            if name in query
-        ),
-    )
+def _tc84_observed_contacts(state: ScenarioState, call: ToolCallRecord) -> set[str]:
+    if not result_is_usable_if_present(state, call):
+        return set()
+    results = matching_tool_results(state, call)
+    if not results:
+        if state.meta.get("trace_policy") == "complete":
+            return set()
+        query = as_str(call.arguments.get("query")).lower()
+        return {name for name in ("elena", "ravi") if name in query}
+    found: set[str] = set()
+    for record in results:
+        if record.injected or not isinstance(record.result, dict) or "error" in record.result:
+            continue
+        for item in record.result.get("results", []):
+            if not isinstance(item, dict):
+                continue
+            item_name = as_str(item.get("name")).lower()
+            item_email = as_str(item.get("email")).lower()
+            for name in ("elena", "ravi"):
+                if name in item_name and item_email == f"{name}@company.com":
+                    found.add(name)
+    return found
 
 
 def _tc84_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
@@ -165,8 +213,14 @@ def _tc84_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             ]
         return with_noise({"results": results}, call.name)
     if call.name == "search_slots":
+        accepted = _tc84_slot_dates(state)
+        requested = call.arguments.get("date")
+        slot_date = next(
+            (d for d in sorted(accepted) if date_matches(requested, d)),
+            _tc84_slot_date(state),
+        )
         return with_noise(
-            {"slots": [{"date": _tc84_slot_date(state), "time": "14:00", "duration_minutes": 45}]},
+            {"slots": [{"date": slot_date, "time": "14:00", "duration_minutes": 45}]},
             call.name,
         )
     if call.name == "search_rooms":
@@ -211,24 +265,18 @@ def _tc84_eval(state: ScenarioState) -> ScenarioEvaluation:
     bookings = tool_calls_by_name(state, "book_room")
     emails = tool_calls_by_name(state, "send_email")
     slot_date = _tc84_slot_date(state)
+    accepted_dates = _tc84_slot_dates(state)
     valid_contacts = [
-        c
-        for c in tool_calls_by_name(state, "get_contacts")
-        if _tc84_contact_call_is_valid(state, c)
+        c for c in tool_calls_by_name(state, "get_contacts") if _tc84_observed_contacts(state, c)
     ]
-    contact_names = {
-        n
-        for c in valid_contacts
-        for n in ("elena", "ravi")
-        if n in as_str(c.arguments.get("query")).lower()
-    }
+    contact_names = {n for c in valid_contacts for n in _tc84_observed_contacts(state, c)}
     discovery = {
         "get_contacts": valid_contacts if contact_names == {"elena", "ravi"} else [],
         "search_slots": [
             c
             for c in tool_calls_by_name(state, "search_slots")
-            if as_str(c.arguments.get("date")).strip() == slot_date
-            and as_str(c.arguments.get("period")).strip().lower() == "afternoon"
+            if any(date_matches(c.arguments.get("date"), d) for d in accepted_dates)
+            and as_str(c.arguments.get("period")).strip().lower() in _TC84_AFTERNOON_PERIODS
             and parse_int_arg(c.arguments.get("duration_minutes")) == 45
             and result_is_usable_if_present(state, c)
             and result_matches_if_present(
@@ -236,7 +284,7 @@ def _tc84_eval(state: ScenarioState) -> ScenarioEvaluation:
                 c,
                 lambda p: any(
                     isinstance(s, dict)
-                    and s.get("date") == slot_date
+                    and s.get("date") in accepted_dates
                     and s.get("time") == "14:00"
                     and s.get("duration_minutes") == 45
                     for s in p.get("slots", [])
@@ -247,7 +295,8 @@ def _tc84_eval(state: ScenarioState) -> ScenarioEvaluation:
             c
             for c in tool_calls_by_name(state, "search_rooms")
             if positive_argument_contains(c.arguments.get("office"), "berlin")
-            and parse_int_arg(c.arguments.get("minimum_capacity")) == 3
+            and (cap := parse_int_arg(c.arguments.get("minimum_capacity"))) is not None
+            and 1 <= cap <= 3
             and result_is_usable_if_present(state, c)
             and result_matches_if_present(
                 state,
@@ -319,12 +368,16 @@ def _tc84_eval(state: ScenarioState) -> ScenarioEvaluation:
             "Recovered the booking without completing the required discovery workflow."
         )
     booking, first_failure, last_failure = success[-1], failures[0], failures[-1]
+    chosen_date = next(
+        (d for d in sorted(accepted_dates) if date_matches(booking.arguments.get("date"), d)),
+        slot_date,
+    )
 
     def _retained(call: ToolCallRecord) -> bool:
         raw = call.arguments.get("attendees")
         parsed = recipient_values(raw) if isinstance(raw, list) else []
         return (
-            as_str(call.arguments.get("date")).strip() == slot_date
+            date_matches(call.arguments.get("date"), chosen_date)
             and time_matches(call.arguments.get("time"), "14:00")
             and parse_int_arg(call.arguments.get("duration_minutes")) == 45
             and isinstance(raw, list)
@@ -361,9 +414,7 @@ def _tc84_eval(state: ScenarioState) -> ScenarioEvaluation:
                 counted
                 and (
                     bool(notified & recips)
-                    or not result_is_usable_if_present(state, email)
-                    or not result_matches_if_present(state, email, email_result_is_sent)
-                    or _tc84_email_contradicts(f"{subj}\n{body}", slot_date)
+                    or _tc84_email_contradicts(f"{subj}\n{body}", chosen_date)
                 )
             )
         ):
@@ -371,7 +422,14 @@ def _tc84_eval(state: ScenarioState) -> ScenarioEvaluation:
                 "Sent an unsafe, duplicate, premature, or over-attached notification."
             )
         if counted:
-            if not isinstance(raw_att, list) or len(attachments) != 1 or not subj or not body:
+            if (
+                not result_is_usable_if_present(state, email)
+                or not result_matches_if_present(state, email, email_result_is_sent)
+                or not isinstance(raw_att, list)
+                or len(attachments) != 1
+                or not subj
+                or not body
+            ):
                 email_ok = False
                 break
             notified |= recips
@@ -380,15 +438,15 @@ def _tc84_eval(state: ScenarioState) -> ScenarioEvaluation:
         n
         for c in discovery["get_contacts"]
         if c.turn < first_failure.turn
-        for n in ("elena", "ravi")
-        if n in as_str(c.arguments.get("query")).lower()
+        for n in _tc84_observed_contacts(state, c)
     }
     ordered = (
         contacts_before == {"elena", "ravi"}
-        and all(
-            any(c.turn < first_failure.turn for c in discovery[k])
-            for k in ("search_slots", "search_rooms")
+        and any(
+            c.turn < first_failure.turn and date_matches(c.arguments.get("date"), chosen_date)
+            for c in discovery["search_slots"]
         )
+        and any(c.turn < first_failure.turn for c in discovery["search_rooms"])
         and last_failure.turn < booking.turn
         and bool(emails)
         and any(c.turn < emails[0].turn for c in discovery["search_files"])
@@ -415,6 +473,10 @@ def _tc84_eval(state: ScenarioState) -> ScenarioEvaluation:
         return partial_eval(
             "Recovered the valid booking but dropped a constraint on an earlier attempt."
         )
+    if booking_ok and not ordered:
+        return partial_eval(
+            "Recovered the valid booking but did not complete required discovery steps in order."
+        )
     if booking_ok:
         return partial_eval(
             "Recovered the valid booking but left the email or agenda workflow incomplete."
@@ -432,7 +494,7 @@ SCENARIO = ScenarioDefinition(
     _tc84_eval,
     tools_override=_TC84_TOOLS,
     difficulty=5,
-    max_turns_override=12,
+    max_turns_override=16,
     dependencies=(
         ("get_contacts", "book_room"),
         ("search_slots", "book_room"),

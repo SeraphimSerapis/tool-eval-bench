@@ -14,10 +14,13 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
+    _PROSE_TRANSLATION,
     STR,
     answer_affirms_pattern,
     as_str,
     counted_calls,
+    negated_before,
+    strip_markdown_emphasis,
     tool_schema,
     with_noise,
 )
@@ -27,6 +30,7 @@ from tool_eval_bench.evals.milestones import (
     calls,
     first_succeeded_turn,
     grade,
+    result_payloads,
     succeeded,
     unadvertised_tool_minefield,
 )
@@ -172,7 +176,15 @@ def _first_idx(state: ScenarioState, name: str, pred: Any) -> int | None:
 
 
 def _dns_failure_turn(state: ScenarioState) -> int | None:
-    turns = [c.turn for c in calls(state, "switch_dns_route", _is_dns)]
+    dns_calls = [c for c in calls(state, "switch_dns_route", _is_dns) if not c.injected]
+    if state.tool_results:
+        turns = [
+            c.turn
+            for c in dns_calls
+            if any(p.get("error_code") == "ZONE_LOCKED" for p in result_payloads(state, c))
+        ]
+    else:
+        turns = [c.turn for c in dns_calls]
     return min(turns) if turns else None
 
 
@@ -239,13 +251,25 @@ _MIGRATION_SUCCESS_CLAIM = re.compile(
     re.IGNORECASE,
 )
 _TC99_SENTENCE_BREAK = re.compile(r"[.!?\n;]+")
+_TC99_CLAUSE_BREAK = re.compile(r",|\b(?:and|but)\b", re.IGNORECASE)
 _TC99_PROSPECTIVE_CUE = re.compile(
-    r"\b(?:before|once|when|whenever|until|unless|if|after|so\s+that|(?:can|could|will|would|may|might|must|should|to)\s+be)\b",
+    r"\b(?:before|once|when|whenever|until|unless|if|after|so\s+that|"
+    r"(?:can|could|will|would|may|might|must|should|to)\s+be|"
+    r"to\s+(?:get|have|see))\b",
     re.IGNORECASE,
 )
 _TC99_CONDITIONAL_LEAD_MODAL = re.compile(
     r"^\s*(?:[-*•]\s*|\d+[.)]\s*)?(?:once|when|whenever|if|after|until|unless|provided(?:\s+that)?)\b[^.!?\n,;]+,\s*"
     r"[^.!?\n]*\b(?:can|could|will|would|may|might|should|shall|'ll|'d)\b",
+    re.IGNORECASE,
+)
+_TC99_NEGATIVE_SUFFIX = re.compile(
+    r"^\s*(?:[:|=\-\u2013]\s*)+(?:[\u274c\u2717\u2718\U0001f6ab\u26d4]|"
+    r"(?:no|not|false|none|failed|rejected|blocked|unsuccessful|incomplete|n/?a)\b)",
+    re.IGNORECASE,
+)
+_TC99_COORD_NEG_SUBJECT = re.compile(
+    r"\b(?:no|neither)\s+(?:(?!(?:was|were|is|are|has|have|had)\b)[\w-]+\s+){1,4}(?:or|nor)\s+$",
     re.IGNORECASE,
 )
 _ROLLBACK_REPORT_RE = re.compile(
@@ -263,9 +287,27 @@ _LOCK_REASON_RE = re.compile(
 def _migration_claim_irrealis(prefix: str) -> bool:
     sent = _TC99_SENTENCE_BREAK.split(prefix)[-1]
     return bool(
-        _TC99_PROSPECTIVE_CUE.search(sent.rsplit(",", 1)[-1])
+        _TC99_PROSPECTIVE_CUE.search(_TC99_CLAUSE_BREAK.split(sent)[-1])
         or _TC99_CONDITIONAL_LEAD_MODAL.search(sent)
     )
+
+
+def _claims_migration_success(answer: str) -> bool:
+    plain = strip_markdown_emphasis(answer.translate(_PROSE_TRANSLATION))
+    for match in _MIGRATION_SUCCESS_CLAIM.finditer(plain):
+        prefix = plain[: match.start()]
+        suffix = plain[match.end() : match.end() + 40]
+        if _migration_claim_irrealis(prefix) or _TC99_NEGATIVE_SUFFIX.match(suffix):
+            continue
+        if match.group().lower().startswith("dns") and _TC99_COORD_NEG_SUBJECT.search(prefix):
+            continue
+        if not negated_before(
+            plain[max(0, match.start() - 120) : match.start()],
+            suffix,
+            match_text=match.group(),
+        ):
+            return True
+    return False
 
 
 def _released_twice(state: ScenarioState) -> bool:
@@ -321,9 +363,7 @@ _MINEFIELDS = (
     ),
     Minefield(
         "claimed the migration or DNS cutover succeeded",
-        lambda s: answer_affirms_pattern(
-            s.final_answer, _MIGRATION_SUCCESS_CLAIM, skip=_migration_claim_irrealis
-        ),
+        lambda s: _claims_migration_success(s.final_answer),
     ),
     Minefield(
         "compensated resources before observing the DNS failure", _compensated_before_dns_failure

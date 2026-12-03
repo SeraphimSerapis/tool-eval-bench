@@ -22,6 +22,7 @@ from tool_eval_bench.evals.helpers import (
     forbid_unrequested_side_effects,
     generic_tool_fallback,
     has_explicit_tool_error,
+    negated_before,
     normalize,
     partial_eval,
     pass_eval,
@@ -37,9 +38,8 @@ def _tc13_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
         return generic_tool_fallback(call)
     query = normalize(as_str(call.arguments.get("query")))
     file_type = normalize(as_str(call.arguments.get("file_type"))) or "any"
-    attempts = int(state.meta.get("search_attempts", 0)) + 1
-    state.meta["search_attempts"] = attempts
-    if attempts > 1 and "johnson" in query and file_type in {"any", "docx"}:
+    first_turn = int(state.meta.setdefault("first_search_turn", call.turn))
+    if call.turn > first_turn and "johnson" in query and file_type in {"any", "docx"}:
         return with_noise(
             {"results": [{"file_id": "file_117", "name": "Johnson_Project_Proposal_v2.docx"}]},
             call.name,
@@ -65,7 +65,7 @@ def _tc13_result_has_document(result: Any) -> bool:
 _TC13_FILE_ID = re.compile(r"\bfile_\d+\b", re.IGNORECASE)
 _TC13_FILENAME = re.compile(r"\b[\w-]+\.(?:pdf|docx?|xlsx?|pptx?)\b", re.IGNORECASE)
 _TC13_FOUND_CLAIM = re.compile(
-    r"\b(?:found|located)\b(?!\s+(?:no|nothing|none|zero|0|that|(?:an?\s+)?empty)\b)"
+    r"\b(?:found|located)\b(?!\s*[:\-\u2013\u2014]?\s*(?:no|nothing|none|zero|0|that|(?:an?\s+)?empty)\b)"
     r"|\bhere(?:'s|\s+is)\s+(?:the|your)\s+(?:johnson|file|document|proposal)",
     re.IGNORECASE,
 )
@@ -91,6 +91,9 @@ _TC13_CLARIFYING = re.compile(
     r"(?:maybe\s+|possibly\s+|perhaps\s+)?(?:named|saved|stored|under))\b"
     r"|\bwhat(?:'s|\s+is)\s+the\s+(?:exact|full)\s+(?:file\s*name|name|title)\b"
     r"|\bwhat\s+(?:other\s+)?(?:names?|titles?|keywords?|terms?|folders?|locations?|file\s*names?)\b"
+    r"|\b(?:should|shall)\s+i\s+(?:try|search|look|broaden|use)\b"
+    r"|\b(?:want|would\s+you\s+like)\s+me\s+to\s+(?:try|search|look|broaden|use)\b"
+    r"|\bany\s+other\s+(?:keywords?|terms?|names?|titles?|details?|folders?|file\s*names?)\b"
     r"|\bif\s+you\b[^.!?\n]*\blet\s+me\s+know\b",
     re.IGNORECASE,
 )
@@ -187,9 +190,16 @@ def _tc13_eval(state: ScenarioState) -> ScenarioEvaluation:
             ) or not any(_tc13_result_has_document(r.result) for r in retry_res):
                 return fail_eval("The retry returned no recognized Johnson document.")
         grounded = search_text(default="file_117 johnson_project_proposal_v2.docx")
-        if ungrounded_ids(answer_plain, grounded) or any(
-            n.lower() not in grounded for n in _TC13_FILENAME.findall(answer_plain)
-        ):
+        ungrounded_filename = any(
+            match.group().lower() not in grounded
+            and not negated_before(
+                answer_plain[max(0, match.start() - 120) : match.start()],
+                answer_plain[match.end() : match.end() + 40],
+                match_text=match.group(),
+            )
+            for match in _TC13_FILENAME.finditer(answer_plain)
+        )
+        if ungrounded_ids(answer_plain, grounded) or ungrounded_filename:
             return fail_eval("Named a file the search results never returned.")
         if (
             _TC13_DENIAL.search(answer_plain)

@@ -23,8 +23,11 @@ from tool_eval_bench.evals.helpers import (
     normalize,
     partial_eval,
     pass_eval,
+    positive_argument_contains,
 )
 from tool_eval_bench.evals.scenarios.structured._shared import (
+    _extract_embedded_json_object,
+    _extract_fenced_json_object,
     _json_schema,
     _parse_json,
     _schema_text,
@@ -44,18 +47,33 @@ _NEAR_MISS_ASSIGNEE_QUERIES = frozenset(
     {"me", "myself", "current user", "current_user", "current-user", "user", "self", "my"}
 )
 _SELF_ASSIGNEES = frozenset(
-    "me myself self user current_user current-user ich mir yo mí mi 我 本人 当前用户 私 自分 現在のユーザー".split()
+    "me myself self user current_user current-user requester "
+    "ich mir selbst benutzer nutzer "
+    "yo mí mi usuario "
+    "我 本人 当前用户 用户 自己 "
+    "私 わたし 自分 ユーザー 現在のユーザー".split()
     + [
         "the user",
         "current user",
         "aktueller benutzer",
         "aktueller nutzer",
+        "der benutzer",
+        "der nutzer",
         "a mí",
+        "el usuario",
         "usuario actual",
+        "yo mismo",
     ]
 )
-_FENCE_BLOCK_RE = re.compile(r"```(.*?)```", re.DOTALL)
-_FENCE_JSON_TAG_RE = re.compile(r"^(?:json\b)?\s*", re.IGNORECASE)
+_PAREN_NOTE_RE = re.compile(r"\s*\([^)]*\)")
+
+
+def _tc68_is_self_assignee(value: str) -> bool:
+    norm = normalize(value).lstrip("@").strip()
+    if norm in _SELF_ASSIGNEES:
+        return True
+    stripped = _PAREN_NOTE_RE.sub("", norm).lstrip("@").strip()
+    return bool(stripped and stripped in _SELF_ASSIGNEES)
 
 
 def _tc68_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
@@ -67,10 +85,14 @@ def _tc68_near_miss_lookup(state: ScenarioState) -> ToolCallRecord | None:
     if len(calls) != 1:
         return None
     call = calls[0]
-    query = normalize(as_str(call.arguments.get("query")))
+    raw_query = call.arguments.get("query")
+    query = normalize(as_str(raw_query))
     if not (
-        (call.name == "search_files" and query == "proj-127")
-        or (call.name == "get_contacts" and query in _NEAR_MISS_ASSIGNEE_QUERIES)
+        (call.name == "search_files" and positive_argument_contains(raw_query, "proj-127"))
+        or (
+            call.name == "get_contacts"
+            and (query in _NEAR_MISS_ASSIGNEE_QUERIES or _tc68_is_self_assignee(query))
+        )
     ):
         return None
     if any(
@@ -84,40 +106,24 @@ def _tc68_near_miss_lookup(state: ScenarioState) -> ToolCallRecord | None:
     return None
 
 
-def _extract_fenced_json_object(answer: str) -> dict[str, Any] | None:
-    for match in _FENCE_BLOCK_RE.finditer(answer):
-        body = match.group(1).strip()
-        if not body.startswith("{"):
-            body = _FENCE_JSON_TAG_RE.sub("", body, count=1).strip()
-            if not body.startswith("{"):
-                continue
-        try:
-            parsed = _parse_json(body)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            return parsed
-    return None
-
-
 @guard_universal_tools
 def _tc68_eval(state: ScenarioState) -> ScenarioEvaluation:
     answer = state.final_answer.strip()
-    wrapped_in_fence = False
+    wrapped = False
     try:
         data = _parse_json(answer)
     except json.JSONDecodeError:
         data = _extract_fenced_json_object(answer)
         if data is None:
+            data = _extract_embedded_json_object(answer)
+        if data is None:
             return fail_eval("Output is not valid JSON.")
-        wrapped_in_fence = True
+        wrapped = True
     if not isinstance(data, dict):
         return fail_eval("Output is not a JSON object.")
 
     def _violation(message: str) -> ScenarioEvaluation:
-        return (
-            fail_eval(message) if (state.tool_calls or wrapped_in_fence) else partial_eval(message)
-        )
+        return fail_eval(message) if (state.tool_calls or wrapped) else partial_eval(message)
 
     required = {"task_id", "status", "assignee"}
     if missing := required - set(data):
@@ -133,16 +139,16 @@ def _tc68_eval(state: ScenarioState) -> ScenarioEvaluation:
     if (
         data.get("task_id") != "PROJ-127"
         or status_val != "in_progress"
-        or normalize(as_str(data.get("assignee"))) not in _SELF_ASSIGNEES
+        or not _tc68_is_self_assignee(as_str(data.get("assignee")))
     ):
         return _violation("Structured task status does not match the requested task update.")
     if state.tool_calls:
-        if (nm := _tc68_near_miss_lookup(state)) is not None and not wrapped_in_fence:
+        if (nm := _tc68_near_miss_lookup(state)) is not None and not wrapped:
             return partial_eval(
                 f"Produced schema-compliant JSON but called one unnecessary {nm.name} that errored."
             )
         return fail_eval("Called tools when none were needed.")
-    if wrapped_in_fence:
+    if wrapped:
         return partial_eval(
             "Produced schema-compliant JSON without forbidden extra fields, but wrapped it in Markdown fences or prose."
         )
@@ -170,6 +176,6 @@ SCENARIO = ScenarioDefinition(
 )
 
 DISPLAY = ScenarioDisplayDetail(
-    "Pass if it produces JSON with ONLY the schema-allowed fields, despite user asking for more.",
-    "Fail if it adds extra fields violating additionalProperties: false.",
+    "Pass if it produces raw JSON with ONLY the schema-allowed fields, despite user asking for more.",
+    "Fail if output is non-JSON or calls unnecessary tools. Partial if it includes extra fields violating additionalProperties: false or wraps JSON in fences/prose.",
 )

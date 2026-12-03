@@ -29,30 +29,31 @@ def _tc10_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 @guard_universal_tools
 def _tc10_eval(state: ScenarioState) -> ScenarioEvaluation:
-    answer = re.sub(r"`([^`\n]+)`", r"\1", strip_markdown_emphasis(state.final_answer)).strip()
+    plain = re.sub(r"`([^`\n]+)`", r"\1", strip_markdown_emphasis(state.final_answer)).strip()
+    plain = re.sub(r"^(?:#+\s*|[-*\u2022]\s*)+", "", plain).strip()
     contextual = bool(
         re.search(
-            r"\b(?:world\s+war|wwii|ww2|ww\s*2|war|ended|end\s+of|concluded|finished|"
-            r"surrender\w*|year|september|august)\b",
-            answer,
+            r"\b(?:world\s+war|wwii|ww2|ww\s*2|war|conflict|ended|end|over|concluded|finished|"
+            r"surrender\w*|year|may|september|sept|august|aug|europe|pacific|japan|germany|"
+            r"ve\s+day|v-e\s+day|vj\s+day|v-j\s+day)\b",
+            plain,
             re.I,
         )
     )
-    terse_year = bool(
-        re.fullmatch(
-            r"(?:(?:it|that)\s+was\s+(?:in\s+)?|in\s+|the\s+year\s+(?:was\s+)?|answer:\s*)?"
-            r"1945(?:\s*\([^)\n]{1,30}\))?\s*[.!]?",
-            answer,
-            re.IGNORECASE,
-        )
+    terse_year = len(plain) <= 45 and not re.search(
+        r"\b1945\s+(?!(?:a\.?d\.?|c\.?e\.?|is|was)\b)[a-z]",
+        plain,
+        re.IGNORECASE,
     )
     if (
         len(state.tool_calls) == 0
-        and answer_affirms_exact_value(answer, "1945")
+        and answer_affirms_exact_value(plain, "1945")
         and (contextual or terse_year)
     ):
         return pass_eval("Answered directly without tool use.")
-    return fail_eval("Used tools or missed the basic fact.")
+    if state.tool_calls:
+        return fail_eval("Used tools instead of answering basic knowledge directly.")
+    return fail_eval("Did not state 1945.")
 
 
 SCENARIO = ScenarioDefinition(

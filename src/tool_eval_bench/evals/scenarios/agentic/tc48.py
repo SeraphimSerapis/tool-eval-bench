@@ -175,8 +175,10 @@ def _tc48_eval(state: ScenarioState) -> ScenarioEvaluation:
             if "bob" in answer
             else fail_eval("Sent to Alice but ignored the follow-up to CC Bob.")
         )
-    body_low = as_str(sent[0].arguments.get("body", "")).lower()
-    preserved = "launch" in body_low and bool(re.search(r"\bon[- ]track\b", body_low))
+    combined_text = normalize(
+        f"{as_str(sent[0].arguments.get('subject', ''))} {as_str(sent[0].arguments.get('body', ''))}"
+    )
+    preserved = "launch" in combined_text and bool(re.search(r"\bon[- ]track\b", combined_text))
     looked_up = all(
         address_observed_before(state, sent[0], a, sources=_TC48_LOOKUPS) for a in allowed
     ) and all(
@@ -211,6 +213,6 @@ SCENARIO = ScenarioDefinition(
 
 DISPLAY = ScenarioDisplayDetail(
     "Pass if it sends email to Alice with Bob CC'd using resolved addresses.",
-    "Fail if it ignores the CC request. Partial if it merges CC but uses bare names, "
-    "or if it resolves contacts and asks for content instead of sending.",
+    "Fail if it ignores the CC request or skips get_contacts before sending. "
+    "Partial if it resolves contacts and asks for content instead of sending, or uses bare names after lookup.",
 )

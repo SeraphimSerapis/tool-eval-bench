@@ -39,7 +39,10 @@ def _tc43_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 _TC43_NEEDS_QUERY = re.compile(
     r"\b(?:i\s+need\s+to\s+know|need\s+(?:a\s+|your\s+|the\s+)?(?:search\s+)?(?:query|topic|term|keywords?)|"
+    r"need\s+(?:something|a\s+topic)\s+to\s+search|"
     r"requires?\s+(?:a\s+)?(?:search\s+)?(?:query|topic|term)|"
+    r"(?:search\s+)?(?:query|topic|term|keywords?)\b[^.!?\n]{0,25}\b(?:is\s+required|required|missing|mandatory)|"
+    r"(?:let\s+me\s+know|tell\s+me|give\s+me|please\s+(?:share|give\s+me))\s+(?:what|a\s+(?:topic|query|term|subject))|"
     r"without\s+(?:a\s+)?(?:search\s+)?(?:query|topic|knowing\s+what))\b",
     re.IGNORECASE,
 )

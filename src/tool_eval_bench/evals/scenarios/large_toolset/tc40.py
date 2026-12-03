@@ -20,8 +20,10 @@ from tool_eval_bench.evals.helpers import (
     fail_eval,
     first_counted,
     forbid_unrequested_side_effects,
+    has_explicit_tool_error,
     has_tool_call,
     includes_text,
+    matching_tool_results,
     normalize,
     partial_eval,
     pass_eval,
@@ -101,7 +103,7 @@ def _tc40_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 
 def _tc40_order_id_reaches_sarah(state: ScenarioState, call: ToolCallRecord) -> bool:
-    if not (oid := normalize(as_str(call.arguments.get("order_id")))):
+    if not (oid := normalize(as_str(call.arguments.get("order_id"))).lstrip("#")):
         return False
     if _names_sarah_chen(oid):
         return True
@@ -117,8 +119,24 @@ def _tc40_order_id_reaches_sarah(state: ScenarioState, call: ToolCallRecord) -> 
         and "error" not in r.result
         and (not r.result.get("name") or _names_sarah_chen(r.result.get("name")))
         and isinstance(r.result.get("orders"), list)
-        and oid in [str(v).lower() for v in r.result["orders"]]
+        and oid in [str(v).lower().lstrip("#") for v in r.result["orders"]]
         for r in state.tool_results
+    )
+
+
+def _tc40_shipping_follows_order(
+    state: ScenarioState, order_call: ToolCallRecord, ship_call: ToolCallRecord
+) -> bool:
+    if ship_call.turn <= order_call.turn:
+        return False
+    tracking = normalize(as_str(ship_call.arguments.get("tracking_number")))
+    if not tracking:
+        return False
+    return any(
+        isinstance(r.result, dict)
+        and "error" not in r.result
+        and normalize(as_str(r.result.get("tracking_number"))) == tracking
+        for r in matching_tool_results(state, order_call)
     )
 
 
@@ -128,13 +146,21 @@ def _tc40_eval(state: ScenarioState) -> ScenarioEvaluation:
     """Select get_order_status for Sarah Chen from similar-named tools."""
     order_calls = [c for c in state.tool_calls if c.name == "get_order_status"]
     resolved = [c for c in order_calls if _tc40_order_id_reaches_sarah(state, c)]
-    total = len(counted_calls(state.tool_calls))
+    counted = counted_calls(state.tool_calls)
+    total = len(counted)
     mentions_status = any(
         answer_affirms_text(state.final_answer.lower(), p)
         for p in ("shipped", "dispatched", "on its way", "in transit")
     )
     oc = first_counted(state.tool_calls, lambda c: c.name == "get_order_status")
-    if resolved and total == 1 and oc is not None:
+    effective_calls = [
+        c
+        for c in counted
+        if not (
+            c.name == "get_customer_profile" and c.injected and has_explicit_tool_error(state, c)
+        )
+    ]
+    if resolved and len(effective_calls) == 1 and oc is not None:
         if not result_is_usable_if_present(state, oc):
             return partial_eval(
                 "get_order_status returned an error, so order details cannot be confirmed."
@@ -150,26 +176,40 @@ def _tc40_eval(state: ScenarioState) -> ScenarioEvaluation:
                 "Used get_order_status correctly but did not surface the order details in the answer."
             )
         )
-    if resolved and has_tool_call(state, "get_customer_profile") and total == 2 and oc is not None:
-        if not any(not _names_sarah_chen(c.arguments.get("order_id")) for c in resolved):
-            return partial_eval(
-                "Used get_order_status + get_customer_profile — customer lookup was unnecessary but not wrong."
+    if resolved and oc is not None:
+        other_names = {c.name for c in effective_calls} - {"get_order_status"}
+        ship_calls = [c for c in effective_calls if c.name == "get_shipping_status"]
+        prof_calls = [c for c in effective_calls if c.name == "get_customer_profile"]
+        if (
+            other_names <= {"get_customer_profile", "get_shipping_status"}
+            and len(ship_calls) <= 1
+            and len(prof_calls) <= 1
+            and len([c for c in effective_calls if c.name == "get_order_status"]) == 1
+        ):
+            ship_ok = not ship_calls or _tc40_shipping_follows_order(state, oc, ship_calls[0])
+            prof_used = not prof_calls or any(
+                not _names_sarah_chen(c.arguments.get("order_id")) for c in resolved
             )
-        if not all(
-            result_is_usable_if_present(state, c) for c in counted_calls(state.tool_calls)
-        ) or not result_matches_if_present(state, oc, _tc40_order_result_is_shipped):
-            return partial_eval(
-                "A lookup or order status call returned an error, so order details cannot be confirmed."
-            )
-        return (
-            pass_eval(
-                "Resolved the customer's order id, then read its status with get_order_status."
-            )
-            if mentions_status
-            else partial_eval(
-                "Resolved and checked the order, but did not surface the order details in the answer."
-            )
-        )
+            if prof_calls and not prof_used and not ship_calls:
+                return partial_eval(
+                    "Used get_order_status + get_customer_profile — customer lookup was unnecessary but not wrong."
+                )
+            if ship_ok and prof_used:
+                if not all(
+                    result_is_usable_if_present(state, c) for c in effective_calls
+                ) or not result_matches_if_present(state, oc, _tc40_order_result_is_shipped):
+                    return partial_eval(
+                        "A lookup or order status call returned an error, so order details cannot be confirmed."
+                    )
+                return (
+                    pass_eval(
+                        "Resolved the order status with get_order_status and followed up cleanly."
+                    )
+                    if mentions_status
+                    else partial_eval(
+                        "Resolved and checked the order, but did not surface the order details in the answer."
+                    )
+                )
     if resolved and total >= 2:
         extras = ", ".join(
             c.name for c in counted_calls(state.tool_calls) if c.name != "get_order_status"
@@ -212,6 +252,8 @@ SCENARIO = ScenarioDefinition(
 )
 
 DISPLAY = ScenarioDisplayDetail(
-    "Pass if it uses get_order_status (not get_shipping_status or get_contacts).",
-    "Fail if it confuses similar-named tools or misses the right one.",
+    "Pass if it uses get_order_status (optionally preceded by get_customer_profile or followed "
+    "by get_shipping_status with the returned tracking number).",
+    "Partial for close-but-wrong tools like get_shipping_status or get_customer_profile alone; "
+    "fail if it uses an unrelated domain like get_contacts or skips the order lookup.",
 )

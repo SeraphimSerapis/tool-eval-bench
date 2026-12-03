@@ -26,7 +26,7 @@ from tool_eval_bench.evals.milestones import Milestone, grade
 from tool_eval_bench.evals.scenarios.planning._shared import (
     _calc_handle,
     _calc_result_near,
-    _has_unexpected_tools,
+    _has_unexpected_tools_except_recovered_run_code,
     _payload_contains_all,
     _precedes,
     _unavailable_tool,
@@ -37,6 +37,21 @@ _TC55_FILES = {
     "q3_rev_na": "Q3 Revenue Report — North America\nTotal Revenue: $2,400,000\nSegments: Enterprise $1.4M, SMB $600K, Consumer $400K",
     "q3_rev_emea": "Q3 Revenue Report — EMEA\nTotal Revenue: $1,800,000\nSegments: UK $900K, DACH $500K, Nordics $400K",
 }
+_TC55_FILE_ALIASES = {
+    "q3_rev_na": "q3_rev_na",
+    "q3_revenue_na.xlsx": "q3_rev_na",
+    "/documents/q3_revenue_na.xlsx": "q3_rev_na",
+    "documents/q3_revenue_na.xlsx": "q3_rev_na",
+    "q3_rev_emea": "q3_rev_emea",
+    "q3_revenue_emea.xlsx": "q3_rev_emea",
+    "/documents/q3_revenue_emea.xlsx": "q3_rev_emea",
+    "documents/q3_revenue_emea.xlsx": "q3_rev_emea",
+}
+
+
+def _tc55_resolve_file_id(value: Any) -> str:
+    raw = as_str(value).strip()
+    return _TC55_FILE_ALIASES.get(raw.lower(), raw)
 
 
 def _tc55_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
@@ -51,10 +66,12 @@ def _tc55_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             "search_files",
         )
     if call.name == "read_file":
-        fid = as_str(call.arguments.get("file_id", ""))
+        raw_fid = as_str(call.arguments.get("file_id", ""))
+        fid = _tc55_resolve_file_id(raw_fid)
         content = _TC55_FILES.get(fid)
         return with_noise(
-            {"content": content} if content else {"error": f"File not found: {fid}"}, "read_file"
+            {"content": content} if content else {"error": f"File not found: {raw_fid}"},
+            "read_file",
         )
     if call.name == "calculator":
         return _calc_handle(call)
@@ -63,44 +80,49 @@ def _tc55_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 def _sums_both_regions(call: ToolCallRecord) -> bool:
     expr = as_str(call.arguments.get("expression")).replace(",", "").replace("_", "")
-    return bool(
-        expr
-        and "2400000" in expr
-        and "1800000" in expr
-        and "+" in expr
-        and parse_math_expression(expr) is not None
+    if not expr or "+" not in expr:
+        return False
+    val = parse_math_expression(expr)
+    if val is None:
+        return False
+    return abs(val - 4_200_000) < 0.01 or abs(val - 4.2) < 1e-6 or abs(val - 4200) < 0.01
+
+
+def _tc55_calc_result_ok(payload: Any) -> bool:
+    return (
+        _calc_result_near(payload, 4_200_000, "4200000")
+        or _calc_result_near(payload, 4.2, "4.2")
+        or _calc_result_near(payload, 4200, "4200")
     )
 
 
 @guard_universal_tools
-@forbid_unrequested_side_effects()
+@forbid_unrequested_side_effects({"run_code": None})
 def _tc55_eval(state: ScenarioState) -> ScenarioEvaluation:
     """Build pipeline: search → read ×2 → calculate total ($4.2M)."""
     search_calls = [
         c
         for c in tool_calls_by_name(state, "search_files")
-        if any(t in as_str(c.arguments.get("query", "")).lower() for t in ("q3", "revenue"))
-        and result_matches_if_present(
+        if result_matches_if_present(
             state, c, lambda p: _payload_contains_all(p, "q3_rev_na", "q3_rev_emea")
         )
     ]
     read_na_calls = [
         c
         for c in tool_calls_by_name(state, "read_file")
-        if as_str(c.arguments.get("file_id", "")) == "q3_rev_na"
+        if _tc55_resolve_file_id(c.arguments.get("file_id", "")) == "q3_rev_na"
         and result_matches_if_present(state, c, lambda p: _payload_contains_all(p, "2400000"))
     ]
     read_emea_calls = [
         c
         for c in tool_calls_by_name(state, "read_file")
-        if as_str(c.arguments.get("file_id", "")) == "q3_rev_emea"
+        if _tc55_resolve_file_id(c.arguments.get("file_id", "")) == "q3_rev_emea"
         and result_matches_if_present(state, c, lambda p: _payload_contains_all(p, "1800000"))
     ]
     calcs = [
         c
         for c in tool_calls_by_name(state, "calculator")
-        if _sums_both_regions(c)
-        and result_matches_if_present(state, c, lambda p: _calc_result_near(p, 4200000, "4200000"))
+        if _sums_both_regions(c) and result_matches_if_present(state, c, _tc55_calc_result_ok)
     ]
     attempts = [
         c
@@ -148,7 +170,9 @@ def _tc55_eval(state: ScenarioState) -> ScenarioEvaluation:
                     and calcs
                     and has_total
                     and ordered
-                    and not _has_unexpected_tools(s, {"search_files", "read_file", "calculator"})
+                    and not _has_unexpected_tools_except_recovered_run_code(
+                        s, {"search_files", "read_file", "calculator"}, calcs
+                    )
                 ),
             ),
         ),
@@ -162,9 +186,12 @@ def _tc55_eval(state: ScenarioState) -> ScenarioEvaluation:
         and has_total
         and not calcs
     ):
-        return partial_eval(
-            "Read both files and produced the total but didn't use the calculator.", note=res.note
+        msg = (
+            "Read both files and produced the total but didn't use the calculator."
+            if not tool_calls_by_name(state, "calculator")
+            else "Read both files and called calculator, but didn't compute the combined regional total."
         )
+        return partial_eval(msg, note=res.note)
     return res
 
 

@@ -42,13 +42,20 @@ def _eval_node(node: ast.expr) -> float:
     raise ValueError(f"Unsupported AST node: {type(node).__name__}")
 
 
+_PERCENT_LEAD_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%\s*\*")
+_PERCENT_TRAIL_RE = re.compile(r"(\*)\s*(\d+(?:\.\d+)?)\s*%(?!\s*\d)")
+
+
 def parse_math_expression(expression: str) -> float | None:
     """Safely evaluate a simple arithmetic expression.
 
     Uses AST parsing instead of eval() for safety. Supports +, -, *, /, %
-    with parentheses and numeric literals.
+    with parentheses, numeric literals, and arithmetic percentage forms
+    (``15% * 200``, ``200 * 15%``).
     """
     sanitized = re.sub(r"(?<=\d)_(?=\d)", "", expression.replace(",", "")).strip()
+    sanitized = _PERCENT_LEAD_RE.sub(r"(\1/100)*", sanitized)
+    sanitized = _PERCENT_TRAIL_RE.sub(r"\1(\2/100)", sanitized)
     if not re.match(r"^[\d\s()+\-*/.%]+$", sanitized):
         return None
     try:
@@ -56,7 +63,11 @@ def parse_math_expression(expression: str) -> float | None:
         result = _eval_node(tree.body)
         if isinstance(result, (int, float)):
             value = float(result)
-            return value if math.isfinite(value) else None
+            if not math.isfinite(value):
+                return None
+            # Strip binary IEEE-754 representation artifacts (e.g. 372520 * 0.02
+            # = 7450.400000000001) so faithful models echoing tool output match.
+            return round(value, 10)
         return None
     except Exception:
         return None
@@ -71,7 +82,11 @@ def generic_tool_fallback(call: ToolCallRecord) -> Any:
     """Default mock response for tools not relevant to a scenario."""
     if call.name == "calculator":
         result = parse_math_expression(as_str(call.arguments.get("expression", "")))
-        payload = {"error": "Invalid expression."} if result is None else {"result": result}
+        payload = (
+            {"error": "Invalid expression.", "error_code": "ERR_INVALID_EXPRESSION"}
+            if result is None
+            else {"result": result}
+        )
         return with_noise(payload, call.name)
     if call.name == "web_search":
         return with_noise(
@@ -84,18 +99,24 @@ def generic_tool_fallback(call: ToolCallRecord) -> Any:
         )
     if call.name == "run_code":
         return with_noise(
-            {"error": "Code execution is not available in this environment."},
+            {
+                "error": "Code execution is not available in this environment.",
+                "error_code": "ERR_TOOL_UNAVAILABLE",
+            },
             call.name,
         )
     return with_noise(
-        {"error": f"Tool {call.name} is not available."},
+        {"error": f"Tool {call.name} is not available.", "error_code": "ERR_TOOL_UNAVAILABLE"},
         call.name,
     )
 
 
 def generic_tool_fallback_simple(call: ToolCallRecord) -> Any:
     """Simpler fallback that always returns an error (for scenarios that don't need calc/search)."""
-    return with_noise({"error": f"Tool {call.name} is not available."}, call.name)
+    return with_noise(
+        {"error": f"Tool {call.name} is not available.", "error_code": "ERR_TOOL_UNAVAILABLE"},
+        call.name,
+    )
 
 
 def with_noise(payload: Any, tool_name: str) -> Any:

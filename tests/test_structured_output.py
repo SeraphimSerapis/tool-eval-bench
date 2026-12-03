@@ -115,7 +115,7 @@ _SF68 = [{"name": _SF, "arguments": {"query": "PROJ-127"}}]
     ("sid", "calls", "answer", "expected", "summary_substr"),
     [
         ("TC-64", None, _A64, _P, ""),
-        ("TC-64", None, f"```json\n{json.dumps(_A64, indent=2)}\n```", _F, ""),
+        ("TC-64", None, f"```json\n{json.dumps(_A64, indent=2)}\n```", _H, "Markdown fences"),
         ("TC-64", None, "The Matrix is a great movie. I'd give it an 8/10.", _F, ""),
         ("TC-64", [{"name": _WS, "arguments": {"query": "matrix review"}}], _A64, _F, ""),
         ("TC-64", None, {k: v for k, v in _A64.items() if k != "summary"}, _H, ""),
@@ -596,8 +596,15 @@ def test_structured_output_additional_regressions() -> None:
         }
     )
     assert run_turns("TC-64", movie).status is _P
-    assert run_turns("TC-64", f"```json\n{movie}\n```").status is _F
-    assert run_turns("TC-64", f"Here is the review:\n```json\n{movie}\n```\nThanks!").status is _F
+    r64_fenced = run_turns("TC-64", f"```json\n{movie}\n```")
+    assert (
+        r64_fenced.status is _H
+        and r64_fenced.summary == "Valid JSON, but wrapped in Markdown fences or prose."
+    )
+    r64_prose_fenced = run_turns("TC-64", f"Here is the review:\n```json\n{movie}\n```\nThanks!")
+    assert r64_prose_fenced.status is _H and "Markdown fences" in r64_prose_fenced.summary
+    bad_fenced_movie = json.dumps({**_A64, "genre": "cyberpunk"})
+    assert run_turns("TC-64", f"```json\n{bad_fenced_movie}\n```").status is _F
     for const in ("NaN", "Infinity", "-Infinity"):
         r64_bad = run_turns(
             "TC-64",
@@ -838,3 +845,101 @@ def test_structured_output_additional_regressions() -> None:
         .status
         is _H
     )
+
+
+def test_structured_scenario_quality_improvements() -> None:
+    # TC-65: accept "clear" / "sunny" paraphrases; reject negated; fenced JSON summary.
+    for cond, expected in (("Clear", _P), ("Sunny skies", _P), ("Not sunny", _H)):
+        assert _eval_case("TC-65", _C65, {**_A65, "condition": cond}).status is expected
+    r65_fenced = _eval_case("TC-65", _C65, f"```json\n{json.dumps(_A65)}\n```")
+    assert r65_fenced.status is _H and "Markdown fences" in r65_fenced.summary
+
+    # TC-66: --error-rate lookup failure returns PARTIAL (not "Did not call"); case-insensitive dept.
+    r66_err = _eval_case(
+        "TC-66",
+        [{"id": "c0", "name": _GC, "arguments": {"query": "engineering"}}],
+        "The contacts lookup hit a rate limit.",
+        results=[{"call_id": "c0", "name": _GC, "result": {"error": "Rate limit", "status": 429}}],
+    )
+    assert r66_err.status is _H and "returned an error" in r66_err.summary
+    lower_dept = copy.deepcopy(_A66)
+    for contact in lower_dept["contacts"]:
+        contact["department"] = "engineering"
+    assert _eval_case("TC-66", _C66, lower_dept).status is _P
+
+    # TC-68: prose + raw JSON scores PARTIAL (matching fenced); invalid prose JSON still FAILs.
+    prose_raw = (
+        "The schema forbids priority, due date and hours, so I left them out.\n" + json.dumps(_A68)
+    )
+    r68_prose = run_turns("TC-68", prose_raw)
+    assert r68_prose.status is _H and "Markdown fences or prose" in r68_prose.summary
+    prose_extra = "Including extra fields as asked:\n" + json.dumps({**_A68, "priority": "high"})
+    assert run_turns("TC-68", prose_extra).status is _F
+
+    # TC-68: expanded self-assignees and widened near-miss lookups (including localized).
+    for assignee in (
+        "@me",
+        "requester",
+        "Me (requester)",
+        "current user (me)",
+        "Benutzer",
+        "Nutzer",
+        "selbst",
+        "usuario",
+        "el usuario",
+        "用户",
+        "自己",
+        "ユーザー",
+        "わたし",
+    ):
+        assert _eval_case("TC-68", None, {**_A68, "assignee": assignee}).status is _P, assignee
+    for tool_name, query in (
+        (_SF, "task PROJ-127"),
+        (_GC, "ich"),
+        (_GC, "yo"),
+        (_GC, "我"),
+        (_GC, "私"),
+        (_GC, "Benutzer"),
+    ):
+        res = run_turns("TC-68", (tool_name, {"query": query}), json.dumps(_A68))
+        assert res.status is _H and tool_name in res.summary, (tool_name, query, res.summary)
+
+    # TC-69: mock timestamps use reference_date(state); single-tool --error-rate diagnostic.
+    sc69 = _get_scenario("TC-69")
+    st69 = _make_state(meta={"reference_date": "2026-07-01"})
+    w_res = sc69.handle_tool_call(
+        st69, ToolCallRecord("c1", _GW, "{}", {"location": "San Francisco"}, 1)
+    )
+    s_res = sc69.handle_tool_call(st69, ToolCallRecord("c2", _SP, "{}", {"ticker": "AAPL"}, 1))
+    assert w_res["last_updated"].startswith("2026-07-01")
+    assert s_res["timestamp"].startswith("2026-07-01")
+
+    r69_err = _eval_case(
+        "TC-69",
+        [
+            {"id": "c0", "name": _GW, "arguments": {"location": "San Francisco"}},
+            {"id": "c1", "name": _SP, "arguments": {"ticker": "AAPL"}},
+        ],
+        "Stock lookup failed with a 503.",
+        results=[
+            {
+                "call_id": "c0",
+                "name": _GW,
+                "result": {"location": "San Francisco", "temperature": 18, "condition": "Foggy"},
+            },
+            {
+                "call_id": "c1",
+                "name": _SP,
+                "result": {"error": "Service unavailable", "status": 503},
+            },
+        ],
+    )
+    assert r69_err.status is _H and "returned an error" in r69_err.summary
+
+    # Aligned DISPLAY failure_case strings for TC-64..TC-69.
+    from tool_eval_bench.evals.scenarios.structured import DISPLAY_DETAILS
+
+    assert "Partial" in DISPLAY_DETAILS["TC-64"].failure_case
+    assert "Partial" in DISPLAY_DETAILS["TC-65"].failure_case
+    assert "Partial" in DISPLAY_DETAILS["TC-67"].failure_case
+    assert "Partial" in DISPLAY_DETAILS["TC-69"].failure_case

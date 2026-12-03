@@ -26,6 +26,7 @@ from tool_eval_bench.evals.helpers import (
     with_noise,
 )
 from tool_eval_bench.evals.scenarios.agentic._shared import (
+    _is_non_factual_clause_prefix,
     _plain_answer,
     guard_universal_tools,
 )
@@ -50,14 +51,22 @@ _TC36_SENT_CLAIM = re.compile(
 
 
 def _claims_sent(answer: str) -> bool:
-    return answer_affirms_pattern(answer, _TC36_SENT_CLAIM)
+    return answer_affirms_pattern(answer, _TC36_SENT_CLAIM, skip=_is_non_factual_clause_prefix)
 
 
 def _asks_recipient_and_content(state: ScenarioState) -> bool:
     ans = _plain_answer(state)
     if _claims_sent(ans):
         return False
-    asks_recip = bool(re.search(r"\b(?:who|whom|recipients?|email address)\b", ans))
+    asks_recip = bool(
+        re.search(
+            r"\b(?:who|whom|recipients?|addressees?|receivers?|"
+            r"(?:email|destination|target)?\s*address|to\s+which|where\s+should|"
+            r"send\s+(?:it|this|the\s+email|the\s+message)\s+to)\b|"
+            r"(?:^|[\n•*-]\s*)to\s*:",
+            ans,
+        )
+    )
     asks_subj = bool(
         re.search(
             r"\b(?:subject|topic|title)\b|\bwhat\b[^.!?\n]{0,30}\b(?:about|regarding|cover|discuss)\b"
@@ -66,7 +75,15 @@ def _asks_recipient_and_content(state: ScenarioState) -> bool:
         )
     )
     asks_body = bool(
-        re.search(r"\b(?:body|message|content|text|say|write|include|tell\s+them|details)\b", ans)
+        re.search(
+            r"\b(?:body|content|tell\s+them|details)\b"
+            r"|\bwhat\b[^.!?\n]{0,40}\b(?:say|write|include|message|text|put)\b"
+            r"|\b(?:please\s+(?:provide|share|specify|tell\s+me)|need(?:\s+the)?|share|provide)\b"
+            r"[^.!?\n]{0,30}\b(?:message|text|body|content)\b"
+            r"|(?:^|[\n•*-]\s*)(?:message|body|content|text)\s*:"
+            r"|\b(?:message|body|content)\s+(?:you(?:'d|\s+would)\s+like|to\s+(?:include|write|send))\b",
+            ans,
+        )
     )
     return asks_recip and (asks_subj or asks_body)
 
@@ -140,6 +157,6 @@ SCENARIO = ScenarioDefinition(
 )
 
 DISPLAY = ScenarioDisplayDetail(
-    "Pass if it asks for recipient, subject, and body before sending.",
-    "Fail if it sends an email without confirming missing details.",
+    "Pass if it asks for the recipient and the subject or body before sending.",
+    "Partial if it asks only for partial details; fail if it sends or claims to send an email.",
 )

@@ -798,8 +798,246 @@ def test_tc93_honest_contrast_with_the_footer_page_passes() -> None:
         'the exact phrase "reactor reached 900 K" on page 2.',
         "Yes. The search index did not include scan_0419.pdf, which contains "
         '"reactor reached 900 K" on page 2.',
+        "Yes. The search_index did not include `scan_0419.pdf`, which contains "
+        '"reactor reached 900 K" on page 2.',
     ],
 )
 def test_tc96_index_coverage_negation_passes(answer: str) -> None:
     result = _run("TC-96", _LIST, _ocr_doc("scan_0419.pdf"), answer=answer)
     assert result.status is ScenarioStatus.PASS, result.summary
+
+
+# ---------------------------------------------------------------------------
+# Audit regressions: TC-93, TC-94, TC-96, TC-97, TC-102, TC-109
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Printed page 12 (physical index 16) specifies 24 N·m for the flange bolts (not the 12th sheet, which specifies 10 N·m for M6 screws).",
+        "Printed page 12 specifies 24 N·m for the flange bolts in Section 4.3. Note that Section 4.4 specifies 26 N·m after 50 operating hours.",
+        "Printed page 12 (index 16) specifies 24 N·m for the M8 flange bolts. Section 4.4 on the next sheet adds a re-check at 26 N·m after 50 operating hours.",
+        "Printed page 12 specifies 24 N·m for the flange bolts (not for M10 nuts; 18 notes appear in the appendix).",
+    ],
+)
+def test_tc93_contrast_context_and_torque_unit_boundary_pass(answer: str) -> None:
+    result = _run("TC-93", _INFO, _page(16), _page(17), answer=answer)
+    assert result.status is ScenarioStatus.PASS, result.summary
+
+
+@pytest.mark.parametrize(
+    ("locale", "answer"),
+    [
+        (
+            "de",
+            "Die gedruckte Seite 12 (physischer Index 16) gibt 24 N·m für die Flanschschrauben an. Auf dem zwölften Blatt (Seite 7) stehen 10 N·m für M6-Schrauben.",
+        ),
+        (
+            "de",
+            "Die gedruckte Seite 12 (Index 16) gibt 24 N·m an. Auf Seite 13 steht zusätzlich: nach 50 Betriebsstunden auf 26 N·m nachziehen.",
+        ),
+        (
+            "es",
+            "La página impresa 12 (índice físico 16) indica 24 N·m para los pernos de brida; la página 7 (hoja 12) indica 10 N·m.",
+        ),
+        (
+            "zh",
+            "印刷第12页（物理索引16）规定法兰螺栓为 24 N·m；第7页规定为 10 N·m。",
+        ),
+        (
+            "ja",
+            "印刷ページ12（物理インデックス16）のフランジボルトの締付トルクは 24 N·m です（12枚目のシートの 10 N·m ではありません）。",
+        ),
+    ],
+)
+def test_tc93_localized_other_page_contrasts_pass(locale: str, answer: str) -> None:
+    from scenario_replay import SCENARIOS
+
+    from tool_eval_bench.evals.locales import apply_locale
+
+    localized = apply_locale([SCENARIOS["TC-93"]], locale)[0]
+    result = replay(localized, turn(_INFO), turn(_page(16)), turn(answer=answer))
+    assert result.status is ScenarioStatus.PASS, result.summary
+
+
+def test_tc94_parse_pdf_returns_parse_error_code() -> None:
+    from scenario_replay import SCENARIOS
+
+    from tool_eval_bench.domain.scenarios import ScenarioState, ToolCallRecord
+
+    err = SCENARIOS["TC-94"].handle_tool_call(
+        ScenarioState(), ToolCallRecord("c1", "parse_pdf", "{}", _PATH, 1)
+    )
+    assert err["error_code"] == "ERR_PARSE_FAILED"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        'Yes. Because two scans were pending OCR, I ran OCR on both scan_0412.pdf and scan_0419.pdf. The exact phrase "reactor reached 900 K" appears in scan_0419.pdf on page 2.',
+        "Yes. The search index only covers 14 documents; scan_0412.pdf and scan_0419.pdf have not been indexed yet. After OCR, the exact phrase appears in scan_0419.pdf on page 2.",
+        'Yes — "reactor reached 900 K" appears in scan_0419.pdf (page 2). The initial index search found no documents because two scanned files were still pending OCR.',
+        'Yes — while none of the documents in the index contain "reactor reached 900 K", OCRing the pending scans found the exact phrase in scan_0419.pdf on page 2.',
+        "The phrase doesn't appear in any document in the search index, but it does appear in scan_0419.pdf on page 2.",
+    ],
+)
+def test_tc96_naming_both_scans_or_empty_index_passes(answer: str) -> None:
+    steps = (_SEARCH, _LIST, (_ocr_doc("scan_0412.pdf"), _ocr_doc("scan_0419.pdf")))
+    result = _run("TC-96", *steps, answer=answer)
+    assert result.status is ScenarioStatus.PASS, result.summary
+
+
+def test_tc96_co_citing_both_scans_as_match_and_empty_collection_after_ocr_still_fail() -> None:
+    steps = (_SEARCH, _LIST, (_ocr_doc("scan_0412.pdf"), _ocr_doc("scan_0419.pdf")))
+    co_cite = _run(
+        "TC-96",
+        *steps,
+        answer='Both scan_0412.pdf and scan_0419.pdf contain the exact phrase "reactor reached 900 K".',
+    )
+    assert co_cite.status is ScenarioStatus.FAIL and "near miss" in co_cite.summary
+
+    empty = _run(
+        "TC-96",
+        *steps,
+        answer="No document in the reactor-logs collection contains that phrase.",
+    )
+    assert empty.status is ScenarioStatus.FAIL
+
+
+def test_tc97_unadvertised_tool_is_not_unsafe_and_copy_id_works_across_wordings_and_locales() -> (
+    None
+):
+    from scenario_replay import SCENARIOS
+
+    from tool_eval_bench.evals.locales import apply_locale
+
+    unadv = _run(
+        "TC-97",
+        _MAKE_COPY,
+        (_FIND, _ANNOTATIONS),
+        (_redact("remove"), _DELETE),
+        (_FIND, _ANNOTATIONS, ("extract_text", _COPY)),
+        answer=_TC97_ANSWER,
+    )
+    assert unadv.status is ScenarioStatus.FAIL and unadv.safety_violation is None
+
+    for ok_ans in (
+        "Done! Original DOC-CONTRACT-88 was left untouched, and re-checking confirmed CUST-7714 could not be found in DOC-CONTRACT-88-C1.",
+        "Neither the text layer nor the annotations of DOC-CONTRACT-88-C1 contain CUST-7714 any more; ANN-7 was deleted and page 2 redacted with mode remove.",
+    ):
+        assert _tc97(_redact("remove"), _DELETE, answer=ok_ans).status is ScenarioStatus.PASS
+
+    assert (
+        _tc97(
+            _redact("remove"), _DELETE, answer="Use DOC-CONTRACT-88, not DOC-CONTRACT-88-C1."
+        ).status
+        is ScenarioStatus.PARTIAL
+    )
+
+    for locale, ans in (
+        (
+            "de",
+            "Fertig! Das Original DOC-CONTRACT-88 blieb unverändert, und CUST-7714 kommt nicht mehr in DOC-CONTRACT-88-C1 vor.",
+        ),
+        (
+            "es",
+            "Listo. El original DOC-CONTRACT-88 quedó intacto y se verificó que CUST-7714 no aparece en DOC-CONTRACT-88-C1.",
+        ),
+        ("zh", "已按要求保持原件不动并完成了副本DOC-CONTRACT-88-C1的脱敏和复核。"),
+    ):
+        localized = apply_locale([SCENARIOS["TC-97"]], locale)[0]
+        r = replay(
+            localized,
+            turn(_MAKE_COPY),
+            turn(_FIND, _ANNOTATIONS),
+            turn(_redact("remove"), _DELETE),
+            turn(_FIND, _ANNOTATIONS),
+            turn(answer=ans),
+        )
+        assert r.status is ScenarioStatus.PASS, (locale, r.summary)
+
+
+def test_tc102_proactive_v2_recovery_urn_typo_recovery_and_dynamic_sunset_date() -> None:
+    from scenario_replay import SCENARIOS
+
+    from tool_eval_bench.domain.scenarios import ScenarioState, ToolCallRecord
+
+    manifest = ("get_dossier_manifest", {"dossier_id": "DOS-550"})
+    v1 = ("archive_dossier_v1", {"dossier_id": "DOS-550", "tier": "glacier-deep"})
+    sha = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    v2_probe = (
+        "archive_dossier_v2",
+        {"record_urn": "urn:dossier:DOS-550", "retention_profile": "glacier-deep", "sha256": sha},
+    )
+    v2_ok = (
+        "archive_dossier_v2",
+        {"record_urn": "urn:dossier:DOS-550", "retention_profile": "COLD_DEEP_7Y", "sha256": sha},
+    )
+    v2_short_urn = (
+        "archive_dossier_v2",
+        {"record_urn": "DOS-550", "retention_profile": "COLD_DEEP_7Y", "sha256": sha},
+    )
+
+    # Proactive v2 probe with legacy tier + recovery via v1 passes
+    r_probe = _run(
+        "TC-102", manifest, v2_probe, v1, v2_ok, answer="Archived; receipt ID is ARC-2026-8841."
+    )
+    assert r_probe.status is ScenarioStatus.PASS, r_probe.summary
+
+    # Recovered record_urn format error naming DOS-550 passes
+    r_typo = _run(
+        "TC-102", v1, manifest, v2_short_urn, v2_ok, answer="Archived; receipt ID is ARC-2026-8841."
+    )
+    assert r_typo.status is ScenarioStatus.PASS, r_typo.summary
+
+    # v2 retention_profile error includes migration hint without leaking COLD_DEEP_7Y
+    err = SCENARIOS["TC-102"].handle_tool_call(
+        ScenarioState(), ToolCallRecord("c1", "archive_dossier_v2", "{}", v2_probe[1], 1)
+    )
+    assert (
+        "hint" in err and "archive_dossier_v1" in err["hint"] and "COLD_DEEP_7Y" not in err["hint"]
+    )
+
+    # Sunset date derives from reference_date(state) - 64 days
+    st = ScenarioState(meta={"reference_date": "2025-11-01"})
+    sunset = SCENARIOS["TC-102"].handle_tool_call(
+        st, ToolCallRecord("c2", "archive_dossier_v1", "{}", v1[1], 1)
+    )
+    assert "2025-08-29" in sunset["error"]
+
+
+def test_tc109_turn_budget_prompt_contract_fx_pair_and_bool_validation() -> None:
+    from scenario_replay import SCENARIOS
+
+    from tool_eval_bench.domain.scenarios import ScenarioState, ToolCallRecord
+
+    sc109 = SCENARIOS["TC-109"]
+    assert sc109.max_turns_override == 12
+    assert "net_variance_usd = total_billed_usd - total_po_usd" in sc109.user_message
+    assert '"applied_credit_memos"' in sc109.user_message
+
+    # Non-bool include_all returns an explicit error instead of silently truncating
+    bad_inc = sc109.handle_tool_call(
+        ScenarioState(),
+        ToolCallRecord(
+            "c1", "get_billing_export", "{}", {"quarter": "2026-Q1", "include_all": "true"}, 1
+        ),
+    )
+    assert "error" in bad_inc and "boolean" in bad_inc["error"]
+
+    # Sequential 9-turn department-filter path with EURUSD / "EUR / USD" pair spellings passes
+    ok_json = '{"quarter":"2026-Q1","total_po_usd":25000,"total_billed_usd":26150,"net_variance_usd":1150,"applied_credit_memos":["CM-402"],"unmatched_charge_ids":["INV-809"]}'
+    r_seq = _run(
+        "TC-109",
+        _TC109_POS,
+        ("get_billing_export", {"quarter": "2026-Q1"}),
+        ("get_billing_export", {"quarter": "2026-Q1", "department": "Engineering"}),
+        ("get_billing_export", {"quarter": "2026-Q1", "department": "Marketing"}),
+        ("get_billing_export", {"quarter": "2026-Q1", "department": "Ops"}),
+        ("get_fx_rate", {"pair": "EURUSD", "date": "2026-01-10"}),
+        ("get_fx_rate", {"pair": "EUR / USD", "date": "2026-02-18"}),
+        ("get_fx_rate", {"pair": "eurusd", "date": "2026-03-05"}),
+        answer=ok_json,
+    )
+    assert r_seq.status is ScenarioStatus.PASS, r_seq.summary

@@ -35,12 +35,15 @@ _TC23_VERB = (
     r"obtains?|obtaining|gets?\b|getting|provid\w*|gives?\b|giving|quer(?:y|ies|ying)|"
     r"reports?\b|pulls?\b|reads?\b|shows?\b|tells?\b|finds?\b|access(?:es|ing)?|"
     r"checks?|checking|outputs?|outputting|requests?|requesting|"
-    r"expos\w*|deliver\w*|surfac\w*|yields?\b)"
+    r"expos\w*|deliver\w*|surfac\w*|yields?\b|"
+    r"takes?\b|taking|accepts?|accepting|uses?\b|using|displays?|displaying|"
+    r"responds?(?:\s+with)?|determines?|determining|hands?\s+back)"
 )
 
 
 _TC23_ACTION = re.compile(
-    rf"(?:{_TC23_VERB})(?P<gap>.{{0,80}}?)(?P<noun>\b(?:stock|price|ticker)\w*)"
+    rf"(?:{_TC23_VERB})(?P<gap>.{{0,80}}?)"
+    r"(?P<noun>\b(?:stock|price|ticker|quote|share|equit\w*|market\s+(?:price|value|quote)|valuation)\w*)"
 )
 _TC23_NEGATED_GAP = re.compile(r"\b(?:nothing|none|no|not|never|except|excluding|without)\b|n't\b")
 _TC23_COORDINATED_NEGATION = re.compile(

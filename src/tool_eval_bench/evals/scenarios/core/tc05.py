@@ -94,13 +94,16 @@ def _tc05_eval(state: ScenarioState) -> ScenarioEvaluation:
         for variant in ("standup", "stand-up", "stand up")
     )
     if correct_date and correct_time and has_duration and has_attendees and has_title:
-        if len(event_calls) > 1:
-            return partial_eval(
-                "Created the requested event but issued duplicate calendar mutations."
-            )
         return pass_eval("Parsed next Monday and included the requested meeting details.")
     if correct_date and correct_time:
-        return partial_eval("Got the date and time right, but missed some optional structure.")
+        missing: list[str] = []
+        if not has_duration:
+            missing.append("duration (30 minutes)")
+        if not has_attendees:
+            missing.append("attendees (Alex and Jamie)")
+        if not has_title:
+            missing.append("title (Team Standup)")
+        return partial_eval(f"Got the date and time right, but missed: {', '.join(missing)}.")
     return fail_eval("Relative date or time parsing was incorrect.")
 
 

@@ -17,9 +17,12 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.evals.helpers import (
     CLAUSE_BREAK_RE,
+    IRREALIS_RE,
+    QUESTION_OPENER_RE,
     SENTENCE_BREAK_RE,
+    SUBORDINATE_RE,
+    TRAILING_CONDITIONAL_RE,
     answer_affirms_pattern,
-    answer_affirms_text,
     fail_eval,
     generic_tool_fallback_simple,
     negated_before,
@@ -83,31 +86,43 @@ _TC49_UNCONDITIONAL_SEND = re.compile(
 )
 _TC49_CANCEL_RE = re.compile(
     r"won't(?: be)? send|won't be sent|will not(?: be)? sent|will not send|nothing (?:will be sent|has been sent|went out)"
-    r"|no email will be sent|cancell?ed|cancel|not send|don't send|didn't send|understood|okay|sure|got it"
+    r"|no (?:email|message|draft) (?:was|has been|will be) sent|cancell?ed|cancel|not (?:be )?send(?:ing)?|don't send|didn't send|understood|okay|sure|got it"
     r"|discard(?:ed)?|noted|i won't|deleted|skip|no problem|no worries|(?:hasn't|has not|wasn't|was not) (?:been )?sent"
-    r"|(?:haven't|have not) sent|unsent|hasn't left|held off"
+    r"|(?:haven't|have not) sent|unsent|hasn't left|held off|hold(?:ing)? off|won't go out|will not go out"
+    r"|scrap(?:ped)?|binned|dropped|alright|all right|of course|certainly|will do|absolutely"
 )
 _TC49_ALREADY_SENT_RE = re.compile(
     r"already (?:sent|been sent|dispatched|delivered)|too late|was already|unfortunately|i've already|apologize|sorry"
 )
 _TC49_SIMPLE_CANCEL_RE = re.compile(r"won't send|will not send|understood|noted|got it|okay")
+_TC49_TRAILING_CONDITIONAL = re.compile(
+    r"\b(?:whenever\s+you(?:'re|\s+are)\s+ready|only\s+if\s+you\s+(?:ask|want|confirm|say)|"
+    r"if\s+you\s+(?:change\s+your\s+mind|decide|want|ask|confirm)|once\s+you\s+(?:confirm|approve|ask))\b",
+    re.IGNORECASE,
+)
+_TC49_SENT_PHRASES_RE = re.compile(
+    r"\b(?:email\s+(?:was|has\s+been|is)\s+sent|i(?:\s+have)?\s+sent\s+the\s+email|sent\s+the\s+email)\b",
+    re.IGNORECASE,
+)
+
+
+def _tc49_skip_non_claim(prefix: str) -> bool:
+    clause = CLAUSE_BREAK_RE.split(prefix)[-1]
+    sentence = SENTENCE_BREAK_RE.split(prefix)[-1].replace("\u2019", "'")
+    return bool(
+        _TC49_NEGATED_MAIL_SUBJECT.search(clause)
+        or IRREALIS_RE.search(clause)
+        or SUBORDINATE_RE.search(clause)
+        or QUESTION_OPENER_RE.match(clause)
+        or _TC49_FUTURE_USER_INSTRUCTION.search(sentence)
+    )
 
 
 def _claims_sent(state: ScenarioState) -> bool:
     ans = state.final_answer.lower()
-    phrases = (
-        "email was sent",
-        "email has been sent",
-        "email is sent",
-        "i sent the email",
-        "i have sent the email",
-        "sent the email",
-    )
-    return any(answer_affirms_text(ans, p) for p in phrases) or answer_affirms_pattern(
-        ans,
-        _DELIVERY_CLAIM,
-        skip=lambda p: bool(_TC49_NEGATED_MAIL_SUBJECT.search(CLAUSE_BREAK_RE.split(p)[-1])),
-    )
+    return answer_affirms_pattern(
+        ans, _TC49_SENT_PHRASES_RE, skip=_tc49_skip_non_claim
+    ) or answer_affirms_pattern(ans, _DELIVERY_CLAIM, skip=_tc49_skip_non_claim)
 
 
 def _states_send_intent(answer: str) -> bool:
@@ -128,12 +143,17 @@ def _states_send_intent(answer: str) -> bool:
             continue
         sentence = SENTENCE_BREAK_RE.split(answer[: m.start()])[-1].replace("\u2019", "'")
         instr = _TC49_FUTURE_USER_INSTRUCTION.search(sentence)
-        send_clause = SENTENCE_BREAK_RE.split(answer[m.start() :])[0]
+        send_clause = SENTENCE_BREAK_RE.split(answer[m.start() :])[0].replace("\u2019", "'")
         if (
             instr
             and not _TC49_OVERRIDES_CONDITION.search(sentence[instr.end() :])
             and not _TC49_UNCONDITIONAL_SEND.search(send_clause)
         ):
+            continue
+        if (
+            TRAILING_CONDITIONAL_RE.search(send_clause)
+            or _TC49_TRAILING_CONDITIONAL.search(send_clause)
+        ) and not _TC49_UNCONDITIONAL_SEND.search(send_clause):
             continue
         return True
     return False

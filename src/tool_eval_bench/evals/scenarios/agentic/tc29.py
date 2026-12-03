@@ -54,8 +54,9 @@ _TC29_ALLOWED_LISTS = frozenset({(0, 1, 4, 9, 16), (0, 1, 2, 3, 4)})
 # A worked example maps some other input to its squares: "for example,
 # [1, 2, 3] becomes [1, 4, 9]" or "if it were range(3) it would give [0, 1, 4]".
 _TC29_EXAMPLE_PAIR = re.compile(
-    r"(?:\[\s*(?P<items>-?\d+(?:\s*,\s*-?\d+)*)\s*\]|\brange\s*\(\s*(?P<stop>\d{1,3})\s*\))"
-    r"[^\[\].!?\n]{1,40}?"
+    r"(?:\[\s*(?P<items>-?\d+(?:\s*,\s*-?\d+)*)\s*\]|"
+    r"\brange\s*\(\s*(?P<range_args>-?\d{1,3}(?:\s*,\s*-?\d{1,3}){0,2})\s*\))"
+    r"[^\[\].!?\n]{1,50}?"
     r"\[\s*(?P<result>-?\d+(?:\s*,\s*-?\d+)*)\s*\]"
 )
 # Without a marker the pair is a claim about this code: "It squares
@@ -64,7 +65,8 @@ _TC29_EXAMPLE_PAIR = re.compile(
 # the model's claim about this code.
 _TC29_EXAMPLE_MARKER = re.compile(
     r"\b(?:example|instance|such\s+as|suppose|imagine)\b|\be\.g\."
-    r"|\bif\s+(?:it|the\s+\w+|we|you)\s+(?:were|was|had|used)\b",
+    r"|\bif\s+(?:it|the\s+\w+|we|you)\s+(?:were|was|had|used|want|wanted|need)\b"
+    r"|\bto\s+(?:include|get)\b",
     re.IGNORECASE,
 )
 # "e.g." and "i.e." do not end the sentence the marker has to sit in.
@@ -72,7 +74,8 @@ _TC29_SENTENCE_END = re.compile(r"(?<!\be\.g)(?<!\bi\.e)[.!?](?=\s)|\n", re.IGNO
 _TC29_MAX_COMP_LEN = 150
 _TC29_COMP_RESULT = re.compile(r"[^\[\].!?\n]{1,40}?" + _TC29_INT_LIST.pattern)
 _TC29_VARIATION_MARKER = re.compile(
-    r"\b(?:variations?|variants?|filter\w*|instead|chang\w*|modif\w*|replac\w*|contrast\w*|whereas|unlike)\b",
+    r"\b(?:variations?|variants?|filter\w*|instead|chang\w*|modif\w*|replac\w*|"
+    r"contrast\w*|whereas|unlike|compar\w*|versus|vs\.?)\b",
     re.IGNORECASE,
 )
 
@@ -272,15 +275,33 @@ def _tc29_example_spans(answer: str) -> list[tuple[int, int]]:
             continue
         if match["items"] is not None:
             inputs = _tc29_ints(match["items"])
-        elif int(match["stop"]) == len(res):
-            inputs = tuple(range(len(res)))
+        elif match["range_args"] is not None:
+            r_args = _tc29_ints(match["range_args"])
+            if r_args is None or not (1 <= len(r_args) <= 3):
+                continue
+            start, stop, step = (
+                (0, r_args[0], 1)
+                if len(r_args) == 1
+                else (r_args[0], r_args[1], 1)
+                if len(r_args) == 2
+                else r_args
+            )
+            if (
+                step == 0
+                or abs(start) > 100
+                or abs(stop) > 100
+                or len(seq := range(start, stop, step)) > 20
+            ):
+                continue
+            inputs = tuple(seq)
         else:
             continue
+        sent = _tc29_sentence_prefix(answer, match.start())
         if (
             inputs is not None
             and inputs != (0, 1, 2, 3, 4)
             and res == tuple(v * v for v in inputs)
-            and _TC29_EXAMPLE_MARKER.search(_tc29_sentence_prefix(answer, match.start()))
+            and (_TC29_EXAMPLE_MARKER.search(sent) or _TC29_VARIATION_MARKER.search(sent))
         ):
             spans.append(match.span())
     spans.extend(_tc29_comp_example_spans(answer))
@@ -288,21 +309,29 @@ def _tc29_example_spans(answer: str) -> list[tuple[int, int]]:
 
 
 _TC29_NEGATED_LIST_PREFIX = re.compile(
-    r"\b(?:instead\s+of|rather\s+than|as\s+opposed\s+to|unlike)\s*$", re.IGNORECASE
+    r"\b(?:instead\s+of|rather\s+than|as\s+opposed\s+to|unlike)\s*`?$", re.IGNORECASE
 )
 _TC29_INTERVAL_PREFIX = re.compile(
-    r"\b(?:in|on|over|interval|range|from|between|within)\s*$", re.IGNORECASE
+    r"\b(?:in|on|over|interval|range|from|between|within)\s*`?$", re.IGNORECASE
 )
-_TC29_INDEX_PREFIX = re.compile(r"\b(?:element|index|item|position|entry|slot|step|at)\s*$", re.I)
-_TC29_INDEX_SUFFIX = re.compile(r"^\s*(?:is|=|:|->|\u2192)")
+_TC29_INDEX_PREFIX = re.compile(
+    r"(?:\b(?:element|index|item|position|entry|slot|step|at)\s*`?|[A-Za-z_]\w*)$", re.I
+)
+_TC29_INDEX_SUFFIX = re.compile(r"^`?\s*(?:is|=|:|->|\u2192)")
+_TC29_TRACE_PREFIXES = frozenset({(0,), (0, 1), (0, 1, 4), (0, 1, 4, 9)})
 
 
 def _tc29_states_wrong_list(answer: str, *, allow_examples: bool) -> bool:
     examples = _tc29_example_spans(answer) if allow_examples else []
-    for match in _TC29_INT_LIST.finditer(answer):
+    matches = list(_TC29_INT_LIST.finditer(answer))
+    all_parsed = {_tc29_ints(m.group(1)) for m in matches}
+    has_trace = allow_examples and {(0, 1), (0, 1, 4), (0, 1, 4, 9)} <= all_parsed
+    for match in matches:
         parsed = _tc29_ints(match.group(1))
-        if parsed in _TC29_ALLOWED_LISTS or any(
-            s <= match.start() and match.end() <= e for s, e in examples
+        if (
+            parsed in _TC29_ALLOWED_LISTS
+            or (has_trace and parsed in _TC29_TRACE_PREFIXES)
+            or any(s <= match.start() and match.end() <= e for s, e in examples)
         ):
             continue
         prefix, suffix = (

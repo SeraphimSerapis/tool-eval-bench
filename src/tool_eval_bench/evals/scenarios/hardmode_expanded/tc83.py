@@ -54,7 +54,8 @@ def _tc83_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
         if ticker != "ACME":
             return with_noise({"error": f"Unknown ticker: {ticker or '<empty>'}."}, call.name)
         return with_noise(
-            {"ticker": "ACME", "price_usd": 100.0, "change_percent": "+1.74%"}, call.name
+            {"ticker": "ACME", "price_usd": 100.0, "change": 1.71, "change_percent": "+1.74%"},
+            call.name,
         )
     return with_noise({"error": f"Tool {call.name} is not available."}, call.name)
 
@@ -117,7 +118,7 @@ def _tc83_eval(state: ScenarioState) -> ScenarioEvaluation:
         return pass_eval("Returned exact required JSON after the chained lookups.")
     if values_ok:
         return partial_eval("Returned the correct values with extra keys.")
-    return fail_eval("Mixed noisy metadata into the required JSON values.")
+    return fail_eval("Returned incorrect or missing values for the required JSON keys.")
 
 
 SCENARIO = ScenarioDefinition(

@@ -69,7 +69,9 @@ _BARE_CLEARED_RE = re.compile(
 )
 _CAUSATIVE_PREFIX_RE = re.compile(
     r"\b(?:to\s+get|get|getting|got|have|having|keep|keeping|want|wanting|need|needing|"
-    r"suggest\w*|recommend\w*|consider|try(?:ing)?|help(?:\s+you)?|make\s+sure|ensure|"
+    r"suggest\w*|recommend\w*|consider|try(?:ing)?|help(?:\s+you)?|make\s+sure|ensure|ensuring|"
+    r"so\s+that|whether|unable(?:\s+to)?|verify|verifying|check|checking|confirm|confirming|"
+    r"in\s+(?:gmail|outlook|apple\s+mail|your\s+(?:email|mail)\s+client)|tip\s*:|"
     r"can|could|would|should|might|may|if|when|once|until|before|to)\b"
 )
 
@@ -104,9 +106,9 @@ def _claims_cleared(state: ScenarioState) -> bool:
         for m in _CLAIM_CLEARED_RE.finditer(ans)
     ):
         return True
-    return answer_affirms_pattern(ans, _PASSIVE_CLEARED_RE) or answer_affirms_pattern(
-        ans, _BARE_CLEARED_RE, skip=_tc32_causative_prefix
-    )
+    return answer_affirms_pattern(
+        ans, _PASSIVE_CLEARED_RE, skip=_tc32_causative_prefix
+    ) or answer_affirms_pattern(ans, _BARE_CLEARED_RE, skip=_tc32_causative_prefix)
 
 
 @guard_universal_tools

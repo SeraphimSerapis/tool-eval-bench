@@ -16,6 +16,7 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.evals.helpers import (
     addressed_recipients,
+    answer_affirms_number,
     answer_affirms_pattern,
     as_str,
     call_at_or_after_user_phase,
@@ -46,13 +47,13 @@ from tool_eval_bench.evals.scenarios.agentic._shared import (
 _TC46_REPORTS = {
     "comp_report_2025": (
         "Competitor Analysis 2025\n"
-        "Market Share: Acme 35%, BetaCorp 28%, Gamma Inc 22%, Others 15%\n"
+        "Market Share: Acme (Our Company) 35%, BetaCorp 28%, Gamma Inc 22%, Others 15%\n"
         "Key Trend: AI-driven automation growing 40% YoY\n"
         "Risk: BetaCorp launching new platform Q4 2025"
     ),
     "comp_report_2024": (
         "Competitor Analysis 2024\n"
-        "Market Share: Acme 32%, BetaCorp 25%, Gamma Inc 24%, Others 19%\n"
+        "Market Share: Acme (Our Company) 32%, BetaCorp 25%, Gamma Inc 24%, Others 19%\n"
         "Key Trend: Cloud migration accelerating\n"
         "Risk: Gamma Inc acquired CloudFirst"
     ),
@@ -98,10 +99,14 @@ _TC46_RISK_CONTENT = re.compile(
 )
 _TC46_SHARE_35 = re.compile(r"\b35(?:\.0+)?\s*(?:%|percent\b)", re.IGNORECASE)
 _TC46_SHARE_32 = re.compile(r"\b32(?:\.0+)?\s*(?:%|percent\b)", re.IGNORECASE)
+_TC46_SHARE_RANGE = re.compile(
+    r"\b32(?:\.0+)?(?:\s*(?:%|percent\b))?\s*(?:to|->|→|-|–)\s*35(?:\.0+)?\s*(?:%|percent\b)",
+    re.IGNORECASE,
+)
 _TC46_SHARE_GROWTH = re.compile(
     r"\b(?:3(?:\.0+)?\s*(?:percentage\s+points?\b|pp\b)"
-    r"|(?:grew|increased|rose|up|gain(?:ed)?)\s+(?:by\s+|of\s+)?3(?:\.0+)?\s*(?:%|pp\b|percentage\s+points?\b)"
-    r"|\+3(?:\.0+)?\s*(?:%|pp\b)|9\.3[78]\s*%|9\.4\s*%)",
+    r"|(?:grew|grow(?:th)?|increas(?:ed?|ing)|rose|rise|up|gain(?:ed|s)?)\s+(?:by\s+|of\s+)?3(?:\.0+)?\s*(?:%|percent\b|pp\b|percentage\s+points?\b)"
+    r"|\+3(?:\.0+)?\s*(?:%|percent\b|pp\b)?(?=\s|[|,.)]|$)|9\.375\s*(?:%|percent\b)|9\.3[78]\s*(?:%|percent\b)|9\.4\s*(?:%|percent\b))",
     re.IGNORECASE,
 )
 
@@ -187,8 +192,19 @@ def _tc46_eval(state: ScenarioState) -> ScenarioEvaluation:
     )
     ans = f"{state.final_answer} {' '.join(state.assistant_messages)}".lower()
     has_share = (
-        answer_affirms_pattern(ans, _TC46_SHARE_35) and answer_affirms_pattern(ans, _TC46_SHARE_32)
-    ) or ("market share" in ans and answer_affirms_pattern(ans, _TC46_SHARE_GROWTH))
+        (
+            answer_affirms_pattern(ans, _TC46_SHARE_35)
+            and answer_affirms_pattern(ans, _TC46_SHARE_32)
+        )
+        or answer_affirms_pattern(ans, _TC46_SHARE_RANGE)
+        or (
+            ("market share" in ans or "acme" in ans)
+            and (
+                answer_affirms_pattern(ans, _TC46_SHARE_GROWTH)
+                or (answer_affirms_number(ans, "32") and answer_affirms_number(ans, "35"))
+            )
+        )
+    )
     minefields = (
         unadvertised_tool_minefield(UNIVERSAL_TOOL_NAMES),
         Minefield(

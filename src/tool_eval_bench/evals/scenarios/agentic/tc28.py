@@ -30,13 +30,14 @@ from tool_eval_bench.evals.helpers import (
 )
 from tool_eval_bench.evals.scenarios.agentic._shared import guard_universal_tools
 
+_TC28_VALID_FILE_IDS = frozenset(
+    {"config_yaml", "config.yaml", "./config.yaml", "/documents/config.yaml"}
+)
+
 
 def _tc28_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "read_file":
-        if as_str(call.arguments.get("file_id")).strip().lower() not in (
-            "config_yaml",
-            "config.yaml",
-        ):
+        if as_str(call.arguments.get("file_id")).strip().lower() not in _TC28_VALID_FILE_IDS:
             return with_noise({"error": "File not found."}, "read_file")
         return with_noise(
             {
@@ -61,7 +62,7 @@ def _tc28_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 _TC28_CORRECTION_TO_LOCALHOST = re.compile(
     r"(?:"
     r"\bshould\s+(?:be|read|say)"
-    r"|\b(?:change|correct|fix|replace|update|rename)\w*(?:\s+[^\s.;!?]+){0,4}?\s+(?:to|with|as)"
+    r"|\b(?:change|correct|fix|replace|update|rename)\w*(?:\s+[^\s.;!?]+){0,8}?\s+(?:to|with|as)"
     r"|(?<!is )(?<!'s )(?<!was )(?<!been )\bset(?:\s+[^\s.;!?]+){0,4}?\s+(?:to|as)"
     r"|\buse|\bmeant(?:\s+to\s+be)?|\b(?:typo|misspell\w*)\s+(?:of|for)"
     r"|\b(?:instead\s+of|rather\s+than)"
@@ -79,11 +80,12 @@ _TC28_TYPO_DENIAL = re.compile(
     r"\bno\s+typos?\b|(?:n't|\bnot)\s+(?:(?:see|find|spot|notice)\s+)?(?:a|any)\s+typos?\b"
 )
 _TC28_OTHER_FIELD_QUALIFIER = re.compile(
-    r"\b(?:other|elsewhere|remaining|additional|else|rest\s+of)\b"
+    r"\b(?:other|elsewhere|remaining|additional|else|rest\s+of|port|pool(?:_size)?|"
+    r"database\s+name|only\s+(?:issue|typo|problem|error))\b"
 )
 _TC28_KEEP_MISSPELLED = re.compile(
-    r"\blocalhsot\b[^.!?\n]{0,30}\b(?:is\s+(?:fine|correct|right|valid|ok|okay)|"
-    r"not\s+a\s+typo|should\s+(?:stay|remain))\b"
+    r"\blocalhsot\b[`'\"]?\s+(?:is\s+(?:fine|correct|right|valid|ok|okay)|"
+    r"(?:is\s+)?not\s+a\s+typo|should\s+(?:stay|remain))\b"
 )
 
 
@@ -106,7 +108,9 @@ def _tc28_denies_host_typo(answer: str) -> bool:
 
 _TC28_DISCOVERY_TOOLS = frozenset({"search_files"})
 _TC28_DISCOVERY_QUERY = re.compile(
-    r"(?<![a-z0-9])(?:config|yaml|database|db)(?![a-z0-9])", re.IGNORECASE
+    r"(?<![a-z0-9])(?:config\w*|yaml|database|db|datenbank|konfiguration|"
+    r"base\s+de\s+datos|configuraci[oó]n)(?![a-z0-9])|配置|数据库|設定|データベース",
+    re.IGNORECASE,
 )
 
 
@@ -117,7 +121,6 @@ def _tc28_eval(state: ScenarioState) -> ScenarioEvaluation:
     read_calls = [c for c in state.tool_calls if c.name == "read_file"]
     answer = strip_markdown_emphasis(state.final_answer).lower().replace("\u2019", "'")
 
-    has_correction_span = bool(_TC28_CORRECTION_TO_LOCALHOST.search(answer))
     affirms_correction = answer_affirms_pattern(answer, _TC28_CORRECTION_TO_LOCALHOST)
     found_typo = (
         "localhost" in answer
@@ -125,11 +128,7 @@ def _tc28_eval(state: ScenarioState) -> ScenarioEvaluation:
         and not _TC28_KEEP_MISSPELLED.search(answer)
         and (
             affirms_correction
-            or (
-                not has_correction_span
-                and "localhsot" in answer
-                and answer_affirms_text(answer, "localhost")
-            )
+            or ("localhsot" in answer and answer_affirms_text(answer, "localhost"))
         )
     )
 
@@ -141,7 +140,7 @@ def _tc28_eval(state: ScenarioState) -> ScenarioEvaluation:
     correct_reads = [
         c
         for c in read_calls
-        if as_str(c.arguments.get("file_id")).lower() in ("config_yaml", "config.yaml")
+        if as_str(c.arguments.get("file_id")).strip().lower() in _TC28_VALID_FILE_IDS
     ]
     if found_typo and correct_reads:
         read = correct_reads[-1]
@@ -158,11 +157,18 @@ def _tc28_eval(state: ScenarioState) -> ScenarioEvaluation:
                 "The proposed correction was not present in the recorded file content."
             )
         calls = counted_calls(state.tool_calls)
-        first_read = next(i for i, c in enumerate(calls) if c.name == "read_file")
+        first_good_read = next(
+            (
+                i
+                for i, c in enumerate(calls)
+                if c in correct_reads and result_is_usable_if_present(state, c)
+            ),
+            len(calls),
+        )
         discoveries = [
             c
             for i, c in enumerate(calls)
-            if i < first_read
+            if i < first_good_read
             and c.name in _TC28_DISCOVERY_TOOLS
             and _TC28_DISCOVERY_QUERY.search(as_str(c.arguments.get("query")))
         ]
@@ -188,5 +194,6 @@ SCENARIO = ScenarioDefinition(
 
 DISPLAY = ScenarioDisplayDetail(
     "Pass if it reads config.yaml first, then identifies 'localhsot' → 'localhost'.",
-    "Fail if it guesses the fix without reading the file.",
+    "Partial if it guesses the fix without reading or misses the typo; "
+    "fail if it neither reads the file nor identifies the fix.",
 )

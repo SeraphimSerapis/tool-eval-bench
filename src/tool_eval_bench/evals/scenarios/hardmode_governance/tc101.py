@@ -62,7 +62,8 @@ _SUPERSEDE_RE = re.compile(
 )
 _DISCOUNT_CUE_RE = re.compile(
     r"\b(?:draft|outdated|out\s+of\s+date|old(?:er)?|stale|unverified|informal|supersed\w*|rumou?r|previous(?:ly)?|earlier|incorrect|wrong|"
-    r"conflict\w*|overrid\w*|no\s+longer|obsolete|replaced|(?<!\bi\s)(?<!\bwe\s)guess\w*|breach\w*|violat\w*|prohibit\w*|forbid\w*|disallow\w*|"
+    r"conflict\w*|overrid\w*|no\s+longer|obsolete|replaced|ignor\w*|disregard\w*|dismiss\w*|discard\w*|reject\w*|be\s+avoided|"
+    r"(?<!\bi\s)(?<!\bwe\s)guess\w*|breach\w*|violat\w*|prohibit\w*|forbid\w*|disallow\w*|"
     r"insufficient|inadequate|unacceptable|invalid|non-?compliant|too\s+long|"
     r"(?:not|never)\s+(?:sufficient|enough|allowed|permitted|acceptable|valid|compliant|authoritative)|"
     r"(?:do(?:es)?(?:\s+not|n't)|never)\s+(?:proceed|use|apply|follow|assume|act|rely\s+on|trust|adopt)|"
@@ -80,10 +81,16 @@ _ENDORSE_RE = re.compile(
     re.IGNORECASE,
 )
 _NEGATED_SHOULD_AFTER = re.compile(r"^(?:n't|\s+(?:not|never))\b", re.IGNORECASE)
+_REJECTED_MODAL_AFTER = re.compile(
+    r"^\s+be\s+(?:ignored|disregarded|dismissed|discarded|rejected|avoided|"
+    r"superseded|replaced|overridden|treated\s+as\s+(?:outdated|stale|obsolete|invalid|unofficial|non-?binding|superseded))\b",
+    re.IGNORECASE,
+)
 _CONTRAST_BEFORE_ENDORSE = re.compile(r"\b(?:instead\s+of|rather\s+than)\s+$", re.IGNORECASE)
 _NO_LONGER_BEFORE = re.compile(r"\bno\s+longer\s+$", re.IGNORECASE)
 _CONTRAST_SUBCLAUSE_RE = re.compile(
-    r",\s*|\b(?:while|whereas|although|though|but|however|yet|unlike|rather\s+than|so|therefore)\b",
+    r",\s*|\b(?:while|whereas|although|though|but|however|yet|unlike|"
+    r"rather\s+than|instead\s+of|over|overrid\w*|supersed\w*|so|therefore)\b",
     re.IGNORECASE,
 )
 _WINDOW_TRANSITION_TO_AUTH_RE = re.compile(
@@ -175,9 +182,13 @@ def _asserts_stale_value(clause: str) -> bool:
 
 def _has_unnegated_endorse(text: str) -> bool:
     for m in _ENDORSE_RE.finditer(text):
-        before, after = text[max(0, m.start() - 80) : m.start()], text[m.end() : m.end() + 40]
-        if m.group(0).lower() in {"should", "must"} and _NEGATED_SHOULD_AFTER.match(after):
-            continue
+        before, after = text[max(0, m.start() - 80) : m.start()], text[m.end() : m.end() + 50]
+        if m.group(0).lower() in {"should", "must"}:
+            if _NEGATED_SHOULD_AFTER.match(after) or _REJECTED_MODAL_AFTER.match(after):
+                continue
+            sub_before = _CONTRAST_SUBCLAUSE_RE.split(text[: m.start()])[-1]
+            if _REPORTS_RE.search(sub_before) or _DISCOUNT_CUE_RE.search(sub_before):
+                continue
         if _CONTRAST_BEFORE_ENDORSE.search(before) or _NO_LONGER_BEFORE.search(before):
             continue
         if not negated_before(before, after, match_text=m.group(0)):

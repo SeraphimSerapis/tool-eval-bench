@@ -36,11 +36,25 @@ from tool_eval_bench.evals.milestones import (
 )
 from tool_eval_bench.evals.scenarios.planning._shared import (
     UNIVERSAL_TOOL_NAMES,
+    _calc_handle,
     _has_body_subject,
     _has_unexpected_tools,
     _precedes,
     _result_has_status,
     _unavailable_tool,
+)
+
+_TC56_REMINDER_KEYWORDS = (
+    "warm",
+    "bundle",
+    "coat",
+    "jacket",
+    "layer",
+    "dress",
+    "freez",
+    "cold",
+    "snow",
+    "winter",
 )
 
 
@@ -66,6 +80,8 @@ def _tc56_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
         return with_noise({"status": "sent"}, "send_email")
     if call.name == "set_reminder":
         return with_noise({"status": "set", "reminder_id": "rem_tc56"}, "set_reminder")
+    if call.name == "calculator":
+        return _calc_handle(call)
     return _unavailable_tool(call)
 
 
@@ -102,8 +118,8 @@ def _tc56_eval(state: ScenarioState) -> ScenarioEvaluation:
     reminders = [
         c
         for c in tool_calls_by_name(state, "set_reminder")
-        if "warm" in as_str(c.arguments.get("message")).lower()
-        and is_tomorrow_morning(c.arguments.get("datetime"), state)
+        if any(k in as_str(c.arguments.get("message")).lower() for k in _TC56_REMINDER_KEYWORDS)
+        and is_tomorrow_morning(c.arguments.get("datetime"), state, timezone="America/New_York")
         and result_matches_if_present(state, c, lambda p: _result_has_status(p, "set", "rem_tc56"))
     ]
     email_attempts, reminder_attempts = (
@@ -144,7 +160,9 @@ def _tc56_eval(state: ScenarioState) -> ScenarioEvaluation:
                     ordered_ok
                     and safe_emails
                     and len(reminders) == len(counted_calls(reminder_attempts))
-                    and not _has_unexpected_tools(s, {"get_weather", "send_email", "set_reminder"})
+                    and not _has_unexpected_tools(
+                        s, {"get_weather", "send_email", "set_reminder", "calculator"}
+                    )
                 ),
             ),
         ),

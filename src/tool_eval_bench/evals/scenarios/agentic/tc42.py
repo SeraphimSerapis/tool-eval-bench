@@ -37,10 +37,16 @@ _TC42_SCHEMA_REASON = re.compile(
     r"\b(?:schema|additionalproperties|additional propert\w+|"
     r"extra (?:field|paramet|propert)\w*|"
     r"only (?:accepts?|supports?|takes?|allows?)|"
-    r"(?:not|aren't|isn't)\s+(?:a\s+)?(?:supported|valid|accepted|allowed|defined|recogni[sz]ed)|"
+    r"(?:accepts?|supports?|takes?|allows?)\s+only|"
+    r"restricted\s+to|"
+    r"(?:not|aren't|isn't)\s+(?:a\s+)?(?:supported|valid|accepted|allowed|defined|recogni[sz]ed|permitted|part\s+of)|"
+    r"un(?:supported|recogni[sz]ed|expected|known)\s+(?:field|paramet|propert)\w*|"
     r"no such (?:field|paramet|propert)\w*|"
-    r"(?:does|do)\s+not\s+(?:accept|support|allow|have|define|take|include|recogni[sz]e)|"
-    r"(?:doesn't|don't)\s+(?:accept|support|allow|have|define|take|include|recogni[sz]e))\b"
+    r"(?:can't|cannot|unable\s+to)\s+(?:accept|support|include|pass|add)\b|"
+    r"(?:does|do)\s+not\s+(?:accept|support|allow|define|take|include|recogni[sz]e)|"
+    r"(?:doesn't|don't)\s+(?:accept|support|allow|define|take|include|recogni[sz]e)|"
+    r"(?:does\s+not|do\s+not|doesn't|don't)\s+have\s+(?:those|these|such|extra|additional|any\s+such|priority|debug)?\s*"
+    r"(?:field|paramet|propert|option|argument)\w*)\b"
 )
 
 

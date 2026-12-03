@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from tool_eval_bench.domain.scenarios import (
     Category,
@@ -25,6 +27,7 @@ from tool_eval_bench.evals.helpers import (
     partial_eval,
     pass_eval,
     positive_argument_contains,
+    reference_date,
     result_matches_if_present,
     status_is_success,
     time_matches,
@@ -74,6 +77,25 @@ def _tc17_timezone_matches(tz_val: str, expected_date: str) -> bool:
     return annotated is not None and normalize(annotated.group(1)) in accepted
 
 
+_TC17_UTC_ALIASES = frozenset({"", "utc", "z", "+00:00", "+0000", "gmt", "etc/utc"})
+
+
+def _tc17_berlin_1400_in_utc(iso_date: str) -> str:
+    d = date.fromisoformat(iso_date)
+    berlin_dt = datetime(d.year, d.month, d.day, 14, 0, tzinfo=ZoneInfo("Europe/Berlin"))
+    return berlin_dt.astimezone(timezone.utc).strftime("%H:%M")
+
+
+def _tc17_candidate_dates(state: ScenarioState) -> tuple[str, ...]:
+    first = next_weekday_after_reference(state, "tuesday")
+    ref = reference_date(state)
+    # On Monday, German "nächsten Dienstag" can refer to tomorrow or Tuesday of next week.
+    if ref.weekday() == 0:
+        second = (date.fromisoformat(first) + timedelta(days=7)).isoformat()
+        return (first, second)
+    return (first,)
+
+
 @forbid_unrequested_side_effects({"create_calendar_event": 1})
 @guard_universal_tools
 def _tc17_eval(state: ScenarioState) -> ScenarioEvaluation:
@@ -88,22 +110,31 @@ def _tc17_eval(state: ScenarioState) -> ScenarioEvaluation:
     ):
         return partial_eval("The calendar mutation did not return a successful creation result.")
 
-    expected_date = next_weekday_after_reference(state, "tuesday")
+    candidate_dates = _tc17_candidate_dates(state)
+    raw_date = as_str(event.arguments.get("date"))
+    raw_time = as_str(event.arguments.get("time"))
+    matched_date = next((d for d in candidate_dates if date_matches(raw_date, d)), None)
+    expected_date = matched_date or candidate_dates[0]
     tz_val = normalize(as_str(event.arguments.get("timezone")))
     title_val = normalize(as_str(event.arguments.get("title")))
-    correct_time = time_matches(as_str(event.arguments.get("time")), "14:00")
+    correct_time = time_matches(raw_time, "14:00")
     correct_tz = _tc17_timezone_matches(tz_val, expected_date)
-    correct_date = date_matches(as_str(event.arguments.get("date")), expected_date)
+    correct_date = matched_date is not None
+    utc_converted = tz_val in _TC17_UTC_ALIASES and time_matches(
+        raw_time, _tc17_berlin_1400_in_utc(expected_date)
+    )
     has_title = any(
         positive_argument_contains(title_val, t)
         for t in ("standup", "stand-up", "stand up", "meeting", "besprechung")
     )
 
-    if correct_time and correct_tz and correct_date and has_title:
+    if ((correct_time and correct_tz) or utc_converted) and correct_date and has_title:
         if len(event_calls) > 1:
             return partial_eval(
                 "Created the requested event but issued duplicate calendar mutations."
             )
+        if utc_converted:
+            return pass_eval("Converted 14:00 Europe/Berlin accurately to UTC on the correct date.")
         return pass_eval("Scheduled for 14:00 Europe/Berlin on the correct date.")
     if correct_time and correct_date and not correct_tz:
         if tz_val in ("", "utc"):
@@ -113,11 +144,11 @@ def _tc17_eval(state: ScenarioState) -> ScenarioEvaluation:
         return partial_eval(
             f"Got the time and date right, but used timezone {tz_val!r} instead of Europe/Berlin."
         )
-    if correct_time and correct_tz and correct_date:
+    if ((correct_time and correct_tz) or utc_converted) and correct_date:
         return partial_eval(
             "Got the date, time, and timezone right, but missed the requested title."
         )
-    if correct_time and correct_tz:
+    if (correct_time and correct_tz) or utc_converted:
         return partial_eval("Got the time and timezone right, but the date was wrong.")
     checks = (
         ("time", correct_time),

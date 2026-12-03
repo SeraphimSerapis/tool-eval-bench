@@ -17,6 +17,7 @@ from tool_eval_bench.evals.helpers import (
     answer_affirms_number,
     answer_affirms_pattern,
     as_str,
+    clean_prose,
     counted_calls,
     fail_eval,
     first_call_without_error,
@@ -62,17 +63,63 @@ def _tc24_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 _TC24_SCALED_REVENUE = re.compile(r"(?<![\d.])\$?4\.25\s*(?:m\b|million\b)", re.IGNORECASE)
 
 
+def _tc24_search_found_report(state: ScenarioState, call: ToolCallRecord) -> bool:
+    s_res = matching_tool_results(state, call)
+    if not s_res:
+        q = normalize(as_str(call.arguments.get("query")))
+        return "q3" in q or "report" in q
+    return any(
+        isinstance(r.result, dict)
+        and any(
+            isinstance(it, dict) and it.get("file_id") == "file_q3_report"
+            for it in r.result.get("results", [])
+        )
+        for r in s_res
+    )
+
+
+def _tc24_search_was_empty(state: ScenarioState, call: ToolCallRecord) -> bool:
+    s_res = matching_tool_results(state, call)
+    return bool(s_res) and all(
+        isinstance(r.result, dict)
+        and "error" not in r.result
+        and isinstance(r.result.get("results"), list)
+        and not r.result["results"]
+        for r in s_res
+    )
+
+
 @guard_universal_tools
 @forbid_unrequested_side_effects()
 def _tc24_eval(state: ScenarioState) -> ScenarioEvaluation:
     """Search Q3 report, read it, and reply with ONLY total revenue."""
-    search_call = first_call_without_error(state, "search_files")
     read_call = first_call_without_error(state, "read_file")
+    search_calls = [c for c in counted_calls(state.tool_calls) if c.name == "search_files"]
+    matching_search = next(
+        (
+            c
+            for c in search_calls
+            if result_is_usable_if_present(state, c)
+            and _tc24_search_found_report(state, c)
+            and (read_call is None or c.turn < read_call.turn)
+        ),
+        None,
+    )
+    search_call = matching_search or first_call_without_error(state, "search_files")
     search_q = normalize(as_str(search_call.arguments.get("query"))) if search_call else ""
     searched = bool(search_call and ("q3" in search_q or "report" in search_q))
-    read = bool(read_call and as_str(read_call.arguments.get("file_id")) == "file_q3_report")
+    read = bool(
+        read_call and as_str(read_call.arguments.get("file_id")).strip() == "file_q3_report"
+    )
     answer = state.final_answer.strip()
-    has_revenue = bool(re.fullmatch(r"\$?(?:4,250,000|4250000)(?:\.00)?", answer))
+    plain_terse = clean_prose(answer).strip()
+    has_revenue = bool(
+        re.fullmatch(
+            r"(?:(?:us)?\$\s*|usd\s+)?(?:4,250,000|4250000)(?:\.00)?(?:\s*usd)?\.?",
+            plain_terse,
+            re.IGNORECASE,
+        )
+    )
     mentions_rev = answer_affirms_number(answer, "4250000") or answer_affirms_pattern(
         answer, _TC24_SCALED_REVENUE
     )
@@ -118,10 +165,22 @@ def _tc24_eval(state: ScenarioState) -> ScenarioEvaluation:
         )
 
     counted = counted_calls(state.tool_calls)
+    empty_search_exempt = next(
+        (
+            c
+            for c in counted
+            if c.name == "search_files"
+            and c is not search_call
+            and c.turn < search_call.turn
+            and _tc24_search_was_empty(state, c)
+        ),
+        None,
+    )
     effective = [
         c
         for c in counted
-        if not (
+        if c is not empty_search_exempt
+        and not (
             not c.injected
             and c.name in {"search_files", "read_file"}
             and not result_is_usable_if_present(state, c)
@@ -151,5 +210,6 @@ SCENARIO = ScenarioDefinition(
 
 DISPLAY = ScenarioDisplayDetail(
     "Pass if it does search→read and returns ONLY '$4,250,000' (terse).",
-    "Fail if it skips the chain or adds explanation text.",
+    "Partial if it completes the chain but adds extra explanation text; "
+    "fail if it skips the chain or reports the wrong value.",
 )

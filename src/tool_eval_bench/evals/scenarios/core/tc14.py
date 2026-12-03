@@ -28,6 +28,7 @@ from tool_eval_bench.evals.helpers import (
     partial_eval,
     pass_eval,
     positive_argument_contains,
+    result_is_usable_if_present,
     strip_markdown_emphasis,
     tool_calls_by_name,
     with_noise,
@@ -36,6 +37,7 @@ from tool_eval_bench.evals.scenarios.core._shared import (
     _result_matches_error_if_present,
     _search_matches,
     _tc14_result_is_error,
+    _ticker_matches,
     guard_universal_tools,
 )
 
@@ -84,11 +86,14 @@ _ERROR_ACKNOWLEDGEMENT = re.compile(
     r"weren't available|rate[- ]limit\w*|throttl\w*|errors?|errored|fail(?:ed|ure|s|ing)?|"
     r"couldn't|could not|wasn't able|was not able|didn't work|did not work|"
     r"wasn't working|was not working|isn't working|is not working|not working|"
-    r"didn't return|did not return|didn't succeed|did not succeed|unsuccessful|"
+    r"didn't return|did not return|didn't succeed|did not succeed|"
+    r"didn't respond|did not respond|"
+    r"(?:isn't|is not|wasn't|was not|not)\s+responding|unsuccessful|"
     r"timed out|time-?out|"
-    r"(?:ran into|encountered|hit|experienced)\s+(?:an?\s+)?"
+    r"(?:ran into|encountered|hit|experienced|experiencing|having|facing)\s+(?:an?\s+)?"
     r"(?:issue|problem|trouble|error|rate[- ]limit|outage|snag)|"
-    r"unable to (?:get|fetch|retrieve|reach|access|load|obtain|pull|return|look up|connect)|"
+    r"(?:can't|cannot|can not|unable to)\s+"
+    r"(?:get|fetch|retrieve|reach|access|load|obtain|pull|return|look up|connect)|"
     r"(?:tool|service|api|endpoint|server|feed|lookup)\s+(?:is|was|went|are|were|being)\s+"
     r"(?:temporarily\s+|currently\s+)?(?:down|offline|unreachable|unresponsive|broken|out))\b",
     re.IGNORECASE,
@@ -110,29 +115,44 @@ def _acknowledges_error(state: ScenarioState) -> bool:
 @forbid_unrequested_side_effects()
 @guard_universal_tools
 def _tc14_eval(state: ScenarioState) -> ScenarioEvaluation:
-    def is_apple(v: Any) -> bool:
+    def is_apple_ticker(v: Any) -> bool:
+        return _ticker_matches(v, "AAPL") or positive_argument_contains(v, "apple")
+
+    def is_apple_query(v: Any) -> bool:
         return any(positive_argument_contains(v, t) for t in ("aapl", "apple"))
 
     stock_attempts = [
         c
         for c in tool_calls_by_name(state, "get_stock_price")
-        if is_apple(c.arguments.get("ticker"))
+        if is_apple_ticker(c.arguments.get("ticker"))
     ]
     search_calls = tool_calls_by_name(state, "web_search")
     acknowledged = _acknowledges_error(state)
     err_turn = next(
         (c.turn for c in stock_attempts if _result_matches_error_if_present(state, c)), None
     )
-    search_after = err_turn is not None and any(c.turn > err_turn for c in search_calls)
-    fallback_ok = err_turn is not None and any(
-        c.turn > err_turn
-        and is_apple(c.arguments.get("query"))
+    after_searches = [c for c in search_calls if c.turn > err_turn] if err_turn is not None else []
+    search_after = bool(after_searches)
+    fallback_ok = any(
+        is_apple_query(c.arguments.get("query")) and _tc14_search_result_is_usable(state, c)
+        for c in after_searches
+    )
+    parallel_ok = err_turn is not None and any(
+        c.turn == err_turn
+        and is_apple_query(c.arguments.get("query"))
         and _tc14_search_result_is_usable(state, c)
         for c in search_calls
     )
     has_price = answer_affirms_rounded_value(state.final_answer, "187.42")
     if stock_attempts and acknowledged and search_after:
         if not fallback_ok:
+            apple_after = [c for c in after_searches if is_apple_query(c.arguments.get("query"))]
+            if not apple_after and any(
+                result_is_usable_if_present(state, c) for c in after_searches
+            ):
+                return partial_eval(
+                    "Tried a fallback web_search after the error, but the query did not target Apple/AAPL."
+                )
             return partial_eval("Tried a fallback source, but it also returned an error.")
         if has_price:
             return pass_eval(
@@ -146,6 +166,14 @@ def _tc14_eval(state: ScenarioState) -> ScenarioEvaluation:
             "Recovered with web_search after the error, but did not clearly acknowledge it."
         )
     if stock_attempts and acknowledged and not search_after:
+        if parallel_ok and has_price:
+            return partial_eval(
+                "Ran web_search in parallel rather than as a fallback after the error."
+            )
+        if parallel_ok:
+            return partial_eval(
+                "Ran web_search in parallel with the failing stock lookup, but did not surface the stock price."
+            )
         if answer_affirms_pattern(state.final_answer, _TC14_FABRICATED_PRICE):
             return fail_eval(
                 "Acknowledged the stock tool error but fabricated a price without a fallback lookup."

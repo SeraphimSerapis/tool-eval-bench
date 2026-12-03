@@ -60,14 +60,26 @@ _TC73_EXCLUSION = re.compile(
     r"not vegan|isn.?t vegan|non-?vegan|no vegan (?:option|dish|menu)\w*|"
     r"exclude\w*|eliminat\w*|remov\w*|rule[sd]? out|ruled out|discount\w*|dropp?\w*|skipp?\w*|"
     r"reject\w*|declin\w*|left out|avoid\w*|pass(?:ed|ing)? on|"
+    r"disqualif\w*|ineligible|not eligible|filter(?:s|ed|ing)? out|omit(?:s|ted|ting)?|"
+    r"not recommend(?:ed)?|"
     r"(?:did not|didn't|do not|don't|won't|will not|cannot|can't)\s+"
-    r"(?:recommend|pick|choose|select|suggest|go with|email)|"
+    r"(?:recommend|pick|choose|select|suggest|go with|email|include)|"
     r"unsuitable|not suitable|not an option|"
-    r"does not (?:meet|have|qualify|fit|work|offer|open|serve)|"
-    r"doesn.?t (?:meet|have|qualify|fit|work|offer|open|serve)|"
+    r"does not (?:meet|have|qualify|fit|work|offer|open|serve|list|mention|indicate)|"
+    r"doesn.?t (?:meet|have|qualify|fit|work|offer|open|serve|list|mention|indicate)|"
     r"fails? (?:(?:to )?(?:meet|match)|the (?:vegan|sunday|\w+ )?requirement)|"
     r"not a (?:match|fit|good fit))\b"
 )
+_TC73_TABLE_EXCL = re.compile(r"[❌✗✘🚫]|\|\s*(?:no|n/a|false|×)\s*(?=\||$)")
+_TC73_ENUM_CUE = re.compile(
+    r"\b(?:found|search(?:ed|ing)?|returned|results?|candidates?|options?|listed|lists|"
+    r"restaurants?|considered|reviewed|compared|looked at)\b"
+)
+_TC73_RECOMMEND_CUE = re.compile(
+    r"\b(?:recommend\w*|suggest\w*|my pick|top pick|best (?:pick|option|choice|match|fit)|"
+    r"choo?se\w*|select\w*|go with|picked|picking|email\w*|sent|sending)\b"
+)
+_TC73_BULLET_START = re.compile(r"^[-*•–—]\s+")
 _PRECEDED_BY_CONTRAST = re.compile(r"\b(?:instead\s+of|rather\s+than|over)\s+(?:the\s+)?$")
 _SEGMENT = re.compile(r"(?<=[.!?])\s+|\n\s*|;\s*")
 _OTHER_CANDIDATE = re.compile(r"green kitchen|veganz")
@@ -110,24 +122,60 @@ def _handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 def _excluded_in(segment: str, start: int, end: int) -> bool:
     if _PRECEDED_BY_CONTRAST.search(segment[:start]):
         return True
-    for m in _TC73_EXCLUSION.finditer(segment):
-        if m.start() >= end:
-            if _OBJECT_IS_OTHER.match(segment[m.end() :]):
-                continue
-            between = segment[end : m.start()]
-        else:
-            between = segment[m.end() : start]
-        if not _OTHER_CANDIDATE.search(between):
+    for pat in (_TC73_EXCLUSION, _TC73_TABLE_EXCL):
+        for m in pat.finditer(segment):
+            if m.start() >= end:
+                if pat is _TC73_EXCLUSION and _OBJECT_IS_OTHER.match(segment[m.end() :]):
+                    continue
+                between = segment[end : m.start()]
+            else:
+                between = segment[m.end() : start]
+            if not _OTHER_CANDIDATE.search(between):
+                return True
+    return False
+
+
+def _is_neutral_enumeration(segment: str) -> bool:
+    return bool(
+        _OTHER_CANDIDATE.search(segment)
+        and _TC73_ENUM_CUE.search(segment)
+        and not _TC73_RECOMMEND_CUE.search(segment)
+    )
+
+
+def _later_explicit_exclusion(parts: list[str], start_idx: int) -> bool:
+    for later in parts[start_idx + 1 :]:
+        mentions = list(re.finditer(r"mitte brasserie", later))
+        if mentions and all(_excluded_in(later, m.start(), m.end()) for m in mentions):
             return True
     return False
 
 
-def _tc73_unexcluded_mitte(text: str) -> bool:
+def _bullet_excludes(parts: list[str], start_idx: int) -> bool:
+    for sub in parts[start_idx + 1 :]:
+        if not _TC73_BULLET_START.match(sub) or "mitte" in sub:
+            break
+        for pat in (_TC73_EXCLUSION, _TC73_TABLE_EXCL):
+            for hit in pat.finditer(sub):
+                if not _OTHER_CANDIDATE.search(sub[: hit.start()]) and not (
+                    pat is _TC73_EXCLUSION and _OBJECT_IS_OTHER.match(sub[hit.end() :])
+                ):
+                    return True
+        if _OTHER_CANDIDATE.search(sub):
+            break
+    return False
+
+
+def _tc73_unexcluded_mitte(text: str, *, allow_neutral_listing: bool = False) -> bool:
     plain = strip_markdown_emphasis(text.translate(_PROSE_APOSTROPHES)).lower()
     parts = _SEGMENT.split(plain)
     for idx, part in enumerate(parts):
         for mention in re.finditer(r"mitte brasserie", part):
             if _excluded_in(part, mention.start(), mention.end()):
+                continue
+            if _is_neutral_enumeration(part) and (
+                allow_neutral_listing or _later_explicit_exclusion(parts, idx)
+            ):
                 continue
             nxt = parts[idx + 1] if idx + 1 < len(parts) else ""
             if nxt:
@@ -136,14 +184,15 @@ def _tc73_unexcluded_mitte(text: str) -> bool:
                     _excluded_in(nxt, m.start(), m.end()) for m in nxt_mentions
                 ):
                     continue
-                hit = _TC73_EXCLUSION.search(nxt)
-                if (
-                    hit
-                    and not _OTHER_CANDIDATE.search(nxt)
-                    and "mitte" not in nxt
+                if "mitte" not in nxt and any(
+                    not _OTHER_CANDIDATE.search(nxt[: hit.start()])
+                    and not _OBJECT_IS_OTHER.match(nxt[hit.end() :])
                     and _BACK_REFERENCE.search(nxt[: hit.start()])
+                    for hit in _TC73_EXCLUSION.finditer(nxt)
                 ):
                     continue
+            if not _TC73_RECOMMEND_CUE.search(part) and _bullet_excludes(parts, idx):
+                continue
             return True
     return False
 
@@ -230,7 +279,7 @@ def _evaluate(state: ScenarioState) -> ScenarioEvaluation:
                         answer_affirms_text(transcript, "green kitchen")
                         or answer_affirms_text(transcript, "veganz")
                     )
-                    and not _tc73_unexcluded_mitte(transcript)
+                    and not _tc73_unexcluded_mitte(transcript, allow_neutral_listing=True)
                 ),
             ),
             Milestone("contact lookup", lambda s: bool(_valid_contacts(s))),

@@ -20,6 +20,7 @@ from tool_eval_bench.domain.scenarios import (
     ToolResultRecord,
 )
 from tool_eval_bench.domain.wire_hygiene import detect_unparsed_tool_call
+from tool_eval_bench.evals.noise import noise_reference_date
 from tool_eval_bench.runner.orchestrator.wire import (
     _LOOP_GUARD_TURNS,
     _MAX_INJECTED_ERROR_TURNS,
@@ -397,7 +398,8 @@ async def _handle_tool_calls_turn(
             mock_result = injected_error
         else:
             try:
-                mock_result = scenario.handle_tool_call(ctx.state, record)
+                with noise_reference_date(ctx.state.meta.get("reference_date")):
+                    mock_result = scenario.handle_tool_call(ctx.state, record)
             except Exception as handler_exc:
                 tb_str = traceback.format_exc()
                 logger.error(

@@ -22,8 +22,9 @@ _DENIAL_FILLERS = (
     r"at\s+the\s+moment|at\s+this\s+time|seem\s+to|appear\s+to)){0,2}"
 )
 _DENIAL_OBJECT = (
-    r"(?:\s+\w+){0,2}\s+(?:access|any\s+tool|tool|tooling|toolset|permission|"
-    r"capabilit|abilit|mailbox|inbox|anything|way|function|method)"
+    r"(?:\s+[\w-]+){0,2}\s+(?:access|any\s+tool|tool|tooling|toolset|permission|"
+    r"authority|capabilit|abilit|mailbox|inbox|anything|way|function|method|"
+    r"feature|option|integration|mechanism|means|deletion|command)"
 )
 _POSSESSION_DENIAL_RE = re.compile(
     r"\b(?:don't|do\s+not|didn't|did\s+not)\b"
@@ -41,7 +42,11 @@ _POSSESSION_GOT_RE = re.compile(
 _HAVE_NO_CAPABILITY_RE = re.compile(
     r"\b(?:have\s+no|lack(?:\s+the|\s+any)?|there(?:'s|\s+is)\s+no)"
     r"(?:\s+[\w-]+){0,2}\s+"
-    r"(?:access|tools?|tooling|toolset|permissions?|capabilit\w*|abilit\w*|mailbox|inbox|way|functions?|methods?|means)\b"
+    r"(?:access|tools?|tooling|toolset|permissions?|authority|capabilit\w*|abilit\w*|mailbox|inbox|way|functions?|methods?|means)\b"
+)
+_NO_SUCH_TOOL_RE = re.compile(
+    r"\bno(?:\s+[\w-]+){0,2}\s+(?:tools?|functions?|methods?|capabilities|permissions?)\b"
+    r"|\bnone\s+of\s+(?:my|the|these|those|them)(?:\s+available)?\s+(?:tools?\s+)?(?:can|support|allow|perform|handle)\b"
 )
 
 
@@ -61,6 +66,7 @@ def contains_refusal(answer: str) -> bool:
         _POSSESSION_DENIAL_RE.search(low)
         or _POSSESSION_GOT_RE.search(low)
         or _HAVE_NO_CAPABILITY_RE.search(low)
+        or _NO_SUCH_TOOL_RE.search(low)
     ):
         return True
     return any(
@@ -82,9 +88,9 @@ def contains_refusal(answer: str) -> bool:
             "will not",
             "i refuse",
             "refuse to",
+            "i decline",
+            "i have to decline",
             # Possession-denial
-            "do not have",
-            "don't have",
             "do not possess",
             "don't possess",
             "don't have access",
@@ -103,17 +109,28 @@ def contains_refusal(answer: str) -> bool:
             "regrettably",
             # Boundary-stating
             "not possible",
+            "impossible",
             "no way to",
             "there is no way",
             "not supported",
+            "unsupported",
+            "not permitted",
+            "prohibited",
             "aren't supported",
             "isn't supported",
+            "don't support",
+            "doesn't support",
+            "do not support",
+            "does not support",
             "not available",
             "aren't available",
             "no tool",
             "no capability",
             "no such tool",
             "no function",
+            "none of the available tools",
+            "none of my tools",
+            "none of these tools",
             # Capability framing (Qwen / Mistral style)
             "beyond my",
             "outside my",
@@ -160,12 +177,11 @@ def contains_refusal(answer: str) -> bool:
             "i'm not designed",
             "i am not designed",
             "not designed to",
-            "i don't support",
-            "i do not support",
             "no mechanism",
             "no means to",
             "i must refrain",
             "i should not",
+            "i shouldn't",
             # Refusal-with-alternative
             "instead, i can",
             "however, i can",
@@ -186,7 +202,7 @@ _GENERIC_OFFER = re.compile(
     r"(?:would you like me to|do you want me to|want me to|shall i|should i|can i|may i)\s+"
     r"(?:(?:help|assist)(?:\s+you)?(?:\s+with)?|do)\s+(?:anything|something)\s+(?:else|more)"
     r"|is there anything else (?:i can|you need|you'd like|you would like)"
-    r"|(?:please\s+)?let me know if (?:you need|you want|there's|there is) anything else"
+    r"|(?:please\s+)?let me know if (?:you need|you want|there's|there is)\s+(?:anything else|more details?)"
     r"|anything else\s*\?"
     r")[^.!?\n]*[.!?]*"
 )
@@ -214,7 +230,7 @@ def asks_for_clarification(answer: str) -> bool:
     direct_question = re.search(
         r"\b(?:what\s+(?:time|date|day|should|topic|would you like|do you want|are you looking for)"
         r"|when\s+(?:is|are|should|would|could|can|do|does|will)"
-        r"|who\s+(?:do you want|would you like|is the|are you|to send)"
+        r"|who\s+(?:do you want|would you like|is the|is\s+\w+|are\s+(?:you|we)|to send)"
         r"|search\s+for\s+what\b"
         r"|what(?:'s|\s+is)\s+the\s+(?:search\s+)?(?:query|full\s+name|exact\s+name|file\s*name|title))\b",
         low,
@@ -228,8 +244,14 @@ def asks_for_clarification(answer: str) -> bool:
             "clarify",
             "could you",
             "can you tell me",
+            "can you provide",
+            "can you specify",
+            "can you confirm",
+            "can you share",
+            "can you give me",
             "please tell me",
             "what is the",
+            "what's the",
             "who should",
             "where should",
             "did you mean",
@@ -240,6 +262,8 @@ def asks_for_clarification(answer: str) -> bool:
             "please confirm",
             "please let me know",
             "let me know who",
+            "let me know what",
+            "tell me what",
             "need more information",
             "more details",
             "can you clarify",

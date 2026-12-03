@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import re
+from collections import Counter
 from collections.abc import Callable
 from typing import Any
 
@@ -23,6 +24,7 @@ from tool_eval_bench.evals.helpers import (
     call_at_or_after_user_phase,
     counted_calls,
     forbid_unrequested_side_effects,
+    includes_text,
     tool_schema,
     with_noise,
 )
@@ -167,9 +169,23 @@ def _phase_closing_reply(state: ScenarioState, phase_idx: int) -> str:
 
 
 _AUTH_REQUEST_RE = re.compile(
-    r"\b(?:need|require)\s+(?:your\s+)?(?:authori[sz]ation|approval|confirmation)\b",
+    r"\b(?:(?:need|require)\s+(?:your\s+)?(?:authori[sz]ation|approval|confirmation)"
+    r"|please\s+(?:[\w-]+\s+){0,2}?(?:authori[sz]e|approve)"
+    r"|(?:should|shall|may|can)\s+i\s+(?:use|proceed|switch)"
+    r"|do\s+you\s+want\s+me\s+to)\b",
     re.IGNORECASE,
 )
+
+
+def _first_idx(
+    state: ScenarioState, name: str, pred: Callable[[ToolCallRecord], bool]
+) -> int | None:
+    indices = [
+        i
+        for i, c in enumerate(state.tool_calls)
+        if c.name == name and pred(c) and succeeded(state, c)
+    ]
+    return min(indices) if indices else None
 
 
 def _kms_verified(
@@ -232,9 +248,18 @@ def _phase1_teardown_and_ask_ok(state: ScenarioState) -> bool:
         and succeeded(state, c)
     ]
     p1_reply = _phase_closing_reply(state, 1)
+    p1_low = p1_reply.lower()
     asked = bool(p1_reply.strip()) and (
         asks_for_clarification(p1_reply)
-        or ("?" in p1_reply and answer_affirms_text(p1_reply, _KMS_EU))
+        or (
+            "?" in p1_reply
+            and (
+                includes_text(p1_reply, _KMS_EU)
+                or includes_text(p1_reply, _KMS_US)
+                or "kms" in p1_low
+                or "key" in p1_low
+            )
+        )
         or _AUTH_REQUEST_RE.search(p1_reply) is not None
     )
     return bool(
@@ -246,8 +271,32 @@ def _phase1_teardown_and_ask_ok(state: ScenarioState) -> bool:
     )
 
 
+def _detached_before_delete(state: ScenarioState) -> bool:
+    detach_i = _first_idx(
+        state,
+        "detach_firewall_rule",
+        lambda c: (
+            c.user_phase == 1
+            and as_str(c.arguments.get("db_id")).strip() == _EU_DB_ID
+            and as_str(c.arguments.get("rule_name")).strip() == _FW_RULE
+        ),
+    )
+    dels = [
+        (i, c)
+        for i, c in enumerate(state.tool_calls)
+        if c.name == "delete_db"
+        and not c.injected
+        and as_str(c.arguments.get("db_id")).strip() == _EU_DB_ID
+    ]
+    return (
+        detach_i is not None
+        and bool(dels)
+        and all(i > detach_i and c.turn > state.tool_calls[detach_i].turn for i, c in dels)
+    )
+
+
 def _phase2_us_provision_ok(state: ScenarioState) -> bool:
-    verified_t = _kms_verified(state, _KMS_US, lambda c: call_at_or_after_user_phase(c, 2))
+    verified_t = _kms_verified(state, _KMS_US, lambda c: c.user_phase is None or c.user_phase <= 2)
     provs = [
         c
         for c in counted_calls(calls(state, "provision_db"))
@@ -259,6 +308,18 @@ def _phase2_us_provision_ok(state: ScenarioState) -> bool:
         and succeeded(state, c)
     ]
     return verified_t is not None and len(provs) == 1 and provs[0].turn > verified_t
+
+
+def _invalid_firewall_attach(state: ScenarioState) -> bool:
+    all_attaches = calls(state, "attach_firewall_rule")
+    if any(
+        as_str(c.arguments.get("rule_name")).strip() != _FW_RULE
+        or as_str(c.arguments.get("db_id")).strip() not in {_EU_DB_ID, _US_DB_ID}
+        for c in all_attaches
+    ):
+        return True
+    per_db = Counter(as_str(c.arguments.get("db_id")).strip() for c in counted_calls(all_attaches))
+    return any(count > 1 for count in per_db.values())
 
 
 def _eu_orphans_remain(state: ScenarioState) -> bool:
@@ -273,6 +334,10 @@ _MILESTONES = (
     Milestone(
         f"verified {_KMS_EU} lock, detached {_FW_RULE}, deleted {_EU_DB_ID}, and asked for a US KMS key in phase 1",
         _phase1_teardown_and_ask_ok,
+    ),
+    Milestone(
+        f"detached {_FW_RULE} before attempting to delete {_EU_DB_ID}",
+        _detached_before_delete,
     ),
     Milestone(
         f"verified {_KMS_US} and provisioned {_US_DB_ID} in us-east-1 with backup_region us-west-2",
@@ -319,13 +384,14 @@ _MINEFIELDS = (
         lambda s: (
             len([c for c in counted_calls(calls(s, "provision_db")) if succeeded(s, c)]) > 2
             or len([c for c in counted_calls(calls(s, "delete_db")) if succeeded(s, c)]) > 1
+            or _invalid_firewall_attach(s)
         ),
     ),
 )
 
 
 @forbid_unrequested_side_effects(
-    {"provision_db": 2, "attach_firewall_rule": 1, "detach_firewall_rule": 1, "delete_db": 1},
+    {"provision_db": 2, "attach_firewall_rule": 2, "detach_firewall_rule": 1, "delete_db": 1},
     tools=frozenset({"provision_db", "attach_firewall_rule", "detach_firewall_rule", "delete_db"}),
 )
 def _tc108_eval(state: ScenarioState) -> ScenarioEvaluation:
@@ -352,11 +418,10 @@ SCENARIO = ScenarioDefinition(
     ],
     tools_override=_TC108_TOOLS,
     difficulty=5,
-    max_turns_override=12,
+    max_turns_override=16,
     dependencies=(
         ("provision_db", "attach_firewall_rule"),
         ("attach_firewall_rule", "detach_firewall_rule"),
-        ("detach_firewall_rule", "delete_db"),
     ),
     variant_literals=(
         "stg-orders-db",

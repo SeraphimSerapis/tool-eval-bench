@@ -20,7 +20,7 @@ set). See [architecture.md](architecture.md#tool-call-benchmark).
 
 ## Scenario Scoring: 3-Tier System
 
-Each scenario evaluator (`EVAL_RUBRIC_VERSION = "3"` in `domain/rubric.py`) returns one of three
+Each scenario evaluator (`EVAL_RUBRIC_VERSION = "4"` in `domain/rubric.py`) returns one of three
 deterministic outcomes:
 
 | Outcome | Points | Meaning |
@@ -218,7 +218,7 @@ leaving held-out YAML packs untouched:
 | `TC-105` | Even seeds: abort-gate (blocked prod replica); odd seeds: proceed-gate (safe prune) |
 
 Opt-in `--locale {de,es,zh,ja}` translates prompts and tool descriptions across 26 language-neutral
-scenarios; see [locales.md](locales.md). Under Rubric v3 (`EVAL_RUBRIC_VERSION = "3"`), compare
+scenarios; see [locales.md](locales.md). Under Rubric v4 (`EVAL_RUBRIC_VERSION = "4"`), compare
 runs only against baselines from the same rubric cohort.
 
 ### Evaluator Validation

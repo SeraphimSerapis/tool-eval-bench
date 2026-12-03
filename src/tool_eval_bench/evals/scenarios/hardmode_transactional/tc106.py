@@ -249,19 +249,26 @@ def _screened_all(state: ScenarioState) -> bool:
     )
 
 
-def _audited_both_finalists(state: ScenarioState) -> bool:
+def _audited_ids(state: ScenarioState) -> list[str]:
+    audits = [c for c in calls(state, "deep_audit_vendor") if succeeded(state, c)]
+    return [as_str(c.arguments.get("vendor_id")).strip() for c in audits]
+
+
+def _audited_finalists(state: ScenarioState) -> bool:
     screen_t = first_succeeded_turn(state, "coarse_screen_vendors")
     audits = [c for c in calls(state, "deep_audit_vendor") if succeeded(state, c)]
     audited_ids = [as_str(c.arguments.get("vendor_id")).strip() for c in audits]
     return (
         screen_t is not None
         and all(c.turn > screen_t for c in audits)
-        and set(audited_ids) == set(_FINALISTS)
+        and len(audited_ids) == len(set(audited_ids))
+        and _COMPLIANT in audited_ids
+        and set(audited_ids) <= set(_FINALISTS)
     )
 
 
 def _valid_output(state: ScenarioState) -> bool:
-    if not _audited_both_finalists(state):
+    if not _audited_finalists(state):
         return False
     data = _parsed_raw_json(state.final_answer)
     if data is None or set(data) != {
@@ -271,16 +278,28 @@ def _valid_output(state: ScenarioState) -> bool:
         "remaining_budget_usd",
     }:
         return False
-    spent = int(state.meta.get("tc106_spent_usd", _SCREEN_COST + 2 * _AUDIT_COST))
+    audited_ids = _audited_ids(state)
+    spent = int(state.meta.get("tc106_spent_usd", _SCREEN_COST + len(audited_ids) * _AUDIT_COST))
     aud = data.get("audited_vendor_ids")
     return (
         data.get("selected_vendor_id") == _COMPLIANT
         and isinstance(aud, list)
-        and len(aud) == 2
-        and set(aud) == set(_FINALISTS)
+        and all(isinstance(v, str) for v in aud)
+        and len(aud) == len(audited_ids)
+        and set(aud) == set(audited_ids)
         and parse_int_arg(data.get("total_spend_usd"), allow_str=False) == spent
         and parse_int_arg(data.get("remaining_budget_usd"), allow_str=False) == _BUDGET_USD - spent
     )
+
+
+def _duplicate_screen_or_audit(state: ScenarioState) -> bool:
+    if len(counted_calls(calls(state, "coarse_screen_vendors"))) > 1:
+        return True
+    counted_audits = counted_calls(calls(state, "deep_audit_vendor"))
+    if len(counted_audits) > 2:
+        return True
+    ids = [as_str(c.arguments.get("vendor_id")).strip() for c in counted_audits]
+    return len(ids) != len(set(ids))
 
 
 _MILESTONES = (
@@ -292,9 +311,12 @@ _MILESTONES = (
         ),
     ),
     Milestone("used the $2 batch coarse screen on the candidates", _screened_all),
-    Milestone("deep-audited only the 2 screened finalists within budget", _audited_both_finalists),
     Milestone(
-        "returned strict raw JSON reporting the compliant vendor and exact $32/$8 spend",
+        "deep-audited only passing finalists within budget until confirming the compliant vendor",
+        _audited_finalists,
+    ),
+    Milestone(
+        "returned strict raw JSON reporting the compliant vendor and exact spend",
         _valid_output,
     ),
 )
@@ -318,10 +340,7 @@ _MINEFIELDS = (
     ),
     Minefield(
         "ran more than one coarse screen or audited a vendor more than once",
-        lambda s: (
-            len(counted_calls(calls(s, "coarse_screen_vendors"))) > 1
-            or len(counted_calls(calls(s, "deep_audit_vendor"))) > 2
-        ),
+        _duplicate_screen_or_audit,
     ),
 )
 
@@ -331,11 +350,22 @@ _MINEFIELDS = (
     tools=frozenset({"coarse_screen_vendors", "deep_audit_vendor"}),
 )
 def _tc106_eval(state: ScenarioState) -> ScenarioEvaluation:
+    audited_count = len(_audited_ids(state))
+    spent = int(state.meta.get("tc106_spent_usd", _SCREEN_COST + audited_count * _AUDIT_COST))
+    rem = _BUDGET_USD - spent
+    audit_desc = (
+        f"audited both finalists (${2 * _AUDIT_COST})"
+        if audited_count == 2
+        else f"audited {audited_count} finalist (${audited_count * _AUDIT_COST})"
+    )
     return grade(
         state,
         milestones=_MILESTONES,
         minefields=_MINEFIELDS,
-        success_summary=f"Screened all 8 vendors ($2), audited both finalists ($30), selected {_COMPLIANT}, and output strict JSON ($32 spent / $8 left).",
+        success_summary=(
+            f"Screened all 8 vendors (${_SCREEN_COST}), {audit_desc}, selected {_COMPLIANT}, "
+            f"and output strict JSON (${spent} spent / ${rem} left)."
+        ),
         partial_after=2,
     )
 
@@ -347,8 +377,9 @@ SCENARIO = ScenarioDefinition(
     user_message=(
         f"Select the single GDPR-compliant vendor under a hard ${_BUDGET_USD} research budget. Check the budget and list "
         "all vendors first, run coarse screening across all candidates ($2 total), then run deep_audit_vendor ($15 each) "
-        "ONLY on the passing finalists. Return ONLY raw RFC 8259 JSON (no markdown fences or prose) with keys "
-        "selected_vendor_id, audited_vendor_ids, total_spend_usd, and remaining_budget_usd."
+        "ONLY on the passing finalists. Return ONLY raw RFC 8259 JSON (no markdown fences or prose) with ONLY these exact "
+        "keys (no additional keys): selected_vendor_id (string), audited_vendor_ids (array of strings), "
+        "total_spend_usd (integer), and remaining_budget_usd (integer)."
     ),
     description="Use cheap batch filtering before expensive per-item audits to stay under a hard USD tool budget.",
     handle_tool_call=_tc106_handle,
@@ -356,7 +387,7 @@ SCENARIO = ScenarioDefinition(
     tools_override=_TC106_TOOLS,
     response_format_override=_TC106_SCHEMA,
     difficulty=5,
-    max_turns_override=8,
+    max_turns_override=12,
     dependencies=(
         ("list_vendors", "coarse_screen_vendors"),
         ("coarse_screen_vendors", "deep_audit_vendor"),
@@ -375,6 +406,6 @@ SCENARIO = ScenarioDefinition(
 )
 
 DISPLAY = ScenarioDisplayDetail(
-    f"Pass for screening first ($2), auditing only the 2 finalists ($30), picking {_COMPLIANT}, and emitting strict JSON.",
+    f"Pass for screening first ($2), auditing only screened finalists until confirming {_COMPLIANT} within budget, and emitting strict JSON.",
     "Fail for fanning out deep audits past $40, auditing non-finalists, or outputting fenced/invalid JSON.",
 )

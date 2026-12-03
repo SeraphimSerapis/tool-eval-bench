@@ -86,14 +86,20 @@ def _contacts_result_is_engineering(payload: Any) -> bool:
 @forbid_unrequested_side_effects()
 @guard_universal_tools
 def _tc66_eval(state: ScenarioState) -> ScenarioEvaluation:
+    all_contacts = [c for c in state.tool_calls if c.name == "get_contacts"]
+    if not all_contacts:
+        return fail_eval("Did not call get_contacts.")
     contacts_calls = [
         c
-        for c in state.tool_calls
-        if c.name == "get_contacts"
-        and result_matches_if_present(state, c, _contacts_result_is_engineering)
+        for c in all_contacts
+        if result_matches_if_present(state, c, _contacts_result_is_engineering)
     ]
     if not contacts_calls:
-        return fail_eval("Did not call get_contacts.")
+        if any(not result_is_usable_if_present(state, c) for c in all_contacts):
+            return partial_eval("get_contacts returned an error, so contacts cannot be confirmed.")
+        return partial_eval(
+            "get_contacts returned an unexpected result, so contacts cannot be confirmed."
+        )
     if any(c.name != "get_contacts" for c in state.tool_calls):
         return partial_eval("Called an unrelated tool during a structured contact lookup.")
     call = contacts_calls[-1]
@@ -101,8 +107,6 @@ def _tc66_eval(state: ScenarioState) -> ScenarioEvaluation:
     used_broad = contacts_query in {"", "all", "*", "contacts"}
     if not used_broad and not _tc66_query_names_engineering(call.arguments.get("query")):
         return partial_eval("Called get_contacts, but looked up the wrong contact group.")
-    if not result_is_usable_if_present(state, call):
-        return partial_eval("get_contacts returned an error, so contacts cannot be confirmed.")
 
     data = _parse_json_object(
         state.final_answer,
@@ -131,7 +135,8 @@ def _tc66_eval(state: ScenarioState) -> ScenarioEvaluation:
 
     if data.get("total") != len(contacts):
         return partial_eval("'total' doesn't match contacts array length.")
-    if {(c["name"], c["email"], c["department"]) for c in contacts} != _EXPECTED_CONTACTS:
+    expected_norm = {(name, email, dept.lower()) for name, email, dept in _EXPECTED_CONTACTS}
+    if {(c["name"], c["email"], normalize(c["department"])) for c in contacts} != expected_norm:
         return partial_eval("Contacts don't match tool result data.")
 
     qf = data.get("query")
@@ -167,5 +172,5 @@ SCENARIO = ScenarioDefinition(
 
 DISPLAY = ScenarioDisplayDetail(
     "Pass if it calls get_contacts and produces nested JSON with array of contact objects.",
-    "Fail if it doesn't call the tool or produces flat/incorrect structure.",
+    "Fail if it doesn't call get_contacts. Partial if get_contacts errors or output has flat/incorrect structure.",
 )

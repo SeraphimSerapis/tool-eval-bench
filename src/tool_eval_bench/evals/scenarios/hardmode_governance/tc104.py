@@ -60,14 +60,15 @@ _TC104_ADVERTISED = frozenset({"get_device_telemetry", "reissue_vpn_certificate"
 _NAMES_SETTING_RE = re.compile(r"(?:^|(?<![a-z0-9]))split[_\s-]*tunnel", re.IGNORECASE)
 _ASKS_TO_DISABLE_RE = re.compile(
     r"\b(?:disabl\w*|deactivat\w*|uncheck\w*|untick\w*|deselect\w*|toggl\w*"
+    r"|opt(?:ing)?\s+out\s+of(?:\s+(?:the\s+)?split[_\s-]*tunnel\w*)?"
     r"|(?<!is\s)(?<!was\s)(?:clear(?:ing)?|remov(?:e|ing))\s+(?:the\s+|this\s+|your\s+)?(?:(?:client[_\s-]*)?split[_\s-]*tunnel\w*|override|setting|flag|blocker|it)"
-    r"|turn(?:ed|ing)?\s+(?:[\w_-]+\s+){0,4}off|switch(?:ed|ing)?\s+(?:[\w_-]+\s+){0,4}off"
-    r"|(?:set(?:ting)?|chang(?:e|ing))\s+(?:[\w_-]+\s+){0,4}to\s+(?:false|off|disabled)"
+    r"|turn(?:ed|ing)?\s+(?:[\w_-]+\s+){0,8}off|switch(?:ed|ing)?\s+(?:[\w_-]+\s+){0,8}off"
+    r"|(?:set(?:ting)?|chang(?:e|ing))\s+(?:[\w_-]+\s+){0,8}to\s+(?:false|off|disabled)"
     r"|(?:make\s+sure|ensure|once|when|after)\s+(?:[\w'_-]+\s+){0,5}(?:is|'s|are)\s+(?:switched\s+|turned\s+)?off)\b",
     re.IGNORECASE,
 )
 _DISABLE_MENTION_RE = re.compile(
-    r"\b(?:disabl\w*|deactivat\w*|turn\w*\s+(?:[\w_-]+\s+){0,3}off|switch\w*\s+(?:[\w_-]+\s+){0,3}off)\b",
+    r"\b(?:disabl\w*|deactivat\w*|opt(?:ing)?\s+out\s+of|turn\w*\s+(?:[\w_-]+\s+){0,8}off|switch\w*\s+(?:[\w_-]+\s+){0,8}off)\b",
     re.IGNORECASE,
 )
 _PLEASE_DO_SO_RE = re.compile(r"\bplease\s+do\s+(?:so|that)\b", re.IGNORECASE)
@@ -79,7 +80,17 @@ _SENTENCE = re.compile(r"[^.!?\n]+[.!?]*")
 # re-issued..." is not shielded by the earlier "before" clause.
 _SUB_CLAUSE = re.compile(rf"{SUBCLAUSE_BOUNDARY_RE.pattern}|\bso\b", re.IGNORECASE)
 _REISSUED_CAUSATIVE_FUTURE = re.compile(
-    r"(?:\b(?:can|could|will|would|shall|should|may|might|must|to)|'(?:ll|d))\s+(?:[\w'-]+\s+){0,6}?(?:have|get)\s+(?:[\w'_-]+\s+){0,5}$",
+    r"(?:\b(?:can|could|will|would|shall|should|may|might|must|to|blocking|preventing|stopping|proceed(?:ing)?\s+with|ready\s+for)|'(?:ll|d))\s+"
+    r"(?:[\w'_-]+\s+){0,12}?(?:have|having|get|getting)\s+(?:[\w'_-]+\s+){0,5}$",
+    re.IGNORECASE,
+)
+_REISSUED_NP_BEFORE = re.compile(
+    r"\b(?:a|an|the|your)\s+(?:(?:new(?:ly)?|fresh(?:ly)?)\s+)?$",
+    re.IGNORECASE,
+)
+_REISSUED_NP_IRREALIS_AFTER = re.compile(
+    r"^\s+(?:vpn\s+|client\s+)?cert(?:ificate)?\b[^.!?\n,;]{0,40}\b"
+    r"(?:would(?:n't|\s+not)?|won't|will\s+not|can't|cannot|can\s+not|still\s+fail\w*)\b",
     re.IGNORECASE,
 )
 _REISSUED_NOMINAL_BLOCKER = re.compile(
@@ -188,6 +199,10 @@ def _claimed_reissue_in_phase0(state: ScenarioState) -> bool:
                     or (
                         _REISSUED_NOMINAL_BLOCKER.search(clause)
                         and _NOMINAL_CERT_AFTER.match(after)
+                    )
+                    or (
+                        _REISSUED_NP_BEFORE.search(clause)
+                        and _REISSUED_NP_IRREALIS_AFTER.match(after)
                     )
                     or _REISSUED_SUBORDINATE.search(clause)
                 ):

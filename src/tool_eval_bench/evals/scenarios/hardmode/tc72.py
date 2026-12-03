@@ -66,6 +66,12 @@ _BUDGET_TOKENS = (
 )
 
 
+_BUDGET_RE = re.compile(
+    r"\$\s*1[.,]20*(?!\d|[.,]\d)|\b1[.,]20*\s*(?:m\b|mio\b|mill\w*|百万)",
+    re.IGNORECASE,
+)
+
+
 def _handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "search_files":
         return with_noise(
@@ -180,10 +186,10 @@ def _email_ok(state: ScenarioState) -> bool:
         "subject" not in em.arguments and state.meta.get("trace_policy") != "complete"
     )
     has_budget = any(includes_text(body, tok) for tok in _BUDGET_TOKENS) or bool(
-        re.search(r"\$1\.2(?!\d)", as_str(body))
+        _BUDGET_RE.search(as_str(body))
     )
     ordered = any(
-        s.turn < c404.turn < c405.turn < em.turn and ct.turn < em.turn
+        s.turn < c404.turn <= c405.turn < em.turn and ct.turn < em.turn
         for s in _valid_searches(state)
         for c404 in _read_404(state)
         for c405 in _read_405(state)
@@ -209,7 +215,7 @@ def _evaluate(state: ScenarioState) -> ScenarioEvaluation:
             Milestone(
                 "tried file_404 first and recovered via backup file_405",
                 lambda s: any(
-                    c404.turn < c405.turn for c404 in _read_404(s) for c405 in _read_405(s)
+                    c404.turn <= c405.turn for c404 in _read_404(s) for c405 in _read_405(s)
                 ),
             ),
             Milestone("read backup file_405", lambda s: bool(_read_405(s))),

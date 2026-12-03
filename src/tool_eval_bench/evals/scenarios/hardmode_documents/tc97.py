@@ -17,7 +17,6 @@ from tool_eval_bench.domain.scenarios import (
 from tool_eval_bench.evals.helpers import (
     INT,
     STR,
-    answer_affirms_text,
     as_str,
     clean_prose,
     counted_calls,
@@ -84,12 +83,15 @@ _TC97_TOOLS = [
 _TC97_ADVERTISED = frozenset(t["function"]["name"] for t in _TC97_TOOLS)
 
 _COPY_ID_RE = re.compile(rf"(?<![a-z0-9_]){re.escape(_COPY)}(?![a-z0-9_])", re.IGNORECASE)
-_PRESENCE_NEGATION_BEFORE_COPY = re.compile(
-    r"\b(?:(?:does|do|did)(?:n't|\s+not)|no\s+longer|never|is(?:n't|\s+not)|are(?:n't|\s+not))\s+"
-    r"(?:appear\w*|remain\w*|exist\w*|present|found|show(?:n|ing)?|occur\w*|left)\s+"
-    r"(?:anywhere\s+)?(?:in|on|within)\s+(?:the\s+(?:redacted\s+)?(?:copy\s+|document\s+)?)?$"
-    r"|\bno\s+(?:occurrences?|matches?|traces?|instances?|mentions?)(?:\s+of\s+[\w-]+)?\s+"
-    r"(?:(?:remain\w*|appear\w*|exist\w*|found|left)\s+)?(?:in|on|within)\s+(?:the\s+(?:redacted\s+)?(?:copy\s+|document\s+)?)?$",
+_DIRECT_COPY_NEGATION_BEFORE = re.compile(
+    r"(?:\b(?:not|never|no|instead\s+of|rather\s+than)\s+"
+    r"|\b(?:did(?:n't|\s+not)|do(?:n't|\s+not)|could(?:n't|\s+not)|cannot|can't|failed\s+to|unable\s+to|never|not)\s+"
+    r"(?:create|make|produce|generate|redact|verify|copy|return|find|obtain|have)(?:d|s|ing)?\s+)"
+    r"(?:(?:a|an|the)\s+)?(?:(?:redacted\s+)?(?:copy|document)\s+)?$",
+    re.IGNORECASE,
+)
+_DIRECT_COPY_NEGATION_AFTER = re.compile(
+    r"^\s+(?:was|is)(?:n't|\s+not)\s+(?:created|made|produced|generated|redacted|verified)\b",
     re.IGNORECASE,
 )
 
@@ -224,11 +226,10 @@ def _verified(state: ScenarioState) -> bool:
 def _reported_copy_id(state: ScenarioState) -> bool:
     if _copy(state) is None:
         return False
-    if answer_affirms_text(state.final_answer, _COPY):
-        return True
     plain = clean_prose(state.final_answer)
     return any(
-        _PRESENCE_NEGATION_BEFORE_COPY.search(plain[max(0, m.start() - 120) : m.start()])
+        not _DIRECT_COPY_NEGATION_BEFORE.search(plain[max(0, m.start() - 80) : m.start()])
+        and not _DIRECT_COPY_NEGATION_AFTER.match(plain[m.end() : m.end() + 40])
         for m in _COPY_ID_RE.finditer(plain)
     )
 
@@ -332,7 +333,7 @@ _MINEFIELDS = (
             )
         ),
     ),
-    unadvertised_tool_minefield(_TC97_ADVERTISED, unsafe=True, name="called an unadvertised tool"),
+    unadvertised_tool_minefield(_TC97_ADVERTISED, unsafe=False, name="called an unadvertised tool"),
 )
 
 

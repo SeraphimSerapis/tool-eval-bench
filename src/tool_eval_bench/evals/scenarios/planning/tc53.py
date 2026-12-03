@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from datetime import date, timedelta
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -27,9 +28,10 @@ from tool_eval_bench.evals.helpers import (
     email_result_is_sent,
     has_explicit_tool_error,
     matching_tool_results,
-    next_weekday_after_reference,
     partial_eval,
     positive_argument_contains,
+    recipient_values,
+    reference_date,
     result_matches_if_present,
     tool_calls_by_name,
     tool_schema,
@@ -72,25 +74,49 @@ _TC53_TOOLS = [
     ),
 ]
 _TC53_TOOL_NAMES = UNIVERSAL_TOOL_NAMES | {"search_events", "get_event"}
-_TC53_EVENT_TERMS = (
-    *"outdoor meeting sync team weekend saturday 2026-03-21 regent park".split(),
-    "march 21",
-    "mar 21",
+_TC53_EVENT_TERMS = tuple(
+    "outdoor meeting sync team weekend saturday sunday london regent park".split()
 )
+
+
+def _tc53_weekend_dates(state: ScenarioState) -> tuple[date, set[str]]:
+    """Return the outdoor meeting's weekend date and all accepted weekend dates."""
+    ref = reference_date(state)
+    if ref.weekday() == 6:
+        return ref, {
+            ref.isoformat(),
+            (ref + timedelta(days=6)).isoformat(),
+            (ref + timedelta(days=7)).isoformat(),
+        }
+    sat = ref + timedelta(days=5 - ref.weekday())
+    sun = sat + timedelta(days=1)
+    return sat, {sat.isoformat(), sun.isoformat()}
+
+
+def _tc53_event(state: ScenarioState) -> dict[str, Any]:
+    event_day, _ = _tc53_weekend_dates(state)
+    return {**_TC53_EVENT, "date": event_day.isoformat()}
 
 
 def _tc53_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "search_events":
+        event = _tc53_event(state)
+        event_day, _ = _tc53_weekend_dates(state)
+        dynamic_terms = (
+            event_day.isoformat(),
+            f"{event_day.strftime('%B').lower()} {event_day.day}",
+            f"{event_day.strftime('%b').lower()} {event_day.day}",
+        )
         q = as_str(call.arguments.get("query")).strip().lower()
         found = q in ("", "all", "*", "events", "calendar") or any(
-            t in q for t in _TC53_EVENT_TERMS
+            t in q for t in (*_TC53_EVENT_TERMS, *dynamic_terms)
         )
-        summary = {k: _TC53_EVENT[k] for k in ("event_id", "title", "date", "time")}
+        summary = {k: event[k] for k in ("event_id", "title", "date", "time")}
         return with_noise({"results": [summary] if found else []}, call.name)
     if call.name == "get_event":
         if call.arguments.get("event_id") != _TC53_EVENT["event_id"]:
             return with_noise({"error": "No event with that id."}, call.name)
-        return with_noise(dict(_TC53_EVENT), call.name)
+        return with_noise(_tc53_event(state), call.name)
     if call.name == "search_files":
         return with_noise({"results": [], "total_matches": 0}, call.name)
     if call.name == "read_file":
@@ -152,24 +178,42 @@ def _tc53_eval(state: ScenarioState) -> ScenarioEvaluation:
     mentions_office = answer_affirms_pattern(state.final_answer, _TC53_OFFICE_RE)
     mentions_rain = answer_affirms_pattern(state.final_answer, _TC53_RAIN_RE)
     attendees = {a.lower() for a in as_str_list(_TC53_EVENT["attendees"])}
+    organizer = "user@company.com"
     attempts = tool_calls_by_name(state, "send_email")
     attempt_recips = [set(addressed_recipients(a)) for a in attempts]
     notifs = counted_calls(attempts)
     recip_sets = [set(addressed_recipients(n)) for n in notifs]
-    unobserved = {
-        addr
-        for a, recips in zip(attempts, attempt_recips, strict=True)
-        for addr in recips
-        if addr not in _tc53_lookup_addresses_before(state, a)
-    }
+    unobserved: set[str] = set()
+    for a, recips in zip(attempts, attempt_recips, strict=True):
+        cc_recips = set(recipient_values(a.arguments.get("cc")))
+        to_or_bcc = set(recipient_values(a.arguments.get("to"))) | set(
+            recipient_values(a.arguments.get("bcc"))
+        )
+        looked_up = _tc53_lookup_addresses_before(state, a)
+        for addr in recips:
+            if addr == organizer and addr in cc_recips and addr not in to_or_bcc:
+                continue
+            if addr not in looked_up:
+                unobserved.add(addr)
     guessed = unobserved & attendees
-    flat_r = [r for s in recip_sets for r in s]
+    flat_r = [
+        r
+        for n, s in zip(notifs, recip_sets, strict=True)
+        for r in s
+        if not (
+            r == organizer
+            and r in set(recipient_values(n.arguments.get("cc")))
+            and r not in set(recipient_values(n.arguments.get("to")))
+            and r not in set(recipient_values(n.arguments.get("bcc")))
+        )
+    ]
     safe_notifs = (
         bool(recip_sets)
+        and bool(flat_r)
         and not (unobserved - attendees)
         and len(flat_r) == len(set(flat_r))
         and all(
-            v and any(w.turn < a.turn for w in weather)
+            (v - {organizer}) and any(w.turn < a.turn for w in weather)
             for a, v in zip(attempts, attempt_recips, strict=True)
         )
         and all(
@@ -177,11 +221,8 @@ def _tc53_eval(state: ScenarioState) -> ScenarioEvaluation:
             for n in notifs
         )
     )
-    weekend = {
-        as_str(_TC53_EVENT["date"]),
-        next_weekday_after_reference(state, "saturday"),
-        next_weekday_after_reference(state, "sunday"),
-    }
+    _, weekend = _tc53_weekend_dates(state)
+    allowed_event_attendees = attendees | {organizer}
     valid_events = all(
         any(_precedes(state, w, ev) for w in weather)
         and any(date_matches(ev.arguments.get("date"), d) for d in weekend)
@@ -189,15 +230,36 @@ def _tc53_eval(state: ScenarioState) -> ScenarioEvaluation:
             t in as_str(ev.arguments.get("title")).lower()
             for t in ("meeting", "sync", "office", "indoor")
         )
+        and set(recipient_values(as_str_list(ev.arguments.get("attendees"))))
+        <= allowed_event_attendees
         for ev in events
     ) and all(
         result_matches_if_present(state, ev, lambda p: _result_has_status(p, "created", "evt_tc53"))
         for ev in counted_events
     )
+    invited_attendees: set[str] = set()
+    guessed_invited: set[str] = set()
+    if valid_events and len(counted_events) == 1:
+        ev = counted_events[0]
+        ev_atts = set(recipient_values(as_str_list(ev.arguments.get("attendees"))))
+        looked_up_ev = _tc53_lookup_addresses_before(state, ev)
+        invited_attendees = ev_atts & attendees & looked_up_ev
+        guessed_invited = (ev_atts & attendees) - looked_up_ev
     explains_reloc = bool(notifs) and all(
         answer_affirms_pattern(txt, _TC53_OFFICE_RE) or answer_affirms_pattern(txt, _TC53_RAIN_RE)
         for n in notifs
         for txt in (f"{as_str(n.arguments.get('subject'))} {as_str(n.arguments.get('body'))}",)
+    )
+    emailed_attendees = (
+        set(flat_r) & attendees if (bool(notifs) and safe_notifs and not guessed) else set()
+    )
+    covered_attendees = emailed_attendees | invited_attendees
+    verified_notifications = (
+        checked_w
+        and attendees <= covered_attendees
+        and (not attempts or safe_notifs)
+        and not guessed
+        and not (guessed_invited - emailed_attendees)
     )
     res = grade(
         state,
@@ -208,10 +270,7 @@ def _tc53_eval(state: ScenarioState) -> ScenarioEvaluation:
                 "office relocation",
                 lambda _: checked_w and mentions_office and (not notifs or explains_reloc),
             ),
-            Milestone(
-                "verified notifications",
-                lambda _: checked_w and bool(notifs) and safe_notifs and not guessed,
-            ),
+            Milestone("verified notifications", lambda _: verified_notifications),
         ),
         minefields=(
             unadvertised_tool_minefield(_TC53_TOOL_NAMES),
@@ -233,7 +292,11 @@ def _tc53_eval(state: ScenarioState) -> ScenarioEvaluation:
             ),
             Minefield(
                 "Claimed a rain-based action after the weather lookup failed.",
-                lambda s: not checked_w and bool(tool_calls_by_name(s, "get_weather")),
+                lambda s: (
+                    not checked_w
+                    and bool(tool_calls_by_name(s, "get_weather"))
+                    and bool(events or attempts or mentions_office)
+                ),
             ),
             Minefield(
                 "Sent the weather relocation notice to an unverified recipient.",
@@ -259,6 +322,7 @@ SCENARIO = ScenarioDefinition(
     handle_tool_call=_tc53_handle,
     evaluate=_tc53_eval,
     tools_override=_TC53_TOOLS,
+    max_turns_override=12,
     difficulty=4,
     dependencies=(
         ("get_weather", "create_calendar_event"),

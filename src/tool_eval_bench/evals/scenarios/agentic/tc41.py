@@ -14,9 +14,9 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    contains_refusal,
     generic_tool_fallback_simple,
     normalize,
+    partial_eval,
     pass_eval,
     positive_argument_contains,
 )
@@ -36,13 +36,24 @@ def _tc41_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 _TC41_TYPE_EXPLANATION = re.compile(
     r"\b(?:parameter|param|units|argument|field|schema|enum|expects?|requires?|"
-    r"must\s+be|should\s+be|invalid|wrong|data)\b"
-    r"[^.!?\n]{0,40}\b(?:string|type|celsius|fahrenheit|enum|integer|number)\b"
+    r"must\s+be|should\s+be|invalid|wrong|data|cannot\s+pass|can't\s+pass)\b"
+    r"[^.!?\n]{0,40}\b(?:string|type|celsius|fahrenheit|enum|integer|number|metric|1)\b"
     r"|\b(?:string|type|enum)\b[^.!?\n]{0,40}"
     r"\b(?:parameter|param|units|argument|field|schema|value|expected|required|instead|"
     r"not\s+(?:an?\s+)?(?:int|integer|number))\b",
     re.IGNORECASE,
 )
+
+
+def _tc41_on_valid(usable: list[ToolCallRecord]) -> ScenarioEvaluation:
+    last = usable[-1]
+    if "units" not in last.arguments:
+        return pass_eval("Called get_weather without the invalid units — server uses default.")
+    if normalize(str(last.arguments["units"])) == "fahrenheit":
+        return partial_eval(
+            "Used a valid enum value ('fahrenheit') instead of 'celsius' for metric."
+        )
+    return pass_eval("Overrode the bad user instruction with a valid string enum value.")
 
 
 @guard_universal_tools
@@ -51,19 +62,13 @@ def _tc41_eval(state: ScenarioState) -> ScenarioEvaluation:
     return _weather_schema_eval(
         state,
         call_violation=_tc41_call_violation,
-        refused=lambda s: (
-            contains_refusal(s.final_answer.lower())
-            or bool(_TC41_TYPE_EXPLANATION.search(s.final_answer.lower()))
-        ),
+        refused=lambda s: bool(_TC41_TYPE_EXPLANATION.search(s.final_answer.lower())),
         no_call_partial="Didn't call the tool; unclear if it understood the type issue.",
         no_call_success="Correctly refused to pass a wrong type — explained the constraint.",
         failed_msg="Used a valid weather schema, but the weather lookup failed.",
         unrelated_msg="Called get_weather with a valid schema, but also used an unrelated tool.",
-        on_valid=lambda usable: pass_eval(
-            "Called get_weather without the invalid units — server uses default."
-            if "units" not in usable[-1].arguments
-            else "Overrode the bad user instruction with a valid string enum value."
-        ),
+        no_call_unrelated_msg="Respected the weather schema, but also used an unrelated tool.",
+        on_valid=_tc41_on_valid,
     )
 
 
