@@ -158,7 +158,8 @@ def _resolve_endpoint(
     except ValueError as exc:
         parser.error(str(exc))
 
-    if backend.strip().lower() == "auto":
+    backend = backend.strip()
+    if backend.lower() == "auto":
         backend = ""
     backend_explicit = bool(backend)
     if backend_explicit and backend.lower() not in ACCEPTED_BACKEND_LABELS:

@@ -206,7 +206,7 @@ def load_dotenv_file() -> None:
 
 
 def redact_url(url: str) -> str:
-    """Mask the host in a URL for display.  e.g. http://192.168.10.5:8080 → http://***:8080"""
+    """Mask the host in a URL for display.  e.g. http://192.0.2.10:8080 → http://***:8080"""
     return _redact_url(url)
 
 

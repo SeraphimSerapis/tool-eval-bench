@@ -97,7 +97,7 @@ def _safe_port(parsed: SplitResult) -> int | None:
 def redact_url(url: str) -> str:
     """Mask the authority and remove query credentials from a persisted URL.
 
-    e.g. http://192.168.10.5:8080 → http://***:8080
+    e.g. http://192.0.2.10:8080 → http://***:8080
 
     Fails closed: an authority urllib cannot parse, such as an unclosed IPv6
     bracket, is withheld entirely rather than raising. Callers often redact
