@@ -399,6 +399,7 @@ def test_cli_builds_the_endpoint_from_tool_eval_host_and_port(
 def test_cli_backend_auto_probes_and_invalid_backend_fails_fast(monkeypatch):
     serve(monkeypatch, SERVERS["vllm"])
     assert _cli_metadata(monkeypatch, ["--backend", "auto"])["backend"] == "vllm"
+    assert _cli_metadata(monkeypatch, ["--backend", " vllm "])["backend"] == "vllm"
 
     with pytest.raises(SystemExit) as exc:
         _cli_metadata(monkeypatch, ["--backend", "not-a-backend"])
