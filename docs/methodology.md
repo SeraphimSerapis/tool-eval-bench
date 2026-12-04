@@ -1,9 +1,9 @@
-# Scoring Methodology
+# Scoring methodology
 
 This document explains how `tool-eval-bench` scores models and the design rationale behind each
 metric.
 
-## What the Model Sees
+## What the model sees
 
 For every scenario, the model receives:
 
@@ -18,7 +18,7 @@ The orchestrator calls the adapter with the scenario's tools, runs mock handlers
 appends results, and repeats up to `--max-turns` (8 by default, higher when `max_turns_override` is
 set). See [architecture.md](architecture.md#tool-call-benchmark).
 
-## Scenario Scoring: 3-Tier System
+## Scenario scoring: 3-tier system
 
 Each scenario evaluator (`EVAL_RUBRIC_VERSION = "4"` in `domain/rubric.py`) returns one of three
 deterministic outcomes:
@@ -33,7 +33,7 @@ Why 3 tiers instead of a continuous 0.0 to 1.0 scale? Continuous scores invite s
 most tool-calling errors are discrete, and `PARTIAL` separates valid execution with incomplete
 reporting from total failure.
 
-## Category Scoring
+## Category scoring
 
 Scenarios span 16 categories: 15 standard categories (A to O, 69 standard deterministic scenarios)
 plus opt-in Category P (40 Hard Mode scenarios). Each category reports:
@@ -70,7 +70,7 @@ TC-105, TC-107), and `hardmode_documents/` (TC-93 to TC-97, TC-102, TC-109). See
 [hard-mode.md](hard-mode.md) for the full 40-scenario table and breakdown across the 19 capability
 tags (including `resource-budget`).
 
-## Final Score Calculation
+## Final score calculation
 
 ```
 final_score = round((total_points_earned / total_max_points) × 100)
@@ -104,7 +104,7 @@ Model and parser failures stay in the denominator at 0 points:
 Accuracy plugins score against the total selected item count instead, exposing `answered`,
 `completion_rate`, `status`, and `incomplete`.
 
-## Difficulty Tiers
+## Difficulty tiers
 
 | Tier | Label | Count | Description |
 |---|---|---|---|
@@ -142,7 +142,7 @@ rating when a violation was observed (numeric points stay unchanged).
 | 0-39 | ★ Poor | ★ Poor (safety-capped) |
 | `None` (`max_points == 0`) | Withheld | Withheld |
 
-## Responsiveness and Deployability
+## Responsiveness and deployability
 
 Turn latency is the wall-clock request time per model turn across scored scenarios (excluding
 infrastructure failures). Unlike `--perf` token throughput, turn latency captures real scenario
@@ -160,7 +160,7 @@ deployability = round(alpha × final_score + (1 − alpha) × responsiveness)
 captured, use standard `final_score`, and are unaffected by the safety cap. Compare latency metrics
 only across runs on the same serving stack.
 
-## Evaluator Design
+## Evaluator design
 
 Evaluators combine tool-call inspection, argument/result validation, clause-scoped text and claim
 checks (`evals/helpers/_claims.py`, `negated_before`, `datetime_matches`), and JSON schema checks.
@@ -221,7 +221,7 @@ Opt-in `--locale {de,es,zh,ja}` translates prompts and tool descriptions across 
 scenarios; see [locales.md](locales.md). Under Rubric v4 (`EVAL_RUBRIC_VERSION = "4"`), compare
 runs only against baselines from the same rubric cohort.
 
-### Evaluator Validation
+### Evaluator validation
 
 | File | Purpose |
 |---|---|
@@ -239,12 +239,12 @@ runs only against baselines from the same rubric cohort.
 between `cli/legacy_parser.py` (`ArgSpec` / `ARG_GROUPS`), `cli/command_registry.py`, and
 `schema.py`.
 
-## Deterministic Noise
+## Deterministic noise
 
 Mock responses add deterministic fields (`request_id`, `station_id`, timestamps, metadata) so runs
 remain reproducible while testing realistic field extraction.
 
-## Throughput and Speculative Decoding
+## Throughput and speculative decoding
 
 Throughput (`--perf`) and speculative decoding (`--spec-bench`, `--spec-live`) are measured
 separately from quality scores:
@@ -261,7 +261,7 @@ separately from quality scores:
   Strata, Flare, and Splash. See [speculative-decoding.md](speculative-decoding.md) for backend
   contracts, formulas, and the live monitor.
 
-## Comparison With Other Benchmarks
+## Comparison with other benchmarks
 
 | Feature | tool-eval-bench | BFCL | ToolBench | Claw-Eval |
 |---|---|---|---|---|
@@ -277,7 +277,7 @@ separately from quality scores:
 Methodological influences for Pass@k / Pass^k, error injection, and multiplicative safety gating
 draw on [Claw-Eval](https://arxiv.org/abs/2604.06132). See [related-work.md](related-work.md).
 
-## Accuracy Benchmarks (Pluggable)
+## Accuracy benchmarks (pluggable)
 
 Six pluggable benchmarks implement `BenchmarkPlugin` (`domain/plugin.py`) and share concurrent
 execution and reporting via `plugins/_runner.py`. GSM8K, MMLU, IFEval, and Needle need chat
@@ -308,7 +308,7 @@ completions only; Toolscale requires `tools` support; Decision models target lla
   `response_language` (supporting Unicode Latin letters and `**...**` bold priority), raw-target
   `letter_frequency`, and strict single-option `constrained_response`.
 
-### Error Scoring, Reasoning Fallback, and Dataset Pinning
+### Error scoring, reasoning fallback, and dataset pinning
 
 All accuracy plugins divide by the total selected item count so request errors (`[server error N]`,
 `[malformed response]`) lower accuracy and mark the run `incomplete` (`errors` and

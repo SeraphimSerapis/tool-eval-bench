@@ -10,7 +10,6 @@ reports/
 runs/
 tests/
 docs/
-compare/
 *.md
 !README.md
 .env

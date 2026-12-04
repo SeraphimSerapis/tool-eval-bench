@@ -55,6 +55,7 @@ from tool_eval_bench.cli.reviewer import (
 )
 from tool_eval_bench.cli.scored_run import DECISION_JUDGE_API_KEY_ENV, DECISION_JUDGE_MODEL_ENV
 from tool_eval_bench.cli.server import DISCOVERY_PORTS as _DISCOVERY_PORTS
+from tool_eval_bench.domain.engines import ACCEPTED_BACKEND_LABELS, BACKEND_LABELS
 from tool_eval_bench.domain.errors import NO_SERVER
 from tool_eval_bench.domain.models import ChatMessage, RunContext
 from tool_eval_bench.domain.review import ReviewerSettings, without_auth_headers
@@ -157,7 +158,11 @@ def _resolve_endpoint(
     except ValueError as exc:
         parser.error(str(exc))
 
+    if backend.strip().lower() == "auto":
+        backend = ""
     backend_explicit = bool(backend)
+    if backend_explicit and backend.lower() not in ACCEPTED_BACKEND_LABELS:
+        parser.error(f"Unsupported backend: {backend}. Supported: {', '.join(BACKEND_LABELS)}")
     args._request_headers = request_headers
     args._session_header = session_header
     probe_headers = _attach_session_id(request_headers, session_header)

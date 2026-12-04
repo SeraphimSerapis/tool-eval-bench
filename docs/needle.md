@@ -69,8 +69,8 @@ step). `--needle-only` skips the scenarios entirely.
 
 The terminal prints the grid, then two numbers:
 
-- **Retrieval accuracy** — the share of cells that came back with the needle.
-- **Effective context** — the largest haystack size that retrieved the needle at
+- **Retrieval accuracy.** The share of cells that came back with the needle.
+- **Effective context.** The largest haystack size that retrieved the needle at
   *every* depth. This is the number worth quoting. A model advertising 128K that
   misses a needle at 32K does not have 128K of usable context, whatever the
   config says. `none` means even the smallest size tested had a miss. Like the

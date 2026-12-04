@@ -8,7 +8,6 @@ recursive-include src/tool_eval_bench/storage/reports/card/fonts *.ttf *.txt
 prune .agents
 prune .github
 prune changelog.d
-prune compare
 prune docs
 prune examples
 prune scripts

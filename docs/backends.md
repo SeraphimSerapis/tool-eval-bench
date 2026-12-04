@@ -440,10 +440,10 @@ Practical serving notes:
 
 LiteLLM and similar routers expose several models behind one endpoint:
 
-1. **Auto-detection** — when `/v1/models` returns multiple models, the CLI shows
+1. **Auto-detection.** When `/v1/models` returns multiple models, the CLI shows
    an interactive picker.
-2. **Explicit selection** — `--model <alias>` skips the picker.
-3. **Multi-model comparison** — run one invocation per model, then compare:
+2. **Explicit selection.** `--model <alias>` skips the picker.
+3. **Multi-model comparison.** Run one invocation per model, then compare:
 
 ```bash
 tool-eval-bench run --model gpt-4o --base-url http://litellm:4000

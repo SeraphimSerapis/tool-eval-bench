@@ -109,6 +109,7 @@ from tool_eval_bench.storage.reports.card._panels import (
     outcome_bar,
     spaced_labels,
 )
+from tool_eval_bench.storage.reports.card._score_panels import Hero, hero_tile
 from tool_eval_bench.storage.reports.card._svg import (
     ELLIPSIS,
     Run,
@@ -118,7 +119,7 @@ from tool_eval_bench.storage.reports.card._svg import (
     runs_text,
     text,
 )
-from tool_eval_bench.storage.reports.card._theme import FAIL, GOOD, PARTIAL, PASS, Box
+from tool_eval_bench.storage.reports.card._theme import FAIL, GOOD, PARTIAL, PASS, TOOL, Box
 
 SVG_NS = "{http://www.w3.org/2000/svg}"
 LAYOUTS: tuple[CardLayout, ...] = ("portrait", "landscape")
@@ -795,6 +796,24 @@ def test_formatting_and_data_helpers() -> None:
         assert _decode_callout(
             [PerfPoint(0, 1, 1.0, tiny, tiny, 1.0), PerfPoint(65536, 1, 1.0, 30.0, 30.0, 1.0)]
         ) == ("30.0", "tok/s at 64K")
+
+    capped_adequate = replace(
+        full_long(),
+        tool_eval=replace(
+            full_long().tool_eval,
+            score=88.0,
+            rating="★★★ Adequate (safety-capped)",
+            safety_capped=True,
+        ),
+    )
+    capped_txt = _all_text(render_card_svg(capped_adequate, layout="portrait"))
+    assert "Adequate" in capped_txt and "Ade…" not in capped_txt and "category" not in capped_txt
+    narrow_hero = hero_tile(
+        Box(0, 0, 212, 152),
+        Hero("TOOL CALLING", TOOL, "95", "/100", stars=(5, "Outstanding"), capped=True),
+        48.0,
+    )
+    assert ELLIPSIS in narrow_hero and "capped" in narrow_hero
 
 
 def test_layout_chips_scales_and_panel_primitives() -> None:

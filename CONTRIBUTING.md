@@ -8,7 +8,7 @@ inflating scores or hiding failure modes.
 
 ## Development setup
 
-Supported Python versions are 3.11 to 3.13. From a fresh checkout using `uv` (or `pip` in a `.venv`):
+Supports Python 3.11 to 3.13. From a fresh checkout using `uv` (or `pip` in a `.venv`):
 
 ```bash
 git clone https://github.com/SeraphimSerapis/tool-eval-bench.git
@@ -77,7 +77,7 @@ TOOL_EVAL_CANARY_BASE_URL=http://host:port/v1 \
   `.env.example`, `MANIFEST.in`) require a nonempty `changelog.d/<issue-or-+slug>.<type>.md`
   fragment or a visible text edit to an existing unreleased fragment (whitespace-only edits do not
   count).
-- `CHANGELOG.md` must never be edited directly (towncrier generates it).
+- Record user-facing changes under `changelog.d/`; `towncrier` generates `CHANGELOG.md` at release.
 - Fork pull requests must enable **Allow edits from maintainers** (note GitHub's
   [fork permission docs](https://docs.github.com/en/pull-requests/how-tos/work-with-forks/allowing-changes-to-a-pull-request-branch-created-from-a-fork)).
 

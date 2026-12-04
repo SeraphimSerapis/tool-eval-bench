@@ -14,7 +14,7 @@ Checklist for publishing a new release.
    uvx towncrier build --version X.Y.Z           # writes CHANGELOG.md and deletes fragments
    ```
 
-   This inserts a `## [X.Y.Z] — YYYY-MM-DD` section into `CHANGELOG.md` and deletes the consumed
+   This inserts a dated `## [X.Y.Z]` release section into `CHANGELOG.md` and deletes the consumed
    files in `changelog.d/`. Review the draft before writing.
 
 3. **Lint, format, type-check, and run the randomized suite:**
@@ -51,12 +51,11 @@ Checklist for publishing a new release.
 
 5. **Build and smoke-test the isolated wheel:**
    ```bash
-   rm -rf dist
-   .venv/bin/python -m pip install build
-   .venv/bin/python -m build --wheel
-   .venv/bin/python -m venv /tmp/tool-eval-wheel-smoke
-   /tmp/tool-eval-wheel-smoke/bin/python -m pip install dist/*.whl
-   /tmp/tool-eval-wheel-smoke/bin/python -m pip check
+   rm -rf /tmp/tool-eval-wheel-build /tmp/tool-eval-wheel-smoke
+   uv build --wheel --out-dir /tmp/tool-eval-wheel-build
+   uv venv /tmp/tool-eval-wheel-smoke
+   uv pip install --python /tmp/tool-eval-wheel-smoke/bin/python /tmp/tool-eval-wheel-build/*.whl
+   uv pip check --python /tmp/tool-eval-wheel-smoke/bin/python
    /tmp/tool-eval-wheel-smoke/bin/tool-eval-bench --version
    /tmp/tool-eval-wheel-smoke/bin/tool-eval-bench --help
    for command in run probe bench spec-live decision-live plugin compare compare-report history leaderboard export resume delete serve card; do
@@ -65,8 +64,8 @@ Checklist for publishing a new release.
    ```
 
    Verify via `importlib.resources` in `/tmp/tool-eval-wheel-smoke` that
-   `tool_eval_bench.evals.yaml_scenarios/weather.yaml` loads and all bundled card fonts and licenses
-   (`Inter-OFL.txt`, `JetBrainsMono-OFL.txt`, `SOURCES.txt`, plus
+   `weather.yaml` under `tool_eval_bench.evals.yaml_scenarios` loads and all bundled card fonts and
+   licenses (`Inter-OFL.txt`, `JetBrainsMono-OFL.txt`, `SOURCES.txt`, plus
    `storage.reports.card._fonts.font_file_names()`) ship in the wheel.
 
 ## Tagging

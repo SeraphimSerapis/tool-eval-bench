@@ -10,26 +10,26 @@ Pluggable accuracy benchmarks evaluate model knowledge and instruction-following
 **Recommended:** Install the `datasets` library for fast, rate-limit-free downloads directly from the HuggingFace git repo:
 
 ```bash
-uv tool install 'tool-eval-bench[hf] @ git+https://github.com/SeraphimSerapis/tool-eval-bench.git'
+uv tool install 'tool-eval-bench[hf]'
 
 # or, in a checkout
 pip install -e '.[hf]'
 ```
 
-Without it, the tool falls back to the HuggingFace REST API (which has rate limits and may fail with HTTP 429 on large datasets like MMLU). Downloads are resumable either way — if interrupted, re-running picks up where it stopped.
+Without it, the tool falls back to the HuggingFace REST API (which has rate limits and may fail with HTTP 429 on large datasets like MMLU). Downloads are resumable either way: if interrupted, re-running picks up where it stopped.
 
 ```bash
-# GSM8K — math reasoning
+# GSM8K: math reasoning
 tool-eval-bench plugin gsm8k                         # 200 questions, 8-shot
 tool-eval-bench plugin gsm8k --limit 50              # quick test
 
-# MMLU — multitask knowledge
+# MMLU: multitask knowledge
 tool-eval-bench plugin mmlu                          # 500 questions, 5-shot
 tool-eval-bench plugin mmlu --limit 50               # quick test
 tool-eval-bench plugin mmlu --subjects STEM          # only STEM subjects
 tool-eval-bench plugin mmlu --shots 0                # zero-shot
 
-# IFEval — instruction following
+# IFEval: instruction following
 tool-eval-bench plugin ifeval                        # all 541 prompts
 tool-eval-bench plugin ifeval --limit 20             # quick test
 
@@ -40,11 +40,11 @@ tool-eval-bench bench --mmlu --ifeval --gsm8k        # all three after tool-eval
 | Flag | Default | Purpose |
 |---|---|---|
 | `--gsm8k` / `--gsm8k-only` | off | Run GSM8K benchmark |
-| `--gsm8k-shots` | 8 | Few-shot examples (0–8) |
+| `--gsm8k-shots` | 8 | Few-shot examples (0 to 8) |
 | `--gsm8k-limit` | 200 | Max questions (0 = all 1,319) |
 | `--gsm8k-shuffle` | off | Shuffle question order (uses `--seed`; without one, draws a seed and records it as `shuffle_seed`) |
 | `--mmlu` / `--mmlu-only` | off | Run MMLU benchmark |
-| `--mmlu-shots` | 5 | Few-shot examples per subject (0–5) |
+| `--mmlu-shots` | 5 | Few-shot examples per subject (0 to 5) |
 | `--mmlu-limit` | 500 | Max questions, sampled proportionally across subjects (0 = all 14,042) |
 | `--mmlu-subjects` | all | Comma-separated subjects or categories (e.g. `STEM,philosophy`); names match in any case, unknown names fail the run |
 | `--ifeval` / `--ifeval-only` | off | Run IFEval benchmark |
@@ -62,7 +62,7 @@ Three additional plugins ship in the same registry and download no external data
 
 ## Throughput benchmark
 
-Throughput measurement uses [llama-benchy](https://github.com/eugr/llama-benchy) — a dedicated benchmarking tool that provides multi-run statistics with mean ± std, proper latency estimation, and cache-busting. Install with `uv tool install 'tool-eval-bench[perf] @ git+https://github.com/SeraphimSerapis/tool-eval-bench.git'` (or `pip install -e '.[perf]'` in a checkout) or ensure `uvx` is on PATH. Progress is shown via a live Rich progress bar. For authenticated endpoints, the regular `--api-key` value is forwarded to llama-benchy's supported CLI option and redacted from logs. Because llama-benchy 0.4.x does not support environment-based credentials, the key may still be visible to process inspection by other users on the same host while the benchmark is running.
+Throughput measurement uses [llama-benchy](https://github.com/eugr/llama-benchy), which provides multi-run statistics with mean ± std, latency estimation, and cache-busting. Install with `uv tool install 'tool-eval-bench[perf]'` (or `pip install -e '.[perf]'` in a checkout) or ensure `uvx` is on `PATH`. Progress shows via a live Rich progress bar. For authenticated endpoints, `--api-key` is forwarded to llama-benchy's supported CLI option and redacted from logs. Because llama-benchy 0.4.x has no environment-based credential option, the key may still be visible in process arguments to other users on the same host while the benchmark runs.
 
 An asterisk on a prefill rate means the first response chunk arrived before the first content token. Older llama-benchy versions can count that early chunk as the end of prefill, so the displayed rate is estimated from end-to-end time to first content token. The numerator follows the benchmark phase: prompt plus depth for a standard run, depth for context load, and prompt for a prefix-cached follow-up. This estimate includes network and queue time; compare it with other estimated rates rather than directly measured prefill rates.
 
@@ -102,7 +102,7 @@ tool-eval-bench bench --perf --tokenizer /models/Qwen3.6/tokenizer.json
 > your HuggingFace cache (`~/.cache/huggingface/hub`, or `HF_HOME`/`HF_HUB_CACHE`),
 > against local model directories, and against the llama.cpp `/props.model_path`.
 > Pass `--tokenizer /path/to/tokenizer.json` (a file or a directory containing one)
-> only to override that, or when nothing is found — the error then lists the
+> only to override that, or when nothing is found; the error then lists the
 > tokenizers your cache does have. To fetch just the tokenizer on a networked host:
 >
 > ```bash
@@ -120,7 +120,7 @@ tool-eval-bench bench --perf --tokenizer /models/Qwen3.6/tokenizer.json
 | `--concurrency` | `"1,2,4"` | Concurrency levels |
 | `--benchy-runs` | 3 | Measurement iterations per test point |
 | `--benchy-latency-mode` | `generation` | Latency mode: `api`, `generation`, `none` |
-| `--benchy-args` | — | Pass-through for arbitrary llama-benchy flags |
+| `--benchy-args` | none | Pass-through for arbitrary llama-benchy flags |
 | `--tokenizer` | auto | Local `tokenizer.json` path; overrides HF-cache auto-detection for `--perf` and `probe --check-template` |
 
 ### Presets
