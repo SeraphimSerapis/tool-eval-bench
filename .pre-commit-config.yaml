@@ -15,13 +15,11 @@ repos:
       - id: check-yaml
       - id: check-toml
       - id: end-of-file-fixer
-        # compare/git/ holds committed generator output; the hook would
-        # fight the generator every time a sample is regenerated. The font
-        # licence texts stay verbatim copies of upstream.
-        exclude: ^(compare/git/|src/tool_eval_bench/storage/reports/card/fonts/.*\.txt$)
+        # The font licence texts stay verbatim copies of upstream.
+        exclude: ^src/tool_eval_bench/storage/reports/card/fonts/.*\.txt$
       - id: trailing-whitespace
         args: [--markdown-linebreak-ext=md]
-        exclude: ^(compare/git/|src/tool_eval_bench/storage/reports/card/fonts/.*\.txt$)
+        exclude: ^src/tool_eval_bench/storage/reports/card/fonts/.*\.txt$
 
   # ── Ruff: lint + format ─────────────────────────────────────
   - repo: https://github.com/astral-sh/ruff-pre-commit

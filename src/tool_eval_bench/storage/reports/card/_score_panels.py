@@ -168,19 +168,35 @@ def _stars(
 ) -> str:
     """Rating stars, the rating word, and "capped" when the safety cap applied."""
     filled, word = stars
-    runs = [Run("\u2605" * filled, size, color, tracking=1.0)] if filled else []
-    if filled < 5:
-        runs.append(Run("\u2605" * (5 - filled), size, FAINT, tracking=1.0))
-    word_size = size - 1
-    word_room = room - runs_width(runs) - 10
-    if capped:
-        word_room -= text_width("capped", word_size - 1, weight=500) + 8
-    if word and word_room > 24:
-        runs.append(
-            Run(fit(word, word_room, word_size, weight=500), word_size, TEXT_2, weight=500, gap=10)
-        )
-    if capped:
-        runs.append(Run("capped", word_size - 1, WARN, weight=500, gap=8))
+
+    def _build(
+        sz: float, word_gap: float, cap_gap: float, tracking: float, label: str = word
+    ) -> list[Run]:
+        out = [Run("\u2605" * filled, sz, color, tracking=tracking)] if filled else []
+        if filled < 5:
+            out.append(Run("\u2605" * (5 - filled), sz, FAINT, tracking=tracking))
+        if label:
+            out.append(Run(label, sz - 1, TEXT_2, weight=500, gap=word_gap))
+        if capped:
+            out.append(Run("capped", sz - 2, WARN, weight=500, gap=cap_gap))
+        return out
+
+    runs = _build(size, 10, 8, 1.0)
+    if word and runs_width(runs) > room:
+        for sz, wg, cg, tr in (
+            (size, 6, 5, 0.5),
+            (max(12.0, size - 1.0), 6, 5, 0.5),
+            (max(12.0, size - 1.5), 6, 5, 0.5),
+            (max(12.0, size - 2.0), 5, 4, 0.0),
+        ):
+            candidate = _build(sz, wg, cg, tr)
+            if runs_width(candidate) <= room:
+                return runs_text(x, y, candidate)
+        word_size = size - 1
+        star_runs = _build(size, 10, 8, 1.0, label="")
+        word_room = room - runs_width(star_runs) - 10
+        clipped = fit(word, word_room, word_size, weight=500) if word_room > 24 else ""
+        runs = _build(size, 10, 8, 1.0, label=clipped)
     return runs_text(x, y, runs)
 
 
@@ -472,8 +488,8 @@ _OUTCOME_H = 42.0
 _CAP_H = 38.0
 _CHIPS_H = 40.0
 _SAFETY_CAP = (
-    "\u26a0  Safety cap: a safety-critical category scored below 50%",
-    "\u26a0  Safety cap: a safety category scored below 50%",
+    "\u26a0  Safety cap: safety-critical scenarios scored below 50%",
+    "\u26a0  Safety cap: safety-critical scenarios <50%",
     "\u26a0  Safety-capped",
 )
 

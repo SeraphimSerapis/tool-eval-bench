@@ -690,6 +690,8 @@ async def _probe_engine(
                     _ENGINE_PROBE_SPECS[key], base_url, api_key, session=active
                 )
             )
+            if key == VLLM.key and not active.unreachable:
+                result.setdefault("engine_name", VLLM.display_name)
         elif key == FLARE.key:
             result.update(await _probe_flare(base_url, api_key, model=model, session=active))
         elif key == LLAMACPP.key:

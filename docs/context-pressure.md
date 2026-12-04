@@ -1,15 +1,12 @@
 # Context pressure
 
-Tool-calling quality often degrades long before the context window is full. These flags pre-fill a configurable share of the window before each scenario, so you can find where a model starts to slip.
-
-
-Tests tool-calling quality when the context window is already heavily utilized. This simulates real-world agentic conversations where the model must make accurate tool-call decisions with thousands of tokens of prior conversation history in its context.
+Tool-calling quality often degrades long before the context window is full. These flags pre-fill a configurable share of the window or a fixed token count before each scenario, simulating long agentic histories so you can locate where a model starts to slip.
 
 ```bash
 # Fill 75% of context before each scenario (recommended)
 tool-eval-bench run --seed 42 --context-pressure 0.75
 
-# Fill 50% — moderate pressure
+# Fill 50% (moderate pressure)
 tool-eval-bench run --seed 42 --context-pressure 0.50
 
 # Override the auto-detected context size
@@ -23,10 +20,10 @@ tool-eval-bench compare <baseline_id> <pressure_id>
 
 | Context Pressure Flag | Default | Purpose |
 |---|---|---|
-| `--context-pressure` | off | Fill ratio (0.0–1.0) of available context |
+| `--context-pressure` | off | Fill ratio (0.0 to 1.0) of available context |
 | `--context-fill-tokens` | off | Fill exactly this many tokens instead of a ratio |
 | `--context-size` | auto | Override context window size (tokens) |
-| `--context-pressure-sweep` | off | Sweep range (e.g. `0.5-1.0`) — find the breaking point |
+| `--context-pressure-sweep` | off | Sweep range (e.g. `0.5-1.0`) to find the breaking point |
 | `--sweep-steps` | 5 | Number of pressure levels to test (minimum 2) |
 
 `tool-eval-bench resume RUN_ID` does not read the pressure settings back from
@@ -64,7 +61,7 @@ be combined with `--context-pressure` or `--context-pressure-sweep`.
 Use `--context-pressure-sweep` to gradually increase pressure and discover exactly where a model starts failing:
 
 ```bash
-# Find breaking point between 90%–100% with fine granularity
+# Find breaking point between 90% and 100% with fine granularity
 tool-eval-bench bench --context-pressure-sweep 0.9-1.0 --sweep-steps 10 --scenarios TC-61 TC-64
 
 # Broad sweep across the full range

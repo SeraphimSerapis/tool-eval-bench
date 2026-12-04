@@ -478,3 +478,39 @@ async def test_explicit_tandemllm_label_is_trusted(monkeypatch):
 def test_near_miss_server_headers_do_not_identify_tandemllm(server):
     response = httpx.Response(200, json={"data": []}, headers={"server": server})
     assert detect_backend_from_response(response, 8000) == ("unknown", "inference server")
+
+
+async def test_vllm_metrics_server_without_version_endpoint_records_engine_name(monkeypatch):
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/metrics":
+            return httpx.Response(200, text="vllm:num_requests_running 1\n")
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "glm-5.3",
+                            "owned_by": "custom-proxy",
+                            "max_model_len": 1048576,
+                        },
+                        {
+                            "id": "glm53",
+                            "owned_by": "custom-proxy",
+                            "max_model_len": 1048576,
+                        },
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    _install(monkeypatch, respond)
+    hint = await metadata.probe_backend_hint("http://test")
+    assert hint == ("vllm", "vLLM")
+    ctx = await metadata.collect_run_context(
+        model="glm-5.3", backend=hint[0], base_url="http://test"
+    )
+    assert ctx.engine_name == "vLLM"
+    assert ctx.engine_version is None
+    assert ctx.max_model_len == 1048576
+    assert ctx.server_model_id == "glm-5.3"

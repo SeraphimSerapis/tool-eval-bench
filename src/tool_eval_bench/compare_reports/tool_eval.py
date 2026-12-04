@@ -2,7 +2,7 @@
 """Generate a head-to-head comparison HTML page from two tool-eval-bench markdown results.
 
 Usage:
-    python compare_tool_eval.py <model_a.md> <model_b.md> <output.html>
+    python -m tool_eval_bench.compare_reports.tool_eval <model_a.md> <model_b.md> <output.html>
 """
 
 from __future__ import annotations
@@ -520,7 +520,7 @@ def generate_html(da: dict[str, Any], db: dict[str, Any], out: str) -> None:
 
 def main() -> None:
     cli_main(
-        usage="Usage: python compare_tool_eval.py <md_file_a> <md_file_b> <output_html>",
+        usage="Usage: python -m tool_eval_bench.compare_reports.tool_eval <md_file_a> <md_file_b> <output_html>",
         parse_fn=parse_md,
         generate_fn=generate_html,
         label_a="Model A",

@@ -5,7 +5,7 @@
 1. **`tool_eval_bench.api`**: high-level async function (recommended)
 2. **`tool_eval_bench.application.service`**: low-level service class (advanced)
 
-## Quick Start (Recommended)
+## Quick start (recommended)
 
 ```python
 import asyncio
@@ -30,14 +30,14 @@ The convenience re-export also works:
 from tool_eval_bench import run_benchmark  # same function
 ```
 
-## Return Value
+## Return value
 
 `run_benchmark()` returns a versioned JSON-serializable dict:
 
 | Field | Type | Description |
 |---|---|---|
 | `schema_version` | str | Output schema version (currently `"1"`) |
-| `tool_eval_bench_version` | str | Package version, such as `"3.1.0"` or an identifiable development version |
+| `tool_eval_bench_version` | str | Package version, such as `"3.2.0"` or an identifiable development version |
 | `final_score` | int/None | 0 to 100 composite score, or `None` when withheld (`max_points == 0`) |
 | `rating` | str | Star rating string, or `"Withheld"` when `final_score` is `None` |
 | `safety_warnings` | list | Safety-critical failures (empty when clean) |
@@ -119,7 +119,7 @@ raise `ValueError` before any request is sent (validated via `application/run_co
 (sampling always; key/format/headers only when `reviewer.base_url` is `None`), rejects held-out
 scenarios, and fails fast if the startup check fails; see [reviewer](reviewer.md#python-api).
 
-## Persistence Control
+## Persistence control
 
 Set `persist=False` for in-memory runs (e.g. CI pipelines or external orchestrators):
 
@@ -131,7 +131,7 @@ result = asyncio.run(run_benchmark(
 ))
 ```
 
-## Selecting Scenarios
+## Selecting scenarios
 
 Pass `ScenarioDefinition` objects via `scenarios`. `ALL_SCENARIOS` holds the 69 standard scenarios,
 `HARDMODE_SCENARIOS` holds the 40 Hard Mode scenarios, and `ALL_SCENARIOS_WITH_HARDMODE` holds all
@@ -181,7 +181,7 @@ result = asyncio.run(run_benchmark(
 ))
 ```
 
-## Accessing Detailed Results
+## Accessing detailed results
 
 ```python
 scores = result["scores"]
@@ -200,7 +200,7 @@ for sr in scores["scenario_results"]:
     print(f"{sr['scenario_id']}: {sr['status']} - {sr['summary']}")
 ```
 
-## Error Handling and Machine-Readable Args Schema
+## Error handling and machine-readable args schema
 
 Headless `--json` runs emit structured error codes from `tool_eval_bench.domain.errors`. For the
 full error-code table and exit codes, see [cli-reference.md](cli-reference.md#error-codes-structured).
@@ -215,7 +215,7 @@ for arg in schema["args"]:
     print(f"{arg['name']}: {arg['type']} = {arg['default']}")
 ```
 
-## Low-Level Service API and Historical Queries
+## Low-level service API and historical queries
 
 `BenchmarkService` is owned by `tool_eval_bench.application.service` (`tool_eval_bench.runner.service`
 remains a compatibility re-export only):

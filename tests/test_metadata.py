@@ -365,7 +365,7 @@ async def test_probe_backend_hint_and_root_paths() -> None:
     # Metrics hit short-circuits
     mc = _mock_async_client([_mock_response(200, text="llamacpp:prompt_tokens_total 5\n")])
     with patch("tool_eval_bench.utils.metadata.httpx.AsyncClient", return_value=mc):
-        assert await probe_backend_hint("http://192.168.10.239:8080") == ("llamacpp", "llama.cpp")
+        assert await probe_backend_hint("http://192.0.2.10:8080") == ("llamacpp", "llama.cpp")
     assert mc.get.await_count == 1
 
     # /props fallback & empty

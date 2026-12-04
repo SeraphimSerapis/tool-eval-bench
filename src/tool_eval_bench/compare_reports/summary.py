@@ -2,7 +2,7 @@
 """Generate a head-to-head comparison HTML from two cross-trial summary markdown files.
 
 Usage:
-    python compare_summary.py <summary_a.md> <summary_b.md> <output.html>
+    python -m tool_eval_bench.compare_reports.summary <summary_a.md> <summary_b.md> <output.html>
 """
 
 from __future__ import annotations
@@ -591,7 +591,7 @@ def generate_html(da: dict[str, Any], db: dict[str, Any], out: str) -> None:
 
 def main() -> None:
     cli_main(
-        usage="Usage: python compare_summary.py <summary_a.md> <summary_b.md> <output_html>",
+        usage="Usage: python -m tool_eval_bench.compare_reports.summary <summary_a.md> <summary_b.md> <output_html>",
         parse_fn=parse_summary,
         generate_fn=generate_html,
         label_a="Summary A",

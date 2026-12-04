@@ -1,9 +1,6 @@
 # Speculative decoding and MTP
 
-Measures how much speculative decoding actually buys you on your deployment: acceptance rate, effective tokens per second, and the speedup against a known baseline. Includes a live monitor for watching acceptance behave under real traffic.
-
-
-Measures the **real-world effectiveness** of multi-token prediction (MTP), draft models, and n-gram speculative decoding. Standard t/s metrics don't capture these benefits — `--spec-bench` does.
+Measures the real-world effectiveness of multi-token prediction (MTP), draft models, and n-gram speculative decoding: acceptance rate, effective tokens per second, and speedup against a baseline. Includes a live monitor for watching acceptance behave under traffic.
 
 ```bash
 # Quick spec-decode benchmark (method shows as unknown unless the server labels it)
@@ -26,9 +23,9 @@ tool-eval-bench bench --perf --spec-bench --seed 42
 |---|---|---|
 | `--spec-bench` | off | Run speculative decoding benchmark |
 | `--spec-method` | `auto` | Method hint for MTP/NEXTN, draft/STANDALONE, DFlash, DSpark, n-gram, EAGLE/EAGLE3, Medusa, MLP speculators, suffix, and custom proposers |
-| `--baseline-tgs` | — | Known baseline tg t/s for speedup calculation |
+| `--baseline-tgs` | none | Known baseline tg t/s for speedup calculation |
 | `--spec-prompts` | `filler,code,structured` | Prompt types to test; labels from `--spec-prompt-file` are accepted too |
-| `--spec-prompt-file` | — | Your own workload: one prompt per line, or JSON lines with `prompt` and an optional `label`. Without an explicit `--spec-prompts` selection every prompt in the file runs alongside the built-in types |
+| `--spec-prompt-file` | none | Your own workload: one prompt per line, or JSON lines with `prompt` and an optional `label`. Without an explicit `--spec-prompts` selection every prompt in the file runs alongside the built-in types |
 | `--depth` | `0` | Context depth sweep, in tokens. Applies to every prompt type: `filler` fills it in both turns, while `code`, `structured`, and `--spec-prompt-file` prompts keep their text as the user turn and get the filler context in the system turn |
 | `--spec-runs` | `3` | Measurements per depth × prompt cell, pooled into one row. One request is only a few dozen speculative steps, so a single run gives a noisy α; the row shows the pooled value and the per-run range |
 | `--temperature` | `0.0` | Sampling temperature for the benchmark requests. Rejection sampling accepts more at low temperature, so greedy reports a ceiling for sampled workloads; the report records the value |
@@ -137,16 +134,16 @@ tool-eval-bench spec-live --metrics-url http://vllm:8080/metrics
 ```
 
 The dashboard shows:
-- **Acceptance rate gauge** — color-coded 0–100% bar over a 30-second rolling window of counter deltas, so a workload change shows up within a few server updates. The session average is a running mean that converges and then hides such changes, so it sits in the metrics grid and the exit summary instead. Direct-gauge backends (SGLang) show the gauge value.
-- **Draft efficiency gauge** — τ next to the draft window, with a tuning hint when `(τ − 1) ÷ window` utilization is low and a smaller window is worth trying
-- **Method badge** — uses explicit configuration or metric labels only. Generic speculative counters report `unknown`; use `--spec-method` to label a known configuration. Strata is recognised by its `strata:` metrics and shows MTP, the only way it drafts.
-- **Draft model name** — shown only when an explicit server configuration identifies it. Multiple `/v1/models` entries are not treated as a drafter relationship.
-- **Per-position acceptance bars** — shown for vLLM, current llama.cpp builds, and Flare when their per-position counters are exported. When vLLM also exports `spec_decode_num_draft_tokens_per_pos`, or Flare exports `flare_speculative_drafts_total` (`offered` and `accepted` outcomes across MTP and copy drafts), that offered count is the denominator, which keeps rates exact when draft length varies
-- **Throughput sparklines** — the last 60 polls of rolling-window accept rate, gen t/s, accepted t/s, and waste ratio with min/max annotations
-- **Session averages** — session α (pooled counters), and gen t/s and accepted t/s averaged over the polls that generated or accepted tokens (visible immediately with 0.0 initial values). SGLang exports no token counters, so its accepted and drafted t/s show `—`
-- **Scrape health** — a failed poll turns the header red and dates the numbers on screen (`⚠ 3 failed polls, data 00:42 old`), so a dead server never looks like a quiet one
-- **Engine status** — GPU KV cache, prefix cache hit rate, running/waiting requests (summed across vLLM data-parallel engines), prompt t/s
-- **Session totals** — cumulative accepted/drafted tokens and session-wide acceptance rate
+- **Acceptance rate gauge.** Color-coded 0 to 100% bar over a 30-second rolling window of counter deltas, so a workload change shows up within a few server updates. The session average is a running mean that converges and then hides such changes, so it sits in the metrics grid and the exit summary instead. Direct-gauge backends (SGLang) show the gauge value.
+- **Draft efficiency gauge.** τ next to the draft window, with a tuning hint when `(τ − 1) ÷ window` utilization is low and a smaller window is worth trying.
+- **Method badge.** Uses explicit configuration or metric labels only. Generic speculative counters report `unknown`; use `--spec-method` to label a known configuration. Strata is recognised by its `strata:` metrics and shows MTP, the only way it drafts.
+- **Draft model name.** Shown only when an explicit server configuration identifies it. Multiple `/v1/models` entries are not treated as a drafter relationship.
+- **Per-position acceptance bars.** Shown for vLLM, current llama.cpp builds, and Flare when their per-position counters are exported. When vLLM also exports `spec_decode_num_draft_tokens_per_pos`, or Flare exports `flare_speculative_drafts_total` (`offered` and `accepted` outcomes across MTP and copy drafts), that offered count is the denominator, which keeps rates exact when draft length varies.
+- **Throughput sparklines.** The last 60 polls of rolling-window accept rate, gen t/s, accepted t/s, and waste ratio with min/max annotations.
+- **Session averages.** Session α (pooled counters), and gen t/s and accepted t/s averaged over the polls that generated or accepted tokens (visible immediately with 0.0 initial values). SGLang exports no token counters, so its accepted and drafted t/s show a dash.
+- **Scrape health.** A failed poll turns the header red and dates the numbers on screen (`⚠ 3 failed polls, data 00:42 old`), so a dead server never looks like a quiet one.
+- **Engine status.** GPU KV cache, prefix cache hit rate, running/waiting requests (summed across vLLM data-parallel engines), and prompt t/s.
+- **Session totals.** Cumulative accepted/drafted tokens and session-wide acceptance rate.
 
 Cumulative counter history and token totals are session-relative. Throughput,
 KV-cache, queue, and SGLang acceptance gauges show the server's current state.

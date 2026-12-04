@@ -61,7 +61,7 @@ tool-eval-bench run --no-preflight
 
 ## Timeouts on thinking models
 
-A timed-out scenario shows as `⏱  TIMEOUT` with `–/2` points, not as a failure. It is excluded from
+A timed-out scenario shows as `⏱  TIMEOUT` without points, not as a failure. It is excluded from
 both the numerator and the denominator, so the run says nothing about the model on that scenario.
 Check `completion_rate` before comparing the score to anything.
 
@@ -239,7 +239,9 @@ PNG export uses the optional `resvg-py` renderer. Without it, `card --png` (or
 Install the `card` extra the same way you installed the tool:
 
 ```bash
-uv tool install 'tool-eval-bench[card] @ git+https://github.com/SeraphimSerapis/tool-eval-bench.git'
+uv tool install 'tool-eval-bench[card]'
+# Or from git:
+# uv tool install 'tool-eval-bench[card] @ git+https://github.com/SeraphimSerapis/tool-eval-bench.git'
 ```
 
 The SVG alone is enough for most uses: browsers, GitHub READMEs, and slide

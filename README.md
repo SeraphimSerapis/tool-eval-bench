@@ -2,48 +2,54 @@
 
 `tool-eval-bench` evaluates LLM tool-calling quality against deterministic mock tools. It runs
 109 scenarios in total across 16 categories: 69 standard deterministic scenarios in categories A-O
-plus 40 Hard Mode scenarios in category P that run on request. Requests target OpenAI-compatible
-`/v1/chat/completions` endpoints or the native Gemini and Anthropic Messages APIs. Every scenario
+plus 40 Hard Mode scenarios in category P on request. Requests target OpenAI-compatible
+`/v1/chat/completions` endpoints or the native Gemini and Anthropic Messages APIs. Each scenario
 scores pass, partial, or fail with a full conversation trace, and throughput, long-context
 retrieval, toolset-scale, accuracy, and decision-model benchmarks run against the same endpoint.
 
-Each scenario observes one assistant conversation with mock tools; it does not evaluate
-independent agents, delegation, or inter-agent handoffs. Base localization coverage is
-German-focused, with 4 opt-in locales (`de`, `es`, `zh`, `ja`) available on 26 language-neutral
-scenarios. Difficulty tiers are author estimates rather than calibrated model rankings.
+Each scenario observes one assistant conversation with mock tools (not open-ended multi-agent
+delegation or handoffs). See [related work](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/related-work.md)
+for how it compares with BFCL, PinchBench, and Claw-Eval.
 
-![tool-eval-bench benchmark output](https://raw.githubusercontent.com/SeraphimSerapis/tool-eval-bench/main/docs/images/benchmark-output.png)
+![tool-eval-bench header](https://raw.githubusercontent.com/SeraphimSerapis/tool-eval-bench/main/docs/images/header.png)
 
 ## Quickstart
 
 ### Install
 
 ```bash
-uv tool install git+https://github.com/SeraphimSerapis/tool-eval-bench.git
+# PyPI (recommended)
+uv tool install tool-eval-bench
+uv tool install 'tool-eval-bench[perf,web,card]'   # optional: throughput, web UI, PNG cards
 
-# Optional extras: perf (llama-benchy), web (Starlette/Uvicorn UI), card (resvg-py PNG export)
+# Or with pip
+pip install tool-eval-bench
+pip install 'tool-eval-bench[perf,web,card]'
+
+# Or directly from GitHub
 uv tool install 'tool-eval-bench[perf,web,card] @ git+https://github.com/SeraphimSerapis/tool-eval-bench.git'
 ```
 
-Also available via [Docker](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/docker.md) or as a [development checkout](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/CONTRIBUTING.md#development-setup).
+You can also run via [Docker](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/docker.md)
+or a [development checkout](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/CONTRIBUTING.md#development-setup).
 
 ### Probe and run
 
-Check the serving stack before blaming the model. `probe` verifies reachability,
-`--check-tools` confirms structured `tool_calls` parsing instead of raw markup in `content`, and
-`--check-template` runs paired replay, multi-turn, and tokenizer special-token leak checks.
+Verify the serving stack before blaming the model. `probe` checks reachability, `--check-tools`
+confirms structured `tool_calls` parsing instead of raw markup in `content`, and `--check-template`
+runs paired replay, multi-turn, and tokenizer special-token leak checks.
 
 ```bash
 tool-eval-bench probe --base-url http://localhost:8000
 tool-eval-bench probe --check-tools --base-url http://localhost:8000
-tool-eval-bench probe --check-template --base-url http://localhost:8000 [--tokenizer MODEL_OR_PATH]
+tool-eval-bench probe --check-template --base-url http://localhost:8000
 
 # Smoke test (core 15 scenarios), standard 69, and full 109 with Hard Mode
 tool-eval-bench run --short --base-url http://localhost:8000
 tool-eval-bench run --seed 42
 tool-eval-bench run --seed 42 --hardmode
 
-# Inspect stored runs, compare pairs, browse locally, or render a shareable card
+# Inspect stored runs, compare pairs, launch the web UI, or render a card
 tool-eval-bench history
 tool-eval-bench leaderboard
 tool-eval-bench compare <run-a> <run-b>
@@ -60,7 +66,7 @@ LiteLLM, Ollama, and TGI.
 |---|---|---|
 | **Tool-call quality** | 69 standard deterministic scenarios across categories A-O covering tool selection, parameter precision, multi-step chains, refusal, error recovery, localization, instruction following, safety and prompt injection, 52-tool namespaces, autonomous planning, and structured output | [methodology](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/methodology.md) |
 | **Hard Mode** | 40 opt-in adversarial, stateful, transactional, governance, and resource-budget scenarios in category P, broken down by 19 capability tags in reports | [hard-mode](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/hard-mode.md) |
-| **Throughput** | llama-bench-style prefill and generation speed with depth and concurrency sweeps; `--perf-preset long` sweeps depth to 128K | [benchmarks](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/benchmarks.md) |
+| **Throughput** | `llama-benchy` prefill and generation speed with depth and concurrency sweeps; `--perf-preset long` sweeps depth to 128K | [benchmarks](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/benchmarks.md) |
 | **Long-context retrieval** | Needle-in-a-haystack across context lengths and depths, reporting effective context | [needle](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/needle.md) |
 | **Toolset scale** | Tool selection across tool count, description similarity, query cues, catalog density, and description quality, separating call accuracy from call rate | [toolscale](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/toolscale.md) |
 | **Context pressure** | Pre-fill a share of the window or a fixed token count before each scenario to locate quality drops | [context-pressure](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/context-pressure.md) |
@@ -70,10 +76,7 @@ LiteLLM, Ollama, and TGI.
 
 Mock tool responses include deterministic payload noise (extra metadata, timestamps, nested objects)
 so models must extract fields from API-shaped responses. An asterisk on a prefill rate marks an
-estimate derived from time to first content token; see [throughput](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/benchmarks.md).
-
-> **Scope.** This suite measures tool-calling quality, not open-ended multi-agent systems. See
-> [related work](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/related-work.md) for how it compares with BFCL, PinchBench, and Claw-Eval.
+estimate derived from time to first content token; see [throughput](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/benchmarks.md#throughput-benchmark).
 
 ## Scoring and comparability
 
@@ -164,28 +167,26 @@ also set the report's backend label. See [specifying the server](https://github.
 Run `tool-eval-bench COMMAND --help` for flags, or see [docs/cli-reference.md](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/cli-reference.md). Scenario IDs passed to `--scenarios` resolve across all 109 scenarios without requiring `--hardmode`.
 
 ```bash
-# 1. Smoke test 5 scenarios
-tool-eval-bench run --scenarios TC-01 TC-02 TC-03 TC-04 TC-05
+# 1. Run specific categories or scenario IDs (IDs resolve across all 109 scenarios)
+tool-eval-bench run --categories K O --seed 42
+tool-eval-bench run --scenarios TC-01 TC-49 TC-89 TC-106
 
-# 2. Full 109-scenario suite (standard + Hard Mode)
-tool-eval-bench run --seed 42 --hardmode
-
-# 3. Long-context throughput sweep to 128K
+# 2. Long-context throughput sweep to 128K
 tool-eval-bench bench --perf-only --perf-preset long
 
-# 4. Multi-trial Pass@k / Pass^k with throughput
+# 3. Multi-trial Pass@k / Pass^k with throughput
 tool-eval-bench bench --seed 42 --trials 3 --perf
 
-# 5. Seeded fixture variants and translated locale run
+# 4. Seeded fixture variants and translated locale run
 tool-eval-bench run --hardmode --variant-seed 1 --locale de --seed 42
 
-# 6. Pre-execution turn review with a second model
+# 5. Pre-execution turn review with a second model
 tool-eval-bench run --base-url http://localhost:8003 --reviewer-base-url http://localhost:8001 --reviewer-scope tools
 
-# 7. Optional decision-model answer audits (deterministic scores stay unchanged)
+# 6. Optional decision-model answer audits (deterministic scores stay unchanged)
 tool-eval-bench run --hardmode --decision-judge --decision-judge-base-url http://localhost:8084/v1
 
-# 8. Re-test discordant scenarios between two runs (both endpoints or one active server)
+# 7. Re-test discordant scenarios between two runs (both endpoints or one active server)
 tool-eval-bench compare <run-a> <run-b> --retest-diffs --trials 5
 tool-eval-bench run --scenarios-from-diff <run-a> <run-b> --trials 5
 ```
@@ -234,8 +235,8 @@ JSONL progress events on stderr. Validate external configurations against
 
 ## Contributing and license
 
-Development setup, quality-bar commands, coverage floors, and pull request requirements live in
-[CONTRIBUTING.md](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/CONTRIBUTING.md). `CHANGELOG.md` is generated by towncrier; record user-facing changes as fragments
+Development setup, quality checks, coverage floors, and pull request rules live in
+[CONTRIBUTING.md](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/CONTRIBUTING.md). `towncrier` generates `CHANGELOG.md`; record user-facing changes as fragments
 under [`changelog.d/`](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/changelog.d/README.md).
 
 Scenario methodology adapted from [ToolCall-15](https://github.com/stevibe/ToolCall-15) by

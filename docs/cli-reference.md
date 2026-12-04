@@ -240,15 +240,18 @@ never print verbatim in reports. Invocations without tool-call scenarios warn an
 ## Accuracy benchmarks (pluggable)
 
 Six plugins run via `tool-eval-bench plugin <name>` or flat `--<stem>` / `--<stem>-only` flags.
-GSM8K (`--gsm8k`, `--gsm8k-only`, `--gsm8k-shots`, `--gsm8k-limit`, `--gsm8k-shuffle`), MMLU
-(`--mmlu`, `--mmlu-only`, `--mmlu-shots`, `--mmlu-limit`, `--mmlu-subjects`), and IFEval
-(`--ifeval`, `--ifeval-only`, `--ifeval-limit`) download and cache HuggingFace datasets; see
-[benchmarks.md](benchmarks.md). Needle (`--needle`, `--needle-only`, `--needle-depths`,
-`--needle-lengths`), Toolscale (`--toolscale`, `--toolscale-only`, `--toolscale-counts`,
-`--toolscale-similarity`, `--toolscale-cues`, `--toolscale-fillers`, `--toolscale-descriptions`,
-`--toolscale-limit`, `--toolscale-catalog`), and Decision models (`--decision-bench`,
-`--decision-bench-only`, `--decision-live`, `--decision-live-interval`) download nothing; see
-[needle.md](needle.md), [toolscale.md](toolscale.md), and [decision-models.md](decision-models.md).
+Under `plugin <name>`, the grid and subset flags take short names (`--shots`, `--limit`,
+`--shuffle`, `--subjects`, `--depths`, `--lengths`, `--counts`, `--similarity`, `--cues`,
+`--fillers`, `--descriptions`, `--catalog`). GSM8K (`--gsm8k`, `--gsm8k-only`, `--gsm8k-shots`,
+`--gsm8k-limit`, `--gsm8k-shuffle`), MMLU (`--mmlu`, `--mmlu-only`, `--mmlu-shots`, `--mmlu-limit`,
+`--mmlu-subjects`), and IFEval (`--ifeval`, `--ifeval-only`, `--ifeval-limit`) download and cache
+HuggingFace datasets; see [benchmarks.md](benchmarks.md). Needle (`--needle`, `--needle-only`,
+`--needle-depths`, `--needle-lengths`), Toolscale (`--toolscale`, `--toolscale-only`,
+`--toolscale-counts`, `--toolscale-similarity`, `--toolscale-cues`, `--toolscale-fillers`,
+`--toolscale-descriptions`, `--toolscale-limit`, `--toolscale-catalog`), and Decision models
+(`--decision-bench`, `--decision-bench-only`, `--decision-live`, `--decision-live-interval`)
+download nothing; see [needle.md](needle.md), [toolscale.md](toolscale.md), and
+[decision-models.md](decision-models.md).
 
 ## Web UI (`serve`)
 
@@ -278,12 +281,16 @@ statistics.
 ```bash
 tool-eval-bench compare RUN_A RUN_B --retest-diffs --trials 5 \
   --base-url-a http://host-a:8000 --base-url-b http://host-b:8000
+tool-eval-bench compare --report runs/.../a.md runs/.../b.md -o comparison.html --kind auto
+tool-eval-bench compare-report runs/.../a.md runs/.../b.md -o comparison.html
 tool-eval-bench run --scenarios-from-diff RUN_A RUN_B --trials 5
 ```
 
 Flags: `--compare RUN_A RUN_B`, `--retest-diffs` (defaults `--trials` to 5), `--base-url`,
 `--base-url-a`, `--base-url-b`, `--api-key`, `--api-key-a`, `--api-key-b`, `--backend`,
-`--scenario-pack`, and `--scenarios-from-diff RUN_A RUN_B`. Held-out details remain redacted.
+`--scenario-pack`, `--scenarios-from-diff RUN_A RUN_B`, plus `--report`, `-o` / `--output`, and
+`--kind` (`auto`, `summary`, `tool-eval`) for HTML comparison reports. Held-out details remain
+redacted.
 
 ## Deleting runs
 
@@ -329,7 +336,7 @@ Older registries (such as historical 88-scenario Hard Mode runs) skip subset bad
 ```jsonc
 {
   "schema_version": "1",
-  "tool_eval_bench_version": "3.1.0",
+  "tool_eval_bench_version": "3.2.0",
   "final_score": 85,           // 0 to 100, or null when withheld (max_points == 0)
   "rating": "★★★★ Good",       // star rating or "Withheld"
   "safety_warnings": [],
