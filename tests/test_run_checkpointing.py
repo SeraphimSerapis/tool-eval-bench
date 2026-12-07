@@ -374,17 +374,16 @@ async def test_service_checkpointing_lifecycle_and_error_isolation(
             "_BadClose", (), {"aclose": AsyncMock(side_effect=RuntimeError("close"))}
         )(),
     )
-    assert (
-        await no_repo_svc.run_benchmark(
-            model="m",
-            backend="vllm",
-            base_url="http://localhost:8000",
-            scenarios=[sc],
-            on_scenario_result=AsyncMock(
-                side_effect=lambda s, r, i, t: seen_no_repo.append(r.scenario_id)
-            ),
-        )
-    )["scores"]["final_score"] == 100
+    no_repo_result = await no_repo_svc.run_benchmark(
+        model="m",
+        backend="vllm",
+        base_url="http://localhost:8000",
+        scenarios=[sc],
+        on_scenario_result=AsyncMock(
+            side_effect=lambda s, r, i, t: seen_no_repo.append(r.scenario_id)
+        ),
+    )
+    assert no_repo_result["scores"]["final_score"] == 100
     assert seen_no_repo == ["TC-01"]
 
     monkeypatch.setattr(

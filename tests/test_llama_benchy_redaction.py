@@ -16,9 +16,12 @@ only while ``_redact_command`` stays in front of the logger.
 
 from __future__ import annotations
 
+import inspect
+
 import pytest
 
 from tool_eval_bench.runner.llama_benchy import (
+    _build_command_parts,
     _redact_argument,
     _redact_command,
     _strip_url_credentials,
@@ -212,3 +215,34 @@ class TestAbbreviatedOptions:
     )
     def test_other_options_keep_their_values(self, args: list[str]) -> None:
         assert redact_arguments(args) == args
+
+
+class TestBuildCommandParts:
+    def test_splits_after_model_without_credential_parameter(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "tool_eval_bench.runner.llama_benchy._find_llama_benchy",
+            lambda: "llama-benchy",
+        )
+        params = inspect.signature(_build_command_parts).parameters
+        assert "api_key" not in params
+        assert not any(
+            word in name for name in params for word in ("key", "secret", "password", "cred")
+        )
+
+        head, tail = _build_command_parts(
+            "http://localhost:8000/v1",
+            "test-model",
+            pp=[1024],
+            tg=[64],
+        )
+        assert head == [
+            "llama-benchy",
+            "--base-url",
+            "http://localhost:8000/v1",
+            "--model",
+            "test-model",
+        ]
+        assert tail[:4] == ["--pp", "1024", "--tg", "64"]
+        assert "--api-key" not in [*head, *tail]

@@ -1083,22 +1083,20 @@ def test_cli_wiring_printing_timeout_and_runner(monkeypatch, tmp_path):
     with pytest.raises(SystemExit):
         _parse(["plugin", "gsm8k", "--counts", "1,4"])
 
-    calls = []
-    assert (
-        calls,
-        run_selected_plugins(
-            Console(),
-            "model",
-            "display",
-            "http://server",
-            None,
-            flat,
-            runners={"toolscale": lambda *a, **k: calls.append("toolscale")},
-            extra_params=None,
-            output_dir=None,
-            run_context=None,
-        ),
-    ) == (["toolscale"], True)
+    calls: list[str] = []
+    ran = run_selected_plugins(
+        Console(),
+        "model",
+        "display",
+        "http://server",
+        None,
+        flat,
+        runners={"toolscale": lambda *a, **k: calls.append("toolscale")},
+        extra_params=None,
+        output_dir=None,
+        run_context=None,
+    )
+    assert (calls, ran) == (["toolscale"], True)
 
     def eff(cnt, dens):
         return {

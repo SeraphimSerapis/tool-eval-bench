@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from functools import partial
 
 import httpx
 import pytest
@@ -671,8 +672,8 @@ async def test_warmup_rewrites_probe_serialization_and_bounded_hi() -> None:
     await warmup(
         "http://localhost:8000/v1",
         "m",
-        client_factory=lambda **kw: HTTPMeasurementClient(
-            **kw, transport=httpx.MockTransport(rewrite_handler)
+        client_factory=partial(
+            HTTPMeasurementClient, transport=httpx.MockTransport(rewrite_handler)
         ),
         tok_cfg=cfg1,
     )

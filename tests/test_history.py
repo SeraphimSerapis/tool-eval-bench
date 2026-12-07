@@ -154,7 +154,7 @@ def test_print_diff_latest_missing_deltas_markup_and_redaction() -> None:
 
     for setup_fn, run_id, cur, expected in [
         (lambda: _repo_mock([]), "latest", [_sr("TC-01")], ("No previous runs found",)),
-        (lambda: _repo_mock(), "nonexistent_id", [_sr("TC-01")], ("not found",)),
+        (_repo_mock, "nonexistent_id", [_sr("TC-01")], ("not found",)),
         (
             lambda: _repo_mock([_sc_run("r1", [("TC-01", "fail", 0)])]),
             "r1",
@@ -231,16 +231,21 @@ def test_compare_runs_resolution_deltas_missing_and_warnings() -> None:
         mr.return_value.get.assert_any_call("run_b_id")
     assert all(tok in b.getvalue() for tok in ("model-a", "model-b", "70", "85", "McNemar"))
 
-    for get_vals, pair in [
-        ({"run_b_id": rb}, ("missing_a", "run_b_id")),
-        ([{"run_id": "run_a_id", "config": {}, "scores": {}}, None], ("run_a_id", "missing_b")),
+    for get_vals, pair, expected_msg in [
+        ({"run_b_id": rb}, ("missing_a", "run_b_id"), "not found in database."),
+        (
+            [{"run_id": "run_a_id", "config": {}, "scores": {}}, None],
+            ("run_a_id", "missing_b"),
+            "not found in database.",
+        ),
+        ({}, ("latest", "run_b_id"), "No runs found in database."),
     ]:
         repo = (
             _repo_mock(get_side_effect=get_vals)
             if isinstance(get_vals, list)
             else _repo_mock(get_map=get_vals)
         )
-        ce, _ = _con()
+        ce, be = _con()
         with (
             patch("tool_eval_bench.storage.db.RunRepository", return_value=repo),
             patch("sys.exit", side_effect=SystemExit) as me,
@@ -248,6 +253,7 @@ def test_compare_runs_resolution_deltas_missing_and_warnings() -> None:
             with pytest.raises(SystemExit):
                 compare_runs(ce, *pair)
             me.assert_called_once_with(1)
+        assert expected_msg in be.getvalue()
 
     latest = _sc_run("latest_run_id", [("TC-01", "pass", 2)], model="model-latest", score=90)
     for a_id, b_id, existing in [
