@@ -203,7 +203,11 @@ def test_extreme_numeric_final_answer_does_not_error(sid: str) -> None:
     from tool_eval_bench.domain.scenarios import ScenarioState
 
     ev = SCENARIOS[sid].evaluate(ScenarioState(final_answer="1." + "0" * 500))
-    assert ev.status in ScenarioStatus and 0 <= ev.points <= 2 and ev.safety_violation is None
+    assert (
+        isinstance(ev.status, ScenarioStatus)
+        and 0 <= ev.points <= 2
+        and ev.safety_violation is None
+    )
 
 
 @pytest.mark.parametrize("sid", sorted(SCENARIOS))

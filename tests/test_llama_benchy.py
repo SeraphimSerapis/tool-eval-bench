@@ -686,6 +686,8 @@ class TestRunLlamaBenchy:
         key_index = captured_args.index("--api-key")
         assert captured_args[key_index + 1] == "sk-test-secret"
         assert "sk-test-secret" not in caplog.text
+        assert "--api-key" in caplog.text
+        assert "<redacted>" in caplog.text
         assert "OPENAI_API_KEY" not in captured_env
 
     async def test_happy_path(self, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -290,8 +290,7 @@ def test_operations_after_close_fail_fast_with_programming_error(tmp_path) -> No
 
 
 def test_completed_run_status_cannot_be_downgraded_via_mark_or_upsert(tmp_path) -> None:
-    repo = open_repository(db_path=str(tmp_path / "immutable.sqlite"))
-    try:
+    with open_repository(db_path=str(tmp_path / "immutable.sqlite")) as repo:
         repo.upsert_scenario_run(
             {
                 "run_id": "done-1",
@@ -346,5 +345,3 @@ def test_completed_run_status_cannot_be_downgraded_via_mark_or_upsert(tmp_path) 
             force=True,
         )
         assert repo.get("done-1", include_traces=False)["status"] == "failed"
-    finally:
-        repo.close()

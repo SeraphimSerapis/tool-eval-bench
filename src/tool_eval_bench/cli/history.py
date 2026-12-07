@@ -288,7 +288,7 @@ def compare_runs(console: Console, run_id_a: str, run_id_b: str) -> None:
 
     from tool_eval_bench.application.run_queries import resolve_run
 
-    def _resolve(rid: str) -> tuple[str, dict]:
+    def _resolve(rid: str) -> tuple[str, dict] | None:
         if (resolved := resolve_run(rid)) is not None:
             return resolved
         if rid.lower() == "latest":
@@ -296,10 +296,16 @@ def compare_runs(console: Console, run_id_a: str, run_id_b: str) -> None:
         else:
             console.print(f"\n  [red]Run '{escape(rid)}' not found in database.[/]\n")
             console.print("  [dim]Use --history to list available runs.[/]\n")
-        sys.exit(1)
+        return None
 
-    id_a, run_a = _resolve(run_id_a)
-    id_b, run_b = _resolve(run_id_b)
+    resolved_a = _resolve(run_id_a)
+    if resolved_a is None:
+        sys.exit(1)
+    resolved_b = _resolve(run_id_b)
+    if resolved_b is None:
+        sys.exit(1)
+    id_a, run_a = resolved_a
+    id_b, run_b = resolved_b
     if not run_a.get("scores", {}).get("scenario_results") or not run_b.get("scores", {}).get(
         "scenario_results"
     ):

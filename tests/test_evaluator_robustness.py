@@ -527,11 +527,12 @@ def test_unicode_negation_and_numeric_helper_edge_cases() -> None:
     )
 
     seen: list[str] = []
-    assert helpers.answer_affirms_pattern(
+    affirmed = helpers.answer_affirms_pattern(
         "Maybe it\u2019s fine. If so, it was revoked. Later it was revoked.",
         re.compile(r"was revoked"),
         skip=lambda p: seen.append(p) or p.endswith("If so, it "),
     )
+    assert affirmed
     assert seen[0] == "Maybe it's fine. If so, it "
     assert not helpers.answer_affirms_pattern(
         "Nothing was revoked.", re.compile(r"was revoked"), skip=lambda _: False

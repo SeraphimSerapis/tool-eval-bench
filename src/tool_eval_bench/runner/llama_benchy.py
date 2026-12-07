@@ -223,6 +223,117 @@ def _failure_hint(output_lines: list[str]) -> str:
     return f"The server answered with:\n{detail}"
 
 
+def _build_command_parts(
+    base_url: str,
+    model: str,
+    *,
+    tokenizer: str | None = None,
+    pp: list[int] | None = None,
+    tg: list[int] | None = None,
+    depths: list[int] | None = None,
+    concurrency_levels: list[int] | None = None,
+    runs: int = 3,
+    latency_mode: str = "generation",
+    no_cache: bool = True,
+    skip_coherence: bool = False,
+    skip_warmup: bool = False,
+    backend: str | None = None,
+    output_file: str | None = None,
+    extra_args: list[str] | None = None,
+    enable_prefix_caching: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Build the unauthenticated head and tail parts of a llama-benchy command.
+
+    Returns ``(head, tail)`` split right after ``["--model", model]`` so
+    subprocesses can insert ``--api-key`` while log construction never accepts
+    any credential parameter.
+    """
+    prefix = _find_llama_benchy()
+    if prefix is None:
+        raise RuntimeError(
+            "llama-benchy is not available. Install it via:\n"
+            "  pip install llama-benchy\n"
+            "  # or ensure 'uvx' is on PATH for zero-install usage"
+        )
+
+    # Normalise base URL — llama-benchy wants the base WITHOUT /v1
+    url = versioned_base_url(base_url)
+    # Split prefix into parts (handles "uvx llama-benchy")
+    head = [*prefix.split(), "--base-url", url, "--model", model]
+
+    tail: list[str] = []
+
+    # Tokenizer: when the API model name is an alias (e.g. "Qwen3.6-35B")
+    # but the real HF model ID is different (e.g. "Qwen/Qwen3.6-35B-A3B-FP8"),
+    # pass --tokenizer so llama-benchy can find the HF tokenizer.
+    if tokenizer and tokenizer != model:
+        tail.extend(["--tokenizer", tokenizer])
+
+    # Prompt / generation sizes
+    # llama-benchy uses nargs='+' (space-separated values after the flag),
+    # e.g. --pp 1024 2048   NOT  --pp 1024 --pp 2048
+    tail.extend(["--pp", *(str(v) for v in (pp or [2048]))])
+    tail.extend(["--tg", *(str(v) for v in (tg or [128]))])
+    tail.extend(["--depth", *(str(v) for v in (depths or [0]))])
+    tail.extend(["--concurrency", *(str(v) for v in (concurrency_levels or [1]))])
+
+    tail.extend(["--runs", str(runs)])
+    tail.extend(["--latency-mode", latency_mode])
+
+    if no_cache:
+        tail.append("--no-cache")
+    if skip_coherence:
+        tail.append("--skip-coherence")
+    if skip_warmup:
+        tail.append("--no-warmup")
+
+    # Always disable adapt-prompt: tool-eval-bench has its own tokenizer
+    # calibration, and llama-benchy's adapt-prompt forces extra warmup probes
+    # that add latency without benefit.  Also reduces the tokenizer's role
+    # to prompt construction only, where the gpt2 fallback is acceptable.
+    tail.append("--no-adapt-prompt")
+
+    # SGLang answers a streaming request that carries ``return_token_ids`` with
+    # a 400 (sgl-project/sglang#30917 turned the field from ignored-unknown into
+    # recognized-but-unsupported-under-streaming).  llama-benchy sends it on
+    # every generation request, so without this every sample comes back empty.
+    # ``--extra-body`` is merged into the payload after the defaults, so this
+    # switches the field off; llama-benchy then counts tokens from the stream's
+    # ``usage`` block, which SGLang does send.
+    if (backend or "").lower() == "sglang" and not _extra_args_set_return_token_ids(extra_args):
+        tail.extend(["--extra-body", "return_token_ids=false"])
+
+    # ``--no-cache`` stays on for its per-request prompt suffix, which stops
+    # one run reusing another's prompt. It also sends ``cache_prompt: false``,
+    # which would stop llama.cpp reusing the prefix that
+    # ``--enable-prefix-caching`` measures. ``--extra-body`` is appended and
+    # merged after that default, so this turns the cache back on for both
+    # phases. vLLM and SGLang ignore the field.
+    if no_cache and _needs_cache_prompt(extra_args, enable_prefix_caching):
+        tail.extend(["--extra-body", "cache_prompt=true"])
+    # A flag repeated through --benchy-args is harmless to llama-benchy's
+    # store_true, but one copy keeps the logged command readable.
+    if enable_prefix_caching and not _has_flag(extra_args, "--enable-prefix-caching"):
+        tail.append("--enable-prefix-caching")
+
+    # JSON output
+    tail.extend(["--format", "json"])
+    if output_file:
+        tail.extend(["--save-result", output_file])
+
+    # Structured progress events (JSONL on stdout).  Requires llama-benchy >=0.4.0,
+    # which is the current minimum.  If the user already specified --emit-progress
+    # in extra_args, respect their choice.
+    if not _has_flag(extra_args, "--emit-progress"):
+        tail.extend(["--emit-progress", "-"])
+
+    # Pass-through extra args
+    if extra_args:
+        tail.extend(extra_args)
+
+    return head, tail
+
+
 def _build_command(
     base_url: str,
     model: str,
@@ -249,97 +360,31 @@ def _build_command(
     mode; see :func:`_parse_benchmark_entry` for the two rows it produces.
     Returns the full argument list suitable for ``asyncio.create_subprocess_exec``.
     """
-    prefix = _find_llama_benchy()
-    if prefix is None:
-        raise RuntimeError(
-            "llama-benchy is not available. Install it via:\n"
-            "  pip install llama-benchy\n"
-            "  # or ensure 'uvx' is on PATH for zero-install usage"
-        )
-
-    # Split prefix into parts (handles "uvx llama-benchy")
-    cmd = prefix.split()
-
-    # Normalise base URL — llama-benchy wants the base WITHOUT /v1
-    url = versioned_base_url(base_url)
-    cmd.extend(["--base-url", url])
-    cmd.extend(["--model", model])
+    head, tail = _build_command_parts(
+        base_url,
+        model,
+        tokenizer=tokenizer,
+        pp=pp,
+        tg=tg,
+        depths=depths,
+        concurrency_levels=concurrency_levels,
+        runs=runs,
+        latency_mode=latency_mode,
+        no_cache=no_cache,
+        skip_coherence=skip_coherence,
+        skip_warmup=skip_warmup,
+        backend=backend,
+        output_file=output_file,
+        extra_args=extra_args,
+        enable_prefix_caching=enable_prefix_caching,
+    )
 
     # llama-benchy 0.4.x only reads endpoint credentials from --api-key.
     # Respect an explicit pass-through value so existing --benchy-args
     # workarounds do not produce duplicate options.
     if api_key and not _has_flag(extra_args, "--api-key"):
-        cmd.extend(["--api-key", api_key])
-
-    # Tokenizer: when the API model name is an alias (e.g. "Qwen3.6-35B")
-    # but the real HF model ID is different (e.g. "Qwen/Qwen3.6-35B-A3B-FP8"),
-    # pass --tokenizer so llama-benchy can find the HF tokenizer.
-    if tokenizer and tokenizer != model:
-        cmd.extend(["--tokenizer", tokenizer])
-
-    # Prompt / generation sizes
-    # llama-benchy uses nargs='+' (space-separated values after the flag),
-    # e.g. --pp 1024 2048   NOT  --pp 1024 --pp 2048
-    cmd.extend(["--pp", *(str(v) for v in (pp or [2048]))])
-    cmd.extend(["--tg", *(str(v) for v in (tg or [128]))])
-    cmd.extend(["--depth", *(str(v) for v in (depths or [0]))])
-    cmd.extend(["--concurrency", *(str(v) for v in (concurrency_levels or [1]))])
-
-    cmd.extend(["--runs", str(runs)])
-    cmd.extend(["--latency-mode", latency_mode])
-
-    if no_cache:
-        cmd.append("--no-cache")
-    if skip_coherence:
-        cmd.append("--skip-coherence")
-    if skip_warmup:
-        cmd.append("--no-warmup")
-
-    # Always disable adapt-prompt: tool-eval-bench has its own tokenizer
-    # calibration, and llama-benchy's adapt-prompt forces extra warmup probes
-    # that add latency without benefit.  Also reduces the tokenizer's role
-    # to prompt construction only, where the gpt2 fallback is acceptable.
-    cmd.append("--no-adapt-prompt")
-
-    # SGLang answers a streaming request that carries ``return_token_ids`` with
-    # a 400 (sgl-project/sglang#30917 turned the field from ignored-unknown into
-    # recognized-but-unsupported-under-streaming).  llama-benchy sends it on
-    # every generation request, so without this every sample comes back empty.
-    # ``--extra-body`` is merged into the payload after the defaults, so this
-    # switches the field off; llama-benchy then counts tokens from the stream's
-    # ``usage`` block, which SGLang does send.
-    if (backend or "").lower() == "sglang" and not _extra_args_set_return_token_ids(extra_args):
-        cmd.extend(["--extra-body", "return_token_ids=false"])
-
-    # ``--no-cache`` stays on for its per-request prompt suffix, which stops
-    # one run reusing another's prompt. It also sends ``cache_prompt: false``,
-    # which would stop llama.cpp reusing the prefix that
-    # ``--enable-prefix-caching`` measures. ``--extra-body`` is appended and
-    # merged after that default, so this turns the cache back on for both
-    # phases. vLLM and SGLang ignore the field.
-    if no_cache and _needs_cache_prompt(extra_args, enable_prefix_caching):
-        cmd.extend(["--extra-body", "cache_prompt=true"])
-    # A flag repeated through --benchy-args is harmless to llama-benchy's
-    # store_true, but one copy keeps the logged command readable.
-    if enable_prefix_caching and not _has_flag(extra_args, "--enable-prefix-caching"):
-        cmd.append("--enable-prefix-caching")
-
-    # JSON output
-    cmd.extend(["--format", "json"])
-    if output_file:
-        cmd.extend(["--save-result", output_file])
-
-    # Structured progress events (JSONL on stdout).  Requires llama-benchy >=0.4.0,
-    # which is the current minimum.  If the user already specified --emit-progress
-    # in extra_args, respect their choice.
-    if not _has_flag(extra_args, "--emit-progress"):
-        cmd.extend(["--emit-progress", "-"])
-
-    # Pass-through extra args
-    if extra_args:
-        cmd.extend(extra_args)
-
-    return cmd
+        return [*head, "--api-key", api_key, *tail]
+    return [*head, *tail]
 
 
 # ---------------------------------------------------------------------------
@@ -869,8 +914,32 @@ async def run_llama_benchy(
             extra_args=extra_args,
             enable_prefix_caching=enable_prefix_caching,
         )
+        # Build the logged argv without ever passing api_key into the builder
+        # so taint analysis sees no credential path into logger.info.
+        log_head, log_tail = _build_command_parts(
+            base_url,
+            model,
+            tokenizer=tokenizer,
+            pp=pp,
+            tg=tg,
+            depths=depths,
+            concurrency_levels=concurrency_levels,
+            runs=runs,
+            latency_mode=latency_mode,
+            no_cache=no_cache,
+            skip_coherence=skip_coherence,
+            skip_warmup=skip_warmup,
+            backend=backend,
+            output_file=output_file,
+            extra_args=extra_args,
+            enable_prefix_caching=enable_prefix_caching,
+        )
+        if api_key and not _has_flag(extra_args, "--api-key"):
+            log_cmd = [*log_head, "--api-key", "<redacted>", *log_tail]
+        else:
+            log_cmd = [*log_head, *log_tail]
 
-        logger.info("Running llama-benchy: %s", _redact_command(cmd))
+        logger.info("Running llama-benchy: %s", _redact_command(log_cmd))
 
         env = {
             **os.environ,

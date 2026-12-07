@@ -544,7 +544,9 @@ def test_long_short_and_failure_modes(
     t_int = _target(["--perf", "--perf-preset", "long", "--depth", "16384"], tmp_path / "i1")
     with pytest.raises(SystemExit) as ex_int:
         perf_mode._run_throughput_mode(t_int)
-    assert ex_int.value.code == 1 and persisted.pop()["scores"]["incomplete"] is True
+    assert ex_int.value.code == 1
+    saved = persisted.pop()
+    assert saved["scores"]["incomplete"] is True
     out_int = t_int.console.export_text()
     assert out_int.count("Interrupted.") == 1 and "The tool-call scenarios were not run." in out_int
 
