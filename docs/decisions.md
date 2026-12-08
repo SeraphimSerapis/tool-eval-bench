@@ -263,3 +263,23 @@ scoring loopholes (`TC-38` injected-error unauthorized BCC, `TC-53` requiring bo
 notified, and `TC-57` failing empty zero-call answers). All three cohort versions bump together so
 v3 and v4 leaderboards stay cleanly separated. Revisit with a new rubric version whenever scoring
 rules, locale normalization, or synthetic payload noise change again.
+
+## Separate MMLU-Pro plugin with original default and clean variant
+
+`cais/mmlu` has documented upstream defects (incorrect ground-truth labels, ambiguous items, and
+4-choice saturation on modern models), yet replacing `mmlu` in place with MMLU-Pro was rejected:
+changing `--mmlu` from 4-choice (`A-D`, 14,042 items across 57 subjects) to 10-choice (`A-J`,
+12,032 items across 14 categories) would silently break historical comparisons and card/report
+baselines. Adding `mmlu-pro` (`--mmlu-pro` / `plugin mmlu-pro`) as a seventh plugin preserves
+stored `mmlu` cohorts intact while letting operators run the harder 10-choice CoT benchmark (and
+`cli/card.py` treats `MMLU-Pro` as satisfying the MMLU accuracy slot in fill tips).
+
+`--mmlu-pro-dataset` defaults to `original` (`TIGER-Lab/MMLU-Pro`, 12,032 test items) with `clean`
+(`adamallcock/mmlu-pro-clean`, 10,689 test items after removing 1,343 items with wrong answer keys,
+multiple defensible answers, or malformed/ambiguous wording) as an opt-in choice. Defaulting to
+`clean` was rejected because published model cards and baselines target `TIGER-Lab/MMLU-Pro` by
+default. Each run caches under `data/mmlu_pro/<variant>/`, records `dataset`, `dataset_repo`,
+`dataset_revision`, and `items_sha256` in its persisted config and scores, and appends the variant
+name to card and web summary details so `original` and `clean` runs never mix silently. Revisit
+if `adamallcock/mmlu-pro-clean` becomes the standard community baseline or `cais/mmlu` is retired in
+a future major release.

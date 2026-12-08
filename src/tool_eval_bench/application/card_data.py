@@ -38,6 +38,7 @@ _FINGERPRINT_CHARS = 10
 _ACCURACY_KINDS: tuple[tuple[str, str], ...] = (
     ("gsm8k", "GSM8K"),
     ("mmlu", "MMLU"),
+    ("mmlu-pro", "MMLU-Pro"),
     ("ifeval", "IFEval"),
 )
 _CARD_KINDS = frozenset({"tool_eval", "perf", "needle", *(kind for kind, _ in _ACCURACY_KINDS)})
@@ -822,6 +823,10 @@ def accuracy_result(name: str, run: Mapping[str, Any]) -> AccuracyResult | None:
         parts.append(f"{total:,} {unit}")
     if shots is not None and name != "IFEval":
         parts.append(f"{shots}-shot")
+    if name == "MMLU-Pro":
+        variant = _str_or_none(scores.get("dataset")) or _str_or_none(_config(run).get("dataset"))
+        if variant is not None:
+            parts.append(variant.strip())
     return AccuracyResult(
         name=name,
         accuracy=accuracy,

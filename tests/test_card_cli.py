@@ -439,6 +439,21 @@ class TestTip:
             "To fill the empty sections, add --mmlu --ifeval to the next run."
         )
 
+    def test_mmlu_pro_satisfies_mmlu_slot_in_tip(self) -> None:
+        card = dataclasses.replace(
+            FULL_CARD,
+            accuracy=(
+                AccuracyResult("GSM8K", 0.9),
+                AccuracyResult("MMLU-Pro", 0.72),
+                AccuracyResult("IFEval", 0.8),
+            ),
+        )
+        assert card_cli.fill_tip(card) is None
+        only_pro = dataclasses.replace(FULL_CARD, accuracy=(AccuracyResult("MMLU-Pro", 0.72),))
+        assert card_cli.fill_tip(only_pro) == (
+            "To fill the empty sections, add --gsm8k --ifeval to the next run."
+        )
+
     def test_only_tool_eval_missing(self) -> None:
         card = CardData(
             model="M",

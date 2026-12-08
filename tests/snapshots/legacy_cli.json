@@ -1021,6 +1021,69 @@
   {
     "choices": null,
     "default": false,
+    "dest": "mmlu_pro",
+    "flags": [
+      "--mmlu-pro"
+    ],
+    "nargs": 0,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": false,
+    "dest": "mmlu_pro_only",
+    "flags": [
+      "--mmlu-pro-only"
+    ],
+    "nargs": 0,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": 5,
+    "dest": "mmlu_pro_shots",
+    "flags": [
+      "--mmlu-pro-shots"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": 500,
+    "dest": "mmlu_pro_limit",
+    "flags": [
+      "--mmlu-pro-limit"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": null,
+    "dest": "mmlu_pro_subjects",
+    "flags": [
+      "--mmlu-pro-subjects"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
+    "choices": [
+      "original",
+      "clean"
+    ],
+    "default": "original",
+    "dest": "mmlu_pro_dataset",
+    "flags": [
+      "--mmlu-pro-dataset"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": false,
     "dest": "ifeval",
     "flags": [
       "--ifeval"

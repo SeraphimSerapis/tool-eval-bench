@@ -45,11 +45,39 @@ from tool_eval_bench.plugins.mmlu.plugin import (
 from tool_eval_bench.plugins.mmlu.plugin import (
     _rating_for_accuracy as mmlu_rate,
 )
+from tool_eval_bench.plugins.mmlu_pro.dataset import (
+    CATEGORIES as MMLU_PRO_CATEGORIES,
+)
+from tool_eval_bench.plugins.mmlu_pro.dataset import (
+    DATASET_REVISIONS as MMLU_PRO_REVISIONS,
+)
+from tool_eval_bench.plugins.mmlu_pro.dataset import (
+    MMLUProItem,
+)
+from tool_eval_bench.plugins.mmlu_pro.evaluator import (
+    evaluate_answer as mmlu_pro_eval,
+)
+from tool_eval_bench.plugins.mmlu_pro.evaluator import (
+    extract_answer as mmlu_pro_extract,
+)
+from tool_eval_bench.plugins.mmlu_pro.plugin import (
+    MMLUProPlugin,
+    resolve_categories,
+)
+from tool_eval_bench.plugins.mmlu_pro.plugin import (
+    _rating_for_accuracy as mmlu_pro_rate,
+)
+from tool_eval_bench.plugins.mmlu_pro.plugin import (
+    select_items as mmlu_pro_select_items,
+)
 from tool_eval_bench.plugins.needle.haystack import build_cases
 from tool_eval_bench.plugins.needle.plugin import NeedlePlugin
 
 _G = lambda i=0, gt=42.0: GSM8KItem(i, f"q{i}", f"#### {int(gt)}", float(gt))  # noqa: E731
 _M = lambda i=0, s="anatomy", a=0: MMLUItem(i, f"q{i}", s, ["w", "x", "y", "z"], a)  # noqa: E731
+_MP = lambda i=0, c="biology", a=0, n=10: MMLUProItem(  # noqa: E731
+    i, f"q{i}", c, [f"opt{j}" for j in range(n)], a
+)
 _IFEVAL_ITEMS = [
     IFEvalItem(1, "Write a haiku without commas.", ["punctuation:no_comma"], [{}]),
     IFEvalItem(
@@ -118,6 +146,18 @@ async def test_failed_requests_are_errors_not_graded(failing_adapter):
     assert (rm.details["errors"], rm.details["correct"]) == (1, 0) and rm.item_results[0][
         "is_error"
     ] is True
+
+    rmp = await MMLUProPlugin().run(
+        failing_adapter,
+        model="m",
+        base_url="http://x",
+        n_shots=0,
+        _preloaded_items={"test": [_MP(0, "biology")], "validation": []},
+    )
+    assert (rmp.details["errors"], rmp.details["correct"]) == (1, 0) and rmp.item_results[0][
+        "is_error"
+    ] is True
+    assert "**Server errors**: 1" in "\n".join(MMLUProPlugin().render_report_section(rmp))
 
     ri = await IFEvalPlugin().run(
         failing_adapter, model="m", base_url="http://x", _preloaded_items=_IFEVAL_ITEMS
@@ -216,6 +256,18 @@ async def test_truncated_turns_and_empty_selection(monkeypatch):
     ] is True
     assert "**Truncated**: 1" in "\n".join(MMLUPlugin().render_report_section(rm))
 
+    rmp = await MMLUProPlugin().run(
+        trunc_a,
+        model="m",
+        base_url="http://x",
+        n_shots=0,
+        _preloaded_items={"test": [_MP(0, "biology")], "validation": []},
+    )
+    assert (rmp.details["correct"], rmp.details["truncated"]) == (0, 1) and rmp.item_results[0][
+        "truncated"
+    ] is True
+    assert "**Truncated**: 1" in "\n".join(MMLUProPlugin().render_report_section(rmp))
+
     trunc_i = _FixedAdapter(
         ChatCompletionResult(content="", reasoning="no commas here", finish_reason="length")
     )
@@ -262,11 +314,23 @@ async def test_truncated_turns_and_empty_selection(monkeypatch):
             subjects=["philosophy"],
             _preloaded_items={"test": [_M(0, "anatomy")], "dev": []},
         )
+    with pytest.raises(ValueError, match="no questions"):
+        await MMLUProPlugin().run(
+            _FixedAdapter(ChatCompletionResult(content="A")),
+            model="m",
+            base_url="http://x",
+            subjects=["philosophy"],
+            _preloaded_items={"test": [_MP(0, "biology")], "validation": []},
+        )
 
     from tool_eval_bench.plugins.mmlu import plugin as mmlu_plugin
+    from tool_eval_bench.plugins.mmlu_pro import plugin as mmlu_pro_plugin
 
     monkeypatch.setattr(
         mmlu_plugin, "load_dataset", lambda *a, **k: pytest.fail("unexpected download")
+    )
+    monkeypatch.setattr(
+        mmlu_pro_plugin, "load_dataset", lambda *a, **k: pytest.fail("unexpected download")
     )
     with pytest.raises(ValueError, match="anatomyy"):
         await MMLUPlugin().run(
@@ -274,6 +338,13 @@ async def test_truncated_turns_and_empty_selection(monkeypatch):
             model="m",
             base_url="http://x",
             subjects=["anatomyy"],
+        )
+    with pytest.raises(ValueError, match="astrology"):
+        await MMLUProPlugin().run(
+            _FixedAdapter(ChatCompletionResult(content="A")),
+            model="m",
+            base_url="http://x",
+            subjects=["astrology"],
         )
 
 
@@ -474,12 +545,16 @@ async def test_negative_params_unclosed_think_parallel_errors_and_redaction(monk
             content="<think>I think the answer is 12, A, K7QM-2XPD-9WLR", finish_reason="length"
         )
     )
-    for plugin in (GSM8KPlugin(), MMLUPlugin(), IFEvalPlugin()):
+    for plugin in (GSM8KPlugin(), MMLUPlugin(), MMLUProPlugin(), IFEvalPlugin()):
         with pytest.raises(ValueError, match="limit"):
             await plugin.run(adapter, model="m", base_url="http://x", limit=-1)
-    for plugin in (GSM8KPlugin(), MMLUPlugin()):
+    for plugin in (GSM8KPlugin(), MMLUPlugin(), MMLUProPlugin()):
         with pytest.raises(ValueError, match="n_shots"):
             await plugin.run(adapter, model="m", base_url="http://x", n_shots=-1)
+    with pytest.raises(ValueError, match="n_shots"):
+        await MMLUProPlugin().run(adapter, model="m", base_url="http://x", n_shots=6)
+    with pytest.raises(ValueError, match="Unknown MMLU-Pro dataset"):
+        await MMLUProPlugin().run(adapter, model="m", base_url="http://x", dataset="bogus")
 
     assert (
         await GSM8KPlugin().run(
@@ -568,7 +643,9 @@ async def test_negative_params_unclosed_think_parallel_errors_and_redaction(monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("plugin_name", ["gsm8k", "mmlu", "ifeval", "needle", "toolscale"])
+@pytest.mark.parametrize(
+    "plugin_name", ["gsm8k", "mmlu", "mmlu-pro", "ifeval", "needle", "toolscale"]
+)
 async def test_cancelled_error_propagates_at_concurrency_2(plugin_name):
     from tool_eval_bench.plugins.toolscale.catalog import load_builtin_catalog
     from tool_eval_bench.plugins.toolscale.grid import build_items
@@ -604,6 +681,18 @@ async def test_cancelled_error_propagates_at_concurrency_2(plugin_name):
                 n_shots=0,
                 concurrency=2,
                 _preloaded_items={"test": [_M(0, "anatomy"), _M(1, "anatomy")], "dev": []},
+            )
+        elif plugin_name == "mmlu-pro":
+            await MMLUProPlugin().run(
+                ad,
+                model="m",
+                base_url="http://x",
+                n_shots=0,
+                concurrency=2,
+                _preloaded_items={
+                    "test": [_MP(0, "biology"), _MP(1, "biology")],
+                    "validation": [],
+                },
             )
         elif plugin_name == "ifeval":
             await IFEvalPlugin().run(
@@ -685,6 +774,16 @@ def test_plugin_ratings_and_registry():
             ],
         ),
         (mmlu_rate, [(90.0, "Excellent"), (75.0, "Good"), (20.0, "Poor")]),
+        (
+            mmlu_pro_rate,
+            [
+                (85.0, "Excellent"),
+                (70.0, "Good"),
+                (55.0, "Adequate"),
+                (40.0, "Weak"),
+                (20.0, "Poor"),
+            ],
+        ),
         (ifeval_rate, [(90.0, "Excellent"), (20.0, "Poor")]),
     ]:
         for score, exp in cases:
@@ -714,6 +813,13 @@ def test_plugin_ratings_and_registry():
         and p.name == "gsm8k"
         and p.description
         and "gsm8k" in available_plugins()
+    )
+    mp = get_plugin("mmlu-pro")
+    assert (
+        isinstance(mp, BenchmarkPlugin)
+        and mp.name == "mmlu-pro"
+        and "10-choice" in mp.description
+        and "mmlu-pro" in available_plugins()
     )
     with pytest.raises(KeyError, match="Unknown benchmark plugin"):
         get_plugin("nonexistent")
@@ -787,6 +893,43 @@ def _sample_report(plugin_name: str, passed: int, total: int):
             60.0,
             10000,
         )
+    if plugin_name == "mmlu-pro":
+        items = [
+            {
+                "question_id": i,
+                "category": "biology",
+                "question": f"Q{i}?",
+                "correct": i < passed,
+                "ground_truth": "I" if i < passed else "J",
+                "extracted_answer": "I" if i < passed else None,
+                "extraction_method": "answer_pattern" if i < passed else "none",
+                "model_response": "The answer is (I)." if i < passed else "...",
+            }
+            for i in range(total)
+        ]
+        return MMLUProPlugin(), BenchmarkResult(
+            "mmlu-pro",
+            acc,
+            f"{acc:.1f}% ({passed}/{total})",
+            mmlu_pro_rate(acc),
+            {
+                "correct": passed,
+                "total": total,
+                "accuracy": round(acc, 2),
+                "n_shots": 5,
+                "dataset": "clean",
+                "dataset_repo": "adamallcock/mmlu-pro-clean",
+                "dataset_size": 10689,
+                "categories": {
+                    "biology": {"correct": passed, "total": total, "accuracy": round(acc, 1)}
+                },
+                "extraction_methods": {"answer_pattern": passed, "none": total - passed},
+            },
+            items,
+            {"dataset": "adamallcock/mmlu-pro-clean", "dataset_variant": "clean"},
+            60.0,
+            10000,
+        )
     items = [
         {
             "key": i,
@@ -833,7 +976,7 @@ def _sample_report(plugin_name: str, passed: int, total: int):
     )
 
 
-@pytest.mark.parametrize("plugin_name", ["gsm8k", "mmlu", "ifeval"])
+@pytest.mark.parametrize("plugin_name", ["gsm8k", "mmlu", "mmlu-pro", "ifeval"])
 def test_plugin_report_rendering(plugin_name):
     plugin, partial = _sample_report(plugin_name, 5, 10)
     txt = "\n".join(plugin.render_report_section(partial))
@@ -1090,3 +1233,200 @@ def test_mmlu_extract_letter_evaluate_subjects_and_prompts():
         and msgs[1]["role"] == "user"
         and msgs[2]["role"] == "assistant"
     )
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        ("I", ("I", "exact")),
+        ("j", ("J", "exact")),
+        ("(H)", ("H", "exact")),
+        ("**J**", ("J", "exact")),
+        ("<think>Maybe (A)? Answer: A</think>\nI", ("I", "exact")),
+        ("<think>The answer is (G).</think>", ("G", "answer_pattern")),
+        (r"Hence \boxed{J}.", ("J", "answer_pattern")),
+        (r"Hence \boxed{\text{(h)}}.", ("H", "answer_pattern")),
+        ("Answer: I will check step by step. The answer is (B).", ("B", "answer_pattern")),
+        ("**Final answer:** **(E)**", ("E", "answer_pattern")),
+        ("Option: *(j)*", ("J", "answer_pattern")),
+        ("My choice is (F).", ("F", "answer_pattern")),
+        ("The answer is I.", ("I", "answer_pattern")),
+        ("The answer is i.", ("I", "answer_pattern")),
+        ("I choose A over B.", ("A", "answer_pattern")),
+        ("The answer is clearly B.", ("B", "first_letter")),
+        ("The answer is a prime number.", (None, "none")),
+        ("Answer: I cannot solve this.", (None, "none")),
+        ("Answer: I'm not sure.", (None, "none")),
+        ("Answer: A ball rolls down.", (None, "none")),
+        ("I compute x=5.\nI.", ("I", "first_letter")),
+        ("I think it might be wrong.", (None, "none")),
+        ("So A is right? Wait, A cannot be.", (None, "none")),
+        ("So the option is A.", ("A", "answer_pattern")),
+        ("I'm picking **J**.", ("J", "first_letter")),
+        ("I considered (A), then (G), before settling on (J).", ("J", "last_letter")),
+        ("I considered A, then G, before settling on J", ("J", "last_letter")),
+        ("", (None, "none")),
+    ],
+)
+def test_mmlu_pro_extract_answer(response, expected):
+    assert mmlu_pro_extract(response) == expected
+
+
+@pytest.mark.asyncio
+async def test_mmlu_pro_evaluate_resolve_select_prompts_and_run(monkeypatch, tmp_path):
+    from tool_eval_bench.plugins.mmlu_pro import dataset as mp_dataset
+    from tool_eval_bench.plugins.mmlu_pro import plugin as mp_plugin
+    from tool_eval_bench.plugins.mmlu_pro.prompts import (
+        _format_exemplar_answer,
+        _format_question,
+        build_messages,
+    )
+
+    assert mmlu_pro_extract("The answer is (H).", num_options=4) == (None, "none")
+    assert mmlu_pro_extract("Consider (A) or (H).", num_options=4) == ("A", "first_letter")
+    assert mmlu_pro_extract("Option A.", num_options=1) == ("A", "first_letter")
+    assert mmlu_pro_extract("Option B.", num_options=4) == ("B", "first_letter")
+    for bad_num in (0, 11, True):
+        with pytest.raises(ValueError, match="num_options"):
+            mmlu_pro_extract("A", num_options=bad_num)
+
+    for idx in range(10):
+        letter = "ABCDEFGHIJ"[idx]
+        res = mmlu_pro_eval(f"The answer is ({letter}).", idx)
+        assert res.correct is True and res.ground_truth_letter == letter
+    assert mmlu_pro_eval("The answer is (H).", 1, num_options=4).correct is False
+    for bad_gt in (-1, 4, True):
+        with pytest.raises(ValueError, match="ground_truth"):
+            mmlu_pro_eval("A", bad_gt, num_options=4)
+
+    assert resolve_categories(["computer_science", " ", " MATH "]) == {"computer science", "math"}
+    with pytest.raises(ValueError) as exc_info:
+        resolve_categories(["biology", "astronomy"])
+    assert "astronomy" in str(exc_info.value) and "computer science" in str(exc_info.value)
+
+    pool = [
+        *(_MP(i, "biology", i % 10) for i in range(4)),
+        *(_MP(10 + i, "computer science", i % 10) for i in range(6)),
+    ]
+    selected = mmlu_pro_select_items(pool, None, 5)
+    assert len(selected) == 5
+    assert sum(1 for it in selected if it.category == "biology") == 2
+    assert sum(1 for it in selected if it.category == "computer science") == 3
+    assert mmlu_pro_select_items(pool, ["computer_science"], 2) == pool[4:6]
+    assert mmlu_pro_select_items(pool, None, 0) == pool
+
+    item = MMLUProItem(
+        1,
+        "What is 2+2?",
+        "math",
+        ["3", "4", "5", "6"],
+        1,
+        cot_content="A: 2+2=4. The answer is (B).",
+    )
+    assert _format_question(item) == "Question: What is 2+2?\nOptions:\n(A) 3\n(B) 4\n(C) 5\n(D) 6"
+    assert _format_exemplar_answer(item) == "2+2=4. The answer is (B)."
+    assert (
+        _format_exemplar_answer(MMLUProItem(2, "Q?", "math", ["1", "2"], 0)) == "The answer is (A)."
+    )
+    msgs = build_messages(item, [item], n_shots=1)
+    assert len(msgs) == 4 and "math" in msgs[0]["content"]
+    assert msgs[2]["content"] == "2+2=4. The answer is (B)."
+
+    # Verify plugin run records variant metadata, dataset_size before limit, default_max_tokens,
+    # exemplar-sensitive items_sha256, lazy message construction, and report rendering.
+    orig_build = mp_plugin.build_messages
+    built = 0
+
+    def counting_build(*a, **k):
+        nonlocal built
+        built += 1
+        return orig_build(*a, **k)
+
+    monkeypatch.setattr(mp_plugin, "build_messages", counting_build)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        mp_dataset,
+        "_download_dataset",
+        lambda split="test", dataset="original", **k: ([_MP(0, "biology")], "datasets"),
+    )
+    mp_dataset.load_dataset("test", dataset="clean")
+
+    class _RecordingAdapter:
+        def __init__(self, content: str) -> None:
+            self.content = content
+            self.calls: list[dict[str, Any]] = []
+
+        async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
+            self.calls.append(kwargs)
+            return ChatCompletionResult(content=self.content, finish_reason="stop")
+
+    adapter = _RecordingAdapter("The answer is (B).")
+    no_think_adapter = _RecordingAdapter("The answer is (B).")
+    test_pool = [_MP(0, "biology", 1, 4), _MP(1, "biology", 0, 4), _MP(2, "math", 1, 4)]
+    val_a = [MMLUProItem(100, "V1?", "biology", ["x", "y"], 1, "A: Step. The answer is (B).")]
+    val_b = [MMLUProItem(101, "V2?", "biology", ["x", "y"], 1, "A: Step. The answer is (B).")]
+
+    res_a = await MMLUProPlugin().run(
+        adapter,
+        model="m",
+        base_url="http://x",
+        dataset="clean",
+        n_shots=1,
+        limit=1,
+        seed=7,
+        _preloaded_items={"test": test_pool, "validation": val_a},
+    )
+    res_b = await MMLUProPlugin().run(
+        no_think_adapter,
+        model="m",
+        base_url="http://x",
+        dataset="clean",
+        n_shots=1,
+        subjects=["biology"],
+        limit=1,
+        extra_params={"chat_template_kwargs": {"enable_thinking": False}},
+        _preloaded_items={"test": test_pool, "validation": val_b},
+    )
+    assert built == 2
+    assert adapter.calls[0]["max_tokens"] == 16384
+    assert no_think_adapter.calls[0]["max_tokens"] == 4096
+    assert adapter.calls[0]["extra_params"] == {"seed": 7}
+    assert res_a.plugin_name == "mmlu-pro"
+    assert res_a.metadata == {
+        "dataset": "adamallcock/mmlu-pro-clean",
+        "dataset_variant": "clean",
+        "config": "default",
+    }
+    assert res_a.details["dataset"] == "clean"
+    assert res_a.details["dataset_repo"] == "adamallcock/mmlu-pro-clean"
+    assert res_a.details["dataset_size"] == 3
+    assert res_a.details["sampling"] == "stratified"
+    assert res_a.details["dataset_revision"] == MMLU_PRO_REVISIONS["clean"]
+    assert res_a.details["items_sha256"] != res_b.details["items_sha256"]
+    assert set(MMLU_PRO_CATEGORIES) == {
+        "biology",
+        "business",
+        "chemistry",
+        "computer science",
+        "economics",
+        "engineering",
+        "health",
+        "history",
+        "law",
+        "math",
+        "other",
+        "philosophy",
+        "physics",
+        "psychology",
+    }
+    report_txt = "\n".join(MMLUProPlugin().render_report_section(res_a))
+    assert "## MMLU-Pro — 10-Choice Multitask Reasoning" in report_txt
+    assert "**Dataset:** adamallcock/mmlu-pro-clean (clean)" in report_txt
+    wrong_res = await MMLUProPlugin().run(
+        _FixedAdapter(ChatCompletionResult(content="The answer is (C).", finish_reason="stop")),
+        model="m",
+        base_url="http://x",
+        n_shots=0,
+        _preloaded_items={"test": [_MP(0, "biology", 0, 4)], "validation": []},
+    )
+    assert "**Wrong answer**: 1" in "\n".join(MMLUProPlugin().render_report_section(wrong_res))

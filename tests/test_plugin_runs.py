@@ -16,6 +16,8 @@ from tool_eval_bench.plugins.ifeval.dataset import IFEvalItem
 from tool_eval_bench.plugins.ifeval.plugin import IFEvalPlugin
 from tool_eval_bench.plugins.mmlu.dataset import MMLUItem
 from tool_eval_bench.plugins.mmlu.plugin import MMLUPlugin
+from tool_eval_bench.plugins.mmlu_pro.dataset import MMLUProItem
+from tool_eval_bench.plugins.mmlu_pro.plugin import MMLUProPlugin
 
 
 class MockAdapter(BackendAdapter):
@@ -298,6 +300,68 @@ async def test_mmlu_plugin_run() -> None:
 
 
 @pytest.mark.asyncio
+async def test_mmlu_pro_plugin_run_and_empty_preloaded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MMLU-Pro evaluation runs sequentially/parallel with dataset variants and rejects empty pools."""
+    from tool_eval_bench.plugins.mmlu_pro import plugin as mmlu_pro_plugin
+
+    monkeypatch.setattr(
+        mmlu_pro_plugin,
+        "load_dataset",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not download")),
+    )
+    with pytest.raises(ValueError, match="no questions"):
+        await MMLUProPlugin().run(
+            MockAdapter("The answer is (A)."),
+            model="m",
+            base_url="http://localhost:8000",
+            _preloaded_items={"test": [], "validation": []},
+        )
+
+    options = ["opt0", "opt1", "opt2", "opt3", "opt4", "opt5", "opt6", "opt7", "opt8", "opt9"]
+    items = [
+        MMLUProItem(0, "Q1", "math", options, 0),
+        MMLUProItem(1, "Q2", "math", options, 8),
+    ]
+    val_items = [
+        MMLUProItem(10, "V1", "math", options, 1, cot_content="A: Let's think. The answer is (B)."),
+    ]
+
+    adapter_seq = MockAdapter("Reasoning... The answer is (I).")
+    result_seq = await MMLUProPlugin().run(
+        adapter_seq,
+        model="test-model",
+        base_url="http://localhost:8000",
+        _preloaded_items={"test": items, "validation": val_items},
+        dataset="clean",
+        concurrency=1,
+        n_shots=1,
+    )
+    assert result_seq.plugin_name == "mmlu-pro"
+    assert result_seq.score == 50.0
+    assert result_seq.details["dataset"] == "clean"
+    assert result_seq.details["dataset_repo"] == "adamallcock/mmlu-pro-clean"
+    assert len(adapter_seq.calls) == 2
+    assert len(adapter_seq.calls[0]["messages"]) == 4  # system + 1 shot pair + user question
+
+    adapter_par = MockAdapter("The answer is (A).")
+    result_par = await MMLUProPlugin().run(
+        adapter_par,
+        model="test-model",
+        base_url="http://localhost:8000",
+        _preloaded_items={"test": items, "validation": []},
+        dataset="original",
+        concurrency=2,
+        n_shots=0,
+    )
+    assert result_par.plugin_name == "mmlu-pro"
+    assert result_par.score == 50.0
+    assert result_par.details["dataset"] == "original"
+    assert len(adapter_par.calls) == 2
+
+
+@pytest.mark.asyncio
 async def test_ifeval_plugin_run() -> None:
     """IFEval evaluation: sequential and parallel loops."""
     items = [
@@ -354,6 +418,7 @@ def test_plugin_runners_complete_cached_lifecycles(
     from tool_eval_bench.plugins.gsm8k import dataset as gd
     from tool_eval_bench.plugins.ifeval import dataset as idata
     from tool_eval_bench.plugins.mmlu import dataset as md
+    from tool_eval_bench.plugins.mmlu_pro import dataset as mpd
 
     cache = tmp_path / "cache"
     cache.write_text("cached", encoding="utf-8")
@@ -364,6 +429,14 @@ def test_plugin_runners_complete_cached_lifecycles(
         md,
         "load_dataset",
         lambda split="test", **kw: [MMLUItem(0, "q", "anatomy", ["a"] * 4, 0)],
+    )
+    monkeypatch.setattr(mpd, "_find_cache_file", lambda split="test", dataset="original": cache)
+    monkeypatch.setattr(
+        mpd,
+        "load_dataset",
+        lambda split="test", dataset="original", **kw: [
+            MMLUProItem(0, "q", "math", ["a", "b", "c", "d"], 0)
+        ],
     )
     monkeypatch.setattr(idata, "_find_cache_file", lambda: cache)
     monkeypatch.setattr(idata, "load_dataset", lambda **kw: [IFEvalItem(0, "p", ["x"], [{}])])
@@ -458,9 +531,43 @@ def test_plugin_runners_complete_cached_lifecycles(
             total_tokens=10,
         )
 
+    async def mmlu_pro_run(self, adapter, *, on_progress=None, **kw):
+        await on_progress(
+            1,
+            3,
+            {
+                "correct": True,
+                "subject": "math",
+                "question": "q",
+                "extracted_answer": "A",
+                "ground_truth": "A",
+            },
+        )
+        await on_progress(2, 3, {"correct": False, "subject": "math", "question": "x" * 100})
+        await on_progress(3, 3, {"is_error": True, "subject": "math", "question": "bad"})
+        return BenchmarkResult(
+            "mmlu-pro",
+            50,
+            "50%",
+            "Weak",
+            details={
+                "total": 3,
+                "correct": 1,
+                "errors": 1,
+                "answered": 2,
+                "completion_rate": 66.67,
+                "dataset": "clean",
+                "dataset_repo": "adamallcock/mmlu-pro-clean",
+                "categories": {"math": {"accuracy": 50.0}},
+            },
+            duration_seconds=1,
+            total_tokens=10,
+        )
+
     for cls, run in (
         (GSM8KPlugin, gsm_run),
         (MMLUPlugin, mmlu_run),
+        (MMLUProPlugin, mmlu_pro_run),
         (IFEvalPlugin, ifeval_run),
     ):
         monkeypatch.setattr(cls, "run", run)
@@ -477,6 +584,10 @@ def test_plugin_runners_complete_cached_lifecycles(
         mmlu_shots=1,
         mmlu_limit=3,
         mmlu_subjects="STEM",
+        mmlu_pro_shots=1,
+        mmlu_pro_limit=3,
+        mmlu_pro_subjects="math",
+        mmlu_pro_dataset="clean",
         ifeval_limit=3,
         seed=1,
         parallel=2,
@@ -493,14 +604,18 @@ def test_plugin_runners_complete_cached_lifecycles(
     plugin_accuracy.run_mmlu_benchmark(
         console, "m", "Display", "url", None, args, output_dir=str(tmp_path)
     )
+    plugin_accuracy.run_mmlu_pro_benchmark(
+        console, "m", "Display", "url", None, args, output_dir=str(tmp_path)
+    )
     plugin_accuracy.run_ifeval_benchmark(
         console, "m", "Display", "url", None, args, output_dir=str(tmp_path)
     )
 
-    assert [item["run_type"] for item in persisted] == ["gsm8k", "mmlu", "ifeval"]
+    assert [item["run_type"] for item in persisted] == ["gsm8k", "mmlu", "mmlu-pro", "ifeval"]
     output = console.export_text()
+    assert "MMLU-Pro Accuracy:" in output
     assert "IFEval Prompt Accuracy" in output
-    assert output.count("counted in accuracy; 2/3 answered") == 3
+    assert output.count("counted in accuracy; 2/3 answered") == 4
     assert "excluded from accuracy" not in output
     assert all(item["scores"]["completion_rate"] == 66.67 for item in persisted)
 

@@ -3,8 +3,8 @@
 Single-assistant deterministic tool-call benchmark covering 109 scenarios in total across 16
 categories: 69 standard deterministic scenarios (TC-01 to TC-69, categories A-O) plus 40 Hard Mode
 scenarios (TC-70 to TC-109, category P, opt-in via `--hardmode`, `--hardmode-only`, or explicit
-`--scenarios` IDs). Also runs throughput, speculative-decoding, and context-pressure modes plus 6
-plugins (`decision`, `gsm8k`, `ifeval`, `mmlu`, `needle`, `toolscale`).
+`--scenarios` IDs). Also runs throughput, speculative-decoding, and context-pressure modes plus 7
+plugins (`decision`, `gsm8k`, `ifeval`, `mmlu`, `mmlu-pro`, `needle`, `toolscale`).
 
 ## Architecture and context pointers
 

@@ -132,6 +132,7 @@ def _validate_run_ranges(args: argparse.Namespace, parser: argparse.ArgumentPars
         ("--needle-lengths", "needle_lengths", 1),
         ("--gsm8k-limit", "gsm8k_limit", 0),
         ("--mmlu-limit", "mmlu_limit", 0),
+        ("--mmlu-pro-limit", "mmlu_pro_limit", 0),
         ("--ifeval-limit", "ifeval_limit", 0),
         ("--toolscale-limit", "toolscale_limit", 0),
     ):
@@ -141,6 +142,7 @@ def _validate_run_ranges(args: argparse.Namespace, parser: argparse.ArgumentPars
     for flag, attr, lo, hi in (
         ("--gsm8k-shots", "gsm8k_shots", 0, 8),
         ("--mmlu-shots", "mmlu_shots", 0, 5),
+        ("--mmlu-pro-shots", "mmlu_pro_shots", 0, 5),
         ("--error-rate", "error_rate", 0.0, 1.0),
         ("--alpha", "alpha", 0.0, 1.0),
         ("--context-pressure", "context_pressure", 0.0, 1.0),

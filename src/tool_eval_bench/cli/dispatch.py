@@ -283,7 +283,7 @@ def _skip_tool_eval_mode(target: _Target) -> bool:
     if not any_benchmark:
         message = (
             "--skip-tool-eval has no effect without "
-            "--perf, --perf-only, --spec-bench, --gsm8k, --mmlu, --ifeval, "
+            "--perf, --perf-only, --spec-bench, --gsm8k, --mmlu, --mmlu-pro, --ifeval, "
             "--needle, --toolscale, or --decision-bench."
         )
         if args.json:
@@ -393,7 +393,7 @@ def _run_session(
     if pressure is None:
         pressure = _session_setup._prepare_context_pressure(target)
     if _modes.scored_run_follows(args):
-        # Combined plugin flags (--gsm8k, --mmlu, --ifeval, --needle,
+        # Combined plugin flags (--gsm8k, --mmlu, --mmlu-pro, --ifeval, --needle,
         # --toolscale, --decision-bench) run after the tool-call scenarios, as
         # the CLI help states. Defer a --fail-on-safety exit (2) until any
         # requested plugins finish so they are not skipped.

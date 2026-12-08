@@ -233,7 +233,7 @@ def test_plugin_runner_edge_cases(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     from tool_eval_bench.plugins.toolscale.plugin import ToolscalePlugin
     from tool_eval_bench.runner import context_pressure
 
-    # 1. MMLU & IFEval dataset load failure exits
+    # 1. MMLU, MMLU-Pro, & IFEval dataset load failure exits
     args_m = argparse.Namespace(
         mmlu_shots=5,
         mmlu_limit=10,
@@ -257,6 +257,32 @@ def test_plugin_runner_edge_cases(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
             Console(record=True), "m", "m", "http://h/v1", None, args_m
         )
     assert e2.value.code == 1
+    args_mp = argparse.Namespace(
+        mmlu_pro_shots=5,
+        mmlu_pro_limit=10,
+        mmlu_pro_subjects=None,
+        mmlu_pro_dataset="original",
+        seed=None,
+        parallel=1,
+        temperature=0.0,
+        timeout=10.0,
+        format=None,
+    )
+    monkeypatch.setattr(plugin_datasets, "load_dataset_with_progress", lambda *a, **k: None)
+    with pytest.raises(SystemExit) as e_mp1:
+        plugin_accuracy.run_mmlu_pro_benchmark(
+            Console(record=True), "m", "m", "http://h/v1", None, args_mp
+        )
+    assert e_mp1.value.code == 1
+    calls_mp = iter([[SimpleNamespace(category="math")], None])
+    monkeypatch.setattr(
+        plugin_datasets, "load_dataset_with_progress", lambda *a, **k: next(calls_mp)
+    )
+    with pytest.raises(SystemExit) as e_mp2:
+        plugin_accuracy.run_mmlu_pro_benchmark(
+            Console(record=True), "m", "m", "http://h/v1", None, args_mp
+        )
+    assert e_mp2.value.code == 1
     monkeypatch.setattr(plugin_datasets, "load_dataset_with_progress", lambda *a, **k: None)
     with pytest.raises(SystemExit) as e3:
         plugin_accuracy.run_ifeval_benchmark(
@@ -504,3 +530,39 @@ def test_load_dotenv_parsing_and_mmlu_subject_errors(
                 argparse.Namespace(mmlu_shots=0, mmlu_limit=1, mmlu_subjects=subjects, parallel=1),
             )
         assert exited.value.code == 1 and "MMLU error:" in con.export_text()
+
+        con_pro = Console(record=True, width=120)
+        with pytest.raises(SystemExit) as exited_pro:
+            plugin_accuracy.run_mmlu_pro_benchmark(
+                con_pro,
+                "m",
+                "m",
+                "http://localhost:8000",
+                None,
+                argparse.Namespace(
+                    mmlu_pro_shots=0,
+                    mmlu_pro_limit=1,
+                    mmlu_pro_subjects=subjects,
+                    mmlu_pro_dataset="original",
+                    parallel=1,
+                ),
+            )
+        assert exited_pro.value.code == 1 and "MMLU-Pro error:" in con_pro.export_text()
+
+    con_bad_ds = Console(record=True, width=120)
+    with pytest.raises(SystemExit) as exited_ds:
+        plugin_accuracy.run_mmlu_pro_benchmark(
+            con_bad_ds,
+            "m",
+            "m",
+            "http://localhost:8000",
+            None,
+            argparse.Namespace(
+                mmlu_pro_shots=0,
+                mmlu_pro_limit=1,
+                mmlu_pro_subjects=None,
+                mmlu_pro_dataset="bogus",
+                parallel=1,
+            ),
+        )
+    assert exited_ds.value.code == 1 and "MMLU-Pro error:" in con_bad_ds.export_text()

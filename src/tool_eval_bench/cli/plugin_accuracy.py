@@ -1,4 +1,4 @@
-"""CLI runners for HuggingFace-backed accuracy benchmarks (GSM8K, MMLU, IFEval)."""
+"""CLI runners for HuggingFace-backed accuracy benchmarks (GSM8K, MMLU, MMLU-Pro, IFEval)."""
 
 from __future__ import annotations
 
@@ -123,7 +123,8 @@ def _qa_progress(
         if accent is not None
         else tally_line(display.tally, rate=rate)
     )
-    subj = f"[dim]{info.get('subject', '?')}[/]  " if subject_tag else ""
+    subj_val = info.get("subject") or info.get("category") or "?"
+    subj = f"[dim]{subj_val}[/]  " if subject_tag else ""
     line = (
         f"  {status_icon(info)} [bold]{info.get('extracted_answer', '?')}[/]"
         f"/{info.get('ground_truth', '?')} {subj}[dim italic]{truncate(info.get('question'))}[/]"
@@ -289,6 +290,43 @@ def run_gsm8k_benchmark(
     )
 
 
+def _parse_subjects_filter(
+    console: Console,
+    subjects_str: str | None,
+    *,
+    title: str,
+    resolver: Callable[[list[str]], Any],
+    empty_msg: str,
+) -> tuple[list[str] | None, str | None]:
+    """Normalize and validate comma-separated subject/category filters."""
+    if subjects_str is None:
+        return None, None
+    subjects_list = sorted({s.strip().lower() for s in subjects_str.split(",") if s.strip()})
+    normalized = ",".join(subjects_list)
+    try:
+        if not subjects_list:
+            raise ValueError(empty_msg)
+        resolver(subjects_list)
+    except ValueError as exc:
+        report_run_failed(console, f"\n[bold red]{escape(title)} error:[/] {escape(str(exc))}")
+        sys.exit(1)
+    return subjects_list, normalized
+
+
+def _print_category_summary(console: Console, title: str, accent: str, res: Any) -> None:
+    """Print headline accuracy and per-category breakdown for MMLU / MMLU-Pro."""
+    d = res.details
+    console.print(
+        f"  [bold]{title} Accuracy:[/] [bold {accent}]{res.score:.1f}%[/] ({d['correct']}/{d['total']})"
+    )
+    if cats := d.get("categories", {}):
+        console.print(
+            "  [dim]"
+            + " · ".join(f"{cat}: {c['accuracy']:.1f}%" for cat, c in sorted(cats.items()))
+            + "[/]"
+        )
+
+
 def run_mmlu_benchmark(
     console: Console,
     model: str,
@@ -310,18 +348,14 @@ def run_mmlu_benchmark(
         select_items,
     )
 
-    n_shots, limit, subjects_str = args.mmlu_shots, args.mmlu_limit, args.mmlu_subjects
-    subjects_list: list[str] | None = None
-    if subjects_str is not None:
-        subjects_list = sorted({s.strip().lower() for s in subjects_str.split(",") if s.strip()})
-        subjects_str = ",".join(subjects_list)
-        try:
-            if not subjects_list:
-                raise ValueError("--mmlu-subjects needs at least one subject or category")
-            resolve_subjects(subjects_list)
-        except ValueError as exc:
-            report_run_failed(console, f"\n[bold red]MMLU error:[/] {escape(str(exc))}")
-            sys.exit(1)
+    n_shots, limit = args.mmlu_shots, args.mmlu_limit
+    subjects_list, subjects_str = _parse_subjects_filter(
+        console,
+        args.mmlu_subjects,
+        title="MMLU",
+        resolver=resolve_subjects,
+        empty_msg="--mmlu-subjects needs at least one subject or category",
+    )
 
     test_items = _load_split(
         console,
@@ -347,18 +381,6 @@ def run_mmlu_benchmark(
     )
     subjects_label = f" · subjects: {subjects_str}" if subjects_str else ""
 
-    def _summary(res: Any) -> None:
-        d = res.details
-        console.print(
-            f"  [bold]MMLU Accuracy:[/] [bold blue]{res.score:.1f}%[/] ({d['correct']}/{d['total']})"
-        )
-        if cats := d.get("categories", {}):
-            console.print(
-                "  [dim]"
-                + " · ".join(f"{cat}: {c['accuracy']:.1f}%" for cat, c in sorted(cats.items()))
-                + "[/]"
-            )
-
     hooks = _AccuracyHooks(
         mode="mmlu",
         title="MMLU",
@@ -371,8 +393,116 @@ def run_mmlu_benchmark(
         run_kwargs={"n_shots": n_shots, "limit": limit, "subjects": subjects_list},
         format_progress=lambda d, c, i: _qa_progress(d, c, i, accent="blue", subject_tag=True),
         format_finish=lambda res: _qa_finish(res, accent="blue"),
-        print_summary=_summary,
+        print_summary=lambda res: _print_category_summary(console, "MMLU", "blue", res),
         config_head={"n_shots": n_shots, "limit": limit, "sampling": SAMPLING},
+        config_tail=lambda _d: {"subjects": subjects_str},
+        report_metrics=lambda res: _accuracy_metrics(res.score, res.details),
+    )
+    _run_accuracy_plugin(
+        console,
+        model,
+        display_name,
+        base_url,
+        api_key,
+        args,
+        hooks,
+        extra_params=extra_params,
+        output_dir=output_dir,
+        run_context=run_context,
+    )
+
+
+def run_mmlu_pro_benchmark(
+    console: Console,
+    model: str,
+    display_name: str,
+    base_url: str,
+    api_key: str | None,
+    args: argparse.Namespace,
+    *,
+    extra_params: dict[str, Any] | None = None,
+    output_dir: str | None = None,
+    run_context: RunContext | None = None,
+) -> None:
+    """Run the MMLU-Pro benchmark and display results."""
+    from tool_eval_bench.plugins.mmlu_pro.dataset import (
+        _find_cache_file,
+        dataset_repo,
+        load_dataset,
+        validate_dataset,
+    )
+    from tool_eval_bench.plugins.mmlu_pro.plugin import (
+        SAMPLING,
+        MMLUProPlugin,
+        resolve_categories,
+        select_items,
+    )
+
+    n_shots, limit = args.mmlu_pro_shots, args.mmlu_pro_limit
+    try:
+        variant = validate_dataset(args.mmlu_pro_dataset)
+    except ValueError as exc:
+        report_run_failed(console, f"\n[bold red]MMLU-Pro error:[/] {escape(str(exc))}")
+        sys.exit(1)
+
+    subjects_list, subjects_str = _parse_subjects_filter(
+        console,
+        args.mmlu_pro_subjects,
+        title="MMLU-Pro",
+        resolver=resolve_categories,
+        empty_msg="--mmlu-pro-subjects needs at least one category",
+    )
+
+    test_items = _load_split(
+        console,
+        name=f"MMLU-Pro ({variant})",
+        noun="questions",
+        cache_path=_find_cache_file("test", dataset=variant),
+        load=lambda **kw: load_dataset("test", dataset=variant, **kw),
+        cache_note=f"data/mmlu_pro/{variant}/test.jsonl",
+        partial_name=f"mmlu_pro/{variant}/test.partial.jsonl",
+    )
+    val_items: Any = (
+        _load_split(
+            console,
+            name=f"MMLU-Pro ({variant}) validation split",
+            noun="few-shot examples",
+            cache_path=_find_cache_file("validation", dataset=variant),
+            load=lambda **kw: load_dataset("validation", dataset=variant, **kw),
+            cache_note=f"data/mmlu_pro/{variant}/validation.jsonl",
+            partial_name=f"mmlu_pro/{variant}/validation.partial.jsonl",
+        )
+        if n_shots > 0
+        else []
+    )
+    subjects_label = f" · categories: {subjects_str}" if subjects_str else ""
+    total_label = f"all {len(test_items)}" if limit == 0 else f"{limit} stratified"
+
+    hooks = _AccuracyHooks(
+        mode="mmlu-pro",
+        title="MMLU-Pro",
+        panel_title="🧠 MMLU-Pro — 10-Choice Multitask Reasoning",
+        border_style="bright_cyan",
+        subtitle=f"{n_shots}-shot CoT · {total_label} questions · {variant}{subjects_label}",
+        total=len(select_items(test_items, subjects_list, limit)),
+        plugin=MMLUProPlugin(),
+        preloaded={"test": test_items, "validation": val_items},
+        run_kwargs={
+            "n_shots": n_shots,
+            "limit": limit,
+            "subjects": subjects_list,
+            "dataset": variant,
+        },
+        format_progress=lambda d, c, i: _qa_progress(d, c, i, accent="cyan", subject_tag=True),
+        format_finish=lambda res: _qa_finish(res, accent="cyan"),
+        print_summary=lambda res: _print_category_summary(console, "MMLU-Pro", "cyan", res),
+        config_head={
+            "n_shots": n_shots,
+            "limit": limit,
+            "sampling": SAMPLING,
+            "dataset": variant,
+            "dataset_repo": dataset_repo(variant),
+        },
         config_tail=lambda _d: {"subjects": subjects_str},
         report_metrics=lambda res: _accuracy_metrics(res.score, res.details),
     )

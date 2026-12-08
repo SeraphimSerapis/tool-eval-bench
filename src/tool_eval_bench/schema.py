@@ -31,7 +31,7 @@ from tool_eval_bench.cli.command_registry import commands_schema
 from tool_eval_bench.cli.legacy_parser import build_args_schema
 
 # Argument schema version — bump when adding/removing/renaming args.
-SCHEMA_VERSION = "13"
+SCHEMA_VERSION = "14"
 
 COMMANDS_SCHEMA: dict[str, dict[str, Any]] = commands_schema()
 

@@ -71,7 +71,7 @@ LiteLLM, Ollama, and TGI.
 | **Toolset scale** | Tool selection across tool count, description similarity, query cues, catalog density, and description quality, separating call accuracy from call rate | [toolscale](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/toolscale.md) |
 | **Context pressure** | Pre-fill a share of the window or a fixed token count before each scenario to locate quality drops | [context-pressure](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/context-pressure.md) |
 | **Speculative decoding** | Acceptance rate, effective tokens per second, speedup, and a live monitor | [speculative-decoding](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/speculative-decoding.md) |
-| **Accuracy** | GSM8K, MMLU, and IFEval through the same adapter | [benchmarks](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/benchmarks.md) |
+| **Accuracy** | GSM8K, MMLU, MMLU-Pro, and IFEval through the same adapter | [benchmarks](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/benchmarks.md) |
 | **Decision models** | Single-pass option scoring on llama.cpp `/v1/systemone` against Typed Decisions (accuracy, KL, Brier, ECE) plus a live canary monitor | [decision-models](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/decision-models.md) |
 
 Mock tool responses include deterministic payload noise (extra metadata, timestamps, nested objects)
@@ -155,7 +155,7 @@ also set the report's backend label. See [specifying the server](https://github.
 | `run` | Run tool-call scenarios |
 | `probe` | Check reachability, `--check-tools` structured tool parsing, or `--check-template` replay and token-leak checks |
 | `bench` | Run throughput, speculative-decoding, or context-pressure benchmarks |
-| `plugin` | Run `gsm8k`, `mmlu`, `ifeval`, `needle`, `toolscale`, or `decision` benchmarks |
+| `plugin` | Run `gsm8k`, `mmlu`, `mmlu-pro`, `ifeval`, `needle`, `toolscale`, or `decision` benchmarks |
 | `spec-live`, `decision-live` | Live-monitor speculative decoding or `/v1/systemone` decision models |
 | `compare`, `compare-report` | Compare stored runs (paired 95% CI, sign test, McNemar's test) or Markdown reports |
 | `history`, `leaderboard`, `export` | Inspect or export stored results |

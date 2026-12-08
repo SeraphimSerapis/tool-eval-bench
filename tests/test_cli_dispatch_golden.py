@@ -1491,6 +1491,7 @@ def test_spec_bench_pressure_sweep_plugins_storage_and_errors(cli):
             "gsm8k",
             "ifeval",
             "mmlu",
+            "mmlu-pro",
             "needle",
             "toolscale",
         ]

@@ -771,6 +771,46 @@
     },
     {
       "default": false,
+      "description": "Run MMLU-Pro benchmark after tool-call scenarios",
+      "name": "mmlu_pro",
+      "type": "bool"
+    },
+    {
+      "default": false,
+      "description": "Run ONLY the MMLU-Pro benchmark (skip tool-call scenarios)",
+      "name": "mmlu_pro_only",
+      "type": "bool"
+    },
+    {
+      "default": 5,
+      "description": "Number of few-shot CoT examples per category for MMLU-Pro (0-5)",
+      "name": "mmlu_pro_shots",
+      "type": "int"
+    },
+    {
+      "default": 500,
+      "description": "Max MMLU-Pro questions to evaluate, as a proportional stratified sample across categories (0 = all)",
+      "name": "mmlu_pro_limit",
+      "type": "int"
+    },
+    {
+      "default": null,
+      "description": "Comma-separated categories for MMLU-Pro",
+      "name": "mmlu_pro_subjects",
+      "type": "string"
+    },
+    {
+      "choices": [
+        "original",
+        "clean"
+      ],
+      "default": "original",
+      "description": "Dataset variant for MMLU-Pro (original or clean)",
+      "name": "mmlu_pro_dataset",
+      "type": "string"
+    },
+    {
+      "default": false,
       "description": "Run IFEval benchmark after tool-call scenarios",
       "name": "ifeval",
       "type": "bool"
@@ -1132,6 +1172,7 @@
       "choices": [
         "gsm8k",
         "mmlu",
+        "mmlu-pro",
         "ifeval",
         "needle",
         "toolscale",
@@ -1141,6 +1182,7 @@
       "legacy_flags": [
         "gsm8k_only",
         "mmlu_only",
+        "mmlu_pro_only",
         "ifeval_only",
         "needle_only",
         "toolscale_only",
@@ -1176,5 +1218,5 @@
       ]
     }
   },
-  "schema_version": "13"
+  "schema_version": "14"
 }

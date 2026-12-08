@@ -106,6 +106,8 @@ def fill_tip(card: CardData) -> str | None:
     if card.needle is None:
         flags.append("--needle")
     measured = {result.name for result in card.accuracy}
+    if "MMLU-Pro" in measured:
+        measured.add("MMLU")
     flags.extend(flag for name, flag in _ACCURACY_FLAGS if name not in measured)
     tip = f"add {' '.join(flags)} to the next run" if flags else ""
     if card.tool_eval is None:

@@ -20,6 +20,7 @@ PluginRunner = Callable[..., None]
 _DEFAULT_RUNNERS: dict[str, tuple[Any, str]] = {
     "gsm8k": (_plugin_accuracy, "run_gsm8k_benchmark"),
     "mmlu": (_plugin_accuracy, "run_mmlu_benchmark"),
+    "mmlu-pro": (_plugin_accuracy, "run_mmlu_pro_benchmark"),
     "ifeval": (_plugin_accuracy, "run_ifeval_benchmark"),
     "needle": (_plugin_needle, "run_needle_benchmark"),
     "toolscale": (_plugin_toolscale, "run_toolscale_benchmark"),

@@ -719,6 +719,47 @@ _g(
     ),
 )
 _g(
+    "MMLU-Pro benchmark",
+    _f(
+        "--mmlu-pro",
+        "Run MMLU-Pro (10-choice reasoning across 14 categories) benchmark",
+        "Run MMLU-Pro benchmark after tool-call scenarios",
+    ),
+    _f("--mmlu-pro-only", "Run ONLY the MMLU-Pro benchmark (skip tool-call scenarios)"),
+    _o(
+        "--mmlu-pro-shots",
+        "Number of few-shot CoT examples per category (0-5, default: 5)",
+        int,
+        "N",
+        5,
+        "Number of few-shot CoT examples per category for MMLU-Pro (0-5)",
+    ),
+    _o(
+        "--mmlu-pro-limit",
+        "Max questions, stratified by category (default: 500, 0 = all 12032 original / 10689 clean)",
+        int,
+        "N",
+        500,
+        "Max MMLU-Pro questions to evaluate, as a proportional stratified sample across categories (0 = all)",
+    ),
+    _o(
+        "--mmlu-pro-subjects",
+        "Comma-separated MMLU-Pro categories (e.g. 'math,computer science')",
+        str,
+        "LIST",
+        sd="Comma-separated categories for MMLU-Pro",
+    ),
+    _o(
+        "--mmlu-pro-dataset",
+        "Dataset variant: original (TIGER-Lab/MMLU-Pro, default) or clean (adamallcock/mmlu-pro-clean)",
+        str,
+        "VARIANT",
+        "original",
+        "Dataset variant for MMLU-Pro (original or clean)",
+        choices=("original", "clean"),
+    ),
+)
+_g(
     "IFEval benchmark",
     _f(
         "--ifeval",
