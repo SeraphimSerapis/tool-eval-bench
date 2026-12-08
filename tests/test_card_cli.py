@@ -429,18 +429,18 @@ class TestTip:
         tip = card_cli.fill_tip(EMPTY_CARD)
         assert tip == (
             "To fill the empty sections, add --perf --perf-preset long --needle "
-            "--gsm8k --mmlu --ifeval to the next run and include the tool-call scenarios."
+            "--gsm8k --mmlu-pro --ifeval to the next run and include the tool-call scenarios."
         )
 
     def test_each_missing_accuracy_benchmark_is_named(self) -> None:
         # GSM8K is on the card, so only the failed or skipped ones are suggested.
         card = dataclasses.replace(FULL_CARD, accuracy=(AccuracyResult("GSM8K", 0.9),))
         assert card_cli.fill_tip(card) == (
-            "To fill the empty sections, add --mmlu --ifeval to the next run."
+            "To fill the empty sections, add --mmlu-pro --ifeval to the next run."
         )
 
-    def test_mmlu_pro_satisfies_mmlu_slot_in_tip(self) -> None:
-        card = dataclasses.replace(
+    def test_legacy_mmlu_and_mmlu_pro_both_satisfy_knowledge_slot_in_tip(self) -> None:
+        with_pro = dataclasses.replace(
             FULL_CARD,
             accuracy=(
                 AccuracyResult("GSM8K", 0.9),
@@ -448,9 +448,14 @@ class TestTip:
                 AccuracyResult("IFEval", 0.8),
             ),
         )
-        assert card_cli.fill_tip(card) is None
+        assert card_cli.fill_tip(with_pro) is None
+        assert card_cli.fill_tip(FULL_CARD) is None
         only_pro = dataclasses.replace(FULL_CARD, accuracy=(AccuracyResult("MMLU-Pro", 0.72),))
         assert card_cli.fill_tip(only_pro) == (
+            "To fill the empty sections, add --gsm8k --ifeval to the next run."
+        )
+        only_legacy = dataclasses.replace(FULL_CARD, accuracy=(AccuracyResult("MMLU", 0.70),))
+        assert card_cli.fill_tip(only_legacy) == (
             "To fill the empty sections, add --gsm8k --ifeval to the next run."
         )
 

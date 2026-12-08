@@ -37,8 +37,8 @@ _FINGERPRINT_CHARS = 10
 # Accuracy plugins in the order the card lists them, with display names.
 _ACCURACY_KINDS: tuple[tuple[str, str], ...] = (
     ("gsm8k", "GSM8K"),
-    ("mmlu", "MMLU"),
     ("mmlu-pro", "MMLU-Pro"),
+    ("mmlu", "MMLU"),
     ("ifeval", "IFEval"),
 )
 _CARD_KINDS = frozenset({"tool_eval", "perf", "needle", *(kind for kind, _ in _ACCURACY_KINDS)})

@@ -328,7 +328,7 @@ def _ring(cx: float, cy: float, r: float, te: ToolEvalSummary) -> str:
 
 ACCURACY_ROW_MAX = 112.0
 ACCURACY_ROW_COMFORT = 84.0
-_ACCURACY_FLAGS = ("--gsm8k", "--mmlu", "--ifeval")
+_ACCURACY_FLAGS = ("--gsm8k", "--mmlu-pro", "--ifeval")
 
 
 def accuracy_height(count: int) -> float:
