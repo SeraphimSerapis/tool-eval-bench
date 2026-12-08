@@ -256,9 +256,9 @@ with RunRepository() as repo:
 - **Headers and thinking control:** pass `extra_headers`, `session_header`, or
   `extra_params={"chat_template_kwargs": {"enable_thinking": False}}`.
 
-## Benchmark plugins (GSM8K, MMLU, MMLU-Pro, IFEval, Needle, Toolscale, Decision)
+## Benchmark plugins (GSM8K, MMLU-Pro, IFEval, MMLU, Needle, Toolscale, Decision)
 
-The seven plugins (`gsm8k`, `mmlu`, `mmlu-pro`, `ifeval`, `needle`, `toolscale`, `decision`) run via CLI
+The seven plugins (`gsm8k`, `mmlu-pro`, `ifeval`, `mmlu`, `needle`, `toolscale`, `decision`) run via CLI
 (`tool-eval-bench plugin <name>` or `--<stem>-only`), implement `BenchmarkPlugin` in
 `tool_eval_bench.domain.plugin`, and have no `run_benchmark()` wrapper. `decision` targets
 `/v1/systemone` (see [decision-models.md](decision-models.md#programmatic-use) for `DecisionPlugin`
@@ -268,7 +268,7 @@ and `SystemOneAdapter`).
 import json, subprocess
 
 r = subprocess.run(
-    ["tool-eval-bench", "--mmlu-only", "--mmlu-limit", "50", "--json"],
+    ["tool-eval-bench", "--mmlu-pro-only", "--mmlu-pro-limit", "50", "--json"],
     capture_output=True, text=True,
 )
 # Plugin benchmarks emit run_saved on stderr instead of a stdout JSON envelope.

@@ -268,6 +268,7 @@ EXPECTED_TEXT: dict[str, tuple[str, ...]] = {
         "--perf --perf-preset long",
         "--needle",
         "--gsm8k",
+        "--mmlu-pro",
     ),
     "c_perf_short": (
         "SHORT PRESET",

@@ -2,10 +2,10 @@
 
 Beyond tool-calling quality, `tool-eval-bench` runs external accuracy benchmarks through the same adapter layer, and measures prefill and generation speed against the same endpoint. Neither needs `tools` support from the server.
 
-## Accuracy benchmarks (GSM8K, MMLU, MMLU-Pro, IFEval)
+## Accuracy benchmarks (GSM8K, MMLU-Pro, IFEval, MMLU)
 
 
-Pluggable accuracy benchmarks evaluate model knowledge and instruction-following capabilities. Datasets are downloaded automatically from HuggingFace on first use and cached locally under `data/`. Note that `cais/mmlu` has known upstream defects (ground-truth label errors, ambiguous items, and 4-choice score saturation); `mmlu` remains available for historical comparability, while `mmlu-pro` provides a harder 10-choice reasoning successor with an optional cleaned dataset (`--dataset clean`, removing 1,343 audited broken items from `TIGER-Lab/MMLU-Pro`).
+Pluggable accuracy benchmarks evaluate model knowledge and instruction-following capabilities. Datasets are downloaded automatically from HuggingFace on first use and cached locally under `data/`. `mmlu-pro` is the recommended multitask knowledge benchmark (10-choice reasoning across 14 categories, defaulting to `TIGER-Lab/MMLU-Pro` with an optional `--dataset clean` variant `adamallcock/mmlu-pro-clean` that removes 1,343 audited broken items). Classic `mmlu` (`cais/mmlu`) remains available as a legacy option for historical comparability despite known upstream defects (ground-truth label errors, ambiguous items, and 4-choice score saturation).
 
 **Recommended:** Install the `datasets` library for fast, rate-limit-free downloads directly from the HuggingFace git repo:
 
@@ -16,20 +16,14 @@ uv tool install 'tool-eval-bench[hf]'
 pip install -e '.[hf]'
 ```
 
-Without it, the tool falls back to the HuggingFace REST API (which has rate limits and may fail with HTTP 429 on large datasets like MMLU and MMLU-Pro). Downloads are resumable either way: if interrupted, re-running picks up where it stopped.
+Without it, the tool falls back to the HuggingFace REST API (which has rate limits and may fail with HTTP 429 on large datasets like MMLU-Pro and MMLU). Downloads are resumable either way: if interrupted, re-running picks up where it stopped.
 
 ```bash
 # GSM8K: math reasoning
 tool-eval-bench plugin gsm8k                         # 200 questions, 8-shot
 tool-eval-bench plugin gsm8k --limit 50              # quick test
 
-# MMLU: multitask knowledge
-tool-eval-bench plugin mmlu                          # 500 questions, 5-shot
-tool-eval-bench plugin mmlu --limit 50               # quick test
-tool-eval-bench plugin mmlu --subjects STEM          # only STEM subjects
-tool-eval-bench plugin mmlu --shots 0                # zero-shot
-
-# MMLU-Pro: 10-choice reasoning across 14 categories
+# MMLU-Pro: recommended 10-choice reasoning across 14 categories
 tool-eval-bench plugin mmlu-pro                      # 500 questions, 5-shot CoT (original)
 tool-eval-bench plugin mmlu-pro --dataset clean      # cleaned variant (10,689 test items)
 tool-eval-bench plugin mmlu-pro --subjects "math,computer science"
@@ -39,8 +33,14 @@ tool-eval-bench plugin mmlu-pro --shots 0 --limit 50
 tool-eval-bench plugin ifeval                        # all 541 prompts
 tool-eval-bench plugin ifeval --limit 20             # quick test
 
+# MMLU (legacy): 4-choice multitask knowledge for historical comparisons
+tool-eval-bench plugin mmlu                          # 500 questions, 5-shot
+tool-eval-bench plugin mmlu --limit 50               # quick test
+tool-eval-bench plugin mmlu --subjects STEM          # only STEM subjects
+tool-eval-bench plugin mmlu --shots 0                # zero-shot
+
 # Combined with tool-eval
-tool-eval-bench bench --mmlu --ifeval --gsm8k        # run multiple after tool-eval
+tool-eval-bench bench --mmlu-pro --ifeval --gsm8k    # run multiple after tool-eval
 ```
 
 | Flag | Default | Purpose |
@@ -49,17 +49,17 @@ tool-eval-bench bench --mmlu --ifeval --gsm8k        # run multiple after tool-e
 | `--gsm8k-shots` | 8 | Few-shot examples (0 to 8) |
 | `--gsm8k-limit` | 200 | Max questions (0 = all 1,319) |
 | `--gsm8k-shuffle` | off | Shuffle question order (uses `--seed`; without one, draws a seed and records it as `shuffle_seed`) |
-| `--mmlu` / `--mmlu-only` | off | Run MMLU benchmark |
-| `--mmlu-shots` | 5 | Few-shot examples per subject (0 to 5) |
-| `--mmlu-limit` | 500 | Max questions, sampled proportionally across subjects (0 = all 14,042) |
-| `--mmlu-subjects` | all | Comma-separated subjects or categories (e.g. `STEM,philosophy`); names match in any case, unknown names fail the run |
-| `--mmlu-pro` / `--mmlu-pro-only` | off | Run MMLU-Pro benchmark |
+| `--mmlu-pro` / `--mmlu-pro-only` | off | Run MMLU-Pro benchmark (recommended knowledge benchmark) |
 | `--mmlu-pro-shots` | 5 | Few-shot CoT examples per category (0 to 5) |
 | `--mmlu-pro-limit` | 500 | Max questions, sampled proportionally across categories (0 = all 12,032 original or 10,689 clean) |
 | `--mmlu-pro-subjects` | all | Comma-separated categories (e.g. `math,computer science`); case-insensitive, underscores map to spaces, unknown names fail the run |
 | `--mmlu-pro-dataset` | `original` | Dataset variant: `original` (`TIGER-Lab/MMLU-Pro`) or `clean` (`adamallcock/mmlu-pro-clean`) |
 | `--ifeval` / `--ifeval-only` | off | Run IFEval benchmark |
 | `--ifeval-limit` | 0 (all) | Max prompts (0 = all 541) |
+| `--mmlu` / `--mmlu-only` | off | Run legacy MMLU benchmark (`cais/mmlu`) |
+| `--mmlu-shots` | 5 | Few-shot examples per subject (0 to 5) |
+| `--mmlu-limit` | 500 | Max questions, sampled proportionally across subjects (0 = all 14,042) |
+| `--mmlu-subjects` | all | Comma-separated subjects or categories (e.g. `STEM,philosophy`); names match in any case, unknown names fail the run |
 
 How each benchmark extracts and grades answers, how truncated answers and
 rejected requests count, and how dataset revisions are pinned is covered in

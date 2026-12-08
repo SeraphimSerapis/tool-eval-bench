@@ -29,7 +29,7 @@ _OTHER_FILE_SUFFIXES = frozenset(
 # configurations of one model on one day apart. It names a configuration, not
 # a session, so the filename is as safe to share as the card.
 _FILENAME_FINGERPRINT_CHARS = 8
-_ACCURACY_FLAGS = (("GSM8K", "--gsm8k"), ("MMLU", "--mmlu"), ("IFEval", "--ifeval"))
+_ACCURACY_FLAGS = (("GSM8K", "--gsm8k"), ("MMLU-Pro", "--mmlu-pro"), ("IFEval", "--ifeval"))
 
 
 def _renderer() -> ModuleType:
@@ -106,8 +106,8 @@ def fill_tip(card: CardData) -> str | None:
     if card.needle is None:
         flags.append("--needle")
     measured = {result.name for result in card.accuracy}
-    if "MMLU-Pro" in measured:
-        measured.add("MMLU")
+    if "MMLU" in measured:
+        measured.add("MMLU-Pro")
     flags.extend(flag for name, flag in _ACCURACY_FLAGS if name not in measured)
     tip = f"add {' '.join(flags)} to the next run" if flags else ""
     if card.tool_eval is None:

@@ -280,8 +280,8 @@ draw on [Claw-Eval](https://arxiv.org/abs/2604.06132). See [related-work.md](rel
 ## Accuracy benchmarks (pluggable)
 
 Seven pluggable benchmarks implement `BenchmarkPlugin` (`domain/plugin.py`) and share concurrent
-execution and reporting via `plugins/_runner.py`. GSM8K, MMLU, MMLU-Pro, IFEval, and Needle need chat
-completions only; Toolscale requires `tools` support; Decision models target llama.cpp
+execution and reporting via `plugins/_runner.py`. GSM8K, MMLU-Pro, IFEval, legacy MMLU, and Needle
+need chat completions only; Toolscale requires `tools` support; Decision models target llama.cpp
 `/v1/systemone`. See [needle.md](needle.md), [toolscale.md](toolscale.md),
 [decision-models.md](decision-models.md), and [benchmarks.md](benchmarks.md).
 
@@ -291,17 +291,7 @@ completions only; Toolscale requires `tools` support; Decision models target lla
 - **Extraction & scoring:** first parseable `#### N` marker, then last "the answer is N", then last
   standalone number; exact numeric match after comma/currency/unit normalization.
 
-### MMLU (Massive Multitask Language Understanding)
-
-- **Dataset:** `cais/mmlu` (14,042 test questions, 57 subjects across STEM, Humanities, Social
-  Sciences, Other), 5-shot dev-split exemplars per subject. Kept intact for historical comparability
-  despite known upstream defects in `cais/mmlu` (ground-truth label errors, ambiguous items, and
-  4-choice score saturation); use MMLU-Pro below for harder 10-choice reasoning evaluation.
-- **Sampling & scoring:** `--mmlu-limit` draws a deterministic proportional stratified sample across
-  subjects (ignoring `--seed`, recording `"sampling": "stratified"`). Unknown subject/category names
-  fail up front. Extraction matches single letter, explicit final answer, or final standalone `A-D`.
-
-### MMLU-Pro (10-Choice Multitask Reasoning)
+### MMLU-Pro (10-Choice Multitask Reasoning, Recommended)
 
 - **Dataset:** `TIGER-Lab/MMLU-Pro` (`--mmlu-pro-dataset original`, default, 12,032 test questions)
   or `adamallcock/mmlu-pro-clean` (`--mmlu-pro-dataset clean`, 10,689 cleaned test questions with
@@ -310,13 +300,23 @@ completions only; Toolscale requires `tools` support; Decision models target lla
   `computer science`, `economics`, `engineering`, `health`, `history`, `law`, `math`, `other`,
   `philosophy`, `physics`, `psychology`). Questions carry up to 10 choices (`A` to `J`, with
   trailing `"N/A"` padding stripped) and use 5-shot CoT validation exemplars by default (`0 to 5`
-  shots).
+  shots). Recommended over classic `cais/mmlu` for multitask knowledge evaluation.
 - **Sampling & scoring:** `--mmlu-pro-limit` draws a deterministic proportional stratified sample
   across categories (recording `"sampling": "stratified"`). Unknown category or dataset variant names
   fail up front. Extraction checks exact single letters, `\boxed{...}`, explicit answer cues
   (prioritizing parenthesized `(X)` cues before bare letters), parenthesized `(A)` to `(J)`
   options, and final-line standalone `A-J` tokens while filtering English `"I"` and `"A"` prose
   tokens.
+
+### MMLU (Legacy, Massive Multitask Language Understanding)
+
+- **Dataset:** `cais/mmlu` (14,042 test questions, 57 subjects across STEM, Humanities, Social
+  Sciences, Other), 5-shot dev-split exemplars per subject. Retained as a legacy option for historical
+  comparability despite known upstream defects in `cais/mmlu` (ground-truth label errors, ambiguous
+  items, and 4-choice score saturation); prefer MMLU-Pro above for new knowledge evaluations.
+- **Sampling & scoring:** `--mmlu-limit` draws a deterministic proportional stratified sample across
+  subjects (ignoring `--seed`, recording `"sampling": "stratified"`). Unknown subject/category names
+  fail up front. Extraction matches single letter, explicit final answer, or final standalone `A-D`.
 
 ### IFEval (Instruction Following Evaluation)
 

@@ -146,7 +146,7 @@ ACCURACY_HINT = Hint(
     "ACCURACY",
     PREFILL,
     "Accuracy not measured",
-    ("--gsm8k", "--mmlu", "--ifeval"),
+    ("--gsm8k", "--mmlu-pro", "--ifeval"),
     "Math, knowledge, instructions",
     "bars",
 )

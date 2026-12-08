@@ -271,8 +271,10 @@ rules, locale normalization, or synthetic payload noise change again.
 changing `--mmlu` from 4-choice (`A-D`, 14,042 items across 57 subjects) to 10-choice (`A-J`,
 12,032 items across 14 categories) would silently break historical comparisons and card/report
 baselines. Adding `mmlu-pro` (`--mmlu-pro` / `plugin mmlu-pro`) as a seventh plugin preserves
-stored `mmlu` cohorts intact while letting operators run the harder 10-choice CoT benchmark (and
-`cli/card.py` treats `MMLU-Pro` as satisfying the MMLU accuracy slot in fill tips).
+stored `mmlu` cohorts intact while letting operators run the harder 10-choice CoT benchmark. Results
+card hints, CLI fill tips, and documentation recommend `--mmlu-pro` as the primary multitask
+knowledge benchmark while treating a stored legacy `MMLU` run as satisfying the same fill-tip slot
+so historical sessions are not flagged as incomplete.
 
 `--mmlu-pro-dataset` defaults to `original` (`TIGER-Lab/MMLU-Pro`, 12,032 test items) with `clean`
 (`adamallcock/mmlu-pro-clean`, 10,689 test items after removing 1,343 items with wrong answer keys,

@@ -129,7 +129,7 @@ Shared execution, concurrency, ratings, and Markdown helpers live in `_runner.py
 loading (`load_hf_dataset` + REST fallback) in `hf_utils.py`, registry lookup in `registry.py`, and
 compat `<think>` re-exports in `_thinking.py`:
 
-- `gsm8k/` (`openai/gsm8k`), `mmlu/` (`cais/mmlu`), `mmlu_pro/` (`TIGER-Lab/MMLU-Pro` and `adamallcock/mmlu-pro-clean`), `ifeval/` (`google/IFEval`)
+- `gsm8k/` (`openai/gsm8k`), `mmlu_pro/` (`TIGER-Lab/MMLU-Pro` and `adamallcock/mmlu-pro-clean`), `ifeval/` (`google/IFEval`), `mmlu/` (legacy `cais/mmlu`)
 - `needle/` (`domain/filler.py` long-context retrieval grid)
 - `toolscale/` (272-tool catalog; `plugin.py`, `aggregate.py`, `report.py`, `catalog.py`, `grid.py`, `similarity.py`, `stats.py`)
 - `decision/` (vendored Typed Decisions split on `/v1/systemone`; `plugin.py`, `evaluator.py`, `metrics.py`, `render.py`, `live.py`, `typed_decisions.py`)

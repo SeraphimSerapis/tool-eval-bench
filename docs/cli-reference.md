@@ -33,7 +33,7 @@ on `/v1/models` (or `/models` on 404) wins; HTML or non-JSON responses are skipp
 | `bench` | Run throughput (`--perf`), speculative decoding (`--spec-bench`), context-pressure sweeps, or combined suites |
 | `spec-live` | Live terminal dashboard for speculative decoding Prometheus metrics |
 | `decision-live` | Live canary monitor for `/v1/systemone` decision models |
-| `plugin` | Run one benchmark plugin (`gsm8k`, `mmlu`, `mmlu-pro`, `ifeval`, `needle`, `toolscale`, `decision`) |
+| `plugin` | Run one benchmark plugin (`gsm8k`, `mmlu-pro`, `ifeval`, `mmlu`, `needle`, `toolscale`, `decision`) |
 | `compare` | Compare two stored runs (paired 3-tier CI, sign test, McNemar's test, comparability warnings, `--retest-diffs`) or Markdown reports (`--report`) |
 | `compare-report` | Alias for `compare --report` (HTML comparison from two Markdown reports) |
 | `history` | List stored runs from SQLite |
@@ -243,10 +243,10 @@ Seven plugins run via `tool-eval-bench plugin <name>` or flat `--<stem>` / `--<s
 Under `plugin <name>`, the grid and subset flags take short names (`--shots`, `--limit`,
 `--shuffle`, `--subjects`, `--dataset`, `--depths`, `--lengths`, `--counts`, `--similarity`,
 `--cues`, `--fillers`, `--descriptions`, `--catalog`). GSM8K (`--gsm8k`, `--gsm8k-only`,
-`--gsm8k-shots`, `--gsm8k-limit`, `--gsm8k-shuffle`), MMLU (`--mmlu`, `--mmlu-only`,
-`--mmlu-shots`, `--mmlu-limit`, `--mmlu-subjects`), MMLU-Pro (`--mmlu-pro`, `--mmlu-pro-only`,
-`--mmlu-pro-shots`, `--mmlu-pro-limit`, `--mmlu-pro-subjects`, `--mmlu-pro-dataset`), and IFEval
-(`--ifeval`, `--ifeval-only`, `--ifeval-limit`) download and cache HuggingFace datasets; see
+`--gsm8k-shots`, `--gsm8k-limit`, `--gsm8k-shuffle`), MMLU-Pro (`--mmlu-pro`, `--mmlu-pro-only`,
+`--mmlu-pro-shots`, `--mmlu-pro-limit`, `--mmlu-pro-subjects`, `--mmlu-pro-dataset`), IFEval
+(`--ifeval`, `--ifeval-only`, `--ifeval-limit`), and legacy MMLU (`--mmlu`, `--mmlu-only`,
+`--mmlu-shots`, `--mmlu-limit`, `--mmlu-subjects`) download and cache HuggingFace datasets; see
 [benchmarks.md](benchmarks.md). Needle (`--needle`, `--needle-only`,
 `--needle-depths`, `--needle-lengths`), Toolscale (`--toolscale`, `--toolscale-only`,
 `--toolscale-counts`, `--toolscale-similarity`, `--toolscale-cues`, `--toolscale-fillers`,
@@ -314,7 +314,7 @@ Flags: `RUN_ID`, `--status` (`completed`, `failed`, `interrupted`, `running`), `
 `--run` IDs (`<output-dir>/cards/<model>-<YYYYMMDD-HHMM>-<fingerprint>.svg`):
 
 ```bash
-tool-eval-bench --seed 42 --perf --perf-preset long --needle --gsm8k --mmlu --ifeval
+tool-eval-bench --seed 42 --perf --perf-preset long --needle --gsm8k --mmlu-pro --ifeval
 tool-eval-bench card --png --hardware "RTX 5090 32GB"
 ```
 
