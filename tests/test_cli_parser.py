@@ -53,6 +53,7 @@ def test_parser_translation_plugins_compare_export_schema_and_flags(capsys):
     for argv, flag, shots, limit in (
         (["plugin", "gsm8k", "--shots", "3", "--limit", "20"], "gsm8k_only", 3, 20),
         (["plugin", "mmlu", "--shots", "2", "--limit", "10"], "mmlu_only", 2, 10),
+        (["plugin", "mmlu-pro", "--shots", "3", "--limit", "10"], "mmlu_pro_only", 3, 10),
         (["plugin", "ifeval", "--limit", "5"], "ifeval_only", None, 5),
     ):
         a = parse_cli_args(_make_parser, argv)[1]
@@ -61,6 +62,30 @@ def test_parser_translation_plugins_compare_export_schema_and_flags(capsys):
         )
         if shots is not None:
             assert getattr(a, f"{flag.removesuffix('_only')}_shots") == shots
+
+    mpro = parse_cli_args(
+        _make_parser,
+        [
+            "plugin",
+            "mmlu-pro",
+            "--dataset",
+            "clean",
+            "--shots",
+            "3",
+            "--limit",
+            "10",
+            "--subjects",
+            "math,computer science",
+        ],
+    )[1]
+    assert (
+        mpro.mmlu_pro_only,
+        mpro.mmlu_pro_dataset,
+        mpro.mmlu_pro_shots,
+        mpro.mmlu_pro_limit,
+        mpro.mmlu_pro_subjects,
+    ) == (True, "clean", 3, 10, "math,computer science")
+    assert parse_cli_args(_make_parser, ["plugin", "mmlu-pro"])[1].mmlu_pro_dataset == "original"
 
     pa = parse_cli_args(
         _make_parser,
@@ -129,7 +154,7 @@ def test_parser_translation_plugins_compare_export_schema_and_flags(capsys):
 
     sch = get_schema()
     assert (
-        sch["schema_version"] == "13"
+        sch["schema_version"] == "14"
         and sch["commands"] is COMMANDS_SCHEMA
         and set(COMMANDS_SCHEMA) == KNOWN_COMMANDS
     )
@@ -225,7 +250,8 @@ def test_plugin_lifecycle_help_subprocess_finalization_and_serve_port(
         ("serve", "--serve-port", "--short"),
     ):
         ht = _command_help(cmd).format_help()
-        assert inc in ht and exc not in ht and len(ht.splitlines()) < 264
+        # Six --mmlu-pro* flags brought `bench` help to 280 lines (vs 505 flat).
+        assert inc in ht and exc not in ht and len(ht.splitlines()) < 285
 
     for cmd, flags in (
         ("run", ["--fail-on-safety", "--scenario-pack", "--pack-only"]),
@@ -285,6 +311,7 @@ def test_plugin_lifecycle_help_subprocess_finalization_and_serve_port(
     for mode, title, metrics in (
         ("gsm8k", "GSM8K", ["- **Accuracy**: **75.0%**"]),
         ("mmlu", "MMLU", ["- **Accuracy**: **75.0%**"]),
+        ("mmlu-pro", "MMLU-Pro", ["- **Accuracy**: **75.0%**"]),
         (
             "ifeval",
             "IFEval",
@@ -428,8 +455,28 @@ def test_subcommand_positionals_dash_ids_per_plugin_and_compare_validation(capsy
         (["plugin", "decision", "--limit", "5"], "--limit is not supported by the decision plugin"),
         (["plugin", "mmlu", "--shuffle"], "--shuffle is only supported by the GSM8K plugin"),
         (
+            ["plugin", "mmlu-pro", "--shuffle"],
+            "--shuffle is only supported by the GSM8K plugin",
+        ),
+        (
             ["plugin", "gsm8k", "--subjects", "stem"],
-            "--subjects is only supported by the MMLU plugin",
+            "--subjects is only supported by the MMLU and MMLU-Pro plugins",
+        ),
+        (
+            ["plugin", "gsm8k", "--dataset", "clean"],
+            "--dataset is only supported by the mmlu-pro plugin",
+        ),
+        (
+            ["plugin", "mmlu", "--dataset", "clean"],
+            "--dataset is only supported by the mmlu-pro plugin",
+        ),
+        (
+            ["--mmlu-pro-dataset", "invalid"],
+            "invalid choice: 'invalid'",
+        ),
+        (
+            ["plugin", "mmlu-pro", "--dataset", "invalid"],
+            "invalid choice: 'invalid'",
         ),
         (["plugin", "gsm8k", "--depths", "3"], "--depths is only supported by the needle plugin"),
         (["plugin", "mmlu", "--lengths", "4"], "--lengths is only supported by the needle plugin"),
@@ -544,6 +591,9 @@ def test_subcommand_positionals_dash_ids_per_plugin_and_compare_validation(capsy
         ["--mmlu-shots", "-1"],
         ["--mmlu-shots", "6"],
         ["--mmlu-limit", "-1"],
+        ["--mmlu-pro-shots", "-1"],
+        ["--mmlu-pro-shots", "6"],
+        ["--mmlu-pro-limit", "-1"],
         ["--ifeval-limit", "-1"],
         ["--toolscale-limit", "-1"],
         ["--reference-date", "2026-3-5"],

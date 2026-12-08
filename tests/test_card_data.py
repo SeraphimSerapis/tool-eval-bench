@@ -597,6 +597,43 @@ def test_sparse_legacy_selection_accuracy_needle_and_model_names():
         .detail
         == "14,042 q"
     )
+    (a_mpro_clean,) = build_card_data(
+        [
+            _plugin_run(
+                "mmlu-pro",
+                72.0,
+                "2026-01-01",
+                correct=360,
+                total=500,
+                n_shots=5,
+                dataset_size=10689,
+                dataset="clean",
+            )
+        ]
+    ).accuracy
+    assert (a_mpro_clean.name, a_mpro_clean.detail) == (
+        "MMLU-Pro",
+        "500 of 10,689 q, 5-shot, clean",
+    )
+    mpro_orig_row = _plugin_run(
+        "mmlu-pro",
+        68.0,
+        "2026-01-01",
+        correct=8182,
+        total=12032,
+        n_shots=5,
+        dataset_size=12032,
+    )
+    mpro_orig_row["config"]["dataset"] = "original"
+    assert build_card_data([mpro_orig_row]).accuracy[0].detail == "12,032 q, 5-shot, original"
+    assert (
+        build_card_data(
+            [_plugin_run("mmlu-pro", 60.0, "2026-01-01", correct=6, total=10, dataset="  ")]
+        )
+        .accuracy[0]
+        .detail
+        == "10 q"
+    )
     (a_all_err,) = build_card_data(
         [_plugin_run("gsm8k", 0.0, "2026-01-01", correct=0, total=5, errors=5)]
     ).accuracy
@@ -775,7 +812,7 @@ class TestLoader:
                 == [
                     (
                         "qwen",
-                        ["gsm8k", "ifeval", "mmlu", "needle", "perf", "tool_eval"],
+                        ["gsm8k", "ifeval", "mmlu", "mmlu-pro", "needle", "perf", "tool_eval"],
                         ["completed", "failed"],
                     )
                 ]

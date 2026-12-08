@@ -642,6 +642,19 @@ async def test_run_summaries_headlines_details_and_sessions(
             "n_shots": 8,
         },
     )
+    mmlu_pro = run_row(
+        "mmlu-pro",
+        {
+            "final_score": 72,
+            "accuracy": 72.0,
+            "correct": 360,
+            "total": 500,
+            "errors": 0,
+            "dataset_size": 10689,
+            "n_shots": 5,
+            "dataset": "clean",
+        },
+    )
 
     assert headline(spec) == {
         "label": "effective decode",
@@ -668,6 +681,14 @@ async def test_run_summaries_headlines_details_and_sessions(
     assert hn is not None and (hn["value"], hn["detail"]) == (75.0, "effective to 65,536 tokens")
     hg = headline(gsm8k)
     assert hg is not None and (hg["value"], hg["detail"]) == (90.0, "50 of 1,319 q, 8-shot")
+    hmp = headline(mmlu_pro)
+    assert hmp is not None and (hmp["label"], hmp["value"], hmp["unit"], hmp["detail"]) == (
+        "accuracy",
+        72.0,
+        "%",
+        "500 of 10,689 q, 5-shot, clean",
+    )
+    assert headline(run_row("mmlu-pro", {"correct": 0, "total": 5, "errors": 5})) is None
     assert headline(run_row("gsm8k", {"correct": 0, "total": 5, "errors": 5})) is None
     assert all(
         headline(x) is None
@@ -708,6 +729,16 @@ async def test_run_summaries_headlines_details_and_sessions(
         "found",
         "error",
     ]
+    d_mpro = detail(mmlu_pro)
+    assert d_mpro == {
+        "stats": [
+            {"label": "Accuracy", "value": 72.0, "unit": "%"},
+            {"label": "Items", "value": 500, "unit": ""},
+            {"label": "Errors", "value": 0, "unit": ""},
+            {"label": "Sample", "value": "500 of 10,689 q, 5-shot, clean", "unit": ""},
+        ],
+        "table": None,
+    }
     assert detail(run_row("tool_eval", {})) is None
     assert detail(run_row("decision", {"accuracy": 80.0, "rating": "Good", "flag": True})) == {
         "stats": [{"label": "Accuracy", "value": 80.0, "unit": ""}],
@@ -721,7 +752,11 @@ async def test_run_summaries_headlines_details_and_sessions(
         "Tool calls",
         None,
     )
-    assert type_label("spec-bench") == "Spec decode" and type_label("new_mode") == "New mode"
+    assert (
+        type_label("spec-bench") == "Spec decode"
+        and type_label("mmlu-pro") == "MMLU-Pro"
+        and type_label("new_mode") == "New mode"
+    )
 
     html = files("tool_eval_bench.web.static").joinpath("index.html").read_text(encoding="utf-8")
     sel = html[html.index('id="history-type-filter"') :]

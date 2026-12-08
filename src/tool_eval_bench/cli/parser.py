@@ -22,7 +22,7 @@ from tool_eval_bench.cli.command_registry import (
 _PLUGIN_OPTION_SPECS: tuple[tuple[str, tuple[str, ...], Any, str | None, dict[str, str]], ...] = (
     (
         "shots",
-        ("gsm8k", "mmlu"),
+        ("gsm8k", "mmlu", "mmlu-pro"),
         int,
         "N",
         {
@@ -34,7 +34,7 @@ _PLUGIN_OPTION_SPECS: tuple[tuple[str, tuple[str, ...], Any, str | None, dict[st
     ),
     (
         "limit",
-        ("gsm8k", "mmlu", "ifeval", "toolscale"),
+        ("gsm8k", "mmlu", "mmlu-pro", "ifeval", "toolscale"),
         int,
         "N",
         {
@@ -43,7 +43,20 @@ _PLUGIN_OPTION_SPECS: tuple[tuple[str, tuple[str, ...], Any, str | None, dict[st
         },
     ),
     ("shuffle", ("gsm8k",), bool, None, {"*": "--shuffle is only supported by the GSM8K plugin"}),
-    ("subjects", ("mmlu",), None, "LIST", {"*": "--subjects is only supported by the MMLU plugin"}),
+    (
+        "subjects",
+        ("mmlu", "mmlu-pro"),
+        None,
+        "LIST",
+        {"*": "--subjects is only supported by the MMLU and MMLU-Pro plugins"},
+    ),
+    (
+        "dataset",
+        ("mmlu-pro",),
+        None,
+        "VARIANT",
+        {"*": "--dataset is only supported by the mmlu-pro plugin"},
+    ),
     ("depths", ("needle",), int, "N", {}),
     ("lengths", ("needle",), int, "N", {}),
     ("counts", ("toolscale",), None, "LIST", {}),

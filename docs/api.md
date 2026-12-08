@@ -210,7 +210,7 @@ Validate external configurations against `get_schema()`:
 ```python
 from tool_eval_bench.schema import get_schema
 
-schema = get_schema()  # {"schema_version": "13", "args": [...], "commands": {...}}
+schema = get_schema()  # {"schema_version": "14", "args": [...], "commands": {...}}
 for arg in schema["args"]:
     print(f"{arg['name']}: {arg['type']} = {arg['default']}")
 ```
@@ -256,9 +256,9 @@ with RunRepository() as repo:
 - **Headers and thinking control:** pass `extra_headers`, `session_header`, or
   `extra_params={"chat_template_kwargs": {"enable_thinking": False}}`.
 
-## Benchmark plugins (GSM8K, MMLU, IFEval, Needle, Toolscale, Decision)
+## Benchmark plugins (GSM8K, MMLU, MMLU-Pro, IFEval, Needle, Toolscale, Decision)
 
-The six plugins (`gsm8k`, `mmlu`, `ifeval`, `needle`, `toolscale`, `decision`) run via CLI
+The seven plugins (`gsm8k`, `mmlu`, `mmlu-pro`, `ifeval`, `needle`, `toolscale`, `decision`) run via CLI
 (`tool-eval-bench plugin <name>` or `--<stem>-only`), implement `BenchmarkPlugin` in
 `tool_eval_bench.domain.plugin`, and have no `run_benchmark()` wrapper. `decision` targets
 `/v1/systemone` (see [decision-models.md](decision-models.md#programmatic-use) for `DecisionPlugin`

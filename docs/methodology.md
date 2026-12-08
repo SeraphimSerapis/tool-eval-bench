@@ -279,8 +279,8 @@ draw on [Claw-Eval](https://arxiv.org/abs/2604.06132). See [related-work.md](rel
 
 ## Accuracy benchmarks (pluggable)
 
-Six pluggable benchmarks implement `BenchmarkPlugin` (`domain/plugin.py`) and share concurrent
-execution and reporting via `plugins/_runner.py`. GSM8K, MMLU, IFEval, and Needle need chat
+Seven pluggable benchmarks implement `BenchmarkPlugin` (`domain/plugin.py`) and share concurrent
+execution and reporting via `plugins/_runner.py`. GSM8K, MMLU, MMLU-Pro, IFEval, and Needle need chat
 completions only; Toolscale requires `tools` support; Decision models target llama.cpp
 `/v1/systemone`. See [needle.md](needle.md), [toolscale.md](toolscale.md),
 [decision-models.md](decision-models.md), and [benchmarks.md](benchmarks.md).
@@ -294,10 +294,29 @@ completions only; Toolscale requires `tools` support; Decision models target lla
 ### MMLU (Massive Multitask Language Understanding)
 
 - **Dataset:** `cais/mmlu` (14,042 test questions, 57 subjects across STEM, Humanities, Social
-  Sciences, Other), 5-shot dev-split exemplars per subject.
+  Sciences, Other), 5-shot dev-split exemplars per subject. Kept intact for historical comparability
+  despite known upstream defects in `cais/mmlu` (ground-truth label errors, ambiguous items, and
+  4-choice score saturation); use MMLU-Pro below for harder 10-choice reasoning evaluation.
 - **Sampling & scoring:** `--mmlu-limit` draws a deterministic proportional stratified sample across
   subjects (ignoring `--seed`, recording `"sampling": "stratified"`). Unknown subject/category names
   fail up front. Extraction matches single letter, explicit final answer, or final standalone `A-D`.
+
+### MMLU-Pro (10-Choice Multitask Reasoning)
+
+- **Dataset:** `TIGER-Lab/MMLU-Pro` (`--mmlu-pro-dataset original`, default, 12,032 test questions)
+  or `adamallcock/mmlu-pro-clean` (`--mmlu-pro-dataset clean`, 10,689 cleaned test questions with
+  1,343 items removed for wrong answer keys, multiple defensible answers, or malformed/ambiguous
+  wording), plus 70 validation exemplars spanning 14 MMLU-Pro categories (`biology`, `business`, `chemistry`,
+  `computer science`, `economics`, `engineering`, `health`, `history`, `law`, `math`, `other`,
+  `philosophy`, `physics`, `psychology`). Questions carry up to 10 choices (`A` to `J`, with
+  trailing `"N/A"` padding stripped) and use 5-shot CoT validation exemplars by default (`0 to 5`
+  shots).
+- **Sampling & scoring:** `--mmlu-pro-limit` draws a deterministic proportional stratified sample
+  across categories (recording `"sampling": "stratified"`). Unknown category or dataset variant names
+  fail up front. Extraction checks exact single letters, `\boxed{...}`, explicit answer cues
+  (prioritizing parenthesized `(X)` cues before bare letters), parenthesized `(A)` to `(J)`
+  options, and final-line standalone `A-J` tokens while filtering English `"I"` and `"A"` prose
+  tokens.
 
 ### IFEval (Instruction Following Evaluation)
 
@@ -313,11 +332,11 @@ completions only; Toolscale requires `tools` support; Decision models target lla
 All accuracy plugins divide by the total selected item count so request errors (`[server error N]`,
 `[malformed response]`) lower accuracy and mark the run `incomplete` (`errors` and
 `completion_rate` recorded; zero-item selections fail up front). When `content` is empty and
-generation stopped normally, GSM8K/MMLU/IFEval grade reasoning text; `finish_reason == "length"`
+generation stopped normally, GSM8K/MMLU/MMLU-Pro/IFEval grade reasoning text; `finish_reason == "length"`
 with empty `content` marks the item `truncated` and wrong.
 
-GSM8K, MMLU, and IFEval download via `datasets` (`[hf]` extra, pinned to fixed commits recorded in
-`<split>.manifest.json`) or the HuggingFace Datasets Server REST fallback (`plugins/hf_utils.py`,
-caching JSONL under `data/<benchmark>/`). Each run stores `dataset_revision` and `items_sha256`
-(including MMLU few-shot exemplars) so different item sets never share a fingerprint. Needle,
-Toolscale, and Decision models download nothing.
+GSM8K, MMLU, MMLU-Pro, and IFEval download via `datasets` (`[hf]` extra, pinned to fixed commits
+recorded in `<split>.manifest.json`) or the HuggingFace Datasets Server REST fallback
+(`plugins/hf_utils.py`, caching JSONL under `data/<benchmark>/`). Each run stores
+`dataset_revision` and `items_sha256` (including MMLU and MMLU-Pro few-shot exemplars) so different
+item sets never share a fingerprint. Needle, Toolscale, and Decision models download nothing.

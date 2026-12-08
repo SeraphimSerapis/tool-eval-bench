@@ -90,6 +90,7 @@ def test_reference_date_and_resume_contracts(cli):
         ["--perf-only"],
         ["--skip-tool-eval"],
         ["--gsm8k-only"],
+        ["--mmlu-pro-only"],
         ["--spec-bench"],
         ["--context-pressure-sweep", "0.1-0.2"],
     ):
@@ -150,6 +151,18 @@ def test_reference_date_and_resume_contracts(cli):
             "--mmlu-only runs one plugin alone and cannot be combined with --gsm8k",
         ),
         (
+            ["--gsm8k-only", "--mmlu-pro"],
+            "--gsm8k-only runs one plugin alone and cannot be combined with --mmlu-pro",
+        ),
+        (
+            ["--mmlu-pro-only", "--gsm8k"],
+            "--mmlu-pro-only runs one plugin alone and cannot be combined with --gsm8k",
+        ),
+        (
+            ["--perf-only", "--mmlu-pro"],
+            "--perf-only runs throughput alone and cannot be combined with --mmlu-pro",
+        ),
+        (
             ["--perf", "--spec-bench", "--context-pressure-sweep", "0.1-0.2"],
             "--context-pressure-sweep cannot be combined with --spec-bench",
         ),
@@ -175,6 +188,8 @@ def test_valid_mode_combinations_and_probe_redaction(cli, monkeypatch):
         ["--perf", "--perf-only"],
         ["--perf", "--context-pressure-sweep", "0.1-0.2"],
         ["--gsm8k", "--mmlu", "--skip-tool-eval"],
+        ["--mmlu-pro", "--skip-tool-eval"],
+        ["--mmlu", "--mmlu-pro", "--skip-tool-eval"],
         ["--spec-bench", "--gsm8k", "--skip-tool-eval"],
         ["--context-pressure-sweep", "0.1-0.2", "--skip-tool-eval"],
     ):

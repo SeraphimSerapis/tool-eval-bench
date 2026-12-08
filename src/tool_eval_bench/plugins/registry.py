@@ -11,6 +11,7 @@ def _load_builtin_plugins() -> dict[str, type[BenchmarkPlugin]]:
     from tool_eval_bench.plugins.gsm8k.plugin import GSM8KPlugin
     from tool_eval_bench.plugins.ifeval.plugin import IFEvalPlugin
     from tool_eval_bench.plugins.mmlu.plugin import MMLUPlugin
+    from tool_eval_bench.plugins.mmlu_pro.plugin import MMLUProPlugin
     from tool_eval_bench.plugins.needle.plugin import NeedlePlugin
     from tool_eval_bench.plugins.toolscale.plugin import ToolscalePlugin
 
@@ -19,6 +20,7 @@ def _load_builtin_plugins() -> dict[str, type[BenchmarkPlugin]]:
         "gsm8k": GSM8KPlugin,
         "ifeval": IFEvalPlugin,
         "mmlu": MMLUPlugin,
+        "mmlu-pro": MMLUProPlugin,
         "needle": NeedlePlugin,
         "toolscale": ToolscalePlugin,
     }

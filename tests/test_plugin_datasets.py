@@ -316,10 +316,12 @@ def _offload_plugin_params():
     from tool_eval_bench.plugins.gsm8k import plugin as gsm8k_plugin
     from tool_eval_bench.plugins.ifeval import plugin as ifeval_plugin
     from tool_eval_bench.plugins.mmlu import plugin as mmlu_plugin
+    from tool_eval_bench.plugins.mmlu_pro import plugin as mmlu_pro_plugin
 
     return [
         pytest.param(gsm8k_plugin, "gsm8k", id="gsm8k"),
         pytest.param(mmlu_plugin, "mmlu", id="mmlu"),
+        pytest.param(mmlu_pro_plugin, "mmlu-pro", id="mmlu-pro"),
         pytest.param(ifeval_plugin, "ifeval", id="ifeval"),
     ]
 
@@ -495,3 +497,137 @@ def test_gsm8k_rest_download_and_load_dataset(
     assert progress == [(2, 2)] and partial.exists()
     assert gsm.load_dataset(force_download=True)[0].ground_truth == 2
     assert not partial.exists() and gsm.load_dataset()[0].ground_truth == 2
+
+
+def test_mmlu_pro_variants_options_cache_and_downloads(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from tool_eval_bench.plugins import hf_utils
+    from tool_eval_bench.plugins.mmlu_pro import dataset as mmlu_pro
+
+    assert mmlu_pro.validate_dataset(" ORIGINAL ") == "original"
+    assert mmlu_pro.validate_dataset("Clean") == "clean"
+    assert mmlu_pro.dataset_repo("original") == "TIGER-Lab/MMLU-Pro"
+    assert mmlu_pro.dataset_repo("clean") == "adamallcock/mmlu-pro-clean"
+    with pytest.raises(ValueError, match="original, clean"):
+        mmlu_pro.validate_dataset("other")
+
+    assert mmlu_pro._find_cache_file("test", "original") == Path(
+        "data/mmlu_pro/original/test.jsonl"
+    )
+    assert mmlu_pro._find_cache_file("validation", "clean") == Path(
+        "data/mmlu_pro/clean/validation.jsonl"
+    )
+    assert mmlu_pro._partial_cache_file("test", "clean") == Path(
+        "data/mmlu_pro/clean/test.partial.jsonl"
+    )
+
+    assert mmlu_pro._clean_options(["a", "b", "c", "N/A", "N/A"], 1) == ["a", "b", "c"]
+    assert mmlu_pro._clean_options(["a", "b", "N/A", "N/A"], 2) == ["a", "b", "N/A"]
+    for bad_opts, bad_idx in [([], 0), (["a", "b"], -1), (["a", "b"], 2), (["a"] * 11, 0)]:
+        with pytest.raises(ValueError):
+            mmlu_pro._clean_options(bad_opts, bad_idx)
+    with pytest.raises(ValueError):
+        mmlu_pro._clean_options(["a", "b"], True)
+
+    cache_file = tmp_path / "clean" / "test.jsonl"
+    item = mmlu_pro.MMLUProItem(
+        question_id=42,
+        question="Which one?",
+        category="computer science",
+        options=["a", "b", "c", "d", "e"],
+        answer_index=4,
+        cot_content="A: Step 1. The answer is (E).",
+        src="mmlu",
+    )
+    assert item.answer_letter == "E"
+    assert item.to_dict()["answer_letter"] == "E"
+    mmlu_pro._save_to_cache(cache_file, [item])
+    loaded = mmlu_pro._load_from_cache(cache_file)
+    assert loaded == [item]
+
+    raw_rows = [
+        {
+            "question_id": 7,
+            "question": "Q7?",
+            "category": "Biology",
+            "options": ["x", "y", "z", "N/A"],
+            "answer": "C",
+            "cot_content": None,
+            "src": None,
+        },
+        {
+            "question_id": 8,
+            "question": "Q8?",
+            "category": "math",
+            "options": ["p", "q", "r"],
+            "answer_index": 1,
+            "answer": "B",
+        },
+    ]
+    parsed = mmlu_pro._rows_to_items(raw_rows)
+    assert parsed[0].category == "biology" and parsed[0].options == ["x", "y", "z"]
+    assert parsed[0].answer_index == 2 and parsed[0].cot_content == ""
+    assert parsed[1].answer_letter == "B"
+    assert (
+        mmlu_pro._rows_to_items(
+            [{"question": "Q", "category": "math", "options": ["x", "y"], "answer": 1}]
+        )[0].question_id
+        == 0
+    )
+    assert (
+        mmlu_pro._row_to_item(
+            {
+                "question_id": 1,
+                "question": "Q",
+                "category": "custom",
+                "options": ["x", "y"],
+                "answer": "1",
+            }
+        ).answer_index
+        == 1
+    )
+    with pytest.raises(KeyError, match="question_id"):
+        mmlu_pro._row_to_item(
+            {"question": "Q", "category": "math", "options": ["x", "y"], "answer": "A"}
+        )
+    with pytest.raises(ValueError, match="answer_index"):
+        mmlu_pro._row_to_item(
+            {"question_id": 1, "question": "Q", "category": "math", "options": ["x", "y"]}
+        )
+
+    seen_calls: list[tuple[str, str, str, str | None]] = []
+
+    def fake_lib(
+        dataset: str, config: str, split: str, *, revision: str | None = None, **kw: Any
+    ) -> list[dict[str, Any]]:
+        seen_calls.append((dataset, config, split, revision))
+        return raw_rows
+
+    monkeypatch.setattr(mmlu_pro, "_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(hf_utils, "load_via_datasets_lib", fake_lib)
+    dl_items, method = mmlu_pro._download_dataset("validation", dataset="clean")
+    assert method == "datasets" and len(dl_items) == 2
+    assert seen_calls == [
+        (
+            "adamallcock/mmlu-pro-clean",
+            "default",
+            "validation",
+            mmlu_pro.DATASET_REVISIONS["clean"],
+        )
+    ]
+
+    monkeypatch.setattr(hf_utils, "load_via_datasets_lib", lambda *a, **kw: None)
+    monkeypatch.setattr(hf_utils, "download_rows_paginated", lambda *a, **kw: raw_rows)
+    assert mmlu_pro._download_dataset("test", dataset="original")[1] == "rest_api"
+
+    monkeypatch.setattr(hf_utils, "load_via_datasets_lib", fake_lib)
+    loaded_clean = mmlu_pro.load_dataset("test", dataset="clean", force_download=True)
+    assert len(loaded_clean) == 2
+    assert mmlu_pro.dataset_revision("clean") == mmlu_pro.DATASET_REVISIONS["clean"]
+    assert mmlu_pro.dataset_revision("original") == "unknown"
+    # Second call hits cache without downloading.
+    monkeypatch.setattr(
+        mmlu_pro, "_download_dataset", lambda *a, **k: pytest.fail("unexpected download")
+    )
+    assert mmlu_pro.load_dataset("test", dataset="clean") == loaded_clean

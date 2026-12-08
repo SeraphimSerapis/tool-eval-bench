@@ -27,13 +27,14 @@ RUN_TYPE_LABELS: dict[str, str] = {
     "context-pressure": "Context pressure",
     "gsm8k": "GSM8K",
     "mmlu": "MMLU",
+    "mmlu-pro": "MMLU-Pro",
     "ifeval": "IFEval",
     "needle": "Needle",
     "toolscale": "Toolscale",
     "decision": "Decision",
 }
 
-_ACCURACY_NAMES = {"gsm8k": "GSM8K", "mmlu": "MMLU", "ifeval": "IFEval"}
+_ACCURACY_NAMES = {"gsm8k": "GSM8K", "mmlu": "MMLU", "mmlu-pro": "MMLU-Pro", "ifeval": "IFEval"}
 # Generic stats skip these: they repeat the headline or hold the raw rows.
 _GENERIC_SKIP = frozenset({"final_score", "rating"})
 _GENERIC_LIMIT = 12
