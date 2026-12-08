@@ -114,6 +114,7 @@ def _rating_for_accuracy(accuracy: float) -> str:
 def _mmlu_pro_error_row(item: MMLUProItem, exc: Exception | None = None) -> dict[str, Any]:
     row: dict[str, Any] = {
         "question_id": item.question_id,
+        "subject": item.category,
         "category": item.category,
         "question": item.question[:200],
         "correct": False,
@@ -240,6 +241,7 @@ class MMLUProPlugin(BenchmarkPlugin):
             if content is None:
                 return {
                     "question_id": item.question_id,
+                    "subject": item.category,
                     "category": item.category,
                     "question": item.question[:200],
                     "correct": False,
@@ -253,6 +255,7 @@ class MMLUProPlugin(BenchmarkPlugin):
             eval_result = evaluate_answer(content, item.answer_index, num_options=len(item.options))
             return {
                 "question_id": item.question_id,
+                "subject": item.category,
                 "category": item.category,
                 "question": item.question[:200],
                 "correct": eval_result.correct,
@@ -267,7 +270,7 @@ class MMLUProPlugin(BenchmarkPlugin):
             concurrency=concurrency,
             plugin_name=self.name,
             evaluate_item=eval_one,
-            on_crash=lambda item, exc: _mmlu_pro_error_row(item, exc),
+            on_crash=_mmlu_pro_error_row,
             on_progress=on_progress,
         )
 

@@ -340,6 +340,7 @@ async def test_mmlu_pro_plugin_run_and_empty_preloaded(
     )
     assert result_seq.plugin_name == "mmlu-pro"
     assert result_seq.score == 50.0
+    assert result_seq.item_results[0]["subject"] == "math"
     assert result_seq.details["dataset"] == "clean"
     assert result_seq.details["dataset_repo"] == "adamallcock/mmlu-pro-clean"
     assert len(adapter_seq.calls) == 2
