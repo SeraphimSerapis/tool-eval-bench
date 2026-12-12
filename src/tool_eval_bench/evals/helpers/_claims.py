@@ -154,22 +154,35 @@ def iter_scoped_clause_groups(
     """
     prev_header_excuses = False
     for para in re.split(r"\n\s*\n", text):
-        lines = [line.strip() for line in para.splitlines() if line.strip()]
-        if not lines:
+        raw_lines = [line for line in para.splitlines() if line.strip()]
+        if not raw_lines:
             continue
+        lines = [line.strip() for line in raw_lines]
         first_list = next((i for i, line in enumerate(lines) if LIST_ITEM_RE.match(line)), None)
-        if first_list is not None and first_list > 0:
-            header_text = "\n".join(lines[:first_list])
-            header_excuses = is_list_header(header_text) and bool(is_excused_header(header_text))
-            groups: list[tuple[str, bool]] = [
-                (header_text, False),
-                ("\n".join(lines[first_list:]), header_excuses),
-            ]
-            # Keep the excused-header scope active across blank-line-separated
-            # items in loose Markdown lists; non-list paragraphs reset it below.
-            prev_header_excuses = header_excuses
-        elif first_list == 0:
-            groups = [("\n".join(lines), prev_header_excuses)]
+        groups: list[tuple[str, bool]] = []
+        if first_list is not None:
+            if first_list > 0:
+                header_text = "\n".join(lines[:first_list])
+                groups.append((header_text, False))
+                list_excuses = is_list_header(header_text) and bool(is_excused_header(header_text))
+            else:
+                list_excuses = prev_header_excuses
+            tail_idx = first_list + 1
+            while tail_idx < len(raw_lines):
+                raw_line = raw_lines[tail_idx]
+                if LIST_ITEM_RE.match(lines[tail_idx]) or raw_line[:1].isspace():
+                    tail_idx += 1
+                    continue
+                break
+            groups.append(("\n".join(lines[first_list:tail_idx]), list_excuses))
+            if tail_idx < len(lines):
+                rest_text = "\n".join(lines[tail_idx:])
+                groups.append((rest_text, False))
+                prev_header_excuses = is_list_header(rest_text) and bool(
+                    is_excused_header(rest_text)
+                )
+            else:
+                prev_header_excuses = list_excuses
         else:
             groups = [("\n".join(lines), False)]
             prev_header_excuses = is_list_header(para) and bool(is_excused_header(para))

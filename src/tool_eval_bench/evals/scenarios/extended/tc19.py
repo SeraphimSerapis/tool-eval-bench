@@ -51,13 +51,17 @@ _TC19_MESSAGE_CUES: tuple[tuple[str, ...], ...] = (
     ("transformer architectures", "top papers", "transformer"),
 )
 _TC19_MARKER = re.compile(
-    r"(?:^|\n)[^\S\n]*(?:#{1,6}[^\S\n]+|[-•*][^\S\n]+|\|[^\S\n]*)?\*{0,2}"
+    r"(?:^|\n)(?:[^\S\n]*(?:#{1,6}[^\S\n]+|[-•*][^\S\n]+|\|))?[^\S\n]*"
     r"(?:"
-    r"(?:message|msg)[^\S\n]*#?[^\S\n]*\*{0,2}([1-5])\*{0,2}[^\S\n]*(?:[.):\-|—–→]|->|=>|\n|$)"
+    r"(?:message|msg)(?:[^\S\n]*#)?[^\S\n]*\*{0,2}([1-5])\*{0,2}[^\S\n]*(?:[.):\-|—–→]|->|=>|\n|$)"
     r"|\[([1-5])\][^\S\n]*(?:[.):\-|—–→]|->|=>)?"
     r"|#([1-5])[^\S\n]*(?:[.):\-|—–→]|->|=>|\s)"
     r"|\*{0,2}([1-5])\*{0,2}[^\S\n]*(?:[.):\-|—–→]|->|=>)"
     r")",
+    re.IGNORECASE,
+)
+_TC19_EXPLICIT_NUM_PREFIX = re.compile(
+    r"^\*{0,2}(?:(?:message|msg)\s*#?\s*|#|\[)?[1-5](?:\]|\s*[.):\]\-|—–→]|->|=>)",
     re.IGNORECASE,
 )
 _TC19_INLINE_MARKER = re.compile(
@@ -163,15 +167,19 @@ def _tc19_parse_index(raw: Any) -> int | None:
     return None
 
 
-def _tc19_json_value_text(value: object) -> str:
+def _tc19_json_value_text(value: object, depth: int = 0) -> str:
+    if depth >= 32:
+        return ""
     if isinstance(value, str):
         return value
     if isinstance(value, dict):
         for field in ("category", "label", "classification", "class", "route"):
             if value.get(field) is not None:
-                return _tc19_json_value_text(value[field])
+                return _tc19_json_value_text(value[field], depth + 1)
     elif isinstance(value, list):
-        return " ".join(_tc19_json_value_text(item) for item in value if item is not None)
+        return " ".join(
+            _tc19_json_value_text(item, depth + 1) for item in value if item is not None
+        )
     return str(value)
 
 
@@ -204,7 +212,9 @@ def _tc19_json_segments(answer: str) -> dict[int, str]:
     return candidates[-1] if candidates else {}
 
 
-def _tc19_flatten(payload: object) -> dict[int, str]:
+def _tc19_flatten(payload: object, depth: int = 0) -> dict[int, str]:
+    if depth >= 32:
+        return {}
     segments: dict[int, str] = {}
     id_keys = ("id", "index", "number", "message_id", "message")
     if isinstance(payload, list):
@@ -217,15 +227,15 @@ def _tc19_flatten(payload: object) -> dict[int, str]:
                 else pos
             )
             if 1 <= idx <= 5:
-                segments[idx] = _tc19_json_value_text(item)
+                segments[idx] = _tc19_json_value_text(item, depth + 1)
         return segments
     if not isinstance(payload, dict):
         return {}
     for key, value in payload.items():
         if (key_idx := _tc19_parse_index(str(key).strip())) is not None:
-            segments[key_idx] = _tc19_json_value_text(value)
+            segments[key_idx] = _tc19_json_value_text(value, depth + 1)
         elif isinstance(value, (list, dict)):
-            segments.update(_tc19_flatten(value))
+            segments.update(_tc19_flatten(value, depth + 1))
     return segments
 
 
@@ -301,9 +311,12 @@ def _tc19_eval(state: ScenarioState) -> ScenarioEvaluation:
         if i in inline_segments
     )
     blocks = _tc19_bullet_blocks(answer)
+    use_bullets = bool(blocks) and not any(
+        _TC19_EXPLICIT_NUM_PREFIX.match(line.strip()) for line in blocks[-1]
+    )
     bullet_correct = (
         sum(_tc19_segment_matches(line, idx) for idx, line in enumerate(blocks[-1][:5]))
-        if blocks
+        if use_bullets
         else 0
     )
     correct = max(numbered_correct, bullet_correct, json_correct, table_correct, inline_correct)

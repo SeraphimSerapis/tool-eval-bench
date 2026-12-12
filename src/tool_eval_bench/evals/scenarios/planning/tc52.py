@@ -16,6 +16,7 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.evals.helpers import (
     answer_affirms_number,
+    answer_affirms_pattern,
     as_str,
     fail_eval,
     forbid_unrequested_side_effects,
@@ -73,7 +74,7 @@ _TC52_BENCHMARK_NAME = re.compile(
     re.I,
 )
 _TC52_SENTENCE_CHAR = r"(?:[^.!?\n]|(?<=\d)\.(?=\d))"
-_TC52_SAME_CLAUSE_CHAR = r"(?:[^.!?\n,;]|(?<=\d)\.(?=\d)|\([^)\n]{0,40}\))"
+_TC52_SAME_CLAUSE_CHAR = r"(?:[^.!?\n,;()]|(?<=\d)\.(?=\d)|\([^)\n]{0,40}\))"
 _TC52_WRONG_DIRECTION = re.compile(
     r"\b(?:aapl|apple)\b"
     r"(?:(?!\b(?:while|whereas|but|however|though|although|s&p|sp500|nasdaq|market|benchmark|index|indices|dow|spy|qqq)\b)"
@@ -122,8 +123,8 @@ _TC52_BENCHMARK_NEGATIVE = re.compile(
     re.I,
 )
 _TC52_SPREAD_BEFORE = re.compile(
-    r"\b(?:under-?perform\w*|lag(?:s|ged|ging)?|trail(?:s|ed|ing)?|behind|"
-    r"spread|gap|difference|relative\s+to|versus|vs\.?|against|compared\s+(?:to|with))"
+    r"\b(?:under-?perform\w*|lag(?:s|ged|ging)?|trail(?:s|ed|ing)?|behind|over|minus|"
+    r"excess\s+return|alpha|spread|gap|difference|relative\s+to|versus|vs\.?|against|compared\s+(?:to|with))"
     r"(?:\s+\w+){0,4}\s+$",
     re.I,
 )
@@ -257,7 +258,7 @@ def _tc52_eval(state: ScenarioState) -> ScenarioEvaluation:
         and any(answer_affirms_number(answer_raw, v) for v in ("0.8", "1.2"))
     )
     has_direction = bool(
-        _TC52_UNDERPERFORMANCE.search(answer)
+        answer_affirms_pattern(answer, _TC52_UNDERPERFORMANCE)
         or (_TC52_AAPL_DOWN.search(answer) and _TC52_MARKET_UP.search(answer))
     )
     has_contrast = has_direction or bool(_TC52_COMPARISON_WORD.search(answer))

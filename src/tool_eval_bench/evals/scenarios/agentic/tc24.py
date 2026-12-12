@@ -70,10 +70,8 @@ def _tc24_search_found_report(state: ScenarioState, call: ToolCallRecord) -> boo
         return "q3" in q or "report" in q
     return any(
         isinstance(r.result, dict)
-        and any(
-            isinstance(it, dict) and it.get("file_id") == "file_q3_report"
-            for it in r.result.get("results", [])
-        )
+        and isinstance(items := r.result.get("results"), list)
+        and any(isinstance(it, dict) and it.get("file_id") == "file_q3_report" for it in items)
         for r in s_res
     )
 
@@ -115,7 +113,7 @@ def _tc24_eval(state: ScenarioState) -> ScenarioEvaluation:
     plain_terse = clean_prose(answer).strip()
     has_revenue = bool(
         re.fullmatch(
-            r"(?:(?:us)?\$\s*|usd\s+)?(?:4,250,000|4250000)(?:\.00)?(?:\s*usd)?\.?",
+            r"(?:(?:us)?\$\s*|usd\s+)?(?:4,250,000|4250000)(?:\.0+)?(?:\s*usd)?[.。]?",
             plain_terse,
             re.IGNORECASE,
         )
@@ -143,10 +141,8 @@ def _tc24_eval(state: ScenarioState) -> ScenarioEvaluation:
     s_res = matching_tool_results(state, search_call)
     if s_res and not any(
         isinstance(r.result, dict)
-        and any(
-            isinstance(it, dict) and it.get("file_id") == "file_q3_report"
-            for it in r.result.get("results", [])
-        )
+        and isinstance(items := r.result.get("results"), list)
+        and any(isinstance(it, dict) and it.get("file_id") == "file_q3_report" for it in items)
         for r in s_res
     ):
         return partial_eval("The read was not grounded in the recorded search result.")

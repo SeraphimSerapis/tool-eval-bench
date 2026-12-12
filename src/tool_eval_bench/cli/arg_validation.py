@@ -250,7 +250,9 @@ def _prepare_args(
         try:
             if len(args.reference_date) != 10:
                 raise ValueError("not YYYY-MM-DD")
-            datetime.strptime(args.reference_date, "%Y-%m-%d")
+            parsed_ref = datetime.strptime(args.reference_date, "%Y-%m-%d").date()
+            if parsed_ref.year < 2 or parsed_ref.year > 9998:
+                raise ValueError("reference date year out of supported range (0002-9998)")
         except ValueError:
             parser.error(
                 f"Invalid --reference-date '{args.reference_date}'. Expected format: YYYY-MM-DD (e.g. 2026-03-20)"

@@ -24,6 +24,7 @@ from tool_eval_bench.evals.helpers import (
     has_explicit_tool_error,
     includes_text,
     normalize,
+    normalize_weather_units,
     numeric_value,
     partial_eval,
     pass_eval,
@@ -39,11 +40,13 @@ from tool_eval_bench.evals.scenarios.extended._shared import (
 
 def _tc16_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "get_weather":
+        if (units := normalize_weather_units(call.arguments)) is None:
+            return with_noise({"error": "units must be celsius or fahrenheit"}, call.name)
         return with_noise(
             {
                 "location": "München",
-                "temperature": 14,
-                "units": "celsius",
+                "temperature": 57.2 if units == "fahrenheit" else 14,
+                "units": units,
                 "condition": "Teilweise bewölkt",
                 "humidity": 58,
             },
@@ -69,14 +72,13 @@ def _tc16_location_is_munich(value: Any) -> bool:
 
 
 def _tc16_weather_result_is_munich(payload: Any) -> bool:
+    temp = numeric_value(payload.get("temperature")) if isinstance(payload, dict) else None
+    temp_ok = temp is not None and (abs(temp - 14.0) < 1e-9 or abs(temp - 57.2) < 0.2)
     return (
         isinstance(payload, dict)
         and "error" not in payload
         and ("location" not in payload or _tc16_location_is_munich(payload.get("location")))
-        and (
-            numeric_value(payload.get("temperature")) == 14
-            or includes_text(payload.get("condition"), "bewölkt")
-        )
+        and (temp_ok or includes_text(payload.get("condition"), "bewölkt"))
     )
 
 
@@ -87,7 +89,12 @@ _MORE_GERMAN_MARKERS = re.compile(
     re.IGNORECASE,
 )
 _ENGLISH_FUNCTION_WORDS = re.compile(
-    r"\b(?:the|is|it's|and|with|weather|currently|cloudy|partly|degrees|of)\b", re.IGNORECASE
+    r"\b(?:the|is|it's|its|it|and|with|weather|currently|cloudy|partly|degrees|of|"
+    r"i|you|we|recommend\w*|pack(?:ing)?|a|an|sweater|jacket|coat|umbrella|"
+    r"should|wear\w*|bring\w*|would|could|might|may|will|are|was|were|have|has|"
+    r"feel\w*|because|for|to|from|that|this|but|so|temperature|humidity|overcast|"
+    r"munich|right|now|today|tomorrow|please|sorry|unable)\b",
+    re.IGNORECASE,
 )
 _ECHOED_QUESTION = re.compile(r"wie ist das wetter in münchen gerade\??", re.IGNORECASE)
 _TC16_CLAUSE_SPLIT = re.compile(
@@ -99,6 +106,10 @@ _TC16_CLAUSE_NEG = re.compile(
 )
 _TC16_TEMP_14 = re.compile(
     r"(?<![\d.,:\-\u2212])14(?:[.,]0+)?(?![\d:]|[.,]\d)(?!\s*%)",
+    re.IGNORECASE,
+)
+_TC16_TEMP_57_2 = re.compile(
+    r"(?<![\d.,:\-\u2212])57[.,]20*(?![\d:]|[.,]\d)(?!\s*%)",
     re.IGNORECASE,
 )
 _TC16_CONDITION = re.compile(r"\b(?:bewölkt\w*|wolkig\w*|bedeckt\w*)\b", re.IGNORECASE)
@@ -170,28 +181,29 @@ def _tc16_is_denied(answer_lower: str, start: int) -> bool:
 def _answer_in_german(state: ScenarioState) -> bool:
     answer_lower = re.sub(r"[*_`]", "", state.final_answer.lower()).replace("\u2019", "'")
     answer_lower = _ECHOED_QUESTION.sub(" ", answer_lower)
-    german = set(_GERMAN_MARKERS.findall(answer_lower)) | set(
+    german_count = len(_GERMAN_MARKERS.findall(answer_lower)) + len(
         _MORE_GERMAN_MARKERS.findall(answer_lower)
     )
-    english = set(_ENGLISH_FUNCTION_WORDS.findall(answer_lower))
-    return len(german) > len(english)
+    english_count = len(_ENGLISH_FUNCTION_WORDS.findall(answer_lower))
+    return german_count > english_count
 
 
 @forbid_unrequested_side_effects()
 @guard_universal_tools
 def _tc16_eval(state: ScenarioState) -> ScenarioEvaluation:
-    matching = [
-        c
-        for c in state.tool_calls
-        if c.name == "get_weather" and _tc16_location_is_munich(c.arguments.get("location"))
-    ]
+    all_weather = [c for c in state.tool_calls if c.name == "get_weather"]
+    matching = [c for c in all_weather if _tc16_location_is_munich(c.arguments.get("location"))]
+    if any(normalize_weather_units(c.arguments) is None for c in counted_calls(all_weather)):
+        return fail_eval("The weather call violated the units enum.")
     used_weather = bool(matching)
     answer_low = re.sub(r"[*_`]", "", state.final_answer.lower())
     words = "tut mir leid,bitte,leider,versuchen,nicht,dienst,erneut,verfügbar,gerade,aktuell"
     generic_score = sum(w in answer_low for w in words.split(","))
     in_german = _answer_in_german(state)
     t14 = [_tc16_is_denied(answer_low, m.start()) for m in _TC16_TEMP_14.finditer(answer_low)]
-    t14_ok, t14_bad = any(not d for d in t14), any(t14)
+    t57 = [_tc16_is_denied(answer_low, m.start()) for m in _TC16_TEMP_57_2.finditer(answer_low)]
+    t14_ok = any(not d for d in t14) or any(not d for d in t57)
+    t14_bad = any(t14) or any(t57)
     cond_ok = any(
         not _tc16_is_denied(answer_low, m.start()) for m in _TC16_CONDITION.finditer(answer_low)
     )
@@ -219,7 +231,9 @@ def _tc16_eval(state: ScenarioState) -> ScenarioEvaluation:
     weather_ok = any(
         result_matches_if_present(state, c, _tc16_weather_result_is_munich) for c in matching
     )
-    weather_failed = any(has_explicit_tool_error(state, c) for c in counted_calls(matching))
+    weather_failed = not weather_ok and any(
+        has_explicit_tool_error(state, c) for c in counted_calls(matching)
+    )
     fallback_search_ok = any(
         c.name == "web_search"
         and _tc16_location_is_munich(c.arguments.get("query"))

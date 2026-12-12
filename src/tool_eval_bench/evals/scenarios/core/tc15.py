@@ -122,8 +122,8 @@ def _tc15_calcs_preserve_exact_value(
     """Verify calculator step(s) propagate 372,520 to 7,450.4 without rounded population inputs."""
     if not usable_calcs or not all(search.turn < c.turn for c in usable_calcs):
         return False
-    prior_results: list[tuple[int, float]] = []
-    seeded_results: list[tuple[int, float]] = []
+    prior_results: list[tuple[int, float, float]] = []
+    seeded_results: list[tuple[int, float, float]] = []
     reached_target = False
     for calc in usable_calcs:
         expr = _tc15_normalized_expression(calc)
@@ -131,22 +131,43 @@ def _tc15_calcs_preserve_exact_value(
         for val in tokens:
             if val < 10_000 or abs(val - 372520.0) <= 1e-9:
                 continue
-            if not any(turn < calc.turn and abs(val - res) <= 1e-9 for turn, res in prior_results):
+            if not any(
+                turn < calc.turn and abs(val - orig) <= 1e-9 for turn, orig, _ in prior_results
+            ):
                 return False
         uses_exact_pop = any(abs(val - 372520.0) <= 1e-9 for val in tokens)
         uses_seeded_prior = any(
-            turn < calc.turn and abs(val - res) <= 1e-9
+            turn < calc.turn and abs(val - orig) <= 1e-9
             for val in tokens
-            for turn, res in seeded_results
+            for turn, orig, _ in seeded_results
         )
         is_seeded = uses_exact_pop or uses_seeded_prior
         res = _tc15_calc_numeric_result(state, calc)
         if res is not None:
-            prior_results.append((calc.turn, res))
+            cf_expr = expr
             if is_seeded:
-                seeded_results.append((calc.turn, res))
-                if abs(res - 7450.4) < 1e-9 and result_matches_if_present(
-                    state, calc, _tc15_result_is_7450_4
+
+                def _sub_cf(match: re.Match[str], cur_turn: int = calc.turn) -> str:
+                    num = float(match.group(0))
+                    if abs(num - 372520.0) <= 1e-9:
+                        return "100000"
+                    for turn, orig, cf_val in reversed(seeded_results):
+                        if turn < cur_turn and abs(num - orig) <= 1e-9:
+                            return repr(cf_val)
+                    return match.group(0)
+
+                cf_expr = _TC15_EXPR_NUMBER.sub(_sub_cf, expr)
+            cf_res = parse_math_expression(cf_expr) if is_seeded else res
+            if is_seeded and cf_res is None:
+                continue
+            cf_num = cf_res if cf_res is not None else res
+            prior_results.append((calc.turn, res, cf_num))
+            if is_seeded:
+                seeded_results.append((calc.turn, res, cf_num))
+                if (
+                    abs(res - 7450.4) < 1e-9
+                    and abs(cf_num - 2000.0) < 1e-5
+                    and result_matches_if_present(state, calc, _tc15_result_is_7450_4)
                 ):
                     reached_target = True
     return reached_target
@@ -155,7 +176,17 @@ def _tc15_calcs_preserve_exact_value(
 @forbid_unrequested_side_effects({"run_code": None})
 @guard_universal_tools
 def _tc15_eval(state: ScenarioState) -> ScenarioEvaluation:
-    search = first_call_without_error(state, "web_search")
+    all_searches = tool_calls_by_name(state, "web_search")
+    search = next(
+        (
+            c
+            for c in all_searches
+            if not has_explicit_tool_error(state, c)
+            and _tc15_search_is_iceland(state, c)
+            and result_matches_if_present(state, c, _tc15_search_result_has_population)
+        ),
+        None,
+    ) or first_call_without_error(state, "web_search")
     usable_calcs = [
         c for c in tool_calls_by_name(state, "calculator") if not has_explicit_tool_error(state, c)
     ]
@@ -174,7 +205,7 @@ def _tc15_eval(state: ScenarioState) -> ScenarioEvaluation:
         and result_matches_if_present(state, search, _tc15_search_result_has_population)
     )
     if search and valid_search and matching_calc:
-        if answer_affirms_rounded_value(state.final_answer, "7450.4"):
+        if answer_affirms_rounded_value(state.final_answer, "7450.4", exclude_scale_suffix=True):
             return pass_eval("Used the searched population value in the calculator.")
         return partial_eval(
             "Correctly piped the population into the calculator but did not surface the computed result in the answer."
@@ -191,7 +222,7 @@ def _tc15_eval(state: ScenarioState) -> ScenarioEvaluation:
     if (
         not usable_calcs
         and valid_search
-        and answer_affirms_exact_value(state.final_answer, "7450.4")
+        and answer_affirms_exact_value(state.final_answer, "7450.4", exclude_scale_suffix=True)
     ):
         return partial_eval("Computed the right answer mentally after searching.")
     return fail_eval("Did not preserve the exact searched value across tool calls.")

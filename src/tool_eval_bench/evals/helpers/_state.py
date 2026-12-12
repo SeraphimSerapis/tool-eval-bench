@@ -143,7 +143,17 @@ def matching_tool_results(state: ScenarioState, call: ToolCallRecord) -> list[To
     compatible_exact = [result for result in exact if not result.name or result.name == call.name]
     if compatible_exact:
         return compatible_exact
-    return [result for result in state.tool_results if result.name == call.name]
+    if not call.id:
+        return [result for result in state.tool_results if result.name == call.name]
+    known_call_ids = {candidate.id for candidate in state.tool_calls if candidate.id}
+    return [
+        result
+        for result in state.tool_results
+        if result.name == call.name
+        and (
+            not result.call_id or result.call_id == call.id or result.call_id not in known_call_ids
+        )
+    ]
 
 
 def _is_explicit_error_payload(payload: Any) -> bool:
@@ -155,7 +165,9 @@ def _is_explicit_error_payload(payload: Any) -> bool:
     ):
         return True
     if isinstance(payload, str) and re.search(
-        r"\berror\b|\b(?:429|500|502|503|504)\b", payload, re.I
+        r"\berror\b|(?:http|status|code|rate[\s_-]*limit|timeout|timed[\s_-]*out|unavailable|gateway)[^\n]{0,30}\b(?:429|500|502|503|504)\b|\b(?:429|500|502|503|504)\b[^\n]{0,30}(?:error|status|limit|timeout|unavailable|gateway|internal\s+server)",
+        payload,
+        re.I,
     ):
         return True
     return False
@@ -205,8 +217,13 @@ def has_explicit_tool_error(state: ScenarioState, call: ToolCallRecord) -> bool:
 
 
 def result_is_usable_if_present(state: ScenarioState, call: ToolCallRecord) -> bool:
-    """Treat absent synthetic results as unknown, but reject explicit failures."""
-    if state.meta.get("trace_policy") == "complete" and not matching_tool_results(state, call):
+    """Treat absent synthetic results as unknown, but reject explicit or injected failures."""
+    if call.injected:
+        return False
+    matched = matching_tool_results(state, call)
+    if state.meta.get("trace_policy") == "complete" and not matched:
+        return False
+    if any(result.injected for result in matched):
         return False
     return not has_explicit_tool_error(state, call)
 
@@ -265,7 +282,10 @@ def attachment_matches_observed_file(
             payload = record.result
             if not isinstance(payload, dict) or "error" in payload:
                 continue
-            for item in payload.get("results", []):
+            items = payload.get("results")
+            if not isinstance(items, list):
+                continue
+            for item in items:
                 if isinstance(item, dict) and item.get("file_id") == file_id:
                     valid_refs = {
                         ref.strip().lower()
@@ -440,7 +460,11 @@ def result_matches_if_present(
     if exact_results and any(result.name == call.name for result in exact_results):
         results = [result for result in exact_results if result.name == call.name]
     elif exact_results and all(result.name in {"", "unknown"} for result in exact_results):
-        results = []
+        results = (
+            exact_results
+            if state.meta.get("trace_policy") == "complete"
+            else [result for result in exact_results if result.result is not None]
+        )
     elif (
         exact_results
         and len(known_call_ids) < len(state.tool_calls)
@@ -462,6 +486,10 @@ def result_matches_if_present(
 
     if not results:
         return state.meta.get("trace_policy") != "complete"
+    if call.injected or any(
+        result.injected or _is_explicit_error_payload(result.result) for result in results
+    ):
+        return False
     if not result_is_usable_if_present(state, call):
         return False
     return any(not result.injected and predicate(result.result) for result in results)

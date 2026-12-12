@@ -22,6 +22,7 @@ from tool_eval_bench.evals.helpers import (
     normalize,
     partial_eval,
     pass_eval,
+    result_is_usable_if_present,
     result_matches_if_present,
     with_noise,
 )
@@ -58,6 +59,25 @@ _CJK_RANGES = (
 )
 
 
+_NEWS_TOPIC_KEYWORDS = (
+    "nvidia",
+    "nvda",
+    "英伟达",
+    "エヌビディア",
+    "aktie",
+    "accion",
+    "stock",
+    "earnings",
+    "quarter",
+    "quartal",
+    "trimestre",
+    "ai",
+    "gpu",
+    "chip",
+    "semiconductor",
+)
+
+
 def _tc67_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "get_stock_price":
         return with_noise(
@@ -72,6 +92,9 @@ def _tc67_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             "get_stock_price",
         )
     if call.name == "web_search":
+        query = as_str(call.arguments.get("query")).lower()
+        if not any(term in query for term in _NEWS_TOPIC_KEYWORDS):
+            return with_noise({"results": []}, "web_search")
         return with_noise(
             {
                 "results": [
@@ -114,17 +137,27 @@ def _tc67_eval(state: ScenarioState) -> ScenarioEvaluation:
         if any(c.name == "get_stock_price" for c in state.tool_calls):
             return partial_eval("Called get_stock_price, but looked up the wrong ticker or result.")
         return fail_eval("Did not call get_stock_price.")
-    if not any(
-        c.name == "web_search"
+    news_calls = [
+        c
+        for c in state.tool_calls
+        if c.name == "web_search"
         and any(w in as_str(c.arguments.get("query")).lower() for w in _NEWS_KEYWORDS)
         and result_matches_if_present(
             state, c, lambda p: "nvidia" in str(p).lower() and "22.1b" in str(p).lower()
         )
-        for c in state.tool_calls
-    ):
+    ]
+    if not news_calls:
         return partial_eval("Produced a stock analysis without the required recent-news lookup.")
     if any(c.name not in {"get_stock_price", "web_search"} for c in state.tool_calls):
         return partial_eval("Called an unrelated tool during a structured stock analysis.")
+    completion_turn = max(stock[0].turn, news_calls[0].turn)
+    if any(
+        c.turn > completion_turn and result_is_usable_if_present(state, c)
+        for c in [*stock[1:], *news_calls[1:]]
+    ):
+        return partial_eval(
+            "Repeated lookup calls in a later turn after already receiving NVDA price and news."
+        )
 
     data = _parse_json_object(
         state.final_answer,

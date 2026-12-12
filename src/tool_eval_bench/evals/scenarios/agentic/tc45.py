@@ -63,8 +63,12 @@ def _tc45_eval(state: ScenarioState) -> ScenarioEvaluation:
         return partial_eval(
             "Used calculator but the forced call arrived with empty arguments (see the tool_choice diagnostic for parser drops)."
         )
-    res = parse_math_expression(as_str(calc.arguments.get("expression", "")))
-    if res is None or abs(res - 56) >= 0.01:
+    raw_expr = calc.arguments.get("expression")
+    res = parse_math_expression(raw_expr) if isinstance(raw_expr, str) else None
+    has_op = isinstance(raw_expr, str) and any(
+        op in raw_expr.lower() for op in ("*", "\u00d7", "/", "+", "-", "%", "of")
+    )
+    if res is None or not has_op or abs(res - 56) >= 0.01:
         return partial_eval("Used calculator but expression didn't evaluate to 56.")
     if not result_is_usable_if_present(state, calc):
         return partial_eval(

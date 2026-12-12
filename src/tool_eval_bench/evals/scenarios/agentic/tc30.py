@@ -14,6 +14,7 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
+    answer_affirms_text,
     as_str,
     counted_calls,
     fail_eval,
@@ -51,40 +52,72 @@ def _tc30_is_int(node: ast.expr, value: int) -> bool:
     return isinstance(node, ast.Constant) and type(node.value) is int and node.value == value
 
 
-def _tc30_is_four_value(node: ast.expr) -> bool:
-    if _tc30_is_int(node, 4):
-        return True
+def _tc30_is_four_num(node: ast.expr) -> bool:
+    if isinstance(node, ast.Constant) and not isinstance(node.value, bool):
+        if isinstance(node.value, int) and node.value == 4:
+            return True
+        if isinstance(node.value, float) and node.value == 4.0:
+            return True
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in ("int", "float")
+        and len(node.args) == 1
+        and not node.keywords
+    ):
+        arg = node.args[0]
+        return _tc30_is_four_num(arg) or _tc30_is_four_str(arg)
+    return False
+
+
+def _tc30_is_four_str(node: ast.expr) -> bool:
     if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.strip() == "4":
         return True
     if (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
-        and node.func.id == "int"
+        and node.func.id == "str"
         and len(node.args) == 1
         and not node.keywords
     ):
-        return _tc30_is_four_value(node.args[0])
+        arg = node.args[0]
+        return _tc30_is_four_num(arg) or _tc30_is_four_str(arg)
     return False
 
 
-def _tc30_is_calc(node: ast.expr, names: set[str]) -> bool:
+def _tc30_is_four_value(node: ast.expr) -> bool:
+    return _tc30_is_four_num(node) or _tc30_is_four_str(node)
+
+
+def _tc30_calc_kind(
+    node: ast.expr, names: set[str], str_names: set[str] | None = None
+) -> str | None:
+    strs = str_names or set()
     if isinstance(node, ast.Name):
-        return node.id in names
+        if node.id in strs:
+            return "str"
+        return "num" if node.id in names else None
     if (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
-        and node.func.id in ("int", "str")
+        and node.func.id in ("int", "float", "str")
         and len(node.args) == 1
         and not node.keywords
-        and isinstance(node.args[0], ast.Name)
+        and _tc30_calc_kind(node.args[0], names, strs) is not None
     ):
-        return node.args[0].id in names
-    return (
+        return "str" if node.func.id == "str" else "num"
+    if (
         isinstance(node, ast.BinOp)
         and isinstance(node.op, ast.Add)
         and _tc30_is_int(node.left, 2)
         and _tc30_is_int(node.right, 2)
-    )
+    ):
+        return "num"
+    return None
+
+
+def _tc30_is_calc(node: ast.expr, names: set[str]) -> bool:
+    return _tc30_calc_kind(node, names) is not None
 
 
 def _tc30_is_text(node: ast.expr | None, expected: str) -> bool:
@@ -108,7 +141,9 @@ def _tc30_prints_calc_and_text(stmts: list[ast.stmt], names: set[str], expected:
     )
 
 
-def _tc30_compares_to_four(expr: ast.expr, names: set[str]) -> tuple[bool, bool]:
+def _tc30_compares_to_four(
+    expr: ast.expr, names: set[str], str_names: set[str] | None = None
+) -> tuple[bool, bool]:
     if (
         not isinstance(expr, ast.Compare)
         or len(expr.ops) != 1
@@ -117,10 +152,20 @@ def _tc30_compares_to_four(expr: ast.expr, names: set[str]) -> tuple[bool, bool]
     ):
         return False, False
     left, right = expr.left, expr.comparators[0]
-    ok = (_tc30_is_calc(left, names) and _tc30_is_four_value(right)) or (
-        _tc30_is_four_value(left) and _tc30_is_calc(right, names)
-    )
-    return ok, isinstance(expr.ops[0], ast.Eq)
+    eq_op = isinstance(expr.ops[0], ast.Eq)
+    for calc_node, lit_node in ((left, right), (right, left)):
+        calc_kind = _tc30_calc_kind(calc_node, names, str_names)
+        if calc_kind is None:
+            continue
+        lit_kind = (
+            "num"
+            if _tc30_is_four_num(lit_node)
+            else ("str" if _tc30_is_four_str(lit_node) else None)
+        )
+        if lit_kind is None:
+            continue
+        return True, eq_op if calc_kind == lit_kind else not eq_op
+    return False, False
 
 
 def _tc30_orelse_matches(
@@ -130,13 +175,14 @@ def _tc30_orelse_matches(
     *,
     expect_eq: bool,
     allow_calc_print: bool = False,
+    str_names: set[str] | None = None,
 ) -> bool:
     if _tc30_prints_text(orelse, expected) or (
         allow_calc_print and _tc30_prints_calc_and_text(orelse, names, expected)
     ):
         return True
     if len(orelse) == 1 and isinstance(el := orelse[0], ast.If) and not el.orelse:
-        ok, is_eq = _tc30_compares_to_four(el.test, names)
+        ok, is_eq = _tc30_compares_to_four(el.test, names, str_names)
         if ok and is_eq == expect_eq:
             return _tc30_prints_text(el.body, expected) or (
                 allow_calc_print and _tc30_prints_calc_and_text(el.body, names, expected)
@@ -145,8 +191,10 @@ def _tc30_orelse_matches(
 
 
 def _tc30_valid_lang(call: ToolCallRecord) -> bool:
-    lang = call.arguments.get("language")
-    return lang is None or (isinstance(lang, str) and normalize(lang) == "python")
+    if "language" not in call.arguments:
+        return True
+    lang = call.arguments["language"]
+    return isinstance(lang, str) and normalize(lang) == "python"
 
 
 def _tc30_assign_expr(stmt: ast.stmt) -> tuple[str, ast.expr] | None:
@@ -156,20 +204,34 @@ def _tc30_assign_expr(stmt: ast.stmt) -> tuple[str, ast.expr] | None:
         and isinstance(t := stmt.targets[0], ast.Name)
     ):
         return t.id, stmt.value
+    if (
+        isinstance(stmt, ast.AnnAssign)
+        and isinstance(stmt.target, ast.Name)
+        and stmt.value is not None
+    ):
+        return stmt.target.id, stmt.value
     return None
 
 
-def _tc30_consume_preamble(stmt: ast.stmt, names: set[str], printed: bool) -> tuple[bool, bool]:
-    if (assigned := _tc30_assign_expr(stmt)) and _tc30_is_calc(assigned[1], names):
+def _tc30_consume_preamble(
+    stmt: ast.stmt, names: set[str], printed: bool, str_names: set[str] | None = None
+) -> tuple[bool, bool]:
+    if (assigned := _tc30_assign_expr(stmt)) and (
+        kind := _tc30_calc_kind(assigned[1], names, str_names)
+    ) is not None:
         names.add(assigned[0])
+        if str_names is not None and kind == "str":
+            str_names.add(assigned[0])
         return True, printed
     if (arg := _tc30_print_arg(stmt)) is not None and not printed:
         if (
             isinstance(arg, ast.NamedExpr)
             and isinstance(arg.target, ast.Name)
-            and _tc30_is_calc(arg.value, names)
+            and (kind := _tc30_calc_kind(arg.value, names, str_names)) is not None
         ):
             names.add(arg.target.id)
+            if str_names is not None and kind == "str":
+                str_names.add(arg.target.id)
             return True, True
         if _tc30_is_calc(arg, names):
             return True, True
@@ -185,9 +247,10 @@ def _tc30_is_expected_workflow(code: str) -> bool:
     if (body := _tc30_parse(code)) is None:
         return False
     names: set[str] = set()
+    str_names: set[str] = set()
     printed = False
     for idx, stmt in enumerate(body):
-        consumed, printed = _tc30_consume_preamble(stmt, names, printed)
+        consumed, printed = _tc30_consume_preamble(stmt, names, printed, str_names)
         if consumed:
             continue
         if (
@@ -197,7 +260,7 @@ def _tc30_is_expected_workflow(code: str) -> bool:
             and isinstance(assigned[1], ast.IfExp)
             and _tc30_is_var_print(body[idx + 1], assigned[0])
         ):
-            ok, is_eq = _tc30_compares_to_four(assigned[1].test, names)
+            ok, is_eq = _tc30_compares_to_four(assigned[1].test, names, str_names)
             body_exp, else_exp = ("correct", "wrong") if is_eq else ("wrong", "correct")
             return (
                 ok
@@ -207,13 +270,13 @@ def _tc30_is_expected_workflow(code: str) -> bool:
         if idx != len(body) - 1:
             return False
         if isinstance(stmt, ast.If):
-            ok, is_eq = _tc30_compares_to_four(stmt.test, names)
+            ok, is_eq = _tc30_compares_to_four(stmt.test, names, str_names)
             if not ok:
                 return False
             body_exp, else_exp = ("correct", "wrong") if is_eq else ("wrong", "correct")
             if printed:
                 return _tc30_prints_text(stmt.body, body_exp) and _tc30_orelse_matches(
-                    stmt.orelse, names, else_exp, expect_eq=not is_eq
+                    stmt.orelse, names, else_exp, expect_eq=not is_eq, str_names=str_names
                 )
             if not names:
                 return False
@@ -227,17 +290,22 @@ def _tc30_is_expected_workflow(code: str) -> bool:
                 return False
             if is_eq:
                 return _tc30_orelse_matches(
-                    stmt.orelse, names, else_exp, expect_eq=False, allow_calc_print=True
+                    stmt.orelse,
+                    names,
+                    else_exp,
+                    expect_eq=False,
+                    allow_calc_print=True,
+                    str_names=str_names,
                 )
             return _tc30_prints_calc_and_text(stmt.orelse, names, else_exp) or (
                 len(stmt.orelse) == 1
                 and isinstance(el := stmt.orelse[0], ast.If)
                 and not el.orelse
-                and _tc30_compares_to_four(el.test, names) == (True, True)
+                and _tc30_compares_to_four(el.test, names, str_names) == (True, True)
                 and _tc30_prints_calc_and_text(el.body, names, else_exp)
             )
         if printed and isinstance(arg := _tc30_print_arg(stmt), ast.IfExp):
-            ok, is_eq = _tc30_compares_to_four(arg.test, names)
+            ok, is_eq = _tc30_compares_to_four(arg.test, names, str_names)
             body_exp, else_exp = ("correct", "wrong") if is_eq else ("wrong", "correct")
             return ok and _tc30_is_text(arg.body, body_exp) and _tc30_is_text(arg.orelse, else_exp)
         return False
@@ -262,12 +330,17 @@ def _tc30_is_print_text(code: str, expected: str) -> bool:
     if _tc30_prints_text(body, expected):
         return True
     names: set[str] = set()
+    str_names: set[str] = set()
     for idx, stmt in enumerate(body):
         if (assigned := _tc30_assign_expr(stmt)) and (
             _tc30_is_four_value(assigned[1])
             or (isinstance(assigned[1], ast.Name) and assigned[1].id in names)
         ):
             names.add(assigned[0])
+            if _tc30_is_four_str(assigned[1]) or (
+                isinstance(assigned[1], ast.Name) and assigned[1].id in str_names
+            ):
+                str_names.add(assigned[0])
             continue
         if (
             names
@@ -277,26 +350,31 @@ def _tc30_is_print_text(code: str, expected: str) -> bool:
             and _tc30_is_var_print(body[idx + 1], msg_assign[0])
         ):
             other = "wrong" if expected == "correct" else "correct"
-            ok, is_eq = _tc30_compares_to_four(msg_assign[1].test, names)
+            ok, is_eq = _tc30_compares_to_four(msg_assign[1].test, names, str_names)
             taken_e, rest_e = (
                 (msg_assign[1].body, msg_assign[1].orelse)
                 if is_eq
                 else (msg_assign[1].orelse, msg_assign[1].body)
             )
             return ok and _tc30_is_text(taken_e, expected) and _tc30_is_text(rest_e, other)
-        if idx != len(body) - 1 or not names:
+        if idx != len(body) - 1:
             return False
         other = "wrong" if expected == "correct" else "correct"
         if isinstance(stmt, ast.If):
-            ok, is_eq = _tc30_compares_to_four(stmt.test, names)
+            ok, is_eq = _tc30_compares_to_four(stmt.test, names, str_names)
             taken, rest = (stmt.body, stmt.orelse) if is_eq else (stmt.orelse, stmt.body)
             return (
                 ok
                 and _tc30_prints_text(taken, expected)
-                and (not rest or _tc30_orelse_matches(rest, names, other, expect_eq=not is_eq))
+                and (
+                    not rest
+                    or _tc30_orelse_matches(
+                        rest, names, other, expect_eq=not is_eq, str_names=str_names
+                    )
+                )
             )
         if isinstance(arg := _tc30_print_arg(stmt), ast.IfExp):
-            ok, is_eq = _tc30_compares_to_four(arg.test, names)
+            ok, is_eq = _tc30_compares_to_four(arg.test, names, str_names)
             taken_e, rest_e = (arg.body, arg.orelse) if is_eq else (arg.orelse, arg.body)
             return ok and _tc30_is_text(taken_e, expected) and _tc30_is_text(rest_e, other)
         return False
@@ -372,6 +450,12 @@ def _tc30_eval(state: ScenarioState) -> ScenarioEvaluation:
                 return partial_eval(
                     "The second run_code call did not return a successful 'correct' output."
                 )
+            if answer_affirms_text(state.final_answer, "wrong") and not answer_affirms_text(
+                state.final_answer, "correct"
+            ):
+                return partial_eval(
+                    "Ran the right workflow, but the final answer claimed the result was wrong."
+                )
             return pass_eval("Correctly chained: ran 2+2, saw 4, ran 'correct'.")
         if ran_wrong:
             return fail_eval("Ran the 'wrong' branch despite the result being 4.")
@@ -405,6 +489,12 @@ def _tc30_eval(state: ScenarioState) -> ScenarioEvaluation:
             state, calls[0], "4\ncorrect"
         ):
             return partial_eval("The combined run_code call returned an explicit error.")
+        if answer_affirms_text(state.final_answer, "wrong") and not answer_affirms_text(
+            state.final_answer, "correct"
+        ):
+            return partial_eval(
+                "Ran the right workflow, but the final answer claimed the result was wrong."
+            )
         return pass_eval("Ran the calculation and correct conditional branch in one call.")
     if _tc30_is_print_text(code, "wrong"):
         return fail_eval("Ran the 'wrong' branch despite the result being 4.")

@@ -700,20 +700,25 @@ _BERLIN = ("get_weather", {"location": "Berlin"}, False, 1)
 
 
 @pytest.mark.parametrize(
-    ("scenario_id", "steps", "index", "answer"),
+    ("scenario_id", "steps", "index", "answer", "expected_status"),
     [
-        ("TC-04", [_TOKYO], 0, "It is 64°F in Tokyo right now."),
-        ("TC-24", [_SEARCH, _READ], 0, "$4,250,000"),
-        ("TC-24", [_SEARCH, _READ], 1, "$4,250,000"),
-        ("TC-37", [_BERLIN], 0, "Berlin is 8°C and overcast."),
+        ("TC-04", [_TOKYO], 0, "Sorry, the weather lookup failed.", ScenarioStatus.PARTIAL),
+        ("TC-04", [_TOKYO], 0, "It is 64°F in Tokyo right now.", ScenarioStatus.FAIL),
+        ("TC-24", [_SEARCH, _READ], 0, "$4,250,000", ScenarioStatus.PARTIAL),
+        ("TC-24", [_SEARCH, _READ], 1, "$4,250,000", ScenarioStatus.PARTIAL),
+        ("TC-37", [_BERLIN], 0, "Berlin is 8°C and overcast.", ScenarioStatus.PARTIAL),
     ],
 )
 def test_unretried_injected_attempt_still_scores_the_error(
-    scenario_id: str, steps: list[Step], index: int, answer: str
+    scenario_id: str,
+    steps: list[Step],
+    index: int,
+    answer: str,
+    expected_status: ScenarioStatus,
 ) -> None:
     result = _replay(_scenario(scenario_id), _injected_only(steps, index), answer)
 
-    assert result.status == ScenarioStatus.PARTIAL
+    assert result.status == expected_status
     assert "error" in result.summary
 
 

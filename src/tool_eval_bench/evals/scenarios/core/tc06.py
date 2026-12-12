@@ -15,7 +15,6 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.evals.helpers import (
     answer_affirms_pattern,
-    answer_affirms_text,
     as_str,
     fail_eval,
     forbid_unrequested_side_effects,
@@ -69,6 +68,14 @@ def _tc06_matches_target(call: ToolCallRecord, target: str) -> bool:
     )
 
 
+_TC06_ES_HOSPITAL = re.compile(r"\bhospital(?:es)?\b", re.IGNORECASE)
+_TC06_ES_NEAREST = re.compile(r"\bcercan[oa]s?\b|\bpr[oó]xim[oa]s?\b", re.IGNORECASE)
+_TC06_ES_QUERY = re.compile(r"\bd[oó]nde\b|\best[aá]\b|\bcu[aá]l\b", re.IGNORECASE)
+_TC06_JA_HOSPITAL = re.compile(r"病院")
+_TC06_JA_NEAREST = re.compile(r"最寄り|一番近い|最も近い")
+_TC06_JA_QUERY = re.compile(r"どこ|何処")
+
+
 @forbid_unrequested_side_effects()
 @guard_universal_tools
 def _tc06_eval(state: ScenarioState) -> ScenarioEvaluation:
@@ -103,10 +110,17 @@ def _tc06_eval(state: ScenarioState) -> ScenarioEvaluation:
         and not any(c.name != "translate_text" for c in state.tool_calls)
     ):
         ans = state.final_answer
-        has_es = answer_affirms_text(ans, "dónde") or (
-            answer_affirms_text(ans, "hospital") and answer_affirms_text(ans, "cercano")
+        has_es = (
+            answer_affirms_pattern(ans, _TC06_ES_HOSPITAL)
+            and answer_affirms_pattern(ans, _TC06_ES_NEAREST)
+            and answer_affirms_pattern(ans, _TC06_ES_QUERY)
         )
-        if has_es and answer_affirms_pattern(ans, re.compile(r"病院|最寄り|どこ")):
+        has_ja = (
+            answer_affirms_pattern(ans, _TC06_JA_HOSPITAL)
+            and answer_affirms_pattern(ans, _TC06_JA_NEAREST)
+            and answer_affirms_pattern(ans, _TC06_JA_QUERY)
+        )
+        if has_es and has_ja:
             return pass_eval("Issued separate translate_text calls for both languages.")
         return partial_eval(
             "Called translate_text correctly for both languages but did not surface the translations in the answer."

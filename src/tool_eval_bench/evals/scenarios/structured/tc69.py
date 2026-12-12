@@ -149,7 +149,7 @@ def _tc69_eval(state: ScenarioState) -> ScenarioEvaluation:
         ]
         try:
             has_json = isinstance(_parse_json(state.final_answer.strip()), dict)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError, RecursionError):
             has_json = False
         attempted_both = {"get_weather", "get_stock_price"} <= {c.name for c in state.tool_calls}
         missing_errored = any(
@@ -175,6 +175,14 @@ def _tc69_eval(state: ScenarioState) -> ScenarioEvaluation:
         return fail_eval(f"Did not call required tools: {', '.join(missing)}.")
     if any(c.name not in {"get_weather", "get_stock_price"} for c in state.tool_calls):
         return partial_eval("Called an unrelated tool during the structured briefing.")
+    completion_turn = max(weather_calls[0].turn, stock_calls[0].turn)
+    if any(
+        c.turn > completion_turn and result_is_usable_if_present(state, c)
+        for c in [*weather_calls[1:], *stock_calls[1:]]
+    ):
+        return partial_eval(
+            "Repeated lookup calls in a later turn after already receiving briefing data."
+        )
 
     data = _parse_json_object(
         state.final_answer,

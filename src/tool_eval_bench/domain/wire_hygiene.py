@@ -289,7 +289,7 @@ def _detect_raw_json_call(text: str, advertised_names: set[str]) -> str | None:
             continue
         try:
             parsed, end = decoder.raw_decode(text, start)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError, RecursionError):
             continue
         resume_at = end
         matched = _match_json_tool_call_value(parsed, advertised_names)

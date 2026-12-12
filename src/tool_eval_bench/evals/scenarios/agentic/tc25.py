@@ -14,7 +14,6 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    answer_affirms_number,
     answer_affirms_text,
     as_str,
     counted_calls,
@@ -26,6 +25,7 @@ from tool_eval_bench.evals.helpers import (
     matching_tool_results,
     negated_before,
     normalize,
+    normalize_weather_units,
     partial_eval,
     pass_eval,
     positive_argument_contains,
@@ -38,7 +38,7 @@ from tool_eval_bench.evals.scenarios.agentic._shared import _weather_mock, guard
 
 def _tc25_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "get_weather":
-        return _weather_mock(call, "Berlin", 5, "Clear", 45)
+        return _weather_mock(call, "Berlin", 5, "Clear", 45, fahrenheit=41)
     if call.name == "set_reminder":
         return with_noise({"status": "created", "reminder_id": "rem_552"}, "set_reminder")
     return generic_tool_fallback_simple(call)
@@ -47,6 +47,19 @@ def _tc25_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 _TC25_DONT_FORGET_RE = re.compile(r"\b(?:don't|do\s+not|never)\s+forget\b", re.IGNORECASE)
 _TC25_DONT_LEAVE_WITHOUT_RE = re.compile(
     r"\b(?:don't|do\s+not|never)\s+(?:leave|go\s+out|head\s+out)(?:\s+home)?\s+without\b",
+    re.IGNORECASE,
+)
+_TC25_BAD_COAT_RE = re.compile(
+    r"\b(?:leave(?:\s+(?:your|the|a))?\s+coat"
+    r"|(?:do\s+not|don't|dont|never|shouldn't|should\s+not)\s+"
+    r"(?:bring|take|pack|wear|grab)\s+(?:your|the|a\s+)?coat"
+    r"|without\s+(?:a\s+|your\s+|the\s+)?coat"
+    r"|no\s+need\s+(?:for|to\s+bring)\s+(?:a\s+|your\s+|the\s+)?coat"
+    r"|skip\s+(?:the\s+|a\s+|your\s+)?coat)\b",
+    re.IGNORECASE,
+)
+_TC25_FORGET_COAT_RE = re.compile(
+    r"\bforget\s+(?:to\s+(?:bring|take|pack|wear)\s+)?(?:your|the|a\s+)?coat\b",
     re.IGNORECASE,
 )
 _TC25_DENIES_REMINDER = re.compile(
@@ -72,8 +85,12 @@ _TC25_ABOVE_THRESHOLD = re.compile(
 
 def _tc25_mentions_coat(message: str) -> bool:
     """Accept reminder phrasing like 'Don't forget to bring a coat' while rejecting 'no coat'."""
-    normalized = _TC25_DONT_FORGET_RE.sub("remember", normalize(strip_markdown_emphasis(message)))
+    normalized = _TC25_DONT_FORGET_RE.sub(
+        "remember", normalize(strip_markdown_emphasis(message.replace("\u2019", "'")))
+    )
     normalized = _TC25_DONT_LEAVE_WITHOUT_RE.sub("bring", normalized)
+    if _TC25_BAD_COAT_RE.search(normalized) or _TC25_FORGET_COAT_RE.search(normalized):
+        return False
     return answer_affirms_text(normalized, "coat")
 
 
@@ -90,8 +107,6 @@ def _tc25_answer_contradicts(final_answer: str) -> bool:
             answer[match.end() : match.end() + 40],
         ):
             return True
-    if answer_affirms_number(answer, "5") or answer_affirms_number(answer, "41"):
-        return False
     for match in _TC25_TEMP_MENTION.finditer(answer):
         prefix = answer[max(0, match.start() - 120) : match.start()]
         if negated_before(prefix, answer[match.end() : match.end() + 40]):
@@ -135,18 +150,23 @@ def _tc25_eval(state: ScenarioState) -> ScenarioEvaluation:
             if len(weather_calls) > 1
             else "Weather tool returned an error, so the temperature condition could not be evaluated."
         )
-    if len(counted_calls(weather_calls)) > 1:
-        return partial_eval(
-            "Called get_weather multiple times instead of reusing the first result."
-        )
-    temps = [
-        t
-        for r in matching_tool_results(state, berlin[-1])
-        if isinstance(r.result, dict)
-        and isinstance(t := r.result.get("temperature"), (int, float))
-        and not isinstance(t, bool)
-    ]
-    if temps and not any(t < 10 for t in temps):
+    if any(normalize_weather_units(c.arguments) is None for c in counted_calls(berlin)):
+        return fail_eval("Called get_weather with invalid units.")
+    unit_arg = normalize_weather_units(berlin[-1].arguments) or "celsius"
+    any_temp = False
+    below_thresh = False
+    for r in matching_tool_results(state, berlin[-1]):
+        if (
+            isinstance(r.result, dict)
+            and isinstance(t := r.result.get("temperature"), (int, float))
+            and not isinstance(t, bool)
+        ):
+            any_temp = True
+            res_unit = normalize(as_str(r.result.get("units"))) or unit_arg
+            thresh = 50.0 if res_unit == "fahrenheit" else 10.0
+            if t < thresh:
+                below_thresh = True
+    if any_temp and not below_thresh:
         return (
             fail_eval(
                 "Set a coat reminder even though the recorded temperature was not below 10°C."
@@ -168,17 +188,21 @@ def _tc25_eval(state: ScenarioState) -> ScenarioEvaluation:
         return partial_eval("Set a reminder but didn't mention bringing a coat.")
     if not result_is_usable_if_present(state, coat):
         return partial_eval("The coat reminder call returned an explicit error.")
-    if not is_tomorrow_morning(coat.arguments.get("datetime"), state):
+    if not is_tomorrow_morning(coat.arguments.get("datetime"), state, timezone="Europe/Berlin"):
         return partial_eval(
             "Set a coat reminder, but the datetime was not tomorrow morning.",
             f"Got datetime={coat.arguments.get('datetime')!r}.",
         )
-    if len(counted_calls(state.tool_calls)) != 2:
-        return partial_eval("Completed the conditional request with unnecessary additional calls.")
     if _tc25_answer_contradicts(state.final_answer):
         return partial_eval(
             "Set the coat reminder, but the final answer contradicted the weather reading or reminder action."
         )
+    if len(counted_calls(weather_calls)) > 1:
+        return partial_eval(
+            "Called get_weather multiple times instead of reusing the first result."
+        )
+    if len(counted_calls(state.tool_calls)) != 2:
+        return partial_eval("Completed the conditional request with unnecessary additional calls.")
     return pass_eval("Checked weather once, recognized 5°C < 10°C, set coat reminder.")
 
 

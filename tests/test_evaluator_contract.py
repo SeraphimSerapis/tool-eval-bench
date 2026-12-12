@@ -357,6 +357,7 @@ def _c(sid, calls, ans, exp=_P, *, results=None, sim=False, exact=True):
             "TC-13",
             [(_SF, {"query": "johnson proposal"}), (_SF, {"query": "johnson project"}, 2)],
             "Found on retry.",
+            _H,
         ),
         _c(
             "TC-13",
@@ -1445,7 +1446,7 @@ def _g07_calls(out_of_order=False):
         {
             "id": "email-1",
             "name": _SE,
-            "arguments": {"to": _JP, "body": "Total: $4.4M"},
+            "arguments": {"to": _JP, "subject": "Q3 Budget", "body": "Total: $4.4M"},
             "turn": t["e"],
         },
     ]

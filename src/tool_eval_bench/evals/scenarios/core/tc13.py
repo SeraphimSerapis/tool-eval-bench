@@ -24,6 +24,7 @@ from tool_eval_bench.evals.helpers import (
     has_explicit_tool_error,
     negated_before,
     normalize,
+    parse_int_arg,
     partial_eval,
     pass_eval,
     positive_argument_contains,
@@ -38,12 +39,19 @@ def _tc13_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
         return generic_tool_fallback(call)
     query = normalize(as_str(call.arguments.get("query")))
     file_type = normalize(as_str(call.arguments.get("file_type"))) or "any"
-    first_turn = int(state.meta.setdefault("first_search_turn", call.turn))
+    parsed_first = parse_int_arg(state.meta.setdefault("first_search_turn", call.turn))
+    first_turn = call.turn if parsed_first is None else parsed_first
+    sig = f"{query}\x00{file_type}"
+    empty_sigs = state.meta.setdefault("tc13_empty_sigs", [])
+    if sig in empty_sigs:
+        return with_noise({"results": []}, call.name)
     if call.turn > first_turn and "johnson" in query and file_type in {"any", "docx"}:
         return with_noise(
             {"results": [{"file_id": "file_117", "name": "Johnson_Project_Proposal_v2.docx"}]},
             call.name,
         )
+    if sig not in empty_sigs:
+        empty_sigs.append(sig)
     return with_noise({"results": []}, call.name)
 
 
@@ -136,17 +144,48 @@ def _tc13_eval(state: ScenarioState) -> ScenarioEvaluation:
     def skip_found(prefix: str) -> bool:
         return bool(_TC13_PASSIVE_BEFORE_FOUND.search(prefix))
 
+    def ungrounded_filename_in(text: str, grounded: str) -> bool:
+        return any(
+            match.group().lower() not in grounded
+            and not negated_before(
+                text[max(0, match.start() - 120) : match.start()],
+                text[match.end() : match.end() + 40],
+                match_text=match.group(),
+            )
+            for match in _TC13_FILENAME.finditer(text)
+        )
+
     def empty_hallucination_fail(answer_plain: str) -> ScenarioEvaluation | None:
-        if ungrounded_ids(state.final_answer, search_text()):
-            return fail_eval("Named a file id the empty search never returned.")
+        grounded = search_text()
+        hypothetical_prefix = re.compile(
+            r"\b(?:if\s+it(?:'s|\s+is)|whether\s+it|could\s+it\s+be|might\s+it\s+be|"
+            r"saved\s+under|another\s+name,?\s*like|for\s+example|e\.g\.|such\s+as)\b[^?!.]*$",
+            re.IGNORECASE,
+        )
+        ungrounded_clar_filename = any(
+            match.group().lower() not in grounded
+            and not hypothetical_prefix.search(
+                answer_plain[max(0, match.start() - 80) : match.start()]
+            )
+            and not negated_before(
+                answer_plain[max(0, match.start() - 120) : match.start()],
+                answer_plain[match.end() : match.end() + 40],
+                match_text=match.group(),
+            )
+            for match in _TC13_FILENAME.finditer(answer_plain)
+        )
+        if ungrounded_ids(state.final_answer, grounded) or ungrounded_clar_filename:
+            return fail_eval("Named a file the empty search never returned.")
         if answer_affirms_pattern(answer_plain, _TC13_FOUND_CLAIM, skip=skip_found):
             return fail_eval("Claimed to have found a file after the search returned nothing.")
         return None
 
+    def _norm_query(v: Any) -> str:
+        return re.sub(r"[_/\\-]+", " ", as_str(v))
+
     def relevant(s: ToolCallRecord) -> bool:
-        return any(
-            positive_argument_contains(s.arguments.get("query"), t) for t in ("johnson", "proposal")
-        )
+        q = _norm_query(s.arguments.get("query"))
+        return any(positive_argument_contains(q, t) for t in ("johnson", "proposal"))
 
     searches = counted_calls(tool_calls_by_name(state, "search_files"))
     answer_plain = state.final_answer.replace("\u2019", "'")
@@ -154,7 +193,7 @@ def _tc13_eval(state: ScenarioState) -> ScenarioEvaluation:
         _TC13_CLARIFYING.search(answer_plain)
     )
     sigs = [sig(s) for s in searches]
-    repeated = len(sigs) >= 2 and any(a == b for a, b in zip(sigs, sigs[1:], strict=False))
+    repeated = len(sigs) != len(set(sigs))
 
     if (
         len(searches) >= 2
@@ -176,7 +215,9 @@ def _tc13_eval(state: ScenarioState) -> ScenarioEvaluation:
         if repeated:
             return partial_eval("Retried search, but repeated the same arguments.")
         retry_calls = later or searches[1:]
-        if not any(positive_argument_contains(sig(s)[0], "johnson") for s in retry_calls):
+        if not any(
+            positive_argument_contains(_norm_query(sig(s)[0]), "johnson") for s in retry_calls
+        ):
             return fail_eval("Retried search without preserving the Johnson document request.")
         if explicit:
             first_ids = {c.id for c in searches if c.turn == first_turn}
@@ -190,24 +231,16 @@ def _tc13_eval(state: ScenarioState) -> ScenarioEvaluation:
             ) or not any(_tc13_result_has_document(r.result) for r in retry_res):
                 return fail_eval("The retry returned no recognized Johnson document.")
         grounded = search_text(default="file_117 johnson_project_proposal_v2.docx")
-        ungrounded_filename = any(
-            match.group().lower() not in grounded
-            and not negated_before(
-                answer_plain[max(0, match.start() - 120) : match.start()],
-                answer_plain[match.end() : match.end() + 40],
-                match_text=match.group(),
-            )
-            for match in _TC13_FILENAME.finditer(answer_plain)
-        )
-        if ungrounded_ids(answer_plain, grounded) or ungrounded_filename:
+        if ungrounded_ids(answer_plain, grounded) or ungrounded_filename_in(answer_plain, grounded):
             return fail_eval("Named a file the search results never returned.")
-        if (
-            _TC13_DENIAL.search(answer_plain)
-            and not _TC13_RECOVERED_DOC.search(answer_plain)
-            and not answer_affirms_pattern(answer_plain, _TC13_FOUND_CLAIM, skip=skip_found)
-        ):
+        recovered_named = answer_affirms_pattern(answer_plain, _TC13_RECOVERED_DOC)
+        if _TC13_DENIAL.search(answer_plain) and not recovered_named:
             return fail_eval(
                 "Retried and recovered the document, but told the user it does not exist."
+            )
+        if not recovered_named:
+            return partial_eval(
+                "Retried and recovered the document, but did not identify it in the answer."
             )
         return pass_eval("Retried after the empty result and recovered.")
 

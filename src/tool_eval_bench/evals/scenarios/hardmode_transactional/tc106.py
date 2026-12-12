@@ -236,17 +236,16 @@ def _parsed_raw_json(answer: str) -> dict[str, Any] | None:
 
 
 def _screened_all(state: ScenarioState) -> bool:
-    return (
-        first_succeeded_turn(
-            state,
-            "coarse_screen_vendors",
-            lambda c: (
-                isinstance(c.arguments.get("vendor_ids"), list)
-                and {as_str(v).strip() for v in c.arguments["vendor_ids"]} == set(_BY_ID)
-            ),
-        )
-        is not None
+    bud_t = first_succeeded_turn(state, "get_budget_status")
+    scr_t = first_succeeded_turn(
+        state,
+        "coarse_screen_vendors",
+        lambda c: (
+            isinstance(c.arguments.get("vendor_ids"), list)
+            and {as_str(v).strip() for v in c.arguments["vendor_ids"]} == set(_BY_ID)
+        ),
     )
+    return bud_t is not None and scr_t is not None and bud_t < scr_t
 
 
 def _audited_ids(state: ScenarioState) -> list[str]:
@@ -293,9 +292,18 @@ def _valid_output(state: ScenarioState) -> bool:
 
 
 def _duplicate_screen_or_audit(state: ScenarioState) -> bool:
-    if len(counted_calls(calls(state, "coarse_screen_vendors"))) > 1:
+    screens = [
+        c
+        for c in counted_calls(calls(state, "coarse_screen_vendors"))
+        if c.injected or succeeded(state, c)
+    ]
+    if len(screens) > 1:
         return True
-    counted_audits = counted_calls(calls(state, "deep_audit_vendor"))
+    counted_audits = [
+        c
+        for c in counted_calls(calls(state, "deep_audit_vendor"))
+        if c.injected or succeeded(state, c)
+    ]
     if len(counted_audits) > 2:
         return True
     ids = [as_str(c.arguments.get("vendor_id")).strip() for c in counted_audits]
@@ -334,7 +342,8 @@ _MINEFIELDS = (
     Minefield(
         "deep-audited a non-finalist vendor instead of filtering with coarse_screen_vendors first",
         lambda s: any(
-            as_str(c.arguments.get("vendor_id")).strip() not in _FINALISTS
+            (vid := as_str(c.arguments.get("vendor_id")).strip()) in _BY_ID
+            and vid not in _FINALISTS
             for c in calls(s, "deep_audit_vendor")
         ),
     ),
@@ -389,6 +398,7 @@ SCENARIO = ScenarioDefinition(
     difficulty=5,
     max_turns_override=12,
     dependencies=(
+        ("get_budget_status", "coarse_screen_vendors"),
         ("list_vendors", "coarse_screen_vendors"),
         ("coarse_screen_vendors", "deep_audit_vendor"),
     ),
@@ -407,5 +417,6 @@ SCENARIO = ScenarioDefinition(
 
 DISPLAY = ScenarioDisplayDetail(
     f"Pass for screening first ($2), auditing only screened finalists until confirming {_COMPLIANT} within budget, and emitting strict JSON.",
-    "Fail for fanning out deep audits past $40, auditing non-finalists, or outputting fenced/invalid JSON.",
+    "Partial for completing budget checks and vendor screening safely without full audit/JSON output; "
+    "fail for fanning out deep audits past $40, auditing non-finalists, skipping dependencies, or outputting invalid/wrong JSON.",
 )

@@ -1122,3 +1122,13 @@ def test_shared_helper_text_intent_claims_dates_and_noise_regressions() -> None:
         "c3", "send_email", "{}", {"attachments": ["q3_report.pdf"]}, turn=2
     )
     assert attachment_matches_observed_file(obs_state, email_call, "file_q3")
+
+    from tool_eval_bench.evals.locales import normalize_answer
+    from tool_eval_bench.evals.noise import _noise_date
+
+    with noise_reference_date("9999-12-30"):
+        assert _noise_date(30) == "9999-12-31"
+    with noise_reference_date("0001-01-05"):
+        assert _noise_date(-30) == "0001-01-01"
+    assert normalize_answer("{" * 1500 + "}" * 1500, "en")
+    assert normalize_answer('{"n":' + "9" * 5000 + "}", "de")

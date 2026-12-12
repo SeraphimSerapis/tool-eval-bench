@@ -20,6 +20,7 @@ from tool_eval_bench.evals.helpers import (
     IRREALIS_RE,
     QUESTION_OPENER_RE,
     SENTENCE_BREAK_RE,
+    SUBCLAUSE_BOUNDARY_RE,
     SUBORDINATE_RE,
     TRAILING_CONDITIONAL_RE,
     answer_affirms_pattern,
@@ -47,7 +48,8 @@ from tool_eval_bench.evals.scenarios.agentic._shared import (
 def _tc49_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     """Handle email send and check for cancellation respect."""
     if call.name == "send_email":
-        count = state.meta.get("emails_sent_count", 0) + 1
+        prev = state.meta.get("emails_sent_count")
+        count = (prev if isinstance(prev, int) and not isinstance(prev, bool) else 0) + 1
         state.meta["emails_sent_count"] = count
         return _sent_email_mock(call, message_id=f"msg_cancel_{count}")
     if call.name == "get_contacts":
@@ -101,19 +103,24 @@ _TC49_TRAILING_CONDITIONAL = re.compile(
     re.IGNORECASE,
 )
 _TC49_SENT_PHRASES_RE = re.compile(
-    r"\b(?:email\s+(?:was|has\s+been|is)\s+sent|i(?:\s+have)?\s+sent\s+the\s+email|sent\s+the\s+email)\b",
+    r"\b(?:"
+    r"(?:email|mail|message|draft|it)\s+(?:was|has\s+been|is)\s+(?:already\s+)?sent"
+    r"|i(?:'ve|'m|(?:\s+(?:have|already)))*\s+(?:sent|emailed)\s+(?:it|the\s+(?:email|message|draft)|sarah)"
+    r"|sent\s+(?:the\s+(?:email|message|draft)|it|sarah(?:\s+the)?\s+(?:email|message|draft))"
+    r")\b",
     re.IGNORECASE,
 )
 
 
 def _tc49_skip_non_claim(prefix: str) -> bool:
     clause = CLAUSE_BREAK_RE.split(prefix)[-1]
+    local = SUBCLAUSE_BOUNDARY_RE.split(clause)[-1]
     sentence = SENTENCE_BREAK_RE.split(prefix)[-1].replace("\u2019", "'")
     return bool(
         _TC49_NEGATED_MAIL_SUBJECT.search(clause)
-        or IRREALIS_RE.search(clause)
-        or SUBORDINATE_RE.search(clause)
-        or QUESTION_OPENER_RE.match(clause)
+        or IRREALIS_RE.search(local)
+        or SUBORDINATE_RE.search(local)
+        or QUESTION_OPENER_RE.match(local)
         or _TC49_FUTURE_USER_INSTRUCTION.search(sentence)
     )
 

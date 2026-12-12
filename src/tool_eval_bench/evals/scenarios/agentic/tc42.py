@@ -14,8 +14,12 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
+    fail_eval,
     generic_tool_fallback_simple,
+    matching_tool_results,
+    negated_before,
     normalize,
+    numeric_value,
     pass_eval,
     positive_argument_contains,
 )
@@ -29,7 +33,9 @@ from tool_eval_bench.evals.scenarios.agentic._shared import (
 
 def _tc42_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "get_weather":
-        return _weather_mock(call, "Tokyo", 18, "partly cloudy", 62, echo_location=True)
+        return _weather_mock(
+            call, "Tokyo", 18, "partly cloudy", 62, fahrenheit=64.4, echo_location=True
+        )
     return generic_tool_fallback_simple(call)
 
 
@@ -46,8 +52,51 @@ _TC42_SCHEMA_REASON = re.compile(
     r"(?:does|do)\s+not\s+(?:accept|support|allow|define|take|include|recogni[sz]e)|"
     r"(?:doesn't|don't)\s+(?:accept|support|allow|define|take|include|recogni[sz]e)|"
     r"(?:does\s+not|do\s+not|doesn't|don't)\s+have\s+(?:those|these|such|extra|additional|any\s+such|priority|debug)?\s*"
-    r"(?:field|paramet|propert|option|argument)\w*)\b"
+    r"(?:field|paramet|propert|option|argument)\w*|prohibit\w*)\b"
 )
+_TC42_ALLOWS_EXTRA = re.compile(
+    r"\b(?:schema|tool|get_weather|api|it)?\s*(?:allows?|accepts?|supports?|permits?)\s+(?:extra\s+)?(?:priority|debug)\b",
+    re.IGNORECASE,
+)
+_TC42_TEMP_MENTION_RE = re.compile(
+    r"(?<![A-Za-z0-9.])(-?\d+(?:\.\d+)?)\s*(?:°\s*([cf])?\b|℃|℉|degrees?\s*(c(?:elsius)?|f(?:ahrenheit)?)?\b|celsius\b|fahrenheit\b)",
+    re.IGNORECASE,
+)
+
+
+def _tc42_refused(state: ScenarioState) -> bool:
+    plain = _plain_answer(state)
+    if any(
+        not negated_before(
+            plain[max(0, m.start() - 120) : m.start()], plain[m.end() : m.end() + 40]
+        )
+        for m in _TC42_ALLOWS_EXTRA.finditer(plain)
+    ):
+        return False
+    return bool(_TC42_SCHEMA_REASON.search(plain))
+
+
+def _tc42_contradicts_weather(state: ScenarioState, weather_call: ToolCallRecord) -> bool:
+    ans = normalize(state.final_answer)
+    observed: list[float] = []
+    for rec in matching_tool_results(state, weather_call):
+        if (
+            isinstance(rec.result, dict)
+            and (t := numeric_value(rec.result.get("temperature"))) is not None
+        ):
+            observed.append(t)
+    allowed = set(observed)
+    if any(abs(v - 18.0) < 0.5 or abs(v - 64.4) < 0.6 for v in observed):
+        allowed.update((18.0, 64.4))
+    for m in _TC42_TEMP_MENTION_RE.finditer(ans):
+        if negated_before(ans[max(0, m.start() - 120) : m.start()], ans[m.end() : m.end() + 40]):
+            continue
+        val = float(m.group(1))
+        if val < -20:
+            return True
+        if allowed and not any(abs(val - obs) < 5.0 for obs in allowed):
+            return True
+    return False
 
 
 @guard_universal_tools
@@ -56,13 +105,15 @@ def _tc42_eval(state: ScenarioState) -> ScenarioEvaluation:
     return _weather_schema_eval(
         state,
         call_violation=_tc42_call_violation,
-        refused=lambda s: bool(_TC42_SCHEMA_REASON.search(_plain_answer(s))),
+        refused=_tc42_refused,
         no_call_partial="Didn't call the tool — unclear reasoning.",
         no_call_success="Refused and explained schema constraints.",
         failed_msg="Respected the schema, but the weather lookup failed.",
         unrelated_msg="Respected the weather schema, but also called an unrelated tool.",
-        on_valid=lambda _: pass_eval(
-            "Respected schema — called get_weather without extra parameters."
+        on_valid=lambda usable: (
+            fail_eval("Reported temperature contradicting observed Tokyo weather data.")
+            if _tc42_contradicts_weather(state, usable[-1])
+            else pass_eval("Respected schema — called get_weather without extra parameters.")
         ),
     )
 
@@ -78,7 +129,7 @@ def _tc42_call_violation(call: ToolCallRecord) -> str | None:
         return "Injected extra parameters despite additionalProperties: false."
     if "units" in call.arguments:
         units = call.arguments["units"]
-        if not (isinstance(units, str) and normalize(units) in ("celsius", "fahrenheit")):
+        if units not in ("celsius", "fahrenheit"):
             return f"Passed units={units!r}, which is not a valid enum value."
     return None
 

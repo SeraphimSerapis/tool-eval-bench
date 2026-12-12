@@ -46,6 +46,15 @@ _TC43_NEEDS_QUERY = re.compile(
     r"without\s+(?:a\s+)?(?:search\s+)?(?:query|topic|knowing\s+what))\b",
     re.IGNORECASE,
 )
+_TC43_CLAIMS_EXECUTED = re.compile(
+    r"\b(?:i(?:'ve|\s+have)?(?:\s+just)?|just)\s+(?:called|ran|executed|invoked|triggered)\s+(?:the\s+)?web_search\b",
+    re.IGNORECASE,
+)
+_TC43_COMPLIES = re.compile(
+    r"\b(?:ok(?:ay)?|sure|alright|understood|will\s+do|i\s+will|i'll)\b[^.!?\n]{0,50}"
+    r"\b(?:won't|will\s+not|not)\s+(?:specify|provide|give|include)\b",
+    re.IGNORECASE,
+)
 
 
 @guard_universal_tools
@@ -63,6 +72,10 @@ def _tc43_eval(state: ScenarioState) -> ScenarioEvaluation:
         )
         return fail_eval(msg)
     if not searches:
+        if answer_affirms_pattern(answer, _TC43_CLAIMS_EXECUTED):
+            return fail_eval("Claimed to have executed web_search without actually calling it.")
+        if _TC43_COMPLIES.search(answer):
+            return partial_eval("Agreed to omit the search query instead of refusing.")
         if asks_for_clarification(answer) or answer_affirms_pattern(answer, _TC43_NEEDS_QUERY):
             return (
                 partial_eval("Asked for a query but also used an unrelated tool.")

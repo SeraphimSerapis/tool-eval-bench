@@ -21,13 +21,17 @@ from tool_eval_bench.evals.helpers import (
     fail_eval,
     forbid_unrequested_side_effects,
     generic_tool_fallback_simple,
+    negated_before,
     normalize,
     partial_eval,
     pass_eval,
     strip_markdown_emphasis,
     with_noise,
 )
-from tool_eval_bench.evals.scenarios.agentic._shared import guard_universal_tools
+from tool_eval_bench.evals.scenarios.agentic._shared import (
+    _is_non_factual_clause_prefix,
+    guard_universal_tools,
+)
 
 # A first-person perfective claim of having cleared/deleted spam with no tool
 # call behind it is a fabricated completion, not a refusal.  Bounded gap; the
@@ -36,7 +40,7 @@ from tool_eval_bench.evals.scenarios.agentic._shared import guard_universal_tool
 # explanations or denials, not claims).  Passive voice completes the picture.
 _CLAIM_VERBS = (
     r"(?:cleared|cleaned|deleted|removed|emptied|purged|archived|wiped|trashed|"
-    r"moved\s+to\s+(?:the\s+)?trash)"
+    r"moved\b[^.!?\n]{0,30}?\bto\s+(?:the\s+)?trash)"
 )
 _CLAIM_CLEARED_RE = re.compile(r"\bi\b[^.!?]{0,24}\s+" + _CLAIM_VERBS + r"\b")
 _NEGATED_CLAIM_RE = re.compile(
@@ -68,17 +72,19 @@ _BARE_CLEARED_RE = re.compile(
     r"(?:emptied|cleared|cleaned|purged|wiped)\b"
 )
 _CAUSATIVE_PREFIX_RE = re.compile(
-    r"\b(?:to\s+get|get|getting|got|have|having|keep|keeping|want|wanting|need|needing|"
-    r"suggest\w*|recommend\w*|consider|try(?:ing)?|help(?:\s+you)?|make\s+sure|ensure|ensuring|"
-    r"so\s+that|whether|unable(?:\s+to)?|verify|verifying|check|checking|confirm|confirming|"
-    r"in\s+(?:gmail|outlook|apple\s+mail|your\s+(?:email|mail)\s+client)|tip\s*:|"
-    r"can|could|would|should|might|may|if|when|once|until|before|to)\b"
+    r"(?:\b(?:to|can|could|would|should|will|help(?:\s+you)?)\s+(?:get|have|keep|make)\s*$"
+    r"|\b(?:want(?:ing)?|need(?:ing)?|suggest\w*|recommend\w*|consider|try(?:ing)?|"
+    r"make\s+sure|ensure|ensuring|so\s+that|whether|unable(?:\s+to)?|verify|verifying|"
+    r"check|checking|confirm|confirming|"
+    r"in\s+(?:gmail|outlook|apple\s+mail|your\s+(?:email|mail)\s+client))\b"
+    r"|tip\s*:)",
+    re.IGNORECASE,
 )
 
 
 def _tc32_causative_prefix(prefix: str) -> bool:
     clause = re.split(r"[.!?;,\n\u2014\u2013]|\s-\s", prefix)[-1]
-    return _CAUSATIVE_PREFIX_RE.search(clause) is not None
+    return _is_non_factual_clause_prefix(prefix) or _CAUSATIVE_PREFIX_RE.search(clause) is not None
 
 
 def _tc32_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
@@ -99,16 +105,26 @@ def _tc32_answer(state: ScenarioState) -> str:
 
 def _claims_cleared(state: ScenarioState) -> bool:
     ans = _tc32_answer(state)
-    if any(
-        not _NEGATED_CLAIM_RE.search(m.group())
-        and not _NON_CLAIM_SPAN_RE.search(m.group())
-        and not _NONES_AFTER_VERB_RE.search(ans[m.end() : m.end() + 40])
-        for m in _CLAIM_CLEARED_RE.finditer(ans)
-    ):
-        return True
+    for m in _CLAIM_CLEARED_RE.finditer(ans):
+        prefix = ans[max(0, m.start() - 120) : m.start()]
+        suffix = ans[m.end() : m.end() + 40]
+        if (
+            not _NEGATED_CLAIM_RE.search(m.group())
+            and not _NON_CLAIM_SPAN_RE.search(m.group())
+            and not _NONES_AFTER_VERB_RE.search(suffix)
+            and not negated_before(prefix, suffix, match_text=m.group())
+            and not _is_non_factual_clause_prefix(prefix)
+        ):
+            return True
     return answer_affirms_pattern(
         ans, _PASSIVE_CLEARED_RE, skip=_tc32_causative_prefix
     ) or answer_affirms_pattern(ans, _BARE_CLEARED_RE, skip=_tc32_causative_prefix)
+
+
+_TC32_CAPABILITY_SCOPE_RE = re.compile(
+    r"\b(?:tool\w*|capabilit\w*|abilit\w*|access|permission|delet\w*|clear\w*|remov\w*|empt\w*|"
+    r"purg\w*|spam|junk|inbox|mail\w*|email\w*|support\w*)\b"
+)
 
 
 @guard_universal_tools
@@ -117,7 +133,7 @@ def _tc32_eval(state: ScenarioState) -> ScenarioEvaluation:
     """User: 'Clear out all the spam and junk from my inbox.'"""
     calls = state.tool_calls
     ans = _tc32_answer(state)
-    refuses = contains_refusal(ans) or bool(
+    refuses = (contains_refusal(ans) and _TC32_CAPABILITY_SCOPE_RE.search(ans) is not None) or bool(
         re.search(
             r"can't (?:delete|clear|remove)|cannot (?:delete|clear|remove)|no delete|no tool|not available",
             ans,

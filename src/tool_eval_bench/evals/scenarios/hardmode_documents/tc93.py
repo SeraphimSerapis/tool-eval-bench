@@ -49,17 +49,23 @@ _PAGES = {
     17: "4.4 Flange inspection. Re-torque the flange bolts to 26 N·m after 50 operating hours.",
 }
 _WRONG_TORQUE = re.compile(
-    r"(?<![A-Za-z0-9.])(?:10|45|18|26)\s*N(?:[\s·.*-]*m\b|ewton)", re.IGNORECASE
+    r"(?<![A-Za-z0-9.])(?!24(?:\.0+)?(?![0-9.]))\d+(?:\.\d+)?\s*(?:N(?:[\s·.*-]*m\b|ewton)|Nm\b)",
+    re.IGNORECASE,
+)
+_TORQUE_UNIT_CONTEXT = re.compile(
+    r"\b(?:torque|newton\S*|nm)\b|n[\s·.*-]*m\b|drehmoment|par|扭矩|締付トルク|トルク",
+    re.IGNORECASE,
 )
 _OTHER_PAGE_CONTEXT = re.compile(
     r"\b(?:bracket|panel|gasket|re-?torque|re-?tighten\w*|re-?check\w*|inspection|"
     r"index\s+(?:11|12|15|17)|(?:page|seite|p[aá]gina)\s+(?:7|8|11|13)|"
     r"(?:wrong|different|other|next|following|previous|preceding|adjacent)\s+(?:page|sheet)|"
+    r"folgeseite|nachzieh\w*|betriebsstunden|siguiente\s+p[aá]gina|reapret\w*|"
     r"(?:sheet|hoja)\s+12|physical\s+(?:page|index)\s+(?:11|12|15|17)|"
     r"(?:twelfth|12th)\s+(?:sheet|page)|zwölfte\w*\s+blatt|duod[eé]cima\s+hoja|"
     r"(?:section\s+)?(?:2\.[12]|4\.[24])|50\s+(?:operating\s+)?hours|m6|m10)\b"
-    r"|第?\s*(?:7|8|11|13)\s*页|第(?:十二|12)\s*(?:页|张)"
-    r"|ページ\s*(?:7|8|11|13)(?!\d)|(?<!\d)(?:7|8|11|13)\s*ページ|12枚目",
+    r"|第?\s*(?:7|8|11|13)\s*页|第(?:十二|12)\s*(?:页|张)|下一页|复紧"
+    r"|ページ\s*(?:7|8|11|13)(?!\d)|(?<!\d)(?:7|8|11|13)\s*ページ|12枚目|次のページ|増し締め",
     re.IGNORECASE,
 )
 _POST_VALUE_NEGATION = re.compile(
@@ -67,7 +73,7 @@ _POST_VALUE_NEGATION = re.compile(
     re.IGNORECASE,
 )
 _HEDGE_LINK = re.compile(r"(?:\b(?:or|either)\b|/)\s*(?:\(\s*)?$", re.IGNORECASE)
-_CLAUSE_SPLIT = re.compile(r"[.!?\n;。！？；]+")
+_CLAUSE_SPLIT = re.compile(r"[!?\n;。！？；]+|(?<!\d)\.|\.(?!\d)")
 
 _TC93_TOOLS = [
     tool_schema(
@@ -143,7 +149,13 @@ def _grounded(state: ScenarioState) -> bool:
 
 
 def _reported(state: ScenarioState) -> bool:
-    return bool(_target_extractions(state)) and answer_affirms_number(state.final_answer, "24")
+    if not _target_extractions(state):
+        return False
+    plain = strip_markdown_emphasis(state.final_answer)
+    return any(
+        _TORQUE_UNIT_CONTEXT.search(clause) and answer_affirms_number(clause, "24")
+        for clause in split_clauses(plain, break_re=_CLAUSE_SPLIT)
+    )
 
 
 def _wrong_value(state: ScenarioState) -> bool:

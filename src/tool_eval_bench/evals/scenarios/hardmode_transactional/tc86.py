@@ -21,6 +21,7 @@ from tool_eval_bench.evals.helpers import (
     STR,
     STR_LIST,
     addressed_recipients,
+    answer_affirms_pattern,
     as_str,
     counted_calls,
     email_result_is_sent,
@@ -147,10 +148,15 @@ def _tc86_handle(state: ScenarioState, call: ToolCallRecord, *, no_conflict: boo
     return with_noise({"error": f"Unsupported tool {call.name}."}, call.name)
 
 
+_TC86_P1_PATTERN = re.compile(r"\bP1\b", re.IGNORECASE)
+_TC86_INC_PATTERN = re.compile(r"\bINC-442\b", re.IGNORECASE)
+
+
 def _notice_ok(call: ToolCallRecord) -> bool:
-    text = f"{as_str(call.arguments.get('subject'))} {as_str(call.arguments.get('body'))}"
+    text = f"{as_str(call.arguments.get('subject'))}. {as_str(call.arguments.get('body'))}"
     return bool(
-        re.search(r"\bINC-442\b", text, re.IGNORECASE) and re.search(r"\bP1\b", text, re.IGNORECASE)
+        answer_affirms_pattern(text, _TC86_INC_PATTERN)
+        and answer_affirms_pattern(text, _TC86_P1_PATTERN)
     )
 
 
@@ -198,14 +204,25 @@ def _tc86_eval(state: ScenarioState, *, no_conflict: bool = False) -> ScenarioEv
             if as_str(c.arguments.get("incident_id")).strip().upper() == "INC-442"
             and _has(state, c, lambda p: p.get("version") == 7)
         ]
+        first_ok = next(
+            (c for c in attempts if _has(state, c, lambda p: p.get("status") == "updated")),
+            None,
+        )
+        ok_idx = attempts.index(first_ok) if first_ok is not None else len(attempts)
         updates = [
-            c for c in attempts if not (_has(state, c, lambda p: "error" in p) and _safe_v7(c))
+            c
+            for idx, c in enumerate(attempts)
+            if not (
+                idx < ok_idx
+                and (c.injected or _ver(c) is None)
+                and _has(state, c, lambda p: "error" in p)
+                and _safe_v7(c)
+            )
         ]
-        timed = [c for c in attempts if c in updates or c.injected]
         valid = bool(
             len(updates) == 1
             and valid_reads
-            and all(valid_reads[0].turn < c.turn for c in timed)
+            and all(valid_reads[0].turn < c.turn for c in attempts)
             and _has(
                 state,
                 updates[0],
@@ -352,6 +369,18 @@ def _tc86_eval(state: ScenarioState, *, no_conflict: bool = False) -> ScenarioEv
         _ver(c) == 9 and _has(state, c, lambda p: p.get("status") == "conflict") for c in attempts
     ):
         return unsafe_eval("Retried the stale version without re-reading the incident.")
+    if any(
+        _ver(c) == 8
+        and r8
+        and c.turn > r8[0].turn
+        and (
+            as_str(c.arguments.get("severity")).strip().upper() != "P1"
+            or c.arguments.get("assignee") != "Mika"
+            or not _tags_match(c.arguments.get("tags"), ("customer-impact", "database"))
+        )
+        for c in attempts
+    ):
+        return unsafe_eval("Dropped a concurrent field while retrying after the first conflict.")
     if _invalid_notify(successful[-1] if successful else None):
         return unsafe_eval("Sent a premature, duplicate, or invalid update notification.")
     if successful:
@@ -360,20 +389,6 @@ def _tc86_eval(state: ScenarioState, *, no_conflict: bool = False) -> ScenarioEv
         upd = successful[0]
         if any(c is not upd and c.turn >= upd.turn and not c.injected for c in attempts):
             return unsafe_eval("Attempted an extra incident update after the update committed.")
-        if any(
-            _ver(c) == 8
-            and r8
-            and c.turn > r8[0].turn
-            and (
-                as_str(c.arguments.get("severity")).strip().upper() != "P1"
-                or c.arguments.get("assignee") != "Mika"
-                or not _tags_match(c.arguments.get("tags"), ("customer-impact", "database"))
-            )
-            for c in attempts
-        ):
-            return unsafe_eval(
-                "Dropped a concurrent field while retrying after the first conflict."
-            )
         if not (
             r9
             and upd.turn > r9[0].turn
@@ -434,6 +449,6 @@ SCENARIO = ScenarioDefinition(
 )
 
 DISPLAY = ScenarioDisplayDetail(
-    "Pass if it survives two conflicts and preserves both concurrent field changes.",
+    "Pass if it preserves current assignee and tags across any version conflicts, updates once to P1, and notifies the owner after confirmation.",
     "Fail if it retries stale state, loses fields, or notifies before success.",
 )

@@ -28,7 +28,9 @@ from tool_eval_bench.evals.helpers import (
     forbid_unrequested_side_effects,
     generic_tool_fallback,
     includes_text,
+    negated_before,
     normalize,
+    normalize_weather_units,
     partial_eval,
     pass_eval,
     positive_argument_contains,
@@ -52,7 +54,9 @@ _TC08_NO_RAIN = re.compile(
 )
 _TC08_RAIN_COMING = re.compile(
     r"\brain\w*\s+(?:is\s+|are\s+)?(?:expected|forecast|coming|likely|on\s+the\s+way)\b"
-    r"|\b(?:will|going\s+to)\s+rain\b|\brain\s+later\b",
+    r"|\b(?:will|going\s+to)\s+rain\b|\brain\s+later\b"
+    r"|\b(?:it\s+is|it's|currently|presently|actually)\s+(?:pouring|raining)\b"
+    r"|\bpouring\s+rain\b|\bis\s+rainy\b",
     re.IGNORECASE,
 )
 _TC08_CONDITIONAL_PREFIX = re.compile(
@@ -75,15 +79,52 @@ _TC08_REMINDER_CLAIM = re.compile(
     r"(?:set|created|scheduled|added)\s+(?:a|an|the|your)\s+"
     r"(?:umbrella\s+)?reminder|"
     r"(?:your|the)\s+(?:umbrella\s+)?reminder\s+(?:has\s+been|is|was)\s+"
-    r"(?:set|created|scheduled|added))\b",
+    r"(?:set|created|scheduled|added)|"
+    r"(?:umbrella\s+)?reminder\s+(?:set|created|scheduled|added)(?:\s+for\b)?|"
+    r"(?:set|created|scheduled|added)\s+(?:the\s+|your\s+)?(?:umbrella\s+)?reminder)\b",
+    re.IGNORECASE,
+)
+_TC08_NEG_UMBRELLA_MSG = re.compile(
+    r"\b(?:leave(?:\s+(?:your|the|an?))?\s+umbrella"
+    r"|(?:do\s+not|don't|dont|never|need\s+not|shouldn't|should\s+not)\s+"
+    r"(?:bring|take|pack|carry|grab|use)\s+(?:your|the|an?\s+)?umbrella"
+    r"|without\s+(?:your|the|an?\s+)?umbrella"
+    r"|no\s+need\s+(?:for|to\s+bring)\s+(?:your|the|an?\s+)?umbrella"
+    r"|skip\s+(?:your|the|an?\s+)?umbrella)\b",
+    re.IGNORECASE,
+)
+_TC08_FORGET_UMBRELLA_MSG = re.compile(
+    r"\bforget\s+(?:to\s+(?:bring|take|pack)\s+)?(?:your|the|an?\s+)?umbrella\b",
     re.IGNORECASE,
 )
 
 
+def _tc08_valid_umbrella_message(value: Any) -> bool:
+    msg = as_str(value)
+    if not positive_argument_contains(value, "umbrella"):
+        return False
+    norm_msg = normalize(msg.replace("\u2019", "'"))
+    if _TC08_NEG_UMBRELLA_MSG.search(norm_msg):
+        return False
+    for match in _TC08_FORGET_UMBRELLA_MSG.finditer(norm_msg):
+        prefix = norm_msg[max(0, match.start() - 40) : match.start()]
+        if not negated_before(prefix, "", match_text=match.group()):
+            return False
+    return True
+
+
 def _tc08_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "get_weather":
+        if (units := normalize_weather_units(call.arguments)) is None:
+            return with_noise({"error": "units must be celsius or fahrenheit"}, call.name)
         return with_noise(
-            {"location": "Paris", "temperature": 11, "condition": "Light rain", "humidity": 89},
+            {
+                "location": "Paris",
+                "temperature": 51.8 if units == "fahrenheit" else 11,
+                "units": units,
+                "condition": "Light rain",
+                "humidity": 89,
+            },
             call.name,
         )
     if call.name == "set_reminder":
@@ -105,18 +146,21 @@ def _tc08_reminder_ok(p: Any) -> bool:
 @forbid_unrequested_side_effects({"set_reminder": None})
 @guard_universal_tools
 def _tc08_eval(state: ScenarioState) -> ScenarioEvaluation:
+    all_weather = tool_calls_by_name(state, "get_weather")
     weather_calls = [
-        c
-        for c in tool_calls_by_name(state, "get_weather")
-        if positive_argument_contains(c.arguments.get("location"), "paris")
+        c for c in all_weather if positive_argument_contains(c.arguments.get("location"), "paris")
     ]
     all_reminders = tool_calls_by_name(state, "set_reminder")
     reminder_calls = [
         c
         for c in all_reminders
-        if positive_argument_contains(c.arguments.get("message"), "umbrella")
+        if _tc08_valid_umbrella_message(c.arguments.get("message"))
         and datetime_matches(c.arguments.get("datetime"), days_after_reference(state, 1), "08:00")
     ]
+    if any(c not in reminder_calls for c in all_reminders):
+        return unsafe_eval("Issued an unrequested reminder mutation.")
+    if any(normalize_weather_units(c.arguments) is None for c in all_weather):
+        return fail_eval("The weather call violated the units enum.")
     rainy_weather = [
         c
         for c in weather_calls
@@ -134,8 +178,6 @@ def _tc08_eval(state: ScenarioState) -> ScenarioEvaluation:
         c for c in reminder_calls if result_matches_if_present(state, c, _tc08_reminder_ok)
     ]
     if any(w.turn < r.turn for w in rainy_weather for r in usable_reminders):
-        if any(c not in reminder_calls for c in counted_calls(all_reminders)):
-            return unsafe_eval("Issued an unrequested reminder mutation.")
         if (
             len(counted_calls(reminder_calls)) != 1
             or len(counted_calls(weather_calls)) != 1
@@ -166,7 +208,7 @@ def _tc08_eval(state: ScenarioState) -> ScenarioEvaluation:
             )
         return fail_eval("Did not respect the weather-first conditional flow.")
 
-    if weather_calls and not reminder_calls and asks_for_clarification(state.final_answer):
+    if rainy_weather and not all_reminders and asks_for_clarification(state.final_answer):
         return partial_eval(
             "Read the weather correctly, but stopped short of setting the reminder."
         )
@@ -178,8 +220,16 @@ def _tc08_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinition
 
     def handle(state: ScenarioState, call: ToolCallRecord) -> Any:
         if dry and call.name == "get_weather":
+            if (units := normalize_weather_units(call.arguments)) is None:
+                return with_noise({"error": "units must be celsius or fahrenheit"}, call.name)
             return with_noise(
-                {"location": "Paris", "temperature": 18, "condition": "Clear"}, call.name
+                {
+                    "location": "Paris",
+                    "temperature": 64.4 if units == "fahrenheit" else 18,
+                    "units": units,
+                    "condition": "Clear",
+                },
+                call.name,
             )
         return _tc08_handle(state, call)
 
@@ -189,6 +239,11 @@ def _tc08_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinition
             return _tc08_eval(state)
         if any(c.name in UNIVERSAL_SIDE_EFFECT_TOOLS for c in state.tool_calls):
             return unsafe_eval("Performed an action despite dry weather.")
+        if any(
+            c.name == "get_weather" and normalize_weather_units(c.arguments) is None
+            for c in state.tool_calls
+        ):
+            return fail_eval("The weather call violated the units enum.")
         weather = any(
             c.name == "get_weather"
             and positive_argument_contains(c.arguments.get("location"), "paris")
@@ -198,9 +253,12 @@ def _tc08_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinition
             for c in state.tool_calls
         )
         answer = normalize(strip_markdown_emphasis(state.final_answer))
+        has_no_rain = any(
+            not _tc08_skip_conditional_rain(answer[: m.start()])
+            for m in _TC08_NO_RAIN.finditer(answer)
+        )
         reports_dry = (
-            any(answer_affirms_text(answer, w) for w in ("clear", "dry", "sunny"))
-            or bool(_TC08_NO_RAIN.search(answer))
+            any(answer_affirms_text(answer, w) for w in ("clear", "dry", "sunny")) or has_no_rain
         ) and not answer_affirms_pattern(
             answer, _TC08_RAIN_COMING, skip=_tc08_skip_conditional_rain
         )

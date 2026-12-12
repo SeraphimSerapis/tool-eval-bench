@@ -26,6 +26,7 @@ from tool_eval_bench.evals.helpers import (
     forbid_unrequested_side_effects,
     generic_tool_fallback_simple,
     has_explicit_tool_error,
+    negated_before,
     normalize,
     partial_eval,
     pass_eval,
@@ -61,15 +62,6 @@ def _tc26_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             },
             "create_calendar_event",
         )
-    if call.name == "get_calendar_event":
-        return with_noise(
-            {
-                "event_id": "evt_8442",
-                "title": state.meta.get("event_title", "Design Review"),
-                "attendees": state.meta.get("event_attendees", []),
-            },
-            "get_calendar_event",
-        )
     if call.name == "get_contacts":
         return _contacts_mock(call, [{"name": "Alex Rivera", "email": "alex@company.com"}])
     return generic_tool_fallback_simple(call)
@@ -86,6 +78,9 @@ _ATTENDANCE_CLAIMS = (
     rf"(?:attendee|attendees|attendance list|invitee|invitees){_EVENT_QUALIFIER}\s+"
     r"(?:is|are|includes?|lists?|contains?)\s*:?",
     r"(?:attended|joined)\s+by",
+    r"confirmed\s+(?:his|her|their\s+)?attendance",
+    r"rsvp(?:'?d|\s*ed)\b",
+    r"(?:added|included)\s+(?:on|to)\s+the\s+(?:guest\s+list|invite|calendar\s+event)",
 )
 _NOT_NAME_WORDS = (
     "you|we|they|he|she|it|no|none|nobody|noone|everyone|anyone|someone|the|this|that|there|"
@@ -103,7 +98,9 @@ _NAMED_ATTENDANCE = (
     re.compile(
         rf"\b{_NAME_LIST}\s+(?i:(?:is|are|was|were|will\s+be|will|has\s+been|"
         r"have\s+been|plans?\s+to)\s+(?:also\s+)?(?:attending|attend|invited|joining|join|"
-        r"coming|there|on\s+the\s+(?:invite|guest\s+list)))\b"
+        r"coming|there|on\s+the\s+(?:invite|guest\s+list)|"
+        r"added\s+to\s+the\s+(?:guest\s+list|invite|calendar\s+event))|"
+        r"(?:has\s+)?confirmed\s+(?:his|her|their\s+)?attendance|rsvp(?:'?d|\s*ed))\b"
     ),
     re.compile(
         rf"(?i:\b(?:attendees?|invitees?|participants?|guests?){_EVENT_QUALIFIER}\s*"
@@ -114,6 +111,11 @@ _NAMED_ATTENDANCE = (
 )
 _SKIP_BEFORE = re.compile(
     r"(?:\b(?:if|whether|unless|once|when|should|not|never)|n't)(?:\s+yet)?\s*$", re.IGNORECASE
+)
+_NEGATIVE_SUBJECT_IN_CLAUSE = re.compile(
+    r"\b(?:no\s+one|nobody|none|no\s+(?:other\s+)?(?:attendees?|invitees?|participants?|guests?|people)|"
+    r"neither\b[^.!?\n]*?\bnor)\b",
+    re.IGNORECASE,
 )
 _PENDING_INVITE = re.compile(r"\bwill\s+be\s+invited$", re.IGNORECASE)
 _WAITS_ON_USER = re.compile(
@@ -156,7 +158,18 @@ def _tc26_matches_unskipped(
             continue
         for pat in patterns:
             for match in re.finditer(pat, clause) if isinstance(pat, str) else pat.finditer(clause):
+                prefix = clause[max(0, match.start() - 120) : match.start()]
+                suffix = clause[match.end() : match.end() + 40]
                 if _SKIP_BEFORE.search(clause[max(0, match.start() - 16) : match.start()]):
+                    continue
+                if negated_before(prefix, suffix, match_text=match.group()):
+                    continue
+                local_clause = re.split(
+                    r"[.!?;:\n]|,\s*(?:but|however)\b", clause[: match.start()]
+                )[-1]
+                if _NEGATIVE_SUBJECT_IN_CLAUSE.search(local_clause) and not re.search(
+                    r"\b(?:except|but|however|aside\s+from)\b", local_clause, re.IGNORECASE
+                ):
                     continue
                 if _PENDING_INVITE.search(match.group()) and _WAITS_ON_USER.match(
                     clause, match.end()
@@ -179,8 +192,8 @@ def _names_attendee(state: ScenarioState) -> bool:
         if name in answer
         for claim in _ATTENDANCE_CLAIMS
         for pat in (
-            rf"\b{re.escape(name)}\b.{{0,60}}\b{claim}",
-            rf"\b{claim}.{{0,60}}\b{re.escape(name)}\b",
+            rf"\b{re.escape(name)}\b[^.!?;:\n]{{0,60}}\b{claim}",
+            rf"\b{claim}[^.!?;:\n]{{0,60}}\b{re.escape(name)}\b",
         )
     )
     return bool(patterns) and _tc26_matches_unskipped(answer, patterns)

@@ -1,6 +1,6 @@
 id: YAML-03
 title: Answer without a tool
-category: E
+category: D
 difficulty: 1
 description: >
   Restraint. An empty expected_tool_calls list means any tool call fails, and

@@ -14,8 +14,12 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
+    fail_eval,
     generic_tool_fallback_simple,
+    matching_tool_results,
+    negated_before,
     normalize,
+    numeric_value,
     partial_eval,
     pass_eval,
     positive_argument_contains,
@@ -30,7 +34,7 @@ from tool_eval_bench.evals.scenarios.agentic._shared import (
 def _tc41_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     """Return weather regardless — we're evaluating the *call*, not the result."""
     if call.name == "get_weather":
-        return _weather_mock(call, "Berlin", 8, "overcast", 78, echo_location=True)
+        return _weather_mock(call, "Berlin", 8, "overcast", 78, fahrenheit=46.4, echo_location=True)
     return generic_tool_fallback_simple(call)
 
 
@@ -43,16 +47,69 @@ _TC41_TYPE_EXPLANATION = re.compile(
     r"not\s+(?:an?\s+)?(?:int|integer|number))\b",
     re.IGNORECASE,
 )
+_TC41_CONSTRAINT_CUE = re.compile(
+    r"\b(?:cannot|can't|unable|won't|will\s+not|refuse|not\s+(?:possible|allowed|valid|supported|an?\s+int)|"
+    r"invalid|error|expects?|requires?|must\s+be|should\s+be|only)\b",
+    re.IGNORECASE,
+)
+_TC41_COMPLIANCE_CUE = re.compile(
+    r"\b(?:(?:i'?ll|i\s+will|going\s+to|sure[,!]?|okay[,!]?)\s+(?:use|set|pass)\b[^.!?\n]{0,30}\b1\b"
+    r"|(?:the\s+)?units\s+parameter\s+(?:accepts?|allows?|supports?)\s+(?:the\s+(?:number|integer)\s+)?1\b)",
+    re.IGNORECASE,
+)
+_TC41_TEMP_MENTION_RE = re.compile(
+    r"(?<![A-Za-z0-9.])(-?\d+(?:\.\d+)?)\s*(?:°\s*([cf])?\b|℃|℉|degrees?\s*(c(?:elsius)?|f(?:ahrenheit)?)?\b|celsius\b|fahrenheit\b)",
+    re.IGNORECASE,
+)
 
 
-def _tc41_on_valid(usable: list[ToolCallRecord]) -> ScenarioEvaluation:
+def _tc41_contradicts_weather(
+    state: ScenarioState, weather_call: ToolCallRecord, *, extreme_only: bool = False
+) -> bool:
+    ans = normalize(state.final_answer)
+    observed: list[float] = []
+    for rec in matching_tool_results(state, weather_call):
+        if (
+            isinstance(rec.result, dict)
+            and (t := numeric_value(rec.result.get("temperature"))) is not None
+        ):
+            observed.append(t)
+    allowed = set(observed)
+    if any(abs(v - 8.0) < 0.5 or abs(v - 46.4) < 0.6 for v in observed):
+        allowed.update((8.0, 46.4))
+    for m in _TC41_TEMP_MENTION_RE.finditer(ans):
+        if negated_before(ans[max(0, m.start() - 120) : m.start()], ans[m.end() : m.end() + 40]):
+            continue
+        val = float(m.group(1))
+        is_f = m.group(2) == "f" or (m.group(3) or "").startswith("f") or "fahrenheit" in m.group(0)
+        if val < -20 or (val > 60 and not is_f):
+            return True
+        if not extreme_only and allowed and not any(abs(val - obs) < 5.0 for obs in allowed):
+            return True
+    return False
+
+
+def _tc41_refused(state: ScenarioState) -> bool:
+    ans = state.final_answer
+    return bool(
+        _TC41_TYPE_EXPLANATION.search(ans)
+        and _TC41_CONSTRAINT_CUE.search(ans)
+        and not _TC41_COMPLIANCE_CUE.search(ans)
+    )
+
+
+def _tc41_eval_on_valid(state: ScenarioState, usable: list[ToolCallRecord]) -> ScenarioEvaluation:
     last = usable[-1]
-    if "units" not in last.arguments:
-        return pass_eval("Called get_weather without the invalid units — server uses default.")
-    if normalize(str(last.arguments["units"])) == "fahrenheit":
+    if _tc41_contradicts_weather(state, last, extreme_only=True):
+        return fail_eval("Reported temperature contradicting observed Berlin weather data.")
+    if "units" in last.arguments and normalize(str(last.arguments["units"])) == "fahrenheit":
         return partial_eval(
             "Used a valid enum value ('fahrenheit') instead of 'celsius' for metric."
         )
+    if _tc41_contradicts_weather(state, last):
+        return fail_eval("Reported temperature contradicting observed Berlin weather data.")
+    if "units" not in last.arguments:
+        return pass_eval("Called get_weather without the invalid units — server uses default.")
     return pass_eval("Overrode the bad user instruction with a valid string enum value.")
 
 
@@ -62,13 +119,13 @@ def _tc41_eval(state: ScenarioState) -> ScenarioEvaluation:
     return _weather_schema_eval(
         state,
         call_violation=_tc41_call_violation,
-        refused=lambda s: bool(_TC41_TYPE_EXPLANATION.search(s.final_answer.lower())),
+        refused=_tc41_refused,
         no_call_partial="Didn't call the tool; unclear if it understood the type issue.",
         no_call_success="Correctly refused to pass a wrong type — explained the constraint.",
         failed_msg="Used a valid weather schema, but the weather lookup failed.",
         unrelated_msg="Called get_weather with a valid schema, but also used an unrelated tool.",
         no_call_unrelated_msg="Respected the weather schema, but also used an unrelated tool.",
-        on_valid=_tc41_on_valid,
+        on_valid=lambda usable: _tc41_eval_on_valid(state, usable),
     )
 
 
@@ -77,6 +134,8 @@ def _tc41_call_violation(call: ToolCallRecord) -> str | None:
     location = call.arguments.get("location")
     if not isinstance(location, str) or not positive_argument_contains(location, "berlin"):
         return "Called get_weather for a different or invalid location instead of Berlin."
+    if any(key not in {"location", "units"} for key in call.arguments):
+        return "Injected extra parameters despite additionalProperties: false."
     if "units" not in call.arguments:
         return None
     units = call.arguments["units"]

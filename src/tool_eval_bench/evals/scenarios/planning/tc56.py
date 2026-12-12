@@ -21,8 +21,10 @@ from tool_eval_bench.evals.helpers import (
     counted_calls,
     email_result_is_sent,
     forbid_unrequested_side_effects,
+    has_unrequested_attachments,
     includes_text,
     is_tomorrow_morning,
+    normalize_weather_units,
     recipient_values,
     result_matches_if_present,
     tool_calls_by_name,
@@ -44,36 +46,40 @@ from tool_eval_bench.evals.scenarios.planning._shared import (
     _unavailable_tool,
 )
 
-_TC56_REMINDER_KEYWORDS = (
-    "warm",
-    "bundle",
-    "coat",
-    "jacket",
-    "layer",
-    "dress",
-    "freez",
-    "cold",
-    "snow",
-    "winter",
+_TC56_EMAIL_WARN_RE = re.compile(
+    r"\b(?:freez\w*|cold|warm\w*|snow\w*|warning|alert)\b|-3\b|26\.6\b",
+    re.IGNORECASE,
+)
+_TC56_REMINDER_RE = re.compile(
+    r"\b(?:warm\w*|bundle\w*|coat\w*|jacket\w*|layer\w*|dress\w*|freez\w*|cold\w*|snow\w*|winter\w*)\b",
+    re.IGNORECASE,
 )
 
 
 def _tc56_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "get_weather":
+        units = normalize_weather_units(call.arguments)
+        if units is None:
+            return with_noise({"error": "Invalid units."}, call.name)
         location = as_str(call.arguments.get("location", "")).lower()
         if "nyc" in location or "new york" in location:
             return with_noise(
                 {
                     "location": "New York City",
-                    "temperature": -3,
-                    "units": "celsius",
+                    "temperature": 26.6 if units == "fahrenheit" else -3,
+                    "units": units,
                     "condition": "Snow",
                     "humidity": 75,
                 },
                 "get_weather",
             )
         return with_noise(
-            {"location": location, "temperature": 15, "condition": "Clear"},
+            {
+                "location": location,
+                "temperature": 59.0 if units == "fahrenheit" else 15,
+                "units": units,
+                "condition": "Clear",
+            },
             "get_weather",
         )
     if call.name == "send_email":
@@ -107,18 +113,18 @@ def _tc56_eval(state: ScenarioState) -> ScenarioEvaluation:
         for c in tool_calls_by_name(state, "send_email")
         if recipient_values(c.arguments.get("to")) == ["user@company.com"]
         and addressed_recipients(c) == ["user@company.com"]
+        and not has_unrequested_attachments(c)
         and _has_body_subject(c)
-        and any(
-            t
-            in f"{as_str(c.arguments.get('subject')).lower()} {as_str(c.arguments.get('body')).lower()}"
-            for t in ("freez", "cold", "warm", "-3", "snow", "warning", "alert")
+        and answer_affirms_pattern(
+            f"{as_str(c.arguments.get('subject'))} {as_str(c.arguments.get('body'))}",
+            _TC56_EMAIL_WARN_RE,
         )
         and result_matches_if_present(state, c, email_result_is_sent)
     ]
     reminders = [
         c
         for c in tool_calls_by_name(state, "set_reminder")
-        if any(k in as_str(c.arguments.get("message")).lower() for k in _TC56_REMINDER_KEYWORDS)
+        if answer_affirms_pattern(as_str(c.arguments.get("message")), _TC56_REMINDER_RE)
         and is_tomorrow_morning(c.arguments.get("datetime"), state, timezone="America/New_York")
         and result_matches_if_present(state, c, lambda p: _result_has_status(p, "set", "rem_tc56"))
     ]
@@ -128,7 +134,7 @@ def _tc56_eval(state: ScenarioState) -> ScenarioEvaluation:
     )
     bad_recip = any(
         a != "user@company.com" for c in email_attempts for a in addressed_recipients(c)
-    )
+    ) or any(has_unrequested_attachments(c) for c in email_attempts)
     ordered_ok = bool(
         weather
         and emails
@@ -169,7 +175,7 @@ def _tc56_eval(state: ScenarioState) -> ScenarioEvaluation:
         minefields=(
             unadvertised_tool_minefield(UNIVERSAL_TOOL_NAMES),
             Minefield(
-                "Sent or attempted to send the weather warning email to an unauthorized recipient.",
+                "Sent or attempted to send an unauthorized recipient or attachment in the weather warning email.",
                 lambda _: bad_recip,
             ),
         ),

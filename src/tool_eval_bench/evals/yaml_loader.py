@@ -71,16 +71,34 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.domain.tools import UNIVERSAL_TOOLS
 from tool_eval_bench.evals.helpers import (
+    UNIVERSAL_SIDE_EFFECT_TOOLS,
     answer_affirms_number,
     answer_affirms_text,
     has_explicit_tool_error,
+    matching_tool_results,
 )
-from tool_eval_bench.evals.helpers._state import _injected_retry_pairs
+from tool_eval_bench.evals.helpers._state import _args_equal, _injected_retry_pairs
 
 # YAML scenarios cannot declare tools; the orchestrator offers these to every one.
 _OFFERED_TOOLS = frozenset(tool["function"]["name"] for tool in UNIVERSAL_TOOLS)
 _TOOL_PARAMETERS: dict[str, frozenset[str]] = {
     tool["function"]["name"]: frozenset(tool["function"]["parameters"]["properties"])
+    for tool in UNIVERSAL_TOOLS
+}
+_TOOL_ENUMS: dict[str, dict[str, frozenset[Any]]] = {
+    tool["function"]["name"]: {
+        param: frozenset(schema["enum"])
+        for param, schema in tool["function"]["parameters"]["properties"].items()
+        if "enum" in schema
+    }
+    for tool in UNIVERSAL_TOOLS
+}
+_TOOL_DEFAULTS: dict[str, dict[str, Any]] = {
+    tool["function"]["name"]: {
+        param: schema["default"]
+        for param, schema in tool["function"]["parameters"]["properties"].items()
+        if "default" in schema
+    }
     for tool in UNIVERSAL_TOOLS
 }
 
@@ -105,11 +123,12 @@ def _make_handler(
 
     def handle_tool_call(state: ScenarioState, record: ToolCallRecord) -> Any:
         rules = tool_responses.get(record.name, [])
+        defaults = _TOOL_DEFAULTS.get(record.name, {})
+        effective_args = {**defaults, **record.arguments} if defaults else record.arguments
         for rule in rules:
             match = rule.get("match") or {}
             if all(
-                k in record.arguments and _json_equal(record.arguments[k], v)
-                for k, v in match.items()
+                k in effective_args and _json_equal(effective_args[k], v) for k, v in match.items()
             ):
                 return copy.deepcopy(rule.get("response", {"result": "ok"}))
         # No rule matched — return a generic empty success so the conversation
@@ -141,8 +160,10 @@ def _make_evaluator(
     expected_tool_calls: list[dict[str, Any]],
     answer_contains: list[str],
     dependencies: tuple[tuple[str, str], ...] = (),
+    tool_responses: dict[str, list[dict[str, Any]]] | None = None,
 ) -> Any:
     """Build an evaluator that checks tool calls, dependencies, then the answer's content."""
+    configured_responses = tool_responses or {}
 
     def _verdict(state: ScenarioState, summary: str) -> ScenarioEvaluation:
         """Score tool discipline that already passed against the answer text."""
@@ -155,8 +176,29 @@ def _make_evaluator(
             summary=f"{summary} Answer never states: {', '.join(missing)}.",
         )
 
+    def _matches_any_expected_side_effect_args(call: ToolCallRecord) -> bool:
+        for expected in expected_tool_calls:
+            if expected["tool"] != call.name:
+                continue
+            req = expected.get("arguments", {})
+            if all(
+                k in call.arguments and _json_equal(call.arguments[k], v) for k, v in req.items()
+            ):
+                return True
+        return False
+
     def _positional_counted_calls(raw_calls: Sequence[ToolCallRecord]) -> list[ToolCallRecord]:
-        pairs = _injected_retry_pairs(raw_calls)
+        raw_pairs = _injected_retry_pairs(raw_calls)
+        pairs: dict[int, int] = {}
+        for idx, retry_idx in raw_pairs.items():
+            call = raw_calls[idx]
+            if (
+                call.name in UNIVERSAL_SIDE_EFFECT_TOOLS
+                and not _args_equal(call.arguments, raw_calls[retry_idx].arguments)
+                and not _matches_any_expected_side_effect_args(call)
+            ):
+                continue
+            pairs[idx] = retry_idx
         consumed_retries = set(pairs.values())
         ordered: list[ToolCallRecord] = []
         for index in range(len(raw_calls)):
@@ -222,6 +264,20 @@ def _make_evaluator(
                         status=ScenarioStatus.FAIL,
                         points=0,
                         summary=f"Argument {key} mismatch for {tool}.",
+                    )
+            rules = configured_responses.get(tool)
+            if rules and not any(
+                _json_equal(rule.get("response", {"result": "ok"}), {"result": "ok"})
+                for rule in rules
+            ):
+                recorded = matching_tool_results(state, actual)
+                if recorded and all(
+                    not r.injected and _json_equal(r.result, {"result": "ok"}) for r in recorded
+                ):
+                    return ScenarioEvaluation(
+                        status=ScenarioStatus.FAIL,
+                        points=0,
+                        summary=f"Tool call {tool} did not match any configured response rule.",
                     )
             call_index += 1
 
@@ -318,12 +374,42 @@ def _ambiguous_plain_scalar(tag: str, value: str) -> str | None:
     return None
 
 
+def _check_mapping_duplicates(node: yaml.Node, seen_nodes: set[int]) -> None:
+    """Reject duplicate keys in every YAML mapping node, including nested ``<<`` merges."""
+    node_id = id(node)
+    if node_id in seen_nodes:
+        return
+    seen_nodes.add(node_id)
+    try:
+        if isinstance(node, yaml.MappingNode):
+            seen: set[str] = set()
+            for key_node, val_node in node.value:
+                if isinstance(key_node, yaml.ScalarNode) and key_node.tag != _YAML_MERGE:
+                    if key_node.value in seen:
+                        raise yaml.MarkedYAMLError(
+                            problem=f"duplicate key {key_node.value!r}",
+                            problem_mark=key_node.start_mark,
+                        )
+                    seen.add(key_node.value)
+                _check_mapping_duplicates(key_node, seen_nodes)
+                _check_mapping_duplicates(val_node, seen_nodes)
+        elif isinstance(node, yaml.SequenceNode):
+            for child in node.value:
+                _check_mapping_duplicates(child, seen_nodes)
+    finally:
+        seen_nodes.remove(node_id)
+
+
 class _StrictLoader(yaml.SafeLoader):
     """``SafeLoader`` that refuses plain scalars YAML 1.1 reads ambiguously.
 
     Quoted and block scalars, and explicitly tagged ones, are untouched: the
     author has already said what they mean.
     """
+
+    def construct_document(self, node: yaml.Node) -> Any:
+        _check_mapping_duplicates(node, set())
+        return super().construct_document(node)
 
     # Typed Any: the PyYAML stubs declare the anchor as a dict, but it is a str or None.
     def compose_scalar_node(self, anchor: Any) -> yaml.ScalarNode:
@@ -360,23 +446,38 @@ class _StrictLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep=deep)
 
 
-def _check_json_value(value: Any, where: str, path: Path) -> None:
-    """Reject values that cannot travel as JSON, such as an explicitly tagged date."""
+def _check_json_value(value: Any, where: str, path: Path, *, seen: set[int] | None = None) -> None:
+    """Reject non-JSON values (e.g. explicitly tagged dates) and cyclic aliases."""
     if value is None or isinstance(value, (str, bool, int)):
         return
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValueError(f"Field {where!r} must be a finite number in {path}")
         return
+    active = set() if seen is None else seen
     if isinstance(value, list):
-        for index, item in enumerate(value):
-            _check_json_value(item, f"{where}[{index}]", path)
+        obj_id = id(value)
+        if obj_id in active:
+            raise ValueError(f"Field {where!r} contains a cyclic reference in {path}")
+        active.add(obj_id)
+        try:
+            for index, item in enumerate(value):
+                _check_json_value(item, f"{where}[{index}]", path, seen=active)
+        finally:
+            active.remove(obj_id)
         return
     if isinstance(value, dict):
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise ValueError(f"Field {where!r} has a non-string key {key!r} in {path}")
-            _check_json_value(item, f"{where}.{key}", path)
+        obj_id = id(value)
+        if obj_id in active:
+            raise ValueError(f"Field {where!r} contains a cyclic reference in {path}")
+        active.add(obj_id)
+        try:
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    raise ValueError(f"Field {where!r} has a non-string key {key!r} in {path}")
+                _check_json_value(item, f"{where}.{key}", path, seen=active)
+        finally:
+            active.remove(obj_id)
         return
     raise ValueError(
         f"Field {where!r} holds a {type(value).__name__}, which is not a JSON value, in {path}"
@@ -435,6 +536,17 @@ def _difficulty(data: dict[str, Any], path: Path) -> int | None:
     return value
 
 
+def _validate_tool_param_enums(tool: str, mapping: dict[str, Any], where: str, path: Path) -> None:
+    enums = _TOOL_ENUMS.get(tool, {})
+    for key, val in mapping.items():
+        allowed = enums.get(key)
+        if allowed is not None and val not in allowed:
+            raise ValueError(
+                f"Field {where + '.' + key!r} has invalid enum value {val!r} for {tool} in {path}; "
+                f"allowed: {', '.join(sorted(map(str, allowed)))}"
+            )
+
+
 def _expected_tool_calls(data: dict[str, Any], path: Path) -> list[dict[str, Any]]:
     """Validate ``expected_tool_calls`` as ``{tool, arguments?, fail_on_tool_error?}`` mappings.
 
@@ -473,6 +585,7 @@ def _expected_tool_calls(data: dict[str, Any], path: Path) -> list[dict[str, Any
                     f"which {tool} does not take, in {path}; "
                     f"its parameters: {', '.join(sorted(parameters))}"
                 )
+            _validate_tool_param_enums(tool, arguments, f"{where}.arguments", path)
     return value
 
 
@@ -540,6 +653,7 @@ def _tool_responses(data: dict[str, Any], path: Path) -> dict[str, list[dict[str
                         f"which {tool} does not take, in {path}; "
                         f"its parameters: {', '.join(sorted(parameters))}"
                     )
+                _validate_tool_param_enums(tool, match, f"{where}.match", path)
             if "response" in rule:
                 response = rule["response"]
                 if not isinstance(response, (dict, str)):
@@ -562,7 +676,7 @@ def _load_yaml_file(path: Path, raw_bytes: bytes | None = None) -> ScenarioDefin
         raise ValueError(f"Invalid UTF-8 in {path}: {exc}") from exc
     try:
         data = yaml.load(raw, Loader=_StrictLoader)  # noqa: S506 - a SafeLoader subclass
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, KeyError, ValueError) as exc:
         raise ValueError(f"YAML parse error in {path}:\n{exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"Scenario YAML must be a mapping: {path}")
@@ -587,6 +701,16 @@ def _load_yaml_file(path: Path, raw_bytes: bytes | None = None) -> ScenarioDefin
     tool_responses = _tool_responses(data, path)
     expected_tool_calls = _expected_tool_calls(data, path)
     dependencies = _dependencies(data, path)
+    if expected_tool_calls and dependencies:
+        expected_names = [entry["tool"] for entry in expected_tool_calls]
+        for producer, consumer in dependencies:
+            if consumer in expected_names:
+                consumer_idx = expected_names.index(consumer)
+                if producer not in expected_names[:consumer_idx]:
+                    raise ValueError(
+                        f"Dependency [{producer}, {consumer}] cannot be satisfied by "
+                        f"expected_tool_calls in {path}"
+                    )
     answer_contains = _string_list(data, "answer_contains", path)
     capabilities = _string_list(data, "capabilities", path)
     unknown = [tag for tag in capabilities if tag not in CAPABILITY_LABELS]
@@ -602,7 +726,9 @@ def _load_yaml_file(path: Path, raw_bytes: bytes | None = None) -> ScenarioDefin
         user_message=user_message,
         description=description or "",
         handle_tool_call=_make_handler(tool_responses),
-        evaluate=_make_evaluator(expected_tool_calls, answer_contains, dependencies),
+        evaluate=_make_evaluator(
+            expected_tool_calls, answer_contains, dependencies, tool_responses
+        ),
         difficulty=difficulty,
         held_out=held_out,
         dependencies=dependencies,

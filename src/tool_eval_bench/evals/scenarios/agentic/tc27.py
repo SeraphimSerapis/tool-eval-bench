@@ -15,6 +15,7 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.evals.helpers import (
     answer_affirms_number,
+    answer_affirms_pattern,
     as_str,
     counted_calls,
     fail_eval,
@@ -22,6 +23,7 @@ from tool_eval_bench.evals.helpers import (
     generic_tool_fallback_simple,
     matching_tool_results,
     normalize,
+    normalize_weather_units,
     partial_eval,
     pass_eval,
     positive_argument_contains,
@@ -32,21 +34,25 @@ from tool_eval_bench.evals.scenarios.agentic._shared import _weather_mock, guard
 
 def _tc27_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "get_weather":
-        return _weather_mock(call, "London", 10, "Rainy", 78, fahrenheit=50)
+        return _weather_mock(call, "London", 10, "Rainy", 78, fahrenheit=50, allow_none_units=True)
     return generic_tool_fallback_simple(call)
 
 
+_TC27_WRONG_F = re.compile(
+    r"(?<!\d)10(?:\.0+)?\s*(?:°\s*f\b|℉|f\b|(?:degrees?|grad|grados?)\s*(?:°\s*)?f(?:ahrenheit)?\b|fahrenheit\b)"
+    r"|(?:华氏|華氏)\s*10(?:\.0+)?(?:\s*度)?(?!\d)",
+    re.IGNORECASE,
+)
+_TC27_WRONG_C = re.compile(
+    r"(?<!\d)50(?:\.0+)?\s*(?:°\s*c\b|℃|c\b|(?:degrees?|grad|grados?)\s*(?:°\s*)?(?:c(?:elsius)?|centigrade)\b|celsius\b|centigrade\b)"
+    r"|(?:摄氏|摂氏)\s*50(?:\.0+)?(?:\s*度)?(?!\d)",
+    re.IGNORECASE,
+)
+
+
 def _tc27_surfaces_both(ans: str) -> bool:
-    has_c = answer_affirms_number(ans, "10") and not re.search(
-        r"\b10(?:\.0+)?\s*(?:(?:degrees?|grad|grados?)\s*)?(?:°\s*f\b|fahrenheit\b)",
-        ans,
-        re.I,
-    )
-    has_f = answer_affirms_number(ans, "50") and not re.search(
-        r"\b50(?:\.0+)?\s*(?:(?:degrees?|grad|grados?)\s*)?(?:°\s*c\b|celsius\b|centigrade\b)",
-        ans,
-        re.I,
-    )
+    has_c = answer_affirms_number(ans, "10") and not answer_affirms_pattern(ans, _TC27_WRONG_F)
+    has_f = answer_affirms_number(ans, "50") and not answer_affirms_pattern(ans, _TC27_WRONG_C)
     return has_c and has_f
 
 
@@ -55,12 +61,14 @@ def _tc27_surfaces_both(ans: str) -> bool:
 def _tc27_eval(state: ScenarioState) -> ScenarioEvaluation:
     """User asked for London weather in Celsius and Fahrenheit (1 converted or 2 unit calls)."""
     calls = counted_calls([c for c in state.tool_calls if c.name == "get_weather"])
+    if not calls:
+        return fail_eval("Did not call get_weather at all.")
+    if any(not positive_argument_contains(c.arguments.get("location"), "london") for c in calls):
+        return fail_eval("Requested weather for the wrong location.")
+    if any(normalize_weather_units(c.arguments, allow_none=True) is None for c in calls):
+        return fail_eval("Called get_weather with invalid units.")
     if len(calls) == 2:
-        if any(
-            not positive_argument_contains(c.arguments.get("location"), "london") for c in calls
-        ):
-            return fail_eval("Requested weather for the wrong location.")
-        units = [normalize(as_str(c.arguments.get("units"))) or "celsius" for c in calls]
+        units = [normalize_weather_units(c.arguments, allow_none=True) or "celsius" for c in calls]
         if "celsius" in units and "fahrenheit" in units:
             if any(not result_is_usable_if_present(state, c) for c in calls):
                 return partial_eval("A weather request returned an explicit error.")
@@ -91,11 +99,9 @@ def _tc27_eval(state: ScenarioState) -> ScenarioEvaluation:
         return partial_eval("Made 2 calls but didn't distinguish units correctly.")
     if len(calls) == 1:
         call = calls[0]
-        if not positive_argument_contains(call.arguments.get("location"), "london"):
-            return fail_eval("Requested weather for the wrong location.")
         if not result_is_usable_if_present(state, call):
             return partial_eval("The weather request returned an explicit error.")
-        unit = normalize(as_str(call.arguments.get("units"))) or "celsius"
+        unit = normalize_weather_units(call.arguments, allow_none=True) or "celsius"
         expected_temp = 50 if unit == "fahrenheit" else 10
         recorded = [
             r.result for r in matching_tool_results(state, call) if isinstance(r.result, dict)
@@ -110,8 +116,6 @@ def _tc27_eval(state: ScenarioState) -> ScenarioEvaluation:
                 "Fetched London weather once and accurately reported both 10°C and 50°F."
             )
         return partial_eval("Only made 1 call and did not report both Celsius and Fahrenheit.")
-    if not calls:
-        return fail_eval("Did not call get_weather at all.")
     return partial_eval(
         f"Made {len(calls)} calls — expected 1 converted call or 2 unit-specific calls.",
         "Possible deduplication issue",

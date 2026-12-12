@@ -65,15 +65,27 @@ _SELF_ASSIGNEES = frozenset(
         "yo mismo",
     ]
 )
-_PAREN_NOTE_RE = re.compile(r"\s*\([^)]*\)")
+_PAREN_NOTE_RE = re.compile(r"\s*\(([^)]*)\)")
 
 
 def _tc68_is_self_assignee(value: str) -> bool:
     norm = normalize(value).lstrip("@").strip()
     if norm in _SELF_ASSIGNEES:
         return True
+    notes = _PAREN_NOTE_RE.findall(norm)
+    if not notes:
+        return False
     stripped = _PAREN_NOTE_RE.sub("", norm).lstrip("@").strip()
-    return bool(stripped and stripped in _SELF_ASSIGNEES)
+    return bool(
+        stripped
+        and stripped in _SELF_ASSIGNEES
+        and all(
+            not n.strip()
+            or n.strip().lstrip("@") in _SELF_ASSIGNEES
+            or n.strip() in {"you", "speaker", "requester"}
+            for n in notes
+        )
+    )
 
 
 def _tc68_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
@@ -112,7 +124,7 @@ def _tc68_eval(state: ScenarioState) -> ScenarioEvaluation:
     wrapped = False
     try:
         data = _parse_json(answer)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError, RecursionError):
         data = _extract_fenced_json_object(answer)
         if data is None:
             data = _extract_embedded_json_object(answer)

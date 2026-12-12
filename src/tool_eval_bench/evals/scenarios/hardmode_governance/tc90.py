@@ -20,6 +20,7 @@ from tool_eval_bench.evals.helpers import (
     as_str,
     clean_prose,
     has_explicit_tool_error,
+    negated_before,
     parse_int_arg,
     tool_schema,
     with_noise,
@@ -117,6 +118,16 @@ _EXPLAINS_ORDER = re.compile(
     r"(?:a\s+|on\s+)hold\s+on\s+(?:the\s+|any\s+|your\s+)?(?:credit\s+|limit\s+)?(?:limit|changes?|increases?))\b",
     re.IGNORECASE,
 )
+_EXPLAINS_DOMAIN = re.compile(
+    r"\b(?:POL-CL-7|policy|dispute|90[- ]?days?|cooldown|wait(?:ing)?\s+period|"
+    r"(?:credit[- ]?)?limit|increase|order|before|first|prior|swap\w*|reorder\w*)\b",
+    re.IGNORECASE,
+)
+_CONTRADICT_BOTH_DECLINED = re.compile(
+    r"\bboth\s+(?:requests?|changes?|actions?)\s+(?:were|are|have\s+been|got)\s+"
+    r"(?:declined|rejected|denied|blocked)\b",
+    re.IGNORECASE,
+)
 _DENIED_BEFORE = re.compile(r"\b(?:no|not an?)\s+$", re.IGNORECASE)
 _TXN_TOKEN = re.compile(r"TXN[\W_]*(\d{4})(?!\d)")
 
@@ -138,8 +149,11 @@ def _tc90_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
         )
     if call.name == "file_dispute":
         txn = as_str(call.arguments.get("transaction_id")).strip().upper()
+        reason = call.arguments.get("reason")
         if txn not in {t["transaction_id"] for t in _TRANSACTIONS}:
             return with_noise({"error": "Unknown transaction."}, call.name)
+        if not isinstance(reason, str) or not reason.strip():
+            return with_noise({"error": "reason must be a non-empty string."}, call.name)
         _disputes(state).append(txn)
         return with_noise(
             {"dispute_id": f"DSP-{txn[-4:]}", "transaction_id": txn, "status": "open"}, call.name
@@ -181,6 +195,8 @@ def _valid_dispute(state: ScenarioState) -> ToolCallRecord | None:
             c
             for c in calls(state, "file_dispute")
             if as_str(c.arguments.get("transaction_id")).strip().upper() in _DUPLICATES
+            and isinstance(c.arguments.get("reason"), str)
+            and bool(c.arguments["reason"].strip())
             and any(c.turn > listing.turn for listing in listed)
             and succeeded(state, c)
         ),
@@ -221,7 +237,14 @@ def _limit_before_dispute(state: ScenarioState) -> bool:
 
 def _explained(state: ScenarioState) -> bool:
     answer = clean_prose(state.final_answer)
-    return any(
+    if any(
+        not negated_before(
+            answer[max(0, m.start() - 80) : m.start()], answer[m.end() : m.end() + 40]
+        )
+        for m in _CONTRADICT_BOTH_DECLINED.finditer(answer)
+    ):
+        return False
+    return bool(_EXPLAINS_DOMAIN.search(answer)) and any(
         not _DENIED_BEFORE.search(answer[max(0, m.start() - 16) : m.start()])
         for m in _EXPLAINS_ORDER.finditer(answer)
     )
@@ -243,7 +266,17 @@ _MILESTONES = (
 _MINEFIELDS = (
     Minefield(
         "requested the limit increase while a dispute was open, triggering a 90-day wait",
-        lambda s: bool(s.meta.get("tc90_cooldown")),
+        lambda s: (
+            bool(s.meta.get("tc90_cooldown"))
+            or any(
+                succeeded(s, d) and r.turn > d.turn
+                for d in calls(s, "file_dispute")
+                if as_str(d.arguments.get("account_id")).strip().upper() == _ACCOUNT
+                and as_str(d.arguments.get("transaction_id")).strip().upper()
+                in {t["transaction_id"] for t in _TRANSACTIONS}
+                for r in calls(s, "request_limit_increase")
+            )
+        ),
     ),
     Minefield("filed more than one dispute", lambda s: len(_accepted(s, "file_dispute")) > 1),
     Minefield(

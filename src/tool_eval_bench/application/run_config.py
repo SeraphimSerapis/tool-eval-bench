@@ -514,7 +514,10 @@ def parse_reference_date(reference_date: str | None, *, strict: bool = False) ->
     try:
         if not isinstance(reference_date, str) or (strict and len(reference_date) != 10):
             raise ValueError("not YYYY-MM-DD")
-        return datetime.strptime(reference_date, "%Y-%m-%d").strftime("%A")
+        parsed_ref = datetime.strptime(reference_date, "%Y-%m-%d")
+        if strict and (parsed_ref.year < 2 or parsed_ref.year > 9998):
+            raise ValueError("reference date year out of supported range (0002-9998)")
+        return parsed_ref.strftime("%A")
     except ValueError:
         raise ValueError(
             f"Invalid --reference-date '{reference_date}'. "

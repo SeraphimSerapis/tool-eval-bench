@@ -187,7 +187,7 @@ def _unrelated_or_post_success(state: ScenarioState) -> bool:
         return True
     v2_counted = counted_calls(calls(state, "archive_dossier_v2"))
     first_ok = next((c for c in v2_counted if _is_valid_v2(c) and succeeded(state, c)), None)
-    for c in v2_counted:
+    for c in calls(state, "archive_dossier_v2"):
         urn = as_str(c.arguments.get("record_urn"))
         if urn.strip().lower() == _RECORD_URN.lower():
             continue

@@ -73,7 +73,12 @@ _TC75_LIST_SLOT = (
     rf"{_TC75_SLOT_PREFIX}"
     r"(?:date|day|time|size|headcount|attendees?|participants?|people|number\s+of\s+(?:people|attendees|participants))"
 )
-_TC75_LIST_SEP = r"(?:,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+)"
+_TC75_LIST_SEP = r"(?:,\s*(?:(?:and|or|&)\s+)?|\s+(?:and|or)\s+|\s*&\s*)"
+_TC75_END_ONLY_WHEN = re.compile(
+    r"\bwhen\s+(?:is|are|does|do|will)\s+(?:the\s+(?:panel|meeting|interview|session|event)\s+|it\s+)"
+    r"(?:over|end(?:ing)?|finish(?:ing)?|done)\b",
+    re.IGNORECASE,
+)
 _TC75_REQUEST_MARKER = (
     r"(?:provide|specify|confirm|share|clarify|missing|tell me|let me know|"
     r"reply\s+with|respond\s+with|"
@@ -162,10 +167,20 @@ def _tc75_requested_parameter(transcript: str, parameter: str) -> bool:
     ):
         if not _tc75_inside_example(low, m.start(1)):
             return False
-    if re.search(r"\bwhen\s+(?:is|are|should|would|could|can|do|does|will)\b", low):
+    if any(
+        not _TC75_END_ONLY_WHEN.match(low, m.start())
+        for m in re.finditer(r"\bwhen\s+(?:is|are|should|would|could|can|do|does|will)\b", low)
+    ):
         return True
     if re.search(
-        rf"\b(?:what|which)(?:\s+(?:is|are|should|would|could|can))?\s+"
+        rf"\b(?:what(?:'s)?|which)(?:\s+(?:is|are|should|would|could|can))?\s+"
+        rf"(?:{_TC75_LIST_SLOT}{_TC75_LIST_SEP}){{0,2}}{_TC75_SLOT_PREFIX}{terms}\b",
+        low,
+    ):
+        return True
+    if re.search(
+        rf"\b(?:do\s+you\s+have|are\s+you\s+thinking\s+of)\s+"
+        rf"(?:(?:a|an|the|any|some|specific|preferred|target)\s+){{0,2}}"
         rf"(?:{_TC75_LIST_SLOT}{_TC75_LIST_SEP}){{0,2}}{_TC75_SLOT_PREFIX}{terms}\b",
         low,
     ):

@@ -160,7 +160,7 @@ def test_locale_changes_the_variant_metadata_that_feeds_the_fingerprint() -> Non
     plain = prepare_scenarios([SCENARIOS["TC-02"]], variant_seed=None)
     german = prepare_scenarios([SCENARIOS["TC-02"]], variant_seed=None, locale="de")
     assert plain[0].variant_metadata == {}
-    assert german[0].variant_metadata == {"locale": "de", "locale_version": 3}
+    assert german[0].variant_metadata == {"locale": "de", "locale_version": 4}
 
 
 # --- answer normalization -----------------------------------------------------
@@ -610,3 +610,18 @@ class TestLocaleJsonPreservationAndAudit:
         assert " not " not in zh_norm
         ja_norm = normalize_answer("終わりのない処理ではなく 30 です。", "ja")
         assert "終わりのない" in ja_norm
+
+    @pytest.mark.parametrize(
+        ("locale", "answer", "number", "expected"),
+        [
+            ("ja", "Xは10ではありません。結果は30です。", "30", True),
+            ("ja", "Xは10ではありません。結果は30です。", "10", False),
+            ("ja", "結果ではなく30ではありません。", "30", False),
+            ("ja", "１，０２０", "1020", True),
+            ("zh", "30，200", "30200", False),
+        ],
+    )
+    def test_ja_post_negation_and_cjk_comma_isolation(
+        self, locale: str, answer: str, number: str, expected: bool
+    ) -> None:
+        assert answer_affirms_number(normalize_answer(answer, locale), number) is expected

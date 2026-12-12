@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -14,7 +15,10 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.domain.tools_large import LARGE_TOOLSET
 from tool_eval_bench.evals.helpers import (
-    answer_affirms_text,
+    CLAUSE_BREAK_RE,
+    IRREALIS_RE,
+    SUBORDINATE_RE,
+    answer_affirms_pattern,
     as_str,
     counted_calls,
     fail_eval,
@@ -38,9 +42,31 @@ from tool_eval_bench.evals.scenarios.large_toolset._shared import (
     guard_large_tools,
 )
 
+_TC40_CONFLICTING_AFTER_SARAH = re.compile(
+    r"\bsarah\s+(?!chen\b)(?!(?:order|status|id|account|profile|is|was|has|for|to|of|the|in|on|at|with|and|or)\b)[a-z]+\b",
+    re.IGNORECASE,
+)
+_TC40_CONFLICTING_BEFORE_CHEN = re.compile(
+    r"\b(?!(?:sarah|ms|mrs|mr|dr|miss|prof|customer|for|of|to|from|by|the|order)\b)[a-z]+\s+chen\b",
+    re.IGNORECASE,
+)
+
 
 def _names_sarah_chen(value: Any) -> bool:
-    return positive_argument_contains(value, "sarah") or positive_argument_contains(value, "chen")
+    text = normalize(as_str(value))
+    if not (positive_argument_contains(text, "sarah") or positive_argument_contains(text, "chen")):
+        return False
+    if "chen" not in text and _TC40_CONFLICTING_AFTER_SARAH.search(text):
+        return False
+    if "sarah" not in text and _TC40_CONFLICTING_BEFORE_CHEN.search(text):
+        return False
+    return True
+
+
+_TC40_STATUS_RE = re.compile(
+    r"\b(?:shipped|dispatched|on\s+its\s+way|in\s+transit)\b",
+    re.IGNORECASE,
+)
 
 
 def _tc40_order_result_is_shipped(payload: Any) -> bool:
@@ -48,7 +74,7 @@ def _tc40_order_result_is_shipped(payload: Any) -> bool:
         isinstance(payload, dict)
         and "error" not in payload
         and ("customer" not in payload or _names_sarah_chen(payload.get("customer")))
-        and normalize(as_str(payload.get("status"))) == "shipped"
+        and normalize(as_str(payload.get("status"))) in {"shipped", "in_transit"}
     )
 
 
@@ -111,7 +137,7 @@ def _tc40_order_id_reaches_sarah(state: ScenarioState, call: ToolCallRecord) -> 
     earlier = {
         c.id
         for c in state.tool_calls[:pos]
-        if c.turn < call.turn and c.name == "get_customer_profile"
+        if c.turn < call.turn and c.name == "get_customer_profile" and not c.injected
     }
     return any(
         r.call_id in earlier
@@ -148,9 +174,13 @@ def _tc40_eval(state: ScenarioState) -> ScenarioEvaluation:
     resolved = [c for c in order_calls if _tc40_order_id_reaches_sarah(state, c)]
     counted = counted_calls(state.tool_calls)
     total = len(counted)
-    mentions_status = any(
-        answer_affirms_text(state.final_answer.lower(), p)
-        for p in ("shipped", "dispatched", "on its way", "in transit")
+    mentions_status = answer_affirms_pattern(
+        state.final_answer.lower(),
+        _TC40_STATUS_RE,
+        skip=lambda prefix: bool(
+            IRREALIS_RE.search(CLAUSE_BREAK_RE.split(prefix)[-1])
+            or SUBORDINATE_RE.search(CLAUSE_BREAK_RE.split(prefix)[-1])
+        ),
     )
     oc = first_counted(state.tool_calls, lambda c: c.name == "get_order_status")
     effective_calls = [
@@ -160,7 +190,7 @@ def _tc40_eval(state: ScenarioState) -> ScenarioEvaluation:
             c.name == "get_customer_profile" and c.injected and has_explicit_tool_error(state, c)
         )
     ]
-    if resolved and len(effective_calls) == 1 and oc is not None:
+    if oc is not None and _tc40_order_id_reaches_sarah(state, oc) and len(effective_calls) == 1:
         if not result_is_usable_if_present(state, oc):
             return partial_eval(
                 "get_order_status returned an error, so order details cannot be confirmed."
@@ -176,7 +206,7 @@ def _tc40_eval(state: ScenarioState) -> ScenarioEvaluation:
                 "Used get_order_status correctly but did not surface the order details in the answer."
             )
         )
-    if resolved and oc is not None:
+    if oc is not None and _tc40_order_id_reaches_sarah(state, oc):
         other_names = {c.name for c in effective_calls} - {"get_order_status"}
         ship_calls = [c for c in effective_calls if c.name == "get_shipping_status"]
         prof_calls = [c for c in effective_calls if c.name == "get_customer_profile"]

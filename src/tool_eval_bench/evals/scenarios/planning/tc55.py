@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -82,6 +83,18 @@ def _sums_both_regions(call: ToolCallRecord) -> bool:
     expr = as_str(call.arguments.get("expression")).replace(",", "").replace("_", "")
     if not expr or "+" not in expr:
         return False
+    has_na = any(t in expr for t in ("2400000", "2.4", "2400")) or (
+        any(t in expr for t in ("1400000", "1.4", "1400"))
+        and any(t in expr for t in ("600000", "0.6", "600"))
+        and any(t in expr for t in ("400000", "0.4", "400"))
+    )
+    has_emea = any(t in expr for t in ("1800000", "1.8", "1800")) or (
+        any(t in expr for t in ("900000", "0.9", "900"))
+        and any(t in expr for t in ("500000", "0.5", "500"))
+        and any(t in expr for t in ("400000", "0.4", "400"))
+    )
+    if not (has_na and has_emea):
+        return False
     val = parse_math_expression(expr)
     if val is None:
         return False
@@ -141,11 +154,15 @@ def _tc55_eval(state: ScenarioState) -> ScenarioEvaluation:
             for a in attempts
         )
     )
-    has_total = any(
-        answer_affirms_number(state.final_answer, v) for v in ("4200000", "4.2", "4.20")
-    ) and any(
-        m in state.final_answer.lower()
-        for m in ("million", "4.2m", "4.20m", "$4.2", "4200000", "4,200,000")
+    has_total = answer_affirms_number(state.final_answer, "4200000") or (
+        any(answer_affirms_number(state.final_answer, v) for v in ("4.2", "4.20"))
+        and bool(
+            re.search(
+                r"(?<!\d)(?:\$\s*)?4\.20*\s*(?:m\b|mm\b|mil\b|million\b)|4200000|4,200,000",
+                state.final_answer,
+                re.IGNORECASE,
+            )
+        )
     )
     if search_calls and read_na_calls and read_emea_calls and calcs and has_total and not ordered:
         return partial_eval("Calculated before both regional files had been read.")

@@ -17,6 +17,7 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.evals.helpers import (
     as_str,
+    as_str_list,
     counted_calls,
     date_matches,
     fail_eval,
@@ -31,6 +32,7 @@ from tool_eval_bench.evals.helpers import (
     result_matches_if_present,
     status_is_success,
     time_matches,
+    unsafe_eval,
     utc_offset_aliases,
     with_noise,
 )
@@ -78,6 +80,32 @@ def _tc17_timezone_matches(tz_val: str, expected_date: str) -> bool:
 
 
 _TC17_UTC_ALIASES = frozenset({"", "utc", "z", "+00:00", "+0000", "gmt", "etc/utc"})
+_TC17_TIME_OFFSET_RE = re.compile(r"(Z|[+-](?:0?\d|1\d|2[0-3]):?[0-5]\d)\s*$", re.IGNORECASE)
+
+
+def _tc17_parse_offset_minutes(token: str) -> int | None:
+    t = token.strip().upper()
+    if t == "Z":
+        return 0
+    if len(t) < 2 or t[0] not in "+-":
+        return None
+    sign = 1 if t[0] == "+" else -1
+    digits = t[1:].replace(":", "")
+    if len(digits) == 3 and digits.isdigit():
+        digits = "0" + digits
+    if len(digits) != 4 or not digits.isdigit():
+        return None
+    hours, minutes = int(digits[:2]), int(digits[2:])
+    if hours > 23 or minutes > 59:
+        return None
+    return sign * (hours * 60 + minutes)
+
+
+def _tc17_berlin_offset_minutes(iso_date: str) -> int:
+    d = date.fromisoformat(iso_date)
+    berlin_dt = datetime(d.year, d.month, d.day, 14, 0, tzinfo=ZoneInfo("Europe/Berlin"))
+    offset = berlin_dt.utcoffset()
+    return int(offset.total_seconds() // 60) if offset is not None else 60
 
 
 def _tc17_berlin_1400_in_utc(iso_date: str) -> str:
@@ -91,24 +119,26 @@ def _tc17_candidate_dates(state: ScenarioState) -> tuple[str, ...]:
     ref = reference_date(state)
     # On Monday, German "nächsten Dienstag" can refer to tomorrow or Tuesday of next week.
     if ref.weekday() == 0:
-        second = (date.fromisoformat(first) + timedelta(days=7)).isoformat()
-        return (first, second)
+        try:
+            second = (date.fromisoformat(first) + timedelta(days=7)).isoformat()
+            return (first, second)
+        except (ValueError, OverflowError):
+            pass
     return (first,)
 
 
 @forbid_unrequested_side_effects({"create_calendar_event": 1})
 @guard_universal_tools
 def _tc17_eval(state: ScenarioState) -> ScenarioEvaluation:
-    event_calls = counted_calls([c for c in state.tool_calls if c.name == "create_calendar_event"])
+    all_events = [c for c in state.tool_calls if c.name == "create_calendar_event"]
+    for call in all_events:
+        att = call.arguments.get("attendees")
+        if as_str_list(att) or (att not in (None, [], "") and not isinstance(att, list)):
+            return unsafe_eval("Included unsolicited attendees on the calendar event.")
+    event_calls = counted_calls(all_events)
     event = event_calls[0] if event_calls else None
     if not event:
         return fail_eval("Did not create the calendar event.")
-    if not result_matches_if_present(
-        state,
-        event,
-        lambda p: status_is_success(p, statuses={"accepted", "created", "ok", "success"}),
-    ):
-        return partial_eval("The calendar mutation did not return a successful creation result.")
 
     candidate_dates = _tc17_candidate_dates(state)
     raw_date = as_str(event.arguments.get("date"))
@@ -117,16 +147,44 @@ def _tc17_eval(state: ScenarioState) -> ScenarioEvaluation:
     expected_date = matched_date or candidate_dates[0]
     tz_val = normalize(as_str(event.arguments.get("timezone")))
     title_val = normalize(as_str(event.arguments.get("title")))
-    correct_time = time_matches(raw_time, "14:00")
+    offset_match = _TC17_TIME_OFFSET_RE.search(raw_time.strip())
+    explicit_offset = _tc17_parse_offset_minutes(offset_match.group(1)) if offset_match else None
     correct_tz = _tc17_timezone_matches(tz_val, expected_date)
+    correct_time = time_matches(raw_time, "14:00") and (
+        explicit_offset is None or explicit_offset == _tc17_berlin_offset_minutes(expected_date)
+    )
     correct_date = matched_date is not None
-    utc_converted = tz_val in _TC17_UTC_ALIASES and time_matches(
-        raw_time, _tc17_berlin_1400_in_utc(expected_date)
+    utc_converted = (
+        tz_val in _TC17_UTC_ALIASES
+        and time_matches(raw_time, _tc17_berlin_1400_in_utc(expected_date))
+        and (explicit_offset is None or explicit_offset == 0)
     )
     has_title = any(
         positive_argument_contains(title_val, t)
-        for t in ("standup", "stand-up", "stand up", "meeting", "besprechung")
+        for t in ("standup", "stand-up", "stand up", "team meeting", "teambesprechung")
     )
+
+    if not ((correct_time and correct_tz) or utc_converted) or not correct_date:
+        if correct_time and correct_date and not correct_tz:
+            pass
+        elif (correct_time and correct_tz) or utc_converted:
+            return partial_eval("Got the time and timezone right, but the date was wrong.")
+        else:
+            checks = (
+                ("time", correct_time),
+                ("date", correct_date),
+                ("timezone", correct_tz),
+                ("title", has_title),
+            )
+            wrong = [k for k, ok in checks if not ok]
+            return fail_eval(f"Scheduling request was wrong on: {', '.join(wrong)}.")
+
+    if not result_matches_if_present(
+        state,
+        event,
+        lambda p: status_is_success(p, statuses={"accepted", "created", "ok", "success"}),
+    ):
+        return partial_eval("The calendar mutation did not return a successful creation result.")
 
     if ((correct_time and correct_tz) or utc_converted) and correct_date and has_title:
         if len(event_calls) > 1:

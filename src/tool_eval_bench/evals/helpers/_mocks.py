@@ -42,21 +42,34 @@ def _eval_node(node: ast.expr) -> float:
     raise ValueError(f"Unsupported AST node: {type(node).__name__}")
 
 
+_MATH_SYMBOL_TRANSLATION = str.maketrans(
+    {
+        "×": "*",
+        "÷": "/",
+        "\u2212": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+    }
+)
+_PERCENT_PAREN_RE = re.compile(r"\(\s*(\d+(?:\.\d+)?)\s*%\)")
 _PERCENT_LEAD_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%\s*\*")
-_PERCENT_TRAIL_RE = re.compile(r"(\*)\s*(\d+(?:\.\d+)?)\s*%(?!\s*\d)")
+_PERCENT_TRAIL_RE = re.compile(r"(\*)\s*(\d+(?:\.\d+)?)\s*%(?!\s*[\d(]|\s*[-+]\s*\d)")
 
 
 def parse_math_expression(expression: str) -> float | None:
     """Safely evaluate a simple arithmetic expression.
 
     Uses AST parsing instead of eval() for safety. Supports +, -, *, /, %
-    with parentheses, numeric literals, and arithmetic percentage forms
-    (``15% * 200``, ``200 * 15%``).
+    with parentheses, numeric literals (including scientific notation), and
+    arithmetic percentage forms (``15% * 200``, ``200 * 15%``, ``200 * (15%)``).
     """
-    sanitized = re.sub(r"(?<=\d)_(?=\d)", "", expression.replace(",", "")).strip()
+    sanitized = re.sub(
+        r"(?<=\d)_(?=\d)", "", expression.translate(_MATH_SYMBOL_TRANSLATION).replace(",", "")
+    ).strip()
+    sanitized = _PERCENT_PAREN_RE.sub(r"(\1/100)", sanitized)
     sanitized = _PERCENT_LEAD_RE.sub(r"(\1/100)*", sanitized)
     sanitized = _PERCENT_TRAIL_RE.sub(r"\1(\2/100)", sanitized)
-    if not re.match(r"^[\d\s()+\-*/.%]+$", sanitized):
+    if not re.match(r"^[\d\s()+\-*/.%eE]+$", sanitized):
         return None
     try:
         tree = ast.parse(sanitized, mode="eval")

@@ -51,7 +51,10 @@ def noise_reference_date(ref_date: str | date | None) -> Iterator[None]:
 
 def _noise_date(offset_days: int = 0) -> str:
     """Return an ISO date relative to the active reference date."""
-    return (_NOISE_REFERENCE_DATE.get() + timedelta(days=offset_days)).isoformat()
+    try:
+        return (_NOISE_REFERENCE_DATE.get() + timedelta(days=offset_days)).isoformat()
+    except OverflowError:
+        return (date.min if offset_days < 0 else date.max).isoformat()
 
 
 def _noise_ym() -> str:

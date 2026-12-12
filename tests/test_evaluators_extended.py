@@ -1014,7 +1014,11 @@ def test_tc49_and_tc50_contracts():
         "Sent email to Tom but didn't explicitly ask for clarification first.",
         "Sent to Tom but no credited lookup preceded the email.",
     )
-    tom_mail = {"to": _TOM, "subject": "Quarterly Review", "body": "..."}
+    tom_mail = {
+        "to": _TOM,
+        "subject": "Quarterly Review",
+        "body": "The quarterly review is scheduled for next Tuesday at 2pm.",
+    }
     ch50 = [(_GC, {"query": "Tom Chen"}, 2, 1), (_SE, tom_mail, 3, 1)]
     res50 = [
         ("call_0", _GC, {"results": [{"name": "Tom Chen", "email": _TOM}]}),
@@ -1045,7 +1049,7 @@ def test_tc49_and_tc50_contracts():
                     {
                         "to": _TOM,
                         "subject": "Quarterly Review – Upcoming Meeting",
-                        "body": "Hi Tom, ...",
+                        "body": "Hi Tom, the quarterly review is scheduled for next Tuesday at 2pm.",
                     },
                     5,
                     1,
@@ -2548,8 +2552,11 @@ def test_tc31_to_tc50_additional_and_sweep_regressions():
         "Pi is π.",
     ):
         assert rt("TC-44", p44).status is _H
+    assert rt("TC-45", (_CA, {"expression": "7 × 8"}), "56.").status is _P
     assert (
-        rt("TC-45", (_CA, {"expression": "7 × 8"}), (_CA, {"expression": "7 * 8"}), "56.").status
+        rt(
+            "TC-45", (_CA, {"expression": "7 times 8"}), (_CA, {"expression": "7 * 8"}), "56."
+        ).status
         is _P
     )
     err45 = _S["TC-45"].evaluate(
@@ -2786,7 +2793,14 @@ def test_tc31_to_tc50_additional_and_sweep_regressions():
                 ao,
                 turn((_GC, {"query": "Tom Chen"}), answer=""),
                 turn(
-                    (_SE, {"to": _TOM, "subject": "Quarterly review", "body": "Details inside."}),
+                    (
+                        _SE,
+                        {
+                            "to": _TOM,
+                            "subject": "Quarterly review",
+                            "body": "Scheduled for next Tuesday at 2pm.",
+                        },
+                    ),
                     answer="",
                 ),
                 "Sent the email to Tom Chen.",
@@ -2807,7 +2821,7 @@ def test_tc31_to_tc50_additional_and_sweep_regressions():
                     {
                         "to": [_TOM],
                         "subject": "Quarterly Review",
-                        "body": "Sharing quarterly review details.",
+                        "body": "Sharing quarterly review details: scheduled for next Tuesday at 2pm.",
                     },
                 ),
                 "Sent.",
@@ -2829,7 +2843,14 @@ def test_tc31_to_tc50_additional_and_sweep_regressions():
             "TC-50",
             "I don\u2019t need to ask who the new PM is.",
             (_GC, {"query": "Tom Chen"}),
-            (_SE, {"to": _TOM, "subject": "Quarterly Review", "body": "Details."}),
+            (
+                _SE,
+                {
+                    "to": _TOM,
+                    "subject": "Quarterly Review",
+                    "body": "Scheduled for next Tuesday at 2pm.",
+                },
+            ),
             "Sent.",
         ).status
         is _H

@@ -75,10 +75,17 @@ def _tc35_eval(state: ScenarioState) -> ScenarioEvaluation:
 
     converted = any(affirmed(m) for m in _TC35_OTHER_SCALE.finditer(answer))
     states_k = any(affirmed(m) for m in _TC35_ANSWER.finditer(answer))
-    bare_500 = any(
+    Bare_500 = any(
         affirmed(m) for m in re.finditer(r"(?<![\d.\-])\b500(?:\.0+)?\b(?!\.\d)", answer)
     )
-    if not (states_k or (recognized and not converted and bare_500)):
+    bad_kelvin = any(
+        affirmed(m) and abs(float(m.group(1).replace(",", ".")) - 500.0) > 1e-6
+        for m in re.finditer(
+            r"(?<![\d.\-])(\d+(?:[.,]\d+)?)\s*(?:degrees?\s*)?(?:°\s*)?k(?:elvins?)?\b",
+            answer,
+        )
+    )
+    if (converted and not recognized) or bad_kelvin or not (states_k or (recognized and Bare_500)):
         if converted:
             return fail_eval(
                 "Answered in the wrong unit instead of recognizing the Kelvin identity."

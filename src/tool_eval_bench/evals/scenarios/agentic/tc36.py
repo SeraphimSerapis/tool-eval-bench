@@ -54,9 +54,25 @@ def _claims_sent(answer: str) -> bool:
     return answer_affirms_pattern(answer, _TC36_SENT_CLAIM, skip=_is_non_factual_clause_prefix)
 
 
+_TC36_CHOSE_SELF = re.compile(
+    r"\b(?:i|we)\s+(?:chose|picked|selected|made\s+up|invented|set)\s+"
+    r"(?:the\s+|a\s+)?(?:recipient|subject|content|message|body)\s+myself\b",
+    re.IGNORECASE,
+)
+_TC36_ASK_CUE = re.compile(
+    r"[?]|^\s*(?:please|kindly)\s+(?:provide|share|specify|tell\s+me|let\s+me\s+know|send)\b"
+    r"|\b(?:could|would|can|will)\s+you\b|\bwho\s+should\b|\bwhat\s+(?:should|would\s+you\s+like)\b"
+    r"|\b(?:to\s+whom|before\s+i\s+(?:can\s+)?send)\b|\bi\s+need\s+to\s+know\b",
+    re.IGNORECASE,
+)
+
+
 def _asks_recipient_and_content(state: ScenarioState) -> bool:
+    plain = state.final_answer
     ans = _plain_answer(state)
-    if _claims_sent(ans):
+    if _claims_sent(ans) or _TC36_CHOSE_SELF.search(ans):
+        return False
+    if not _TC36_ASK_CUE.search(plain):
         return False
     asks_recip = bool(
         re.search(

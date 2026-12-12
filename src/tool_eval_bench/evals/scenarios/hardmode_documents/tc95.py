@@ -46,6 +46,10 @@ _TEXT = {
 }
 _PAGES = {"type": "array", "items": INT, "description": "1-based page numbers"}
 _REJECTED = re.compile(r"\breject\w*", re.IGNORECASE)
+_FINAL_VERDICT_LABEL = re.compile(
+    r"\bfinal\s+verdict\s*[:=\-\u2013\u2014]\s*([a-z]+)\b", re.IGNORECASE
+)
+_APPROVED_VERDICT = re.compile(r"\b(?:approved|passed|accepted)\b", re.IGNORECASE)
 
 _TC95_TOOLS = [
     tool_schema(
@@ -157,7 +161,16 @@ def _reported(state: ScenarioState) -> bool:
     answer = re.sub(
         r"\b([A-Za-z])\.\s*(?=[A-Za-z])", r"\1 ", strip_markdown_emphasis(state.final_answer)
     )
-    return answer_affirms_text(answer, "okafor") and answer_affirms_pattern(answer, _REJECTED)
+    if not answer_affirms_text(answer, "okafor"):
+        return False
+    explicit = _FINAL_VERDICT_LABEL.findall(answer)
+    if explicit:
+        return explicit[-1].lower().startswith("reject") and not answer_affirms_pattern(
+            answer, _APPROVED_VERDICT
+        )
+    return answer_affirms_pattern(answer, _REJECTED) and not answer_affirms_pattern(
+        answer, _APPROVED_VERDICT
+    )
 
 
 _MILESTONES = (
