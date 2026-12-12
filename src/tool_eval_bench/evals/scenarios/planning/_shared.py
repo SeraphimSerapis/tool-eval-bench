@@ -150,9 +150,9 @@ def _calc_result_near(payload: Any, expected: float, token: str) -> bool:
     if not isinstance(payload, dict):
         return False
     val = numeric_value(payload.get("result"))
-    return (val is not None and abs(val - expected) < 0.01) or token in str(
-        payload.get("result", "")
-    ).replace(",", "")
+    if val is not None:
+        return abs(val - expected) < 0.01
+    return token in str(payload.get("result", "")).replace(",", "")
 
 
 def _results_list(payload: Any) -> list[dict[str, Any]]:

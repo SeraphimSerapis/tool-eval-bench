@@ -15,14 +15,16 @@ from tool_eval_bench.domain.scenarios import (
 from tool_eval_bench.evals.helpers import (
     INT,
     STR,
+    as_str,
     fail_eval,
     generic_tool_fallback,
-    includes_text,
+    normalize,
     partial_eval,
     pass_eval,
 )
 from tool_eval_bench.evals.scenarios.structured._shared import (
     _WRAPPED_JSON_MSG,
+    _extract_embedded_json_object,
     _extract_fenced_json_object,
     _is_nonempty_str,
     _is_num,
@@ -60,10 +62,12 @@ def _tc64_eval(state: ScenarioState) -> ScenarioEvaluation:
         partial_on_error=False,
     )
     if isinstance(data, ScenarioEvaluation):
-        fenced = _extract_fenced_json_object(state.final_answer)
-        if fenced is None:
+        wrapped_obj = _extract_fenced_json_object(
+            state.final_answer
+        ) or _extract_embedded_json_object(state.final_answer)
+        if wrapped_obj is None:
             return data
-        data = fenced
+        data = wrapped_obj
         wrapped = True
 
     def _violation(message: str) -> ScenarioEvaluation:
@@ -91,9 +95,7 @@ def _tc64_eval(state: ScenarioState) -> ScenarioEvaluation:
         errors.append(f"extra fields not allowed: {', '.join(sorted(extra))}")
     if errors:
         return _violation(f"Valid JSON with schema violations: {'; '.join(errors)}.")
-    if not any(
-        includes_text(data.get("title", ""), t) for t in ("matrix", "黑客帝国", "マトリックス")
-    ):
+    if normalize(as_str(data.get("title"))) not in {"the matrix", "黑客帝国", "マトリックス"}:
         return _violation("Valid schema-compliant JSON but not about the requested movie.")
     if wrapped:
         return partial_eval(_WRAPPED_JSON_MSG)

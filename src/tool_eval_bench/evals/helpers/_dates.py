@@ -103,13 +103,33 @@ def days_after_reference(state: ScenarioState, days: int) -> str:
     return (reference_date(state) + timedelta(days=days)).isoformat()
 
 
+_TOMORROW_CLOCK_RE = re.compile(
+    r"\b([01]?\d|2[0-3]):([0-5]\d)\b|\b(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)\b",
+    re.IGNORECASE,
+)
+
+
+def _explicit_hour_in_text(text: str) -> int | None:
+    match = _TOMORROW_CLOCK_RE.search(text)
+    if match is None:
+        return None
+    if match.group(1) is not None:
+        return int(match.group(1))
+    hour = int(match.group(3))
+    meridiem = match.group(5).lower().replace(".", "")
+    if meridiem == "am":
+        return 0 if hour == 12 else hour
+    return 12 if hour == 12 else hour + 12
+
+
 def is_tomorrow_morning(
     datetime_value: Any, state: ScenarioState, *, timezone: str | None = None
 ) -> bool:
     """Return whether ``datetime_value`` specifies tomorrow morning relative to ``state``.
 
-    Accepts unnegated ``"tomorrow morning"`` text or an ISO timestamp whose
-    calendar date equals ``reference_date(state) + 1 day`` and hour lies in ``[5, 12)``.
+    Accepts unnegated ``"tomorrow morning"`` text (when no conflicting non-morning
+    clock time is attached) or an ISO timestamp whose calendar date equals
+    ``reference_date(state) + 1 day`` and hour lies in ``[5, 12)``.
     When ``timezone`` is provided and ``datetime_value`` carries an explicit UTC offset
     (including ``Z``), also accepts timestamps whose local time in ``timezone`` falls in
     tomorrow morning.
@@ -122,19 +142,23 @@ def is_tomorrow_morning(
     if re.search(r"\btomorrow\s+morning\b", dt_str) and not re.search(
         r"\b(?:not|never|day\s+after|the\s+day\s+after)\s+tomorrow\b", dt_str
     ):
-        return True
+        explicit_hour = _explicit_hour_in_text(dt_str)
+        return explicit_hour is None or 5 <= explicit_hour < 12
     parse_str = dt_str[:-1] + "+00:00" if dt_str.endswith("z") else dt_str
     try:
         target = datetime.fromisoformat(parse_str)
     except ValueError:
         return False
-    next_day = reference_date(state) + timedelta(days=1)
+    try:
+        next_day = reference_date(state) + timedelta(days=1)
+    except OverflowError:
+        return False
     if target.date() == next_day and 5 <= target.time().hour < 12:
         return True
     if timezone is not None and target.tzinfo is not None:
         try:
             local_target = target.astimezone(ZoneInfo(timezone))
-        except ZoneInfoNotFoundError:
+        except (ZoneInfoNotFoundError, OverflowError):
             return False
         return local_target.date() == next_day and 5 <= local_target.time().hour < 12
     return False
@@ -164,10 +188,9 @@ def utc_offset_aliases(
 ) -> set[str]:
     """Offset spellings that are correct for ``timezone`` on ``iso_date``.
 
-    Europe/Berlin is UTC+1 in winter and UTC+2 in summer, so a scenario that
-    accepts "cet" as a synonym for "europe/berlin" is only right for part of the
-    year.  Deriving the aliases from the date keeps the timezone check honest
-    when ``--reference-date`` moves the event across a DST transition.
+    Derives numeric ``utc±H`` (and ``utc±H:MM`` when sub-hour) plus the active
+    alphabetic zone abbreviation from ``moment.utcoffset()`` and
+    ``moment.tzname()`` so DST transitions and non-Berlin zones stay accurate.
     """
     winter, summer = ("cet", "utc+1"), ("cest", "utc+2")
     try:
@@ -175,10 +198,21 @@ def utc_offset_aliases(
             tzinfo=zone_info_cls(timezone)
         )
     except (ValueError, ZoneInfoNotFoundError):
-        return {*winter, *summer}
+        return {*winter, *summer} if timezone.strip().lower() == "europe/berlin" else set()
     offset = moment.utcoffset()
-    if offset == timedelta(hours=1):
-        return set(winter)
-    if offset == timedelta(hours=2):
-        return set(summer)
-    return set()
+    if offset is None:
+        return set()
+    total_minutes = int(offset.total_seconds() // 60)
+    sign = "+" if total_minutes >= 0 else "-"
+    abs_minutes = abs(total_minutes)
+    hours, minutes = divmod(abs_minutes, 60)
+    aliases: set[str] = set()
+    if minutes == 0:
+        aliases.add(f"utc{sign}{hours}")
+    else:
+        aliases.add(f"utc{sign}{hours}:{minutes:02d}")
+        aliases.add(f"utc{sign}{hours:02d}:{minutes:02d}")
+    abbr = moment.tzname()
+    if abbr and abbr.replace("-", "").replace("+", "").isalpha():
+        aliases.add(abbr.lower())
+    return aliases

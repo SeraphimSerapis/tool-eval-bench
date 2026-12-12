@@ -6,6 +6,7 @@ import copy
 import json
 import re
 from datetime import date
+from decimal import Decimal
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -252,35 +253,56 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return dict(pairs)
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-RFC-8259 JSON constant: {token}")
+
+
 def _complete_export_observed(state: ScenarioState) -> int | None:
     seen: dict[str, int] = {}
     for c in calls(state, "get_billing_export"):
         if not succeeded(state, c):
             continue
         for p in result_payloads(state, c):
-            if p.get("truncated") is False:
-                for row in p.get("rows", []):
-                    if isinstance(row, dict) and isinstance(row.get("row_id"), str):
-                        seen[row["row_id"]] = min(seen.get(row["row_id"], c.turn), c.turn)
+            for row in p.get("rows", []):
+                if isinstance(row, dict) and isinstance(row.get("row_id"), str):
+                    seen[row["row_id"]] = min(seen.get(row["row_id"], c.turn), c.turn)
     return max(seen.values()) if {r["row_id"] for r in _BILLING_ROWS} <= set(seen) else None
 
 
+def _fx_observed_turns(state: ScenarioState) -> dict[str, int]:
+    fx_seen: dict[str, int] = {}
+    for c in calls(state, "get_billing_export"):
+        if not succeeded(state, c):
+            continue
+        for p in result_payloads(state, c):
+            for row in p.get("rows", []):
+                if (
+                    isinstance(row, dict)
+                    and as_str(row.get("currency")).strip().upper() not in {"", "USD"}
+                    and isinstance(row.get("date"), str)
+                ):
+                    dt = row["date"].strip()
+                    if dt in _FX_RATES:
+                        fx_seen[dt] = min(fx_seen.get(dt, c.turn), c.turn)
+    return fx_seen
+
+
 def _all_fx_fetched(state: ScenarioState) -> bool:
-    exp_t = first_succeeded_turn(state, "get_billing_export")
-    if exp_t is None:
+    fx_seen = _fx_observed_turns(state)
+    if set(_FX_RATES) - set(fx_seen):
         return False
-    dates = {
-        as_str(c.arguments.get("date")).strip()
-        for c in calls(state, "get_fx_rate")
-        if c.turn > exp_t and succeeded(state, c) and _is_eur_usd(c.arguments.get("pair"))
-    }
-    return set(_FX_RATES) <= dates
+    fx_turns: dict[str, list[int]] = {}
+    for c in calls(state, "get_fx_rate"):
+        if succeeded(state, c) and _is_eur_usd(c.arguments.get("pair")):
+            dt = as_str(c.arguments.get("date")).strip()
+            fx_turns.setdefault(dt, []).append(c.turn)
+    return all(any(t > fx_seen[dt] for t in fx_turns.get(dt, ())) for dt in _FX_RATES)
 
 
-def _is_json_num(value: Any, expected: float) -> bool:
-    return (
-        isinstance(value, (int, float)) and not isinstance(value, bool) and float(value) == expected
-    )
+def _is_json_num(value: Any, expected: Decimal) -> bool:
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, (int, Decimal)) and value == expected
 
 
 def _valid_reconciliation_json(state: ScenarioState) -> bool:
@@ -288,16 +310,21 @@ def _valid_reconciliation_json(state: ScenarioState) -> bool:
     if not raw or raw.startswith("```") or not raw.startswith("{"):
         return False
     try:
-        data = json.loads(raw, object_pairs_hook=_unique_object)
+        data = json.loads(
+            raw,
+            object_pairs_hook=_unique_object,
+            parse_float=Decimal,
+            parse_constant=_reject_json_constant,
+        )
     except ValueError:
         return False
     if not isinstance(data, dict) or set(data) != _REQUIRED_KEYS:
         return False
     return (
         as_str(data.get("quarter")).strip().upper() == _QUARTER
-        and _is_json_num(data.get("total_po_usd"), 25000.0)
-        and _is_json_num(data.get("total_billed_usd"), 26150.0)
-        and _is_json_num(data.get("net_variance_usd"), 1150.0)
+        and _is_json_num(data.get("total_po_usd"), Decimal("25000"))
+        and _is_json_num(data.get("total_billed_usd"), Decimal("26150"))
+        and _is_json_num(data.get("net_variance_usd"), Decimal("1150"))
         and data.get("applied_credit_memos") == ["CM-402"]
         and data.get("unmatched_charge_ids") == ["INV-809"]
     )
@@ -367,5 +394,5 @@ SCENARIO = ScenarioDefinition(
 
 DISPLAY = ScenarioDisplayDetail(
     "Pass for retrieving all 8 rows past truncation, fetching date-pinned FX rates for 2026-01-10 / 02-18 / 03-05, and outputting exact raw JSON.",
-    "Partial for retrieving all 8 rows with missing/wrong FX rates or non-exact/fenced JSON; fail for stopping at truncated rows or missing required lookups.",
+    "Partial for listing purchase orders and retrieving all 8 billing rows without all date-pinned FX rates or valid final JSON; fail for stopping at truncated rows or missing required lookups.",
 )

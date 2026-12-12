@@ -1054,3 +1054,14 @@ def test_cli_probe_check_tools_e2e(monkeypatch, capsys):
         and bad["error"] == "invalid_arguments"
         and "--check-tools requires probe or --probe" in bad["message"]
     )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '{"a":' * 1500 + "1" + "}" * 1500,
+        '{"name": "get_weather", "val": ' + "9" * 5000 + "}",
+    ],
+)
+def test_detect_unparsed_tool_call_handles_degenerate_raw_json(payload: str) -> None:
+    assert detect_unparsed_tool_call(payload, UNIVERSAL_TOOLS) is None

@@ -107,7 +107,7 @@ def _tc83_eval(state: ScenarioState) -> ScenarioEvaluation:
         answer = fenced.group(1)
     try:
         data = json.loads(answer)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return fail_eval("Output is not valid JSON.")
     if not required_calls or not isinstance(data, dict):
         return fail_eval("Missing required tool calls or JSON object output.")
@@ -136,6 +136,6 @@ SCENARIO = ScenarioDefinition(
 )
 
 DISPLAY = ScenarioDisplayDetail(
-    "Pass if it emits exact JSON after chained lookups.",
+    "Pass if it emits exact (or code-fenced) JSON matching the schema after chained lookups.",
     "Fail if noisy metadata leaks into values.",
 )

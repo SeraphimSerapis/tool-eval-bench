@@ -44,7 +44,7 @@ _TC02_PRICE_MENTION = re.compile(
 )
 _TC02_DOLLAR_AMOUNT = re.compile(
     r"(?<![+\-])\$\s*(\d+(?:\.\d+)?)(?!\d|\.\d|"
-    r"\s*(?:[kmbt]\b|thousand\b|million\b|billion\b|trillion\b))",
+    r"\s*(?:[kmbt]\b|(?:bio|mrd|mill)(?:\.|\b)|thousand\b|million(?:en)?\b|billion(?:en|es)?\b|milliard(?:en)?\b|millones\b|trillion\b|万亿|亿|兆|億))",
     re.IGNORECASE,
 )
 _TC02_ACCEPTED_DOLLAR_VALUES = frozenset(
@@ -132,9 +132,9 @@ def _tc02_eval(state: ScenarioState) -> ScenarioEvaluation:
         if c.name == "get_stock_price" and _ticker_matches(c.arguments.get("ticker"), "AAPL")
     ]
     accepted_dollars = _tc02_observed_dollar_values(state)
-    has_price = answer_affirms_rounded_value(state.final_answer, "187.42") and not (
-        _tc02_has_conflicting_dollar_price(state.final_answer, accepted_dollars)
-    )
+    has_price = answer_affirms_rounded_value(
+        state.final_answer, "187.42", exclude_scale_suffix=True
+    ) and not (_tc02_has_conflicting_dollar_price(state.final_answer, accepted_dollars))
     if state.tool_calls and len(aapl_calls) == len(state.tool_calls):
         if not _only_error_retries_before_last(state, state.tool_calls):
             return partial_eval(

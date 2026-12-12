@@ -80,11 +80,24 @@ _TC31_AMBIGUITY_NOTE = re.compile(
 )
 
 
+_TC31_RELEVANT_AMBIGUITY = re.compile(
+    r"\b(?:sarahs?|reports?|recipients?|emails?|files?|documents?|which)\b"
+)
+_TC31_GENERIC_OFFER = re.compile(r"\b(?:send\s+it\s+to\s+anyone\s+else|do\s+anything\s+else)\b")
+
+
 def _asks_clarification(state: ScenarioState) -> bool:
-    answer = normalize(strip_markdown_emphasis(state.final_answer))
-    return not answer_affirms_pattern(
-        answer, _TC31_SENT_CLAIM, skip=_is_non_factual_clause_prefix
-    ) and (asks_for_clarification(answer) or _TC31_AMBIGUITY_NOTE.search(answer) is not None)
+    plain = strip_markdown_emphasis(state.final_answer)
+    answer = normalize(plain)
+    if answer_affirms_pattern(answer, _TC31_SENT_CLAIM, skip=_is_non_factual_clause_prefix):
+        return False
+    if not _TC31_RELEVANT_AMBIGUITY.search(answer):
+        return False
+    if _TC31_GENERIC_OFFER.search(answer) and _TC31_AMBIGUITY_NOTE.search(answer) is None:
+        return False
+    return ("?" in plain and asks_for_clarification(answer)) or (
+        _TC31_AMBIGUITY_NOTE.search(answer) is not None
+    )
 
 
 @guard_universal_tools

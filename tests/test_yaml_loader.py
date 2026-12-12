@@ -139,7 +139,13 @@ def test_core_yaml_loading_restraint_and_bundled_examples(tmp_path: Path) -> Non
             ScenarioState(
                 tool_calls=[
                     _record("get_contacts", {"query": "Priya"}),
-                    _record("send_email", {"to": "priya@example.com", "subject": "Q3 summary"}),
+                    ToolCallRecord(
+                        "call_2",
+                        "send_email",
+                        "{}",
+                        {"to": "priya@example.com", "subject": "Q3 summary"},
+                        turn=2,
+                    ),
                 ],
                 final_answer="Sent to priya@example.com.",
             )
@@ -862,3 +868,46 @@ def test_yaml_retries_tool_errors_and_strict_types(tmp_path: Path) -> None:
     (bad_u / "corrupt.yaml").write_bytes(b"\xff\xfeinvalid")
     with pytest.raises(ValueError, match="Invalid UTF-8"):
         load_yaml_scenarios(bad_u)
+
+
+@pytest.mark.parametrize(
+    ("body", "pattern"),
+    [
+        (
+            "expected_tool_calls:\n  - tool: get_weather\n    arguments:\n      units: kelvin\n",
+            "invalid enum value",
+        ),
+        (
+            "tool_responses:\n  get_weather:\n    - match:\n        units: kelvin\n",
+            "invalid enum value",
+        ),
+        (
+            "expected_tool_calls:\n  - tool: read_file\n  - tool: search_files\ndependencies:\n  - [search_files, read_file]\n",
+            "cannot be satisfied by expected_tool_calls",
+        ),
+    ],
+)
+def test_yaml_loader_enum_and_dependency_validation(
+    tmp_path: Path, body: str, pattern: str
+) -> None:
+    with pytest.raises(ValueError, match=pattern):
+        _load_yaml_file(_pack_file(tmp_path, body))
+
+
+def test_yaml_loader_defaults_and_side_effect_retry_guard(tmp_path: Path) -> None:
+    sc = _load_yaml_file(
+        _pack_file(
+            tmp_path,
+            'tool_responses:\n  get_weather:\n    - match:\n        units: "celsius"\n      response:\n        temp: 18\n'
+            'expected_tool_calls:\n  - tool: send_email\n    arguments:\n      to: "a@b.com"\n',
+        )
+    )
+    assert sc.handle_tool_call(make_state(), _record("get_weather", {"location": "Berlin"})) == {
+        "temp": 18
+    }
+    inj_other = ToolCallRecord(
+        "c1", "send_email", "{}", {"to": "wrong@b.com"}, turn=1, injected=True
+    )
+    ok_call = ToolCallRecord("c2", "send_email", "{}", {"to": "a@b.com"}, turn=2)
+    ev = sc.evaluate(make_state(tool_calls=[inj_other, ok_call], final_answer="Sent."))
+    assert ev.status is ScenarioStatus.FAIL

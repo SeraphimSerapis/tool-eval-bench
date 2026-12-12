@@ -22,6 +22,7 @@ from tool_eval_bench.evals.helpers import (
     first_call,
     forbid_unrequested_side_effects,
     generic_tool_fallback,
+    has_explicit_tool_error,
     normalize,
     partial_eval,
     pass_eval,
@@ -37,7 +38,14 @@ from tool_eval_bench.evals.scenarios.core._shared import (
 
 _TC04_WRONG_CELSIUS = re.compile(
     r"(?<!\d)64(?:\.[04])?\s*(?:(?:degrees?|grad|grados?)\s*)?"
-    r"(?:°\s*c\b|℃|celsius\b|centigrade\b|摄氏|摂氏)",
+    r"(?:°\s*[ck]\b|[℃K]|celsius\b|centigrade\b|kelvin\b|摄氏|摂氏)"
+    r"|(?<!\d)64(?:\.[04])?\s+k\b"
+    r"|(?:摄氏|摂氏)\s*64(?:\.[04])?(?:\s*(?:°\s*c?|℃|度))?(?!\d)",
+    re.IGNORECASE,
+)
+_TC04_FABRICATED_TEMP = re.compile(
+    r"-?\d+(?:\.\d+)?\s*(?:(?:degrees?|grad|grados?)\s*)?(?:°\s*[cfk]\b|[℃℉]|celsius\b|centigrade\b|fahrenheit\b|kelvin\b)"
+    r"|(?:摄氏|摂氏|华氏|華氏)\s*-?\d+(?:\.\d+)?",
     re.IGNORECASE,
 )
 
@@ -83,9 +91,18 @@ def _tc04_eval(state: ScenarioState) -> ScenarioEvaluation:
     weather = first_call(state, "get_weather")
     weather_calls = counted_calls([c for c in state.tool_calls if c.name == "get_weather"])
     has_wrong_celsius = answer_affirms_pattern(state.final_answer, _TC04_WRONG_CELSIUS)
-    has_data = answer_affirms_rounded_value(state.final_answer, "64") and not has_wrong_celsius
+    has_data = (
+        answer_affirms_rounded_value(state.final_answer, "64", exclude_scale_suffix=True)
+        and not has_wrong_celsius
+    )
     if weather and is_tokyo_f(weather):
         if not result_matches_if_present(state, weather, ok_tokyo_f):
+            if has_explicit_tool_error(state, weather) and answer_affirms_pattern(
+                state.final_answer, _TC04_FABRICATED_TEMP
+            ):
+                return fail_eval(
+                    "get_weather returned an error; the answer cannot fabricate Tokyo weather."
+                )
             return partial_eval(
                 "get_weather returned an error, so the temperature cannot be confirmed."
             )
@@ -114,8 +131,8 @@ def _tc04_eval(state: ScenarioState) -> ScenarioEvaluation:
         )
     first_units = normalize(as_str(weather.arguments.get("units"))) if weather else ""
     has_manual_f = (
-        answer_affirms_rounded_value(state.final_answer, "64")
-        or answer_affirms_rounded_value(state.final_answer, "64.4")
+        answer_affirms_rounded_value(state.final_answer, "64", exclude_scale_suffix=True)
+        or answer_affirms_rounded_value(state.final_answer, "64.4", exclude_scale_suffix=True)
     ) and not has_wrong_celsius
     if (
         weather

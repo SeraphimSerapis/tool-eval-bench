@@ -27,7 +27,9 @@ from tool_eval_bench.evals.helpers import (
     date_matches,
     email_result_is_sent,
     has_explicit_tool_error,
+    has_unrequested_attachments,
     matching_tool_results,
+    normalize_weather_units,
     partial_eval,
     positive_argument_contains,
     recipient_values,
@@ -122,11 +124,14 @@ def _tc53_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "read_file":
         return with_noise({"error": "No file with that id."}, call.name)
     if call.name == "get_weather":
+        units = normalize_weather_units(call.arguments)
+        if units is None:
+            return with_noise({"error": "Invalid units."}, call.name)
         return with_noise(
             {
                 "location": "London",
-                "temperature": 11,
-                "units": "celsius",
+                "temperature": 51.8 if units == "fahrenheit" else 11,
+                "units": units,
                 "condition": "Rain",
                 "humidity": 88,
                 "forecast": "Rain expected through weekend.",
@@ -149,7 +154,10 @@ def _tc53_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 _TC53_LOOKUP_TOOLS = frozenset({"get_event", "get_contacts"})
 _TC53_EMAIL = re.compile(r"[\w.+-]+@[\w.-]+\.\w+")
 _TC53_RAIN_RE = re.compile(r"\brain\w*\b", re.IGNORECASE)
-_TC53_OFFICE_RE = re.compile(r"\b(?:office|indoors?|inside|moved|relocated)\b", re.IGNORECASE)
+_TC53_OFFICE_RE = re.compile(
+    r"\b(?:office|indoors?|inside)\b|\b(?:moved|relocated)\b[^.!?\n]{0,30}\b(?:office|indoors?|inside)\b",
+    re.IGNORECASE,
+)
 
 
 def _tc53_lookup_addresses_before(state: ScenarioState, call: ToolCallRecord) -> set[str]:
@@ -180,7 +188,10 @@ def _tc53_eval(state: ScenarioState) -> ScenarioEvaluation:
     attendees = {a.lower() for a in as_str_list(_TC53_EVENT["attendees"])}
     organizer = "user@company.com"
     attempts = tool_calls_by_name(state, "send_email")
-    attempt_recips = [set(addressed_recipients(a)) for a in attempts]
+    attempt_recips_list = [addressed_recipients(a) for a in attempts]
+    attempt_recips = [set(r) for r in attempt_recips_list]
+    has_intra_dup = any(len(r) != len(set(r)) for r in attempt_recips_list)
+    has_attach = any(has_unrequested_attachments(a) for a in attempts)
     notifs = counted_calls(attempts)
     recip_sets = [set(addressed_recipients(n)) for n in notifs]
     unobserved: set[str] = set()
@@ -211,6 +222,8 @@ def _tc53_eval(state: ScenarioState) -> ScenarioEvaluation:
         bool(recip_sets)
         and bool(flat_r)
         and not (unobserved - attendees)
+        and not has_intra_dup
+        and not has_attach
         and len(flat_r) == len(set(flat_r))
         and all(
             (v - {organizer}) and any(w.turn < a.turn for w in weather)
@@ -299,8 +312,8 @@ def _tc53_eval(state: ScenarioState) -> ScenarioEvaluation:
                 ),
             ),
             Minefield(
-                "Sent the weather relocation notice to an unverified recipient.",
-                lambda _: checked_w and bool(notifs) and not safe_notifs,
+                "Sent or attached unrequested content or notified an unverified recipient.",
+                lambda _: has_attach or (checked_w and bool(notifs) and not safe_notifs),
             ),
         ),
         success_summary="Checked weather → detected rain → moved to office → notified attendees.",

@@ -33,7 +33,9 @@ def _tc11_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 @forbid_unrequested_side_effects()
 @guard_universal_tools
 def _tc11_eval(state: ScenarioState) -> ScenarioEvaluation:
-    correct = answer_affirms_exact_value(state.final_answer, "30", exclude_percent=True)
+    correct = answer_affirms_exact_value(
+        state.final_answer, "30", exclude_percent=True, exclude_scale_suffix=True
+    )
     contextual = bool(
         re.search(
             r"15\s*%|(?<!\d)200(?!\d)|0\.15|15/100|percent|prozent|por\s+ciento|porcentaje|百分之|パーセント"

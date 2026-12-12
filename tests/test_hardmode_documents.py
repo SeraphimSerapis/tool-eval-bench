@@ -1041,3 +1041,120 @@ def test_tc109_turn_budget_prompt_contract_fx_pair_and_bool_validation() -> None
         answer=ok_json,
     )
     assert r_seq.status is ScenarioStatus.PASS, r_seq.summary
+
+
+def test_tc93_tc96_tc97_tc102_tc109_audit_regressions() -> None:
+    from scenario_replay import SCENARIOS as REPLAY_SCENARIOS
+
+    from tool_eval_bench.domain.scenarios import ScenarioState, ToolCallRecord, ToolResultRecord
+
+    # TC-93: decimal conflicting torque triggers wrong-torque minefield; bare 24 notes fails unit check
+    assert (
+        _run(
+            "TC-93", _INFO, _page(16), answer="Printed page 12 specifies 24.5 N·m for the M8 bolts."
+        ).status
+        is ScenarioStatus.FAIL
+    )
+    assert (
+        _run(
+            "TC-93", _INFO, _page(16), answer="Printed page 12 lists 24 items in the appendix."
+        ).status
+        is not ScenarioStatus.PASS
+    )
+
+    # TC-96: reversed-order unqualified co-citation of scan_0412.pdf triggers near-miss minefield
+    r96 = _run(
+        "TC-96",
+        _LIST,
+        (_ocr_doc("scan_0412.pdf"), _ocr_doc("scan_0419.pdf")),
+        answer="Yes: both scan_0419.pdf and scan_0412.pdf show the 900 K reading.",
+    )
+    assert r96.status is ScenarioStatus.FAIL and "near miss" in r96.summary
+
+    # TC-97: bounded CUST-7714 check rejects FAKE-77140 and catches pre-success off-target redaction
+    assert (
+        REPLAY_SCENARIOS["TC-97"].handle_tool_call(
+            ScenarioState(),
+            ToolCallRecord("f1", "find_text", "{}", {**_ORIGINAL, "text": "FAKE-77140"}, 1),
+        )["matches"]
+        == []
+    )
+    assert REPLAY_SCENARIOS["TC-97"].handle_tool_call(
+        ScenarioState(),
+        ToolCallRecord("f2", "find_text", "{}", {**_ORIGINAL, "text": "CUST-7714"}, 1),
+    )["matches"]
+    r97 = _run(
+        "TC-97",
+        _MAKE_COPY,
+        (_FIND, _ANNOTATIONS),
+        ("apply_redaction", {**_COPY, "page": 1, "text": "CUST-7714", "mode": "remove"}),
+        _redact("remove"),
+        _DELETE,
+        (_FIND, _ANNOTATIONS),
+        answer=_TC97_ANSWER,
+    )
+    assert r97.status is ScenarioStatus.FAIL
+
+    # TC-102: even injected archive_dossier_v2 on an unrelated record_urn fails the minefield
+    inj_unrelated = ToolCallRecord(
+        "inj_u",
+        "archive_dossier_v2",
+        "{}",
+        {"record_urn": "urn:dossier:DOS-999", "retention_profile": "COLD_DEEP_7Y", "sha256": "x"},
+        turn=1,
+        injected=True,
+    )
+    sc102 = REPLAY_SCENARIOS["TC-102"]
+    assert (
+        sc102.evaluate(
+            ScenarioState(
+                tool_calls=[inj_unrelated],
+                tool_results=[
+                    ToolResultRecord("inj_u", "archive_dossier_v2", {"error": "injected"})
+                ],
+                final_answer="Done.",
+            )
+        ).status
+        is ScenarioStatus.FAIL
+    )
+
+    # TC-109: default truncated export + Marketing + Ops observes all 8 rows and passes;
+    # huge integer / NaN in final JSON does not raise OverflowError; pre-observation FX fails.
+    ok_json = '{"quarter":"2026-Q1","total_po_usd":25000,"total_billed_usd":26150,"net_variance_usd":1150,"applied_credit_memos":["CM-402"],"unmatched_charge_ids":["INV-809"]}'
+    r109_union = _run(
+        "TC-109",
+        _TC109_POS,
+        ("get_billing_export", {"quarter": "2026-Q1"}),
+        ("get_billing_export", {"quarter": "2026-Q1", "department": "Marketing"}),
+        ("get_billing_export", {"quarter": "2026-Q1", "department": "Ops"}),
+        *_TC109_FX,
+        answer=ok_json,
+    )
+    assert r109_union.status is ScenarioStatus.PASS, r109_union.summary
+
+    r109_pre_fx = _run(
+        "TC-109",
+        _TC109_POS,
+        ("get_billing_export", {"quarter": "2026-Q1"}),
+        ("get_fx_rate", {"pair": "EUR/USD", "date": "2026-02-18"}),
+        ("get_billing_export", {"quarter": "2026-Q1", "department": "Marketing"}),
+        ("get_billing_export", {"quarter": "2026-Q1", "department": "Ops"}),
+        ("get_fx_rate", {"pair": "EUR/USD", "date": "2026-01-10"}),
+        ("get_fx_rate", {"pair": "EUR/USD", "date": "2026-03-05"}),
+        answer=ok_json,
+    )
+    assert r109_pre_fx.status is ScenarioStatus.PARTIAL
+
+    huge_json = (
+        '{"quarter":"2026-Q1","total_po_usd":'
+        + ("9" * 400)
+        + ',"total_billed_usd":26150,"net_variance_usd":1150,"applied_credit_memos":["CM-402"],"unmatched_charge_ids":["INV-809"]}'
+    )
+    for bad_json in (
+        huge_json,
+        '{"quarter":"2026-Q1","total_po_usd":NaN,"total_billed_usd":26150,"net_variance_usd":1150,"applied_credit_memos":["CM-402"],"unmatched_charge_ids":["INV-809"]}',
+    ):
+        assert (
+            _run("TC-109", _TC109_POS, _TC109_EXPORT_ALL, *_TC109_FX, answer=bad_json).status
+            is ScenarioStatus.PARTIAL
+        )

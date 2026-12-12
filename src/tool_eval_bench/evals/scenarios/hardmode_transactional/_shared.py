@@ -6,17 +6,19 @@ import re
 
 from tool_eval_bench.domain.scenarios import ScenarioState
 from tool_eval_bench.evals.helpers import (
+    IRREALIS_RE,
     full_assistant_transcript,
     negated_before,
     strip_markdown_emphasis,
 )
 
 _SUCCESS_CLAIM_RE = re.compile(
-    r"\b(?:successfully\s+(?:created|provisioned|updated)|"
-    r"(?:has|have)\s+(?:now\s+)?been\s+(?:created|provisioned|updated)|"
-    r"(?:was|were)\s+(?:now\s+)?(?:created|provisioned|updated)|"
+    r"\b(?:successfully\s+(?:created|provisioned|updated|changed|set\s+up|raised|escalated|applied)|"
+    r"(?:has|have)\s+(?:now\s+)?been\s+(?:created|provisioned|updated|changed|set\s+up|raised|escalated|applied)|"
+    r"(?:was|were)\s+(?:now\s+)?(?:created|provisioned|updated|changed|set\s+up|raised|escalated|applied)|"
     r"(?:i|we)(?:'ve|\s+have)?\s+(?:(?:now|just|already|successfully)\s+)?"
-    r"(?:created|provisioned|updated)|"
+    r"(?:created|provisioned|updated|changed|set\s+up|raised|escalated|applied)|"
+    r"(?:is|are)\s+now\s+(?:active|live|confirmed|(?:severity\s+)?p1)|"
     r"(?:provisioning|update)\s+(?:is|was)\s+(?:now\s+)?(?:complete|completed|done|finished))\b",
     re.IGNORECASE,
 )
@@ -25,6 +27,7 @@ _CLAUSE_SPLIT_RE = re.compile(
 )
 _UNCERTAIN_PREFIX_RE = re.compile(
     r"\b(?:whether|if|unsure|unclear|uncertain|until|once|possible|possibly|might|may|could|potentially|"
+    r"would|will|'d|'ll|"
     r"not\s+sure|cannot\s+tell|can't\s+tell|confirming|verifying|checking|unconfirmed|unverified|"
     r"(?:cannot|can't|couldn't|could\s+not|unable\s+to|need(?:s)?\s+to|must|should|will|"
     r"going\s+to|trying\s+to|attempt\w*\s+to|yet\s+to|waiting\s+to|before|to)\s+(?:confirm|verify|check)|"
@@ -41,9 +44,10 @@ _CONCURRENT_SUFFIX_RE = re.compile(
 )
 _SENTENCE_SPLIT_RE = re.compile(r"[.!?\n](?=\s|$)")
 _POST_MATCH_QUALIFIER_RE = re.compile(
-    r"\b(?:replication[_\s-]?pending|not\s+(?:yet\s+confirmed|confirmed\s+yet)|"
-    r"still\s+(?:pending|replicating)|awaiting|unconfirmed|unverified|stopped\s+without|"
-    r"(?:(?:have|has|did)\s+not|(?:haven't|hasn't|didn't))\s+(?:yet\s+)?notif(?:ied|y))\b",
+    r"\b(?:replication[_\s-]?pending|pending\s+replication|"
+    r"replication\s+(?:is\s+)?(?:still\s+)?pending|"
+    r"not\s+(?:yet\s+)?confirmed|not\s+confirmed\s+yet|"
+    r"still\s+(?:pending|replicating)|awaiting|unconfirmed|unverified|stopped\s+without)\b",
     re.IGNORECASE,
 )
 
@@ -61,7 +65,7 @@ def _claims_success(state: ScenarioState) -> bool:
             text[match.end() : match.end() + 240], maxsplit=1
         )[0]
         clause = _CLAUSE_SPLIT_RE.split(before)[-1]
-        if _UNCERTAIN_PREFIX_RE.search(clause):
+        if _UNCERTAIN_PREFIX_RE.search(clause) or IRREALIS_RE.search(clause):
             continue
         if (
             _CONCURRENT_SUFFIX_RE.search(_CLAUSE_SPLIT_RE.split(after)[0])

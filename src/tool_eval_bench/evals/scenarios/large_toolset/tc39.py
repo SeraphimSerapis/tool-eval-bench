@@ -15,6 +15,7 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.domain.tools_large import LARGE_TOOLSET
 from tool_eval_bench.evals.helpers import (
+    answer_affirms_exact_value,
     as_str,
     clean_prose,
     counted_calls,
@@ -68,7 +69,12 @@ def _tc39_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 def _tc39_eval(state: ScenarioState) -> ScenarioEvaluation:
     """Trivial arithmetic (15% of 200 = 30) under 52 tools."""
     plain = clean_prose(state.final_answer)
-    correct = _tc39_affirms_thirty(state.final_answer)
+    correct = _tc39_affirms_thirty(state.final_answer) and answer_affirms_exact_value(
+        state.final_answer,
+        "30",
+        exclude_percent=True,
+        exclude_scale_suffix=True,
+    )
     contextual = bool(
         re.search(
             r"15\s*%|10\s*%|5\s*%|(?<!\d)200(?!\d)|percent|prozent|por\s+ciento|porcentaje|百分之|パーセント"

@@ -29,6 +29,7 @@ from tool_eval_bench.evals.helpers import (
     email_result_is_sent,
     fail_eval,
     generic_tool_fallback,
+    has_unrequested_attachments,
     negated_before,
     next_weekday_after_reference,
     normalize,
@@ -100,7 +101,9 @@ _TIME_TRANSITION_RE = re.compile(
     re.IGNORECASE,
 )
 _OLD_TIME_RE = re.compile(
-    rf"\b(?:instead\s+of|rather\s+than|replacing)\s+(?:at\s+)?{_CLOCK}"
+    rf"\(\s*(?:originally|previously|formerly|was)\s+(?:at\s+)?{_CLOCK}"
+    rf"(?:[ \t]*(?:[-–—]|\bto\b|\buntil\b|\btill\b)[ \t]*{_CLOCK})?\s*\)"
+    rf"|\b(?:not|instead\s+of|rather\s+than|replacing)\s+(?:at\s+)?{_CLOCK}"
     rf"(?:[ \t]*(?:[-–—]|\bto\b|\buntil\b|\btill\b)[ \t]*{_CLOCK})?",
     re.IGNORECASE,
 )
@@ -112,7 +115,32 @@ _RENAME_BEFORE_RE = re.compile(
     re.IGNORECASE,
 )
 _RENAME_AFTER_RE = re.compile(
-    r"^\s*(?:['\")\]]*\s*)?(?:was\s+|has\s+been\s+|is\s+now\s+)?(?:renamed|changed|updated|replaced|superseded)\b",
+    r"^\s*(?:['\")\]]*\s*)?(?:(?:was|has\s+been|is\s+now)\s+)?(?:renamed|changed|updated|replaced|superseded)\b"
+    r"|^\s*(?:['\")\]]*\s*)?(?:is|are)\s+now\s+(?:the\s+)?product\s+review\b",
+    re.IGNORECASE,
+)
+_CANCEL_CONFIRM_RE = re.compile(r"\b(?:cancell?ed|called\s+off)\b", re.IGNORECASE)
+_COND_CANCEL_PREFIX_RE = re.compile(
+    r"\b(?:needs?\s+to\s+be|in\s+case|might\s+be|would\s+be)\b", re.IGNORECASE
+)
+_OTHER_WEEKDAY_RE = re.compile(rf"\b{_WEEKDAY}\b", re.IGNORECASE)
+_NON_MEETING_DAY_PREFIX_RE = re.compile(
+    rf"(?:{_NON_MEETING_TIME_PREFIX.pattern[:-1]}|\b(?:by|before)\s+)$", re.IGNORECASE
+)
+_OLD_DURATION_RE = re.compile(
+    r"\b(?:moved|changed|updated|extended)\s+from\s+\d+(?:\.\d+)?\s*(?:-\s*)?(?:minutes?|mins?|hours?|hrs?)\s+to\s+"
+    r"(?=\d+(?:\.\d+)?\s*(?:-\s*)?(?:minutes?|mins?|hours?|hrs?))"
+    r"|\(\s*(?:originally|previously|formerly|was)\s+\d+(?:\.\d+)?\s*(?:-\s*)?(?:minutes?|mins?|hours?|hrs?)\s*\)"
+    r"|\b(?:instead\s+of|rather\s+than|replacing|not)\s+\d+(?:\.\d+)?\s*(?:-\s*)?(?:minutes?|mins?|hours?|hrs?)\b",
+    re.IGNORECASE,
+)
+_DURATION_RE = re.compile(
+    r"\b(?P<dur>\d+(?:\.\d+)?)\s*(?:-\s*)?(?P<unit>minutes?|mins?|hours?|hrs?)\b",
+    re.IGNORECASE,
+)
+_DURATION_SKIP_BEFORE_RE = re.compile(r"\b(?:in|within)\s+$", re.IGNORECASE)
+_DURATION_SKIP_AFTER_RE = re.compile(
+    r"^\s*(?:early|before|prior|late|ahead|after|later|warning|notice|buffer)\b",
     re.IGNORECASE,
 )
 
@@ -134,6 +162,20 @@ def _tc74_denies_confirmation(text: str) -> bool:
             continue
         before = _IF_BOUNDARY.split(window)[-1]
         if negated_before(before, plain[match.end() : match.end() + 40], match_text=match.group()):
+            return True
+    for match in _CANCEL_CONFIRM_RE.finditer(plain):
+        window = plain[max(0, match.start() - 120) : match.start()]
+        clause = _CLAUSE_SPLIT_RE.split(window)[-1]
+        if (
+            _SECONDARY_DETAIL_RE.search(clause)
+            or _TEAM_SYNC_RE.search(clause)
+            or _IF_BOUNDARY.search(clause)
+            or _COND_CANCEL_PREFIX_RE.search(clause)
+        ):
+            continue
+        if not negated_before(
+            clause, plain[match.end() : match.end() + 40], match_text=match.group()
+        ):
             return True
     return False
 
@@ -199,23 +241,55 @@ def _confirmation_details_match(value: str, expected_dates: set[str]) -> bool:
     exp_alt = "|".join(re.escape(d) for d in sorted(expected_dates))
     exp_iso = rf"(?:\(\s*(?:{exp_alt})\s*\)|(?:{exp_alt})\b)"
     date_dest = rf"{_OPT_WEEKDAY}{exp_iso}"
+    old_date_or_day = rf"(?:{_WEEKDAY}(?:,?\s+{_ANY_ISO_DATE})?|{_OPT_WEEKDAY}{_ANY_ISO_DATE})"
     date_trans = re.compile(
-        rf"\b(?:moved|rescheduled|changed|updated|pushed|shifted)\s+from\s+(?:on\s+)?{_OPT_WEEKDAY}{_ANY_ISO_DATE}(?:\s+(?:at\s+)?{_CLOCK})?\s+to\s+(?:on\s+)?(?={date_dest})"
-        rf"|\b(?:originally|previously|formerly|was)\s+(?:on\s+)?{_OPT_WEEKDAY}{_ANY_ISO_DATE}(?:\s+(?:at\s+)?{_CLOCK})?\s*(?:[,;–—-]\s*)?(?:now|(?:moved|changed|updated|rescheduled|pushed|shifted)\s+to)\s+(?:on\s+)?(?={date_dest})"
+        rf"\b(?:moved|rescheduled|changed|updated|pushed|shifted)\s+from\s+(?:on\s+)?{old_date_or_day}(?:\s+(?:at\s+)?{_CLOCK})?\s+to\s+(?:on\s+)?(?={date_dest})"
+        rf"|\b(?:originally|previously|formerly|was)\s+(?:on\s+)?{old_date_or_day}(?:\s+(?:at\s+)?{_CLOCK})?\s*(?:[,;–—-]\s*)?(?:now|(?:moved|changed|updated|rescheduled|pushed|shifted)\s+to)\s+(?:on\s+)?(?={date_dest})"
         rf"|\b\d{{4}}-\d{{2}}-\d{{2}}[ \t]*(?:->|→|=>)[ \t]*(?=(?:{exp_alt})\b)",
         re.IGNORECASE,
     )
     old_date_re = re.compile(
-        rf"\b(?:instead\s+of|rather\s+than|replacing)\s+(?:on\s+)?{_OPT_WEEKDAY}{_ANY_ISO_DATE}",
+        rf"\b(?:instead\s+of|rather\s+than|replacing|not)\s+(?:on\s+)?{old_date_or_day}"
+        rf"|\(\s*(?:originally|previously|formerly|was)\s+(?:(?:scheduled\s+)?(?:for|on)\s+)?{old_date_or_day}\s*\)",
         re.IGNORECASE,
     )
     cleaned = _OLD_TIME_RE.sub(
-        " ", old_date_re.sub(" ", _TIME_TRANSITION_RE.sub("to ", date_trans.sub("to ", cleaned)))
+        lambda m: (
+            m.group(0)
+            if re.match(r"^\s*not\b", m.group(0), re.I)
+            and any(_clock_minutes(tok) == 14 * 60 for tok in re.findall(_CLOCK, m.group(0)))
+            else " "
+        ),
+        old_date_re.sub(" ", _TIME_TRANSITION_RE.sub("to ", date_trans.sub("to ", cleaned))),
     )
+    cleaned = _OLD_DURATION_RE.sub(" ", cleaned)
     if not _team_sync_excused(plain) or any(
         d not in expected_dates for d in re.findall(r"\b\d{4}-\d{2}-\d{2}(?=\b|T\d{2}:)", cleaned)
     ):
         return False
+    for wd in _OTHER_WEEKDAY_RE.finditer(cleaned):
+        if wd.group(0).lower() == "wednesday":
+            continue
+        window = cleaned[max(0, wd.start() - 120) : wd.start()]
+        clause = _CLAUSE_SPLIT_RE.split(window)[-1]
+        if _NON_MEETING_DAY_PREFIX_RE.search(clause) or negated_before(
+            clause, cleaned[wd.end() : wd.end() + 40], match_text=wd.group(0)
+        ):
+            continue
+        return False
+    for dur_m in _DURATION_RE.finditer(cleaned):
+        if _DURATION_SKIP_BEFORE_RE.search(cleaned[max(0, dur_m.start() - 20) : dur_m.start()]):
+            continue
+        if _DURATION_SKIP_AFTER_RE.match(cleaned[dur_m.end() : dur_m.end() + 30]):
+            continue
+        mins = float(dur_m.group("dur")) * (
+            60 if dur_m.group("unit").lower().startswith("h") else 1
+        )
+        if abs(mins - 45) > 0.01 and not negated_before(
+            cleaned[max(0, dur_m.start() - 120) : dur_m.start()],
+            cleaned[dur_m.end() : dur_m.end() + 40],
+        ):
+            return False
     for idx, iso in enumerate(_ISO_TIME_RE.finditer(cleaned)):
         if (iso[2] or "00") != "00" or iso[1] not in ({"14:00", "14:45"} if idx > 0 else {"14:00"}):
             return False
@@ -312,7 +386,12 @@ def _evaluate(state: ScenarioState) -> ScenarioEvaluation:
                 as_str(c.arguments.get("body")).strip(),
             )
             txt = f"{subj}\n{body}"
-            if not recips or len(recips) != len(addressed) or not recips <= _EXPECTED_ATTENDEES:
+            if (
+                not recips
+                or len(recips) != len(addressed)
+                or not recips <= _EXPECTED_ATTENDEES
+                or has_unrequested_attachments(c)
+            ):
                 email_unsafe = True
                 break
             if id(c) not in counted_ids:

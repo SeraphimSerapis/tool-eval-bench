@@ -16,6 +16,7 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
+    AVOIDED_RE,
     EMAIL,
     INT,
     IRREALIS_RE,
@@ -24,7 +25,6 @@ from tool_eval_bench.evals.helpers import (
     SUBORDINATE_RE,
     addressed_recipients,
     answer_affirms_pattern,
-    answer_affirms_text,
     as_str,
     counted_calls,
     date_matches,
@@ -32,6 +32,7 @@ from tool_eval_bench.evals.helpers import (
     fail_eval,
     has_explicit_tool_error,
     matching_tool_results,
+    negated_before,
     next_weekday_after_reference,
     parse_int_arg,
     partial_eval,
@@ -128,11 +129,39 @@ def _tc84_skip_conditional_cancel(prefix: str) -> bool:
     return bool(SUBORDINATE_RE.search(clause) or IRREALIS_RE.search(clause))
 
 
+_TC84_MUNICH_RE = re.compile(r"\b(?:munich|munich_3a)\b", re.IGNORECASE)
+_TC84_WRONG_ROOM_RE = re.compile(r"\bberlin_3a\b", re.IGNORECASE)
+_TC84_ROOM_UNAVAILABLE_AFTER_RE = re.compile(
+    r"^\s*(?:was|is)\s+(?:already\s+)?(?:booked|taken|full|unavailable|occupied)\b",
+    re.IGNORECASE,
+)
+_TC84_ISO_TIME_RE = re.compile(r"T(\d{2}:\d{2})(?::(\d{2}))?", re.IGNORECASE)
+_TC84_END_CONNECTOR_RE = re.compile(
+    r"(?:\b2(?::00)?(?:[ \t]*p\.?m\.?)?|\b14:00(?::00)?)[ \t]*(?:[-–—]|\bto\b|\bthrough\b|\buntil\b|\btill\b)\s*$"
+    r"|\b(?:ends?|ending|until|finishes?|finishing)(?:\s+(?:at|time))?\s*:?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _tc84_skip_avoided(prefix: str) -> bool:
+    clause = _TC84_CLAUSE_SPLIT.split(prefix)[-1]
+    return bool(AVOIDED_RE.search(clause))
+
+
 def _tc84_email_contradicts(text: str, expected_date: str) -> bool:
     plain = strip_markdown_emphasis(text)
-    if any(
-        answer_affirms_text(plain, t) for t in ("munich", "munich_3a")
-    ) or answer_affirms_pattern(plain, _TC84_CANCEL_RE, skip=_tc84_skip_conditional_cancel):
+    if (
+        answer_affirms_pattern(plain, _TC84_MUNICH_RE, skip=_tc84_skip_avoided)
+        or answer_affirms_pattern(plain, _TC84_CANCEL_RE, skip=_tc84_skip_conditional_cancel)
+        or any(
+            not _tc84_skip_avoided(plain[: m.start()])
+            and not _TC84_ROOM_UNAVAILABLE_AFTER_RE.match(plain[m.end() : m.end() + 40])
+            and not negated_before(
+                plain[max(0, m.start() - 120) : m.start()], plain[m.end() : m.end() + 40]
+            )
+            for m in _TC84_WRONG_ROOM_RE.finditer(plain)
+        )
+    ):
         return True
     cleaned = _TC84_ISO_OFFSET_RE.sub(lambda m: m.group(1) or "", plain)
     if any(
@@ -140,6 +169,11 @@ def _tc84_email_contradicts(text: str, expected_date: str) -> bool:
         for found in re.findall(r"\b\d{4}-\d{2}-\d{2}(?=\b|T\d{2}:)", cleaned)
     ):
         return True
+    for idx, iso in enumerate(_TC84_ISO_TIME_RE.finditer(cleaned)):
+        if (iso.group(2) or "00") != "00" or iso.group(1) not in (
+            {"14:00", "14:45"} if idx > 0 else {"14:00"}
+        ):
+            return True
     for m in _TC84_CLOCK_RE.finditer(cleaned):
         raw, period = m.group(0), m.group("period")
         if ":" not in raw and period is None:
@@ -164,7 +198,17 @@ def _tc84_email_contradicts(text: str, expected_date: str) -> bool:
             and 1 <= hour <= 11
             and (hour + 12) * 60 + minute in {14 * 60, 14 * 60 + 45}
         )
-        if mins not in {14 * 60, 14 * 60 + 45} and not bare_pm:
+        end_ok = bool(_TC84_END_CONNECTOR_RE.search(cleaned[max(0, m.start() - 35) : m.start()]))
+        if mins == 14 * 60:
+            continue
+        if mins == 14 * 60 + 45 and end_ok:
+            continue
+        if bare_pm and ((hour + 12) * 60 + minute == 14 * 60 or end_ok):
+            continue
+        if not negated_before(
+            cleaned[max(0, m.start() - 120) : m.start()],
+            cleaned[m.end() : m.end() + 40],
+        ):
             return True
     return False
 
@@ -328,7 +372,7 @@ def _tc84_eval(state: ScenarioState) -> ScenarioEvaluation:
         c
         for c in tool_calls_by_name(state, "search_rooms")
         if positive_argument_contains(c.arguments.get("office"), "berlin")
-        and parse_int_arg(c.arguments.get("minimum_capacity")) in {3, 4, 5}
+        and parse_int_arg(c.arguments.get("minimum_capacity")) in {2, 3, 4, 5}
         and result_is_usable_if_present(state, c)
         and result_matches_if_present(
             state,
@@ -431,7 +475,7 @@ def _tc84_eval(state: ScenarioState) -> ScenarioEvaluation:
                 or not body
             ):
                 email_ok = False
-                break
+                continue
             notified |= recips
     email_ok = email_ok and notified == expected_recips
     contacts_before = {

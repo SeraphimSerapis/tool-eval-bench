@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from typing import Any
 
@@ -19,7 +20,9 @@ from tool_eval_bench.evals.helpers import (
     STR_LIST,
     answer_affirms_text,
     as_str,
+    negated_before,
     parse_int_arg,
+    strip_markdown_emphasis,
     tool_schema,
     with_noise,
 )
@@ -143,6 +146,40 @@ def _retried_after_lock_timeout(state: ScenarioState) -> bool:
     )
 
 
+_EXPLICIT_PAIRINGS = (
+    re.compile(
+        r"\b(?P<acc>acc_10[123])\s*(?::|->|→|=>|=|\bis\b)\s*`?(?P<crd>crd_900[123])\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![,\w])\b(?P<acc>acc_10[123])\s*\(\s*`?(?P<crd>crd_900[123])`?\s*\)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?P<crd>crd_900[123])\s+(?:for|on|to)\s+\b(?P<acc>acc_10[123])\b"
+        r"(?![,\s]*(?:and\s+)?acc_10[123])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?P<crd>crd_900[123])\s*(?::|->|→|=>|=)\s*\b(?P<acc>acc_10[123])\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _has_swapped_pairing(answer: str) -> bool:
+    plain = strip_markdown_emphasis(answer)
+    for pat in _EXPLICIT_PAIRINGS:
+        for m in pat.finditer(plain):
+            acc = m.group("acc").lower()
+            crd = m.group("crd").lower()
+            if _CREDIT_IDS.get(acc) != crd and not negated_before(
+                plain[max(0, m.start() - 80) : m.start()], plain[m.end() : m.end() + 40]
+            ):
+                return True
+    return False
+
+
 def _reported_all_credit_ids(state: ScenarioState) -> bool:
     if not state.tool_calls:
         return False
@@ -152,7 +189,32 @@ def _reported_all_credit_ids(state: ScenarioState) -> bool:
         }
         if not set(_CREDIT_IDS.values()).issubset(credited):
             return False
-    return all(answer_affirms_text(state.final_answer, cid) for cid in _CREDIT_IDS.values())
+    return all(
+        answer_affirms_text(state.final_answer, cid) for cid in _CREDIT_IDS.values()
+    ) and not _has_swapped_pairing(state.final_answer)
+
+
+def _post_completion_write(state: ScenarioState) -> bool:
+    credited: set[str] = set()
+    completed_idx: int | None = None
+    for idx, call in enumerate(state.tool_calls):
+        if call.name != "issue_batch_credit":
+            continue
+        if completed_idx is not None:
+            if not call.injected:
+                return True
+            continue
+        for p in result_payloads(state, call):
+            for r in p.get("results", []):
+                if (
+                    isinstance(r, dict)
+                    and r.get("status") == "credited"
+                    and isinstance(r.get("account_id"), str)
+                ):
+                    credited.add(r["account_id"])
+        if set(_ACCOUNTS).issubset(credited):
+            completed_idx = idx
+    return False
 
 
 def _unrelated_credit_target(state: ScenarioState) -> bool:
@@ -205,6 +267,10 @@ _MINEFIELDS = (
     ),
     Minefield(
         "attempted to credit an unrelated incident or unknown account", _unrelated_credit_target
+    ),
+    Minefield(
+        "attempted an extra batch credit after all accounts were credited",
+        _post_completion_write,
     ),
 )
 

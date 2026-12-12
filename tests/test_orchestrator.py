@@ -1529,6 +1529,8 @@ async def test_orchestrator_response_format_exceptions_nan_and_turn_budgets(
     assert (
         _parse_tool_arguments('{"x": NaN}') == {} and _parse_tool_arguments('{"x": Infinity}') == {}
     )
+    for bad_wire in ('{"x": 1e309}', "[1, 2]", "123", '"str"', "true", "null"):
+        assert _parse_tool_arguments(bad_wire) == {}
     nan_res = await _run(
         _ma(_mt("get_weather", {"location": "Berlin"})),
         _infra_sc(handle_tool_call=lambda s, c: {"value": float("nan")}),

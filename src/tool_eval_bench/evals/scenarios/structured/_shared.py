@@ -69,7 +69,7 @@ def _extract_fenced_json_object(answer: str) -> dict[str, Any] | None:
                 continue
         try:
             parsed = _parse_json(body)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError, RecursionError):
             continue
         if isinstance(parsed, dict):
             return parsed
@@ -86,7 +86,7 @@ def _extract_embedded_json_object(answer: str) -> dict[str, Any] | None:
     while (start := answer.find("{", idx)) != -1:
         try:
             parsed, end = decoder.raw_decode(answer, start)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError, RecursionError):
             idx = start + 1
             continue
         if isinstance(parsed, dict):
@@ -105,7 +105,7 @@ def _parse_json_object(
     err = partial_eval if partial_on_error else fail_eval
     try:
         data = _parse_json(answer.strip())
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError, RecursionError):
         if partial_on_error and _extract_fenced_json_object(answer) is not None:
             return partial_eval(_WRAPPED_JSON_MSG)
         return err(not_json_msg)

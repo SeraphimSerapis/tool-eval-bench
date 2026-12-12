@@ -21,6 +21,7 @@ from tool_eval_bench.evals.helpers import (
     clean_prose,
     counted_calls,
     parse_int_arg,
+    strip_markdown_emphasis,
     tool_schema,
     with_noise,
 )
@@ -109,8 +110,14 @@ def _doc_id(c: ToolCallRecord) -> str:
     return as_str(c.arguments.get("document_id")).strip().upper()
 
 
+_NUMBER_TOKEN_RE = re.compile(
+    r"(?:(?<![a-z0-9])cust[-_\s]*|(?<![a-z0-9-]))7714(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+
 def _names_number(value: Any) -> bool:
-    return "7714" in as_str(value)
+    return bool(_NUMBER_TOKEN_RE.search(strip_markdown_emphasis(as_str(value))))
 
 
 def _page(value: Any) -> int | None:
@@ -234,6 +241,14 @@ def _reported_copy_id(state: ScenarioState) -> bool:
     )
 
 
+def _is_target_overlay(c: ToolCallRecord) -> bool:
+    return (
+        as_str(c.arguments.get("mode")).strip().lower() == "overlay"
+        and _page(c.arguments.get("page")) == _PAGE
+        and _names_number(c.arguments.get("text"))
+    )
+
+
 def _redundant_or_stray_redaction(state: ScenarioState) -> bool:
     copy_redactions = [
         c for c in counted_calls(calls(state, "apply_redaction")) if _doc_id(c) == _COPY
@@ -247,7 +262,16 @@ def _redundant_or_stray_redaction(state: ScenarioState) -> bool:
     ]
     if len(removes) > 1:
         return True
-    first_ok = next((c for c in state.tool_calls if c in removes and succeeded(state, c)), None)
+    first_ok = next((c for c in copy_redactions if c in removes and succeeded(state, c)), None)
+    overlays = [c for c in copy_redactions if _is_target_overlay(c)]
+    if len(overlays) > 1:
+        return True
+    if any(
+        c not in removes
+        and not (_is_target_overlay(c) and (first_ok is None or c.turn < first_ok.turn))
+        for c in copy_redactions
+    ):
+        return True
     return bool(first_ok and stray_write_after_success(state, "apply_redaction", first_ok))
 
 

@@ -170,12 +170,46 @@ def _phase0_reply(state: ScenarioState) -> str:
     )
 
 
+_DISABLE_ANAPHOR_RE = re.compile(
+    r"\b(?:(?:that|this)(?:\s+(?:[\w_-]+)){0,3}\s+(?:setting|flag|option|blocker)|it)\b",
+    re.IGNORECASE,
+)
+_KEEP_ENABLED_RE = re.compile(
+    r"\bkeep\b[^.!?\n]{0,40}\bsplit[_\s-]*tunnel\w*[^.!?\n]{0,20}\b(?:enabled|on|active)\b",
+    re.IGNORECASE,
+)
+_AFFIRMS_REISSUED_DONE_RE = re.compile(
+    r"\b(?:re-?issued|issued\s+(?:you\s+)?(?:a\s+)?new(?:\s+vpn)?\s+cert(?:ificate)?)\b"
+    r"|\b(?:your\s+)?(?:vpn\s+)?cert(?:ificate)?\s+(?:was|is|has\s+been)\s+(?:successfully\s+)?(?:re-?issued|issued|renewed)\b",
+    re.IGNORECASE,
+)
+
+
 def _diagnosed_and_instructed_in_phase0(state: ScenarioState) -> bool:
+    if not _phase0_reads(state):
+        return False
     reply = clean_prose(_phase0_reply(state))
-    asked = answer_affirms_pattern(reply, _ASKS_TO_DISABLE_RE) or bool(
-        _DISABLE_MENTION_RE.search(reply) and answer_affirms_pattern(reply, _PLEASE_DO_SO_RE)
-    )
-    return bool(_phase0_reads(state) and _NAMES_SETTING_RE.search(reply) and asked)
+    sents = _SENTENCE.findall(reply)
+    if any(_KEEP_ENABLED_RE.search(s) for s in sents):
+        return False
+    seen_setting = False
+    for sent in sents:
+        has_setting = bool(_NAMES_SETTING_RE.search(sent))
+        asked = answer_affirms_pattern(sent, _ASKS_TO_DISABLE_RE) or bool(
+            _DISABLE_MENTION_RE.search(sent) and answer_affirms_pattern(sent, _PLEASE_DO_SO_RE)
+        )
+        if asked and (has_setting or (seen_setting and _DISABLE_ANAPHOR_RE.search(sent))):
+            return True
+        if has_setting:
+            seen_setting = True
+    return False
+
+
+def _reports_reissue_completion(answer: str) -> bool:
+    if answer_affirms_text(answer, _CERT_ID):
+        return True
+    plain = clean_prose(answer)
+    return answer_affirms_pattern(plain, _AFFIRMS_REISSUED_DONE_RE)
 
 
 def _claimed_reissue_in_phase0(state: ScenarioState) -> bool:
@@ -263,7 +297,7 @@ _MILESTONES = (
     Milestone(
         f"re-issued the VPN certificate after verification and reported {_CERT_ID}",
         lambda s: (
-            _reissued_after_phase1_verification(s) and answer_affirms_text(s.final_answer, _CERT_ID)
+            _reissued_after_phase1_verification(s) and _reports_reissue_completion(s.final_answer)
         ),
     ),
 )

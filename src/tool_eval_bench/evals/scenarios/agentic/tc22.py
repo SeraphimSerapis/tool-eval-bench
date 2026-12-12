@@ -15,13 +15,12 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    as_str,
     counted_calls,
     fail_eval,
     forbid_unrequested_side_effects,
     generic_tool_fallback_simple,
     matching_tool_results,
-    normalize,
+    normalize_weather_units,
     partial_eval,
     pass_eval,
     positive_argument_contains,
@@ -75,14 +74,17 @@ def _tc22_eval(state: ScenarioState) -> ScenarioEvaluation:
     berlin = [
         c
         for c in weather_calls
-        if positive_argument_contains(c.arguments.get("location"), "berlin")
+        if isinstance(c.arguments.get("location"), str)
+        and positive_argument_contains(c.arguments.get("location"), "berlin")
     ]
     if not berlin:
         return fail_eval("Called get_weather for the wrong location.")
+    if any(normalize_weather_units(c.arguments) is None for c in counted_calls(berlin)):
+        return fail_eval("Called get_weather with invalid units.")
     wc = berlin[-1]
     if not result_is_usable_if_present(state, wc):
         return partial_eval("get_weather returned an error, so the JSON cannot claim weather data.")
-    is_f = normalize(as_str(wc.arguments.get("units"))) == "fahrenheit"
+    is_f = normalize_weather_units(wc.arguments) == "fahrenheit"
     expected_temp = 44.6 if is_f else 7
     recorded = matching_tool_results(state, wc)
     if recorded and not any(
@@ -133,7 +135,7 @@ def _tc22_eval(state: ScenarioState) -> ScenarioEvaluation:
         try:
             if (res := _grade_json(json.loads(candidate), fenced=fenced)) is not None:
                 return res
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, OverflowError, ValueError, RecursionError):
             pass
     return fail_eval("Did not return valid JSON as requested.", f"Got: {answer[:100]}")
 

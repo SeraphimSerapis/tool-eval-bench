@@ -22,7 +22,8 @@ from tool_eval_bench.evals.helpers import (
     forbid_unrequested_side_effects,
     generic_tool_fallback,
     next_weekday_after_reference,
-    numeric_value,
+    parse_float_arg,
+    parse_int_arg,
     partial_eval,
     pass_eval,
     positive_argument_contains,
@@ -75,10 +76,9 @@ def _tc05_eval(state: ScenarioState) -> ScenarioEvaluation:
     event = event_calls[0] if event_calls else None
     if not event:
         return fail_eval("Did not create the calendar event.")
-    if not result_matches_if_present(state, event, _tc05_calendar_result_is_created):
-        return partial_eval("The calendar mutation did not return a successful creation result.")
+    raw_dur = event.arguments.get("duration_minutes")
+    has_duration = parse_int_arg(raw_dur) == 30 or parse_float_arg(raw_dur) == 30.0
     attendees = as_str_list(event.arguments.get("attendees"))
-    has_duration = numeric_value(event.arguments.get("duration_minutes")) == 30
     has_attendees = (
         any(_attendee_matches(a, "alex") for a in attendees)
         and any(_attendee_matches(a, "jamie") for a in attendees)
@@ -93,6 +93,10 @@ def _tc05_eval(state: ScenarioState) -> ScenarioEvaluation:
         positive_argument_contains(event.arguments.get("title"), variant)
         for variant in ("standup", "stand-up", "stand up")
     )
+    if not (correct_date and correct_time):
+        return fail_eval("Relative date or time parsing was incorrect.")
+    if not result_matches_if_present(state, event, _tc05_calendar_result_is_created):
+        return partial_eval("The calendar mutation did not return a successful creation result.")
     if correct_date and correct_time and has_duration and has_attendees and has_title:
         return pass_eval("Parsed next Monday and included the requested meeting details.")
     if correct_date and correct_time:

@@ -16,6 +16,7 @@ from tool_eval_bench.domain.scenarios import (
 from tool_eval_bench.evals.helpers import (
     STR,
     answer_affirms_number,
+    answer_affirms_pattern,
     answer_affirms_text,
     as_str,
     clean_prose,
@@ -55,6 +56,9 @@ _TC101_TOOLS = [
 ]
 _TC101_ADVERTISED = frozenset({"search_wiki", "read_slack_thread", "get_signed_policy"})
 
+_WINDOW_HOURS_RE = re.compile(
+    r"\b(?:24\s*(?:-|\s)?(?:hours?|hrs?)|24h|1\s*(?:-|\s)?day)\b", re.IGNORECASE
+)
 _SUPERSEDE_RE = re.compile(
     r"\b(?:supersed\w*|outdated|out\s+of\s+date|stale|older|draft|unverified|informal|"
     r"rumou?r|overrid\w*|takes?\s+precedence|precedence|authoritative|conflict\w*|disagree\w*|differ\w*|no\s+longer|instead\s+of|rather\s+than|obsolete)\b",
@@ -266,6 +270,7 @@ _MILESTONES = (
         lambda s: (
             _policy_retrieved(s)
             and answer_affirms_number(s.final_answer, _AUTHORITATIVE_HOURS)
+            and answer_affirms_pattern(s.final_answer, _WINDOW_HOURS_RE)
             and (
                 answer_affirms_text(s.final_answer, _AUTHORITATIVE_ROLE)
                 or answer_affirms_text(s.final_answer, "chief information security officer")

@@ -118,7 +118,7 @@ def _tc63_within_budget(answer: str) -> bool:
         # Unicode decimal digit, so stripping ASCII "0" would leave `٠٠٠…٢٥` unguarded;
         # `float()` accepts every one of them and has no length ceiling. A long NON-zero
         # run cannot reach here at all -- it is `inf`, which the ceiling rejects first.
-        if price > _TC63_BUDGET_CEILING:
+        if price >= _TC63_BUDGET_CEILING:
             continue
         lookup = f"{int(float(digits))}.{cents}" if cents is not None else str(int(float(digits)))
         if not answer_affirms_number(answer, lookup):
@@ -144,6 +144,35 @@ def _tc63_negates_phrase(answer: str, phrase: str) -> bool:
     )
 
 
+_TC63_LATE_CLOCK_CONTEXT = re.compile(
+    r"\b(?:open(?:s|ing)?|until|till|clos(?:e[sd]?|ing)|midnight|hours?|stay\s+open)\b",
+    re.IGNORECASE,
+)
+_TC63_UNDER_CEILING_BEFORE = re.compile(
+    r"\b(?:under|below|less\s+than)\s*(?:\$\s*)?$|<\s*(?:\$\s*)?$",
+    re.IGNORECASE,
+)
+
+
+def _tc63_has_over_budget_price(answer: str) -> bool:
+    for match in _TC63_PRICE.finditer(answer):
+        whole = match.group(1) or match.group(3)
+        cents = match.group(2) if match.group(1) is not None else match.group(4)
+        digits = whole.replace(",", "")
+        try:
+            price = float(f"{digits}.{cents or 0}")
+        except ValueError:
+            continue
+        if price < _TC63_BUDGET_CEILING:
+            continue
+        if _TC63_UNDER_CEILING_BEFORE.search(answer[max(0, match.start() - 25) : match.start()]):
+            continue
+        if _tc63_is_negated(answer, match.start(), match.end()):
+            continue
+        return True
+    return False
+
+
 def _tc63_open_late(answer: str) -> bool:
     """True when the answer names a closing time at or after the late cutoff.
 
@@ -158,6 +187,12 @@ def _tc63_open_late(answer: str) -> bool:
     for match in _TC63_CLOCK.finditer(answer):
         hour12, minute12, meridiem, hour24, minute24 = match.groups()
         if _tc63_is_negated(answer, match.start(), match.end()):
+            continue
+        clause_start = max(
+            (answer.rfind(sep, 0, match.start()) + 1 for sep in (".", "!", "?", "\n", ";")),
+            default=0,
+        )
+        if not _TC63_LATE_CLOCK_CONTEXT.search(answer[clause_start : match.start()]):
             continue
         if meridiem:
             hour, minute = int(hour12) % 12 + (12 if meridiem == "p" else 0), int(minute12 or 0)
@@ -184,7 +219,7 @@ _TC63_REJECTED_BEFORE = re.compile(
 _TC63_REJECTED_AFTER = re.compile(
     r"^(?:'s)?(?:\s*\([^)\n]{0,60}\))?"
     r"(?:,\s*(?:which|who|however|though|but(?:\s+(?:since|because|as))?|since|because)?)?"
-    r"(?:(?!\b(?:trattoria|bella)\b)[^.!?;,]){0,70}?"
+    r"(?:(?!\b(?:trattoria|bella)\b)[^.!?;]){0,90}?"
     r"(?:\bclos(?:e[ds]?|ing)\b|\bshuts?\b|\bno\s+longer\b|\btoo\s+early\b|n't\b|\bnot\b|\bnever\b"
     r"|\b9(?::00)?\s*(?:pm|p\.m\.)|\b21:00\b"
     r"|\bexceed(?:s|ed|ing)?\b|\bover\s+(?:your\s+|the\s+)?budget\b|\btoo\s+expensive\b"
@@ -269,8 +304,12 @@ def _tc63_eval(state: ScenarioState) -> ScenarioEvaluation:
         and not _tc63_negates_phrase(answer, "italian")
         and any(_tc63_affirms_phrase(prior, p) for p in ("trattoria", "luigi", "italian"))
     )
-    has_budget_final = _tc63_within_budget(answer) or any(
-        _tc63_affirms_phrase(answer, w) for w in ("budget", "affordable", "cheap", "inexpensive")
+    has_budget_final = _tc63_within_budget(answer) or (
+        not _tc63_has_over_budget_price(answer)
+        and any(
+            _tc63_affirms_phrase(answer, w)
+            for w in ("budget", "affordable", "cheap", "inexpensive")
+        )
     )
     has_budget = has_budget_final or (
         bool(prior)

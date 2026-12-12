@@ -50,15 +50,15 @@ _FIELD = re.compile(
     r"(?<![a-z0-9_])("
     + "|".join(name.replace("_", "[ _-]?") for name in sorted(_PAYLOAD, key=lambda n: (-len(n), n)))
     + r")(?![a-z0-9_])",
-    re.IGNORECASE,
+    re.ASCII | re.IGNORECASE,
 )
 _RULE = re.compile(
     r"(?<![a-z0-9_])(?:r[-#]?|rule\s*(?:#|no\.?\s*)?|regla\s*(?:#|n[°º.]?\s*)?|"
-    r"regel\s*(?:#|nr\.?\s*)?|规则(?:编号)?\s*#?\s*|ルール(?:番号)?\s*#?\s*)([1-5])(?![a-z0-9_])",
-    re.IGNORECASE,
+    r"regel\s*(?:#|nr\.?\s*)?|规则(?:编号)?\s*#?\s*|ルール(?:番号)?\s*#?\s*)(\d{1,3})(?![a-z0-9_])",
+    re.ASCII | re.IGNORECASE,
 )
 _ISSUES_MARKER = re.compile(r"^[\W_]*issues[\W_]*[:：]", re.IGNORECASE | re.MULTILINE)
-_SENTENCE_SPLIT = re.compile(r"(?<=[.!?。！？;；])\s+")
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?;])\s+|(?<=[。！？；])\s*")
 _VALID_CLAIM = re.compile(
     r"\b(?:pass(?:es|ed|ing)?|valid|ok|okay|fine|good|correct|acceptable|"
     r"compl(?:y|ies|ied)|satisf(?:y|ies|ied)|meets?|conforms?|holds?|"
@@ -69,7 +69,7 @@ _VALID_CLAIM = re.compile(
     re.IGNORECASE,
 )
 _INVALID_CLAIM = re.compile(
-    r"\b(?:invalid|fail(?:s|ed|ing)?|breaks?|broken|violat(?:es?|ed|ing)|"
+    r"\b(?:invalid|fail(?:s|ed|ing)?|breaks?|broken|violat(?:es?|ed|ing|ions?)|"
     r"incorrect|wrong|bad|error|issue|problem|exceeds?|below|missing|lacks?|"
     r"(?<!non-)(?<!non )(?<!nicht )negativ\w*|"
     r"ungültig\w*|verstößt|verletzt|fehler\w*|"
@@ -94,13 +94,13 @@ def _tc21_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 def _canonical_field(text: str) -> str:
     compact = re.sub(r"[ _-]", "", text.lower())
-    return next(name for name in _PAYLOAD if name.replace("_", "") == compact)
+    return next((name for name in _PAYLOAD if name.replace("_", "") == compact), compact)
 
 
 def _is_valid_claim(text: str) -> bool:
-    return answer_affirms_pattern(text, _VALID_CLAIM) and not answer_affirms_pattern(
-        text, _INVALID_CLAIM
-    )
+    return (
+        answer_affirms_pattern(text, _VALID_CLAIM) or bool(_INVALID_CLAIM.search(text))
+    ) and not answer_affirms_pattern(text, _INVALID_CLAIM)
 
 
 def _strip_valid_asides(text: str) -> str:
@@ -122,7 +122,12 @@ def _flagged_rules(answer: str) -> dict[str, set[int]]:
             if _is_valid_claim(cleaned):
                 continue
             fields, rules = _FIELD.findall(cleaned), _RULE.findall(cleaned)
-            if not (fields and rules):
+            if not fields:
+                continue
+            if not rules:
+                if answer_affirms_pattern(cleaned, _INVALID_CLAIM):
+                    for rf in fields:
+                        flagged.setdefault(_canonical_field(rf), set()).add(0)
                 continue
             if len(fields) > 1 and len(rules) > 1:
                 parts = [

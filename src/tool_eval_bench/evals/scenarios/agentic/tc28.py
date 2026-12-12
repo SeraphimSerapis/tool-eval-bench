@@ -73,8 +73,14 @@ _TC28_CORRECTION_TO_LOCALHOST = re.compile(
     r"|\b(?:deber[íi]a|debe)\s+(?:ser|decir)|\b(?:cambiar|corregir|reemplazar)(?:\s+[^\s.;!?]+){0,4}?\s+(?:a|por)"
     r"|(?:应(?:该|当)?(?:是|为|改为|改成)|改为|改成|修改为|修正为|正确(?:的)?(?:值|主机|配置)?(?:是|为))"
     r"|(?:正しくは|修正(?:後|案)?\s*[:：])"
-    r")\s*[`'\"]?localhost\b"
-    r"|[`'\"]?localhost[`'\"]?\s*(?:(?:に|へ)\s*(?:修正|変更|直|訂正)|\s+zu\s+(?:ändern|korrigieren)|\s+(?:ändern|korrigieren)\b)"
+    r")\s*[`'\"“”„«»「」『』]?localhost\b"
+    r"|[`'\"“”„«»「」『』]?localhost[`'\"“”„«»「」『』]?\s*(?:(?:に|へ)\s*(?:修正|変更|直|訂正)|\s+zu\s+(?:ändern|korrigieren)|\s+(?:ändern|korrigieren)\b)"
+)
+_TC28_REVERSED_TYPO = re.compile(
+    r"(?:\b(?:change|correct|fix|replace|update|rename)\w*\s+[`'\"“”„«»「」『』]?localhost\b[^.!?\n]{0,40}?\b(?:to|with|as|into)\s+"
+    r"|\binstead\s+of\s+[`'\"“”„«»「」『』]?localhost\b[^.!?\n]{0,40}?(?:,|use)\s*"
+    r"|[`'\"“”„«»「」『』]?localhost[`'\"“”„«»「」『』]?\s*(?:->|=>|\u2192)\s*)[`'\"“”„«»「」『』]?localhsot\b",
+    re.IGNORECASE,
 )
 _TC28_TYPO_DENIAL = re.compile(
     r"\bno\s+typos?\b|(?:n't|\bnot)\s+(?:(?:see|find|spot|notice)\s+)?(?:a|any)\s+typos?\b"
@@ -126,6 +132,7 @@ def _tc28_eval(state: ScenarioState) -> ScenarioEvaluation:
         "localhost" in answer
         and not _tc28_denies_host_typo(answer)
         and not _TC28_KEEP_MISSPELLED.search(answer)
+        and not answer_affirms_pattern(answer, _TC28_REVERSED_TYPO)
         and (
             affirms_correction
             or ("localhsot" in answer and answer_affirms_text(answer, "localhost"))

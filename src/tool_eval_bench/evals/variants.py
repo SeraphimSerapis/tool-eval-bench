@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import re
 import unicodedata
 from dataclasses import replace
@@ -42,16 +43,23 @@ def substitute(value: Any, replacements: dict[str, str], *, ignore_case: bool = 
         lookup = (
             {k.lower(): v for k, v in normalized_map.items()} if ignore_case else normalized_map
         )
-        boundary = r"[0-9A-Za-z_]" if all(k.isascii() for k in normalized_map) else r"\w"
+        is_ascii = all(k.isascii() for k in normalized_map)
+        boundary = r"[0-9A-Za-z_]" if is_ascii else r"\w"
         pattern = (
             rf"(?<!{boundary})(?:"
             + "|".join(re.escape(k) for k in sorted(normalized_map, key=len, reverse=True))
             + rf")(?!{boundary})"
         )
-        flags = re.IGNORECASE if ignore_case else 0
+        flags = (
+            (re.IGNORECASE | re.ASCII)
+            if (ignore_case and is_ascii)
+            else (re.IGNORECASE if ignore_case else 0)
+        )
         return re.sub(
             pattern,
-            lambda match: lookup[match.group().lower() if ignore_case else match.group()],
+            lambda match: lookup.get(
+                match.group().lower() if ignore_case else match.group(), match.group()
+            ),
             normalized,
             flags=flags,
         )
@@ -79,7 +87,8 @@ def _invert_emails(value: Any, email_inverse: dict[str, str]) -> Any:
             unicodedata.normalize("NFC", k).lower(): (unicodedata.normalize("NFC", k), v)
             for k, v in email_inverse.items()
         }
-        boundary = r"[0-9A-Za-z_]" if all(k.isascii() for k in lower_lookup) else r"\w"
+        is_ascii = all(k.isascii() for k in lower_lookup)
+        boundary = r"[0-9A-Za-z_]" if is_ascii else r"\w"
         pattern = (
             rf"(?<!{boundary})(?:"
             + "|".join(re.escape(k) for k in sorted(lower_lookup, key=len, reverse=True))
@@ -88,12 +97,16 @@ def _invert_emails(value: Any, email_inverse: dict[str, str]) -> Any:
 
         def _replace(match: re.Match[str]) -> str:
             matched = match.group()
-            exact_fixture, original = lower_lookup[matched.lower()]
+            entry = lower_lookup.get(matched.lower())
+            if entry is None:
+                return matched
+            exact_fixture, original = entry
             if matched == exact_fixture:
                 return original
             return original.upper() if original.upper() != original else original.lower()
 
-        return re.sub(pattern, _replace, normalized, flags=re.IGNORECASE)
+        flags = (re.IGNORECASE | re.ASCII) if is_ascii else re.IGNORECASE
+        return re.sub(pattern, _replace, normalized, flags=flags)
     if isinstance(value, list):
         return [_invert_emails(item, email_inverse) for item in value]
     if isinstance(value, tuple):
@@ -111,6 +124,47 @@ def _invert_value(value: Any, token_inverse: dict[str, str], email_inverse: dict
     return _invert_emails(restored, email_inverse)
 
 
+_FIXTURE_JSON_ESCAPED_RE = re.compile(r"fixture(?:_|\\u005[fF])[0-9a-fA-F]{12}")
+
+
+def _normalize_fixture_json_escapes(value: Any) -> Any:
+    """Fold ``fixture\\u005f<hex>`` escapes recursively so inversion still matches."""
+    if isinstance(value, str):
+        if "\\u005f" not in value.lower():
+            return value
+        return _FIXTURE_JSON_ESCAPED_RE.sub(
+            lambda m: m.group().replace("\\u005f", "_").replace("\\u005F", "_"), value
+        )
+    if isinstance(value, list):
+        return [_normalize_fixture_json_escapes(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_normalize_fixture_json_escapes(item) for item in value)
+    if isinstance(value, dict):
+        return {k: _normalize_fixture_json_escapes(v) for k, v in value.items()}
+    return value
+
+
+def _iter_json_decoded_strings(value: Any) -> list[str]:
+    """Extract decoded string values when raw strings contain JSON ``\\uXXXX`` escapes."""
+    extra: list[str] = []
+    for text in _iter_nfc_strings(value):
+        if "\\u" not in text and "\\U" not in text:
+            continue
+        candidates = [text.strip()]
+        if "```" in text:
+            for block in re.findall(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE):
+                candidates.append(block.strip())
+        for cand in candidates:
+            if not cand.startswith(("{", "[", '"')):
+                continue
+            try:
+                decoded = json.loads(cand)
+            except (json.JSONDecodeError, ValueError, RecursionError):
+                continue
+            extra.extend(_iter_nfc_strings(decoded))
+    return extra
+
+
 def translated_state(
     state: ScenarioState,
     replacements: dict[str, str],
@@ -119,8 +173,9 @@ def translated_state(
     ignore_case: bool = False,
 ) -> ScenarioState:
     def _transform(value: Any) -> Any:
+        prepped = _normalize_fixture_json_escapes(value) if replacements else value
         restored = (
-            substitute(value, replacements, ignore_case=ignore_case) if replacements else value
+            substitute(prepped, replacements, ignore_case=ignore_case) if replacements else prepped
         )
         return _invert_emails(restored, email_replacements) if email_replacements else restored
 
@@ -160,12 +215,18 @@ def _compile_literal_pattern(
     if not replacements:
         return None
     normalized_keys = [unicodedata.normalize("NFC", k) for k in replacements]
-    boundary = r"[0-9A-Za-z_]" if all(k.isascii() for k in normalized_keys) else r"\w"
+    is_ascii = all(k.isascii() for k in normalized_keys)
+    boundary = r"[0-9A-Za-z_]" if is_ascii else r"\w"
+    flags = (
+        (re.IGNORECASE | re.ASCII)
+        if (ignore_case and is_ascii)
+        else (re.IGNORECASE if ignore_case else 0)
+    )
     return re.compile(
         rf"(?<!{boundary})(?:"
         + "|".join(re.escape(k) for k in sorted(normalized_keys, key=len, reverse=True))
         + rf")(?!{boundary})",
-        re.IGNORECASE if ignore_case else 0,
+        flags,
     )
 
 
@@ -204,6 +265,9 @@ def identity_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinit
         strings = _iter_nfc_strings(value)
         if not strings:
             return False
+        decoded = _iter_json_decoded_strings(value)
+        if decoded:
+            strings = [*strings, *decoded]
         if exact_token_pattern is not None and any(exact_token_pattern.search(s) for s in strings):
             return True
         if email_ci_pattern is not None and any(email_ci_pattern.search(s) for s in strings):
@@ -213,15 +277,22 @@ def identity_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinit
             for text in strings:
                 for match in structured_ci_pattern.finditer(text):
                     matched = match.group()
-                    if matched in exact_token_keys:
-                        return True
-                    # A case-variant that appeared verbatim in the variant's own
-                    # prompt or tool outputs (e.g. "Launch_Checklist.pdf" when
-                    # "launch_checklist" was replaced) is observed, not stale.
                     if observed_strings is None:
                         observed_strings = base_observed_strings + _iter_nfc_strings(
                             observed_results
                         )
+                    if matched in exact_token_keys:
+                        if any(
+                            matched.lower() in obs.lower()
+                            and matched not in obs
+                            and obs.lower() in text.lower()
+                            for obs in observed_strings
+                        ):
+                            continue
+                        return True
+                    # A case-variant that appeared verbatim in the variant's own
+                    # prompt or tool outputs (e.g. "Launch_Checklist.pdf" when
+                    # "launch_checklist" was replaced) is observed, not stale.
                     if not any(matched in obs for obs in observed_strings):
                         return True
         return False

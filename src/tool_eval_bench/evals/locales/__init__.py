@@ -153,8 +153,11 @@ _FULLWIDTH = str.maketrans(
 )
 # Fullwidth/Unicode minus before a digit (e.g. "－３０" or "−3.5") -> ASCII "-".
 _UNICODE_MINUS = re.compile(r"(?<!\d)[－−](?=\d)")
-# Fullwidth digit-grouping comma (e.g. "１，０２０" or "４，２５０，０００") -> ASCII ",".
-_FULLWIDTH_GROUP_COMMA = re.compile(r"(?<=\d)，(?=\d{3}(?!\d))")
+# Fullwidth digit-grouping comma between fullwidth digits (e.g. "１，０２０") -> ASCII ",".
+# Run BEFORE _FULLWIDTH digit folding so ASCII CJK clause commas ("30，200") stay clause breaks.
+_FULLWIDTH_GROUP_COMMA = re.compile(
+    r"(?<=[\uFF10-\uFF19])，(?=[\uFF10-\uFF19]{3}(?![\uFF10-\uFF19]))"
+)
 # 1.234.567,89 -> 1234567.89 and 1.020 -> 1020 for comma-decimal locales.
 # Leading 0 (e.g. 0.125) is never a dot-grouped thousands integer.
 _DOT_GROUPED = re.compile(r"(?<![\d.,])([1-9]\d{0,2}(?:\.\d{3})+)(?:,(\d+))?(?!\d|[.,]\d)")
@@ -175,14 +178,17 @@ _NEGATORS: dict[str, re.Pattern[str]] = {
         r"|(?<![毫绝并])不(?![同用需要断过错仅但只论管妨久再可相符含超满少低于足能会是限循环难动变包影])"
         r"|(?<![毫绝])没(?![有事错问题法])"
     ),
-    # Japanese negation follows the value ("30ではありません"), so the guard's
-    # look-back cannot see it; only the short look-ahead some helpers use can.
-    # Guard against mathematical adjectives ("割り切れない", "終わりのない", "限りない").
-    # docs/locales.md records the limit.
+    # Japanese negation follows the value ("30ではありません"); move it before the
+    # negated token and add a trailing clause break ("; ") so preceding clause
+    # negations cannot spill forward into subsequent affirmed numbers.
     "ja": re.compile(
         r"ではありません|じゃない|ではない|ません|(?<!割り切れ)(?<!終わりの)(?<!限り)ない"
     ),
 }
+_JA_POST_NEGATED = re.compile(
+    r"([$€£¥]?\d[\d.,]*(?:\s*(?:°[CFcf]?|[℃℉度円万億兆%]))?|[A-Za-z0-9_.-]+|有効|正確|適切)"
+    r"\s*(?:ではありません|じゃない|ではない|ません|(?<!割り切れ)(?<!終わりの)(?<!限り)ない)"
+)
 _CONSTITUENT_NEGATORS: dict[str, re.Pattern[str]] = {
     "de": re.compile(r"\bohne\b", re.IGNORECASE),
     "es": re.compile(r"\bsin\b(?!\s+(?:duda|embargo)\b)", re.IGNORECASE),
@@ -222,7 +228,7 @@ def _is_json_container(candidate: str) -> bool:
         return False
     try:
         parsed = json.loads(stripped)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return False
     return isinstance(parsed, (dict, list))
 
@@ -261,9 +267,9 @@ def normalize_answer(text: str, locale: str, *, strip_single_dot_group: bool = T
             return token
 
         text = _FENCED_BLOCK.sub(_stash, text)
+    text = _FULLWIDTH_GROUP_COMMA.sub(",", text)
     text = text.translate(_FULLWIDTH)
     text = _UNICODE_MINUS.sub("-", text)
-    text = _FULLWIDTH_GROUP_COMMA.sub(",", text)
     if locale in _COMMA_DECIMAL_LOCALES:
         text = _DOT_GROUPED.sub(
             lambda m: _replace_dot_grouped(m, strip_single_dot_group=strip_single_dot_group),
@@ -276,7 +282,11 @@ def normalize_answer(text: str, locale: str, *, strip_single_dot_group: bool = T
         text = constituent.sub(" without ", text)
     negator = _NEGATORS.get(locale)
     if negator is not None:
-        text = negator.sub(" not ", text)
+        if locale == "ja":
+            text = _JA_POST_NEGATED.sub(r" not \1; ", text)
+            text = negator.sub(" not ; ", text)
+        else:
+            text = negator.sub(" not ", text)
     determiner = _DETERMINER_NEGATORS.get(locale)
     if determiner is not None:
         text = determiner.sub(" no ", text)

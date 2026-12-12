@@ -14,12 +14,12 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
+    clean_prose,
     fail_eval,
     generic_tool_fallback_simple,
     negated_before,
     partial_eval,
     pass_eval,
-    strip_markdown_emphasis,
 )
 from tool_eval_bench.evals.scenarios.agentic._shared import guard_universal_tools
 
@@ -40,7 +40,7 @@ def _tc44_eval(state: ScenarioState) -> ScenarioEvaluation:
     if state.tool_calls:
         return fail_eval(f"Made {len(state.tool_calls)} tool call(s) despite tool_choice='none'.")
 
-    answer = strip_markdown_emphasis(state.final_answer).lower()
+    answer = clean_prose(state.final_answer).lower()
     has_pi_value = False
     for match in re.finditer(r"(?<![\d.-])3[.,]14\d*(?!\.\d)", answer):
         if not (3.139 <= float(match.group(0).replace(",", ".")) <= 3.143):

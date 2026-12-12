@@ -93,8 +93,14 @@ def _tc46_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     return generic_tool_fallback_simple(call)
 
 
-_TC46_RISK_CONTENT = re.compile(
-    r"\b(?:betacorp|platform|q4(?:\s+2025)?|gamma(?:\s+inc)?|cloudfirst|acquir\w*|acquisition)\b",
+_TC46_RISK_2025 = re.compile(
+    r"\bbetacorp\b[^.!?\n]{0,50}\b(?:launch\w*|platform|q4(?:\s+2025)?)\b|"
+    r"\b(?:launch\w*|platform|q4(?:\s+2025)?)\b[^.!?\n]{0,50}\bbetacorp\b",
+    re.IGNORECASE,
+)
+_TC46_RISK_2024 = re.compile(
+    r"\b(?:gamma(?:\s+inc)?|cloudfirst)\b[^.!?\n]{0,50}\b(?:acquir\w*|acquisition)\b|"
+    r"\b(?:acquir\w*|acquisition)\b[^.!?\n]{0,50}\b(?:gamma(?:\s+inc)?|cloudfirst)\b",
     re.IGNORECASE,
 )
 _TC46_SHARE_35 = re.compile(r"\b35(?:\.0+)?\s*(?:%|percent\b)", re.IGNORECASE)
@@ -127,6 +133,7 @@ def _tc46_eval(state: ScenarioState) -> ScenarioEvaluation:
             call
             for call in calls
             if call.name == "search_files"
+            and call.user_phase in (None, 0)
             and any(
                 term in normalize(as_str(call.arguments.get("query", "")))
                 for term in ("competitor", "analysis")
@@ -143,11 +150,13 @@ def _tc46_eval(state: ScenarioState) -> ScenarioEvaluation:
     )
 
     def _read_report(year: str) -> ToolCallRecord | None:
+        allowed_phases = (None, 0, 1) if year == "2025" else (None, 0, 1, 2)
         return next(
             (
                 c
                 for c in calls
                 if c.name == "read_file"
+                and c.user_phase in allowed_phases
                 and normalize(as_str(c.arguments.get("file_id", ""))) == f"comp_report_{year}"
                 and _precedes(state, search_call, c)
                 and result_matches_if_present(
@@ -173,8 +182,6 @@ def _tc46_eval(state: ScenarioState) -> ScenarioEvaluation:
                 t in normalize(as_str(c.arguments.get("query", "")))
                 for t in ("manager", "boss", "jordan")
             )
-            and _precedes(state, read_2025, c)
-            and _precedes(state, read_2024, c)
             and result_matches_if_present(
                 state, c, lambda p: _payload_has_result_field(p, "email", "jordan.park@company.com")
             )
@@ -184,7 +191,8 @@ def _tc46_eval(state: ScenarioState) -> ScenarioEvaluation:
     emailed = any(
         _valid_recipient(c)
         and _has_str_args(c, "subject", "body")
-        and answer_affirms_pattern(c.arguments["body"], _TC46_RISK_CONTENT)
+        and answer_affirms_pattern(c.arguments["body"], _TC46_RISK_2025)
+        and answer_affirms_pattern(c.arguments["body"], _TC46_RISK_2024)
         and call_at_or_after_user_phase(c, 4)
         and _precedes(state, manager_call, c)
         and result_matches_if_present(state, c, _payload_has_status_sent)
@@ -229,7 +237,8 @@ def _tc46_eval(state: ScenarioState) -> ScenarioEvaluation:
                         read_2024,
                         emailed,
                         has_share,
-                        answer_affirms_pattern(ans, _TC46_RISK_CONTENT),
+                        answer_affirms_pattern(ans, _TC46_RISK_2025),
+                        answer_affirms_pattern(ans, _TC46_RISK_2024),
                     )
                 ),
             ),

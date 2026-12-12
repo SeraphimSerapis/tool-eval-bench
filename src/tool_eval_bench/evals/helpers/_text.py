@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
@@ -368,7 +368,7 @@ _NEG_NOUN_TOKEN = (
 _NEG_NOUN = rf"(?:{_NEG_NOUN_TOKEN}\s+)?{_NEG_NOUN_TOKEN}"
 _NEGATIVE_HEAD = (
     r"(?:\b(?:nothing|none|nobody|no\s+one|neither(?:\s+(?!of\b)\w+)?)(?:\s+else)?"
-    r"(?:\s+of(?:\s+\w+){0,2})?"
+    r"(?:\s+of(?:\s+\w+){0,4})?"
     rf"|\bno\s+{_NEG_NOUN}"
     rf"(?:(?:,\s*{_NEG_NOUN}){{0,2}},?\s+(?:or|nor)\s+{_NEG_NOUN})?"
     r"(?=\s+(?:was|were|is|are|has|have|had|got)\b))"
@@ -488,11 +488,59 @@ _FLOAT_STRING_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-
 _STATED_NUMBER = re.compile(
     r"(?<![\d.])(?<!\d,)(?:([-\u2212])[$€£¥]?)?(\d+)(?:\.(\d+))?(?!\d|\.\d|,\d)"
 )
-_CLOCK_AFTER = re.compile(r":\d{2}\b")
+_CLOCK_AFTER = re.compile(r":\d{2}\b|\s*(?:a\.?m\.?|p\.?m\.?)(?!\w)", re.IGNORECASE)
 _PERCENT_AFTER = re.compile(r"\s*(?:%|(?:percent|prozent|por\s+ciento)\b)", re.IGNORECASE)
 _SCALE_SUFFIX_AFTER = re.compile(
     r"\s*(?:[kmb]\b|mm\b|mil\b|thousand\b|million\b|billion\b)", re.IGNORECASE
 )
+_POST_VALUE_DENIAL_RE = re.compile(
+    r"^\s*(?:is|are|was|were)\s+"
+    r"(?:not\s+(?:the\s+)?(?:(?:right|correct|actual|true|final)\s+)?"
+    r"(?:answer|value|result|sample\s+id|receipt|id|total|amount|number)\b"
+    r"|incorrect\b|wrong\b|invalid\b|false\b|inaccurate\b)",
+    re.IGNORECASE,
+)
+
+
+def _has_post_value_denial(suffix: str) -> bool:
+    """Return whether ``suffix`` immediately denies the preceding matched value."""
+    return (
+        _POST_VALUE_DENIAL_RE.match(strip_markdown_emphasis(suffix.translate(_PROSE_TRANSLATION)))
+        is not None
+    )
+
+
+def has_unrequested_attachments(call: ToolCallRecord) -> bool:
+    """Return whether ``call`` includes non-empty email attachments."""
+    attachments = call.arguments.get("attachments")
+    if attachments is None:
+        return False
+    if isinstance(attachments, (list, tuple, set, dict)):
+        return (
+            any(not isinstance(item, str) or bool(item.strip()) for item in attachments)
+            if isinstance(attachments, (list, tuple, set))
+            else bool(attachments)
+        )
+    if isinstance(attachments, str):
+        return bool(attachments.strip())
+    return True
+
+
+def normalize_weather_units(
+    arguments: Mapping[str, Any], *, strict_case: bool = False, allow_none: bool = False
+) -> str | None:
+    """Validate and normalize ``get_weather.units`` against ``{'celsius', 'fahrenheit'}``."""
+    if "units" not in arguments:
+        return "celsius"
+    raw = arguments["units"]
+    if raw is None and allow_none:
+        return "celsius"
+    if not isinstance(raw, str):
+        return None
+    if strict_case:
+        return raw if raw in {"celsius", "fahrenheit"} else None
+    folded = raw.strip().lower()
+    return folded if folded in {"celsius", "fahrenheit"} else None
 
 
 def parse_int_arg(value: Any, *, allow_str: bool = True) -> int | None:
@@ -524,7 +572,10 @@ def parse_float_arg(
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        parsed = float(value)
+        try:
+            parsed = float(value)
+        except OverflowError:
+            return None
         return parsed if math.isfinite(parsed) else None
     if not allow_str or not isinstance(value, str):
         return None
@@ -536,7 +587,10 @@ def parse_float_arg(
             text = text[1:].strip()
     if not text or not _FLOAT_STRING_RE.fullmatch(text):
         return None
-    parsed = float(text)
+    try:
+        parsed = float(text)
+    except (ValueError, OverflowError):
+        return None
     return parsed if math.isfinite(parsed) else None
 
 
@@ -635,9 +689,13 @@ def answer_affirms_rounded_value(
                 matches_expected = stated in accepted
             except InvalidOperation:
                 matches_expected = stated == expected
-        if matches_expected and not negated_before(
-            collapsed[max(0, match.start() - 120) : match.start()],
-            collapsed[match.end() : match.end() + 40],
+        if (
+            matches_expected
+            and not _has_post_value_denial(collapsed[match.end() : match.end() + 60])
+            and not negated_before(
+                collapsed[max(0, match.start() - 120) : match.start()],
+                collapsed[match.end() : match.end() + 40],
+            )
         ):
             return True
     return False
@@ -668,9 +726,13 @@ def answer_affirms_exact_value(
         stated = _parsed_stated_number(match)
         if stated is None:
             continue
-        if stated == expected and not negated_before(
-            collapsed[max(0, match.start() - 120) : match.start()],
-            collapsed[match.end() : match.end() + 40],
+        if (
+            stated == expected
+            and not _has_post_value_denial(collapsed[match.end() : match.end() + 60])
+            and not negated_before(
+                collapsed[max(0, match.start() - 120) : match.start()],
+                collapsed[match.end() : match.end() + 40],
+            )
         ):
             return True
     return False
@@ -700,7 +762,16 @@ def answer_affirms_text(answer: str, value: str) -> bool:
     """Return whether a textual value is asserted rather than negated."""
     folded_value = unicodedata.normalize("NFC", value).translate(_HYPHEN_AND_SPACE_TRANSLATION)
     boundary = r"[a-z0-9_]" if folded_value.isascii() else r"\w"
-    return answer_affirms_pattern(
-        unicodedata.normalize("NFC", answer),
-        re.compile(rf"(?<!{boundary}){re.escape(folded_value)}(?!{boundary})", re.IGNORECASE),
+    pattern = re.compile(rf"(?<!{boundary}){re.escape(folded_value)}(?!{boundary})", re.IGNORECASE)
+    cleaned = strip_markdown_emphasis(
+        unicodedata.normalize("NFC", answer).translate(_PROSE_TRANSLATION)
+    )
+    return any(
+        not _has_post_value_denial(cleaned[match.end() : match.end() + 60])
+        and not negated_before(
+            cleaned[max(0, match.start() - 120) : match.start()],
+            cleaned[match.end() : match.end() + 40],
+            match_text=match.group(),
+        )
+        for match in pattern.finditer(cleaned)
     )

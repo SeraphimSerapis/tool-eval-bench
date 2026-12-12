@@ -6,7 +6,6 @@ Scoped to the group rather than global: several groups define helpers under the 
 from __future__ import annotations
 
 import functools
-import re
 from collections.abc import Callable
 from typing import Any
 
@@ -20,8 +19,8 @@ from tool_eval_bench.domain.scenarios import (
 from tool_eval_bench.domain.tools_large import LARGE_TOOLSET
 from tool_eval_bench.evals.helpers import (
     UNIVERSAL_SIDE_EFFECT_TOOLS,
-    as_str,
     fail_eval,
+    positive_argument_contains,
     with_noise,
 )
 
@@ -63,16 +62,8 @@ def guard_large_tools(
 def _is_engineering_department(value: Any) -> bool:
     """Return whether a department value requests Engineering itself.
 
-    The scenario accepts natural variants such as "Engineering team", but a
-    negated value like "not engineering" must not resolve to the canonical
-    Engineering org chart merely because it contains the word "engineering".
+    Accepts natural variants such as "Engineering team" while rejecting negated
+    or exclusionary values such as "not engineering" or "Sales excluding
+    Engineering".
     """
-    department = as_str(value)
-    return bool(
-        re.search(r"\bengineering\b", department, re.IGNORECASE)
-        and not re.search(
-            r"\b(?:not|no|without)\s+(?:the\s+)?engineering\b",
-            department,
-            re.IGNORECASE,
-        )
-    )
+    return positive_argument_contains(value, "engineering")

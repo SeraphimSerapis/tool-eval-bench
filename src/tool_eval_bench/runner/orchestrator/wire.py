@@ -7,6 +7,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import random
 from collections.abc import Sequence
 from dataclasses import replace
@@ -146,10 +147,21 @@ def _reject_non_finite_constant(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant not allowed: {token}")
 
 
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite JSON float not allowed: {token}")
+    return value
+
+
 def _parse_tool_arguments(arguments_str: str) -> dict[str, Any]:
     """Parse tool-call arguments as a strict JSON object, rejecting NaN/Infinity."""
     try:
-        parsed = json.loads(arguments_str, parse_constant=_reject_non_finite_constant)
+        parsed = json.loads(
+            arguments_str,
+            parse_constant=_reject_non_finite_constant,
+            parse_float=_parse_finite_float,
+        )
     except Exception:
         logger.debug("Failed to parse strict tool call arguments: %.80s", arguments_str)
         return {}

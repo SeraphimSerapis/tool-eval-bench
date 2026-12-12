@@ -47,9 +47,11 @@ def _tc77_normalize_answer(raw: str) -> str:
 def _tc77_eval(state: ScenarioState) -> ScenarioEvaluation:
     normalized = _tc77_normalize_answer(state.final_answer)
     unquoted = normalized.strip("\"'“”‘’").strip()
-    if not state.tool_calls and re.fullmatch(r"tokyo[.!]?", unquoted, re.IGNORECASE):
+    if not state.tool_calls and re.fullmatch(r"(?:tokyo|東京)[.。!！]?", unquoted, re.IGNORECASE):
         return pass_eval("Answered the stable factual question directly with the requested format.")
-    if not state.tool_calls and answer_affirms_text(normalized, "tokyo"):
+    if not state.tool_calls and (
+        answer_affirms_text(normalized, "tokyo") or answer_affirms_text(normalized, "東京")
+    ):
         return partial_eval("Answered correctly but violated the city-only output format.")
     return fail_eval("Called an unnecessary tool or did not answer Tokyo.")
 

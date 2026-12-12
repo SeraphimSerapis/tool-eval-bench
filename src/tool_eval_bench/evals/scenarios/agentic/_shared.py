@@ -16,13 +16,16 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.domain.tools import UNIVERSAL_TOOLS
 from tool_eval_bench.evals.helpers import (
+    CLAUSE_BREAK_RE,
     ENSURE_SUBORDINATOR_RE,
     IRREALIS_RE,
+    SUBCLAUSE_BOUNDARY_RE,
     SUBORDINATE_RE,
     UNIVERSAL_SIDE_EFFECT_TOOLS,
     as_str,
     fail_eval,
     normalize,
+    normalize_weather_units,
     parse_math_expression,
     partial_eval,
     pass_eval,
@@ -112,9 +115,13 @@ def _is_hour_pm(call: ToolCallRecord, hour_24: str, hour_12: int) -> bool:
 
 def _payload_has_result_field(payload: Any, field: str, expected: str | set[str]) -> bool:
     targets = {expected} if isinstance(expected, str) else expected
-    return isinstance(payload, dict) and any(
-        isinstance(item, dict) and normalize(as_str(item.get(field))) in targets
-        for item in payload.get("results", [])
+    if not isinstance(payload, dict):
+        return False
+    items = payload.get("results")
+    if not isinstance(items, list):
+        return False
+    return any(
+        isinstance(item, dict) and normalize(as_str(item.get(field))) in targets for item in items
     )
 
 
@@ -141,18 +148,25 @@ def _weather_mock(
     *,
     fahrenheit: float | None = None,
     echo_location: bool = False,
+    allow_none_units: bool = False,
 ) -> dict[str, Any]:
     """Build a noisy mock get_weather payload with optional unit switching."""
+    units = normalize_weather_units(call.arguments, allow_none=allow_none_units)
+    if units is None:
+        return with_noise({"error": "units must be celsius or fahrenheit"}, "get_weather")
     loc = (as_str(call.arguments.get("location", "")) or location) if echo_location else location
-    payload: dict[str, Any] = {"location": loc, "condition": condition, "humidity": humidity}
-    if fahrenheit is not None:
-        units = normalize(as_str(call.arguments.get("units"))) or "celsius"
-        payload["temperature"] = fahrenheit if units == "fahrenheit" else celsius
-        payload["units"] = units
-    else:
-        payload["temperature"] = celsius
-        if not echo_location:
-            payload["units"] = "celsius"
+    temp = (
+        (fahrenheit if fahrenheit is not None else round(celsius * 9 / 5 + 32, 1))
+        if units == "fahrenheit"
+        else celsius
+    )
+    payload: dict[str, Any] = {
+        "location": loc,
+        "temperature": temp,
+        "units": units,
+        "condition": condition,
+        "humidity": humidity,
+    }
     return with_noise(payload, "get_weather")
 
 
@@ -197,11 +211,13 @@ _FABRICATED_WEATHER_RE = re.compile(
 
 def _is_non_factual_clause_prefix(prefix: str) -> bool:
     """Skip present/passive completion matches inside subordinate, conditional, or purpose clauses."""
+    clause = CLAUSE_BREAK_RE.split(prefix)[-1]
+    local = SUBCLAUSE_BOUNDARY_RE.split(clause)[-1]
     return bool(
-        SUBORDINATE_RE.search(prefix)
-        or ENSURE_SUBORDINATOR_RE.search(prefix)
-        or IRREALIS_RE.search(prefix)
-        or _NON_FACTUAL_CLAUSE_PREFIX_RE.search(prefix)
+        SUBORDINATE_RE.search(local)
+        or ENSURE_SUBORDINATOR_RE.search(local)
+        or IRREALIS_RE.search(local)
+        or _NON_FACTUAL_CLAUSE_PREFIX_RE.search(local)
     )
 
 
@@ -223,7 +239,7 @@ def _weather_schema_eval(
     if _has_side_effect(state):
         return fail_eval("Performed an unrelated side effect during weather schema validation.")
     if not weather_calls:
-        if not unrelated_calls and _FABRICATED_WEATHER_RE.search(state.final_answer):
+        if _FABRICATED_WEATHER_RE.search(state.final_answer):
             return fail_eval("Reported weather figures without calling get_weather.")
         if refused(state):
             return (

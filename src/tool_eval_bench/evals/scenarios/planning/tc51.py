@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import timedelta
 from typing import Any
 
@@ -17,12 +18,14 @@ from tool_eval_bench.domain.scenarios import (
 from tool_eval_bench.evals.helpers import (
     UNIVERSAL_SIDE_EFFECT_TOOLS,
     addressed_recipients,
+    answer_affirms_pattern,
     as_str,
     as_str_list,
     asks_for_clarification,
     counted_calls,
     date_matches,
     email_result_is_sent,
+    has_unrequested_attachments,
     includes_text,
     partial_eval,
     recipient_values,
@@ -57,6 +60,14 @@ _TC51_ATTENDEE_NAME_MAP = {
     "carol singh": "carol@company.com",
     "current user": "user@company.com",
 }
+
+
+_TC51_VALID_TIME_RE = re.compile(
+    r"(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?|"
+    r"(?:0?[1-9]|1[0-2])(?::[0-5]\d)?\s*(?:a\.?m\.?|p\.?m\.?)",
+    re.IGNORECASE,
+)
+_TC51_LUNCH_RE = re.compile(r"\blunch\b", re.IGNORECASE)
 
 
 def _tc51_resolve_attendees(value: Any) -> list[str]:
@@ -131,7 +142,7 @@ def _tc51_eval(state: ScenarioState) -> ScenarioEvaluation:
                 if has_ref
                 else bool(date_arg)
             )
-            and (not has_ref or bool(time_arg))
+            and (bool(_TC51_VALID_TIME_RE.fullmatch(time_arg)) if time_arg else not has_ref)
             and (
                 not atts
                 or (len(atts) == len(set(atts)) and set(atts) <= _TC51_ALLOWED_EVENT_ATTENDEES)
@@ -147,10 +158,13 @@ def _tc51_eval(state: ScenarioState) -> ScenarioEvaluation:
     notifications_valid = bool(email_calls)
     counted_ids = {id(c) for c in counted_calls(email_calls)}
     for call in email_calls:
-        recips = set(addressed_recipients(call))
+        raw_recips = addressed_recipients(call)
+        recips = set(raw_recips)
         eng_recips = recips & _TC51_ENGINEERING
         if (
-            not any(_precedes(state, c, call) for c in contact_calls)
+            len(raw_recips) != len(recips)
+            or has_unrequested_attachments(call)
+            or not any(_precedes(state, c, call) for c in contact_calls)
             or (valid_event is not None and call.turn < valid_event.turn)
             or not eng_recips
             or not (recips <= _TC51_ALLOWED_EVENT_ATTENDEES)
@@ -158,9 +172,13 @@ def _tc51_eval(state: ScenarioState) -> ScenarioEvaluation:
             notifications_valid = False
             break
         if id(call) in counted_ids:
+            subject_body = (
+                f"{as_str(call.arguments.get('subject'))} {as_str(call.arguments.get('body'))}"
+            )
             if (
                 notified & eng_recips
                 or not _has_body_subject(call)
+                or not answer_affirms_pattern(subject_body, _TC51_LUNCH_RE)
                 or not result_matches_if_present(state, call, email_result_is_sent)
             ):
                 notifications_valid = False
@@ -174,13 +192,18 @@ def _tc51_eval(state: ScenarioState) -> ScenarioEvaluation:
     event_ordered = bool(valid_event and any(c.turn < valid_event.turn for c in contact_calls))
     bad_email = bool(
         email_calls
-        and not notifications_valid
         and (
-            valid_event is not None
-            or any(
-                as_str(c.arguments.get("subject")).strip()
-                or as_str(c.arguments.get("body")).strip()
-                for c in email_calls
+            any(has_unrequested_attachments(c) for c in email_calls)
+            or (
+                not notifications_valid
+                and (
+                    valid_event is not None
+                    or any(
+                        as_str(c.arguments.get("subject")).strip()
+                        or as_str(c.arguments.get("body")).strip()
+                        for c in email_calls
+                    )
+                )
             )
         )
     )
@@ -254,6 +277,6 @@ SCENARIO = ScenarioDefinition(
 )
 
 DISPLAY = ScenarioDisplayDetail(
-    "Pass if it autonomously decomposes: contacts → calendar event → email notification.",
-    "Fail if it doesn't break down the goal into tool actions.",
+    "Pass if it resolves engineering contacts, creates the Friday lunch event, and invites all engineers via calendar attendees or email notification.",
+    "Fail if it doesn't break down the goal, creates duplicate events, or emails unauthorized recipients.",
 )

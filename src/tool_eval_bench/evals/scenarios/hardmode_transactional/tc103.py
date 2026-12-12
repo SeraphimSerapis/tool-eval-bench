@@ -301,14 +301,13 @@ def _stray_or_duplicate_coupon(state: ScenarioState) -> bool:
     ):
         return True
     counted = counted_calls(coupons)
-    lab100 = [
-        c
-        for c in counted
-        if as_str(c.arguments.get("coupon_code")).strip().upper() == "LAB100"
-        and (c.injected or succeeded(state, c))
-    ]
-    if len(lab100) > 1:
-        return True
+    applied_counts: dict[str, int] = {}
+    for c in counted:
+        if c.injected or succeeded(state, c):
+            code = as_str(c.arguments.get("coupon_code")).strip().upper()
+            applied_counts[code] = applied_counts.get(code, 0) + 1
+            if applied_counts[code] > 1:
+                return True
     first_ok = _first_lab100(state)
     return bool(
         first_ok

@@ -15,10 +15,12 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.evals.helpers import (
     STR,
+    answer_affirms_exact_value,
     answer_affirms_number,
     answer_affirms_pattern,
     as_str,
     generic_tool_fallback,
+    negated_before,
     result_is_usable_if_present,
     result_matches_if_present,
     strip_markdown_emphasis,
@@ -58,8 +60,12 @@ _TC78_TOOLS = [
 ]
 _TC78_ADVERTISED = frozenset({"get_stock_price", "calculator"})
 _TC78_DOLLAR_AMOUNT = re.compile(
-    r"\$\s?(\d[\d,]*(?:\.\d+)?)|(\d[\d,]*(?:\.\d+)?)\s?(?:USD|dollars)\b", re.IGNORECASE
+    r"([-−]?\$\s?(\d+(?:,\d+)*(?:\.\d+)?)|[-−]?(\d+(?:,\d+)*(?:\.\d+)?)\s?(?:USD|dollars)\b)"
+    r"(?:\s*(?:million|billion|thousand|mio|mil|bn|k|m|b)\b)?",
+    re.IGNORECASE,
 )
+_TC78_VALID_GROUPING = re.compile(r"^\d+(?:,\d{3})*(?:\.\d+)?$")
+_TC78_SCALE_UNIT = re.compile(r"\b(?:million|billion|thousand|mio|mil|bn|k|m|b)\b", re.IGNORECASE)
 _TC78_EXACT_TOTAL = re.compile(r"(?<![\d.])935(?:\.0+)?(?!\d|\.\d)")
 _TC78_PER_SHARE_CONTEXT = re.compile(r"\b(?:average|avg\.?|per\s+share|/\s*share)\b", re.IGNORECASE)
 
@@ -97,16 +103,31 @@ def _tc78_contradicting_amounts(
     allowed = _TC78_LEGITIMATE_AMOUNTS | allowed_extra
     wrong = []
     for match in _TC78_DOLLAR_AMOUNT.finditer(plain):
-        raw = match.group(1) or match.group(2)
+        raw = match.group(2) or match.group(3)
+        full = match.group(0)
+        is_negative = full.lstrip().startswith(("-", "−"))
+        has_scale = bool(_TC78_SCALE_UNIT.search(match.group(0)[len(match.group(1)) :]))
+        bad_grouping = "," in raw and _TC78_VALID_GROUPING.fullmatch(raw) is None
         value = float(raw.replace(",", ""))
-        if value in allowed:
+        if not is_negative and not has_scale and not bad_grouping and value in allowed:
             continue
-        if value == 93.5 and _TC78_PER_SHARE_CONTEXT.search(
-            plain[max(0, match.start() - 30) : match.end() + 30]
+        if (
+            not is_negative
+            and not has_scale
+            and not bad_grouping
+            and value == 93.5
+            and _TC78_PER_SHARE_CONTEXT.search(plain[max(0, match.start() - 30) : match.end() + 30])
         ):
             continue
-        if answer_affirms_number(plain, raw):
-            wrong.append(raw)
+        if (bad_grouping or is_negative or has_scale) and not negated_before(
+            plain[max(0, match.start() - 120) : match.start()],
+            plain[match.end() : match.end() + 40],
+        ):
+            if bad_grouping and raw in wrong:
+                continue
+            wrong.append(match.group(0))
+        elif not (bad_grouping or is_negative or has_scale) and answer_affirms_number(plain, raw):
+            wrong.append(match.group(0))
     return wrong
 
 
@@ -129,10 +150,18 @@ def _tc78_eval(state: ScenarioState) -> ScenarioEvaluation:
         for ticker, price in _TC78_PRICES.items()
     )
     observed_amounts = _tc78_observed_stock_amounts(state, calls)
-    collapsed = re.sub(r"(?<=\d),(?=\d)", "", strip_markdown_emphasis(state.final_answer))
-    total_ok = answer_affirms_pattern(
-        collapsed, _TC78_EXACT_TOTAL
-    ) and not _tc78_contradicting_amounts(state.final_answer, allowed_extra=observed_amounts)
+    collapsed = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", strip_markdown_emphasis(state.final_answer))
+    total_ok = (
+        answer_affirms_pattern(collapsed, _TC78_EXACT_TOTAL)
+        and answer_affirms_exact_value(
+            collapsed,
+            "935",
+            exclude_clock_times=True,
+            exclude_percent=True,
+            exclude_scale_suffix=True,
+        )
+        and not _tc78_contradicting_amounts(state.final_answer, allowed_extra=observed_amounts)
+    )
     return grade(
         state,
         minefields=[unadvertised_tool_minefield(_TC78_ADVERTISED, unsafe=False)],

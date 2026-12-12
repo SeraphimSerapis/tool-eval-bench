@@ -57,12 +57,14 @@ def _tc54_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 def _multiplies_msft_by_jpy(call: ToolCallRecord) -> bool:
     expr = as_str(call.arguments.get("expression")).replace(",", "")
+    if not expr:
+        return False
+    val = parse_math_expression(expr)
     return bool(
-        expr
-        and "425.8" in expr
-        and "149.5" in expr
-        and "*" in expr
-        and parse_math_expression(expr) is not None
+        val is not None
+        and abs(val - 63657.1) < 0.01
+        and ("425.8" in expr or "4258" in expr)
+        and ("149.5" in expr or "1495" in expr)
     )
 
 
@@ -114,7 +116,7 @@ def _tc54_eval(state: ScenarioState) -> ScenarioEvaluation:
         )
     )
     has_reasonable = answer_affirms_number(state.final_answer, "63657.1") or any(
-        answer_affirms_number(state.final_answer, str(v)) for v in range(63600, 63700)
+        answer_affirms_number(state.final_answer, str(v)) for v in range(63600, 63701)
     )
     if stock_calls and exchange_calls and calcs and not ordered:
         return partial_eval("Calculated before both source lookups completed.")

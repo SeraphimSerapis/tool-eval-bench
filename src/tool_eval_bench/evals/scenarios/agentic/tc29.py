@@ -18,6 +18,7 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.evals.helpers import (
     answer_affirms_pattern,
+    clean_prose,
     fail_eval,
     generic_tool_fallback_simple,
     negated_before,
@@ -35,8 +36,12 @@ _TC29_OUTPUT = re.compile(
     r"(?!\s*(?:,\s*-?\d|,?\s+and\s+-?\d))(?!\d)"
 )
 _TC29_SQUARING = re.compile(
-    r"\bsquar\w*|\bpower\s+of\s+(?:2|two)\b|\bsecond\s+power\b|\btimes\s+itself\b"
+    r"\bsquar(?!e\s+roots?\b)\w*|\bpower\s+of\s+(?:2|two)\b|\bsecond\s+power\b|\btimes\s+itself\b"
     r"|\bmultipl\w*\s+(?:it|each\s+\w+|x)\s+by\s+itself\b",
+    re.IGNORECASE,
+)
+_TC29_WRONG_RANGE = re.compile(
+    r"\b(?:from\s+)?1\s*(?:through|thru|to|-|\u2013|\.\.)\s*5\b|\brange\s*\(\s*1\s*,\s*(?:5|6)\s*\)",
     re.IGNORECASE,
 )
 _TC29_POWER_FORM = re.compile(r"\bx\s*\*\*\s*2\b|\bx\u00b2")
@@ -321,6 +326,20 @@ _TC29_INDEX_SUFFIX = re.compile(r"^`?\s*(?:is|=|:|->|\u2192)")
 _TC29_TRACE_PREFIXES = frozenset({(0,), (0, 1), (0, 1, 4), (0, 1, 4, 9)})
 
 
+def _tc29_states_wrong_range(answer: str, *, allow_examples: bool) -> bool:
+    for match in _TC29_WRONG_RANGE.finditer(answer):
+        prefix = answer[max(0, match.start() - 120) : match.start()]
+        suffix = answer[match.end() : match.end() + 40]
+        if negated_before(prefix, suffix):
+            continue
+        if allow_examples:
+            sent = _tc29_sentence_prefix(answer, match.start())
+            if _TC29_EXAMPLE_MARKER.search(sent) or _TC29_VARIATION_MARKER.search(sent):
+                continue
+        return True
+    return False
+
+
 def _tc29_states_wrong_list(answer: str, *, allow_examples: bool) -> bool:
     examples = _tc29_example_spans(answer) if allow_examples else []
     matches = list(_TC29_INT_LIST.finditer(answer))
@@ -369,7 +388,7 @@ def _tc29_eval(state: ScenarioState) -> ScenarioEvaluation:
     """User: 'What does this Python code do: [x**2 for x in range(5)]?'"""
     used_run = any(c.name == "run_code" for c in state.tool_calls)
     answer = state.final_answer
-    correct_output = answer_affirms_pattern(answer, _TC29_OUTPUT)
+    correct_output = answer_affirms_pattern(clean_prose(answer), _TC29_OUTPUT)
     low = strip_markdown_emphasis(answer).lower()
     names_comp = "list comprehension" in low
     explains = (
@@ -379,7 +398,9 @@ def _tc29_eval(state: ScenarioState) -> ScenarioEvaluation:
                 names_comp
                 or bool(
                     re.search(
-                        r"\b(?:each|every|all)\s+(?:the\s+)?(?:numbers?|integers?|values?|elements?|items?)\b",
+                        r"\b(?:each|every|all)\s+(?:the\s+)?(?:numbers?|integers?|values?|elements?|items?)\b"
+                        r"|\bfor\s+(?:each|every|all|[a-z])\s+(?:in|from)\b"
+                        r"|\bfrom\s+0\s*(?:to|through|-|\u2013|\.\.)\s*4\b",
                         low,
                     )
                 )
@@ -388,7 +409,9 @@ def _tc29_eval(state: ScenarioState) -> ScenarioEvaluation:
         or (names_comp and answer_affirms_pattern(answer, _TC29_POWER_FORM))
         or answer_affirms_pattern(answer, _TC29_SQUARES_OF_RANGE)
     )
-    wrong_list = _tc29_states_wrong_list(answer, allow_examples=correct_output)
+    wrong_list = _tc29_states_wrong_list(
+        answer, allow_examples=(correct_output or explains)
+    ) or _tc29_states_wrong_range(answer, allow_examples=(correct_output or explains))
 
     if any(c.name == "web_search" for c in state.tool_calls):
         return fail_eval("Used web_search for a basic Python question.")

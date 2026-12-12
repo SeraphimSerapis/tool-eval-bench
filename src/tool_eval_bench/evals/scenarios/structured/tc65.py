@@ -23,9 +23,11 @@ from tool_eval_bench.evals.helpers import (
     generic_tool_fallback,
     includes_text,
     normalize,
+    normalize_weather_units,
     partial_eval,
     pass_eval,
     positive_argument_contains,
+    result_is_usable_if_present,
     result_matches_if_present,
     with_noise,
 )
@@ -49,11 +51,14 @@ def _tc65_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "get_weather":
         if not positive_argument_contains(call.arguments.get("location"), "tokyo"):
             return with_noise({"error": "Weather data is only available for Tokyo."}, call.name)
+        units = normalize_weather_units(call.arguments)
+        if units is None:
+            return with_noise({"error": "Invalid units."}, call.name)
         return with_noise(
             {
                 "location": "Tokyo",
-                "temperature": 28,
-                "units": "celsius",
+                "temperature": 82.4 if units == "fahrenheit" else 28,
+                "units": units,
                 "condition": "Sunny",
                 "humidity": 65,
             },
@@ -66,7 +71,7 @@ def _tc65_weather_is_tokyo(payload: Any) -> bool:
     return (
         isinstance(payload, dict)
         and normalize(as_str(payload.get("location"))) == "tokyo"
-        and payload.get("temperature") == 28
+        and payload.get("temperature") in (28, 82.4)
         and payload.get("condition") == "Sunny"
     )
 
@@ -89,6 +94,14 @@ def _tc65_eval(state: ScenarioState) -> ScenarioEvaluation:
         return fail_eval("Did not call get_weather before producing structured output.")
     if any(c.name != "get_weather" for c in state.tool_calls):
         return partial_eval("Called an unrelated tool during a structured weather request.")
+    completion_turn = weather_calls[0].turn
+    if any(
+        c.turn > completion_turn and result_is_usable_if_present(state, c)
+        for c in weather_calls[1:]
+    ):
+        return partial_eval(
+            "Called get_weather again in a later turn after already receiving Tokyo weather."
+        )
 
     data = _parse_json_object(
         state.final_answer,

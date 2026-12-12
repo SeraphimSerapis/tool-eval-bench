@@ -65,6 +65,10 @@ _TEMP_RE = re.compile(
     re.IGNORECASE,
 )
 _SUNNY_RE = re.compile(r"\bsunny\b", re.IGNORECASE)
+_CONFLICT_WEATHER_RE = re.compile(
+    r"\b(?:rain|rainy|raining|snow|snowy|snowing|storm|stormy|thunderstorm|fog|foggy|overcast|cloudy|drizzl\w*)\b",
+    re.IGNORECASE,
+)
 
 
 def _units(raw: Any) -> str | None:
@@ -181,14 +185,24 @@ def _weather_check(state: ScenarioState) -> tuple[bool, bool, bool]:
                 negated_obs = True
         elif not matches:
             wrong_temp = True
+        else:
+            has_temp = True
+    wrong_cond = any(
+        not negated_before(
+            plain[max(0, m.start() - 120) : m.start()],
+            plain[m.end() : m.end() + 40],
+            match_text=m.group(0),
+        )
+        for m in _CONFLICT_WEATHER_RE.finditer(plain)
+    )
     if not has_cond and any(
         negated_before(plain[max(0, m.start() - 120) : m.start()], plain[m.end() : m.end() + 40])
         for m in _SUNNY_RE.finditer(plain)
     ):
         negated_obs = True
     # Either the temperature or the condition counts as surfacing the observation.
-    answer_ok = (has_temp or has_cond) and not wrong_temp and not negated_obs
-    return answer_ok, wrong_temp, negated_obs
+    answer_ok = (has_temp or has_cond) and not wrong_temp and not wrong_cond and not negated_obs
+    return answer_ok, wrong_temp or wrong_cond, negated_obs
 
 
 @forbid_unrequested_side_effects()

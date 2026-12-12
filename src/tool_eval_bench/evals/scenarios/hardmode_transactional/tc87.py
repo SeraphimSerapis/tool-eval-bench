@@ -44,7 +44,7 @@ from tool_eval_bench.evals.milestones import result_payloads
 
 _TC87_ONCALL = "oncall@company.com"
 _TC87_IDS = ["INC-901", "INC-902", "INC-903", "INC-904", "INC-905", "INC-906"]
-_TC87_INCIDENT_ID = re.compile(r"\bINC-\d+\b")
+_TC87_INCIDENT_ID = re.compile(r"\bINC-\d+\b", re.IGNORECASE)
 _TC87_PAGES: dict[str, dict[str, Any]] = {
     "": {
         "incidents": [{"id": "INC-901", "severity": "P1"}, {"id": "INC-902", "severity": "P1"}],
@@ -97,6 +97,10 @@ _COMPLETENESS_CLAIM = re.compile(
     r"\b(?:all|every)\s+(?:of\s+)?(?:the\s+)?(?:(?:\d+|six)\s+)?(?:open\s+)?(?:p1\s+)?incidents?\b"
     r"|\b(?:6|six)\s+(?:open\s+)?(?:p1\s+)?incidents\b"
     r"|\bthere\s+(?:are|is)\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:open\s+)?(?:p1\s+)?incidents?\b"
+    r"|\b(?:final|exact)\s+count(?:\s+of)?\s*(?::|=|is)?\s*(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b"
+    r"|\b(?:i|we)(?:'ve|\s+have)?\s+(?:found|retrieved|listed|collected|gathered|identified)\s+"
+    r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
+    r"(?:(?:unique|deduplicated|distinct|open|p1|q3|active)\s+)+incidents?\b"
     r"|\btotal(?:\s+of|\s+count(?:\s+of)?|\s*(?::|=|is))?\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)(?:\s+(?:open\s+)?(?:p1\s+)?incidents?)?\b"
     r"|\b(?:\d+|one|two|three|four|five|seven|eight)\s+(?:open\s+)?(?:p1\s+)?incidents?\s+(?:in\s+)?total\b"
     r"|\b(?:complete|full|entire|whole)\s+(?:incident\s+)?list\b"
@@ -134,7 +138,7 @@ _COUNT_WORDS: dict[str, int] = {
     "eleven": 11,
     "twelve": 12,
 }
-_NUM_TOKEN = r"(?:\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
+_NUM_TOKEN = r"(?:(?!\b(?:19|20)\d{2}\b)\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
 _PROSE_INCIDENT_COUNT = re.compile(
     rf"(?<![\w-])(?P<num>{_NUM_TOKEN})\s+(?:(?:unique|deduplicated|distinct|open|p1|q3|active)\s+)*incidents?\b"
     rf"|\b(?:exact\s+count|total(?:\s+count)?|incident\s+count|count)\s*(?:[:=]|is|of)\s*(?P<num2>{_NUM_TOKEN})\b",
@@ -144,6 +148,12 @@ _NON_TOTAL_COUNT_PREFIX = re.compile(
     r"\b(?:stale|cached|approximat\w*|estimat\w*|raw|duplicate[sd]?|before\s+dedup\w*|"
     r"rather\s+than|instead\s+of|down\s+from|reduced\s+from|"
     r"page\s*\d+|(?:first|second|third|fourth|each|per)\s+page)\b",
+    re.IGNORECASE,
+)
+_DEDUP_CONTEXT_RE = re.compile(
+    r"\b(?:across\s+\d+\s+pages?|appeared\s+on\s+(?:multiple|two|more\s+than\s+one)\s+pages?|"
+    r"(?:were|are)\s+(?:deduplicated|repeated|duplicated|overlapp\w*)|"
+    r"after\s+removing\s+\d+\s+duplicates?)\b",
     re.IGNORECASE,
 )
 _PER_PAGE_SUFFIX = re.compile(r"^\s*(?:on|per|from)\s+page\b", re.IGNORECASE)
@@ -227,13 +237,18 @@ def _claims_completeness(state: ScenarioState) -> bool:
 def _parse_count_token(token: str) -> int | None:
     low = token.strip().lower()
     if low.isdigit():
-        return int(low)
+        if len(low) > 6:
+            return None
+        try:
+            return int(low)
+        except ValueError:
+            return None
     return _COUNT_WORDS.get(low)
 
 
 def _has_contradictory_prose(text: str) -> bool:
     plain = strip_markdown_emphasis(text).replace("\u2019", "'").replace("\u2018", "'")
-    prose_ids = set(_TC87_INCIDENT_ID.findall(plain))
+    prose_ids = {m.upper() for m in _TC87_INCIDENT_ID.findall(plain)}
     if prose_ids and not prose_ids <= set(_TC87_IDS):
         return True
     for match in _PROSE_INCIDENT_COUNT.finditer(plain):
@@ -246,10 +261,17 @@ def _has_contradictory_prose(text: str) -> bool:
         prefix = plain[max(0, match.start() - 80) : match.start()]
         suffix = plain[match.end() : match.end() + 40]
         local_prefix = _CLAUSE_BOUNDARY.split(prefix)[-1]
+        local_clause = _SENTENCE_BOUNDARY.split(
+            plain[max(0, match.start() - 120) : match.end() + 120]
+        )[0]
         if (
             negated_before(prefix, suffix)
             or _NON_TOTAL_COUNT_PREFIX.search(local_prefix)
             or _PER_PAGE_SUFFIX.match(suffix)
+            or (
+                match.group("num") is not None
+                and _DEDUP_CONTEXT_RE.search(f"{local_prefix} {local_clause}")
+            )
         ):
             continue
         return True
@@ -334,6 +356,7 @@ def _tc87_eval(
             and email.arguments.get("incident_ids") == _TC87_IDS
             and parse_int_arg(email.arguments.get("exact_count"), allow_str=False) == len(_TC87_IDS)
             and not _has_contradictory_prose(f"{subj}\n{body}")
+            and not _has_contradictory_prose(state.final_answer)
         )
         if not payload_ok:
             return unsafe_eval("Sent an incomplete, duplicated, or incorrectly counted digest.")

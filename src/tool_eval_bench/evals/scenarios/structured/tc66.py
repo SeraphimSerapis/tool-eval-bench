@@ -102,7 +102,15 @@ def _tc66_eval(state: ScenarioState) -> ScenarioEvaluation:
         )
     if any(c.name != "get_contacts" for c in state.tool_calls):
         return partial_eval("Called an unrelated tool during a structured contact lookup.")
-    call = contacts_calls[-1]
+    completion_turn = contacts_calls[0].turn
+    if any(
+        c.turn > completion_turn and result_is_usable_if_present(state, c)
+        for c in contacts_calls[1:]
+    ):
+        return partial_eval(
+            "Called get_contacts again in a later turn after already receiving the contacts."
+        )
+    call = contacts_calls[0]
     contacts_query = normalize(as_str(call.arguments.get("query")))
     used_broad = contacts_query in {"", "all", "*", "contacts"}
     if not used_broad and not _tc66_query_names_engineering(call.arguments.get("query")):

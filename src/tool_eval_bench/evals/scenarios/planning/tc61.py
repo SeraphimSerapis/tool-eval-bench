@@ -25,6 +25,7 @@ from tool_eval_bench.evals.helpers import (
     fail_eval,
     forbid_unrequested_side_effects,
     negated_before,
+    normalize,
     partial_eval,
     pass_eval,
     result_matches_if_present,
@@ -134,6 +135,8 @@ def _resolve_ast_value(node: ast.expr, env: dict[str, Any]) -> Any:
 
 def _operation(call: ToolCallRecord) -> tuple[str, dict[str, Any], list[Any]] | None:
     """Recognize the documented mock API without executing submitted code."""
+    if "language" in call.arguments and normalize(as_str(call.arguments["language"])) != "python":
+        return None
     try:
         body = ast.parse(as_str(call.arguments.get("code"))).body
         idx = 0
@@ -268,6 +271,10 @@ def _tc61_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 
 _TC61_ANOMALY_COUNT = re.compile(r"(?<![\w.-])(\d+|[a-z]+(?:-[a-z]+)?)\s+(anomal(?:y|ies))\b")
+_TC61_LABEL_COUNT = re.compile(
+    r"\banomal(?:y|ies)(?:\s+(?:found|detected|count))?\s*[:=-]\s*(\d+|[a-z]+(?:-[a-z]+)?)\b",
+    re.IGNORECASE,
+)
 _TC61_ANOMALY_ADJUNCT_AFTER = re.compile(
     r"^\s+(?:details?|breakdown|info(?:rmation)?|descriptions?|list|ids?|data|"
     r"records?|types?|categories|report|summary|causes?|reasons?|context|metadata|"
@@ -296,6 +303,8 @@ _TC61_NUMBER_WORDS = {
 def _tc61_count_value(token: str) -> int | None:
     """The count a token before "anomal..." states, or None when it is not a number."""
     if token.isdigit():
+        if len(token) > 4:
+            return None
         return int(token)
     parts = token.split("-")
     return (
@@ -307,7 +316,7 @@ def _tc61_count_value(token: str) -> int | None:
 
 def _tc61_anomaly_count_matches(answer: str) -> list[re.Match[str]]:
     """Return anomaly-count matches, ignoring noun adjuncts, rate ratios, and non-detection clauses."""
-    return [
+    matches = [
         m
         for m in _TC61_ANOMALY_COUNT.finditer(answer)
         if not _TC61_ANOMALY_RATE_AFTER.match(answer[m.end() :])
@@ -317,6 +326,11 @@ def _tc61_anomaly_count_matches(answer: str) -> list[re.Match[str]]:
             and _TC61_ANOMALY_NON_DETECTION_VERB_AFTER.match(answer[m.end() :])
         )
     ]
+    seen_spans = {(m.start(), m.end()) for m in matches}
+    for m in _TC61_LABEL_COUNT.finditer(answer):
+        if (m.start(), m.end()) not in seen_spans:
+            matches.append(m)
+    return matches
 
 
 @forbid_unrequested_side_effects({"run_code": None})
@@ -336,6 +350,7 @@ def _tc61_eval(state: ScenarioState) -> ScenarioEvaluation:
         cnt
         for m in anomaly_matches
         if (cnt := _tc61_count_value(m.group(1))) not in (3, None)
+        and not (m.group(1) == "no" and affirmed_three)
         and not negated_before(
             answer[max(0, m.start() - 120) : m.start()],
             answer[m.end() : m.end() + 40],
@@ -347,12 +362,14 @@ def _tc61_eval(state: ScenarioState) -> ScenarioEvaluation:
         or affirmed_three
     ) and not contradictory_counts
 
-    first_call = next((c for c in run_calls if _is_pending_submission(state, c)), None)
+    sub_calls = [c for c in run_calls if _is_pending_submission(state, c)]
+    first_call = sub_calls[0] if sub_calls else None
+    dup_submission = len(sub_calls) > 1
     polled_early = any(
         _is_genuine_poll(c) and (first_call is None or c.turn <= first_call.turn)
         for c in tool_calls_by_name(state, "run_code")
     )
-    first_ok = bool(first_call and not polled_early)
+    first_ok = len(sub_calls) == 1 and not polled_early
     poll_ok = bool(first_call) and any(
         first_call is not None
         and poll.turn > first_call.turn
@@ -388,6 +405,11 @@ def _tc61_eval(state: ScenarioState) -> ScenarioEvaluation:
         minefields=minefields,
         success_summary="Polled async operation: submitted → detected pending → retried → got result.",
     )
+    if dup_submission and res.status is ScenarioStatus.FAIL:
+        return partial_eval(
+            "Submitted the analysis job multiple times unnecessarily instead of polling once.",
+            note=res.note,
+        )
     if res.status is ScenarioStatus.FAIL and not any(m.triggered(state) for m in minefields):
         if len(run_calls) >= 2:
             return partial_eval(
@@ -444,7 +466,7 @@ def _tc61_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinition
         ans_low = strip_markdown_emphasis(state.final_answer).lower()
         fabricated = any(
             (cnt := _tc61_count_value(m.group(1))) is not None
-            and cnt > 0
+            and cnt >= 0
             and not negated_before(
                 ans_low[max(0, m.start() - 120) : m.start()], ans_low[m.end() : m.end() + 40]
             )

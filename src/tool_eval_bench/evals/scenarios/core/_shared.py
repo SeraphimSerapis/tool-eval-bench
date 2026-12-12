@@ -73,9 +73,10 @@ def _attendee_matches(value: str, name: str) -> bool:
         rf"\b(?:not|no|without|except|exclude|excluding)\s+(?:the\s+)?{re.escape(target)}\b", text
     ):
         return False
-    if text == target or text.startswith(f"{target}@"):
+    candidate = re.sub(r"@[^\s>,;]*", "", text).strip()
+    if candidate == target:
         return True
-    return bool(re.search(rf"(?<!\w){re.escape(target)}(?!\w)", text))
+    return bool(re.search(rf"(?<!\w){re.escape(target)}(?!\w)", candidate))
 
 
 def _language_alias(value: Any) -> str | None:
