@@ -154,7 +154,7 @@ def test_parser_translation_plugins_compare_export_schema_and_flags(capsys):
 
     sch = get_schema()
     assert (
-        sch["schema_version"] == "14"
+        sch["schema_version"] == "15"
         and sch["commands"] is COMMANDS_SCHEMA
         and set(COMMANDS_SCHEMA) == KNOWN_COMMANDS
     )
@@ -918,3 +918,124 @@ def test_sweep_ranges_held_out_safety_multitrial_and_pressure_e2e(monkeypatch, c
         )["raw_log"]
         == "secret-ho-trace"
     )
+
+
+def test_concise_top_help_and_help_all_and_new_subcommands(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Concise top-level --help summarizes commands, while --help-all shows legacy flags."""
+    with pytest.raises(SystemExit) as ex_concise:
+        parse_cli_args(_make_parser, ["--help"])
+    assert ex_concise.value.code == 0
+    concise = capsys.readouterr().out
+    assert (
+        len(concise.splitlines()) < 60
+        and "doctor" in concise
+        and "drift" in concise
+        and "--help-all" in concise
+    )
+
+    with pytest.raises(SystemExit) as ex_all:
+        parse_cli_args(_make_parser, ["--help-all"])
+    assert ex_all.value.code == 0
+    full_help = capsys.readouterr().out
+    assert "--perf-only" in full_help and "--drift-k" in full_help
+
+    doc = parse_cli_args(_make_parser, ["doctor", "--quick", "--base-url", "http://gpu:8000"])[1]
+    assert (doc.doctor, doc.doctor_quick, doc.base_url) == (True, True, "http://gpu:8000")
+
+    pr_q = parse_cli_args(
+        _make_parser, ["probe", "--check-cache", "--quick", "--base-url", "http://gpu:8000"]
+    )[1]
+    pr_f = parse_cli_args(_make_parser, ["probe", "--full", "--base-url", "http://gpu:8000"])[1]
+    assert (pr_q.probe, pr_q.check_cache, pr_q.probe_quick) == (True, True, True)
+    assert (pr_f.probe, pr_f.probe_full) == (True, True)
+
+    cap = parse_cli_args(
+        _make_parser,
+        [
+            "drift",
+            "capture",
+            "-o",
+            "ref.kl.json.gz",
+            "--k",
+            "16",
+            "--repeats",
+            "2",
+            "--depths",
+            "0,2048",
+            "--strata",
+            "tool_decision,code_json",
+            "--route",
+            "openai_completions",
+            "--model",
+            "qwen",
+        ],
+    )[1]
+    assert (
+        cap.drift_capture,
+        cap.drift_out,
+        cap.drift_k,
+        cap.drift_repeats,
+        cap.drift_depths,
+        cap.drift_strata,
+        cap.drift_route,
+        cap.model,
+    ) == (
+        True,
+        "ref.kl.json.gz",
+        16,
+        2,
+        "0,2048",
+        "tool_decision,code_json",
+        "openai_completions",
+        "qwen",
+    )
+
+    diff = parse_cli_args(
+        _make_parser, ["drift", "diff", "a.kl.json.gz", "b.kl.json.gz", "--json"]
+    )[1]
+    assert (diff.drift_diff, diff.json) == (["a.kl.json.gz", "b.kl.json.gz"], True)
+
+    cmp_live = parse_cli_args(
+        _make_parser,
+        ["drift", "--baseline", "a.kl.json.gz", "-o", "b.kl.json.gz", "--model", "qwen"],
+    )[1]
+    assert (cmp_live.drift, cmp_live.drift_ref, cmp_live.drift_cand_out, cmp_live.model) == (
+        True,
+        "a.kl.json.gz",
+        "b.kl.json.gz",
+        "qwen",
+    )
+
+    with pytest.raises(SystemExit) as ex_bare_drift:
+        parse_cli_args(_make_parser, ["drift"])
+    assert ex_bare_drift.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_msg"),
+    [
+        (["--doctor", "--perf-only"], "--doctor runs standalone"),
+        (["--drift", "--gsm8k-only"], "--drift runs standalone"),
+        (["--probe", "--doctor"], "--probe cannot be combined"),
+        (["--doctor-quick"], "--doctor-quick requires doctor"),
+        (["--check-cache"], "--check-cache requires probe"),
+        (["--probe", "--probe-quick", "--probe-full"], "--probe-quick cannot be combined"),
+        (["--drift"], "--drift requires --drift-ref"),
+        (
+            ["--drift-capture", "--drift-ref", "ref.kl.json.gz"],
+            "--drift-capture cannot be combined",
+        ),
+    ],
+)
+def test_new_mode_conflicts_and_flag_dependencies(
+    capsys: pytest.CaptureFixture[str], argv: list[str], expected_msg: str
+) -> None:
+    from tool_eval_bench.cli.arg_validation import _prepare_args
+
+    parser, args = parse_cli_args(_make_parser, argv)
+    with pytest.raises(SystemExit) as exc_info:
+        _prepare_args(args, parser, Console(file=StringIO(), no_color=True))
+    assert exc_info.value.code == 2
+    assert expected_msg in capsys.readouterr().err

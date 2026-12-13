@@ -9,12 +9,42 @@ from __future__ import annotations
 import json
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS, ChatMessage
 
 logger = logging.getLogger(__name__)
+
+
+def optional_token_count(value: Any) -> int | None:
+    """Return *value* when it is a non-negative ``int`` (excluding ``bool``)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def extract_openai_usage_tokens(usage: Any) -> tuple[int | None, int | None]:
+    """Extract ``(cached_tokens, reasoning_tokens)`` from an OpenAI ``usage`` mapping."""
+    if not isinstance(usage, Mapping):
+        return None, None
+    prompt_details = usage.get("prompt_tokens_details")
+    cached = (
+        optional_token_count(prompt_details.get("cached_tokens"))
+        if isinstance(prompt_details, Mapping)
+        else None
+    )
+    if cached is None:
+        cached = optional_token_count(usage.get("prompt_cache_hit_tokens"))
+    completion_details = usage.get("completion_tokens_details")
+    reasoning = (
+        optional_token_count(completion_details.get("reasoning_tokens"))
+        if isinstance(completion_details, Mapping)
+        else None
+    )
+    return cached, reasoning
+
 
 # HTTP statuses an adapter should retry, and which — if they survive the retry
 # budget — indicate a saturated endpoint rather than a bad request.  A 500 is
@@ -76,6 +106,8 @@ class ChatCompletionResult:
     # adapter puts a "[malformed response]" placeholder in ``content``; like a
     # transport error, that is not a model answer and must not be graded.
     malformed: bool = False
+    cached_tokens: int | None = None
+    reasoning_tokens: int | None = None
 
 
 class BackendAdapter(ABC):

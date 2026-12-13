@@ -11,15 +11,25 @@ from typing import Any, NoReturn, TypeVar
 
 from rich.console import Console
 from rich.markup import escape
+from rich.table import Table
 
 from tool_eval_bench.adapters.factory import build_adapter
+from tool_eval_bench.adapters.measurement import HTTPMeasurementClient
 from tool_eval_bench.adapters.requests import minimal_request
 from tool_eval_bench.cli.helpers import emit_headless_error
 from tool_eval_bench.cli.helpers import redact_url as _redact_url
 from tool_eval_bench.domain.adapters import BackendAdapter
 from tool_eval_bench.domain.errors import CONNECTION_FAILED, INVALID_RESPONSE, MODEL_NOT_AVAILABLE
+from tool_eval_bench.domain.measurement import MeasurementClientFactory
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS
 from tool_eval_bench.domain.wire_hygiene import format_tool_parser_advice
+from tool_eval_bench.runner.latency_probe import (
+    ApiTelemetryCheck,
+    CacheRestoreResult,
+    IdleBaseline,
+    LatencyProbeReport,
+    run_latency_probe,
+)
 from tool_eval_bench.runner.orchestrator import ToolCallWireProbe, probe_tool_call_parsing
 from tool_eval_bench.runner.template_probe import ChatTemplateProbe, probe_chat_template_fidelity
 from tool_eval_bench.utils.openai_compat import (
@@ -36,6 +46,11 @@ _T = TypeVar("_T")
 def _emit_probe_event(event: dict[str, Any]) -> None:
     sys.stderr.write(json.dumps(event) + "\n")
     sys.stderr.flush()
+
+
+def _emit_probe_summary(summary: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(summary) + "\n")
+    sys.stdout.flush()
 
 
 def _fail_preflight(
@@ -261,6 +276,25 @@ def _with_probe_adapter(
     return asyncio.run(_run())
 
 
+def _tool_probe_event(probe: ToolCallWireProbe, advice: str | None) -> dict[str, Any]:
+    ok = probe.parsed and probe.arguments_intact
+    event: dict[str, Any] = {
+        "event": "tool_call_probe",
+        "status": "ok" if ok else "failed",
+        "parsed": probe.parsed,
+        "arguments_intact": probe.arguments_intact,
+        "detail": redact_urls(probe.detail),
+    }
+    for key, val in (
+        ("unparsed_marker", probe.unparsed_marker),
+        ("parser_family", probe.parser_family),
+        ("advice", advice),
+    ):
+        if val is not None:
+            event[key] = val
+    return event
+
+
 def check_tool_call_wire_parsing(
     console: Console,
     base_url: str,
@@ -303,21 +337,7 @@ def check_tool_call_wire_parsing(
         )
     )
     if headless:
-        event: dict[str, Any] = {
-            "event": "tool_call_probe",
-            "status": "ok" if ok else "failed",
-            "parsed": probe.parsed,
-            "arguments_intact": probe.arguments_intact,
-            "detail": redact_urls(probe.detail),
-        }
-        for key, val in (
-            ("unparsed_marker", probe.unparsed_marker),
-            ("parser_family", probe.parser_family),
-            ("advice", advice),
-        ):
-            if val is not None:
-                event[key] = val
-        _emit_probe_event(event)
+        _emit_probe_event(_tool_probe_event(probe, advice))
     elif ok:
         console.print(
             "  [bold green]✓[/] Tool-call wire parsing verified: structured tool_calls arrived with intact arguments"
@@ -368,6 +388,41 @@ def _template_probe_advice(
     }.get(probe.diagnosis)
 
 
+def _template_probe_event(
+    probe: ChatTemplateProbe,
+    *,
+    tokenizer_source: str | None = None,
+    advice: str | None = None,
+) -> dict[str, Any]:
+    event: dict[str, Any] = {
+        "event": "template_probe",
+        "status": "ok" if probe.passed else "failed",
+        "passed": probe.passed,
+        "diagnosis": probe.diagnosis,
+        "detail": redact_urls(probe.detail),
+        **({"tokenizer_source": tokenizer_source} if tokenizer_source is not None else {}),
+        "tokenizer_tokens_checked": probe.tokenizer_tokens_checked,
+        "checks": [
+            {
+                **check.to_dict(),
+                "detail": redact_urls(check.detail),
+                **({"error": redact_urls(check.error)} if check.error is not None else {}),
+            }
+            for check in probe.checks
+        ],
+    }
+    for key, val in (
+        ("diagnoses", list(probe.diagnoses) if probe.diagnoses else None),
+        ("leaked_tokens", list(probe.leaked_tokens) if probe.leaked_tokens else None),
+        ("unparsed_marker", probe.unparsed_marker),
+        ("parser_family", probe.parser_family),
+        ("advice", advice),
+    ):
+        if val is not None:
+            event[key] = val
+    return event
+
+
 def check_chat_template_fidelity(
     console: Console,
     base_url: str,
@@ -410,33 +465,9 @@ def check_chat_template_fidelity(
     advice = _template_probe_advice(probe, backend=backend, engine_name=engine_name)
     redact = show_url != base_url
     if headless:
-        event: dict[str, Any] = {
-            "event": "template_probe",
-            "status": "ok" if probe.passed else "failed",
-            "passed": probe.passed,
-            "diagnosis": probe.diagnosis,
-            "detail": redact_urls(probe.detail),
-            "tokenizer_source": resolution.source,
-            "tokenizer_tokens_checked": probe.tokenizer_tokens_checked,
-            "checks": [
-                {
-                    **check.to_dict(),
-                    "detail": redact_urls(check.detail),
-                    **({"error": redact_urls(check.error)} if check.error is not None else {}),
-                }
-                for check in probe.checks
-            ],
-        }
-        for key, val in (
-            ("diagnoses", list(probe.diagnoses) if probe.diagnoses else None),
-            ("leaked_tokens", list(probe.leaked_tokens) if probe.leaked_tokens else None),
-            ("unparsed_marker", probe.unparsed_marker),
-            ("parser_family", probe.parser_family),
-            ("advice", advice),
-        ):
-            if val is not None:
-                event[key] = val
-        _emit_probe_event(event)
+        _emit_probe_event(
+            _template_probe_event(probe, tokenizer_source=resolution.source, advice=advice)
+        )
     else:
         if probe.passed:
             console.print(
@@ -465,36 +496,189 @@ def check_chat_template_fidelity(
     return probe
 
 
+def _render_cache_latency_table(
+    console: Console,
+    report: LatencyProbeReport,
+    *,
+    base_url: str,
+    display_url: str | None,
+) -> None:
+    ib = report.idle_baseline
+    cr = report.cache_restore
+    tel = report.telemetry
+    table = Table(
+        title="[bold]Cache & Latency Probe[/]",
+        show_header=True,
+        header_style="bold",
+        border_style="bright_cyan",
+    )
+    table.add_column("Metric", no_wrap=True)
+    table.add_column("Value", justify="right")
+
+    idle_val = (
+        f"{ib.median_ttft_ms:.1f} ms / {ib.p90_ttft_ms:.1f} ms"
+        if ib.successful_requests > 0
+        else "—"
+    )
+    table.add_row("Idle TTFT (median / p90)", idle_val)
+
+    if cr.cold_ttft_ms > 0 and cr.cached_ttft_ms > 0 and cr.speedup_ratio is not None:
+        restore_val = (
+            f"{cr.speedup_ratio:.2f}x ({cr.cold_ttft_ms:.0f} -> {cr.cached_ttft_ms:.0f} ms)"
+        )
+    else:
+        restore_val = "—"
+    table.add_row("Cache Restore Speedup", restore_val)
+
+    hit_val = f"{cr.cache_hit_rate * 100:.1f}%" if cr.cache_hit_rate is not None else "not reported"
+    table.add_row("Cache Hit %", hit_val)
+
+    block_val = f"{cr.kv_block_size} tokens" if cr.kv_block_size is not None else "—"
+    table.add_row("Inferred KV Block Size", block_val)
+
+    telemetry_flags = (
+        f"usage={'yes' if tel.usage_present else 'no'}, "
+        f"cached={'yes' if tel.cached_tokens_reported else 'no'}, "
+        f"reasoning={'yes' if tel.reasoning_tokens_reported else 'no'}, "
+        f"timings={'yes' if tel.timings_present else 'no'}"
+    )
+    table.add_row("API Telemetry", telemetry_flags)
+
+    if report.latency_model is not None:
+        table.add_row("Fixed (s)", f"{report.latency_model.fixed_s:.4f}")
+        if report.latency_model.fresh_s_per_token > 0:
+            table.add_row(
+                "Fresh Prefill", f"{1.0 / report.latency_model.fresh_s_per_token:,.0f} tok/s"
+            )
+
+    console.print(table)
+    if tel.stream_buffered:
+        console.print(
+            "  [bold yellow]⚠[/] [yellow]Stream buffering detected: SSE chunks arrived in a burst; client-side TTFT and decode rates may be distorted.[/]"
+        )
+    if not report.passed:
+        err_msg = (
+            tel.error or cr.error or (ib.errors[0] if ib.errors else "cache/latency probe failed")
+        )
+        shown_err = redact_urls(err_msg) if (display_url or base_url) != base_url else err_msg
+        console.print(f"  [bold red]✗[/] [red]Cache & latency probe failed: {escape(shown_err)}[/]")
+
+
+def check_cache_and_latency(
+    console: Console,
+    base_url: str,
+    model: str,
+    api_key: str | None,
+    *,
+    headless: bool = False,
+    quick: bool = False,
+    full: bool = False,
+    timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    headers: Mapping[str, str] | None = None,
+    display_url: str | None = None,
+    client_factory: MeasurementClientFactory | None = None,
+    exit_on_failure: bool = False,
+) -> LatencyProbeReport:
+    """Measure telemetry honesty, idle TTFT, KV prefix restoration, and latency scaling."""
+    active_factory = client_factory or HTTPMeasurementClient
+    try:
+        report = asyncio.run(
+            run_latency_probe(
+                base_url,
+                model,
+                api_key,
+                client_factory=active_factory,
+                quick=quick,
+                full=full,
+                timeout=timeout_seconds,
+                headers=headers,
+            )
+        )
+    except Exception as exc:
+        err = redact_urls(str(exc).strip() or type(exc).__name__)
+        report = LatencyProbeReport(
+            model=model,
+            base_url=_redact_url(base_url),
+            quick=quick,
+            full=full,
+            telemetry=ApiTelemetryCheck(error=err),
+            idle_baseline=IdleBaseline(),
+            cache_restore=CacheRestoreResult(error=err),
+            passed=False,
+        )
+
+    if headless:
+        _emit_probe_event(
+            {
+                "event": "cache_latency_probe",
+                "status": "ok" if report.passed else "failed",
+                **report.to_dict(),
+            }
+        )
+    else:
+        _render_cache_latency_table(console, report, base_url=base_url, display_url=display_url)
+    if exit_on_failure and not report.passed:
+        sys.exit(1)
+    return report
+
+
 def _fail_probe(
-    console: Console, *, headless: bool, check_tools: bool, check_template: bool
+    console: Console,
+    *,
+    headless: bool,
+    check_tools: bool,
+    check_template: bool,
+    check_cache: bool = False,
+    base_url: str = "",
 ) -> NoReturn:
     """Emit structured or Rich unresolved-model failures for extended probes and exit 1."""
     if headless:
         detail = "No model could be resolved from --model or /v1/models."
+        checks: dict[str, Any] = {}
         if check_tools:
-            _emit_probe_event(
-                {
-                    "event": "tool_call_probe",
-                    "status": "failed",
-                    "parsed": False,
-                    "arguments_intact": False,
-                    "detail": detail,
-                }
-            )
+            tool_ev = {
+                "event": "tool_call_probe",
+                "status": "failed",
+                "parsed": False,
+                "arguments_intact": False,
+                "detail": detail,
+            }
+            _emit_probe_event(tool_ev)
+            checks["tools"] = {k: v for k, v in tool_ev.items() if k != "event"}
         if check_template:
-            _emit_probe_event(
-                {
-                    "event": "template_probe",
-                    "status": "failed",
-                    "passed": False,
-                    "diagnosis": "model_or_endpoint_failure",
-                    "detail": detail,
-                }
-            )
+            tpl_ev = {
+                "event": "template_probe",
+                "status": "failed",
+                "passed": False,
+                "diagnosis": "model_or_endpoint_failure",
+                "detail": detail,
+            }
+            _emit_probe_event(tpl_ev)
+            checks["template"] = {k: v for k, v in tpl_ev.items() if k != "event"}
+        if check_cache:
+            cache_ev = {
+                "event": "cache_latency_probe",
+                "status": "failed",
+                "passed": False,
+                "detail": detail,
+            }
+            _emit_probe_event(cache_ev)
+            checks["cache"] = {k: v for k, v in cache_ev.items() if k != "event"}
+        _emit_probe_summary(
+            {
+                "event": "probe_summary",
+                "status": "failed",
+                "passed": False,
+                "model": None,
+                "base_url": _redact_url(base_url),
+                "checks": checks,
+            }
+        )
     else:
         for enabled, label in (
             (check_tools, "tool-call wire parsing"),
             (check_template, "chat-template fidelity"),
+            (check_cache, "cache and latency behavior"),
         ):
             if enabled:
                 console.print(
@@ -510,21 +694,24 @@ def run_probe_mode(
     *,
     parser: argparse.ArgumentParser | None = None,
 ) -> None:
-    """``--probe``: check server reachability and optional tool/template fidelity."""
+    """``--probe``: check server reachability and optional tool/template/cache probes."""
     from tool_eval_bench.cli import arg_validation as _arg_validation
     from tool_eval_bench.cli import model_probe as _model_probe
     from tool_eval_bench.cli.legacy_parser import _make_parser
 
     display_url = _redact_url(endpoint.base_url) if args.redact_url else endpoint.base_url
-    check_tools = bool(getattr(args, "check_tools", False))
-    check_template = bool(getattr(args, "check_template", False))
+    probe_full = bool(getattr(args, "probe_full", False))
+    probe_quick = bool(getattr(args, "probe_quick", False))
+    check_tools = bool(getattr(args, "check_tools", False)) or probe_full
+    check_template = bool(getattr(args, "check_template", False)) or probe_full
+    check_cache = bool(getattr(args, "check_cache", False)) or probe_full or probe_quick
     probe_target = {
         "display_url": display_url,
         "headless": args.json,
         "wire_format": endpoint.wire_format,
         "headers": endpoint.probe_headers,
     }
-    if not (check_tools or check_template):
+    if not (check_tools or check_template or check_cache):
         _model_probe._probe_server(console, endpoint.base_url, endpoint.api_key, **probe_target)
         return
     model_ids = _model_probe.probe_server_models(
@@ -537,6 +724,8 @@ def run_probe_mode(
             headless=bool(args.json),
             check_tools=check_tools,
             check_template=check_template,
+            check_cache=check_cache,
+            base_url=endpoint.base_url,
         )
 
     extra_params = _arg_validation._build_extra_params(
@@ -552,25 +741,90 @@ def run_probe_mode(
         "display_url": display_url,
     }
     failed = False
+    summary_checks: dict[str, Any] = {}
     if check_tools:
         tp = check_tool_call_wire_parsing(
             console,
             endpoint.base_url,
             resolved_model,
             endpoint.api_key,
-            exit_on_failure=not check_template,
+            exit_on_failure=False,
             **common,
         )
-        failed = failed or not (tp.parsed and tp.arguments_intact)
+        tools_ok = tp.parsed and tp.arguments_intact
+        failed = failed or not tools_ok
+        tools_advice = (
+            None
+            if tools_ok
+            else format_tool_parser_advice(backend=endpoint.backend, parser_family=tp.parser_family)
+        )
+        tools_payload = _tool_probe_event(tp, tools_advice)
+        tools_payload.pop("event", None)
+        tools_payload["passed"] = tools_ok
+        summary_checks["tools"] = tools_payload
     if check_template:
+        tokenizer = getattr(args, "tokenizer", None)
         tpl = check_chat_template_fidelity(
             console,
             endpoint.base_url,
             resolved_model,
             endpoint.api_key,
-            tokenizer=getattr(args, "tokenizer", None),
-            exit_on_failure=not check_tools,
+            tokenizer=tokenizer,
+            exit_on_failure=False,
             **common,
         )
         failed = failed or not tpl.passed
+        tpl_advice = _template_probe_advice(tpl, backend=endpoint.backend)
+        tpl_payload = _template_probe_event(tpl, advice=tpl_advice)
+        tpl_payload.pop("event", None)
+        summary_checks["template"] = tpl_payload
+    if check_cache:
+        if getattr(endpoint, "wire_format", "openai") != "openai":
+            detail = f"Skipped on {endpoint.wire_format} wire format (OpenAI SSE required)."
+            if bool(args.json):
+                _emit_probe_event(
+                    {
+                        "event": "cache_latency_probe",
+                        "status": "skipped",
+                        "passed": True,
+                        "detail": detail,
+                    }
+                )
+            else:
+                console.print(f"  [dim]• Cache/latency probe skipped: {escape(detail)}[/]")
+            summary_checks["cache"] = {
+                "status": "skipped",
+                "passed": True,
+                "detail": detail,
+            }
+        else:
+            cache_report = check_cache_and_latency(
+                console,
+                endpoint.base_url,
+                resolved_model,
+                endpoint.api_key,
+                headless=bool(args.json),
+                quick=probe_quick,
+                full=probe_full,
+                timeout_seconds=args.timeout,
+                headers=endpoint.probe_headers,
+                display_url=display_url,
+                exit_on_failure=False,
+            )
+            failed = failed or not cache_report.passed
+            summary_checks["cache"] = {
+                "status": "ok" if cache_report.passed else "failed",
+                **cache_report.to_dict(),
+            }
+    if bool(args.json):
+        _emit_probe_summary(
+            {
+                "event": "probe_summary",
+                "status": "failed" if failed else "ok",
+                "passed": not failed,
+                "model": resolved_model,
+                "base_url": _redact_url(endpoint.base_url),
+                "checks": summary_checks,
+            }
+        )
     sys.exit(1 if failed else 0)

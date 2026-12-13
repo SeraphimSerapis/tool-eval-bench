@@ -24,6 +24,7 @@ from tool_eval_bench.domain.card import (
     AccuracyResult,
     CardData,
     CategoryScore,
+    DriftCardSummary,
     NeedleCell,
     NeedleSummary,
     PerfPoint,
@@ -66,13 +67,20 @@ def build_card_data(runs: Sequence[Mapping[str, Any]], *, hardware: str | None =
     tool_eval_run = tool_eval_trials[0] if tool_eval_trials else None
     perf_run = next((run for run in newest_first if _perf_rows(run)), None)
     needle_run = _latest(newest_first, "needle")
+    drift_run = _latest(newest_first, "kl-drift")
     accuracy_runs = [
         (name, run) for kind, name in _ACCURACY_KINDS if (run := _latest(newest_first, kind))
     ]
 
     used = [
         run
-        for run in (tool_eval_run, perf_run, needle_run, *(run for _, run in accuracy_runs))
+        for run in (
+            tool_eval_run,
+            perf_run,
+            needle_run,
+            *(run for _, run in accuracy_runs),
+            drift_run,
+        )
         if run is not None
     ]
     if not used:
@@ -120,6 +128,7 @@ def build_card_data(runs: Sequence[Mapping[str, Any]], *, hardware: str | None =
         fingerprint=str(fingerprint)[:_FINGERPRINT_CHARS] if fingerprint else None,
         perf_failed_cells=failed_cells,
         perf_incomplete=incomplete,
+        drift=_drift_summary(runs),
     )
 
 
@@ -210,6 +219,10 @@ def _latest_session(model: str | None) -> str:
     session_id = run_queries.latest_session_id(
         model=model, run_types=sorted(_CARD_KINDS), statuses=_CARD_STATUSES
     )
+    if session_id is None:
+        session_id = run_queries.latest_session_id(
+            model=model, run_types=["kl-drift"], statuses=["completed"]
+        )
     if session_id is not None:
         return session_id
     if not run_queries.recent_runs(limit=1):
@@ -248,7 +261,9 @@ def _usable(run: Mapping[str, Any]) -> bool:
     completed.
     """
     kind = run.get("run_type") or "tool_eval"
-    if kind not in _CARD_KINDS or not isinstance(run.get("scores"), Mapping):
+    if (kind not in _CARD_KINDS and kind != "kl-drift") or not isinstance(
+        run.get("scores"), Mapping
+    ):
         return False
     status = run.get("status") or "completed"
     return status == "completed" or (kind == "perf" and status == "failed")
@@ -312,6 +327,12 @@ def _int_or_none(value: Any) -> int | None:
     if not _is_number(value) or not math.isfinite(value):
         return None
     return int(value)
+
+
+def _float_or_none(value: Any) -> float | None:
+    if not _is_number(value) or not math.isfinite(value):
+        return None
+    return float(value)
 
 
 def _first_str(runs: Iterable[Mapping[str, Any]], section: str, key: str) -> str | None:
@@ -509,6 +530,7 @@ def _perf_points(rows: Sequence[Mapping[str, Any]]) -> tuple[PerfPoint, ...]:
                 pp_estimated=any(row.get("pp_estimated") for row in prefill_rows),
                 # At concurrency 1 the stored rate is already per request.
                 tg_estimated=not measured and concurrency > 1,
+                stream_buffered=any(bool(row.get("stream_buffered")) for row in cell_rows),
             )
         )
     return tuple(points)
@@ -833,4 +855,62 @@ def accuracy_result(name: str, run: Mapping[str, Any]) -> AccuracyResult | None:
         detail=", ".join(parts) or None,
         errors=errors,
         items=total,
+    )
+
+
+def _drift_summary(runs: Sequence[Mapping[str, Any]]) -> DriftCardSummary | None:
+    """Summarize the newest completed ``kl-drift`` run without leaking URLs."""
+    drift_runs = [
+        run
+        for run in runs
+        if (run.get("run_type") or "") == "kl-drift"
+        and (run.get("status") or "completed") == "completed"
+        and isinstance(run.get("scores"), Mapping)
+    ]
+    if not drift_runs:
+        return None
+    newest = max(drift_runs, key=lambda run: str(run.get("created_at") or ""))
+    scores = _section(newest, "scores")
+    overall = scores.get("overall_weighted")
+    if not isinstance(overall, Mapping):
+        return None
+    mean_inf = bool(overall.get("mean_kl_lb_is_infinite"))
+    p95_inf = bool(overall.get("p95_kl_lb_is_infinite"))
+    mean_kl = math.inf if mean_inf else _float_or_none(overall.get("mean_kl_lb_nats"))
+    p95_kl = math.inf if p95_inf else _float_or_none(overall.get("p95_kl_lb_nats"))
+    jsd_bits = _float_or_none(overall.get("mean_jsd_lb_bits"))
+    top1 = _float_or_none(overall.get("top1_agreement_rate"))
+    if mean_kl is None and jsd_bits is None:
+        return None
+    tool_vals = [
+        val
+        for stratum in (scores.get("strata") or ())
+        if isinstance(stratum, Mapping)
+        and str(stratum.get("stratum") or "").startswith("tool")
+        and (val := _float_or_none(stratum.get("mean_kl_lb_nats"))) is not None
+    ]
+    ref_dep = scores.get("ref_deployment")
+    raw_ref = _str_or_none(ref_dep.get("model")) if isinstance(ref_dep, Mapping) else None
+    baseline_label = (
+        (_path_model_name(raw_ref) or "reference")
+        if raw_ref is not None and _is_local_path(raw_ref)
+        else raw_ref
+    )
+    if mean_inf or (mean_kl is not None and mean_kl >= 0.05):
+        verdict: str | None = "high drift"
+    elif mean_kl is not None and mean_kl >= 0.01:
+        verdict = "moderate drift"
+    elif mean_kl is not None:
+        verdict = "low drift"
+    else:
+        verdict = None
+    return DriftCardSummary(
+        mean_kl_nats=mean_kl,
+        p95_kl_nats=p95_kl,
+        jsd_bits=jsd_bits,
+        tool_kl_nats=fmean(tool_vals) if tool_vals else None,
+        same_top1_pct=top1 * 100.0 if top1 is not None else None,
+        baseline_label=baseline_label,
+        verdict=verdict,
+        note=f"vs {baseline_label}" if baseline_label else None,
     )

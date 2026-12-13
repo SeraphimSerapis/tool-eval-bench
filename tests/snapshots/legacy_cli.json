@@ -11,6 +11,16 @@
   },
   {
     "choices": null,
+    "default": false,
+    "dest": "help_all",
+    "flags": [
+      "--help-all"
+    ],
+    "nargs": 0,
+    "required": false
+  },
+  {
+    "choices": null,
     "default": null,
     "dest": "model",
     "flags": [
@@ -120,6 +130,56 @@
     "dest": "check_template",
     "flags": [
       "--check-template"
+    ],
+    "nargs": 0,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": false,
+    "dest": "check_cache",
+    "flags": [
+      "--check-cache"
+    ],
+    "nargs": 0,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": false,
+    "dest": "probe_quick",
+    "flags": [
+      "--probe-quick"
+    ],
+    "nargs": 0,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": false,
+    "dest": "probe_full",
+    "flags": [
+      "--probe-full"
+    ],
+    "nargs": 0,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": false,
+    "dest": "doctor",
+    "flags": [
+      "--doctor"
+    ],
+    "nargs": 0,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": false,
+    "dest": "doctor_quick",
+    "flags": [
+      "--doctor-quick"
     ],
     "nargs": 0,
     "required": false
@@ -1665,6 +1725,36 @@
   },
   {
     "choices": null,
+    "default": false,
+    "dest": "card_terminal",
+    "flags": [
+      "--card-terminal"
+    ],
+    "nargs": 0,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": null,
+    "dest": "card_vs",
+    "flags": [
+      "--card-vs"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": null,
+    "dest": "card_vs_run",
+    "flags": [
+      "--card-vs-run"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
+    "choices": null,
     "default": null,
     "dest": "delete",
     "flags": [
@@ -1716,6 +1806,151 @@
       "--weight-by-difficulty"
     ],
     "nargs": 0,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": false,
+    "dest": "drift",
+    "flags": [
+      "--drift"
+    ],
+    "nargs": 0,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": false,
+    "dest": "drift_capture",
+    "flags": [
+      "--drift-capture"
+    ],
+    "nargs": 0,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": null,
+    "dest": "drift_diff",
+    "flags": [
+      "--drift-diff"
+    ],
+    "nargs": 2,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": null,
+    "dest": "drift_ref",
+    "flags": [
+      "--drift-ref"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": null,
+    "dest": "drift_cand",
+    "flags": [
+      "--drift-cand"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": null,
+    "dest": "drift_out",
+    "flags": [
+      "--drift-out"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": null,
+    "dest": "drift_cand_out",
+    "flags": [
+      "--drift-cand-out"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": null,
+    "dest": "drift_k",
+    "flags": [
+      "--drift-k"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": 1,
+    "dest": "drift_repeats",
+    "flags": [
+      "--drift-repeats"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": null,
+    "dest": "drift_depths",
+    "flags": [
+      "--drift-depths"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": null,
+    "dest": "drift_strata",
+    "flags": [
+      "--drift-strata"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": null,
+    "dest": "drift_styles",
+    "flags": [
+      "--drift-styles"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
+    "choices": [
+      "auto",
+      "openai_completions",
+      "llamacpp_native",
+      "openai_chat_turn_start"
+    ],
+    "default": null,
+    "dest": "drift_route",
+    "flags": [
+      "--drift-route"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": null,
+    "dest": "drift_vocab_sha256",
+    "flags": [
+      "--drift-vocab-sha256"
+    ],
+    "nargs": null,
     "required": false
   }
 ]

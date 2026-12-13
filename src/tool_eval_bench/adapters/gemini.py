@@ -38,6 +38,7 @@ from tool_eval_bench.domain.adapters import (
     BackendAdapter,
     ChatCompletionResult,
     ProviderToolCall,
+    optional_token_count,
 )
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS, ChatMessage
 
@@ -364,8 +365,8 @@ def _completion_tokens(usage: dict[str, Any]) -> int | None:
     are generated and billed as output, and the OpenAI-compatible and Anthropic
     adapters count reasoning in their completion tokens, so Gemini does too.
     """
-    candidates = usage.get("candidatesTokenCount")
-    thoughts = usage.get("thoughtsTokenCount")
+    candidates = optional_token_count(usage.get("candidatesTokenCount"))
+    thoughts = optional_token_count(usage.get("thoughtsTokenCount"))
     if candidates is None and thoughts is None:
         return None
     return (candidates or 0) + (thoughts or 0)
@@ -475,6 +476,8 @@ class _Chunks:
             prompt_tokens=self.usage.get("promptTokenCount"),
             completion_tokens=_completion_tokens(self.usage),
             finish_reason=self.finish_reason,
+            cached_tokens=optional_token_count(self.usage.get("cachedContentTokenCount")),
+            reasoning_tokens=optional_token_count(self.usage.get("thoughtsTokenCount")),
         )
 
 
@@ -696,4 +699,6 @@ class GeminiAdapter(RetryingHTTPAdapter, BackendAdapter):
             finish_reason=_finish_reason(first_candidate.get("finishReason"))
             if first_candidate
             else None,
+            cached_tokens=optional_token_count(usage.get("cachedContentTokenCount")),
+            reasoning_tokens=optional_token_count(usage.get("thoughtsTokenCount")),
         )

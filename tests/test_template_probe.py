@@ -808,7 +808,8 @@ def test_cli_probe_check_template_passing_and_tokenizer_leak(
         ],
     )
     assert leak_code == 1
-    assert leak_out == ""
+    leak_summary = json.loads(leak_out)
+    assert leak_summary["event"] == "probe_summary" and leak_summary["status"] == "failed"
     events = [json.loads(line) for line in leak_err.splitlines() if line.strip()]
     assert [ev["event"] for ev in events] == ["probe_result", "template_probe"]
     assert events[1]["status"] == "failed"
@@ -855,7 +856,8 @@ def test_cli_probe_combined_check_tools_and_check_template_runs_both(
         ],
     )
     assert code == 1
-    assert out == ""
+    summary = json.loads(out)
+    assert summary["event"] == "probe_summary" and summary["status"] == "failed"
     events = [json.loads(line) for line in err.splitlines() if line.strip()]
     assert [ev["event"] for ev in events] == ["probe_result", "tool_call_probe", "template_probe"]
     assert events[1]["status"] == "failed"
@@ -888,7 +890,8 @@ def test_cli_probe_check_template_missing_model_and_standalone_flag_validation(
         ["probe", "--check-template", "--json", "--base-url", "http://gpu.test:8000"],
     )
     assert no_model_json_code == 1
-    assert no_model_json_out == ""
+    no_model_summary = json.loads(no_model_json_out)
+    assert no_model_summary["event"] == "probe_summary" and no_model_summary["status"] == "failed"
     events = [json.loads(line) for line in no_model_json_err.splitlines() if line.strip()]
     assert [ev["event"] for ev in events] == ["probe_result", "template_probe"]
     assert events[1]["status"] == "failed"

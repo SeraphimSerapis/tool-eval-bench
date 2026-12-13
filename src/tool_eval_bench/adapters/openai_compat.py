@@ -31,6 +31,7 @@ from tool_eval_bench.domain.adapters import (
     BackendAdapter,
     ChatCompletionResult,
     ProviderToolCall,
+    extract_openai_usage_tokens,
 )
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS, ChatMessage
 from tool_eval_bench.utils.json_repair import repair_json_object
@@ -186,7 +187,18 @@ class _OpenAIStreamAccumulator:
 
         usage_chunk = chunk.get("usage")
         if isinstance(usage_chunk, dict) and usage_chunk:
-            self.stream_usage = usage_chunk
+            for key, value in usage_chunk.items():
+                if value is None:
+                    continue
+                existing = self.stream_usage.get(key)
+                if isinstance(value, dict) and isinstance(existing, dict):
+                    for sub_k, sub_v in value.items():
+                        if sub_v is not None:
+                            existing[sub_k] = sub_v
+                elif isinstance(value, dict):
+                    self.stream_usage[key] = dict(value)
+                else:
+                    self.stream_usage[key] = value
 
         choices = chunk.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
@@ -271,6 +283,7 @@ class _OpenAIStreamAccumulator:
                 )
             )
 
+        cached_tokens, reasoning_tokens = extract_openai_usage_tokens(self.stream_usage)
         return ChatCompletionResult(
             content=content,
             tool_calls=tool_calls,
@@ -282,6 +295,8 @@ class _OpenAIStreamAccumulator:
             prompt_tokens=self.stream_usage.get("prompt_tokens"),
             completion_tokens=self.stream_usage.get("completion_tokens"),
             finish_reason=self.finish_reason,
+            cached_tokens=cached_tokens,
+            reasoning_tokens=reasoning_tokens,
         )
 
 
@@ -525,6 +540,7 @@ class OpenAICompatibleAdapter(RetryingHTTPAdapter, BackendAdapter):
         usage = raw_usage if isinstance(raw_usage, dict) else {}
         prompt_tokens = usage.get("prompt_tokens")
         completion_tokens = usage.get("completion_tokens")
+        cached_tokens, reasoning_tokens = extract_openai_usage_tokens(usage)
         extra_content = message.get("extra_content")
 
         return ChatCompletionResult(
@@ -537,4 +553,6 @@ class OpenAICompatibleAdapter(RetryingHTTPAdapter, BackendAdapter):
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             finish_reason=str(finish_reason) if finish_reason else None,
+            cached_tokens=cached_tokens,
+            reasoning_tokens=reasoning_tokens,
         )

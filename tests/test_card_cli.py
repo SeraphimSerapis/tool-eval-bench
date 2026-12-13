@@ -55,10 +55,36 @@ class _Renderer:
         self.png_error = png_error
         self.layouts: list[str] = []
         self.scales: list[float] = []
+        self.comparisons: list[Any] = []
+        self.terminal_calls: list[tuple[str, int]] = []
 
     def render_card_svg(self, data: CardData, *, layout: str = "portrait") -> str:
         self.layouts.append(layout)
         return f"<svg>{data.model}</svg>"
+
+    def render_comparison_card_svg(
+        self, left: CardData, right: CardData, *, comparison: Any = None, layout: str = "landscape"
+    ) -> str:
+        self.layouts.append(layout)
+        self.comparisons.append(comparison)
+        return f"<svg>{left.model}-vs-{right.model}</svg>"
+
+    def render_terminal_card(self, data: CardData, *, width: int = 96, ansi: bool = True) -> str:
+        self.terminal_calls.append((data.model, width))
+        return f"TERM:{data.model}:\u28ff"
+
+    def render_comparison_terminal_card(
+        self,
+        left: CardData,
+        right: CardData,
+        comparison: Any = None,
+        *,
+        width: int = 96,
+        ansi: bool = True,
+    ) -> str:
+        self.terminal_calls.append((f"{left.model} vs {right.model}", width))
+        self.comparisons.append(comparison)
+        return f"TERM-CMP:{left.model}-vs-{right.model}"
 
     def svg_to_png(self, svg: str, *, scale: float = 2.0) -> bytes:
         self.scales.append(scale)
@@ -98,11 +124,21 @@ class TestTranslation:
     def test_defaults(self) -> None:
         assert translate_argv(["card"]) == [
             "--card=latest",
-            "--card-layout",
-            "portrait",
             "--card-scale",
             "2.0",
         ]
+
+    def test_vs_and_terminal_layout_translation(self) -> None:
+        args_vs = _args(["card", "--vs", "sess-b", "--terminal"])
+        assert (
+            args_vs.card,
+            args_vs.card_vs,
+            args_vs.card_terminal,
+            args_vs.card_layout_explicit,
+        ) == ("latest", "sess-b", True, False)
+
+        args_portrait = _args(["card", "--vs", "sess-b", "--layout", "portrait"])
+        assert (args_portrait.card_layout, args_portrait.card_layout_explicit) == ("portrait", True)
 
     def test_every_option_reaches_the_flat_namespace(self) -> None:
         args = _args(
@@ -573,3 +609,257 @@ def test_card_in_an_empty_directory_creates_no_database(
     assert exc_info.value.code == 1
     assert not (tmp_path / "data").exists()
     assert not (tmp_path / "runs").exists()
+
+
+class TestTerminalAndComparisonModes:
+    def test_focused_card_with_real_data_suppresses_guilt_tip(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        focused = CardData(
+            model="Qwen3-8B",
+            tool_version="3.1.0",
+            created_at="2026-10-10T12:13:00Z",
+            tool_eval=ToolEvalSummary(90.0, "★★★★★ Excellent", 14, 1, 0, 15),
+        )
+        text, _, _ = _run(monkeypatch, ["card", "-o", str(tmp_path / "c.svg")], card=focused)
+        assert "Tip:" not in text
+
+    def test_terminal_mode_prints_without_writing_files(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        renderer = _Renderer(png=False)
+        monkeypatch.setattr(card_cli, "load_card_data", lambda **_: FULL_CARD)
+        monkeypatch.setattr(card_cli, "_renderer", lambda: renderer)
+        args = _args(["card", "--output-dir", str(tmp_path)])
+        args.card_terminal = True
+        console = Console(record=True, width=120)
+        card_cli.run_card_command(args, console)
+        text = console.export_text()
+        assert "TERM:Qwen3-32B-AWQ:\u28ff" in text
+        assert renderer.terminal_calls == [("Qwen3-32B-AWQ", 96)]
+        assert renderer.layouts == []
+        assert not (tmp_path / "cards").exists()
+
+    def test_terminal_mode_with_explicit_output_writes_svg(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        out = tmp_path / "out.svg"
+        renderer = _Renderer()
+        monkeypatch.setattr(card_cli, "load_card_data", lambda **_: FULL_CARD)
+        monkeypatch.setattr(card_cli, "_renderer", lambda: renderer)
+        args = _args(["card", "-o", str(out)])
+        args.card_terminal = True
+        console = Console(record=True, width=80)
+        card_cli.run_card_command(args, console)
+        assert out.read_text(encoding="utf-8") == "<svg>Qwen3-32B-AWQ</svg>"
+        assert renderer.terminal_calls == [("Qwen3-32B-AWQ", 80)]
+
+    def test_comparison_defaults_to_landscape_and_rejects_both_vs_flags(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        card_a = dataclasses.replace(FULL_CARD, model="Baseline-A", fingerprint="aaaa1111")
+        card_b = dataclasses.replace(FULL_CARD, model="Candidate-B", fingerprint="bbbb2222")
+        calls: list[dict[str, Any]] = []
+
+        def fake_load(**kwargs: Any) -> CardData:
+            calls.append(kwargs)
+            return card_a if len(calls) == 1 else card_b
+
+        renderer = _Renderer()
+        monkeypatch.setattr(card_cli, "load_card_data", fake_load)
+        monkeypatch.setattr(card_cli, "_renderer", lambda: renderer)
+        monkeypatch.setattr(card_cli.run_queries, "database_exists", lambda: False)
+        monkeypatch.setattr(sys, "argv", ["tool-eval-bench", "card"])
+
+        args = _args(["card", "sess-a", "--output-dir", str(tmp_path)])
+        args.card_vs = "sess-b"
+        console = Console(record=True, width=200)
+        card_cli.run_card_command(args, console)
+        assert renderer.layouts == ["landscape"]
+        assert (
+            tmp_path / "cards" / "baseline-a-vs-candidate-b-20261010-1213-aaaa-bbbb.svg"
+        ).exists()
+
+        # Explicit --layout portrait overrides comparison landscape default
+        calls.clear()
+        renderer.layouts.clear()
+        monkeypatch.setattr(sys, "argv", ["tool-eval-bench", "card", "--layout", "portrait"])
+        args_p = _args(["card", "sess-a", "--layout", "portrait", "-o", str(tmp_path / "p.svg")])
+        args_p.card_vs = "sess-b"
+        card_cli.run_card_command(args_p, console)
+        assert renderer.layouts == ["portrait"]
+
+        # Both --vs and --vs-run raises exit 2
+        args_bad = _args(["card"])
+        args_bad.card_vs = "sess-b"
+        args_bad.card_vs_run = ["r2"]
+        with pytest.raises(SystemExit) as exc_info:
+            card_cli.run_card_command(args_bad, console)
+        assert exc_info.value.code == 2
+
+    def test_comparison_terminal_and_bad_output_and_png_failure(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        card_a = dataclasses.replace(FULL_CARD, model="Model-A")
+        card_b = dataclasses.replace(FULL_CARD, model="Model-B")
+        seq = iter([card_a, card_b, card_a, card_b, card_a, card_b])
+        renderer = _Renderer(png=False)
+        monkeypatch.setattr(card_cli, "load_card_data", lambda **_: next(seq))
+        monkeypatch.setattr(card_cli, "_renderer", lambda: renderer)
+        monkeypatch.setattr(card_cli.run_queries, "database_exists", lambda: False)
+
+        # Terminal comparison without -o
+        args_t = _args(["card"])
+        args_t.card_vs_run = "run-b"
+        args_t.card_terminal = True
+        console = Console(record=True, width=120)
+        card_cli.run_card_command(args_t, console)
+        assert "TERM-CMP:Model-A-vs-Model-B" in console.export_text()
+
+        # Bad -o suffix on comparison
+        args_bad = _args(["card", "-o", str(tmp_path / "cmp.pdf")])
+        args_bad.card_vs = "sess-b"
+        with pytest.raises(SystemExit) as exc_bad:
+            card_cli.run_card_command(args_bad, console)
+        assert exc_bad.value.code == 2
+
+        # PNG failure on comparison writes SVG then exits 1
+        args_png = _args(["card", "-o", str(tmp_path / "cmp.svg"), "--png"])
+        args_png.card_vs = "sess-b"
+        with pytest.raises(SystemExit) as exc_png:
+            card_cli.run_card_command(args_png, console)
+        assert exc_png.value.code == 1
+        assert (tmp_path / "cmp.svg").exists()
+
+    def test_comparison_resolves_paired_stats_from_sqlite(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from tests.conftest import open_repository
+
+        monkeypatch.chdir(tmp_path)
+        scens_a = [
+            {
+                "scenario_id": f"TC-0{i}",
+                "title": f"Scenario {i}",
+                "category": "A",
+                "status": "fail" if i <= 6 else "pass",
+                "points": 0 if i <= 6 else 2,
+                "duration_seconds": 1.0,
+            }
+            for i in range(1, 8)
+        ]
+        scens_b = [
+            {
+                "scenario_id": f"TC-0{i}",
+                "title": f"Scenario {i}",
+                "category": "A",
+                "status": "pass",
+                "points": 2,
+                "duration_seconds": 0.9,
+            }
+            for i in range(1, 8)
+        ]
+        with open_repository() as repo:
+            repo.upsert_scenario_run(
+                {
+                    "run_id": "run-a",
+                    "run_type": "tool_eval",
+                    "status": "completed",
+                    "config": {"model": "Model-A", "config_fingerprint": "fp-a"},
+                    "scores": {
+                        "final_score": 14.3,
+                        "rating": "★ Poor",
+                        "category_scores": [
+                            {
+                                "category": "A",
+                                "label": "Tool Selection",
+                                "percent": 14.3,
+                                "pass_count": 1,
+                                "partial_count": 0,
+                                "fail_count": 6,
+                            }
+                        ],
+                        "scenario_results": scens_a,
+                    },
+                    "metadata": {"session_id": "sess-aaaa11"},
+                }
+            )
+            repo.upsert_scenario_run(
+                {
+                    "run_id": "run-b",
+                    "run_type": "tool_eval",
+                    "status": "completed",
+                    "config": {"model": "Model-B", "config_fingerprint": "fp-b"},
+                    "scores": {
+                        "final_score": 100.0,
+                        "rating": "★★★★★ Excellent",
+                        "category_scores": [
+                            {
+                                "category": "A",
+                                "label": "Tool Selection",
+                                "percent": 100.0,
+                                "pass_count": 7,
+                                "partial_count": 0,
+                                "fail_count": 0,
+                            }
+                        ],
+                        "scenario_results": scens_b,
+                    },
+                    "metadata": {"session_id": "sess-bbbb22"},
+                }
+            )
+
+        out = tmp_path / "shootout.svg"
+        args = _args(["card", "sess-aaaa11", "-o", str(out)])
+        args.card_vs = "sess-bbbb22"
+        monkeypatch.setattr(sys, "argv", ["tool-eval-bench", "card"])
+        console = Console(record=True, width=200)
+        card_cli.run_card_command(args, console)
+        svg = out.read_text(encoding="utf-8")
+        assert "A/B SHOOTOUT" in svg
+        assert "sign p=0.031" in svg
+        assert "Model-A" in svg and "Model-B" in svg
+
+        # Also test --run + --vs-run path
+        out2 = tmp_path / "shootout-runs.svg"
+        args2 = _args(["card", "--run", "run-a", "-o", str(out2)])
+        args2.card_vs_run = ["run-b"]
+        card_cli.run_card_command(args2, console)
+        assert "sign p=0.031" in out2.read_text(encoding="utf-8")
+
+        # Multi-trial session comparison suppresses conflicting single-trial paired p-value
+        from tool_eval_bench.domain.card import DriftCardSummary
+
+        left_mt = dataclasses.replace(
+            FULL_CARD,
+            model="MT-A",
+            tool_eval=dataclasses.replace(FULL_CARD.tool_eval, trials=3),  # type: ignore[arg-type]
+        )
+        right_mt = dataclasses.replace(
+            FULL_CARD,
+            model="MT-B",
+            tool_eval=dataclasses.replace(FULL_CARD.tool_eval, trials=3),  # type: ignore[arg-type]
+        )
+        mt_seq = iter([left_mt, right_mt])
+        monkeypatch.setattr(card_cli, "load_card_data", lambda **_: next(mt_seq))
+        monkeypatch.setattr(
+            card_cli,
+            "_renderer",
+            lambda: card_cli.importlib.import_module("tool_eval_bench.storage.reports.card"),
+        )
+        out3 = tmp_path / "shootout-mt.svg"
+        args3 = _args(["card", "sess-aaaa11", "-o", str(out3)])
+        args3.card_vs = "sess-bbbb22"
+        card_cli.run_card_command(args3, console)
+        assert "sign p=" not in out3.read_text(encoding="utf-8")
+
+        drift_only_card = dataclasses.replace(
+            FULL_CARD,
+            perf=(),
+            tool_eval=None,
+            needle=None,
+            accuracy=(),
+            drift=DriftCardSummary(mean_kl_nats=0.01, p95_kl_nats=0.03),
+        )
+        assert card_cli._card_has_data(drift_only_card) is True

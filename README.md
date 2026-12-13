@@ -33,28 +33,36 @@ uv tool install 'tool-eval-bench[perf,web,card] @ git+https://github.com/Seraphi
 You can also run via [Docker](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/docker.md)
 or a [development checkout](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/CONTRIBUTING.md#development-setup).
 
-### Probe and run
+### Probe, doctor, and run
 
-Verify the serving stack before blaming the model. `probe` checks reachability, `--check-tools`
-confirms structured `tool_calls` parsing instead of raw markup in `content`, and `--check-template`
-runs paired replay, multi-turn, and tokenizer special-token leak checks.
+Verify the serving stack before blaming the model. `doctor` checks reachability, `--check-tools`
+wire parsing, chat-template replay and token leaks, KV prefix-cache hit/burst telemetry, and a
+12-scenario readiness canary in one pass. Use `--help-all` to list legacy flat flags.
 
 ```bash
-tool-eval-bench probe --base-url http://localhost:8000
-tool-eval-bench probe --check-tools --base-url http://localhost:8000
-tool-eval-bench probe --check-template --base-url http://localhost:8000
+tool-eval-bench doctor --base-url http://localhost:8000
+tool-eval-bench doctor --quick --base-url http://localhost:8000
+tool-eval-bench probe --full --base-url http://localhost:8000
+tool-eval-bench probe --check-cache --base-url http://localhost:8000
 
 # Smoke test (core 15 scenarios), standard 69, and full 109 with Hard Mode
 tool-eval-bench run --short --base-url http://localhost:8000
 tool-eval-bench run --seed 42
 tool-eval-bench run --seed 42 --hardmode
 
+# Capture and compare token-distribution KL drift across local quants or KV caches
+tool-eval-bench drift capture -o ref.kl.json.gz --base-url http://localhost:8000
+tool-eval-bench drift --baseline ref.kl.json.gz --base-url http://localhost:8001
+tool-eval-bench drift diff ref.kl.json.gz cand.kl.json.gz
+
 # Inspect stored runs, compare pairs, launch the web UI, or render a card
 tool-eval-bench history
 tool-eval-bench leaderboard
 tool-eval-bench compare <run-a> <run-b>
 tool-eval-bench serve
+tool-eval-bench card --terminal
 tool-eval-bench card --png --hardware "RTX 5090 32GB"
+tool-eval-bench card <session-a> --vs <session-b> --png
 ```
 
 Omit `--base-url` to scan common localhost ports for vLLM, llama.cpp, TensorFold, SGLang,
@@ -66,7 +74,8 @@ LiteLLM, Ollama, and TGI.
 |---|---|---|
 | **Tool-call quality** | 69 standard deterministic scenarios across categories A-O covering tool selection, parameter precision, multi-step chains, refusal, error recovery, localization, instruction following, safety and prompt injection, 52-tool namespaces, autonomous planning, and structured output | [methodology](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/methodology.md) |
 | **Hard Mode** | 40 opt-in adversarial, stateful, transactional, governance, and resource-budget scenarios in category P, broken down by 19 capability tags in reports | [hard-mode](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/hard-mode.md) |
-| **Throughput** | `llama-benchy` prefill and generation speed with depth and concurrency sweeps; `--perf-preset long` sweeps depth to 128K | [benchmarks](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/benchmarks.md) |
+| **Throughput** | `llama-benchy` prefill and generation speed with depth and concurrency sweeps; `--perf-preset long` sweeps depth to 128K; native sweep honors client SSE/wire telemetry (`stream_buffered`, cached tokens, reasoning tokens) | [benchmarks](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/benchmarks.md) |
+| **Token-distribution KL drift** | Top-K exact forward KL lower bound (nats), JSD lower bound (bits), top-1 agreement, near-tie flip diagnostics, repeatability baseline, and offline `.kl.json.gz` pack diffing for local quants and KV cache fidelity | [cli-reference](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/cli-reference.md) |
 | **Long-context retrieval** | Needle-in-a-haystack across context lengths and depths, reporting effective context | [needle](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/needle.md) |
 | **Toolset scale** | Tool selection across tool count, description similarity, query cues, catalog density, and description quality, separating call accuracy from call rate | [toolscale](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/toolscale.md) |
 | **Context pressure** | Pre-fill a share of the window or a fixed token count before each scenario to locate quality drops | [context-pressure](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/context-pressure.md) |
@@ -153,13 +162,15 @@ also set the report's backend label. See [specifying the server](https://github.
 | Command | Purpose |
 |---|---|
 | `run` | Run tool-call scenarios |
-| `probe` | Check reachability, `--check-tools` structured tool parsing, or `--check-template` replay and token-leak checks |
+| `probe` | Check reachability, `--check-tools`, `--check-template`, `--check-cache`, `--quick`, or `--full` |
+| `doctor` | Check serving stack health and run the 12-scenario readiness canary (`--quick` skips canary) |
+| `drift` | Capture reference logprob packs (`capture`), compare live (`--baseline`), or `diff` offline |
 | `bench` | Run throughput, speculative-decoding, or context-pressure benchmarks |
 | `plugin` | Run `gsm8k`, `mmlu-pro`, `ifeval`, legacy `mmlu`, `needle`, `toolscale`, or `decision` benchmarks |
 | `spec-live`, `decision-live` | Live-monitor speculative decoding or `/v1/systemone` decision models |
 | `compare`, `compare-report` | Compare stored runs (paired 95% CI, sign test, McNemar's test) or Markdown reports |
 | `history`, `leaderboard`, `export` | Inspect or export stored results |
-| `card` | Render an SVG or PNG (`[card]` extra) results card from stored runs |
+| `card` | Render a terminal card (`--terminal`), SVG/PNG card (`--png`), or A/B shootout (`--vs`) |
 | `delete` | Delete stored runs, traces, checkpoints, and Markdown reports |
 | `resume` | Continue an interrupted run from its last completed scenario |
 | `serve` | Launch the authenticated local web UI (`[web]` extra) on `127.0.0.1` |
@@ -197,7 +208,8 @@ tool-eval-bench run --scenarios-from-diff <run-a> <run-b> --trials 5
 - **Answer audits.** `--decision-judge` audits 11 (`recommended`) or 17 (`all`) scenarios on `/v1/systemone` without altering official scores or cohorts; see [answer audits](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/decision-models.md#answer-audits).
 - **System prompt override.** `--system-prompt` and `--system-prompt-file` replace the default assistant prompt while keeping the reference date authoritative and splitting cohorts; see [overriding the system prompt](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/cli-reference.md#overriding-the-system-prompt).
 - **Local web UI.** `tool-eval-bench serve` binds to `127.0.0.1` with a per-launch sign-in token for traces, leaderboards, comparisons, deletion, and live launches; see [web UI](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/cli-reference.md#web-ui-serve).
-- **Results cards.** `tool-eval-bench card` writes sanitized SVG and PNG session summaries to `runs/cards/`; see [results card](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/cli-reference.md#results-card).
+- **Results cards.** `tool-eval-bench card` writes sanitized SVG and PNG session summaries to `runs/cards/`, renders a Unicode summary with `--terminal`, and generates A/B comparison cards with `--vs`; see [results card](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/cli-reference.md#results-card).
+- **Agent skill.** [`skills/tool-eval-bench/SKILL.md`](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/skills/tool-eval-bench/SKILL.md) packages CLI workflows for coding-agent discovery.
 - **Checkpoint and resume.** Scenarios checkpoint to SQLite as each completes, so `tool-eval-bench resume RUN_ID` picks up after an interruption; see [resuming](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/artifacts.md#resuming).
 
 ## Programmatic API

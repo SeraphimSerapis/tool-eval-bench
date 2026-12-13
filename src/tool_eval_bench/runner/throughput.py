@@ -11,11 +11,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
+import random
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from tool_eval_bench.domain.adapters import extract_openai_usage_tokens
 from tool_eval_bench.domain.engines import LLAMACPP
 from tool_eval_bench.domain.measurement import MeasurementClient, MeasurementClientFactory
 from tool_eval_bench.runner.spec_detection import detect_spec_decoding
@@ -44,8 +47,17 @@ logger = logging.getLogger(__name__)
 
 _sse_payload = sse_payload
 
+BURST_GAP_SECONDS = 0.001
+_BUFFERED_MIN_TOKENS = 16
+_BUFFERED_MAX_TOKENS_PER_CHUNK = 64
+_BUFFERED_MAX_RAW_TG_TPS = 5000.0
+_SERVER_TIMING_SLACK = 1.05
+_SLOPE_EPS = 1e-10
+
 __all__ = [
+    "BURST_GAP_SECONDS",
     "OnThroughputSample",
+    "PrefillFloorFit",
     "ThroughputMatrixResult",
     "ThroughputSample",
     "TokenizerConfig",
@@ -65,6 +77,8 @@ __all__ = [
     "_with_request_nonce",
     "calibrate",
     "estimate_latency",
+    "estimate_queue_waits",
+    "fit_prefill_floor",
     "measure_concurrent",
     "measure_single",
     "run_throughput_matrix",
@@ -101,6 +115,13 @@ class ThroughputSample:
     observed_tg_tokens: float | None = None
     is_context_prefill: bool = False
     tg_req_tps: float | None = None
+    cached_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    stream_buffered: bool = False
+    server_prompt_ms: float | None = None
+    server_predicted_ms: float | None = None
+    visible_chunks: int = 0
+    usage_present: bool = False
 
     @property
     def effective_tg_tps(self) -> float:
@@ -174,6 +195,12 @@ class ThroughputSample:
             result["is_context_prefill"] = True
         if self.tg_req_tps is not None:
             result["tg_req_tps"] = self.tg_req_tps
+        if self.stream_buffered:
+            result["stream_buffered"] = True
+        if self.cached_tokens is not None:
+            result["cached_tokens"] = self.cached_tokens
+        if self.reasoning_tokens is not None:
+            result["reasoning_tokens"] = self.reasoning_tokens
         return result
 
 
@@ -354,6 +381,200 @@ def _is_return_token_ids_rejection(
     return False, False
 
 
+def _positive_finite_float(value: Any) -> float | None:
+    """Return *value* as a float when it is finite and strictly positive."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    parsed = float(value)
+    return parsed if math.isfinite(parsed) and parsed > 0.0 else None
+
+
+def _tool_delta_text(tool_delta: Any) -> str:
+    """Collect visible ``function.name`` and ``function.arguments`` fragments."""
+    if not isinstance(tool_delta, list):
+        return ""
+    parts: list[str] = []
+    for entry in tool_delta:
+        if not isinstance(entry, dict):
+            continue
+        func = entry.get("function")
+        if not isinstance(func, dict):
+            continue
+        name = func.get("name")
+        if isinstance(name, str) and name:
+            parts.append(name)
+        args = func.get("arguments")
+        if isinstance(args, str) and args:
+            parts.append(args)
+    return "".join(parts)
+
+
+def percentile(values: Sequence[float], q: float) -> float:
+    """Linear-interpolated percentile, ``q`` in [0, 100]; 0.0 for empty input."""
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    rank = (len(ordered) - 1) * q / 100.0
+    lo, hi = math.floor(rank), math.ceil(rank)
+    return ordered[lo] + (ordered[hi] - ordered[lo]) * (rank - lo)
+
+
+@dataclass(frozen=True)
+class PrefillFloorFit:
+    """10th-percentile pinball regression fit for prefill latency floor."""
+
+    fixed_s: float
+    fixed_ci_low_s: float
+    fixed_ci_high_s: float
+    prefill_tps: float
+
+
+def _pinball_loss(
+    points: Sequence[tuple[int, float]], a: float, b: float, quantile: float
+) -> float:
+    total = 0.0
+    for x, y in points:
+        r = y - (a + b * x)
+        total += quantile * r if r >= 0.0 else (quantile - 1.0) * r
+    return total
+
+
+def _opt_intercept_for_slope(
+    points: Sequence[tuple[int, float]], b: float, quantile: float
+) -> float:
+    residuals = sorted(y - b * x for x, y in points)
+    n = len(residuals)
+    idx = max(0, min(n - 1, math.ceil(n * quantile) - 1))
+    nt = n * quantile
+    if abs(nt - round(nt)) < 1e-12 and idx + 1 < n:
+        intercept = 0.5 * (residuals[idx] + residuals[idx + 1])
+    else:
+        intercept = residuals[idx]
+    return max(0.0, intercept)
+
+
+def _fit_pinball_line(points: Sequence[tuple[int, float]], quantile: float) -> tuple[float, float]:
+    """Minimize pinball loss for ``y = a + b*x`` subject to ``a >= 0``."""
+    xs = sorted({x for x, _ in points})
+    ys = [y for _, y in points]
+    min_dx = min(xs[i + 1] - xs[i] for i in range(len(xs) - 1))
+    pos_xs = [x for x in xs if x > 0]
+    denom = min(min_dx, pos_xs[0]) if pos_xs else min_dx
+    y_span = max(abs(max(ys) - min(ys)), max(abs(y) for y in ys), 1.0)
+    bound = (y_span / denom) * 1.1 + 1.0
+
+    lo, hi = -bound, bound
+    phi = (math.sqrt(5.0) - 1.0) / 2.0
+
+    def loss_at(b: float) -> float:
+        return _pinball_loss(points, _opt_intercept_for_slope(points, b, quantile), b, quantile)
+
+    c = hi - phi * (hi - lo)
+    d = lo + phi * (hi - lo)
+    fc, fd = loss_at(c), loss_at(d)
+    for _ in range(90):
+        if hi - lo <= 1e-13 * max(1.0, abs(lo) + abs(hi)):
+            break
+        if fc <= fd:
+            hi, d, fd = d, c, fc
+            c = hi - phi * (hi - lo)
+            fc = loss_at(c)
+        else:
+            lo, c, fc = c, d, fd
+            d = lo + phi * (hi - lo)
+            fd = loss_at(d)
+
+    slope = 0.5 * (lo + hi)
+    best_loss = loss_at(slope)
+    if slope <= _SLOPE_EPS or loss_at(0.0) <= best_loss:
+        slope = 0.0
+    intercept = _opt_intercept_for_slope(points, slope, quantile)
+    return intercept, slope
+
+
+def fit_prefill_floor(
+    points: Sequence[tuple[int, float]],
+    *,
+    quantile: float = 0.10,
+    resamples: int = 100,
+    seed: int = 42,
+) -> PrefillFloorFit | None:
+    """Fit ``seconds = fixed_s + tokens * slope`` via quantile pinball regression.
+
+    Returns ``None`` if fewer than 3 distinct token sizes are present, the
+    primary slope is non-positive, or at least 5% of identifiable bootstrap
+    resamples produce ``slope <= 0``.
+    """
+    if not (0.0 < quantile < 1.0) or resamples < 1:
+        return None
+    valid = [
+        (int(tok), float(sec))
+        for tok, sec in points
+        if not isinstance(tok, bool)
+        and not isinstance(sec, bool)
+        and tok >= 0
+        and math.isfinite(sec)
+        and sec >= 0.0
+    ]
+    if len({tok for tok, _ in valid}) < 3:
+        return None
+
+    fixed_s, slope = _fit_pinball_line(valid, quantile)
+    if slope <= _SLOPE_EPS:
+        return None
+
+    rng = random.Random(seed)
+    identifiable = 0
+    non_positive = 0
+    boot_fixed: list[float] = []
+    n = len(valid)
+    for _ in range(resamples):
+        draw = rng.choices(valid, k=n)
+        if len({tok for tok, _ in draw}) < 2:
+            continue
+        identifiable += 1
+        b_fixed, b_slope = _fit_pinball_line(draw, quantile)
+        if b_slope <= _SLOPE_EPS:
+            non_positive += 1
+        else:
+            boot_fixed.append(b_fixed)
+
+    if identifiable == 0 or (non_positive / identifiable) >= 0.05 or not boot_fixed:
+        return None
+
+    return PrefillFloorFit(
+        fixed_s=fixed_s,
+        fixed_ci_low_s=percentile(boot_fixed, 2.5),
+        fixed_ci_high_s=percentile(boot_fixed, 97.5),
+        prefill_tps=1.0 / slope,
+    )
+
+
+def estimate_queue_waits(
+    samples: Sequence[ThroughputSample],
+    fit: PrefillFloorFit,
+) -> dict[int, tuple[float, float]]:
+    """Return ``{concurrency: (median_wait_ms, p90_wait_ms)}`` above *fit*."""
+    if fit.prefill_tps <= 0.0 or not math.isfinite(fit.prefill_tps):
+        return {}
+    by_conc: dict[int, list[float]] = {}
+    for sample in samples:
+        if (
+            sample.error is not None
+            or sample.pp_tokens <= 0
+            or not math.isfinite(sample.ttft_ms)
+            or sample.ttft_ms < 0.0
+        ):
+            continue
+        floor_ms = (fit.fixed_s + sample.pp_tokens / fit.prefill_tps) * 1000.0
+        wait_ms = max(0.0, sample.ttft_ms - floor_ms)
+        by_conc.setdefault(sample.concurrency, []).append(wait_ms)
+    return {
+        conc: (percentile(waits, 50.0), percentile(waits, 90.0))
+        for conc, waits in sorted(by_conc.items())
+    }
+
+
 @dataclass
 class _StreamMetricsAccumulator:
     """Accumulate timing, token counts, and engine-specific SSE telemetry."""
@@ -368,6 +589,12 @@ class _StreamMetricsAccumulator:
     prompt_tokens: int = 0
     token_timestamps: list[float] = field(default_factory=list)
     mtp_detected: bool = False
+    visible_chunks: int = 0
+    first_burst_chars: int = 0
+    first_burst_end_time: float | None = None
+    total_visible_chars: int = 0
+    _first_burst_closed: bool = False
+    usage_seen: bool = False
 
     def __post_init__(self) -> None:
         self.last_content_time = self.t0
@@ -391,12 +618,18 @@ class _StreamMetricsAccumulator:
 
         usage = chunk.get("usage")
         if isinstance(usage, dict):
+            self.usage_seen = True
             raw_pt = usage.get("prompt_tokens")
-            if isinstance(raw_pt, int) and raw_pt >= 0:
+            if isinstance(raw_pt, int) and not isinstance(raw_pt, bool) and raw_pt >= 0:
                 self.prompt_tokens = raw_pt
             raw_ct = usage.get("completion_tokens")
-            if isinstance(raw_ct, int) and raw_ct > 0:
+            if isinstance(raw_ct, int) and not isinstance(raw_ct, bool) and raw_ct > 0:
                 self.server_completion_tokens = raw_ct
+            cached_tok, reasoning_tok = extract_openai_usage_tokens(usage)
+            if cached_tok is not None:
+                sample.cached_tokens = cached_tok
+            if reasoning_tok is not None:
+                sample.reasoning_tokens = reasoning_tok
 
         metrics = chunk.get("metrics")
         if isinstance(metrics, dict):
@@ -414,10 +647,14 @@ class _StreamMetricsAccumulator:
             sample.timings_present = True
             dn = timings.get("draft_n")
             dna = timings.get("draft_n_accepted")
-            if dn is not None:
+            if dn is not None and not isinstance(dn, bool):
                 sample.draft_n = int(dn)
-            if dna is not None:
+            if dna is not None and not isinstance(dna, bool):
                 sample.draft_n_accepted = int(dna)
+            if (prompt_ms := _positive_finite_float(timings.get("prompt_ms"))) is not None:
+                sample.server_prompt_ms = prompt_ms
+            if (predicted_ms := _positive_finite_float(timings.get("predicted_ms"))) is not None:
+                sample.server_predicted_ms = predicted_ms
 
         choices = chunk.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
@@ -428,18 +665,38 @@ class _StreamMetricsAccumulator:
         content = delta.get("content")
         reasoning = delta.get("reasoning_content") or delta.get("reasoning")
         tool_delta = delta.get("tool_calls")
-        generated_text = content or reasoning
-        if self.first_usable_time is None and (generated_text or tool_delta):
-            self.first_usable_time = time.perf_counter()
-        if not generated_text:
+        tool_text = _tool_delta_text(tool_delta)
+        visible_text = "".join(
+            part
+            for part in (
+                content if isinstance(content, str) else "",
+                reasoning if isinstance(reasoning, str) else "",
+                tool_text,
+            )
+            if part
+        )
+        now = time.perf_counter()
+        if self.first_usable_time is None and (visible_text or tool_delta):
+            self.first_usable_time = now
+        if not visible_text:
             return None
 
-        now = time.perf_counter()
+        self.visible_chunks += 1
+        chars = len(visible_text)
+        self.total_visible_chars += chars
         if self.first_content_time is None:
             self.first_content_time = now
+            self.first_burst_chars = chars
+            self.first_burst_end_time = now
+        else:
+            if not self._first_burst_closed and (now - self.last_content_time) <= BURST_GAP_SECONDS:
+                self.first_burst_chars += chars
+                self.first_burst_end_time = now
+            else:
+                self._first_burst_closed = True
         self.last_content_time = now
 
-        chunk_tokens = _count_chunk_tokens(choices, generated_text)
+        chunk_tokens = _count_chunk_tokens(choices, visible_text)
         self.stream_token_count += chunk_tokens
         if chunk_tokens > 1:
             self.mtp_detected = True
@@ -495,20 +752,61 @@ class _StreamMetricsAccumulator:
             ref_time = self.first_usable_time or self.first_content_time or self.t0
             gen_ms = (self.end_of_stream_time - ref_time) * 1000
 
+        raw_tg_tps = 0.0
+        if gen_ms > 0 and generated_tokens > 1:
+            raw_tg_tps = (generated_tokens - 1) / (gen_ms / 1000)
+        elif gen_ms > 0 and generated_tokens > 0:
+            raw_tg_tps = generated_tokens / (gen_ms / 1000)
+
+        is_buffered = generated_tokens >= _BUFFERED_MIN_TOKENS and (
+            self.visible_chunks <= 1
+            or (generated_tokens / max(self.visible_chunks, 1)) > _BUFFERED_MAX_TOKENS_PER_CHUNK
+            or raw_tg_tps > _BUFFERED_MAX_RAW_TG_TPS
+        )
+
+        tg_tps = raw_tg_tps
+        if is_buffered:
+            sample.stream_buffered = True
+            if (
+                sample.server_prompt_ms is not None
+                and sample.server_predicted_ms is not None
+                and total_ms > 0
+            ):
+                server_total = sample.server_prompt_ms + sample.server_predicted_ms
+                if server_total <= total_ms * _SERVER_TIMING_SLACK:
+                    ttft_ms = total_ms * (sample.server_prompt_ms / server_total)
+                    decode_ms = total_ms * (sample.server_predicted_ms / server_total)
+                    tg_tps = (
+                        (generated_tokens - 1) / (decode_ms / 1000)
+                        if decode_ms > 0 and generated_tokens > 1
+                        else 0.0
+                    )
+        elif (
+            self.first_burst_chars > 1
+            and self.first_burst_end_time is not None
+            and self.last_content_time > self.first_burst_end_time
+            and self.total_visible_chars > self.first_burst_chars
+        ):
+            remaining_chars = self.total_visible_chars - self.first_burst_chars
+            decode_span_ms = (self.last_content_time - self.first_burst_end_time) * 1000
+            if decode_span_ms > 0:
+                decode_tokens = generated_tokens * (remaining_chars / self.total_visible_chars)
+                tg_tps = decode_tokens / (decode_span_ms / 1000)
+
+        sample.visible_chunks = self.visible_chunks
+        sample.usage_present = self.usage_seen
         sample.pp_tokens = self.prompt_tokens
         sample.tg_tokens = generated_tokens
         sample.ttft_ms = ttft_ms
         sample.total_ms = total_ms
         sample.pp_tps = (
-            (self.prompt_tokens / (ttft_ms / 1000)) if ttft_ms > 0 and self.prompt_tokens > 0 else 0
+            (self.prompt_tokens / (ttft_ms / 1000))
+            if ttft_ms > 0 and self.prompt_tokens > 0
+            else 0.0
         )
         sample.token_timestamps = self.token_timestamps
         sample.mtp_chunks_detected = self.mtp_detected
-
-        if gen_ms > 0 and generated_tokens > 1:
-            sample.tg_tps = (generated_tokens - 1) / (gen_ms / 1000)
-        elif gen_ms > 0 and generated_tokens > 0:
-            sample.tg_tps = generated_tokens / (gen_ms / 1000)
+        sample.tg_tps = tg_tps
         return sample
 
 
@@ -748,6 +1046,9 @@ async def measure_concurrent(
     avg_tg_tokens = total_tg_tokens / len(successes)
     avg_pp_tokens = sum(s.pp_tokens for s in successes) / len(successes)
     total_tg_tps = (total_tg_tokens / (total_wall_ms / 1000)) if total_wall_ms > 0 else 0
+    avg_tg_req_tps = sum(s.tg_tps for s in successes) / len(successes)
+    cached_vals = [s.cached_tokens for s in successes if s.cached_tokens is not None]
+    reasoning_vals = [s.reasoning_tokens for s in successes if s.reasoning_tokens is not None]
 
     return ThroughputSample(
         pp_tokens=int(avg_pp_tokens),
@@ -760,6 +1061,12 @@ async def measure_concurrent(
         tg_tps=total_tg_tps,
         requested_pp=pp,
         requested_depth=depth,
+        tg_req_tps=avg_tg_req_tps,
+        stream_buffered=any(s.stream_buffered for s in successes),
+        usage_present=any(s.usage_present for s in successes),
+        timings_present=any(s.timings_present for s in successes),
+        cached_tokens=sum(cached_vals) if cached_vals else None,
+        reasoning_tokens=sum(reasoning_vals) if reasoning_vals else None,
     )
 
 

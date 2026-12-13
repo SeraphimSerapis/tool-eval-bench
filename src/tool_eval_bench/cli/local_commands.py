@@ -135,6 +135,16 @@ def handle_local_command(
         else:
             _reject_json(args, "--compare")
             _history.compare_runs(console, args.compare[0], args.compare[1])
+    elif getattr(args, "drift_diff", None) or (
+        not getattr(args, "drift", False)
+        and getattr(args, "drift_ref", None)
+        and getattr(args, "drift_cand", None)
+    ):
+        from tool_eval_bench.cli.drift import run_drift_diff_command
+        from tool_eval_bench.cli.headless import HeadlessConsole
+
+        diff_console: Console = HeadlessConsole() if getattr(args, "json", False) else console
+        run_drift_diff_command(args, diff_console)
     elif getattr(args, "serve", False):
         _reject_json(args, "--serve")
         from tool_eval_bench.web import run_web_server
@@ -146,7 +156,13 @@ def handle_local_command(
             output_dir=getattr(args, "output_dir", None),
             redact_url=bool(getattr(args, "redact_url", False)),
         )
-    elif getattr(args, "card", None) is not None or getattr(args, "card_run", None):
+    elif (
+        getattr(args, "card", None) is not None
+        or getattr(args, "card_run", None)
+        or getattr(args, "card_terminal", False)
+        or getattr(args, "card_vs", None) is not None
+        or getattr(args, "card_vs_run", None)
+    ):
         _reject_json(args, "--card")
         from tool_eval_bench.cli.card import run_card_command
 

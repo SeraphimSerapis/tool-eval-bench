@@ -11,4 +11,5 @@ prune changelog.d
 prune docs
 prune examples
 prune scripts
+prune skills
 prune tests
