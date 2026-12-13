@@ -14,10 +14,23 @@ from contextlib import ExitStack
 from importlib import resources
 
 from tool_eval_bench.domain.card import CardData, CardLayout
+from tool_eval_bench.storage.reports.card._compare import render_comparison_card_svg
 from tool_eval_bench.storage.reports.card._fonts import font_file_names, unsupported_characters
 from tool_eval_bench.storage.reports.card._layout import render
+from tool_eval_bench.storage.reports.card._terminal import (
+    render_comparison_terminal_card,
+    render_terminal_card,
+)
 
-__all__ = ["INSTALL_HINT", "PngExportUnavailable", "render_card_svg", "svg_to_png"]
+__all__ = [
+    "INSTALL_HINT",
+    "PngExportUnavailable",
+    "render_card_svg",
+    "render_comparison_card_svg",
+    "render_comparison_terminal_card",
+    "render_terminal_card",
+    "svg_to_png",
+]
 
 # The one install hint for PNG export; the CLI and docs reuse it. The PyPI
 # release does not ship the extra yet, so the git install comes first.
