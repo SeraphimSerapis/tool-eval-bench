@@ -1046,6 +1046,9 @@ async def measure_concurrent(
     avg_tg_tokens = total_tg_tokens / len(successes)
     avg_pp_tokens = sum(s.pp_tokens for s in successes) / len(successes)
     total_tg_tps = (total_tg_tokens / (total_wall_ms / 1000)) if total_wall_ms > 0 else 0
+    avg_tg_req_tps = sum(s.tg_tps for s in successes) / len(successes)
+    cached_vals = [s.cached_tokens for s in successes if s.cached_tokens is not None]
+    reasoning_vals = [s.reasoning_tokens for s in successes if s.reasoning_tokens is not None]
 
     return ThroughputSample(
         pp_tokens=int(avg_pp_tokens),
@@ -1058,6 +1061,12 @@ async def measure_concurrent(
         tg_tps=total_tg_tps,
         requested_pp=pp,
         requested_depth=depth,
+        tg_req_tps=avg_tg_req_tps,
+        stream_buffered=any(s.stream_buffered for s in successes),
+        usage_present=any(s.usage_present for s in successes),
+        timings_present=any(s.timings_present for s in successes),
+        cached_tokens=sum(cached_vals) if cached_vals else None,
+        reasoning_tokens=sum(reasoning_vals) if reasoning_vals else None,
     )
 
 

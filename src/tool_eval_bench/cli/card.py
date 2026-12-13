@@ -145,7 +145,13 @@ def fill_tip(card: CardData) -> str | None:
 
 
 def _card_has_data(card: CardData) -> bool:
-    return bool(card.perf or card.tool_eval is not None or card.needle is not None or card.accuracy)
+    return bool(
+        card.perf
+        or card.tool_eval is not None
+        or card.needle is not None
+        or card.accuracy
+        or card.drift is not None
+    )
 
 
 def _error(console: Console, message: str, code: int) -> SystemExit:
@@ -342,12 +348,19 @@ def run_card_command(args: argparse.Namespace, console: Console) -> None:
 
     renderer = _renderer()
     if is_comparison and right_card is not None:
-        comparison = _load_paired_comparison(
-            left_session=session,
-            left_runs=run_ids,
-            left_model=args.model if session is None and not run_ids else None,
-            right_session=vs_session,
-            right_runs=vs_run_ids,
+        multi_trial = (card.tool_eval is not None and card.tool_eval.trials > 1) or (
+            right_card.tool_eval is not None and right_card.tool_eval.trials > 1
+        )
+        comparison = (
+            None
+            if multi_trial
+            else _load_paired_comparison(
+                left_session=session,
+                left_runs=run_ids,
+                left_model=args.model if session is None and not run_ids else None,
+                right_session=vs_session,
+                right_runs=vs_run_ids,
+            )
         )
         if terminal:
             term = renderer.render_comparison_terminal_card(

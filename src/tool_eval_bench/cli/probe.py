@@ -701,9 +701,10 @@ def run_probe_mode(
 
     display_url = _redact_url(endpoint.base_url) if args.redact_url else endpoint.base_url
     probe_full = bool(getattr(args, "probe_full", False))
+    probe_quick = bool(getattr(args, "probe_quick", False))
     check_tools = bool(getattr(args, "check_tools", False)) or probe_full
     check_template = bool(getattr(args, "check_template", False)) or probe_full
-    check_cache = bool(getattr(args, "check_cache", False)) or probe_full
+    check_cache = bool(getattr(args, "check_cache", False)) or probe_full or probe_quick
     probe_target = {
         "display_url": display_url,
         "headless": args.json,
@@ -778,24 +779,43 @@ def run_probe_mode(
         tpl_payload.pop("event", None)
         summary_checks["template"] = tpl_payload
     if check_cache:
-        cache_report = check_cache_and_latency(
-            console,
-            endpoint.base_url,
-            resolved_model,
-            endpoint.api_key,
-            headless=bool(args.json),
-            quick=bool(getattr(args, "probe_quick", False)),
-            full=probe_full,
-            timeout_seconds=args.timeout,
-            headers=endpoint.probe_headers,
-            display_url=display_url,
-            exit_on_failure=False,
-        )
-        failed = failed or not cache_report.passed
-        summary_checks["cache"] = {
-            "status": "ok" if cache_report.passed else "failed",
-            **cache_report.to_dict(),
-        }
+        if getattr(endpoint, "wire_format", "openai") != "openai":
+            detail = f"Skipped on {endpoint.wire_format} wire format (OpenAI SSE required)."
+            if bool(args.json):
+                _emit_probe_event(
+                    {
+                        "event": "cache_latency_probe",
+                        "status": "skipped",
+                        "passed": True,
+                        "detail": detail,
+                    }
+                )
+            else:
+                console.print(f"  [dim]• Cache/latency probe skipped: {escape(detail)}[/]")
+            summary_checks["cache"] = {
+                "status": "skipped",
+                "passed": True,
+                "detail": detail,
+            }
+        else:
+            cache_report = check_cache_and_latency(
+                console,
+                endpoint.base_url,
+                resolved_model,
+                endpoint.api_key,
+                headless=bool(args.json),
+                quick=probe_quick,
+                full=probe_full,
+                timeout_seconds=args.timeout,
+                headers=endpoint.probe_headers,
+                display_url=display_url,
+                exit_on_failure=False,
+            )
+            failed = failed or not cache_report.passed
+            summary_checks["cache"] = {
+                "status": "ok" if cache_report.passed else "failed",
+                **cache_report.to_dict(),
+            }
     if bool(args.json):
         _emit_probe_summary(
             {

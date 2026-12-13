@@ -1113,3 +1113,22 @@ def test_comparison_svg_and_terminal_cards(layout: CardLayout) -> None:
     assert "sign_p_value" not in term_cmp
     assert "significant_improvement" in term_cmp
     assert "Quantization differs" in term_cmp
+
+    # F-08 regressions: <=1% same_top1_pct must NOT inflate by 100x, and inf KL renders explicitly
+    from tool_eval_bench.domain.card import DriftCardSummary
+
+    drift_low_top1 = replace(
+        tool_eval_only(),
+        drift=DriftCardSummary(
+            mean_kl_nats=math.inf,
+            p95_kl_nats=math.inf,
+            jsd_bits=0.45,
+            same_top1_pct=0.926,
+            verdict="high drift",
+        ),
+    )
+    term_low = render_terminal_card(drift_low_top1, width=96, ansi=False)
+    assert "KL inf nats" in term_low
+    assert "p95 inf" in term_low
+    assert "top1 0.9%" in term_low
+    assert "92.6%" not in term_low

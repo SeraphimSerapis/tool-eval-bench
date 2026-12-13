@@ -415,7 +415,7 @@ def _read_bounded_gzip_json(path: Path) -> Mapping[str, Any]:
     try:
         raw_text = b"".join(chunks).decode("utf-8")
         parsed = json.loads(raw_text)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
         raise DriftPackError(f"Corrupt JSON in drift pack {path}: {exc}") from exc
 
     return _require_dict(parsed, "pack root")
@@ -454,7 +454,10 @@ def load_drift_pack(path: str | Path) -> DriftPack:
         )
 
     stored_sha = _require_str(payload.get("content_sha256"), "content_sha256")
-    actual_sha = compute_pack_sha256(payload)
+    try:
+        actual_sha = compute_pack_sha256(payload)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise DriftPackError(f"Invalid JSON value while hashing drift pack {path}: {exc}") from exc
     if stored_sha != actual_sha:
         raise DriftPackError(
             f"Drift pack checksum mismatch: stored {stored_sha}, computed {actual_sha}"

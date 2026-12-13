@@ -1151,4 +1151,49 @@ def test_stream_buffered_and_drift_summary_mapping() -> None:
         card_inf.drift.mean_kl_nats,
         card_inf.drift.verdict,
         card_inf.drift.same_top1_pct,
-    ) == (None, "high drift", 50.0)
+    ) == (math.inf, "high drift", 50.0)
+
+    # Standalone kl-drift session loads via build_card_data and run_summary formats headline/detail
+    drift_local_path = {
+        **drift_run,
+        "created_at": "2026-10-10T12:07:00+00:00",
+        "scores": {
+            "common_k": 20,
+            "total_positions": 36,
+            "ref_deployment": {"model": "/home/alice/models/qwen3-bf16.gguf"},
+            "overall_weighted": {
+                "mean_kl_lb_nats": 0.008,
+                "mean_kl_lb_is_infinite": False,
+                "p95_kl_lb_nats": 0.025,
+                "mean_jsd_lb_bits": 0.004,
+                "top1_agreement_rate": None,
+            },
+            "strata": [
+                {
+                    "stratum": "tool_decision",
+                    "count": 12,
+                    "mean_kl_lb_nats": 0.012,
+                    "p95_kl_lb_nats": 0.030,
+                    "top1_agreement_rate": 0.91,
+                }
+            ],
+        },
+    }
+    standalone = build_card_data([drift_local_path])
+    assert standalone.drift is not None
+    assert standalone.drift.baseline_label == "qwen3-bf16.gguf"
+    assert "/home/alice" not in (standalone.drift.note or "")
+    assert standalone.drift.same_top1_pct is None
+
+    from tool_eval_bench.application import run_summary
+
+    assert run_summary.type_label("kl-drift") == "KL drift"
+    assert run_summary.headline(drift_local_path) == {
+        "label": "mean KL",
+        "value": 0.008,
+        "unit": "nats",
+        "detail": None,
+    }
+    det = run_summary.detail(drift_local_path)
+    assert det is not None and det["table"] is not None
+    assert det["table"]["rows"][0]["stratum"] == "tool_decision"

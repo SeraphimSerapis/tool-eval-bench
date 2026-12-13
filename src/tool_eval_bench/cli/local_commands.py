@@ -141,8 +141,10 @@ def handle_local_command(
         and getattr(args, "drift_cand", None)
     ):
         from tool_eval_bench.cli.drift import run_drift_diff_command
+        from tool_eval_bench.cli.headless import HeadlessConsole
 
-        run_drift_diff_command(args, console)
+        diff_console: Console = HeadlessConsole() if getattr(args, "json", False) else console
+        run_drift_diff_command(args, diff_console)
     elif getattr(args, "serve", False):
         _reject_json(args, "--serve")
         from tool_eval_bench.web import run_web_server

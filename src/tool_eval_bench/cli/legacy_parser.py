@@ -1150,10 +1150,11 @@ _g(
     ),
     _o(
         "--drift-k",
-        "Top-K logprobs requested per probe position (default: 20)",
+        "Top-K logprobs requested per probe position (default: 20 on capture, reference pack K on compare)",
         _positive_int,
         "K",
-        20,
+        None,
+        schema_default=20,
         min_val=1,
     ),
     _o(

@@ -1880,7 +1880,7 @@
   },
   {
     "choices": null,
-    "default": 20,
+    "default": null,
     "dest": "drift_k",
     "flags": [
       "--drift-k"

@@ -654,3 +654,145 @@ class TestCapabilityPreflightRejections:
         ) as client:
             with pytest.raises(DriftProtocolError):
                 await client._request_step(route, probe, k=5)  # type: ignore[arg-type]
+
+
+class TestReviewRegressionsClient:
+    @pytest.mark.asyncio
+    async def test_bytes_null_special_token_duplicate_bpe_and_add_special_tokenize(self) -> None:
+        from tool_eval_bench.adapters.kl_client import validate_neutral_sampling
+
+        with pytest.raises(ValueError, match="repetition_penalty"):
+            validate_neutral_sampling({"repetition_penalty": 1.15})
+
+        tokenize_bodies: list[dict[str, Any]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            if request.url.path == "/tokenize":
+                tokenize_bodies.append(body)
+                return httpx.Response(200, json={"tokens": [1, 2, 3]})
+            if request.url.path == "/v1/completions":
+                # HTTP 400 non-absent error on completions falls back when auto-routing
+                return httpx.Response(400, json={"error": "not supported on completions"})
+            if request.url.path == "/completion":
+                k = body["n_probs"]
+                toks = _diffuse_tokens(min(k, 8))
+                return httpx.Response(
+                    200,
+                    json={
+                        "content": toks[0][1],
+                        "completion_probabilities": [
+                            {
+                                "id": 1,
+                                "token": toks[0][1],
+                                "logprob": toks[0][2],
+                                "top_logprobs": [
+                                    {
+                                        "id": tid,
+                                        "token": txt,
+                                        "bytes": list(txt.encode("utf-8")),
+                                        "logprob": lp,
+                                    }
+                                    for tid, txt, lp in toks
+                                ],
+                            }
+                        ],
+                    },
+                )
+            if request.url.path == "/v1/chat/completions":
+                # Duplicate surface strings ("same") + special token with bytes=None (<|im_end|>)
+                # and processed chat T=0.5 distribution
+                k = body["top_logprobs"]
+                is_t05 = body.get("temperature") == 0.5
+                raw = [
+                    {
+                        "token": "same",
+                        "bytes": list(b"same"),
+                        "logprob": math.log(0.45 if is_t05 else 0.30),
+                    },
+                    {
+                        "token": "same",
+                        "bytes": list(b"same"),
+                        "logprob": math.log(0.15 if is_t05 else 0.25),
+                    },
+                    {
+                        "token": "<|im_end|>",
+                        "bytes": None,
+                        "logprob": math.log(0.20),
+                    },
+                    {"token": "d", "bytes": list(b"d"), "logprob": math.log(0.10)},
+                    {"token": "e", "bytes": list(b"e"), "logprob": math.log(0.05)},
+                ][:k]
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {"role": "assistant", "content": raw[0]["token"]},
+                                "logprobs": {
+                                    "content": [
+                                        {
+                                            "token": raw[0]["token"],
+                                            "logprob": raw[0]["logprob"],
+                                            "top_logprobs": raw,
+                                        }
+                                    ]
+                                },
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(404)
+
+        async with HTTPDriftClient(
+            base_url="http://localhost:8000",
+            model="qwen3",
+            backend="llamacpp",
+            transport=httpx.MockTransport(handler),
+        ) as client:
+            # First /tokenize sends add_special=True for llamacpp
+            assert await client.tokenize("hello") == (1, 2, 3)
+            assert tokenize_bodies[0].get("add_special") is True
+
+            # Auto route fallback tries /completion and succeeds; chat route gets its own preflight
+            chat_res = await client.capture_distribution(
+                _probe(interface="chat_turn_start", messages=(("user", "hi"),)), k=5
+            )
+            assert chat_res.distribution.identity_mode == "text_compat"
+            # Both T=0.5 shift and duplicate BPE merge disable chat top-K certification
+            assert chat_res.distribution.certified_top_k is False
+            merged_same = next(
+                a for a in chat_res.distribution.alternatives if a.key == "text:same"
+            )
+            assert merged_same.prob == pytest.approx(0.55, rel=1e-9)
+
+        # Explicit non-chat route rejects chat_turn_start cleanly instead of silently ignoring route
+        async with HTTPDriftClient(
+            base_url="http://localhost:8000",
+            model="qwen3",
+            route="openai_completions",
+            transport=httpx.MockTransport(handler),
+        ) as pinned_client:
+            from tool_eval_bench.adapters.kl_client import DriftRouteError
+
+            with pytest.raises(DriftRouteError, match="Explicit route"):
+                await pinned_client.capture_distribution(
+                    _probe(interface="chat_turn_start", messages=(("user", "hi"),)), k=5
+                )
+
+    @pytest.mark.asyncio
+    async def test_context_length_400_does_not_disable_token_id_input(self) -> None:
+        from tool_eval_bench.adapters.kl_client import _looks_like_token_id_rejection
+
+        assert (
+            _looks_like_token_id_rejection(
+                400, "This model's maximum context length is 4096 tokens, prompt has 5000."
+            )
+            is False
+        )
+        assert (
+            _looks_like_token_id_rejection(
+                422, "Invalid type for prompt: expected string, got list of integers."
+            )
+            is True
+        )

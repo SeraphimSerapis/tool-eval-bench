@@ -287,18 +287,29 @@ def _extract_drift_summary(data: CardData) -> tuple[str, str | None] | None:
     kl = get("kl_mean", get("mean_kl_nats", get("kl_lb_nats", None)))
     p95 = get("kl_p95", get("p95_kl_nats", None))
     jsd = get("jsd_mean", get("jsd_bits", None))
-    top1 = get("same_top1_pct", get("same_top1", None))
+    pct_val = get("same_top1_pct", None)
+    ratio_val = get("same_top1", None)
     label = clean(str(get("verdict") or get("status") or get("label") or "")).strip()
 
     parts: list[str] = []
-    if isinstance(kl, (int, float)) and not isinstance(kl, bool) and math.isfinite(kl):
-        parts.append(f"KL {kl:.4f} nats")
-    if isinstance(p95, (int, float)) and not isinstance(p95, bool) and math.isfinite(p95):
-        parts.append(f"p95 {p95:.4f}")
+    if isinstance(kl, (int, float)) and not isinstance(kl, bool) and not math.isnan(kl):
+        parts.append("KL inf nats" if math.isinf(kl) else f"KL {kl:.4f} nats")
+    if isinstance(p95, (int, float)) and not isinstance(p95, bool) and not math.isnan(p95):
+        parts.append("p95 inf" if math.isinf(p95) else f"p95 {p95:.4f}")
     if isinstance(jsd, (int, float)) and not isinstance(jsd, bool) and math.isfinite(jsd):
         parts.append(f"JSD {jsd:.4f} bits")
-    if isinstance(top1, (int, float)) and not isinstance(top1, bool) and math.isfinite(top1):
-        pct = top1 * 100.0 if 0.0 <= top1 <= 1.0 else top1
+    if (
+        isinstance(pct_val, (int, float))
+        and not isinstance(pct_val, bool)
+        and math.isfinite(pct_val)
+    ):
+        parts.append(f"top1 {pct_val:.1f}%")
+    elif (
+        isinstance(ratio_val, (int, float))
+        and not isinstance(ratio_val, bool)
+        and math.isfinite(ratio_val)
+    ):
+        pct = ratio_val * 100.0 if 0.0 <= ratio_val <= 1.0 else ratio_val
         parts.append(f"top1 {pct:.1f}%")
     if label:
         parts.append(label)

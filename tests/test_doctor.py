@@ -18,15 +18,19 @@ from tool_eval_bench.evals.scenarios import ALL_SCENARIOS_WITH_HARDMODE
 
 
 def _endpoint(
-    *, base_url: str = "http://user:secret@127.0.0.1:8000/v1", model: str | None = None
+    *,
+    base_url: str = "http://user:secret@127.0.0.1:8000/v1",
+    model: str | None = None,
+    wire_format: str = "openai",
+    probe_headers: dict[str, str] | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         base_url=base_url,
         api_key="sk-test",
         backend="vllm",
-        wire_format="openai",
+        wire_format=wire_format,
         model=model,
-        probe_headers={},
+        probe_headers=probe_headers or {},
     )
 
 
@@ -341,3 +345,80 @@ def test_doctor_exits_1_when_canary_is_withheld(
     envelope = json.loads(json_out.read_text(encoding="utf-8"))
     assert envelope["status"] == "fail"
     assert envelope["canary"]["status"] == "fail"
+
+
+def test_doctor_latency_failure_not_pass_and_headers_and_parallel_explicit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tool_eval_bench.runner.latency_probe import (
+        ApiTelemetryCheck,
+        CacheRestoreResult,
+        IdleBaseline,
+        LatencyProbeReport,
+    )
+
+    canary_calls: list[dict[str, Any]] = []
+    _patch_probes(monkeypatch, canary_calls=canary_calls)
+
+    seen_headers: list[Any] = []
+
+    def fail_report_probe(*args: Any, **kwargs: Any) -> LatencyProbeReport:
+        seen_headers.append(kwargs.get("headers"))
+        return LatencyProbeReport(
+            model="Qwen3-8B",
+            base_url="http://localhost:8000/v1",
+            quick=True,
+            full=False,
+            passed=False,
+            telemetry=ApiTelemetryCheck(error="boom at http://secret-box:8000/v1"),
+            idle_baseline=IdleBaseline(successful_requests=0),
+            cache_restore=CacheRestoreResult(error="failed"),
+        )
+
+    console = Console(record=True, width=120)
+    with pytest.raises(SystemExit) as ex_fail:
+        doctor_cli.run_doctor_command(
+            _args(output_dir=str(tmp_path), parallel=1, parallel_explicit=True, doctor_quick=True),
+            console,
+            _endpoint(probe_headers={"X-Custom": "1"}),
+            latency_probe_fn=fail_report_probe,
+        )
+    assert ex_fail.value.code == 1
+    out = console.export_text()
+    assert "FAIL" in out
+    assert "secret-box" not in out
+    assert seen_headers == [{"X-Custom": "1"}]
+    capsys.readouterr()
+
+    # Real LatencyProbeReport passing case uses median_ttft_ms and preserves explicit --parallel 1
+    def pass_report_probe(*args: Any, **kwargs: Any) -> LatencyProbeReport:
+        return LatencyProbeReport(
+            model="Qwen3-8B",
+            base_url="http://localhost:8000/v1",
+            quick=True,
+            full=False,
+            passed=True,
+            telemetry=ApiTelemetryCheck(),
+            idle_baseline=IdleBaseline(requests=2, successful_requests=2, median_ttft_ms=33.4),
+            cache_restore=CacheRestoreResult(speedup_ratio=3.1, kv_block_size=16),
+        )
+
+    doctor_cli.run_doctor_command(
+        _args(output_dir=str(tmp_path), parallel=1, parallel_explicit=True, json=True),
+        Console(quiet=True),
+        _endpoint(),
+        latency_probe_fn=pass_report_probe,
+    )
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["status"] == "pass"
+    assert "idle TTFT 33 ms" in summary["probes"]["cache_latency"]["detail"]
+    assert canary_calls[0]["concurrency"] == 1
+
+    # Non-OpenAI wire format skips cache probe without failing
+    doctor_cli.run_doctor_command(
+        _args(doctor_quick=True, json=True),
+        Console(quiet=True),
+        _endpoint(wire_format="anthropic"),
+    )
+    anth_summary = json.loads(capsys.readouterr().out)
+    assert anth_summary["probes"]["cache_latency"]["status"] == "skipped"

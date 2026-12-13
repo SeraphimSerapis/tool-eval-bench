@@ -1021,6 +1021,8 @@ def test_concise_top_help_and_help_all_and_new_subcommands(
         (["--probe", "--doctor"], "--probe cannot be combined"),
         (["--doctor-quick"], "--doctor-quick requires doctor"),
         (["--check-cache"], "--check-cache requires probe"),
+        (["--probe", "--probe-quick", "--probe-full"], "--probe-quick cannot be combined"),
+        (["--drift"], "--drift requires --drift-ref"),
         (
             ["--drift-capture", "--drift-ref", "ref.kl.json.gz"],
             "--drift-capture cannot be combined",

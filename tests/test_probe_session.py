@@ -1211,3 +1211,25 @@ def test_check_cache_and_latency_and_run_probe_mode(
         )
     assert exc_nm_con.value.code == 1
     assert "cache and latency behavior" in nm_buf.getvalue()
+
+    # probe --quick alone activates quick cache/latency check and emits probe_summary
+    seen_cache_kw.clear()
+    args_q = parser.parse_args(["--probe", "--json", "--base-url", "http://gpu.test:8000"])
+    args_q.probe_quick = True
+    with pytest.raises(SystemExit) as exc_q:
+        probe.run_probe_mode(args_q, Console(quiet=True), endpoint, parser=parser)
+    assert exc_q.value.code == 0
+    assert seen_cache_kw["quick"] is True and seen_cache_kw["full"] is False
+    q_sum = json.loads(capsys.readouterr().out.strip())
+    assert q_sum["event"] == "probe_summary" and "cache" in q_sum["checks"]
+
+    # Non-OpenAI probe --full skips cache probe without failing tools/template
+    ep_gemini = SimpleNamespace(**{**vars(endpoint), "wire_format": "gemini"})
+    args_gem = parser.parse_args(["--probe", "--json", "--base-url", "http://gpu.test:8000"])
+    args_gem.probe_full = True
+    with pytest.raises(SystemExit) as exc_gem:
+        probe.run_probe_mode(args_gem, Console(quiet=True), ep_gemini, parser=parser)
+    assert exc_gem.value.code == 0
+    gem_cap = capsys.readouterr()
+    gem_sum = json.loads(gem_cap.out.strip())
+    assert gem_sum["checks"]["cache"]["status"] == "skipped"

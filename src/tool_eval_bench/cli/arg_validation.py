@@ -251,8 +251,16 @@ def _prepare_args(
     ):
         if getattr(args, attr, False) and not args.probe:
             parser.error(f"{flag} requires probe or --probe")
+    if getattr(args, "probe_quick", False) and getattr(args, "probe_full", False):
+        parser.error("--probe-quick cannot be combined with --probe-full")
     if getattr(args, "doctor_quick", False) and not getattr(args, "doctor", False):
         parser.error("--doctor-quick requires doctor or --doctor")
+    if (
+        getattr(args, "drift", False)
+        and not getattr(args, "drift_ref", None)
+        and not getattr(args, "drift_diff", None)
+    ):
+        parser.error("--drift requires --drift-ref")
     if args.probe and (
         getattr(args, "doctor", False)
         or getattr(args, "drift", False)

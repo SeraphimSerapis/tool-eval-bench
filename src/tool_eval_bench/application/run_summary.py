@@ -32,6 +32,7 @@ RUN_TYPE_LABELS: dict[str, str] = {
     "needle": "Needle",
     "toolscale": "Toolscale",
     "decision": "Decision",
+    "kl-drift": "KL drift",
 }
 
 _ACCURACY_NAMES = {"gsm8k": "GSM8K", "mmlu": "MMLU", "mmlu-pro": "MMLU-Pro", "ifeval": "IFEval"}
@@ -98,6 +99,8 @@ def headline(run: Mapping[str, Any]) -> dict[str, Any] | None:
             "%",
             detail=f"effective to {context:,} tokens" if context else None,
         )
+    if kind == "kl-drift":
+        return _kl_drift_headline(scores)
     if kind in _ACCURACY_NAMES:
         result = accuracy_result(_ACCURACY_NAMES[kind], run)
         if result is None or math.isnan(result.accuracy):
@@ -128,6 +131,8 @@ def detail(run: Mapping[str, Any]) -> dict[str, Any] | None:
         return _pressure_detail(scores)
     if kind == "needle":
         return _needle_detail(run)
+    if kind == "kl-drift":
+        return _kl_drift_detail(scores)
     if kind in _ACCURACY_NAMES:
         result = accuracy_result(_ACCURACY_NAMES[kind], run)
         if result is not None:
@@ -287,6 +292,61 @@ def _needle_detail(run: Mapping[str, Any]) -> dict[str, Any]:
         _column("context_tokens", "Context", "tokens"),
         _column("depth_percent", "Depth", "%"),
         _column("outcome", "Outcome", ""),
+    ]
+    return {"stats": _present(stats), "table": _table(columns, rows)}
+
+
+def _kl_drift_headline(scores: Mapping[str, Any]) -> dict[str, Any] | None:
+    overall = scores.get("overall_weighted")
+    if not isinstance(overall, Mapping):
+        return None
+    top1 = _number(overall.get("top1_agreement_rate"))
+    detail = f"top1 {top1 * 100:.1f}%" if top1 is not None else None
+    mean_kl = _number(overall.get("mean_kl_lb_nats"))
+    if mean_kl is not None:
+        return {"label": "mean KL", "value": round(mean_kl, 4), "unit": "nats", "detail": detail}
+    p95_kl = _number(overall.get("p95_kl_lb_nats"))
+    if p95_kl is not None:
+        return {"label": "p95 KL", "value": round(p95_kl, 4), "unit": "nats", "detail": detail}
+    if overall.get("mean_kl_lb_is_infinite") or overall.get("p95_kl_lb_is_infinite"):
+        return {"label": "mean KL", "value": "inf", "unit": "nats", "detail": detail}
+    return None
+
+
+def _kl_drift_detail(scores: Mapping[str, Any]) -> dict[str, Any]:
+    overall = scores.get("overall_weighted")
+    ov: Mapping[str, Any] = overall if isinstance(overall, Mapping) else {}
+    mean_kl: Any = "inf" if ov.get("mean_kl_lb_is_infinite") else _number(ov.get("mean_kl_lb_nats"))
+    p95_kl: Any = "inf" if ov.get("p95_kl_lb_is_infinite") else _number(ov.get("p95_kl_lb_nats"))
+    stats = [
+        _stat("Mean KL LB", mean_kl, "nats", digits=4),
+        _stat("p95 KL LB", p95_kl, "nats", digits=4),
+        _stat("Mean JSD LB", _number(ov.get("mean_jsd_lb_bits")), "bits", digits=4),
+        _stat("Top-1 agree", _scaled(ov.get("top1_agreement_rate"), 100), "%"),
+        _stat("Common K", _number(scores.get("common_k")), "", digits=0),
+        _stat("Positions", _number(scores.get("total_positions")), "", digits=0),
+    ]
+    rows: list[dict[str, Any]] = []
+    for st in _rows(scores.get("strata")):
+        rows.append(
+            {
+                "stratum": st.get("stratum"),
+                "count": _number(st.get("count")),
+                "mean_kl": "inf"
+                if st.get("mean_kl_lb_is_infinite")
+                else _round(_number(st.get("mean_kl_lb_nats")), 4),
+                "p95_kl": "inf"
+                if st.get("p95_kl_lb_is_infinite")
+                else _round(_number(st.get("p95_kl_lb_nats")), 4),
+                "top1_pct": _round(_scaled(st.get("top1_agreement_rate"), 100), 1),
+            }
+        )
+    columns = [
+        _column("stratum", "Stratum", ""),
+        _column("count", "n", ""),
+        _column("mean_kl", "Mean KL", "nats"),
+        _column("p95_kl", "p95 KL", "nats"),
+        _column("top1_pct", "Top-1", "%"),
     ]
     return {"stats": _present(stats), "table": _table(columns, rows)}
 

@@ -96,6 +96,25 @@ class TokenDistribution:
     censored_count: int = 0
     repaired: bool = False
     repair_magnitude: float = 0.0
+    sum_rounded: bool = False
+
+
+def _tail_from_probs(probs: Sequence[float]) -> tuple[float, float]:
+    """Compute ``(head_mass, tail_mass)`` without binary64 cancellation near 1.0."""
+    desc = sorted(probs, reverse=True)
+    residual = math.fsum([1.0 - desc[0], *(-p for p in desc[1:])])
+    if residual > 0.0:
+        return min(1.0, math.fsum(desc)), residual
+    return 1.0, 0.0
+
+
+def logsumexp(logprobs: Sequence[float]) -> float:
+    """Compute ``log(sum(exp(lp)))`` without underflow or overflow."""
+    m = max(logprobs)
+    if math.isinf(m) and m < 0.0:
+        return m
+    total = math.fsum(math.exp(lp - m) for lp in logprobs)
+    return min(0.0, m + math.log(total))
 
 
 @dataclass(frozen=True, slots=True)
@@ -454,6 +473,8 @@ def build_token_distribution(
 
     raw_probs = [math.exp(lp) for _, lp, _, _, _ in uncensored]
     raw_sum = math.fsum(raw_probs)
+    desc_raw = sorted(raw_probs, reverse=True)
+    raw_residual = math.fsum([1.0 - desc_raw[0], *(-p for p in desc_raw[1:])])
     if raw_sum > 1.0 + SUM_OVERSHOOT_TOLERANCE:
         raise ValueError(
             f"Probability sum {raw_sum:.6f} exceeds 1.0 + {SUM_OVERSHOOT_TOLERANCE} "
@@ -461,8 +482,9 @@ def build_token_distribution(
         )
 
     overshoot = 0.0
+    sum_rounded = raw_residual < 0.0
     if raw_sum > 1.0:
-        diff = raw_sum - 1.0
+        diff = -raw_residual
         scale = raw_sum
         norm_probs = [p / scale for p in raw_probs]
         norm_sum = math.fsum(norm_probs)
@@ -477,13 +499,9 @@ def build_token_distribution(
         norm_probs = raw_probs
         norm_lps = [lp for _, lp, _, _, _ in uncensored]
 
-    head_sum = math.fsum(norm_probs)
-    if abs(1.0 - head_sum) <= _FLOAT64_SUM_ROUNDING_TOLERANCE:
-        head_mass = 1.0
-        tail_mass = 0.0
-    else:
-        head_mass = min(1.0, max(0.0, head_sum))
-        tail_mass = max(0.0, 1.0 - head_mass)
+    head_mass, tail_mass = _tail_from_probs(norm_probs)
+    if tail_mass == 0.0 and raw_residual < 0.0:
+        sum_rounded = True
 
     built = sorted(
         (
@@ -526,6 +544,7 @@ def build_token_distribution(
         censored_count=censored_count,
         repaired=repaired,
         repair_magnitude=repair_magnitude,
+        sum_rounded=sum_rounded,
     )
 
 
@@ -536,13 +555,9 @@ def truncate_distribution(dist: TokenDistribution, k: int) -> TokenDistribution:
     if len(dist.alternatives) <= k and dist.requested_k == k:
         return dist
     kept = dist.alternatives[:k]
-    head_sum = math.fsum(alt.prob for alt in kept)
-    if abs(1.0 - head_sum) <= _FLOAT64_SUM_ROUNDING_TOLERANCE:
-        head_mass = 1.0
-        tail_mass = 0.0
-    else:
-        head_mass = min(1.0, max(0.0, head_sum))
-        tail_mass = max(0.0, 1.0 - head_mass)
+    kept_probs = [alt.prob for alt in kept]
+    head_mass, tail_mass = _tail_from_probs(kept_probs)
+    sum_rounded = dist.sum_rounded or (math.fsum(kept_probs) > 1.0)
     eff_certified = bool(dist.certified_top_k and dist.censored_count == 0)
     if len(kept) < k and tail_mass > _FLOAT64_SUM_ROUNDING_TOLERANCE:
         eff_certified = False
@@ -560,6 +575,7 @@ def truncate_distribution(dist: TokenDistribution, k: int) -> TokenDistribution:
         censored_count=dist.censored_count,
         repaired=dist.repaired,
         repair_magnitude=dist.repair_magnitude,
+        sum_rounded=sum_rounded,
     )
 
 
@@ -603,7 +619,7 @@ def _rekey_distribution(dist: TokenDistribution, target_mode: IdentityMode) -> T
             )
         else:
             prob_sum = math.fsum(a.prob for a in group)
-            lp = min(0.0, math.log(prob_sum)) if prob_sum > 0.0 else max(a.logprob for a in group)
+            lp = logsumexp([a.logprob for a in group])
             first = group[0]
             merged.append(
                 TokenAlternative(
@@ -617,13 +633,15 @@ def _rekey_distribution(dist: TokenDistribution, target_mode: IdentityMode) -> T
             )
     merged.sort(key=lambda alt: (-alt.prob, -alt.logprob, alt.key))
     alts = tuple(merged)
-    # Coarsening preserves head_mass / tail_mass; min_head_prob stays a lower bound
-    # only when no distinct tail-like collision increased below-K uncertainty.
     return TokenDistribution(
         alternatives=alts,
         requested_k=dist.requested_k,
         identity_mode=target_mode,
-        certified_top_k=dist.certified_top_k and len(alts) == len(dist.alternatives),
+        certified_top_k=bool(
+            dist.certified_top_k
+            and target_mode == "token_id"
+            and len(alts) == len(dist.alternatives)
+        ),
         head_mass=dist.head_mass,
         tail_mass=dist.tail_mass,
         min_head_prob=alts[-1].prob,
@@ -633,6 +651,7 @@ def _rekey_distribution(dist: TokenDistribution, target_mode: IdentityMode) -> T
         censored_count=dist.censored_count,
         repaired=dist.repaired,
         repair_magnitude=dist.repair_magnitude,
+        sum_rounded=dist.sum_rounded,
     )
 
 
@@ -714,8 +733,82 @@ def binary_jsd_bits(p: float, q: float) -> float:
 
 
 def _safe_residual_epsilon(dist: TokenDistribution) -> float:
-    base = _CENSORED_SAFE_BOUND_EPS if dist.censored_count > 0 else _MIN_SAFE_BOUND_EPS
+    if dist.censored_count > 0:
+        base = _CENSORED_SAFE_BOUND_EPS
+    elif dist.repaired:
+        base = _MIN_SAFE_BOUND_EPS
+    else:
+        base = _FLOAT64_SUM_ROUNDING_TOLERANCE
     return min(1.0, max(dist.repair_magnitude, base))
+
+
+def _waterfill_side(
+    ref_probs: Sequence[float],
+    target_probs: Sequence[float],
+    r_ref: float,
+    r_target: float,
+    target_tail: float,
+) -> tuple[list[float], float]:
+    """Allocate up to *target_tail* from *r_target* onto *target_probs* to minimize partition KL/JSD."""
+    if target_tail <= 0.0 or not ref_probs:
+        return list(target_probs), r_target
+    active = sorted(
+        (i for i in range(len(ref_probs)) if ref_probs[i] > 0.0),
+        key=lambda i: target_probs[i] / ref_probs[i],
+    )
+    if not active:
+        return list(target_probs), r_target
+    p_sum = 0.0
+    q_sum = 0.0
+    alpha = 0.0
+    used_cnt = 0
+    hit_eq = False
+    for idx_pos, i in enumerate(active):
+        p_sum += ref_probs[i]
+        q_sum += target_probs[i]
+        used_cnt = idx_pos + 1
+        r_next = (
+            target_probs[active[idx_pos + 1]] / ref_probs[active[idx_pos + 1]]
+            if idx_pos + 1 < len(active)
+            else float("inf")
+        )
+        alpha_cap = (target_tail + q_sum) / p_sum
+        alpha_eq = ((r_target + q_sum) / (r_ref + p_sum)) if r_ref > 0.0 else alpha_cap
+        hit_eq = alpha_eq <= alpha_cap
+        cand = alpha_eq if hit_eq else alpha_cap
+        if cand <= r_next:
+            alpha = cand
+            break
+        alpha = cand
+
+    updated = list(target_probs)
+    delta_total = 0.0
+    for i in active[:used_cnt]:
+        delta = max(0.0, alpha * ref_probs[i] - target_probs[i])
+        updated[i] = target_probs[i] + delta
+        delta_total += delta
+    if hit_eq and r_ref > 0.0:
+        r_updated = alpha * r_ref
+    else:
+        r_updated = max(0.0, r_target - min(target_tail, delta_total))
+    return updated, r_updated
+
+
+def _relax_coarsened_partition(
+    p_common: Sequence[float],
+    q_common: Sequence[float],
+    r_p: float,
+    r_q: float,
+    p_tail: float,
+    q_tail: float,
+) -> tuple[list[float], list[float], float, float]:
+    """Minimize common+residual KL/JSD over hidden tail assignments on aliased surface keys."""
+    pc, qc, rp, rq = list(p_common), list(q_common), r_p, r_q
+    for _ in range(12):
+        qc, rq = _waterfill_side(pc, q_common, rp, r_q, q_tail)
+        pc, rp = _waterfill_side(qc, p_common, rq, r_p, p_tail)
+    qc, rq = _waterfill_side(pc, q_common, rp, r_q, q_tail)
+    return pc, qc, rp, rq
 
 
 def _effective_tau(dist: TokenDistribution) -> float:
@@ -751,34 +844,53 @@ def compare_distributions(
     r_q = min(1.0, math.fsum([alt.prob for alt in b_alts] + [q_dist.tail_mass]))
 
     numerically_uncertain = False
-    q_unrepaired_exact = not q_dist.repaired and q_dist.censored_count == 0
+    q_unrepaired_exact = (
+        not q_dist.repaired and not q_dist.sum_rounded and q_dist.censored_count == 0
+    )
+
+    p_common_orig = [p_map[key].prob for key in common_keys]
+    q_common_orig = [q_map[key].prob for key in common_keys]
+    if shared_mode != "token_id":
+        p_common_eff, q_common_eff, rp_eff, rq_eff = _relax_coarsened_partition(
+            p_common_orig,
+            q_common_orig,
+            r_p,
+            r_q,
+            p_dist.tail_mass,
+            q_dist.tail_mass,
+        )
+    else:
+        p_common_eff, q_common_eff, rp_eff, rq_eff = p_common_orig, q_common_orig, r_p, r_q
 
     # Common partition lower bound L_C
-    head_kl_terms = [
-        p_map[key].prob * (p_map[key].logprob - q_map[key].logprob)
-        for key in common_keys
-        if p_map[key].prob > 0.0
-    ]
+    head_kl_terms: list[float] = []
+    for idx_c, key in enumerate(common_keys):
+        pk = p_common_eff[idx_c]
+        qk = q_common_eff[idx_c]
+        if pk <= 0.0:
+            continue
+        if pk == p_common_orig[idx_c] and qk == q_common_orig[idx_c]:
+            head_kl_terms.append(pk * (p_map[key].logprob - q_map[key].logprob))
+        else:
+            head_kl_terms.append(pk * (math.log(pk) - math.log(qk)))
     head_kl = math.fsum(head_kl_terms)
 
-    if r_p == 0.0:
+    if rp_eff == 0.0:
         res_kl = 0.0
-    elif r_q > 0.0:
-        res_kl = r_p * math.log(r_p / r_q)
+    elif rq_eff > 0.0:
+        res_kl = rp_eff * math.log(rp_eff / rq_eff)
     elif q_unrepaired_exact:
         res_kl = math.inf
     else:
         numerically_uncertain = True
         r_q_safe = _safe_residual_epsilon(q_dist)
-        res_kl = r_p * math.log(r_p / r_q_safe)
+        res_kl = rp_eff * math.log(rp_eff / r_q_safe)
 
     l_c = math.inf if math.isinf(res_kl) else max(0.0, head_kl + res_kl)
 
     # Common partition JSD lower bound
     jsd_c_terms: list[float] = []
-    for key in common_keys:
-        pk = p_map[key].prob
-        qk = q_map[key].prob
+    for pk, qk in zip(p_common_eff, q_common_eff, strict=True):
         mk = 0.5 * (pk + qk)
         if mk > 0.0:
             term = 0.0
@@ -787,18 +899,18 @@ def compare_distributions(
             if qk > 0.0:
                 term += 0.5 * qk * math.log(qk / mk)
             jsd_c_terms.append(term)
-    m_r = 0.5 * (r_p + r_q)
+    m_r = 0.5 * (rp_eff + rq_eff)
     if m_r > 0.0:
         term = 0.0
-        if r_p > 0.0:
-            term += 0.5 * r_p * math.log(r_p / m_r)
-        if r_q > 0.0:
-            term += 0.5 * r_q * math.log(r_q / m_r)
+        if rp_eff > 0.0:
+            term += 0.5 * rp_eff * math.log(rp_eff / m_r)
+        if rq_eff > 0.0:
+            term += 0.5 * rq_eff * math.log(rq_eff / m_r)
         jsd_c_terms.append(term)
     jsd_c_bits = min(1.0, max(0.0, math.fsum(jsd_c_terms) / math.log(2.0)))
 
     # Prefix event bounds on A = S_P \ S_Q
-    q_cert = q_dist.certified_top_k and q_dist.censored_count == 0
+    q_cert = q_dist.certified_top_k and q_dist.censored_count == 0 and shared_mode == "token_id"
     eps_q = q_dist.tail_mass
     if eps_q == 0.0 and not q_unrepaired_exact:
         eps_q_safe = _safe_residual_epsilon(q_dist)
@@ -829,7 +941,7 @@ def compare_distributions(
         jsd_a_max = max(jsd_a_max, binary_jsd_bits(a_j, q_ev))
 
     # Prefix event bounds on B = S_Q \ S_P
-    p_cert = p_dist.certified_top_k and p_dist.censored_count == 0
+    p_cert = p_dist.certified_top_k and p_dist.censored_count == 0 and shared_mode == "token_id"
     eps_p = p_dist.tail_mass
     tau_p = _effective_tau(p_dist)
     q_safe_gap = _safe_residual_epsilon(q_dist) if not q_unrepaired_exact else 0.0

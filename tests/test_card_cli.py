@@ -827,3 +827,39 @@ class TestTerminalAndComparisonModes:
         args2.card_vs_run = ["run-b"]
         card_cli.run_card_command(args2, console)
         assert "sign p=0.031" in out2.read_text(encoding="utf-8")
+
+        # Multi-trial session comparison suppresses conflicting single-trial paired p-value
+        from tool_eval_bench.domain.card import DriftCardSummary
+
+        left_mt = dataclasses.replace(
+            FULL_CARD,
+            model="MT-A",
+            tool_eval=dataclasses.replace(FULL_CARD.tool_eval, trials=3),  # type: ignore[arg-type]
+        )
+        right_mt = dataclasses.replace(
+            FULL_CARD,
+            model="MT-B",
+            tool_eval=dataclasses.replace(FULL_CARD.tool_eval, trials=3),  # type: ignore[arg-type]
+        )
+        mt_seq = iter([left_mt, right_mt])
+        monkeypatch.setattr(card_cli, "load_card_data", lambda **_: next(mt_seq))
+        monkeypatch.setattr(
+            card_cli,
+            "_renderer",
+            lambda: card_cli.importlib.import_module("tool_eval_bench.storage.reports.card"),
+        )
+        out3 = tmp_path / "shootout-mt.svg"
+        args3 = _args(["card", "sess-aaaa11", "-o", str(out3)])
+        args3.card_vs = "sess-bbbb22"
+        card_cli.run_card_command(args3, console)
+        assert "sign p=" not in out3.read_text(encoding="utf-8")
+
+        drift_only_card = dataclasses.replace(
+            FULL_CARD,
+            perf=(),
+            tool_eval=None,
+            needle=None,
+            accuracy=(),
+            drift=DriftCardSummary(mean_kl_nats=0.01, p95_kl_nats=0.03),
+        )
+        assert card_cli._card_has_data(drift_only_card) is True

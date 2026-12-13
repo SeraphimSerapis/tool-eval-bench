@@ -18,6 +18,8 @@ import httpx
 
 from tool_eval_bench.domain.engines import LLAMACPP, engine_profile
 from tool_eval_bench.domain.kl_drift import (
+    IDENTITY_MODE_RANK,
+    LOGPROB_SENTINEL_CENSORED,
     POSITIVE_LOGPROB_TOLERANCE,
     CapturedDistribution,
     DriftCapability,
@@ -27,6 +29,7 @@ from tool_eval_bench.domain.kl_drift import (
     build_token_distribution,
     canonical_token_key,
     compute_prompt_sha256,
+    logsumexp,
 )
 from tool_eval_bench.utils.headers import USER_AGENT, merge_headers
 from tool_eval_bench.utils.urls import (
@@ -91,6 +94,7 @@ def validate_neutral_sampling(extra_params: Mapping[str, Any] | None) -> dict[st
         ("temperature", 1.0),
         ("top_p", 1.0),
         ("repeat_penalty", 1.0),
+        ("repetition_penalty", 1.0),
         ("presence_penalty", 0.0),
         ("frequency_penalty", 0.0),
     ):
@@ -196,18 +200,17 @@ def _entries_to_distribution(
     if not raw_entries:
         raise DriftProtocolError("Server returned empty top_logprobs")
 
-    # Determine identity mode across raw entries before truncation so keys are canonical.
+    # Determine the finest identity mode supported uniformly across raw entries,
+    # never exceeding forced_identity_mode when special/colliding tokens drop bytes.
     inferred_mode = _select_uniform_identity_mode(raw_entries)
-    mode = forced_identity_mode or inferred_mode
+    mode = (
+        forced_identity_mode
+        if forced_identity_mode is not None
+        and IDENTITY_MODE_RANK[forced_identity_mode] <= IDENTITY_MODE_RANK[inferred_mode]
+        else inferred_mode
+    )
 
-    # Validate forced mode presence across every entry.
-    for idx, entry in enumerate(raw_entries):
-        canonical_token_key(
-            identity_mode=mode,
-            token_id=entry.get("token_id"),
-            token_bytes=entry.get("token_bytes"),
-            token_text=entry.get("token_text"),
-        )
+    for entry in raw_entries:
         entry["key"] = canonical_token_key(
             identity_mode=mode,
             token_id=entry.get("token_id"),
@@ -221,7 +224,6 @@ def _entries_to_distribution(
             and entry.get("token_text") == sampled_token_hint
             and math.isclose(entry["logprob"], sampled_logprob_hint, rel_tol=0.0, abs_tol=1e-9)
         )
-        _ = idx
 
     # Handle K+1 sampled-token insertion cleanly: sort descending by logprob
     # (putting an appended out-of-top-K sampled token last on ties) and keep [:k].
@@ -231,21 +233,38 @@ def _entries_to_distribution(
             key=lambda e: (-e["logprob"], 1 if e["_is_sampled_extra"] else 0, e["key"]),
         )[:k]
 
-    clean_entries = [
-        {
-            "key": e["key"],
-            "logprob": e["logprob"],
-            "token_id": e.get("token_id"),
-            "token_bytes": e.get("token_bytes"),
-            "token_text": e.get("token_text"),
-        }
-        for e in raw_entries
-    ]
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for e in raw_entries:
+        grouped.setdefault(e["key"], []).append(e)
+
+    merged_duplicates = False
+    clean_entries: list[dict[str, Any]] = []
+    for key, group in grouped.items():
+        first = group[0]
+        if len(group) == 1:
+            merged_lp = float(first["logprob"])
+        else:
+            merged_duplicates = True
+            valid_lps = [
+                float(item["logprob"])
+                for item in group
+                if float(item["logprob"]) > LOGPROB_SENTINEL_CENSORED
+            ]
+            merged_lp = logsumexp(valid_lps) if valid_lps else LOGPROB_SENTINEL_CENSORED
+        clean_entries.append(
+            {
+                "key": key,
+                "logprob": merged_lp,
+                "token_id": first.get("token_id"),
+                "token_bytes": first.get("token_bytes"),
+                "token_text": first.get("token_text"),
+            }
+        )
     return build_token_distribution(
         clean_entries,
         requested_k=k,
         identity_mode=mode,
-        certified_top_k=certified_top_k,
+        certified_top_k=certified_top_k and not merged_duplicates,
     )
 
 
@@ -478,10 +497,19 @@ def _looks_like_token_id_rejection(status_code: int, body_text: str) -> bool:
     if status_code not in (400, 422):
         return False
     lowered = body_text.lower()
-    return any(
+    if any(
+        ctx in lowered
+        for ctx in ("context length", "maximum context", "context window", "too many tokens")
+    ):
+        return False
+    if "token_id" in lowered or "token id" in lowered:
+        return True
+    has_prompt_ref = "prompt" in lowered or "input" in lowered
+    has_type_marker = any(
         marker in lowered
-        for marker in ("prompt", "string", "str", "type", "token", "integer", "list", "invalid")
+        for marker in ("string", "str", "type", "list", "array", "integer", "expected")
     )
+    return has_prompt_ref and has_type_marker
 
 
 def _is_endpoint_absent_status(status_code: int) -> bool:
@@ -526,6 +554,9 @@ class HTTPDriftClient:
         self._supports_token_id_input: bool = True
         self._identity_mode: IdentityMode | None = None
         self._certified_top_k: bool = True
+        self._chat_preflight_done: bool = False
+        self._chat_identity_mode: IdentityMode | None = None
+        self._chat_certified_top_k: bool = False
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -599,6 +630,8 @@ class HTTPDriftClient:
                 "echo",
                 "post_sampling_probs",
                 "n",
+                "repeat_penalty",
+                "repetition_penalty",
             }
         }
         if route == "openai_completions":
@@ -766,6 +799,7 @@ class HTTPDriftClient:
         first_dist: TokenDistribution | None = None
         chosen_probe: DriftProbeSpec | None = None
         last_absent_reason: str | None = None
+        first_failure: tuple[DriftRoute, str] | None = None
 
         for route in routes:
             try:
@@ -783,131 +817,40 @@ class HTTPDriftClient:
                 last_absent_reason = str(exc)
                 continue
             except (DriftProtocolError, DriftClientError) as exc:
-                return _rejected_capability(route, str(exc))
+                if self._explicit_route is not None:
+                    return _rejected_capability(route, str(exc))
+                if first_failure is None:
+                    first_failure = (route, str(exc))
+                continue
 
         if chosen_route is None or first_dist is None or chosen_probe is None:
+            if first_failure is not None:
+                return _rejected_capability(*first_failure)
             return _rejected_capability(
                 routes[0],
                 last_absent_reason or "No supported logprobs endpoint found",
             )
 
-        # Reject endpoints that ignored k (returned fewer than min(k, 5) tokens while tail > 1%)
-        if k >= 5 and len(first_dist.alternatives) < 5 and first_dist.tail_mass > 0.01:
-            return _rejected_capability(
-                chosen_route,
-                f"Server ignored requested k={k}: returned only "
-                f"{len(first_dist.alternatives)} token(s) with tail_mass={first_dist.tail_mass:.3f}",
-            )
-
-        # Probe k=1 and k=5 on the same diffuse prompt to detect silent top-K renormalization.
-        try:
-            d_1 = (
-                first_dist
-                if k == 1
-                else (
-                    await self._request_step(
-                        chosen_route,
-                        chosen_probe,
-                        k=1,
-                        temperature=1.0,
-                        forced_identity_mode=first_dist.identity_mode,
-                    )
-                )[0]
-            )
-            d_5 = (
-                first_dist
-                if k == 5
-                else (
-                    await self._request_step(
-                        chosen_route,
-                        chosen_probe,
-                        k=5,
-                        temperature=1.0,
-                        forced_identity_mode=first_dist.identity_mode,
-                    )
-                )[0]
-            )
-        except (DriftProtocolError, DriftClientError, _EndpointAbsentError) as exc:
-            return _rejected_capability(chosen_route, str(exc))
-
-        # Check silent top-K renormalization invariants.
-        if d_1.head_mass >= _RENORM_SUM_NEAR_ONE and d_5.top1_prob < 0.98:
-            return _rejected_capability(
-                chosen_route,
-                "Server silently renormalizes top-K logprobs (k=1 probability collapsed to 1.0 "
-                f"while k=5 top1={d_5.top1_prob:.3f})",
-            )
-        if (
-            _common_token_prob_shift(d_1, first_dist) > _RENORM_PROB_TOLERANCE
-            or _common_token_prob_shift(d_5, first_dist) > _RENORM_PROB_TOLERANCE
-            or abs(d_1.top1_prob - d_5.top1_prob) > _RENORM_PROB_TOLERANCE
-        ):
-            return _rejected_capability(
-                chosen_route,
-                "Server silently renormalizes top-K logprobs (token probabilities shifted across k=1, k=5, k)",
-            )
-        if len(first_dist.alternatives) > 5 and d_5.head_mass >= _RENORM_SUM_NEAR_ONE:
-            top5_in_k = math.fsum(alt.prob for alt in first_dist.alternatives[:5])
-            if top5_in_k < 0.98:
-                return _rejected_capability(
-                    chosen_route,
-                    "Server silently renormalizes top-5 logprobs (sum at k=5 is ~1.0 despite "
-                    f"top-5 mass {top5_in_k:.3f} at k={k})",
-                )
-
-        # Probe T=0.5 vs T=1.0 to detect processed (post-temperature/post-sampling) logprobs.
-        k_temp = min(k, 5) if k >= 5 else 5
-        ref_t1 = d_5 if k_temp == 5 else first_dist
-        warnings: list[str] = []
-        raw_logprobs = True
-        logprobs_kind = "raw"
-        certified_top_k = first_dist.certified_top_k
-        max_top_k = len(first_dist.alternatives) if not first_dist.certified_top_k else k
-        if not first_dist.certified_top_k and first_dist.tail_mass > 1e-6:
-            warnings.append(
-                f"Server returned {len(first_dist.alternatives)} of {k} requested alternatives "
-                "with non-zero tail mass; top-K certification disabled."
-            )
-        try:
-            d_t05, _ = await self._request_step(
-                chosen_route,
-                chosen_probe,
-                k=k_temp,
-                temperature=0.5,
-                forced_identity_mode=first_dist.identity_mode,
-            )
-            if _distribution_prob_shift(ref_t1, d_t05) > _TEMP_PROB_TOLERANCE:
-                raw_logprobs = False
-                logprobs_kind = "processed"
-                certified_top_k = False
-                warnings.append(
-                    "Server logprobs change between temperature=1.0 and temperature=0.5 "
-                    "(processed/post-temperature logprobs detected); top-K certification disabled."
-                )
-        except (DriftProtocolError, DriftClientError, _EndpointAbsentError) as exc:
-            certified_top_k = False
-            raw_logprobs = False
-            logprobs_kind = "unknown"
-            warnings.append(f"Temperature=0.5 raw-logprob probe failed ({exc}); top-K uncertified.")
-
-        # Determine uniform identity_mode from all inspected alternatives.
-        uniform_mode = first_dist.identity_mode
-        if d_5.identity_mode != uniform_mode or d_1.identity_mode != uniform_mode:
-            uniform_mode = "text_compat"
+        (
+            invariance_ok,
+            invariance_err,
+            uniform_mode,
+            certified_top_k,
+            raw_logprobs,
+            logprobs_kind,
+            max_top_k,
+            warnings,
+        ) = await self._verify_route_invariants(chosen_route, chosen_probe, first_dist, k=k)
+        if not invariance_ok:
+            return _rejected_capability(chosen_route, invariance_err or "Invariance check failed")
 
         supports_chat = chosen_route == "openai_chat_turn_start"
-        if probe_chat and chosen_route != "openai_chat_turn_start":
-            try:
-                chat_probe = self._make_diffuse_probe(0, "openai_chat_turn_start")
-                await self._request_step(
-                    "openai_chat_turn_start",
-                    chat_probe,
-                    k=min(k, 5),
-                    temperature=1.0,
-                )
-                supports_chat = True
-            except (DriftProtocolError, DriftClientError, _EndpointAbsentError):
-                supports_chat = False
+        if supports_chat:
+            self._chat_preflight_done = True
+            self._chat_identity_mode = uniform_mode
+            self._chat_certified_top_k = certified_top_k
+        elif probe_chat:
+            supports_chat = await self._ensure_chat_preflight(k=k, raise_on_error=False)
 
         self._active_route = chosen_route
         self._identity_mode = uniform_mode
@@ -930,6 +873,185 @@ class HTTPDriftClient:
             rejection_reason=None,
         )
 
+    async def _verify_route_invariants(
+        self,
+        route: DriftRoute,
+        chosen_probe: DriftProbeSpec,
+        first_dist: TokenDistribution,
+        *,
+        k: int,
+    ) -> tuple[bool, str | None, IdentityMode, bool, bool, str, int, list[str]]:
+        # Reject endpoints that ignored k (returned fewer than min(k, 5) tokens while tail > 1%)
+        if k >= 5 and len(first_dist.alternatives) < 5 and first_dist.tail_mass > 0.01:
+            return (
+                False,
+                (
+                    f"Server ignored requested k={k}: returned only "
+                    f"{len(first_dist.alternatives)} token(s) with tail_mass={first_dist.tail_mass:.3f}"
+                ),
+                first_dist.identity_mode,
+                False,
+                False,
+                "unknown",
+                len(first_dist.alternatives),
+                [],
+            )
+
+        try:
+            d_1 = (
+                first_dist
+                if k == 1
+                else (
+                    await self._request_step(
+                        route,
+                        chosen_probe,
+                        k=1,
+                        temperature=1.0,
+                        forced_identity_mode=first_dist.identity_mode,
+                    )
+                )[0]
+            )
+            d_5 = (
+                first_dist
+                if k == 5
+                else (
+                    await self._request_step(
+                        route,
+                        chosen_probe,
+                        k=5,
+                        temperature=1.0,
+                        forced_identity_mode=first_dist.identity_mode,
+                    )
+                )[0]
+            )
+        except (DriftProtocolError, DriftClientError, _EndpointAbsentError) as exc:
+            return (False, str(exc), first_dist.identity_mode, False, False, "unknown", k, [])
+
+        if d_1.head_mass >= _RENORM_SUM_NEAR_ONE and d_5.top1_prob < 0.98:
+            return (
+                False,
+                "Server silently renormalizes top-K logprobs (k=1 probability collapsed to 1.0 "
+                f"while k=5 top1={d_5.top1_prob:.3f})",
+                first_dist.identity_mode,
+                False,
+                False,
+                "unknown",
+                k,
+                [],
+            )
+        if (
+            _common_token_prob_shift(d_1, first_dist) > _RENORM_PROB_TOLERANCE
+            or _common_token_prob_shift(d_5, first_dist) > _RENORM_PROB_TOLERANCE
+            or abs(d_1.top1_prob - d_5.top1_prob) > _RENORM_PROB_TOLERANCE
+        ):
+            return (
+                False,
+                "Server silently renormalizes top-K logprobs (token probabilities shifted across k=1, k=5, k)",
+                first_dist.identity_mode,
+                False,
+                False,
+                "unknown",
+                k,
+                [],
+            )
+        if len(first_dist.alternatives) > 5 and d_5.head_mass >= _RENORM_SUM_NEAR_ONE:
+            top5_in_k = math.fsum(alt.prob for alt in first_dist.alternatives[:5])
+            if top5_in_k < 0.98:
+                return (
+                    False,
+                    "Server silently renormalizes top-5 logprobs (sum at k=5 is ~1.0 despite "
+                    f"top-5 mass {top5_in_k:.3f} at k={k})",
+                    first_dist.identity_mode,
+                    False,
+                    False,
+                    "unknown",
+                    k,
+                    [],
+                )
+
+        k_temp = min(k, 5) if k >= 5 else 5
+        ref_t1 = d_5 if k_temp == 5 else first_dist
+        warnings: list[str] = []
+        raw_logprobs = True
+        logprobs_kind = "raw"
+        certified_top_k = first_dist.certified_top_k
+        max_top_k = len(first_dist.alternatives) if not first_dist.certified_top_k else k
+        if not first_dist.certified_top_k and first_dist.tail_mass > 1e-6:
+            warnings.append(
+                f"Server returned {len(first_dist.alternatives)} of {k} requested alternatives "
+                "with non-zero tail mass; top-K certification disabled."
+            )
+        try:
+            d_t05, _ = await self._request_step(
+                route,
+                chosen_probe,
+                k=k_temp,
+                temperature=0.5,
+                forced_identity_mode=first_dist.identity_mode,
+            )
+            if _distribution_prob_shift(ref_t1, d_t05) > _TEMP_PROB_TOLERANCE:
+                raw_logprobs = False
+                logprobs_kind = "processed"
+                certified_top_k = False
+                warnings.append(
+                    "Server logprobs change between temperature=1.0 and temperature=0.5 "
+                    "(processed/post-temperature logprobs detected); top-K certification disabled."
+                )
+        except (DriftProtocolError, DriftClientError, _EndpointAbsentError) as exc:
+            certified_top_k = False
+            raw_logprobs = False
+            logprobs_kind = "unknown"
+            warnings.append(f"Temperature=0.5 raw-logprob probe failed ({exc}); top-K uncertified.")
+
+        uniform_mode = first_dist.identity_mode
+        if d_5.identity_mode != uniform_mode or d_1.identity_mode != uniform_mode:
+            uniform_mode = "text_compat"
+        return (
+            True,
+            None,
+            uniform_mode,
+            certified_top_k,
+            raw_logprobs,
+            logprobs_kind,
+            max_top_k,
+            warnings,
+        )
+
+    async def _ensure_chat_preflight(self, *, k: int, raise_on_error: bool = False) -> bool:
+        if self._chat_preflight_done:
+            return True
+        chat_k = min(k, 5) if k > 5 else k
+        try:
+            chosen_probe = self._make_diffuse_probe(0, "openai_chat_turn_start")
+            first_dist: TokenDistribution | None = None
+            for idx in range(len(_DIFFUSE_PROBE_PROMPTS)):
+                probe = self._make_diffuse_probe(idx, "openai_chat_turn_start")
+                dist, _ = await self._request_step(
+                    "openai_chat_turn_start", probe, k=chat_k, temperature=1.0
+                )
+                chosen_probe = probe
+                first_dist = dist
+                if dist.top1_prob < 0.98 or idx == len(_DIFFUSE_PROBE_PROMPTS) - 1:
+                    break
+            if first_dist is None:
+                raise DriftProtocolError("Chat turn-start preflight returned no distribution")
+            ok, err, uniform_mode, cert, *_ = await self._verify_route_invariants(
+                "openai_chat_turn_start", chosen_probe, first_dist, k=chat_k
+            )
+            self._chat_identity_mode = uniform_mode
+            self._chat_certified_top_k = bool(ok and cert)
+            self._chat_preflight_done = True
+            if not ok and err:
+                logger.warning("Chat turn-start preflight failed (%s); top-K uncertified", err)
+            return True
+        except (DriftProtocolError, DriftClientError, _EndpointAbsentError):
+            if raise_on_error:
+                raise
+            self._chat_identity_mode = None
+            self._chat_certified_top_k = False
+            self._chat_preflight_done = True
+            return False
+
     async def capture_distribution(
         self,
         probe: DriftProbeSpec,
@@ -942,12 +1064,22 @@ class HTTPDriftClient:
             raise ValueError(f"k must be a positive integer, got {k!r}")
 
         if probe.interface == "chat_turn_start":
-            # Only chat_turn_start probes may hit /v1/chat/completions; if the client
-            # was explicitly pinned to openai_chat_turn_start or auto-routed, use chat.
+            if (
+                self._explicit_route is not None
+                and self._explicit_route != "openai_chat_turn_start"
+            ):
+                raise DriftRouteError(
+                    f"Explicit route {self._explicit_route!r} cannot run chat_turn_start probes"
+                )
             target_route: DriftRoute = "openai_chat_turn_start"
-            forced_mode: IdentityMode | None = (
-                self._identity_mode if self._active_route == "openai_chat_turn_start" else None
-            )
+            if self._active_route == "openai_chat_turn_start":
+                forced_mode = self._identity_mode
+                step_certified = self._certified_top_k
+            else:
+                if not self._chat_preflight_done:
+                    await self._ensure_chat_preflight(k=k, raise_on_error=True)
+                forced_mode = self._chat_identity_mode
+                step_certified = self._chat_certified_top_k
         else:
             if self._active_route == "openai_chat_turn_start" or (
                 self._explicit_route == "openai_chat_turn_start"
@@ -973,6 +1105,7 @@ class HTTPDriftClient:
                 )
             target_route = self._active_route
             forced_mode = self._identity_mode
+            step_certified = self._certified_top_k
 
         try:
             dist, elapsed_ms = await self._request_step(
@@ -982,7 +1115,7 @@ class HTTPDriftClient:
                 temperature=1.0,
                 prefix_ids=prefix_ids if target_route != "openai_chat_turn_start" else None,
                 forced_identity_mode=forced_mode,
-                certified_top_k=self._certified_top_k,
+                certified_top_k=step_certified,
             )
         except _EndpointAbsentError as exc:
             raise DriftRouteError(str(exc)) from exc
@@ -1006,9 +1139,15 @@ class HTTPDriftClient:
         url = root_endpoint_url(self._base_url, "/tokenize")
         profile = engine_profile(self._backend)
         payloads: list[dict[str, Any]] = (
-            [{"content": text}, {"model": self._model, "prompt": text}]
+            [
+                {"content": text, "add_special": True},
+                {"model": self._model, "prompt": text},
+            ]
             if profile is LLAMACPP or self._active_route == "llamacpp_native"
-            else [{"model": self._model, "prompt": text}, {"content": text}]
+            else [
+                {"model": self._model, "prompt": text},
+                {"content": text, "add_special": True},
+            ]
         )
         for idx, payload in enumerate(payloads):
             try:

@@ -870,3 +870,143 @@ class TestEndToEndApplicationAndCLI:
             )
         assert live_err.value.code == 1
         assert "run_failed" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_rejected_prefix_ids_not_forged_and_warnings(tmp_path: Path) -> None:
+    from tool_eval_bench.domain.kl_drift import CapturedDistribution, DriftCapability
+
+    probes = build_kl_drift_probes(strata=("prose",), template_styles=("plain",))
+    ref_dep = DriftDeploymentInfo(
+        model="m-ref",
+        backend="vllm",
+        base_url="http://***:8000",
+        route_used="openai_completions",
+    )
+
+    class _RefIdsProbe:
+        async def probe_capability(self, k: int = 20) -> DriftCapability:
+            return DriftCapability(
+                supported=True,
+                route="openai_completions",
+                identity_mode="bytes",
+                certified_top_k=True,
+                supports_token_id_input=True,
+                supports_completions=True,
+            )
+
+        async def tokenize(self, text: str) -> tuple[int, ...] | None:
+            return (11, 22)
+
+        async def capture_distribution(
+            self, probe: Any, *, k: int, prefix_ids: tuple[int, ...] | None = None
+        ) -> Any:
+            dist = build_token_distribution(
+                [TokenAlternative("bytes:61", 0.0, 1.0, None, "a", b"a")],
+                requested_k=k,
+                identity_mode="bytes",
+            )
+            return CapturedDistribution(distribution=dist, prefix_ids=prefix_ids, latency_ms=1.0)
+
+        async def aclose(self) -> None:
+            return None
+
+    class _RejectIdsCandProbe(_RefIdsProbe):
+        async def capture_distribution(
+            self, probe: Any, *, k: int, prefix_ids: tuple[int, ...] | None = None
+        ) -> Any:
+            dist = build_token_distribution(
+                [TokenAlternative("bytes:61", 0.0, 1.0, None, "a", b"a")],
+                requested_k=k,
+                identity_mode="bytes",
+            )
+            return CapturedDistribution(distribution=dist, prefix_ids=None, latency_ms=1.0)
+
+    ref_pack = await run_drift_capture(
+        _RefIdsProbe(),
+        deployment=ref_dep,
+        probes=probes,
+        k=6,
+    )
+    cand_pack = await run_drift_capture(
+        _RejectIdsCandProbe(),
+        deployment=ref_dep,
+        probes=probes,
+        k=6,
+        reference_observations={o.probe_id: o for o in ref_pack.observations},
+    )
+    assert all(obs.prefix_ids is None for obs in cand_pack.observations)
+    comp = run_drift_comparison(ref_pack, cand_pack)
+    assert any("aligned via prompt_sha256 text" in w for w in comp.warnings)
+    assert any("tokenizer match is unverified" in w or "unset on both" in w for w in comp.warnings)
+
+
+def test_cli_drift_compare_preserves_reference_k_and_sanitizes_filename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tool_eval_bench.cli.bench import _make_parser
+    from tool_eval_bench.cli.parser import parse_cli_args
+
+    monkeypatch.chdir(tmp_path)
+    t_cap = _make_deterministic_transport(use_native_llamacpp=False)
+    ref_path = tmp_path / "ref_k6.kl.json.gz"
+    cap_k6 = run_drift_cli(
+        argparse.Namespace(
+            model="m-ref",
+            base_url="http://localhost:8000",
+            backend="vllm",
+            drift_out=str(ref_path),
+            drift_k=6,
+            drift_strata="prose",
+            drift_styles="plain",
+            drift_depths=(0,),
+            json=True,
+            no_probe_engine=True,
+        ),
+        HeadlessConsole(),
+        transport=t_cap,
+    )
+    capsys.readouterr()
+    assert cap_k6.pack.requested_k == 6
+
+    _, args_cmp = parse_cli_args(
+        _make_parser,
+        [
+            "drift",
+            "--baseline",
+            str(ref_path),
+            "--model",
+            "hf.co/org/repo:Q4_K_M",
+            "--base-url",
+            "http://localhost:8000",
+            "--strata",
+            "prose",
+            "--styles",
+            "plain",
+            "--json",
+            "--no-probe-engine",
+        ],
+    )
+    live_res = run_drift_cli(args_cmp, HeadlessConsole(), transport=t_cap)
+    capsys.readouterr()
+    assert live_res.comparison.common_k == 6
+
+    _, args_col = parse_cli_args(
+        _make_parser,
+        [
+            "drift",
+            "capture",
+            "--model",
+            "hf.co/org/repo:Q4_K_M",
+            "--base-url",
+            "http://localhost:8000",
+            "--strata",
+            "prose",
+            "--styles",
+            "plain",
+            "--json",
+            "--no-probe-engine",
+        ],
+    )
+    cap_res = run_drift_cli(args_col, HeadlessConsole(), transport=t_cap)
+    assert ":" not in cap_res.path.name and cap_res.path.exists()

@@ -35,6 +35,7 @@ from tool_eval_bench.cli.headless import (
 from tool_eval_bench.domain.kl_drift import DriftComparison
 from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.domain.redaction import redact_url, redact_urls
+from tool_eval_bench.storage.reports import slugify_label
 
 
 def _fmt_kl(val: float) -> str:
@@ -314,7 +315,7 @@ def run_drift_cli(
     eff_backend = backend or getattr(args, "backend", None) or "unknown"
     raw_route = route or getattr(args, "drift_route", None)
     eff_route: DriftRoute | None = None if raw_route == "auto" else raw_route
-    eff_k = int(getattr(args, "drift_k", 20) or 20)
+    eff_k = int(getattr(args, "drift_k", None) or 20)
     eff_repeats = int(getattr(args, "drift_repeats", 1) or 1)
     eff_timeout = float(getattr(args, "timeout", 30.0) or 30.0)
     eff_vocab_sha = getattr(args, "drift_vocab_sha256", None)
@@ -383,11 +384,8 @@ def run_drift_cli(
             if isinstance(raw_capture, (str, Path)) and not isinstance(raw_capture, bool)
             else None
         )
-        out_path = (
-            getattr(args, "drift_out", None)
-            or capture_path
-            or f"{eff_model.replace('/', '_')}.kl.json.gz"
-        )
+        default_name = f"{slugify_label(eff_model) or 'model'}.kl.json.gz"
+        out_path = getattr(args, "drift_out", None) or capture_path or default_name
         depths = _parse_int_tuple(getattr(args, "drift_depths", None), default=(0,))
         strata = _parse_str_tuple(getattr(args, "drift_strata", None))
         styles = _parse_str_tuple(getattr(args, "drift_styles", None))

@@ -808,4 +808,5 @@ def parse_cli_args(
     if getattr(args, "retest_diffs", False) and not _has_explicit_trials_flag(raw_argv):
         args.trials = 5
     args.card_layout_explicit = _has_flag(raw_argv, "--layout", "--card-layout")
+    args.parallel_explicit = _has_flag(raw_argv, "--parallel")
     return parser, args

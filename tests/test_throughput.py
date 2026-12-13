@@ -1077,3 +1077,73 @@ def test_fit_prefill_floor_and_estimate_queue_waits() -> None:
     assert waits[4][0] == pytest.approx(200.0)
     assert waits[4][1] == pytest.approx(360.0)
     assert estimate_queue_waits(samples, PrefillFloorFit(0.0, 0.0, 0.0, 0.0)) == {}
+
+
+@pytest.mark.asyncio
+async def test_measure_concurrent_propagates_telemetry_and_buffered_flags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tool_eval_bench.runner import throughput as tp_mod
+    from tool_eval_bench.runner.throughput import (
+        ThroughputSample,
+        TokenizerConfig,
+        measure_concurrent,
+    )
+
+    samples = [
+        ThroughputSample(
+            pp_tokens=128,
+            tg_tokens=64,
+            depth=0,
+            concurrency=2,
+            ttft_ms=20.0,
+            total_ms=500.0,
+            pp_tps=1000.0,
+            tg_tps=80.0,
+            stream_buffered=True,
+            usage_present=True,
+            cached_tokens=64,
+            reasoning_tokens=10,
+        ),
+        ThroughputSample(
+            pp_tokens=128,
+            tg_tokens=64,
+            depth=0,
+            concurrency=2,
+            ttft_ms=24.0,
+            total_ms=520.0,
+            pp_tps=950.0,
+            tg_tps=76.0,
+            stream_buffered=False,
+            usage_present=True,
+            timings_present=True,
+            cached_tokens=32,
+            reasoning_tokens=6,
+        ),
+    ]
+    it = iter(samples)
+
+    async def fake_stream_one(*args: object, **kwargs: object) -> ThroughputSample:
+        return next(it)
+
+    monkeypatch.setattr(tp_mod, "_stream_one", fake_stream_one)
+
+    class _DummyClient:
+        pass
+
+    agg = await measure_concurrent(
+        _DummyClient(),  # type: ignore[arg-type]
+        "http://localhost:8000",
+        "m",
+        pp=128,
+        tg=64,
+        depth=0,
+        concurrency=2,
+        tok_cfg=TokenizerConfig(supports_return_token_ids=False),
+    )
+    assert agg.stream_buffered is True
+    assert agg.tg_req_tps == pytest.approx(78.0)
+    assert agg.usage_present is True
+    assert agg.timings_present is True
+    assert agg.cached_tokens == 96
+    assert agg.reasoning_tokens == 16

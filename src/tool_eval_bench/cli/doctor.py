@@ -76,11 +76,27 @@ def _summarize_latency_probe(raw: Any) -> dict[str, Any]:
         or (isinstance(api, Mapping) and api.get("stream_buffered"))
         or getattr(raw, "stream_buffered", False)
     )
+    passed_raw = data.get("passed", getattr(raw, "passed", None))
+    errors: list[str] = []
+    for err_val in (
+        data.get("error"),
+        api.get("error") if isinstance(api, Mapping) else None,
+        cache.get("error") if isinstance(cache, Mapping) else None,
+    ):
+        if isinstance(err_val, str) and err_val.strip():
+            errors.append(err_val.strip())
+    if isinstance(idle, Mapping) and isinstance(idle.get("errors"), (list, tuple)):
+        errors.extend(
+            str(e).strip() for e in idle["errors"] if isinstance(e, str) and str(e).strip()
+        )
+
     idle_med = (
-        idle.get("median_ms")
+        idle.get("median_ttft_ms")
         if isinstance(idle, Mapping)
         else data.get("idle_median_ms", getattr(raw, "idle_median_ms", None))
     )
+    if idle_med is None and isinstance(idle, Mapping):
+        idle_med = idle.get("median_ms")
     if idle_med is None and isinstance(idle, Mapping):
         idle_med = idle.get("ttft_median_ms")
     speedup = (
@@ -97,7 +113,12 @@ def _summarize_latency_probe(raw: Any) -> dict[str, Any]:
     )
 
     detail_parts: list[str] = []
-    if isinstance(idle_med, (int, float)) and not isinstance(idle_med, bool):
+    idle_ok = idle.get("successful_requests") if isinstance(idle, Mapping) else None
+    if (
+        isinstance(idle_med, (int, float))
+        and not isinstance(idle_med, bool)
+        and (idle_ok is None or (isinstance(idle_ok, int) and idle_ok > 0) or idle_med > 0)
+    ):
         detail_parts.append(f"idle TTFT {idle_med:.0f} ms")
     if isinstance(speedup, (int, float)) and not isinstance(speedup, bool):
         detail_parts.append(f"cache {speedup:.1f}x")
@@ -106,8 +127,15 @@ def _summarize_latency_probe(raw: Any) -> dict[str, Any]:
     if stream_buffered:
         detail_parts.append("stream buffered (coarse TTFT/decode)")
 
-    status = "warn" if stream_buffered else "pass"
-    detail = "; ".join(detail_parts) if detail_parts else "Latency and cache probe passed."
+    probe_failed = passed_raw is False or (bool(errors) and not detail_parts)
+    if probe_failed:
+        status = "fail"
+        if errors:
+            detail_parts.append(errors[0])
+        detail = "; ".join(detail_parts) if detail_parts else "Latency and cache probe failed."
+    else:
+        status = "warn" if stream_buffered else "pass"
+        detail = "; ".join(detail_parts) if detail_parts else "Latency and cache probe passed."
     return {
         "status": status,
         "available": True,
@@ -137,6 +165,12 @@ def _run_cache_latency_probe(
     timeout: float,
     latency_probe_fn: Callable[..., Any] | None,
 ) -> dict[str, Any]:
+    if latency_probe_fn is None and getattr(endpoint, "wire_format", "openai") != "openai":
+        return {
+            "status": "skipped",
+            "available": False,
+            "detail": f"Skipped on {endpoint.wire_format} wire format (OpenAI SSE required).",
+        }
     probe_fn = latency_probe_fn
     if probe_fn is None:
         try:
@@ -159,6 +193,7 @@ def _run_cache_latency_probe(
             client_factory=HTTPMeasurementClient,
             quick=True,
             timeout=min(timeout, 60.0),
+            headers=endpoint.probe_headers,
         )
         if inspect.isawaitable(result):
             result = asyncio.run(_await_value(result))
@@ -178,7 +213,8 @@ def _run_canary(
     model: str,
     extra_params: dict[str, Any],
 ) -> tuple[dict[str, Any], str | None]:
-    parallel = max(int(getattr(args, "parallel", None) or 1), 4)
+    raw_parallel = int(getattr(args, "parallel", None) or 1)
+    parallel = raw_parallel if getattr(args, "parallel_explicit", False) else max(raw_parallel, 4)
     timeout = float(getattr(args, "timeout", None) or 120.0)
     max_turns = int(getattr(args, "max_turns", None) or 8)
     temperature = float(getattr(args, "temperature", 0.0) or 0.0)

@@ -154,7 +154,9 @@ async def run_drift_capture(
                 prefix_ids = tok_ids
 
         primary = await probe_client.capture_distribution(probe, k=k, prefix_ids=prefix_ids)
-        used_prefix_ids = primary.prefix_ids if primary.prefix_ids is not None else prefix_ids
+        used_prefix_ids = primary.prefix_ids
+        if prefix_ids is not None and used_prefix_ids is None and probe.interface == "completions":
+            tokenize_supported = False
 
         extra_repeats: list[TokenDistribution] = []
         if probe.probe_id in repeat_ids:
@@ -285,6 +287,18 @@ def run_drift_comparison(
         warnings.append(
             "vocabulary_sha256 is set on only one pack; tokenizer vocabulary match is unverified."
         )
+    else:
+        ref_tok = ref_pack.deployment.tokenizer_id
+        cand_tok = cand_pack.deployment.tokenizer_id
+        if ref_tok and cand_tok and ref_tok != cand_tok:
+            warnings.append(
+                f"Tokenizer ID differs between reference ({ref_tok}) and candidate ({cand_tok}) "
+                "with no vocabulary_sha256 configured."
+            )
+        elif not ref_tok or not cand_tok:
+            warnings.append(
+                "vocabulary_sha256 and tokenizer_id are unset on both packs; shared token IDs are assumed unverified."
+            )
 
     ref_by_id = {obs.probe_id: obs for obs in ref_pack.observations}
     cand_by_id = {obs.probe_id: obs for obs in cand_pack.observations}

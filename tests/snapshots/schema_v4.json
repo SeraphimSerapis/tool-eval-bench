@@ -1204,7 +1204,7 @@
     },
     {
       "default": 20,
-      "description": "Top-K logprobs requested per probe position (default: 20)",
+      "description": "Top-K logprobs requested per probe position (default: 20 on capture, reference pack K on compare)",
       "min": 1,
       "name": "drift_k",
       "type": "int"

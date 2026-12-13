@@ -130,8 +130,8 @@ class TestDistributionValidationAndRepair:
             entries = [(f"t{i}", math.log(p)) for i, p in enumerate(probs)]
             d = build_token_distribution(entries)
             assert d.repaired is False
-            assert d.tail_mass == 0.0
-            assert d.head_mass == 1.0
+            assert 0.0 <= d.tail_mass <= 1e-15
+            assert d.head_mass == pytest.approx(1.0, abs=1e-15)
 
     def test_canonical_token_key_variants(self) -> None:
         assert canonical_token_key(identity_mode="token_id", token_id=7) == "id:7"
@@ -179,13 +179,31 @@ class TestStrengthenedKLLowerBounds:
         self,
     ) -> None:
         p = build_token_distribution(
-            [("a", math.log(0.40)), ("b", math.log(0.30))], requested_k=2, certified_top_k=True
+            [
+                TokenAlternative("id:1", math.log(0.40), 0.40, 1),
+                TokenAlternative("id:2", math.log(0.30), 0.30, 2),
+            ],
+            requested_k=2,
+            identity_mode="token_id",
+            certified_top_k=True,
         )
         q_cert = build_token_distribution(
-            [("x", math.log(0.75)), ("y", math.log(0.05))], requested_k=2, certified_top_k=True
+            [
+                TokenAlternative("id:3", math.log(0.75), 0.75, 3),
+                TokenAlternative("id:4", math.log(0.05), 0.05, 4),
+            ],
+            requested_k=2,
+            identity_mode="token_id",
+            certified_top_k=True,
         )
         q_uncert = build_token_distribution(
-            [("x", math.log(0.75)), ("y", math.log(0.05))], requested_k=2, certified_top_k=False
+            [
+                TokenAlternative("id:3", math.log(0.75), 0.75, 3),
+                TokenAlternative("id:4", math.log(0.05), 0.05, 4),
+            ],
+            requested_k=2,
+            identity_mode="token_id",
+            certified_top_k=False,
         )
 
         pos_cert = compare_distributions(p, q_cert)
@@ -208,36 +226,69 @@ class TestStrengthenedKLLowerBounds:
         assert pos_cert.kl_lb_nats < expected_cert + expected_uncert
 
     def test_exact_inf_only_when_q_unrepaired_exact_support(self) -> None:
-        p = build_token_distribution([("a", math.log(0.8)), ("b", math.log(0.2))], requested_k=2)
+        p = build_token_distribution(
+            [
+                TokenAlternative("id:1", math.log(0.8), 0.8, 1),
+                TokenAlternative("id:2", math.log(0.2), 0.2, 2),
+            ],
+            requested_k=2,
+            identity_mode="token_id",
+        )
 
-        q_exact = build_token_distribution([("a", 0.0)], requested_k=1)
+        q_exact = build_token_distribution(
+            [TokenAlternative("id:1", 0.0, 1.0, 1)],
+            requested_k=1,
+            identity_mode="token_id",
+        )
         pos_inf = compare_distributions(p, q_exact)
         assert math.isinf(pos_inf.kl_lb_nats)
         assert pos_inf.numerically_uncertain is False
         assert 0.0 < pos_inf.jsd_lb_bits <= 1.0
 
         # Repaired Q (tiny positive lp clamped to 0.0) must NOT return inf
-        q_repaired = build_token_distribution([("a", 5e-5)], requested_k=1)
+        q_repaired = build_token_distribution(
+            [TokenAlternative("id:1", 5e-5, 1.0, 1)],
+            requested_k=1,
+            identity_mode="token_id",
+        )
         pos_rep = compare_distributions(p, q_repaired)
         assert math.isfinite(pos_rep.kl_lb_nats)
         assert pos_rep.numerically_uncertain is True
 
         # Censored Q must NOT return inf
         q_censored = build_token_distribution(
-            [("a", 0.0), ("z", LOGPROB_SENTINEL_CENSORED)], requested_k=2
+            [
+                TokenAlternative("id:1", 0.0, 1.0, 1),
+                TokenAlternative("id:9", LOGPROB_SENTINEL_CENSORED, 0.0, 9),
+            ],
+            requested_k=2,
+            identity_mode="token_id",
         )
         pos_cen = compare_distributions(p, q_censored)
         assert math.isfinite(pos_cen.kl_lb_nats)
         assert pos_cen.numerically_uncertain is True
 
     def test_no_artificial_1e12_floor_on_tiny_residual(self) -> None:
-        p = build_token_distribution([("a", math.log(0.5)), ("b", math.log(0.5))], requested_k=2)
+        p = build_token_distribution(
+            [
+                TokenAlternative("id:1", math.log(0.5), 0.5, 1),
+                TokenAlternative("id:2", math.log(0.5), 0.5, 2),
+            ],
+            requested_k=2,
+            identity_mode="token_id",
+        )
         q = build_token_distribution(
-            [("a", math.log(0.5)), ("c", math.log(0.5 - 1e-20))], requested_k=2
+            [
+                TokenAlternative("id:1", math.log(0.5), 0.5, 1),
+                TokenAlternative("id:3", math.log(0.5 - 1e-16), 0.5 - 1e-16, 3),
+            ],
+            requested_k=2,
+            identity_mode="token_id",
         )
         pos = compare_distributions(p, q)
-        # True L_C = 0.5 * ln(0.5 / 1e-20) ≈ 22.68, NOT floored at 1e-12 (≈ 13.47)
-        assert pos.kl_lb_nats > 22.0
+        # Uses actual IEEE-754 residual (~1.11e-16) rather than artificial 1e-12 floor (~13.47) or false inf
+        assert math.isfinite(pos.kl_lb_nats)
+        assert pos.kl_lb_nats > 17.5
 
     def test_lb_never_exceeds_true_full_vocab_kl_randomized(self) -> None:
         rng = random.Random(12345)
@@ -611,3 +662,160 @@ class TestDomainEdgeCases:
         pos_rep = compare_distributions(p_split, q_disjoint_rep)
         assert math.isfinite(pos_rep.kl_lb_nats)
         assert pos_rep.numerically_uncertain is True
+
+    def test_tiny_sub_tolerance_tail_and_float32_overshoot_never_emit_false_inf(self) -> None:
+        # 21-token distribution where top-20 tail mass is ~4.4e-17 <= 1e-15 (must remain finite and <= true_kl)
+        q0 = 1.0 - 8 * (2.0**-53)
+        q_small = (1.0 - q0) / 20.0
+        q_probs = [q0] + [q_small] * 20
+        p_probs = [0.9, 0.01] + [0.09 / 19] * 19
+        true_kl = math.fsum(pp * math.log(pp / qp) for pp, qp in zip(p_probs, q_probs, strict=True))
+        p_dist = build_token_distribution(
+            [
+                TokenAlternative(f"id:{i}", math.log(pr), pr, i)
+                for i, pr in sorted(enumerate(p_probs), key=lambda x: -x[1])[:20]
+            ],
+            requested_k=20,
+            identity_mode="token_id",
+        )
+        q_dist = build_token_distribution(
+            [
+                TokenAlternative(f"id:{i}", math.log(pr), pr, i)
+                for i, pr in sorted(enumerate(q_probs), key=lambda x: -x[1])[:20]
+            ],
+            requested_k=20,
+            identity_mode="token_id",
+        )
+        assert q_dist.tail_mass > 0.0
+        pos_sub_tol = compare_distributions(p_dist, q_dist)
+        assert math.isfinite(pos_sub_tol.kl_lb_nats)
+        assert pos_sub_tol.kl_lb_nats <= true_kl + 1e-9
+
+        # GPU float32 softmax rounding: [0.0] + [-38.0]*19 overshoots 1.0 slightly within 1e-15
+        q_f32 = build_token_distribution(
+            [
+                TokenAlternative(
+                    f"id:{i}", 0.0 if i == 0 else -38.0, 1.0 if i == 0 else math.exp(-38.0), i
+                )
+                for i in range(20)
+            ],
+            requested_k=20,
+            identity_mode="token_id",
+        )
+        # Candidate shares all 20 head IDs with non-zero unobserved tail (0.20), so b_alts=[] and r_q=0
+        p_other = build_token_distribution(
+            [
+                TokenAlternative("id:0", math.log(0.75), 0.75, 0),
+                *[
+                    TokenAlternative(f"id:{i}", math.log(0.05 / 19), 0.05 / 19, i)
+                    for i in range(1, 20)
+                ],
+            ],
+            requested_k=20,
+            identity_mode="token_id",
+        )
+        pos_f32 = compare_distributions(p_other, q_f32)
+        assert math.isfinite(pos_f32.kl_lb_nats)
+
+        # Even when overshoot normalizes to exact float64 sum 1.0 (lp=-39.0), sum_rounded=True avoids false inf
+        q_f32_zero_tail = build_token_distribution(
+            [
+                TokenAlternative("id:0", 0.0, 1.0, 0),
+                TokenAlternative("id:1", -39.0, math.exp(-39.0), 1),
+            ],
+            requested_k=2,
+            identity_mode="token_id",
+        )
+        p_small = build_token_distribution(
+            [
+                TokenAlternative("id:0", math.log(0.8), 0.8, 0),
+                TokenAlternative("id:1", math.log(0.1), 0.1, 1),
+            ],
+            requested_k=2,
+            identity_mode="token_id",
+        )
+        pos_f32_zt = compare_distributions(p_small, q_f32_zero_tail)
+        assert math.isfinite(pos_f32_zt.kl_lb_nats)
+        assert pos_f32_zt.numerically_uncertain is True
+
+    def test_coarsened_aliased_surface_keys_preserve_lower_bound(self) -> None:
+        from tool_eval_bench.domain.kl_drift import _rekey_distribution
+
+        # Exact counterexample: (id:1="x", id:2="y", id:3="x", id:4="z"), K=2
+        vocab = [(1, "x"), (2, "y"), (3, "x"), (4, "z")]
+        p_full = [0.45, 0.249, 0.251, 0.05]
+        q_full = [0.45, 0.251, 0.249, 0.05]
+        true_kl = math.fsum(pp * math.log(pp / qp) for pp, qp in zip(p_full, q_full, strict=True))
+
+        p_ref = build_token_distribution(
+            [
+                TokenAlternative(f"id:{tid}", math.log(pr), pr, tid, txt)
+                for (tid, txt), pr in zip(vocab, p_full, strict=True)
+            ],
+            requested_k=4,
+            identity_mode="token_id",
+        )
+        q_cand = build_token_distribution(
+            [
+                TokenAlternative(f"text:{txt}", math.log(pr), pr, None, txt)
+                for (_, txt), pr in zip(vocab[:2], q_full[:2], strict=True)
+            ],
+            requested_k=2,
+            identity_mode="text_compat",
+        )
+        pos = compare_distributions(p_ref, q_cand)
+        assert pos.kl_lb_nats <= true_kl + 1e-12
+
+        # Underflowing logprobs in _rekey_distribution merge via exact logsumexp without domain collapse
+        d_under = build_token_distribution(
+            [
+                TokenAlternative("id:1", -800.0, 0.0, 1, "dup"),
+                TokenAlternative("id:2", -800.0, 0.0, 2, "dup"),
+                TokenAlternative("id:3", 0.0, 1.0, 3, "top"),
+            ],
+            requested_k=3,
+            identity_mode="token_id",
+        )
+        rekeyed = _rekey_distribution(d_under, "text_compat")
+        dup_alt = next(a for a in rekeyed.alternatives if a.key == "text:dup")
+        assert dup_alt.logprob == pytest.approx(-800.0 + math.log(2.0), rel=1e-9)
+
+        # Randomized sharp logits under many-to-one aliasing
+        rng = random.Random(77)
+        surface = ["x", "y", "z", "x", "w", "y", "a", "b", "c", "d", "x", "y"]
+        for _ in range(80):
+            p_l = [rng.uniform(-40.0, 25.0) for _ in surface]
+            q_l = [rng.uniform(-40.0, 25.0) for _ in surface]
+            mp, mq = max(p_l), max(q_l)
+            pe = [math.exp(x - mp) for x in p_l]
+            qe = [math.exp(x - mq) for x in q_l]
+            pz, qz = math.fsum(pe), math.fsum(qe)
+            pv, qv = [x / pz for x in pe], [x / qz for x in qe]
+            tkl = math.fsum(
+                pp * math.log(pp / qp) for pp, qp in zip(pv, qv, strict=True) if pp > 0.0
+            )
+            p_top = sorted(range(len(pv)), key=lambda i: -pv[i])[:4]
+            q_top = sorted(range(len(qv)), key=lambda i: -qv[i])[:4]
+            pd = build_token_distribution(
+                [
+                    TokenAlternative(f"id:{i}", p_l[i] - mp - math.log(pz), pv[i], i, surface[i])
+                    for i in p_top
+                ],
+                requested_k=4,
+                identity_mode="token_id",
+            )
+            q_by_s: dict[str, list[float]] = {}
+            for i in q_top:
+                q_by_s.setdefault(surface[i], []).append(q_l[i] - mq - math.log(qz))
+            from tool_eval_bench.domain.kl_drift import logsumexp
+
+            qd = build_token_distribution(
+                [
+                    TokenAlternative(f"text:{s}", logsumexp(lps), math.exp(logsumexp(lps)), None, s)
+                    for s, lps in q_by_s.items()
+                ],
+                requested_k=4,
+                identity_mode="text_compat",
+            )
+            res = compare_distributions(pd, qd)
+            assert res.kl_lb_nats <= tkl + 1e-9
