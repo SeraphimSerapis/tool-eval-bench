@@ -75,6 +75,23 @@ def chat_completions_url(base_url: str) -> str:
     return _versioned_endpoint_url(base_url, "/chat/completions")
 
 
+def completions_url(base_url: str) -> str:
+    """Build the /v1/completions URL from a base URL.
+
+    Handles both ``http://host:port`` and ``http://host:port/v1`` forms.
+    """
+    return _versioned_endpoint_url(base_url, "/completions")
+
+
+def native_completion_url(base_url: str) -> str:
+    """Build llama.cpp's root-level /completion URL from a base URL.
+
+    Strips any trailing ``/v1`` segment while preserving base path prefixes and
+    query parameters.
+    """
+    return root_endpoint_url(base_url, "/completion")
+
+
 def models_url(base_url: str) -> str:
     """Build the /v1/models URL from a base URL.
 
