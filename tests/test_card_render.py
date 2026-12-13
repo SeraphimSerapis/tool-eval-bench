@@ -52,6 +52,9 @@ from tool_eval_bench.storage.reports.card import (
     INSTALL_HINT,
     PngExportUnavailable,
     render_card_svg,
+    render_comparison_card_svg,
+    render_comparison_terminal_card,
+    render_terminal_card,
     svg_to_png,
 )
 from tool_eval_bench.storage.reports.card import (
@@ -264,18 +267,16 @@ EXPECTED_TEXT: dict[str, tuple[str, ...]] = {
     ),
     "b_tool_eval_only": (
         "69 scenarios \u00b7 mean of 3 trials",
-        "Speed not measured",
-        "--perf --perf-preset long",
-        "--needle",
-        "--gsm8k",
-        "--mmlu-pro",
+        "86",
+        "56 pass",
+        "Tool Selection",
+        "Structured Output",
     ),
     "c_perf_short": (
         "SHORT PRESET",
         "--perf --perf-preset long",
         "The long preset charts decode and TTFT to 128K.",
-        "--needle",
-        "drop --perf-only",
+        "198",
     ),
     "d_extreme": (
         "Per-depth grid not stored for this run \u00b7 1 errored",
@@ -286,14 +287,15 @@ EXPECTED_TEXT: dict[str, tuple[str, ...]] = {
     "e_needle_misses": (
         "35/43 found \u00b7 2 errored",
         "--perf --concurrency 1,2,4,8",
-        "--perf-only",
+        "MMLU",
+        "IFEval",
     ),
     "f_real_sparse": (
         "subset: 3 of 69 scenarios",
         "vLLM 0.21.1rc1.dev292",
-        "--perf --perf-preset long",
-        "--needle",
         "24 of 28 errored",
+        "GSM8K",
+        "IFEval",
     ),
 }
 
@@ -360,13 +362,14 @@ def test_card_layout_contracts_across_both_orientations(layout: CardLayout) -> N
     for data in (perf_short(), replace(perf_short(), accuracy=accuracy_only().accuracy)):
         t_perf = _all_text(render_card_svg(data, layout=layout))
         assert (
-            "drop --perf-only" in t_perf
+            "drop --perf-only" not in t_perf
             and "Tool calling not scored" not in t_perf
-            and t_perf.count("TOOL CALLING") == 1
+            and t_perf.count("TOOL CALLING") == 0
+            and "DECODE" in t_perf
+            and "PREFILL" in t_perf
         )
-    assert "drop --*-only" in _all_text(
-        render_card_svg(accuracy_only(), layout=layout)
-    ) and "--perf-only" not in _all_text(render_card_svg(accuracy_only(), layout=layout))
+    t_acc = _all_text(render_card_svg(accuracy_only(), layout=layout))
+    assert "drop --*-only" not in t_acc and "--perf-only" not in t_acc and "ACCURACY" in t_acc
 
     peak = max(concurrency_series(plottable(full_long())), key=lambda p: p.tg_tps_total)
     assert f"per request {fmt.rate(peak.tg_tps)}" in _all_text(
@@ -505,22 +508,17 @@ def test_single_layout_svg_and_png_contracts(monkeypatch: pytest.MonkeyPatch) ->
     with pytest.raises(ValueError, match="unknown card layout"):
         render_card_svg(full_long(), layout="square")  # type: ignore[arg-type]
 
-    narrow = _texts(render_card_svg(accuracy_only()))
-    assert any(t == "Not scored" for t in narrow) and not any(
-        t.endswith("\u2026") and "not" in t.casefold() for t in narrow
-    )
+    from tool_eval_bench.storage.reports.card._panels import accuracy_panel
 
-    roomy_svg, rows_svg = (
-        render_card_svg(accuracy_only()),
-        render_card_svg(accuracy_only(), layout="landscape"),
-    )
-    r_texts = _texts(roomy_svg)
-    assert all(
-        r.name in r_texts and fmt.percent(r.accuracy) in r_texts for r in accuracy_only().accuracy
-    )
-    assert roomy_svg.count("<circle") >= rows_svg.count("<circle") + 2 * len(
-        accuracy_only().accuracy
-    )
+    for ly in LAYOUTS:
+        ring_svg = render_card_svg(accuracy_only(), layout=ly)
+        r_texts = _texts(ring_svg)
+        assert all(
+            r.name in r_texts and fmt.percent(r.accuracy) in r_texts
+            for r in accuracy_only().accuracy
+        )
+        assert ring_svg.count("<circle") >= 2 * len(accuracy_only().accuracy)
+    assert accuracy_panel(Box(0, 0, 468, 400), accuracy_only()).count("<circle") == 0
 
     te = extreme().tool_eval
     assert (
@@ -966,3 +964,152 @@ def test_layout_chips_scales_and_panel_primitives() -> None:
     assert "<text>url(#panel)</text>" in scoped and re.search(
         r'fill="url\(#c[0-9a-f]{8}-panel\)"', scoped
     )
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize(
+    "builder",
+    [tool_eval_only, perf_short, accuracy_only, real_sparse],
+    ids=["tool_eval_only", "perf_short", "accuracy_only", "real_sparse"],
+)
+def test_focused_cards_render_zero_dashed_ghost_boxes(builder: object, layout: CardLayout) -> None:
+    from tool_eval_bench.storage.reports.card._layout import ACCURACY_HINT
+
+    assert ACCURACY_HINT.title == "ACCURACY"
+    data = builder()  # type: ignore[operator]
+    svg = render_card_svg(data, layout=layout)
+    text_all = _all_text(svg)
+    for ghost_phrase in (
+        "Not measured",
+        "Not scored",
+        "Speed not measured",
+        "Retrieval not measured",
+        "Accuracy not measured",
+        "Tool calling not scored",
+        "drop --perf-only",
+        "drop --*-only",
+    ):
+        assert ghost_phrase not in text_all
+    assert 'opacity="0.06"' not in svg
+    if builder is perf_short:
+        # depth_strip reports measured shallow depths (not a missing-mode ghost).
+        assert len(_panels(svg, dashed=True)) <= 1
+    else:
+        assert _panels(svg, dashed=True) == []
+
+
+def test_terminal_braille_card_and_drift_buffered_indicators() -> None:
+    from tool_eval_bench.storage.reports.card._terminal import _display_width
+
+    for name, builder in ALL.items():
+        for ansi in (True, False):
+            rendered = render_terminal_card(builder(), width=96, ansi=ansi)
+            if not ansi:
+                assert "\x1b" not in rendered
+            for line_text in rendered.splitlines():
+                assert _display_width(line_text) == 96, (name, ansi, line_text)
+
+    plain = render_terminal_card(full_long(), width=96, ansi=False)
+    assert any("\u2800" <= ch <= "\u28ff" for ch in plain)
+    assert "Qwen3-Coder-30B-A3B-Instruct-FP8" in plain
+    assert "LONG PRESET" in plain
+    assert "CONCURRENCY" in plain
+    assert "NEEDLE" in plain
+
+    colored = render_terminal_card(full_long(), width=96, ansi=True)
+    assert "\x1b[" in colored
+
+    # Optional future attributes via getattr (stream_buffered + drift) + hostile escaping
+    hostile_card = replace(
+        extreme(),
+        model="evil\x1b[31m<script>alert(1)</script>\x07",
+        hardware="GPU\x1b[2JBox",
+    )
+    object.__setattr__(hostile_card, "stream_buffered", True)
+    object.__setattr__(
+        hostile_card,
+        "drift",
+        {
+            "kl_mean": 0.0142,
+            "kl_p95": 0.089,
+            "jsd_bits": 0.011,
+            "same_top1_pct": 0.962,
+            "verdict": "low_drift",
+            "note": "within tolerance",
+        },
+    )
+    out_hostile = render_terminal_card(hostile_card, width=88, ansi=False)
+    assert "\x1b" not in out_hostile
+    assert "[buffered]" in out_hostile
+    assert "KL 0.0142 nats" in out_hostile
+    assert "Safety cap applied" in out_hostile
+    assert "within tolerance" in out_hostile
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_comparison_svg_and_terminal_cards(layout: CardLayout) -> None:
+    with pytest.raises(ValueError, match="unknown card layout"):
+        render_comparison_card_svg(full_long(), extreme(), layout="square")  # type: ignore[arg-type]
+
+    comparison = {
+        "summary": {"improved": 8, "regressed": 2, "unchanged": 59},
+        "paired_stats": {
+            "shared_count": 69,
+            "sign_p_value": 0.0215,
+            "verdict": "significant_improvement",
+            "ci95_low_pct": 1.8,
+            "ci95_high_pct": 9.4,
+        },
+        "mcnemar": {"discordant_pairs": 10, "p_value": 0.019, "significant": True},
+        "comparability_warnings": ["Quantization differs"],
+    }
+
+    pairs = [
+        ("full_vs_extreme", full_long(), extreme()),
+        ("tool_vs_sparse", tool_eval_only(), real_sparse()),
+        ("perf_vs_perf", perf_short(), perf_short()),
+        ("acc_vs_acc", accuracy_only(), accuracy_only()),
+        ("asymmetric", full_long(), tool_eval_only()),
+        ("degenerate", _degenerate(), _degenerate()),
+    ]
+    for label, left_card, right_card in pairs:
+        svg = render_comparison_card_svg(
+            left_card, right_card, comparison=comparison, layout=layout
+        )
+        root = _parse(svg)
+        w, h = SIZES[layout]
+        assert (root.get("width"), root.get("height")) == (str(w), str(h)), label
+        assert not re.search(r'="[^"]*\b(nan|inf)\b', svg, re.IGNORECASE), label
+        assert _overlaps(svg) == [], (label, layout)
+        assert _panels(svg, dashed=True) == [], (label, layout)
+        assert svg.count("://") == 1
+
+    full_txt = _all_text(
+        render_comparison_card_svg(full_long(), extreme(), comparison=comparison, layout=layout)
+    )
+    assert "A/B SHOOTOUT" in full_txt and "sign p=0.021" in full_txt
+
+    hostile = "<script>alert('x')</script>&\"' \x00\x1b\x7f<foreignObject>"
+    h_left = replace(
+        full_long(),
+        model=hostile,
+        hardware='<a href="https://evil.example">x</a>',
+        accuracy=(AccuracyResult(hostile, 0.5),),
+    )
+    h_svg = render_comparison_card_svg(h_left, extreme(), comparison=comparison, layout=layout)
+    h_root = _parse(h_svg)
+    assert "<script" not in h_svg
+    assert all(
+        el.tag.removeprefix(SVG_NS) not in {"script", "foreignObject", "image", "a"}
+        and not any("href" in k for k in el.attrib)
+        for el in h_root.iter()
+    )
+    assert _overlaps(h_svg) == []
+
+    term_cmp = render_comparison_terminal_card(
+        full_long(), extreme(), comparison=comparison, width=96, ansi=False
+    )
+    assert "A/B SHOOTOUT" in term_cmp
+    assert "sign_p_value" not in term_cmp
+    assert "significant_improvement" in term_cmp
+    assert "Quantization differs" in term_cmp

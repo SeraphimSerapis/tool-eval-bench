@@ -13,9 +13,7 @@ from tool_eval_bench.storage.reports.card._allocator import (
     NEEDLE_HINT,
     SPEED_HINT,
     TOOL_HINT,
-    Hint,
     Slot,
-    _hint_slot,
     allocate,
     hint_rows,
     row,
@@ -83,6 +81,7 @@ from tool_eval_bench.storage.reports.card._theme import (
 SIZES: dict[str, tuple[int, int]] = {"portrait": (1080, 1350), "landscape": (1600, 900)}
 
 __all__ = [
+    "ACCURACY_HINT",
     "CHIP_GAP",
     "CHIP_PAD",
     "NEEDLE_HINT",
@@ -142,10 +141,11 @@ def _long_slot(data: CardData) -> Slot:
     return Slot(draw, 144, 152, rigid=True)
 
 
-def _concurrency_slot(data: CardData, *, paired: bool = True) -> Slot:
+def _concurrency_slot(data: CardData, *, paired: bool = True, lone: bool = False) -> Slot:
     draw = lambda b: concurrency_panel(b, data)  # noqa: E731
     if len(concurrency_series(data)) >= 2:
-        return Slot(draw, 200, 340, sink=paired, rigid=not paired, floor=172)
+        expand = paired or lone
+        return Slot(draw, 200, 340, sink=expand, rigid=not expand, floor=172)
     return Slot(draw, 128, 152, rigid=True)
 
 
@@ -187,25 +187,18 @@ def _score_slot(te: ToolEvalSummary, *, sink: bool = True) -> Slot:
     return Slot(lambda b: score_block(b, te), 260, 440, sink=sink, rigid=not sink, floor=240)
 
 
-def _evidence(data: CardData, width: float, hints: list[Hint]) -> Slot | None:
+def _evidence(data: CardData, width: float) -> Slot | None:
     if data.tool_eval is not None:
-        return _smarts_slot(data, width)
+        return _smarts_slot(data, width, show_chips=bool(data.accuracy))
     if data.accuracy:
         return _accuracy_slot(data)
-    hints.append(ACCURACY_HINT)
     return None
 
 
 def _heroes(data: CardData) -> list[Hero]:
     base, deep = base_point(data), deepest_point(data)
     heroes: list[Hero] = []
-    if base is None or deep is None:
-        heroes += [
-            Hero("DECODE", DECODE, flags=("--perf",)),
-            Hero("PREFILL", PREFILL, flags=("--perf",)),
-            Hero("TIME TO FIRST TOKEN", TTFT, flags=("--perf",)),
-        ]
-    else:
+    if base is not None and deep is not None:
         level = stream_concurrency(data)
         where = f"depth {fmt.tokens(base.depth)}"
         tg = f"{MID}tg {data.perf_tg:,}" if data.perf_tg else ""
@@ -247,7 +240,8 @@ def _heroes(data: CardData) -> list[Hero]:
             else None
         )
         heroes.append(Hero(label, TTFT, number, unit, cold, sub2=cached))
-    heroes.append(_tool_hero(data))
+    if data.tool_eval is not None:
+        heroes.append(_tool_hero(data))
     return heroes
 
 
@@ -319,48 +313,39 @@ def _portrait(data: CardData, width: int, height: int) -> str:
     out.append(_model_name(x, 114, data, size, lines))
     out.append(_chips(x, 132, inner, data))
     footer_y, bottom = height - 32, height - 70
-    hints: list[Hint] = []
     slots: list[Slot] = []
     if data.perf:
         out.append(_stamp(x, 180, inner, data))
-        out.append(_hero_row(_hero_boxes(x, 220, inner, 152, 4), _heroes(data)))
+        heroes = _heroes(data)
+        out.append(_hero_row(_hero_boxes(x, 220, inner, 152, len(heroes)), heroes))
         top = 220 + 152 + GAP
         slots.append(_long_slot(data))
         needle = _needle_slot(data)
-        conc = _concurrency_slot(data, paired=needle is not None)
-        slots.append(
-            row([conc, needle]) if needle else row([conc, _hint_slot(NEEDLE_HINT)], [2, 1])
+        has_evidence = data.tool_eval is not None or bool(data.accuracy)
+        conc = _concurrency_slot(
+            data, paired=needle is not None, lone=needle is None and not has_evidence
         )
+        slots.append(row([conc, needle]) if needle else conc)
         if data.tool_eval is not None:
-            slots.append(_smarts_slot(data, inner))
+            slots.append(_smarts_slot(data, inner, show_chips=bool(data.accuracy)))
         elif data.accuracy:
-            slots.append(_accuracy_slot(data))
-        else:
-            hints.append(ACCURACY_HINT)
+            slots.append(_accuracy_slot(data, sink=True))
     else:
         top = 188
         te = data.tool_eval
-        hints.append(SPEED_HINT)
+        needle = _needle_slot(data)
         if te is not None and data.accuracy:
             slots.append(
                 row([_score_slot(te, sink=False), _accuracy_slot(data, rigid=True)], [3, 2])
             )
         elif te is not None:
-            slots.append(_score_slot(te, sink=False))
+            slots.append(_score_slot(te, sink=needle is None))
         elif data.accuracy:
-            slots.append(_accuracy_slot(data, sink=True))
+            slots.append(_accuracy_slot(data, sink=needle is None))
         if te is not None:
             slots.append(_smarts_slot(data, inner, show_outcome=False, show_chips=False))
-        needle = _needle_slot(data)
         if needle is not None:
             slots.append(needle)
-        else:
-            hints.append(NEEDLE_HINT)
-        if te is None:
-            hints.append(TOOL_HINT)
-        if not data.accuracy:
-            hints.append(ACCURACY_HINT)
-    slots += hint_rows(hints, inner, alone=not slots)
     out.append(stack(Box(x, top, inner, bottom - top), slots))
     out.append(_footer(x, footer_y, right, data))
     return "".join(out)
@@ -373,24 +358,59 @@ def _landscape(data: CardData, width: int, height: int) -> str:
     area_w = right - area_x
     col_w = (area_w - 24) / 2
     footer_y, bottom, top = height - 32, height - 70, 40
-    out = [_brand_row(x, top, x + left_w, data)]
-    size, lines = _model_lines(data.model, left_w, 52, 30, 2)
+    solo_non_perf = (
+        not data.perf
+        and data.tool_eval is None
+        and (bool(data.accuracy) ^ (data.needle is not None))
+    )
+    header_w = right - x if solo_non_perf else left_w
+    out = [_brand_row(x, top, right if solo_non_perf else x + left_w, data)]
+    size, lines = _model_lines(
+        data.model, header_w, 56 if solo_non_perf else 52, 30, 1 if solo_non_perf else 2
+    )
     first_baseline = top + 36 + size * 0.78
     out.append(_model_name(x, first_baseline, data, size, lines))
     chips_y = first_baseline + (len(lines) - 1) * size * 1.08 + 20
-    out.append(_chips(x, chips_y, left_w, data))
+    out.append(_chips(x, chips_y, header_w, data))
     below_chips = chips_y + 32 + 24
     area = Box(area_x, top, area_w, bottom - top)
     if data.perf:
         out.append(_stamp(x, below_chips, left_w, data))
         tiles_y, tile_h = below_chips + 40, 152
-        boxes = _hero_boxes(x, tiles_y, left_w, tile_h, 2) + _hero_boxes(
-            x, tiles_y + tile_h + GAP, left_w, tile_h, 2
-        )
-        out.append(_hero_row(boxes, _heroes(data)))
-        conc_y = tiles_y + 2 * tile_h + 2 * GAP
-        out.append(concurrency_panel(Box(x, conc_y, left_w, bottom - conc_y), data))
-        out.append(_landscape_perf_area(data, area, col_w))
+        heroes = _heroes(data)
+        needle = _needle_slot(data)
+        has_evidence = data.tool_eval is not None or bool(data.accuracy)
+        if not has_long_context(data) and needle is None and not has_evidence:
+            stacked_h = min(
+                168.0, (bottom - tiles_y - GAP * max(len(heroes) - 1, 0)) / max(len(heroes), 1)
+            )
+            boxes = [
+                Box(x, tiles_y + i * (stacked_h + GAP), left_w, stacked_h)
+                for i in range(len(heroes))
+            ]
+            out.append(_hero_row(boxes, heroes))
+            conc_slot = _concurrency_slot(data, paired=False, lone=True)
+            out.append(stack(area, [_long_slot(data), conc_slot]))
+        else:
+            if len(heroes) == 4:
+                boxes = _hero_boxes(x, tiles_y, left_w, tile_h, 2) + _hero_boxes(
+                    x, tiles_y + tile_h + GAP, left_w, tile_h, 2
+                )
+            elif len(heroes) == 3:
+                boxes = _hero_boxes(x, tiles_y, left_w, tile_h, 2) + [
+                    Box(x, tiles_y + tile_h + GAP, left_w, tile_h)
+                ]
+            else:
+                boxes = _hero_boxes(x, tiles_y, left_w, tile_h, max(len(heroes), 1))
+            out.append(_hero_row(boxes, heroes))
+            conc_y = tiles_y + 2 * tile_h + 2 * GAP
+            out.append(concurrency_panel(Box(x, conc_y, left_w, bottom - conc_y), data))
+            out.append(_landscape_perf_area(data, area, col_w))
+    elif solo_non_perf:
+        full_area = Box(x, below_chips, right - x, bottom - below_chips)
+        slot = _accuracy_slot(data, sink=True) if data.accuracy else _needle_slot(data)
+        if slot is not None:
+            out.append(stack(full_area, [slot]))
     else:
         out.append(
             _landscape_score_area(data, Box(x, below_chips, left_w, bottom - below_chips), area)
@@ -400,56 +420,39 @@ def _landscape(data: CardData, width: int, height: int) -> str:
 
 
 def _landscape_perf_area(data: CardData, area: Box, col_w: float) -> str:
-    hints: list[Hint] = []
     needle = _needle_slot(data)
     if has_long_context(data):
-        first, second = (
-            Box(area.x, area.y, col_w, area.h),
-            Box(area.right - col_w, area.y, col_w, area.h),
-        )
-        slots: list[Slot] = []
-        evidence = _evidence(data, col_w, hints)
-        if evidence is not None:
-            slots.append(evidence)
-        if needle is not None:
-            slots.append(needle)
-        else:
-            hints.insert(0, NEEDLE_HINT)
-        slots += hint_rows(hints, col_w, alone=not slots)
-        return long_context_panel(first, data) + stack(second, slots)
-    if needle is None:
-        hints.append(NEEDLE_HINT)
+        evidence = _evidence(data, col_w)
+        right_slots = [s for s in (evidence, needle) if s is not None]
+        if not right_slots:
+            return long_context_panel(area, data)
+        first = Box(area.x, area.y, col_w, area.h)
+        second = Box(area.right - col_w, area.y, col_w, area.h)
+        return long_context_panel(first, data) + stack(second, right_slots)
     pair_w = col_w if needle is not None else area.w
-    evidence = _evidence(data, pair_w, hints)
+    evidence = _evidence(data, pair_w)
     pair = [s for s in (needle, evidence) if s is not None]
     slots = [_long_slot(data)]
     if pair:
         slots.append(row(pair))
-    slots += hint_rows(hints, area.w)
     return stack(area, slots)
 
 
 def _landscape_score_area(data: CardData, left: Box, area: Box) -> str:
     te = data.tool_eval
-    hints: list[Hint] = [SPEED_HINT]
-    left_slots: list[Slot] = []
-    if te is not None:
-        left_slots.append(_score_slot(te))
-    if data.accuracy:
-        left_slots.append(_accuracy_slot(data, sink=te is None))
-    left_hints: list[Hint] = []
-    if te is None:
-        (hints if left_slots else left_hints).append(TOOL_HINT)
-    if not data.accuracy:
-        (hints if left_slots else left_hints).append(ACCURACY_HINT)
-    slots: list[Slot] = []
-    if te is not None:
-        slots.append(_smarts_slot(data, area.w, show_outcome=False, show_chips=False))
     needle = _needle_slot(data)
+    if te is not None:
+        left_slots: list[Slot] = [_score_slot(te)]
+        if data.accuracy:
+            left_slots.append(_accuracy_slot(data, sink=False))
+        right_slots: list[Slot] = [_smarts_slot(data, area.w, show_outcome=False, show_chips=False)]
+        if needle is not None:
+            right_slots.append(needle)
+        return stack(left, left_slots) + stack(area, right_slots)
+    if data.accuracy and needle is not None:
+        return stack(left, [_accuracy_slot(data, sink=True)]) + stack(area, [needle])
+    if data.accuracy:
+        return stack(area, [_accuracy_slot(data, sink=True)])
     if needle is not None:
-        slots.append(needle)
-    else:
-        hints.insert(1, NEEDLE_HINT)
-    slots += hint_rows(hints, area.w, alone=not slots)
-    left_slots += hint_rows(left_hints, left.w, alone=not left_slots)
-    return stack(left, left_slots) + stack(area, slots)
+        return stack(area, [needle])
+    return ""
