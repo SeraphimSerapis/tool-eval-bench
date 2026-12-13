@@ -14,12 +14,13 @@ from tool_eval_bench.application.card_data import (
     build_card_data,
     load_card_data,
 )
-from tool_eval_bench.domain.card import NeedleCell, PerfPoint
+from tool_eval_bench.domain.card import DriftCardSummary, NeedleCell, PerfPoint
 from tool_eval_bench.evals.scenarios import (
     ALL_SCENARIOS,
     ALL_SCENARIOS_WITH_HARDMODE,
     HARDMODE_SCENARIOS,
 )
+from tool_eval_bench.storage.reports.card._data import perf_warnings
 
 PRIVATE = {
     "hostname": "PRIVATE-HOST-prometheus",
@@ -1085,3 +1086,69 @@ def test_queries_session_entry_trials_and_suite_counts(tmp_path, monkeypatch):
         0,
         3,
     )
+
+
+def test_stream_buffered_and_drift_summary_mapping() -> None:
+    buffered_perf = _perf_run()
+    buffered_perf["scores"]["results"] = [{**_perf_row(0, 1), "stream_buffered": True}]
+    drift_run = {
+        "run_id": "run-drift-1",
+        "created_at": "2026-10-10T12:05:00+00:00",
+        "status": "completed",
+        "model": "qwen",
+        "run_type": "kl-drift",
+        "config": {"model": "qwen", "base_url": PRIVATE["base_url"]},
+        "scores": {
+            "ref_deployment": {
+                "model": "Qwen/Qwen3-32B-FP16",
+                "endpoint_identity": f"http://internal/{PRIVATE['hostname']}",
+            },
+            "overall_weighted": {
+                "mean_kl_lb_nats": 0.0234,
+                "mean_kl_lb_is_infinite": False,
+                "p95_kl_lb_nats": 0.0812,
+                "mean_jsd_lb_bits": 0.0115,
+                "top1_agreement_rate": 0.945,
+            },
+            "strata": [{"stratum": "tool_decision", "mean_kl_lb_nats": 0.0412}],
+        },
+        "metadata": _metadata(),
+    }
+
+    card = build_card_data([_tool_eval_run(), buffered_perf, drift_run])
+    assert card.perf[0].stream_buffered is True
+    assert "stream buffered" in perf_warnings(card)
+    assert card.drift == DriftCardSummary(
+        mean_kl_nats=0.0234,
+        p95_kl_nats=0.0812,
+        jsd_bits=0.0115,
+        tool_kl_nats=0.0412,
+        same_top1_pct=94.5,
+        baseline_label="Qwen/Qwen3-32B-FP16",
+        verdict="moderate drift",
+        note="vs Qwen/Qwen3-32B-FP16",
+    )
+    assert PRIVATE["hostname"] not in (card.drift.note or "")
+
+    drift_inf = {
+        **drift_run,
+        "created_at": "2026-10-10T12:06:00+00:00",
+        "scores": {
+            "ref_deployment": {"model": "fp16-base"},
+            "overall_weighted": {
+                "mean_kl_lb_nats": None,
+                "mean_kl_lb_is_infinite": True,
+                "p95_kl_lb_nats": None,
+                "mean_jsd_lb_bits": 0.25,
+                "top1_agreement_rate": 0.5,
+            },
+            "strata": [],
+        },
+    }
+    card_inf = build_card_data([_tool_eval_run(), drift_inf])
+    assert card_inf.drift is not None
+    assert (
+        card_inf.drift.mean_kl_nats,
+        card_inf.drift.verdict,
+        card_inf.drift.same_top1_pct,
+    ) == (None, "high drift", 50.0)

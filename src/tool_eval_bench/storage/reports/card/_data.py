@@ -144,6 +144,8 @@ def perf_warnings(data: CardData) -> list[str]:
     if data.perf_failed_cells > 0:
         noun = "cell" if data.perf_failed_cells == 1 else "cells"
         notes.append(f"{data.perf_failed_cells} {noun} failed")
+    if any(p.stream_buffered for p in data.perf):
+        notes.append("stream buffered")
     return notes
 
 

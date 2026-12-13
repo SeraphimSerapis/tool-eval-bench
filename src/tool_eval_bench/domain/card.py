@@ -25,6 +25,7 @@ class PerfPoint:
     already cached, and is ``None`` unless the sweep measured it.
     ``tg_estimated`` marks a per-request decode speed derived by dividing the
     aggregate by the concurrency because the run did not store a measured one.
+    ``stream_buffered`` marks cells where the server buffered SSE response chunks.
     """
 
     depth: int
@@ -36,6 +37,7 @@ class PerfPoint:
     cached_ttft_ms: float | None = None
     pp_estimated: bool = False
     tg_estimated: bool = False
+    stream_buffered: bool = False
 
 
 @dataclass(frozen=True)
@@ -129,6 +131,20 @@ class AccuracyResult:
 
 
 @dataclass(frozen=True)
+class DriftCardSummary:
+    """Compact KL-drift telemetry summary rendered on cards when available."""
+
+    mean_kl_nats: float | None
+    p95_kl_nats: float | None
+    jsd_bits: float | None = None
+    tool_kl_nats: float | None = None
+    same_top1_pct: float = 100.0
+    baseline_label: str | None = None
+    verdict: str | None = None
+    note: str | None = None
+
+
+@dataclass(frozen=True)
 class CardData:
     """Everything one card shows. A ``None`` or empty section renders as not measured."""
 
@@ -157,3 +173,4 @@ class CardData:
     # A partial sweep must not read as a complete one.
     perf_failed_cells: int = 0
     perf_incomplete: bool = False
+    drift: DriftCardSummary | None = None

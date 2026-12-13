@@ -214,7 +214,11 @@ def _g(title: str | None, *specs: ArgSpec, desc: str | None = None) -> None:
     _GROUPS.append(ArgGroup(title, specs, desc))
 
 
-_g(None, _o("--version", "Show tool-eval-bench version and exit", action="version"))
+_g(
+    None,
+    _o("--version", "Show tool-eval-bench version and exit", action="version"),
+    _f("--help-all", "Show all CLI flags including legacy flat options"),
+)
 _g(
     "connection",
     _o(
@@ -275,6 +279,29 @@ _g(
         "--check-template",
         "With --probe, run chat-template replay pairs and special-token leak checks",
         "With probe, run chat-template replay pairs and special-token leak checks",
+    ),
+    _f(
+        "--check-cache",
+        "With --probe, run KV prefix-cache hit, streaming-burst, and latency checks",
+        "With probe, run KV prefix-cache hit, streaming-burst, and latency checks",
+    ),
+    _f(
+        "--probe-quick",
+        "With --probe, run reachability and quick cache/latency checks",
+        "With probe, run reachability and quick cache/latency checks",
+    ),
+    _f(
+        "--probe-full",
+        "With --probe, run reachability, tool-call, chat-template, and cache/latency checks",
+        "With probe, run reachability, tool-call, chat-template, and cache/latency checks",
+    ),
+    _f(
+        "--doctor",
+        "Run server health, wire, template, cache/latency probes and 12-scenario canary",
+    ),
+    _f(
+        "--doctor-quick",
+        "With --doctor, run fast probes and skip the 12-scenario canary",
     ),
 )
 _g(
@@ -1053,6 +1080,18 @@ _g(
         2.0,
         "PNG pixel scale relative to the SVG size, 0.25 to 8",
     ),
+    _f("--card-terminal", "Render a zero-dependency Unicode card directly to the terminal"),
+    _o(
+        "--card-vs",
+        "Compare against another stored session id or prefix on an A/B shootout card",
+        m="SESSION",
+    ),
+    _o(
+        "--card-vs-run",
+        "Compare against explicit stored run id(s) on an A/B shootout card (repeatable)",
+        m="RUN_ID",
+        action="append",
+    ),
 )
 _g(
     "deleting runs",
@@ -1090,6 +1129,55 @@ _g(
         "--weight-by-difficulty",
         "Weight scenario scores by difficulty tier (1×trivial … 5×very hard)",
     ),
+)
+_g(
+    "KL drift benchmark",
+    _f("--drift", "Measure token-distribution KL drift against a saved reference pack"),
+    _f("--drift-capture", "Capture a compressed reference KL drift pack (.kl.json.gz)"),
+    _o(
+        "--drift-diff",
+        "Compare two saved KL drift packs offline without contacting a server",
+        m=("REF", "CAND"),
+        nargs=2,
+    ),
+    _o("--drift-ref", "Path to the reference KL drift pack (.kl.json.gz)", m="PATH"),
+    _o("--drift-cand", "Path to the candidate KL drift pack for offline diffing", m="PATH"),
+    _o("--drift-out", "Output path for captured reference or candidate KL drift pack", m="PATH"),
+    _o(
+        "--drift-cand-out",
+        "Optional output path to save the candidate KL drift pack during live comparison",
+        m="PATH",
+    ),
+    _o(
+        "--drift-k",
+        "Top-K logprobs requested per probe position (default: 20)",
+        _positive_int,
+        "K",
+        20,
+        min_val=1,
+    ),
+    _o(
+        "--drift-repeats",
+        "Number of repeat captures per probe for repeatability baseline (default: 1)",
+        _positive_int,
+        "N",
+        1,
+        min_val=1,
+    ),
+    _o(
+        "--drift-depths",
+        "Comma-separated context depths for KL drift capture (default: 0)",
+        m="LIST",
+    ),
+    _o("--drift-strata", "Comma-separated probe strata filter for KL drift capture", m="LIST"),
+    _o("--drift-styles", "Comma-separated template styles for KL drift capture", m="LIST"),
+    _o(
+        "--drift-route",
+        "Force a logprob capture route instead of auto-detecting",
+        m="ROUTE",
+        choices=("auto", "openai_completions", "llamacpp_native", "openai_chat_turn_start"),
+    ),
+    _o("--drift-vocab-sha256", "Override expected vocabulary SHA-256 fingerprint", m="SHA256"),
 )
 
 ARG_GROUPS: tuple[ArgGroup, ...] = tuple(_GROUPS)

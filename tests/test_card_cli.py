@@ -124,11 +124,21 @@ class TestTranslation:
     def test_defaults(self) -> None:
         assert translate_argv(["card"]) == [
             "--card=latest",
-            "--card-layout",
-            "portrait",
             "--card-scale",
             "2.0",
         ]
+
+    def test_vs_and_terminal_layout_translation(self) -> None:
+        args_vs = _args(["card", "--vs", "sess-b", "--terminal"])
+        assert (
+            args_vs.card,
+            args_vs.card_vs,
+            args_vs.card_terminal,
+            args_vs.card_layout_explicit,
+        ) == ("latest", "sess-b", True, False)
+
+        args_portrait = _args(["card", "--vs", "sess-b", "--layout", "portrait"])
+        assert (args_portrait.card_layout, args_portrait.card_layout_explicit) == ("portrait", True)
 
     def test_every_option_reaches_the_flat_namespace(self) -> None:
         args = _args(

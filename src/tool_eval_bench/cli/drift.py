@@ -312,7 +312,8 @@ def run_drift_cli(
     eff_model = model or getattr(args, "model", None)
     eff_api_key = api_key if api_key is not None else getattr(args, "api_key", None)
     eff_backend = backend or getattr(args, "backend", None) or "unknown"
-    eff_route = route or getattr(args, "drift_route", None)
+    raw_route = route or getattr(args, "drift_route", None)
+    eff_route: DriftRoute | None = None if raw_route == "auto" else raw_route
     eff_k = int(getattr(args, "drift_k", 20) or 20)
     eff_repeats = int(getattr(args, "drift_repeats", 1) or 1)
     eff_timeout = float(getattr(args, "timeout", 30.0) or 30.0)
@@ -376,9 +377,15 @@ def run_drift_cli(
                 )
             return live_result
 
+        raw_capture = getattr(args, "drift_capture", None)
+        capture_path = (
+            raw_capture
+            if isinstance(raw_capture, (str, Path)) and not isinstance(raw_capture, bool)
+            else None
+        )
         out_path = (
             getattr(args, "drift_out", None)
-            or getattr(args, "drift_capture", None)
+            or capture_path
             or f"{eff_model.replace('/', '_')}.kl.json.gz"
         )
         depths = _parse_int_tuple(getattr(args, "drift_depths", None), default=(0,))

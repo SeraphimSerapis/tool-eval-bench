@@ -33,14 +33,23 @@ _VALID_CATEGORIES = {c.value for c in Category}
 
 def _runs_a_storage_command(args: argparse.Namespace) -> bool:
     """Whether the invocation only reads or manages stored runs."""
+    offline_drift_diff = bool(getattr(args, "drift_diff", None)) or (
+        not getattr(args, "drift", False)
+        and bool(getattr(args, "drift_ref", None))
+        and bool(getattr(args, "drift_cand", None))
+    )
     return bool(
         args.history
         or args.leaderboard
         or args.export
         or args.compare
+        or offline_drift_diff
         or getattr(args, "serve", False)
         or getattr(args, "card", None) is not None
         or getattr(args, "card_run", None)
+        or getattr(args, "card_terminal", False)
+        or getattr(args, "card_vs", None) is not None
+        or getattr(args, "card_vs_run", None)
         or getattr(args, "delete", None) is not None
     )
 
@@ -233,9 +242,35 @@ def _prepare_args(
 
     if args.resume and (not _sends_system_prompt(args) or args.context_pressure_sweep is not None):
         parser.error("--resume requires a run of tool-call scenarios")
-    for flag, attr in (("--check-tools", "check_tools"), ("--check-template", "check_template")):
+    for flag, attr in (
+        ("--check-tools", "check_tools"),
+        ("--check-template", "check_template"),
+        ("--check-cache", "check_cache"),
+        ("--probe-quick", "probe_quick"),
+        ("--probe-full", "probe_full"),
+    ):
         if getattr(args, attr, False) and not args.probe:
             parser.error(f"{flag} requires probe or --probe")
+    if getattr(args, "doctor_quick", False) and not getattr(args, "doctor", False):
+        parser.error("--doctor-quick requires doctor or --doctor")
+    if args.probe and (
+        getattr(args, "doctor", False)
+        or getattr(args, "drift", False)
+        or getattr(args, "drift_capture", False)
+        or getattr(args, "drift_ref", None)
+        or getattr(args, "drift_diff", None)
+    ):
+        parser.error("--probe cannot be combined with --doctor or --drift")
+    if getattr(args, "drift_capture", False) and (
+        getattr(args, "drift_ref", None) or getattr(args, "drift_diff", None)
+    ):
+        parser.error("--drift-capture cannot be combined with --drift-ref or --drift-diff")
+    if (
+        getattr(args, "drift_cand", None)
+        and not getattr(args, "drift_ref", None)
+        and not getattr(args, "drift_diff", None)
+    ):
+        parser.error("--drift-cand requires --drift-ref or --drift-diff")
     if getattr(args, "retest_diffs", False) and not getattr(args, "compare", None):
         parser.error("--retest-diffs requires compare <left> <right> or --compare RUN_A RUN_B")
     for flag, attr in (
@@ -267,7 +302,14 @@ def _reject_unknown_categories(args: argparse.Namespace, parser: argparse.Argume
 
 
 def _validate_explicit_scenarios(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    if args.probe:
+    if (
+        args.probe
+        or getattr(args, "doctor", False)
+        or getattr(args, "drift", False)
+        or getattr(args, "drift_capture", False)
+        or getattr(args, "drift_diff", None)
+        or getattr(args, "drift_ref", None)
+    ):
         return
     if args.scenario_pack and args.context_pressure_sweep is not None:
         parser.error(

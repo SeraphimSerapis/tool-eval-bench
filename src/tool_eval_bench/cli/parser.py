@@ -84,10 +84,23 @@ _COMPARE_RETEST_FLAGS: tuple[tuple[str, str, str], ...] = (
 _CARD_FORWARD_FLAGS: tuple[tuple[str, str, str], ...] = (
     ("run", "--card-run", "list"),
     ("hardware", "--card-hardware", "value"),
+    ("layout", "--card-layout", "value"),
     ("output", "--card-output", "value"),
     ("png", "--card-png", "bool"),
+    ("terminal", "--card-terminal", "bool"),
+    ("vs", "--card-vs", "value"),
+    ("vs_run", "--card-vs-run", "list"),
     ("model", "--model", "value"),
     ("output_dir", "--output-dir", "value"),
+)
+_DRIFT_SHARED_FORWARD_FLAGS: tuple[tuple[str, str, str], ...] = (
+    ("k", "--drift-k", "value"),
+    ("repeats", "--drift-repeats", "value"),
+    ("depths", "--drift-depths", "value"),
+    ("strata", "--drift-strata", "value"),
+    ("styles", "--drift-styles", "value"),
+    ("route", "--drift-route", "value"),
+    ("vocab_sha256", "--drift-vocab-sha256", "value"),
 )
 _DELETE_FORWARD_FLAGS: tuple[tuple[str, str, str], ...] = (
     ("status", "--delete-status", "list"),
@@ -196,8 +209,8 @@ _CARD_OPTION_DEFS: tuple[tuple[tuple[str, ...], dict[str, Any]], ...] = (
         ("--layout",),
         {
             "choices": ("portrait", "landscape"),
-            "default": "portrait",
-            "help": "Card layout; landscape suits a link preview (default: portrait)",
+            "default": None,
+            "help": "Card layout; defaults to portrait, or landscape with --vs",
         },
     ),
     (
@@ -208,6 +221,28 @@ _CARD_OPTION_DEFS: tuple[tuple[tuple[str, ...], dict[str, Any]], ...] = (
         },
     ),
     (("--png",), {"action": "store_true", "help": "Also write PNG (needs tool-eval-bench[card])"}),
+    (
+        ("--terminal",),
+        {
+            "action": "store_true",
+            "help": "Render a zero-dependency Unicode card directly to the terminal",
+        },
+    ),
+    (
+        ("--vs",),
+        {
+            "metavar": "SESSION",
+            "help": "Compare against another stored session id or prefix on an A/B shootout card",
+        },
+    ),
+    (
+        ("--vs-run",),
+        {
+            "action": "append",
+            "metavar": "RUN_ID",
+            "help": "Compare against explicit stored run id(s) on an A/B shootout card (repeatable)",
+        },
+    ),
     (
         ("--scale",),
         {
@@ -351,6 +386,41 @@ def _command_help(command: str, *, include_legacy_options: bool = True) -> argpa
                 ),
             ),
         )
+    elif command == "probe":
+        _add_option_defs(
+            parser,
+            (
+                (
+                    ("--quick",),
+                    {
+                        "action": "store_true",
+                        "help": "Run reachability and quick cache/latency checks",
+                    },
+                ),
+                (
+                    ("--full",),
+                    {
+                        "action": "store_true",
+                        "help": "Run reachability, tool-call, chat-template, and cache/latency checks",
+                    },
+                ),
+            ),
+        )
+    elif command == "doctor":
+        _add_option_defs(
+            parser,
+            (
+                (
+                    ("--quick",),
+                    {
+                        "action": "store_true",
+                        "help": "Run probes quickly and skip the 12-scenario canary",
+                    },
+                ),
+            ),
+        )
+    elif command == "drift":
+        parser = _drift_help_parser(submode=None, include_legacy_options=False)
     elif command == "compare-report":
         parser.add_argument("report_a", help="First Markdown report")
         parser.add_argument("report_b", help="Second Markdown report")
@@ -366,10 +436,126 @@ def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tool-eval-bench",
         description="Evaluate OpenAI-compatible models with tool and accuracy benchmarks",
+        epilog=(
+            "Quickstart:\n"
+            "  tool-eval-bench doctor --model MODEL\n"
+            "  tool-eval-bench COMMAND --help    Show options for a subcommand\n"
+            "  tool-eval-bench --help-all        Show all flags including legacy flat options"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     subparsers = parser.add_subparsers(dest="command", metavar="COMMAND")
     for spec in COMMAND_SPECS:
         subparsers.add_parser(spec.name, help=spec.description, add_help=False)
+    return parser
+
+
+def _drift_help_parser(
+    *, submode: str | None = None, include_legacy_options: bool = True
+) -> argparse.ArgumentParser:
+    """Build focused help/translation parser for ``drift`` and its submodes."""
+    from tool_eval_bench.cli.legacy_parser import _positive_int
+
+    spec = COMMAND_REGISTRY["drift"]
+    if submode == "capture":
+        parser = argparse.ArgumentParser(
+            prog="tool-eval-bench drift capture",
+            description="Capture a compressed reference KL drift pack (.kl.json.gz)",
+        )
+    elif submode == "diff":
+        parser = argparse.ArgumentParser(
+            prog="tool-eval-bench drift diff",
+            description="Compare two saved KL drift packs offline without contacting a server",
+        )
+        parser.add_argument("ref", metavar="REF", help="Reference KL drift pack (.kl.json.gz)")
+        parser.add_argument("cand", metavar="CAND", help="Candidate KL drift pack (.kl.json.gz)")
+        parser.add_argument("--json", action="store_true", help="Emit JSON output")
+        parser.add_argument("--json-file", metavar="PATH", help="Write JSON output to PATH")
+        return parser
+    else:
+        parser = argparse.ArgumentParser(
+            prog="tool-eval-bench drift",
+            description=spec.description,
+            epilog=(
+                "Submodes:\n"
+                "  tool-eval-bench drift capture -o ref.kl.json.gz [options]\n"
+                "  tool-eval-bench drift --baseline ref.kl.json.gz [options]\n"
+                "  tool-eval-bench drift diff ref.kl.json.gz cand.kl.json.gz [--json]"
+            ),
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+        )
+        parser.add_argument(
+            "--baseline",
+            "--ref",
+            dest="ref",
+            metavar="PATH",
+            help="Saved reference KL drift pack (.kl.json.gz) to compare against live server",
+        )
+    _add_option_defs(
+        parser,
+        (
+            (
+                ("-o", "--output"),
+                {
+                    "metavar": "PATH",
+                    "help": (
+                        "Output KL drift pack path (.kl.json.gz)"
+                        if submode == "capture"
+                        else "Optional path to save captured candidate KL drift pack"
+                    ),
+                },
+            ),
+            (
+                ("--k",),
+                {
+                    "type": _positive_int,
+                    "metavar": "K",
+                    "help": "Top-K logprobs per probe position (default: 20)",
+                },
+            ),
+            (
+                ("--repeats",),
+                {
+                    "type": _positive_int,
+                    "metavar": "N",
+                    "help": "Repeat captures per probe for repeatability baseline (default: 1)",
+                },
+            ),
+            (
+                ("--depths",),
+                {
+                    "metavar": "LIST",
+                    "help": "Comma-separated context depths for capture (default: 0)",
+                },
+            ),
+            (
+                ("--strata",),
+                {"metavar": "LIST", "help": "Comma-separated probe strata filter"},
+            ),
+            (
+                ("--styles",),
+                {"metavar": "LIST", "help": "Comma-separated template styles filter"},
+            ),
+            (
+                ("--route",),
+                {
+                    "choices": (
+                        "auto",
+                        "openai_completions",
+                        "llamacpp_native",
+                        "openai_chat_turn_start",
+                    ),
+                    "help": "Force logprob route instead of auto-detecting",
+                },
+            ),
+            (
+                ("--vocab-sha256",),
+                {"metavar": "SHA256", "help": "Override expected vocabulary SHA-256 fingerprint"},
+            ),
+        ),
+    )
+    if include_legacy_options:
+        _copy_legacy_options(parser, spec.help_dests)
     return parser
 
 
@@ -480,12 +666,55 @@ def _card_argv(argv: list[str]) -> list[str]:
     args = _command_help("card").parse_args(argv)
     return [
         f"--card={args.session}",
-        "--card-layout",
-        args.layout,
         "--card-scale",
         str(args.scale),
         *_forward_flags(args, _CARD_FORWARD_FLAGS),
     ]
+
+
+def _probe_argv(argv: list[str]) -> list[str]:
+    args, remainder = _command_help("probe", include_legacy_options=False).parse_known_args(argv)
+    out = ["--probe"]
+    if args.quick:
+        out.append("--probe-quick")
+    if args.full:
+        out.append("--probe-full")
+    return [*out, *remainder]
+
+
+def _doctor_argv(argv: list[str]) -> list[str]:
+    args, remainder = _command_help("doctor", include_legacy_options=False).parse_known_args(argv)
+    out = ["--doctor"]
+    if args.quick:
+        out.append("--doctor-quick")
+    return [*out, *remainder]
+
+
+def _drift_argv(argv: list[str]) -> list[str]:
+    if argv and argv[0] == "capture":
+        parser = _drift_help_parser(submode="capture", include_legacy_options=False)
+        args, remainder = parser.parse_known_args(argv[1:])
+        out = ["--drift-capture"]
+        if args.output:
+            out.append(f"--drift-out={args.output}")
+        return [*out, *_forward_flags(args, _DRIFT_SHARED_FORWARD_FLAGS), *remainder]
+    if argv and argv[0] == "diff":
+        parser = _drift_help_parser(submode="diff", include_legacy_options=False)
+        args = parser.parse_args(argv[1:])
+        out = ["--drift-diff", args.ref, args.cand]
+        if args.json:
+            out.append("--json")
+        if args.json_file:
+            out.append(f"--json-file={args.json_file}")
+        return out
+    parser = _drift_help_parser(submode=None, include_legacy_options=False)
+    args, remainder = parser.parse_known_args(argv)
+    if not args.ref:
+        parser.error("expected `capture`, `diff REF CAND`, or `--baseline PATH`")
+    out = ["--drift", f"--drift-ref={args.ref}"]
+    if args.output:
+        out.append(f"--drift-cand-out={args.output}")
+    return [*out, *_forward_flags(args, _DRIFT_SHARED_FORWARD_FLAGS), *remainder]
 
 
 def _delete_argv(argv: list[str]) -> list[str]:
@@ -503,6 +732,11 @@ def translate_argv(argv: Sequence[str]) -> list[str]:
     if not values or values[0] not in KNOWN_COMMANDS:
         return values
     command, rest = values[0], values[1:]
+    if command == "drift":
+        if any(value in {"-h", "--help"} for value in rest):
+            submode = rest[0] if rest and rest[0] in {"capture", "diff"} else None
+            _drift_help_parser(submode=submode).parse_args(["--help"])
+        return _drift_argv(rest)
     if any(value in {"-h", "--help"} for value in rest):
         _command_help(command).parse_args(["--help"])
     spec = COMMAND_REGISTRY[command]
@@ -523,19 +757,31 @@ def translate_argv(argv: Sequence[str]) -> list[str]:
         "export": _export_argv,
         "card": _card_argv,
         "delete": _delete_argv,
+        "probe": _probe_argv,
+        "doctor": _doctor_argv,
     }
     if (handler := handlers.get(spec.translation)) is not None:
         return handler(rest)
     raise AssertionError(f"Unhandled command: {command}")
 
 
-def _has_explicit_trials_flag(argv: Sequence[str]) -> bool:
+def _pre_dashdash(argv: Sequence[str]) -> list[str]:
+    tokens: list[str] = []
     for token in argv:
         if token == "--":
             break
-        if token == "--trials" or token.startswith("--trials="):
-            return True
-    return False
+        tokens.append(token)
+    return tokens
+
+
+def _has_flag(argv: Sequence[str], *names: str) -> bool:
+    prefixes = tuple(f"{name}=" for name in names)
+    name_set = set(names)
+    return any(tok in name_set or tok.startswith(prefixes) for tok in _pre_dashdash(argv))
+
+
+def _has_explicit_trials_flag(argv: Sequence[str]) -> bool:
+    return _has_flag(argv, "--trials")
 
 
 def parse_cli_args(
@@ -544,8 +790,22 @@ def parse_cli_args(
 ) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     """Parse new or legacy arguments into the legacy runtime namespace."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    pre_dash = _pre_dashdash(raw_argv)
+    if not raw_argv or raw_argv[0] not in KNOWN_COMMANDS:
+        if "--help-all" in pre_dash:
+            rewritten = [
+                "--help" if (idx < len(pre_dash) and tok == "--help-all") else tok
+                for idx, tok in enumerate(raw_argv)
+            ]
+            parser = legacy_parser_factory()
+            parser.parse_args(rewritten)
+        elif "-h" in pre_dash or "--help" in pre_dash:
+            sys.stdout.write(make_parser().format_help())
+            sys.stdout.flush()
+            raise SystemExit(0)
     parser = legacy_parser_factory()
     args = parser.parse_args(translate_argv(raw_argv))
     if getattr(args, "retest_diffs", False) and not _has_explicit_trials_flag(raw_argv):
         args.trials = 5
+    args.card_layout_explicit = _has_flag(raw_argv, "--layout", "--card-layout")
     return parser, args

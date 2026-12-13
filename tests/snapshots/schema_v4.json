@@ -7,6 +7,12 @@
       "type": "bool"
     },
     {
+      "default": false,
+      "description": "Show all CLI flags including legacy flat options",
+      "name": "help_all",
+      "type": "bool"
+    },
+    {
       "default": null,
       "description": "Model name/path (auto-detected from /v1/models if omitted)",
       "name": "model",
@@ -94,6 +100,36 @@
       "default": false,
       "description": "With probe, run chat-template replay pairs and special-token leak checks",
       "name": "check_template",
+      "type": "bool"
+    },
+    {
+      "default": false,
+      "description": "With probe, run KV prefix-cache hit, streaming-burst, and latency checks",
+      "name": "check_cache",
+      "type": "bool"
+    },
+    {
+      "default": false,
+      "description": "With probe, run reachability and quick cache/latency checks",
+      "name": "probe_quick",
+      "type": "bool"
+    },
+    {
+      "default": false,
+      "description": "With probe, run reachability, tool-call, chat-template, and cache/latency checks",
+      "name": "probe_full",
+      "type": "bool"
+    },
+    {
+      "default": false,
+      "description": "Run server health, wire, template, cache/latency probes and 12-scenario canary",
+      "name": "doctor",
+      "type": "bool"
+    },
+    {
+      "default": false,
+      "description": "With --doctor, run fast probes and skip the 12-scenario canary",
+      "name": "doctor_quick",
       "type": "bool"
     },
     {
@@ -1071,6 +1107,24 @@
       "type": "float"
     },
     {
+      "default": false,
+      "description": "Render a zero-dependency Unicode card directly to the terminal",
+      "name": "card_terminal",
+      "type": "bool"
+    },
+    {
+      "default": null,
+      "description": "Compare against another stored session id or prefix on an A/B shootout card",
+      "name": "card_vs",
+      "type": "string"
+    },
+    {
+      "default": null,
+      "description": "Compare against explicit stored run id(s) on an A/B shootout card (repeatable)",
+      "name": "card_vs_run",
+      "type": "list[string]"
+    },
+    {
       "default": null,
       "description": "Delete these stored runs and their Markdown reports, or the runs the --delete-* filters and --model select, and exit",
       "name": "delete",
@@ -1105,6 +1159,98 @@
       "description": "Weight scenario scores by difficulty tier (1\u00d7trivial \u2026 5\u00d7very hard)",
       "name": "weight_by_difficulty",
       "type": "bool"
+    },
+    {
+      "default": false,
+      "description": "Measure token-distribution KL drift against a saved reference pack",
+      "name": "drift",
+      "type": "bool"
+    },
+    {
+      "default": false,
+      "description": "Capture a compressed reference KL drift pack (.kl.json.gz)",
+      "name": "drift_capture",
+      "type": "bool"
+    },
+    {
+      "default": null,
+      "description": "Compare two saved KL drift packs offline without contacting a server",
+      "name": "drift_diff",
+      "type": "list[string]"
+    },
+    {
+      "default": null,
+      "description": "Path to the reference KL drift pack (.kl.json.gz)",
+      "name": "drift_ref",
+      "type": "string"
+    },
+    {
+      "default": null,
+      "description": "Path to the candidate KL drift pack for offline diffing",
+      "name": "drift_cand",
+      "type": "string"
+    },
+    {
+      "default": null,
+      "description": "Output path for captured reference or candidate KL drift pack",
+      "name": "drift_out",
+      "type": "string"
+    },
+    {
+      "default": null,
+      "description": "Optional output path to save the candidate KL drift pack during live comparison",
+      "name": "drift_cand_out",
+      "type": "string"
+    },
+    {
+      "default": 20,
+      "description": "Top-K logprobs requested per probe position (default: 20)",
+      "min": 1,
+      "name": "drift_k",
+      "type": "int"
+    },
+    {
+      "default": 1,
+      "description": "Number of repeat captures per probe for repeatability baseline (default: 1)",
+      "min": 1,
+      "name": "drift_repeats",
+      "type": "int"
+    },
+    {
+      "default": null,
+      "description": "Comma-separated context depths for KL drift capture (default: 0)",
+      "name": "drift_depths",
+      "type": "string"
+    },
+    {
+      "default": null,
+      "description": "Comma-separated probe strata filter for KL drift capture",
+      "name": "drift_strata",
+      "type": "string"
+    },
+    {
+      "default": null,
+      "description": "Comma-separated template styles for KL drift capture",
+      "name": "drift_styles",
+      "type": "string"
+    },
+    {
+      "choices": [
+        "auto",
+        "openai_completions",
+        "llamacpp_native",
+        "openai_chat_turn_start"
+      ],
+      "default": null,
+      "description": "Force a logprob capture route instead of auto-detecting",
+      "name": "drift_route",
+      "type": "string"
+    },
+    {
+      "default": null,
+      "description": "Override expected vocabulary SHA-256 fingerprint",
+      "name": "drift_vocab_sha256",
+      "type": "string"
     }
   ],
   "commands": {
@@ -1148,6 +1294,25 @@
       "description": "Delete stored runs and their Markdown reports",
       "legacy_flags": [
         "delete"
+      ]
+    },
+    "doctor": {
+      "description": "Run server health probes and a 12-scenario readiness canary",
+      "legacy_flags": [
+        "doctor"
+      ]
+    },
+    "drift": {
+      "description": "Capture and compare token-distribution KL drift packs for local quants and KV cache",
+      "legacy_flags": [
+        "drift",
+        "drift_capture",
+        "drift_diff"
+      ],
+      "modes": [
+        "capture",
+        "compare",
+        "diff"
       ]
     },
     "export": {
@@ -1218,5 +1383,5 @@
       ]
     }
   },
-  "schema_version": "14"
+  "schema_version": "15"
 }

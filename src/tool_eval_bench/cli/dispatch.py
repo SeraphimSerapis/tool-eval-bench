@@ -358,6 +358,11 @@ def _run_session(
     if args.probe:
         _probe_mod.run_probe_mode(args, console, endpoint, parser=parser)
         return
+    if getattr(args, "doctor", False):
+        from tool_eval_bench.cli.doctor import run_doctor_command
+
+        run_doctor_command(args, console, endpoint, parser=parser)
+        return
 
     target = _session_setup._resolve_target(args, parser, console, endpoint)
     if args.spec_live:
@@ -365,6 +370,28 @@ def _run_session(
         return
     if args.decision_live:
         _run_decision_live_mode(target)
+        return
+    if (
+        getattr(args, "drift", False)
+        or getattr(args, "drift_capture", False)
+        or getattr(args, "drift_ref", None)
+    ):
+        from tool_eval_bench.cli.drift import run_drift_cli
+
+        raw_route = getattr(args, "drift_route", None)
+        eff_route = None if raw_route in (None, "auto") else raw_route
+        run_drift_cli(
+            args,
+            console,
+            base_url=target.base_url,
+            model=target.model,
+            api_key=target.api_key,
+            backend=target.backend,
+            route=eff_route,
+            extra_params=target.extra_params,
+            headers=dict(endpoint.probe_headers) or None,
+            run_context=target.run_context,
+        )
         return
 
     target = _session_setup._ready_target(target, endpoint.probe_headers)

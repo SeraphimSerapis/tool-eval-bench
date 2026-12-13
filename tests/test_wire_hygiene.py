@@ -999,7 +999,9 @@ def test_cli_probe_check_tools_e2e(monkeypatch, capsys):
         ],
     )
     fev = [json.loads(ln) for ln in err.splitlines() if ln.strip()]
-    assert c == 1 and out == "" and [e["event"] for e in fev] == ["probe_result", "tool_call_probe"]
+    fout = json.loads(out)
+    assert c == 1 and fout["event"] == "probe_summary" and fout["status"] == "failed"
+    assert [e["event"] for e in fev] == ["probe_result", "tool_call_probe"]
     assert (
         fev[0]["status"] == "ready"
         and fev[1]["status"] == "failed"
@@ -1015,7 +1017,9 @@ def test_cli_probe_check_tools_e2e(monkeypatch, capsys):
         ["probe", "--check-tools", "--json", "--base-url", "http://gpu.test:8000"],
     )
     oev = [json.loads(ln) for ln in err.splitlines() if ln.strip()]
-    assert c == 0 and out == "" and [e["event"] for e in oev] == ["probe_result", "tool_call_probe"]
+    oout = json.loads(out)
+    assert c == 0 and oout["event"] == "probe_summary" and oout["status"] == "ok"
+    assert [e["event"] for e in oev] == ["probe_result", "tool_call_probe"]
     assert (
         oev[1]["status"] == "ok" and oev[1]["parsed"] is True and oev[1]["arguments_intact"] is True
     )
@@ -1035,9 +1039,11 @@ def test_cli_probe_check_tools_e2e(monkeypatch, capsys):
         ["probe", "--check-tools", "--json", "--base-url", "http://gpu.test:8000"],
     )
     ev = [json.loads(ln) for ln in err.splitlines() if ln.strip()]
+    jout = json.loads(out)
     assert (
         c == 1
-        and out == ""
+        and jout["event"] == "probe_summary"
+        and jout["status"] == "failed"
         and [e["event"] for e in ev] == ["probe_result", "tool_call_probe"]
         and ev[1]["status"] == "failed"
     )

@@ -12,6 +12,15 @@ import argparse
 from tool_eval_bench.cli.command_registry import PLUGIN_FLAG_STEMS
 
 
+def _drift_requested(args: argparse.Namespace) -> bool:
+    return bool(
+        getattr(args, "drift", False)
+        or getattr(args, "drift_capture", False)
+        or getattr(args, "drift_ref", None)
+        or getattr(args, "drift_diff", None)
+    )
+
+
 def any_plugin_selected(args: argparse.Namespace) -> bool:
     """Whether any accuracy plugin runs, through ``--<plugin>`` or ``--<plugin>-only``."""
     return any(
@@ -33,7 +42,14 @@ def sends_system_prompt(args: argparse.Namespace) -> bool:
     nothing, so an unused flag is inert, and they already accept the rest of
     the run-control group in silence.
     """
-    if args.spec_live or args.decision_live or args.perf_only or getattr(args, "serve", False):
+    if (
+        args.spec_live
+        or args.decision_live
+        or args.perf_only
+        or getattr(args, "serve", False)
+        or getattr(args, "doctor", False)
+        or _drift_requested(args)
+    ):
         return False
     other_benchmarks = args.perf or any_plugin_selected(args)
     if args.spec_bench and (args.skip_tool_eval or not other_benchmarks):
@@ -97,6 +113,16 @@ def mode_conflict(args: argparse.Namespace) -> str | None:
     others = monitors[1:] + benchmarks
     if monitors and others:
         return f"{monitors[0]} is a live monitor and cannot be combined with {others[0]}"
+
+    for flag, active in (
+        ("--doctor", bool(getattr(args, "doctor", False))),
+        ("--drift", _drift_requested(args)),
+    ):
+        if active and (monitors or benchmarks):
+            conflict_flag = (monitors + benchmarks)[0]
+            return f"{flag} runs standalone and cannot be combined with {conflict_flag}"
+    if getattr(args, "doctor", False) and _drift_requested(args):
+        return "--doctor runs standalone and cannot be combined with --drift"
 
     if args.perf_only:
         dropped = [flag for flag in benchmarks if flag not in {"--perf", "--perf-only"}]

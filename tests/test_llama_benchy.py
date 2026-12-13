@@ -1463,7 +1463,7 @@ class TestCLIFlags:
 
         buf = StringIO()
         with (
-            patch("sys.argv", ["tool-eval-bench", "--help"]),
+            patch("sys.argv", ["tool-eval-bench", "--help-all"]),
             patch("sys.stdout", buf),
             pytest.raises(SystemExit),
         ):
