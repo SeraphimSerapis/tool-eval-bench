@@ -479,7 +479,6 @@ class TestEndToEndApplicationAndCLI:
             certified_top_k=True,
             supports_completions=True,
         )
-        manifest_sha = probes[0].prompt_sha256
         from tool_eval_bench.domain.kl_drift import (
             DRIFT_METRIC_VERSION,
             DRIFT_PACK_FORMAT_VERSION,
