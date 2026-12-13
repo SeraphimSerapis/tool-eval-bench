@@ -425,7 +425,7 @@ def test_cli_runs_tc45_and_reports_actual_exclusions_under_probe_failure(
         def __init__(self) -> None:
             self.requests: list[dict[str, Any]] = []
 
-        async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
+        async def chat_completion(self, **kwargs: object) -> ChatCompletionResult:
             self.requests.append(kwargs)
             tools = kwargs.get("tools") or []
             if tools and tools[0]["function"]["name"] == "probe_ping":
@@ -529,7 +529,7 @@ async def test_api_probe_setting_reaches_execution(
         def __init__(self) -> None:
             self.requests: list[dict[str, Any]] = []
 
-        async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
+        async def chat_completion(self, **kwargs: object) -> ChatCompletionResult:
             self.requests.append(kwargs)
             tools = kwargs.get("tools") or []
             if tools and tools[0]["function"]["name"] == "probe_ping":
@@ -882,3 +882,332 @@ def test_warmup_and_preflight_cli_outcomes(monkeypatch: pytest.MonkeyPatch) -> N
             and bodies[1]["max_completion_tokens"] == 1
             and "max_tokens" not in bodies[1]
         )
+
+
+def test_check_cache_and_latency_and_run_probe_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: pytest.TempPathFactory,
+) -> None:
+    import json
+    from io import StringIO
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from rich.console import Console
+
+    from tool_eval_bench.cli import model_probe, probe
+    from tool_eval_bench.cli.legacy_parser import make_parser
+    from tool_eval_bench.domain.adapters import (
+        BackendAdapter,
+        ChatCompletionResult,
+        ProviderToolCall,
+    )
+    from tool_eval_bench.runner.latency_probe import (
+        ApiTelemetryCheck,
+        CacheRestoreResult,
+        IdleBaseline,
+        LatencyModelFit,
+        LatencyProbeReport,
+    )
+    from tool_eval_bench.runner.orchestrator import ToolCallWireProbe
+    from tool_eval_bench.runner.template_probe import ChatTemplateProbe, TemplateProbeCheck
+
+    # Preflight non-JSON 200 and headless fail path
+    class _HtmlCliClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return None
+
+        async def post(self, url, **kwargs):
+            return httpx.Response(
+                200,
+                text="<html>proxy</html>",
+                headers={"Content-Type": "text/html"},
+                request=httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: _HtmlCliClient())
+    with pytest.raises(SystemExit) as html_exc:
+        probe.preflight_model_check(
+            Console(quiet=True), "http://server/v1", "m", None, headless=True
+        )
+    assert html_exc.value.code == 2
+    assert json.loads(capsys.readouterr().err.strip())["error"] == "invalid_response"
+
+    # check_tool_call_wire_parsing and check_chat_template_fidelity via probe module
+    class _ProbeAdapter(BackendAdapter):
+        def __init__(self, responses: list[ChatCompletionResult]) -> None:
+            self._responses = list(responses)
+            self.closed = False
+
+        async def chat_completion(self, **kwargs: object) -> ChatCompletionResult:
+            return self._responses.pop(0)
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    owned_tool = _ProbeAdapter(
+        [
+            ChatCompletionResult(
+                content="",
+                tool_calls=[ProviderToolCall("c1", "probe_ping", '{"value": "ok"}')],
+                finish_reason="tool_calls",
+            )
+        ]
+    )
+    monkeypatch.setattr(probe, "build_adapter", lambda *a, **kw: owned_tool)
+    tool_buf = StringIO()
+    tp_ok = probe.check_tool_call_wire_parsing(
+        Console(file=tool_buf, width=160, no_color=True), "http://localhost:8000/v1", "qwen3", None
+    )
+    assert tp_ok.parsed is True and owned_tool.closed is True
+
+    fail_tool = _ProbeAdapter(
+        [
+            ChatCompletionResult(
+                content='<tool_call>{"name":"probe_ping","arguments":{"value":"ok"}}</tool_call>',
+                finish_reason="stop",
+            )
+        ]
+    )
+    with pytest.raises(SystemExit) as tp_fail_exc:
+        probe.check_tool_call_wire_parsing(
+            Console(file=StringIO(), width=160, no_color=True),
+            "http://localhost:8000/v1",
+            "qwen3",
+            None,
+            backend="vllm",
+            headless=True,
+            adapter=fail_tool,
+            exit_on_failure=True,
+        )
+    assert tp_fail_exc.value.code == 1
+    assert json.loads(capsys.readouterr().err.strip())["event"] == "tool_call_probe"
+
+    tok_file = Path(str(tmp_path)) / "tokenizer.json"
+    tok_file.write_text(
+        json.dumps({"added_tokens": [{"id": 1, "content": "<|eot|>", "special": True}]}),
+        encoding="utf-8",
+    )
+    tpl_ok = _ProbeAdapter(
+        [
+            ChatCompletionResult(content="ALPHA-7942", finish_reason="stop"),
+            ChatCompletionResult(content="ALPHA-7942", finish_reason="stop"),
+            ChatCompletionResult(content="COBALT-41 AMBER-88", finish_reason="stop"),
+            ChatCompletionResult(content="COBALT-41 AMBER-88", finish_reason="stop"),
+        ]
+    )
+    tpl_buf = StringIO()
+    tpl_res = probe.check_chat_template_fidelity(
+        Console(file=tpl_buf, width=160, no_color=True),
+        "http://localhost:8000/v1",
+        "qwen3",
+        None,
+        tokenizer=str(tok_file),
+        adapter=tpl_ok,
+    )
+    assert tpl_res.passed is True and "Chat-template fidelity verified" in tpl_buf.getvalue()
+
+    tpl_fail = _ProbeAdapter(
+        [
+            ChatCompletionResult(content="ALPHA-7942<|eot|>", finish_reason="stop"),
+            ChatCompletionResult(content="ALPHA-7942", finish_reason="stop"),
+            ChatCompletionResult(content="COBALT-41 AMBER-88", finish_reason="stop"),
+            ChatCompletionResult(content="COBALT-41 AMBER-88", finish_reason="stop"),
+        ]
+    )
+    with pytest.raises(SystemExit) as tpl_fail_exc:
+        probe.check_chat_template_fidelity(
+            Console(file=StringIO(), width=160, no_color=True),
+            "http://localhost:8000/v1",
+            "qwen3",
+            None,
+            tokenizer=str(tok_file),
+            headless=True,
+            adapter=tpl_fail,
+            exit_on_failure=True,
+        )
+    assert tpl_fail_exc.value.code == 1
+    assert json.loads(capsys.readouterr().err.strip())["event"] == "template_probe"
+
+    sample_report = LatencyProbeReport(
+        model="qwen3",
+        base_url="http://***:8000/v1",
+        quick=False,
+        full=True,
+        telemetry=ApiTelemetryCheck(
+            usage_present=True,
+            cached_tokens_reported=True,
+            reasoning_tokens_reported=True,
+            timings_present=True,
+            stream_buffered=True,
+            prompt_tokens=100,
+            completion_tokens=20,
+            ttft_ms=15.0,
+            total_ms=80.0,
+        ),
+        idle_baseline=IdleBaseline(
+            requests=8, successful_requests=8, median_ttft_ms=14.5, p90_ttft_ms=22.0
+        ),
+        cache_restore=CacheRestoreResult(
+            prompt_tokens=1792,
+            cold_ttft_ms=420.0,
+            cached_ttft_ms=28.0,
+            speedup_ratio=15.0,
+            hit_cached_tokens=1728,
+            cache_hit_rate=0.964,
+            kv_block_size=64,
+        ),
+        latency_model=LatencyModelFit(fixed_s=0.014, fresh_s_per_token=0.0005),
+        passed=True,
+    )
+
+    monkeypatch.setattr(
+        probe, "run_latency_probe", lambda *a, **kw: asyncio.sleep(0, result=sample_report)
+    )
+    buf = StringIO()
+    con = Console(file=buf, width=160, no_color=True)
+    res = probe.check_cache_and_latency(
+        con, "http://secret.internal:8000/v1", "qwen3", None, full=True
+    )
+    rendered = buf.getvalue()
+    assert res is sample_report
+    assert "Idle TTFT (median / p90)" in rendered and "14.5 ms / 22.0 ms" in rendered
+    assert "15.00x" in rendered and "96.4%" in rendered and "64 tokens" in rendered
+    assert "Fixed (s)" in rendered and "0.0140" in rendered
+    assert "Stream buffering detected" in rendered
+
+    # Failed check_cache_and_latency with headless JSONL + exit_on_failure
+    failed_report = LatencyProbeReport(
+        model="qwen3",
+        base_url="http://***:8000/v1",
+        quick=False,
+        full=False,
+        telemetry=ApiTelemetryCheck(error="connect failed to http://user:pw@secret.internal:8000"),
+        idle_baseline=IdleBaseline(),
+        cache_restore=CacheRestoreResult(error="failed"),
+        passed=False,
+    )
+    monkeypatch.setattr(
+        probe, "run_latency_probe", lambda *a, **kw: asyncio.sleep(0, result=failed_report)
+    )
+    with pytest.raises(SystemExit) as exc_fail:
+        probe.check_cache_and_latency(
+            con,
+            "http://user:pw@secret.internal:8000/v1",
+            "qwen3",
+            None,
+            headless=True,
+            exit_on_failure=True,
+        )
+    assert exc_fail.value.code == 1
+    ev = json.loads(capsys.readouterr().err.strip())
+    assert ev["event"] == "cache_latency_probe" and ev["status"] == "failed"
+
+    # Exception in run_latency_probe is caught and redacted in console mode
+    async def boom(*_a: object, **_kw: object) -> LatencyProbeReport:
+        raise RuntimeError("boom http://user:pw@secret.internal:8000/v1")
+
+    monkeypatch.setattr(probe, "run_latency_probe", boom)
+    err_buf = StringIO()
+    err_rep = probe.check_cache_and_latency(
+        Console(file=err_buf, width=160, no_color=True),
+        "http://user:pw@secret.internal:8000/v1",
+        "qwen3",
+        None,
+        display_url="http://***:8000/v1",
+    )
+    assert err_rep.passed is False
+    assert "secret.internal" not in err_buf.getvalue() and "pw" not in err_buf.getvalue()
+
+    # run_probe_mode --probe-full --json emits stderr JSONL + ONE strict stdout probe_summary
+    endpoint = SimpleNamespace(
+        base_url="http://user:hunter2@gpu.internal:8000/v1",
+        api_key="k",
+        model="qwen3",
+        backend="vllm",
+        wire_format="openai",
+        probe_headers=None,
+    )
+    parser = make_parser()
+    monkeypatch.setattr(model_probe, "_probe_server", lambda *a, **kw: None)
+    plain_args = parser.parse_args(["--probe", "--base-url", "http://gpu.test:8000"])
+    probe.run_probe_mode(plain_args, Console(quiet=True), endpoint, parser=parser)
+
+    monkeypatch.setattr(model_probe, "probe_server_models", lambda *a, **kw: ["qwen3"])
+    monkeypatch.setattr(
+        probe,
+        "check_tool_call_wire_parsing",
+        lambda *a, **kw: ToolCallWireProbe(parsed=True, arguments_intact=True, detail="ok"),
+    )
+    monkeypatch.setattr(
+        probe,
+        "check_chat_template_fidelity",
+        lambda *a, **kw: ChatTemplateProbe(
+            passed=True,
+            diagnosis="ok",
+            detail="all passed",
+            checks=(TemplateProbeCheck("tool_replay", True, True, ("A",), "ok"),),
+        ),
+    )
+    seen_cache_kw: dict[str, object] = {}
+
+    def fake_cache(*a: object, **kw: object) -> LatencyProbeReport:
+        seen_cache_kw.update(kw)
+        probe._emit_probe_event(  # noqa: SLF001
+            {"event": "cache_latency_probe", "status": "ok", **sample_report.to_dict()}
+        )
+        return sample_report
+
+    monkeypatch.setattr(probe, "check_cache_and_latency", fake_cache)
+    args = parser.parse_args(["--probe", "--json", "--base-url", "http://gpu.test:8000"])
+    args.probe_full = True
+    args.probe_quick = False
+    with pytest.raises(SystemExit) as exc_full:
+        probe.run_probe_mode(args, Console(quiet=True), endpoint, parser=parser)
+    assert exc_full.value.code == 0
+    assert seen_cache_kw["full"] is True
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out.strip())
+    assert summary["event"] == "probe_summary"
+    assert summary["status"] == "ok" and summary["passed"] is True
+    assert summary["model"] == "qwen3"
+    assert summary["base_url"] == "http://***:8000/v1"
+    assert "hunter2" not in captured.out and "gpu.internal" not in captured.out
+    assert set(summary["checks"]) == {"tools", "template", "cache"}
+    stderr_events = [json.loads(ln) for ln in captured.err.splitlines() if ln.strip()]
+    assert [e["event"] for e in stderr_events] == ["cache_latency_probe"]
+
+    # Unresolved model with --check-cache --json and console mode
+    monkeypatch.setattr(model_probe, "probe_server_models", lambda *a, **kw: [])
+    endpoint_no_model = SimpleNamespace(**{**vars(endpoint), "model": None})
+    args_cache = parser.parse_args(["--probe", "--json", "--base-url", "http://gpu.test:8000"])
+    args_cache.check_cache = True
+    with pytest.raises(SystemExit) as exc_nm:
+        probe.run_probe_mode(args_cache, Console(quiet=True), endpoint_no_model, parser=parser)
+    assert exc_nm.value.code == 1
+    nm_cap = capsys.readouterr()
+    nm_summary = json.loads(nm_cap.out.strip())
+    assert nm_summary["event"] == "probe_summary" and nm_summary["status"] == "failed"
+    assert "cache" in nm_summary["checks"]
+    assert "hunter2" not in nm_cap.out and "gpu.internal" not in nm_cap.out
+    nm_err = [json.loads(ln) for ln in nm_cap.err.splitlines() if ln.strip()]
+    assert [e["event"] for e in nm_err] == ["cache_latency_probe"]
+
+    args_nm_con = parser.parse_args(["--probe", "--base-url", "http://gpu.test:8000"])
+    args_nm_con.check_tools = True
+    args_nm_con.check_template = True
+    args_nm_con.check_cache = True
+    nm_buf = StringIO()
+    with pytest.raises(SystemExit) as exc_nm_con:
+        probe.run_probe_mode(
+            args_nm_con,
+            Console(file=nm_buf, width=160, no_color=True),
+            endpoint_no_model,
+            parser=parser,
+        )
+    assert exc_nm_con.value.code == 1
+    assert "cache and latency behavior" in nm_buf.getvalue()

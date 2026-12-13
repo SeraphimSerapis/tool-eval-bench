@@ -2332,3 +2332,186 @@ def test_provider_env_resolution_and_cli_probe_header_precedence(
     with pytest.raises(SystemExit) as e_hdr:
         dispatch.main()
     assert e_hdr.value.code == 2
+
+
+# ---------------------------------------------------------------------------
+# Cached and reasoning token extraction across adapters
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_openai_cached_and_reasoning_tokens_stream_and_non_stream() -> None:
+    default_res = ChatCompletionResult(content="ok")
+    assert default_res.cached_tokens is None and default_res.reasoning_tokens is None
+
+    # Non-stream: prompt_tokens_details.cached_tokens + completion_tokens_details.reasoning_tokens
+    r_full = OpenAICompatibleAdapter._parse_response(  # noqa: SLF001
+        {
+            "choices": [{"message": {"content": "ok"}}],
+            "usage": {
+                "prompt_tokens": 120,
+                "completion_tokens": 30,
+                "prompt_tokens_details": {"cached_tokens": 96},
+                "prompt_cache_hit_tokens": 12,
+                "completion_tokens_details": {"reasoning_tokens": 18},
+            },
+        },
+        5.0,
+    )
+    assert (r_full.cached_tokens, r_full.reasoning_tokens) == (96, 18)
+
+    # Non-stream: prompt_cache_hit_tokens fallback + zero cached_tokens preserved
+    r_fallback = OpenAICompatibleAdapter._parse_response(  # noqa: SLF001
+        {
+            "choices": [{"message": {"content": "ok"}}],
+            "usage": {
+                "prompt_tokens": 50,
+                "completion_tokens": 10,
+                "prompt_tokens_details": {"cached_tokens": None},
+                "prompt_cache_hit_tokens": 0,
+            },
+        },
+        5.0,
+    )
+    assert (r_fallback.cached_tokens, r_fallback.reasoning_tokens) == (0, None)
+
+    # Non-stream: bool and non-int values ignored cleanly
+    for bad_cached, bad_reason in (
+        (True, False),
+        ("96", 18.5),
+        (-1, {"n": 3}),
+    ):
+        r_bad = OpenAICompatibleAdapter._parse_response(  # noqa: SLF001
+            {
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {
+                    "prompt_tokens_details": {"cached_tokens": bad_cached},
+                    "prompt_cache_hit_tokens": bad_cached,
+                    "completion_tokens_details": {"reasoning_tokens": bad_reason},
+                },
+            },
+            1.0,
+        )
+        assert r_bad.cached_tokens is None and r_bad.reasoning_tokens is None
+
+    # Stream: split usage chunks merge cleanly + prompt_cache_hit_tokens fallback
+    r_stream = await _stream(
+        _sse_lines(
+            json.dumps({"choices": [{"delta": {"content": "hi"}}]}),
+            json.dumps(
+                {
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": 80,
+                        "prompt_tokens_details": {"cached_tokens": 64},
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "choices": [],
+                    "usage": {
+                        "completion_tokens": 12,
+                        "completion_tokens_details": {"reasoning_tokens": 7},
+                    },
+                }
+            ),
+        )
+    )
+    assert (
+        r_stream.prompt_tokens,
+        r_stream.completion_tokens,
+        r_stream.cached_tokens,
+        r_stream.reasoning_tokens,
+    ) == (80, 12, 64, 7)
+
+    r_stream_bad = await _stream(
+        _sse_lines(
+            json.dumps({"choices": [{"delta": {"content": "hi"}}]}),
+            json.dumps(
+                {
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens_details": "bad",
+                        "prompt_cache_hit_tokens": True,
+                        "completion_tokens_details": {"reasoning_tokens": "5"},
+                    },
+                }
+            ),
+        )
+    )
+    assert r_stream_bad.cached_tokens is None and r_stream_bad.reasoning_tokens is None
+
+
+@pytest.mark.asyncio
+async def test_gemini_and_anthropic_cached_and_reasoning_tokens() -> None:
+    gem_ns = GeminiAdapter._parse_response(  # noqa: SLF001
+        {
+            "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "candidatesTokenCount": 5,
+                "thoughtsTokenCount": 11,
+                "cachedContentTokenCount": 64,
+            },
+        },
+        1.0,
+    )
+    assert (gem_ns.cached_tokens, gem_ns.reasoning_tokens) == (64, 11)
+
+    gem_stream = await _raw_chat(
+        GeminiAdapter,
+        "https://generativelanguage.googleapis.com/v1beta",
+        content=(
+            b'data: {"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}\n\n'
+            b'data: {"usageMetadata":{"promptTokenCount":90,"candidatesTokenCount":2,"thoughtsTokenCount":9,"cachedContentTokenCount":48}}\n\n'
+            b"data: [DONE]\n\n"
+        ),
+        headers={"content-type": "text/event-stream"},
+        stream=True,
+    )
+    assert (gem_stream.cached_tokens, gem_stream.reasoning_tokens) == (48, 9)
+
+    gem_bad = GeminiAdapter._parse_response(  # noqa: SLF001
+        {
+            "candidates": [{"content": {"parts": [{"text": "ok"}]}}],
+            "usageMetadata": {"cachedContentTokenCount": True, "thoughtsTokenCount": "7"},
+        },
+        1.0,
+    )
+    assert gem_bad.cached_tokens is None and gem_bad.reasoning_tokens is None
+
+    ant_ns = AnthropicAdapter._parse_response(  # noqa: SLF001
+        {
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 50, "output_tokens": 4, "cache_read_input_tokens": 32},
+        },
+        1.0,
+    )
+    assert ant_ns.cached_tokens == 32 and ant_ns.reasoning_tokens is None
+
+    ant_stream = await _raw_chat(
+        AnthropicAdapter,
+        "https://api.anthropic.com",
+        content=(
+            b'data: {"type":"message_start","message":{"usage":{"input_tokens":50,"cache_read_input_tokens":40}}}\n\n'
+            b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n'
+            b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":0,"cache_read_input_tokens":0,"output_tokens":3}}\n\n'
+            b'data: {"type":"message_stop"}\n\n'
+        ),
+        headers={"content-type": "text/event-stream"},
+        stream=True,
+    )
+    assert ant_stream.prompt_tokens == 50 and ant_stream.completion_tokens == 3
+    assert ant_stream.cached_tokens == 40 and ant_stream.reasoning_tokens is None
+
+    ant_bad = AnthropicAdapter._parse_response(  # noqa: SLF001
+        {
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 5, "output_tokens": 1, "cache_read_input_tokens": False},
+        },
+        1.0,
+    )
+    assert ant_bad.cached_tokens is None

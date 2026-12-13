@@ -43,6 +43,7 @@ from tool_eval_bench.domain.adapters import (
     BackendAdapter,
     ChatCompletionResult,
     ProviderToolCall,
+    optional_token_count,
 )
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS, ChatMessage
 from tool_eval_bench.utils.openai_compat import sampling_retry_payload
@@ -488,9 +489,9 @@ class _AnthropicStreamAccumulator:
                     if value is None:
                         continue
                     if (
-                        key == "input_tokens"
+                        key in ("input_tokens", "cache_read_input_tokens")
                         and value == 0
-                        and (self.usage.get("input_tokens") or 0) > 0
+                        and (optional_token_count(self.usage.get(key)) or 0) > 0
                     ):
                         continue
                     self.usage[key] = value
@@ -550,6 +551,7 @@ class _AnthropicStreamAccumulator:
             prompt_tokens=self.usage.get("input_tokens"),
             completion_tokens=self.usage.get("output_tokens"),
             finish_reason=self.finish_reason,
+            cached_tokens=optional_token_count(self.usage.get("cache_read_input_tokens")),
         )
 
 
@@ -739,4 +741,5 @@ class AnthropicAdapter(RetryingHTTPAdapter, BackendAdapter):
             prompt_tokens=usage.get("input_tokens"),
             completion_tokens=usage.get("output_tokens"),
             finish_reason=_finish_reason(stop_reason),
+            cached_tokens=optional_token_count(usage.get("cache_read_input_tokens")),
         )

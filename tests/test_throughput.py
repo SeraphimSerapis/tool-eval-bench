@@ -774,3 +774,306 @@ async def test_warmup_rewrites_probe_serialization_and_bounded_hi() -> None:
             > 0
         )
     assert cfg_tok.has_tokenize_endpoint is False
+
+
+# ---------------------------------------------------------------------------
+# Telemetry honesty, buffering reconciliation, prefill floor, & script collapse
+# ---------------------------------------------------------------------------
+
+
+class _ClockedSSEStream(httpx.AsyncByteStream):
+    """Yield SSE byte frames while advancing a mocked ``perf_counter`` clock."""
+
+    def __init__(self, steps: list[tuple[float, bytes]], clock: list[float]) -> None:
+        self._steps = steps
+        self._clock = clock
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for t, chunk in self._steps:
+            self._clock[0] = t
+            yield chunk
+
+
+def test_throughput_sample_to_result_and_script_collapse() -> None:
+    from tool_eval_bench.domain.loop_detection import detect_script_collapse
+
+    clean = ThroughputSample(pp_tokens=100, tg_tokens=20)
+    assert "stream_buffered" not in clean.to_result()
+    assert "cached_tokens" not in clean.to_result()
+    assert "reasoning_tokens" not in clean.to_result()
+
+    enriched = ThroughputSample(
+        pp_tokens=100,
+        tg_tokens=20,
+        stream_buffered=True,
+        cached_tokens=64,
+        reasoning_tokens=12,
+    ).to_result()
+    assert enriched["stream_buffered"] is True
+    assert enriched["cached_tokens"] == 64
+    assert enriched["reasoning_tokens"] == 12
+
+    assert detect_script_collapse("") == (False, 0.0)
+    assert detect_script_collapse("12345 — ° …") == (False, 0.0)
+    assert detect_script_collapse("こんにちは世界") == (False, 1.0)
+    assert detect_script_collapse("“Smart quotes” and 18°C in normal English prose.") == (
+        False,
+        0.0,
+    )
+    collapsed, ratio = detect_script_collapse("Normal English words then " + "崩" * 4)
+    assert collapsed is True and ratio >= 0.05
+    safe, ratio_low = detect_script_collapse("a" * 30 + "é")
+    assert safe is False and ratio_low < 0.05
+
+
+@pytest.mark.asyncio
+async def test_stream_telemetry_tool_deltas_buffering_and_burst_honesty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    monkeypatch.setattr(throughput.time, "perf_counter", lambda: clock[0])
+
+    # 1. Tool-call fragments count as visible chunks + usage/timings extracted cleanly
+    tool_steps = [
+        (
+            100.10,
+            _sse(
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "c1",
+                                        "function": {"name": "search", "arguments": ""},
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ).encode(),
+        ),
+        (
+            100.20,
+            _sse(
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [{"index": 0, "function": {"arguments": '{"q":'}}]
+                            }
+                        }
+                    ]
+                }
+            ).encode(),
+        ),
+        (
+            100.30,
+            _sse(
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [{"index": 0, "function": {"arguments": '"hi"}'}}]
+                            }
+                        }
+                    ]
+                }
+            ).encode(),
+        ),
+        (
+            100.31,
+            (
+                _sse(
+                    {
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": 40,
+                            "completion_tokens": 3,
+                            "prompt_cache_hit_tokens": 16,
+                            "completion_tokens_details": {"reasoning_tokens": 0},
+                        },
+                        "timings": {"prompt_ms": 95.0, "predicted_ms": 200.0},
+                    }
+                )
+                + "data: [DONE]\n\n"
+            ).encode(),
+        ),
+    ]
+    s_tool = await _stream_with(
+        lambda _r: httpx.Response(
+            200,
+            stream=_ClockedSSEStream(tool_steps, clock),
+            headers={"content-type": "text/event-stream"},
+        ),
+        tg=8,
+        tok_cfg=TokenizerConfig(supports_return_token_ids=False),
+    )
+    assert s_tool.error is None
+    assert s_tool.visible_chunks == 3
+    assert s_tool.cached_tokens == 16
+    assert s_tool.reasoning_tokens == 0
+    assert (s_tool.server_prompt_ms, s_tool.server_predicted_ms) == (95.0, 200.0)
+    assert s_tool.ttft_ms == pytest.approx(100.0)
+    assert s_tool.stream_buffered is False
+
+    # 2. Buffered single-chunk stream with bounded server timings reconciles TTFT and tg_tps
+    clock[0] = 200.0
+    buffered_steps = [
+        (
+            201.00,
+            (
+                _sse({"choices": [{"delta": {"content": "word " * 32}}]})
+                + _sse(
+                    {
+                        "choices": [],
+                        "usage": {"prompt_tokens": 200, "completion_tokens": 33},
+                        "timings": {"prompt_ms": 200.0, "predicted_ms": 800.0},
+                    }
+                )
+                + "data: [DONE]\n\n"
+            ).encode(),
+        )
+    ]
+    s_buf = await _stream_with(
+        lambda _r: httpx.Response(
+            200,
+            stream=_ClockedSSEStream(buffered_steps, clock),
+            headers={"content-type": "text/event-stream"},
+        ),
+        tg=33,
+        tok_cfg=TokenizerConfig(supports_return_token_ids=False),
+    )
+    assert s_buf.stream_buffered is True
+    assert s_buf.ttft_ms == pytest.approx(200.0)
+    assert s_buf.pp_tps == pytest.approx(1000.0)
+    assert s_buf.tg_tps == pytest.approx(32 / 0.8)
+
+    # 3. Buffered stream without valid bounded timings (or invalid negative/NaN timings) stays flagged
+    clock[0] = 300.0
+    unbounded_steps = [
+        (
+            300.50,
+            (
+                _sse({"choices": [{"delta": {"content": "word " * 20}}]})
+                + _sse(
+                    {
+                        "choices": [],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+                        "timings": {"prompt_ms": -5.0, "predicted_ms": float("nan")},
+                    }
+                )
+                + "data: [DONE]\n\n"
+            ).encode(),
+        )
+    ]
+    s_unb = await _stream_with(
+        lambda _r: httpx.Response(
+            200,
+            stream=_ClockedSSEStream(unbounded_steps, clock),
+            headers={"content-type": "text/event-stream"},
+        ),
+        tg=20,
+        tok_cfg=TokenizerConfig(supports_return_token_ids=False),
+    )
+    assert s_unb.stream_buffered is True
+    assert s_unb.server_prompt_ms is None and s_unb.server_predicted_ms is None
+    assert s_unb.ttft_ms == pytest.approx(500.0)
+
+    # 4. Multi-char initial burst followed by paced chunks excludes burst chars proportionally
+    clock[0] = 400.0
+    burst_steps = [
+        (400.2000, _sse({"choices": [{"delta": {"content": "A" * 90}}]}).encode()),
+        (400.2004, _sse({"choices": [{"delta": {"content": "B" * 90}}]}).encode()),
+        (400.7004, _sse({"choices": [{"delta": {"content": "C" * 10}}]}).encode()),
+        (401.2004, _sse({"choices": [{"delta": {"content": "D" * 10}}]}).encode()),
+        (
+            401.2004,
+            (
+                _sse({"choices": [], "usage": {"prompt_tokens": 50, "completion_tokens": 100}})
+                + "data: [DONE]\n\n"
+            ).encode(),
+        ),
+    ]
+    s_burst = await _stream_with(
+        lambda _r: httpx.Response(
+            200,
+            stream=_ClockedSSEStream(burst_steps, clock),
+            headers={"content-type": "text/event-stream"},
+        ),
+        tg=100,
+        tok_cfg=TokenizerConfig(supports_return_token_ids=False),
+    )
+    # 180 of 200 chars arrived in first burst (ending at 400.2004); remaining 20 chars = 10% -> 10 tokens over 1.0s
+    assert s_burst.stream_buffered is False
+    assert s_burst.tg_tps == pytest.approx(10.0, rel=1e-3)
+
+
+def test_fit_prefill_floor_and_estimate_queue_waits() -> None:
+    from tool_eval_bench.runner.throughput import (
+        PrefillFloorFit,
+        estimate_queue_waits,
+        fit_prefill_floor,
+    )
+
+    # True model: seconds = 0.04 + tokens / 2000.0; queue waits on top of ~70% of points
+    pts: list[tuple[int, float]] = []
+    for idx, tok in enumerate((256, 512, 1024, 2048, 4096)):
+        floor = 0.04 + tok / 2000.0
+        pts.append((tok, floor))
+        pts.append((tok, floor + 0.02 * (idx + 1)))
+        pts.append((tok, floor + 0.08 * (idx + 1)))
+
+    fit = fit_prefill_floor(pts, quantile=0.10, resamples=100, seed=42)
+    assert fit is not None
+    assert fit.fixed_s == pytest.approx(0.04, abs=0.015)
+    assert 0.0 <= fit.fixed_ci_low_s <= fit.fixed_ci_high_s
+    assert fit.prefill_tps == pytest.approx(2000.0, rel=0.05)
+
+    # Zero-intercept boundary fit
+    zero_pts = [(512, 512 / 1000.0), (1024, 1024 / 1000.0), (2048, 2048 / 1000.0)]
+    zfit = fit_prefill_floor(zero_pts)
+    assert zfit is not None
+    assert zfit.fixed_s == pytest.approx(0.0, abs=1e-6)
+    assert zfit.prefill_tps == pytest.approx(1000.0, rel=1e-3)
+
+    # Rejection cases: < 3 distinct sizes, flat/negative slopes, noisy >5% negative slopes, bad args
+    assert fit_prefill_floor([(100, 0.1), (200, 0.2), (100, 0.15)]) is None
+    assert fit_prefill_floor([(100, 0.2), (200, 0.2), (400, 0.2)]) is None
+    assert fit_prefill_floor([(100, 0.5), (200, 0.4), (400, 0.1)]) is None
+    assert fit_prefill_floor(pts, quantile=0.0) is None
+    assert fit_prefill_floor(pts, resamples=0) is None
+    noisy_neg = [
+        (100, 0.5),
+        (100, 0.05),
+        (200, 0.08),
+        (200, 0.4),
+        (400, 0.06),
+        (400, 0.3),
+    ]
+    assert fit_prefill_floor(noisy_neg, resamples=100, seed=42) is None
+
+    # Queue wait estimation per concurrency (median and p90 ms)
+    model_fit = PrefillFloorFit(
+        fixed_s=0.05, fixed_ci_low_s=0.04, fixed_ci_high_s=0.06, prefill_tps=1000.0
+    )
+    # At pp_tokens=500 -> floor = (0.05 + 0.5) * 1000 = 550 ms
+    samples = [
+        ThroughputSample(pp_tokens=500, concurrency=1, ttft_ms=540.0),  # clamped to 0
+        ThroughputSample(pp_tokens=500, concurrency=1, ttft_ms=560.0),  # 10 ms
+        ThroughputSample(pp_tokens=500, concurrency=1, ttft_ms=580.0),  # 30 ms
+        ThroughputSample(pp_tokens=500, concurrency=4, ttft_ms=650.0),  # 100 ms
+        ThroughputSample(pp_tokens=500, concurrency=4, ttft_ms=750.0),  # 200 ms
+        ThroughputSample(pp_tokens=500, concurrency=4, ttft_ms=950.0),  # 400 ms
+        ThroughputSample(pp_tokens=500, concurrency=4, ttft_ms=9999.0, error="timeout"),
+        ThroughputSample(pp_tokens=0, concurrency=2, ttft_ms=100.0),
+    ]
+    waits = estimate_queue_waits(samples, model_fit)
+    assert list(waits) == [1, 4]
+    assert waits[1][0] == pytest.approx(10.0)
+    assert waits[1][1] == pytest.approx(26.0)
+    assert waits[4][0] == pytest.approx(200.0)
+    assert waits[4][1] == pytest.approx(360.0)
+    assert estimate_queue_waits(samples, PrefillFloorFit(0.0, 0.0, 0.0, 0.0)) == {}
