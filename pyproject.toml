@@ -9,12 +9,25 @@ name = "tool-eval-bench"
 # hardcoded version made every dev build look like the last release, which is
 # how a machine can silently benchmark stale code.
 dynamic = ["version"]
-description = "Agentic tool-call benchmark for LLM serving stacks (vLLM, LiteLLM, llama.cpp)"
+description = "Deterministic LLM serving and tool-calling benchmark: 109 scenarios, stack doctor, KV-cache probes, quant KL drift, and A/B cards"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 authors = [{ name = "SeraphimSerapis" }]
-keywords = ["llm", "benchmark", "tool-calling", "vllm", "evaluation", "agentic"]
+keywords = [
+  "llm",
+  "benchmark",
+  "tool-calling",
+  "function-calling",
+  "vllm",
+  "sglang",
+  "llama-cpp",
+  "quantization",
+  "kl-divergence",
+  "kv-cache",
+  "evaluation",
+  "agentic",
+]
 classifiers = [
   "Development Status :: 5 - Production/Stable",
   "Intended Audience :: Developers",

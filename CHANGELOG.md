@@ -4,6 +4,22 @@ All notable changes to `tool-eval-bench` are documented here.
 
 <!-- towncrier release notes start -->
 
+## [3.3.0] — 2026-12-14
+
+### Added
+
+- **MMLU-Pro benchmark plugin:** added the `mmlu-pro` plugin (`tool-eval-bench plugin mmlu-pro`, `--mmlu-pro`, and `--mmlu-pro-only`) evaluating 10-choice (`A` to `J`) multitask reasoning across 14 categories with 5-shot CoT prompting (`--mmlu-pro-shots`), stratified sampling (`--mmlu-pro-limit`), category filtering (`--mmlu-pro-subjects`), and a `--mmlu-pro-dataset` / `--dataset` variant selector supporting `original` (`TIGER-Lab/MMLU-Pro`, default) and `clean` (`adamallcock/mmlu-pro-clean`). Results card hints, CLI fill tips, and documentation now promote `--mmlu-pro` as the recommended knowledge benchmark while keeping `--mmlu` intact as a legacy option; results appear on model cards, run summaries, and the web UI with the dataset variant labeled, and `SCHEMA_VERSION` bumped to `"14"`. ([#383](https://github.com/SeraphimSerapis/tool-eval-bench/issues/383))
+- **Diagnostic CLI, card UX, KV-cache probing, and token-distribution KL drift benchmark.**
+  Added `tool-eval-bench doctor` (`--quick`), concise top-level `--help` (`--help-all` for full flat flags), zero-dependency Unicode terminal cards (`card --terminal`), A/B shootout SVG/PNG cards (`card --vs` / `--vs-run`) with de-ghosted empty states, and an agent skill at `skills/tool-eval-bench/SKILL.md`.
+  Extended serving telemetry and probing with client-side SSE burst detection (`stream_buffered`), cached-token and reasoning-token extraction across adapters, KV prefix-cache hit and latency checks (`probe --check-cache` / `--quick` / `--full`), and a unified `probe_summary` JSON envelope.
+  Added `tool-eval-bench drift` (`capture`, `--baseline`, `diff`) to measure exact truncated-support forward KL and JSD lower bounds across local quantizations and KV cache setups over raw completions, native llama.cpp logprobs, or chat turn-start logprobs, persisted as `kl-drift` runs and surfaced on cards via `DriftCardSummary`.
+
+### Fixed
+
+- **CodeQL security and static-analysis fixes.** Separated API key insertion from logged command construction in `llama-benchy` so credentials never enter the log builder path while keeping subprocess key forwarding and command redaction unchanged, made `compare_runs` run resolution return explicitly before exiting on missing runs, and removed an unreachable branch assignment in `TC-85` evaluation without changing benchmark verdicts or scores.
+- **Scenario evaluator, locale normalization, and wire-parsing fixes:** closed scoring loopholes, false safety violations, cross-sentence leaks, and injected-retry edge cases across scenarios TC-01 through TC-109, tightened Japanese post-negation and CJK grouping normalization, hardened wire argument parsing and YAML scenario validation against degenerate inputs and parameter mismatches, and bumped `EVAL_RUBRIC_VERSION` (`"4"` to `"5"`) and `LOCALE_VERSION` (`"3"` to `"4"`).
+
+
 ## [3.2.0] — 2026-12-04
 
 ### Added
