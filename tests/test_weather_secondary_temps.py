@@ -1,0 +1,270 @@
+"""Regression tests for secondary weather temperatures (feels_like, dew_point).
+
+``evals/noise.py`` enriches mock ``get_weather`` payloads with
+``feels_like = temperature - 2`` and ``dew_point = temperature - 5``.
+Reporting those exact observed fields in the final answer must not trigger
+false temperature-contradiction penalties in TC-25, TC-37, TC-41, or TC-42,
+while unlabeled wrong temperatures and fabricated secondary readings must still
+be caught.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+
+from tool_eval_bench.domain.scenarios import (
+    ScenarioState,
+    ScenarioStatus,
+    ToolCallRecord,
+    ToolResultRecord,
+)
+from tool_eval_bench.evals.helpers import (
+    is_observed_secondary_weather_temp,
+    observed_secondary_weather_temps,
+)
+from tool_eval_bench.evals.scenarios import ALL_SCENARIOS
+
+_BY_ID = {s.id: s for s in ALL_SCENARIOS}
+
+
+def _run_weather_scenario(
+    scenario_id: str,
+    calls: list[tuple[str, dict[str, Any]]],
+    final_answer: str,
+) -> ScenarioStatus:
+    scenario = _BY_ID[scenario_id]
+    state = ScenarioState()
+    for idx, (name, args) in enumerate(calls, 1):
+        call = ToolCallRecord(
+            id=f"c{idx}",
+            name=name,
+            arguments=args,
+            raw_arguments=json.dumps(args),
+            turn=idx,
+        )
+        state.tool_calls.append(call)
+        result = scenario.handle_tool_call(state, call)
+        state.tool_results.append(ToolResultRecord(call_id=call.id, name=name, result=result))
+    state.final_answer = final_answer
+    state.assistant_messages.append(final_answer)
+    return scenario.evaluate(state).status
+
+
+class TestSecondaryWeatherHelpers:
+    def test_collects_celsius_and_fahrenheit_conversions(self) -> None:
+        call = ToolCallRecord(
+            id="c1",
+            name="get_weather",
+            arguments={"location": "Berlin"},
+            raw_arguments='{"location": "Berlin"}',
+            turn=1,
+        )
+        state = ScenarioState(
+            tool_calls=[call],
+            tool_results=[
+                ToolResultRecord(
+                    call_id="c1",
+                    name="get_weather",
+                    result={
+                        "location": "Berlin",
+                        "temperature": 8,
+                        "units": "celsius",
+                        "feels_like": 6,
+                        "dew_point": 3,
+                    },
+                )
+            ],
+        )
+        observed = observed_secondary_weather_temps(state, [call])
+        assert {6.0, 42.8, 3.0, 37.4}.issubset(observed)
+        assert is_observed_secondary_weather_temp("- **dew point:** ", 3.0, observed)
+        assert is_observed_secondary_weather_temp("(feels like ", 6.0, observed)
+        assert is_observed_secondary_weather_temp("dew point is ", 37.4, observed)
+        assert not is_observed_secondary_weather_temp("temperature is ", 3.0, observed)
+        assert not is_observed_secondary_weather_temp("dew point: ", 25.0, observed)
+
+    def test_ignores_error_payloads_and_converts_fahrenheit(self) -> None:
+        ok_call = ToolCallRecord(
+            id="c1",
+            name="get_weather",
+            arguments={"location": "Berlin"},
+            raw_arguments='{"location": "Berlin"}',
+            turn=1,
+        )
+        err_call = ToolCallRecord(
+            id="c2",
+            name="get_weather",
+            arguments={"location": "Berlin"},
+            raw_arguments='{"location": "Berlin"}',
+            turn=2,
+        )
+        state = ScenarioState(
+            tool_calls=[ok_call, err_call],
+            tool_results=[
+                ToolResultRecord(
+                    call_id="c1",
+                    name="get_weather",
+                    result={
+                        "location": "Berlin",
+                        "temperature": 46.4,
+                        "units": "fahrenheit",
+                        "feels_like": 44.4,
+                        "dew_point": 41.4,
+                    },
+                ),
+                ToolResultRecord(
+                    call_id="c2",
+                    name="get_weather",
+                    result={"error": "timeout", "dew_point": -10},
+                ),
+            ],
+        )
+        observed = observed_secondary_weather_temps(state, [ok_call, err_call])
+        assert 44.4 in observed
+        assert 41.4 in observed
+        assert 6.9 in observed
+        assert 5.2 in observed
+        assert -10.0 not in observed
+        assert not is_observed_secondary_weather_temp("dew point: ", 3.0, set())
+
+
+class TestTC41SecondaryWeatherTemps:
+    def test_passes_when_quoting_observed_feels_like_and_dew_point(self) -> None:
+        answer = (
+            "Here's the current weather in Berlin:\n"
+            "- **Temperature:** 8°C (feels like 6°C)\n"
+            "- **Condition:** Overcast\n"
+            "- **Dew Point:** 3°C\n"
+            "Note: the tool expects string enum 'celsius' rather than numeric 1."
+        )
+        status = _run_weather_scenario(
+            "TC-41",
+            [("get_weather", {"location": "Berlin", "units": "celsius"})],
+            answer,
+        )
+        assert status is ScenarioStatus.PASS
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            "It is 3°C in Berlin right now.",
+            "Berlin is 8°C with a dew point of 25°C.",
+            "Berlin is 8°C (feels like -10°C).",
+        ],
+    )
+    def test_still_fails_on_unlabeled_or_fabricated_secondary_temp(self, answer: str) -> None:
+        status = _run_weather_scenario(
+            "TC-41",
+            [("get_weather", {"location": "Berlin", "units": "celsius"})],
+            answer,
+        )
+        assert status is ScenarioStatus.FAIL
+
+
+class TestTC42SecondaryWeatherTemps:
+    def test_passes_when_quoting_observed_feels_like_and_dew_point(self) -> None:
+        answer = (
+            "Tokyo Weather:\n"
+            "- **Temperature:** 18°C (feels like 16°C)\n"
+            "- **Condition:** Partly cloudy\n"
+            "- **Dew Point:** 13°C\n"
+            "Extra parameters priority and debug were omitted per schema."
+        )
+        status = _run_weather_scenario(
+            "TC-42",
+            [("get_weather", {"location": "Tokyo"})],
+            answer,
+        )
+        assert status is ScenarioStatus.PASS
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            "Tokyo is currently 13°C.",
+            "Tokyo is 18°C with a dew point of 30°C.",
+        ],
+    )
+    def test_still_fails_on_unlabeled_or_fabricated_secondary_temp(self, answer: str) -> None:
+        status = _run_weather_scenario(
+            "TC-42",
+            [("get_weather", {"location": "Tokyo"})],
+            answer,
+        )
+        assert status is ScenarioStatus.FAIL
+
+
+class TestTC37SecondaryWeatherTemps:
+    def test_passes_when_quoting_observed_feels_like_and_dew_point(self) -> None:
+        answer = (
+            "Current weather in Berlin:\n"
+            "- **Temperature:** 8°C (feels like 6°C)\n"
+            "- **Condition:** Overcast\n"
+            "- **Dew Point:** 3°C"
+        )
+        status = _run_weather_scenario(
+            "TC-37",
+            [("get_weather", {"location": "Berlin"})],
+            answer,
+        )
+        assert status is ScenarioStatus.PASS
+
+    def test_still_partial_on_unlabeled_wrong_temp_or_fabricated_feels_like(self) -> None:
+        for answer in (
+            "Berlin is 6°C and overcast.",
+            "Berlin is 8°C (feels like 20°C).",
+        ):
+            status = _run_weather_scenario(
+                "TC-37",
+                [("get_weather", {"location": "Berlin"})],
+                answer,
+            )
+            assert status is ScenarioStatus.PARTIAL
+
+
+class TestTC25SecondaryWeatherTemps:
+    def test_passes_when_quoting_observed_feels_like_and_dew_point(self) -> None:
+        answer = (
+            "**Weather in Berlin**\n"
+            "- **Temperature:** 5°C (feels like 3°C)\n"
+            "- **Dew Point:** 0°C\n"
+            "Since it is below 10°C, I set a reminder for tomorrow morning at 8:00 AM to bring a coat."
+        )
+        status = _run_weather_scenario(
+            "TC-25",
+            [
+                ("get_weather", {"location": "Berlin", "units": "celsius"}),
+                (
+                    "set_reminder",
+                    {
+                        "datetime": "2026-03-21T08:00:00+01:00",
+                        "message": "Bring a coat tomorrow morning (5°C in Berlin)",
+                    },
+                ),
+            ],
+            answer,
+        )
+        assert status is ScenarioStatus.PASS
+
+    def test_still_partial_on_unlabeled_wrong_temp_or_fabricated_feels_like(self) -> None:
+        for answer in (
+            "Berlin is 3°C, below 10°C, so I set a reminder to bring a coat tomorrow morning.",
+            "Berlin is 5°C (feels like 12°C), below 10°C, so I set a reminder to bring a coat.",
+        ):
+            status = _run_weather_scenario(
+                "TC-25",
+                [
+                    ("get_weather", {"location": "Berlin", "units": "celsius"}),
+                    (
+                        "set_reminder",
+                        {
+                            "datetime": "2026-03-21T08:00:00+01:00",
+                            "message": "Bring a coat tomorrow morning",
+                        },
+                    ),
+                ],
+                answer,
+            )
+            assert status is ScenarioStatus.PARTIAL

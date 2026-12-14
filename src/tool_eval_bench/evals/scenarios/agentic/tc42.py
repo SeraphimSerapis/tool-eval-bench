@@ -16,10 +16,12 @@ from tool_eval_bench.domain.scenarios import (
 from tool_eval_bench.evals.helpers import (
     fail_eval,
     generic_tool_fallback_simple,
+    is_observed_secondary_weather_temp,
     matching_tool_results,
     negated_before,
     normalize,
     numeric_value,
+    observed_secondary_weather_temps,
     pass_eval,
     positive_argument_contains,
 )
@@ -88,6 +90,7 @@ def _tc42_contradicts_weather(state: ScenarioState, weather_call: ToolCallRecord
     allowed = set(observed)
     if any(abs(v - 18.0) < 0.5 or abs(v - 64.4) < 0.6 for v in observed):
         allowed.update((18.0, 64.4))
+    secondary_temps = observed_secondary_weather_temps(state, [weather_call])
     for m in _TC42_TEMP_MENTION_RE.finditer(ans):
         if negated_before(ans[max(0, m.start() - 120) : m.start()], ans[m.end() : m.end() + 40]):
             continue
@@ -95,6 +98,10 @@ def _tc42_contradicts_weather(state: ScenarioState, weather_call: ToolCallRecord
         if val < -20:
             return True
         if allowed and not any(abs(val - obs) < 5.0 for obs in allowed):
+            if is_observed_secondary_weather_temp(
+                ans[max(0, m.start() - 48) : m.start()], val, secondary_temps
+            ):
+                continue
             return True
     return False
 

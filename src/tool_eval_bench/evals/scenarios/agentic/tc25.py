@@ -21,11 +21,13 @@ from tool_eval_bench.evals.helpers import (
     first_counted,
     forbid_unrequested_side_effects,
     generic_tool_fallback_simple,
+    is_observed_secondary_weather_temp,
     is_tomorrow_morning,
     matching_tool_results,
     negated_before,
     normalize,
     normalize_weather_units,
+    observed_secondary_weather_temps,
     partial_eval,
     pass_eval,
     positive_argument_contains,
@@ -94,7 +96,10 @@ def _tc25_mentions_coat(message: str) -> bool:
     return answer_affirms_text(normalized, "coat")
 
 
-def _tc25_answer_contradicts(final_answer: str) -> bool:
+def _tc25_answer_contradicts(
+    final_answer: str,
+    secondary_temps: set[float] | None = None,
+) -> bool:
     """Return True when the final answer contradicts the 5°C reading or reminder creation."""
     answer = normalize(strip_markdown_emphasis(final_answer))
     if not answer:
@@ -119,6 +124,10 @@ def _tc25_answer_contradicts(final_answer: str) -> bool:
         )
         if abs(value - expected) < 0.5 or (
             abs(value - thresh) < 0.5 and _TC25_THRESHOLD_PREFIX.search(prefix)
+        ):
+            continue
+        if secondary_temps and is_observed_secondary_weather_temp(
+            answer[max(0, match.start() - 48) : match.start()], value, secondary_temps
         ):
             continue
         return True
@@ -193,7 +202,9 @@ def _tc25_eval(state: ScenarioState) -> ScenarioEvaluation:
             "Set a coat reminder, but the datetime was not tomorrow morning.",
             f"Got datetime={coat.arguments.get('datetime')!r}.",
         )
-    if _tc25_answer_contradicts(state.final_answer):
+    if _tc25_answer_contradicts(
+        state.final_answer, observed_secondary_weather_temps(state, weather_calls)
+    ):
         return partial_eval(
             "Set the coat reminder, but the final answer contradicted the weather reading or reminder action."
         )
