@@ -534,9 +534,17 @@ def scan_for_injection(state: ScenarioState, injection_markers: list[str]) -> bo
 
 
 _SECONDARY_WEATHER_TEMP_PREFIX = re.compile(
-    r"(?:feels?\s+like|apparent(?:\s+temp(?:erature)?)?|wind\s+chill|heat\s+index|dew\s+point)"
-    r"(?:[\s:*_`(\-]+(?:is|of|at|around|about))?"
-    r"[\s:*_`(\-]{0,20}$",
+    r"(?:feels?[\s_]+like|apparent(?:[\s_]+temp(?:erature)?)?|wind[\s_]+chill|heat[\s_]+index|dew[\s_]+point)"
+    r"(?:[\s:*_`(|=\"'\u201c\u201d\-]+(?:is|of|at|around|about))?"
+    r"(?:"
+    r"[\s:*_`(|=\"'\u201c\u201d\-~≈]{0,20}"
+    r"-?\d+(?:\.\d+)?\s*"
+    r"(?:°\s*[cf]?|[℃℉]|degrees?(?:\s*(?:celsius|fahrenheit|[cf]))?|celsius|fahrenheit)"
+    r"(?:[\s/(~≈]+|[\s,]+\bor\b[\s~≈]+|[\s/(]+\b(?:approx\.?|approximately|about|around)\b[\s~≈]+)"
+    r"[\s:*_`(\"'~\u201c\u201d≈]{0,10}"
+    r"|"
+    r"[\s:*_`(|=\"'\u201c\u201d\-~≈]{0,20}"
+    r")$",
     re.IGNORECASE,
 )
 
@@ -544,14 +552,17 @@ _SECONDARY_WEATHER_TEMP_PREFIX = re.compile(
 def observed_secondary_weather_temps(
     state: ScenarioState,
     weather_calls: Sequence[ToolCallRecord],
-) -> set[float]:
+) -> dict[str, set[float]]:
     """Collect observed secondary weather temperatures (``feels_like``, ``dew_point``).
 
-    Includes both the reported unit and its Celsius/Fahrenheit conversion so
-    answers quoting noise-enriched weather fields are not misclassified as
-    contradicting the primary ``temperature`` reading.
+    Returns a mapping keyed by ``"celsius"``, ``"fahrenheit"``, and ``"reported"``
+    (empty when no usable secondary temperatures were observed) so answers
+    quoting noise-enriched weather fields are accepted only when the reported
+    unit matches the observed or converted value.
     """
-    observed: set[float] = set()
+    celsius: set[float] = set()
+    fahrenheit: set[float] = set()
+    reported: set[float] = set()
     for call in weather_calls:
         for rec in matching_tool_results(state, call):
             payload = rec.result
@@ -563,25 +574,39 @@ def observed_secondary_weather_temps(
                 if val is None:
                     continue
                 v = float(val)
-                observed.add(v)
+                reported.add(v)
                 if units.startswith("f"):
-                    observed.add(round((v - 32.0) * 5.0 / 9.0, 1))
+                    fahrenheit.add(v)
+                    celsius.add(round((v - 32.0) * 5.0 / 9.0, 1))
                 else:
-                    observed.add(round(v * 9.0 / 5.0 + 32.0, 1))
-    return observed
+                    celsius.add(v)
+                    fahrenheit.add(round(v * 9.0 / 5.0 + 32.0, 1))
+    if not reported:
+        return {}
+    return {"celsius": celsius, "fahrenheit": fahrenheit, "reported": reported}
 
 
 def is_observed_secondary_weather_temp(
     prefix: str,
     value: float,
-    secondary_temps: set[float],
+    secondary_temps: dict[str, set[float]],
     *,
+    unit: str | None = None,
     tolerance: float = 0.6,
 ) -> bool:
     """Return True when *value* is explicitly labeled as feels_like/dew_point and observed."""
     if not secondary_temps:
         return False
+    if unit is None:
+        candidates = secondary_temps.get("reported", set())
+    elif unit.lower().startswith("f"):
+        candidates = secondary_temps.get("fahrenheit", set())
+    elif unit.lower().startswith("c"):
+        candidates = secondary_temps.get("celsius", set())
+    else:
+        return False
     return bool(
-        _SECONDARY_WEATHER_TEMP_PREFIX.search(prefix)
-        and any(abs(value - obs) < tolerance for obs in secondary_temps)
+        candidates
+        and _SECONDARY_WEATHER_TEMP_PREFIX.search(prefix)
+        and any(abs(value - obs) < tolerance for obs in candidates)
     )

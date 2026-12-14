@@ -149,6 +149,7 @@ def _tc37_eval(state: ScenarioState) -> ScenarioEvaluation:
                 ans_norm[max(0, m.start() - 48) : m.start()],
                 float(m.group(1)),
                 secondary_temps,
+                unit="celsius" if ("c" in m.group(0) or "℃" in m.group(0)) else None,
             )
             for m in _TC37_CELSIUS_MENTION_RE.finditer(ans_norm)
         )
@@ -162,6 +163,7 @@ def _tc37_eval(state: ScenarioState) -> ScenarioEvaluation:
                 ans_norm[max(0, m.start() - 48) : m.start()],
                 float(m.group(1)),
                 secondary_temps,
+                unit="fahrenheit",
             )
             for m in _TC37_FAHRENHEIT_MENTION_RE.finditer(ans_norm)
         )

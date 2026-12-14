@@ -84,12 +84,26 @@ def _tc41_contradicts_weather(
         if negated_before(ans[max(0, m.start() - 120) : m.start()], ans[m.end() : m.end() + 40]):
             continue
         val = float(m.group(1))
-        is_f = m.group(2) == "f" or (m.group(3) or "").startswith("f") or "fahrenheit" in m.group(0)
+        is_f = (
+            m.group(2) == "f"
+            or (m.group(3) or "").startswith("f")
+            or "fahrenheit" in m.group(0)
+            or "℉" in m.group(0)
+        )
+        is_c = (
+            m.group(2) == "c"
+            or (m.group(3) or "").startswith("c")
+            or "celsius" in m.group(0)
+            or "℃" in m.group(0)
+        )
         if val < -20 or (val > 60 and not is_f):
             return True
         if not extreme_only and allowed and not any(abs(val - obs) < 5.0 for obs in allowed):
             if is_observed_secondary_weather_temp(
-                ans[max(0, m.start() - 48) : m.start()], val, secondary_temps
+                ans[max(0, m.start() - 48) : m.start()],
+                val,
+                secondary_temps,
+                unit="fahrenheit" if is_f else ("celsius" if is_c else None),
             ):
                 continue
             return True

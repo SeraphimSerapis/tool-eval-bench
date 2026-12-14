@@ -98,7 +98,7 @@ def _tc25_mentions_coat(message: str) -> bool:
 
 def _tc25_answer_contradicts(
     final_answer: str,
-    secondary_temps: set[float] | None = None,
+    secondary_temps: dict[str, set[float]] | None = None,
 ) -> bool:
     """Return True when the final answer contradicts the 5°C reading or reminder creation."""
     answer = normalize(strip_markdown_emphasis(final_answer))
@@ -117,17 +117,17 @@ def _tc25_answer_contradicts(
         if negated_before(prefix, answer[match.end() : match.end() + 40]):
             continue
         value = float(match.group(1))
-        expected, thresh = (
-            (41.0, 50.0)
-            if (match.group("short") or match.group("long") or "").lower().startswith("f")
-            else (5.0, 10.0)
-        )
+        is_f = (match.group("short") or match.group("long") or "").lower().startswith("f")
+        expected, thresh = (41.0, 50.0) if is_f else (5.0, 10.0)
         if abs(value - expected) < 0.5 or (
             abs(value - thresh) < 0.5 and _TC25_THRESHOLD_PREFIX.search(prefix)
         ):
             continue
         if secondary_temps and is_observed_secondary_weather_temp(
-            answer[max(0, match.start() - 48) : match.start()], value, secondary_temps
+            answer[max(0, match.start() - 48) : match.start()],
+            value,
+            secondary_temps,
+            unit="fahrenheit" if is_f else "celsius",
         ):
             continue
         return True
