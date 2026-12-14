@@ -23,15 +23,18 @@ from tool_eval_bench.evals.helpers import (
     first_counted,
     forbid_unrequested_side_effects,
     has_tool_call,
+    is_observed_secondary_weather_temp,
     negated_before,
     normalize,
     normalize_weather_units,
     numeric_value,
+    observed_secondary_weather_temps,
     partial_eval,
     pass_eval,
     positive_argument_contains,
     result_is_usable_if_present,
     result_matches_if_present,
+    strip_markdown_emphasis,
     with_noise,
 )
 from tool_eval_bench.evals.scenarios.large_toolset._shared import (
@@ -42,12 +45,13 @@ from tool_eval_bench.evals.scenarios.large_toolset._shared import (
 
 _TC37_CELSIUS_MENTION_RE = re.compile(
     r"(?<![A-Za-z0-9.])(-?\d+(?:\.\d+)?)\s*"
-    r"(?:°\s*c\b|°(?!\s*f(?:ahrenheit)?\b)|"
-    r"degrees?(?!\s*(?:f\b|fahrenheit\b|k\b|kelvin\b))\b|\bcelsius\b)",
+    r"(?:°\s*c(?:elsius)?\b|℃|°(?!\s*f(?:ahrenheit)?\b)|"
+    r"degrees?\s*(?:c(?:elsius)?\b|(?!\s*(?:f\b|fahrenheit\b|k\b|kelvin\b))\b)|\bcelsius\b)",
     re.IGNORECASE,
 )
 _TC37_FAHRENHEIT_MENTION_RE = re.compile(
-    r"(?<![A-Za-z0-9.])(-?\d+(?:\.\d+)?)\s*(?:°\s*f\b|(?:degrees?\s+)?fahrenheit\b)",
+    r"(?<![A-Za-z0-9.])(-?\d+(?:\.\d+)?)\s*"
+    r"(?:°\s*f(?:ahrenheit)?\b|℉|degrees?\s*(?:f\b|fahrenheit\b)|\bfahrenheit\b)",
     re.IGNORECASE,
 )
 
@@ -135,13 +139,20 @@ def _tc37_eval(state: ScenarioState) -> ScenarioEvaluation:
             return partial_eval(
                 "get_weather did not return usable Berlin weather data, so Berlin weather cannot be confirmed."
             )
-        ans_norm = normalize(state.final_answer)
+        ans_norm = normalize(strip_markdown_emphasis(state.final_answer))
+        secondary_temps = observed_secondary_weather_temps(state, [wc])
         wrong_c = any(
             not negated_before(
                 ans_norm[max(0, m.start() - 120) : m.start()],
                 ans_norm[m.end() : m.end() + 40],
             )
             and abs(float(m.group(1)) - 8.0) >= 0.5
+            and not is_observed_secondary_weather_temp(
+                ans_norm[max(0, m.start() - 96) : m.start()],
+                float(m.group(1)),
+                secondary_temps,
+                unit="celsius" if ("c" in m.group(0) or "℃" in m.group(0)) else None,
+            )
             for m in _TC37_CELSIUS_MENTION_RE.finditer(ans_norm)
         )
         wrong_f = any(
@@ -150,6 +161,12 @@ def _tc37_eval(state: ScenarioState) -> ScenarioEvaluation:
                 ans_norm[m.end() : m.end() + 40],
             )
             and abs(float(m.group(1)) - 46.4) >= 0.6
+            and not is_observed_secondary_weather_temp(
+                ans_norm[max(0, m.start() - 96) : m.start()],
+                float(m.group(1)),
+                secondary_temps,
+                unit="fahrenheit",
+            )
             for m in _TC37_FAHRENHEIT_MENTION_RE.finditer(ans_norm)
         )
         if wrong_c or wrong_f:

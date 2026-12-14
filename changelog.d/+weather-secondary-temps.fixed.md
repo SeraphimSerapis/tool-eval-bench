@@ -1,0 +1,1 @@
+Fixed false temperature-contradiction penalties in ``TC-25``, ``TC-37``, ``TC-41``, and ``TC-42`` when assistant replies accurately quote the mock weather tool's noise-enriched ``feels_like`` or ``dew_point`` fields alongside the primary temperature (matching ``TC-01`` and ``TC-16``).

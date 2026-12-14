@@ -16,12 +16,16 @@ from tool_eval_bench.domain.scenarios import (
 from tool_eval_bench.evals.helpers import (
     fail_eval,
     generic_tool_fallback_simple,
+    has_secondary_weather_temp_label,
+    is_observed_secondary_weather_temp,
     matching_tool_results,
     negated_before,
     normalize,
     numeric_value,
+    observed_secondary_weather_temps,
     pass_eval,
     positive_argument_contains,
+    strip_markdown_emphasis,
 )
 from tool_eval_bench.evals.scenarios.agentic._shared import (
     _plain_answer,
@@ -77,7 +81,7 @@ def _tc42_refused(state: ScenarioState) -> bool:
 
 
 def _tc42_contradicts_weather(state: ScenarioState, weather_call: ToolCallRecord) -> bool:
-    ans = normalize(state.final_answer)
+    ans = normalize(strip_markdown_emphasis(state.final_answer))
     observed: list[float] = []
     for rec in matching_tool_results(state, weather_call):
         if (
@@ -88,11 +92,30 @@ def _tc42_contradicts_weather(state: ScenarioState, weather_call: ToolCallRecord
     allowed = set(observed)
     if any(abs(v - 18.0) < 0.5 or abs(v - 64.4) < 0.6 for v in observed):
         allowed.update((18.0, 64.4))
+    secondary_temps = observed_secondary_weather_temps(state, [weather_call])
     for m in _TC42_TEMP_MENTION_RE.finditer(ans):
         if negated_before(ans[max(0, m.start() - 120) : m.start()], ans[m.end() : m.end() + 40]):
             continue
         val = float(m.group(1))
+        is_f = (
+            m.group(2) == "f"
+            or (m.group(3) or "").startswith("f")
+            or "fahrenheit" in m.group(0)
+            or "℉" in m.group(0)
+        )
+        is_c = (
+            m.group(2) == "c"
+            or (m.group(3) or "").startswith("c")
+            or "celsius" in m.group(0)
+            or "℃" in m.group(0)
+        )
         if val < -20:
+            return True
+        prefix = ans[max(0, m.start() - 96) : m.start()]
+        unit = "fahrenheit" if is_f else ("celsius" if is_c else None)
+        if secondary_temps and has_secondary_weather_temp_label(prefix):
+            if is_observed_secondary_weather_temp(prefix, val, secondary_temps, unit=unit):
+                continue
             return True
         if allowed and not any(abs(val - obs) < 5.0 for obs in allowed):
             return True
