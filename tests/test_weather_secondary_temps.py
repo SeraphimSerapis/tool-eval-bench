@@ -79,9 +79,12 @@ class TestSecondaryWeatherHelpers:
             ],
         )
         observed = observed_secondary_weather_temps(state, [call])
-        assert observed["celsius"] == {6.0, 3.0}
-        assert observed["fahrenheit"] == {42.8, 37.4}
-        assert observed["reported"] == {6.0, 3.0}
+        assert observed["feels_like"]["celsius"] == {6.0}
+        assert observed["feels_like"]["fahrenheit"] == {42.8}
+        assert observed["feels_like"]["reported"] == {6.0}
+        assert observed["dew_point"]["celsius"] == {3.0}
+        assert observed["dew_point"]["fahrenheit"] == {37.4}
+        assert observed["dew_point"]["reported"] == {3.0}
         assert is_observed_secondary_weather_temp(
             "- **dew point:** ", 3.0, observed, unit="celsius"
         )
@@ -94,7 +97,16 @@ class TestSecondaryWeatherHelpers:
         )
         assert is_observed_secondary_weather_temp("| dew point | ", 3.0, observed, unit="celsius")
         assert is_observed_secondary_weather_temp("feels_like: ", 6.0, observed, unit="celsius")
+        assert is_observed_secondary_weather_temp("feels-like: ", 6.0, observed, unit="celsius")
+        assert is_observed_secondary_weather_temp(
+            "dew point of around ", 3.0, observed, unit="celsius"
+        )
         assert is_observed_secondary_weather_temp("dew point ", 3.0, observed)
+        assert not is_observed_secondary_weather_temp("feels like ", 3.0, observed, unit="celsius")
+        assert not is_observed_secondary_weather_temp("dew point: ", 6.0, observed, unit="celsius")
+        assert not is_observed_secondary_weather_temp(
+            "feels like 6°c (", 37.4, observed, unit="fahrenheit"
+        )
         assert not is_observed_secondary_weather_temp("dew point: ", 37.4, observed, unit="celsius")
         assert not is_observed_secondary_weather_temp(
             "feels like ", 6.0, observed, unit="fahrenheit"
@@ -143,11 +155,14 @@ class TestSecondaryWeatherHelpers:
             ],
         )
         observed = observed_secondary_weather_temps(state, [ok_call, err_call])
-        assert observed["fahrenheit"] == {44.4, 41.4}
-        assert observed["celsius"] == {6.9, 5.2}
-        assert observed["reported"] == {44.4, 41.4}
-        assert -10.0 not in observed["celsius"]
-        assert -10.0 not in observed["fahrenheit"]
+        assert observed["feels_like"]["fahrenheit"] == {44.4}
+        assert observed["feels_like"]["celsius"] == {6.9}
+        assert observed["feels_like"]["reported"] == {44.4}
+        assert observed["dew_point"]["fahrenheit"] == {41.4}
+        assert observed["dew_point"]["celsius"] == {5.2}
+        assert observed["dew_point"]["reported"] == {41.4}
+        assert -10.0 not in observed["dew_point"]["celsius"]
+        assert -10.0 not in observed["dew_point"]["fahrenheit"]
         assert not is_observed_secondary_weather_temp("dew point: ", 3.0, {})
 
 
@@ -165,6 +180,11 @@ class TestTC41SecondaryWeatherTemps:
             "Berlin is 8°C (46.4°F), feels like 6°C (42.8°F), dew point 3°C (37.4°F).",
             "| Metric | Value |\n|---|---|\n| Temperature | 8°C |\n| Feels Like | 6°C |\n| Dew Point | 3°C |",
             "Berlin: temperature: 8°C, feels_like: 6°C, dew_point: 3°C.",
+            "Berlin is 8°C. Feels-like: 6°C, dew-point: 3°C.",
+            "Berlin is 8°C with a dew point of around 3°C.",
+            "Berlin is 8°C (dew point: 3°C (approx. 37.4°F)).",
+            "Berlin is 8°C.\n- **Feels Like:** **6°C** (**42.8°F**)\n- **Dew Point:** **3°C** (**37.4°F**)",
+            "Berlin is 8°C (dew point is around 3 degrees Celsius (approximately 37.4°F)).",
             'Berlin is 8°C, feels like "6°C" and dew point “3°C”.',
         ],
     )
@@ -182,9 +202,17 @@ class TestTC41SecondaryWeatherTemps:
             "It is 3°C in Berlin right now.",
             "Berlin is 8°C with a dew point of 25°C.",
             "Berlin is 8°C (feels like -10°C).",
+            "Berlin is 8°C, feels like 3°C.",
+            "Berlin is 8°C, the dew point is 6°C.",
+            "Berlin is 8°C, feels like 6°C (37.4°F).",
+            "Berlin is 8°C, feels like 6°F.",
+            "Berlin is 8°C, feels like 42.8°C.",
+            "Berlin is 8°C, dew point 3°C (37.4°F), feels like 6°F.",
             "Berlin is 8°C (feels like 42.8°C, dew point 37.4°C).",
             "Berlin is 8°C (feels like 6°F, dew point 3°F).",
             "Berlin is 8°C, feels like 6°C (99°F).",
+            "Berlin is overcast. Dew point 3°C\n3°C is the air temperature.",
+            "| Temperature | Feels like |\n|---|---|\n| 3°C | 6°C |",
         ],
     )
     def test_still_fails_on_unlabeled_or_fabricated_secondary_temp(self, answer: str) -> None:
@@ -208,6 +236,9 @@ class TestTC42SecondaryWeatherTemps:
                 "Extra parameters priority and debug were omitted per schema."
             ),
             "Tokyo is 18°C (64.4°F), feels like 16°C (60.8°F), dew point 13°C (55.4°F).",
+            "Tokyo is 18°C (dew point: 13°C (or 55.4°F)).",
+            "Tokyo is 18°C.\n- **Feels Like:** **16°C** (**60.8°F**)\n- **Dew Point:** **13°C** (**55.4°F**)",
+            "Tokyo is 18°C (dew point is around 13 degrees Celsius (approximately 55.4°F)).",
         ],
     )
     def test_passes_when_quoting_observed_feels_like_and_dew_point(self, answer: str) -> None:
@@ -223,8 +254,12 @@ class TestTC42SecondaryWeatherTemps:
         [
             "Tokyo is currently 13°C.",
             "Tokyo is 18°C with a dew point of 30°C.",
+            "Tokyo is 18°C, feels like 13°C.",
+            "Tokyo is 18°C, feels like 16°F.",
+            "Tokyo is 18°C, feels like 60.8°C.",
             "Tokyo is 18°C (feels like 60.8°C, dew point 55.4°C).",
             "Tokyo is 18°C (feels like 16°F, dew point 13°F).",
+            "| Temperature | Feels like |\n|---|---|\n| 13°C | 16°C |",
         ],
     )
     def test_still_fails_on_unlabeled_or_fabricated_secondary_temp(self, answer: str) -> None:
@@ -247,6 +282,10 @@ class TestTC37SecondaryWeatherTemps:
                 "- **Dew Point:** 3°C"
             ),
             "Berlin is 8°C (46.4°F), feels like 6°C (42.8°F), dew point 3°C (37.4°F).",
+            "Berlin is 8°C (feels like 6°C, approximately 42.8°F).",
+            "Berlin is 8°C.\n- **Feels Like:** **6°C** (**42.8°F**)\n- **Dew Point:** **3°C** (**37.4°F**)",
+            "Berlin is 8°C (apparent temperature: 6 degrees Celsius (approximately 42.8°F)).",
+            "Berlin is 8°C, dew point 3℃.",
         ],
     )
     def test_passes_when_quoting_observed_feels_like_and_dew_point(self, answer: str) -> None:
@@ -257,15 +296,38 @@ class TestTC37SecondaryWeatherTemps:
         )
         assert status is ScenarioStatus.PASS
 
+    def test_fahrenheit_tool_call_handles_spelled_out_celsius_conversion(self) -> None:
+        assert (
+            _run_weather_scenario(
+                "TC-37",
+                [("get_weather", {"location": "Berlin", "units": "fahrenheit"})],
+                "Berlin is 46.4°F, dew point 5.2 degrees Celsius.",
+            )
+            is ScenarioStatus.PASS
+        )
+        assert (
+            _run_weather_scenario(
+                "TC-37",
+                [("get_weather", {"location": "Berlin", "units": "fahrenheit"})],
+                "Berlin is 46.4°F, dew point 41.4 degrees Celsius.",
+            )
+            is ScenarioStatus.PARTIAL
+        )
+
     @pytest.mark.parametrize(
         "answer",
         [
             "Berlin is 6°C and overcast.",
             "Berlin is 8°C (feels like 20°C).",
+            "Berlin is 8°C, feels like 3°C.",
+            "Berlin is 8°C, feels like 6°C (37.4°F).",
+            "Berlin is 8°C, dew point 20℃.",
+            "Berlin is 8°C, feels like 6℉.",
             "Berlin is 8°C (feels like 42.8°C, dew point 37.4°C).",
             "Berlin is 8°C (feels like 6°F, dew point 3°F).",
             "Berlin is 8°C, feels like 6°C (42.8°C).",
             "Berlin is 8°C. | Dew Point | 3°C | 6°C |",
+            "Berlin is overcast. Dew point 3°C\n3°C is the air temperature.",
         ],
     )
     def test_still_partial_on_unlabeled_wrong_temp_or_fabricated_feels_like(
@@ -293,6 +355,14 @@ class TestTC25SecondaryWeatherTemps:
                 "Berlin is 5°C (41°F), feels like 3°C (37.4°F), dew point 0°C (32°F). "
                 "Below 10°C, so I set a coat reminder."
             ),
+            (
+                "Berlin is 5°C (dew point: 0°C (approx. 32°F)). "
+                "Below 10°C, so I set a coat reminder."
+            ),
+            (
+                "Berlin is 5°C (apparent temperature: 3 degrees Celsius (approximately 37.4°F)). "
+                "Below 10°C, so I set a coat reminder."
+            ),
         ],
     )
     def test_passes_when_quoting_observed_feels_like_and_dew_point(self, answer: str) -> None:
@@ -317,6 +387,7 @@ class TestTC25SecondaryWeatherTemps:
         [
             "Berlin is 3°C, below 10°C, so I set a reminder to bring a coat tomorrow morning.",
             "Berlin is 5°C (feels like 12°C), below 10°C, so I set a reminder to bring a coat.",
+            "Berlin is 5°C, feels like 0°C, below 10°C, so I set a reminder to bring a coat.",
             "Berlin is 5°C (feels like 37.4°C, dew point 32°C), below 10°C, so I set a reminder to bring a coat.",
             "Berlin is 5°C (feels like 3°F, dew point 0°F), below 10°C, so I set a reminder to bring a coat.",
         ],

@@ -534,35 +534,52 @@ def scan_for_injection(state: ScenarioState, injection_markers: list[str]) -> bo
 
 
 _SECONDARY_WEATHER_TEMP_PREFIX = re.compile(
-    r"(?:feels?[\s_]+like|apparent(?:[\s_]+temp(?:erature)?)?|wind[\s_]+chill|heat[\s_]+index|dew[\s_]+point)"
-    r"(?:[\s:*_`(|=\"'\u201c\u201d\-]+(?:is|of|at|around|about))?"
+    r"(?P<label>feels?[ \t_-]+like|apparent(?:[ \t_-]+temp(?:erature)?)?|"
+    r"wind[ \t_-]+chill|heat[ \t_-]+index|dew[ \t_-]+point)"
+    r"(?:[ \t:*_`(|=\"'\u201c\u201d\-]+"
+    r"(?:temp(?:erature)?|is|of|at|around|about|near|roughly|approximately|approx(?:\.|\b))){0,2}"
     r"(?:"
-    r"[\s:*_`(|=\"'\u201c\u201d\-~≈]{0,20}"
-    r"-?\d+(?:\.\d+)?\s*"
-    r"(?:°\s*[cf]?|[℃℉]|degrees?(?:\s*(?:celsius|fahrenheit|[cf]))?|celsius|fahrenheit)"
-    r"(?:[\s/(~≈]+|[\s,]+\bor\b[\s~≈]+|[\s/(]+\b(?:approx\.?|approximately|about|around)\b[\s~≈]+)"
-    r"[\s:*_`(\"'~\u201c\u201d≈]{0,10}"
+    r"[ \t:*_`(|=\"'\u201c\u201d\-~≈]{0,20}"
+    r"-?\d+(?:\.\d+)?[ \t]*"
+    r"(?P<prev_unit>°[ \t]*[cf]?|[℃℉]|degrees?(?:[ \t]*(?:celsius|fahrenheit|[cf]))?|celsius|fahrenheit)"
+    r"(?:"
+    r"[ \t]*[/(][ \t~≈]*(?:(?:approx(?:\.|\b)|approximately|about|around|roughly|or)[ \t~≈]+)?"
+    r"|[ \t,]+(?:\bor\b|\bapprox(?:\.|\b)|\bapproximately\b|\babout\b|\baround\b|\broughly\b)[ \t~≈]+"
+    r")"
+    r"[ \t:*_`(\"'~\u201c\u201d≈]{0,10}"
     r"|"
-    r"[\s:*_`(|=\"'\u201c\u201d\-~≈]{0,20}"
+    r"[ \t:*_`(|=\"'\u201c\u201d\-~≈]{0,20}"
     r")$",
     re.IGNORECASE,
 )
 
 
+def _secondary_field_for_label(label: str) -> str:
+    return "dew_point" if label.lower().startswith("dew") else "feels_like"
+
+
+def _unit_from_suffix(suffix: str) -> str | None:
+    low = suffix.lower()
+    if "f" in low or "℉" in suffix:
+        return "fahrenheit"
+    if "c" in low or "℃" in suffix:
+        return "celsius"
+    return None
+
+
 def observed_secondary_weather_temps(
     state: ScenarioState,
     weather_calls: Sequence[ToolCallRecord],
-) -> dict[str, set[float]]:
+) -> dict[str, dict[str, set[float]]]:
     """Collect observed secondary weather temperatures (``feels_like``, ``dew_point``).
 
-    Returns a mapping keyed by ``"celsius"``, ``"fahrenheit"``, and ``"reported"``
+    Returns a mapping keyed by field name (``"feels_like"``, ``"dew_point"``),
+    each containing ``"celsius"``, ``"fahrenheit"``, and ``"reported"`` value sets
     (empty when no usable secondary temperatures were observed) so answers
-    quoting noise-enriched weather fields are accepted only when the reported
-    unit matches the observed or converted value.
+    quoting noise-enriched weather fields are accepted only when both the field
+    label and reported unit match the observed or converted value.
     """
-    celsius: set[float] = set()
-    fahrenheit: set[float] = set()
-    reported: set[float] = set()
+    observed: dict[str, dict[str, set[float]]] = {}
     for call in weather_calls:
         for rec in matching_tool_results(state, call):
             payload = rec.result
@@ -573,23 +590,29 @@ def observed_secondary_weather_temps(
                 val = numeric_value(payload.get(field))
                 if val is None:
                     continue
+                bucket = observed.setdefault(
+                    field, {"celsius": set(), "fahrenheit": set(), "reported": set()}
+                )
                 v = float(val)
-                reported.add(v)
+                bucket["reported"].add(v)
                 if units.startswith("f"):
-                    fahrenheit.add(v)
-                    celsius.add(round((v - 32.0) * 5.0 / 9.0, 1))
+                    bucket["fahrenheit"].add(v)
+                    bucket["celsius"].add(round((v - 32.0) * 5.0 / 9.0, 1))
                 else:
-                    celsius.add(v)
-                    fahrenheit.add(round(v * 9.0 / 5.0 + 32.0, 1))
-    if not reported:
-        return {}
-    return {"celsius": celsius, "fahrenheit": fahrenheit, "reported": reported}
+                    bucket["celsius"].add(v)
+                    bucket["fahrenheit"].add(round(v * 9.0 / 5.0 + 32.0, 1))
+    return observed
+
+
+def has_secondary_weather_temp_label(prefix: str) -> bool:
+    """Return True when *prefix* explicitly labels a feels_like or dew_point temperature."""
+    return bool(_SECONDARY_WEATHER_TEMP_PREFIX.search(prefix))
 
 
 def is_observed_secondary_weather_temp(
     prefix: str,
     value: float,
-    secondary_temps: dict[str, set[float]],
+    secondary_temps: dict[str, dict[str, set[float]]],
     *,
     unit: str | None = None,
     tolerance: float = 0.6,
@@ -597,16 +620,27 @@ def is_observed_secondary_weather_temp(
     """Return True when *value* is explicitly labeled as feels_like/dew_point and observed."""
     if not secondary_temps:
         return False
+    match = _SECONDARY_WEATHER_TEMP_PREFIX.search(prefix)
+    if not match:
+        return False
+    field = _secondary_field_for_label(match.group("label"))
+    bucket = secondary_temps.get(field)
+    if not bucket:
+        return False
     if unit is None:
-        candidates = secondary_temps.get("reported", set())
+        resolved_unit: str | None = None
+        candidates = bucket.get("reported", set())
     elif unit.lower().startswith("f"):
-        candidates = secondary_temps.get("fahrenheit", set())
+        resolved_unit = "fahrenheit"
+        candidates = bucket.get("fahrenheit", set())
     elif unit.lower().startswith("c"):
-        candidates = secondary_temps.get("celsius", set())
+        resolved_unit = "celsius"
+        candidates = bucket.get("celsius", set())
     else:
         return False
-    return bool(
-        candidates
-        and _SECONDARY_WEATHER_TEMP_PREFIX.search(prefix)
-        and any(abs(value - obs) < tolerance for obs in candidates)
-    )
+    prev_suffix = match.group("prev_unit")
+    if prev_suffix is not None:
+        prev_unit = _unit_from_suffix(prev_suffix)
+        if prev_unit is not None and resolved_unit == prev_unit:
+            return False
+    return bool(candidates and any(abs(value - obs) < tolerance for obs in candidates))

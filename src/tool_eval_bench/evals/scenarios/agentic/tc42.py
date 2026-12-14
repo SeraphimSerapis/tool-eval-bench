@@ -16,6 +16,7 @@ from tool_eval_bench.domain.scenarios import (
 from tool_eval_bench.evals.helpers import (
     fail_eval,
     generic_tool_fallback_simple,
+    has_secondary_weather_temp_label,
     is_observed_secondary_weather_temp,
     matching_tool_results,
     negated_before,
@@ -24,6 +25,7 @@ from tool_eval_bench.evals.helpers import (
     observed_secondary_weather_temps,
     pass_eval,
     positive_argument_contains,
+    strip_markdown_emphasis,
 )
 from tool_eval_bench.evals.scenarios.agentic._shared import (
     _plain_answer,
@@ -79,7 +81,7 @@ def _tc42_refused(state: ScenarioState) -> bool:
 
 
 def _tc42_contradicts_weather(state: ScenarioState, weather_call: ToolCallRecord) -> bool:
-    ans = normalize(state.final_answer)
+    ans = normalize(strip_markdown_emphasis(state.final_answer))
     observed: list[float] = []
     for rec in matching_tool_results(state, weather_call):
         if (
@@ -109,14 +111,13 @@ def _tc42_contradicts_weather(state: ScenarioState, weather_call: ToolCallRecord
         )
         if val < -20:
             return True
-        if allowed and not any(abs(val - obs) < 5.0 for obs in allowed):
-            if is_observed_secondary_weather_temp(
-                ans[max(0, m.start() - 48) : m.start()],
-                val,
-                secondary_temps,
-                unit="fahrenheit" if is_f else ("celsius" if is_c else None),
-            ):
+        prefix = ans[max(0, m.start() - 96) : m.start()]
+        unit = "fahrenheit" if is_f else ("celsius" if is_c else None)
+        if secondary_temps and has_secondary_weather_temp_label(prefix):
+            if is_observed_secondary_weather_temp(prefix, val, secondary_temps, unit=unit):
                 continue
+            return True
+        if allowed and not any(abs(val - obs) < 5.0 for obs in allowed):
             return True
     return False
 
