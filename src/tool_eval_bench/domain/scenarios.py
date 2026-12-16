@@ -586,10 +586,16 @@ class ModelScoreSummary:
     worst_category: str | None = None
     worst_category_percent: int | None = None
     # Deployability metrics (computed from scenario latencies)
-    median_turn_ms: float | None = None
+    median_turn_ms: float | None = None  # raw observed median, as measured
     responsiveness: int | None = None
     deployability: int | None = None
     alpha: float = 0.7
+    # Concurrency the run used. Under ``--parallel N`` a turn's wall latency includes
+    # the time it waited for a slot, so the raw median overstates per-turn latency by
+    # roughly the concurrency factor. ``effective_median_turn_ms`` is the value fed to
+    # the responsiveness curve; ``median_turn_ms`` stays the honest observed number.
+    parallel: int = 1
+    effective_median_turn_ms: float | None = None
     # Token usage (aggregate across all scenarios)
     total_tokens: int = 0
     token_efficiency: float | None = None
@@ -651,6 +657,10 @@ class ModelScoreSummary:
             d["responsiveness"] = self.responsiveness
             d["median_turn_ms"] = round(self.median_turn_ms or 0, 1)
             d["alpha"] = self.alpha
+            if self.parallel > 1:
+                d["parallel"] = self.parallel
+                if self.effective_median_turn_ms is not None:
+                    d["effective_median_turn_ms"] = round(self.effective_median_turn_ms, 1)
         if self.total_tokens > 0:
             d["total_tokens"] = self.total_tokens
             if self.token_efficiency is not None:

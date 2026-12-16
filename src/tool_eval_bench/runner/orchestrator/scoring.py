@@ -62,6 +62,7 @@ def score_results(
     scenarios: list[ScenarioDefinition],
     alpha: float = 0.7,
     weight_by_difficulty: bool = False,
+    parallel: int = 1,
 ) -> ModelScoreSummary:
     """Compute category and aggregate scores from scenario results.
 
@@ -72,6 +73,11 @@ def score_results(
                where each scenario's points are multiplied by its difficulty
                tier (1–5).  The weighted score is stored separately in
                ``ModelScoreSummary.weighted_score``.
+        parallel: The ``--parallel`` concurrency the run used. Per-turn latencies
+               measured under ``--parallel N`` include the time a scenario waited
+               for a slot, so they are not comparable with a sequential run. The
+               responsiveness curve is fed ``median_turn_ms / parallel``; the raw
+               observed median is still reported as ``median_turn_ms``.
     """
     all_scenarios = scenarios
     scenario_map = {s.id: s for s in all_scenarios}
@@ -176,7 +182,16 @@ def score_results(
         else:
             median_turn_ms = sorted_lats[mid]
 
-    deploy, resp, med = compute_deployability(final_score, median_turn_ms, alpha)
+    # A turn's wall latency under --parallel N includes queueing for a slot, so the
+    # raw median is not a per-turn service time. Normalize by the concurrency the run
+    # actually used before scoring it; keep the raw value reported alongside.
+    parallel = max(1, int(parallel or 1))
+    effective_median_turn_ms: float | None = None
+    if median_turn_ms is not None and median_turn_ms > 0:
+        effective_median_turn_ms = median_turn_ms / parallel
+
+    deploy, resp, _ = compute_deployability(final_score, effective_median_turn_ms, alpha)
+    med = median_turn_ms
 
     # Token usage aggregate
     total_tokens = sum(
@@ -238,6 +253,8 @@ def score_results(
         responsiveness=resp,
         deployability=deploy,
         alpha=alpha,
+        parallel=parallel,
+        effective_median_turn_ms=effective_median_turn_ms,
         total_tokens=total_tokens,
         token_efficiency=token_eff,
         weighted_score=weighted,

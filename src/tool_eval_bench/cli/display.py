@@ -676,11 +676,16 @@ def _print_final_panel(
     )
     if summary.deployability is not None and summary.responsiveness is not None:
         med_s = (summary.median_turn_ms or 0) / 1000
+        if summary.parallel > 1 and summary.effective_median_turn_ms:
+            eff_s = summary.effective_median_turn_ms / 1000
+            med_text = f"(median turn: {med_s:.1f}s ÷ parallel {summary.parallel} = {eff_s:.1f}s)"
+        else:
+            med_text = f"(median turn: {med_s:.1f}s)"
         quality_text = "Withheld" if score is None else f"{score}/100"
         content += (
             f"\n\n  [bold]Quality:[/]        {quality_text}"
             f"\n  [bold]Responsiveness:[/] [{_tier_color(summary.responsiveness)}]{summary.responsiveness}/100[/]"
-            f"  [dim](median turn: {med_s:.1f}s)[/]"
+            f"  [dim]{med_text}[/]"
             f"\n  [bold]Deployability:[/]  [{_tier_color(summary.deployability)}]{summary.deployability}/100[/]"
             f"  [dim](α={summary.alpha})[/]"
         )

@@ -228,7 +228,11 @@ async def run_all_scenarios(
             if on_scenario_result:
                 await on_scenario_result(scenario, result, idx, total)
         return score_results(
-            results, target_scenarios, alpha=alpha, weight_by_difficulty=weight_by_difficulty
+            results,
+            target_scenarios,
+            alpha=alpha,
+            weight_by_difficulty=weight_by_difficulty,
+            parallel=concurrency,
         )
 
     # Parallel path with semaphore-bounded concurrency.
@@ -351,5 +355,9 @@ async def run_all_scenarios(
 
     final_results = [r for r in ordered_results if r is not None]
     return score_results(
-        final_results, target_scenarios, alpha=alpha, weight_by_difficulty=weight_by_difficulty
+        final_results,
+        target_scenarios,
+        alpha=alpha,
+        weight_by_difficulty=weight_by_difficulty,
+        parallel=concurrency,
     )

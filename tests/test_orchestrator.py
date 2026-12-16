@@ -2363,3 +2363,66 @@ async def test_consumers_handle_withheld_scores_and_diagnostics(
         probe_engine=False,
     )
     assert run_data["scores"]["final_score"] is None and run_data["scores"]["rating"] == "Withheld"
+
+
+@pytest.mark.parametrize(
+    "parallel, exp_resp, exp_deploy, exp_eff",
+    [(1, 29, 79, 5400.0), (2, 54, 86, 2700.0), (4, 77, 93, 1350.0)],
+)
+def test_deployability_normalizes_turn_latency_by_parallel(
+    parallel: int, exp_resp: int, exp_deploy: int, exp_eff: float
+) -> None:
+    """A turn's wall latency under ``--parallel N`` includes waiting for a slot, so the
+    raw median is not a per-turn service time and a parallel run scored far below the
+    same model run sequentially (observed: responsiveness 29 where solo gives 77).
+
+    Responsiveness must be scored on ``median / parallel`` while ``median_turn_ms``
+    keeps reporting the value actually observed.
+    """
+    r = ScenarioResult("TEST-X", _P, 2, "ok")
+    r.turn_latencies_ms = [5400.0]
+    s = score_results([r], [_sc("TEST-X")], parallel=parallel)
+
+    assert s.median_turn_ms == 5400.0  # raw observed, unchanged meaning
+    assert s.effective_median_turn_ms == pytest.approx(exp_eff)
+    assert s.responsiveness == exp_resp
+    assert s.deployability == exp_deploy  # 0.7*100 + 0.3*responsiveness
+    assert s.parallel == parallel
+
+    d = s.to_dict()
+    assert d["median_turn_ms"] == 5400.0
+    if parallel > 1:
+        assert d["parallel"] == parallel and d["effective_median_turn_ms"] == exp_eff
+    else:
+        assert "parallel" not in d and "effective_median_turn_ms" not in d
+
+
+def test_parallel_default_leaves_legacy_scores_unchanged() -> None:
+    """Callers that never pass ``parallel`` (resume, plugins, tests) keep the old
+    behaviour exactly: effective == raw, and the responsiveness/deployability pair is
+    identical to what ``compute_deployability`` produces on the observed median."""
+    r = ScenarioResult("TEST-X", _P, 2, "ok")
+    r.turn_latencies_ms = [1200.0, 1800.0]
+    legacy = score_results([r], [_sc("TEST-X")])
+    explicit = score_results([r], [_sc("TEST-X")], parallel=1)
+
+    assert legacy.median_turn_ms == explicit.median_turn_ms == 1500.0
+    assert legacy.effective_median_turn_ms == explicit.effective_median_turn_ms == 1500.0
+    assert (legacy.deployability, legacy.responsiveness) == (
+        explicit.deployability,
+        explicit.responsiveness,
+    )
+    assert (legacy.deployability, legacy.responsiveness) == compute_deployability(
+        legacy.final_score, 1500.0, legacy.alpha
+    )[:2]
+
+
+def test_parallel_below_one_is_clamped_not_inverted() -> None:
+    """A zero/negative concurrency must not multiply the latency or divide by zero."""
+    r = ScenarioResult("TEST-X", _P, 2, "ok")
+    r.turn_latencies_ms = [5400.0]
+    base = score_results([r], [_sc("TEST-X")], parallel=1)
+    for bad in (0, -3):
+        s = score_results([r], [_sc("TEST-X")], parallel=bad)
+        assert s.parallel == 1 and s.effective_median_turn_ms == 5400.0
+        assert (s.deployability, s.responsiveness) == (base.deployability, base.responsiveness)
