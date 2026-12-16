@@ -160,6 +160,11 @@ deployability = round(alpha × final_score + (1 − alpha) × responsiveness)
 captured, use standard `final_score`, and are unaffected by the safety cap. Compare latency metrics
 only across runs on the same serving stack.
 
+When running with `--parallel N` (`N > 1`), `median_turn_ms` reflects raw observed turn latency
+under concurrent load, which can inflate latency and skew `responsiveness` and `deployability`
+when the server saturates. Reports annotate those runs with `--parallel N load` without rescaling
+the numbers; use `--parallel 1` for solo responsiveness or `--perf` for concurrent throughput.
+
 ## Evaluator design
 
 Evaluators combine tool-call inspection, argument/result validation, clause-scoped text and claim

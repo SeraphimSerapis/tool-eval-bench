@@ -214,6 +214,11 @@ def deployability_lines(summary: ModelScoreSummary, *, as_table: bool = False) -
     med_s = (summary.median_turn_ms or 0) / 1000
     quality_text = "Withheld" if summary.final_score is None else f"{summary.final_score} / 100"
     if as_table:
+        median_turn_value = (
+            f"{med_s:.1f}s (--parallel {summary.parallel} load)"
+            if summary.parallel > 1
+            else f"{med_s:.1f}s"
+        )
         return [
             "## Deployability",
             "",
@@ -222,13 +227,14 @@ def deployability_lines(summary: ModelScoreSummary, *, as_table: bool = False) -
             f"| Quality | {quality_text} |",
             f"| Responsiveness | {summary.responsiveness} / 100 |",
             f"| Deployability | **{summary.deployability}** / 100 (α={summary.alpha}) |",
-            f"| Median Turn | {med_s:.1f}s |",
+            f"| Median Turn | {median_turn_value} |",
             "",
         ]
+    parallel_note = f", --parallel {summary.parallel} load" if summary.parallel > 1 else ""
     return [
         f"- **Deployability**: **{summary.deployability}** / 100 (α={summary.alpha})",
         f"- **Quality**: {quality_text}",
-        f"- **Responsiveness**: {summary.responsiveness} / 100 (median turn: {med_s:.1f}s)",
+        f"- **Responsiveness**: {summary.responsiveness} / 100 (median turn: {med_s:.1f}s{parallel_note})",
     ]
 
 

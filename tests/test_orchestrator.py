@@ -2363,3 +2363,66 @@ async def test_consumers_handle_withheld_scores_and_diagnostics(
         probe_engine=False,
     )
     assert run_data["scores"]["final_score"] is None and run_data["scores"]["rating"] == "Withheld"
+
+
+@pytest.mark.parametrize("bad_parallel", [0, -1, -5])
+def test_score_results_parallel_preserves_math_clamps_and_serializes(bad_parallel: int) -> None:
+    sc = _diag_sc("TC-01")
+    res = ScenarioResult("TC-01", _P, 2, "ok", turn_latencies_ms=[2500.0])
+
+    s1 = score_results([res], [sc], parallel=1)
+    s4 = score_results([res], [sc], parallel=4)
+    clamped = score_results([res], [sc], parallel=bad_parallel)
+    no_lat = score_results([ScenarioResult("TC-01", _P, 2, "ok")], [sc], parallel=4)
+
+    assert (s4.final_score, s4.median_turn_ms, s4.responsiveness, s4.deployability) == (
+        s1.final_score,
+        s1.median_turn_ms,
+        s1.responsiveness,
+        s1.deployability,
+    )
+    assert s1.parallel == 1 and "parallel" not in s1.to_dict()
+    assert s4.parallel == 4 and s4.to_dict()["parallel"] == 4
+    assert clamped.parallel == 1 and "parallel" not in clamped.to_dict()
+    assert (
+        no_lat.parallel == 4 and no_lat.deployability is None and "parallel" not in no_lat.to_dict()
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_all_scenarios_parallel_logs_latency_warning_and_sets_summary_parallel(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    scs = [_sc(f"PAR-WARN-{i}", tools_override=[], evaluate=lambda _s: _ev()) for i in range(2)]
+
+    with caplog.at_level(logging.WARNING, logger="tool_eval_bench.runner.orchestrator.batch"):
+        summary_seq = await _rall(
+            MockAdapter([{"content": "ok"} for _ in scs]),
+            scs,
+            model="test",
+            concurrency=1,
+        )
+    assert summary_seq.parallel == 1
+    assert not [rec for rec in caplog.records if "--parallel" in rec.getMessage()]
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="tool_eval_bench.runner.orchestrator.batch"):
+        summary_par = await _rall(
+            MockAdapter([{"content": "ok"} for _ in scs]),
+            scs,
+            model="test",
+            concurrency=4,
+        )
+    assert summary_par.parallel == 4
+    warnings = [rec.getMessage() for rec in caplog.records]
+    assert len(warnings) == 1
+    msg = warnings[0]
+    for expected in (
+        "--parallel 4",
+        "turn latency",
+        "responsiveness",
+        "deployability",
+        "--parallel 1",
+        "--perf",
+    ):
+        assert expected in msg

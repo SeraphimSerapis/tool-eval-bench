@@ -605,6 +605,8 @@ class ModelScoreSummary:
     answer_in_thinking_turns: int = 0
     answer_in_thinking_scenarios: int = 0
     degenerate_loop_scenarios: int = 0
+    # Concurrency level (--parallel) used during scenario execution.
+    parallel: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -651,6 +653,8 @@ class ModelScoreSummary:
             d["responsiveness"] = self.responsiveness
             d["median_turn_ms"] = round(self.median_turn_ms or 0, 1)
             d["alpha"] = self.alpha
+            if self.parallel > 1:
+                d["parallel"] = self.parallel
         if self.total_tokens > 0:
             d["total_tokens"] = self.total_tokens
             if self.token_efficiency is not None:

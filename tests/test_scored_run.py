@@ -808,3 +808,83 @@ async def test_run_summaries_headlines_details_and_sessions(
         and listed["tool"]["headline"] is None
     )
     assert lone_j["session"] == []
+
+
+def test_scored_runners_propagate_parallel_to_live_and_stored_summaries(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rich.console import Console
+
+    from tool_eval_bench.cli import display, scored_runners
+    from tool_eval_bench.domain.scenarios import ModelScoreSummary, ScenarioResult, ScenarioStatus
+    from tool_eval_bench.evals.scenarios import SCENARIOS
+
+    tc01 = next(s for s in SCENARIOS if s.id == "TC-01")
+    res01 = ScenarioResult("TC-01", ScenarioStatus.PASS, 2, "ok", turn_latencies_ms=[2500.0])
+
+    args = make_parser().parse_args(
+        ["--scenarios", "TC-01", "--parallel", "4", "--output-dir", str(tmp_path)]
+    )
+
+    stored_from_config = scored_runners._score_stored_trial(
+        {
+            "config": {"concurrency": 4},
+            "scores": {"scenario_results": [res01.to_dict()]},
+        },
+        make_parser().parse_args(["--scenarios", "TC-01", "--output-dir", str(tmp_path)]),
+        [tc01],
+    )
+    assert stored_from_config is not None and stored_from_config.parallel == 4
+
+    finished: list[ModelScoreSummary] = []
+
+    class _Service:
+        async def run_benchmark(self, **kwargs: Any) -> dict[str, Any]:
+            if on_result := kwargs.get("on_scenario_result"):
+                await on_result(tc01, res01, 0, 1)
+            return {
+                "run_id": "run-par-live",
+                "config": {"concurrency": 4},
+                "scores": {
+                    "final_score": 100,
+                    "parallel": 4,
+                    "scenario_results": [res01.to_dict()],
+                },
+            }
+
+    class _Display:
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            self.results: dict[str, ScenarioResult] = {}
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        async def on_scenario_start(self, *a: Any) -> None:
+            pass
+
+        async def on_scenario_result(
+            self, scenario: Any, result: ScenarioResult, idx: int, total: int
+        ) -> None:
+            self.results[scenario.id] = result
+
+        def on_rate_limit(self, *a: Any) -> None:
+            pass
+
+        def set_finished(self, summary: ModelScoreSummary, **kw: Any) -> None:
+            finished.append(summary)
+
+    monkeypatch.setattr(display, "BenchmarkDisplay", _Display)
+    scored_runners._run_with_live_display(
+        _Service(),
+        Console(record=True),
+        "m",
+        "M",
+        "vllm",
+        "http://localhost:8000",
+        None,
+        args,  # type: ignore[arg-type]
+    )
+    assert len(finished) == 1 and finished[0].parallel == 4

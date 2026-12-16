@@ -678,3 +678,48 @@ def test_trace_externalization_and_metadata_roundtrip(repo: RunRepository, tmp_p
             None,
         ]
         assert mr.get_checkpoints("nan")[0]["latency"] is None
+
+
+@pytest.mark.asyncio
+async def test_resume_preserves_parallel_on_merged_summary(
+    monkeypatch: pytest.MonkeyPatch, repo: RunRepository, tmp_path: Path
+) -> None:
+    sc1, sc2 = _scenario("TC-01"), _scenario("TC-02")
+    prior = ScenarioResult(
+        "TC-01",
+        ScenarioStatus.PASS,
+        2,
+        "ok",
+        raw_log="trace-1",
+        turn_latencies_ms=[2000.0],
+    ).to_dict()
+    new_res = ScenarioResult(
+        "TC-02",
+        ScenarioStatus.PASS,
+        2,
+        "ok",
+        raw_log="trace-2",
+        turn_latencies_ms=[3000.0],
+    )
+
+    async def fake_run_all(_adapter, **kwargs):
+        return score_results([new_res], [sc2], parallel=kwargs["concurrency"])
+
+    monkeypatch.setattr(service_module, "run_all_scenarios", fake_run_all)
+    svc = BenchmarkService(repo=repo, reporter=MarkdownReporter(root=str(tmp_path)))
+    monkeypatch.setattr(svc, "_adapter_for", lambda *_a, **_k: object())
+    data = await svc.run_benchmark(
+        model="m",
+        backend="vllm",
+        base_url="http://localhost:8000",
+        scenarios=[sc2],
+        concurrency=4,
+        resume_run_id="resume-parallel-run",
+        resume_prior_results=[prior],
+        resume_scenarios=[sc1, sc2],
+        probe_engine=False,
+    )
+    assert data["scores"]["parallel"] == 4
+    assert data["scores"]["median_turn_ms"] == 2500.0
+    report_text = Path(data["report_path"]).read_text(encoding="utf-8")
+    assert "(median turn: 2.5s, --parallel 4 load)" in report_text

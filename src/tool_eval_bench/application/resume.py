@@ -332,6 +332,7 @@ def merge_resumed_results(
         merged_scenarios,
         alpha=alpha,
         weight_by_difficulty=weight_by_difficulty,
+        parallel=settings.concurrency,
     )
     run_config = build_run_config(
         settings,

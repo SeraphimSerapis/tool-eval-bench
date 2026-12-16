@@ -148,11 +148,20 @@ def _score_stored_trial(
     }
     known.update({s.id: s for s in getattr(args, "_resume_scenarios", None) or []})
     known.update({s.id: s for s in scenarios})
+    raw_parallel = (
+        (result.get("scores") or {}).get("parallel")
+        or (result.get("config") or {}).get("concurrency")
+        or getattr(args, "parallel", 1)
+    )
+    parallel = (
+        raw_parallel if isinstance(raw_parallel, int) and not isinstance(raw_parallel, bool) else 1
+    )
     return score_results(
         results,
         [known[r.scenario_id] for r in results],
         alpha=args.alpha,
         weight_by_difficulty=getattr(args, "weight_by_difficulty", False),
+        parallel=parallel,
     )
 
 
@@ -591,6 +600,7 @@ def _run_with_live_display(
                 scens,
                 alpha=args.alpha,
                 weight_by_difficulty=getattr(args, "weight_by_difficulty", False),
+                parallel=getattr(args, "parallel", 1),
             )
             all_summaries.append(summary)
             display.set_finished(summary, throughput_samples=throughput_samples)
