@@ -1,0 +1,1 @@
+Annotate parallel runs (``--parallel N`` with ``N > 1``) in the CLI summary panel, Markdown reports, and concurrency warning so observed median turn latency, responsiveness, and deployability clearly note concurrent load without altering any score calculations.

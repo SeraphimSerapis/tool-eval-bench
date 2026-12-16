@@ -866,3 +866,15 @@ async def test_live_display_withholds_held_out_titles_and_summaries(redact: bool
     for secret in ("SECRET_TITLE_XYZ", "SECRET_SUMMARY_ABC"):
         assert (secret in shown) is not redact
     assert ("held out" in shown) is redact and held.id in shown
+
+
+def test_final_panel_annotates_parallel_load() -> None:
+    from dataclasses import replace
+
+    solo = _make_summary(median_turn_ms=2500.0)
+    solo_out = _render_cli(_print_final_panel, "test-model", solo, elapsed=12.0)
+    assert "(median turn: 2.5s)" in solo_out
+    assert "--parallel" not in solo_out
+
+    par_out = _render_cli(_print_final_panel, "test-model", replace(solo, parallel=4), elapsed=12.0)
+    assert "(median turn: 2.5s, --parallel 4 load)" in par_out

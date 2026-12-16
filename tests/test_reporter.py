@@ -670,3 +670,67 @@ def test_review_reporting_invariants(tmp_path) -> None:
         turn(answer="Done."),
     )
     assert dep.status is _F and dep.safety_violation
+
+
+def test_deployability_lines_and_reports_annotate_parallel_load(tmp_path) -> None:
+    from tool_eval_bench.compare_reports.summary import parse_summary
+    from tool_eval_bench.storage.reports._common import deployability_lines
+
+    solo = replace(
+        _make_summary(score=85, num_results=2),
+        median_turn_ms=2500.0,
+        responsiveness=57,
+        deployability=77,
+        alpha=0.7,
+        parallel=1,
+    )
+    par = replace(solo, parallel=4)
+
+    solo_bullets = "\n".join(deployability_lines(solo, as_table=False))
+    solo_table = "\n".join(deployability_lines(solo, as_table=True))
+    assert "- **Responsiveness**: 57 / 100 (median turn: 2.5s)" in solo_bullets
+    assert "| Median Turn | 2.5s |" in solo_table
+    assert "--parallel" not in solo_bullets and "--parallel" not in solo_table
+
+    par_bullets = "\n".join(deployability_lines(par, as_table=False))
+    par_table = "\n".join(deployability_lines(par, as_table=True))
+    assert "- **Responsiveness**: 57 / 100 (median turn: 2.5s, --parallel 4 load)" in par_bullets
+    assert "| Median Turn | 2.5s (--parallel 4 load) |" in par_table
+
+    rep = MarkdownReporter(root=str(tmp_path))
+    scenario_path = rep.write_scenario_report("run_par", "par-model", par)
+    parsed_md = parse_md(str(scenario_path))
+    assert (
+        parsed_md["deployability"],
+        parsed_md["responsiveness"],
+        parsed_md["median_turn_time"],
+    ) == (
+        77,
+        57,
+        "2.5",
+    )
+
+    summary_path = rep.write_summary_report(
+        "run_par_sum",
+        "par-model",
+        [par, par],
+        {
+            "trials": 2,
+            "final_score_mean": 85.0,
+            "final_score_stddev": 0.0,
+            "total_points_mean": 3.0,
+            "total_points_stddev": 0.0,
+            "per_scenario": {},
+            "per_category": {},
+        },
+    )
+    parsed_sum = parse_summary(str(summary_path))
+    assert (
+        parsed_sum["deployability"],
+        parsed_sum["responsiveness"],
+        parsed_sum["median_turn"],
+    ) == (
+        77,
+        57,
+        "2.5",
+    )

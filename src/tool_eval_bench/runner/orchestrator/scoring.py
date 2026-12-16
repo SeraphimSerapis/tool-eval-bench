@@ -62,6 +62,7 @@ def score_results(
     scenarios: list[ScenarioDefinition],
     alpha: float = 0.7,
     weight_by_difficulty: bool = False,
+    parallel: int = 1,
 ) -> ModelScoreSummary:
     """Compute category and aggregate scores from scenario results.
 
@@ -72,7 +73,11 @@ def score_results(
                where each scenario's points are multiplied by its difficulty
                tier (1–5).  The weighted score is stored separately in
                ``ModelScoreSummary.weighted_score``.
+        parallel: Concurrency level (``--parallel``) used when running
+               scenarios. Clamped to at least 1 and recorded on the summary for
+               reporting only; does not change latency or deployability math.
     """
+    parallel = max(1, int(parallel or 1))
     all_scenarios = scenarios
     scenario_map = {s.id: s for s in all_scenarios}
 
@@ -245,4 +250,5 @@ def score_results(
         answer_in_thinking_turns=answer_in_thinking_turns,
         answer_in_thinking_scenarios=answer_in_thinking_scenarios,
         degenerate_loop_scenarios=degenerate_loop_scenarios,
+        parallel=parallel,
     )
