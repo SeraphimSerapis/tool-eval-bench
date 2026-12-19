@@ -819,7 +819,7 @@ def test_n7_cell2_systemexit_or_exception_preserves_cell1_and_writes_markdown_fi
         lambda *_a, **_k: _probe_mod.CellPreflightResult(ok=True, status_code=200),
     )
 
-    seen_args_ids: list[int] = []
+    seen_args: list[Any] = []
     call_n = {"i": 0}
 
     def fake_run_cell(
@@ -827,8 +827,10 @@ def test_n7_cell2_systemexit_or_exception_preserves_cell1_and_writes_markdown_fi
     ) -> _scored_runners.CellTrialRun:
         call_n["i"] += 1
         cell_args = kwargs["args"]
-        seen_args_ids.append(id(cell_args))
-        # Mutate cell_args to prove copy.deepcopy isolates cells.
+        # Keep references alive so CPython cannot reuse freed Namespace addresses,
+        # and verify prior cell mutations never leak across cells.
+        assert not hasattr(cell_args, "_mutated_marker")
+        seen_args.append(cell_args)
         cell_args._mutated_marker = f"cell-{call_n['i']}"
         if call_n["i"] == 2:
             raise failure_exc
@@ -870,7 +872,10 @@ def test_n7_cell2_systemexit_or_exception_preserves_cell1_and_writes_markdown_fi
     with pytest.raises(SystemExit) as ex:
         run_matrix_sweep(target)
     assert ex.value.code == 1
-    assert len(set(seen_args_ids)) == 3  # distinct deep-copied Namespace per cell
+    assert len(seen_args) == 3
+    assert len({id(a) for a in seen_args}) == 3  # distinct deep-copied Namespace per cell
+    assert all(a is not target.args for a in seen_args)
+    assert not hasattr(target.args, "_mutated_marker")
     assert persist_order == [(True, True)]  # Markdown & JSON written BEFORE SQLite commit!
 
     # Cell 1 and Cell 3 persisted in SQLite; Cell 2 recorded as error with redacted URL.
