@@ -467,6 +467,49 @@
     "required": false
   },
   {
+    "choices": [
+      "off",
+      "none",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+    ],
+    "default": null,
+    "dest": "effort",
+    "flags": [
+      "--effort"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
+    "choices": [
+      "auto",
+      "top-level",
+      "chat-template"
+    ],
+    "default": "auto",
+    "dest": "effort_target",
+    "flags": [
+      "--effort-target"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": null,
+    "dest": "max_tokens",
+    "flags": [
+      "--max-tokens"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
     "choices": null,
     "default": null,
     "dest": "top_p",
@@ -1951,6 +1994,66 @@
       "--drift-vocab-sha256"
     ],
     "nargs": null,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": null,
+    "dest": "matrix_temperatures",
+    "flags": [
+      "--matrix-temperatures"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": null,
+    "dest": "matrix_efforts",
+    "flags": [
+      "--matrix-efforts"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": null,
+    "dest": "matrix_cell",
+    "flags": [
+      "--matrix-cell"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": null,
+    "dest": "matrix_file",
+    "flags": [
+      "--matrix-file"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": 24,
+    "dest": "matrix_max_cells",
+    "flags": [
+      "--matrix-max-cells"
+    ],
+    "nargs": null,
+    "required": false
+  },
+  {
+    "choices": null,
+    "default": false,
+    "dest": "matrix_fail_fast",
+    "flags": [
+      "--matrix-fail-fast"
+    ],
+    "nargs": 0,
     "required": false
   }
 ]

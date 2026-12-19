@@ -615,3 +615,84 @@ def test_the_final_panel_counts_the_reviewers_tokens() -> None:
     odd, _ = panel(result(first, {"prompt_tokens": True, "completion_tokens": -5}))
     assert "reviewer" not in odd
     assert "Total: 2,000 tokens  " in odd
+
+
+def test_reviewer_think_strips_inherited_off_or_none_reasoning_effort() -> None:
+    s_top = _settings(
+        "--reviewer-model",
+        "critic",
+        "--reviewer-think",
+        main_extra={"reasoning_effort": "none", "top_p": 0.9},
+    )
+    assert "reasoning_effort" not in s_top.extra_params
+    assert s_top.extra_params["top_p"] == 0.9
+
+    s_tpl = _settings(
+        "--reviewer-model",
+        "critic",
+        "--reviewer-think",
+        main_extra={"chat_template_kwargs": {"reasoning_effort": "off", "thinking": True}},
+    )
+    assert s_tpl.extra_params == {"chat_template_kwargs": {"thinking": True}}
+
+    # Positive effort levels stay inherited when --reviewer-think is passed.
+    s_keep = _settings(
+        "--reviewer-model",
+        "critic",
+        "--reviewer-think",
+        main_extra={"reasoning_effort": "high"},
+    )
+    assert s_keep.extra_params["reasoning_effort"] == "high"
+
+
+def test_reviewer_drops_incompatible_inherited_reasoning_effort_across_wire_formats(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Main vLLM --effort minimal inherited by Anthropic reviewer -> dropped with warning.
+    with caplog.at_level("WARNING", logger="tool_eval_bench.cli.reviewer"):
+        s_ant = _settings(
+            "--reviewer-base-url",
+            "https://api.anthropic.com",
+            "--reviewer-model",
+            "claude-opus-4-7",
+            main_extra={"reasoning_effort": "minimal", "top_p": 0.9},
+        )
+    assert "reasoning_effort" not in s_ant.extra_params
+    assert s_ant.extra_params["top_p"] == 0.9
+    assert "Dropping inherited reasoning_effort" in caplog.text
+
+    # Main vLLM --effort low inherited by Gemini alias reviewer -> dropped cleanly.
+    _, args_gem = _parse(
+        "--reviewer-base-url",
+        "https://generativelanguage.googleapis.com",
+        "--reviewer-model",
+        "gemini-flash-latest",
+    )
+    s_gem_alias = build_reviewer_settings(
+        args_gem,
+        model="gemini-flash-latest",
+        main_base_url=MAIN_URL,
+        main_api_key="main-key",
+        main_headers=None,
+        main_session_header=None,
+        main_extra_params={"reasoning_effort": "low"},
+    )
+    assert "reasoning_effort" not in s_gem_alias.extra_params
+
+    # Compatible inherited effort on Gemini 3 stays inherited.
+    _, args_g3 = _parse(
+        "--reviewer-base-url",
+        "https://generativelanguage.googleapis.com",
+        "--reviewer-model",
+        "gemini-3-flash",
+    )
+    s_g3 = build_reviewer_settings(
+        args_g3,
+        model="gemini-3-flash",
+        main_base_url=MAIN_URL,
+        main_api_key="main-key",
+        main_headers=None,
+        main_session_header=None,
+        main_extra_params={"reasoning_effort": "high"},
+    )
+    assert s_g3.extra_params["reasoning_effort"] == "high"

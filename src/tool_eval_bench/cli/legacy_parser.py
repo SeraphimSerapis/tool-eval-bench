@@ -11,7 +11,9 @@ from typing import Any
 from tool_eval_bench.adapters.wire_format import WIRE_FORMATS
 from tool_eval_bench.cli.command_registry import COMMAND_SPECS
 from tool_eval_bench.domain.decision import DECISION_JUDGE_SETS, DEFAULT_DECISION_JUDGE_SET
+from tool_eval_bench.domain.effort import EFFORT_CHOICES, EFFORT_TARGETS
 from tool_eval_bench.domain.engines import BACKEND_LABELS
+from tool_eval_bench.domain.matrix import DEFAULT_MAX_MATRIX_CELLS
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS
 from tool_eval_bench.domain.review import REVIEW_SCOPES
 from tool_eval_bench.runner.perf_presets import PERF_PRESETS
@@ -440,6 +442,31 @@ _g(
         sd="Sampling temperature (0.0 = greedy)",
     ),
     _f("--no-think", "Disable thinking/reasoning (sets enable_thinking=false)"),
+    _o(
+        "--effort",
+        "Reasoning effort level: off, none (alias for off), minimal, low, medium, high, xhigh, max",
+        str,
+        "LEVEL",
+        sd="Reasoning effort level ('none' canonicalizes to 'off')",
+        choices=EFFORT_CHOICES,
+    ),
+    _o(
+        "--effort-target",
+        "Where to send --effort on OpenAI-compatible servers: auto, top-level, or chat-template (default: auto)",
+        str,
+        "TARGET",
+        d="auto",
+        sd="Placement of reasoning effort on OpenAI-compatible endpoints (auto, top-level, or chat-template)",
+        choices=EFFORT_TARGETS,
+    ),
+    _o(
+        "--max-tokens",
+        "Per-turn output token ceiling (overrides the default 16384 thinking / 4096 non-thinking cap)",
+        _positive_int,
+        "N",
+        sd="Per-turn output token ceiling",
+        min_val=1,
+    ),
     _o("--top-p", "Top-p (nucleus) sampling (e.g. 0.9)", float, "P", sd="Top-p (nucleus) sampling"),
     _o("--top-k", "Top-k sampling (e.g. 40)", int, "K", sd="Top-k sampling"),
     _o(
@@ -1179,6 +1206,52 @@ _g(
         choices=("auto", "openai_completions", "llamacpp_native", "openai_chat_turn_start"),
     ),
     _o("--drift-vocab-sha256", "Override expected vocabulary SHA-256 fingerprint", m="SHA256"),
+)
+_g(
+    "matrix sweep",
+    _o(
+        "--matrix-temperatures",
+        "Comma-separated temperatures for a parameter matrix sweep (e.g. 0.0,0.3,0.7,1.0)",
+        str,
+        "LIST",
+        sd="Comma-separated temperatures for a matrix sweep",
+    ),
+    _o(
+        "--matrix-efforts",
+        "Comma-separated reasoning effort levels for a parameter matrix sweep (e.g. off,low,high)",
+        str,
+        "LIST",
+        sd="Comma-separated reasoning effort levels for a matrix sweep",
+    ),
+    _o(
+        "--matrix-cell",
+        "Explicit or linked matrix cell spec (repeatable, e.g. 'effort=high,max_tokens=24576,timeout=240')",
+        str,
+        "SPEC",
+        sd="Explicit or linked matrix cell specification (repeatable)",
+        action="append",
+    ),
+    _o(
+        "--matrix-file",
+        "YAML or JSON matrix specification file with defaults, axes, and cells",
+        str,
+        "PATH",
+        sd="YAML or JSON matrix specification file (defaults, axes, cells)",
+    ),
+    _o(
+        "--matrix-max-cells",
+        f"Maximum expanded cells allowed in a matrix sweep (default: {DEFAULT_MAX_MATRIX_CELLS})",
+        _positive_int,
+        "N",
+        d=DEFAULT_MAX_MATRIX_CELLS,
+        sd="Maximum expanded cells allowed in a matrix sweep",
+        min_val=1,
+    ),
+    _f(
+        "--matrix-fail-fast",
+        "Stop the matrix sweep after the first rejected or errored cell",
+        "Stop the matrix sweep on the first rejected or errored cell",
+    ),
 )
 
 ARG_GROUPS: tuple[ArgGroup, ...] = tuple(_GROUPS)

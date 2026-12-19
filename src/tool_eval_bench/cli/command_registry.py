@@ -18,6 +18,9 @@ CONNECTION = (
 SAMPLING = (
     "temperature",
     "no_think",
+    "effort",
+    "effort_target",
+    "max_tokens",
     "top_p",
     "top_k",
     "min_p",
@@ -286,6 +289,26 @@ COMMAND_SPECS = (
         + SAFETY_GATE
         + ("skip_tool_eval",),
         legacy_flags=("perf", "perf_only", "spec_bench", "context_pressure_sweep"),
+    ),
+    CommandSpec(
+        "matrix",
+        "Run a parameter matrix sweep across sampling and effort settings",
+        translation="matrix",
+        help_dests=CONNECTION
+        + SAMPLING
+        + SCENARIOS
+        + RUN_CONTROL
+        + OUTPUT
+        + SAFETY_GATE
+        + ("dry_run", "weight_by_difficulty"),
+        legacy_flags=(
+            "matrix_temperatures",
+            "matrix_efforts",
+            "matrix_cell",
+            "matrix_file",
+            "matrix_max_cells",
+            "matrix_fail_fast",
+        ),
     ),
     CommandSpec(
         "spec-live",

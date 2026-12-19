@@ -394,6 +394,14 @@ def _run_session(
         )
         return
 
+    if _modes.matrix_requested(args):
+        from tool_eval_bench.cli.matrix import prepare_matrix_wire_cells, run_matrix_sweep
+
+        prepare_matrix_wire_cells(target)
+        target = _session_setup._ready_target(target, endpoint.probe_headers)
+        run_matrix_sweep(target, probe_headers=endpoint.probe_headers)
+        return
+
     target = _session_setup._ready_target(target, endpoint.probe_headers)
     pressure: _PressureFill | None = None
     if args.resume and _modes.scored_run_follows(args):

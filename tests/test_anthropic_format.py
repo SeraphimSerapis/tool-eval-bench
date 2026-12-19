@@ -1136,3 +1136,111 @@ async def test_anthropic_streaming_signatures_errors_and_client_lifecycle(
         )
     ).content == "reopened"
     await reopen.aclose()
+
+
+@pytest.mark.parametrize(
+    ("effort", "expected_key", "expected_val"),
+    [
+        ("off", "thinking", {"type": "disabled"}),
+        ("none", "thinking", {"type": "disabled"}),
+        ("low", "output_config", {"effort": "low"}),
+        ("medium", "output_config", {"effort": "medium"}),
+        ("high", "output_config", {"effort": "high"}),
+        ("xhigh", "output_config", {"effort": "xhigh"}),
+        ("max", "output_config", {"effort": "max"}),
+    ],
+)
+def test_anthropic_effort_wire_mapping(
+    effort: str, expected_key: str, expected_val: dict[str, Any]
+) -> None:
+    payload: dict[str, Any] = {}
+    _apply_extra_params(payload, {}, {"reasoning_effort": effort})
+    assert payload[expected_key] == expected_val
+
+
+def test_anthropic_effort_rejects_minimal_and_preserves_output_format(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from tool_eval_bench.domain.effort import anthropic_effort_payload, effort_extra_params
+
+    # CLI/matrix validation fails fast without silently clamping.
+    with pytest.raises(ValueError, match="not supported on the Anthropic Messages API"):
+        anthropic_effort_payload("minimal")
+    with pytest.raises(ValueError, match="not supported on the Anthropic Messages API"):
+        effort_extra_params("minimal", wire_format="anthropic")
+
+    # Raw unvalidated reasoning_effort in adapter extra_params logs and drops instead of crashing mid-run.
+    raw_payload: dict[str, Any] = {}
+    with caplog.at_level("WARNING", logger="tool_eval_bench.adapters.anthropic"):
+        _apply_extra_params(raw_payload, {}, {"reasoning_effort": "minimal"})
+    assert raw_payload == {}
+    assert "Dropping reasoning_effort=" in caplog.text
+
+    # Merges output_config.effort alongside existing output_config.format without clobbering.
+    payload: dict[str, Any] = {"output_config": {"format": {"type": "json_schema", "schema": {}}}}
+    _apply_extra_params(payload, {}, {"reasoning_effort": "xhigh"})
+    assert payload["output_config"] == {
+        "format": {"type": "json_schema", "schema": {}},
+        "effort": "xhigh",
+    }
+
+    # Explicit output_config from --backend-kwargs wins over translated reasoning_effort.
+    override_payload: dict[str, Any] = {}
+    _apply_extra_params(
+        override_payload,
+        {},
+        {"reasoning_effort": "high", "output_config": {"effort": "low"}},
+    )
+    assert override_payload["output_config"] == {"effort": "low"}
+
+    # Generic minimal_request strips reasoning_effort="off"; preserve_thinking=True retains it.
+    _, generic_p, _ = minimal_request(
+        ANTHROPIC_URL,
+        "claude-opus-4-7",
+        "key",
+        wire_format="anthropic",
+        extra_params={"reasoning_effort": "off"},
+    )
+    assert "thinking" not in generic_p
+
+    _, cell_p, _ = minimal_request(
+        ANTHROPIC_URL,
+        "claude-opus-4-7",
+        "key",
+        wire_format="anthropic",
+        extra_params={"reasoning_effort": "off"},
+        preserve_thinking=True,
+    )
+    assert cell_p["thinking"] == {"type": "disabled"}
+
+
+@pytest.mark.asyncio
+async def test_anthropic_adapter_wire_payload_with_effort_and_schema() -> None:
+    seen: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(req.content))
+        return httpx.Response(
+            200, json={"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn"}
+        )
+
+    adapter = AnthropicAdapter()
+    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))  # noqa: SLF001
+    try:
+        await adapter.chat_completion(
+            model="claude-opus-4-7",
+            messages=[{"role": "user", "content": "hi"}],
+            base_url=ANTHROPIC_URL,
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "schema": {"type": "object", "properties": {"a": {"type": "string"}}}
+                },
+            },
+            extra_params={"reasoning_effort": "max"},
+        )
+    finally:
+        await adapter.aclose()
+
+    assert seen[0]["output_config"]["effort"] == "max"
+    assert seen[0]["output_config"]["format"]["type"] == "json_schema"

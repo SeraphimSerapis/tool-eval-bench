@@ -20,13 +20,16 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import logging
 import math
 import os
 from collections.abc import Mapping
 from typing import Any
 
+from tool_eval_bench.adapters.wire_format import resolve_wire_format
 from tool_eval_bench.cli.helpers import read_prompt_option
 from tool_eval_bench.cli.provider_env import ProviderSettings, resolve_provider
+from tool_eval_bench.domain.effort import effort_extra_params
 from tool_eval_bench.domain.review import (
     DEFAULT_REVIEW_MAX_ROUNDS,
     DEFAULT_REVIEW_SCOPE,
@@ -39,6 +42,8 @@ from tool_eval_bench.domain.review import (
 )
 from tool_eval_bench.utils.headers import merge_headers, parse_header_pairs
 from tool_eval_bench.utils.urls import is_same_origin, validate_http_url
+
+logger = logging.getLogger(__name__)
 
 REVIEWER_BASE_URL_ENV = "TOOL_EVAL_REVIEWER_BASE_URL"
 REVIEWER_MODEL_ENV = "TOOL_EVAL_REVIEWER_MODEL"
@@ -243,7 +248,12 @@ def _parse_backend_kwargs(
 
 
 def reviewer_extra_params(
-    args: argparse.Namespace, main_extra_params: Mapping[str, Any] | None
+    args: argparse.Namespace,
+    main_extra_params: Mapping[str, Any] | None,
+    *,
+    reviewer_wire_format: str | None = None,
+    reviewer_model: str | None = None,
+    reviewer_base_url: str | None = None,
 ) -> dict[str, Any]:
     """The reviewer's extra params: the main ones with the reviewer's flags applied.
 
@@ -285,12 +295,26 @@ def reviewer_extra_params(
         }
     elif think is True:
         kwargs = extra.get("chat_template_kwargs")
-        if isinstance(kwargs, dict) and kwargs.get("enable_thinking") is False:
-            remaining = {k: v for k, v in kwargs.items() if k != "enable_thinking"}
+        if isinstance(kwargs, dict):
+            remaining = {
+                k: v
+                for k, v in kwargs.items()
+                if not (
+                    (k == "enable_thinking" and v is False)
+                    or (
+                        k == "reasoning_effort"
+                        and isinstance(v, str)
+                        and v.strip().lower() in ("off", "none")
+                    )
+                )
+            }
             if remaining:
                 extra["chat_template_kwargs"] = remaining
-            else:
+            elif "chat_template_kwargs" in extra:
                 del extra["chat_template_kwargs"]
+        top_effort = extra.get("reasoning_effort")
+        if isinstance(top_effort, str) and top_effort.strip().lower() in ("off", "none"):
+            extra.pop("reasoning_effort", None)
     overrides = getattr(args, "_reviewer_backend_kwargs", None) or {}
     for key, value in overrides.items():
         if value is None:
@@ -300,6 +324,30 @@ def reviewer_extra_params(
             extra[key] = {k: v for k, v in merged.items() if v is not None}
         else:
             extra[key] = value
+    # Drop an inherited reasoning_effort that the reviewer's wire format/model cannot
+    # accept (e.g. main vLLM --effort minimal with an Anthropic or Gemini alias reviewer),
+    # unless explicitly set through --reviewer-backend-kwargs.
+    if (
+        reviewer_wire_format is not None
+        and "reasoning_effort" in extra
+        and "reasoning_effort" not in overrides
+        and isinstance(extra["reasoning_effort"], str)
+    ):
+        try:
+            effort_extra_params(
+                extra["reasoning_effort"],
+                wire_format=reviewer_wire_format,
+                base_url=reviewer_base_url or "",
+                model=reviewer_model or "",
+            )
+        except ValueError as exc:
+            logger.warning(
+                "Dropping inherited reasoning_effort=%r for reviewer (%s): %s",
+                extra["reasoning_effort"],
+                reviewer_wire_format,
+                exc,
+            )
+            extra.pop("reasoning_effort", None)
     return extra
 
 
@@ -334,6 +382,13 @@ def build_reviewer_settings(
         )
     session_header = connection.get("session_header") or (main_session_header if shared else None)
     wire_format = getattr(args, "reviewer_format", None)
+    effective_url = base_url or main_base_url
+    effective_format_arg = (
+        wire_format
+        if wire_format not in (None, "auto")
+        else (getattr(args, "format", None) if shared else None)
+    )
+    resolved_wire = resolve_wire_format(effective_format_arg, effective_url)
     return ReviewerSettings(
         model=model,
         base_url=base_url,
@@ -344,7 +399,13 @@ def build_reviewer_settings(
         temperature=getattr(args, "reviewer_temperature", None),
         timeout_seconds=getattr(args, "reviewer_timeout", None),
         seed=getattr(args, "reviewer_seed", None),
-        extra_params=reviewer_extra_params(args, main_extra_params),
+        extra_params=reviewer_extra_params(
+            args,
+            main_extra_params,
+            reviewer_wire_format=resolved_wire,
+            reviewer_model=model,
+            reviewer_base_url=effective_url,
+        ),
         scope=getattr(args, "reviewer_scope", None) or DEFAULT_REVIEW_SCOPE,
         max_rounds=getattr(args, "reviewer_max_rounds", None) or DEFAULT_REVIEW_MAX_ROUNDS,
         system_prompt=getattr(args, "reviewer_system_prompt", None),

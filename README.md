@@ -56,6 +56,7 @@ tool-eval-bench run --seed 42 --hardmode
 | Capability | What it tests | Reference |
 |---|---|---|
 | **Tool-call quality** | 69 standard deterministic scenarios across categories A-O covering tool selection, parameter precision, multi-step chains, refusal, error recovery, localization, instruction following, safety and prompt injection, 52-tool namespaces, autonomous planning, and structured output | [methodology](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/methodology.md) |
+| **Parameter matrix sweeps** | Sweep temperatures, `--effort` levels, linked `--cell` profiles, or YAML/JSON `--file` grids with multi-trial Pass@k, Pass^k, Gap, flakes, coverage-gated highlights, and Markdown + JSON summaries | `matrix --help`, [cli-reference](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/cli-reference.md#parameter-matrix-sweeps-matrix) |
 | **Hard Mode** | 40 opt-in adversarial, stateful, transactional, governance, and resource-budget scenarios in category P, broken down by 19 capability tags in reports | [hard-mode](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/hard-mode.md) |
 | **Serving probes and `doctor`** | Endpoint reachability, tool-call wire parsing (`--check-tools`), chat-template replay (`--check-template`), KV prefix-cache and burst checks (`--check-cache`, `--full`), and a 12-scenario `doctor` canary | `doctor --help`, `probe --help` |
 | **Token-distribution KL drift** | Completion and logprob endpoints: top-K exact forward KL lower bound (nats), JSD lower bound (bits), top-1 agreement, near-tie flip diagnostics, repeatability baseline, and offline `.kl.json.gz` pack diffing | `drift --help` |
@@ -168,6 +169,7 @@ and [`.env.example`](https://github.com/SeraphimSerapis/tool-eval-bench/blob/mai
 | `doctor` | Check serving-stack health and run the 12-scenario readiness canary (`--quick` skips canary) |
 | `drift` | Capture reference logprob packs (`capture`), compare live (`--baseline`), or `diff` offline |
 | `bench` | Run throughput, speculative-decoding, or context-pressure benchmarks |
+| `matrix` | Run a parameter matrix sweep across temperatures, `--effort` levels, linked `--cell` profiles, or a `--file` spec |
 | `plugin` | Run `gsm8k`, `mmlu-pro`, `ifeval`, legacy `mmlu`, `needle`, `toolscale`, or `decision` benchmarks |
 | `spec-live`, `decision-live` | Live-monitor speculative decoding or `/v1/systemone` decision models |
 | `compare`, `compare-report` | Compare stored runs (paired 95% CI, sign test, McNemar's test) or Markdown reports |

@@ -33,6 +33,7 @@ RUN_TYPE_LABELS: dict[str, str] = {
     "toolscale": "Toolscale",
     "decision": "Decision",
     "kl-drift": "KL drift",
+    "matrix": "Matrix sweep",
 }
 
 _ACCURACY_NAMES = {"gsm8k": "GSM8K", "mmlu": "MMLU", "mmlu-pro": "MMLU-Pro", "ifeval": "IFEval"}
@@ -101,6 +102,8 @@ def headline(run: Mapping[str, Any]) -> dict[str, Any] | None:
         )
     if kind == "kl-drift":
         return _kl_drift_headline(scores)
+    if kind == "matrix":
+        return _matrix_headline(scores)
     if kind in _ACCURACY_NAMES:
         result = accuracy_result(_ACCURACY_NAMES[kind], run)
         if result is None or math.isnan(result.accuracy):
@@ -133,6 +136,8 @@ def detail(run: Mapping[str, Any]) -> dict[str, Any] | None:
         return _needle_detail(run)
     if kind == "kl-drift":
         return _kl_drift_detail(scores)
+    if kind == "matrix":
+        return _matrix_detail(scores)
     if kind in _ACCURACY_NAMES:
         result = accuracy_result(_ACCURACY_NAMES[kind], run)
         if result is not None:
@@ -347,6 +352,86 @@ def _kl_drift_detail(scores: Mapping[str, Any]) -> dict[str, Any]:
         _column("mean_kl", "Mean KL", "nats"),
         _column("p95_kl", "p95 KL", "nats"),
         _column("top1_pct", "Top-1", "%"),
+    ]
+    return {"stats": _present(stats), "table": _table(columns, rows)}
+
+
+def _matrix_headline(scores: Mapping[str, Any]) -> dict[str, Any] | None:
+    cells = _rows(scores.get("cells"))
+    if not cells:
+        return None
+    highlights = scores.get("highlights")
+    best_id = highlights.get("best_grade_cell_id") if isinstance(highlights, Mapping) else None
+    best_cell = next((c for c in cells if c.get("cell_id") == best_id), None)
+    best_score: float | None = None
+    if best_cell is not None and isinstance(best_cell.get("metrics"), Mapping):
+        best_score = _number(best_cell["metrics"].get("final_score_mean"))
+    if best_score is None:
+        candidate_scores = [
+            score
+            for c in cells
+            if isinstance(c.get("metrics"), Mapping)
+            and (score := _number(c["metrics"].get("final_score_mean"))) is not None
+        ]
+        if not candidate_scores:
+            return None
+        best_score = max(candidate_scores)
+    completed = _number(scores.get("completed_cells"))
+    planned = _number(scores.get("planned_cells"))
+    detail = (
+        f"{int(completed)}/{int(planned)} cells"
+        if completed is not None and planned is not None
+        else None
+    )
+    return _figure("best score", best_score, "/100", detail=detail)
+
+
+def _matrix_detail(scores: Mapping[str, Any]) -> dict[str, Any]:
+    cells = _rows(scores.get("cells"))
+    highlights = scores.get("highlights")
+    hl = highlights if isinstance(highlights, Mapping) else {}
+    stats = [
+        _stat("Planned cells", _number(scores.get("planned_cells")), "", digits=0),
+        _stat("Completed", _number(scores.get("completed_cells")), "", digits=0),
+        _stat("Rejected", _number(scores.get("rejected_cells")) or 0, "", digits=0),
+        _stat("Errored", _number(scores.get("errored_cells")) or 0, "", digits=0),
+        _stat("Trials/cell", _number(scores.get("trials")), "", digits=0),
+        _stat("Best grade", hl.get("best_grade_cell_id"), ""),
+        _stat("Most consistent", hl.get("most_consistent_cell_id"), ""),
+    ]
+    rows: list[dict[str, Any]] = []
+    for cell in cells:
+        raw_metrics = cell.get("metrics")
+        m = raw_metrics if isinstance(raw_metrics, Mapping) else {}
+        rows.append(
+            {
+                "cell_id": cell.get("cell_id"),
+                "label": cell.get("label"),
+                "status": cell.get("status"),
+                "score": _round(_number(m.get("final_score_mean"))),
+                "coverage": _round(_number(m.get("completion_rate_mean"))),
+                "pass_hat_k": _round(_number(m.get("pass_hat_k"))),
+                "gap": _round(_number(m.get("reliability_gap"))),
+                "flakes": _number(m.get("flake_count")),
+                "deployability": _round(_number(m.get("deployability_mean"))),
+            }
+        )
+    columns = [
+        _column("cell_id", "Cell", ""),
+        _column("label", "Config", ""),
+        _column("status", "Status", ""),
+        _column("score", "Score", "/100"),
+        _column("coverage", "Coverage", "%"),
+        _column("pass_hat_k", "Pass^k", "%"),
+        _column("gap", "Gap", "pp"),
+        _column("flakes", "Flakes", ""),
+        _column("deployability", "Deploy", "/100"),
+    ]
+    columns = [
+        c
+        for c in columns
+        if c["key"] in {"cell_id", "label", "status", "score"}
+        or any(row[c["key"]] is not None for row in rows)
     ]
     return {"stats": _present(stats), "table": _table(columns, rows)}
 

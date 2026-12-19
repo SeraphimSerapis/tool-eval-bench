@@ -306,11 +306,37 @@ def test_repair_json_str_and_assistant_message(raw: str, expected_val: dict | No
 
 
 def test_default_max_tokens_and_collect_run_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tool_eval_bench.domain.models import thinking_enabled_for
+    from tool_eval_bench.storage.reports._common import _render_run_parameters
+
     assert default_max_tokens(None) == 16384
     assert default_max_tokens({"top_p": 0.9}) == 16384
     assert default_max_tokens({"chat_template_kwargs": {"enable_thinking": False}}) == 4096
+    assert default_max_tokens({"chat_template_kwargs": {"thinking": False}}) == 4096
+    assert default_max_tokens({"chat_template_kwargs": {"reasoning_effort": "off"}}) == 4096
+    assert default_max_tokens({"chat_template_kwargs": {"reasoning_effort": "none"}}) == 4096
+    assert default_max_tokens({"reasoning_effort": "off"}) == 4096
+    assert default_max_tokens({"reasoning_effort": "none"}) == 4096
+    assert default_max_tokens({"thinking": {"type": "disabled"}}) == 4096
+    assert default_max_tokens({"thinkingConfig": {"thinkingBudget": 0}}) == 4096
+    assert thinking_enabled_for({"chat_template_kwargs": {"reasoning_effort": "off"}}) is False
+    assert thinking_enabled_for({"chat_template_kwargs": {"reasoning_effort": "high"}}) is True
+    assert thinking_enabled_for({"reasoning_effort": "low"}) is True
+    assert default_max_tokens({"reasoning_effort": "high"}) == 16384
     assert default_max_tokens({"max_tokens": 1024}) == 1024
     assert default_max_tokens({"max_completion_tokens": 32768}) == 32768
+
+    effort_ctx = asyncio.run(
+        collect_run_context(
+            model="m",
+            backend="vllm",
+            base_url="http://localhost:8000",
+            probe_engine=False,
+            extra_params={"reasoning_effort": "high"},
+        )
+    )
+    rendered = "\n".join(_render_run_parameters(effort_ctx))
+    assert "| Reasoning Effort | `high` |" in rendered
 
     async def _gather():
         labelled = await collect_run_context(

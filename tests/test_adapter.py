@@ -2515,3 +2515,239 @@ async def test_gemini_and_anthropic_cached_and_reasoning_tokens() -> None:
         1.0,
     )
     assert ant_bad.cached_tokens is None
+
+
+@pytest.mark.parametrize(
+    ("effort", "target", "backend", "base_url", "expected"),
+    [
+        (
+            "off",
+            "auto",
+            "vllm",
+            "http://localhost:8000/v1",
+            {"chat_template_kwargs": {"enable_thinking": False}},
+        ),
+        (
+            "none",
+            "auto",
+            "vllm",
+            "http://localhost:8000/v1",
+            {"chat_template_kwargs": {"enable_thinking": False}},
+        ),
+        ("high", "auto", "vllm", "http://localhost:8000/v1", {"reasoning_effort": "high"}),
+        ("off", "top-level", "vllm", "http://localhost:8000/v1", {"reasoning_effort": "none"}),
+        ("max", "top-level", "vllm", "http://localhost:8000/v1", {"reasoning_effort": "max"}),
+        (
+            "off",
+            "chat-template",
+            "vllm",
+            "http://localhost:8000/v1",
+            {"chat_template_kwargs": {"reasoning_effort": "off"}},
+        ),
+        (
+            "high",
+            "chat-template",
+            "vllm",
+            "http://localhost:8000/v1",
+            {"chat_template_kwargs": {"reasoning_effort": "high"}},
+        ),
+        ("off", "auto", "openai", "https://api.openai.com/v1", {"reasoning_effort": "none"}),
+        ("xhigh", "auto", "openai", "https://api.openai.com/v1", {"reasoning_effort": "xhigh"}),
+        ("off", "auto", "litellm", "http://litellm:4000/v1", {"reasoning_effort": "none"}),
+        ("max", "auto", "litellm", "http://litellm:4000/v1", {"reasoning_effort": "max"}),
+    ],
+)
+def test_openai_effort_extra_params_mapping(
+    effort: str,
+    target: str,
+    backend: str,
+    base_url: str,
+    expected: dict[str, Any],
+) -> None:
+    from tool_eval_bench.domain.effort import effort_extra_params
+
+    assert (
+        effort_extra_params(
+            effort,
+            wire_format="openai",
+            backend=backend,
+            base_url=base_url,
+            effort_target=target,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        (
+            {"effort": "max", "backend": "openai", "base_url": "https://api.openai.com/v1"},
+            "not supported on hosted OpenAI",
+        ),
+        (
+            {
+                "effort": "high",
+                "backend": "openai",
+                "base_url": "https://api.openai.com/v1",
+                "effort_target": "chat-template",
+            },
+            "chat-template",
+        ),
+        (
+            {
+                "effort": "high",
+                "backend": "litellm",
+                "base_url": "http://litellm:4000/v1",
+                "effort_target": "chat-template",
+            },
+            "chat-template",
+        ),
+        (
+            {
+                "effort": "high",
+                "wire_format": "gemini",
+                "model": "gemini-3-flash",
+                "effort_target": "top-level",
+            },
+            "only supported on OpenAI-compatible",
+        ),
+        (
+            {
+                "effort": "high",
+                "wire_format": "anthropic",
+                "effort_target": "chat-template",
+            },
+            "only supported on OpenAI-compatible",
+        ),
+    ],
+)
+def test_effort_extra_params_rejects_invalid_combinations(
+    kwargs: dict[str, Any], match: str
+) -> None:
+    from tool_eval_bench.domain.effort import effort_extra_params
+
+    with pytest.raises(ValueError, match=match):
+        effort_extra_params(**kwargs)
+
+
+@pytest.mark.asyncio
+async def test_openai_adapter_normalizes_raw_off_effort_without_mutating_caller() -> None:
+    seen: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(req.content))
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+        )
+
+    adapter = OpenAICompatibleAdapter()
+    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))  # noqa: SLF001
+    caller_extra: dict[str, Any] = {"reasoning_effort": "off"}
+    try:
+        await adapter.chat_completion(
+            model="local-m",
+            messages=[{"role": "user", "content": "hi"}],
+            base_url="http://localhost:8000/v1",
+            extra_params=caller_extra,
+        )
+        await adapter.chat_completion(
+            model="gpt-5",
+            messages=[{"role": "user", "content": "hi"}],
+            base_url="https://api.openai.com/v1",
+            extra_params=caller_extra,
+        )
+    finally:
+        await adapter.aclose()
+
+    assert caller_extra == {"reasoning_effort": "off"}
+    assert "reasoning_effort" not in seen[0]
+    assert seen[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert seen[1]["reasoning_effort"] == "none"
+
+
+def test_probe_strips_output_token_ceilings_and_cell_preflight(monkeypatch) -> None:
+    from io import StringIO
+
+    from rich.console import Console
+
+    from tool_eval_bench.cli import probe as probe_mod
+
+    sent_payloads: list[dict[str, Any]] = []
+
+    def make_client_factory(status_code: int, body: dict[str, Any] | str):
+        class _FakeClient:
+            def __init__(self, **kwargs: Any) -> None:
+                pass
+
+            async def __aenter__(self) -> _FakeClient:
+                return self
+
+            async def __aexit__(self, *args: Any) -> None:
+                pass
+
+            async def post(self, url: str, *, json: dict[str, Any], headers: dict[str, str]):
+                sent_payloads.append(dict(json))
+                if isinstance(body, str):
+                    return httpx.Response(
+                        status_code, text=body, headers={"Content-Type": "text/plain"}
+                    )
+                return httpx.Response(status_code, json=body)
+
+        return _FakeClient
+
+    console = Console(file=StringIO(), no_color=True)
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        make_client_factory(200, {"choices": [{"message": {"content": "hi"}}]}),
+    )
+    # N8: preflight_model_check strips max_tokens/max_completion_tokens so probe stays 1-token.
+    probe_mod.preflight_model_check(
+        console,
+        "http://localhost:8000/v1",
+        "m",
+        None,
+        extra_params={"max_tokens": 32768, "reasoning_effort": "high"},
+    )
+    assert sent_payloads[-1]["max_tokens"] == 1
+    assert sent_payloads[-1]["reasoning_effort"] == "high"
+
+    # B2: check_cell_preflight returns ok=True on 200 and strips max_completion_tokens.
+    ok_res = probe_mod.check_cell_preflight(
+        "http://localhost:8000/v1",
+        "m",
+        None,
+        extra_params={"max_completion_tokens": 24576, "reasoning_effort": "high"},
+    )
+    assert ok_res.ok is True and ok_res.rejected is False
+    assert sent_payloads[-1]["max_tokens"] == 1
+
+    # B2: HTTP 422 marks cell rejected=True without raising SystemExit.
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        make_client_factory(422, {"error": "reasoning_effort 'xhigh' not allowed"}),
+    )
+    rej = probe_mod.check_cell_preflight(
+        "http://localhost:8000/v1",
+        "m",
+        None,
+        extra_params={"reasoning_effort": "xhigh"},
+    )
+    assert rej.ok is False and rej.rejected is True and rej.status_code == 422
+    assert rej.error is not None and "422" in rej.error
+
+    # B2: HTTP 503 marks ok=False, rejected=False (server error, not config rejection).
+    monkeypatch.setattr(httpx, "AsyncClient", make_client_factory(503, {"error": "overloaded"}))
+    err = probe_mod.check_cell_preflight("http://localhost:8000/v1", "m", None)
+    assert err.ok is False and err.rejected is False and err.status_code == 503
+
+    # B2: HTTP 400 output-token exhaustion counts as reachable/accepted.
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        make_client_factory(400, "max_tokens limit was reached, try again with higher max_tokens"),
+    )
+    ok_exhaust = probe_mod.check_cell_preflight("http://localhost:8000/v1", "m", None)
+    assert ok_exhaust.ok is True and ok_exhaust.rejected is False
