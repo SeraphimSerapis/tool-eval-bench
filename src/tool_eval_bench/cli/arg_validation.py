@@ -201,7 +201,7 @@ def _build_matrix_plan(args: argparse.Namespace, parser: argparse.ArgumentParser
             scenario_count: int | None = len(_commands.resolve_scenarios(args))
         except ValueError:
             scenario_count = None
-        return plan_matrix_sweep(
+        plan = plan_matrix_sweep(
             temperatures=temperatures,
             efforts=efforts,
             cell_specs=cell_specs,
@@ -224,6 +224,7 @@ def _build_matrix_plan(args: argparse.Namespace, parser: argparse.ArgumentParser
         )
     except ValueError as exc:
         parser.error(str(exc))
+    return plan
 
 
 def _validate_run_ranges(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
