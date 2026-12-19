@@ -21,14 +21,14 @@ import ast
 import hashlib
 from pathlib import Path
 
-EVAL_RUBRIC_VERSION: str = "7"
+EVAL_RUBRIC_VERSION: str = "8"
 LOCALE_VERSION: str = "4"
 NOISE_VERSION: str = "2"
 
 # Pinned 16-hex SHA-256 digest of normalized ASTs across ``evals/**/*.py`` and
 # ``runner/orchestrator/**/*.py``. Verified in CI by
 # ``tests/test_rubric_cohorts.py::test_rubric_ast_fingerprint_matches_source``.
-RUBRIC_AST_FINGERPRINT: str = "c188edd34249a541"
+RUBRIC_AST_FINGERPRINT: str = "4ae0a24cc36a3592"
 
 _DOCSTRING_OWNERS = (
     ast.Module,
