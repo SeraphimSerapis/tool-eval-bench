@@ -33,6 +33,7 @@ from tool_eval_bench.domain.adapters import (
     ProviderToolCall,
     extract_openai_usage_tokens,
 )
+from tool_eval_bench.domain.effort import normalize_openai_effort_payload
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS, ChatMessage
 from tool_eval_bench.utils.json_repair import repair_json_object
 from tool_eval_bench.utils.openai_compat import completion_stream_error, max_tokens_retry_payload
@@ -385,6 +386,7 @@ class OpenAICompatibleAdapter(RetryingHTTPAdapter, BackendAdapter):
 
         if extra_params:
             payload.update(extra_params)
+            normalize_openai_effort_payload(payload, base_url=base_url)
             if endpoint in self._max_completion_tokens_endpoints:
                 if "max_tokens" in payload and "max_completion_tokens" not in extra_params:
                     payload["max_completion_tokens"] = payload.pop("max_tokens")

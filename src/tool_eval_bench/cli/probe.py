@@ -7,6 +7,7 @@ import asyncio
 import json
 import sys
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from typing import Any, NoReturn, TypeVar
 
 from rich.console import Console
@@ -41,6 +42,41 @@ from tool_eval_bench.utils.tokenizers import extract_special_tokens, resolve_tok
 from tool_eval_bench.utils.urls import redact_urls
 
 _T = TypeVar("_T")
+
+_OUTPUT_TOKEN_CEILING_KEYS: frozenset[str] = frozenset(
+    {"max_tokens", "max_completion_tokens", "maxOutputTokens"}
+)
+
+
+def _strip_output_token_ceilings(extra_params: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Return a copy of *extra_params* without output-token ceilings.
+
+    Keeps the 1-token preflight and 4-token warm-up probes bounded even when
+    ``--max-tokens`` or ``--backend-kwargs`` sets a large per-turn ceiling.
+    """
+    if not extra_params:
+        return None
+    cleaned: dict[str, Any] = {}
+    for key, value in extra_params.items():
+        if key in _OUTPUT_TOKEN_CEILING_KEYS:
+            continue
+        if key == "generationConfig" and isinstance(value, Mapping):
+            nested = {k: v for k, v in value.items() if k not in _OUTPUT_TOKEN_CEILING_KEYS}
+            if nested:
+                cleaned[key] = nested
+            continue
+        cleaned[key] = value
+    return cleaned or None
+
+
+@dataclass(frozen=True, slots=True)
+class CellPreflightResult:
+    """Non-exiting result of a 1-token per-cell matrix pre-flight check."""
+
+    ok: bool
+    rejected: bool = False
+    status_code: int | None = None
+    error: str | None = None
 
 
 def _emit_probe_event(event: dict[str, Any]) -> None:
@@ -107,7 +143,7 @@ def preflight_model_check(
         wire_format=wire_format,
         temperature=temperature,
         max_tokens=1,
-        extra_params=extra_params,
+        extra_params=_strip_output_token_ceilings(extra_params),
         headers=headers,
     )
 
@@ -195,6 +231,79 @@ def preflight_model_check(
         )
 
 
+def check_cell_preflight(
+    base_url: str,
+    model: str,
+    api_key: str | None,
+    *,
+    timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    temperature: float = 0.0,
+    extra_params: dict[str, Any] | None = None,
+    wire_format: str = "openai",
+    headers: Mapping[str, str] | None = None,
+) -> CellPreflightResult:
+    """Run a non-exiting 1-token probe for one matrix cell's resolved config.
+
+    Keeps the cell's thinking and reasoning-effort fields intact while
+    stripping output-token ceilings so rejected 4xx configs are recorded as
+    ``rejected`` instead of scored 0% across every scenario.
+    """
+    import httpx
+
+    url, payload, req_headers = minimal_request(
+        base_url,
+        model,
+        api_key,
+        wire_format=wire_format,
+        temperature=temperature,
+        max_tokens=1,
+        extra_params=_strip_output_token_ceilings(extra_params),
+        headers=headers,
+        preserve_thinking=True,
+    )
+
+    async def check() -> httpx.Response:
+        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            resp = await client.post(url, json=payload, headers=req_headers)
+            retry = max_tokens_retry_payload(
+                payload, resp.status_code, resp.text
+            ) or sampling_retry_payload(payload, resp.status_code, resp.text)
+            return (
+                await client.post(url, json=retry, headers=req_headers)
+                if retry is not None
+                else resp
+            )
+
+    try:
+        response = asyncio.run(check())
+    except Exception as exc:
+        detail = str(exc).strip() or type(exc).__name__
+        return CellPreflightResult(ok=False, rejected=False, error=redact_urls(detail))
+
+    if response.status_code >= 400 and not output_token_limit_reached(
+        response.status_code, response.text
+    ):
+        body = response.text[:300].strip()
+        detail = f"HTTP {response.status_code}: {body}" if body else f"HTTP {response.status_code}"
+        return CellPreflightResult(
+            ok=False,
+            rejected=400 <= response.status_code < 500,
+            status_code=response.status_code,
+            error=redact_urls(detail),
+        )
+    if response.status_code < 400 and not _is_json_object(response):
+        content_type = response.headers.get("Content-Type", "unknown")
+        return CellPreflightResult(
+            ok=False,
+            rejected=False,
+            status_code=response.status_code,
+            error=redact_urls(
+                f"Non-JSON response (HTTP {response.status_code}, Content-Type: {content_type})"
+            ),
+        )
+    return CellPreflightResult(ok=True, rejected=False, status_code=response.status_code)
+
+
 def warmup_server(
     console: Console,
     base_url: str,
@@ -211,7 +320,7 @@ def warmup_server(
     from tool_eval_bench.adapters.measurement import HTTPMeasurementClient
     from tool_eval_bench.runner.throughput import WARMUP_EXTRA_PARAMS, WARMUP_MAX_TOKENS, warmup
 
-    warmup_params = dict(extra_params or {})
+    warmup_params = dict(_strip_output_token_ceilings(extra_params) or {})
     warmup_params.setdefault("chat_template_kwargs", WARMUP_EXTRA_PARAMS["chat_template_kwargs"])
     request = minimal_request(
         base_url,
@@ -729,7 +838,12 @@ def run_probe_mode(
         )
 
     extra_params = _arg_validation._build_extra_params(
-        args, parser if parser is not None else _make_parser()
+        args,
+        parser if parser is not None else _make_parser(),
+        wire_format=endpoint.wire_format,
+        backend=endpoint.backend,
+        base_url=endpoint.base_url,
+        model=resolved_model,
     )
     common = {
         "backend": endpoint.backend,

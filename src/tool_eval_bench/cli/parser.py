@@ -109,6 +109,14 @@ _DELETE_FORWARD_FLAGS: tuple[tuple[str, str, str], ...] = (
     ("dry_run", "--dry-run", "bool"),
     ("yes", "--yes", "bool"),
 )
+_MATRIX_FORWARD_FLAGS: tuple[tuple[str, str, str], ...] = (
+    ("temperatures", "--matrix-temperatures", "value"),
+    ("efforts", "--matrix-efforts", "value"),
+    ("cell", "--matrix-cell", "list"),
+    ("file", "--matrix-file", "value"),
+    ("max_cells", "--matrix-max-cells", "value"),
+    ("fail_fast", "--matrix-fail-fast", "bool"),
+)
 
 # Compact option row: (flags, kwargs_dict)
 _COMPARE_OPTION_DEFS: tuple[tuple[tuple[str, ...], dict[str, Any]], ...] = (
@@ -325,7 +333,9 @@ def _command_help(command: str, *, include_legacy_options: bool = True) -> argpa
 
     spec = COMMAND_REGISTRY[command]
     parser = argparse.ArgumentParser(
-        prog=f"tool-eval-bench {command}", description=spec.description
+        prog=f"tool-eval-bench {command}",
+        description=spec.description,
+        allow_abbrev=(command != "matrix"),
     )
     if command == "plugin":
         parser.add_argument("benchmark", choices=spec.choices)
@@ -421,6 +431,60 @@ def _command_help(command: str, *, include_legacy_options: bool = True) -> argpa
         )
     elif command == "drift":
         parser = _drift_help_parser(submode=None, include_legacy_options=False)
+    elif command == "matrix":
+        from tool_eval_bench.cli.legacy_parser import _positive_int
+        from tool_eval_bench.domain.matrix import DEFAULT_MAX_MATRIX_CELLS
+
+        _add_option_defs(
+            parser,
+            (
+                (
+                    ("--temperatures",),
+                    {
+                        "metavar": "LIST",
+                        "help": "Comma-separated temperatures (e.g. 0.0,0.3,0.7,1.0)",
+                    },
+                ),
+                (
+                    ("--efforts",),
+                    {
+                        "metavar": "LIST",
+                        "help": "Comma-separated reasoning effort levels (e.g. off,low,high)",
+                    },
+                ),
+                (
+                    ("--cell",),
+                    {
+                        "action": "append",
+                        "metavar": "SPEC",
+                        "help": "Explicit or linked cell spec (repeatable, e.g. 'effort=high,max_tokens=24576,timeout=240')",
+                    },
+                ),
+                (
+                    ("--file",),
+                    {
+                        "metavar": "PATH",
+                        "help": "YAML or JSON matrix specification file (defaults, axes, cells)",
+                    },
+                ),
+                (
+                    ("--max-cells",),
+                    {
+                        "type": _positive_int,
+                        "default": None,
+                        "metavar": "N",
+                        "help": f"Maximum expanded cells allowed (default: {DEFAULT_MAX_MATRIX_CELLS})",
+                    },
+                ),
+                (
+                    ("--fail-fast",),
+                    {
+                        "action": "store_true",
+                        "help": "Stop the matrix sweep after the first rejected or errored cell",
+                    },
+                ),
+            ),
+        )
     elif command == "compare-report":
         parser.add_argument("report_a", help="First Markdown report")
         parser.add_argument("report_b", help="Second Markdown report")
@@ -726,6 +790,28 @@ def _delete_argv(argv: list[str]) -> list[str]:
     return [*base, *_forward_flags(args, _DELETE_FORWARD_FLAGS)]
 
 
+def _matrix_argv(argv: list[str]) -> list[str]:
+    parser = _command_help("matrix", include_legacy_options=False)
+    args, remainder = parser.parse_known_args(argv)
+    translated = _forward_flags(args, _MATRIX_FORWARD_FLAGS)
+    has_spec = bool(
+        args.temperatures is not None
+        or args.efforts is not None
+        or args.cell
+        or args.file is not None
+        or _has_flag(
+            remainder,
+            "--matrix-temperatures",
+            "--matrix-efforts",
+            "--matrix-cell",
+            "--matrix-file",
+        )
+    )
+    if not has_spec:
+        parser.error("matrix requires at least one of --temperatures, --efforts, --cell, or --file")
+    return [*translated, *remainder]
+
+
 def translate_argv(argv: Sequence[str]) -> list[str]:
     """Translate a subcommand invocation into legacy flat-parser arguments."""
     values = list(argv)
@@ -759,6 +845,7 @@ def translate_argv(argv: Sequence[str]) -> list[str]:
         "delete": _delete_argv,
         "probe": _probe_argv,
         "doctor": _doctor_argv,
+        "matrix": _matrix_argv,
     }
     if (handler := handlers.get(spec.translation)) is not None:
         return handler(rest)
@@ -809,4 +896,5 @@ def parse_cli_args(
         args.trials = 5
     args.card_layout_explicit = _has_flag(raw_argv, "--layout", "--card-layout")
     args.parallel_explicit = _has_flag(raw_argv, "--parallel")
+    args.temperature_explicit = _has_flag(raw_argv, "--temperature")
     return parser, args

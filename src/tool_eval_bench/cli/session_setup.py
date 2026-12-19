@@ -46,6 +46,7 @@ from tool_eval_bench.cli.helpers import (
     scaled_timeout_for_tokens as _scaled_timeout_for_tokens,
 )
 from tool_eval_bench.cli.modes import any_plugin_selected as _any_plugin_selected
+from tool_eval_bench.cli.modes import matrix_requested as _matrix_requested
 from tool_eval_bench.cli.provider_env import resolve_provider as _resolve_provider
 from tool_eval_bench.cli.reviewer import (
     build_reviewer_settings,
@@ -330,7 +331,14 @@ def _resolve_target(
             console.print()
 
     _detect_decision_judge_model(args, console)
-    extra_params = _build_extra_params(args, parser)
+    extra_params = _build_extra_params(
+        args,
+        parser,
+        wire_format=wire_format,
+        backend=endpoint.backend,
+        base_url=base_url,
+        model=model,
+    )
     _resolve_reviewer(args, console, endpoint, extra_params)
     _validate_scenario_selection(args, parser, console)
 
@@ -428,6 +436,11 @@ def _ready_target(target: _Target, probe_headers: Mapping[str, str]) -> _Target:
     """Gate on a model that answers, then attach the run context every mode reports."""
     args, console = target.args, target.console
     if not args.decision_bench_only:
+        probe_extra = (
+            _build_extra_params(args, target.parser, include_effort=False)
+            if _matrix_requested(args) and getattr(args, "effort", None) is not None
+            else target.extra_params
+        )
         _check_endpoint_ready(
             args,
             console,
@@ -435,7 +448,7 @@ def _ready_target(target: _Target, probe_headers: Mapping[str, str]) -> _Target:
             model=target.model,
             api_key=target.api_key,
             wire_format=target.wire_format,
-            extra_params=target.extra_params,
+            extra_params=probe_extra,
             headers=probe_headers,
             display_url=target.display_url,
         )

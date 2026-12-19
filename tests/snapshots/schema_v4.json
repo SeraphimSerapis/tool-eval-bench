@@ -305,6 +305,40 @@
       "type": "bool"
     },
     {
+      "choices": [
+        "off",
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default": null,
+      "description": "Reasoning effort level ('none' canonicalizes to 'off')",
+      "name": "effort",
+      "type": "string"
+    },
+    {
+      "choices": [
+        "auto",
+        "top-level",
+        "chat-template"
+      ],
+      "default": "auto",
+      "description": "Placement of reasoning effort on OpenAI-compatible endpoints (auto, top-level, or chat-template)",
+      "name": "effort_target",
+      "type": "string"
+    },
+    {
+      "default": null,
+      "description": "Per-turn output token ceiling",
+      "min": 1,
+      "name": "max_tokens",
+      "type": "int"
+    },
+    {
       "default": null,
       "description": "Top-p (nucleus) sampling",
       "name": "top_p",
@@ -1251,6 +1285,43 @@
       "description": "Override expected vocabulary SHA-256 fingerprint",
       "name": "drift_vocab_sha256",
       "type": "string"
+    },
+    {
+      "default": null,
+      "description": "Comma-separated temperatures for a matrix sweep",
+      "name": "matrix_temperatures",
+      "type": "string"
+    },
+    {
+      "default": null,
+      "description": "Comma-separated reasoning effort levels for a matrix sweep",
+      "name": "matrix_efforts",
+      "type": "string"
+    },
+    {
+      "default": null,
+      "description": "Explicit or linked matrix cell specification (repeatable)",
+      "name": "matrix_cell",
+      "type": "list[string]"
+    },
+    {
+      "default": null,
+      "description": "YAML or JSON matrix specification file (defaults, axes, cells)",
+      "name": "matrix_file",
+      "type": "string"
+    },
+    {
+      "default": 24,
+      "description": "Maximum expanded cells allowed in a matrix sweep",
+      "min": 1,
+      "name": "matrix_max_cells",
+      "type": "int"
+    },
+    {
+      "default": false,
+      "description": "Stop the matrix sweep on the first rejected or errored cell",
+      "name": "matrix_fail_fast",
+      "type": "bool"
     }
   ],
   "commands": {
@@ -1333,6 +1404,17 @@
         "leaderboard"
       ]
     },
+    "matrix": {
+      "description": "Run a parameter matrix sweep across sampling and effort settings",
+      "legacy_flags": [
+        "matrix_temperatures",
+        "matrix_efforts",
+        "matrix_cell",
+        "matrix_file",
+        "matrix_max_cells",
+        "matrix_fail_fast"
+      ]
+    },
     "plugin": {
       "choices": [
         "gsm8k",
@@ -1383,5 +1465,5 @@
       ]
     }
   },
-  "schema_version": "15"
+  "schema_version": "16"
 }

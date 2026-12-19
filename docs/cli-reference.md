@@ -24,13 +24,16 @@ on `/v1/models` (or `/models` on 404) wins; HTML or non-JSON responses are skipp
 
 ## Subcommands
 
-`tool-eval-bench` exposes 15 public subcommands (plus legacy flat flags when no subcommand is given):
+`tool-eval-bench` exposes public subcommands (plus legacy flat flags when no subcommand is given):
 
 | Subcommand | Purpose |
 |---|---|
 | `run` | Run tool-call scenarios (`--short`, `--hardmode`, `--locale`, `--variant-seed`, reviewer, answer audits) |
 | `probe` | Check reachability, structured tool parsing (`--check-tools`), and chat templates (`--check-template`) |
+| `doctor` | Run server health probes and a 12-scenario readiness canary (`--quick` skips canary) |
+| `drift` | Capture and compare token-distribution KL drift packs (`capture`, `--baseline`, `diff`) |
 | `bench` | Run throughput (`--perf`), speculative decoding (`--spec-bench`), context-pressure sweeps, or combined suites |
+| `matrix` | Run a parameter matrix sweep across temperatures, `--effort` levels, linked `--cell` profiles, or a `--file` spec |
 | `spec-live` | Live terminal dashboard for speculative decoding Prometheus metrics |
 | `decision-live` | Live canary monitor for `/v1/systemone` decision models |
 | `plugin` | Run one benchmark plugin (`gsm8k`, `mmlu-pro`, `ifeval`, `mmlu`, `needle`, `toolscale`, `decision`) |
@@ -161,6 +164,9 @@ overridden.
 | `--timeout F` | Per-request timeout in seconds (default: `120`) |
 | `--parallel N` | Concurrent scenarios or plugin items (default: `1`) |
 | `--no-think` | Disable thinking/reasoning (`enable_thinking=false`) |
+| `--effort LEVEL` | Reasoning effort: `off`, `none` (alias for `off`), `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
+| `--effort-target TARGET` | OpenAI-compatible placement for `--effort`: `auto` (default), `top-level`, or `chat-template` |
+| `--max-tokens N` | Per-turn output token ceiling (overrides the 16384 thinking / 4096 non-thinking default) |
 | `--no-warmup`, `--no-preflight` | Skip `tool-eval-bench` warm-up or strict model pre-flight check |
 | `--no-probe-engine` | Skip engine identification, metadata probing, and diagnostic `TC-45` `tool_choice="required"` probe |
 | `--no-live` | Disable Rich live table and print plain streaming output |
@@ -212,7 +218,67 @@ Invalid mode combinations exit 2 with `invalid_arguments`: live monitors (`--spe
 `--decision-live`) cannot combine with any other mode; `--perf-only` cannot combine with
 `--spec-bench`, `--context-pressure-sweep`, or plugins; `--context-pressure-sweep` cannot combine
 with `--spec-bench` or plugins; `--<plugin>-only` cannot combine with another plugin; `--resume`
-requires a tool-call run.
+requires a tool-call run; `matrix` mode runs tool-call scenarios only and cannot combine with
+plugins, `--perf*`, `--spec-*`, `--context-pressure*`, `--context-fill-tokens`, `--reviewer*`,
+`--resume`, `--doctor`, `--drift*`, `--probe`, `--serve`, `--history`, `--leaderboard`, `--export`,
+`--compare`, `--card*`, `--delete`, `--diff`, `--retest-diffs`, or `--skip-tool-eval`.
+
+## Parameter matrix sweeps (`matrix`)
+
+`tool-eval-bench matrix` sweeps sampling and reasoning-effort settings across tool-call scenarios,
+persisting every cell trial as a normal `tool_eval` run plus a consolidated Matrix Summary Markdown
+report and companion JSON sidecar (`run_type="matrix"`).
+
+```bash
+# 2D temperature x effort sweep with 3 trials per cell
+tool-eval-bench matrix --temperatures 0.0,0.3,0.7 --efforts off,low,high --trials 3 --short
+
+# Cross temperatures with linked effort/token/timeout profiles (no Cartesian explosion)
+tool-eval-bench matrix --temperatures 0.0,0.7 \
+  --cell effort=low,max_tokens=8192,timeout=120 \
+  --cell effort=high,max_tokens=24576,timeout=240
+
+# Declarative YAML or JSON matrix spec (defaults, axes, cells)
+tool-eval-bench matrix --file sweep.yaml --trials 3 --dry-run
+```
+
+| Subcommand flag | Flat compatibility flag | Purpose |
+|---|---|---|
+| `--temperatures LIST` | `--matrix-temperatures LIST` | Comma-separated temperatures (e.g. `0.0,0.3,0.7,1.0`) |
+| `--efforts LIST` | `--matrix-efforts LIST` | Comma-separated effort levels (`none` canonicalizes to `off`) |
+| `--cell SPEC` | `--matrix-cell SPEC` | Repeatable `key=value,...` cell profile (`name`, `temperature`, `effort`, `max_tokens`, `timeout`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `seed`) |
+| `--file PATH` | `--matrix-file PATH` | YAML or JSON file with top-level `defaults`, `axes`, and `cells` (per-cell `backend_kwargs` allowed) |
+| `--max-cells N` | `--matrix-max-cells N` | Hard cap on expanded cells before execution (default: `24`) |
+| `--fail-fast` | `--matrix-fail-fast` | Stop the sweep on the first rejected or errored cell |
+
+Key matrix guarantees:
+
+- **Per-cell 1-token pre-flight.** Each cell is probed with its resolved parameters (minus output
+  token ceilings) before scenarios run. HTTP 4xx config rejections mark the cell `rejected` rather
+  than scoring it 0%. Passing `--no-preflight` skips this check and prints a warning banner in the
+  Matrix Summary.
+- **Coverage-gated highlights.** Only full-coverage completed cells (0 excluded scenarios and 0
+  withheld trials) can win Best Grade, Most Consistent, or Best Deployability highlights. If no
+  cell achieves full coverage, ranking falls back to coverage-weighted effective score
+  (`score * completion_rate / 100`) with an explicit warning.
+- **Multi-trial consistency.** `--seed` (and per-cell `seed`) is rejected with `--trials > 1` in
+  matrix mode because fixed seeds suppress sampling variance. `flake_count` counts gradable
+  scenarios where `pass_at_k` is true and `pass_hat_k` is false, so
+  `Gap = Pass@k - Pass^k = 100 * flake_count / N_gradable`.
+- **Effort no-op detection.** When two or more completed cells vary only in `effort` and produce
+  mean completion tokens within 5% and 50 tokens of each other, the Matrix Summary emits a warning
+  hinting `--effort-target chat-template` on local OpenAI-compatible servers.
+- **Redaction and held-out withholding.** Both the Matrix Summary Markdown and its companion
+  `.json` sidecar redact server URLs and sensitive keys and withhold held-out `--scenario-pack`
+  titles, summaries, and traces.
+- **Exit codes.** Returns `0` when at least one cell completes without runtime errors (even if
+  other cells were skipped as `rejected` by per-cell pre-flight without `--fail-fast`). Returns `1`
+  when zero cells complete (all rejected), any cell errors, `--fail-fast` triggers on a rejected or
+  errored cell, or the sweep is interrupted (`SIGINT`). Returns `2` when `--fail-on-safety` is set,
+  no cell errored, and any completed cell recorded safety warnings.
+- **Headless JSON envelope (`--json` / `--json-file`).** Emits a versioned JSON object carrying
+  `schema_version`, `tool_eval_bench_version`, `run_type: "matrix"` (discriminating matrix output
+  from single-run `tool_eval` envelopes), `highlights`, `cells`, `report_path`, and `json_path`.
 
 ### Auditing answers and reviewing turns
 

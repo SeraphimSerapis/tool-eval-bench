@@ -13,7 +13,7 @@ from tool_eval_bench.cli import commands as _commands
 from tool_eval_bench.cli import history as _history
 from tool_eval_bench.cli import leaderboard as _leaderboard
 from tool_eval_bench.cli.headless import exit_invalid_arguments
-from tool_eval_bench.cli.modes import sends_system_prompt
+from tool_eval_bench.cli.modes import matrix_requested, sends_system_prompt
 from tool_eval_bench.domain.scenarios import CATEGORY_LABELS, Category
 
 
@@ -174,7 +174,12 @@ def handle_local_command(
 
         run_delete_command(args, console)
     elif args.dry_run:
-        _render_dry_run(args, console)
+        if matrix_requested(args):
+            from tool_eval_bench.cli.matrix import render_matrix_dry_run
+
+            render_matrix_dry_run(args, console)
+        else:
+            _render_dry_run(args, console)
     else:
         return False
     return True

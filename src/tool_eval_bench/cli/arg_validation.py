@@ -17,12 +17,29 @@ from tool_eval_bench.application.decision_audit import (
     check_decision_judge_url,
     decision_judge_config,
 )
+from tool_eval_bench.application.matrix import load_matrix_spec_file
 from tool_eval_bench.cli import commands as _commands
 from tool_eval_bench.cli.helpers import read_prompt_option
+from tool_eval_bench.cli.modes import matrix_requested as _matrix_requested
 from tool_eval_bench.cli.modes import mode_conflict as _mode_conflict
 from tool_eval_bench.cli.modes import sends_system_prompt as _sends_system_prompt
 from tool_eval_bench.cli.reviewer import prepare_reviewer_args, reviewer_requested
 from tool_eval_bench.cli.scored_run import DECISION_JUDGE_BASE_URL_ENV, DECISION_JUDGE_MODEL_ENV
+from tool_eval_bench.domain.effort import (
+    deep_merge_extra_params,
+    effort_extra_params,
+    normalize_effort,
+    normalize_effort_target,
+    resolve_effort_override_conflicts,
+)
+from tool_eval_bench.domain.matrix import (
+    DEFAULT_MAX_MATRIX_CELLS,
+    MatrixPlan,
+    parse_cell_spec,
+    parse_effort_list,
+    parse_float_list,
+    plan_matrix_sweep,
+)
 from tool_eval_bench.domain.review import CONVERSATION_KEYS
 from tool_eval_bench.domain.scenarios import Category
 
@@ -96,13 +113,48 @@ def _drop_unused_system_prompt(args: argparse.Namespace, console: Console) -> No
     args.system_prompt = None
 
 
-def _build_extra_params(
+def _parse_backend_kwargs_dict(
     args: argparse.Namespace, parser: argparse.ArgumentParser
 ) -> dict[str, Any]:
-    """Build extra_params from sampling and thinking flags."""
+    raw = getattr(args, "backend_kwargs", None)
+    if not raw:
+        return {}
+    try:
+        bk = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        parser.error(f"--backend-kwargs is not valid JSON: {exc}")
+    if not isinstance(bk, dict):
+        parser.error(f"--backend-kwargs must be a JSON object (dict), got {type(bk).__name__}")
+    return bk
+
+
+def _build_extra_params(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+    *,
+    wire_format: str = "openai",
+    backend: str | None = None,
+    base_url: str = "",
+    model: str = "",
+    include_effort: bool = True,
+) -> dict[str, Any]:
+    """Build extra_params from sampling, thinking, effort, and max-tokens flags."""
     extra: dict[str, Any] = {}
     if args.no_think:
         extra["chat_template_kwargs"] = {"enable_thinking": False}
+    if include_effort and (raw_effort := getattr(args, "effort", None)) is not None:
+        try:
+            effort_overlay = effort_extra_params(
+                raw_effort,
+                wire_format=wire_format,
+                backend=backend,
+                base_url=base_url,
+                model=model,
+                effort_target=getattr(args, "effort_target", "auto"),
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        extra = deep_merge_extra_params(extra, effort_overlay)
     for attr, key in (
         ("top_p", "top_p"),
         ("top_k", "top_k"),
@@ -111,25 +163,76 @@ def _build_extra_params(
     ):
         if (val := getattr(args, attr)) is not None:
             extra[key] = val
-    if args.backend_kwargs:
+    if (max_tokens := getattr(args, "max_tokens", None)) is not None:
+        extra["max_tokens"] = max_tokens
+    if bk := _parse_backend_kwargs_dict(args, parser):
         try:
-            bk = json.loads(args.backend_kwargs)
-        except json.JSONDecodeError as exc:
-            parser.error(f"--backend-kwargs is not valid JSON: {exc}")
-        if not isinstance(bk, dict):
-            parser.error(f"--backend-kwargs must be a JSON object (dict), got {type(bk).__name__}")
-        for k, v in bk.items():
-            if isinstance(v, dict) and isinstance(extra.get(k), dict):
-                extra[k].update(v)
-            else:
-                extra[k] = v
+            extra = resolve_effort_override_conflicts(extra, bk)
+        except ValueError as exc:
+            parser.error(str(exc))
     return extra
+
+
+def _build_matrix_plan(args: argparse.Namespace, parser: argparse.ArgumentParser) -> MatrixPlan:
+    """Parse and validate a matrix sweep specification before server contact."""
+    base_bk = _parse_backend_kwargs_dict(args, parser)
+    try:
+        temperatures = (
+            parse_float_list(args.matrix_temperatures)
+            if getattr(args, "matrix_temperatures", None) is not None
+            else None
+        )
+        efforts = (
+            parse_effort_list(args.matrix_efforts)
+            if getattr(args, "matrix_efforts", None) is not None
+            else None
+        )
+        cell_specs = (
+            [parse_cell_spec(spec) for spec in args.matrix_cell]
+            if getattr(args, "matrix_cell", None)
+            else None
+        )
+        matrix_doc = (
+            load_matrix_spec_file(args.matrix_file)
+            if getattr(args, "matrix_file", None) is not None
+            else None
+        )
+        try:
+            scenario_count: int | None = len(_commands.resolve_scenarios(args))
+        except ValueError:
+            scenario_count = None
+        plan = plan_matrix_sweep(
+            temperatures=temperatures,
+            efforts=efforts,
+            cell_specs=cell_specs,
+            matrix_file_doc=matrix_doc,
+            base_temperature=args.temperature,
+            temperature_explicit=bool(getattr(args, "temperature_explicit", False)),
+            base_effort=getattr(args, "effort", None),
+            base_no_think=bool(args.no_think),
+            base_max_tokens=getattr(args, "max_tokens", None),
+            base_timeout=args.timeout,
+            base_top_p=args.top_p,
+            base_top_k=args.top_k,
+            base_min_p=args.min_p,
+            base_repeat_penalty=args.repeat_penalty,
+            base_seed=args.seed,
+            base_backend_kwargs=base_bk,
+            trials=max(1, args.trials),
+            max_cells=getattr(args, "matrix_max_cells", DEFAULT_MAX_MATRIX_CELLS),
+            scenario_count=scenario_count,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    return plan
 
 
 def _validate_run_ranges(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     """Reject out-of-range run settings before any request (also rejects NaN)."""
     for flag, attr, minimum in (
         ("--max-turns", "max_turns", 1),
+        ("--max-tokens", "max_tokens", 1),
+        ("--matrix-max-cells", "matrix_max_cells", 1),
         ("--trials", "trials", 1),
         ("--spec-runs", "spec_runs", 1),
         ("--benchy-runs", "benchy_runs", 1),
@@ -200,6 +303,44 @@ def _prepare_args(
     _resolve_system_prompt(args, parser)
     _drop_unused_system_prompt(args, console)
     _validate_run_ranges(args, parser)
+
+    if (raw_effort := getattr(args, "effort", None)) is not None:
+        try:
+            args.effort = normalize_effort(raw_effort)
+        except ValueError as exc:
+            parser.error(str(exc))
+    try:
+        args.effort_target = normalize_effort_target(getattr(args, "effort_target", "auto"))
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.no_think and (
+        getattr(args, "effort", None) is not None
+        or getattr(args, "matrix_efforts", None) is not None
+    ):
+        parser.error(
+            "--no-think cannot be combined with --effort or --matrix-efforts; use --effort off"
+        )
+    if getattr(args, "matrix_fail_fast", False) and not _matrix_requested(args):
+        parser.error(
+            "--matrix-fail-fast requires matrix mode (--matrix-temperatures/--matrix-efforts/--matrix-cell/--matrix-file)"
+        )
+
+    matrix_plan: MatrixPlan | None = None
+    if _matrix_requested(args):
+        matrix_plan = _build_matrix_plan(args, parser)
+        args._matrix_plan = matrix_plan
+
+    # Fail fast when --effort-target is explicitly non-auto without any effort setting.
+    if args.effort_target != "auto":
+        has_effort = getattr(args, "effort", None) is not None or (
+            matrix_plan is not None and matrix_plan.has_effort
+        )
+        if not has_effort:
+            parser.error(
+                f"--effort-target '{args.effort_target}' requires --effort, --matrix-efforts, "
+                "or a matrix cell/file setting 'effort'"
+            )
+
     _apply_decision_judge_env(args)
 
     judge_url = getattr(args, "decision_judge_base_url", None)
@@ -222,6 +363,7 @@ def _prepare_args(
         getattr(args, "command", None) in {None, "run", "resume"}
         and _sends_system_prompt(args)
         and args.context_pressure_sweep is None
+        and not _matrix_requested(args)
     )
     if judge_url is not None and not runs_scenarios:
         parser.error("Decision judge audits require a run or resume of tool-call scenarios")
@@ -234,7 +376,9 @@ def _prepare_args(
             parser.error(
                 "A reviewer cannot be combined with --scenario-pack: it would receive the held-out scenarios"
             )
-        if replaced := sorted(CONVERSATION_KEYS & _build_extra_params(args, parser).keys()):
+        if replaced := sorted(
+            CONVERSATION_KEYS & _build_extra_params(args, parser, include_effort=False).keys()
+        ):
             parser.error(
                 f"--backend-kwargs {', '.join(replaced)} replaces the conversation, "
                 "which would drop the reviewer's revision requests"

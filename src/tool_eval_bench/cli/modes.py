@@ -10,6 +10,17 @@ from __future__ import annotations
 import argparse
 
 from tool_eval_bench.cli.command_registry import PLUGIN_FLAG_STEMS
+from tool_eval_bench.cli.reviewer import reviewer_requested
+
+
+def matrix_requested(args: argparse.Namespace) -> bool:
+    """Whether any matrix-sweep specification flag was passed."""
+    return bool(
+        getattr(args, "matrix_temperatures", None) is not None
+        or getattr(args, "matrix_efforts", None) is not None
+        or getattr(args, "matrix_cell", None)
+        or getattr(args, "matrix_file", None) is not None
+    )
 
 
 def _drift_requested(args: argparse.Namespace) -> bool:
@@ -54,7 +65,7 @@ def sends_system_prompt(args: argparse.Namespace) -> bool:
     other_benchmarks = args.perf or any_plugin_selected(args)
     if args.spec_bench and (args.skip_tool_eval or not other_benchmarks):
         return False
-    if args.context_pressure_sweep is not None:
+    if args.context_pressure_sweep is not None or matrix_requested(args):
         return True
     if args.skip_tool_eval:
         return False
@@ -64,10 +75,14 @@ def sends_system_prompt(args: argparse.Namespace) -> bool:
 def scored_run_follows(args: argparse.Namespace) -> bool:
     """Whether a scored tool-call run follows the throughput sweep in ``_run_cli``.
 
-    A context-pressure sweep runs scenarios but stores its own runs, so it does
-    not carry ``--perf`` samples.
+    A context-pressure sweep or matrix sweep runs scenarios but stores its own
+    runs, so it does not carry ``--perf`` samples.
     """
-    return sends_system_prompt(args) and args.context_pressure_sweep is None
+    return (
+        sends_system_prompt(args)
+        and args.context_pressure_sweep is None
+        and not matrix_requested(args)
+    )
 
 
 def _selected_plugin_flags(args: argparse.Namespace) -> list[str]:
@@ -109,6 +124,52 @@ def mode_conflict(args: argparse.Namespace) -> str | None:
         )
         if selected
     ] + plugins
+
+    if matrix_requested(args):
+        matrix_conflicts = [
+            flag
+            for flag, active in (
+                *[(flag, True) for flag in plugins],
+                ("--perf", args.perf),
+                ("--perf-only", args.perf_only),
+                ("--spec-bench", args.spec_bench),
+                ("--spec-live", args.spec_live),
+                ("--decision-live", args.decision_live),
+                ("--context-pressure", getattr(args, "context_pressure", None) is not None),
+                ("--context-fill-tokens", getattr(args, "context_fill_tokens", None) is not None),
+                ("--context-pressure-sweep", args.context_pressure_sweep is not None),
+                ("--reviewer", reviewer_requested(args)),
+                ("--resume", bool(getattr(args, "resume", None))),
+                ("--doctor", bool(getattr(args, "doctor", False))),
+                ("--drift", _drift_requested(args)),
+                ("--probe", bool(getattr(args, "probe", False))),
+                ("--serve", bool(getattr(args, "serve", False))),
+                ("--history", bool(getattr(args, "history", False))),
+                ("--leaderboard", bool(getattr(args, "leaderboard", False))),
+                ("--export", bool(getattr(args, "export", None))),
+                ("--compare", bool(getattr(args, "compare", None))),
+                (
+                    "--card",
+                    bool(
+                        getattr(args, "card", None) is not None
+                        or getattr(args, "card_run", None)
+                        or getattr(args, "card_terminal", False)
+                        or getattr(args, "card_vs", None) is not None
+                        or getattr(args, "card_vs_run", None)
+                    ),
+                ),
+                ("--delete", getattr(args, "delete", None) is not None),
+                ("--diff", bool(getattr(args, "diff", None))),
+                ("--retest-diffs", bool(getattr(args, "retest_diffs", False))),
+                ("--skip-tool-eval", bool(getattr(args, "skip_tool_eval", False))),
+            )
+            if active
+        ]
+        if matrix_conflicts:
+            return (
+                f"matrix mode runs tool-call scenarios only and cannot be combined with "
+                f"{matrix_conflicts[0]}"
+            )
 
     others = monitors[1:] + benchmarks
     if monitors and others:

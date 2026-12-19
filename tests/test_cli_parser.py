@@ -154,7 +154,7 @@ def test_parser_translation_plugins_compare_export_schema_and_flags(capsys):
 
     sch = get_schema()
     assert (
-        sch["schema_version"] == "15"
+        sch["schema_version"] == "16"
         and sch["commands"] is COMMANDS_SCHEMA
         and set(COMMANDS_SCHEMA) == KNOWN_COMMANDS
     )
@@ -240,6 +240,7 @@ def test_plugin_lifecycle_help_subprocess_finalization_and_serve_port(
         ("run", "--short", "--perf-only"),
         ("probe", "--base-url", "--short"),
         ("bench", "--perf-only", "--dry-run"),
+        ("matrix", "--temperatures", "--perf-only"),
         ("spec-live", "--metrics-url", "--short"),
         ("plugin", "--shots", "--perf-only"),
         ("compare", "--report", "--perf-only"),
@@ -250,8 +251,8 @@ def test_plugin_lifecycle_help_subprocess_finalization_and_serve_port(
         ("serve", "--serve-port", "--short"),
     ):
         ht = _command_help(cmd).format_help()
-        # Six --mmlu-pro* flags brought `bench` help to 280 lines (vs 505 flat).
-        assert inc in ht and exc not in ht and len(ht.splitlines()) < 285
+        # Three sampling flags (--effort/--effort-target/--max-tokens) brought `bench` help to 288 lines (vs 500+ flat).
+        assert inc in ht and exc not in ht and len(ht.splitlines()) < 300
 
     for cmd, flags in (
         ("run", ["--fail-on-safety", "--scenario-pack", "--pack-only"]),
@@ -1030,6 +1031,156 @@ def test_concise_top_help_and_help_all_and_new_subcommands(
     ],
 )
 def test_new_mode_conflicts_and_flag_dependencies(
+    capsys: pytest.CaptureFixture[str], argv: list[str], expected_msg: str
+) -> None:
+    from tool_eval_bench.cli.arg_validation import _prepare_args
+
+    parser, args = parse_cli_args(_make_parser, argv)
+    with pytest.raises(SystemExit) as exc_info:
+        _prepare_args(args, parser, Console(file=StringIO(), no_color=True))
+    assert exc_info.value.code == 2
+    assert expected_msg in capsys.readouterr().err
+
+
+def test_matrix_subcommand_translation_and_sampling_flags() -> None:
+    assert translate_argv(
+        [
+            "matrix",
+            "--temperatures",
+            "0.0,0.7",
+            "--efforts",
+            "off,high",
+            "--max-cells",
+            "12",
+            "--fail-fast",
+            "--short",
+        ]
+    ) == [
+        "--matrix-temperatures=0.0,0.7",
+        "--matrix-efforts=off,high",
+        "--matrix-max-cells=12",
+        "--matrix-fail-fast",
+        "--short",
+    ]
+
+    _, args = parse_cli_args(
+        _make_parser,
+        [
+            "matrix",
+            "--temperatures",
+            "0.0,0.5",
+            "--cell",
+            "effort=high,max_tokens=24576",
+            "--effort-target",
+            "chat-template",
+            "--short",
+        ],
+    )
+    assert args.matrix_temperatures == "0.0,0.5"
+    assert args.matrix_cell == ["effort=high,max_tokens=24576"]
+    assert args.effort_target == "chat-template"
+    assert args.temperature_explicit is False
+
+    _, explicit_temp = parse_cli_args(
+        _make_parser, ["run", "--temperature", "0.0", "--effort", "none", "--max-tokens", "8192"]
+    )
+    assert explicit_temp.temperature_explicit is True
+    assert explicit_temp.effort == "none"
+    assert explicit_temp.max_tokens == 8192
+
+    with pytest.raises(SystemExit) as ex_empty:
+        parse_cli_args(_make_parser, ["matrix", "--short"])
+    assert ex_empty.value.code == 2
+
+    # G1: matrix subcommand does not prefix-match base --temperature / --effort onto --temperatures / --efforts.
+    from tool_eval_bench.cli.arg_validation import _prepare_args
+
+    p_fixed_t, a_fixed_t = parse_cli_args(
+        _make_parser, ["matrix", "--temperature", "0.5", "--efforts", "low,high", "--short"]
+    )
+    assert a_fixed_t.temperature == 0.5
+    assert a_fixed_t.temperature_explicit is True
+    assert a_fixed_t.matrix_temperatures is None
+    assert a_fixed_t.matrix_efforts == "low,high"
+    _prepare_args(a_fixed_t, p_fixed_t, Console(file=StringIO(), no_color=True))
+    assert [c.temperature for c in a_fixed_t._matrix_plan.cells] == [0.5, 0.5]  # noqa: SLF001
+
+    p_fixed_e, a_fixed_e = parse_cli_args(
+        _make_parser, ["matrix", "--effort", "high", "--temperatures", "0,0.7", "--short"]
+    )
+    assert a_fixed_e.effort == "high"
+    assert a_fixed_e.matrix_efforts is None
+    assert a_fixed_e.matrix_temperatures == "0,0.7"
+    _prepare_args(a_fixed_e, p_fixed_e, Console(file=StringIO(), no_color=True))
+    assert [c.effort for c in a_fixed_e._matrix_plan.cells] == ["high", "high"]  # noqa: SLF001
+
+    p_conflict, a_conflict = parse_cli_args(
+        _make_parser, ["matrix", "--effort", "high", "--efforts", "low", "--short"]
+    )
+    assert a_conflict.effort == "high" and a_conflict.matrix_efforts == "low"
+    with pytest.raises(SystemExit) as ex_conflict:
+        _prepare_args(a_conflict, p_conflict, Console(file=StringIO(), no_color=True))
+    assert ex_conflict.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_msg"),
+    [
+        (
+            ["run", "--effort-target", "chat-template", "--short"],
+            "--effort-target 'chat-template' requires --effort",
+        ),
+        (
+            ["matrix", "--temperatures", "0.0,0.5", "--effort-target", "top-level"],
+            "--effort-target 'top-level' requires --effort",
+        ),
+        (
+            ["run", "--no-think", "--effort", "low"],
+            "--no-think cannot be combined with --effort",
+        ),
+        (
+            ["matrix", "--temperatures", "0.0,0.5", "--temperature", "0.3"],
+            "--temperature cannot be combined with swept temperatures",
+        ),
+        (
+            ["matrix", "--temperatures", "0.0,0.5", "--trials", "3", "--seed", "42"],
+            "--seed (or per-cell seed) cannot be combined with --trials > 1",
+        ),
+        (
+            ["matrix", "--temperatures", "0.0,0.5", "--perf"],
+            "matrix mode runs tool-call scenarios only and cannot be combined with --perf",
+        ),
+        (
+            ["matrix", "--temperatures", "0.0,0.5", "--gsm8k"],
+            "cannot be combined with --gsm8k",
+        ),
+        (
+            ["matrix", "--temperatures", "0.0,0.5", "--reviewer-model", "critic"],
+            "cannot be combined with --reviewer",
+        ),
+        (
+            ["matrix", "--temperatures", "0.0,0.5", "--context-pressure", "0.5"],
+            "cannot be combined with --context-pressure",
+        ),
+        (
+            ["matrix", "--temperatures", "0.0,0.5", "--context-fill-tokens", "4096"],
+            "cannot be combined with --context-fill-tokens",
+        ),
+        (
+            ["matrix", "--temperatures", "0.0,0.5", "--resume", "run-1"],
+            "cannot be combined with --resume",
+        ),
+        (
+            ["matrix", "--temperatures", "0.0,0.5", "--skip-tool-eval"],
+            "cannot be combined with --skip-tool-eval",
+        ),
+        (
+            ["--matrix-fail-fast", "--short"],
+            "--matrix-fail-fast requires matrix mode",
+        ),
+    ],
+)
+def test_matrix_and_effort_validation_errors(
     capsys: pytest.CaptureFixture[str], argv: list[str], expected_msg: str
 ) -> None:
     from tool_eval_bench.cli.arg_validation import _prepare_args

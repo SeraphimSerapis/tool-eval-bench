@@ -13,6 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Mapping
 
+from tool_eval_bench.domain.matrix import MatrixCellOutcome, MatrixHighlights
 from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.domain.scenarios import ModelScoreSummary, ScenarioReportMetadata
 from tool_eval_bench.storage.reports._common import (
@@ -23,6 +24,7 @@ from tool_eval_bench.storage.reports._common import (
     safe_label_text,
     slugify_label,
 )
+from tool_eval_bench.storage.reports.matrix import write_matrix_sweep_report
 from tool_eval_bench.storage.reports.pressure import write_pressure_sweep_report
 from tool_eval_bench.storage.reports.scenario import write_scenario_report
 from tool_eval_bench.storage.reports.spec_decode import write_spec_decode_report
@@ -176,4 +178,51 @@ class MarkdownReporter:
             label,
             temperature=temperature,
             run_context=run_context,
+        )
+
+    def write_matrix_sweep_report(
+        self,
+        *,
+        run_id: str,
+        model: str,
+        backend: str,
+        server: str,
+        wire_format: str,
+        effort_target: str,
+        scenario_selector: str,
+        planned_cells: int,
+        trials: int,
+        outcomes: list[MatrixCellOutcome],
+        highlights: MatrixHighlights,
+        varying_keys: tuple[str, ...] = (),
+        advisories: tuple[str, ...] = (),
+        label: str | None = None,
+        run_context: RunContext | None = None,
+        interrupted: bool = False,
+        no_preflight: bool = False,
+        scenario_metadata: Mapping[str, ScenarioReportMetadata] | None = None,
+        scenario_packs: list[dict[str, Any]] | None = None,
+    ) -> Path:
+        """Write a consolidated Markdown report for a parameter matrix sweep."""
+        return write_matrix_sweep_report(
+            self.root,
+            run_id=run_id,
+            model=model,
+            backend=backend,
+            server=server,
+            wire_format=wire_format,
+            effort_target=effort_target,
+            scenario_selector=scenario_selector,
+            planned_cells=planned_cells,
+            trials=trials,
+            outcomes=outcomes,
+            highlights=highlights,
+            varying_keys=varying_keys,
+            advisories=advisories,
+            label=label,
+            run_context=run_context,
+            interrupted=interrupted,
+            no_preflight=no_preflight,
+            scenario_metadata=scenario_metadata,
+            scenario_packs=scenario_packs,
         )

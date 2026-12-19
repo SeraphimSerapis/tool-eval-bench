@@ -407,10 +407,12 @@ def _execute_scored_trials(
     on_later_complete: Callable[[dict[str, Any], list[ScenarioDefinition]], None] | None = None,
     on_interrupt: Callable[[], None] | None = None,
     on_error: Callable[[Exception], None] | None = None,
+    exit_on_error: bool = True,
+    collected_results: list[dict[str, Any]] | None = None,
 ) -> tuple[list[ScenarioDefinition], list[dict[str, Any]]]:
     """Execute trials 1..N in one event loop with shared lifecycle and error handling."""
     trials = max(1, args.trials)
-    results: list[dict[str, Any]] = []
+    results: list[dict[str, Any]] = collected_results if collected_results is not None else []
     scenarios: list[ScenarioDefinition] = []
 
     async def _invoke(req: ScoredRun, callbacks: dict[str, Any]) -> dict[str, Any]:
@@ -462,16 +464,127 @@ def _execute_scored_trials(
     except KeyboardInterrupt:
         if on_interrupt is not None:
             on_interrupt()
-        elif console is not None:
+        elif exit_on_error and console is not None:
             console.print("\n[bold red]Interrupted.[/]")
-        sys.exit(1)
+        if exit_on_error:
+            sys.exit(1)
+        raise
     except Exception as exc:
         if on_error is not None:
             on_error(exc)
-        elif console is not None:
+        elif exit_on_error and console is not None:
             _print_console_error(console, args, exc)
-        sys.exit(1)
+        if exit_on_error:
+            sys.exit(1)
+        raise
     return scenarios, results
+
+
+@dataclass(frozen=True, slots=True)
+class CellTrialRun:
+    """Result bundle returned by :func:`run_scored_trials_for_cell`."""
+
+    scenarios: list[ScenarioDefinition]
+    trial_results: list[dict[str, Any]]
+    summaries: list[ModelScoreSummary]
+    agg: dict[str, Any]
+    summary_report_path: str | None
+
+
+def run_scored_trials_for_cell(
+    service: Any,
+    console: Console,
+    *,
+    model: str,
+    display_name: str,
+    backend: str,
+    base_url: str,
+    api_key: str | None,
+    wire_format: str,
+    args: argparse.Namespace,
+    extra_params: dict[str, Any] | None = None,
+    run_context: Any | None = None,
+    collected_results: list[dict[str, Any]] | None = None,
+) -> CellTrialRun:
+    """Execute trials 1..N for one matrix cell without calling ``sys.exit``.
+
+    Re-raises exceptions and ``KeyboardInterrupt`` so the matrix loop controls
+    per-cell error isolation and partial-sweep reporting.
+    """
+    unredacted = bool(getattr(args, "include_held_out", False))
+    if args.json:
+        on_start = (
+            _run_io.stderr_progress_start_unredacted
+            if unredacted
+            else _run_io.stderr_progress_start
+        )
+
+        def _callbacks(_req: ScoredRun, _s: list[ScenarioDefinition]) -> dict[str, Any]:
+            return {
+                "on_scenario_start": on_start,
+                "on_scenario_result": _run_io.stderr_progress_result,
+            }
+
+        before_later = None
+    else:
+
+        def _cb(fn: Any) -> Any:
+            return functools.partial(fn, redact=False) if unredacted else fn
+
+        def _callbacks(_req: ScoredRun, _s: list[ScenarioDefinition]) -> dict[str, Any]:
+            if args.parallel > 1:
+                return {"on_scenario_result": _cb(_plain_on_parallel_result)}
+            return {
+                "on_scenario_start": _cb(_plain_on_start),
+                "on_scenario_result": _cb(_plain_on_result),
+            }
+
+        before_later = lambda t, n: console.print(f"\n[dim]  --- Trial {t}/{n} ---[/]\n")  # noqa: E731
+
+    spec = _TrialSpec(
+        model=model,
+        backend=backend,
+        base_url=base_url,
+        api_key=api_key,
+        wire_format=wire_format,
+        extra_params=extra_params,
+        run_context=run_context,
+    )
+    resolved, trial_results = _execute_scored_trials(
+        service,
+        args,
+        spec,
+        _callbacks,
+        console=console,
+        before_later_trial=before_later,
+        exit_on_error=False,
+        collected_results=collected_results,
+    )
+    summaries = [
+        s for s in (_score_stored_trial(r, args, resolved) for r in trial_results) if s is not None
+    ]
+    agg = _run_io.aggregate_trials(summaries) if len(summaries) > 1 else {}
+    summary_report_path: str | None = None
+    if agg and len(summaries) > 1:
+        reporter = _reports_mod.MarkdownReporter(root=args.output_dir)
+        summary_path = reporter.write_summary_report(
+            run_id=trial_results[0].get("run_id", "summary"),
+            model=_report_model_label(display_name, args),
+            summaries=summaries,
+            agg=agg,
+            report_paths=[str(r["report_path"]) for r in trial_results if r.get("report_path")],
+            run_context=run_context,
+            scenario_metadata=scenario_report_metadata(resolved),
+            scenario_packs=_commands.pack_attestations(args),
+        )
+        summary_report_path = str(summary_path)
+    return CellTrialRun(
+        scenarios=resolved,
+        trial_results=trial_results,
+        summaries=summaries,
+        agg=agg,
+        summary_report_path=summary_report_path,
+    )
 
 
 def _print_console_error(console: Console, args: argparse.Namespace, exc: Exception) -> None:

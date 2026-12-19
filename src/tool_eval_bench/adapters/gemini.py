@@ -40,6 +40,7 @@ from tool_eval_bench.domain.adapters import (
     ProviderToolCall,
     optional_token_count,
 )
+from tool_eval_bench.domain.effort import gemini_thinking_config_for_effort
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS, ChatMessage
 
 logger = logging.getLogger(__name__)
@@ -317,6 +318,7 @@ def _generation_config(
     max_tokens: int,
     response_format: dict[str, Any] | None,
     extra_params: dict[str, Any] | None,
+    model: str = "",
 ) -> dict[str, Any]:
     """Build ``generationConfig`` from the benchmark's sampling options."""
     config: dict[str, Any] = {
@@ -332,8 +334,23 @@ def _generation_config(
         if isinstance(schema, dict) and isinstance(schema.get("schema"), dict):
             config["responseSchema"] = _to_gemini_schema(schema["schema"])
 
-    for key, value in (extra_params or {}).items():
-        if key in _PASSTHROUGH_REQUEST_KEYS:
+    params = extra_params or {}
+    # Translate --effort / reasoning_effort first so explicit thinkingConfig or
+    # generationConfig keys from --backend-kwargs still win without merging
+    # mutually exclusive thinkingLevel and thinkingBudget fields.
+    # CLI --effort and matrix mode validate strictly up front via effort_extra_params;
+    # raw unvalidated reasoning_effort values (e.g. from --backend-kwargs on an alias)
+    # are logged and dropped rather than crashing mid-request.
+    if params.get("reasoning_effort") is not None:
+        try:
+            config["thinkingConfig"] = gemini_thinking_config_for_effort(
+                str(params["reasoning_effort"]), model=model
+            )
+        except ValueError as exc:
+            logger.warning("Dropping reasoning_effort=%r: %s", params["reasoning_effort"], exc)
+
+    for key, value in params.items():
+        if key in _PASSTHROUGH_REQUEST_KEYS or key == "reasoning_effort":
             continue
         if key == "generationConfig" and isinstance(value, dict):
             config.update(value)
@@ -571,6 +588,7 @@ class GeminiAdapter(RetryingHTTPAdapter, BackendAdapter):
                 max_tokens=max_tokens,
                 response_format=response_format,
                 extra_params=extra_params,
+                model=model,
             ),
         }
         if system_instruction:

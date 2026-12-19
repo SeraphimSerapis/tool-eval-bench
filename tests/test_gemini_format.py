@@ -750,3 +750,115 @@ async def test_gemini_http_transports_signatures_retries_and_errors(
     )
     assert recovered.content == "ok"
     await gem_retry.aclose()
+
+
+@pytest.mark.parametrize(
+    ("model", "effort", "expected_thinking_cfg"),
+    [
+        ("gemini-2.5-flash", "off", {"thinkingBudget": 0}),
+        ("gemini-2.5-flash", "none", {"thinkingBudget": 0}),
+        ("gemini-2.5-flash", "minimal", {"thinkingBudget": 1024}),
+        ("gemini-2.5-flash", "low", {"thinkingBudget": 2048}),
+        ("gemini-2.5-pro", "medium", {"thinkingBudget": 8192}),
+        ("gemini-2.5-pro", "high", {"thinkingBudget": 16384}),
+        ("gemini-2.5-pro", "xhigh", {"thinkingBudget": 24576}),
+        ("gemini-2.5-pro", "max", {"thinkingBudget": 32768}),
+        ("gemini-3-flash", "off", {"thinkingBudget": 0}),
+        ("gemini-3-flash", "minimal", {"thinkingLevel": "MINIMAL"}),
+        ("gemini-3-flash", "low", {"thinkingLevel": "LOW"}),
+        ("gemini-3-pro", "medium", {"thinkingLevel": "MEDIUM"}),
+        ("gemini-3.5-pro", "high", {"thinkingLevel": "HIGH"}),
+        ("models/gemini-4-pro", "xhigh", {"thinkingLevel": "XHIGH"}),
+    ],
+)
+def test_gemini_effort_wire_mapping(
+    model: str, effort: str, expected_thinking_cfg: dict[str, Any]
+) -> None:
+    cfg = _generation_config(
+        temperature=0.0,
+        max_tokens=1024,
+        response_format=None,
+        extra_params={"reasoning_effort": effort},
+        model=model,
+    )
+    assert cfg["thinkingConfig"] == expected_thinking_cfg
+
+    _, probe_payload, _ = minimal_request(
+        NATIVE_URL,
+        model,
+        None,
+        wire_format="gemini",
+        extra_params={"reasoning_effort": effort},
+    )
+    assert probe_payload["generationConfig"]["thinkingConfig"] == expected_thinking_cfg
+
+
+@pytest.mark.parametrize(
+    ("model", "effort", "match"),
+    [
+        ("gemini-3-flash", "max", "not supported for Gemini 3\\+/4\\+"),
+        ("gemini-2.0-flash", "high", "unrecognized Gemini model"),
+        ("gemini-flash-latest", "low", "unrecognized Gemini model"),
+        ("custom-proxy-model", "low", "thinkingConfig"),
+        ("", "low", "unrecognized Gemini model"),
+    ],
+)
+def test_gemini_effort_rejects_unsupported_level_or_unrecognized_model(
+    model: str, effort: str, match: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    from tool_eval_bench.domain.effort import (
+        effort_extra_params,
+        gemini_thinking_config_for_effort,
+    )
+
+    # CLI/matrix validation fails fast without guessing.
+    with pytest.raises(ValueError, match=match):
+        gemini_thinking_config_for_effort(effort, model=model)
+    with pytest.raises(ValueError, match=match):
+        effort_extra_params(effort, wire_format="gemini", model=model)
+
+    # Raw unvalidated reasoning_effort in adapter extra_params logs and drops instead of crashing mid-run.
+    with caplog.at_level("WARNING", logger="tool_eval_bench.adapters.gemini"):
+        cfg = _generation_config(
+            temperature=0.0,
+            max_tokens=1024,
+            response_format=None,
+            extra_params={"reasoning_effort": effort},
+            model=model,
+        )
+    assert "thinkingConfig" not in cfg
+    assert "Dropping reasoning_effort=" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_gemini_adapter_wire_payload_effort_and_explicit_override() -> None:
+    seen_payloads: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_payloads.append(json.loads(req.content))
+        return httpx.Response(200, json=_cand({"text": "ok"}, finish="STOP"))
+
+    adapter = GeminiAdapter()
+    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))  # noqa: SLF001
+    try:
+        await adapter.chat_completion(
+            model="gemini-3-flash",
+            messages=[{"role": "user", "content": "hi"}],
+            base_url=NATIVE_URL,
+            extra_params={"reasoning_effort": "xhigh"},
+        )
+        # Explicit thinkingConfig overrides reasoning_effort without merging thinkingLevel + thinkingBudget.
+        await adapter.chat_completion(
+            model="gemini-3-flash",
+            messages=[{"role": "user", "content": "hi"}],
+            base_url=NATIVE_URL,
+            extra_params={
+                "reasoning_effort": "high",
+                "thinkingConfig": {"thinkingBudget": 4096},
+            },
+        )
+    finally:
+        await adapter.aclose()
+
+    assert seen_payloads[0]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "XHIGH"}
+    assert seen_payloads[1]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 4096}

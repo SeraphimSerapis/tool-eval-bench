@@ -521,3 +521,25 @@ What the translation does and does not carry:
   endpoint, so the benchmark's `temperature=0` costs one extra request per run
   rather than failing it.
 - Throughput sweeps (`--perf`, `--perf-only`) and engine metrics remain OpenAI-only.
+
+## Reasoning effort mapping (`--effort` and `--effort-target`)
+
+`--effort` accepts `off`, `none` (canonicalized to `off`), `minimal`, `low`,
+`medium`, `high`, `xhigh`, and `max`. Unsupported levels are rejected up front
+with an error instead of being silently clamped, and `reasoning_effort` is never
+emitted in both top-level fields and `chat_template_kwargs` at the same time.
+
+| Endpoint / wire format | `--effort-target` | Mapping |
+|---|---|---|
+| Local OpenAI-compatible (`vllm`, `sglang`, `llamacpp`, `tensorfold`, `tandemllm`, etc.) | `auto` (default) | `off` sends `chat_template_kwargs: {"enable_thinking": false}`; `minimal`..`max` sends top-level `reasoning_effort: "<level>"` |
+| Local OpenAI-compatible | `top-level` | `off` sends top-level `reasoning_effort: "none"`; `minimal`..`max` sends top-level `reasoning_effort: "<level>"` |
+| Local OpenAI-compatible | `chat-template` | `off`..`max` sends `chat_template_kwargs: {"reasoning_effort": "<level>"}`, deep-merged with sibling `chat_template_kwargs`. Note that `off` sends the literal string `"off"`; templates expecting `"none"` can override via `--backend-kwargs '{"chat_template_kwargs": {"reasoning_effort": "none"}}'` |
+| Hosted OpenAI (`--backend openai` or `api.openai.com`) | `auto` or `top-level` (`chat-template` rejected) | `off` sends `reasoning_effort: "none"`; `minimal`..`xhigh` sends top-level `reasoning_effort`; `max` is rejected |
+| LiteLLM (`--backend litellm`) | `auto` or `top-level` (`chat-template` rejected) | `off` sends `reasoning_effort: "none"`; `minimal`..`max` sends top-level `reasoning_effort` |
+| Native Gemini (`--format gemini` / `generativelanguage.googleapis.com`) | `auto` only | `gemini-2.5*` maps `off`..`max` to `generationConfig.thinkingConfig.thinkingBudget` (`0`, `1024`, `2048`, `8192`, `16384`, `24576`, `32768`); `gemini-[3-9]*` maps `off` to `thinkingBudget: 0` and `minimal`..`xhigh` to `thinkingLevel` (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH`, `XHIGH`) and rejects `max`. Other or unrecognized model names fail fast and suggest explicit `--backend-kwargs '{"thinkingConfig": ...}'` |
+| Native Anthropic Messages API (`--format anthropic` / `api.anthropic.com`) | `auto` only | `off` sends `thinking: {"type": "disabled"}`; `low`, `medium`, `high`, `xhigh`, `max` map to `output_config.effort` (merged with `output_config.format` without clobbering it); `minimal` is rejected |
+
+Explicit `--backend-kwargs` always merges last and wins over `--effort` and
+`--max-tokens`. Setting `--effort-target` to a non-`auto` value without
+`--effort`, `--matrix-efforts`, or a matrix cell/file setting `effort` exits
+with a usage error.

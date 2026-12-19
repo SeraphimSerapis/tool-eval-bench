@@ -22,8 +22,28 @@ MAX_TOKENS_NO_THINK = 4096
 
 def thinking_enabled_for(extra_params: dict[str, Any] | None) -> bool:
     """Whether the request asks the model to think, from the run's extra params."""
-    kwargs = (extra_params or {}).get("chat_template_kwargs")
-    return not (isinstance(kwargs, dict) and kwargs.get("enable_thinking") is False)
+    params = extra_params or {}
+    kwargs = params.get("chat_template_kwargs")
+    if isinstance(kwargs, dict):
+        if kwargs.get("enable_thinking") is False or kwargs.get("thinking") is False:
+            return False
+        tpl_effort = kwargs.get("reasoning_effort")
+        if isinstance(tpl_effort, str) and tpl_effort.strip().lower() in ("off", "none"):
+            return False
+    top_effort = params.get("reasoning_effort")
+    if isinstance(top_effort, str) and top_effort.strip().lower() in ("off", "none"):
+        return False
+    thinking = params.get("thinking")
+    if isinstance(thinking, dict) and str(thinking.get("type", "")).strip().lower() == "disabled":
+        return False
+    thinking_cfg = params.get("thinkingConfig")
+    if (
+        isinstance(thinking_cfg, dict)
+        and not isinstance(thinking_cfg.get("thinkingBudget"), bool)
+        and thinking_cfg.get("thinkingBudget") == 0
+    ):
+        return False
+    return True
 
 
 def default_max_tokens(extra_params: dict[str, Any] | None) -> int:
@@ -31,7 +51,7 @@ def default_max_tokens(extra_params: dict[str, Any] | None) -> int:
     explicit = (extra_params or {}).get("max_tokens") or (extra_params or {}).get(
         "max_completion_tokens"
     )
-    if isinstance(explicit, int) and explicit > 0:
+    if isinstance(explicit, int) and not isinstance(explicit, bool) and explicit > 0:
         return explicit
     return MAX_TOKENS_THINKING if thinking_enabled_for(extra_params) else MAX_TOKENS_NO_THINK
 

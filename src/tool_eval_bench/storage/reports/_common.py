@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from tool_eval_bench.domain.effort import extract_effort_label
 from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.domain.scenarios import (
     ModelScoreSummary,
@@ -297,6 +298,8 @@ def _render_run_parameters(ctx: RunContext) -> list[str]:
             f"| Thinking | {'enabled' if ctx.thinking_enabled else 'disabled'} |",
         ]
     )
+    if effort_label := extract_effort_label(ctx.extra_params):
+        md.append(f"| Reasoning Effort | {_code_cell(effort_label)} |")
     if ctx.max_tokens is not None:
         md.append(f"| Max Tokens | {ctx.max_tokens} |")
     if ctx.context_pressure is not None:

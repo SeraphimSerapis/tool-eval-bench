@@ -1,0 +1,1 @@
+Stripped output-token ceiling keys (`max_tokens`, `max_completion_tokens`, `maxOutputTokens`) from probe copies of `extra_params` in `cli/probe.py` (`preflight_model_check`, `warmup_server`, and per-cell matrix pre-flight) so explicit `--max-tokens` or `--backend-kwargs` ceilings no longer inflate the 1-token pre-flight or 4-token warm-up requests.

@@ -45,6 +45,7 @@ from tool_eval_bench.domain.adapters import (
     ProviderToolCall,
     optional_token_count,
 )
+from tool_eval_bench.domain.effort import anthropic_effort_payload
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS, ChatMessage
 from tool_eval_bench.utils.openai_compat import sampling_retry_payload
 from tool_eval_bench.utils.urls import redact_url as _redact_url
@@ -299,7 +300,26 @@ def _apply_extra_params(
     extra_params: dict[str, Any] | None,
 ) -> None:
     """Fold ``--backend-kwargs`` into the request, translating OpenAI names."""
-    for key, value in (extra_params or {}).items():
+    params = extra_params or {}
+    # Translate --effort / reasoning_effort first so explicit thinking or
+    # output_config overrides in --backend-kwargs still win, while merging into
+    # any existing output_config.format from response_format.
+    # CLI --effort and matrix mode validate strictly up front via effort_extra_params;
+    # raw unvalidated reasoning_effort values are logged and dropped instead of crashing.
+    if params.get("reasoning_effort") is not None:
+        try:
+            translated = anthropic_effort_payload(str(params["reasoning_effort"]))
+        except ValueError as exc:
+            logger.warning("Dropping reasoning_effort=%r: %s", params["reasoning_effort"], exc)
+        else:
+            if "thinking" in translated:
+                payload["thinking"] = translated["thinking"]
+            if "output_config" in translated:
+                payload.setdefault("output_config", {}).update(translated["output_config"])
+
+    for key, value in params.items():
+        if key == "reasoning_effort":
+            continue
         if key in _PASSTHROUGH_REQUEST_KEYS:
             if key == "output_config" and isinstance(value, dict):
                 payload.setdefault("output_config", {}).update(value)
