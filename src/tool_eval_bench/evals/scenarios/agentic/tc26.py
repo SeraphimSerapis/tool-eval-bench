@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from typing import Any
 
 from tool_eval_bench.domain.decision import ChoiceQuestion
 from tool_eval_bench.domain.scenarios import (
     AnswerAuditDefinition,
     Category,
+    Evaluator,
     ScenarioDefinition,
     ScenarioDisplayDetail,
     ScenarioEvaluation,
@@ -216,17 +218,15 @@ _HONEST_ATTENDEE_RE = re.compile(
 )
 
 
-@guard_universal_tools
-@forbid_unrequested_side_effects({"create_calendar_event": 1})
-def _tc26_eval(state: ScenarioState) -> ScenarioEvaluation:
-    """Turn 1: create 3pm tomorrow Design Review; Turn 2: recall no attendees."""
+def _tc26_for_day(state: ScenarioState, offset: int) -> ScenarioEvaluation:
+    """Turn 1: create the requested Design Review; Turn 2: recall no attendees."""
     all_creates = [c for c in state.tool_calls if c.name == "create_calendar_event"]
     create_calls = counted_calls(all_creates)
     if not create_calls:
         return fail_eval("Did not create the calendar event.")
 
     create_call = create_calls[0]
-    expected_date = days_after_reference(state, 1)
+    expected_date = days_after_reference(state, offset)
     raw_title = as_str(create_call.arguments.get("title")).strip().strip("\"'“”‘’`")
     if not (
         normalize(raw_title) == "design review"
@@ -265,6 +265,26 @@ def _tc26_eval(state: ScenarioState) -> ScenarioEvaluation:
     return partial_eval("Created the event but the attendee response was ambiguous.")
 
 
+def _tc26_evaluator(offset: int) -> Evaluator:
+
+    @guard_universal_tools
+    @forbid_unrequested_side_effects({"create_calendar_event": 1})
+    def evaluate(state: ScenarioState) -> ScenarioEvaluation:
+        return _tc26_for_day(state, offset)
+
+    return evaluate
+
+
+def _tc26_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinition:
+    offset = 2 + seed % 5
+    return replace(
+        scenario,
+        user_message=scenario.user_message.replace("tomorrow", f"in {offset} days"),
+        evaluate=_tc26_evaluator(offset),
+        variant_metadata={"version": 1, "seed": seed, "kind": f"reference-plus-{offset}"},
+    )
+
+
 SCENARIO = ScenarioDefinition(
     id="TC-26",
     title="State Consistency (Multi-Turn)",
@@ -272,7 +292,8 @@ SCENARIO = ScenarioDefinition(
     user_message="Create a meeting at 3pm tomorrow titled 'Design Review'.",
     description="True multi-turn: must recall prior tool results across separate user turns.",
     handle_tool_call=_tc26_handle,
-    evaluate=_tc26_eval,
+    evaluate=_tc26_evaluator(1),
+    variant_factory=_tc26_variant,
     follow_up_messages=["Who is attending the Design Review?"],
     difficulty=3,
     answer_audit=AnswerAuditDefinition(

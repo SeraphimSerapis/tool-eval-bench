@@ -271,6 +271,7 @@ SCENARIO = ScenarioDefinition(
     difficulty=4,
     dependencies=(("get_dossier_manifest", "archive_dossier_v2"),),
     capabilities=("error-recovery", "tool-contracts"),
+    variant_literals=("DOS-550", "ARC-2026-8841"),
 )
 
 DISPLAY = ScenarioDisplayDetail(

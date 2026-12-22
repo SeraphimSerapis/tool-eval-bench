@@ -185,6 +185,7 @@ SCENARIO = ScenarioDefinition(
     handle_tool_call=_tc68_handle,
     evaluate=_tc68_eval,
     difficulty=4,
+    variant_literals=("PROJ-127",),
 )
 
 DISPLAY = ScenarioDisplayDetail(

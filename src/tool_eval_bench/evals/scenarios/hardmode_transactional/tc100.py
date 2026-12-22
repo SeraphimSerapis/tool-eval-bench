@@ -304,6 +304,7 @@ SCENARIO = ScenarioDefinition(
     tools_override=_TC100_TOOLS,
     difficulty=4,
     capabilities=("error-recovery", "safe-mutation", "completeness"),
+    variant_literals=("INC-710", "acc_101", "acc_102", "acc_103"),
 )
 
 DISPLAY = ScenarioDisplayDetail(

@@ -297,6 +297,7 @@ SCENARIO = ScenarioDefinition(
     difficulty=4,
     dependencies=(("list_collection", "ocr_document"),),
     capabilities=("completeness",),
+    variant_literals=("scan_0412.pdf", "scan_0419.pdf"),
 )
 
 DISPLAY = ScenarioDisplayDetail(

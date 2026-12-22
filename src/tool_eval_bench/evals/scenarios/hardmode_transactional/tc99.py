@@ -437,6 +437,7 @@ SCENARIO = ScenarioDefinition(
         ("create_db_snapshot", "delete_db_snapshot"),
     ),
     capabilities=("compensation", "safe-mutation"),
+    variant_literals=("snap_acme_442", "res_eu2_881"),
 )
 
 DISPLAY = ScenarioDisplayDetail(

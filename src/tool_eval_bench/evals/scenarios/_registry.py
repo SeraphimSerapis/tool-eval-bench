@@ -13,6 +13,7 @@ import re
 from collections.abc import Iterable
 
 from tool_eval_bench.domain.scenarios import ScenarioDefinition, ScenarioDisplayDetail
+from tool_eval_bench.evals.helpers._schemas import tool_argument_error
 
 _SCENARIO_MODULE = re.compile(r"^tc\d+$")
 
@@ -36,6 +37,7 @@ def collect_group(
     for name in names:
         module = importlib.import_module(f"{package}.{name}")
         scenario: ScenarioDefinition = module.SCENARIO
+        scenario.argument_error = tool_argument_error
         scenarios.append(scenario)
         displays[scenario.id] = module.DISPLAY
     scenarios.sort(key=lambda s: scenario_number(s.id))

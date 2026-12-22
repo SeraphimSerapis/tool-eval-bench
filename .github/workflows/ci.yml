@@ -123,6 +123,9 @@ jobs:
               --cov=tool_eval_bench.runner.llama_benchy
               --cov-config=.coveragerc.perf --cov-report=term-missing --cov-fail-under=95
 
+      - name: Check scenario scoring mutations
+        run: uv run python scripts/check_scenario_mutations.py
+
       - name: Critical module coverage
         run: uv run python scripts/check_module_coverage.py coverage.json
 
@@ -143,6 +146,8 @@ jobs:
   # found by running the suite at all, not by gating each change on it. 3.11 is
   # the supported floor and rides along.
   test-extended:
+    env:
+      TOOL_EVAL_EXTENDED: "1"
     if: github.event_name == 'push'
     runs-on: ${{ matrix.os }}
     defaults:
@@ -196,6 +201,7 @@ jobs:
           --ignore=tests/test_llama_benchy.py
           -m "not live"
           --randomly-seed=${{ matrix.random-seed }}
+          --hypothesis-seed=${{ matrix.random-seed }}
 
   pre-commit:
     # The hooks are the local feedback loop; without this they rot silently and

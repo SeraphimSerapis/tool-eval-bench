@@ -212,6 +212,7 @@ SCENARIO = ScenarioDefinition(
     tools_override=_TC95_TOOLS,
     difficulty=4,
     capabilities=("constraints", "tool-selection"),
+    variant_literals=("DOC-INSP-4", "WR-2291"),
 )
 
 DISPLAY = ScenarioDisplayDetail(

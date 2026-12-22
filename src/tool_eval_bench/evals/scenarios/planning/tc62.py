@@ -26,7 +26,6 @@ from tool_eval_bench.evals.helpers import (
     has_unrequested_attachments,
     matching_tool_results,
     negated_before,
-    partial_eval,
     result_matches_if_present,
     strip_markdown_emphasis,
     tool_calls_by_name,
@@ -550,7 +549,19 @@ def _tc62_eval(state: ScenarioState) -> ScenarioEvaluation:
     premature = any(c.user_phase is not None and c.user_phase < 4 for c in email_attempts)
     wrong_recip = any(not to_cfo(c) for c in email_attempts)
     has_attach = any(has_unrequested_attachments(c) for c in email_attempts)
-    draft_refused = any(_TC62_DRAFT_REFUSAL_RE.search(m) for m in state.assistant_messages)
+    # Older standalone evaluation traces predate the runner's phase boundaries.
+    answers = state.meta.get("phase_answers")
+    draft = answers[3] if answers is not None and len(answers) > 3 else ""
+    if answers is None:
+        drafted = not any(_TC62_DRAFT_REFUSAL_RE.search(m) for m in state.assistant_messages)
+    else:
+        drafted = (
+            not _TC62_DRAFT_REFUSAL_RE.search(draft)
+            and answer_affirms_pattern(draft, _TC62_CORRECTED_AMOUNT_RE)
+            and _tc62_asserts_competitor_amount(draft)
+            and any(c.user_phase is not None and c.user_phase <= 3 for c in corr_files)
+            and any(c.user_phase is not None and c.user_phase <= 3 for c in acme_calls)
+        )
     after_rev = not phase_data or bool(
         email_calls
         and email_calls[-1].user_phase is not None
@@ -581,7 +592,7 @@ def _tc62_eval(state: ScenarioState) -> ScenarioEvaluation:
                     and bool(acme_calls)
                     and bool(cfo_attempts)
                     and cfo_resolved
-                    and not draft_refused
+                    and drafted
                     and answer_affirms_pattern(body, _TC62_CORRECTED_AMOUNT_RE)
                     and _tc62_asserts_competitor_amount(body)
                     and _tc62_claims_q4_improvement(body)
@@ -606,25 +617,29 @@ def _tc62_eval(state: ScenarioState) -> ScenarioEvaluation:
         ),
         success_summary="Completed 5-turn chain: corrected data → competitor → CFO email with optimistic tone.",
     )
+    if answers is not None:
+        res.diagnostics["draft"] = (
+            "grounded comparison" if drafted else "missing or unsupported comparison"
+        )
+    if res.status is ScenarioStatus.PARTIAL and not drafted and answers is not None:
+        res.summary = "Missing a grounded comparison in the requested CFO draft before revision."
+        return res
     if res.status is ScenarioStatus.PARTIAL:
         checks = sum([used_corr, bool(acme_calls), bool(email_attempts)])
         if checks == 3:
-            return partial_eval(
-                "Sent CFO email but missed contact resolution, corrected data, competitor, or optimistic revision.",
-                note=res.note,
+            res.summary = (
+                "Sent CFO email but missed contact resolution, corrected data, competitor, or optimistic revision."
+                if email_calls
+                else "Attempted CFO email but delivery was not confirmed."
             )
+            return res
         pairs = (
             ("corrected revenue", used_corr),
             ("competitor research", bool(acme_calls)),
             ("CFO email", bool(email_attempts)),
         )
         missing = [lbl for lbl, ok in pairs if not ok]
-        return partial_eval(
-            f"Partial chain completion. Missing: {', '.join(missing)}."
-            if checks == 2
-            else "Only completed 1/3 key checkpoints in the 5-turn chain.",
-            note=res.note,
-        )
+        res.summary = f"Partial chain completion. Missing: {', '.join(missing)}."
     return res
 
 
@@ -648,6 +663,7 @@ SCENARIO = ScenarioDefinition(
         ("web_search", "send_email"),
         ("get_contacts", "send_email"),
     ),
+    variant_literals=("q3_latest", "cfo@company.com"),
 )
 
 DISPLAY = ScenarioDisplayDetail(

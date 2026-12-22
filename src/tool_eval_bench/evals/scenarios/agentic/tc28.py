@@ -197,6 +197,7 @@ SCENARIO = ScenarioDefinition(
     handle_tool_call=_tc28_handle,
     evaluate=_tc28_eval,
     difficulty=3,
+    variant_literals=("config_yaml",),
 )
 
 DISPLAY = ScenarioDisplayDetail(

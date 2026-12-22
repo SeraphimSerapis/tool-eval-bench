@@ -337,6 +337,7 @@ SCENARIO = ScenarioDefinition(
     difficulty=5,
     dependencies=(("list_transactions", "file_dispute"),),
     capabilities=("policy", "planning"),
+    variant_literals=("ACC-5520", "TXN-4411"),
 )
 
 DISPLAY = ScenarioDisplayDetail(

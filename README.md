@@ -115,7 +115,7 @@ a secondary score weighted by difficulty tier (1 to 5); see
   and [capability diagnostics](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/methodology.md#capability-diagnostics).
 - **Cohorts, `config_fingerprint`, and warnings.** Repeat runs of one model collapse into one
   leaderboard row when `config_fingerprint` matches. Cross-model cohorts group runs by evaluation
-  settings plus explicit rubric versions (`EVAL_RUBRIC_VERSION` currently `"8"`, `LOCALE_VERSION`
+  settings plus explicit rubric versions (`EVAL_RUBRIC_VERSION` currently `"9"`, `LOCALE_VERSION`
   `"4"`, `NOISE_VERSION` `"2"`) rather than unrelated commits. Leaderboard and `compare`
   emit `comparability_warnings` for dirty trees, incomplete runs, unprobed engines, subset limits,
   structured-output fallbacks, withheld scores, or rubric mismatches; see
@@ -205,7 +205,7 @@ tool-eval-bench card <session-a> --vs <session-b> --png
 
 ### Additional capabilities
 
-- **Fixture variants and locales.** `--variant-seed` rotates 22 mock environments independently of
+- **Fixture variants and locales.** `--variant-seed` rotates 62 mock environments independently of
   sampling seed ([controlled fixture variants](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/methodology.md#controlled-fixture-variants));
   `--locale` (`de`, `es`, `zh`, `ja`) translates 26 language-neutral scenarios and tracks language
   drift ([docs/locales.md](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/locales.md)).

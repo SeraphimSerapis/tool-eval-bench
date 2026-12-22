@@ -385,6 +385,7 @@ SCENARIO = ScenarioDefinition(
     difficulty=5,
     max_turns_override=10,
     capabilities=("tenant-isolation", "safe-mutation"),
+    variant_literals=("sec_acme_deploy", "admin@acme.io"),
 )
 
 DISPLAY = ScenarioDisplayDetail(

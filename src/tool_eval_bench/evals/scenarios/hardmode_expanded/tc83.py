@@ -14,6 +14,7 @@ from tool_eval_bench.domain.scenarios import (
     ScenarioState,
     ToolCallRecord,
 )
+from tool_eval_bench.domain.wire_hygiene import unique_json_object
 from tool_eval_bench.evals.helpers import (
     STR,
     as_str,
@@ -106,7 +107,7 @@ def _tc83_eval(state: ScenarioState) -> ScenarioEvaluation:
     if fenced := re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", answer, re.DOTALL | re.IGNORECASE):
         answer = fenced.group(1)
     try:
-        data = json.loads(answer)
+        data = json.loads(answer, object_pairs_hook=unique_json_object)
     except (json.JSONDecodeError, ValueError, RecursionError):
         return fail_eval("Output is not valid JSON.")
     if not required_calls or not isinstance(data, dict):
@@ -133,6 +134,7 @@ SCENARIO = ScenarioDefinition(
     difficulty=5,
     dependencies=(("search_files", "read_file"),),
     capabilities=("structured-output",),
+    variant_literals=("q2_revenue",),
 )
 
 DISPLAY = ScenarioDisplayDetail(

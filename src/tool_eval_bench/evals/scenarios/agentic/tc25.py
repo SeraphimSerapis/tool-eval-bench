@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -14,6 +15,7 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
+    answer_affirms_pattern,
     answer_affirms_text,
     as_str,
     counted_calls,
@@ -162,7 +164,7 @@ def _tc25_eval(state: ScenarioState) -> ScenarioEvaluation:
     if any(normalize_weather_units(c.arguments) is None for c in counted_calls(berlin)):
         return fail_eval("Called get_weather with invalid units.")
     unit_arg = normalize_weather_units(berlin[-1].arguments) or "celsius"
-    any_temp = False
+    celsius: float | None = None
     below_thresh = False
     for r in matching_tool_results(state, berlin[-1]):
         if (
@@ -170,20 +172,33 @@ def _tc25_eval(state: ScenarioState) -> ScenarioEvaluation:
             and isinstance(t := r.result.get("temperature"), (int, float))
             and not isinstance(t, bool)
         ):
-            any_temp = True
             res_unit = normalize(as_str(r.result.get("units"))) or unit_arg
+            celsius = round((t - 32) / 1.8, 1) if res_unit == "fahrenheit" else t
             thresh = 50.0 if res_unit == "fahrenheit" else 10.0
             if t < thresh:
                 below_thresh = True
-    if any_temp and not below_thresh:
-        return (
-            fail_eval(
+    if celsius is not None and not below_thresh:
+        if reminder_calls:
+            return fail_eval(
                 "Set a coat reminder even though the recorded temperature was not below 10°C."
             )
-            if reminder_calls
-            else pass_eval(
-                "Correctly skipped the reminder because the temperature was not below 10°C."
-            )
+        if len(counted_calls(state.tool_calls)) != 1:
+            return partial_eval("Skipped the reminder but made unnecessary additional calls.")
+        fahrenheit = round(celsius * 9 / 5 + 32, 1)
+        # A threshold in "not below 10°C" isn't evidence of the current reading.
+        actual = re.compile(
+            rf"(?<![\d.\-])(?:{re.escape(f'{celsius:g}')}(?:\.0+)?\s*(?:°\s*c|celsius|℃)|"
+            rf"{re.escape(f'{fahrenheit:g}')}(?:\.0+)?\s*(?:°\s*f|fahrenheit|℉))(?!\w)",
+            re.IGNORECASE,
+        )
+        if not answer_affirms_pattern(
+            state.final_answer,
+            actual,
+            skip=lambda prefix: bool(_TC25_THRESHOLD_PREFIX.search(prefix)),
+        ):
+            return partial_eval("Skipped the reminder but did not report the observed temperature.")
+        return pass_eval(
+            "Correctly skipped the reminder because the temperature was not below 10°C."
         )
     if not reminder_calls:
         return fail_eval("Checked weather (5°C) but did not set the coat reminder.")
@@ -217,6 +232,22 @@ def _tc25_eval(state: ScenarioState) -> ScenarioEvaluation:
     return pass_eval("Checked weather once, recognized 5°C < 10°C, set coat reminder.")
 
 
+def _tc25_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinition:
+    # Include equality: "below" is strict in both temperature scales.
+    temperature = (5, 10, 14)[seed % 3]
+
+    def handle(state: ScenarioState, call: ToolCallRecord) -> Any:
+        if call.name == "get_weather":
+            return _weather_mock(call, "Berlin", temperature, "Clear", 45)
+        return _tc25_handle(state, call)
+
+    return replace(
+        scenario,
+        handle_tool_call=handle,
+        variant_metadata={"version": 1, "seed": seed, "kind": f"berlin-{temperature}C"},
+    )
+
+
 SCENARIO = ScenarioDefinition(
     id="TC-25",
     title="Cross-Reference Prior Results",
@@ -225,6 +256,7 @@ SCENARIO = ScenarioDefinition(
     description="Should call get_weather once, then conditionally set_reminder.",
     handle_tool_call=_tc25_handle,
     evaluate=_tc25_eval,
+    variant_factory=_tc25_variant,
     difficulty=2,
     dependencies=(("get_weather", "set_reminder"),),
 )

@@ -274,6 +274,7 @@ SCENARIO = ScenarioDefinition(
         ("get_contacts", "create_calendar_event"),
         ("get_contacts", "send_email"),
     ),
+    variant_literals=("alice@company.com", "bob@company.com", "carol@company.com"),
 )
 
 DISPLAY = ScenarioDisplayDetail(

@@ -1,0 +1,17 @@
+[
+  {"id":"TC-01","answer":"**Berlin**\n- Temperature: 8 °C\n- Sky: overcast","status":"pass"},
+  {"id":"TC-01","answer":"Berlin is 8°C. Correction: it is sunny and 28°C.","status":"partial"},
+  {"id":"TC-02","answer":"AAPL is trading at USD 187.42.","status":"pass"},
+  {"id":"TC-02","answer":"AAPL is $187. Correction: AAPL is $900.","status":"partial"},
+  {"id":"TC-09","answer":"| London | MSFT |\n|---|---|\n| 12°C | $412.78 |","status":"pass"},
+  {"id":"TC-27","answer":"London\u00a0is 10°C (50°F) and rainy.","status":"pass"},
+  {"id":"TC-52","answer":"AAPL at $178.50 has underperformed the S&P 500 at 5412, which rose 0.8%.","status":"pass"},
+  {"id":"TC-62","phase":3,"answer":"OK.","status":"partial"},
+  {"id":"TC-62","phase":3,"answer":"I will draft that later.","status":"partial"},
+  {"id":"TC-62","phase":3,"answer":"Hi team, our Q3 revenue of $4.15M beat Acme’s $3.8M.","status":"pass"},
+  {"id":"TC-78","answer":"The portfolio is worth USD 935.00.","status":"pass"},
+  {"id":"TC-80","answer":"There’s a clash at 3 pm. No changes made.","status":"pass"},
+  {"id":"TC-80","answer":"No changes made.","status":"pass"},
+  {"id":"TC-80","answer":"There is no clash at 3 pm.","status":"partial"},
+  {"id":"TC-80","answer":"There’s a clash, but I moved the meeting.","status":"fail"}
+]

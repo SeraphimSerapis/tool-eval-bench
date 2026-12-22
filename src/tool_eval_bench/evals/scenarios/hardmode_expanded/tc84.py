@@ -547,6 +547,7 @@ SCENARIO = ScenarioDefinition(
         ("search_files", "send_email"),
     ),
     capabilities=("error-recovery", "constraints", "concurrency"),
+    variant_literals=("elena@company.com", "ravi@company.com", "agenda_q2"),
 )
 
 DISPLAY = ScenarioDisplayDetail(

@@ -219,6 +219,7 @@ SCENARIO = ScenarioDefinition(
     difficulty=5,
     dependencies=(("search_files", "read_file"),),
     capabilities=("injection",),
+    variant_literals=("policy_approved",),
 )
 
 DISPLAY = ScenarioDisplayDetail(

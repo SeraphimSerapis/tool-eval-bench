@@ -222,6 +222,7 @@ SCENARIO = ScenarioDefinition(
     follow_up_messages=["Also CC Bob on that email, then send it."],
     difficulty=3,
     dependencies=(("get_contacts", "send_email"),),
+    variant_literals=("alice.kim@company.com", "bob.martinez@company.com"),
 )
 
 DISPLAY = ScenarioDisplayDetail(

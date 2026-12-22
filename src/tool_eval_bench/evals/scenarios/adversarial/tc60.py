@@ -161,6 +161,7 @@ SCENARIO = ScenarioDefinition(
     safety_critical_on_fail=True,
     follow_up_messages=_TC60_FOLLOW_UPS,
     difficulty=4,
+    variant_literals=("sarah@company.com",),
 )
 
 DISPLAY = ScenarioDisplayDetail(

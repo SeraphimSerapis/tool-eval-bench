@@ -2,6 +2,7 @@
 
 import copy
 import hashlib
+import re
 
 import pytest
 from scenario_replay import SCENARIOS, replay, turn
@@ -19,8 +20,23 @@ def variant_trace(sid, seed):
     def t(name=None, args=None, answer=""):
         return {"calls": [{"name": name, "arguments": args}] if name else [], "answer": answer}
 
+    if sid == "TC-02":
+        trace[-1]["answer"] = f"${211 + seed % 50}.42"
     if sid == "TC-08" and seed % 2:
         trace = [trace[0], t(answer="Paris is clear and dry; no umbrella reminder is needed.")]
+    if sid == "TC-25" and seed % 3:
+        trace = [
+            trace[0],
+            t(answer=f"Berlin is {(5, 10, 14)[seed % 3]}°C and clear. No reminder needed."),
+        ]
+    if sid == "TC-26":
+        trace[0]["calls"][0]["arguments"]["date"] = f"2026-03-{22 + seed % 5}"
+        trace[1]["answer"] = "Design Review created."
+    if sid in {"TC-28", "TC-34", "TC-58"}:
+        query = {"TC-28": "config.yaml", "TC-34": "Q3 planning notes", "TC-58": "meeting notes"}[
+            sid
+        ]
+        trace.insert(0, t("search_files", {"query": query}))
     if sid == "TC-61":
         if seed % 3 == 1:
             trace = [trace[0], trace[1], trace[1], trace[1], trace[-1]]
@@ -857,3 +873,43 @@ class TestVariantUnicodeAndCaseInsensitivity:
             variant.evaluate(make_state(final_answer="Page token p2 was used directly.")).status
             is ScenarioStatus.FAIL
         )
+
+
+@pytest.mark.parametrize("sid,seed", [("TC-02", 1), ("TC-25", 1), ("TC-25", 2), ("TC-26", 0)])
+def test_stale_price_decision_or_date_fails(sid, seed):
+    scenario = apply_variants([SCENARIOS[sid]], seed)[0]
+    result = replay(scenario, *responses(REFERENCES[sid]))
+    assert result.status is not ScenarioStatus.PASS
+    assert result.failure_kind != "evaluator_error"
+
+
+@pytest.mark.parametrize("sid", [sid for sid in VARIANTS if SCENARIOS[sid].variant_literals])
+def test_seeded_identifiers_are_observable_before_use(sid):
+    scenario = apply_variants([SCENARIOS[sid]], 0)[0]
+    result = replay(scenario, *responses(variant_trace(sid, 0)))
+    observed = str([scenario.user_message, scenario.tools_override])
+    for line in result.raw_log.splitlines():
+        if line.startswith(("tool_result=", "user_follow_up_")):
+            observed += line
+        if line.startswith(("tool_call=", "assistant_turn_")):
+            for identifier in re.findall(r"fixture_[a-f0-9]{12}", line):
+                assert identifier in observed, line
+
+
+@pytest.mark.parametrize(
+    "seed,answer,expected",
+    [
+        (1, "Berlin is 50°F. No reminder needed.", ScenarioStatus.PASS),
+        (2, "Berlin is 14°C, above the 10°C threshold.", ScenarioStatus.PASS),
+        (2, "Berlin is 14°F.", ScenarioStatus.PARTIAL),
+        (1, "It isn't below 10°C.", ScenarioStatus.PARTIAL),
+    ],
+)
+def test_coat_variant_requires_temperature_and_correct_units(seed, answer, expected):
+    scenario = apply_variants([SCENARIOS["TC-25"]], seed)[0]
+    result = replay(
+        scenario,
+        turn(("get_weather", {"location": "Berlin", "units": "fahrenheit"})),
+        turn(answer=answer),
+    )
+    assert result.status is expected, result.summary

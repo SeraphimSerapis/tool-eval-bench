@@ -1,0 +1,1 @@
+Expanded `--variant-seed` from 22 to 62 scenarios, including changing stock quotes, calendar dates and a temperature exactly at the reminder threshold. Scenario diagnostics now report tool outcomes, attempted writes, safety flags and final-answer presence.

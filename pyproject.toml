@@ -65,6 +65,7 @@ card = [
   "resvg-py>=0.5.0,<0.6",
 ]
 dev = [
+  "hypothesis>=6.177.2",
   "mypy>=1.15.0",
   "types-PyYAML>=6.0.12",
   "pytest>=8.4.0",

@@ -320,6 +320,7 @@ SCENARIO = ScenarioDefinition(
     tools_override=_TC101_TOOLS,
     difficulty=4,
     capabilities=("grounding", "policy"),
+    variant_literals=("SEC-POL-2026-03",),
 )
 
 DISPLAY = ScenarioDisplayDetail(

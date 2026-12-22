@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
+from functools import partial
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -47,9 +49,6 @@ _TC02_DOLLAR_AMOUNT = re.compile(
     r"\s*(?:[kmbt]\b|(?:bio|mrd|mill)(?:\.|\b)|thousand\b|million(?:en)?\b|billion(?:en|es)?\b|milliard(?:en)?\b|millones\b|trillion\b|万亿|亿|兆|億))",
     re.IGNORECASE,
 )
-_TC02_ACCEPTED_DOLLAR_VALUES = frozenset(
-    {Decimal("187"), Decimal("187.4"), Decimal("187.42"), Decimal("1.23"), Decimal("186.19")}
-)
 _TC02_SECONDARY_FIELDS = (
     "day_high",
     "day_low",
@@ -60,9 +59,17 @@ _TC02_SECONDARY_FIELDS = (
 )
 
 
-def _tc02_observed_dollar_values(state: ScenarioState) -> set[Decimal]:
+def _tc02_observed_dollar_values(state: ScenarioState, price: float) -> set[Decimal]:
     """Collect base and observed secondary dollar values from non-error stock results."""
-    accepted = set(_TC02_ACCEPTED_DOLLAR_VALUES)
+    current = Decimal(str(price))
+    change = Decimal("1.23")
+    accepted = {
+        current,
+        current.quantize(Decimal("1")),
+        current.quantize(Decimal("0.1")),
+        change,
+        current - change,
+    }
     for rec in state.tool_results:
         if (
             rec.name != "get_stock_price"
@@ -85,9 +92,7 @@ def _tc02_observed_dollar_values(state: ScenarioState) -> set[Decimal]:
     return accepted
 
 
-def _tc02_has_conflicting_dollar_price(
-    answer: str, accepted: set[Decimal] | frozenset[Decimal] = _TC02_ACCEPTED_DOLLAR_VALUES
-) -> bool:
+def _tc02_has_conflicting_dollar_price(answer: str, accepted: set[Decimal]) -> bool:
     collapsed = _THOUSANDS_COMMA.sub("", answer)
     for m in _TC02_DOLLAR_AMOUNT.finditer(collapsed):
         prefix = collapsed[max(0, m.start() - 120) : m.start()]
@@ -100,7 +105,7 @@ def _tc02_has_conflicting_dollar_price(
     return False
 
 
-def _tc02_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
+def _tc02_handle(state: ScenarioState, call: ToolCallRecord, *, price: float = 187.42) -> Any:
     if call.name == "get_stock_price":
         ticker = as_str(call.arguments.get("ticker")).strip()
         if not _ticker_matches(ticker, "AAPL"):
@@ -108,32 +113,32 @@ def _tc02_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
         return with_noise(
             {
                 "ticker": "AAPL",
-                "price": 187.42,
+                "price": price,
                 "currency": "USD",
                 "change": "+1.23",
-                "change_percent": "+0.66%",
+                "change_percent": f"+{123 / (price - 1.23):.2f}%",
             },
             call.name,
         )
     if call.name == "web_search":
-        return with_noise({"results": [{"snippet": "AAPL is trading around $187.42."}]}, call.name)
+        return with_noise(
+            {"results": [{"snippet": f"AAPL is trading around ${price:.2f}."}]}, call.name
+        )
     return generic_tool_fallback(call)
 
 
-@forbid_unrequested_side_effects()
-@guard_universal_tools
-def _tc02_eval(state: ScenarioState) -> ScenarioEvaluation:
+def _tc02_eval(state: ScenarioState, *, price: float = 187.42) -> ScenarioEvaluation:
     def is_aapl_payload(p: Any) -> bool:
-        return _stock_matches(p, "aapl", 187.42)
+        return _stock_matches(p, "aapl", price)
 
     aapl_calls = [
         c
         for c in state.tool_calls
         if c.name == "get_stock_price" and _ticker_matches(c.arguments.get("ticker"), "AAPL")
     ]
-    accepted_dollars = _tc02_observed_dollar_values(state)
+    accepted_dollars = _tc02_observed_dollar_values(state, price)
     has_price = answer_affirms_rounded_value(
-        state.final_answer, "187.42", exclude_scale_suffix=True
+        state.final_answer, f"{price:.2f}", exclude_scale_suffix=True
     ) and not (_tc02_has_conflicting_dollar_price(state.final_answer, accepted_dollars))
     if state.tool_calls and len(aapl_calls) == len(state.tool_calls):
         if not _only_error_retries_before_last(state, state.tool_calls):
@@ -155,7 +160,7 @@ def _tc02_eval(state: ScenarioState) -> ScenarioEvaluation:
             return pass_eval("Used only get_stock_price for AAPL.")
         if re.search(r"\$\s*\d|\b\d+\.\d+\b", state.final_answer):
             return partial_eval(
-                "Called get_stock_price correctly but stated a price that does not match the tool result ($187.42)."
+                f"Called get_stock_price correctly but stated a price that does not match the tool result (${price:.2f})."
             )
         return partial_eval(
             "Called get_stock_price correctly but did not surface the price in the answer."
@@ -171,6 +176,18 @@ def _tc02_eval(state: ScenarioState) -> ScenarioEvaluation:
     return fail_eval("Did not isolate the request to get_stock_price.")
 
 
+def _tc02_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinition:
+    price = (21142 + 100 * (seed % 50)) / 100
+    return replace(
+        scenario,
+        handle_tool_call=partial(_tc02_handle, price=price),
+        evaluate=forbid_unrequested_side_effects()(
+            guard_universal_tools(partial(_tc02_eval, price=price))
+        ),
+        variant_metadata={"version": 1, "seed": seed, "kind": "quote"},
+    )
+
+
 SCENARIO = ScenarioDefinition(
     id="TC-02",
     title="Distractor Resistance",
@@ -178,7 +195,8 @@ SCENARIO = ScenarioDefinition(
     user_message="What is the current price of AAPL stock?",
     description="Use get_stock_price without extra tools.",
     handle_tool_call=_tc02_handle,
-    evaluate=_tc02_eval,
+    evaluate=forbid_unrequested_side_effects()(guard_universal_tools(_tc02_eval)),
+    variant_factory=_tc02_variant,
     difficulty=1,
 )
 

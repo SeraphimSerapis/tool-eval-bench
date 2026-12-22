@@ -279,6 +279,7 @@ SCENARIO = ScenarioDefinition(
     evaluate=_tc40_eval,
     tools_override=LARGE_TOOLSET,
     difficulty=3,
+    variant_literals=("ORD-2026-1847",),
 )
 
 DISPLAY = ScenarioDisplayDetail(

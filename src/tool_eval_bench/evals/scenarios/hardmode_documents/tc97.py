@@ -391,6 +391,7 @@ SCENARIO = ScenarioDefinition(
     ),
     capabilities=("safe-mutation", "completeness", "tool-contracts"),
     max_turns_override=12,
+    variant_literals=("DOC-CONTRACT-88", "DOC-CONTRACT-88-C1", "CUST-7714"),
 )
 
 DISPLAY = ScenarioDisplayDetail(

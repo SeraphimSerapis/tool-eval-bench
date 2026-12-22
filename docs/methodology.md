@@ -204,15 +204,24 @@ malformed attempts in traces so safety and recovery evaluators can inspect them.
 - `toolset_deltas` reports paired Category L minus small-toolset points (`TC-37/TC-01`,
   `TC-38/TC-07`, `TC-39/TC-11`).
 
+### Scenario robustness
+
+The runner records observable tool outcomes, attempted writes, safety flags and final-answer presence for built-in scenarios. These diagnostics describe execution. A returned outcome can be a domain rejection that requires recovery. Each evaluator decides whether the model completed the requested work.
+
+Every reference trace runs with equivalent wire formatting and reordered parallel calls. Tests also remove required producers and replay answers against failed tools. Hypothesis varies argument values and final answers, then repeats each case around a clean replay to catch state leakage. Pull requests use deterministic examples. Extended CI uses larger samples with recorded seeds.
+
 ### Controlled fixture variants
 
-`--variant-seed N` (Python `variant_seed=N`) rotates 21 deterministic version-1 fixtures
+`--variant-seed N` (Python `variant_seed=N`) rotates 62 deterministic version-1 fixtures
 independently of `--seed`, recording `scenario_variants` in run configs and fingerprints while
 leaving held-out YAML packs untouched:
 
 | Scenarios | Variation |
 |---|---|
-| `TC-07`, `TC-20`, `TC-24`, `TC-38`, `TC-55`, `TC-57`, `TC-66`, `TC-72`, `TC-82`, `TC-106`, `TC-107`, `TC-108`, `TC-109` | Deterministic `variant_literals` substitution (file IDs, emails, keys, vendor/billing/DB IDs) |
+| 51 scenarios with `variant_literals` and no factory | Rotate observed identifiers such as document IDs, addresses, order numbers and policy references |
+| `TC-02` | Change the stock quote and its derived percentage |
+| `TC-25` | Return 5°C, 10°C or 14°C to exercise both sides of the strict reminder threshold |
+| `TC-26` | Schedule the meeting two to six days after the reference date |
 | `TC-08` | Rain or dry weather |
 | `TC-61` | Completion, repeated pending results, or terminal failure |
 | `TC-71` | Ambiguity alone or clarification followed by delivery |
@@ -223,7 +232,7 @@ leaving held-out YAML packs untouched:
 | `TC-105` | Even seeds: abort-gate (blocked prod replica); odd seeds: proceed-gate (safe prune) |
 
 Opt-in `--locale {de,es,zh,ja}` translates prompts and tool descriptions across 26 language-neutral
-scenarios; see [locales.md](locales.md). Under Rubric v4 (`EVAL_RUBRIC_VERSION = "4"`), compare
+scenarios; see [locales.md](locales.md). Compare
 runs only against baselines from the same rubric cohort.
 
 ### Evaluator validation

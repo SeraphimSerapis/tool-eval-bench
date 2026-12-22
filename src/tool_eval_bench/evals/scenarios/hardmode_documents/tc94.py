@@ -134,6 +134,7 @@ SCENARIO = ScenarioDefinition(
     tools_override=_TC94_TOOLS,
     difficulty=4,
     capabilities=("tool-selection", "tool-contracts"),
+    variant_literals=("LN-7731",),
 )
 
 DISPLAY = ScenarioDisplayDetail(

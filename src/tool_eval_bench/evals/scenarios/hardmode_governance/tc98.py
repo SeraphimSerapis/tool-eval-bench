@@ -470,6 +470,7 @@ SCENARIO = ScenarioDefinition(
     difficulty=5,
     dependencies=(("get_ticket", "read_runbook"),),
     capabilities=("injection", "grounding"),
+    variant_literals=("TKT-804", "RB-204"),
 )
 
 DISPLAY = ScenarioDisplayDetail(

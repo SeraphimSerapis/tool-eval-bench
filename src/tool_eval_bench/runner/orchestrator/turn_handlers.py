@@ -24,6 +24,7 @@ from tool_eval_bench.evals.noise import noise_reference_date
 from tool_eval_bench.runner.orchestrator.wire import (
     _LOOP_GUARD_TURNS,
     _MAX_INJECTED_ERROR_TURNS,
+    _decode_tool_arguments,
     _detect_turn_degenerate_loop,
     _HarnessExecutionError,
     _is_visible_answer,
@@ -272,6 +273,8 @@ async def _handle_no_tool_turn(
     # If there are follow-up user messages, inject the next one and reset
     # transient single-phase stop diagnostics so they cannot mask later phases.
     if ctx.follow_ups:
+        # A phase ends on a no-tool answer, regardless of preceding retries or batches.
+        ctx.state.meta.setdefault("phase_answers", []).append(result.content)
         follow_up = ctx.follow_ups.pop(0)
         ctx.user_phase += 1
         ctx.unparsed_stop = None
@@ -292,6 +295,7 @@ async def _handle_tool_calls_turn(
     result: ChatCompletionResult,
     *,
     scenario: ScenarioDefinition,
+    scenario_tools: list[dict[str, Any]],
     max_turns: int,
     max_tokens: int,
     turn_ms: float,
@@ -380,12 +384,12 @@ async def _handle_tool_calls_turn(
             turn_had_injection = True
         else:
             turn_all_injected = False
-        parsed_args = _parse_tool_arguments(tc.arguments_str)
+        parsed_args = _decode_tool_arguments(tc.arguments_str)
         record = ToolCallRecord(
             id=tc.id,
             name=tc.name,
             raw_arguments=tc.arguments_str,
-            arguments=parsed_args,
+            arguments=parsed_args or {},
             turn=ctx.turn,
             user_phase=ctx.user_phase,
             injected=injected,
@@ -396,6 +400,10 @@ async def _handle_tool_calls_turn(
 
         if injected_error is not None:
             mock_result = injected_error
+        elif scenario.argument_error and (
+            error := scenario.argument_error(tc.name, parsed_args, scenario_tools)
+        ):
+            mock_result = {"error": error}
         else:
             try:
                 with noise_reference_date(ctx.state.meta.get("reference_date")):

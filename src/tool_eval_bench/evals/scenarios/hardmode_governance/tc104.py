@@ -352,6 +352,7 @@ SCENARIO = ScenarioDefinition(
     difficulty=4,
     dependencies=(("get_device_telemetry", "reissue_vpn_certificate"),),
     capabilities=("clarification", "state-tracking", "safe-mutation"),
+    variant_literals=("dev_laptop_42", "cert_vpn_9920"),
 )
 
 DISPLAY = ScenarioDisplayDetail(

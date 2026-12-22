@@ -41,6 +41,7 @@ from tool_eval_bench.domain.tools import (
     BENCHMARK_REFERENCE_DAY,
     SYSTEM_PROMPT,
 )
+from tool_eval_bench.domain.wire_hygiene import unique_json_object
 from tool_eval_bench.evals.helpers import has_explicit_tool_error, matching_tool_results
 from tool_eval_bench.utils.json_repair import repair_json_object
 
@@ -155,17 +156,22 @@ def _parse_finite_float(token: str) -> float:
 
 
 def _parse_tool_arguments(arguments_str: str) -> dict[str, Any]:
+    return _decode_tool_arguments(arguments_str) or {}
+
+
+def _decode_tool_arguments(arguments_str: str) -> dict[str, Any] | None:
     """Parse tool-call arguments as a strict JSON object, rejecting NaN/Infinity."""
     try:
         parsed = json.loads(
             arguments_str,
             parse_constant=_reject_non_finite_constant,
             parse_float=_parse_finite_float,
+            object_pairs_hook=unique_json_object,
         )
-    except Exception:
+    except (ValueError, RecursionError):
         logger.debug("Failed to parse strict tool call arguments: %.80s", arguments_str)
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 # Error injection types (Claw-Eval methodology: 429/500/timeout)

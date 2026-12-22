@@ -316,6 +316,7 @@ SCENARIO = ScenarioDefinition(
         ("get_contacts", "create_calendar_event"),
     ),
     capabilities=("planning",),
+    variant_literals=("priya.shah@company.com",),
 )
 
 DISPLAY = ScenarioDisplayDetail(

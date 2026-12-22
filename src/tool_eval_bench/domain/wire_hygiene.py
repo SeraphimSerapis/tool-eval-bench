@@ -179,6 +179,14 @@ class UnparsedToolCallMatch:
         return self.marker
 
 
+def unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject ambiguous JSON objects, including nested duplicate keys."""
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
+
+
 def advertised_tool_names(tools: Sequence[Mapping[str, Any]] | None) -> set[str]:
     """Extract advertised function names from a scenario's tool schema list."""
     if not tools:

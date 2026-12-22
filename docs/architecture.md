@@ -100,7 +100,7 @@ Each `evals/scenarios/<group>/tcNN.py` module exports `SCENARIO`, `DISPLAY`, and
 Shared eval infrastructure:
 - `helpers/`: `__init__.py` facade over `_text.py`, `_intent.py`, `_state.py`, `_dates.py`, `_mocks.py`, `_schemas.py` (`tool_schema`, `STR`/`INT`/`EMAIL`/etc.), and `_claims.py` (clause segmentation and epistemic-frame regexes).
 - `milestones.py`: `Milestone`, `Minefield`, `grade`, `calls`, `succeeded`, `result_payloads`, `first_succeeded_turn`, `unadvertised_tool_minefield`, `stray_write_after_success`.
-- `locales/`, `variants.py`, `noise.py`, `packs.py`, `yaml_loader.py`, `yaml_scenarios/`: opt-in `de`/`es`/`zh`/`ja` translation packs (26 scenarios), 21 deterministic `--variant-seed` fixtures, deterministic payload noise, held-out pack hashing, and YAML loader.
+- `locales/`, `variants.py`, `noise.py`, `packs.py`, `yaml_loader.py`, `yaml_scenarios/`: opt-in `de`/`es`/`zh`/`ja` translation packs (26 scenarios), 62 deterministic `--variant-seed` fixtures, deterministic payload noise, held-out pack hashing, and YAML loader.
 
 Registries built in `evals/scenarios/__init__.py`: `SCENARIOS` (core 15), `ALL_SCENARIOS` (standard
 69), `HARDMODE_SCENARIOS` (40 Category P), and `ALL_SCENARIOS_WITH_HARDMODE` (all 109). Explicit
