@@ -77,6 +77,7 @@ def extract_answer(text: str) -> tuple[float | None, str]:
     in prose ends with the answer it settled on.
     """
     text = strip_thinking(text, fallback_to_thought=True) or ""
+    text = text.replace("\u2212", "-")  # Normalize the mathematical minus before matching numbers.
 
     # Strategy 1: the first ``#### N`` marker that parses.  A markdown heading
     # such as "#### Step 1" is also a marker, but not a number, so it is skipped.
