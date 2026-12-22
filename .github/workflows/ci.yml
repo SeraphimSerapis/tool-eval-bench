@@ -93,13 +93,12 @@ jobs:
       - name: Install from the committed lock
         run: uv sync --locked --extra dev --extra perf --extra card --python 3.13
 
-      # The two suites are independent; overlapping the llama-benchy run
-      # behind the main suite shortens the job. Both share the venv created by
-      # the sync step, which has already completed.
+      # pytest-cov combines worker data before enforcing the coverage floors.
+      # Keep the perf data outside the main suite's .coverage.* glob.
       - parallel:
           - name: Pytest
             run: >
-              uv run pytest --tb=short -q
+              uv run pytest --tb=short -q -n auto --maxprocesses=4
               --ignore=tests/test_llama_benchy.py
               -m "not live"
               --randomly-seed=104729
@@ -113,9 +112,7 @@ jobs:
           # lifts the omission for this one step.
           - name: Test llama-benchy integration
             env:
-              # pytest-cov writes `.coverage` in cwd; the parallel main suite
-              # writes the same file, so keep the two data files apart.
-              COVERAGE_FILE: .coverage.perf
+              COVERAGE_FILE: ${{ runner.temp }}/.coverage.perf
             run: >
               uv run pytest --tb=short -q
               tests/test_llama_benchy.py tests/test_llama_benchy_redaction.py
@@ -162,12 +159,15 @@ jobs:
           - os: ubuntu-latest
             python-version: '3.11'
             random-seed: '130363'
+            # Retain one full serial run to exercise cross-test state leaks.
+            workers: '0'
           # storage/db.py resolves its path from Path.cwd() and runs SQLite in
           # WAL mode, and Windows opens files as cp1252 and refuses to delete
           # one that is still open. Those are the differences that bite.
           - os: windows-latest
             python-version: '3.12'
             random-seed: '199933'
+            workers: 'auto'
 
     steps:
       - name: Checkout
@@ -198,7 +198,7 @@ jobs:
       - name: Pytest
         timeout-minutes: 15
         run: >
-          uv run pytest --tb=short -v
+          uv run pytest --tb=short -v -n ${{ matrix.workers }} --maxprocesses=4
           --ignore=tests/test_llama_benchy.py
           -m "not live"
           --randomly-seed=${{ matrix.random-seed }}
@@ -264,86 +264,86 @@ jobs:
           sudo systemctl restart docker
           docker info --format '{{json .RegistryConfig.Mirrors}}' | grep -F mirror.gcr.io
 
-      # The docker build is the long pole; the wheel build is independent of
-      # it. The lock check stays sequential because it pip-installs uv into the
-      # same interpreter the wheel build's pip upgrade would touch.
+      # Smoke-test each artifact as soon as it builds. Keep the lock check
+      # after both because it installs uv in the interpreter used to build the wheel.
       - parallel:
-          - name: Build image
-            run: docker build -t tool-eval-bench:ci .
+          - name: Build and smoke-test image
+            run: |
+              docker build -t tool-eval-bench:ci .
+              cp .env.example .env
+              trap 'rm -f .env' EXIT
+              version="$(docker run --rm tool-eval-bench:ci --version)"
+              echo "$version"
+              test "${version#*unknown}" = "$version"
+              docker run --rm tool-eval-bench:ci --help
+              docker run --rm --entrypoint sh tool-eval-bench:ci -c \
+                'test "$(id -u)" != 0 && test ! -e /build/.git && test ! -e /app/.git && touch /app/data/image-write && touch /app/runs/image-write'
+              mount_root="$(mktemp -d)"
+              mkdir -p "$mount_root/data" "$mount_root/runs"
+              docker run --rm \
+                --user "$(id -u):$(id -g)" \
+                -v "$mount_root/data:/app/data" \
+                -v "$mount_root/runs:/app/runs" \
+                --entrypoint sh tool-eval-bench:ci -c \
+                'touch /app/data/mount-write && touch /app/runs/mount-write'
+              test -f "$mount_root/data/mount-write"
+              test -f "$mount_root/runs/mount-write"
+              LOCAL_UID="$(id -u)" LOCAL_GID="$(id -g)" docker compose config --quiet
+              worktree="$(mktemp -d)"
+              rmdir "$worktree"
+              git worktree add --detach "$worktree" HEAD
+              docker build \
+                --build-arg BUILD_VERSION="0.0.0+g$(git -C "$worktree" rev-parse --short HEAD)" \
+                -t tool-eval-bench:worktree "$worktree"
+              docker run --rm tool-eval-bench:worktree --version | grep -F '+g'
 
-          - name: Build isolated wheel
+          - name: Build and smoke-test isolated wheel
             run: |
               python -m pip install --upgrade pip build
               python -m build --wheel
+
+              python -m venv /tmp/tool-eval-wheel-smoke
+              /tmp/tool-eval-wheel-smoke/bin/python -m pip install --upgrade pip
+              /tmp/tool-eval-wheel-smoke/bin/python -m pip install dist/*.whl
+              /tmp/tool-eval-wheel-smoke/bin/python -m pip check
+
+              /tmp/tool-eval-wheel-smoke/bin/tool-eval-bench --version
+              /tmp/tool-eval-wheel-smoke/bin/tool-eval-bench --help
+              printf '%s\n' run probe bench spec-live decision-live plugin compare compare-report \
+                history leaderboard export resume delete serve card |
+                xargs -P 4 -n 1 bash -ec '
+                  help=$(/tmp/tool-eval-wheel-smoke/bin/tool-eval-bench "$1" --help)
+                  # Unknown commands can return top-level help with exit code zero.
+                  if [[ "$help" != "usage: tool-eval-bench $1 "* ]]; then
+                    echo "Missing command help for $1" >&2
+                    exit 1
+                  fi
+                ' check-help
+              /tmp/tool-eval-wheel-smoke/bin/python - <<'PY'
+              from importlib.resources import as_file, files
+
+              from tool_eval_bench.evals.yaml_loader import load_yaml_scenarios
+              from tool_eval_bench.storage.reports.card._fonts import font_file_names
+
+              resource = files("tool_eval_bench.evals.yaml_scenarios").joinpath("weather.yaml")
+              assert resource.is_file(), "bundled weather.yaml is missing"
+              with as_file(resource) as path:
+                  scenarios = load_yaml_scenarios(path.parent)
+              assert any(scenario.id == "YAML-01" for scenario in scenarios)
+
+              # PNG export loads these fonts by name, and the OFL requires its text
+              # to travel with them.
+              fonts = files("tool_eval_bench.storage.reports.card").joinpath("fonts")
+              licences = ("Inter-OFL.txt", "JetBrainsMono-OFL.txt", "SOURCES.txt")
+              missing = [n for n in (*font_file_names(), *licences) if not fonts.joinpath(n).is_file()]
+              assert font_file_names(), "no bundled card fonts are declared"
+              assert not missing, f"wheel is missing card font files: {missing}"
+              PY
 
       - name: Verify the committed dependency lock
         run: |
           python -m pip install --disable-pip-version-check 'uv==0.10.8'
           uv lock --check
-
-      - name: Smoke test container provenance and CLI entrypoint
-        run: |
-          cp .env.example .env
-          trap 'rm -f .env' EXIT
-          version="$(docker run --rm tool-eval-bench:ci --version)"
-          echo "$version"
-          test "${version#*unknown}" = "$version"
-          docker run --rm tool-eval-bench:ci --help
-          docker run --rm --entrypoint sh tool-eval-bench:ci -c \
-            'test "$(id -u)" != 0 && test ! -e /build/.git && test ! -e /app/.git && touch /app/data/image-write && touch /app/runs/image-write'
-          mount_root="$(mktemp -d)"
-          mkdir -p "$mount_root/data" "$mount_root/runs"
-          docker run --rm \
-            --user "$(id -u):$(id -g)" \
-            -v "$mount_root/data:/app/data" \
-            -v "$mount_root/runs:/app/runs" \
-            --entrypoint sh tool-eval-bench:ci -c \
-            'touch /app/data/mount-write && touch /app/runs/mount-write'
-          test -f "$mount_root/data/mount-write"
-          test -f "$mount_root/runs/mount-write"
-          LOCAL_UID="$(id -u)" LOCAL_GID="$(id -g)" docker compose config --quiet
-          worktree="$(mktemp -d)"
-          rmdir "$worktree"
-          git worktree add --detach "$worktree" HEAD
-          docker build \
-            --build-arg BUILD_VERSION="0.0.0+g$(git -C "$worktree" rev-parse --short HEAD)" \
-            -t tool-eval-bench:worktree "$worktree"
-          docker run --rm tool-eval-bench:worktree --version | grep -F '+g'
-
-      - name: Install wheel in a clean environment
-        run: |
-          python -m venv /tmp/tool-eval-wheel-smoke
-          /tmp/tool-eval-wheel-smoke/bin/python -m pip install --upgrade pip
-          /tmp/tool-eval-wheel-smoke/bin/python -m pip install dist/*.whl
-          /tmp/tool-eval-wheel-smoke/bin/python -m pip check
-
-      - name: Smoke-test installed CLI and package data
-        run: |
-          /tmp/tool-eval-wheel-smoke/bin/tool-eval-bench --version
-          /tmp/tool-eval-wheel-smoke/bin/tool-eval-bench --help
-          for command in run probe bench spec-live decision-live plugin compare compare-report history leaderboard export resume delete serve card; do
-            /tmp/tool-eval-wheel-smoke/bin/tool-eval-bench "$command" --help >/dev/null
-          done
-          /tmp/tool-eval-wheel-smoke/bin/python - <<'PY'
-          from importlib.resources import as_file, files
-
-          from tool_eval_bench.evals.yaml_loader import load_yaml_scenarios
-          from tool_eval_bench.storage.reports.card._fonts import font_file_names
-
-          resource = files("tool_eval_bench.evals.yaml_scenarios").joinpath("weather.yaml")
-          assert resource.is_file(), "bundled weather.yaml is missing"
-          with as_file(resource) as path:
-              scenarios = load_yaml_scenarios(path.parent)
-          assert any(scenario.id == "YAML-01" for scenario in scenarios)
-
-          # PNG export loads these fonts by name, and the OFL requires its text
-          # to travel with them.
-          fonts = files("tool_eval_bench.storage.reports.card").joinpath("fonts")
-          licences = ("Inter-OFL.txt", "JetBrainsMono-OFL.txt", "SOURCES.txt")
-          missing = [n for n in (*font_file_names(), *licences) if not fonts.joinpath(n).is_file()]
-          assert font_file_names(), "no bundled card fonts are declared"
-          assert not missing, f"wheel is missing card font files: {missing}"
-          PY
 
   live-canary:
     if: github.event_name == 'workflow_dispatch'

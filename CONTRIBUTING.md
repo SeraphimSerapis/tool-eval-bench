@@ -55,7 +55,8 @@ env -u FORCE_COLOR .venv/bin/python -m pytest tests/ \
 .venv/bin/python scripts/check_module_coverage.py coverage.json
 ```
 
-Add `-n auto --maxprocesses=4` during local iteration, then run serially for coverage parity. When
+Add `-n auto --maxprocesses=4` to match the PR coverage job and speed up local iteration.
+Keep a serial run to catch shared-state bugs, as the Python 3.11 extended job does. When
 editing `runner/llama_benchy.py`, also run the `.coveragerc.perf` gate (95% floor, seed `181081`;
 command in [`AGENTS.md`](AGENTS.md)).
 
