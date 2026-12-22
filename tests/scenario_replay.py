@@ -147,17 +147,25 @@ def replay(
     check_consumed: bool = True,
     **run_kwargs: Any,
 ) -> ScenarioResult:
+    return asyncio.run(replay_async(scenario, *turns, check_consumed=check_consumed, **run_kwargs))
+
+
+async def replay_async(
+    scenario: str | ScenarioDefinition,
+    *turns: ChatCompletionResult,
+    check_consumed: bool = True,
+    **run_kwargs: Any,
+) -> ScenarioResult:
+    """Run a fresh scripted adapter on the caller's event loop."""
     selected = SCENARIOS[scenario] if isinstance(scenario, str) else scenario
     adapter = ReplayAdapter(list(turns))
-    result = asyncio.run(
-        run_scenario(
-            adapter,
-            model="scripted",
-            base_url="http://localhost:1/v1",
-            api_key=None,
-            scenario=selected,
-            **run_kwargs,
-        )
+    result = await run_scenario(
+        adapter,
+        model="scripted",
+        base_url="http://localhost:1/v1",
+        api_key=None,
+        scenario=selected,
+        **run_kwargs,
     )
     if check_consumed:
         assert adapter.position == len(turns), (
