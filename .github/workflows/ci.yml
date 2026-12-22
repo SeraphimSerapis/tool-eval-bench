@@ -196,8 +196,9 @@ jobs:
       # on Windows, so coverage there is structurally lower and not comparable
       # to the floors. What these runners are for is whether the tests pass.
       - name: Pytest
+        timeout-minutes: 15
         run: >
-          uv run pytest --tb=short -q
+          uv run pytest --tb=short -v
           --ignore=tests/test_llama_benchy.py
           -m "not live"
           --randomly-seed=${{ matrix.random-seed }}

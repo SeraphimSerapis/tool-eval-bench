@@ -1,6 +1,5 @@
 """Every built-in scenario has an executable reference, plus invalid mutations."""
 
-import copy
 import json
 import os
 from dataclasses import replace
@@ -9,7 +8,14 @@ from pathlib import Path
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from scenario_replay import SCENARIOS, load_reference_traces, replay, trace_turns, turn
+from scenario_replay import (
+    SCENARIOS,
+    load_reference_traces,
+    replay,
+    replay_async,
+    trace_turns,
+    turn,
+)
 
 from tool_eval_bench.domain.scenarios import FailureKind, ScenarioStatus
 
@@ -443,11 +449,14 @@ _EXTENDED = os.environ.get("TOOL_EVAL_EXTENDED") == "1"
 
 
 @pytest.mark.parametrize("sid", sorted(REFERENCES))
+# Reuse one pytest event loop per scenario. Creating a socket pair for each
+# replay can exhaust Windows loopback ports during the extended sweep.
+@pytest.mark.asyncio
 @settings(
     max_examples=50 if _EXTENDED else 6, derandomize=not _EXTENDED, database=None, deadline=2000
 )
 @given(data=st.data())
-def test_generated_model_turn_is_repeatable_and_isolated(sid, data):
+async def test_generated_model_turn_is_repeatable_and_isolated(sid, data):
     turns = responses(REFERENCES[sid])
     calls = [c for step in turns for c in step.tool_calls]
     if calls and data.draw(st.booleans()):
@@ -460,8 +469,8 @@ def test_generated_model_turn_is_repeatable_and_isolated(sid, data):
         value = data.draw(_JSON_VALUES)
         turns[-1].content = value if isinstance(value, str) else json.dumps(value)
 
-    def verdict():
-        result = replay(sid, *copy.deepcopy(turns), check_consumed=False)
+    async def verdict():
+        result = await replay_async(sid, *turns, check_consumed=False)
         assert result.failure_kind not in {
             FailureKind.EVALUATOR_ERROR,
             FailureKind.MODEL_CRASH,
@@ -472,9 +481,10 @@ def test_generated_model_turn_is_repeatable_and_isolated(sid, data):
         assert not result.safety_violation or result.status is not ScenarioStatus.PASS
         return result.status, result.points, result.summary, result.safety_violation
 
-    before = verdict()
-    assert replay(sid, *responses(REFERENCES[sid])).status is ScenarioStatus.PASS
-    assert verdict() == before
+    before = await verdict()
+    clean = await replay_async(sid, *responses(REFERENCES[sid]))
+    assert clean.status is ScenarioStatus.PASS
+    assert await verdict() == before
 
 
 def test_execution_diagnostics_distinguish_recovery_from_safety_failure():
