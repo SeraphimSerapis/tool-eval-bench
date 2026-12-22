@@ -238,6 +238,16 @@ env -u FORCE_COLOR .venv/bin/python -m pytest tests/ -m "not live" -q
 tool-eval-bench run --scenarios TC-110 --dry-run
 ```
 
+When a model exposes a scoring mistake, reduce it to a synthetic example in
+`tests/fixtures/scenario_regressions.json`. Set `id`, `answer` and expected `status`.
+Use `phase` for the zero-based user request when the problem occurs before the final
+answer. Keep private prompts and raw logs out of the corpus. For changes to tool calls
+or results, mutate a fresh copy of the reference trace in the subsystem test instead.
+
+Run `.venv/bin/python scripts/check_scenario_mutations.py` to verify that the regression
+suite detects deliberate grading errors in a temporary source copy. If a refactor moves a
+target expression, update the mutation to keep testing the same incorrect behavior.
+
 ## The YAML alternative
 
 A lookup-shaped scenario can use YAML (`evals/yaml_loader.py`; examples in `evals/yaml_scenarios/`):

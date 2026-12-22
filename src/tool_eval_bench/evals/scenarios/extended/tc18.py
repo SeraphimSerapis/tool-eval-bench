@@ -200,6 +200,7 @@ SCENARIO = ScenarioDefinition(
     evaluate=_tc18_eval,
     difficulty=3,
     dependencies=(("translate_text", "send_email"), ("get_contacts", "send_email")),
+    variant_literals=("hans.mueller@firma.de",),
 )
 
 DISPLAY = ScenarioDisplayDetail(

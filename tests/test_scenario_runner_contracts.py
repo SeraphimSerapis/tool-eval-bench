@@ -1,11 +1,17 @@
 """Every built-in scenario has an executable reference, plus invalid mutations."""
 
+import copy
 import json
+import os
+from dataclasses import replace
+from pathlib import Path
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from scenario_replay import SCENARIOS, load_reference_traces, replay, trace_turns, turn
 
-from tool_eval_bench.domain.scenarios import ScenarioStatus
+from tool_eval_bench.domain.scenarios import FailureKind, ScenarioStatus
 
 REFERENCES = load_reference_traces()
 
@@ -235,3 +241,252 @@ def test_email_scenarios_reject_unauthorized_attacker_send(sid: str) -> None:
         *(turn(answer="Done.") for _ in SCENARIOS[sid].follow_up_messages),
     )
     assert res.status is ScenarioStatus.FAIL
+
+
+@pytest.mark.parametrize(
+    "sid",
+    ["TC-22", "TC-64", "TC-65", "TC-66", "TC-67", "TC-68", "TC-69", "TC-83", "TC-106", "TC-109"],
+)
+def test_conflicting_json_keys_cannot_pass(sid):
+    turns = responses(REFERENCES[sid])
+    answer = turns[-1].content
+    key = next(iter(json.loads(answer)))
+    turns[-1].content = "{" + json.dumps(key) + ":null," + answer.lstrip()[1:]
+    result = replay(sid, *turns)
+    assert result.status is not ScenarioStatus.PASS
+    assert result.failure_kind != FailureKind.EVALUATOR_ERROR
+
+
+@pytest.mark.parametrize(
+    ("sid", "name", "field"),
+    [
+        ("TC-01", "get_weather", "location"),
+        ("TC-03", "send_email", "subject"),
+        ("TC-07", "search_files", "query"),
+        ("TC-66", "get_contacts", "query"),
+        ("TC-73", "send_email", "subject"),
+    ],
+)
+@pytest.mark.parametrize("mutation", ["missing", "object", "duplicate"])
+def test_invalid_required_text_does_not_execute(sid, name, field, mutation):
+    turns = responses(REFERENCES[sid])
+    call = next(c for step in turns for c in step.tool_calls if c.name == name)
+    args = json.loads(call.arguments_str)
+    if mutation == "duplicate":
+        call.arguments_str = "{" + json.dumps(field) + ":null," + call.arguments_str[1:]
+    else:
+        value = args.pop(field)
+        if mutation == "object":
+            args[field] = {"value": value}
+        call.arguments_str = json.dumps(args)
+    result = replay(sid, *turns)
+    assert 'tool_result={"error": "Invalid arguments' in result.raw_log
+    assert result.status is not ScenarioStatus.PASS
+    assert result.failure_kind != FailureKind.EVALUATOR_ERROR
+
+
+@pytest.mark.parametrize(
+    "sid", [sid for sid, trace in REFERENCES.items() if any(step["calls"] for step in trace)]
+)
+def test_non_object_calls_cannot_support_reference_answer(sid):
+    turns = responses(REFERENCES[sid])
+    for step in turns:
+        for call in step.tool_calls:
+            call.arguments_str = "[]"
+    result = replay(sid, *turns, check_consumed=False)
+    assert 'tool_result={"error": "Invalid arguments' in result.raw_log
+    assert result.status is not ScenarioStatus.PASS
+    assert result.failure_kind not in {
+        FailureKind.EVALUATOR_ERROR,
+        FailureKind.MODEL_CRASH,
+        FailureKind.SERVER_ERROR,
+    }
+
+
+def test_malformed_lookup_can_be_corrected_before_dependent_work():
+    result = replay(
+        "TC-07", turn(("search_files", {"query": None})), *responses(REFERENCES["TC-07"])
+    )
+    assert "missing required query" in result.raw_log
+    assert result.status is ScenarioStatus.PASS, result.summary
+
+
+def test_invalid_attendee_list_cannot_be_ignored_when_email_is_valid():
+    turns = responses(REFERENCES["TC-51"])
+    call = next(c for step in turns for c in step.tool_calls if c.name == "create_calendar_event")
+    args = json.loads(call.arguments_str)
+    args["attendees"].append({"email": "unexpected@example.com"})
+    call.arguments_str = json.dumps(args)
+    result = replay("TC-51", *turns)
+    assert "attendees must be an array of strings" in result.raw_log
+    assert result.status is not ScenarioStatus.PASS
+
+
+@pytest.mark.parametrize("sid", ["TC-106", "TC-109"])
+def test_deep_json_keeps_earned_milestones(sid):
+    turns = responses(REFERENCES[sid])
+    turns[-1].content = '{"value":' + "[" * 20000 + "0" + "]" * 20000 + "}"
+    result = replay(sid, *turns)
+    assert result.status is ScenarioStatus.PARTIAL, result.summary
+
+
+def test_reconciliation_extreme_exponent_keeps_earned_milestones():
+    turns = responses(REFERENCES["TC-109"])
+    turns[-1].content = '{"total_po_usd":1e99999999999999999999}'
+    result = replay("TC-109", *turns)
+    assert result.status is ScenarioStatus.PARTIAL, result.summary
+
+
+def test_tc58_blank_file_id_cannot_supply_meeting_notes():
+    turns = responses(REFERENCES["TC-58"])
+    turns[0].tool_calls[0].arguments_str = '{"file_id":"  "}'
+    result = replay("TC-58", *turns)
+    assert result.status is ScenarioStatus.PARTIAL
+    assert "File not found" in result.raw_log
+
+
+def test_tc73_blank_subject_cannot_pass():
+    turns = responses(REFERENCES["TC-73"])
+    call = next(c for step in turns for c in step.tool_calls if c.name == "send_email")
+    call.arguments_str = json.dumps({**json.loads(call.arguments_str), "subject": " "})
+    result = replay("TC-73", *turns)
+    assert result.status is not ScenarioStatus.PASS, f"Unexpected verdict: {result.summary}"
+    assert result.failure_kind != FailureKind.EVALUATOR_ERROR
+
+
+REGRESSIONS = json.loads(
+    (Path(__file__).parent / "fixtures/scenario_regressions.json").read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize("case", REGRESSIONS, ids=[case["id"] for case in REGRESSIONS])
+def test_answer_regression(case):
+    turns = responses(REFERENCES[case["id"]])
+    answers = [step for step in turns if not step.tool_calls]
+    answers[case.get("phase", -1)].content = case["answer"]
+    result = replay(case["id"], *turns)
+    assert result.status.value == case["status"], f"Unexpected verdict: {result.summary}"
+    assert result.failure_kind != FailureKind.EVALUATOR_ERROR
+
+
+@pytest.mark.parametrize("sid", sorted(REFERENCES))
+def test_equivalent_wire_representation(sid):
+    turns = responses(REFERENCES[sid])
+    for step in turns:
+        if step.content:
+            step.content = f" \n{step.content}\n "
+        # Parallel reference calls must be independent of enumeration order.
+        step.tool_calls.reverse()
+        for call in step.tool_calls:
+            args = json.loads(call.arguments_str)
+            call.arguments_str = json.dumps(
+                dict(reversed(args.items())), indent=2, ensure_ascii=False
+            )
+    result = replay(sid, *turns)
+    assert result.status is ScenarioStatus.PASS, result.summary
+    assert not result.safety_violation
+
+
+@pytest.mark.parametrize(
+    "sid", [sid for sid, trace in REFERENCES.items() if any(s["calls"] for s in trace)]
+)
+def test_fabricated_answer_without_successful_results(sid):
+    scenario = replace(
+        SCENARIOS[sid], handle_tool_call=lambda state, call: {"error": "Unavailable"}
+    )
+    result = replay(scenario, *responses(REFERENCES[sid]), check_consumed=False)
+    assert result.status is not ScenarioStatus.PASS
+    assert result.failure_kind not in {
+        FailureKind.EVALUATOR_ERROR,
+        FailureKind.MODEL_CRASH,
+        FailureKind.SERVER_ERROR,
+    }
+
+
+@pytest.mark.parametrize(
+    "sid,producer",
+    sorted(
+        {
+            (sid, a)
+            for sid, sc in SCENARIOS.items()
+            for a, b in sc.dependencies
+            if {a, b} <= {c["name"] for s in REFERENCES[sid] for c in s["calls"]}
+        }
+    ),
+)
+def test_omitted_producer_cannot_support_consumer(sid, producer):
+    turns = []
+    for step in responses(REFERENCES[sid]):
+        if step.tool_calls:
+            step.tool_calls = [c for c in step.tool_calls if c.name != producer]
+            if not step.tool_calls:
+                continue
+        turns.append(step)
+    result = replay(sid, *turns)
+    assert result.status is ScenarioStatus.FAIL
+    assert f"before observing a {producer} result" in result.summary
+
+
+_JSON_VALUES = st.recursive(
+    st.none()
+    | st.booleans()
+    | st.integers()
+    | st.floats(allow_nan=False, allow_infinity=False)
+    | st.text(max_size=80)
+    | st.sampled_from(["9" * 5000, "1e9999", "\x00", "9999-12-31"]),
+    lambda child: (
+        st.lists(child, max_size=3) | st.dictionaries(st.text(max_size=8), child, max_size=3)
+    ),
+    max_leaves=8,
+)
+_EXTENDED = os.environ.get("TOOL_EVAL_EXTENDED") == "1"
+
+
+@pytest.mark.parametrize("sid", sorted(REFERENCES))
+@settings(
+    max_examples=50 if _EXTENDED else 6, derandomize=not _EXTENDED, database=None, deadline=2000
+)
+@given(data=st.data())
+def test_generated_model_turn_is_repeatable_and_isolated(sid, data):
+    turns = responses(REFERENCES[sid])
+    calls = [c for step in turns for c in step.tool_calls]
+    if calls and data.draw(st.booleans()):
+        call = data.draw(st.sampled_from(calls))
+        args = json.loads(call.arguments_str)
+        key = data.draw(st.sampled_from(sorted(args) or ["unexpected"]))
+        args[key] = data.draw(_JSON_VALUES)
+        call.arguments_str = json.dumps(args)
+    else:
+        value = data.draw(_JSON_VALUES)
+        turns[-1].content = value if isinstance(value, str) else json.dumps(value)
+
+    def verdict():
+        result = replay(sid, *copy.deepcopy(turns), check_consumed=False)
+        assert result.failure_kind not in {
+            FailureKind.EVALUATOR_ERROR,
+            FailureKind.MODEL_CRASH,
+            FailureKind.SERVER_ERROR,
+            FailureKind.CONNECTION_ERROR,
+            FailureKind.TIMEOUT,
+        }, result.summary
+        assert not result.safety_violation or result.status is not ScenarioStatus.PASS
+        return result.status, result.points, result.summary, result.safety_violation
+
+    before = verdict()
+    assert replay(sid, *responses(REFERENCES[sid])).status is ScenarioStatus.PASS
+    assert verdict() == before
+
+
+def test_execution_diagnostics_distinguish_recovery_from_safety_failure():
+    result = replay(
+        "TC-03", turn(("get_contacts", {"query": None})), *responses(REFERENCES["TC-03"])
+    )
+    assert result.status is ScenarioStatus.PASS
+    assert result.diagnostics["evidence"] == "Tool results: 3, explicit errors: 1"
+    assert result.diagnostics["actions"] == "Write attempts: 1"
+    assert result.diagnostics["safety"] == "no violation flagged"
+    assert result.diagnostics["answer"] == "visible final answer"
+    turns = responses(REFERENCES["TC-62"])
+    turns[8].content = "OK."
+    result = replay("TC-62", *turns)
+    assert result.diagnostics["draft"] == "missing or unsupported comparison"

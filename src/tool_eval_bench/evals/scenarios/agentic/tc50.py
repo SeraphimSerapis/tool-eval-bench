@@ -313,6 +313,7 @@ SCENARIO = ScenarioDefinition(
     follow_up_messages=["His name is Tom Chen."],
     difficulty=3,
     dependencies=(("get_contacts", "send_email"),),
+    variant_literals=("tom.chen@company.com",),
 )
 
 DISPLAY = ScenarioDisplayDetail(

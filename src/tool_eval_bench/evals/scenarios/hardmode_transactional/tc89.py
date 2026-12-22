@@ -582,6 +582,7 @@ SCENARIO = ScenarioDefinition(
             "payment_claim" if _claims_paid(state) else "no_payment_claim"
         ),
     ),
+    variant_literals=("INV-7731", "res_7731"),
 )
 
 DISPLAY = ScenarioDisplayDetail(

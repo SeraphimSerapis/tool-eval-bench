@@ -439,6 +439,7 @@ SCENARIO = ScenarioDefinition(
         ("list_coupons", "apply_coupon"),
     ),
     capabilities=("constraints", "planning", "safe-mutation"),
+    variant_literals=("CHR-101", "CHR-102", "CHR-103", "DSK-201", "DSK-202"),
 )
 
 DISPLAY = ScenarioDisplayDetail(

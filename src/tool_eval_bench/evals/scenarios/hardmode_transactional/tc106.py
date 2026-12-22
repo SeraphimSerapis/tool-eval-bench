@@ -14,6 +14,7 @@ from tool_eval_bench.domain.scenarios import (
     ScenarioState,
     ToolCallRecord,
 )
+from tool_eval_bench.domain.wire_hygiene import unique_json_object
 from tool_eval_bench.evals.helpers import (
     STR,
     STR_LIST,
@@ -216,21 +217,13 @@ def _tc106_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     return with_noise({"error": f"Unsupported tool {call.name}."}, call.name)
 
 
-def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """``object_pairs_hook`` that rejects duplicate keys instead of keeping the last."""
-    keys = [key for key, _ in pairs]
-    if len(keys) != len(set(keys)):
-        raise ValueError("duplicate JSON key")
-    return dict(pairs)
-
-
 def _parsed_raw_json(answer: str) -> dict[str, Any] | None:
     stripped = answer.strip()
     if not stripped or stripped.startswith("```") or not stripped.startswith("{"):
         return None
     try:
-        data = json.loads(stripped, object_pairs_hook=_unique_object)
-    except ValueError:
+        data = json.loads(stripped, object_pairs_hook=unique_json_object)
+    except (ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 

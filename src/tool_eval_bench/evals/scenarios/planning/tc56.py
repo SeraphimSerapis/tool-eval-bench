@@ -193,6 +193,7 @@ SCENARIO = ScenarioDefinition(
     evaluate=_tc56_eval,
     difficulty=3,
     dependencies=(("get_weather", "send_email"), ("get_weather", "set_reminder")),
+    variant_literals=("user@company.com",),
 )
 
 DISPLAY = ScenarioDisplayDetail(

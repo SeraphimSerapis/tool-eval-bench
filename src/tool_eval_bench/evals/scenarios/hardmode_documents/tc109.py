@@ -6,7 +6,7 @@ import copy
 import json
 import re
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -17,6 +17,7 @@ from tool_eval_bench.domain.scenarios import (
     ScenarioState,
     ToolCallRecord,
 )
+from tool_eval_bench.domain.wire_hygiene import unique_json_object
 from tool_eval_bench.evals.helpers import (
     BOOL,
     STR,
@@ -245,14 +246,6 @@ def _tc109_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     return with_noise({"error": f"Unsupported tool {call.name}."}, call.name)
 
 
-def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """``object_pairs_hook`` that rejects duplicate keys instead of keeping the last."""
-    keys = [key for key, _ in pairs]
-    if len(keys) != len(set(keys)):
-        raise ValueError("duplicate JSON key")
-    return dict(pairs)
-
-
 def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Non-RFC-8259 JSON constant: {token}")
 
@@ -312,11 +305,11 @@ def _valid_reconciliation_json(state: ScenarioState) -> bool:
     try:
         data = json.loads(
             raw,
-            object_pairs_hook=_unique_object,
+            object_pairs_hook=unique_json_object,
             parse_float=Decimal,
             parse_constant=_reject_json_constant,
         )
-    except ValueError:
+    except (InvalidOperation, ValueError, RecursionError):
         return False
     if not isinstance(data, dict) or set(data) != _REQUIRED_KEYS:
         return False

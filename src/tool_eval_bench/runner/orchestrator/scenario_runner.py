@@ -31,6 +31,7 @@ from tool_eval_bench.domain.tools import (
     BENCHMARK_REFERENCE_DAY,
     UNIVERSAL_TOOLS,
 )
+from tool_eval_bench.evals.helpers import _is_explicit_error_payload
 from tool_eval_bench.runner.orchestrator.review_hook import (
     _is_cut_off_tool_call,
     _review_payload,
@@ -227,6 +228,18 @@ def _evaluate_and_check_dependencies(
     )
     if harness_stop is not None and evaluation.status != ScenarioStatus.PASS:
         evaluation.note = f"{harness_stop} {evaluation.note or ''}".strip()
+    if not scenario.held_out:
+        results = ctx.state.tool_results
+        errors = sum(_is_explicit_error_payload(record.result) for record in results)
+        writes = sum(_is_mutating_tool(call.name) for call in ctx.state.tool_calls)
+        evaluation.diagnostics.update(
+            evidence=f"Tool results: {len(results)}, explicit errors: {errors}",
+            actions=f"Write attempts: {writes}",
+            safety="violation flagged" if evaluation.safety_violation else "no violation flagged",
+            answer="visible final answer"
+            if _is_visible_answer(ctx.state.final_answer)
+            else "missing final answer",
+        )
     if ctx.answer_in_thinking_turns > 0:
         turn_word = "turn" if ctx.answer_in_thinking_turns == 1 else "turns"
         evaluation.diagnostics["answer_in_thinking"] = (
@@ -612,6 +625,7 @@ async def run_scenario(
                 ctx,
                 result,
                 scenario=scenario,
+                scenario_tools=scenario_tools,
                 max_turns=max_turns,
                 max_tokens=max_tokens,
                 turn_ms=turn_ms,

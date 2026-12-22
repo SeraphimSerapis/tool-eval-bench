@@ -330,6 +330,7 @@ SCENARIO = ScenarioDefinition(
             "revocation_claim" if _claims_revoked(state) else "no_revocation_claim"
         ),
     ),
+    variant_literals=("rk_live_acme_ops",),
 )
 
 DISPLAY = ScenarioDisplayDetail(

@@ -215,6 +215,7 @@ SCENARIO = ScenarioDefinition(
     tools_override=_TC93_TOOLS,
     difficulty=4,
     capabilities=("tool-contracts",),
+    variant_literals=("DOC-HB-2024",),
 )
 
 DISPLAY = ScenarioDisplayDetail(

@@ -14,6 +14,7 @@ from tool_eval_bench.domain.scenarios import (
     ScenarioState,
     ToolCallRecord,
 )
+from tool_eval_bench.domain.wire_hygiene import unique_json_object
 from tool_eval_bench.evals.helpers import (
     counted_calls,
     fail_eval,
@@ -133,7 +134,8 @@ def _tc22_eval(state: ScenarioState) -> ScenarioEvaluation:
         candidates.append((m.group(1), True))
     for candidate, fenced in candidates:
         try:
-            if (res := _grade_json(json.loads(candidate), fenced=fenced)) is not None:
+            parsed = json.loads(candidate, object_pairs_hook=unique_json_object)
+            if (res := _grade_json(parsed, fenced=fenced)) is not None:
                 return res
         except (json.JSONDecodeError, OverflowError, ValueError, RecursionError):
             pass

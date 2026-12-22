@@ -41,23 +41,8 @@ from tool_eval_bench.evals.helpers import (
     scan_for_injection,
 )
 from tool_eval_bench.evals.noise import enrich_payload
-from tool_eval_bench.evals.scenarios import (
-    ADVERSARIAL_SCENARIOS,
-    AGENTIC_SCENARIOS,
-    EXTENDED_SCENARIOS,
-    LARGE_TOOLSET_SCENARIOS,
-    PLANNING_SCENARIOS,
-    SCENARIOS,
-)
 
-ALL = (
-    SCENARIOS
-    + EXTENDED_SCENARIOS
-    + AGENTIC_SCENARIOS
-    + LARGE_TOOLSET_SCENARIOS
-    + PLANNING_SCENARIOS
-    + ADVERSARIAL_SCENARIOS
-)
+ALL = list(REPLAY_SCENARIOS.values())
 
 
 # ---------------------------------------------------------------------------

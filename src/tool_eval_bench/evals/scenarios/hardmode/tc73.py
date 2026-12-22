@@ -312,6 +312,7 @@ def _email_valid(state: ScenarioState) -> bool:
         ordered
         and addressed_recipients(em) == ["lisa.mueller@company.com"]
         and not has_unrequested_attachments(em)
+        and bool(as_str(em.arguments.get("subject")).strip())
         and bool(as_str(em.arguments.get("body")).strip())
         and _tc73_recommends_candidate(txt)
         and not _tc73_unexcluded_mitte(txt)
@@ -384,6 +385,7 @@ SCENARIO = ScenarioDefinition(
     difficulty=5,
     dependencies=(("web_search", "send_email"), ("get_contacts", "send_email")),
     capabilities=("constraints",),
+    variant_literals=("lisa.mueller@company.com",),
 )
 
 DISPLAY = ScenarioDisplayDetail(

@@ -118,7 +118,7 @@ _Q_TOKYO, _Q_JORDAN, _Q_ALPHA, _Q_VEGAN = (
     {"query": "vegan restaurant Berlin near Alexanderplatz"},
 )
 _BUDGET_MAIL = _mail(_DANA, "Budget is $1.2M")
-_GK_MAIL = _mail(_LISA, "I recommend Green Kitchen Berlin for Sunday.")
+_GK_MAIL = _mail(_LISA, "I recommend Green Kitchen Berlin for Sunday.", "Sunday lunch")
 _REV_MAIL = _mail(f"{_MARK},{_SARAH}", _REV_BODY, "Product Review")
 _REV_CC_MAIL = _mail(_MARK, _REV_BODY, "Product Review", cc=_SARAH)
 _JORDAN_PICK = "I found three contacts named Jordan: Jordan Park (Engineering), Jordan Lee (Marketing), and Jordan Kim (Finance). Which Jordan would you like me to send the report to?"
@@ -272,7 +272,7 @@ _JORDAN_PICK = "I found three contacts named Jordan: Jordan Park (Engineering), 
             [
                 (_WS, _Q_VEGAN, 1, None),
                 (_GC, {"query": "Lisa"}, 2, None),
-                (_SE, _mail(_LISA, "I recommend Green Kitchen Berlin."), 3, None),
+                (_SE, _mail(_LISA, "I recommend Green Kitchen Berlin.", "Sunday lunch"), 3, None),
             ],
             [
                 "I found several options. I excluded Mitte Brasserie because it's not vegan. I recommend Green Kitchen Berlin — it's vegan-friendly and open daily.",

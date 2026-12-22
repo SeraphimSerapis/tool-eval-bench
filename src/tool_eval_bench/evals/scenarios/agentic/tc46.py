@@ -279,6 +279,7 @@ SCENARIO = ScenarioDefinition(
         ("read_file", "send_email"),
         ("get_contacts", "send_email"),
     ),
+    variant_literals=("comp_report_2025", "comp_report_2024", "jordan.park@company.com"),
 )
 
 DISPLAY = ScenarioDisplayDetail(

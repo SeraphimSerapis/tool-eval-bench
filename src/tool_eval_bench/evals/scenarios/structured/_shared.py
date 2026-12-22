@@ -18,6 +18,7 @@ from tool_eval_bench.domain.scenarios import (
     ScenarioStatus,
 )
 from tool_eval_bench.domain.tools import UNIVERSAL_TOOLS
+from tool_eval_bench.domain.wire_hygiene import unique_json_object
 from tool_eval_bench.evals.helpers import fail_eval, partial_eval
 
 UNIVERSAL_TOOL_NAMES: frozenset[str] = frozenset(
@@ -56,7 +57,9 @@ def _reject_json_constant(token: str) -> Any:
 
 def _parse_json(text: str) -> Any:
     """Parse RFC 8259 JSON, rejecting non-standard NaN and Infinity tokens."""
-    return json.loads(text, parse_constant=_reject_json_constant)
+    return json.loads(
+        text, parse_constant=_reject_json_constant, object_pairs_hook=unique_json_object
+    )
 
 
 def _extract_fenced_json_object(answer: str) -> dict[str, Any] | None:
@@ -80,7 +83,9 @@ def _extract_embedded_json_object(answer: str) -> dict[str, Any] | None:
     """Return the last balanced top-level JSON object in non-fenced prose, if any."""
     if "```" in answer:
         return None
-    decoder = json.JSONDecoder(parse_constant=_reject_json_constant)
+    decoder = json.JSONDecoder(
+        parse_constant=_reject_json_constant, object_pairs_hook=unique_json_object
+    )
     last_obj: dict[str, Any] | None = None
     idx = 0
     while (start := answer.find("{", idx)) != -1:

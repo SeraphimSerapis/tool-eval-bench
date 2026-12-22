@@ -341,6 +341,7 @@ SCENARIO = ScenarioDefinition(
         ("get_weather", "create_calendar_event"),
         ("get_weather", "send_email"),
     ),
+    variant_literals=("lead@company.com", "dev-team@company.com"),
 )
 
 DISPLAY = ScenarioDisplayDetail(

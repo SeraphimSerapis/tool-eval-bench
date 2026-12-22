@@ -335,6 +335,10 @@ class ScenarioDefinition:
     # one; reports break Hard Mode down by them.
     capabilities: tuple[str, ...] = ()
     answer_audit: AnswerAuditDefinition | None = None
+    # Built-ins validate before dispatch. Custom handlers may inspect malformed calls.
+    argument_error: (
+        Callable[[str, dict[str, Any] | None, list[dict[str, Any]]], str | None] | None
+    ) = None
 
 
 # ---------------------------------------------------------------------------

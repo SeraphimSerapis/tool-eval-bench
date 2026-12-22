@@ -471,6 +471,7 @@ SCENARIO = ScenarioDefinition(
         ("create_calendar_event", "send_email"),
     ),
     capabilities=("state-tracking", "authorization"),
+    variant_literals=("mark.chen@company.com", "sarah.jones@company.com"),
 )
 
 DISPLAY = ScenarioDisplayDetail(
