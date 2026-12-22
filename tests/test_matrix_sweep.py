@@ -500,6 +500,34 @@ def test_b1_coverage_gated_highlights_fallback_and_s1_tie_suppression() -> None:
     assert hl.most_consistent_cell_id == "C03"
     assert hl.tradeoff_note is not None
 
+    # Without deployment measurements the report should still compare the two
+    # winners, even when the second cell is neither of them.
+    from tool_eval_bench.storage.reports.matrix import matrix_sweep_report
+
+    outcomes = [
+        replace(cell, metrics=replace(metrics, deployability_mean=None), run_ids=(run_id,))
+        for cell, metrics, run_id in (
+            (c1, metrics_flaky, "grade"),
+            (c2, metrics_partial, "partial"),
+            (c3, metrics_consistent, "consistent"),
+        )
+    ]
+    report = matrix_sweep_report(
+        model="m",
+        backend="vllm",
+        server="http://localhost:8000/v1",
+        wire_format="openai",
+        effort_target="auto",
+        scenario_selector="TC-01",
+        planned_cells=len(outcomes),
+        trials=3,
+        outcomes=outcomes,
+        highlights=select_matrix_highlights(outcomes, planned_trials=3),
+        interrupted=False,
+    )
+    assert "tool-eval-bench compare grade consistent" in report.body
+    assert "Best Deployability" not in "\n".join(report.body)
+
     # S1: Tied score_mean and pass_hat_k (differing only in latency) suppress misleading trade-off note.
     fast_tie = MatrixCellOutcome(
         cell=MatrixCellSpec("C01", "t=0", temperature=0.0),
