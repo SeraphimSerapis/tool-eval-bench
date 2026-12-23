@@ -21,16 +21,21 @@ from tool_eval_bench.domain.plugin import strip_thinking
 # read as a sign.  A trailing "%" or unit is left in place and simply not part
 # of the number.
 _CURRENCY = r"[$€£¥]"
-_NUMBER = rf"(?:-?{_CURRENCY}?|{_CURRENCY}-)\d[\d,]*(?:\.\d+)?(?![\d.,]*\d)"
+_SIGN_CURRENCY = rf"(?:-?{_CURRENCY}?|{_CURRENCY}-)"
+_NONEMPTY_PREFIX_RE = re.compile(rf"^(?:-{_CURRENCY}?|{_CURRENCY}-?)\s+")
+_NUMBER = rf"{_SIGN_CURRENCY}\d[\d,]*(?:\.\d+)?(?![\d.,]*\d|[ \t]*\\[dt]?frac\{{)"
 
 # "1/2" or the mixed "5 1/2".  A zero denominator is not a fraction, and neither
 # is a date such as 12/25/2020.
 _UNSIGNED = r"\d[\d,]*(?:\.\d+)?"
+_WHOLE = r"\d+(?:,\d{3})*"
 _FRACTION = (
-    rf"(?:-?{_CURRENCY}?|{_CURRENCY}-)(?:\d+[ \t]+)?{_UNSIGNED}"
+    rf"{_SIGN_CURRENCY}(?:{_WHOLE}[ \t]+)?{_UNSIGNED}"
     rf"/(?=[\d.,]*[1-9]){_UNSIGNED}(?![\d.,]*\d|/)"
 )
-_LATEX_FRACTION = rf"\\[dt]?frac\{{\s*-?{_UNSIGNED}\s*\}}\{{\s*{_UNSIGNED}\s*\}}"
+_LATEX_FRACTION = rf"\\[dt]?frac\{{\s*-?{_UNSIGNED}\s*\}}\{{\s*-?{_UNSIGNED}\s*\}}"
+_LATEX_QUANTITY = rf"{_SIGN_CURRENCY}(?:{_WHOLE}[ \t]*)?{_LATEX_FRACTION}"
+_LATEX_LEAD = rf"{_LATEX_QUANTITY}(?!\s*(?:\\(?:times|cdot|div)\b|[+\-*/=]))"
 
 # Digit groups in LaTeX: "70{,}000", "70\,000" and "70,\!000" are all 70,000.
 _LATEX_GROUPS_RE = re.compile(r"(?<![\d.])\d{1,3}(?:(?:\{,\}|\\,|,\\!)\d{3})+(?!\d)")
@@ -39,17 +44,17 @@ _LATEX_SEPARATOR_RE = re.compile(r"\{,\}|\\,|,\\!")
 _UNIT_RE = re.compile(r"(?<=\d)(?:\s|~|\\[,;: ])*(?:[A-Za-z][A-Za-z\s.]*)?$")
 
 _MARKER_RE = re.compile(r"####\s*([^\n]+)")
-_MARKER_LEAD_RE = re.compile(rf"^\s*({_FRACTION}|{_NUMBER})")
+_MARKER_LEAD_RE = re.compile(rf"^\s*\$?({_LATEX_LEAD}|{_FRACTION}|{_NUMBER})")
 _BOXED_RE = re.compile(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}")
 _LATEX_TEXT_RE = re.compile(r"\\(?:text|mathrm|mathbf)\{([^{}]*)\}")
 _ANSWER_RE = re.compile(
-    rf"(?:the\s+answer\s+is|answer\s*[:=])\s*[*_`]*({_FRACTION}|{_NUMBER})",
+    rf"(?:the\s+answer\s+is|answer\s*[:=])\s*[*_`]*\$?({_LATEX_QUANTITY}|{_FRACTION}|{_NUMBER})",
     re.IGNORECASE,
 )
 # Standalone numbers: not glued to a word, a decimal point, or a fraction slash.
 # A LaTeX fraction is one number, so its denominator never stands alone.
 _STANDALONE_RE = re.compile(
-    rf"(?:(?<![\w.,/])-?(?:\d+[ \t]*)?)?{_LATEX_FRACTION}|(?<![\w./]){_NUMBER}(?!/)"
+    rf"(?:(?<![\w.,/]){_SIGN_CURRENCY}(?:{_WHOLE}[ \t]*)?)?{_LATEX_FRACTION}|(?<![\w./]){_NUMBER}(?!/)"
 )
 
 
@@ -88,7 +93,7 @@ def _parse_boxed(raw: str) -> float | None:
 def _parse_quantity(raw: str) -> float | None:
     """Parse text that is exactly one number or fraction, optionally with a unit."""
     text = re.sub(_LATEX_FRACTION, _plain_fraction, raw).strip().strip("$").strip()
-    text = re.sub(r"^-\s+", "-", _UNIT_RE.sub("", text.rstrip(".")))
+    text = _NONEMPTY_PREFIX_RE.sub(lambda m: m.group().rstrip(), _UNIT_RE.sub("", text.rstrip(".")))
     if re.fullmatch(_NUMBER, text):
         return _parse_number(text)
     if not re.fullmatch(_FRACTION, text):
@@ -100,12 +105,18 @@ def _parse_quantity(raw: str) -> float | None:
     if whole is None or numerator is None or not denominator:
         return None  # A runaway string of digits overflows a float.
     value = whole + numerator / denominator
+    if not math.isfinite(value):
+        return None
     return -value if "-" in text else value
 
 
 def _plain_fraction(match: re.Match[str]) -> str:
     r"""Rewrite ``\frac{1}{2}`` as `` 1/2``; the space keeps ``5\frac{1}{2}`` mixed."""
-    return " " + "/".join(re.findall(rf"-?{_UNSIGNED}", match.group()))
+    num, den = re.findall(rf"-?{_UNSIGNED}", match.group())
+    if den.startswith("-"):
+        den = den[1:]
+        num = num[1:] if num.startswith("-") else f"-{num}"
+    return f" {num}/{den}"
 
 
 def extract_answer(text: str) -> tuple[float | None, str]:
