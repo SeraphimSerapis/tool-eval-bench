@@ -25,7 +25,8 @@ gets history, diffing, and the leaderboard without writing any of it.
 (or use `plugins/_runner.py::run_concurrent_items`, `rating_for_score_thresholds`, and
 `accuracy_result_details`); the shared live display in `cli/plugin_progress.py` turns it into a
 progress bar and a running tally. Put `correct`, `is_error`, and the item's prompt into
-`item_info` and the tally accounting works unchanged.
+`item_info` and the tally accounting works unchanged. Pass `interval=True` to
+`accuracy_result_details` only when the score is one right-or-wrong result per independent question.
 
 ## The steps
 

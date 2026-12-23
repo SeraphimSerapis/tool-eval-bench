@@ -19,6 +19,7 @@ from tool_eval_bench.domain.plugin import (
     raise_for_transport_error,
 )
 from tool_eval_bench.plugins._runner import (
+    accuracy_interval_text,
     accuracy_result_details,
     escape_md_cell,
     rating_for_score_thresholds,
@@ -280,6 +281,7 @@ class MMLUPlugin(BenchmarkPlugin):
                 total=total,
                 errors=error_count,
                 truncated=truncated_count,
+                interval=True,
                 extra={
                     "n_shots": n_shots,
                     "dataset_size": 14042,
@@ -308,10 +310,12 @@ class MMLUPlugin(BenchmarkPlugin):
     def render_report_section(self, result: BenchmarkResult) -> list[str]:
         """Render Markdown report section for MMLU results."""
         d = result.details
+        interval = accuracy_interval_text(d)
         lines = [
             "## MMLU — Massive Multitask Language Understanding",
             "",
             f"**Accuracy:** {result.score:.1f}% ({d['correct']}/{d['total']})",
+            *([f"**95% Interval:** {interval}"] if interval else []),
             f"**Rating:** {result.rating}",
             f"**Duration:** {result.duration_seconds:.1f}s",
             f"**Tokens:** {result.total_tokens:,}",

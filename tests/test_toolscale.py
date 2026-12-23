@@ -11,6 +11,7 @@ import pytest
 
 from tool_eval_bench.domain.adapters import ChatCompletionResult, ProviderToolCall
 from tool_eval_bench.domain.tools_large import LARGE_TOOLSET
+from tool_eval_bench.plugins._runner import wilson_interval
 from tool_eval_bench.plugins.registry import available_plugins, get_plugin
 from tool_eval_bench.plugins.toolscale import aggregate
 from tool_eval_bench.plugins.toolscale import plugin as plugin_mod
@@ -42,7 +43,6 @@ from tool_eval_bench.plugins.toolscale.similarity import TfidfSpace, ToolSimilar
 from tool_eval_bench.plugins.toolscale.stats import (
     bootstrap_mean_interval,
     slope_per_doubling,
-    wilson_interval,
 )
 
 _QUALIFIERS = ("alpha", "beta", "gamma", "delta")

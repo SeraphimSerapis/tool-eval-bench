@@ -30,6 +30,7 @@ from tool_eval_bench.cli.plugin_progress import (
     truncate,
 )
 from tool_eval_bench.domain.models import RunContext
+from tool_eval_bench.plugins._runner import accuracy_interval_text
 
 
 def dataset_identity(details: Mapping[str, Any]) -> dict[str, Any]:
@@ -45,6 +46,12 @@ def _accuracy_metrics(score: float, details: Mapping[str, Any]) -> list[str]:
         f"- **Accuracy**: **{score:.1f}%**",
         f"- **Completion**: {details.get('completion_rate', 100.0):.1f}%",
     ]
+
+
+def _interval_suffix(details: Mapping[str, Any], *, accuracy_key: str = "accuracy") -> str:
+    """The score's stored 95% interval for the console line, or nothing without one."""
+    text = accuracy_interval_text(details, accuracy_key=accuracy_key)
+    return f" [dim]· 95% interval {text}[/]" if text else ""
 
 
 @dataclass(frozen=True)
@@ -266,7 +273,7 @@ def run_gsm8k_benchmark(
         format_progress=_qa_progress,
         format_finish=_qa_finish,
         print_summary=lambda res: console.print(
-            f"  [bold]GSM8K Accuracy:[/] [bold magenta]{res.score:.1f}%[/] ({res.details['correct']}/{res.details['total']})"
+            f"  [bold]GSM8K Accuracy:[/] [bold magenta]{res.score:.1f}%[/] ({res.details['correct']}/{res.details['total']}){_interval_suffix(res.details)}"
         ),
         config_head={"n_shots": n_shots, "limit": limit},
         config_tail=lambda d: {
@@ -317,7 +324,7 @@ def _print_category_summary(console: Console, title: str, accent: str, res: Any)
     """Print headline accuracy and per-category breakdown for MMLU / MMLU-Pro."""
     d = res.details
     console.print(
-        f"  [bold]{title} Accuracy:[/] [bold {accent}]{res.score:.1f}%[/] ({d['correct']}/{d['total']})"
+        f"  [bold]{title} Accuracy:[/] [bold {accent}]{res.score:.1f}%[/] ({d['correct']}/{d['total']}){_interval_suffix(d)}"
     )
     if cats := d.get("categories", {}):
         console.print(
@@ -598,6 +605,7 @@ def run_ifeval_benchmark(
         console.print(
             f"  [bold]IFEval Prompt Accuracy:[/] [bold green]{d.get('prompt_accuracy', 0):.1f}%[/] "
             f"({d['prompts_passed']}/{d['total']})"
+            f"{_interval_suffix(d, accuracy_key='prompt_accuracy')}"
         )
         console.print(
             f"  [bold]IFEval Instruction Accuracy:[/] [bold cyan]{d.get('instruction_accuracy', 0):.1f}%[/] "

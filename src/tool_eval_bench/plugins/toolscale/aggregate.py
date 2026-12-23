@@ -9,6 +9,7 @@ from statistics import fmean
 from typing import Any
 
 from tool_eval_bench.domain.tools_large import LARGE_TOOLSET
+from tool_eval_bench.plugins._runner import wilson_interval
 from tool_eval_bench.plugins.toolscale.catalog import Catalog
 from tool_eval_bench.plugins.toolscale.grid import (
     AXES,
@@ -25,7 +26,6 @@ from tool_eval_bench.plugins.toolscale.stats import (
     bootstrap_mean_interval,
     sample_stddev,
     slope_per_doubling,
-    wilson_interval,
 )
 
 # Relative position buckets for the "where in the list was the target" table.

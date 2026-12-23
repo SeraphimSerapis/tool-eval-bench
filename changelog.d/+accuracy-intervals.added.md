@@ -1,0 +1,1 @@
+**Accuracy intervals**: GSM8K, MMLU, MMLU-Pro and IFEval prompt-level accuracy now show a 95% Wilson interval in the console and the Markdown report, and store it as `accuracy_ci95` (`prompt_accuracy_ci95` for IFEval), so a score from 20 questions no longer looks as firm as one from 1,000. Scores, ratings and existing fields are unchanged.

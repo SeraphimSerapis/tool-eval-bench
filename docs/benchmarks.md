@@ -61,6 +61,9 @@ tool-eval-bench bench --mmlu-pro --ifeval --gsm8k    # run multiple after tool-e
 | `--mmlu-limit` | 500 | Max questions, sampled proportionally across subjects (0 = all 14,042) |
 | `--mmlu-subjects` | all | Comma-separated subjects or categories (e.g. `STEM,philosophy`); names match in any case, unknown names fail the run |
 
+Each accuracy score is shown with a 95% interval, which is wide on a quick test: 70% on 20 questions
+means roughly 48% to 85%.
+
 How each benchmark extracts and grades answers, how truncated answers and
 rejected requests count, and how dataset revisions are pinned is covered in
 [methodology.md](methodology.md#accuracy-benchmarks-pluggable).

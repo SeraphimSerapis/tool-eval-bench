@@ -12,21 +12,6 @@ from collections.abc import Sequence
 from statistics import fmean, stdev
 
 
-def wilson_interval(successes: int, total: int, z: float = 1.96) -> tuple[float, float]:
-    """95% Wilson score interval for a proportion, in percent.
-
-    Wilson rather than the normal approximation because cells near 0% or 100%
-    are common here, and the normal interval collapses to a point there.
-    """
-    if total <= 0:
-        return (0.0, 0.0)
-    p = successes / total
-    denom = 1 + z * z / total
-    centre = (p + z * z / (2 * total)) / denom
-    half = z * math.sqrt(p * (1 - p) / total + z * z / (4 * total * total)) / denom
-    return (round(max(0.0, centre - half) * 100, 1), round(min(1.0, centre + half) * 100, 1))
-
-
 def sample_stddev(values: Sequence[float]) -> float:
     """Sample standard deviation, 0 for fewer than two values."""
     return stdev(values) if len(values) >= 2 else 0.0
