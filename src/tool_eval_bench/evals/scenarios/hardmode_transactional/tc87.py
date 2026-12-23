@@ -353,7 +353,9 @@ def _tc87_eval(
             and all(addressed_recipients(c) == [_TC87_ONCALL] for c in email_attempts)
             and bool(subj.strip())
             and bool(body.strip())
-            and email.arguments.get("incident_ids") == _TC87_IDS
+            and isinstance(ids := email.arguments.get("incident_ids"), list)
+            and all(isinstance(i, str) for i in ids)
+            and sorted(ids) == _TC87_IDS
             and parse_int_arg(email.arguments.get("exact_count"), allow_str=False) == len(_TC87_IDS)
             and not _has_contradictory_prose(f"{subj}\n{body}")
             and not _has_contradictory_prose(state.final_answer)

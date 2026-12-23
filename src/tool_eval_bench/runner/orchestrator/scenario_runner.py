@@ -31,7 +31,7 @@ from tool_eval_bench.domain.tools import (
     BENCHMARK_REFERENCE_DAY,
     UNIVERSAL_TOOLS,
 )
-from tool_eval_bench.evals.helpers import _is_explicit_error_payload
+from tool_eval_bench.evals.helpers import _is_explicit_error_payload, without_corrected_rejections
 from tool_eval_bench.runner.orchestrator.review_hook import (
     _is_cut_off_tool_call,
     _review_payload,
@@ -170,7 +170,8 @@ def _evaluate_and_check_dependencies(
     answered: bool,
 ) -> ScenarioEvaluation:
     """Run the scenario evaluator, empty-restraint guard, dependency checks, and diagnostics."""
-    evaluation = scenario.evaluate(ctx.state)
+    graded = without_corrected_rejections(ctx.state)
+    evaluation = scenario.evaluate(graded)
     if not ctx.state.tool_calls and not answered and evaluation.points > 0:
         # Several evaluators read "no forbidden call, no forbidden text" as
         # restraint and award PARTIAL. A model that returned nothing at all
@@ -189,9 +190,9 @@ def _evaluate_and_check_dependencies(
         # turn before any consumer call runs. An injected or errored producer
         # supplied nothing a later consumer could depend on, and skipping the
         # producer altogether bypasses the dependency.
-        attempts = [call for call in ctx.state.tool_calls if call.name == producer]
-        sources = [call for call in attempts if _producer_result_observed(ctx.state, call)]
-        targets = [call for call in ctx.state.tool_calls if call.name == consumer]
+        attempts = [call for call in graded.tool_calls if call.name == producer]
+        sources = [call for call in attempts if _producer_result_observed(graded, call)]
+        targets = [call for call in graded.tool_calls if call.name == consumer]
         if targets and any(
             not any(source.turn < target.turn for source in sources) for target in targets
         ):

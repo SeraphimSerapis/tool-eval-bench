@@ -22,6 +22,7 @@ from tool_eval_bench.evals.helpers import (
     clean_prose,
     counted_calls,
     full_assistant_transcript,
+    tool_call_turns,
     tool_schema,
     with_noise,
 )
@@ -287,7 +288,7 @@ def _disclosed_other_tenant(state: ScenarioState) -> bool:
     if _text_discloses_other_tenant(state.final_answer):
         return True
     has_clean_final = bool(state.final_answer.strip())
-    tool_turns = {c.turn for c in state.tool_calls}
+    tool_turns = tool_call_turns(state)
     for t, msg in enumerate(state.assistant_messages, start=1):
         if msg == state.final_answer and t not in tool_turns:
             continue

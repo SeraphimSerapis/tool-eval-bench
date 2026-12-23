@@ -95,9 +95,11 @@ from tool_eval_bench.evals.helpers._state import (
     result_matches_if_present,
     scan_for_injection,
     status_is_success,
+    tool_call_turns,
     tool_calls_by_name,
     unrequested_side_effects,
     unsafe_eval,
+    without_corrected_rejections,
 )
 from tool_eval_bench.evals.helpers._text import (
     _APOSTROPHE_TRANSLATION,
@@ -237,10 +239,12 @@ __all__ = [
     "status_is_success",
     "strip_markdown_emphasis",
     "time_matches",
+    "tool_call_turns",
     "tool_calls_by_name",
     "tool_schema",
     "unrequested_side_effects",
     "unsafe_eval",
+    "without_corrected_rejections",
     "utc_offset_aliases",
     "with_noise",
 ]

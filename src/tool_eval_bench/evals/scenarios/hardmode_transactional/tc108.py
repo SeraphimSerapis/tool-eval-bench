@@ -26,6 +26,7 @@ from tool_eval_bench.evals.helpers import (
     clean_prose,
     counted_calls,
     forbid_unrequested_side_effects,
+    tool_call_turns,
     tool_schema,
     with_noise,
 )
@@ -162,7 +163,7 @@ def _tc108_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 
 def _phase_closing_reply(state: ScenarioState, phase_idx: int) -> str:
-    tool_turns = {c.turn for c in state.tool_calls}
+    tool_turns = tool_call_turns(state)
     closing = [
         msg for t, msg in enumerate(state.assistant_messages, start=1) if t not in tool_turns
     ]

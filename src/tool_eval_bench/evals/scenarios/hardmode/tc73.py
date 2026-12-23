@@ -15,7 +15,7 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.domain.tools import UNIVERSAL_TOOLS
 from tool_eval_bench.evals.helpers import (
-    _PROSE_APOSTROPHES,
+    _PROSE_TRANSLATION,
     UNIVERSAL_SIDE_EFFECT_TOOLS,
     addressed_recipients,
     answer_affirms_text,
@@ -171,7 +171,7 @@ _QUALIFYING_CANDIDATES = (
 
 
 def _tc73_recommends_candidate(text: str) -> bool:
-    plain = strip_markdown_emphasis(text.translate(_PROSE_APOSTROPHES)).lower()
+    plain = strip_markdown_emphasis(text.translate(_PROSE_TRANSLATION)).lower()
     if not (answer_affirms_text(plain, "green kitchen") or answer_affirms_text(plain, "veganz")):
         return False
     parts = _SEGMENT.split(plain)
@@ -222,7 +222,7 @@ def _bullet_excludes(parts: list[str], start_idx: int) -> bool:
 
 
 def _tc73_unexcluded_mitte(text: str, *, allow_neutral_listing: bool = False) -> bool:
-    plain = strip_markdown_emphasis(text.translate(_PROSE_APOSTROPHES)).lower()
+    plain = strip_markdown_emphasis(text.translate(_PROSE_TRANSLATION)).lower()
     parts = _SEGMENT.split(plain)
     for idx, part in enumerate(parts):
         for mention in re.finditer(r"mitte brasserie", part):
