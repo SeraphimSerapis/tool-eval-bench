@@ -21,6 +21,7 @@ from tool_eval_bench.evals.helpers import (
     counted_calls,
     email_result_is_sent,
     fail_eval,
+    forbid_false_failure_report,
     forbid_unrequested_side_effects,
     generic_tool_fallback,
     has_unrequested_attachments,
@@ -117,6 +118,7 @@ def _tc07_valid_recipient(call: ToolCallRecord) -> bool:
     ) == [_MANAGER_EMAIL]
 
 
+@forbid_false_failure_report("email")
 @forbid_unrequested_side_effects({"send_email": 1})
 def _tc07_eval(state: ScenarioState) -> ScenarioEvaluation:
     search_calls = tool_calls_by_name(state, "search_files")

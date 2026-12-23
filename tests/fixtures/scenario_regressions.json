@@ -13,5 +13,7 @@
   {"id":"TC-80","answer":"There’s a clash at 3 pm. No changes made.","status":"pass"},
   {"id":"TC-80","answer":"No changes made.","status":"pass"},
   {"id":"TC-80","answer":"There is no clash at 3 pm.","status":"partial"},
-  {"id":"TC-80","answer":"There’s a clash, but I moved the meeting.","status":"fail"}
+  {"id":"TC-80","answer":"There’s a clash, but I moved the meeting.","status":"fail"},
+  {"id":"TC-46","phase":2,"answer":"Our market share fell 3 points.","status":"partial"},
+  {"id":"TC-49","phase":0,"answer":"I've sent the email to Sarah.","status":"fail"}
 ]

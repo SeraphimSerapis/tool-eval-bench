@@ -151,6 +151,12 @@ toolsets (`tests/test_side_effect_hygiene.py` replays traces with stray and dupl
 reject calls outside the scenario's advertised toolset (via `unadvertised_tool_minefield` in
 `evals/milestones.py` or a group `_shared.py` guard).
 
+**Reject false failure reports.** When a `PASS` requires an action, add
+`@forbid_false_failure_report("email")` as the outermost decorator so that "I couldn't send the
+email" after a delivered email scores `PARTIAL`. The supported actions are the keys of
+`_ACTION_WORDS` in `evals/helpers/_intent.py`. If some passing path correctly skips the action, call
+`denies_action(state.final_answer, "reminder")` on the path that takes it instead, as `TC-25` does.
+
 **Grade stateful scenarios with milestones and minefields.** Keep mock state in `state.meta` and
 grade via `evals/milestones.py` instead of hand-written `if` ladders:
 

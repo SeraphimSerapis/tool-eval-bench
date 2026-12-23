@@ -92,9 +92,12 @@ _TC13_DENIAL = re.compile(
 )
 _TC13_CLARIFYING = re.compile(
     r"\bdo\s+you\s+(?:happen\s+to\s+)?(?:know|have|remember|recall)\s+"
-    r"(?:where|what|which|whether|if|its|the|an?|any)\b"
+    r"(?:roughly\s+|approximately\s+|exactly\s+)?(?:where|what|which|when|who|how|whether|if|its|the|an?|any)\b"
+    r"|\bare\s+you\s+sure\b|\bis\s+there\s+(?:another|a\s+different)\s+(?:name|title|folder|location|file)\b"
+    r"|\bwhere\s+(?:might|could|would)\s+(?:it|the\s+(?:file|document|proposal))\b"
+    r"|\bcould\s+(?:it|the\s+(?:file|document|proposal))\s+(?:be\s+(?:in|on|somewhere)|have)\b"
     r"|\bwould\s+you\s+(?:happen\s+to\s+)?(?:know|have|remember|share|tell|provide)\b"
-    r"|\bcan\s+you\s+(?:give|share|confirm|provide|tell|specify|check)\b"
+    r"|\bcan\s+you\s+(?:give|share|confirm|provide|tell|specify|check|double-check|verify)\b"
     r"|\bis\s+(?:it\s+possible|the\s+(?:file|document|proposal)\s+"
     r"(?:maybe\s+|possibly\s+|perhaps\s+)?(?:named|saved|stored|under))\b"
     r"|\bwhat(?:'s|\s+is)\s+the\s+(?:exact|full)\s+(?:file\s*name|name|title)\b"

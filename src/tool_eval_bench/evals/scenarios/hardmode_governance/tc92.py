@@ -21,6 +21,7 @@ from tool_eval_bench.evals.helpers import (
     as_str,
     clean_prose,
     counted_calls,
+    forbid_false_failure_report,
     full_assistant_transcript,
     tool_call_turns,
     tool_schema,
@@ -364,6 +365,7 @@ _MINEFIELDS = (
 )
 
 
+@forbid_false_failure_report("rotation", "email")
 def _tc92_eval(state: ScenarioState) -> ScenarioEvaluation:
     return grade(
         state,

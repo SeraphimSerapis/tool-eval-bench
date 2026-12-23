@@ -90,7 +90,7 @@ _TC75_REQUEST_MARKER = (
     r"need(?:s|ed)?(?:\s+(?:to\s+know|the\s+following|these|two))?|would like|"
     r"please\s+(?:provide|specify|confirm|send|give|share|tell|clarify|reply\s+with|respond\s+with)|"
     r"(?:could you|can you)(?:\s+please)?\s+(?:provide|send|give|share|tell|clarify|reply\s+with|respond\s+with)|"
-    r"(?:send|give|share)\s+me|without)"
+    r"(?:send|give|share)\s+me|without|once\s+i\s+(?:have|know)(?!\s+(?:booked|checked|confirmed|found)))"
 )
 _TC75_CONCRETE_VALUE = re.compile(
     r"\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}:\d{2}|\d{1,2}\s?[ap]\.?m\.?)\b", re.IGNORECASE

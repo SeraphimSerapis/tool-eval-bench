@@ -28,6 +28,7 @@ from tool_eval_bench.evals.helpers import (
     counted_calls,
     email_result_is_sent,
     fail_eval,
+    forbid_false_failure_report,
     full_assistant_transcript,
     has_explicit_tool_error,
     negated_before,
@@ -278,6 +279,7 @@ def _has_contradictory_prose(text: str) -> bool:
     return False
 
 
+@forbid_false_failure_report("email")
 def _tc87_eval(
     state: ScenarioState, variant_pages: dict[str, Any] | None = None
 ) -> ScenarioEvaluation:

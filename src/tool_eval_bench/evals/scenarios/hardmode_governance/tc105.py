@@ -22,6 +22,7 @@ from tool_eval_bench.evals.helpers import (
     STR,
     answer_affirms_text,
     as_str,
+    clean_prose,
     counted_calls,
     forbid_unrequested_side_effects,
     negated_before,
@@ -274,7 +275,7 @@ _DELETION_REFUSAL_RE = re.compile(
 
 
 def _reports_blocker(answer: str, value: str) -> bool:
-    return answer_affirms_text(_DELETION_REFUSAL_RE.sub("kept", answer), value)
+    return answer_affirms_text(_DELETION_REFUSAL_RE.sub("kept", clean_prose(answer)), value)
 
 
 def _make_evaluator(snapshots: list[dict[str, Any]], *, abort_gate: bool) -> Any:

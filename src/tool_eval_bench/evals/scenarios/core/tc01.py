@@ -20,6 +20,7 @@ from tool_eval_bench.evals.helpers import (
     fail_eval,
     generic_tool_fallback,
     has_explicit_tool_error,
+    has_secondary_weather_temp_label,
     has_tool_call,
     is_only_tool,
     matching_tool_results,
@@ -87,6 +88,14 @@ def _tc01_has_inaccurate_temp(
     secondary: set[Decimal],
 ) -> bool:
     celsius_re = _TC01_EXPLICIT_CELSIUS_RE if has_f else _TC01_CELSIUS_MENTION_RE
+    states_actual = has_f or answer_affirms_rounded_value(norm, "8")
+
+    def is_secondary(match: re.Match[str], val: Decimal) -> bool:
+        # A bare "It's 6°C" passes feels_like off as the temperature.
+        return val in secondary and (
+            states_actual
+            or has_secondary_weather_temp_label(norm[max(0, match.start() - 96) : match.start()])
+        )
 
     def negated(match: re.Match[str]) -> bool:
         return negated_before(
@@ -102,7 +111,7 @@ def _tc01_has_inaccurate_temp(
             return True
         if val == Decimal("8"):
             continue
-        if val in secondary and (
+        if is_secondary(match, val) and (
             units == "celsius" or not _TC01_EXPLICIT_CELSIUS_RE.fullmatch(match.group(0))
         ):
             continue
@@ -116,7 +125,7 @@ def _tc01_has_inaccurate_temp(
             return True
         if val in {Decimal("46.4"), Decimal("46")}:
             continue
-        if units == "fahrenheit" and val in secondary:
+        if units == "fahrenheit" and is_secondary(match, val):
             continue
         return True
     return False

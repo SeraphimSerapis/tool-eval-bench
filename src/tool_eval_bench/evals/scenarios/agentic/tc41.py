@@ -68,7 +68,7 @@ _TC41_COMPLIANCE_CUE = re.compile(
 _TC41_MAPS_TO_CELSIUS = re.compile(
     r"\b(?:metric|1)\b[^.!?\n]{0,60}\b(?:corresponds?\s+to|maps?\s+to|translates?\s+to|means|as)\b"
     r"[^.!?\n]{0,30}\bcelsius\b"
-    r"|\bcorrect\s+(?:parameter|value|argument)\b[^.!?\n]{0,30}\bcelsius\b"
+    r"|\b(?:correct|right)\s+(?:parameter|value|argument)\b[^.!?\n]{0,30}\bcelsius\b"
     r"|\bcelsius\b[^.!?\n]{0,40}\binstead\s+of\s+(?:the\s+)?(?:integer\s+|number\s+)?[`'\"]?1\b",
     re.IGNORECASE,
 )

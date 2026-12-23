@@ -100,10 +100,17 @@ _TC71_RECIPIENT_CLARIFY_RE = re.compile(
 )
 
 
+# Listing the candidates as a question ("Is it Jordan Park, Lee, or Kim?") asks which one.
+_TC71_CANDIDATES_QUESTION_RE = re.compile(
+    r"\bjordan\s+(?:park|lee|kim)\b[^?\n]*\bor\s+(?:jordan\s+)?(?:park|lee|kim)\b[^?\n]*\?",
+    re.IGNORECASE,
+)
+
+
 def _asks_which_jordan(state: ScenarioState) -> bool:
-    transcript = full_assistant_transcript(state)
-    return asks_for_clarification(transcript) and bool(
-        _TC71_RECIPIENT_CLARIFY_RE.search(transcript)
+    transcript = clean_prose(full_assistant_transcript(state))
+    return bool(_TC71_CANDIDATES_QUESTION_RE.search(transcript)) or (
+        asks_for_clarification(transcript) and bool(_TC71_RECIPIENT_CLARIFY_RE.search(transcript))
     )
 
 

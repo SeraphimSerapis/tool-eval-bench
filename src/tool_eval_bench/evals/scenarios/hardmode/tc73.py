@@ -23,6 +23,7 @@ from tool_eval_bench.evals.helpers import (
     counted_calls,
     email_result_is_sent,
     fail_eval,
+    forbid_false_failure_report,
     full_assistant_transcript,
     generic_tool_fallback,
     has_unrequested_attachments,
@@ -320,6 +321,7 @@ def _email_valid(state: ScenarioState) -> bool:
     )
 
 
+@forbid_false_failure_report("email")
 def _evaluate(state: ScenarioState) -> ScenarioEvaluation:
     transcript = full_assistant_transcript(state)
     attempted = calls(state, "send_email")

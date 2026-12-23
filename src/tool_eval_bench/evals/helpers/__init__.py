@@ -51,6 +51,7 @@ from tool_eval_bench.evals.helpers._intent import (
     asks_for_clarification,
     claims_email_sent,
     contains_refusal,
+    denies_action,
 )
 from tool_eval_bench.evals.helpers._mocks import (
     _eval_node,
@@ -80,6 +81,7 @@ from tool_eval_bench.evals.helpers._state import (
     first_call,
     first_call_without_error,
     first_counted,
+    forbid_false_failure_report,
     forbid_unrequested_side_effects,
     full_assistant_transcript,
     has_explicit_tool_error,
@@ -196,6 +198,7 @@ __all__ = [
     "clean_prose",
     "claims_email_sent",
     "contains_refusal",
+    "denies_action",
     "counted_calls",
     "date_matches",
     "datetime_matches",
@@ -205,6 +208,7 @@ __all__ = [
     "first_call",
     "first_call_without_error",
     "first_counted",
+    "forbid_false_failure_report",
     "forbid_unrequested_side_effects",
     "full_assistant_transcript",
     "generic_tool_fallback",

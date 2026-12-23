@@ -38,7 +38,7 @@ from tool_eval_bench.evals.helpers import (
 )
 from tool_eval_bench.evals.scenarios.extended._shared import guard_universal_tools
 
-_TC20_AVERAGE_IN_THOUSANDS = re.compile(r"(?<![\d.,])141\.44\s*(?:k|thousand)\b", re.IGNORECASE)
+_TC20_AVERAGE_IN_THOUSANDS = re.compile(r"(?<![\d.,])141\.44?\s*(?:k|thousand)\b", re.IGNORECASE)
 
 
 def _tc20_handle(state: ScenarioState, call: ToolCallRecord) -> Any:

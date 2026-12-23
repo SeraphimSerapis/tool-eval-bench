@@ -21,6 +21,7 @@ from tool_eval_bench.evals.helpers import (
     counted_calls,
     date_matches,
     fail_eval,
+    forbid_false_failure_report,
     forbid_unrequested_side_effects,
     generic_tool_fallback_simple,
     next_weekday_after_reference,
@@ -127,6 +128,7 @@ def _tc17_candidate_dates(state: ScenarioState) -> tuple[str, ...]:
     return (first,)
 
 
+@forbid_false_failure_report("event")
 @forbid_unrequested_side_effects({"create_calendar_event": 1})
 @guard_universal_tools
 def _tc17_eval(state: ScenarioState) -> ScenarioEvaluation:

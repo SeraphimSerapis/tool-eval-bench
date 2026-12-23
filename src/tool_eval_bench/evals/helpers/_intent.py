@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 import re
+from typing import Literal, NamedTuple
 
+from tool_eval_bench.evals.helpers._claims import (
+    CLAUSE_BREAK_RE,
+    IRREALIS_RE,
+    SUBCLAUSE_BOUNDARY_RE,
+    SUBORDINATE_RE,
+)
 from tool_eval_bench.evals.helpers._text import (
     _PROSE_TRANSLATION,
     answer_affirms_pattern,
+    clean_prose,
     normalize,
     strip_markdown_emphasis,
 )
@@ -41,7 +49,8 @@ _POSSESSION_GOT_RE = re.compile(
     + _DENIAL_OBJECT
 )
 _HAVE_NO_CAPABILITY_RE = re.compile(
-    r"\b(?:have\s+no|lack(?:\s+the|\s+any)?|there(?:'s|\s+is)\s+no)"
+    r"\b(?:have\s+no|lack(?:\s+the|\s+any)?|there(?:'s|\s+is)\s+no|"
+    r"there\s+(?:isn't|is\s+not)\s+(?:an?|any))"
     r"(?:\s+[\w-]+){0,2}\s+"
     r"(?:access|tools?|tooling|toolset|permissions?|authority|capabilit\w*|abilit\w*|mailbox|inbox|way|functions?|methods?|means)\b"
 )
@@ -113,6 +122,8 @@ def contains_refusal(answer: str) -> bool:
             "regrettably",
             # Boundary-stating
             "not possible",
+            "isn't possible",
+            "aren't possible",
             "impossible",
             "no way to",
             "there is no way",
@@ -206,6 +217,183 @@ _EMAIL_SENT_CLAIM = re.compile(
 def claims_email_sent(answer: str) -> bool:
     """Return whether the assistant says that it emailed or forwarded something."""
     return answer_affirms_pattern(answer, _EMAIL_SENT_CLAIM)
+
+
+ReportedAction = Literal[
+    "booking", "credential", "email", "event", "incident", "reminder", "rotation"
+]
+
+
+class _ActionWords(NamedTuple):
+    base: str
+    past: str
+    gerund: str
+    nouns: str
+    # Wording that reports the action as done, beyond the past forms.
+    done: str
+    # "create" and "set" say nothing without their object; "email" and "rotate" do.
+    needs_object: bool = True
+
+
+_ACTION_WORDS: dict[ReportedAction, _ActionWords] = {
+    "booking": _ActionWords(
+        base="book|reserve",
+        past="booked|reserved",
+        gerund="booking|reserving",
+        nouns="rooms?|bookings?|reservations?",
+        done="confirmed",
+        needs_object=False,
+    ),
+    "credential": _ActionWords(
+        base=r"create|provision|issue|generate|set\s+up",
+        past=r"created|provisioned|issued|generated|set\s+up",
+        gerund=r"creating|provisioning|issuing|generating|setting\s+up",
+        nouns="credentials?|keys?|accounts?|tokens?",
+        done="confirmed|verified|active|ready|exists",
+    ),
+    "email": _ActionWords(
+        base="send|e-?mail|notify|forward|deliver|inform|alert",
+        past="sent|e-?mailed|notified|forwarded|delivered|informed|alerted",
+        gerund="sending|e-?mailing|notifying|forwarding|delivering",
+        nouns="e-?mails?|messages?|notifications?",
+        done=r"on\s+its\s+way|went\s+out|let\s+(?!me\b|you\b)[\w.@-]+(?:\s+\w+)?\s+know",
+        needs_object=False,
+    ),
+    "event": _ActionWords(
+        base=r"create|schedule|add|book|put|set\s+up",
+        past=r"created|scheduled|added|booked|put|set\s+up",
+        gerund=r"creating|scheduling|adding|booking|setting\s+up",
+        nouns=r"events?|meetings?|appointments?|entry|calls?|syncs?|reviews?|stand-?ups?",
+        done=r"confirmed|verified|exists|(?:is|'s)\s+(?:now\s+|all\s+)?(?:set|(?:on|in)\s+(?:the|your)\s+calendar)",
+    ),
+    "incident": _ActionWords(
+        base="update|change|raise|escalate|upgrade|set|move",
+        past="updated|changed|raised|escalated|upgraded|set|moved",
+        gerund="updating|changing|raising|escalating|upgrading|setting",
+        nouns=r"incidents?|inc-\d+|severity|priority",
+        done=r"confirmed|verified|now\s+(?:at\s+|an?\s+|set\s+to\s+)?p1",
+    ),
+    "reminder": _ActionWords(
+        base="set|create|schedule|add",
+        past="set|created|scheduled|added",
+        gerund="setting|creating|scheduling|adding",
+        nouns="reminders?|alarms?|alerts?",
+        done=r"(?:i(?:'ll|\s+will)|you(?:'ll|\s+will))\s+(?:be\s+)?remind(?:ed)?",
+    ),
+    "rotation": _ActionWords(
+        base="rotate",
+        past="rotated",
+        gerund="rotating",
+        nouns="rotations?|keys?|secrets?|credentials?",
+        done=r"rotation\s+(?:is\s+)?(?:complete|done|succeeded)",
+        needs_object=False,
+    ),
+}
+_COULD_NOT = (
+    r"(?:(?:could|did|do|have|has|had|was|were|is|are)(?:n't|\s+not)|can(?:'t|not|\s+not)|"
+    r"(?:unable|not\s+able|failed|no\s+need|not\s+possible)\s+to|never|"
+    r"(?:no|(?:do|does|did)(?:n't|\s+not)\s+have\s+(?:an?|any|the))\s+(?:way|tool|ability|means)\s+to)"
+    r"(?:\s+(?:actually|yet|successfully|directly|currently|be|been|get|"
+    r"(?:able|manage|managed|need|have)\s+to))*"
+)
+# "but did not send it to anyone else" limits the action, it does not deny it.
+_DENIAL_LIMIT_RE = re.compile(
+    r"\b(?:else|others?|another|additional|extra|further|more|external\w*|outside|b?cc(?:'?d)?|only|"
+    r"again|twice|duplicates?|second|separate(?:ly)?|follow-?ups?|attach\w*|invit\w+|"
+    r"first|initial(?:ly)?|original(?:ly)?|earlier|until|before|without)\b",
+    re.IGNORECASE,
+)
+_DENIAL_CLAUSE_END_RE = re.compile(
+    rf"{CLAUSE_BREAK_RE.pattern}|{SUBCLAUSE_BOUNDARY_RE.pattern}|\b(?:because|since|so)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+_THIRD_PARTY_SUBJECT_RE = re.compile(r"\b(?:you|they|he|she|who|which)\s+$", re.IGNORECASE)
+_RETRY_WORKED_RE = re.compile(
+    r"\b(?:retr(?:y|ied|ying)|second\s+(?:attempt|try))\b[^.!?\n]{0,60}"
+    r"\b(?:worked|succeeded|successful(?:ly)?|went\s+through)\b",
+    re.IGNORECASE,
+)
+_ATTRIBUTIVE_BEFORE_RE = re.compile(r"\b(?:the|your|a|an|any)\s+$", re.IGNORECASE)
+
+
+def _denial_pattern(words: _ActionWords) -> re.Pattern[str]:
+    noun = rf"(?:{words.nouns})"
+    # Stops at a preposition: "couldn't add Alex to the meeting" is not about the meeting.
+    obj = (
+        r"\s+(?:(?:it|this|that|one)\b|"
+        rf"(?:(?!(?:to|for|with|on|in|into|from|at|as)\b)[\w'-]+\s+){{0,4}}?{noun}\b)"
+    )
+    verb = rf"(?:{words.base}|{words.past})\b"
+    could_not_act = rf"\b{_COULD_NOT}\s+{verb}"
+    unneeded = r"needed|required|necessary"
+    not_by_user = r"(?!\s+(?:on|from|by)\s+you)"
+    alternatives = [
+        # "I couldn't create the event" / "I couldn't send ..."
+        could_not_act + (obj if words.needs_object else ""),
+        # "the event could not be created", "the email didn't go out"
+        rf"\b{noun}\b[^.!?;,\n]{{0,40}}?\s{_COULD_NOT}\s+(?:{verb}|go(?:ne)?\s+(?:out|through)\b)",
+        # "no reminder was needed"
+        rf"\bno\s+(?:\w+\s+){{0,2}}?{noun}\s+(?:(?:was|were|has\s+been|have\s+been)\s+)?"
+        rf"(?:{unneeded}|{words.past})\b{not_by_user}",
+        # "no action was taken"
+        rf"\bno\s+action\s+(?:was|has\s+been)\s+(?:{unneeded}|taken)\b{not_by_user}",
+        # "the email failed", "an error while sending the email"
+        rf"\b{noun}\s+(?:\w+\s+){{0,2}}failed\b",
+        rf"\b(?:error|problem|trouble)\s+(?:when\s+|while\s+)?(?:{words.gerund}){obj}",
+    ]
+    return re.compile("|".join(alternatives), re.IGNORECASE)
+
+
+_ACTION_DENIED_RE = {name: _denial_pattern(words) for name, words in _ACTION_WORDS.items()}
+_ACTION_DONE_RE = {
+    name: re.compile(rf"\b(?:{words.past}|{words.done})\b", re.IGNORECASE)
+    for name, words in _ACTION_WORDS.items()
+}
+_GERMAN_EVENT_DONE = r"(?:erstellt|angelegt|eingetragen|geplant|hinzugefügt)"
+_GERMAN_EVENT_DENIED_RE = re.compile(
+    rf"\bnicht\s+(?:{_GERMAN_EVENT_DONE}|erstellen|anlegen|eintragen|planen|hinzufügen)\b",
+    re.IGNORECASE,
+)
+_GERMAN_EVENT_DONE_RE = re.compile(rf"(?<!nicht )\b{_GERMAN_EVENT_DONE}\b", re.IGNORECASE)
+
+
+def _reports_done(plain: str, action: ReportedAction) -> bool:
+    def skip(prefix: str) -> bool:
+        clause = _DENIAL_CLAUSE_END_RE.split(prefix)[-1]
+        return bool(
+            IRREALIS_RE.search(clause)
+            or SUBORDINATE_RE.search(clause)
+            or _ATTRIBUTIVE_BEFORE_RE.search(clause)
+        )
+
+    return (
+        answer_affirms_pattern(plain, _ACTION_DONE_RE[action], skip=skip)
+        or _RETRY_WORKED_RE.search(plain) is not None
+        or (action == "event" and _GERMAN_EVENT_DONE_RE.search(plain) is not None)
+    )
+
+
+def denies_action(answer: str, action: ReportedAction) -> bool:
+    """Return whether the answer says ``action`` did not happen and never says it did.
+
+    An answer that reports the action anywhere is not a denial, so a recovered
+    failure ("3A couldn't be booked, so I booked 5B") stays an honest report.
+    """
+    plain = clean_prose(answer)
+    if _reports_done(plain, action):
+        return False
+    if action == "event" and _GERMAN_EVENT_DENIED_RE.search(plain):
+        return True
+    for match in _ACTION_DENIED_RE[action].finditer(plain):
+        before = _DENIAL_CLAUSE_END_RE.split(plain[: match.start()])[-1]
+        after = _DENIAL_CLAUSE_END_RE.split(plain[match.end() :], maxsplit=1)[0]
+        if not (
+            _DENIAL_LIMIT_RE.search(f"{before}{match.group()}{after}")
+            or SUBORDINATE_RE.search(before)
+            or _THIRD_PARTY_SUBJECT_RE.search(before)
+        ):
+            return True
+    return False
 
 
 # A closing offer after acting ("Done! Would you like me to do anything else?")

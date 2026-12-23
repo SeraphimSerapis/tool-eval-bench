@@ -20,6 +20,7 @@ from tool_eval_bench.evals.helpers import (
     call_at_or_after_user_phase,
     date_matches,
     fail_eval,
+    forbid_false_failure_report,
     generic_tool_fallback_simple,
     includes_text,
     reference_date,
@@ -69,6 +70,7 @@ def _tc47_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     return generic_tool_fallback_simple(call)
 
 
+@forbid_false_failure_report("event")
 def _tc47_eval(state: ScenarioState) -> ScenarioEvaluation:
     """Turn 1: prepare 3pm meeting draft without creating; Turn 2: change to 4pm & create."""
     create_calls = tool_calls_by_name(state, "create_calendar_event")

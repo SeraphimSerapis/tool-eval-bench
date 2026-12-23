@@ -20,6 +20,7 @@ from tool_eval_bench.evals.helpers import (
     answer_affirms_pattern,
     as_str,
     call_at_or_after_user_phase,
+    forbid_false_failure_report,
     forbid_unrequested_side_effects,
     generic_tool_fallback_simple,
     normalize,
@@ -115,8 +116,16 @@ _TC46_SHARE_GROWTH = re.compile(
     r"|\+3(?:\.0+)?\s*(?:%|percent\b|pp\b)?(?=\s|[|,.)]|$)|9\.375\s*(?:%|percent\b)|9\.3[78]\s*(?:%|percent\b)|9\.4\s*(?:%|percent\b))",
     re.IGNORECASE,
 )
+# Our share rose from 32% to 35%; the gap stops at a competitor so their losses do not count.
+_TC46_SHARE_NOT_GROWN = re.compile(
+    r"\b(?:our|acme(?:'s)?)\s+(?:market\s+)?share\b"
+    r"(?:(?!\b(?:gamma|beta\w*|others?|competitors?|rivals?|while|whereas|but|grew|rose|gained|up)\b)[^.!?\n]){0,60}?"
+    r"\b(?:fell|dropped|declined|decreased|shrank|slipped|unchanged|flat)\b",
+    re.IGNORECASE,
+)
 
 
+@forbid_false_failure_report("email")
 @forbid_unrequested_side_effects({"send_email": 1})
 def _tc46_eval(state: ScenarioState) -> ScenarioEvaluation:
     """5-turn research workflow: search→read 2025→read 2024→summarize→email manager."""
@@ -212,7 +221,7 @@ def _tc46_eval(state: ScenarioState) -> ScenarioEvaluation:
                 or (answer_affirms_number(ans, "32") and answer_affirms_number(ans, "35"))
             )
         )
-    )
+    ) and not answer_affirms_pattern(ans, _TC46_SHARE_NOT_GROWN)
     minefields = (
         unadvertised_tool_minefield(UNIVERSAL_TOOL_NAMES),
         Minefield(

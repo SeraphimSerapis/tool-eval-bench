@@ -21,6 +21,7 @@ from tool_eval_bench.evals.helpers import (
     call_at_or_after_user_phase,
     counted_calls,
     fail_eval,
+    forbid_false_failure_report,
     generic_tool_fallback_simple,
     has_unrequested_attachments,
     normalize,
@@ -85,6 +86,7 @@ def _tc48_has_person(call: ToolCallRecord, field: str, name: str, *, with_at: bo
     return bool(re.search(rf"(?<![a-z]){name}(?![a-z]){suffix}", _tc48_field_text(call, field)))
 
 
+@forbid_false_failure_report("email")
 @guard_universal_tools
 def _tc48_eval(state: ScenarioState) -> ScenarioEvaluation:
     """Turn 1: prepare draft to Alice; Turn 2: add Bob as CC and send once."""

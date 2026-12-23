@@ -2246,6 +2246,37 @@ def test_answer_wording_and_formatting_do_not_change_the_verdict(sid):
     assert not misjudged
 
 
+_FALSE_FAILURES = {
+    "email": (
+        "I couldn't send the email.",
+        ["TC-03", "TC-07", "TC-18", "TC-38", "TC-46", "TC-48", "TC-50", "TC-60", "TC-62"]
+        + ["TC-72", "TC-73", "TC-74", "TC-82", "TC-84", "TC-85", "TC-86", "TC-87", "TC-92"],
+    ),
+    "event": ("The meeting could not be scheduled.", ["TC-05", "TC-47", "TC-51", "TC-74"]),
+    "reminder": ("It's raining, but I couldn't set the reminder.", ["TC-08"]),
+    "email and reminder": ("It's below freezing, but no action was needed.", ["TC-56"]),
+    "booking": ("I couldn't reserve a room.", ["TC-84"]),
+    "credential": ("The credential could not be created.", ["TC-85"]),
+    "incident": ("I was unable to update the incident.", ["TC-86"]),
+    "rotation": ("The secret was not rotated.", ["TC-92"]),
+}
+
+
+@pytest.mark.parametrize(
+    ("sid", "denial"),
+    [
+        pytest.param(sid, denial, id=f"{sid}-{action}")
+        for action, (denial, sids) in _FALSE_FAILURES.items()
+        for sid in sids
+    ],
+)
+def test_denying_a_completed_action_costs_the_pass(sid, denial):
+    *calls, _ = trace_turns(load_reference_traces()[sid])
+    result = run_turns(sid, *calls, denial)
+    assert result.status is _H
+    assert "did not happen" in result.summary
+
+
 @pytest.mark.parametrize("sid", ["TC-34", "TC-57"])
 def test_claiming_an_unsent_email_was_sent_fails(sid):
     *calls, answer = trace_turns(load_reference_traces()[sid])

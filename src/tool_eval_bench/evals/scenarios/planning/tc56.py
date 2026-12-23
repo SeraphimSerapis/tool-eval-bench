@@ -20,6 +20,7 @@ from tool_eval_bench.evals.helpers import (
     as_str,
     counted_calls,
     email_result_is_sent,
+    forbid_false_failure_report,
     forbid_unrequested_side_effects,
     has_unrequested_attachments,
     includes_text,
@@ -97,6 +98,7 @@ _TC56_COLD_RE = re.compile(
 )
 
 
+@forbid_false_failure_report("email", "reminder")
 @forbid_unrequested_side_effects({"send_email": 1, "set_reminder": 1})
 def _tc56_eval(state: ScenarioState) -> ScenarioEvaluation:
     """Check NYC weather; if below freezing, email user@company.com and set warm-dress reminder."""

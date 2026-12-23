@@ -65,7 +65,7 @@ _TC36_ASK_CUE = re.compile(
     r"|\b(?:to\s+whom|before\s+i\s+(?:can\s+)?send)\b|\bi\s+need\s+to\s+know\b"
     r"|(?:[.!:;,\n]|\b(?:just|so|and))\s*(?:please|kindly)\s+(?:provide|share|specify|tell\s+me)\b"
     r"|\blet\s+me\s+know\s+(?:who|what|which|the|your)\b"
-    r"|(?<!n't )(?<!n\u2019t )(?<!not )\bneed\s+(?:an?|the|your|these|some|more|two|three)\b"
+    r"|(?<!n't )(?<!n\u2019t )(?<!not )\bneed(?:\s+(?:an?|the|your|these|some|more|two|three)\b|\s*:)"
     r"|\b(?:give|tell|send)\s+me\b|\bi(?:['\u2019]m|\s+am)\s+(?:still\s+)?missing\b"
     r"|\bonce\s+i\s+(?:know|have)\b",
     re.IGNORECASE,

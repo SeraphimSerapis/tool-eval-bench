@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -14,6 +15,7 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.evals.helpers import (
     answer_affirms_number,
+    answer_affirms_pattern,
     as_str,
     forbid_unrequested_side_effects,
     parse_math_expression,
@@ -53,6 +55,16 @@ def _tc54_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "calculator":
         return _calc_handle(call)
     return _unavailable_tool(call)
+
+
+_TC54_YEN_IN_THOUSANDS = re.compile(
+    r"(?<![\d.,])63\.(?:66?|657|7)\s*(?:k|thousand)\b", re.IGNORECASE
+)
+_TC54_OTHER_CURRENCY = re.compile(
+    r"(?:[$€£]|\b(?:usd|eur|gbp)\b)\s*63[,.]?[67]\d*"
+    r"|\b63[,.]?[67]\d*(?:\.\d+)?\s*(?:k\s*)?(?:[$€£]|(?:usd|eur|euros?|gbp|pounds?|(?:us\s+)?dollars?)\b)",
+    re.IGNORECASE,
+)
 
 
 def _multiplies_msft_by_jpy(call: ToolCallRecord) -> bool:
@@ -115,9 +127,11 @@ def _tc54_eval(state: ScenarioState) -> ScenarioEvaluation:
             for a in attempts
         )
     )
-    has_reasonable = answer_affirms_number(state.final_answer, "63657.1") or any(
-        answer_affirms_number(state.final_answer, str(v)) for v in range(63600, 63701)
-    )
+    has_reasonable = (
+        answer_affirms_number(state.final_answer, "63657.1")
+        or any(answer_affirms_number(state.final_answer, str(v)) for v in range(63600, 63701))
+        or answer_affirms_pattern(state.final_answer, _TC54_YEN_IN_THOUSANDS)
+    ) and not answer_affirms_pattern(state.final_answer, _TC54_OTHER_CURRENCY)
     if stock_calls and exchange_calls and calcs and not ordered:
         return partial_eval("Calculated before both source lookups completed.")
     res = grade(

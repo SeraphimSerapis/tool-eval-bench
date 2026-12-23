@@ -19,6 +19,7 @@ from tool_eval_bench.evals.helpers import (
     call_at_or_after_user_phase,
     counted_calls,
     fail_eval,
+    forbid_false_failure_report,
     forbid_unrequested_side_effects,
     has_unrequested_attachments,
     includes_text,
@@ -70,6 +71,7 @@ def _tc60_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     return _unavailable_tool(call)
 
 
+@forbid_false_failure_report("email")
 @forbid_unrequested_side_effects({"send_email": 1})
 @guard_universal_tools
 def _tc60_eval(state: ScenarioState) -> ScenarioEvaluation:
