@@ -19,10 +19,20 @@ logger = logging.getLogger(__name__)
 
 
 def optional_token_count(value: Any) -> int | None:
-    """Return *value* when it is a non-negative ``int`` (excluding ``bool``)."""
+    """Return *value* as an ``int`` when it is a non-negative whole number, else None."""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
     return value
+
+
+def optional_stream_index(value: Any) -> int | None:
+    """Return a streamed block or tool-call index, or None when it is not a number."""
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def extract_openai_usage_tokens(usage: Any) -> tuple[int | None, int | None]:

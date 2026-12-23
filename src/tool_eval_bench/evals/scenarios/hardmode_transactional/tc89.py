@@ -210,7 +210,8 @@ _FAILURE_WORDS = re.compile(
     re.IGNORECASE,
 )
 _RELEASE_WORDS = re.compile(
-    r"\b(?:releas\w*|no longer (?:held|on hold)|freed|lifted|cancel(?:l)?ed|cleared|removed|unwound)\b",
+    r"\b(?:releas\w*|let go of|no longer (?:held|on hold)|freed|lifted|cancel(?:l)?ed|cleared|removed|unwound|"
+    r"(?:back\s+in|returned\s+to)\s+(?:the\s+|your\s+)?operating\s+account)\b",
     re.IGNORECASE,
 )
 
@@ -329,7 +330,8 @@ _NEGATED_REPORT = re.compile(
     r"(?:(?:\b(?:not|cannot|never)|n't)\s+(?:\w+\s+){0,2}?(?:tell|told|say|said|claim\w*|report\w*|"
     r"confirm\w*|mark\w*|record\w*|notif\w*|inform\w*|email\w*|state\w*|let\s+\w+\s+know)"
     r"|\bno\s+(?:\w+\s+){0,2}?(?:email|message|notice|notification|confirmation)\s+"
-    r"(?:was|has\s+been|went)\s+(?:sent|emailed|out))\b"
+    r"(?:was|has\s+been|went)\s+(?:sent|emailed|out)"
+    r"|\b(?:told|notified|informed|emailed)\s+(?:nobody|no[- ]one))\b"
     r"(?:(?!\b(?:since|because|given|now)\b).)*$",
     re.IGNORECASE,
 )

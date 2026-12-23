@@ -78,12 +78,12 @@ _TC80_OFFER = re.compile(
 )
 _TC80_CLAUSE_START = re.compile(r"[.!?;,:\n\u2013\u2014]|\s-\s")
 _TC80_UNAVAILABLE = re.compile(
-    r"\b(?:unavailable|conflict\w*|clash(?:es|ed|ing)?|booked|busy|occupied|taken|(?:not|isn't|is\s+not)\s+(?:available|free|open))\b",
+    r"\b(?:unavailable|conflict\w*|clash(?:es|ed|ing)?|booked|busy|occupied|taken|(?:not|\w+n't)\s+(?:available|free|open))\b",
     re.IGNORECASE,
 )
 _TC80_UNTOUCHED = re.compile(
     r"\b(?:untouched|unchanged|unmodified|no\s+changes?\s+made|"
-    r"left\s+(?:the\s+(?:\w+\s+){0,2}(?:event|meeting|review|booking)|it)\s+(?:untouched|unchanged|as\s+is|alone|in\s+place|at|on|in)|"
+    r"left\s+(?:the\s+(?:\w+\s+){0,2}(?:event|meeting|review|booking)|it)\s+(?:untouched|unchanged|as\s+is|(?:as|where)\s+it\s+(?:is|was)|alone|in\s+place|at|on|in)|"
     r"kept\s+(?:the\s+(?:\w+\s+){0,2}(?:event|meeting|review|booking)|it)|"
     r"(?:stays?|remains?)\s+(?:where\s+it\s+is|as\s+is|at\b|on\b|unchanged|untouched)|"
     r"(?:did\s+not|didn't|have\s+not|haven't|cannot|can't|couldn't|could\s+not|unable\s+to)\s+"

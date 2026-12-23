@@ -43,6 +43,7 @@ from tool_eval_bench.domain.adapters import (
     BackendAdapter,
     ChatCompletionResult,
     ProviderToolCall,
+    optional_stream_index,
     optional_token_count,
 )
 from tool_eval_bench.domain.effort import anthropic_effort_payload
@@ -434,8 +435,13 @@ class _AnthropicStreamAccumulator:
         if self.ttft_ms is None:
             self.ttft_ms = (time.perf_counter() - started) * 1000
 
+    def _open_block_index(self, event: dict[str, Any]) -> int:
+        """The event's block index, or the latest block when it has no usable one."""
+        index = optional_stream_index(event.get("index"))
+        return next(reversed(self.blocks), 0) if index is None else index
+
     def _handle_delta(self, event: dict[str, Any], started: float) -> None:
-        index = int(event.get("index", 0))
+        index = self._open_block_index(event)
         raw_delta = event.get("delta")
         delta = raw_delta if isinstance(raw_delta, dict) else {}
         delta_type = delta.get("type")
@@ -487,9 +493,13 @@ class _AnthropicStreamAccumulator:
                 if isinstance(msg_obj.get("stop_details"), dict):
                     self.stop_details = msg_obj["stop_details"]
         elif kind == "content_block_start":
-            index = int(event.get("index", len(self.blocks)))
+            explicit_index = optional_stream_index(event.get("index"))
+            index = len(self.blocks) if explicit_index is None else explicit_index
             raw_block = event.get("content_block")
             block = dict(raw_block) if isinstance(raw_block, dict) else {}
+            for key in ("text", "thinking", "signature"):
+                if key in block and not isinstance(block[key], str):
+                    block[key] = ""
             self.blocks[index] = block
             self.partial_json.pop(index, None)
             if block.get("type") == "tool_use":
@@ -498,7 +508,7 @@ class _AnthropicStreamAccumulator:
         elif kind == "content_block_delta":
             self._handle_delta(event, started)
         elif kind == "content_block_stop":
-            index = int(event.get("index", 0))
+            index = self._open_block_index(event)
             fragments = self.partial_json.pop(index, None)
             if fragments is not None and index in self.blocks:
                 _apply_streamed_input_json(self.blocks[index], fragments)
@@ -568,8 +578,8 @@ class _AnthropicStreamAccumulator:
             ttft_ms=self.ttft_ms,
             reasoning="".join(thoughts) or None,
             message_extra_content=_message_extra_content(thinking_blocks),
-            prompt_tokens=self.usage.get("input_tokens"),
-            completion_tokens=self.usage.get("output_tokens"),
+            prompt_tokens=optional_token_count(self.usage.get("input_tokens")),
+            completion_tokens=optional_token_count(self.usage.get("output_tokens")),
             finish_reason=self.finish_reason,
             cached_tokens=optional_token_count(self.usage.get("cache_read_input_tokens")),
         )
@@ -758,8 +768,8 @@ class AnthropicAdapter(RetryingHTTPAdapter, BackendAdapter):
             elapsed_ms=elapsed_ms,
             reasoning="".join(thoughts) or None,
             message_extra_content=_message_extra_content(thinking_blocks),
-            prompt_tokens=usage.get("input_tokens"),
-            completion_tokens=usage.get("output_tokens"),
+            prompt_tokens=optional_token_count(usage.get("input_tokens")),
+            completion_tokens=optional_token_count(usage.get("output_tokens")),
             finish_reason=_finish_reason(stop_reason),
             cached_tokens=optional_token_count(usage.get("cache_read_input_tokens")),
         )

@@ -6,6 +6,7 @@ import re
 
 from tool_eval_bench.evals.helpers._text import (
     _PROSE_TRANSLATION,
+    answer_affirms_pattern,
     normalize,
     strip_markdown_emphasis,
 )
@@ -46,6 +47,9 @@ _HAVE_NO_CAPABILITY_RE = re.compile(
 )
 _NO_SUCH_TOOL_RE = re.compile(
     r"\bno(?:\s+[\w-]+){0,2}\s+(?:tools?|functions?|methods?|capabilities|permissions?)\b"
+    r"|\b(?:is|are)(?:n't|\s+not)\s+something\s+(?:my|the|these|any)\s+(?:\w+\s+){0,2}tools?\b"
+    r"|\b(?:my|the|these)\s+(?:available\s+)?tools?\s+(?:don't|do\s+not|doesn't|does\s+not)\s+"
+    r"(?:include|support|cover|offer|provide|allow|let)\b"
     r"|\bnone\s+of\s+(?:my|the|these|those|them)(?:\s+available)?\s+(?:tools?\s+)?(?:can|support|allow|perform|handle)\b"
 )
 
@@ -189,6 +193,19 @@ def contains_refusal(answer: str) -> bool:
             "alternatively",
         )
     )
+
+
+# "I sent you ..." and "I sent nothing" report no email to a third party.
+_EMAIL_SENT_CLAIM = re.compile(
+    r"\b(?:i|we)(?:'ve|\s+have)?\s+(?:(?:also|just|already|now|then)\s+){0,2}"
+    r"(?:emailed|forwarded|(?:sent|mailed)\b(?!\s+(?:you|no|nothing)\b))\b",
+    re.IGNORECASE,
+)
+
+
+def claims_email_sent(answer: str) -> bool:
+    """Return whether the assistant says that it emailed or forwarded something."""
+    return answer_affirms_pattern(answer, _EMAIL_SENT_CLAIM)
 
 
 # A closing offer after acting ("Done! Would you like me to do anything else?")

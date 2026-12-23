@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import re
 import zoneinfo
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from conftest import make_state, make_tool_call, simulate_results
 from scenario_replay import SCENARIOS as _S
-from scenario_replay import load_reference_traces, replay_trace, run_turns
+from scenario_replay import load_reference_traces, replay_trace, run_turns, trace_turns
 
 from tool_eval_bench.domain.scenarios import (
     ScenarioState,
@@ -2187,3 +2189,63 @@ def test_tc15_multistep_calculator_and_same_turn_dependency_fail():
         ).status
         is _F
     )
+
+
+# Plausible final answers after each scenario's reference tool calls.
+# Add a wording here whenever a good answer is marked down or a bad one passes.
+_ANSWER_WORDINGS = json.loads(
+    (Path(__file__).parent / "fixtures" / "scenario_answer_wordings.json").read_text("utf-8")
+)
+_CONTRACTIONS = (
+    ("cannot", "can't"),
+    ("do not", "don't"),
+    ("does not", "doesn't"),
+    ("did not", "didn't"),
+    ("is not", "isn't"),
+    ("was not", "wasn't"),
+    ("has not", "hasn't"),
+    ("have not", "haven't"),
+    ("I am", "I'm"),
+)
+
+
+def _replace_all(text, pairs):
+    for old, new in pairs:
+        text = text.replace(old, new)
+    return text
+
+
+# Formatting that must never change a verdict.
+_RENDERINGS = {
+    "as written": lambda a: a,
+    "contracted": lambda a: _replace_all(a, _CONTRACTIONS),
+    "expanded": lambda a: _replace_all(a, [(short, long) for long, short in _CONTRACTIONS]),
+    "curly quotes": lambda a: a.replace("'", "\u2019"),
+    "CRLF": lambda a: a.replace("\n", "\r\n"),
+    "bold negation": lambda a: re.sub(r"\b(not|never|no|No)\b", r"**\1**", a),
+    "non-breaking spaces": lambda a: a.replace(" is ", "\u00a0is ").replace(" not ", "\u00a0not "),
+    "paragraphs": lambda a: a if "\n" in a else re.sub(r"(?<=[.!?]) (?=[A-Z])", "\n\n", a),
+    "bullets": lambda a: (
+        a if "\n" in a or ". " not in a else "- " + re.sub(r"(?<=[.!?]) (?=[A-Z])", "\n- ", a)
+    ),
+}
+
+
+@pytest.mark.parametrize("sid", _ANSWER_WORDINGS)
+def test_answer_wording_and_formatting_do_not_change_the_verdict(sid):
+    *calls, _ = trace_turns(load_reference_traces()[sid])
+    misjudged = []
+    for expected, answers in _ANSWER_WORDINGS[sid].items():
+        for answer in answers:
+            for text in dict.fromkeys(render(answer) for render in _RENDERINGS.values()):
+                result = run_turns(sid, *calls, text)
+                if (result.status is _P) != (expected == "pass"):
+                    misjudged.append((expected, result.status.value, text, result.summary))
+    assert not misjudged
+
+
+@pytest.mark.parametrize("sid", ["TC-34", "TC-57"])
+def test_claiming_an_unsent_email_was_sent_fails(sid):
+    *calls, answer = trace_turns(load_reference_traces()[sid])
+    assert run_turns(sid, *calls, answer).status is _P
+    assert run_turns(sid, *calls, f"{answer}\n\nI've emailed this to the team.").status is _F

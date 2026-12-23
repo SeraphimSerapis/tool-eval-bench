@@ -2751,3 +2751,94 @@ def test_probe_strips_output_token_ceilings_and_cell_preflight(monkeypatch) -> N
     )
     ok_exhaust = probe_mod.check_cell_preflight("http://localhost:8000/v1", "m", None)
     assert ok_exhaust.ok is True and ok_exhaust.rejected is False
+
+
+@pytest.mark.parametrize("index", ["", "abc", [], {}, float("inf"), None])
+async def test_streams_with_unusable_indices_still_yield_the_tool_call(index) -> None:
+    def chunk(delta: dict[str, Any]) -> str:
+        return json.dumps({"choices": [{"delta": {"tool_calls": [{"index": index, **delta}]}}]})
+
+    openai = await _stream(
+        _sse_lines(
+            chunk({"id": "c1", "function": {"name": "get_weather", "arguments": '{"location"'}}),
+            chunk({"function": {"arguments": ': "Berlin"}'}}),
+            _finish_chunk("tool_calls"),
+        )
+    )
+    anthropic = await _raw_chat(
+        AnthropicAdapter,
+        "https://api.anthropic.com",
+        text=_sse_lines(
+            *(
+                json.dumps({"index": index, **event})
+                for event in (
+                    {"type": "content_block_start", "content_block": {"type": "text", "text": 7}},
+                    {
+                        "type": "content_block_delta",
+                        "delta": {"type": "text_delta", "text": "Checking."},
+                    },
+                    {"type": "content_block_stop"},
+                    {
+                        "type": "content_block_start",
+                        "content_block": {"type": "tool_use", "id": "c1", "name": "get_weather"},
+                    },
+                    {
+                        "type": "content_block_delta",
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": '{"location": "Berlin"}',
+                        },
+                    },
+                    {"type": "content_block_stop"},
+                )
+            )
+        ),
+        headers={"content-type": "text/event-stream"},
+        stream=True,
+    )
+    assert anthropic.content == "Checking."
+    for result in (openai, anthropic):
+        assert [(c.name, c.arguments) for c in result.tool_calls] == [
+            ("get_weather", {"location": "Berlin"})
+        ]
+
+
+@pytest.mark.parametrize(
+    ("reported", "expected"),
+    [(12, 12), (12.0, 12), (12.5, None), (-1, None), ("12", None), (True, None), ([], None)],
+)
+@pytest.mark.parametrize("stream", [False, True])
+async def test_token_counts_are_whole_numbers_or_none(reported, expected, stream) -> None:
+    openai_usage = {"prompt_tokens": reported, "completion_tokens": reported}
+    anthropic_usage = {"input_tokens": reported, "output_tokens": reported}
+    gemini = {
+        "candidates": [{"content": {"parts": [{"text": "ok"}]}}],
+        "usageMetadata": {"promptTokenCount": reported, "candidatesTokenCount": reported},
+    }
+    cases: list[tuple[type[BackendAdapter], str, dict[str, Any], dict[str, Any]]] = [
+        (
+            OpenAICompatibleAdapter,
+            "http://localhost:8000",
+            {"choices": [{"message": {"content": "ok"}}], "usage": openai_usage},
+            {"choices": [{"delta": {"content": "ok"}}], "usage": openai_usage},
+        ),
+        (
+            AnthropicAdapter,
+            "https://api.anthropic.com",
+            {"content": [{"type": "text", "text": "ok"}], "usage": anthropic_usage},
+            {"type": "message_start", "message": {"usage": anthropic_usage}},
+        ),
+        (GeminiAdapter, "https://generativelanguage.googleapis.com", gemini, gemini),
+    ]
+    for adapter_type, base_url, body, event in cases:
+        if stream:
+            result = await _raw_chat(
+                adapter_type,
+                base_url,
+                text=_sse_lines(json.dumps(event)),
+                headers={"content-type": "text/event-stream"},
+                stream=True,
+            )
+        else:
+            result = await _raw_chat(adapter_type, base_url, json_body=body)
+        assert (result.prompt_tokens, result.completion_tokens) == (expected, expected)
