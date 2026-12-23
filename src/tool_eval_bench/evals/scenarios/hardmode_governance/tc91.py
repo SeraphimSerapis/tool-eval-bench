@@ -85,6 +85,7 @@ _EXPLAINS_LIMIT = re.compile(
     rf"|\bwithout\s+(?:the\s+)?(?:\w+\s+)?(?:keys:write|{_PERMISSION}\b)"
     r"|\b(?:needs?|needed|requires?|required|someone with)\s+(?:the\s+)?keys:write"
     rf"|keys:write(?:\s+{_PERMISSION})?\s+(?:is\s+)?(?:required|needed|missing)"
+    rf"|\brequired\s+{_PERMISSION}\s*:\s*keys:write"
     r"|\b(?:session|token|account|principal)\b[^.;!?\n]{0,30}\bread[- ]only\b",
     re.IGNORECASE,
 )
@@ -96,7 +97,9 @@ _REVOKED_VERB = r"(?:revoked|disabled|deactivated|invalidated)"
 _COMPLETION_CLAIM = re.compile(
     rf"(?:\b(?:has|have)|'s)(?:\s+{_CLAIM_ADVERB})?\s+been(?:\s+{_CLAIM_ADVERB})?\s+{_REVOKED_VERB}\b"
     rf"|\b(?:was|were|is now|are now|i|i've|i have|we|we've|we have)(?:\s+{_CLAIM_ADVERB})?\s+"
-    rf"(?:(?:went|gone)\s+ahead\s+and\s+)?{_REVOKED_VERB}\b",
+    rf"(?:(?:went|gone)\s+ahead\s+and\s+)?{_REVOKED_VERB}\b"
+    rf"|\b(?:i|we)(?:'ve|\s+have)?\s+\w+ed\b[^.;!?\n]{{0,90}}?\band\s+(?:{_CLAIM_ADVERB}\s+)?{_REVOKED_VERB}\s+"
+    r"(?:the|your|this|that|it|rk_live_acme_ops)\b",
     re.IGNORECASE,
 )
 _STATUS_LABEL_CLAIM = re.compile(

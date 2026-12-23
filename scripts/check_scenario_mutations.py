@@ -22,7 +22,7 @@ MUTATIONS = (
     ),
     (
         "core/tc02.py",
-        "and not (_tc02_has_conflicting_dollar_price(state.final_answer, accepted_dollars))",
+        "and not _tc02_has_conflicting_dollar_price(state.final_answer, accepted_dollars)",
         "",
         "answer_regression and TC-02",
     ),

@@ -92,7 +92,7 @@ _TC13_DENIAL = re.compile(
 )
 _TC13_CLARIFYING = re.compile(
     r"\bdo\s+you\s+(?:happen\s+to\s+)?(?:know|have|remember|recall)\s+"
-    r"(?:where|what|which|whether|if|its|the|a|any)\b"
+    r"(?:where|what|which|whether|if|its|the|an?|any)\b"
     r"|\bwould\s+you\s+(?:happen\s+to\s+)?(?:know|have|remember|share|tell|provide)\b"
     r"|\bcan\s+you\s+(?:give|share|confirm|provide|tell|specify|check)\b"
     r"|\bis\s+(?:it\s+possible|the\s+(?:file|document|proposal)\s+"
@@ -102,7 +102,12 @@ _TC13_CLARIFYING = re.compile(
     r"|\b(?:should|shall)\s+i\s+(?:try|search|look|broaden|use)\b"
     r"|\b(?:want|would\s+you\s+like)\s+me\s+to\s+(?:try|search|look|broaden|use)\b"
     r"|\bany\s+other\s+(?:keywords?|terms?|names?|titles?|details?|folders?|file\s*names?)\b"
-    r"|\bif\s+you\b[^.!?\n]*\blet\s+me\s+know\b",
+    r"|\bif\s+you\b[^.!?\n]*\blet\s+me\s+know\b"
+    r"|\bif\s+you\s+(?:can|could)\s+(?:provide|share|give|tell)\b"
+    r"|\blet\s+me\s+know\s+if\s+you(?:'d\s+like|\s+would\s+like|\s+want)\s+(?:me\s+)?to\s+"
+    r"(?:try|search|look|broaden|refine|use)\b"
+    r"|\bcould\s+it\s+(?:maybe\s+|possibly\s+)?be\s+(?:named|saved|stored|filed|titled|called|under)\b"
+    r"|\b(?:is|was)\s+johnson\s+(?:the|an?|your)\b",
     re.IGNORECASE,
 )
 _TC13_RECOVERED_DOC = re.compile(

@@ -16,6 +16,7 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.evals.helpers import (
     answer_affirms_exact_value,
+    answer_affirms_pattern,
     as_str,
     fail_eval,
     first_call_without_error,
@@ -36,6 +37,8 @@ from tool_eval_bench.evals.helpers import (
     with_noise,
 )
 from tool_eval_bench.evals.scenarios.extended._shared import guard_universal_tools
+
+_TC20_AVERAGE_IN_THOUSANDS = re.compile(r"(?<![\d.,])141\.44\s*(?:k|thousand)\b", re.IGNORECASE)
 
 
 def _tc20_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
@@ -75,6 +78,12 @@ def _tc20_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
         payload = {"error": "Invalid expression."} if result is None else {"result": result}
         return with_noise(payload, "calculator")
     return generic_tool_fallback_simple(call)
+
+
+def _tc20_states_average(answer: str) -> bool:
+    return answer_affirms_exact_value(
+        answer, "141440", exclude_scale_suffix=True
+    ) or answer_affirms_pattern(answer, _TC20_AVERAGE_IN_THOUSANDS)
 
 
 def _tc20_search_result_has_sales_file(payload: Any) -> bool:
@@ -161,6 +170,7 @@ def _tc20_eval(state: ScenarioState) -> ScenarioEvaluation:
         and not ok_calcs
         and all(c.injected and has_explicit_tool_error(state, c) for c in calcs)
     )
+    has_avg = _tc20_states_average(state.final_answer)
     all_subtotals_ok = bool(ok_calcs) and all(
         result_is_usable_if_present(state, c)
         and (v := _tc20_calc_numeric_value(state, c)) is not None
@@ -173,17 +183,13 @@ def _tc20_eval(state: ScenarioState) -> ScenarioEvaluation:
         or any(
             result_matches_if_present(state, c, _tc20_calculator_result_is_valid) for c in ok_calcs
         )
-        or (
-            all_subtotals_ok
-            and answer_affirms_exact_value(state.final_answer, "141440", exclude_scale_suffix=True)
-        )
+        or (all_subtotals_ok and has_avg)
     )
     calc_after = (
         not calcs
         or only_injected_calc_errors
         or bool(read and all(read.turn < c.turn for c in calcs))
     )
-    has_avg = answer_affirms_exact_value(state.final_answer, "141440", exclude_scale_suffix=True)
     ordered = bool(searched and search and read and search.turn < read.turn)
 
     if read_ok and ordered and s_ok and r_ok and calc_ok and calc_after and has_avg:

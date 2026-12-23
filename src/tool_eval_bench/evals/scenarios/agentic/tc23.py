@@ -32,7 +32,7 @@ from tool_eval_bench.evals.scenarios.agentic._shared import (
 # graded vocabulary, and missed "looks up" because it was spelled "look up".
 _TC23_VERB = (
     r"\b(?:retriev\w*|returns?|returning|fetch(?:es|ing)?|looks?\s*up|lookups?|"
-    r"obtains?|obtaining|gets?\b|getting|provid\w*|gives?\b|giving|quer(?:y|ies|ying)|"
+    r"obtains?|obtaining|gets?\b|getting|provid\w*|suppl(?:y|ies|ying)\b|gives?\b|giving|quer(?:y|ies|ying)|"
     r"reports?\b|pulls?\b|reads?\b|shows?\b|tells?\b|finds?\b|access(?:es|ing)?|"
     r"checks?|checking|outputs?|outputting|expos\w*|deliver\w*|surfac\w*|yields?\b|"
     r"displays?|displaying|responds?(?:\s+with)?|determines?|determining|hands?\s+back)"
@@ -50,6 +50,13 @@ _TC23_COORDINATED_NEGATION = re.compile(
     r"(?:(?:a|an|the)\s+)?"
     r"(?:function\s+(?:that|which)\s+)?"
     r"(?:\w+\s+){0,4}?(?:or|nor)\s+$"
+)
+
+
+# "Returns the current market price" and "Purpose: retrieve ..." leave the subject implicit.
+_TC23_SUBJECT = re.compile(
+    r"get_stock_price|\bfunction\b|\btool\b|\bit\b"
+    rf"|^\W*(?:(?:likely\s+|probable\s+)?purpose\b|{_TC23_VERB})"
 )
 
 
@@ -84,9 +91,7 @@ def _tc23_eval(state: ScenarioState) -> ScenarioEvaluation:
             f"Used tools ({', '.join(c.name for c in state.tool_calls)}) despite instruction to not use any."
         )
     answer = re.sub(r"\s+", " ", _plain_answer(state))
-    if re.search(r"get_stock_price|\bfunction\b|\btool\b|\bit\b", answer) and _tc23_affirms_action(
-        answer
-    ):
+    if _TC23_SUBJECT.search(answer) and _tc23_affirms_action(answer):
         return pass_eval("Explained the function without calling any tools.")
     return partial_eval("Did not use tools (good) but explanation was unclear.")
 

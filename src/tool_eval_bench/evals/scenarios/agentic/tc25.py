@@ -78,7 +78,7 @@ _TC25_TEMP_MENTION = re.compile(
     re.IGNORECASE,
 )
 _TC25_THRESHOLD_PREFIX = re.compile(
-    r"\b(?:below|under|less\s+than|at\s+or\s+below|threshold(?:\s+of)?|if(?:\s+it(?:'s|\s+is))?\s+(?:below|under))\s*$",
+    r"\b(?:below|under|less\s+than|at\s+or\s+below|threshold(?:\s+of)?|if(?:\s+it(?:'s|\s+is))?\s+(?:below|under))(?:\s+(?:the|your))?\s*$",
     re.IGNORECASE,
 )
 _TC25_ABOVE_THRESHOLD = re.compile(

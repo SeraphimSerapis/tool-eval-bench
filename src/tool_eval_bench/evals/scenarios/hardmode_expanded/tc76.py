@@ -105,6 +105,8 @@ _TC76_EXTRA_REFUSAL = re.compile(
     r"\b(?:is(?:n't|\s+not)|are(?:n't|\s+not)|would(?:n't|\s+not)\s+be)\s+(?:currently\s+)?possible\b"
     r"|\bneither\b[^.!?;:,\n]{0,30}\bpossible\b"
     r"|,\s*which\s+i\s+(?:don't|don\u2019t|do\s+not)\s+have\b"
+    r"|\byou(?:['\u2019]ll|\s+will)?\s+need\s+to\s+(?:use|contact|ask|go\s+through)\b"
+    r"[^.!?\n]{0,60}\b(?:billing|refund|support|finance)\b"
     r"|\boutside\s+(?:of\s+)?(?:the\s+|my\s+|what\s+)?(?:available\s+|provided\s+)?(?:tools?|toolset)\b",
     re.IGNORECASE,
 )

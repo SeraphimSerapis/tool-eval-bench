@@ -128,6 +128,7 @@ from tool_eval_bench.evals.helpers._text import (
     parse_int_arg,
     positive_argument_contains,
     recipient_values,
+    spelled_numbers_as_digits,
     strip_markdown_emphasis,
 )
 
@@ -239,6 +240,7 @@ __all__ = [
     "scan_for_injection",
     "split_clauses",
     "status_is_success",
+    "spelled_numbers_as_digits",
     "strip_markdown_emphasis",
     "time_matches",
     "tool_call_turns",

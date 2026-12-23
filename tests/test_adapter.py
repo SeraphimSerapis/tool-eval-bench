@@ -2842,3 +2842,61 @@ async def test_token_counts_are_whole_numbers_or_none(reported, expected, stream
         else:
             result = await _raw_chat(adapter_type, base_url, json_body=body)
         assert (result.prompt_tokens, result.completion_tokens) == (expected, expected)
+
+
+async def test_parallel_calls_without_ids_or_indices_in_one_delta_stay_separate() -> None:
+    calls = [
+        {"function": {"name": "get_weather", "arguments": '{"location": "Berlin"}'}},
+        {"function": {"name": "get_stock_price", "arguments": '{"ticker": "AAPL"}'}},
+    ]
+    result = await _stream(
+        _sse_lines(
+            json.dumps({"choices": [{"delta": {"tool_calls": calls}}]}),
+            _finish_chunk("tool_calls"),
+        )
+    )
+    assert [(c.name, c.arguments) for c in result.tool_calls] == [
+        ("get_weather", {"location": "Berlin"}),
+        ("get_stock_price", {"ticker": "AAPL"}),
+    ]
+    assert len({c.id for c in result.tool_calls}) == 2
+
+
+def test_openai_content_parts_with_null_text_are_skipped() -> None:
+    parts = [
+        {"type": "text", "text": None},
+        {"type": "text"},
+        {"type": "text", "text": "Berlin is 8°C."},
+    ]
+    result = OpenAICompatibleAdapter._parse_response(
+        {"choices": [{"message": {"content": parts}}]}, 1.0
+    )
+    assert result.content == "Berlin is 8°C."
+
+
+async def test_anthropic_stream_keeps_duplicate_argument_keys_for_strict_validation() -> None:
+    raw = '{"to": "a@example.com", "to": "b@example.com"}'
+    result = await _raw_chat(
+        AnthropicAdapter,
+        "https://api.anthropic.com",
+        text=_sse_lines(
+            json.dumps(
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "tool_use", "id": "c1", "name": "send_email"},
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": raw},
+                }
+            ),
+            json.dumps({"type": "content_block_stop", "index": 0}),
+        ),
+        headers={"content-type": "text/event-stream"},
+        stream=True,
+    )
+    assert result.tool_calls[0].arguments_str == raw

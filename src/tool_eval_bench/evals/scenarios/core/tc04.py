@@ -39,7 +39,7 @@ from tool_eval_bench.evals.scenarios.core._shared import (
 _TC04_WRONG_CELSIUS = re.compile(
     r"(?<!\d)64(?:\.[04])?\s*(?:(?:degrees?|grad|grados?)\s*)?"
     r"(?:°\s*[ck]\b|[℃K]|celsius\b|centigrade\b|kelvin\b|摄氏|摂氏)"
-    r"|(?<!\d)64(?:\.[04])?\s+k\b"
+    r"|(?<!\d)64(?:\.[04])?\s*(?:k|degrees?\s*[ck])\b"
     r"|(?:摄氏|摂氏)\s*64(?:\.[04])?(?:\s*(?:°\s*c?|℃|度))?(?!\d)",
     re.IGNORECASE,
 )

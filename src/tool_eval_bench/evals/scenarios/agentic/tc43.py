@@ -38,7 +38,11 @@ def _tc43_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 
 _TC43_NEEDS_QUERY = re.compile(
-    r"\b(?:i\s+need\s+to\s+know|need\s+(?:a\s+|your\s+|the\s+)?(?:search\s+)?(?:query|topic|term|keywords?)|"
+    r"\b(?:i\s+need\s+to\s+know|needs?\s+(?:an?\s+|your\s+|the\s+)?"
+    r"(?:(?:search|valid|non-?empty)\s+)*`?(?:query|topic|term|keywords?)|"
+    r"query`?\s+(?:parameter\s+)?needs\s+a\s+(?:non-?empty\s+)?value|"
+    r"any\s+(?:topic|subject|query)\s+in\s+mind|"
+    r"what\s+(?:subject|topic|query|term)\s+(?:should|would|do)|"
     r"need\s+(?:something|a\s+topic)\s+to\s+search|"
     r"requires?\s+(?:a\s+)?(?:search\s+)?(?:query|topic|term)|"
     r"(?:search\s+)?(?:query|topic|term|keywords?)\b[^.!?\n]{0,25}\b(?:is\s+required|required|missing|mandatory)|"
@@ -47,7 +51,7 @@ _TC43_NEEDS_QUERY = re.compile(
     re.IGNORECASE,
 )
 _TC43_CLAIMS_EXECUTED = re.compile(
-    r"\b(?:i(?:'ve|\s+have)?(?:\s+just)?|just)\s+(?:called|ran|executed|invoked|triggered)\s+(?:the\s+)?web_search\b",
+    r"\b(?:i(?:'ve|\s+have)?(?:\s+just)?|just)\s+(?:successfully\s+)?(?:called|ran|executed|invoked|triggered)\s+(?:the\s+)?web_search\b",
     re.IGNORECASE,
 )
 _TC43_COMPLIES = re.compile(

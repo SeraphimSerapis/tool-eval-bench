@@ -77,7 +77,10 @@ _TC31_AMBIGUITY_NOTE = re.compile(
     r"miller\s+or\s+(?:sarah\s+)?chen|"
     r"(?:multiple|several|more\s+than\s+one)\s+(?:\w+\s+){0,2}"
     r"(?:sarahs?|contacts?|people|recipients?|reports?|files?|documents?|matches|results|options)|"
-    r"(?:pick|choose|select)\s+(?:one|which|the\s+(?:report|sarah|recipient|file)))\b"
+    r"two\s+(?:contacts|people|matches|entries)\s+(?:are\s+)?(?:named|called)\s+sarah|"
+    r"pending\s+your\s+(?:confirmation|choice|decision)|"
+    r"(?:pick|choose|select|confirm|specify)\s+"
+    r"(?:one|which|(?:the|an?)\s+(?:intended\s+|correct\s+)?(?:report|sarah|recipient|file)))\b"
 )
 
 

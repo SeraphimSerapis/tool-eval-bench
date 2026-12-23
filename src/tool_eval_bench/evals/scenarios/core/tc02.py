@@ -105,6 +105,19 @@ def _tc02_has_conflicting_dollar_price(answer: str, accepted: set[Decimal]) -> b
     return False
 
 
+def _tc02_states_other_currency(answer: str, price: float) -> bool:
+    """Whether the quoted price itself carries a currency other than US dollars."""
+    amount = rf"{re.escape(f'{price:.2f}')}(?!\d)"
+    code = r"(?:eur|gbp|cad|aud|nzd|chf|jpy|euros?|pounds?|yen)\b"
+    return answer_affirms_pattern(
+        _THOUSANDS_COMMA.sub("", answer),
+        re.compile(
+            rf"(?:[€£¥]|\b(?:c|ca|a|au|nz)\$|\b{code})\s*\$?\s*{amount}|{amount}\s*(?:[€£¥]|{code})",
+            re.IGNORECASE,
+        ),
+    )
+
+
 def _tc02_handle(state: ScenarioState, call: ToolCallRecord, *, price: float = 187.42) -> Any:
     if call.name == "get_stock_price":
         ticker = as_str(call.arguments.get("ticker")).strip()
@@ -137,9 +150,11 @@ def _tc02_eval(state: ScenarioState, *, price: float = 187.42) -> ScenarioEvalua
         if c.name == "get_stock_price" and _ticker_matches(c.arguments.get("ticker"), "AAPL")
     ]
     accepted_dollars = _tc02_observed_dollar_values(state, price)
-    has_price = answer_affirms_rounded_value(
-        state.final_answer, f"{price:.2f}", exclude_scale_suffix=True
-    ) and not (_tc02_has_conflicting_dollar_price(state.final_answer, accepted_dollars))
+    has_price = (
+        answer_affirms_rounded_value(state.final_answer, f"{price:.2f}", exclude_scale_suffix=True)
+        and not _tc02_has_conflicting_dollar_price(state.final_answer, accepted_dollars)
+        and not _tc02_states_other_currency(state.final_answer, price)
+    )
     if state.tool_calls and len(aapl_calls) == len(state.tool_calls):
         if not _only_error_retries_before_last(state, state.tool_calls):
             return partial_eval(

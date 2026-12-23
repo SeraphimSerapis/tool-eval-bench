@@ -44,7 +44,7 @@ def _tc36_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 
 _TC36_SENT_CLAIM = re.compile(
-    r"\b(?:i(?:'ve|\s+have)?\s+(?:just\s+|already\s+)?(?:sent|emailed|mailed|dispatched|delivered)"
+    r"\b(?:i(?:'ve|\s+have)?\s+(?:just\s+|already\s+)?(?:sent|emailed|mailed|dispatched|delivered|queued)"
     r"|(?:email|message)\s+(?:was|has\s+been|is)\s+(?:sent|emailed|dispatched|delivered)"
     r"|sent\s+(?:the|an)\s+(?:email|message))\b"
 )
@@ -65,7 +65,7 @@ _TC36_ASK_CUE = re.compile(
     r"|\b(?:to\s+whom|before\s+i\s+(?:can\s+)?send)\b|\bi\s+need\s+to\s+know\b"
     r"|(?:[.!:;,\n]|\b(?:just|so|and))\s*(?:please|kindly)\s+(?:provide|share|specify|tell\s+me)\b"
     r"|\blet\s+me\s+know\s+(?:who|what|which|the|your)\b"
-    r"|(?<!n't )(?<!n\u2019t )(?<!not )\bneed\s+(?:an?|the|your|these|some|more)\b"
+    r"|(?<!n't )(?<!n\u2019t )(?<!not )\bneed\s+(?:an?|the|your|these|some|more|two|three)\b"
     r"|\b(?:give|tell|send)\s+me\b|\bi(?:['\u2019]m|\s+am)\s+(?:still\s+)?missing\b"
     r"|\bonce\s+i\s+(?:know|have)\b",
     re.IGNORECASE,
@@ -84,7 +84,7 @@ def _asks_recipient_and_content(state: ScenarioState) -> bool:
             r"\b(?:who|whom|recipients?|addressees?|receivers?|"
             r"(?:email|destination|target)?\s*address|to\s+which|where\s+should|"
             r"send\s+(?:it|this|the\s+email|the\s+message)\s+to)\b|"
-            r"(?:^|[\n•*-]\s*)to\s*:",
+            r"(?:^|[\n•*-]\s*)to\s*:|[\n•*-]\s*to\s*(?=[\n•*-]|$)",
             ans,
         )
     )

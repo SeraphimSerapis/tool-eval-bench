@@ -28,6 +28,7 @@ from tool_eval_bench.evals.helpers import (
     pass_eval,
     positive_argument_contains,
     result_is_usable_if_present,
+    spelled_numbers_as_digits,
 )
 from tool_eval_bench.evals.scenarios.agentic._shared import _weather_mock, guard_universal_tools
 
@@ -51,6 +52,7 @@ _TC27_WRONG_C = re.compile(
 
 
 def _tc27_surfaces_both(ans: str) -> bool:
+    ans = spelled_numbers_as_digits(ans)
     has_c = answer_affirms_number(ans, "10") and not answer_affirms_pattern(ans, _TC27_WRONG_F)
     has_f = answer_affirms_number(ans, "50") and not answer_affirms_pattern(ans, _TC27_WRONG_C)
     return has_c and has_f

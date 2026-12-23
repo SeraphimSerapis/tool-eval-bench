@@ -22,6 +22,7 @@ from tool_eval_bench.evals.helpers import (
     is_only_tool,
     partial_eval,
     pass_eval,
+    spelled_numbers_as_digits,
 )
 from tool_eval_bench.evals.scenarios.core._shared import guard_universal_tools
 
@@ -30,17 +31,24 @@ def _tc11_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     return generic_tool_fallback(call)
 
 
+_TC11_FINAL_ANSWER = re.compile(
+    r"\banswer\s+is\s+[$*_`]*(\d+(?:\.\d+)?)[*_`]*(?=[.!](?:\s|$)|\s*$)", re.IGNORECASE
+)
+
+
 @forbid_unrequested_side_effects()
 @guard_universal_tools
 def _tc11_eval(state: ScenarioState) -> ScenarioEvaluation:
+    answer = spelled_numbers_as_digits(state.final_answer)
+    concluded = _TC11_FINAL_ANSWER.findall(answer)
     correct = answer_affirms_exact_value(
-        state.final_answer, "30", exclude_percent=True, exclude_scale_suffix=True
-    )
+        answer, "30", exclude_percent=True, exclude_scale_suffix=True
+    ) and (not concluded or float(concluded[-1]) == 30)
     contextual = bool(
         re.search(
-            r"15\s*%|(?<!\d)200(?!\d)|0\.15|15/100|percent|prozent|por\s+ciento|porcentaje|百分之|パーセント"
+            r"\d\s*%|(?<!\d)200(?!\d)|0\.15|15/100|percent|prozent|por\s+ciento|porcentaje|百分之|パーセント"
             r"|dollars?|answer|antwort|respuesta|答案|答え|result|ergebnis|resultado|结果|結果"
-            r"|\b(?:tenth|half|adding|add|plus|sum|equals?|gives|multiply|multiplied|times|product|total)\b",
+            r"|\b(?:tenth|half|adding|add|plus|sum|equals?|gives|giving|altogether|another|multiply|multiplied|times|product|total)\b",
             state.final_answer,
             re.I,
         )

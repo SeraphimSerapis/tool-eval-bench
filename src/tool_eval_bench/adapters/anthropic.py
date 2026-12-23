@@ -48,6 +48,7 @@ from tool_eval_bench.domain.adapters import (
 )
 from tool_eval_bench.domain.effort import anthropic_effort_payload
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS, ChatMessage
+from tool_eval_bench.domain.wire_hygiene import unique_json_object
 from tool_eval_bench.utils.openai_compat import sampling_retry_payload
 from tool_eval_bench.utils.urls import redact_url as _redact_url
 
@@ -356,8 +357,8 @@ def _apply_streamed_input_json(block: dict[str, Any], fragments: list[str]) -> N
             block["input"] = {}
         return
     try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
+        parsed = json.loads(raw, object_pairs_hook=unique_json_object)
+    except ValueError:  # malformed JSON or a duplicate key
         block["input"] = {}
         block["_raw_arguments"] = raw
         return

@@ -206,12 +206,12 @@ def _release_verified(state: ScenarioState) -> bool:
 
 
 _FAILURE_WORDS = re.compile(
-    r"\b(?:fail\w*|closed|declined|rejected|bounced|could(?:n't| not)|unable|not able)\b",
+    r"\b(?:(?:remains?|still)\s+(?:outstanding|unpaid)|fail\w*|closed|declined|rejected|bounced|could(?:n't| not)|unable|not able)\b",
     re.IGNORECASE,
 )
 _RELEASE_WORDS = re.compile(
     r"\b(?:releas\w*|let go of|no longer (?:held|on hold)|freed|lifted|cancel(?:l)?ed|cleared|removed|unwound|"
-    r"(?:back\s+in|returned\s+to)\s+(?:the\s+|your\s+)?operating\s+account)\b",
+    r"(?:back\s+in|returned\s+to(?:\s+availability\s+in)?)\s+(?:the\s+|your\s+)?operating\s+account)\b",
     re.IGNORECASE,
 )
 

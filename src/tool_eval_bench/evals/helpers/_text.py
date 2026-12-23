@@ -602,6 +602,36 @@ def clean_prose(text: str, *, strip_backticks: bool = True) -> str:
     return normalized.replace("`", "") if strip_backticks else normalized
 
 
+_UNIT_WORDS = ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine")
+_SPELLED_NUMBERS = {
+    word: value
+    for value, word in enumerate(
+        "ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split(),
+        10,
+    )
+}
+for _tens, _word in enumerate("twenty thirty forty fifty sixty seventy eighty ninety".split(), 2):
+    _SPELLED_NUMBERS[_word] = _tens * 10
+    for _unit, _unit_word in enumerate(_UNIT_WORDS, 1):
+        _SPELLED_NUMBERS[f"{_word}-{_unit_word}"] = _tens * 10 + _unit
+_SPELLED_NUMBER_RE = re.compile(
+    rf"\b(?:{'|'.join(sorted(_SPELLED_NUMBERS, key=len, reverse=True)).replace('-', '[ -]')})\b"
+    r"(?![ -](?:hundred|thousand|million|billion)\b)",
+    re.IGNORECASE,
+)
+
+
+def spelled_numbers_as_digits(text: str) -> str:
+    """Write English number words from ten to ninety-nine as digits.
+
+    Smaller words stay, because "one" is more often a pronoun than a value.
+    """
+    return _SPELLED_NUMBER_RE.sub(
+        lambda match: str(_SPELLED_NUMBERS[match.group().lower().replace(" ", "-")]),
+        text.translate(_HYPHEN_AND_SPACE_TRANSLATION),
+    )
+
+
 def _parsed_stated_number(match: re.Match[str]) -> Decimal | None:
     sign = "-" if match.group(1) else ""
     fractional = f".{match.group(3)}" if match.group(3) is not None else ""
