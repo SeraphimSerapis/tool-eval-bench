@@ -152,7 +152,7 @@ overridden.
 | `--format FORMAT` | Wire format: `auto` (default), `openai`, `gemini`, or `anthropic` |
 | `--redact-url` | Mask server URL in console output (reports, DB, and `--json` errors are always redacted) |
 | `--model NAME` | Model name (auto-detected if omitted) |
-| `--backend NAME` | Report label: `vllm`, `litellm`, `llamacpp`, `sglang`, `gemini`, `openai`, `anthropic`, `ninfer`, `tensorfold`, `halogen`, `strata`, `tabbyapi`, `tandemllm`, `flare`, `splash`, `unknown` |
+| `--backend NAME` | Report label: `vllm`, `litellm`, `llamacpp`, `sglang`, `gemini`, `openai`, `anthropic`, `ninfer`, `tensorfold`, `halogen`, `strata`, `tabbyapi`, `tandemllm`, `flare`, `splash`, `rapid-mlx`, `unknown` |
 | `--provider NAME` | Read endpoint config from `TOOL_EVAL_<NAME>_*` env vars |
 | `--header NAME=VALUE` | Extra request header, repeatable (env: `TOOL_EVAL_HEADERS`, `;`-separated) |
 | `--session-header NAME` | Per-conversation ID header (env: `TOOL_EVAL_SESSION_HEADER`) |

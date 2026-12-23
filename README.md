@@ -127,10 +127,10 @@ a secondary score weighted by difficulty tier (1 to 5); see
 
 ## Backends and server config
 
-Supported serving stacks (15 engines):
+Supported serving stacks (16 engines):
 
-- **Self-hosted OpenAI-compatible (12).** vLLM, SGLang, llama.cpp, LiteLLM, Strata, TabbyAPI,
-  NInfer, TensorFold, TandemLLM, Flare (Hyperflare), Splash, and Halogen Flash.
+- **Self-hosted OpenAI-compatible (13).** vLLM, SGLang, llama.cpp, LiteLLM, Strata, TabbyAPI,
+  NInfer, TensorFold, TandemLLM, Flare (Hyperflare), Splash, Rapid-MLX, and Halogen Flash.
 - **Hosted and native APIs (3).** OpenAI, native Google Gemini API, and native Anthropic Messages
   API (including gateways such as OpenCode Zen).
 

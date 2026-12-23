@@ -199,6 +199,14 @@ SPLASH = EngineProfile(
     # output at the max_context that /v1/models reports as max_model_len.
     reports_request_context_window=True,
 )
+RAPID_MLX = EngineProfile(
+    key="rapid-mlx",
+    display_name="Rapid-MLX",
+    metrics_prefixes=("rapid_mlx_",),
+    # /v1/models lists every model with owned_by "rapid-mlx"; the Server
+    # header is uvicorn's, so it names nothing.
+    declared_names=(("owned_by", "rapid-mlx"),),
+)
 
 # Public label order, as the argument schema lists it.
 ENGINE_PROFILES: tuple[EngineProfile, ...] = (
@@ -217,6 +225,7 @@ ENGINE_PROFILES: tuple[EngineProfile, ...] = (
     TANDEMLLM,
     FLARE,
     SPLASH,
+    RAPID_MLX,
 )
 
 # Which engine a /metrics scrape belongs to when several namespaces appear.
@@ -229,6 +238,7 @@ METRICS_IDENTITY_ORDER: tuple[EngineProfile, ...] = (
     STRATA,
     FLARE,
     SPLASH,
+    RAPID_MLX,
     VLLM,
     SGLANG,
     LLAMACPP,

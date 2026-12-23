@@ -514,3 +514,69 @@ async def test_vllm_metrics_server_without_version_endpoint_records_engine_name(
     assert ctx.engine_version is None
     assert ctx.max_model_len == 1048576
     assert ctx.server_model_id == "glm-5.3"
+
+
+# Rapid-MLX 1.1.0 as it answers without a key: every model owned by
+# "rapid-mlx", uvicorn's Server header, a /health with no version of its own
+# (latest_version is the update check, not the running build), and the
+# rapid_mlx_ Prometheus namespace. Trimmed to the fields the probes read.
+RAPID_MLX_MODELS = {
+    "object": "list",
+    "data": [
+        {
+            "id": "mlx-community/Qwen3.5-4B-MLX-4bit",
+            "object": "model",
+            "owned_by": "rapid-mlx",
+            "max_model_len": 262144,
+        },
+        {"id": "qwen3.5-4b-4bit", "object": "model", "owned_by": "rapid-mlx"},
+    ],
+}
+RAPID_MLX_HEALTH = {"latest_version": "1.2.3", "status": "healthy", "ready": True}
+RAPID_MLX_METRICS = (
+    "# HELP rapid_mlx_build_info Build info as constant 1.\n"
+    "# TYPE rapid_mlx_build_info gauge\n"
+    'rapid_mlx_build_info{version="1.1.0",model="mlx-community/Qwen3.5-4B-MLX-4bit"} 1\n'
+    "rapid_mlx_model_loaded 1\n"
+)
+
+
+def _rapid_mlx(*, metrics_status=200, models=RAPID_MLX_MODELS):
+    def respond(request: httpx.Request) -> httpx.Response:
+        headers = {"server": "uvicorn"}
+        path = request.url.path
+        if path == "/metrics":
+            return httpx.Response(metrics_status, text=RAPID_MLX_METRICS, headers=headers)
+        body = {"/v1/models": models, "/health": RAPID_MLX_HEALTH}.get(path)
+        return httpx.Response(200 if body else 404, json=body or {}, headers=headers)
+
+    return respond
+
+
+async def test_rapid_mlx_is_identified_by_metrics_and_reports_its_build(monkeypatch):
+    _install(monkeypatch, _rapid_mlx())
+    assert await metadata.probe_backend_hint("http://test/v1") == ("rapid-mlx", "Rapid-MLX")
+    info = await metadata._probe_engine(
+        "http://test/v1", None, "unknown", model="mlx-community/Qwen3.5-4B-MLX-4bit"
+    )
+    assert info["engine_name"] == "Rapid-MLX"
+    assert info["engine_version"] == "1.1.0"
+    assert info["max_model_len"] == 262144
+
+
+async def test_rapid_mlx_owner_identifies_it_when_metrics_are_hidden(monkeypatch):
+    _install(monkeypatch, _rapid_mlx(metrics_status=401))
+    assert await metadata.probe_backend_hint("http://test") == ("rapid-mlx", "Rapid-MLX")
+    info = await metadata._probe_engine("http://test", None, "unknown", model="qwen3.5-4b-4bit")
+    assert info["engine_name"] == "Rapid-MLX"
+    assert "engine_version" not in info
+
+
+async def test_explicit_rapid_mlx_label_is_trusted(monkeypatch):
+    anonymous = {"data": [{"id": "qwen3.5-4b-4bit", "object": "model"}]}
+    _install(monkeypatch, _rapid_mlx(metrics_status=401, models=anonymous))
+    assert await metadata.probe_backend_hint("http://test") is None
+    info = await metadata._probe_engine("http://test", None, "rapid-mlx")
+    assert info["engine_name"] == "Rapid-MLX"
+    service = BenchmarkService(repo=None, reporter=None)
+    assert isinstance(service._adapter_for("rapid-mlx"), OpenAICompatibleAdapter)

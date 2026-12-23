@@ -119,6 +119,14 @@ SPLASH_SPEC = "splash_drafted_tokens_total 10\nsplash_accepted_draft_tokens_tota
             ("vllm", "vLLM"),
             id="splash-in-label",
         ),
+        pytest.param(
+            'rapid_mlx_build_info{version="1.1.0"} 1\n', ("rapid-mlx", "Rapid-MLX"), id="rapid-mlx"
+        ),
+        pytest.param(
+            'vllm:num_requests_running{model_name="acme/rapid_mlx_7b"} 1\n',
+            ("vllm", "vLLM"),
+            id="rapid-mlx-in-label",
+        ),
         pytest.param(STRATA_NS + HALOGEN_NS, ("halogen", "Halogen Flash"), id="strata+halogen"),
         # A namespace inside a label value names no engine.
         pytest.param(
@@ -155,6 +163,8 @@ def test_metrics_namespace_identity(text: str, expected: tuple[str, str] | None)
         ("owned_by", "tandemllm", ("tandemllm", "TandemLLM")),
         ("owned_by", "TensorFold 1.2", ("tensorfold", "TensorFold")),
         ("owned_by", "splash", ("splash", "Splash")),
+        ("owned_by", "rapid-mlx", ("rapid-mlx", "Rapid-MLX")),
+        ("owned_by", "rapid", None),
         ("owned_by", "vllm", None),
         ("owned_by", "strata", None),
         ("server", "llama.cpp", ("llamacpp", "llama.cpp")),
@@ -808,6 +818,7 @@ _BACKEND_CHOICES = [
     "tandemllm",
     "flare",
     "splash",
+    "rapid-mlx",
     "unknown",
 ]
 
@@ -839,5 +850,5 @@ def test_unsupported_backend_message() -> None:
     assert str(excinfo.value) == (
         "Unsupported backend: Bogus. "
         "Supported: vllm, litellm, llamacpp, sglang, gemini, openai, anthropic, "
-        "ninfer, tensorfold, halogen, strata, tabbyapi, tandemllm, flare, splash, unknown"
+        "ninfer, tensorfold, halogen, strata, tabbyapi, tandemllm, flare, splash, rapid-mlx, unknown"
     )

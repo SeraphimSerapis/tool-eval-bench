@@ -24,6 +24,9 @@ instead, and needs no chat endpoint; see [decision-models.md](decision-models.md
 - **Splash**: serves GGUF models on Apple silicon ([incoai/splash](https://github.com/incoai/splash))
   through the existing OpenAI adapter, and also serves `/v1/messages`; detected by the `splash_`
   metrics namespace, `owned_by: "splash"` on `/v1/models`, or the `Server: Splash` header
+- **Rapid-MLX**: serves MLX models on Apple silicon ([raullenchai/Rapid-MLX](https://github.com/raullenchai/Rapid-MLX))
+  through the existing OpenAI adapter; detected by the `rapid_mlx_` metrics namespace or
+  `owned_by: "rapid-mlx"` on `/v1/models`
 - **OpenAI**: hosted OpenAI API (`--backend openai`, or `--provider openai`), using the OpenAI-compatible adapter
 - **Gemini**: supported through its native API as well as its OpenAI-compatible
   endpoint; the native wire format is detected from the URL, and `--format` pins
@@ -39,7 +42,7 @@ it relies on, such as namespaces, their precedence and the names servers declare
 live in one profile per engine in `src/tool_eval_bench/domain/engines.py`:
 
 1. A native Prometheus namespace on `/metrics` (`halogen:`, `tensorfold:`, `strata:`, `flare_`,
-   `splash_`, `vllm:`, `sglang:` or `sglang_`, then `llamacpp:`).
+   `splash_`, `rapid_mlx_`, `vllm:`, `sglang:` or `sglang_`, then `llamacpp:`).
 2. vLLM's `/version`.
 3. The identity a server declares about itself: `owned_by` or a `flare` metadata object in `/v1/models`, an
    identifying `Server` header, `service` in `/health`, `software.name` in
@@ -435,6 +438,24 @@ Practical serving notes:
 - **Token calibration.** Splash's `/tokenize` reads llama.cpp's `content` field
   and answers HTTP 400 to the `prompt` field the benchmark sends, so throughput
   and spec-bench calibrate the characters-per-token ratio with probe requests.
+
+## Rapid-MLX
+
+```bash
+tool-eval-bench run --short --base-url http://127.0.0.1:8000/v1 --model qwen3.5-4b-4bit --seed 42
+# Pin the reporting label when a proxy hides identification endpoints:
+tool-eval-bench run --backend rapid-mlx --base-url http://127.0.0.1:8000/v1 --model qwen3.5-4b-4bit --seed 42
+```
+
+[Rapid-MLX](https://github.com/raullenchai/Rapid-MLX) serves MLX models on Apple
+silicon through the existing OpenAI-compatible adapter; start it with
+`rapid-mlx serve <model> --port 8000`. Automatic detection finds the `rapid_mlx_`
+Prometheus namespace on `/metrics`, or `owned_by: "rapid-mlx"` on `/v1/models` when
+`/metrics` is hidden. Its `Server` header is uvicorn's and names no engine. The probe
+records the engine version from the `version` label of `rapid_mlx_build_info` on
+`/metrics`. The listing's `max_model_len` is recorded, but it has not been verified as
+the longest single request, so context pressure and the needle benchmark need
+`--context-size`.
 
 ## LiteLLM and other model routers
 

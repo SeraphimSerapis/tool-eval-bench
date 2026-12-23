@@ -21,6 +21,7 @@ from tool_eval_bench.domain.engines import (
     FLARE,
     LLAMACPP,
     METRICS_IDENTITY_ORDER,
+    RAPID_MLX,
     SPEC_COUNTER_ORDER,
     SPLASH,
     STRATA,
@@ -103,6 +104,7 @@ _FACTS = {
     "tandemllm": (False, False, None, False),
     "flare": (True, False, None, True),
     "splash": (True, True, None, True),
+    "rapid-mlx": (False, False, None, False),
 }
 
 
@@ -132,6 +134,9 @@ def test_backend_labels_list_every_engine_then_unknown() -> None:
         ("HYPERFLARE", FLARE),
         ("splash", SPLASH),
         ("SPLASH", SPLASH),
+        ("rapid-mlx", RAPID_MLX),
+        ("RAPID-MLX", RAPID_MLX),
+        ("rapid_mlx", None),
         ("unknown", None),
         ("", None),
         (None, None),
