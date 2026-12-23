@@ -35,6 +35,7 @@
         "tandemllm",
         "flare",
         "splash",
+        "rapid-mlx",
         "unknown"
       ],
       "default": "unknown",

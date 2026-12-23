@@ -1,0 +1,1 @@
+**Rapid-MLX backend**: `--backend rapid-mlx` is accepted, and automatic detection identifies Rapid-MLX by its `rapid_mlx_` metrics namespace or `owned_by: "rapid-mlx"` in `/v1/models`, and records its version from `rapid_mlx_build_info`.

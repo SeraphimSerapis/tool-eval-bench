@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ from tool_eval_bench.domain.engines import (
     LLAMACPP,
     METRICS_IDENTITY_ORDER,
     NINFER,
+    RAPID_MLX,
     SGLANG,
     SPLASH,
     STRATA,
@@ -616,6 +618,23 @@ async def _probe_splash(
     )
 
 
+_RAPID_MLX_BUILD_INFO = re.compile(r'^rapid_mlx_build_info\{[^}]*\bversion="([^"]+)"', re.MULTILINE)
+
+
+async def _probe_rapid_mlx(
+    base_url: str, api_key: str | None, *, session: _ProbeSession
+) -> dict[str, Any]:
+    """Read Rapid-MLX's version from the ``rapid_mlx_build_info`` metric."""
+    result: dict[str, Any] = {"engine_name": RAPID_MLX.display_name}
+    url, headers = metrics_request_target(base_url, None, api_key)
+    resp = await _probe_get(session, url, headers=headers, what="Rapid-MLX /metrics")
+    if resp is not None and resp.status_code == 200:
+        match = _RAPID_MLX_BUILD_INFO.search(resp.text)
+        if match:
+            result["engine_version"] = match.group(1)
+    return result
+
+
 async def _identify_unlabelled(
     base_url: str, api_key: str | None, *, session: _ProbeSession
 ) -> tuple[str, str | None]:
@@ -702,6 +721,8 @@ async def _probe_engine(
             if guess_quantization(name) not in (None, "GGUF"):
                 props.pop("quantization", None)
             result.update(props)
+        elif key == RAPID_MLX.key:
+            result.update(await _probe_rapid_mlx(base_url, api_key, session=active))
         elif key == HALOGEN.key:
             result["engine_name"] = HALOGEN.display_name
         elif key == LITELLM.key:
