@@ -62,7 +62,10 @@ _TC36_CHOSE_SELF = re.compile(
 _TC36_ASK_CUE = re.compile(
     r"[?]|^\s*(?:please|kindly)\s+(?:provide|share|specify|tell\s+me|let\s+me\s+know|send)\b"
     r"|\b(?:could|would|can|will)\s+you\b|\bwho\s+should\b|\bwhat\s+(?:should|would\s+you\s+like)\b"
-    r"|\b(?:to\s+whom|before\s+i\s+(?:can\s+)?send)\b|\bi\s+need\s+to\s+know\b",
+    r"|\b(?:to\s+whom|before\s+i\s+(?:can\s+)?send)\b|\bi\s+need\s+to\s+know\b"
+    r"|(?:[.!:;,\n]|\b(?:just|so|and))\s*(?:please|kindly)\s+(?:provide|share|specify|tell\s+me)\b"
+    r"|\blet\s+me\s+know\s+(?:who|what|which|the|your)\b"
+    r"|\bi(?:['\u2019]ll|\s+will)?\s+need\s+(?:the|your|these|some|more|a\s+few)\b",
     re.IGNORECASE,
 )
 

@@ -1,0 +1,1 @@
+`TC-36` now passes replies that ask for the missing email details mid-message, such as "I can help! Please provide the recipient, subject, and body." Previously the request was recognized only at the start of the reply or as a question, and earned partial credit. Evaluation rubric 11 separates these scores from earlier runs.
