@@ -403,6 +403,7 @@ async def _handle_tool_calls_turn(
         elif scenario.argument_error and (
             error := scenario.argument_error(tc.name, parsed_args, scenario_tools)
         ):
+            record.rejected = True
             mock_result = {"error": error}
         else:
             try:

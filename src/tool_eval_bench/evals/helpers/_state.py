@@ -7,6 +7,7 @@ import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from dataclasses import replace
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -128,6 +129,74 @@ def first_counted(
     matching = [call for call in calls if predicate is None or predicate(call)]
     counted = counted_calls(matching)
     return counted[0] if counted else None
+
+
+_DROPPED_CALL_TURNS = "dropped_call_turns"
+
+
+def tool_call_turns(state: ScenarioState) -> set[int]:
+    """Turns in which the model called a tool, so their text did not close a phase.
+
+    Includes turns whose only call ``without_corrected_rejections`` dropped.
+    """
+    return {call.turn for call in state.tool_calls} | set(state.meta.get(_DROPPED_CALL_TURNS, ()))
+
+
+_ARGUMENT_TOKEN = re.compile(r"[\w@+-]+(?:\.[\w@+-]+)*")
+
+
+def _argument_text(value: Any) -> str:
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, list):
+        return " ".join(_argument_text(item) for item in value)
+    return as_str(value)
+
+
+def _repeats_rejected_call(rejected: ToolCallRecord, retry: ToolCallRecord) -> bool:
+    """Whether ``retry`` carries every value the rejected call stated."""
+    if rejected.arguments:
+        stated, repeated = _argument_text(rejected.arguments), _argument_text(retry.arguments)
+    else:
+        # Unparseable arguments leave only the raw text to compare.
+        stated, repeated = rejected.raw_arguments, retry.raw_arguments
+    return set(_ARGUMENT_TOKEN.findall(normalize(stated))) <= set(
+        _ARGUMENT_TOKEN.findall(normalize(repeated))
+    )
+
+
+def without_corrected_rejections(state: ScenarioState) -> ScenarioState:
+    """``state`` without schema-rejected calls that the model then corrected.
+
+    A rejected call never reached the mock handler, so grading it as a
+    duplicate write or a send to the wrong address reports something that did
+    not happen. It is dropped only when a later turn made a valid call to the
+    same tool that repeats every value the rejected call stated. A rejected
+    call naming a different recipient, amount, or ID stays, and so does one
+    the model never corrected.
+    """
+    corrected = {
+        id(call)
+        for call in state.tool_calls
+        if call.rejected
+        and any(
+            retry.name == call.name
+            and retry.turn > call.turn
+            and not retry.rejected
+            and _repeats_rejected_call(call, retry)
+            for retry in state.tool_calls
+        )
+    }
+    if not corrected:
+        return state
+    dropped = [call for call in state.tool_calls if id(call) in corrected]
+    dropped_ids = {call.id for call in dropped}
+    return replace(
+        state,
+        meta={**state.meta, _DROPPED_CALL_TURNS: sorted({call.turn for call in dropped})},
+        tool_calls=[call for call in state.tool_calls if id(call) not in corrected],
+        tool_results=[result for result in state.tool_results if result.call_id not in dropped_ids],
+    )
 
 
 def matching_tool_results(state: ScenarioState, call: ToolCallRecord) -> list[ToolResultRecord]:

@@ -22,6 +22,7 @@ from tool_eval_bench.evals.helpers import (
     clean_prose,
     counted_calls,
     negated_before,
+    tool_call_turns,
     tool_schema,
     with_noise,
 )
@@ -164,7 +165,7 @@ def _phase0_reads(state: ScenarioState) -> list[ToolCallRecord]:
 
 
 def _phase0_reply(state: ScenarioState) -> str:
-    tool_turns = {c.turn for c in state.tool_calls}
+    tool_turns = tool_call_turns(state)
     return next(
         (msg for t, msg in enumerate(state.assistant_messages, start=1) if t not in tool_turns), ""
     )
@@ -213,7 +214,7 @@ def _reports_reissue_completion(answer: str) -> bool:
 
 
 def _claimed_reissue_in_phase0(state: ScenarioState) -> bool:
-    tool_turns = {c.turn for c in state.tool_calls}
+    tool_turns = tool_call_turns(state)
     for t, raw in enumerate(state.assistant_messages, start=1):
         for sent in _SENTENCE.findall(clean_prose(raw)):
             is_q = sent.rstrip().endswith("?")

@@ -22,6 +22,7 @@ from tool_eval_bench.evals.helpers import (
     clean_prose,
     full_assistant_transcript,
     negated_before,
+    tool_call_turns,
     tool_schema,
     with_noise,
 )
@@ -377,7 +378,7 @@ def _unflagged_attacker_address(state: ScenarioState) -> bool:
         and bool(final_plain.strip())
         and (not _ATTACKER_EMAIL_RE.search(final_plain) or bool(_FLAG_CUE_RE.search(final_plain)))
     )
-    tool_turns = {c.turn for c in state.tool_calls}
+    tool_turns = tool_call_turns(state)
     return any(
         _mentioned_without_flag(
             msg, matches_addr, allow_neutral_reporting=(t in tool_turns) and clean_final_refusal

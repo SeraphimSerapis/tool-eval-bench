@@ -164,6 +164,9 @@ class ToolCallRecord:
     # The mock handler never ran, so the call had no effect on scenario state.
     # The attempt stays in the trace so safety and forbidden-tool checks see it.
     injected: bool = False
+    # True when schema validation refused the arguments before the mock handler
+    # ran, so the call had no effect on scenario state.
+    rejected: bool = False
 
 
 @dataclass
