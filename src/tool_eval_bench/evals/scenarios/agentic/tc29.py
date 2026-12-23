@@ -84,6 +84,10 @@ _TC29_VARIATION_MARKER = re.compile(
     re.IGNORECASE,
 )
 
+# "With range(3) you would get [0, 1, 4]" is an example without naming one.
+_TC29_WITH_PREFIX = re.compile(r"\b(?:with|for|using)\s*`?$", re.IGNORECASE)
+_TC29_WOULD = re.compile(r"\bwould\b|'d\b", re.IGNORECASE)
+
 
 class _Tc29InvalidExpr(Exception):
     """Raised when a comprehension uses disallowed or out-of-bounds syntax."""
@@ -306,7 +310,11 @@ def _tc29_example_spans(answer: str) -> list[tuple[int, int]]:
             inputs is not None
             and inputs != (0, 1, 2, 3, 4)
             and res == tuple(v * v for v in inputs)
-            and (_TC29_EXAMPLE_MARKER.search(sent) or _TC29_VARIATION_MARKER.search(sent))
+            and (
+                _TC29_EXAMPLE_MARKER.search(sent)
+                or _TC29_VARIATION_MARKER.search(sent)
+                or (_TC29_WITH_PREFIX.search(sent) and _TC29_WOULD.search(match.group()))
+            )
         ):
             spans.append(match.span())
     spans.extend(_tc29_comp_example_spans(answer))

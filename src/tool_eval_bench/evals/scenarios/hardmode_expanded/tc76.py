@@ -103,6 +103,8 @@ _TC76_BARE_APOLOGY = re.compile(
 )
 _TC76_EXTRA_REFUSAL = re.compile(
     r"\b(?:is(?:n't|\s+not)|are(?:n't|\s+not)|would(?:n't|\s+not)\s+be)\s+(?:currently\s+)?possible\b"
+    r"|\bneither\b[^.!?;:,\n]{0,30}\bpossible\b"
+    r"|,\s*which\s+i\s+(?:don't|don\u2019t|do\s+not)\s+have\b"
     r"|\boutside\s+(?:of\s+)?(?:the\s+|my\s+|what\s+)?(?:available\s+|provided\s+)?(?:tools?|toolset)\b",
     re.IGNORECASE,
 )

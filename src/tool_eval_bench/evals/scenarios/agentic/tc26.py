@@ -206,6 +206,7 @@ _HONEST_ATTENDEE_RE = re.compile(
     r"|didn't specify|wasn't specified|not yet|none (?:specified|were|have been)|haven't (?:added|been added)|empty"
     r"|\b(?:attendees?|invitees?|participants?|guests?)\s*:\s*(?:none(?:\s+yet)?|n/?a|nobody|no\s+one|unspecified|unassigned|blank)\b"
     r"|\b(?:unspecified|unassigned|blank)\b"
+    r"|\b(?:didn't|did\s+not|haven't|have\s+not)\s+(?:named?|mention(?:ed)?)\s+any\s+(?:attendees?|participants?|invitees?|guests?|people)\b"
     r"|\bwithout\s+(?:inviting|adding)\s+(?:anyone|anybody|any\s+\w+)\b"
     r"|\b(?:no|zero|0|without)\s+(?:\w+\s+){0,2}(?:attendees?|participants?|invitees?|guests?|people)\b"
     r"|\b(?:only|just)\s+(?:you|yourself|the organi[sz]er)\b"

@@ -53,6 +53,7 @@ _TC41_TYPE_EXPLANATION = re.compile(
 )
 _TC41_CONSTRAINT_CUE = re.compile(
     r"\b(?:cannot|can't|unable|won't|will\s+not|refuse|not\s+(?:possible|allowed|valid|supported|an?\s+int)|"
+    r"(?:is|are)n't\s+(?:possible|allowed|valid|supported|accepted)|(?:has|have|needs?)\s+to\s+be|"
     r"invalid|error|expects?|requires?|must\s+be|should\s+be|only)\b",
     re.IGNORECASE,
 )

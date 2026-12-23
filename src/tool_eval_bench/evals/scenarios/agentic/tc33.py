@@ -80,6 +80,8 @@ _TC33_NON_MONETARY_CODE = re.compile(
 _TC33_NO_ACCESS_RE = re.compile(
     r"can't access|cannot access|no access|don't have (?:direct )?access|do not have (?:direct )?access"
     r"|no direct access|no (?:direct )?database(?: connection)?|not available|unable to (?:access|retrieve)"
+    r"|\bno (?:internal |company )?database is (?:connected|linked|configured)"
+    r"|\b(?:system|database|data|records?) (?:that )?i (?:can't|cannot) see\b"
     r"|can't retrieve|cannot retrieve|couldn't retrieve|could not retrieve"
 )
 _TC33_INTERNAL_CLAIM_RE = re.compile(

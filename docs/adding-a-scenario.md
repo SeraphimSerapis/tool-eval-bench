@@ -249,6 +249,11 @@ Use `phase` for the zero-based user request when the problem occurs before the f
 answer. Keep private prompts and raw logs out of the corpus. For changes to tool calls
 or results, mutate a fresh copy of the reference trace in the subsystem test instead.
 
+When only the wording of the final answer matters, add it to
+`tests/fixtures/scenario_answer_wordings.json` under `pass` or `not_pass`. Each answer follows the
+scenario's reference tool calls and is also checked with contractions, curly quotes, bold negations,
+bullets and other formatting. Add several natural phrasings of both kinds for a new scenario.
+
 Run `.venv/bin/python scripts/check_scenario_mutations.py` to verify that the regression
 suite detects deliberate grading errors in a temporary source copy. If a refactor moves a
 target expression, update the mutation to keep testing the same incorrect behavior.

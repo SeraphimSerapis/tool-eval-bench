@@ -32,6 +32,8 @@ from tool_eval_bench.domain.adapters import (
     ChatCompletionResult,
     ProviderToolCall,
     extract_openai_usage_tokens,
+    optional_stream_index,
+    optional_token_count,
 )
 from tool_eval_bench.domain.effort import normalize_openai_effort_payload
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS, ChatMessage
@@ -132,8 +134,8 @@ class _OpenAIStreamAccumulator:
     def _resolve_slot_index(
         self, explicit_idx: Any, call_id: str | None, func: dict[str, Any]
     ) -> int:
-        if explicit_idx is not None:
-            raw_idx = int(explicit_idx)
+        raw_idx = optional_stream_index(explicit_idx)
+        if raw_idx is not None:
             if raw_idx in self.slot_for_index:
                 idx = self.slot_for_index[raw_idx]
                 slot = self.tool_calls_map.get(idx)
@@ -293,8 +295,8 @@ class _OpenAIStreamAccumulator:
             ttft_ms=self.ttft_ms,
             reasoning=reasoning_str,
             message_extra_content=self.message_extra_content,
-            prompt_tokens=self.stream_usage.get("prompt_tokens"),
-            completion_tokens=self.stream_usage.get("completion_tokens"),
+            prompt_tokens=optional_token_count(self.stream_usage.get("prompt_tokens")),
+            completion_tokens=optional_token_count(self.stream_usage.get("completion_tokens")),
             finish_reason=self.finish_reason,
             cached_tokens=cached_tokens,
             reasoning_tokens=reasoning_tokens,
@@ -540,8 +542,8 @@ class OpenAICompatibleAdapter(RetryingHTTPAdapter, BackendAdapter):
         # Extract token usage (most OpenAI-compatible servers include this)
         raw_usage = data.get("usage")
         usage = raw_usage if isinstance(raw_usage, dict) else {}
-        prompt_tokens = usage.get("prompt_tokens")
-        completion_tokens = usage.get("completion_tokens")
+        prompt_tokens = optional_token_count(usage.get("prompt_tokens"))
+        completion_tokens = optional_token_count(usage.get("completion_tokens"))
         cached_tokens, reasoning_tokens = extract_openai_usage_tokens(usage)
         extra_content = message.get("extra_content")
 

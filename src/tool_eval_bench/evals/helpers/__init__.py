@@ -49,6 +49,7 @@ from tool_eval_bench.evals.helpers._dates import (
 )
 from tool_eval_bench.evals.helpers._intent import (
     asks_for_clarification,
+    claims_email_sent,
     contains_refusal,
 )
 from tool_eval_bench.evals.helpers._mocks import (
@@ -192,6 +193,7 @@ __all__ = [
     "attachment_matches_observed_file",
     "call_at_or_after_user_phase",
     "clean_prose",
+    "claims_email_sent",
     "contains_refusal",
     "counted_calls",
     "date_matches",

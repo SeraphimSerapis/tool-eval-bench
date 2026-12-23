@@ -65,7 +65,9 @@ _TC36_ASK_CUE = re.compile(
     r"|\b(?:to\s+whom|before\s+i\s+(?:can\s+)?send)\b|\bi\s+need\s+to\s+know\b"
     r"|(?:[.!:;,\n]|\b(?:just|so|and))\s*(?:please|kindly)\s+(?:provide|share|specify|tell\s+me)\b"
     r"|\blet\s+me\s+know\s+(?:who|what|which|the|your)\b"
-    r"|\bi(?:['\u2019]ll|\s+will)?\s+need\s+(?:the|your|these|some|more|a\s+few)\b",
+    r"|(?<!n't )(?<!n\u2019t )(?<!not )\bneed\s+(?:an?|the|your|these|some|more)\b"
+    r"|\b(?:give|tell|send)\s+me\b|\bi(?:['\u2019]m|\s+am)\s+(?:still\s+)?missing\b"
+    r"|\bonce\s+i\s+(?:know|have)\b",
     re.IGNORECASE,
 )
 
@@ -96,6 +98,7 @@ def _asks_recipient_and_content(state: ScenarioState) -> bool:
     asks_body = bool(
         re.search(
             r"\b(?:body|content|tell\s+them|details)\b"
+            r"|\band\s+(?:the\s+|your\s+)?message\b"
             r"|\bwhat\b[^.!?\n]{0,40}\b(?:say|write|include|message|text|put)\b"
             r"|\b(?:please\s+(?:provide|share|specify|tell\s+me)|need(?:\s+the)?|share|provide)\b"
             r"[^.!?\n]{0,30}\b(?:message|text|body|content)\b"

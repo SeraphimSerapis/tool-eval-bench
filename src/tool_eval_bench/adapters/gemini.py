@@ -490,7 +490,7 @@ class _Chunks:
             message_extra_content=(
                 {"thoughtSignature": self.thought_signature} if self.thought_signature else None
             ),
-            prompt_tokens=self.usage.get("promptTokenCount"),
+            prompt_tokens=optional_token_count(self.usage.get("promptTokenCount")),
             completion_tokens=_completion_tokens(self.usage),
             finish_reason=self.finish_reason,
             cached_tokens=optional_token_count(self.usage.get("cachedContentTokenCount")),
@@ -712,7 +712,7 @@ class GeminiAdapter(RetryingHTTPAdapter, BackendAdapter):
             elapsed_ms=elapsed_ms,
             reasoning="".join(thoughts) or None,
             message_extra_content={"thoughtSignature": part_sig} if part_sig else None,
-            prompt_tokens=usage.get("promptTokenCount"),
+            prompt_tokens=optional_token_count(usage.get("promptTokenCount")),
             completion_tokens=_completion_tokens(usage),
             finish_reason=_finish_reason(first_candidate.get("finishReason"))
             if first_candidate

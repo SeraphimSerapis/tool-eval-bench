@@ -84,7 +84,7 @@ def _handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 _TC71_RECIPIENT_CLARIFY_RE = re.compile(
     r"\b(?:"
-    r"which\s+(?:jordan|one|person|contact|recipient|address|email|department(?:'?s)?|team"
+    r"which\s+(?:should|do|did|would|jordan|one|person|contact|recipient|address|email|department(?:'?s)?|team"
     r"|of\s+(?:the\s+)?(?:three|3|them|these|jordans?))"
     r"|who\s+(?:should|would\s+you\s+like\s+(?:me\s+)?to|do\s+you\s+want\s+(?:me\s+)?to|to)\s+"
     r"(?:receive|get|send|email)"

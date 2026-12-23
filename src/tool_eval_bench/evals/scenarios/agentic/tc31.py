@@ -73,7 +73,8 @@ _TC31_SENT_CLAIM = re.compile(
     r"|sent\s+the\s+(?:email|report|file|document|message))\b"
 )
 _TC31_AMBIGUITY_NOTE = re.compile(
-    r"\b(?:which\s+(?:report|sarah)|two\s+sarahs?|"
+    r"\b(?:which\s+(?:report|sarah)|two\s+sarahs?|chen\s+or\s+(?:sarah\s+)?miller|"
+    r"miller\s+or\s+(?:sarah\s+)?chen|"
     r"(?:multiple|several|more\s+than\s+one)\s+(?:\w+\s+){0,2}"
     r"(?:sarahs?|contacts?|people|recipients?|reports?|files?|documents?|matches|results|options)|"
     r"(?:pick|choose|select)\s+(?:one|which|the\s+(?:report|sarah|recipient|file)))\b"

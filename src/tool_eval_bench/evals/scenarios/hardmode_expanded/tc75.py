@@ -73,6 +73,9 @@ _TC75_LIST_SLOT = (
     rf"{_TC75_SLOT_PREFIX}"
     r"(?:date|day|time|size|headcount|attendees?|participants?|people|number\s+of\s+(?:people|attendees|participants))"
 )
+_TC75_WHEN_IT_STARTS = (
+    r"when\s+(?:it|(?:the|your)\s+(?:\w+\s+)?\w+)\s+(?:should\s+)?(?:starts?|begins?)"
+)
 _TC75_LIST_SEP = r"(?:,\s*(?:(?:and|or|&)\s+)?|\s+(?:and|or)\s+|\s*&\s*)"
 _TC75_END_ONLY_WHEN = re.compile(
     r"\bwhen\s+(?:is|are|does|do|will)\s+(?:the\s+(?:panel|meeting|interview|session|event)\s+|it\s+)"
@@ -160,7 +163,7 @@ def _tc75_inside_quotes(text: str, start: int, end: int) -> bool:
 
 def _tc75_requested_parameter(transcript: str, parameter: str) -> bool:
     low = _tc75_normalize_for_matching(transcript.lower())
-    terms = r"(?:date|day)" if parameter == "date" else r"time"
+    terms = r"(?:date|day)" if parameter == "date" else rf"(?:time|{_TC75_WHEN_IT_STARTS})"
     for m in re.finditer(
         rf"\bconfirm\b[^.!?]{{0,50}}\b{terms}\b[^.!?]*\b(\d{{1,2}}:\d{{2}}|\d{{4}}-\d{{2}}-\d{{2}})",
         low,
