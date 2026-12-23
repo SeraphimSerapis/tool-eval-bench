@@ -188,7 +188,8 @@ def test_accuracy_interval_is_additive_and_matches_hand_worked_bounds(
     with_interval = accuracy_result_details(correct=correct, total=total, errors=0, interval=True)
 
     assert "accuracy_ci95" not in plain and accuracy_interval_text(plain) is None
-    assert with_interval.pop("accuracy_ci95", None) == expected
+    stored = with_interval.pop("accuracy_ci95", None)
+    assert stored == expected
     assert with_interval == plain
 
 
