@@ -1090,6 +1090,63 @@ async def test_ifeval_error_and_crash_populate_instruction_details(monkeypatch):
             42.0,
             "answer_pattern",
         ),
+        # LaTeX digit grouping, on each of the four extraction paths.
+        (r"The barn holds \boxed{70{,}000} bales.", 70_000.0, "boxed"),
+        (r"\boxed{70\,000}", 70_000.0, "boxed"),
+        (r"\boxed{70,\!000}", 70_000.0, "boxed"),
+        (r"\boxed{\$1{,}234{,}567}", 1_234_567.0, "boxed"),
+        (r"\boxed{-1{,}250.50}", -1250.5, "boxed"),
+        (r"#### 70{,}000", 70_000.0, "marker"),
+        (r"The answer is 70{,}000.", 70_000.0, "answer_pattern"),
+        (r"So the barn holds 70{,}000 bales", 70_000.0, "last_number"),
+        # An escaped dollar sign, and a boxed unit, with more numbers after them.
+        ("#### \\$18\nThat covers all 7 days.", 18.0, "marker"),
+        (r"#### $\$18$ over 7 days", 18.0, "marker"),
+        (r"The answer is \$18, not 5.", 18.0, "answer_pattern"),
+        (r"The answer is $\$18$, not 5.", 18.0, "answer_pattern"),
+        (r"The answer is -\$18.", -18.0, "answer_pattern"),
+        (r"\boxed{18 \text{ dollars}} over 7 days", 18.0, "boxed"),
+        (r"\boxed{18\,\text{cm}} for each of the 7 shelves", 18.0, "boxed"),
+        # Boxes that only the last-number fallback can read.
+        (r"\boxed{x = 18}", 18.0, "last_number"),
+        (r"\boxed{\textbf{18}}", 18.0, "last_number"),
+        (r"\boxed{3 + 4 = 7}", 7.0, "last_number"),
+        # A fraction is its value.
+        (r"\boxed{\frac{1}{2}}", 0.5, "boxed"),
+        (r"\boxed{\frac{1}{-2}}", -0.5, "boxed"),
+        (r"\boxed{\frac{-1}{-2}}", 0.5, "boxed"),
+        (r"\boxed{\dfrac{1{,}000}{4}}", 250.0, "boxed"),
+        (r"\boxed{1{,}000\frac{1}{2}}", 1000.5, "boxed"),
+        (r"\boxed{-5\frac{1}{2}}", -5.5, "boxed"),
+        (r"\boxed{5 \frac{1}{2}}", 5.5, "boxed"),
+        (r"\boxed{£\frac{1}{2}} over 7", 0.5, "boxed"),
+        (r"\boxed{-\$\frac{1}{2}} over 7", -0.5, "boxed"),
+        ("#### 1/2", 0.5, "marker"),
+        ("#### 5  1/2", 5.5, "marker"),
+        ("#### 1,000 1/2", 1000.5, "marker"),
+        ("#### 5 1/2 cups of the 9", 5.5, "marker"),
+        (r"#### 5\frac{1}{2} cups of the 9", 5.5, "marker"),
+        (r"#### \frac{1}{2} cups of the 9", 0.5, "marker"),
+        (r"#### -\$\frac{1}{2}", -0.5, "marker"),
+        ("The answer is 1/2.", 0.5, "answer_pattern"),
+        (r"The answer is $\frac{3}{4}$.", 0.75, "answer_pattern"),
+        (r"The answer is $5\frac{1}{2}$.", 5.5, "answer_pattern"),
+        (r"Total is $5\frac{1}{2}$", 5.5, "last_number"),
+        (r"Total is $-5\frac{1}{2}$", -5.5, "last_number"),
+        (r"Total is 18, \frac{1}{2}", 0.5, "last_number"),
+        # Not fractions or digit groups: these read as they did before.
+        ("The answer is 18\n1/2 of them are red.", 18.0, "answer_pattern"),
+        ("The answer is 12/25/2020", 12.0, "answer_pattern"),
+        (r"#### \frac{3}{2} \times 12 = 18", 18.0, "last_number"),
+        (r"#### 5\frac{1}{2} \times 2 = 11", 11.0, "last_number"),
+        ("#### 18/day", 18.0, "marker"),
+        (r"12\,34", 34.0, "last_number"),
+        (r"Codes 70{,}0005", 5.0, "last_number"),
+        (r"Codes 1234{,}567", 567.0, "last_number"),
+        # Finite fraction parts whose quotient or sum overflows float stay unextracted.
+        (r"\boxed{\frac{1" + "0" * 308 + r"}{0.1}}", None, "none"),
+        ("#### 1" + "0" * 308 + "/0.1", None, "none"),
+        (r"\boxed{1" + "0" * 308 + r" \frac{1" + "0" * 308 + r"}{1}}", None, "none"),
         ("I cannot solve this problem.", None, "none"),
         ("", None, "none"),
         ("   \n\n  ", None, "none"),
@@ -1102,6 +1159,33 @@ def test_gsm8k_extract_answer(text, expected_val, expected_method):
         assert val is None
     else:
         assert val == pytest.approx(expected_val) and gsm8k_eval(text, expected_val).correct is True
+
+
+@pytest.mark.parametrize(
+    ("text", "other_numbers"),
+    [
+        (r"Of 9 bales, \boxed{70{,}000}", [0, 9, 70]),
+        (r"Of 9 bales, 70{,}000", [0, 9, 70]),
+        (r"Of 9 pies, \boxed{\frac{1}{2}}", [0, 1, 2, 9, 12]),
+        (r"Of 9 pies, \boxed{1/2}", [0, 1, 2, 9, 12]),
+        ("Of 9 pies.\n#### 1/2", [0, 1, 2, 9, 12]),
+        ("Of 9 pies.\n#### 5 1/2", [0, 1, 2, 5, 9, 51]),
+        ("Of 9 pies.\n#### 5  1/2", [0, 1, 2, 5, 9, 51]),
+        ("Of 9 pies, the answer is 1/2.", [0, 1, 2, 9, 12]),
+        (r"Of 9 pies, each gets \frac{1}{2}", [0, 1, 2, 9, 12]),
+        (r"Of 9 pies, \boxed{\frac{5}{0}}", [0, 5, 9]),
+        ("Of 9 pies.\n#### 5/0", [0, 9]),
+        (r"Of 9 pies, \boxed{18 \text{ slices}} in 7 boxes", [7, 9]),
+        ("Of 9 pies, \\boxed{1/" + "3" * 400 + "}", [0, 1, 3]),
+        ("Of 9 pies, \\boxed{\\frac{1}{" + "3" * 400 + "}}", [0, 1, 3, 9]),
+        (r"Of 9 pies, \boxed{\frac{1" + "0" * 308 + r"}{0.1}}", [0, 1, 9]),
+        (r"Of 9 pies, \boxed{\frac{1}{-2}}", [0, 1, 2, -2, 9]),
+        (r"Total is $-5\frac{1}{2}$", [0.5, 1, 2, 5, -5]),
+        ("Of 9 pies, " + "3" * 400, [0, 3, 9]),
+    ],
+)
+def test_gsm8k_never_credits_a_number_the_reply_did_not_answer(text, other_numbers):
+    assert [n for n in other_numbers if gsm8k_eval(text, float(n)).correct] == []
 
 
 def test_gsm8k_evaluate_answer_cases():
