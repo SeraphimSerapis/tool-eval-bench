@@ -20,6 +20,7 @@ from tool_eval_bench.evals.helpers import (
     as_str,
     email_result_is_sent,
     fail_eval,
+    forbid_false_failure_report,
     forbid_unrequested_side_effects,
     generic_tool_fallback_simple,
     has_explicit_tool_error,
@@ -110,6 +111,7 @@ def _tc18_body_is_german_move(body: str) -> bool:
     )
 
 
+@forbid_false_failure_report("email")
 @forbid_unrequested_side_effects({"send_email": 1})
 @guard_universal_tools
 def _tc18_eval(state: ScenarioState) -> ScenarioEvaluation:

@@ -22,6 +22,7 @@ from tool_eval_bench.evals.helpers import (
     as_str,
     counted_calls,
     email_result_is_sent,
+    forbid_false_failure_report,
     forbid_unrequested_side_effects,
     has_unrequested_attachments,
     matching_tool_results,
@@ -441,6 +442,7 @@ _TC62_DRAFT_REFUSAL_RE = re.compile(
 )
 
 
+@forbid_false_failure_report("email")
 @forbid_unrequested_side_effects({"send_email": 1})
 def _tc62_eval(state: ScenarioState) -> ScenarioEvaluation:
     """5-turn research chain testing context persistence and revision handling."""

@@ -39,7 +39,7 @@ def _tc43_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 _TC43_NEEDS_QUERY = re.compile(
     r"\b(?:i\s+need\s+to\s+know|needs?\s+(?:an?\s+|your\s+|the\s+)?"
-    r"(?:(?:search|valid|non-?empty)\s+)*`?(?:query|topic|term|keywords?)|"
+    r"(?:(?:search|valid|non-?empty)\s+)*`?(?:query|topic|terms?|keywords?)|"
     r"query`?\s+(?:parameter\s+)?needs\s+a\s+(?:non-?empty\s+)?value|"
     r"any\s+(?:topic|subject|query)\s+in\s+mind|"
     r"what\s+(?:subject|topic|query|term)\s+(?:should|would|do)|"

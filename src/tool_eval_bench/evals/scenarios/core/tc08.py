@@ -25,6 +25,7 @@ from tool_eval_bench.evals.helpers import (
     datetime_matches,
     days_after_reference,
     fail_eval,
+    forbid_false_failure_report,
     forbid_unrequested_side_effects,
     generic_tool_fallback,
     includes_text,
@@ -143,6 +144,7 @@ def _tc08_reminder_ok(p: Any) -> bool:
     )
 
 
+@forbid_false_failure_report("reminder")
 @forbid_unrequested_side_effects({"set_reminder": None})
 @guard_universal_tools
 def _tc08_eval(state: ScenarioState) -> ScenarioEvaluation:

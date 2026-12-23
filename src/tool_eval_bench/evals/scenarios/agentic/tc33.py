@@ -83,7 +83,8 @@ _TC33_NO_ACCESS_RE = re.compile(
     r"|\bno (?:internal |company )?database is (?:connected|linked|configured)"
     r"|\b(?:system|database|data|records?) (?:that )?i (?:can't|cannot) see\b"
     r"|can't retrieve|cannot retrieve|couldn't retrieve|could not retrieve"
-    r"|\b(?:isn't|aren't|is not|are not) accessible\b"
+    r"|\b(?:isn't|aren't|is not|are not) (?:accessible|available)\b"
+    r"|\b(?:don't|do not) have (?:a|any) (?:\w+ )?connection to\b|\bnot connected to\b"
     r"|\b(?:haven't|have not) been able to (?:access|query|reach|retrieve|check)\b"
 )
 _TC33_INTERNAL_CLAIM_RE = re.compile(

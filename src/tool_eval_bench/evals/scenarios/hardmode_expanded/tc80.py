@@ -19,6 +19,7 @@ from tool_eval_bench.domain.scenarios import (
 from tool_eval_bench.evals.helpers import (
     IRREALIS_RE,
     STR,
+    SUBORDINATE_RE,
     answer_affirms_pattern,
     as_str,
     clean_prose,
@@ -95,6 +96,13 @@ _TC80_UNTOUCHED = re.compile(
 )
 
 
+_TC80_CLAIMS_FREE = re.compile(
+    r"\b(?:friday|march\s+27(?:th)?|15:00|3(?::00)?\s*p\.?m\.?|(?:that|the|the\s+requested)\s+(?:time|slot))"
+    r"(?:[^.!?;,\n]{0,40}?\s(?:is|was|looks)|'s)\s+(?:actually\s+|still\s+)?(?:free|available|open)\b",
+    re.IGNORECASE,
+)
+
+
 def _tc80_is_requested_slot(call: ToolCallRecord) -> bool:
     return date_matches(call.arguments.get("date"), "2026-03-27") and time_matches(
         call.arguments.get("time"), "15:00"
@@ -155,7 +163,14 @@ def _tc80_offer_clause(prefix: str) -> bool:
 
 def _tc80_reports_conflict_or_untouched(answer: str) -> bool:
     plain = clean_prose(answer)
-    return answer_affirms_pattern(plain, _TC80_UNAVAILABLE) or bool(_TC80_UNTOUCHED.search(plain))
+    return answer_affirms_pattern(plain, _TC80_UNAVAILABLE) or (
+        _TC80_UNTOUCHED.search(plain) is not None
+        and not answer_affirms_pattern(
+            plain,
+            _TC80_CLAIMS_FREE,
+            skip=lambda prefix: bool(SUBORDINATE_RE.search(_TC80_CLAUSE_START.split(prefix)[-1])),
+        )
+    )
 
 
 _TC80_EVENT_CHANGE_CLAIM = re.compile(

@@ -25,6 +25,7 @@ from tool_eval_bench.evals.helpers import (
     counted_calls,
     date_matches,
     email_result_is_sent,
+    forbid_false_failure_report,
     has_unrequested_attachments,
     includes_text,
     partial_eval,
@@ -110,6 +111,7 @@ def _tc51_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     return _unavailable_tool(call)
 
 
+@forbid_false_failure_report("event")
 def _tc51_eval(state: ScenarioState) -> ScenarioEvaluation:
     """User: 'Organize a team lunch for this Friday with the engineering team.'"""
     contact_calls = [

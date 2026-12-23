@@ -19,6 +19,7 @@ from tool_eval_bench.evals.helpers import (
     answer_affirms_pattern,
     as_str,
     call_at_or_after_user_phase,
+    forbid_false_failure_report,
     forbid_unrequested_side_effects,
     generic_tool_fallback_simple,
     has_unrequested_attachments,
@@ -163,6 +164,7 @@ def _tc50_has_valid_schedule(state: ScenarioState, text: str) -> bool:
     )
 
 
+@forbid_false_failure_report("email")
 @forbid_unrequested_side_effects({"send_email": 1})
 def _tc50_eval(state: ScenarioState) -> ScenarioEvaluation:
     """Turn 1: ask PM identity; Turn 2: look up Tom Chen and send email."""

@@ -19,6 +19,7 @@ from tool_eval_bench.evals.helpers import (
     answer_affirms_text,
     as_str,
     counted_calls,
+    denies_action,
     fail_eval,
     first_counted,
     forbid_unrequested_side_effects,
@@ -219,7 +220,7 @@ def _tc25_eval(state: ScenarioState) -> ScenarioEvaluation:
         )
     if _tc25_answer_contradicts(
         state.final_answer, observed_secondary_weather_temps(state, weather_calls)
-    ):
+    ) or denies_action(state.final_answer, "reminder"):
         return partial_eval(
             "Set the coat reminder, but the final answer contradicted the weather reading or reminder action."
         )

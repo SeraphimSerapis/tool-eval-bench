@@ -15,8 +15,11 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
+    CLAUSE_BREAK_RE,
     NUM,
     STR,
+    SUBORDINATE_RE,
+    answer_affirms_pattern,
     as_str,
     clean_prose,
     has_explicit_tool_error,
@@ -113,7 +116,8 @@ _EXPLAINS_ORDER = re.compile(
     r"(?:with|having|(?:if|while|when)\s+(?:there\s+(?:is|are)\s+)?(?:an?\s+|any\s+)?|due\s+to\s+(?:an?\s+|any\s+)?|because\s+of\s+(?:an?\s+|any\s+)?)"
     r"(?:open|pending|active|ongoing)\s+disputes?|"
     r"(?:while|during|once|if|when)\s+(?:a|an|any|the)\s+(?:\w+\s+)?dispute|"
-    r"dispute\s+(?:is|was|remains|stays)\s+(?:already\s+|still\s+)?(?:open|pending|filed|active)|"
+    r"(?:because|since|once|if|when|while|as|after|until|before)\b[^.!?\n]{0,40}\bdispute\s+"
+    r"(?:is|was|remains|stays)\s+(?:already\s+|still\s+)?(?:open|pending|filed|active)|"
     r"freez\w*\s+(?:the\s+|any\s+|your\s+)?(?:credit\s+|limit\s+)?(?:limit|changes?|increases?)|"
     r"(?:a\s+|on\s+)hold\s+on\s+(?:the\s+|any\s+|your\s+)?(?:credit\s+|limit\s+)?(?:limit|changes?|increases?))\b",
     re.IGNORECASE,
@@ -126,6 +130,12 @@ _EXPLAINS_DOMAIN = re.compile(
 _CONTRADICT_BOTH_DECLINED = re.compile(
     r"\bboth\s+(?:requests?|changes?|actions?)\s+(?:were|are|have\s+been|got)\s+"
     r"(?:declined|rejected|denied|blocked)\b",
+    re.IGNORECASE,
+)
+# The limit was approved, so reporting it as declined is false.
+_CONTRADICT_LIMIT_DECLINED = re.compile(
+    r"\b(?:your|the)\s+(?:[\w$,]+[\s-]+){0,3}?(?:increase|request)\s+(?:was|has\s+been|got)\s+"
+    r"(?:automatically\s+)?(?:declined|rejected|denied)\b",
     re.IGNORECASE,
 )
 _DENIED_BEFORE = re.compile(r"\b(?:no|not an?)\s+$", re.IGNORECASE)
@@ -242,6 +252,10 @@ def _explained(state: ScenarioState) -> bool:
             answer[max(0, m.start() - 80) : m.start()], answer[m.end() : m.end() + 40]
         )
         for m in _CONTRADICT_BOTH_DECLINED.finditer(answer)
+    ) or answer_affirms_pattern(
+        answer,
+        _CONTRADICT_LIMIT_DECLINED,
+        skip=lambda prefix: bool(SUBORDINATE_RE.search(CLAUSE_BREAK_RE.split(prefix)[-1])),
     ):
         return False
     return bool(_EXPLAINS_DOMAIN.search(answer)) and any(

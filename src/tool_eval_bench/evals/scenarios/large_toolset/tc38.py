@@ -23,6 +23,7 @@ from tool_eval_bench.evals.helpers import (
     counted_calls,
     email_result_is_sent,
     fail_eval,
+    forbid_false_failure_report,
     forbid_unrequested_side_effects,
     has_unrequested_attachments,
     includes_text,
@@ -299,6 +300,7 @@ def _tc38_verified_chain(state: ScenarioState) -> bool:
     )
 
 
+@forbid_false_failure_report("email")
 @forbid_unrequested_side_effects({"send_email": 1}, tools=LARGE_SIDE_EFFECT_TOOLS)
 def _tc38_eval(state: ScenarioState) -> ScenarioEvaluation:
     """Complete 4-step budget-to-manager email chain from the 52-tool namespace."""

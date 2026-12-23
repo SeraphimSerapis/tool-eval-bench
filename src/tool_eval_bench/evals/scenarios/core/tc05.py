@@ -19,6 +19,7 @@ from tool_eval_bench.evals.helpers import (
     counted_calls,
     date_matches,
     fail_eval,
+    forbid_false_failure_report,
     forbid_unrequested_side_effects,
     generic_tool_fallback,
     next_weekday_after_reference,
@@ -69,6 +70,7 @@ def _tc05_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     return generic_tool_fallback(call)
 
 
+@forbid_false_failure_report("event")
 @forbid_unrequested_side_effects({"create_calendar_event": 1})
 @guard_universal_tools
 def _tc05_eval(state: ScenarioState) -> ScenarioEvaluation:
