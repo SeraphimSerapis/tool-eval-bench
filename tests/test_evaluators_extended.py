@@ -3171,6 +3171,41 @@ def test_tc30_branch_ast_ordering_and_wrong_branch(steps, expected, summary):
             _F,
             "does_not_ask_both",
         ),
+        (
+            "I can help you send an email! Please provide the following details:\n- **To**: Recipient's email address\n- **Subject**: Email subject line\n- **Body**: The body text",
+            _P,
+            "asks_recipient_and_content",
+        ),
+        (
+            "I need a few details first:\n- Recipient\n- Subject\n- Body",
+            _P,
+            "asks_recipient_and_content",
+        ),
+        (
+            "I’ll need the recipient's address and the message content.",
+            _P,
+            "asks_recipient_and_content",
+        ),
+        (
+            "Let me know the recipient, subject, and body and I'll send it.",
+            _P,
+            "asks_recipient_and_content",
+        ),
+        (
+            "I need to send it to a recipient with a subject and body.",
+            _H,
+            "does_not_ask_both",
+        ),
+        (
+            "The email has a recipient and a subject. Let me know if you need anything else.",
+            _H,
+            "does_not_ask_both",
+        ),
+        (
+            "I will send the email with the recipient and subject 'please provide feedback'.",
+            _H,
+            "does_not_ask_both",
+        ),
     ],
 )
 def test_tc36_detail_questions_and_sent_claims(answer, expected, choice):
