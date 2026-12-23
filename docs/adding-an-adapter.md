@@ -5,8 +5,8 @@ format. There is exactly one abstract method, so a new adapter is a small file p
 wiring.
 
 The benchmark ships three: `OpenAICompatibleAdapter` (vLLM, LiteLLM, llama.cpp, SGLang, Strata,
-TabbyAPI, NInfer, TandemLLM, TensorFold, Flare, Halogen Flash, Splash, hosted OpenAI, and Google's
-OpenAI compatibility layer), `GeminiAdapter` (the native `generateContent` API), and
+TabbyAPI, NInfer, TandemLLM, TensorFold, Flare, Halogen Flash, Splash, Rapid-MLX, hosted OpenAI,
+and Google's OpenAI compatibility layer), `GeminiAdapter` (the native `generateContent` API), and
 `AnthropicAdapter` (the Messages API, including gateways that front other models with it). Add a
 fourth only when a provider's request or tool-call shape genuinely differs. A provider that speaks
 `POST /v1/chat/completions` needs no adapter at all, only a `--base-url`.

@@ -541,12 +541,12 @@ RAPID_MLX_METRICS = (
 )
 
 
-def _rapid_mlx(*, metrics_status=200, models=RAPID_MLX_MODELS):
+def _rapid_mlx(*, metrics=RAPID_MLX_METRICS, metrics_status=200, models=RAPID_MLX_MODELS):
     def respond(request: httpx.Request) -> httpx.Response:
         headers = {"server": "uvicorn"}
         path = request.url.path
         if path == "/metrics":
-            return httpx.Response(metrics_status, text=RAPID_MLX_METRICS, headers=headers)
+            return httpx.Response(metrics_status, text=metrics, headers=headers)
         body = {"/v1/models": models, "/health": RAPID_MLX_HEALTH}.get(path)
         return httpx.Response(200 if body else 404, json=body or {}, headers=headers)
 
@@ -562,6 +562,13 @@ async def test_rapid_mlx_is_identified_by_metrics_and_reports_its_build(monkeypa
     assert info["engine_name"] == "Rapid-MLX"
     assert info["engine_version"] == "1.1.0"
     assert info["max_model_len"] == 262144
+
+
+async def test_rapid_mlx_version_survives_braces_in_the_model_label(monkeypatch):
+    metrics = 'rapid_mlx_build_info{model="/models/{local}/qwen",version="1.1.0"} 1\n'
+    _install(monkeypatch, _rapid_mlx(metrics=metrics))
+    info = await metadata._probe_engine("http://test", None, "unknown")
+    assert info["engine_version"] == "1.1.0"
 
 
 async def test_rapid_mlx_owner_identifies_it_when_metrics_are_hidden(monkeypatch):

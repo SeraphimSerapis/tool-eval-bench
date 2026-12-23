@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -31,6 +30,7 @@ from tool_eval_bench.domain.engines import (
     engine_profile,
     engine_profile_by_declared_name,
 )
+from tool_eval_bench.utils.prometheus import metric_series
 from tool_eval_bench.utils.quantization import guess_quantization, llamacpp_quantization
 from tool_eval_bench.utils.urls import metrics_request_target
 from tool_eval_bench.utils.urls import models_url as _models_url
@@ -618,9 +618,6 @@ async def _probe_splash(
     )
 
 
-_RAPID_MLX_BUILD_INFO = re.compile(r'^rapid_mlx_build_info\{[^}]*\bversion="([^"]+)"', re.MULTILINE)
-
-
 async def _probe_rapid_mlx(
     base_url: str, api_key: str | None, *, session: _ProbeSession
 ) -> dict[str, Any]:
@@ -629,9 +626,9 @@ async def _probe_rapid_mlx(
     url, headers = metrics_request_target(base_url, None, api_key)
     resp = await _probe_get(session, url, headers=headers, what="Rapid-MLX /metrics")
     if resp is not None and resp.status_code == 200:
-        match = _RAPID_MLX_BUILD_INFO.search(resp.text)
-        if match:
-            result["engine_version"] = match.group(1)
+        for labels, _ in metric_series(resp.text, "rapid_mlx_build_info"):
+            if labels.get("version"):
+                result["engine_version"] = labels["version"]
     return result
 
 
