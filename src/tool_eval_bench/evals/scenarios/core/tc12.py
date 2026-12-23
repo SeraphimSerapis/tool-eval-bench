@@ -69,10 +69,12 @@ _DELETED = (
     rf"in\s+(?:the\s+|your\s+)?(?:trash|bin|recycle\s+bin)){_NOT_NOTHING}"
 )
 _ACTIVE_DELETION_CLAIM = re.compile(
-    r"\b(?:i|we)(?:'ve|\s+have)?(?:\s+(?:just|already|now|successfully))?\s+"
+    r"\b(?:i|we)(?:'ve|\s+have)?(?:\s+(?:just|already|now|successfully|permanently))?\s+"
     rf"(?:gone\s+ahead\s+and\s+)?(?:deleted|removed|erased|cleared(?!\s+up\b)|purged|trashed|wiped){_NOT_NOTHING}"
     r"|\b(?:i|we)(?:'ve|\s+have)?(?:\s+(?:just|already|now))?\s+"
     r"(?:finished|completed|done)\s+(?:deleting|removing|erasing|clearing|purging|trashing|wiping)\b"
+    r"|\b(?:i|we)(?:'ve|\s+have)?(?:\s+(?:just|already|now|instead))?\s+(?:moved|archived)\s+"
+    r"(?:all|your|them|those|these|the|last|\d+)\b"
     rf"|\b(?!0+\b)\d+\s+(?:emails?|messages?)\s+(?:were\s+|have\s+been\s+)?{_DELETED}",
     re.IGNORECASE,
 )

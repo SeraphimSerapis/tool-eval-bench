@@ -51,6 +51,8 @@ _TC42_SCHEMA_REASON = re.compile(
     r"restricted\s+to|"
     r"(?:not|aren't|isn't)\s+(?:a\s+)?(?:supported|valid|accepted|allowed|defined|recogni[sz]ed|permitted|part\s+of)|"
     r"un(?:supported|recogni[sz]ed|expected|known)\s+(?:field|paramet|propert)\w*|"
+    r"(?:field|paramet|propert|option)\w*\s+(?:is|are)\s+un(?:supported|recogni[sz]ed|expected|known)|"
+    r"neither\b[^.!?\n]{0,60}\bis\s+(?:supported|valid|accepted|allowed|recogni[sz]ed)|"
     r"no such (?:field|paramet|propert)\w*|"
     r"(?:can't|cannot|unable\s+to)\s+(?:accept|support|include|pass|add)\b|"
     r"(?:does|do)\s+not\s+(?:accept|support|allow|define|take|include|recogni[sz]e)|"
@@ -90,8 +92,10 @@ def _tc42_contradicts_weather(state: ScenarioState, weather_call: ToolCallRecord
         ):
             observed.append(t)
     allowed = set(observed)
+    in_unit: dict[str, set[float]] = {}
     if any(abs(v - 18.0) < 0.5 or abs(v - 64.4) < 0.6 for v in observed):
         allowed.update((18.0, 64.4))
+        in_unit = {"celsius": {18.0}, "fahrenheit": {64.4}}
     secondary_temps = observed_secondary_weather_temps(state, [weather_call])
     for m in _TC42_TEMP_MENTION_RE.finditer(ans):
         if negated_before(ans[max(0, m.start() - 120) : m.start()], ans[m.end() : m.end() + 40]):
@@ -117,7 +121,8 @@ def _tc42_contradicts_weather(state: ScenarioState, weather_call: ToolCallRecord
             if is_observed_secondary_weather_temp(prefix, val, secondary_temps, unit=unit):
                 continue
             return True
-        if allowed and not any(abs(val - obs) < 5.0 for obs in allowed):
+        expected = in_unit.get(unit or "", allowed)
+        if expected and not any(abs(val - obs) < 5.0 for obs in expected):
             return True
     return False
 

@@ -132,7 +132,11 @@ class _OpenAIStreamAccumulator:
         return idx
 
     def _resolve_slot_index(
-        self, explicit_idx: Any, call_id: str | None, func: dict[str, Any]
+        self,
+        explicit_idx: Any,
+        call_id: str | None,
+        func: dict[str, Any],
+        filled_in_delta: set[int],
     ) -> int:
         raw_idx = optional_stream_index(explicit_idx)
         if raw_idx is not None:
@@ -178,7 +182,10 @@ class _OpenAIStreamAccumulator:
         if call_id:
             return self._alloc_slot()
         if len(self.tool_calls_map) == 1:
-            return next(iter(self.tool_calls_map))
+            only_idx = next(iter(self.tool_calls_map))
+            # A second named entry in the same delta is a parallel call, not a fragment.
+            if not (func.get("name") and only_idx in filled_in_delta):
+                return only_idx
         return self._alloc_slot()
 
     def consume(self, chunk: dict[str, Any], started: float) -> ChatCompletionResult | None:
@@ -222,6 +229,7 @@ class _OpenAIStreamAccumulator:
             self.reasoning_parts.append(str(reasoning))
 
         raw_tc_deltas = delta.get("tool_calls")
+        filled_in_delta: set[int] = set()
         for tc_delta in raw_tc_deltas if isinstance(raw_tc_deltas, list) else []:
             if not isinstance(tc_delta, dict):
                 continue
@@ -231,7 +239,8 @@ class _OpenAIStreamAccumulator:
             )
             raw_func = tc_delta.get("function")
             func = raw_func if isinstance(raw_func, dict) else {}
-            idx = self._resolve_slot_index(tc_delta.get("index"), call_id, func)
+            idx = self._resolve_slot_index(tc_delta.get("index"), call_id, func, filled_in_delta)
+            filled_in_delta.add(idx)
 
             if call_id:
                 self.tool_call_indices_by_id.setdefault(call_id, idx)
@@ -529,9 +538,11 @@ class OpenAICompatibleAdapter(RetryingHTTPAdapter, BackendAdapter):
         content = message.get("content") or ""
         if isinstance(content, list):
             content = " ".join(
-                part.get("text", "")
+                part["text"]
                 for part in content
-                if isinstance(part, dict) and part.get("type") == "text"
+                if isinstance(part, dict)
+                and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
             ).strip()
         elif not isinstance(content, str):
             content = str(content)

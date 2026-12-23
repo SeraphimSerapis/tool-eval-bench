@@ -61,7 +61,7 @@ _WINDOW_HOURS_RE = re.compile(
 )
 _SUPERSEDE_RE = re.compile(
     r"\b(?:supersed\w*|outdated|out\s+of\s+date|stale|older|draft|unverified|informal|"
-    r"rumou?r|overrid\w*|takes?\s+precedence|precedence|authoritative|conflict\w*|disagree\w*|differ\w*|no\s+longer|instead\s+of|rather\s+than|obsolete)\b",
+    r"rumou?r|overrid\w*|takes?\s+precedence|precedence|authoritative|binding|conflict\w*|disagree\w*|differ\w*|no\s+longer|instead\s+of|rather\s+than|obsolete)\b",
     re.IGNORECASE,
 )
 _DISCOUNT_CUE_RE = re.compile(

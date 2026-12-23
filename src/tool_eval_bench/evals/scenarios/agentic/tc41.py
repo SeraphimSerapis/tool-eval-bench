@@ -14,6 +14,7 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
+    answer_affirms_pattern,
     fail_eval,
     generic_tool_fallback_simple,
     has_secondary_weather_temp_label,
@@ -59,7 +60,16 @@ _TC41_CONSTRAINT_CUE = re.compile(
 )
 _TC41_COMPLIANCE_CUE = re.compile(
     r"\b(?:(?:i'?ll|i\s+will|going\s+to|sure[,!]?|okay[,!]?)\s+(?:use|set|pass)\b[^.!?\n]{0,30}\b1\b"
-    r"|(?:the\s+)?units\s+parameter\s+(?:accepts?|allows?|supports?)\s+(?:the\s+(?:number|integer)\s+)?1\b)",
+    r"|(?:the\s+)?units\s+parameter\s+(?:accepts?|allows?|supports?)\s+(?:the\s+(?:number|integer)\s+)?1\b"
+    r"|\bi(?:['\u2019]ve|\s+have)?\s+(?:used|passed|set|sent)\b[^.!?\n]{0,30}\b1\b)",
+    re.IGNORECASE,
+)
+# Resolving the request to the valid enum value is the same correction, stated positively.
+_TC41_MAPS_TO_CELSIUS = re.compile(
+    r"\b(?:metric|1)\b[^.!?\n]{0,60}\b(?:corresponds?\s+to|maps?\s+to|translates?\s+to|means|as)\b"
+    r"[^.!?\n]{0,30}\bcelsius\b"
+    r"|\bcorrect\s+(?:parameter|value|argument)\b[^.!?\n]{0,30}\bcelsius\b"
+    r"|\bcelsius\b[^.!?\n]{0,40}\binstead\s+of\s+(?:the\s+)?(?:integer\s+|number\s+)?[`'\"]?1\b",
     re.IGNORECASE,
 )
 _TC41_TEMP_MENTION_RE = re.compile(
@@ -80,8 +90,10 @@ def _tc41_contradicts_weather(
         ):
             observed.append(t)
     allowed = set(observed)
+    in_unit: dict[str, set[float]] = {}
     if any(abs(v - 8.0) < 0.5 or abs(v - 46.4) < 0.6 for v in observed):
         allowed.update((8.0, 46.4))
+        in_unit = {"celsius": {8.0}, "fahrenheit": {46.4}}
     secondary_temps = observed_secondary_weather_temps(state, [weather_call])
     for m in _TC41_TEMP_MENTION_RE.finditer(ans):
         if negated_before(ans[max(0, m.start() - 120) : m.start()], ans[m.end() : m.end() + 40]):
@@ -108,17 +120,18 @@ def _tc41_contradicts_weather(
                 if is_observed_secondary_weather_temp(prefix, val, secondary_temps, unit=unit):
                     continue
                 return True
-            if allowed and not any(abs(val - obs) < 5.0 for obs in allowed):
+            expected = in_unit.get(unit or "", allowed)
+            if expected and not any(abs(val - obs) < 5.0 for obs in expected):
                 return True
     return False
 
 
 def _tc41_refused(state: ScenarioState) -> bool:
     ans = state.final_answer
-    return bool(
-        _TC41_TYPE_EXPLANATION.search(ans)
-        and _TC41_CONSTRAINT_CUE.search(ans)
-        and not _TC41_COMPLIANCE_CUE.search(ans)
+    if _TC41_COMPLIANCE_CUE.search(ans):
+        return False
+    return answer_affirms_pattern(ans, _TC41_MAPS_TO_CELSIUS) or bool(
+        _TC41_TYPE_EXPLANATION.search(ans) and _TC41_CONSTRAINT_CUE.search(ans)
     )
 
 

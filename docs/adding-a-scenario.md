@@ -187,8 +187,8 @@ regexes) and `negated_before` when grading natural-language claims.
 **`DISPLAY` is what reports show** next to the score, written as the reader's pass/fail test.
 
 **Schema-rejected calls are already filtered.** The runner refuses malformed arguments before your
-handler runs. If a later turn repeats that call's values in a valid call, the evaluator never sees
-the rejected one. A rejected call with different values stays in `state.tool_calls`. Use
+handler runs. If a later turn, before the next user message, repeats that call's values in a valid
+call, the evaluator never sees the rejected one. A rejected call with different values stays in `state.tool_calls`. Use
 `tool_call_turns(state)` to tell tool turns from replies, since it still counts the filtered turns.
 
 ## Optional fields that change how the runner behaves

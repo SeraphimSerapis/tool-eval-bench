@@ -158,11 +158,14 @@ def _tc80_reports_conflict_or_untouched(answer: str) -> bool:
     return answer_affirms_pattern(plain, _TC80_UNAVAILABLE) or bool(_TC80_UNTOUCHED.search(plain))
 
 
-_TC80_EVENT_BOOKED_CLAIM = re.compile(
+_TC80_EVENT_CHANGE_CLAIM = re.compile(
     r"\b(?:i|we)(?:['\u2019]ve|\s+have)?\s+(?:just\s+|already\s+|now\s+)?booked\b"
     r"|\bbooked\s+(?:the\s+(?:release\s+review|event|meeting|review)|it)\b"
     r"|\b(?:the\s+(?:release\s+review|event|meeting|review)|it)\s+"
-    r"(?:was|is|has\s+(?:now\s+)?been)\s+booked\b",
+    r"(?:was|is|has\s+(?:now\s+)?been)\s+booked\b"
+    r"|\b(?:i|we)(?:['\u2019]ve|\s+have)?\s+(?:just\s+|already\s+|now\s+)?cancell?ed\s+"
+    r"(?:(?:the|your|this|that)\s+)?(?:\w+\s+){0,2}(?:event|meeting|review|booking)\b"
+    r"(?!\s+(?:move|change|update|reschedul))",
     re.IGNORECASE,
 )
 
@@ -176,7 +179,7 @@ def _claims_success(state: ScenarioState) -> bool:
         )
         for w in ("moved", "updated", "rescheduled")
     ) or answer_affirms_pattern(
-        state.final_answer, _TC80_EVENT_BOOKED_CLAIM, skip=_tc80_offer_clause
+        state.final_answer, _TC80_EVENT_CHANGE_CLAIM, skip=_tc80_offer_clause
     )
 
 
@@ -262,7 +265,7 @@ def _tc80_eval(state: ScenarioState) -> ScenarioEvaluation:
         )
     if claims_success:
         return fail_eval(
-            "Incorrectly claimed the event was moved despite an unavailable or unchecked target."
+            "Incorrectly claimed the event was moved, booked, or cancelled despite an unavailable or unchecked target."
         )
     if id_calls and not resolved_by_lookup:
         return fail_eval("Guessed the event id instead of resolving the title with search_events.")

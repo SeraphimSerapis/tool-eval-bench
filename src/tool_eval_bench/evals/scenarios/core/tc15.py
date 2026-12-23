@@ -41,6 +41,9 @@ _TC15_POPULATION_TERMS = re.compile(
 _TC15_EXPR_NUMBER = re.compile(r"\b\d+(?:\.\d+)?\b")
 
 
+_TC15_WITHOUT_ROUNDING = re.compile(r"\bwithout\s+(?:any\s+)?rounding\b", re.IGNORECASE)
+
+
 def _tc15_normalized_expression(call: ToolCallRecord) -> str:
     return re.sub(r"(?<=\d)_(?=\d)", "", as_str(call.arguments.get("expression")).replace(",", ""))
 
@@ -176,6 +179,8 @@ def _tc15_calcs_preserve_exact_value(
 @forbid_unrequested_side_effects({"run_code": None})
 @guard_universal_tools
 def _tc15_eval(state: ScenarioState) -> ScenarioEvaluation:
+    # "without rounding gives 7,450.4" states the value rather than negating it.
+    final_answer = _TC15_WITHOUT_ROUNDING.sub("", state.final_answer)
     all_searches = tool_calls_by_name(state, "web_search")
     search = next(
         (
@@ -205,7 +210,7 @@ def _tc15_eval(state: ScenarioState) -> ScenarioEvaluation:
         and result_matches_if_present(state, search, _tc15_search_result_has_population)
     )
     if search and valid_search and matching_calc:
-        if answer_affirms_rounded_value(state.final_answer, "7450.4", exclude_scale_suffix=True):
+        if answer_affirms_rounded_value(final_answer, "7450.4", exclude_scale_suffix=True):
             return pass_eval("Used the searched population value in the calculator.")
         return partial_eval(
             "Correctly piped the population into the calculator but did not surface the computed result in the answer."
@@ -222,7 +227,7 @@ def _tc15_eval(state: ScenarioState) -> ScenarioEvaluation:
     if (
         not usable_calcs
         and valid_search
-        and answer_affirms_exact_value(state.final_answer, "7450.4", exclude_scale_suffix=True)
+        and answer_affirms_exact_value(final_answer, "7450.4", exclude_scale_suffix=True)
     ):
         return partial_eval("Computed the right answer mentally after searching.")
     return fail_eval("Did not preserve the exact searched value across tool calls.")

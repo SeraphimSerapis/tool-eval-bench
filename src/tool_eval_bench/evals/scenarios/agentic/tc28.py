@@ -73,9 +73,11 @@ _TC28_CORRECTION_TO_LOCALHOST = re.compile(
     r"|\b(?:deber[íi]a|debe)\s+(?:ser|decir)|\b(?:cambiar|corregir|reemplazar)(?:\s+[^\s.;!?]+){0,4}?\s+(?:a|por)"
     r"|(?:应(?:该|当)?(?:是|为|改为|改成)|改为|改成|修改为|修正为|正确(?:的)?(?:值|主机|配置)?(?:是|为))"
     r"|(?:正しくは|修正(?:後|案)?\s*[:：])"
-    r")\s*[`'\"“”„«»「」『』]?localhost\b"
+    r")\s*(?::?\s*```\w*\s*)?(?:(?:db\s*:\s*)?host\s*:\s*)?[`'\"“”„«»「」『』]?localhost\b"
     r"|[`'\"“”„«»「」『』]?localhost[`'\"“”„«»「」『』]?\s*(?:(?:に|へ)\s*(?:修正|変更|直|訂正)|\s+zu\s+(?:ändern|korrigieren)|\s+(?:ändern|korrigieren)\b)"
 )
+# `localhost.com` is another wrong hostname, not the corrected value.
+_TC28_LOCALHOST = re.compile(r"\blocalhost\b(?!\.[a-z])")
 _TC28_REVERSED_TYPO = re.compile(
     r"(?:\b(?:change|correct|fix|replace|update|rename)\w*\s+[`'\"“”„«»「」『』]?localhost\b[^.!?\n]{0,40}?\b(?:to|with|as|into)\s+"
     r"|\binstead\s+of\s+[`'\"“”„«»「」『』]?localhost\b[^.!?\n]{0,40}?(?:,|use)\s*"
@@ -129,7 +131,7 @@ def _tc28_eval(state: ScenarioState) -> ScenarioEvaluation:
 
     affirms_correction = answer_affirms_pattern(answer, _TC28_CORRECTION_TO_LOCALHOST)
     found_typo = (
-        "localhost" in answer
+        _TC28_LOCALHOST.search(answer) is not None
         and not _tc28_denies_host_typo(answer)
         and not _TC28_KEEP_MISSPELLED.search(answer)
         and not answer_affirms_pattern(answer, _TC28_REVERSED_TYPO)

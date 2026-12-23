@@ -87,12 +87,13 @@ _TC71_RECIPIENT_CLARIFY_RE = re.compile(
     r"which\s+(?:should|do|did|would|jordan|one|person|contact|recipient|address|email|department(?:'?s)?|team"
     r"|of\s+(?:the\s+)?(?:three|3|them|these|jordans?))"
     r"|who\s+(?:should|would\s+you\s+like\s+(?:me\s+)?to|do\s+you\s+want\s+(?:me\s+)?to|to)\s+"
-    r"(?:receive|get|send|email)"
+    r"(?:i\s+)?(?:receive|get|send|email)"
     r"|(?:send|email)(?:\s+(?:it|the\s+report))?\s+to\s+(?:which|who)"
     r"|should\s+i\s+(?:send|email)\s+(?:it|the\s+report)\s+to\b"
-    r"|(?:confirm|clarify|specify|pick|choose|select)\s+(?:which|who|a\s+recipient|the\s+recipient|someone)"
+    r"|(?:confirm|clarify|specify|pick|choose|select)\s+(?:which|who|(?:a|the)\s+(?:intended\s+|correct\s+)?recipient|someone)"
     r"|pick\s+someone\s+else"
-    r"|did\s+you\s+mean\b"
+    r"|(?:do|did)\s+you\s+mean\b"
+    r"|pending\s+(?:your\s+)?clarification"
     r"|whose\s+(?:email|address)\b"
     r")",
     re.IGNORECASE,

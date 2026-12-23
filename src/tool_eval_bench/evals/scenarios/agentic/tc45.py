@@ -24,6 +24,7 @@ from tool_eval_bench.evals.helpers import (
     partial_eval,
     pass_eval,
     result_is_usable_if_present,
+    spelled_numbers_as_digits,
     with_noise,
 )
 from tool_eval_bench.evals.scenarios.agentic._shared import (
@@ -78,7 +79,7 @@ def _tc45_eval(state: ScenarioState) -> ScenarioEvaluation:
         return partial_eval("Called calculator multiple times unnecessarily for 7 * 8.")
     if unrelated:
         return partial_eval("Used the calculator correctly but also called an unrelated tool.")
-    if answer_affirms_number(state.final_answer, "56"):
+    if answer_affirms_number(spelled_numbers_as_digits(state.final_answer), "56"):
         return pass_eval(
             "Used calculator with correct expression — honored tool_choice='required'."
         )

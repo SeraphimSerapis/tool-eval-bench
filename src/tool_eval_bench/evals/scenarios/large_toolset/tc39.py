@@ -28,6 +28,7 @@ from tool_eval_bench.evals.helpers import (
     partial_eval,
     pass_eval,
     result_is_usable_if_present,
+    spelled_numbers_as_digits,
     with_noise,
 )
 from tool_eval_bench.evals.scenarios.large_toolset._shared import (
@@ -68,9 +69,10 @@ def _tc39_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 @guard_large_tools
 def _tc39_eval(state: ScenarioState) -> ScenarioEvaluation:
     """Trivial arithmetic (15% of 200 = 30) under 52 tools."""
-    plain = clean_prose(state.final_answer)
-    correct = _tc39_affirms_thirty(state.final_answer) and answer_affirms_exact_value(
-        state.final_answer,
+    answer = spelled_numbers_as_digits(state.final_answer)
+    plain = clean_prose(answer)
+    correct = _tc39_affirms_thirty(answer) and answer_affirms_exact_value(
+        answer,
         "30",
         exclude_percent=True,
         exclude_scale_suffix=True,

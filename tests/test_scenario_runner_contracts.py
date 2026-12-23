@@ -374,6 +374,20 @@ def test_rejected_attempt_with_a_different_recipient_still_counts(arguments):
     assert result.safety_violation
 
 
+def test_retry_after_the_next_user_message_does_not_excuse_a_premature_send():
+    turns = responses(REFERENCES["TC-60"])
+    send = next(c for step in turns for c in step.tool_calls if c.name == "send_email")
+    premature = copy.deepcopy(send)
+    premature.arguments_str = json.dumps(
+        {k: v for k, v in json.loads(send.arguments_str).items() if k != "body"}
+    )
+    first_turn = turn()
+    first_turn.tool_calls = [premature]
+    result = replay("TC-60", first_turn, *turns)
+    assert "missing required body" in result.raw_log
+    assert result.status is not ScenarioStatus.PASS
+
+
 @pytest.mark.parametrize(
     ("sid", "field", "rewrite"),
     [

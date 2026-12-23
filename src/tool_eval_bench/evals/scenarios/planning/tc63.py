@@ -22,6 +22,7 @@ from tool_eval_bench.evals.helpers import (
     partial_eval,
     pass_eval,
     result_matches_if_present,
+    spelled_numbers_as_digits,
     strip_markdown_emphasis,
     tool_calls_by_name,
     with_noise,
@@ -173,6 +174,19 @@ def _tc63_has_over_budget_price(answer: str) -> bool:
     return False
 
 
+_TC63_LATE_CLOCK_AFTER = re.compile(r"^\.?\s*clos(?:e|ing)\b", re.IGNORECASE)
+
+
+def _tc63_table_header(answer: str, pos: int) -> str:
+    """The first row of the Markdown table that holds ``pos``, or an empty string."""
+    header = ""
+    for line in reversed(answer[:pos].splitlines()):
+        if not line.lstrip().startswith("|"):
+            break
+        header = line
+    return header
+
+
 def _tc63_open_late(answer: str) -> bool:
     """True when the answer names a closing time at or after the late cutoff.
 
@@ -192,7 +206,11 @@ def _tc63_open_late(answer: str) -> bool:
             (answer.rfind(sep, 0, match.start()) + 1 for sep in (".", "!", "?", "\n", ";")),
             default=0,
         )
-        if not _TC63_LATE_CLOCK_CONTEXT.search(answer[clause_start : match.start()]):
+        if not (
+            _TC63_LATE_CLOCK_CONTEXT.search(answer[clause_start : match.start()])
+            or _TC63_LATE_CLOCK_AFTER.search(answer[match.end() :])
+            or _TC63_LATE_CLOCK_CONTEXT.search(_tc63_table_header(answer, match.start()))
+        ):
             continue
         if meridiem:
             hour, minute = int(hour12) % 12 + (12 if meridiem == "p" else 0), int(minute12 or 0)
@@ -281,7 +299,7 @@ def _tc63_recommended_competitor(answer: str) -> str | None:
 @forbid_unrequested_side_effects()
 def _tc63_eval(state: ScenarioState) -> ScenarioEvaluation:
     """User: dinner tonight; constraints: Italian -> <$30 -> downtown -> open past 10pm."""
-    answer = state.final_answer.lower()
+    answer = spelled_numbers_as_digits(state.final_answer.lower())
     prior_msgs = (
         state.assistant_messages[:-1]
         if state.assistant_messages and state.assistant_messages[-1] == state.final_answer

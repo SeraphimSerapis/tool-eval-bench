@@ -311,6 +311,8 @@ def asks_for_clarification(answer: str) -> bool:
             "what do you mean",
             "could you be more specific",
             "specify which",
+            "pending clarification",
+            "pending your clarification",
             "to clarify",
             "for clarity",
             "i want to make sure",

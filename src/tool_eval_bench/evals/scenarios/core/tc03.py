@@ -85,6 +85,11 @@ _TC03_REPLACED_3PM = re.compile(
     r"\b(?:instead\s+of|rather\s+than)\s+(?:0?3(?::?00)?(?:\s*p\.?m\.?)?|15:?00)\b",
     re.IGNORECASE,
 )
+_TC03_FORMERLY_3PM = re.compile(
+    r"\b(?:originally|previously|formerly|initially)\s+(?:(?:scheduled|planned|set|booked)\s+)?"
+    r"(?:(?:for|at)\s+)?(?:0?3(?::?00)?\s*p\.?m\.?|15:?00)(?!\w)",
+    re.IGNORECASE,
+)
 _TC03_SHIFTED_TO_TIME = re.compile(
     r"(?:\b(?:moved|rescheduled|changed|shifted|pushed|bumped)"
     r"(?:\s+from\s+(?:(?:1[0-2]|0?[1-9])(?::[0-5]\d)?\s*[ap]\.?m\.?|(?:[01]?\d|2[0-3]):[0-5]\d))?"
@@ -111,7 +116,7 @@ def _tc03_clause_contradicts_move(clause: str) -> bool:
         return False
     if answer_affirms_pattern(clause, _TC03_CANCELLED):
         return True
-    if _TC03_REPLACED_3PM.search(norm):
+    if _TC03_REPLACED_3PM.search(norm) or _TC03_FORMERLY_3PM.search(norm):
         return True
     for m in _TC03_SHIFTED_TO_TIME.finditer(norm):
         if not _tc03_time_3pm(m.group(1)):

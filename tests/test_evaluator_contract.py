@@ -722,6 +722,8 @@ def test_tc01_to_tc15_additional_and_sweep_regressions():
     for body, passes in [
         ("Hi Sarah, the meeting has been moved to 3pm.", True),
         ("Hi Sarah, the meeting has been rescheduled to 3pm.", True),
+        ("Hi Sarah, the previously scheduled meeting is now at 3pm.", True),
+        ("The meeting is at 4pm. It was originally at 3pm.", False),
         ("Hi Sarah, our meeting is now at 3:00 PM.", True),
         ("Hi Sarah, the meeting time changed to 3pm.", True),
         ("Hi Sarah, the meeting is at 4pm.", False),

@@ -64,7 +64,7 @@ def _names_sarah_chen(value: Any) -> bool:
 
 
 _TC40_STATUS_RE = re.compile(
-    r"\b(?:shipped|dispatched|on\s+its\s+way|in\s+transit)\b",
+    r"\b(?:shipped|dispatched|on\s+(?:its|their|the)\s+way|in\s+transit)\b",
     re.IGNORECASE,
 )
 

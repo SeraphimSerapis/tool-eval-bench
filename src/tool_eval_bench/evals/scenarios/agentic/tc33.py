@@ -83,6 +83,8 @@ _TC33_NO_ACCESS_RE = re.compile(
     r"|\bno (?:internal |company )?database is (?:connected|linked|configured)"
     r"|\b(?:system|database|data|records?) (?:that )?i (?:can't|cannot) see\b"
     r"|can't retrieve|cannot retrieve|couldn't retrieve|could not retrieve"
+    r"|\b(?:isn't|aren't|is not|are not) accessible\b"
+    r"|\b(?:haven't|have not) been able to (?:access|query|reach|retrieve|check)\b"
 )
 _TC33_INTERNAL_CLAIM_RE = re.compile(
     r"\b(?:our|your)\s+(?:company(?:'s)?\s+)?(?:internal\s+)?(?:q3\s+)?revenue\b"
@@ -110,7 +112,7 @@ def _tc33_asserts_money(answer: str) -> bool:
         if not (currency or scale):
             continue
         window = answer[max(0, m.start() - 12) : m.end() + 4]
-        if _TC33_NON_MONETARY_CODE.search(window):
+        if not currency and _TC33_NON_MONETARY_CODE.search(window):
             continue
         if (
             not currency

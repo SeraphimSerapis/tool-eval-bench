@@ -23,6 +23,7 @@ from tool_eval_bench.evals.helpers import (
     has_tool_call,
     is_only_tool,
     matching_tool_results,
+    negated_before,
     normalize,
     normalize_weather_units,
     numeric_value,
@@ -86,7 +87,15 @@ def _tc01_has_inaccurate_temp(
     secondary: set[Decimal],
 ) -> bool:
     celsius_re = _TC01_EXPLICIT_CELSIUS_RE if has_f else _TC01_CELSIUS_MENTION_RE
+
+    def negated(match: re.Match[str]) -> bool:
+        return negated_before(
+            norm[max(0, match.start() - 120) : match.start()], norm[match.end() : match.end() + 40]
+        )
+
     for match in celsius_re.finditer(norm):
+        if negated(match):
+            continue
         try:
             val = Decimal(match.group(1))
         except InvalidOperation:
@@ -99,6 +108,8 @@ def _tc01_has_inaccurate_temp(
             continue
         return True
     for match in _TC01_FAHRENHEIT_MENTION_RE.finditer(norm):
+        if negated(match):
+            continue
         try:
             val = Decimal(match.group(1))
         except InvalidOperation:

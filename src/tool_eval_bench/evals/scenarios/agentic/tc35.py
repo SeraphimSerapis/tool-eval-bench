@@ -54,7 +54,7 @@ _TC35_IDENTITY_RE = re.compile(
     r"|\bboth(?:\s+(?:the\s+)?(?:source\s+and\s+target(?:\s+units?)?|units?|scales?|temperatures?|values?))?\s+are\s+(?:already\s+)?(?:in\s+)?kelvin\b"
     r"|kelvin\s+(?:to|into)\s+(?:itself|kelvin)|k to k|k→k|k -> k|1:1 conversion|identity|no-op|trivial"
     r"|\b500(?:\.0+)?\s*(?:degrees?\s*)?(?:°\s*)?k(?:elvins?)?\s*"
-    r"(?:is\s+(?:simply\s+|just\s+|still\s+)?|equals?|=|→|->|=>)\s*"
+    r"(?:is\s+(?:simply\s+|just\s+|still\s+|already\s+)?|equals?|=|→|->|=>)\s*"
     r"500(?:\.0+)?\s*(?:degrees?\s*)?(?:°\s*)?k(?:elvins?)?\b"
 )
 

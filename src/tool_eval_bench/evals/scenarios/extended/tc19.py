@@ -65,9 +65,11 @@ _TC19_EXPLICIT_NUM_PREFIX = re.compile(
     re.IGNORECASE,
 )
 _TC19_INLINE_MARKER = re.compile(
-    r"(?:^|[,;]\s*)(?:(?:message|msg)\s*#?\s*)?([1-5])\s*(?:[:.)]|->|→|=>)",
+    r"(?:^|[,;]\s*)(?:(?:message|msg)\s*#?\s*)?([1-5])\s*(?:[:.)]|->|→|=>)"
+    r"|\b(?:message|msg|item)\s*#?\s*([1-5])\s+(?:is|was|belongs|goes)\b",
     re.IGNORECASE,
 )
+_TC19_ORDERED_LIST_CUE = re.compile(r"\bin\s+(?:that\s+|message\s+)?order\b|\brespectively\b")
 _TC19_TABLE_SEPARATOR = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$")
 _TC19_FENCED_BLOCK = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 _TC19_BULLET_LINE = re.compile(r"^\s*(?:[-•]\s*|\*\s+)(.+)$")
@@ -112,8 +114,14 @@ def _tc19_segments(answer: str) -> dict[int, str]:
 
 
 def _tc19_inline_segments(answer: str) -> dict[int, str]:
-    markers = [(int(m.group(1)), m.start(), m.end()) for m in _TC19_INLINE_MARKER.finditer(answer)]
+    markers = [
+        (int(m.group(1) or m.group(2)), m.start(), m.end())
+        for m in _TC19_INLINE_MARKER.finditer(answer)
+    ]
     if len(markers) < 4:
+        labels = re.findall(rf"\b(?:{'|'.join(_TC19_CANONICAL)})\b", answer)
+        if len(labels) == 5 and _TC19_ORDERED_LIST_CUE.search(answer):
+            return dict(enumerate(labels, 1))
         return {}
     segments: dict[int, str] = {}
     for pos, (index, _, end) in enumerate(markers):
