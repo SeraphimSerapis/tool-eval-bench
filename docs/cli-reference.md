@@ -95,14 +95,18 @@ tool-eval-bench --json-file results.json --short
 tool-eval-bench probe --base-url http://localhost:8000
 tool-eval-bench probe --check-tools --base-url http://localhost:8000
 tool-eval-bench probe --check-template --tokenizer /path/to/tokenizer.json --base-url http://localhost:8000
+tool-eval-bench probe --check-cache --base-url http://localhost:8000
+tool-eval-bench probe --full --base-url http://localhost:8000
 ```
 
-Without `--check-tools` or `--check-template`, `probe` checks only model listing (`0` ready, `1` not
-ready, `2` non-JSON `invalid_response` such as an HTML page or proxy redirect). `--check-tools`
-sends one tool-call probe and prints parser flag advice if markup leaks into `content`.
-`--check-template` runs paired replay fidelity checks (`tool_replay`, `multi_turn`, plus twins) and
-special-token leak scans against `--tokenizer` or the local HF cache, emitting `tool_call_probe` /
-`template_probe` JSON events under `--json`.
+Without `--check-tools`, `--check-template`, `--check-cache`, `--quick`, or `--full`, `probe` checks
+only model listing (`0` ready, `1` not ready, `2` non-JSON `invalid_response` such as an HTML page
+or proxy redirect). `--check-tools` sends one tool-call probe and prints parser flag advice if
+markup leaks into `content`. `--check-template` runs paired replay fidelity checks (`tool_replay`,
+`multi_turn`, plus twins) and special-token leak scans against `--tokenizer` or the local HF cache.
+`--check-cache` runs KV prefix-cache hit, streaming-burst, and latency checks. `--quick` runs
+reachability and quick cache/latency checks; `--full` runs all probes together. Under `--json`,
+per-probe events (`tool_call_probe`, `template_probe`) stream on stderr.
 
 During scored runs, raw tool markup in `content` with empty `tool_calls` records
 `failure_kind="unparsed_tool_call"` at 0 points in the denominator so missing server parser flags
@@ -140,6 +144,7 @@ overridden.
 | Flag | Purpose |
 |---|---|
 | `--version` | Show `tool-eval-bench` version and exit |
+| `--help-all` | Show all CLI flags including legacy flat options |
 | `--json` | Machine-readable JSON envelope on stdout + JSONL events on stderr |
 | `--json-file PATH` | Write JSON result to `PATH` instead of stdout (implies `--json`) |
 | `--include-held-out` | Keep held-out pack titles, summaries, and traces in JSON/stderr (reports always withhold them) |
@@ -147,6 +152,10 @@ overridden.
 | `--probe` | Check server readiness and exit |
 | `--check-tools` | With `probe` / `--probe`, verify structured `tool_calls` parsing |
 | `--check-template` | With `probe` / `--probe`, run paired chat-template replay and token-leak checks |
+| `--check-cache` | With `probe` / `--probe`, run KV prefix-cache hit, streaming-burst, and latency checks |
+| `--quick` / `--probe-quick` | With `probe` / `--probe`, run reachability and quick cache/latency checks |
+| `--full` / `--probe-full` | With `probe` / `--probe`, run reachability, tool-call, chat-template, and cache/latency checks |
+| `--doctor`, `--quick` / `--doctor-quick` | Run server health probes and a 12-scenario canary (`--quick` skips the canary) |
 | `--dry-run` | List selected scenarios and exit (0 when running non-scenario modes) |
 | `--base-url URL`, `--api-key KEY` | Server endpoint and optional key (`TOOL_EVAL_API_KEY`) |
 | `--format FORMAT` | Wire format: `auto` (default), `openai`, `gemini`, or `anthropic` |
@@ -222,6 +231,31 @@ requires a tool-call run; `matrix` mode runs tool-call scenarios only and cannot
 plugins, `--perf*`, `--spec-*`, `--context-pressure*`, `--context-fill-tokens`, `--reviewer*`,
 `--resume`, `--doctor`, `--drift*`, `--probe`, `--serve`, `--history`, `--leaderboard`, `--export`,
 `--compare`, `--card*`, `--delete`, `--diff`, `--retest-diffs`, or `--skip-tool-eval`.
+
+## Token-distribution KL drift (`drift`)
+
+`drift` captures compressed top-K logprob reference packs (`.kl.json.gz`) and measures forward KL
+and JSD drift against a live candidate endpoint or offline between two saved packs.
+
+```bash
+tool-eval-bench drift capture -o ref.kl.json.gz --base-url http://localhost:8000
+tool-eval-bench drift --baseline ref.kl.json.gz --base-url http://localhost:8001 -o cand.kl.json.gz
+tool-eval-bench drift diff ref.kl.json.gz cand.kl.json.gz --json
+```
+
+| Subcommand / flag | Flat compatibility flag | Purpose |
+|---|---|---|
+| `drift capture` | `--drift-capture` | Capture a reference KL drift pack |
+| `drift --baseline PATH` (alias `--ref`) | `--drift`, `--drift-ref PATH` | Compare a live server against a saved reference pack |
+| `drift diff REF CAND` | `--drift-diff REF CAND`, `--drift-cand PATH` | Compare two saved packs offline without contacting a server |
+| `-o`, `--output PATH` | `--drift-out PATH`, `--drift-cand-out PATH` | Output path for capture or live candidate pack |
+| `--k K` | `--drift-k K` | Top-K logprobs per probe position (default: `20` on capture, reference pack K on compare) |
+| `--repeats N` | `--drift-repeats N` | Repeat captures per probe for repeatability baseline (default: `1`) |
+| `--depths LIST` | `--drift-depths LIST` | Comma-separated context depths for capture (default: `0`) |
+| `--strata LIST` | `--drift-strata LIST` | Comma-separated probe strata filter |
+| `--styles LIST` | `--drift-styles LIST` | Comma-separated template styles filter |
+| `--route ROUTE` | `--drift-route ROUTE` | Force logprob route (`auto`, `openai_completions`, `llamacpp_native`, `openai_chat_turn_start`) |
+| `--vocab-sha256 SHA256` | `--drift-vocab-sha256 SHA256` | Override expected vocabulary SHA-256 fingerprint |
 
 ## Parameter matrix sweeps (`matrix`)
 
@@ -390,9 +424,12 @@ tool-eval-bench card --png --hardware "RTX 5090 32GB"
 | `--run RUN_ID` / `--card-run RUN_ID` | Build from stored run IDs instead of a session (repeatable) |
 | `--model NAME` | With `latest`, select the newest session matching this model or last path segment |
 | `--hardware TEXT` / `--card-hardware` | Optional hardware line printed on the card |
-| `--layout portrait\|landscape` / `--card-layout` | Card layout (default: `portrait`) |
+| `--layout portrait\|landscape` / `--card-layout` | Card layout (default: `portrait`, or `landscape` with `--vs` / `--vs-run`) |
 | `-o`, `--output PATH` / `--card-output` | SVG/PNG path or directory (`.png` writes both SVG and PNG) |
 | `--png` / `--card-png` | Also write a PNG beside the SVG (exits 1 with install hint if `[card]` missing) |
+| `--terminal` / `--card-terminal` | Render a zero-dependency Unicode card directly to the terminal |
+| `--vs SESSION` / `--card-vs SESSION` | Compare against another stored session ID or prefix on an A/B shootout card |
+| `--vs-run RUN_ID` / `--card-vs-run RUN_ID` | Compare against explicit stored run ID(s) on an A/B shootout card (repeatable) |
 | `--scale N` / `--card-scale` | PNG scale factor, `0.25` to `8` (default: `2.0`) |
 | `--output-dir DIR` | Root directory for default card path (default: `./runs`) |
 

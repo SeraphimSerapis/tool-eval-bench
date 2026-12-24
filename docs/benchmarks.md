@@ -119,7 +119,7 @@ tool-eval-bench bench --perf --tokenizer /models/Qwen3.6/tokenizer.json
 > ```bash
 > hf download <org>/<model> --include "tokenizer*" "*config.json"
 > ```
->
+
 | Flag | Default | Purpose |
 |---|---|---|
 | `--perf` | off | Run llama-benchy throughput before scenarios |
