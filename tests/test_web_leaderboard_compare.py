@@ -1033,22 +1033,21 @@ async def test_leaderboard_cache_hits_and_invalidates_on_write(
 ) -> None:
     from tool_eval_bench.application import run_queries
 
-    calls = 0
+    calls: list[int] = []
     orig_recent = run_queries.recent_runs
 
     def _counting_recent(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
-        nonlocal calls
-        calls += 1
+        calls.append(1)
         return orig_recent(*args, **kwargs)
 
     monkeypatch.setattr("tool_eval_bench.web.routes.recent_runs", _counting_recent)
     app = create_app(token=TEST_TOKEN)
     async with web_client(app) as client:
         assert (await client.get("/api/leaderboard")).status_code == 200
-        assert calls == 1
+        assert len(calls) == 1
         assert (await client.get("/api/leaderboard", params={"q": "Qwen"})).status_code == 200
         assert (await client.get("/api/export", params={"format": "csv"})).status_code == 200
-        assert calls == 1
+        assert len(calls) == 1
 
         with RunRepository(db_path=leaderboard_db) as repo:
             repo.upsert_scenario_run(
@@ -1061,5 +1060,5 @@ async def test_leaderboard_cache_hits_and_invalidates_on_write(
             )
         refreshed = await client.get("/api/leaderboard")
         assert refreshed.status_code == 200
-        assert calls == 2
+        assert len(calls) == 2
         assert len(refreshed.json()["rows"]) == 4

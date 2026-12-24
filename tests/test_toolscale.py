@@ -1204,8 +1204,12 @@ def test_toolscale_catalog_rejects_deep_json_and_null_byte_path() -> None:
 def test_toolscale_catalog_caches_tool_defs_and_indexes_lookups() -> None:
     cat = _catalog()
     tool = cat.tools[0]
-    assert cat.tools is cat.tools
-    assert cat.families is cat.families
+    tools_first = cat.tools
+    tools_second = cat.tools
+    assert tools_first is tools_second
+    families_first = cat.families
+    families_second = cat.families
+    assert families_first is families_second
     assert cat.family_of(tool).id == tool.family
     assert cat.domain_of(tool).id == tool.domain
     assert tool.to_openai_tool("clean") is tool.to_openai_tool("clean")

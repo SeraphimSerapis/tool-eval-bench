@@ -485,6 +485,7 @@ async def test_discovery_probes_ports_concurrently_and_preserves_priority(
             except asyncio.CancelledError:
                 cancelled_ports.append(url)
                 raise
+            raise AssertionError(f"Unexpected fall-through for {url}")
 
     monkeypatch.setattr(
         server,
