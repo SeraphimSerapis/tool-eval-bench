@@ -499,6 +499,7 @@ def test_load_dotenv_parsing_and_mmlu_subject_errors(
         "TOOL_EVAL_DOUBLE",
         "TOOL_EVAL_SINGLE",
         "TOOL_EVAL_HEADERS",
+        "TOOL_EVAL_ENV_FILE",
         "PYTHON_DOTENV_DISABLED",
     ):
         monkeypatch.delenv(k, raising=False)
@@ -566,3 +567,211 @@ def test_load_dotenv_parsing_and_mmlu_subject_errors(
             ),
         )
     assert exited_ds.value.code == 1 and "MMLU-Pro error:" in con_bad_ds.export_text()
+
+
+def test_dotenv_explicit_env_file_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from tool_eval_bench.cli import helpers
+
+    cwd = tmp_path / "scratch"
+    other = tmp_path / "other"
+    cwd.mkdir()
+    other.mkdir()
+    (cwd / ".env").write_text("TOOL_EVAL_ENV_OVERRIDE_TEST=from-cwd\n", encoding="utf-8")
+    custom = other / "custom.env"
+    custom.write_text(
+        "TOOL_EVAL_ENV_OVERRIDE_TEST=from-explicit\nTOOL_EVAL_ENV_PRESET=from-explicit\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(cwd)
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+    monkeypatch.setenv("TOOL_EVAL_ENV_PRESET", "already-exported")
+    monkeypatch.setenv("TOOL_EVAL_ENV_FILE", str(custom))
+    monkeypatch.delenv("TOOL_EVAL_ENV_OVERRIDE_TEST", raising=False)
+    try:
+        helpers.load_dotenv_file()
+        assert os.environ["TOOL_EVAL_ENV_OVERRIDE_TEST"] == "from-explicit"
+        assert os.environ["TOOL_EVAL_ENV_PRESET"] == "already-exported"
+
+        # Kill switch still disables loading even with TOOL_EVAL_ENV_FILE set.
+        os.environ.pop("TOOL_EVAL_ENV_OVERRIDE_TEST", None)
+        monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+        helpers.load_dotenv_file()
+        assert "TOOL_EVAL_ENV_OVERRIDE_TEST" not in os.environ
+        monkeypatch.delenv("PYTHON_DOTENV_DISABLED")
+
+        # Missing file or directory warns and does NOT fall back to cwd/.env.
+        for bad_path in (tmp_path / "missing.env", other):
+            caplog.clear()
+            monkeypatch.setenv("TOOL_EVAL_ENV_FILE", str(bad_path))
+            with caplog.at_level("WARNING", logger=helpers.__name__):
+                helpers.load_dotenv_file()
+            assert "TOOL_EVAL_ENV_OVERRIDE_TEST" not in os.environ
+            assert "TOOL_EVAL_ENV_FILE=" in caplog.text
+
+        # Blank/whitespace TOOL_EVAL_ENV_FILE behaves as unset and discovers cwd/.env.
+        monkeypatch.setenv("TOOL_EVAL_ENV_FILE", "   ")
+        helpers.load_dotenv_file()
+        assert os.environ["TOOL_EVAL_ENV_OVERRIDE_TEST"] == "from-cwd"
+    finally:
+        os.environ.pop("TOOL_EVAL_ENV_OVERRIDE_TEST", None)
+
+
+def test_dotenv_linked_worktree_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tool_eval_bench.cli import helpers
+
+    primary = tmp_path / "primary"
+    wt_gitdir = primary / ".git" / "worktrees" / "wt"
+    wt = tmp_path / "wt"
+    wt_mod = wt / "src" / "tool_eval_bench" / "cli"
+    scratch = tmp_path / "scratch"
+    for d in (wt_gitdir, wt_mod, scratch):
+        d.mkdir(parents=True)
+    (wt_gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+    (wt / ".git").write_text(f"gitdir: {wt_gitdir}\n", encoding="utf-8")
+    (primary / ".env").write_text("TOOL_EVAL_WT_TEST=from-primary\n", encoding="utf-8")
+
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+    monkeypatch.delenv("TOOL_EVAL_ENV_FILE", raising=False)
+    monkeypatch.delenv("TOOL_EVAL_WT_TEST", raising=False)
+    monkeypatch.chdir(scratch)
+    monkeypatch.setattr(helpers, "__file__", str(wt_mod / "helpers.py"))
+    try:
+        # Scratch cwd + module inside linked worktree falls back to primary/.env.
+        helpers.load_dotenv_file()
+        assert os.environ["TOOL_EVAL_WT_TEST"] == "from-primary"
+
+        # Relative gitdir pointer also resolves to primary/.env.
+        (wt / ".git").write_text("gitdir: ../primary/.git/worktrees/wt\n", encoding="utf-8")
+        os.environ.pop("TOOL_EVAL_WT_TEST", None)
+        helpers.load_dotenv_file()
+        assert os.environ["TOOL_EVAL_WT_TEST"] == "from-primary"
+
+        # Worktree's own .env wins over primary/.env.
+        (wt / ".env").write_text("TOOL_EVAL_WT_TEST=from-worktree\n", encoding="utf-8")
+        os.environ.pop("TOOL_EVAL_WT_TEST", None)
+        helpers.load_dotenv_file()
+        assert os.environ["TOOL_EVAL_WT_TEST"] == "from-worktree"
+        (wt / ".env").unlink()
+
+        # Primary without .env returns cleanly without setting anything.
+        (primary / ".env").unlink()
+        os.environ.pop("TOOL_EVAL_WT_TEST", None)
+        helpers.load_dotenv_file()
+        assert "TOOL_EVAL_WT_TEST" not in os.environ
+
+        # An inner regular repo (.git directory) inside a worktree does not escape to the outer primary.
+        (primary / ".env").write_text("TOOL_EVAL_WT_TEST=from-primary\n", encoding="utf-8")
+        inner_repo = wt / "nested_clone"
+        (inner_repo / ".git").mkdir(parents=True)
+        inner_mod = inner_repo / "src" / "cli"
+        inner_mod.mkdir(parents=True)
+        monkeypatch.setattr(helpers, "__file__", str(inner_mod / "helpers.py"))
+        helpers.load_dotenv_file()
+        assert "TOOL_EVAL_WT_TEST" not in os.environ
+    finally:
+        os.environ.pop("TOOL_EVAL_WT_TEST", None)
+
+    # Standalone subprocess from scratch cwd with module inside the linked worktree.
+    shutil.copyfile(
+        Path(__file__).resolve().parents[1] / "src" / "tool_eval_bench" / "cli" / "helpers.py",
+        wt_mod / "dotenv_helper.py",
+    )
+    script = wt_mod / "probe.py"
+    script.write_text(
+        "import os\nfrom dotenv_helper import load_dotenv_file\nload_dotenv_file()\n"
+        "print(os.getenv('TOOL_EVAL_WT_TEST'))\n",
+        encoding="utf-8",
+    )
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("TOOL_EVAL_") and k != "PYTHON_DOTENV_DISABLED"
+    }
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, str(script)],
+        cwd=scratch,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == "from-primary"
+
+
+@pytest.mark.parametrize(
+    ("git_content", "commondir_content", "bare"),
+    [
+        ("not-a-gitdir", None, False),
+        ("gitdir:   ", None, False),
+        ("gitdir: {gitdir}", None, False),
+        ("gitdir: {gitdir}", "   \n", False),
+        ("gitdir: {gitdir}", "../..\n", True),
+    ],
+    ids=["bad-header", "empty-gitdir", "submodule-no-commondir", "empty-commondir", "bare-repo"],
+)
+def test_dotenv_worktree_ignores_non_worktree_git_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    git_content: str,
+    commondir_content: str | None,
+    bare: bool,
+) -> None:
+    from tool_eval_bench.cli import helpers
+
+    root = tmp_path / "primary"
+    git_root = root / ("bare.git" if bare else ".git")
+    gitdir = git_root / "worktrees" / "wt"
+    gitdir.mkdir(parents=True)
+    if commondir_content is not None:
+        (gitdir / "commondir").write_text(commondir_content, encoding="utf-8")
+    (root / ".env").write_text("TOOL_EVAL_WT_BAD=should-not-load\n", encoding="utf-8")
+
+    wt = tmp_path / "wt"
+    wt_mod = wt / "src"
+    scratch = tmp_path / "scratch"
+    wt_mod.mkdir(parents=True)
+    scratch.mkdir()
+    (wt / ".git").write_text(git_content.format(gitdir=gitdir), encoding="utf-8")
+
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+    monkeypatch.delenv("TOOL_EVAL_ENV_FILE", raising=False)
+    monkeypatch.delenv("TOOL_EVAL_WT_BAD", raising=False)
+    monkeypatch.chdir(scratch)
+    monkeypatch.setattr(helpers, "__file__", str(wt_mod / "helpers.py"))
+    try:
+        helpers.load_dotenv_file()
+        assert "TOOL_EVAL_WT_BAD" not in os.environ
+    finally:
+        os.environ.pop("TOOL_EVAL_WT_BAD", None)
+
+
+def test_dotenv_worktree_ignores_unreadable_git_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tool_eval_bench.cli import helpers
+
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    git_file = wt / ".git"
+    git_file.write_text("gitdir: /nonexistent\n", encoding="utf-8")
+    orig_read_text = Path.read_text
+
+    def fail_git_read(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self == git_file:
+            raise OSError("permission denied")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fail_git_read)
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+    monkeypatch.delenv("TOOL_EVAL_ENV_FILE", raising=False)
+    monkeypatch.delenv("TOOL_EVAL_WT_OSERR", raising=False)
+    monkeypatch.chdir(wt)
+    monkeypatch.setattr(helpers, "__file__", str(wt / "helpers.py"))
+    try:
+        helpers.load_dotenv_file()
+        assert "TOOL_EVAL_WT_OSERR" not in os.environ
+    finally:
+        os.environ.pop("TOOL_EVAL_WT_OSERR", None)

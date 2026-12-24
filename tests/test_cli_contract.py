@@ -907,6 +907,7 @@ def test_dotenv_duplicates_comments_escapes_quotes_and_interpolation(tmp_path, m
     for key in keys:
         monkeypatch.delenv(f"TEV_{key}", raising=False)
     monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+    monkeypatch.delenv("TOOL_EVAL_ENV_FILE", raising=False)
     monkeypatch.setenv("TEV_EXPORTED", "from-env")
     with caplog.at_level("WARNING", logger=helpers.__name__):
         helpers.load_dotenv_file()

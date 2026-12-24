@@ -124,9 +124,10 @@ cannot inflate scores.
 ## Specifying the server
 
 Priority order (highest wins): `--base-url` > `TOOL_EVAL_<PROVIDER>_BASE_URL` (`--provider` /
-`TOOL_EVAL_PROVIDER`) > `TOOL_EVAL_BASE_URL` > `TOOL_EVAL_HOST` + `TOOL_EVAL_PORT` > nearest `.env`
-(loaded via stdlib `cli/helpers.py::load_dotenv_file()`, searching cwd upward then module parents
-without overriding existing env vars) > localhost auto-discovery.
+`TOOL_EVAL_PROVIDER`) > `TOOL_EVAL_BASE_URL` > `TOOL_EVAL_HOST` + `TOOL_EVAL_PORT` > `.env`
+(loaded via stdlib `cli/helpers.py::load_dotenv_file()`, honoring `TOOL_EVAL_ENV_FILE` if set,
+otherwise searching cwd upward, module parents, and the primary checkout root for linked Git
+worktrees without overriding existing env vars) > localhost auto-discovery.
 
 ```bash
 tool-eval-bench --base-url http://192.168.1.5:8000 --json --short
