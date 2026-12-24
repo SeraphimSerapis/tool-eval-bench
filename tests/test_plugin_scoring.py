@@ -1090,6 +1090,20 @@ async def test_ifeval_error_and_crash_populate_instruction_details(monkeypatch):
             42.0,
             "answer_pattern",
         ),
+        # Usual answer phrasings, with another number after the answer.
+        ("The answer is: 18. I checked it 2 ways.", 18.0, "answer_pattern"),
+        ("The final answer is 18 dollars for the 3 days.", 18.0, "answer_pattern"),
+        ("The correct answer is 18, not 20.", 18.0, "answer_pattern"),
+        ("The final answer is: **$18** (from step 2)", 18.0, "answer_pattern"),
+        ("**The answer is:** 18 over 3 days", 18.0, "answer_pattern"),
+        ("**Answer:** 18 eggs, 3 per day", 18.0, "answer_pattern"),
+        ("**Final Answer**: 18\n\nLet me verify: 9*2=18, 20-2.", 18.0, "answer_pattern"),
+        ("**Final Answer:**\n\n18 eggs over 3 days", 18.0, "answer_pattern"),
+        ("The final answer is 12. Wait, the final answer is 15, not 9.", 15.0, "answer_pattern"),
+        # The phrase introduces a calculation or a list, so its first number is not the answer.
+        ("The answer is: 9 * 2 = 18", 18.0, "last_number"),
+        ("**Answer:** 9 eggs * $2 = $18", 18.0, "last_number"),
+        ("**Answer:**\n1. She has 9 eggs.\n2. She earns 18", 18.0, "last_number"),
         # LaTeX digit grouping, on each of the four extraction paths.
         (r"The barn holds \boxed{70{,}000} bales.", 70_000.0, "boxed"),
         (r"\boxed{70\,000}", 70_000.0, "boxed"),

@@ -47,8 +47,16 @@ _MARKER_RE = re.compile(r"####\s*([^\n]+)")
 _MARKER_LEAD_RE = re.compile(rf"^\s*\$?({_LATEX_LEAD}|{_FRACTION}|{_NUMBER})")
 _BOXED_RE = re.compile(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}")
 _LATEX_TEXT_RE = re.compile(r"\\(?:text|mathrm|mathbf)\{([^{}]*)\}")
+# "The final answer is: 18" and "**Answer:** 18".  A calculation ("9 * 2 = 18") or
+# a numbered list after the phrase is skipped: its first number is not the answer.
+_EMPH = r"[*_`]*+"
+_DECORATED_ANSWER = (
+    rf"(?:the\s+(?:(?:final|correct)\s+)?answer\s+is{_EMPH}\s*+:?|answer{_EMPH}\s*+[:=])"
+    rf"{_EMPH}\s*+(?![^\n=]{{0,80}}=|(?<=\n)\d+[.)][ \t]+\S)"
+)
 _ANSWER_RE = re.compile(
-    rf"(?:the\s+answer\s+is|answer\s*[:=])\s*[*_`]*\$?({_LATEX_QUANTITY}|{_FRACTION}|{_NUMBER})",
+    rf"(?:the\s+answer\s+is\s*|answer\s*[:=]\s*|{_DECORATED_ANSWER})"
+    rf"[*_`]*\$?({_LATEX_QUANTITY}|{_FRACTION}|{_NUMBER})",
     re.IGNORECASE,
 )
 # Standalone numbers: not glued to a word, a decimal point, or a fraction slash.
