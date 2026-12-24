@@ -106,7 +106,7 @@ markup leaks into `content`. `--check-template` runs paired replay fidelity chec
 `multi_turn`, plus twins) and special-token leak scans against `--tokenizer` or the local HF cache.
 `--check-cache` runs KV prefix-cache hit, streaming-burst, and latency checks. `--quick` runs
 reachability and quick cache/latency checks; `--full` runs all probes together. Under `--json`,
-per-probe events (`tool_call_probe`, `template_probe`) stream on stderr.
+per-probe events (`tool_call_probe`, `template_probe`, `cache_latency_probe`) stream on stderr.
 
 During scored runs, raw tool markup in `content` with empty `tool_calls` records
 `failure_kind="unparsed_tool_call"` at 0 points in the denominator so missing server parser flags

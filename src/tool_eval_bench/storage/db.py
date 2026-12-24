@@ -438,8 +438,8 @@ class RunRepository:
 
     def claim_run(self, run_data: dict[str, Any], *, allow_running: bool = False) -> None:
         """Atomically claim *run_id* in ``running`` state for execution or resume."""
-        run_id = str(run_data["run_id"])
         row_values, _, _, _ = self._prepare_run_row(run_data, status_override="running")
+        run_id = row_values[0]
         with self._write_lock:
             with self._require_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")

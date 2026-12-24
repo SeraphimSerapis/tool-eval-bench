@@ -59,6 +59,8 @@ def run_contract(source: Path, selector: str, *, mutated: bool) -> None:
             "no:cov",
             "-p",
             "no:xdist",
+            "-p",
+            "no:cacheprovider",
         ],
         cwd=source,
         capture_output=True,
