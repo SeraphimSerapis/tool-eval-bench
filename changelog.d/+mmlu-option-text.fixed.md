@@ -1,0 +1,1 @@
+**MMLU and MMLU-Pro answers that repeat the option text**: `C. Vitamin D` now counts as C and `(D) Both (A) and (B)` as D. The last letter in the option's own text was taken as the answer, so a correct reply scored as wrong. Accuracy can rise for models that write the option out instead of only its letter. Compare runs graded by the same version.

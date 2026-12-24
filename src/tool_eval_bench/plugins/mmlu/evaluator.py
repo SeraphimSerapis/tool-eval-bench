@@ -35,9 +35,54 @@ _SELECTION_RE = re.compile(
     rf"(?i:(?:choose|select|pick)\s+|(?:option|choice|letter){_EMPH}\s*+(?:is|:){_EMPH}\s*+){_LETTER}"
 )
 
+# A line that repeats an option as the prompt lists it, "B. A higher price",
+# "(D) Both A and B", "(**D**) ...", or "(D). ...".  A lower-case word after
+# the label (even emphasized, e.g. "B) *looks right*") is prose about that option.
+_OPTION_LINE_RE = re.compile(
+    rf"^{_EMPH}(?:\({_EMPH}([A-D]){_EMPH}\)\.?|([A-D]){_EMPH}[.)]){_EMPH}[ \t]++{_EMPH}(?![a-z])\S"
+)
+# Broader detector for subsequent option lines (indented, bulleted, or followed
+# by lower-case prose) so multi-option lists or eliminations fall through.
+_OTHER_OPTION_LINE_RE = re.compile(
+    rf"^[ \t]*+(?:[-*•+][ \t]++)?{_EMPH}(?:\({_EMPH}[A-D]{_EMPH}\)\.?|[A-D]{_EMPH}[.)]){_EMPH}[ \t]++\S",
+    re.MULTILINE,
+)
+# Inline option list on the opening line, e.g. "A. Red, B. Blue, C. Green".
+_INLINE_OPTION_LIST_RE = re.compile(rf"[,;/|][ \t]++{_EMPH}[A-D]{_EMPH}[.)][ \t]++\S")
+# Concluding transition pointing to another option letter, e.g. "Therefore, B."
+# or "so (C).".  Bare letters require end-of-line or "is correct/right/true" /
+# "fits" so "Therefore, A is wrong" does not override the opening choice.
+_CONCLUSION_CUE_RE = re.compile(
+    rf"(?i:\b(?:therefore|thus|hence|so|clearly|only|leaving)\b[,:]?[ \t]++)"
+    rf"{_EMPH}(?:\({_EMPH}([A-D]){_EMPH}\)"
+    rf"|([A-D])(?={_EMPH}(?:[.!?]?[ \t]*+(?:\n|$)|(?i:[ \t]++(?:is[ \t]++(?:correct|right|true)|fits\b)))))"
+)
+# Bare name initials at the start of prose ("B. F. Skinner ...").
+_INITIAL_PAIR_RE = re.compile(rf"^{_EMPH}[A-D]\.[ \t]++[A-Z]\.(?:[ \t]|$)")
+_PAREN_VALID_RE = re.compile(r"\([A-D]\)")
+
 
 def _cue_letter(match: re.Match[str]) -> str:
     return (match.group(1) or match.group(2) or match.group(3)).upper()
+
+
+def _opening_option_letter(text: str) -> str | None:
+    """Return the option letter when *text* opens with one repeated option."""
+    match = _OPTION_LINE_RE.match(text)
+    if match is None:
+        return None
+    letter = match.group(1) or match.group(2)
+    first_line, _, rest = text.partition("\n")
+    if rest and _OTHER_OPTION_LINE_RE.search(rest):
+        return None
+    if _INLINE_OPTION_LIST_RE.search(first_line[match.end() :]):
+        return None
+    for cm in _CONCLUSION_CUE_RE.finditer(text):
+        if (cm.group(1) or cm.group(2)) != letter:
+            return None
+    if _INITIAL_PAIR_RE.match(text) and _PAREN_VALID_RE.search(text[match.end() :]):
+        return None
+    return letter
 
 
 @dataclass(slots=True)
@@ -91,7 +136,13 @@ def extract_answer(response: str) -> tuple[str | None, str]:
     if matches:
         return _cue_letter(matches[-1]), "answer_pattern"
 
-    # 4. Without an explicit cue, use the last standalone answer letter.  A
+    # 4. The response opens with one option, letter and text.  The text can hold
+    # letters of its own ("C. Vitamin D", "D. Both A and B"), so the label wins.
+    option = _opening_option_letter(text)
+    if option is not None:
+        return option, "first_letter"
+
+    # 5. Without an explicit cue, use the last standalone answer letter.  A
     # first-letter fallback incorrectly returns A for option lists such as
     # "A, B, C, D ... final choice D".  Preserve the historical method name
     # for the common single-candidate case.

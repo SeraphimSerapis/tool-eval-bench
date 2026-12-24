@@ -46,6 +46,27 @@ _SELECTION_RE = re.compile(
     rf"(?i:(?:choose|select|pick)\s+|(?:option|choice|letter){_EMPH}\s*+(?:is|:){_EMPH}\s*+){_BARE_LETTER}"
 )
 
+# A line that repeats an option as the prompt lists it, "(C) Vitamin D",
+# "**H.** Hepatitis B", "(**H**) ...", or "(D). ...". A lower-case word after
+# the label (even emphasized) is prose about that option.
+_OPTION_LINE_RE = re.compile(
+    rf"^{_EMPH}(?:\({_EMPH}([A-J]){_EMPH}\)\.?|([A-J]){_EMPH}[.)]){_EMPH}[ \t]++{_EMPH}(?![a-z])\S"
+)
+_OTHER_OPTION_LINE_RE = re.compile(
+    rf"^[ \t]*+(?:[-*•+][ \t]++)?{_EMPH}(?:\({_EMPH}[A-J]{_EMPH}\)\.?|[A-J]{_EMPH}[.)]){_EMPH}[ \t]++\S",
+    re.MULTILINE,
+)
+# Roman-numeral outline continuation ("I. First...\nII. Next...") so step I is not
+# mistaken for option I.
+_ROMAN_II_RE = re.compile(rf"^[ \t]*+(?:[-*•+][ \t]++)?{_EMPH}II{_EMPH}[.)][ \t]++\S", re.MULTILINE)
+_INLINE_OPTION_LIST_RE = re.compile(rf"[,;/|][ \t]++{_EMPH}[A-J]{_EMPH}[.)][ \t]++\S")
+_CONCLUSION_CUE_RE = re.compile(
+    rf"(?i:\b(?:therefore|thus|hence|so|clearly|only|leaving)\b[,:]?[ \t]++)"
+    rf"{_EMPH}(?:\({_EMPH}([A-J]){_EMPH}\)"
+    rf"|([A-J])(?={_EMPH}(?:[.!?]?[ \t]*+(?:\n|$)|(?i:[ \t]++(?:is[ \t]++(?:correct|right|true)|fits\b)))))"
+)
+_INITIAL_PAIR_RE = re.compile(rf"^{_EMPH}[A-J]\.[ \t]++[A-Z]\.(?:[ \t]|$)")
+
 
 def _validate_num_options(num_options: int) -> str:
     if isinstance(num_options, bool) or not (1 <= num_options <= len(ANSWER_LETTERS)):
@@ -64,6 +85,31 @@ def _last_valid_match(
 ) -> str | None:
     matches = [letter for m in pattern.finditer(text) if (letter := _cue_letter(m)) in valid_set]
     return matches[-1] if matches else None
+
+
+def _opening_option_letter(text: str, valid_letters: str, valid_set: set[str]) -> str | None:
+    """Return the option letter when *text* opens with one repeated option."""
+    match = _OPTION_LINE_RE.match(text)
+    if match is None:
+        return None
+    letter = _cue_letter(match)
+    if letter not in valid_set:
+        return None
+    first_line, _, rest = text.partition("\n")
+    if rest:
+        if _OTHER_OPTION_LINE_RE.search(rest):
+            return None
+        if letter == "I" and _ROMAN_II_RE.search(rest):
+            return None
+    if _INLINE_OPTION_LIST_RE.search(first_line[match.end() :]):
+        return None
+    for cm in _CONCLUSION_CUE_RE.finditer(text):
+        c_letter = _cue_letter(cm)
+        if c_letter in valid_set and c_letter != letter:
+            return None
+    if _INITIAL_PAIR_RE.match(text) and re.search(rf"\(([{valid_letters}])\)", text[match.end() :]):
+        return None
+    return letter
 
 
 @dataclass(slots=True)
@@ -110,7 +156,13 @@ def extract_answer(response: str, *, num_options: int = 10) -> tuple[str | None,
         if found is not None:
             return found, "answer_pattern"
 
-    # 3. Fallback restricted to valid letters: check parenthesized (A)-(J)
+    # 3. The response opens with one option, letter and text. The text can hold
+    # letters of its own ("C. Vitamin D", "D. Both A and B"), so the label wins.
+    option = _opening_option_letter(text, valid_letters, valid_set)
+    if option is not None:
+        return option, "first_letter"
+
+    # 4. Fallback restricted to valid letters: check parenthesized (A)-(J)
     # first, then standalone uppercase tokens on the final non-empty line.
     paren_matches = list(re.finditer(rf"\(([{valid_letters}])\)", text))
     if paren_matches:

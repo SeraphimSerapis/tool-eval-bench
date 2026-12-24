@@ -1248,6 +1248,32 @@ def test_gsm8k_evaluate_answer_cases():
             ("B", "first_letter"),
         ),
         ("I considered A, then B, before settling on D", ("D", "last_letter")),
+        ("C. Vitamin D", ("C", "first_letter")),
+        ("**B.** A fall in demand", ("B", "first_letter")),
+        ("(D) Both A and B", ("D", "first_letter")),
+        ("C. Vitamin D\n\nThe skin makes vitamin D in sunlight.", ("C", "first_letter")),
+        ("B) looks right, but only D fits all cases", ("D", "last_letter")),
+        ("A. Too low\nB. Too high\nThat leaves C", ("C", "last_letter")),
+        ("A. Too low at first sight, so the answer is C", ("C", "answer_pattern")),
+        ("(**D**) Both A and B", ("D", "first_letter")),
+        ("(D). Both A and B", ("D", "first_letter")),
+        ("A. C. S. Lewis", ("A", "first_letter")),
+        ("C. Vitamin D\n\nTherefore, C.", ("C", "first_letter")),
+        (
+            "C. Vitamin D\n\nTherefore, A is wrong because vitamin A is not made in sunlight.",
+            ("C", "first_letter"),
+        ),
+        ("B) *looks right*, but only D fits.", ("D", "last_letter")),
+        ("A. Too low\n  B. Too high\n  C. Just right", ("C", "last_letter")),
+        ("A. Too low\n- B. Too high\n- C. Just right", ("C", "last_letter")),
+        (
+            "A. Vitamin A is fat-soluble.\nB) is also fat-soluble.\nOnly C fits.",
+            ("C", "last_letter"),
+        ),
+        ("A. Red, B. Blue, C. Green", ("C", "last_letter")),
+        ("C. Vitamin D is wrong.\n\nTherefore, B.", ("B", "last_letter")),
+        ("B. F. Skinner studied operant conditioning, so D.", ("D", "last_letter")),
+        ("B. F. Skinner studied operant conditioning. (D)", ("D", "last_letter")),
         ("The answer is a prime number.", (None, "none")),
         ("I choose a different approach here.", (None, "none")),
         ("", (None, "none")),
@@ -1353,6 +1379,31 @@ def test_mmlu_extract_letter_evaluate_subjects_and_prompts():
         ("I'm picking **J**.", ("J", "first_letter")),
         ("I considered (A), then (G), before settling on (J).", ("J", "last_letter")),
         ("I considered A, then G, before settling on J", ("J", "last_letter")),
+        ("(C) Vitamin D", ("C", "first_letter")),
+        ("(J) Both (A) and (B)", ("J", "first_letter")),
+        ("**H.** Hepatitis B", ("H", "first_letter")),
+        ("(B) looks right, but only (D) fits", ("D", "last_letter")),
+        ("(A) Too low\n(B) Too high\nThat leaves (F)", ("F", "last_letter")),
+        ("(**H**) Hepatitis B", ("H", "first_letter")),
+        ("(D). Both (A) and (B)", ("D", "first_letter")),
+        ("(D) All of (A), (B), and (C)", ("D", "first_letter")),
+        ("(C) Vitamin D\n\nSo I recalled sunlight makes vitamin D.", ("C", "first_letter")),
+        (
+            "(C) Vitamin D\n\nUnlike (A) Vitamin A and (B) Vitamin B, vitamin D is made in sunlight.",
+            ("C", "first_letter"),
+        ),
+        ("(C) Vitamin D\n\nTherefore (C).", ("C", "first_letter")),
+        ("B. J. K. Rowling", ("B", "first_letter")),
+        ("I. First compute the derivative.\nII. Next plug in x=2.\nSo (C).", ("C", "first_letter")),
+        ("I. First step.\nII. Second step.\nResult is 5.", (None, "none")),
+        ("I. Introduction\nWe get 42, so (B).", ("B", "first_letter")),
+        ("(A) Both (A) and (B) fail because A is false.\nTherefore (C).", ("C", "last_letter")),
+        (
+            "B. F. Skinner argued that operant conditioning explains this. (D)",
+            ("D", "first_letter"),
+        ),
+        ("J. K. Rowling wrote this series, so (B).", ("B", "first_letter")),
+        ("A. Red, B. Blue, C. Green", ("C", "last_letter")),
         ("", (None, "none")),
     ],
 )
@@ -1371,6 +1422,8 @@ async def test_mmlu_pro_evaluate_resolve_select_prompts_and_run(monkeypatch, tmp
     )
 
     assert mmlu_pro_extract("The answer is (H).", num_options=4) == (None, "none")
+    assert mmlu_pro_extract("(H) Only valid if ten", num_options=4) == (None, "none")
+    assert mmlu_pro_extract("(D) Both (A) and (B)", num_options=4) == ("D", "first_letter")
     assert mmlu_pro_extract("Consider (A) or (H).", num_options=4) == ("A", "first_letter")
     assert mmlu_pro_extract("Option A.", num_options=1) == ("A", "first_letter")
     assert mmlu_pro_extract("Option B.", num_options=4) == ("B", "first_letter")
@@ -1531,9 +1584,12 @@ def test_mmlu_and_mmlu_pro_avoid_backtracking_and_fuzz_scorers() -> None:
     from tool_eval_bench.plugins.mmlu_pro.evaluator import extract_answer as extract_mmlu_pro
 
     hostile = "The answer is " + "*" * 5000 + "!"
+    hostile_option = "A. X\n" + " " * 2000 + "*" * 2000 + "!\n" + ", " * 1000
     t0 = time.perf_counter()
     assert extract_mmlu(hostile) == (None, "none")
     assert extract_mmlu_pro(hostile) == (None, "none")
+    assert extract_mmlu(hostile_option) == ("A", "first_letter")
+    assert extract_mmlu_pro(hostile_option) == ("A", "first_letter")
     assert time.perf_counter() - t0 < 1.0
 
     @settings(max_examples=50, deadline=None)
