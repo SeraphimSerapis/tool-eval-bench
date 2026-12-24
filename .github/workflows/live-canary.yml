@@ -1,0 +1,42 @@
+name: Live canary
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: "OpenAI-compatible canary endpoint"
+        required: true
+        type: string
+      model:
+        description: "Optional model ID"
+        required: false
+        type: string
+
+jobs:
+  live-canary:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # setuptools-scm derives the version from tags; a shallow clone would
+          # make every CI build report an unattributable version.
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e . pytest pytest-asyncio
+
+      - name: Run deployment canary
+        env:
+          TOOL_EVAL_CANARY_BASE_URL: ${{ inputs.base_url }}
+          TOOL_EVAL_CANARY_MODEL: ${{ inputs.model }}
+          TOOL_EVAL_CANARY_API_KEY: ${{ secrets.TOOL_EVAL_CANARY_API_KEY }}
+        run: pytest -q tests/test_live_canary.py -m live --tb=short

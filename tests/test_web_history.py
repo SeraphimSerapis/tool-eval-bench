@@ -694,12 +694,19 @@ def test_styles_wcag_contrast_layout_and_index_semantics() -> None:
     assert '<h2 class="rail-title">Stored runs' in index_html
     assert 'id="runs-list-container" class="rail-list">' in index_html
     assert 'id="sr-status"' in index_html and 'id="sr-alert"' in index_html
+    assert (
+        'id="live-active-badge" class="live-dot" role="img" aria-label="A run is active"'
+        " hidden></span>"
+    ) in index_html
 
     # Layout, scroll padding, forced-colors focus outline, and narrow breakpoints.
     assert "scroll-padding-top:" in css
     assert "@media (max-width: 560px)" in css
     assert ".input:focus, .select:focus { outline: 2px solid Highlight; }" in css
     assert "min-height: 24px;" in css
+    assert "@keyframes pulse" not in css
+    shadow_lines = [ln for ln in css.splitlines() if "box-shadow:" in ln]
+    assert not any("99 102 241" in ln or "79 70 229" in ln for ln in shadow_lines)
 
     def _srgb_lum(hex_color: str) -> float:
         h = hex_color.lstrip("#")

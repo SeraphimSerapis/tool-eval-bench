@@ -1,0 +1,79 @@
+name: Extended tests
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Post-merge only. Windows has caught real product bugs here, such as filler
+  # seeded from a clock that ticks every 15.6ms, durations measured with
+  # time.monotonic(), a missing tzdata that changed TC-17's score, and missing
+  # newline="" on CSV export, so it stays in CI. It runs after merge rather
+  # than on every PR because those bugs were found by running the suite at all,
+  # not by gating each change on it. 3.11 is the supported floor and rides
+  # along.
+  test-extended:
+    env:
+      TOOL_EVAL_EXTENDED: "1"
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        # Windows runners default to PowerShell, where the quoting in the
+        # pytest invocation below parses differently. One shell everywhere.
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: '3.11'
+            random-seed: '130363'
+            # Retain one full serial run to exercise cross-test state leaks.
+            workers: '0'
+          # storage/db.py resolves its path from Path.cwd() and runs SQLite in
+          # WAL mode, and Windows opens files as cp1252 and refuses to delete
+          # one that is still open. Those are the differences that bite.
+          - os: windows-latest
+            python-version: '3.12'
+            random-seed: '199933'
+            workers: 'auto'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.10.8'
+          # The uv cache is saved by CI's `test` job; see the comment there.
+          save-cache: false
+
+      # The card extra puts the native resvg wheel and the bundled-font loading
+      # through Windows and the 3.11 floor.
+      - name: Install from the committed lock
+        run: uv sync --locked --extra dev --extra card --python ${{ matrix.python-version }}
+
+      # No coverage gate. The keypress reader is POSIX-only and its tests skip
+      # on Windows, so coverage there is structurally lower and not comparable
+      # to the floors. What these runners are for is whether the tests pass.
+      - name: Pytest
+        timeout-minutes: 15
+        run: >
+          uv run pytest --tb=short -v -n ${{ matrix.workers }} --maxprocesses=4
+          --ignore=tests/test_llama_benchy.py
+          -m "not live"
+          --randomly-seed=${{ matrix.random-seed }}
+          --hypothesis-seed=${{ matrix.random-seed }}

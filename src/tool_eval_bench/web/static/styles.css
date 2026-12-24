@@ -41,6 +41,7 @@
   --neutral: #94a3b8;
   --track: rgb(148 163 184 / 0.16);
   --shadow: 0 1px 0 var(--highlight) inset, 0 12px 32px -12px rgb(2 6 23 / 0.7);
+  --shadow-sm: 0 6px 16px -6px rgb(2 6 23 / 0.6);
   --shadow-pop: 0 18px 48px -16px rgb(2 6 23 / 0.85);
   --radius: 14px;
   --radius-sm: 9px;
@@ -78,6 +79,7 @@
     --neutral: #475569;
     --track: rgb(15 23 42 / 0.08);
     --shadow: 0 1px 2px rgb(15 23 42 / 0.05), 0 8px 24px -12px rgb(15 23 42 / 0.18);
+    --shadow-sm: 0 6px 16px -6px rgb(15 23 42 / 0.22);
     --shadow-pop: 0 18px 40px -18px rgb(15 23 42 / 0.3);
   }
 }
@@ -166,7 +168,7 @@ h1, h2, h3 { margin: 0; letter-spacing: -0.015em; line-height: 1.25; }
   background: var(--gradient);
   color: var(--on-accent);
   font-size: 1.05rem;
-  box-shadow: 0 6px 18px -6px rgb(99 102 241 / 0.7);
+  box-shadow: var(--shadow-sm);
 }
 
 .brand-text { display: flex; flex-direction: column; line-height: 1.15; }
@@ -213,7 +215,7 @@ h1, h2, h3 { margin: 0; letter-spacing: -0.015em; line-height: 1.25; }
   &[aria-selected="true"] {
     color: var(--on-accent);
     background: var(--gradient);
-    box-shadow: 0 6px 16px -8px rgb(79 70 229 / 0.9);
+    box-shadow: var(--shadow-sm);
   }
   & .icon { font-size: 1rem; }
 }
@@ -223,16 +225,6 @@ h1, h2, h3 { margin: 0; letter-spacing: -0.015em; line-height: 1.25; }
   height: 0.5rem;
   border-radius: 50%;
   background: var(--pass);
-  box-shadow: 0 0 0 0 color-mix(in oklab, var(--pass) 60%, transparent);
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .live-dot { animation: pulse 1.6s ease-out infinite; }
-}
-
-@keyframes pulse {
-  70% { box-shadow: 0 0 0 7px transparent; }
-  100% { box-shadow: 0 0 0 0 transparent; }
 }
 
 .topbar-actions { display: flex; align-items: center; gap: 0.5rem; }
@@ -269,12 +261,12 @@ h1, h2, h3 { margin: 0; letter-spacing: -0.015em; line-height: 1.25; }
   border-color: transparent;
   background: var(--gradient);
   color: var(--on-accent);
-  box-shadow: 0 8px 22px -10px rgb(79 70 229 / 0.95);
+  box-shadow: var(--shadow-sm);
 
   &:hover {
     border-color: transparent;
     background: var(--gradient);
-    box-shadow: 0 10px 26px -10px rgb(79 70 229 / 1);
+    box-shadow: var(--shadow);
   }
 }
 
@@ -861,7 +853,7 @@ h1, h2, h3 { margin: 0; letter-spacing: -0.015em; line-height: 1.25; }
   &[aria-current="true"] {
     background: color-mix(in oklab, var(--accent-strong) 13%, var(--surface));
     border-color: color-mix(in oklab, var(--accent) 50%, transparent);
-    box-shadow: 0 8px 24px -16px rgb(79 70 229 / 0.9);
+    box-shadow: var(--shadow-sm);
     & .ring { --ring-bg: color-mix(in oklab, var(--accent-strong) 13%, var(--surface)); }
   }
   & .ring, & .metric { grid-row: span 2; align-self: center; }

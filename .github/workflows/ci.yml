@@ -5,16 +5,6 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-  workflow_dispatch:
-    inputs:
-      base_url:
-        description: "OpenAI-compatible canary endpoint"
-        required: true
-        type: string
-      model:
-        description: "Optional model ID"
-        required: false
-        type: string
 
 # Pushing twice to a PR should not run two full matrices. The default branch is
 # excluded so main's history keeps a result for every commit.
@@ -23,7 +13,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 # Single-version jobs pin 3.13. The supported floor (3.11) and Windows are
-# covered by test-extended on main.
+# covered by .github/workflows/test-extended.yml on main.
 
 jobs:
   # Ruff and mypy are version-independent — mypy is pinned to
@@ -137,74 +127,6 @@ jobs:
           path: coverage.json
           if-no-files-found: ignore
           retention-days: 14
-
-  # Post-merge only. Windows has caught real product bugs here — filler seeded
-  # from a clock that ticks every 15.6ms, durations measured with
-  # time.monotonic(), a missing tzdata that changed TC-17's score — so it stays
-  # in CI. It runs after merge rather than on every PR because those bugs were
-  # found by running the suite at all, not by gating each change on it. 3.11 is
-  # the supported floor and rides along.
-  test-extended:
-    env:
-      TOOL_EVAL_EXTENDED: "1"
-    if: github.event_name == 'push'
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        # Windows runners default to PowerShell, where the quoting in the
-        # pytest invocation below parses differently. One shell everywhere.
-        shell: bash
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            python-version: '3.11'
-            random-seed: '130363'
-            # Retain one full serial run to exercise cross-test state leaks.
-            workers: '0'
-          # storage/db.py resolves its path from Path.cwd() and runs SQLite in
-          # WAL mode, and Windows opens files as cp1252 and refuses to delete
-          # one that is still open. Those are the differences that bite.
-          - os: windows-latest
-            python-version: '3.12'
-            random-seed: '199933'
-            workers: 'auto'
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Setup Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v7
-        with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
-        with:
-          version: '0.10.8'
-          # The uv cache is saved by the `test` job; see the comment there.
-          save-cache: false
-
-      # The card extra puts the native resvg wheel and the bundled-font loading
-      # through Windows and the 3.11 floor.
-      - name: Install from the committed lock
-        run: uv sync --locked --extra dev --extra card --python ${{ matrix.python-version }}
-
-      # No coverage gate. The keypress reader is POSIX-only and its tests skip
-      # on Windows, so coverage there is structurally lower and not comparable
-      # to the floors. What these runners are for is whether the tests pass.
-      - name: Pytest
-        timeout-minutes: 15
-        run: >
-          uv run pytest --tb=short -v -n ${{ matrix.workers }} --maxprocesses=4
-          --ignore=tests/test_llama_benchy.py
-          -m "not live"
-          --randomly-seed=${{ matrix.random-seed }}
-          --hypothesis-seed=${{ matrix.random-seed }}
 
   pre-commit:
     # The hooks are the local feedback loop; without this they rot silently and
@@ -348,32 +270,3 @@ jobs:
 
           - name: Verify the committed dependency lock
             run: uv lock --check
-
-  live-canary:
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          # setuptools-scm derives the version from tags; a shallow clone would
-          # make every CI build report an unattributable version.
-          fetch-depth: 0
-
-      - name: Setup Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.13'
-
-      - name: Install
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e . pytest pytest-asyncio
-
-      - name: Run deployment canary
-        env:
-          TOOL_EVAL_CANARY_BASE_URL: ${{ inputs.base_url }}
-          TOOL_EVAL_CANARY_MODEL: ${{ inputs.model }}
-          TOOL_EVAL_CANARY_API_KEY: ${{ secrets.TOOL_EVAL_CANARY_API_KEY }}
-        run: pytest -q tests/test_live_canary.py -m live --tb=short

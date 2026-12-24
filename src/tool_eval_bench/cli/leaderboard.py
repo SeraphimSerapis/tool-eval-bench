@@ -174,7 +174,7 @@ def export_runs(
         sys.exit(1)
 
     if output:
-        with open(output, "w", encoding="utf-8") as f:
+        with open(output, "w", encoding="utf-8", newline="") as f:
             f.write(result)
         console.print(
             f"\n  [green]✓[/] Exported {len(rows)} models to [bold]{escape(str(output))}[/]\n"
