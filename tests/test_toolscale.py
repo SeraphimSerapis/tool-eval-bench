@@ -610,6 +610,11 @@ def test_repeat_design_effect_with_uneven_trials() -> None:
     assert repeat_design_effect([(0, 2), (0, 1), (3, 3)]) == pytest.approx(14 / 6)
 
 
+def test_repeat_design_effect_handles_empty_or_zero_trials() -> None:
+    assert repeat_design_effect([]) == 1.0
+    assert repeat_design_effect([(0, 0)]) == 1.0
+
+
 def test_repeated_trials_never_narrow_the_interval_and_one_trial_is_unchanged() -> None:
     for targets in range(1, 7):
         for trials in range(1, 5):

@@ -261,8 +261,9 @@ def _cell_summary(
         "accuracy": _pct(correct, n),
         "ci_low": low,
         "ci_high": high,
-        # What the interval treats as independent: the items on one trial, fewer
-        # when repeated trials of a target tend to agree.
+        # What the interval treats as independent: all items when trials are
+        # independent, fewer (down to the target count) when repeated trials
+        # of a target tend to agree.
         "effective_items": round(n / effect, 1),
         "trial_accuracy": per_trial,
         "trial_stddev": round(sample_stddev(per_trial), 2),

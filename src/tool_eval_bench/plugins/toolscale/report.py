@@ -267,7 +267,7 @@ def _render_grids(
         lines.extend(
             [
                 "*± is the standard deviation of cell accuracy across trials. The interval in "
-                "brackets is wider when repeated trials of a target agree, because those "
+                "parentheses is wider when repeated trials of a target agree, because those "
                 "repeats add little new evidence.*",
                 "",
             ]

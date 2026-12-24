@@ -54,6 +54,8 @@ def repeat_design_effect(targets: Sequence[tuple[int, int]]) -> float:
     a single target, or a cell that is all right or all wrong.
     """
     total = sum(trials for _, trials in targets)
+    if total <= 0:
+        return 1.0
     correct = sum(hits for hits, _ in targets)
     repeats_add_nothing = sum(trials * trials for _, trials in targets) / total
     if len(targets) < 2 or correct in (0, total):
