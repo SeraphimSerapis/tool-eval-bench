@@ -179,8 +179,9 @@ condition effect (near tier, at each slice's largest N) and the controls. The Ma
 
 - **Headline by cue.** Both numbers for each cue.
 - **Grids per cue.** Accuracy when called, call rate, and combined accuracy for
-  every cell, with a 95% Wilson interval and the standard deviation across
-  trials when there is more than one.
+  every cell, with a 95% Wilson interval on combined accuracy and the standard
+  deviation across trials when there is more than one (see
+  [Intervals with repeated trials](#intervals-with-repeated-trials)).
 - **Cue effect.** Literal minus implied accuracy at each N and tier, paired by
   target. Positive means the model relied on the query naming the
   distinguishing word.
@@ -215,6 +216,32 @@ condition effect (near tier, at each slice's largest N) and the controls. The Ma
 
 Request errors count as misses, as in every accuracy plugin, and appear in the
 error mix as `error`, so a reader can tell them from wrong picks.
+
+### Intervals with repeated trials
+
+Asking about the same 20 targets ten times is not the same as asking about 200
+targets. A trial redraws the other tools and the position, so its result is
+partly new, and the interval measures how much. It compares how far accuracy
+varies between targets with how far it would vary if every item were
+independent, divides the item count by that ratio, and applies the Wilson
+formula to what is left. The ratio is the design effect of
+[Rao and Scott (1992)](https://doi.org/10.2307/2532311); using it inside the
+Wilson interval follows
+[Franco et al. (2019)](https://doi.org/10.1093/jssam/smy019).
+
+- With one trial nothing changes: every item counts once.
+- If a model gets the same 10 of 20 targets right in every trial, the interval
+  stays at 29.9% to 70.1% however many trials run.
+- If four targets are right in 3, 3, 1, and 1 of 3 trials, the 12 items count as
+  6, and 8 of 12 has an interval of 30.0% to 90.3%.
+- When the variation cannot be measured, because every item was right, every
+  item was wrong, or there is one target, each target counts once. That is
+  cautious: 68 of 68 targets right in all three trials gives 94.7% to 100%, the
+  same as one trial.
+
+Each stored cell has the count used as `effective_items`. The interval is never
+narrower than one that treats all items as independent. It is approximate with
+few targets, and it describes targets like the ones in the run.
 
 ### The similarity check
 

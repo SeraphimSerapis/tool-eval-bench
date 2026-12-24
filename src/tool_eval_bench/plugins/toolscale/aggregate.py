@@ -24,6 +24,7 @@ from tool_eval_bench.plugins.toolscale.grid import (
 from tool_eval_bench.plugins.toolscale.similarity import ToolSimilarity, text_tokens, tool_tokens
 from tool_eval_bench.plugins.toolscale.stats import (
     bootstrap_mean_interval,
+    repeat_design_effect,
     sample_stddev,
     slope_per_doubling,
 )
@@ -248,7 +249,11 @@ def _cell_summary(
             per_trial.append(_pct(tc, tn))
     prompt_tokens = [r["prompt_tokens"] for r in rows if r.get("prompt_tokens")]
     called = sum(1 for r in rows if r["picked"] is not None)
-    low, high = wilson_interval(correct, n)
+    by_target: dict[int, list[bool]] = defaultdict(list)
+    for r in rows:
+        by_target[r["target_rank"]].append(r["correct"])
+    effect = repeat_design_effect([(sum(hits), len(hits)) for hits in by_target.values()])
+    low, high = wilson_interval(correct / effect, n / effect)
     return {
         **coordinates,
         "items": n,
@@ -256,6 +261,10 @@ def _cell_summary(
         "accuracy": _pct(correct, n),
         "ci_low": low,
         "ci_high": high,
+        # What the interval treats as independent: all items when trials are
+        # independent, fewer (down to the target count) when repeated trials
+        # of a target tend to agree.
+        "effective_items": round(n / effect, 1),
         "trial_accuracy": per_trial,
         "trial_stddev": round(sample_stddev(per_trial), 2),
         "outcomes": {o: sum(1 for r in rows if r["outcome"] == o) for o in OUTCOMES},

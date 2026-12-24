@@ -36,11 +36,12 @@ def rating_for_score_thresholds(
     return _RATING_LABELS[-1]
 
 
-def wilson_interval(successes: int, total: int, z: float = 1.96) -> tuple[float, float]:
+def wilson_interval(successes: float, total: float, z: float = 1.96) -> tuple[float, float]:
     """95% Wilson score interval for a proportion, in percent.
 
     Wilson rather than the normal approximation because scores near 0% or 100%
-    are common here, and the normal interval collapses to a point there.
+    are common here, and the normal interval collapses to a point there. Counts
+    may be fractional, for an effective sample size.
     """
     if total <= 0:
         return (0.0, 0.0)
