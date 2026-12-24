@@ -9,6 +9,7 @@ accepts connections and never answers ends it after two timeouts in a row.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from unittest.mock import AsyncMock
@@ -330,8 +331,12 @@ async def test_a_real_socket_that_never_answers_costs_two_timeouts(monkeypatch) 
     async def accept_and_ignore(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         nonlocal connections
         connections += 1
-        await reader.read()  # until the client gives up and closes
-        writer.close()
+        try:
+            await reader.read()  # until the client gives up and closes
+        finally:
+            writer.close()
+            with contextlib.suppress(ConnectionError):
+                await writer.wait_closed()
 
     server = await asyncio.start_server(accept_and_ignore, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
@@ -372,6 +377,8 @@ async def test_a_body_that_trickles_forever_is_cut_off_at_the_probe_timeout(monk
             pass
         finally:
             writer.close()
+            with contextlib.suppress(ConnectionError):
+                await writer.wait_closed()
 
     server = await asyncio.start_server(drip, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]

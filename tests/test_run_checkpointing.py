@@ -6,7 +6,6 @@ import asyncio
 import json
 import sqlite3
 import threading
-import time
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -455,11 +454,12 @@ async def test_async_checkpoint_offload_concurrency_and_shutdown(
     ]
 
     # Slow offloaded write overlaps with async ticker
-    entered, release, written = threading.Event(), threading.Event(), False
+    loop = asyncio.get_running_loop()
+    entered, release, written = asyncio.Event(), threading.Event(), False
 
     def slow_write(run_id: str, result: dict) -> None:
         nonlocal written
-        entered.set()
+        loop.call_soon_threadsafe(entered.set)
         written = release.wait(timeout=2.0)
 
     monkeypatch.setattr(repo, "checkpoint_scenario_result", slow_write)
@@ -467,10 +467,7 @@ async def test_async_checkpoint_offload_concurrency_and_shutdown(
 
     async def ticker() -> None:
         nonlocal ticked
-        deadline = time.monotonic() + 2.0
-        while not entered.is_set():
-            assert time.monotonic() < deadline
-            await asyncio.sleep(0.001)
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
         ticked = True
         release.set()
 
@@ -528,11 +525,18 @@ async def test_async_checkpoint_offload_concurrency_and_shutdown(
         r_close.acheckpoint_scenario_result("r1", {"scenario_id": "TC-02", "status": "pass"})
     )
     await asyncio.to_thread(c_ent.wait, 2.0)
+    close_marked = asyncio.Event()
+    assert r_close._writer is not None
+    orig_shutdown = r_close._writer.shutdown
+
+    def _signal_and_shutdown(wait: bool = True, **kwargs: object) -> None:
+        loop.call_soon_threadsafe(close_marked.set)
+        orig_shutdown(wait=wait, **kwargs)
+
+    monkeypatch.setattr(r_close._writer, "shutdown", _signal_and_shutdown)
     close_task = asyncio.create_task(asyncio.to_thread(r_close.close))
-    deadline = time.monotonic() + 2.0
-    while not r_close._closed:
-        assert time.monotonic() < deadline
-        await asyncio.sleep(0.001)
+    await asyncio.wait_for(close_marked.wait(), timeout=2.0)
+    assert r_close._closed is True
     c_rel.set()
     await close_task
     with pytest.raises(sqlite3.ProgrammingError):
