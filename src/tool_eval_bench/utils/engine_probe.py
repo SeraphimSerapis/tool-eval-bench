@@ -554,38 +554,6 @@ async def _probe_litellm(
     return {}
 
 
-async def _probe_tensorfold(
-    base_url: str, api_key: str | None, *, session: _ProbeSession
-) -> dict[str, Any]:
-    return await _run_declarative_probe(
-        _ENGINE_PROBE_SPECS[TENSORFOLD.key], base_url, api_key, session=session
-    )
-
-
-async def _probe_strata(
-    base_url: str, api_key: str | None, *, session: _ProbeSession
-) -> dict[str, Any]:
-    return await _run_declarative_probe(
-        _ENGINE_PROBE_SPECS[STRATA.key], base_url, api_key, session=session
-    )
-
-
-async def _probe_tabbyapi(
-    base_url: str, api_key: str | None, *, session: _ProbeSession
-) -> dict[str, Any]:
-    return await _run_declarative_probe(
-        _ENGINE_PROBE_SPECS[TABBYAPI.key], base_url, api_key, session=session
-    )
-
-
-async def _probe_tandemllm(
-    base_url: str, api_key: str | None, *, session: _ProbeSession
-) -> dict[str, Any]:
-    return await _run_declarative_probe(
-        _ENGINE_PROBE_SPECS[TANDEMLLM.key], base_url, api_key, session=session
-    )
-
-
 async def _probe_flare(
     base_url: str,
     api_key: str | None,
@@ -608,14 +576,6 @@ async def _probe_flare(
     if slots:
         result["slot_count"] = slots
     return result
-
-
-async def _probe_splash(
-    base_url: str, api_key: str | None, *, session: _ProbeSession
-) -> dict[str, Any]:
-    return await _run_declarative_probe(
-        _ENGINE_PROBE_SPECS[SPLASH.key], base_url, api_key, session=session
-    )
 
 
 async def _probe_rapid_mlx(

@@ -353,9 +353,6 @@ def strip_closed_think_blocks(text: str) -> str:
     return "".join(out)
 
 
-_strip_closed_think_blocks = strip_closed_think_blocks
-
-
 def is_control_special_token(token: str) -> bool:
     """Return whether *token* matches chat-template/control delimiter syntax.
 

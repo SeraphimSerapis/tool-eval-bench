@@ -2,7 +2,7 @@
 
 import { byId, h, icon, relTime, setChildren, splitModel } from "./dom.js";
 import { fetchJson, state } from "./state.js";
-import { banner, chip, disclosureCell, emptyState, renderTable, ring, segmented, spacedBanner, stat } from "./components.js";
+import { chip, disclosureCell, emptyState, renderTable, ring, segmented, spacedBanner, stat } from "./components.js";
 
 export async function loadCompareView() {
   const workspace = byId("compare-workspace");

@@ -19,7 +19,6 @@ from tool_eval_bench.plugins.hf_utils import (
 
 logger = logging.getLogger(__name__)
 
-_HF_API_BASE = "https://datasets-server.huggingface.co/rows"
 _DATASET = "google/IFEval"
 _CONFIG = "default"
 _SPLIT = "train"

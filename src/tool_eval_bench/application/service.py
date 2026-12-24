@@ -26,7 +26,6 @@ from tool_eval_bench.application.finalization import (
     build_completed_run_data,
     build_scenario_report_writer,
     finalize_completed_run,
-    throughput_scores,
 )
 from tool_eval_bench.application.resume import merge_resumed_results
 from tool_eval_bench.application.reviewer import (
@@ -74,7 +73,6 @@ from tool_eval_bench.utils.system_prompt import normalize_system_prompt
 logger = logging.getLogger(__name__)
 
 _SUPPORTED_BACKENDS = ACCEPTED_BACKEND_LABELS
-_throughput_scores = throughput_scores
 
 __all__ = [
     "BenchmarkService",
@@ -97,9 +95,6 @@ async def await_shielded_task(task: asyncio.Task[Any]) -> bool:
                 raise
             break
     return cancelled
-
-
-_await_shielded_task = await_shielded_task
 
 
 def _resolve_scenarios(

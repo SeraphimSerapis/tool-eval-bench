@@ -47,20 +47,6 @@ from tool_eval_bench.storage.kl_pack import (
 )
 
 
-def _dist(
-    items: list[tuple[str, float]],
-    *,
-    requested_k: int | None = None,
-    certified_top_k: bool = True,
-) -> object:
-    return build_token_distribution(
-        items,
-        requested_k=requested_k,
-        identity_mode="text_compat",
-        certified_top_k=certified_top_k,
-    )
-
-
 class TestDistributionValidationAndRepair:
     @pytest.mark.parametrize(
         ("entries", "match"),

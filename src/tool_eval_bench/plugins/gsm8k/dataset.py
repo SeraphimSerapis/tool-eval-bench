@@ -20,7 +20,6 @@ from tool_eval_bench.plugins.hf_utils import (
 
 logger = logging.getLogger(__name__)
 
-_HF_API_BASE = "https://datasets-server.huggingface.co/rows"
 _DATASET = "openai/gsm8k"
 _CONFIG = "main"
 _SPLIT = "test"
