@@ -6,6 +6,7 @@ import argparse
 import functools
 import json
 import logging
+from itertools import combinations_with_replacement
 
 import pytest
 
@@ -42,6 +43,7 @@ from tool_eval_bench.plugins.toolscale.plugin import ToolscalePlugin, similarity
 from tool_eval_bench.plugins.toolscale.similarity import TfidfSpace, ToolSimilarity
 from tool_eval_bench.plugins.toolscale.stats import (
     bootstrap_mean_interval,
+    repeat_design_effect,
     slope_per_doubling,
 )
 
@@ -580,6 +582,47 @@ async def _run(items, adapter, catalog):
     )
 
 
+# Correct answers per target and trials, then the bounds. The bounds are Wilson's for the
+# counts in the comment, solved from its quadratic with 50-digit decimals.
+_REPEATED_TRIAL_CELLS = [
+    pytest.param([1] * 10 + [0] * 10, 1, 20.0, (29.9, 70.1), id="one-trial"),
+    # Every repeat agrees: 10 of 20 again, not 30 of 60 (37.7 to 62.3) or 100 of 200.
+    pytest.param([3] * 10 + [0] * 10, 3, 20.0, (29.9, 70.1), id="repeats-agree-3"),
+    pytest.param([10] * 10 + [0] * 10, 10, 20.0, (29.9, 70.1), id="repeats-agree-10"),
+    # 8 of 12, so 2 expected per target and a squared distance of 1 each. The effect is
+    # 4/3 * 4 / (12 * 2/3 * 1/3) = 2: 4 of 6.
+    pytest.param([3, 3, 1, 1], 3, 6.0, (30.0, 90.3), id="partly-agree"),
+    # Targets vary less than chance alone would give: still 8 of 12, never narrower.
+    pytest.param([2, 2, 2, 2], 3, 12.0, (39.1, 86.2), id="no-spread"),
+    # Nothing to measure: 4 of 4, 0 of 4, and 1 of 1.
+    pytest.param([3, 3, 3, 3], 3, 4.0, (51.0, 100.0), id="all-right"),
+    pytest.param([0, 0, 0, 0], 3, 4.0, (0.0, 49.0), id="all-wrong"),
+    pytest.param([3], 3, 1.0, (20.7, 100.0), id="one-target"),
+]
+
+
+def test_repeat_design_effect_with_uneven_trials() -> None:
+    # 3 of 6 with 2, 1, and 3 trials: expected 1, 0.5, 1.5, so the squared distances are
+    # 1, 0.25, and 0.25. The effect is 3/2 * 1.5 / (6 * 1/2 * 1/2) = 1.5.
+    assert repeat_design_effect([(2, 2), (0, 1), (1, 3)]) == pytest.approx(1.5)
+    # Repeats that add nothing are worth sum(trials^2) / items = 14/6, not the longest run, 3.
+    assert repeat_design_effect([(2, 2), (1, 1), (3, 3)]) == pytest.approx(14 / 6)
+    assert repeat_design_effect([(0, 2), (0, 1), (3, 3)]) == pytest.approx(14 / 6)
+
+
+def test_repeated_trials_never_narrow_the_interval_and_one_trial_is_unchanged() -> None:
+    for targets in range(1, 7):
+        for trials in range(1, 5):
+            for hits in combinations_with_replacement(range(trials + 1), targets):
+                correct, items = sum(hits), targets * trials
+                effect = repeat_design_effect([(h, trials) for h in hits])
+                low, high = wilson_interval(correct / effect, items / effect)
+                plain_low, plain_high = wilson_interval(correct, items)
+                assert low <= plain_low and high >= plain_high
+                if trials == 1:
+                    assert (effect, low, high) == (1.0, plain_low, plain_high)
+
+
 @pytest.mark.asyncio
 class TestToolscalePlugin:
     @pytest.fixture(autouse=True)
@@ -649,6 +692,28 @@ class TestToolscalePlugin:
         ):
             assert h in rep
         assert "±" in rep
+
+    @pytest.mark.parametrize("count", [1, 4])
+    @pytest.mark.parametrize(("hits", "trials", "effective", "bounds"), _REPEATED_TRIAL_CELLS)
+    async def test_cell_interval_counts_what_repeated_trials_add(
+        self, hits, trials, effective, bounds, count
+    ):
+        cat = _catalog()
+        items = _items(cat, counts=[count], similarities=["near"], limit=len(hits), trials=trials)
+        left = {item.query: hits[item.target_rank] for item in items}
+
+        def answer(query, names):
+            left[query] -= 1
+            return next(n for n in names if _matches(query, n)) if left[query] >= 0 else None
+
+        res = await _run(items, _StubAdapter(answer), cat)
+        cell = res.details["control"]["literal"] if count == 1 else res.details["cells"][0]
+        assert (cell["correct"], cell["items"]) == (sum(hits), len(hits) * trials)
+        assert (cell["effective_items"], cell["ci_low"], cell["ci_high"]) == (effective, *bounds)
+        report = "\n".join(ToolscalePlugin().render_report_section(res))
+        if count == 4:
+            assert f"{cell['accuracy']:.1f}% ({bounds[0]:.0f}-{bounds[1]:.0f})" in report
+            assert ("wider when repeated trials" in report) == (trials > 1)
 
     async def test_cue_density_description_and_crowded_effects(self):
         cat = _catalog()

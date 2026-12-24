@@ -264,7 +264,14 @@ def _render_grids(
             + _grid_table(d, counts, levels, slice_, combined, cell_index=cell_index)
         )
     if trials > 1:
-        lines.extend(["*± is the standard deviation of cell accuracy across trials.*", ""])
+        lines.extend(
+            [
+                "*± is the standard deviation of cell accuracy across trials. The interval in "
+                "brackets is wider when repeated trials of a target agree, because those "
+                "repeats add little new evidence.*",
+                "",
+            ]
+        )
     return lines
 
 

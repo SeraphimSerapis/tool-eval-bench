@@ -38,6 +38,32 @@ def bootstrap_mean_interval(
     return (low, high)
 
 
+def repeat_design_effect(targets: Sequence[tuple[int, int]]) -> float:
+    """How many times over a cell counts its evidence, from ``(correct, trials)`` per target.
+
+    Trials of one target are only partly independent, so *n* items are worth
+    ``n / effect`` independent ones. The effect is the variance of the accuracy
+    measured between targets over the variance *n* independent items would have
+    (Rao and Scott 1992, https://doi.org/10.2307/2532311). Dividing both counts
+    by it before the Wilson formula follows Franco et al. 2019
+    (https://doi.org/10.1093/jssam/smy019).
+
+    It is kept between 1, every trial independent, and the value at which
+    repeats add nothing, which is the trial count when all targets have the
+    same. The upper value is also used when the variance cannot be measured:
+    a single target, or a cell that is all right or all wrong.
+    """
+    total = sum(trials for _, trials in targets)
+    correct = sum(hits for hits, _ in targets)
+    repeats_add_nothing = sum(trials * trials for _, trials in targets) / total
+    if len(targets) < 2 or correct in (0, total):
+        return repeats_add_nothing
+    p = correct / total
+    spread = sum((hits - trials * p) ** 2 for hits, trials in targets)
+    measured = len(targets) / (len(targets) - 1) * spread / (total * p * (1 - p))
+    return min(repeats_add_nothing, max(1.0, measured))
+
+
 def slope_per_doubling(points: Sequence[tuple[int, float]]) -> float | None:
     """Least-squares slope of accuracy against log2(tool count).
 
