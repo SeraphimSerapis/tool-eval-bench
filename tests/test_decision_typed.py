@@ -226,7 +226,9 @@ def test_generator_and_wire_shapes() -> None:
     }
     for bad in [
         {"type": "choice", "instructions": "i", "criteria": ["a", "b"]},
+        {"type": "choice", "instructions": "i", "criteria": {}},
         {"type": "score", "instructions": "i", "criteria": {"0": "a"}},
+        {"type": "score", "instructions": "i", "criteria": []},
         {"type": "noul", "instructions": "i", "criteria": {"true": 1}},
         {"type": "choice", "criteria": {"a": "b"}},
         {"type": "rank", "instructions": "i"},

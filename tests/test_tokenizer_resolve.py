@@ -405,3 +405,20 @@ def test_tokenizer_helpers_handle_unknown_tilde_corrupt_ref_and_deep_json(tmp_pa
         '{"eos_token": ' + nested_list + "}", encoding="utf-8"
     )
     assert extract_special_tokens(deep_dir) == frozenset({"<|im_end|>"})
+
+
+def test_iter_special_map_strings_handles_shared_dag_and_breaks_cycles() -> None:
+    from tool_eval_bench.utils.tokenizers import _iter_special_map_strings
+
+    shared = ["<|bos|>", {"content": "<|eos|>"}]
+    assert _iter_special_map_strings([shared, shared]) == [
+        "<|bos|>",
+        "<|eos|>",
+        "<|bos|>",
+        "<|eos|>",
+    ]
+
+    cyclic: list[object] = ["<|im_start|>"]
+    cyclic.append(cyclic)
+    cyclic.append("<|im_end|>")
+    assert _iter_special_map_strings(cyclic) == ["<|im_start|>", "<|im_end|>"]

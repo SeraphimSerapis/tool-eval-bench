@@ -698,6 +698,3 @@ _DOMAIN_TOOLS: list[dict[str, Any]] = [
 
 LARGE_TOOLSET: list[dict[str, Any]] = UNIVERSAL_TOOLS + _DOMAIN_TOOLS
 """52-tool set combining universal tools with domain-specific tools."""
-
-LARGE_TOOLSET_SIZE: int = len(LARGE_TOOLSET)
-"""Number of tools in the large toolset (for documentation/assertions)."""

@@ -183,7 +183,9 @@ CLI / Python API
 
 ### Plugin benchmark
 
-`CLI -> registry.get_plugin(name) -> plugin.run(adapter, ...) -> plugins/_runner.py (concurrent items) -> BenchmarkResult -> cli/plugin_lifecycle.py -> application/mode_runs.py` (writes report before persisting SQLite).
+`CLI -> cli/plugin_runners.py::run_selected_plugins() -> _DEFAULT_RUNNERS (cli/plugin_accuracy.py, cli/plugin_needle.py, cli/plugin_toolscale.py, cli/plugin_decision.py) -> direct plugin class instantiation + build_adapter()/build_decision_adapter() -> cli/plugin_lifecycle.py::run_plugin_session() -> plugin.run(adapter, ...) -> plugins/_runner.py (concurrent items) -> BenchmarkResult -> cli/plugin_lifecycle.py::finalize_plugin_run() -> application/mode_runs.py` (writes report before persisting SQLite).
+
+`plugins/registry.py` exposes `get_plugin()` and `available_plugins()` for programmatic lookup; CLI runners import and instantiate their plugin classes directly rather than going through the registry.
 
 ## Extension points
 

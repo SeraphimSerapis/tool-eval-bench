@@ -302,6 +302,8 @@ def _flag_action(source: argparse.Action) -> str | None:
 
 def _copy_legacy_options(parser: argparse.ArgumentParser, destinations: tuple[str, ...]) -> None:
     """Copy selected options from the canonical flat parser into focused help."""
+    if not destinations:
+        return
     from tool_eval_bench.cli.legacy_parser import make_parser as make_legacy_parser
 
     wanted = set(destinations)
@@ -329,8 +331,6 @@ def _copy_legacy_options(parser: argparse.ArgumentParser, destinations: tuple[st
 
 def _command_help(command: str, *, include_legacy_options: bool = True) -> argparse.ArgumentParser:
     """Return a focused help parser for *command*."""
-    from tool_eval_bench.cli.legacy_parser import RUN_STATUSES, iso_date
-
     spec = COMMAND_REGISTRY[command]
     parser = argparse.ArgumentParser(
         prog=f"tool-eval-bench {command}",
@@ -358,6 +358,8 @@ def _command_help(command: str, *, include_legacy_options: bool = True) -> argpa
         )
         _add_option_defs(parser, _CARD_OPTION_DEFS)
     elif command == "delete":
+        from tool_eval_bench.cli.legacy_parser import RUN_STATUSES, iso_date
+
         parser.add_argument("run_ids", nargs="*", metavar="RUN_ID", help="Runs to delete")
         _add_option_defs(
             parser,
@@ -890,8 +892,15 @@ def parse_cli_args(
             sys.stdout.write(make_parser().format_help())
             sys.stdout.flush()
             raise SystemExit(0)
+        elif raw_argv == ["--version"]:
+            from tool_eval_bench import __version__
+
+            sys.stdout.write(f"tool-eval-bench {__version__}\n")
+            sys.stdout.flush()
+            raise SystemExit(0)
+    translated = translate_argv(raw_argv)
     parser = legacy_parser_factory()
-    args = parser.parse_args(translate_argv(raw_argv))
+    args = parser.parse_args(translated)
     if getattr(args, "retest_diffs", False) and not _has_explicit_trials_flag(raw_argv):
         args.trials = 5
     args.card_layout_explicit = _has_flag(raw_argv, "--layout", "--card-layout")

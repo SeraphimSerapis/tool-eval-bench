@@ -96,37 +96,6 @@ def _sparkline(values: list[float], width: int = 40) -> Text:
     )
 
 
-def _position_bars(rates: dict[int, float], max_positions: int = 8, bar_width: int = 20) -> Table:
-    """Render per-position acceptance rates as a waterfall bar chart."""
-    table = Table.grid(padding=(0, 1))
-    for col, kw in (
-        ("pos", {"justify": "right", "width": 3, "no_wrap": True}),
-        ("bar", {"width": bar_width + 2, "no_wrap": True}),
-        ("pct", {"justify": "right", "width": 6, "no_wrap": True}),
-        ("note", {"width": 6, "no_wrap": True}),
-    ):
-        table.add_column(col, **kw)
-    if not (positions := sorted(rates.keys())[:max_positions]):
-        return table
-    tail_off = next((p for p in positions if rates[p] < 0.10), None)
-    for pos in positions:
-        rate, color = rates[pos], _ar_color(rates[pos])
-        bar = Text()
-        _fill_bar(bar, rate, bar_width, "█", "░", color)
-        note = (
-            Text("best", style="dim")
-            if pos == 0
-            else (Text("↓tail", style="dim yellow") if pos == tail_off else Text())
-        )
-        table.add_row(
-            Text(f"p{pos}", style="bold"),
-            bar,
-            Text(f"{rate * 100:5.1f}%", style=f"bold {color}"),
-            note,
-        )
-    return table
-
-
 def _position_bars_horizontal(
     rates: dict[int, float], max_positions: int = 64, inner_w: int = 80
 ) -> Table:

@@ -1190,3 +1190,107 @@ def test_matrix_and_effort_validation_errors(
         _prepare_args(args, parser, Console(file=StringIO(), no_color=True))
     assert exc_info.value.code == 2
     assert expected_msg in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("mode", "argv", "expected_snippet"),
+    [
+        ("import", [], ""),
+        ("main", ["--version"], "tool-eval-bench "),
+        ("main", ["--help"], "usage: tool-eval-bench"),
+        ("main", ["run", "--help"], "usage: tool-eval-bench run"),
+    ],
+    ids=["import-bench", "version", "top-help", "run-help"],
+)
+def test_cli_entry_lazy_imports_skip_heavy_modules(
+    mode: str, argv: list[str], expected_snippet: str
+) -> None:
+    import os
+
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    env = utf8_subprocess_env()
+    existing = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing}" if existing else src_dir
+
+    forbidden = (
+        "tool_eval_bench.evals.scenarios",
+        "tool_eval_bench.runner.orchestrator",
+        "httpx",
+        "tool_eval_bench.application.resume",
+        "tool_eval_bench.application.service",
+    )
+    if mode == "import":
+        code = (
+            "import json, sys, tool_eval_bench.cli.bench; "
+            f"print(json.dumps([m for m in {forbidden!r} if m in sys.modules]))"
+        )
+    else:
+        code = (
+            "import contextlib, io, json, sys, tool_eval_bench.cli.bench as bench; "
+            f"sys.argv = ['tool-eval-bench', *{argv!r}]; "
+            "buf = io.StringIO(); "
+            "exit_code = None\n"
+            "try:\n"
+            "    with contextlib.redirect_stdout(buf):\n"
+            "        bench.main()\n"
+            "except SystemExit as exc:\n"
+            "    exit_code = exc.code\n"
+            "print(json.dumps({'code': exit_code, 'out': buf.getvalue(), "
+            f"'loaded': [m for m in {forbidden!r} if m in sys.modules]}}))"
+        )
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        check=True,
+    )
+    if mode == "import":
+        assert json.loads(proc.stdout) == []
+    else:
+        payload = json.loads(proc.stdout)
+        assert payload["code"] == 0
+        assert expected_snippet in payload["out"]
+        assert payload["loaded"] == []
+
+
+def test_dispatch_lazy_reexports_and_console_patch_seam() -> None:
+    import os
+
+    from tool_eval_bench.application.service import BenchmarkService as AppBenchmarkService
+    from tool_eval_bench.cli import dispatch
+
+    assert dispatch.BenchmarkService is AppBenchmarkService
+    names = dir(dispatch)
+    assert {"Console", "BenchmarkService", "_session_setup", "_make_parser"} <= set(names)
+    with pytest.raises(AttributeError, match="no attribute '_nonexistent_dispatch_attr'"):
+        _ = dispatch._nonexistent_dispatch_attr
+
+    # Verify unittest.mock.patch works before Console has ever been accessed on dispatch.
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    env = utf8_subprocess_env()
+    existing = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing}" if existing else src_dir
+    script = (
+        "import io, sys\n"
+        "from unittest.mock import patch\n"
+        "from rich.console import Console\n"
+        "import tool_eval_bench.cli.dispatch as dispatch\n"
+        "assert 'Console' not in dispatch.__dict__\n"
+        "buf = io.StringIO()\n"
+        "with patch('tool_eval_bench.cli.dispatch.Console', "
+        "return_value=Console(file=buf, no_color=True)):\n"
+        "    assert dispatch._lazy('Console')() is not None\n"
+        "    dispatch._lazy('Console')().print('patched-ok')\n"
+        "assert 'patched-ok' in buf.getvalue()\n"
+        "assert dispatch.Console is Console\n"
+    )
+    subprocess.run(  # noqa: S603
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        check=True,
+    )

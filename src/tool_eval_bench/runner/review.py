@@ -57,7 +57,6 @@ _KEYWORD_RE = re.compile(
 )
 _FENCE_RE = re.compile(r"^```[a-zA-Z]*\s*|\s*```$")
 _MAX_JSON_CANDIDATES = 64
-_TRACE_EXCERPT = 300
 
 
 @dataclass(frozen=True)
@@ -433,12 +432,6 @@ def _is_model_text(content: str | None) -> bool:
     """
     text = (content or "").strip()
     return bool(text) and not text.startswith("[no content:")
-
-
-def trace_excerpt(text: str) -> str:
-    """A single-line excerpt short enough for a trace line."""
-    flat = " ".join((text or "").split())
-    return flat if len(flat) <= _TRACE_EXCERPT else flat[:_TRACE_EXCERPT] + "..."
 
 
 class TurnReviewer:

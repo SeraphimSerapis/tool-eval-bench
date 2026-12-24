@@ -27,9 +27,6 @@ from tool_eval_bench.compare_reports._common import (
     sign,
     signed_float,
 )
-from tool_eval_bench.compare_reports._common import (
-    short_label as _shared_short_label,
-)
 from tool_eval_bench.compare_reports._html import (
     cli_main,
     metric_row,
@@ -193,10 +190,6 @@ def _parse_consistent_partials(txt: str) -> list[dict[str, str]]:
             stop_pattern=r"\n### |\n## |\Z",
         )
     ]
-
-
-def short_label(name: str, api: str) -> tuple[str, str]:
-    return _shared_short_label(name, api, deepseek_alias=True)
 
 
 def _to_float(value: str | None) -> float | None:

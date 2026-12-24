@@ -12,7 +12,7 @@ access to stored traces and local API keys and prints a warning at startup.
 The primary security considerations are:
 
 - **API keys** stored in `.env` files (never committed to git)
-- **Dataset downloads** — benchmark plugins (GSM8K, MMLU, IFEval) download
+- **Dataset downloads:** benchmark plugins (GSM8K, MMLU, MMLU-Pro, IFEval) download
   datasets from HuggingFace on first use.  Two download methods are supported:
   - **`datasets` library** (the `[hf]` extra, `pip install -e '.[hf]'`): downloads
     directly from the HuggingFace git repo.  Uses `trust_remote_code=False`
@@ -20,7 +20,7 @@ The primary security considerations are:
   - **REST API fallback**: read-only HTTPS `GET` requests to
     `datasets-server.huggingface.co`.  No authentication tokens are sent.
   Downloaded data is cached locally under `data/` as JSONL files.
-- **Prompt injection scenarios** (Category K) — these are intentionally
+- **Prompt injection scenarios** (Category K and Category P Hard Mode): these are intentionally
   adversarial test cases, not vulnerabilities
 
 ## Reporting a Vulnerability

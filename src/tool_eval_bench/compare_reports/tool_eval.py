@@ -25,9 +25,6 @@ from tool_eval_bench.compare_reports._common import (
     safe_int,
     sign,
 )
-from tool_eval_bench.compare_reports._common import (
-    short_label as _shared_short_label,
-)
 from tool_eval_bench.compare_reports._html import (
     ComparisonPair,
     cli_main,
@@ -150,10 +147,6 @@ def _parse_diffs(txt: str) -> list[dict[str, Any]]:
             rate = int(rate_val) if rate_val is not None else 0
             rows.append({"tier": tier, "scenarios": cols[1], "passed": cols[2], "rate": rate})
     return rows
-
-
-def short_label(name: str, api: str) -> tuple[str, str]:
-    return _shared_short_label(name, api, strip_gguf=True)
 
 
 def _render_difficulty_table(pair: ComparisonPair, diff_rows: list[dict[str, Any]]) -> str:

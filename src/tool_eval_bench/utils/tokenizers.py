@@ -355,17 +355,26 @@ def _load_json_dict(path: Path) -> dict[str, Any] | None:
 def _iter_special_map_strings(value: Any) -> list[str]:
     """Extract string token contents from one ``special_tokens_map.json`` entry."""
     found: list[str] = []
-    stack: list[Any] = [value]
+    ancestors: set[int] = set()
+    stack: list[tuple[Any, bool]] = [(value, False)]
     while stack:
-        current = stack.pop()
-        if isinstance(current, str):
+        current, exiting = stack.pop()
+        if exiting:
+            ancestors.discard(id(current))
+        elif isinstance(current, str):
             found.append(current)
         elif isinstance(current, dict):
             content = current.get("content")
             if isinstance(content, str):
                 found.append(content)
         elif isinstance(current, list):
-            stack.extend(reversed(current))
+            current_id = id(current)
+            if current_id in ancestors:
+                continue
+            ancestors.add(current_id)
+            stack.append((current, True))
+            for item in reversed(current):
+                stack.append((item, False))
     return found
 
 
