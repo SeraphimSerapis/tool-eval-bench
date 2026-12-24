@@ -182,6 +182,14 @@ async def test_individual_probes() -> None:
         ("model-Q3_K_S", "Q3_K_S"),
         ("model-Q6_K.gguf", "Q6_K"),
         ("model.q5_k_m.gguf", "Q5_K_M"),
+        ("mlx-community/Qwen3-8B-4bit", "MLX-4bit"),
+        ("mlx-community/Qwen3-30B-A3B-4bit-DWQ", "MLX-4bit"),
+        ("lmstudio-community/Qwen3-8B-MLX-8bit", "MLX-8bit"),
+        ("mlx-community/Qwen3-8B-bf16", "BF16"),
+        ("mlx-community/Qwen3-8B", None),
+        ("unsloth/Llama-3.2-3B-Instruct-bnb-4bit", "BNB4"),
+        ("unsloth/Llama-3.2-3B-Instruct-bnb-8bit", "BNB8"),
+        ("local/Qwen3-8B-4bit", None),
     ],
 )
 def test_guess_quantization(name: str | None, expected: str | None) -> None:

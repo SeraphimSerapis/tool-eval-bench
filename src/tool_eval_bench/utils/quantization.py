@@ -124,9 +124,13 @@ def guess_quantization(model_name: str | None) -> str | None:
     native_gguf = _GGUF_NATIVE_TYPE.search(upper)
     if native_gguf:
         return native_gguf.group(1)
-    mlx_match = re.search(r"MLX-(\d+)BIT", upper)
+    # mlx-community names only its organization: "mlx-community/Qwen3-8B-4bit".
+    mlx_match = re.search(r"(?<![A-Z0-9])MLX(?![A-Z0-9]).*?(?<![A-Z0-9])(\d+)BIT", upper)
     if mlx_match:
         return f"MLX-{mlx_match.group(1)}bit"
+    bnb_match = re.search(r"BNB-(\d)BIT", upper)
+    if bnb_match:
+        return f"BNB{bnb_match.group(1)}"
     for keyword in _QUANT_KEYWORDS:
         if keyword in upper:
             return keyword
