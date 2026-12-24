@@ -557,5 +557,5 @@ def write_scenario_report(
         md.extend(_render_reviewer_section(reviewer, summary.scenario_results))
     _append_traces_section(md, summary, held_out)
 
-    path.write_text("\n".join(md), encoding="utf-8")
+    path.write_text("\n".join(md), encoding="utf-8", errors="replace")
     return path

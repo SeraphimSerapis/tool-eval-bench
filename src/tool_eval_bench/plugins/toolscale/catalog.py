@@ -183,7 +183,7 @@ def load_catalog_file(path: str | Path) -> Catalog:
     """Load a private catalog with the built-in schema."""
     try:
         raw = Path(path).read_bytes()
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise CatalogError(f"cannot read toolscale catalog {path}: {exc}") from exc
     return parse_catalog(raw, source="custom")
 
@@ -198,7 +198,7 @@ def parse_catalog(raw: bytes, *, source: str) -> Catalog:
     """
     try:
         data = json.loads(raw)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise CatalogError(f"toolscale catalog is not valid JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise CatalogError("toolscale catalog must be a JSON object")

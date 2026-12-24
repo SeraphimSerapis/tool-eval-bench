@@ -1518,3 +1518,29 @@ async def test_mmlu_pro_evaluate_resolve_select_prompts_and_run(monkeypatch, tmp
         _preloaded_items={"test": [_MP(0, "biology", 0, 4)], "validation": []},
     )
     assert "**Wrong answer**: 1" in "\n".join(MMLUProPlugin().render_report_section(wrong_res))
+
+
+def test_mmlu_and_mmlu_pro_avoid_backtracking_and_fuzz_scorers() -> None:
+    import time
+
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    from tool_eval_bench.plugins.gsm8k.evaluator import evaluate_answer as eval_gsm8k
+    from tool_eval_bench.plugins.mmlu.evaluator import extract_answer as extract_mmlu
+    from tool_eval_bench.plugins.mmlu_pro.evaluator import extract_answer as extract_mmlu_pro
+
+    hostile = "The answer is " + "*" * 5000 + "!"
+    t0 = time.perf_counter()
+    assert extract_mmlu(hostile) == (None, "none")
+    assert extract_mmlu_pro(hostile) == (None, "none")
+    assert time.perf_counter() - t0 < 1.0
+
+    @settings(max_examples=50, deadline=None)
+    @given(st.text(max_size=500))
+    def check(text: str) -> None:
+        eval_gsm8k(text, 42.0)
+        extract_mmlu(text)
+        extract_mmlu_pro(text, num_options=10)
+
+    check()

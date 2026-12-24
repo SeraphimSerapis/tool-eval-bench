@@ -8,8 +8,37 @@ header field or a number is parsed or displayed.
 from __future__ import annotations
 
 import html
+import math
 import re
 from typing import Any
+
+
+def safe_int(value: Any, default: int = 0) -> int:
+    """Parse an integer from report text, returning *default* on malformed or huge digits."""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) else default
+    text = str(value).strip()
+    if not text:
+        return default
+    try:
+        return int(text)
+    except (ValueError, OverflowError):
+        return default
+
+
+def safe_float(value: Any, default: float | None = None) -> float | None:
+    """Parse a finite float from report text, returning *default* when invalid or non-finite."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return default
+    return parsed if math.isfinite(parsed) else default
 
 
 def _r(pat: str, txt: str, group: int = 1, fl: int = 0) -> str:
@@ -124,10 +153,8 @@ def parse_turn_times(
 ) -> tuple[float | None, float | None, str, str, str, str]:
     """Parse median turn time fields and format their table cells."""
     w_raw, r_raw = w.get(key) or "", r.get(key) or ""
-    try:
-        wmt, rmt = (float(w_raw) if w_raw else None), (float(r_raw) if r_raw else None)
-    except (ValueError, TypeError):
-        wmt = rmt = None
+    wmt = safe_float(w_raw) if w_raw else None
+    rmt = safe_float(r_raw) if r_raw else None
     mt_g, mt_r, mt_d, mt_cls = turn_time_display(wmt, rmt, w_raw, r_raw)
     return wmt, rmt, mt_g, mt_r, mt_d, mt_cls
 
@@ -139,7 +166,8 @@ def build_category_rows(
     r_by_name = {c["name"]: c for c in r_cats}
     rows: list[dict[str, Any]] = []
     for wc in w_cats:
-        wp, rp = wc[value_key], r_by_name.get(wc["name"], {}).get(value_key, 0)
+        wp = safe_float(wc.get(value_key), 0.0) or 0.0
+        rp = safe_float(r_by_name.get(wc["name"], {}).get(value_key, 0), 0.0) or 0.0
         dv, dc = diff_display(wp, rp)
         rows.append(
             {
@@ -227,6 +255,8 @@ def pct_cls(w: float, r: float) -> str:
 
 
 def diff_display(wp: float, rp: float) -> tuple[str, str]:
+    if not (math.isfinite(wp) and math.isfinite(rp)):
+        return "\u2014", "text-slate-500"
     dv = round(wp - rp)
     if dv > 0:
         return f"+{dv}", "diff-positive"

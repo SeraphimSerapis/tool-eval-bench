@@ -2426,3 +2426,26 @@ async def test_run_all_scenarios_parallel_logs_latency_warning_and_sets_summary_
         "--perf",
     ):
         assert expected in msg
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_tolerates_lone_surrogate_in_tool_call_arguments() -> None:
+    scenario = _sc("SURR-01", evaluate=lambda _s: _ev())
+    adapter = MockAdapter(
+        [
+            ChatCompletionResult(
+                content="",
+                tool_calls=[
+                    ProviderToolCall(
+                        id="c1",
+                        name="get_weather",
+                        arguments_str='{"location": "Berlin \ud800"}',
+                    )
+                ],
+            ),
+            ChatCompletionResult(content="Done."),
+        ]
+    )
+    result = await _run(adapter, scenario)
+    assert result.status is ScenarioStatus.PASS
+    assert result.tool_call_arg_bytes > 0

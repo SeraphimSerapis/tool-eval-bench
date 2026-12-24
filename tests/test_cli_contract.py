@@ -1010,3 +1010,33 @@ def test_multi_trial_finalize_failure_prints_redacted_error(monkeypatch, tmp_pat
         assert exited.value.code == 1 and "Error: cannot write summary" in text
         assert "hunter2" not in text and "gpu.test" not in text
     assert _Display.stopped == 1
+
+
+def test_cli_helpers_and_arg_validation_handle_null_paths_deep_json_and_unclosed_dotenv() -> None:
+    import argparse
+    import time
+
+    from tool_eval_bench.cli.arg_validation import _parse_backend_kwargs_dict
+    from tool_eval_bench.cli.helpers import _parse_dotenv, read_prompt_option
+
+    parser = argparse.ArgumentParser(prog="tool-eval-bench")
+    with pytest.raises(SystemExit) as null_exc:
+        read_prompt_option(
+            None,
+            "/tmp/bad\x00prompt.txt",
+            inline_flag="--system-prompt",
+            file_flag="--system-prompt-file",
+            parser=parser,
+        )
+    assert null_exc.value.code == 2
+
+    with pytest.raises(SystemExit) as deep_exc:
+        _parse_backend_kwargs_dict(
+            argparse.Namespace(backend_kwargs="[" * 10000 + "]" * 10000), parser
+        )
+    assert deep_exc.value.code == 2
+
+    t0 = time.perf_counter()
+    parsed = _parse_dotenv('A="unclosed\n' + "B=1\n" * 4000)
+    assert parsed == {"B": "1"}
+    assert time.perf_counter() - t0 < 1.0

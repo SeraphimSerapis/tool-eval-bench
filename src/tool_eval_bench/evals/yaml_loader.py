@@ -374,9 +374,13 @@ def _ambiguous_plain_scalar(tag: str, value: str) -> str | None:
     return None
 
 
-def _check_mapping_duplicates(node: yaml.Node, seen_nodes: set[int]) -> None:
+def _check_mapping_duplicates(
+    node: yaml.Node, seen_nodes: set[int], verified_nodes: set[int] | None = None
+) -> None:
     """Reject duplicate keys in every YAML mapping node, including nested ``<<`` merges."""
     node_id = id(node)
+    if verified_nodes is not None and node_id in verified_nodes:
+        return
     if node_id in seen_nodes:
         return
     seen_nodes.add(node_id)
@@ -391,11 +395,13 @@ def _check_mapping_duplicates(node: yaml.Node, seen_nodes: set[int]) -> None:
                             problem_mark=key_node.start_mark,
                         )
                     seen.add(key_node.value)
-                _check_mapping_duplicates(key_node, seen_nodes)
-                _check_mapping_duplicates(val_node, seen_nodes)
+                _check_mapping_duplicates(key_node, seen_nodes, verified_nodes)
+                _check_mapping_duplicates(val_node, seen_nodes, verified_nodes)
         elif isinstance(node, yaml.SequenceNode):
             for child in node.value:
-                _check_mapping_duplicates(child, seen_nodes)
+                _check_mapping_duplicates(child, seen_nodes, verified_nodes)
+        if verified_nodes is not None:
+            verified_nodes.add(node_id)
     finally:
         seen_nodes.remove(node_id)
 
@@ -408,7 +414,7 @@ class _StrictLoader(yaml.SafeLoader):
     """
 
     def construct_document(self, node: yaml.Node) -> Any:
-        _check_mapping_duplicates(node, set())
+        _check_mapping_duplicates(node, set(), set())
         return super().construct_document(node)
 
     # Typed Any: the PyYAML stubs declare the anchor as a dict, but it is a str or None.
@@ -446,7 +452,14 @@ class _StrictLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep=deep)
 
 
-def _check_json_value(value: Any, where: str, path: Path, *, seen: set[int] | None = None) -> None:
+def _check_json_value(
+    value: Any,
+    where: str,
+    path: Path,
+    *,
+    seen: set[int] | None = None,
+    verified: set[int] | None = None,
+) -> None:
     """Reject non-JSON values (e.g. explicitly tagged dates) and cyclic aliases."""
     if value is None or isinstance(value, (str, bool, int)):
         return
@@ -455,19 +468,25 @@ def _check_json_value(value: Any, where: str, path: Path, *, seen: set[int] | No
             raise ValueError(f"Field {where!r} must be a finite number in {path}")
         return
     active = set() if seen is None else seen
+    done = set() if verified is None else verified
     if isinstance(value, list):
         obj_id = id(value)
+        if obj_id in done:
+            return
         if obj_id in active:
             raise ValueError(f"Field {where!r} contains a cyclic reference in {path}")
         active.add(obj_id)
         try:
             for index, item in enumerate(value):
-                _check_json_value(item, f"{where}[{index}]", path, seen=active)
+                _check_json_value(item, f"{where}[{index}]", path, seen=active, verified=done)
+            done.add(obj_id)
         finally:
             active.remove(obj_id)
         return
     if isinstance(value, dict):
         obj_id = id(value)
+        if obj_id in done:
+            return
         if obj_id in active:
             raise ValueError(f"Field {where!r} contains a cyclic reference in {path}")
         active.add(obj_id)
@@ -475,7 +494,8 @@ def _check_json_value(value: Any, where: str, path: Path, *, seen: set[int] | No
             for key, item in value.items():
                 if not isinstance(key, str):
                     raise ValueError(f"Field {where!r} has a non-string key {key!r} in {path}")
-                _check_json_value(item, f"{where}.{key}", path, seen=active)
+                _check_json_value(item, f"{where}.{key}", path, seen=active, verified=done)
+            done.add(obj_id)
         finally:
             active.remove(obj_id)
         return
@@ -676,7 +696,7 @@ def _load_yaml_file(path: Path, raw_bytes: bytes | None = None) -> ScenarioDefin
         raise ValueError(f"Invalid UTF-8 in {path}: {exc}") from exc
     try:
         data = yaml.load(raw, Loader=_StrictLoader)  # noqa: S506 - a SafeLoader subclass
-    except (yaml.YAMLError, KeyError, ValueError) as exc:
+    except (yaml.YAMLError, KeyError, ValueError, RecursionError) as exc:
         raise ValueError(f"YAML parse error in {path}:\n{exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"Scenario YAML must be a mapping: {path}")
@@ -698,8 +718,11 @@ def _load_yaml_file(path: Path, raw_bytes: bytes | None = None) -> ScenarioDefin
     if not isinstance(held_out, bool):
         raise ValueError(f"Field 'held_out' must be a boolean in {path}")
     difficulty = _difficulty(data, path)
-    tool_responses = _tool_responses(data, path)
-    expected_tool_calls = _expected_tool_calls(data, path)
+    try:
+        tool_responses = _tool_responses(data, path)
+        expected_tool_calls = _expected_tool_calls(data, path)
+    except RecursionError as exc:
+        raise ValueError(f"YAML nesting depth exceeded in {path}") from exc
     dependencies = _dependencies(data, path)
     if expected_tool_calls and dependencies:
         expected_names = [entry["tool"] for entry in expected_tool_calls]

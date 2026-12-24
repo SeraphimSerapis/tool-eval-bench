@@ -66,5 +66,5 @@ def write_mode_report(
     if run_context is not None:
         lines.extend(_render_engine_context(run_context))
     lines.extend(report.body)
-    path.write_text("\n".join(lines), encoding="utf-8")
+    path.write_text("\n".join(lines), encoding="utf-8", errors="replace")
     return path

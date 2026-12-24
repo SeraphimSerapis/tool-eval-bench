@@ -70,7 +70,7 @@ def load_matrix_spec_file(path: str | Path) -> dict[str, Any]:
             if file_path.suffix.lower() == ".json"
             else yaml.safe_load(raw_text)
         )
-    except (json.JSONDecodeError, yaml.YAMLError) as exc:
+    except (json.JSONDecodeError, yaml.YAMLError, RecursionError) as exc:
         raise ValueError(f"Invalid syntax in --matrix-file '{path}': {exc}") from exc
     if not isinstance(parsed, dict):
         raise ValueError(

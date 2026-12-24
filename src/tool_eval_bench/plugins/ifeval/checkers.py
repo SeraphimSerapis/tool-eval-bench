@@ -298,7 +298,7 @@ def check_json_format(response: str, kwargs: dict) -> bool:
     try:
         json.loads(text)
         return True
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return False
 
 

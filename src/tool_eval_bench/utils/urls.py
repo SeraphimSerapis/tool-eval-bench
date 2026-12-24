@@ -35,7 +35,10 @@ def is_same_origin(a: str, b: str) -> bool:
     for the inference endpoint must not be forwarded to an unrelated host just
     because the user passed a different ``--metrics-url``.
     """
-    pa, pb = urlparse(a), urlparse(b)
+    try:
+        pa, pb = urlparse(a), urlparse(b)
+    except ValueError:
+        return False
     default_ports = {"http": 80, "https": 443}
     if not pa.hostname or not pb.hostname:
         return False
@@ -235,7 +238,10 @@ def legacy_endpoint_identities(url: str, *, wire_format: str = "openai") -> froz
     Anthropic format whatever the host, so those candidates are checked under
     that format.
     """
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return frozenset({"endpoint:invalid"})
     root = canonical_endpoint_path(parts.path, wire_format=wire_format)
     candidates = [
         (root, wire_format),
@@ -251,7 +257,10 @@ def legacy_endpoint_identities(url: str, *, wire_format: str = "openai") -> froz
 
 
 def _endpoint_hash(url: str, canonical_path: Callable[[str], str]) -> str:
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return "endpoint:invalid"
     if not parsed.hostname:
         return "endpoint:invalid"
     try:

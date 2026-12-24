@@ -34,7 +34,7 @@ def load_spec_prompt_file(path: str | None) -> dict[str, str]:
         if line.startswith("{"):
             try:
                 record = json.loads(line)
-            except json.JSONDecodeError as exc:
+            except (json.JSONDecodeError, RecursionError) as exc:
                 raise ValueError(f"{path}:{number}: invalid JSON line: {exc}") from exc
             if not isinstance(record, dict) or not isinstance(record.get("prompt"), str):
                 raise ValueError(f"{path}:{number}: JSON line needs a string 'prompt'")

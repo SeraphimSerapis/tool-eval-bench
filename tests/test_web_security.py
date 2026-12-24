@@ -681,3 +681,31 @@ async def test_context_pressure_level_results_redact_held_out_and_strip_traces(
         assert by_id_detail["TC-01"]["raw_log"] == "PUBLIC TRACE CONTENT"
         assert by_id_detail["PACK-99"]["raw_log"] == HELD_OUT
         assert by_id_detail["PACK-99"]["safety_violation"] == HELD_OUT
+
+
+async def test_web_json_endpoints_reject_deeply_nested_json_and_sanitize_iteratively(
+    tmp_path,
+) -> None:
+    from tool_eval_bench.web.sanitize import sanitize_run_for_web
+
+    deep_cfg: dict[str, Any] = {}
+    cur = deep_cfg
+    for _ in range(1500):
+        nxt: dict[str, Any] = {}
+        cur["nested"] = nxt
+        cur = nxt
+    sanitized = sanitize_run_for_web({"run_id": "deep-1", "config": deep_cfg, "scores": {}})
+    assert sanitized["run_id"] == "deep-1"
+
+    app = create_app(token=TEST_TOKEN, output_dir=str(tmp_path))
+    deep_body = b"[" * 10000 + b"]" * 10000
+    headers = {"Content-Type": "application/json"}
+    async with web_client(app) as client:
+        for endpoint in (
+            "/api/probe",
+            "/api/runs",
+            "/api/runs/delete",
+            "/api/runs/nonexistent/resume",
+        ):
+            resp = await client.post(endpoint, content=deep_body, headers=headers)
+            assert resp.status_code == 400

@@ -226,7 +226,7 @@ def _parse_backend_kwargs(
         return None
     try:
         parsed = json.loads(raw)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         parser.error(f"--reviewer-backend-kwargs is not valid JSON: {exc}")
     if not isinstance(parsed, dict):
         parser.error(

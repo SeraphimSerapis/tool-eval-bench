@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from tool_eval_bench.domain.plugin import strip_thinking
 from tool_eval_bench.plugins.mmlu_pro.dataset import ANSWER_LETTERS
 
-_EMPH = r"[*_`]*"
+_EMPH = r"[*_`]*+"
 
 # Cue words match case-insensitively, while bare letters require uppercase A-J
 # (lowercase matches only inside parentheses or at end of line). Guard bare "I"
@@ -18,7 +18,7 @@ _BARE_LETTER_PROSE_SAFE = (
     rf"\({_EMPH}([A-Ja-j]){_EMPH}\)"
     rf"|([AI])\b(?![\'’][A-Za-z]|{_EMPH}[ \t]+[A-Za-z])"
     rf"|([B-HJ])\b(?![\'’][A-Za-z])"
-    rf"|([a-j])(?={_EMPH}\s*[.)]?\s*$)"
+    rf"|([a-j])(?={_EMPH}\s*+[.)]?\s*+$)"
     rf")"
 )
 _BARE_LETTER = (
@@ -26,7 +26,7 @@ _BARE_LETTER = (
     rf"\({_EMPH}([A-Ja-j]){_EMPH}\)"
     rf"|([I])\b(?![\'’][A-Za-z]|{_EMPH}[ \t]+[A-Za-z])"
     rf"|([A-HJ])\b(?![\'’][A-Za-z])"
-    rf"|([a-j])(?={_EMPH}\s*[.)]?\s*$)"
+    rf"|([a-j])(?={_EMPH}\s*+[.)]?\s*+$)"
     rf")"
 )
 
@@ -34,16 +34,16 @@ _BOXED_RE = re.compile(
     r"\\boxed\{\s*(?:\\(?:text|mathrm|mathbf|textbf)\{\s*)?\(?([A-Ja-j])\)?\s*\}?\s*\}"
 )
 _PAREN_CUE_RE = re.compile(
-    rf"(?i:(?:(?:final\s+)?answer|(?:option|choice|letter)){_EMPH}\s*(?:is{_EMPH}\s*:?|:))"
-    rf"{_EMPH}\s*{_EMPH}\({_EMPH}([A-Ja-j]){_EMPH}\)"
+    rf"(?i:(?:(?:final\s+)?answer|(?:option|choice|letter)){_EMPH}\s*+(?:is{_EMPH}\s*+:?|:))"
+    rf"{_EMPH}\s*+{_EMPH}\({_EMPH}([A-Ja-j]){_EMPH}\)"
 )
 _FINAL_ANSWER_RE = re.compile(
-    rf"(?i:final\s+answer|i\s+(?:choose|select|pick)){_EMPH}\s*(?i:is|:)?{_EMPH}\s*{_BARE_LETTER}"
+    rf"(?i:final\s+answer|i\s+(?:choose|select|pick)){_EMPH}\s*+(?i:is|:)?{_EMPH}\s*+{_BARE_LETTER}"
 )
-_ANSWER_IS_RE = re.compile(rf"(?i:(?:the\s+)?answer\s+is){_EMPH}\s*:?{_EMPH}\s*{_BARE_LETTER}")
-_ANSWER_COLON_RE = re.compile(rf"(?i:answer){_EMPH}\s*:{_EMPH}\s*{_BARE_LETTER_PROSE_SAFE}")
+_ANSWER_IS_RE = re.compile(rf"(?i:(?:the\s+)?answer\s+is){_EMPH}\s*+:?{_EMPH}\s*+{_BARE_LETTER}")
+_ANSWER_COLON_RE = re.compile(rf"(?i:answer){_EMPH}\s*+:{_EMPH}\s*+{_BARE_LETTER_PROSE_SAFE}")
 _SELECTION_RE = re.compile(
-    rf"(?i:(?:choose|select|pick)\s+|(?:option|choice|letter){_EMPH}\s*(?:is|:){_EMPH}\s*){_BARE_LETTER}"
+    rf"(?i:(?:choose|select|pick)\s+|(?:option|choice|letter){_EMPH}\s*+(?:is|:){_EMPH}\s*+){_BARE_LETTER}"
 )
 
 

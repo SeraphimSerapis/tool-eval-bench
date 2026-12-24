@@ -1186,3 +1186,16 @@ def test_cli_wiring_printing_timeout_and_runner(monkeypatch, tmp_path):
     ):
         with pytest.raises(SystemExit):
             run_cli(**bad_kw)
+
+
+def test_toolscale_catalog_rejects_deep_json_and_null_byte_path() -> None:
+    from tool_eval_bench.plugins.toolscale.catalog import (
+        CatalogError,
+        load_catalog_file,
+        parse_catalog,
+    )
+
+    with pytest.raises(CatalogError, match="not valid JSON"):
+        parse_catalog(b"[" * 10000 + b"]" * 10000, source="custom")
+    with pytest.raises(CatalogError, match="cannot read"):
+        load_catalog_file("/tmp/bad\x00catalog.json")

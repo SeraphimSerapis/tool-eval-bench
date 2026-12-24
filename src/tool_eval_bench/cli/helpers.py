@@ -52,7 +52,7 @@ def read_prompt_option(
         try:
             with open(path, "rb") as handle:
                 raw = handle.read(MAX_SYSTEM_PROMPT_BYTES + 1)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             parser.error(f"Cannot read {source}: {exc}")
         if len(raw) > MAX_SYSTEM_PROMPT_BYTES:
             parser.error(f"{source} is larger than {MAX_SYSTEM_PROMPT_BYTES} bytes")
@@ -156,20 +156,22 @@ def _parse_dotenv(text: str) -> dict[str, str]:
         value_text = raw.lstrip()
         quote = value_text[:1]
         if quote in _DOTENV_ESCAPES:
-            body = value_text[1:]
-            end = _dotenv_closing_quote(body, quote)
+            chunk = value_text[1:]
+            end = _dotenv_closing_quote(chunk, quote)
+            chunks = [chunk]
             next_idx = idx
             while end < 0 and next_idx < len(lines):
-                body += "\n" + lines[next_idx]
+                chunk = lines[next_idx]
                 next_idx += 1
-                end = _dotenv_closing_quote(body, quote)
+                end = _dotenv_closing_quote(chunk, quote)
+                chunks.append(chunk)
             if end < 0:
                 logger.warning(".env line %d: unterminated quote for %s; skipped", lineno, key)
                 continue
             idx = next_idx
-            value = _DOTENV_ESCAPES[quote].sub(
-                lambda m: _DOTENV_ESCAPE_VALUES[m.group(1)], body[:end]
-            )
+            chunks[-1] = chunks[-1][:end]
+            body = "\n".join(chunks)
+            value = _DOTENV_ESCAPES[quote].sub(lambda m: _DOTENV_ESCAPE_VALUES[m.group(1)], body)
             if quote == "'":
                 parsed[key] = value
                 continue

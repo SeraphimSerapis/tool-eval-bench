@@ -142,7 +142,7 @@ async def _probe_json(
         return None
     try:
         body = resp.json()
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return body if isinstance(body, dict) else None
 
@@ -228,7 +228,7 @@ def backend_from_response(resp: Any) -> tuple[str, str] | None:
     """Read declared model ownership or an identifying Server header."""
     try:
         owner = backend_from_models(resp.json())
-    except (AttributeError, ValueError):
+    except (AttributeError, ValueError, RecursionError):
         owner = None
     return owner or _declared("server", resp.headers.get("server"))
 
@@ -243,7 +243,7 @@ def _endpoint_identity(path: str, resp: Any) -> tuple[str, str] | None:
     source, keys = _DECLARED_FIELDS[path]
     try:
         value: Any = resp.json()
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     for key in keys:
         value = value.get(key) if isinstance(value, dict) else None
@@ -436,7 +436,7 @@ async def _probe_models(
         return probe
     try:
         body = resp.json()
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         (log or logger).debug("models probe returned non-JSON: %s", exc)
         return probe
     identity = backend_from_response(resp)
@@ -448,10 +448,12 @@ async def _probe_models(
         probe["owned_by"] = first.get("owned_by")
         entry = _listing_entry(data, model)
         if entry is not None:
-            probe["server_model_id"] = entry.get("id")
-            probe["server_model_root"] = entry.get("root")
-            if "max_model_len" in entry:
-                probe["max_model_len"] = entry["max_model_len"]
+            raw_id = entry.get("id")
+            raw_root = entry.get("root")
+            probe["server_model_id"] = raw_id if isinstance(raw_id, str) else None
+            probe["server_model_root"] = raw_root if isinstance(raw_root, str) else None
+            if (window := _positive_int(entry.get("max_model_len"))) is not None:
+                probe["max_model_len"] = window
     return probe
 
 
@@ -491,7 +493,7 @@ async def _probe_props(
                 continue
             try:
                 body = resp.json()
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(body, dict):
                 continue
@@ -547,7 +549,7 @@ async def _probe_litellm(
         return {}
     try:
         body = resp.json()
-    except ValueError:
+    except (ValueError, RecursionError):
         return {}
     if isinstance(body, dict) and "litellm_version" in body:
         return {"engine_name": LITELLM.display_name, "engine_version": body["litellm_version"]}

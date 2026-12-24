@@ -68,6 +68,14 @@ class TokenizerResolution:
 # ---------------------------------------------------------------------------
 
 
+def _safe_expanduser(raw: str | Path) -> Path | None:
+    """Expand ``~`` safely, returning None when the user home cannot be resolved."""
+    try:
+        return Path(raw).expanduser()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 def hf_cache_roots() -> list[Path]:
     """Return existing HuggingFace hub cache directories, most specific first.
 
@@ -78,18 +86,19 @@ def hf_cache_roots() -> list[Path]:
 
     for var in ("HUGGINGFACE_HUB_CACHE", "HF_HUB_CACHE", "TRANSFORMERS_CACHE"):
         value = os.environ.get(var)
-        if value:
-            candidates.append(Path(value).expanduser())
+        if value and (expanded := _safe_expanduser(value)) is not None:
+            candidates.append(expanded)
 
     hf_home = os.environ.get("HF_HOME")
-    if hf_home:
-        candidates.append(Path(hf_home).expanduser() / "hub")
+    if hf_home and (expanded := _safe_expanduser(hf_home)) is not None:
+        candidates.append(expanded / "hub")
 
     xdg = os.environ.get("XDG_CACHE_HOME")
-    if xdg:
-        candidates.append(Path(xdg).expanduser() / "huggingface" / "hub")
+    if xdg and (expanded := _safe_expanduser(xdg)) is not None:
+        candidates.append(expanded / "huggingface" / "hub")
 
-    candidates.append(Path.home() / ".cache" / "huggingface" / "hub")
+    if (home := _safe_expanduser("~")) is not None:
+        candidates.append(home / ".cache" / "huggingface" / "hub")
 
     roots: list[Path] = []
     seen: set[Path] = set()
@@ -140,7 +149,7 @@ def tokenizer_in_repo(repo_dir: Path) -> Path | None:
             pinned = repo_dir / "snapshots" / sha / _TOKENIZER_FILE
             if sha and pinned.is_file():
                 return pinned
-    except OSError:  # pragma: no cover - unreadable ref
+    except (OSError, UnicodeDecodeError, ValueError):  # pragma: no cover - unreadable ref
         pass
 
     snapshots = repo_dir / "snapshots"
@@ -170,7 +179,9 @@ def tokenizer_near_path(raw: str) -> Path | None:
     """
     if not raw:
         return None
-    path = Path(raw).expanduser()
+    path = _safe_expanduser(raw)
+    if path is None:
+        return None
     try:
         if path.is_file():
             if path.name == _TOKENIZER_FILE:
@@ -180,7 +191,7 @@ def tokenizer_near_path(raw: str) -> Path | None:
         if path.is_dir():
             direct = path / _TOKENIZER_FILE
             return direct if direct.is_file() else None
-    except OSError:  # pragma: no cover - permission errors
+    except (OSError, ValueError):  # pragma: no cover - permission errors
         return None
     return None
 
@@ -336,24 +347,26 @@ def _load_json_dict(path: Path) -> dict[str, Any] | None:
         if not path.is_file():
             return None
         parsed = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError):
         return None
     return parsed if isinstance(parsed, dict) else None
 
 
 def _iter_special_map_strings(value: Any) -> list[str]:
     """Extract string token contents from one ``special_tokens_map.json`` entry."""
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, dict):
-        content = value.get("content")
-        return [content] if isinstance(content, str) else []
-    if isinstance(value, list):
-        found: list[str] = []
-        for item in value:
-            found.extend(_iter_special_map_strings(item))
-        return found
-    return []
+    found: list[str] = []
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            found.append(current)
+        elif isinstance(current, dict):
+            content = current.get("content")
+            if isinstance(content, str):
+                found.append(content)
+        elif isinstance(current, list):
+            stack.extend(reversed(current))
+    return found
 
 
 def extract_special_tokens(tokenizer_path: str | Path) -> frozenset[str]:
@@ -369,10 +382,12 @@ def extract_special_tokens(tokenizer_path: str | Path) -> frozenset[str]:
     """
     if not tokenizer_path:
         return frozenset()
-    raw_path = Path(tokenizer_path).expanduser()
+    raw_path = _safe_expanduser(tokenizer_path)
+    if raw_path is None:
+        return frozenset()
     try:
         is_dir = raw_path.is_dir()
-    except OSError:
+    except (OSError, ValueError):
         return frozenset()
 
     tok_file = raw_path / _TOKENIZER_FILE if is_dir else raw_path

@@ -453,3 +453,48 @@ def test_cli_history_diff_and_compare_tolerate_null_points(
     compare_runs(c, "hist-a", "hist-b")
     print_diff(c, [_sr("TC-01", duration_seconds=1.2)], "hist-a")
     assert "0" in b.getvalue() and "2" in b.getvalue()
+
+
+def test_repository_handles_lone_surrogates_and_deep_or_non_dict_checkpoints(
+    tmp_path,
+) -> None:
+    db_path = str(tmp_path / "surrogate.sqlite")
+    with RunRepository(db_path=db_path) as repo:
+        repo.upsert_scenario_run(
+            {
+                "run_id": "run-surrogate",
+                "run_type": "tool_eval",
+                "status": "completed",
+                "model": "model-\ud800",
+                "config": {"model": "model-\ud800"},
+                "scores": {
+                    "final_score": 100,
+                    "scenario_results": [
+                        {
+                            "scenario_id": "TC-01",
+                            "status": "pass",
+                            "points": 2,
+                            "raw_log": "trace with \ud800 surrogate",
+                        }
+                    ],
+                },
+            }
+        )
+        loaded = repo.get("run-surrogate")
+        assert loaded is not None
+        assert loaded["model"] == "model-?"
+        assert loaded["scores"]["scenario_results"][0]["raw_log"] == "trace with ? surrogate"
+        assert repo.resolve_session_prefix("abcdef\ud800") is None
+        assert repo.resolve_session_prefix("\ud800abcdef") is None
+
+        conn = repo._require_conn()  # noqa: SLF001
+        conn.execute(
+            "INSERT INTO run_checkpoints(run_id, scenario_id, created_at, result_json) VALUES (?,?,?,?)",
+            ("cp-run", "s1", "2026-01-01", "[" * 10000 + "]" * 10000),
+        )
+        conn.execute(
+            "INSERT INTO run_checkpoints(run_id, scenario_id, created_at, result_json) VALUES (?,?,?,?)",
+            ("cp-run", "s2", "2026-01-02", "null"),
+        )
+        conn.commit()
+        assert repo.get_checkpoints("cp-run") == []

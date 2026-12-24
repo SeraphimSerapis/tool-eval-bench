@@ -84,7 +84,7 @@ async def _json_object(request: Request, *, required: bool) -> dict[str, Any]:
         return {}
     try:
         parsed = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise ValueError("Request body must be valid JSON") from None
     if not isinstance(parsed, dict):
         raise ValueError("Request body must be a JSON object")

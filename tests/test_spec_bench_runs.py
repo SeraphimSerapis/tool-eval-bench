@@ -908,3 +908,10 @@ def test_spec_bench_direct_interrupted_and_to_result(
             "per_position_acceptance",
         )
     )
+
+
+def test_load_spec_prompt_file_rejects_deeply_nested_json_line(tmp_path: Path) -> None:
+    path = tmp_path / "deep.jsonl"
+    path.write_text("{" * 10000 + "}" * 10000, encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid JSON line"):
+        load_spec_prompt_file(str(path))

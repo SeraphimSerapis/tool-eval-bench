@@ -121,7 +121,7 @@ def _parse_backend_kwargs_dict(
         return {}
     try:
         bk = json.loads(raw)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         parser.error(f"--backend-kwargs is not valid JSON: {exc}")
     if not isinstance(bk, dict):
         parser.error(f"--backend-kwargs must be a JSON object (dict), got {type(bk).__name__}")

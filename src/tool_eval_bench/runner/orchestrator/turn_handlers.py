@@ -335,7 +335,7 @@ async def _handle_tool_calls_turn(
                     user_phase=ctx.user_phase,
                 )
             )
-            ctx.total_arg_bytes += len(tc.arguments_str.encode("utf-8"))
+            ctx.total_arg_bytes += len(tc.arguments_str.encode("utf-8", errors="replace"))
             ctx.trace_lines.append(f"tool_call={tc.name} {tc.arguments_str}")
         loop_hit = _detect_turn_degenerate_loop(
             result,
@@ -395,7 +395,7 @@ async def _handle_tool_calls_turn(
             injected=injected,
         )
         ctx.state.tool_calls.append(record)
-        ctx.total_arg_bytes += len(tc.arguments_str.encode("utf-8"))
+        ctx.total_arg_bytes += len(tc.arguments_str.encode("utf-8", errors="replace"))
         ctx.trace_lines.append(f"tool_call={record.name} {record.raw_arguments}")
 
         if injected_error is not None:

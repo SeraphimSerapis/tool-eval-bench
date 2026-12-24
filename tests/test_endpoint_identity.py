@@ -516,3 +516,18 @@ def test_unified_sensitive_and_credential_key_detection(key: str, expected: bool
 
     assert is_sensitive_key(key) is expected
     assert is_credential_key(key) is expected
+
+
+@pytest.mark.parametrize("malformed", ["http://[invalid", "http://[::1"])
+def test_url_predicates_and_identity_tolerate_malformed_ipv6(malformed: str) -> None:
+    from tool_eval_bench.utils.urls import (
+        endpoint_identity,
+        is_same_origin,
+        legacy_endpoint_identities,
+        legacy_endpoint_identity,
+    )
+
+    assert is_same_origin(malformed, "http://localhost:8000") is False
+    assert endpoint_identity(malformed) == "endpoint:invalid"
+    assert legacy_endpoint_identity(malformed) == "endpoint:invalid"
+    assert legacy_endpoint_identities(malformed) == frozenset({"endpoint:invalid"})

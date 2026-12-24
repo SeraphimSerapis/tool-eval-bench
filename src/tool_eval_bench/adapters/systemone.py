@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 
 from tool_eval_bench.adapters.openai_compat import OpenAICompatibleAdapter
+from tool_eval_bench.domain.adapters import optional_token_count
 from tool_eval_bench.domain.decision import (
     DecisionBackend,
     DecisionQuestion,
@@ -76,12 +77,15 @@ class SystemOneAdapter(OpenAICompatibleAdapter, DecisionBackend):
             if status == 400:
                 raise DecisionRequestError(f"decision request rejected: {response.text[:200]}")
             response.raise_for_status()
-            body = response.json()
+            try:
+                body = response.json()
+            except RecursionError as exc:
+                raise ValueError("decision response JSON exceeded nesting limit") from exc
             if not isinstance(body, dict):
                 raise ValueError("decision response is not a JSON object")
             usage = body.get("usage")
             raw_input_tokens = usage.get("input_tokens") if isinstance(usage, dict) else 0
-            input_tokens = int(raw_input_tokens) if raw_input_tokens is not None else 0
+            input_tokens = optional_token_count(raw_input_tokens) or 0
             return DecisionResult(
                 answers=parse_answers(body, questions),
                 input_tokens=input_tokens,
