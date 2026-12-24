@@ -452,3 +452,52 @@ async def test_multi_model_listing_selection_and_fingerprint(
             )
             == expected
         )
+
+
+@pytest.mark.asyncio
+async def test_discovery_probes_ports_concurrently_and_preserves_priority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    both_started = asyncio.Event()
+    started: set[str] = set()
+    cancelled_ports: list[str] = []
+
+    class _ConcurrentClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc_info):
+            return None
+
+        async def get(self, url: str):
+            started.add(url)
+            if len(started) >= 2:
+                both_started.set()
+            if ":8000/" in url:
+                await asyncio.wait_for(both_started.wait(), timeout=2.0)
+                return _response(200, url, json={"data": [{"id": "primary"}]})
+            if ":11434/" in url:
+                return _response(200, url, json={"models": [{"id": "fallback"}]})
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled_ports.append(url)
+                raise
+            raise AssertionError(f"Unexpected fall-through for {url}")
+
+    monkeypatch.setattr(
+        server,
+        "DISCOVERY_PORTS",
+        [
+            (8000, "unknown", "primary"),
+            (11434, "unknown", "fallback"),
+            (5000, "unknown", "slow"),
+        ],
+    )
+    monkeypatch.setattr(server.httpx, "AsyncClient", lambda **kwargs: _ConcurrentClient())
+
+    result = await server._discover_async()
+    assert result is not None and result[3] == 8000
+    assert any(":5000/" in u for u in cancelled_ports)

@@ -123,6 +123,7 @@ def summarize(
     ]
 
     sim = ToolSimilarity(tool.to_openai_tool() for tool in catalog.tools)
+    target_acc_by_cell = {key: _per_target_accuracy(rows) for key, rows in by_cell.items()}
 
     return {
         "total": total,
@@ -149,12 +150,14 @@ def summarize(
         "trials": len(trials),
         "cells": cells,
         "control": control,
-        "similarity_effects": _similarity_effects(grid_rows, counts, levels, slices),
-        "count_effects": _count_effects(grid_rows, cells, levels, slices),
-        "cue_effects": _axis_effects(grid_rows, counts, levels, present, "cue", "literal"),
-        "density_effects": _axis_effects(grid_rows, counts, levels, present, "density", "sparse"),
+        "similarity_effects": _similarity_effects(target_acc_by_cell, counts, levels, slices),
+        "count_effects": _count_effects(target_acc_by_cell, cells, levels, slices),
+        "cue_effects": _axis_effects(target_acc_by_cell, counts, levels, present, "cue", "literal"),
+        "density_effects": _axis_effects(
+            target_acc_by_cell, counts, levels, present, "density", "sparse"
+        ),
         "description_effects": _axis_effects(
-            grid_rows, counts, levels, present, "descriptions", "clean"
+            target_acc_by_cell, counts, levels, present, "descriptions", "clean"
         ),
         "by_position": _by_position(grid_rows),
         "similarity_check": similarity_check(items, catalog, sim=sim),
@@ -274,11 +277,8 @@ def _per_target_accuracy(rows: Iterable[dict[str, Any]]) -> dict[int, float]:
     return {rank: fmean(v) * 100 for rank, v in hits.items() if v}
 
 
-def _paired_effect(
-    a_rows: list[dict[str, Any]], b_rows: list[dict[str, Any]]
-) -> dict[str, Any] | None:
+def _paired_effect_from_acc(a: dict[int, float], b: dict[int, float]) -> dict[str, Any] | None:
     """Mean of per-target ``acc(a) - acc(b)`` with a bootstrap interval over targets."""
-    a, b = _per_target_accuracy(a_rows), _per_target_accuracy(b_rows)
     shared = sorted(set(a) & set(b))
     if not shared:
         return None
@@ -292,20 +292,19 @@ def _paired_effect(
     }
 
 
-def _select(
-    rows: list[dict[str, Any]], *, count: int, similarity: str, **axes: str
-) -> list[dict[str, Any]]:
-    return [
-        r
-        for r in rows
-        if r["count"] == count
-        and r["similarity"] == similarity
-        and all(r[axis] == value for axis, value in axes.items())
-    ]
+def _paired_effect(
+    a_rows: list[dict[str, Any]], b_rows: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Mean of per-target ``acc(a) - acc(b)`` with a bootstrap interval over targets."""
+    return _paired_effect_from_acc(_per_target_accuracy(a_rows), _per_target_accuracy(b_rows))
+
+
+def _cell_key(count: int, similarity: str, **axes: str) -> tuple[Any, ...]:
+    return (count, similarity, *(axes[axis] for axis, _ in AXES))
 
 
 def _similarity_effects(
-    rows: list[dict[str, Any]],
+    target_acc_by_cell: dict[tuple[Any, ...], dict[int, float]],
     counts: list[int],
     levels: list[str],
     slices: list[dict[str, str]],
@@ -316,20 +315,19 @@ def _similarity_effects(
     effects = []
     for slice_ in slices:
         for count in counts:
-            base = _select(rows, count=count, similarity="distinct", **slice_)
+            base = target_acc_by_cell.get(_cell_key(count, "distinct", **slice_), {})
             for level in levels:
                 if level == "distinct":
                     continue
-                effect = _paired_effect(
-                    base, _select(rows, count=count, similarity=level, **slice_)
-                )
+                other = target_acc_by_cell.get(_cell_key(count, level, **slice_), {})
+                effect = _paired_effect_from_acc(base, other)
                 if effect is not None:
                     effects.append({**slice_, "count": count, "versus": level, **effect})
     return effects
 
 
 def _count_effects(
-    rows: list[dict[str, Any]],
+    target_acc_by_cell: dict[tuple[Any, ...], dict[int, float]],
     cells: list[dict[str, Any]],
     levels: list[str],
     slices: list[dict[str, str]],
@@ -347,9 +345,9 @@ def _count_effects(
             continue
         low_n, high_n = measured[0], measured[-1]
         for level in levels:
-            effect = _paired_effect(
-                _select(rows, count=low_n, similarity=level, **slice_),
-                _select(rows, count=high_n, similarity=level, **slice_),
+            effect = _paired_effect_from_acc(
+                target_acc_by_cell.get(_cell_key(low_n, level, **slice_), {}),
+                target_acc_by_cell.get(_cell_key(high_n, level, **slice_), {}),
             )
             slope = slope_per_doubling(
                 [(c["count"], c["accuracy"]) for c in in_slice if c["similarity"] == level]
@@ -369,7 +367,7 @@ def _count_effects(
 
 
 def _axis_effects(
-    rows: list[dict[str, Any]],
+    target_acc_by_cell: dict[tuple[Any, ...], dict[int, float]],
     counts: list[int],
     levels: list[str],
     present: dict[str, list[str]],
@@ -393,9 +391,13 @@ def _axis_effects(
                 continue
             for count in counts:
                 for level in levels:
-                    effect = _paired_effect(
-                        _select(rows, count=count, similarity=level, **fixed, **{axis: base}),
-                        _select(rows, count=count, similarity=level, **fixed, **{axis: value}),
+                    effect = _paired_effect_from_acc(
+                        target_acc_by_cell.get(
+                            _cell_key(count, level, **fixed, **{axis: base}), {}
+                        ),
+                        target_acc_by_cell.get(
+                            _cell_key(count, level, **fixed, **{axis: value}), {}
+                        ),
                     )
                     if effect is not None:
                         effects.append(
@@ -436,7 +438,6 @@ def similarity_check(
     """
     if sim is None:
         sim = ToolSimilarity(tool.to_openai_tool() for tool in catalog.tools)
-    defs = {tool.name: tool.to_openai_tool() for tool in catalog.tools}
 
     # Each (target, tool) pair counts once per tier, however many cells and
     # trials offered it, so a pair repeated across N does not dominate the mean.
@@ -452,21 +453,21 @@ def similarity_check(
     for item in items:
         if item.similarity == CONTROL or (has_sparse and item.density != "sparse"):
             continue
-        target = defs[item.target.name]
+        target_name = item.target.name
         roles = dict(item.roles)
         best = 0.0
         for tool in item.tools:
-            if tool.name == item.target.name:
+            if tool.name == target_name:
                 continue
-            score = sim.between(target, defs[tool.name])
+            score = sim.between_names(target_name, tool.name)
             best = max(best, score)
             if roles[tool.name] == "neighbour":
-                key3 = (item.similarity, item.target.name, tool.name)
+                key3 = (item.similarity, target_name, tool.name)
                 if key3 not in neighbour_seen:
                     neighbour_seen.add(key3)
                     neighbour_scores[item.similarity].append(score)
-            elif (item.target.name, tool.name) not in filler_seen:
-                filler_seen.add((item.target.name, tool.name))
+            elif (target_name, tool.name) not in filler_seen:
+                filler_seen.add((target_name, tool.name))
                 filler_scores.append(score)
         nearest[(item.similarity, item.count)].append(best)
 
@@ -485,13 +486,15 @@ def similarity_check(
             )
         ],
     }
-    check["filler_crowding"] = _filler_crowding(items, sim, defs)
+    check["filler_crowding"] = _filler_crowding(items, sim)
     check["category_l_reference"] = _category_l_reference(sim)
     return check
 
 
 def _filler_crowding(
-    items: list[ToolscaleItem], sim: ToolSimilarity, defs: dict[str, dict[str, Any]]
+    items: list[ToolscaleItem],
+    sim: ToolSimilarity,
+    defs: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, float]:
     """Mean similarity of each filler to its closest other filler, per density.
 
@@ -514,13 +517,24 @@ def _filler_crowding(
         if item.count != largest[item.density] or item.similarity != first_level or key in seen:
             continue
         seen.add(key)
-        fillers = [defs[name] for name, role in item.roles if role == "filler"]
-        if len(fillers) < 2:
+        filler_names = [name for name, role in item.roles if role == "filler"]
+        if len(filler_names) < 2:
             continue
-        for i, a in enumerate(fillers):
-            scores[item.density].append(
-                max(sim.between(a, b) for j, b in enumerate(fillers) if j != i)
-            )
+        best = [0.0] * len(filler_names)
+        for i in range(len(filler_names)):
+            name_i = filler_names[i]
+            for j in range(i + 1, len(filler_names)):
+                name_j = filler_names[j]
+                s = (
+                    sim.between(defs[name_i], defs[name_j])
+                    if defs is not None
+                    else sim.between_names(name_i, name_j)
+                )
+                if s > best[i]:
+                    best[i] = s
+                if s > best[j]:
+                    best[j] = s
+        scores[item.density].extend(best)
     return {density: round(fmean(v), 3) for density, v in scores.items() if v}
 
 

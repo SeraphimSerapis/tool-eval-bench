@@ -132,6 +132,70 @@ export function setChildren(el, ...children) {
 export const byId = (id) => document.getElementById(id);
 export const prefersReducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
+export function announce(message, { assertive = false } = {}) {
+  const el = byId(assertive ? "sr-alert" : "sr-status");
+  if (!el) return;
+  el.textContent = "";
+  el.textContent = String(message || "");
+}
+
+function captureFocusKey(container) {
+  const active = document.activeElement;
+  if (!active || !container || !container.contains?.(active)) return null;
+  if (active.id) return { kind: "id", value: active.id };
+  const focusKey = active.dataset?.focusKey;
+  if (focusKey) return { kind: "focusKey", value: focusKey };
+  const scenarioRow = active.closest?.("[data-scenario-id]");
+  if (scenarioRow?.dataset?.scenarioId && active.classList?.contains?.("disclosure")) {
+    return { kind: "scenarioDisclosure", value: scenarioRow.dataset.scenarioId };
+  }
+  const runId = active.dataset?.runId;
+  if (runId) return { kind: "runId", value: runId };
+  const segLabel = active.getAttribute?.("aria-label") || active.textContent;
+  const segGroup = active.closest?.(".segmented");
+  if (segGroup && segLabel) {
+    return {
+      kind: "segmented",
+      group: segGroup.getAttribute?.("aria-label") || "",
+      text: String(segLabel).trim(),
+    };
+  }
+  return null;
+}
+
+function restoreFocusKey(container, key) {
+  if (!key || !container) return;
+  const escape = typeof CSS !== "undefined" && CSS.escape ? CSS.escape : (s) => s;
+  let target = null;
+  if (key.kind === "id") target = byId(key.value);
+  else if (key.kind === "focusKey") target = container.querySelector?.(`[data-focus-key="${escape(key.value)}"]`);
+  else if (key.kind === "scenarioDisclosure") {
+    target = container.querySelector?.(`[data-scenario-id="${escape(key.value)}"] .disclosure`);
+  } else if (key.kind === "runId") {
+    target = container.querySelector?.(`[data-run-id="${escape(key.value)}"]`);
+  } else if (key.kind === "segmented") {
+    const groups = container.querySelectorAll?.(".segmented") || [];
+    for (const g of groups) {
+      if ((g.getAttribute?.("aria-label") || "") !== key.group) continue;
+      for (const btn of g.querySelectorAll?.("button") || []) {
+        const label = String(btn.getAttribute?.("aria-label") || btn.textContent || "").trim();
+        if (label === key.text) {
+          target = btn;
+          break;
+        }
+      }
+      if (target) break;
+    }
+  }
+  target?.focus?.({ preventScroll: true });
+}
+
+export function preserveFocus(container, renderFn) {
+  const key = captureFocusKey(container);
+  renderFn();
+  restoreFocusKey(container, key);
+}
+
 // ------------------------------------------------------------ Formatting
 
 export function splitModel(model) {

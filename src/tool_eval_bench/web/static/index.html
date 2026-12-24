@@ -55,7 +55,7 @@
         <aside class="rail" aria-label="Stored benchmark runs">
           <div class="rail-head">
             <div class="rail-title-row">
-              <h1 class="rail-title">Stored runs <span id="runs-count" class="count"></span></h1>
+              <h2 class="rail-title">Stored runs <span id="runs-count" class="count"></span></h2>
               <button type="button" id="runs-select-toggle" class="btn btn-ghost btn-sm" aria-pressed="false">Select</button>
             </div>
             <div class="input-with-icon">
@@ -89,7 +89,7 @@
               </select>
             </div>
           </div>
-          <div id="runs-list-container" class="rail-list" aria-live="polite">
+          <div id="runs-list-container" class="rail-list">
             <div class="skeleton"></div>
             <div class="skeleton"></div>
             <div class="skeleton"></div>
@@ -117,6 +117,9 @@
       <div id="compare-workspace" class="page"></div>
     </section>
   </main>
+
+  <div id="sr-status" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
+  <div id="sr-alert" class="visually-hidden" role="alert" aria-live="assertive" aria-atomic="true"></div>
 
   <dialog id="delete-dialog" class="dialog" aria-labelledby="delete-dialog-title" aria-describedby="delete-dialog-body" closedby="any">
     <h2 id="delete-dialog-title" class="dialog-title">Delete run?</h2>

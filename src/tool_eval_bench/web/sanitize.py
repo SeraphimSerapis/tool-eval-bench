@@ -196,6 +196,29 @@ def sanitize_result(
     return enriched
 
 
+def sanitize_run_summary_for_web(summary: Mapping[str, Any]) -> dict[str, Any]:
+    """Build the 14-field summary record for ``GET /api/runs`` without blobs."""
+    kind = run_type(summary)
+    raw_label = summary.get("label")
+    label = redact_urls(raw_label) if isinstance(raw_label, str) and raw_label else raw_label
+    return {
+        "run_id": summary.get("run_id"),
+        "created_at": summary.get("created_at"),
+        "status": summary.get("status", "completed"),
+        "model": summary.get("model") or "unknown",
+        "reviewer_model": summary.get("reviewer_model"),
+        "run_type": kind,
+        "type_label": type_label(kind),
+        "headline": None if kind == "tool_eval" else headline(summary),
+        "label": label,
+        "backend": summary.get("backend") or "unknown",
+        "final_score": summary.get("final_score"),
+        "rating": summary.get("rating"),
+        "scenario_count": int(summary.get("scenario_count") or 0),
+        "safety_warnings_count": int(summary.get("safety_warnings_count") or 0),
+    }
+
+
 def sanitize_run_for_web(run: Mapping[str, Any], *, include_traces: bool = True) -> dict[str, Any]:
     """Redact held-out scenario content, strip secrets, and enrich scenario metadata."""
     held_out = stored_held_out_ids(run)

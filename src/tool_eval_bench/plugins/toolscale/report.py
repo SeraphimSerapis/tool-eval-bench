@@ -48,9 +48,24 @@ def _report_present(d: dict[str, Any]) -> dict[str, list[str]]:
     }
 
 
+def _cell_index(details: dict[str, Any]) -> dict[tuple[Any, ...], dict[str, Any]]:
+    baseline = {axis: values[0] for axis, values in AXES}
+    return {
+        (cell["count"], cell["similarity"], *(cell.get(a, baseline[a]) for a, _ in AXES)): cell
+        for cell in details.get("cells", [])
+    }
+
+
 def _cell(
-    details: dict[str, Any], count: int, level: str, slice_: dict[str, str]
+    details: dict[str, Any],
+    count: int,
+    level: str,
+    slice_: dict[str, str],
+    *,
+    cell_index: dict[tuple[Any, ...], dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
+    if cell_index is not None:
+        return cell_index.get((count, level, *(slice_[a] for a, _ in AXES)))
     baseline = {axis: values[0] for axis, values in AXES}
     for cell in details.get("cells", []):
         if (
@@ -106,6 +121,8 @@ def _grid_table(
     levels: list[str],
     slice_: dict[str, str],
     render: Any,
+    *,
+    cell_index: dict[tuple[Any, ...], dict[str, Any]] | None = None,
 ) -> list[str]:
     lines = [
         "| Similarity | " + " | ".join(f"N={n}" for n in counts) + " |",
@@ -114,7 +131,7 @@ def _grid_table(
     for level in levels:
         row = []
         for count in counts:
-            cell = _cell(d, count, level, slice_)
+            cell = _cell(d, count, level, slice_, cell_index=cell_index)
             row.append("" if cell is None else render(cell))
         lines.append(f"| {level} | " + " | ".join(row) + " |")
     lines.append("")
@@ -215,6 +232,7 @@ def _render_grids(
         return text
 
     lines: list[str] = []
+    cell_index = _cell_index(d)
     for slice_ in slices:
         heading = _slice_heading(slice_, present)
         lines.extend(
@@ -225,6 +243,7 @@ def _render_grids(
                 levels,
                 slice_,
                 lambda c: f"{c['accuracy_when_called']:.1f}% ({c['correct']}/{c['called']})",
+                cell_index=cell_index,
             )
         )
         lines.extend(
@@ -237,11 +256,12 @@ def _render_grids(
                 lambda c: (
                     f"{c['call_rate']:.1f}% ({c['called']}/{c['items'] - c['outcomes'].get('error', 0)})"
                 ),
+                cell_index=cell_index,
             )
         )
         lines.extend(
             [f"### Combined Accuracy ({heading})", ""]
-            + _grid_table(d, counts, levels, slice_, combined)
+            + _grid_table(d, counts, levels, slice_, combined, cell_index=cell_index)
         )
     if trials > 1:
         lines.extend(["*± is the standard deviation of cell accuracy across trials.*", ""])

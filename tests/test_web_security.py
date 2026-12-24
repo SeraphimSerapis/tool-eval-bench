@@ -682,7 +682,19 @@ async def test_context_pressure_level_results_redact_held_out_and_strip_traces(
         assert "SECRET PACK TRACE" not in list_text
         assert "PUBLIC TRACE CONTENT" not in list_text
         assert "gpu.internal" not in list_text
-        list_levels = listed.json()["runs"][0]["scores"]["level_results"][0]["scenario_results"]
+        assert "scores" not in listed.json()["runs"][0]
+        assert "config" not in listed.json()["runs"][0]
+
+        listed_full = await client.get("/api/runs", params={"detail": "full"})
+        assert listed_full.status_code == 200
+        full_text = json.dumps(listed_full.json())
+        assert "Secret" not in full_text
+        assert "SECRET PACK TRACE" not in full_text
+        assert "PUBLIC TRACE CONTENT" not in full_text
+        assert "gpu.internal" not in full_text
+        list_levels = listed_full.json()["runs"][0]["scores"]["level_results"][0][
+            "scenario_results"
+        ]
         assert all("raw_log" not in sr for sr in list_levels)
         by_id_list = {sr["scenario_id"]: sr for sr in list_levels}
         assert by_id_list["PACK-99"]["title"] == HELD_OUT

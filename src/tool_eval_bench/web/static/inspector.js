@@ -12,6 +12,7 @@ import {
   median,
   pctOf,
   prefersReducedMotion,
+  preserveFocus,
   relTime,
   setChildren,
   splitModel,
@@ -159,7 +160,17 @@ function scenarioRows(results) {
           "td",
           { class: "nowrap" },
           chip(r.status),
-          r.safety_violation ? [" ", h("span", { class: "chip chip-fail", title: r.safety_violation }, icon("shield"))] : null
+          r.safety_violation
+            ? [
+                " ",
+                h(
+                  "span",
+                  { class: "chip chip-fail", title: r.safety_violation },
+                  icon("shield"),
+                  h("span", { class: "visually-hidden", text: `Safety violation: ${r.safety_violation}` })
+                ),
+              ]
+            : null
         ),
         h("td", { class: "num", text: `${r.points ?? 0}/2` }),
         h(
@@ -485,18 +496,20 @@ export function renderInspector(opts = {}) {
         renderTable(
           ["Scenario", "Title", "Cat", "Verdict", { text: "Pts", cls: "num" }, { text: "Latency", cls: "num" }, "Summary"],
           scenarioRows(filtered),
-          { emptyText: "No scenarios match this filter." }
+          { emptyText: "No scenarios match this filter.", ariaLabel: "Scenario traces" }
         ),
       ]
     : [spacedBanner("info", "info", "This run has no per-scenario results to show.")];
 
-  setChildren(
-    pane,
-    hero,
-    session,
-    safety,
-    stats,
-    catCard || mapCard ? h("div", { class: "two-col" }, catCard, mapCard) : null,
-    ...traces
+  preserveFocus(pane, () =>
+    setChildren(
+      pane,
+      hero,
+      session,
+      safety,
+      stats,
+      catCard || mapCard ? h("div", { class: "two-col" }, catCard, mapCard) : null,
+      ...traces
+    )
   );
 }

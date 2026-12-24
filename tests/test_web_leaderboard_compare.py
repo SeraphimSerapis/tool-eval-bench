@@ -205,12 +205,27 @@ async def test_compare_endpoint_computes_deltas_mcnemar_and_redacts_held_out(
         assert payload["mcnemar"]["b_only_pass"] == 1
 
         deltas = {d["scenario_id"]: d for d in payload["deltas"]}
+        assert "scenario_results" not in payload["run_a"]["scores"]
+        assert "scenario_results" not in payload["run_b"]["scores"]
         assert deltas["TC-02"]["outcome"] == "improved"
         assert deltas["TC-02"]["points_delta"] == 2
         assert deltas["PACK-01"]["outcome"] == "added"
         assert deltas["PACK-01"]["title"] == "held out"
         assert deltas["PACK-01"]["b"]["raw_log"] == "held out"
         assert "PRIVATE HELD OUT TRACE" not in resp.text
+
+        no_traces = await client.get(
+            "/api/compare",
+            params={
+                "left": "20261014T110000Z_llama",
+                "right": "20261014T120000Z_pack",
+                "include_traces": "0",
+            },
+        )
+        assert no_traces.status_code == 200
+        nt_deltas = {d["scenario_id"]: d for d in no_traces.json()["deltas"]}
+        assert "raw_log" not in nt_deltas["TC-02"]["a"]
+        assert "raw_log" not in nt_deltas["TC-02"]["b"]
 
         # Missing params -> 400, unknown run -> 404
         assert (await client.get("/api/compare", params={"left": "only-one"})).status_code == 400
@@ -579,6 +594,12 @@ async def test_csv_export_neutralizes_formula_injection_in_web_and_cli_without_t
         assert fn("@IMP") == "'@IMP"
         assert fn("\ttabbed") == "'\ttabbed"
         assert fn("\rcr") == "'\rcr"
+        assert fn("\n=1+1") == "'\n=1+1"
+        assert fn(" =1+1") == "' =1+1"
+        assert fn("  +SUM(A1:A2)") == "'  +SUM(A1:A2)"
+        assert fn(" \t-2+3") == "' \t-2+3"
+        assert fn("\u00a0=1+1") == "'\u00a0=1+1"
+        assert fn(" safe") == " safe"
         assert fn("safe-model") == "safe-model"
         assert fn("") == ""
         assert fn(-42) == -42
@@ -615,6 +636,36 @@ async def test_csv_export_neutralizes_formula_injection_in_web_and_cli_without_t
                     "total_tokens": 1024,
                     "scenario_results": [{"scenario_id": "TC-01", "status": "pass", "points": 2}],
                     "category_scores": [{"category": "A", "percent": 85.0}],
+                },
+            }
+        )
+        repo.upsert_scenario_run(
+            {
+                "run_id": "csv-ws-formula-run",
+                "run_type": "tool_eval",
+                "status": "completed",
+                "config": {
+                    "model": "ws-model",
+                    "backend": "vllm",
+                    "base_url": "http://***:8000",
+                    "scenario_count": 1,
+                    "temperature": 0.0,
+                },
+                "metadata": {
+                    "model": "ws-model",
+                    "engine_name": "vLLM",
+                    "engine_version": "\n=1+1",
+                    "server_model_root": " =1+1",
+                    "temperature": 0.0,
+                },
+                "scores": {
+                    "final_score": 80,
+                    "rating": "★★★★ Good",
+                    "total_points": 16,
+                    "max_points": 20,
+                    "total_tokens": 512,
+                    "scenario_results": [{"scenario_id": "TC-01", "status": "pass", "points": 2}],
+                    "category_scores": [{"category": "A", "percent": 80.0}],
                 },
             }
         )
@@ -677,6 +728,9 @@ async def test_csv_export_neutralizes_formula_injection_in_web_and_cli_without_t
     assert clean_row["engine_name"] == "vLLM"
     assert clean_row["final_score"] == "90"
     assert clean_row["temperature"] == "0.2"
+    ws_row = web_rows["csv-ws-formula-run"]
+    assert ws_row["engine_version"].startswith("'\n=1+1")
+    assert ws_row["server_model_root"].startswith("' =1+1")
 
     # JSON export preserves raw strings without spreadsheet quoting.
     assert json_rows["csv-formula-run"]["model"] == "=CMD|' /C calc'!A0"
@@ -700,6 +754,8 @@ async def test_csv_export_neutralizes_formula_injection_in_web_and_cli_without_t
     assert cli_rows["csv-formula-run"]["quantization"] == "'\tAWQ"
     assert cli_rows["csv-clean-run"]["model"] == "qwen2.5-7b"
     assert cli_rows["csv-clean-run"]["final_score"] == "90"
+    assert cli_rows["csv-ws-formula-run"]["engine_version"].startswith("'\n=1+1")
+    assert cli_rows["csv-ws-formula-run"]["server_model_root"].startswith("' =1+1")
 
 
 def test_compare_and_leaderboard_js_state_guards_via_node() -> None:
@@ -837,6 +893,68 @@ def test_compare_and_leaderboard_js_state_guards_via_node() -> None:
     if (!findById(root, "lb-results").children.length || findById(root, "lb-results").children[0].className !== "empty") {{
       throw new Error("W7.1 failed: stale leaderboard response overwrote newer error");
     }}
+
+    // Multi-cohort tables must each get fresh <abbr> header nodes (not moved to the last table).
+    lb.renderLeaderboardView(
+      {{
+        rows: [
+          {{ run_id: "r1", model: "m1", display_model: "m1", cohort_rank: 1, cohort_fingerprint: "c1", cohort_label: "Cohort 1", passes: 1, partials: 0, fails: 0, cat_scores: {{ A: 100 }} }},
+          {{ run_id: "r2", model: "m2", display_model: "m2", cohort_rank: 1, cohort_fingerprint: "c2", cohort_label: "Cohort 2", passes: 1, partials: 0, fails: 0, cat_scores: {{ A: 80 }} }},
+        ],
+        cohorts: [
+          {{ cohort_fingerprint: "c1", cohort_label: "Cohort 1", count: 1 }},
+          {{ cohort_fingerprint: "c2", cohort_label: "Cohort 2", count: 1 }},
+        ],
+        categories: ["A"],
+      }},
+      {{ categories: [{{ id: "A", label: "Tool Selection" }}] }}
+    );
+    const collectTags = (node, tag, acc = []) => {{
+      if (node.tagName === tag) acc.push(node);
+      for (const c of node.children || []) collectTags(c, tag, acc);
+      return acc;
+    }};
+    const abbrs = collectTags(findById(root, "lb-results"), "ABBR");
+    if (abbrs.length !== 2 || abbrs[0] === abbrs[1]) {{
+      throw new Error("Multi-cohort header bug: expected 2 distinct ABBR nodes, got " + abbrs.length);
+    }}
+
+    // Client-side cohort filtering performs 0 extra /api/leaderboard requests.
+    state.leaderboardData = {{
+      rows: [
+        {{ run_id: "r1", model: "m1", display_model: "m1", cohort_rank: 1, cohort_fingerprint: "c1", cohort_label: "Cohort 1", passes: 1, partials: 0, fails: 0, cat_scores: {{ A: 100 }} }},
+        {{ run_id: "r2", model: "m2", display_model: "m2", cohort_rank: 1, cohort_fingerprint: "c2", cohort_label: "Cohort 2", passes: 1, partials: 0, fails: 0, cat_scores: {{ A: 80 }} }},
+      ],
+      cohorts: [
+        {{ cohort_fingerprint: "c1", cohort_label: "Cohort 1", count: 1 }},
+        {{ cohort_fingerprint: "c2", cohort_label: "Cohort 2", count: 1 }},
+      ],
+      categories: ["A"],
+    }};
+    const reqsBefore = deferred.length;
+    findById(root, "lb-cohort-select").listeners.change[0]({{ target: {{ value: "c1" }} }});
+    if (deferred.length !== reqsBefore) {{
+      throw new Error("Expected 0 extra fetches on cohort change");
+    }}
+    if (collectTags(findById(root, "lb-results"), "TR").length !== 2) {{
+      throw new Error("Expected 1 header row + 1 filtered row");
+    }}
+
+    // Compare dropdown/swap reuses cached compareRuns without refetching /api/runs.
+    state.compareRuns = [
+      {{ run_id: "cmp1", model: "m1", status: "completed", scenario_count: 1 }},
+      {{ run_id: "cmp2", model: "m2", status: "completed", scenario_count: 1 }},
+    ];
+    state.compareLeftId = "cmp1";
+    state.compareRightId = "cmp2";
+    const beforeSwap = deferred.length;
+    const swapLoad = cmp.loadCompareView({{ refreshRuns: false }});
+    const newReqs = deferred.slice(beforeSwap);
+    if (newReqs.some((d) => d.url.startsWith("/api/runs?"))) {{
+      throw new Error("Expected no /api/runs refetch when refreshRuns=false");
+    }}
+    newReqs[0].resolve({{ ok: true, status: 200, json: async () => ({{ run_a: {{ run_id: "cmp1", model: "m1" }}, run_b: {{ run_id: "cmp2", model: "m2" }}, summary: {{ improved: 0, regressed: 0, unchanged: 1, total_points_a: 2, total_points_b: 2, total_delta: 0 }}, mcnemar: {{ discordant_pairs: 0 }}, paired_stats: {{ verdict: "identical" }}, deltas: [] }}) }});
+    await swapLoad;
     """
     proc = subprocess.run(  # noqa: S603
         [node, "--input-type=module", "-e", script],
@@ -907,3 +1025,40 @@ async def test_compare_excludes_infrastructure_failures_from_summary_and_deltas(
     assert by_id["TC-02"]["outcome"] == "excluded"
     assert by_id["TC-02"]["points_delta"] is None
     assert by_id["TC-02"]["duration_delta"] is None
+
+
+@pytest.mark.asyncio
+async def test_leaderboard_cache_hits_and_invalidates_on_write(
+    leaderboard_db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tool_eval_bench.application import run_queries
+
+    calls: list[int] = []
+    orig_recent = run_queries.recent_runs
+
+    def _counting_recent(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        calls.append(1)
+        return orig_recent(*args, **kwargs)
+
+    monkeypatch.setattr("tool_eval_bench.web.routes.recent_runs", _counting_recent)
+    app = create_app(token=TEST_TOKEN)
+    async with web_client(app) as client:
+        assert (await client.get("/api/leaderboard")).status_code == 200
+        assert len(calls) == 1
+        assert (await client.get("/api/leaderboard", params={"q": "Qwen"})).status_code == 200
+        assert (await client.get("/api/export", params={"format": "csv"})).status_code == 200
+        assert len(calls) == 1
+
+        with RunRepository(db_path=leaderboard_db) as repo:
+            repo.upsert_scenario_run(
+                _make_completed_run(
+                    "20261014T130000Z_new",
+                    model="mistral/Mistral-7B",
+                    final_score=77,
+                    fingerprint="fp-new",
+                )
+            )
+        refreshed = await client.get("/api/leaderboard")
+        assert refreshed.status_code == 200
+        assert len(calls) == 2
+        assert len(refreshed.json()["rows"]) == 4

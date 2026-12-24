@@ -15,20 +15,51 @@ export async function loadLeaderboardView() {
   const workspace = byId("leaderboard-workspace");
   if (!workspace) return;
   const seq = ++state.leaderboardRequestSeq;
-  const params = new URLSearchParams({ limit: "200" });
-  if (state.leaderboardCohort) params.set("cohort", state.leaderboardCohort);
-  if (state.leaderboardQuery) params.set("q", state.leaderboardQuery);
   try {
     const [data, schema] = await Promise.all([
-      fetchJson(`/api/leaderboard?${params.toString()}`),
+      fetchJson("/api/leaderboard?limit=500"),
       ensureSchema().catch(() => null),
     ]);
     if (seq !== state.leaderboardRequestSeq) return;
+    state.leaderboardData = data;
     state.leaderboardCohorts = data.cohorts || state.leaderboardCohorts;
-    renderLeaderboardView(data, schema);
+    renderLeaderboardView(filterLeaderboardData(data), schema);
   } catch (err) {
     if (seq !== state.leaderboardRequestSeq) return;
     renderLeaderboardError(err.message);
+  }
+}
+
+function filterLeaderboardData(data) {
+  const allRows = data?.rows || [];
+  const cohortFilter = (state.leaderboardCohort || "").trim();
+  const search = (state.leaderboardQuery || "").trim().toLowerCase();
+  let rows = allRows;
+  if (cohortFilter) rows = rows.filter((r) => r.cohort_fingerprint === cohortFilter);
+  if (search) {
+    rows = rows.filter((r) => {
+      const model = String(r.model || "").toLowerCase();
+      const display = String(r.display_model || "").toLowerCase();
+      const label = String(r.cohort_label || "").toLowerCase();
+      return model.includes(search) || display.includes(search) || label.includes(search);
+    });
+  }
+  const cats = new Set();
+  for (const row of rows) {
+    for (const cat of Object.keys(row.cat_scores || {})) cats.add(cat);
+  }
+  return {
+    rows,
+    cohorts: data?.cohorts || state.leaderboardCohorts || [],
+    categories: [...cats].sort(),
+  };
+}
+
+function rerenderFilteredLeaderboard() {
+  if (state.leaderboardData) {
+    renderLeaderboardView(filterLeaderboardData(state.leaderboardData), state.launcherSchema);
+  } else {
+    loadLeaderboardView();
   }
 }
 
@@ -112,7 +143,7 @@ function ensureLeaderboardShell(workspace, cohorts) {
       class: "select",
       onchange: (ev) => {
         state.leaderboardCohort = ev.target.value;
-        loadLeaderboardView();
+        rerenderFilteredLeaderboard();
       },
     });
 
@@ -135,9 +166,7 @@ function ensureLeaderboardShell(workspace, cohorts) {
           oninput: (ev) => {
             state.leaderboardQuery = ev.target.value;
             clearTimeout(leaderboardDebounce);
-            leaderboardDebounce = setTimeout(() => {
-              loadLeaderboardView();
-            }, 250);
+            leaderboardDebounce = setTimeout(rerenderFilteredLeaderboard, 120);
           },
         })
       )
@@ -189,7 +218,7 @@ export function renderLeaderboardView(data, schema) {
     groups.get(row.cohort_fingerprint).push(row);
   }
 
-  const headers = [
+  const makeHeaders = () => [
     { text: "#", cls: "sticky-col sticky-rank" },
     { text: "Model", cls: "sticky-col sticky-model" },
     { text: "Score", cls: "col-score" },
@@ -214,7 +243,9 @@ export function renderLeaderboardView(data, schema) {
         h("h2", { text: group[0].cohort_label }),
         h("span", { class: "chip chip-plain", text: `${group.length} model${group.length === 1 ? "" : "s"}` })
       ),
-      renderTable(headers, group.map((row) => leaderboardRow(row, categories)))
+      renderTable(makeHeaders(), group.map((row) => leaderboardRow(row, categories)), {
+        ariaLabel: `Leaderboard for cohort ${group[0].cohort_label}`,
+      })
     )
   );
 

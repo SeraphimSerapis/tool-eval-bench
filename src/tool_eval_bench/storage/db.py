@@ -260,6 +260,7 @@ class RunRepository:
             self.db_path, check_same_thread=False
         )
         self._write_lock = threading.RLock()
+        self._writer_lock = threading.Lock()
         self._close_lock = threading.RLock()
         self._writer: ThreadPoolExecutor | None = None
         self._closed = False
@@ -309,7 +310,7 @@ class RunRepository:
     def close(self) -> None:
         """Close the underlying SQLite connection and any writer thread."""
         with self._close_lock:
-            with self._write_lock:
+            with self._writer_lock:
                 self._closed = True
                 writer = self._writer
                 self._writer = None
@@ -517,7 +518,7 @@ class RunRepository:
     async def acheckpoint_scenario_result(self, run_id: str, result: dict[str, Any]) -> None:
         """Checkpoint a result without blocking the event loop."""
         loop = asyncio.get_running_loop()
-        with self._write_lock:
+        with self._writer_lock:
             if self._closed or self._conn is None:
                 raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
             if self._writer is None:
@@ -681,16 +682,14 @@ class RunRepository:
                     runs[rid]["scores"] = _merge_traces(runs[rid]["scores"], traces)
         return runs
 
-    def list(
-        self,
-        limit: int = 20,
+    @staticmethod
+    def _build_list_where(
         model: str | None = None,
         *,
         run_type: str | None = None,
         status: str | None = None,
         search: str | None = None,
-    ) -> List[dict[str, Any]]:
-        """List recent runs, optionally filtered by model, run type, status, and search text."""
+    ) -> tuple[str, list[Any]]:
         conditions, params = _build_equality_filters(model, run_type, status)
         if search:
             needle = search.lower()
@@ -707,12 +706,114 @@ class RunRepository:
                 + ")"
             )
             params.extend([needle] * len(searched))
-        where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+        return (f" WHERE {' AND '.join(conditions)}" if conditions else ""), params
+
+    def list(
+        self,
+        limit: int = 20,
+        model: str | None = None,
+        *,
+        run_type: str | None = None,
+        status: str | None = None,
+        search: str | None = None,
+    ) -> List[dict[str, Any]]:
+        """List recent runs, optionally filtered by model, run type, status, and search text."""
+        where, params = self._build_list_where(
+            model, run_type=run_type, status=status, search=search
+        )
         query = f"{_SELECT_RUNS}{where} ORDER BY created_at DESC LIMIT ?"
         params.append(limit)
         with self._read_snapshot() as conn:
             rows = conn.execute(query, params).fetchall()
         return [_run_from_row(r) for r in rows]
+
+    def list_web_summaries(
+        self,
+        limit: int = 50,
+        model: str | None = None,
+        *,
+        run_type: str | None = None,
+        status: str | None = None,
+        search: str | None = None,
+    ) -> List[dict[str, Any]]:
+        """Return compact run rows for ``GET /api/runs`` without loading tool_eval scenario arrays."""
+        where, params = self._build_list_where(
+            model, run_type=run_type, status=status, search=search
+        )
+        query = (
+            "SELECT run_id, created_at, status, model, run_type, "
+            "json_extract(config_json, '$.model'), "
+            "json_extract(config_json, '$.reviewer.model'), "
+            "json_extract(config_json, '$.label'), "
+            "json_extract(config_json, '$.backend'), "
+            "json_extract(config_json, '$.scenario_count'), "
+            "json_extract(metadata_json, '$.label'), "
+            "json_extract(metadata_json, '$.backend'), "
+            "json_extract(scores_json, '$.final_score'), "
+            "json_extract(scores_json, '$.rating'), "
+            "CASE WHEN json_type(scores_json, '$.safety_warnings') = 'array' "
+            "THEN json_array_length(scores_json, '$.safety_warnings') ELSE 0 END, "
+            "CASE WHEN json_type(scores_json, '$.scenario_results') = 'array' "
+            "THEN json_array_length(scores_json, '$.scenario_results') ELSE 0 END, "
+            "CASE WHEN COALESCE(run_type, 'tool_eval') != 'tool_eval' THEN scores_json ELSE NULL END, "
+            "CASE WHEN COALESCE(run_type, 'tool_eval') != 'tool_eval' THEN config_json ELSE NULL END "
+            "FROM scenario_runs"
+        )
+        query += where + " ORDER BY created_at DESC LIMIT ?"
+        params.append(limit)
+        with self._read_snapshot() as conn:
+            rows = conn.execute(query, params).fetchall()
+        summaries: list[dict[str, Any]] = []
+        for r in rows:
+            scores_raw = r[16]
+            config_raw = r[17]
+            summaries.append(
+                {
+                    "run_id": r[0],
+                    "created_at": r[1],
+                    "status": r[2],
+                    "model": r[3] or r[5] or "unknown",
+                    "reviewer_model": r[6],
+                    "run_type": r[4],
+                    "label": r[10] or r[7],
+                    "backend": r[11] or r[8] or "unknown",
+                    "scenario_count": r[9] if r[9] is not None else (r[15] or 0),
+                    "final_score": r[12],
+                    "rating": r[13],
+                    "safety_warnings_count": int(r[14] or 0),
+                    "scores": json.loads(scores_raw) if scores_raw else None,
+                    "config": json.loads(config_raw) if config_raw else None,
+                }
+            )
+        return summaries
+
+    def leaderboard_freshness(self, limit: int = 500) -> tuple[int, str | None, int, int | None]:
+        """Lightweight fingerprint over the completed tool_eval window for cache validation."""
+        with self._read_snapshot() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    COUNT(*),
+                    MAX(created_at),
+                    COALESCE(SUM(
+                        COALESCE(length(scores_json), 0)
+                        + COALESCE(length(config_json), 0)
+                        + COALESCE(length(metadata_json), 0)
+                    ), 0),
+                    MAX(rowid)
+                FROM (
+                    SELECT created_at, scores_json, config_json, metadata_json, rowid
+                    FROM scenario_runs
+                    WHERE run_type = 'tool_eval' AND status = 'completed'
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                )
+                """,
+                (limit,),
+            ).fetchone()
+        if row is None:
+            return (0, None, 0, None)
+        return (int(row[0] or 0), row[1], int(row[2] or 0), row[3])
 
     def get_latest(
         self,
@@ -720,6 +821,7 @@ class RunRepository:
         *,
         run_type: str | None = None,
         status: str | None = None,
+        include_traces: bool = True,
     ) -> dict | None:
         """Get the most recent run, optionally narrowed by model, run type, and status."""
         conditions, params = _build_equality_filters(model, run_type, status)
@@ -729,7 +831,11 @@ class RunRepository:
         query += " ORDER BY created_at DESC LIMIT 1"
         with self._read_snapshot() as conn:
             row = conn.execute(query, params).fetchone()
-            return self._get_in_snapshot(conn, str(row[0])) if row else None
+            return (
+                self._get_in_snapshot(conn, str(row[0]), include_traces=include_traces)
+                if row
+                else None
+            )
 
     def list_summaries(
         self,

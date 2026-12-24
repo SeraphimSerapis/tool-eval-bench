@@ -96,7 +96,7 @@ export function ppfBar(p, q, f) {
 export function emptyState(iconName, title, text, ...actions) {
   return h(
     "div",
-    { class: "empty" },
+    { class: "empty", role: iconName === "alert" ? "alert" : null },
     h("div", { class: "empty-icon" }, icon(iconName)),
     h("h2", { text: title }),
     text ? h("p", { text }) : null,
@@ -143,14 +143,21 @@ export function segmented(options, current, onPick, label) {
 }
 
 export function tile(status, title, opts = {}) {
-  return h("button", {
-    type: "button",
+  if (opts.onclick) {
+    return h("button", {
+      type: "button",
+      class: `tile tile-${status}`,
+      title,
+      "aria-label": title,
+      "aria-pressed": opts.pressed ? "true" : null,
+      onclick: opts.onclick,
+    });
+  }
+  return h("span", {
     class: `tile tile-${status}`,
+    role: "img",
     title,
     "aria-label": title,
-    "aria-pressed": opts.pressed ? "true" : null,
-    onclick: opts.onclick,
-    tabindex: opts.onclick ? null : "-1",
   });
 }
 
@@ -205,7 +212,11 @@ export function renderTable(headers, bodyRows, opts = {}) {
     : opts.emptyText
       ? [h("tr", {}, h("td", { colspan: headers.length, class: "muted", text: opts.emptyText }))]
       : [];
-  return h("div", { class: "table-wrap" }, h("table", { class: "table" }, h("thead", {}, h("tr", {}, ths)), h("tbody", {}, rows)));
+  return h(
+    "div",
+    { class: "table-wrap", tabindex: "0", role: "region", "aria-label": opts.ariaLabel || "Data table" },
+    h("table", { class: "table" }, h("thead", {}, h("tr", {}, ths)), h("tbody", {}, rows))
+  );
 }
 
 export function preserveScroll(container, render) {

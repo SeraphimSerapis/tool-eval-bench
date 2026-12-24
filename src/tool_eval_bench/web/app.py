@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import threading
 from collections.abc import AsyncIterator, Iterable
 from typing import Any
 
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from tool_eval_bench.application.leaderboard import (
     _sanitize_csv_cell as _sanitize_csv_cell,
@@ -68,6 +71,27 @@ async def _lifespan(app: Starlette) -> AsyncIterator[None]:
             )
 
 
+class _NonEventStreamGZipMiddleware:
+    """Compress responses with gzip while bypassing SSE event streams."""
+
+    def __init__(self, app: ASGIApp, minimum_size: int = 500) -> None:
+        self.app = app
+        self._gzip = GZipMiddleware(app, minimum_size=minimum_size)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            path = scope.get("path", "")
+            accept = ""
+            for key, value in scope.get("headers", ()):
+                if key == b"accept":
+                    accept = value.decode("latin-1").lower()
+                    break
+            if path.endswith("/events") or "text/event-stream" in accept:
+                await self.app(scope, receive, send)
+                return
+        await self._gzip(scope, receive, send)
+
+
 def build_starlette_app(
     *,
     token: str,
@@ -89,6 +113,7 @@ def build_starlette_app(
         middleware=[
             Middleware(SecurityHeaders),
             Middleware(SessionGate, token=token, allowed_hosts=allowed_hosts),
+            Middleware(_NonEventStreamGZipMiddleware, minimum_size=500),
         ],
     )
     app.state.output_dir = output_dir
@@ -96,4 +121,5 @@ def build_starlette_app(
     app.state.live_hub = LiveRunHub()
     app.state.static_mime_types = _STATIC_MIME_TYPES
     app.state.leaderboard_window = _LEADERBOARD_WINDOW
+    app.state.leaderboard_cache = {"lock": threading.Lock(), "key": None, "rows": None}
     return app

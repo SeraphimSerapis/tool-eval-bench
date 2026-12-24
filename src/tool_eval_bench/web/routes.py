@@ -23,6 +23,8 @@ from tool_eval_bench.application.leaderboard import (
 from tool_eval_bench.application.run_deletion import ActiveRunDeletionError, delete_runs
 from tool_eval_bench.application.run_queries import (
     get_run,
+    leaderboard_freshness,
+    recent_run_summaries,
     recent_runs,
     resolve_run,
     run_progress,
@@ -41,6 +43,7 @@ from tool_eval_bench.web.probe import probe_endpoint_models
 from tool_eval_bench.web.sanitize import (
     sanitize_result,
     sanitize_run_for_web,
+    sanitize_run_summary_for_web,
     stored_held_out_ids,
 )
 
@@ -67,12 +70,22 @@ def _parse_limit(raw: str) -> int | None:
         return None
 
 
-def _build_comparison_payload(raw_a: Mapping[str, Any], raw_b: Mapping[str, Any]) -> dict[str, Any]:
+def _build_comparison_payload(
+    raw_a: Mapping[str, Any], raw_b: Mapping[str, Any], *, include_traces: bool = True
+) -> dict[str, Any]:
     """Compare two stored runs after applying web redaction and enrichment."""
-    return build_run_comparison(
-        sanitize_run_for_web(raw_a, include_traces=True),
-        sanitize_run_for_web(raw_b, include_traces=True),
+    payload = build_run_comparison(
+        sanitize_run_for_web(raw_a, include_traces=include_traces),
+        sanitize_run_for_web(raw_b, include_traces=include_traces),
     )
+    # Keep per-scenario entries and traces once in `deltas` instead of duplicating them.
+    for side in ("run_a", "run_b"):
+        run_obj = payload.get(side)
+        if isinstance(run_obj, dict) and isinstance(run_obj.get("scores"), dict):
+            run_obj["scores"] = {
+                k: v for k, v in run_obj["scores"].items() if k != "scenario_results"
+            }
+    return payload
 
 
 async def _json_object(request: Request, *, required: bool) -> dict[str, Any]:
@@ -118,19 +131,23 @@ def list_runs_endpoint(request: Request) -> JSONResponse:
     limit = _parse_limit(params.get("limit", "50"))
     if limit is None:
         return _error(f"Invalid limit: {params.get('limit')!r}", 400)
-    stored = recent_runs(
-        limit=limit,
-        model=params.get("model") or None,
-        run_type=params.get("run_type") or None,
-        status=params.get("status") or None,
-        search=(params.get("q") or "").strip() or None,
-    )
-    return JSONResponse(
-        {
-            "version": __version__,
-            "runs": [sanitize_run_for_web(run, include_traces=False) for run in stored],
-        }
-    )
+    model = params.get("model") or None
+    run_type = params.get("run_type") or None
+    status = params.get("status") or None
+    search = (params.get("q") or "").strip() or None
+    if params.get("detail") == "full":
+        stored = recent_runs(
+            limit=limit, model=model, run_type=run_type, status=status, search=search
+        )
+        runs = [sanitize_run_for_web(run, include_traces=False) for run in stored]
+    else:
+        runs = [
+            sanitize_run_summary_for_web(row)
+            for row in recent_run_summaries(
+                limit=limit, model=model, run_type=run_type, status=status, search=search
+            )
+        ]
+    return JSONResponse({"version": __version__, "runs": runs})
 
 
 def get_run_endpoint(request: Request) -> JSONResponse:
@@ -161,9 +178,26 @@ def get_run_endpoint(request: Request) -> JSONResponse:
 
 def _leaderboard_rows(request: Request) -> list[dict[str, Any]]:
     window = getattr(request.app.state, "leaderboard_window", _LEADERBOARD_WINDOW)
-    return extract_leaderboard_rows(
-        recent_runs(limit=window, run_type="tool_eval", status="completed")
-    )
+    cache = getattr(request.app.state, "leaderboard_cache", None)
+    if cache is None:
+        rows = extract_leaderboard_rows(
+            recent_runs(limit=window, run_type="tool_eval", status="completed")
+        )
+        for row in rows:
+            row["display_model"] = shorten_model_name(str(row["model"]))
+        return rows
+    freshness_key = (window, leaderboard_freshness(limit=window))
+    with cache["lock"]:
+        if cache["key"] == freshness_key and cache["rows"] is not None:
+            return [dict(row) for row in cache["rows"]]
+        rows = extract_leaderboard_rows(
+            recent_runs(limit=window, run_type="tool_eval", status="completed")
+        )
+        for row in rows:
+            row["display_model"] = shorten_model_name(str(row["model"]))
+        cache["key"] = freshness_key
+        cache["rows"] = rows
+        return [dict(row) for row in rows]
 
 
 def leaderboard_endpoint(request: Request) -> JSONResponse:
@@ -179,7 +213,7 @@ def leaderboard_endpoint(request: Request) -> JSONResponse:
     all_rows = _leaderboard_rows(request)
     cohorts_map: dict[str, dict[str, Any]] = {}
     for row in all_rows:
-        row["display_model"] = shorten_model_name(str(row["model"]))
+        row.setdefault("display_model", shorten_model_name(str(row["model"])))
         fp = row["cohort_fingerprint"]
         if fp not in cohorts_map:
             cohorts_map[fp] = {
@@ -234,10 +268,11 @@ def compare_endpoint(request: Request) -> JSONResponse:
     right = (params.get("right") or "").strip()
     if not left or not right:
         return _error("Both 'left' and 'right' run IDs are required", 400)
-    res_a = resolve_run(left)
+    include_traces = params.get("include_traces", "1").strip().lower() not in {"0", "false", "no"}
+    res_a = resolve_run(left, include_traces=include_traces)
     if res_a is None:
         return _error(f"Run '{left}' not found", 404)
-    res_b = resolve_run(right)
+    res_b = resolve_run(right, include_traces=include_traces)
     if res_b is None:
         return _error(f"Run '{right}' not found", 404)
 
@@ -247,7 +282,7 @@ def compare_endpoint(request: Request) -> JSONResponse:
     results_b = (raw_b.get("scores") or {}).get("scenario_results")
     if not results_a or not results_b:
         return _error("Both runs must contain scenario results to compare", 400)
-    return JSONResponse(_build_comparison_payload(raw_a, raw_b))
+    return JSONResponse(_build_comparison_payload(raw_a, raw_b, include_traces=include_traces))
 
 
 def run_progress_endpoint(request: Request) -> JSONResponse:

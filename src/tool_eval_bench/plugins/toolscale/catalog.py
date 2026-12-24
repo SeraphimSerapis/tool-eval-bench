@@ -29,7 +29,7 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -66,6 +66,9 @@ class CatalogTool:
     query: str
     query_implied: str | None = None
     family_description: str | None = None
+    _openai_cache: dict[str, dict[str, Any]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     def query_for(self, cue: str) -> str:
         """The user message for *cue*: ``"literal"`` or ``"implied"``."""
@@ -83,6 +86,9 @@ class CatalogTool:
         description and drops parameter descriptions; ``"bare"`` drops every
         description, leaving names, types, and enums.
         """
+        cached = self._openai_cache.get(descriptions)
+        if cached is not None:
+            return cached
         properties = json.loads(json.dumps(self.parameters))
         if descriptions != "clean":
             # Keep only what a schema needs to be callable. A private catalog
@@ -107,7 +113,9 @@ class CatalogTool:
             "required": list(self.required),
             "additionalProperties": False,
         }
-        return {"type": "function", "function": function}
+        tool_def = {"type": "function", "function": function}
+        self._openai_cache[descriptions] = tool_def
+        return tool_def
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +144,20 @@ class Catalog:
     source: str  # "builtin" or "custom"
     sha256: str
     domains: tuple[Domain, ...]
+    _families: tuple[Family, ...] = field(init=False, repr=False, compare=False)
+    _tools: tuple[CatalogTool, ...] = field(init=False, repr=False, compare=False)
+    _family_by_key: dict[tuple[str, str], Family] = field(init=False, repr=False, compare=False)
+    _domain_by_id: dict[str, Domain] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        families = tuple(family for domain in self.domains for family in domain.families)
+        tools = tuple(tool for family in families for tool in family.variants)
+        family_by_key = {(family.domain, family.id): family for family in families}
+        domain_by_id = {domain.id: domain for domain in self.domains}
+        object.__setattr__(self, "_families", families)
+        object.__setattr__(self, "_tools", tools)
+        object.__setattr__(self, "_family_by_key", family_by_key)
+        object.__setattr__(self, "_domain_by_id", domain_by_id)
 
     @property
     def is_custom(self) -> bool:
@@ -145,26 +167,26 @@ class Catalog:
     @property
     def families(self) -> tuple[Family, ...]:
         """Every family, domain by domain."""
-        return tuple(family for domain in self.domains for family in domain.families)
+        return self._families
 
     @property
     def tools(self) -> tuple[CatalogTool, ...]:
         """Every tool, family by family."""
-        return tuple(tool for family in self.families for tool in family.variants)
+        return self._tools
 
     def family_of(self, tool: CatalogTool) -> Family:
         """The family *tool* belongs to."""
-        for family in self.families:
-            if family.domain == tool.domain and family.id == tool.family:
-                return family
-        raise KeyError(tool.name)
+        family = self._family_by_key.get((tool.domain, tool.family))
+        if family is None:
+            raise KeyError(tool.name)
+        return family
 
     def domain_of(self, tool: CatalogTool) -> Domain:
         """The domain *tool* belongs to."""
-        for domain in self.domains:
-            if domain.id == tool.domain:
-                return domain
-        raise KeyError(tool.name)
+        domain = self._domain_by_id.get(tool.domain)
+        if domain is None:
+            raise KeyError(tool.name)
+        return domain
 
 
 def load_builtin_catalog() -> Catalog:

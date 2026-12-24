@@ -546,6 +546,31 @@ async def test_async_checkpoint_offload_concurrency_and_shutdown(
     assert r_close._writer is None
 
 
+@pytest.mark.asyncio
+async def test_acheckpoint_does_not_block_event_loop_while_write_lock_held(
+    repo: RunRepository,
+) -> None:
+    held = threading.Event()
+    release = threading.Event()
+
+    def _hold_lock() -> None:
+        with repo._write_lock:
+            held.set()
+            release.wait(timeout=2.0)
+
+    holder = asyncio.create_task(asyncio.to_thread(_hold_lock))
+    await asyncio.to_thread(held.wait, 2.0)
+    cp_task = asyncio.create_task(
+        repo.acheckpoint_scenario_result("R-lock", {"scenario_id": "TC-01", "status": "pass"})
+    )
+    # Event loop stays responsive even though _write_lock is held on another thread.
+    await asyncio.sleep(0)
+    assert not cp_task.done()
+    release.set()
+    await asyncio.gather(holder, cp_task)
+    assert [r["scenario_id"] for r in repo.get_checkpoints("R-lock")] == ["TC-01"]
+
+
 def test_trace_externalization_and_metadata_roundtrip(repo: RunRepository, tmp_path: Path) -> None:
     run_data = _trace_run()
     repo.upsert_scenario_run(run_data)

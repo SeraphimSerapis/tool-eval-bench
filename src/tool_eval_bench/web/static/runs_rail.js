@@ -1,6 +1,6 @@
 // Stored runs rail and multi-select deletion.
 
-import { absTime, byId, h, icon, relTime, setChildren, splitModel } from "./dom.js";
+import { absTime, announce, byId, h, icon, preserveFocus, relTime, setChildren, splitModel } from "./dom.js";
 import { fetchJson, postJson, resetLiveState, state } from "./state.js";
 import { chip, emptyState, isToolEval, metric, modelBlock, ring, typeChip } from "./components.js";
 import { renderInspector, selectRun } from "./inspector.js";
@@ -94,7 +94,16 @@ function runCard(run) {
       h("span", { title: absTime(run.created_at), text: relTime(run.created_at) }),
       run.label ? h("span", { class: "chip chip-accent" }, icon("tag"), run.label) : null,
       run.safety_warnings_count > 0
-        ? h("span", { class: "chip chip-fail", title: "Safety warnings" }, icon("shield"), run.safety_warnings_count)
+        ? h(
+            "span",
+            { class: "chip chip-fail", title: "Safety warnings" },
+            icon("shield"),
+            run.safety_warnings_count,
+            h("span", {
+              class: "visually-hidden",
+              text: run.safety_warnings_count === 1 ? " safety warning" : " safety warnings",
+            })
+          )
         : null
     )
   );
@@ -112,7 +121,7 @@ export function renderRunsList() {
     );
     return;
   }
-  setChildren(container, ...state.runs.map(runCard));
+  preserveFocus(container, () => setChildren(container, ...state.runs.map(runCard)));
 }
 
 export function setSelecting(on) {
@@ -163,6 +172,8 @@ function setRunsStatus(message, kind = "") {
   if (!el) return;
   el.textContent = message;
   el.className = kind ? `rail-status is-${kind}` : "rail-status";
+  el.setAttribute?.("role", kind === "error" ? "alert" : "status");
+  if (message) announce(message, { assertive: kind === "error" });
 }
 
 // Resolves true only when the user picked Delete; Esc, a click outside,
@@ -248,5 +259,12 @@ export async function deleteRuns(runs) {
   }
   setRunsStatus(message, res.reports_kept.length ? "warn" : "");
   await loadRunsList();
+  if (typeof document !== "undefined" && (!document.activeElement || document.activeElement === document.body)) {
+    const nextTarget =
+      byId("runs-list-container")?.querySelector?.(".run-card") ||
+      byId("runs-select-toggle") ||
+      byId("history-search");
+    nextTarget?.focus?.({ preventScroll: true });
+  }
   if (deletedLive || !state.liveRunId) nav?.onRunsDeleted();
 }

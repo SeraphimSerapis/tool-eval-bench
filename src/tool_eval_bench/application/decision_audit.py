@@ -308,6 +308,7 @@ async def run_post_run_audits(
     ],
     build_adapter_fn: Callable[[], Any],
     run_audit_fn: Callable[..., Awaitable[None]] = run_decision_audit,
+    concurrency: int = 1,
 ) -> None:
     """Audit pending scenarios after benchmark execution finishes."""
     scenario_by_id = {s.id: s for s in report_scenarios}
@@ -323,7 +324,10 @@ async def run_post_run_audits(
         return
     judge = build_adapter_fn()
     try:
-        for index, (result, definition) in enumerate(audit_results):
+
+        async def _audit_one(
+            index: int, result: ScenarioResult, definition: AnswerAuditDefinition
+        ) -> None:
             if result.decision_audit is None:
                 result.decision_audit = {
                     "status": "unavailable",
@@ -347,6 +351,25 @@ async def run_post_run_audits(
             )
             if audit_checkpoint is not None:
                 await audit_checkpoint(scenario, result, index, len(audit_results))
+
+        if concurrency <= 1:
+            for index, (result, definition) in enumerate(audit_results):
+                await _audit_one(index, result, definition)
+        else:
+            sem = asyncio.Semaphore(concurrency)
+
+            async def _bounded(
+                index: int, result: ScenarioResult, definition: AnswerAuditDefinition
+            ) -> None:
+                async with sem:
+                    await _audit_one(index, result, definition)
+
+            await asyncio.gather(
+                *(
+                    _bounded(index, result, definition)
+                    for index, (result, definition) in enumerate(audit_results)
+                )
+            )
     finally:
         try:
             await judge.aclose()
