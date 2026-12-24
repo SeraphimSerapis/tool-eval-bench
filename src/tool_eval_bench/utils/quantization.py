@@ -44,6 +44,12 @@ _GGUF_NATIVE_TYPE = re.compile(
 # K-quants with llama.cpp's S/M/L sizes and Unsloth's XL. The lookbehind keeps
 # ik_llama.cpp's IQ4_K, a different type, from reading as Q4_K.
 _GGUF_K_QUANT = re.compile(r"(?<![A-Z0-9])(Q\d+_K(?:_(?:XL|[SML]))?)")
+# Delimited MLX / bit-width / bitsandbytes tokens so names like
+# "mlx-community/Qwen3-8B-4bit", "Qwen3-8B-4bit-MLX", and "…-bnb-4bit" match
+# without false positives on "Airbnb-4bit" or "1bitLLM".
+_MLX_WORD = re.compile(r"(?<![A-Z0-9])MLX(?![A-Z0-9])")
+_BIT_WIDTH = re.compile(r"(?<![A-Z0-9])(\d+)BIT(?![A-Z0-9])")
+_BNB_BIT = re.compile(r"(?<![A-Z0-9])(?:BNB[-_]([48])BIT|([48])BIT[-_]BNB)(?![A-Z0-9])")
 
 # llama_ftype_name() in llama.cpp's src/llama-model-loader.cpp, which /props
 # reports as model_ftype, mapped to the labels guess_quantization produces.
@@ -124,13 +130,13 @@ def guess_quantization(model_name: str | None) -> str | None:
     native_gguf = _GGUF_NATIVE_TYPE.search(upper)
     if native_gguf:
         return native_gguf.group(1)
-    # mlx-community names only its organization: "mlx-community/Qwen3-8B-4bit".
-    mlx_match = re.search(r"(?<![A-Z0-9])MLX(?![A-Z0-9]).*?(?<![A-Z0-9])(\d+)BIT", upper)
-    if mlx_match:
-        return f"MLX-{mlx_match.group(1)}bit"
-    bnb_match = re.search(r"BNB-(\d)BIT", upper)
+    bnb_match = _BNB_BIT.search(upper)
     if bnb_match:
-        return f"BNB{bnb_match.group(1)}"
+        return f"BNB{bnb_match.group(1) or bnb_match.group(2)}"
+    if _MLX_WORD.search(upper):
+        bit_match = _BIT_WIDTH.search(upper)
+        if bit_match:
+            return f"MLX-{bit_match.group(1)}bit"
     for keyword in _QUANT_KEYWORDS:
         if keyword in upper:
             return keyword

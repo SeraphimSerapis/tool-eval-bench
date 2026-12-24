@@ -190,6 +190,15 @@ async def test_individual_probes() -> None:
         ("unsloth/Llama-3.2-3B-Instruct-bnb-4bit", "BNB4"),
         ("unsloth/Llama-3.2-3B-Instruct-bnb-8bit", "BNB8"),
         ("local/Qwen3-8B-4bit", None),
+        ("org/Qwen3-8B-4bit-MLX", "MLX-4bit"),
+        ("mlx-community/1bitLLM-2B-bf16", "BF16"),
+        ("mlx-community/Qwen3-8B-4bitNet", None),
+        ("unsloth/Llama-3.2-3B-Instruct-bnb_4bit", "BNB4"),
+        ("org/Llama-3.2-3B-4bit-bnb", "BNB4"),
+        ("org/Airbnb-4bit-model", None),
+        ("org/model-bnb-4bitnet", None),
+        ("org/model-bnb-2bit", None),
+        ("my-mlx-cache/Llama-3.2-3B-bnb-4bit", "BNB4"),
     ],
 )
 def test_guess_quantization(name: str | None, expected: str | None) -> None:
