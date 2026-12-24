@@ -746,6 +746,10 @@ async def test_csv_export_neutralizes_formula_injection_in_web_and_cli_without_t
     assert "dir[bold]" in cli_out
     assert "export[1].csv" in cli_out
 
+    raw_csv = out_csv.read_bytes()
+    assert b"\r\r\n" not in raw_csv
+    assert b'"\'\n=1+1"' in raw_csv
+
     with out_csv.open("r", encoding="utf-8", newline="") as fh:
         cli_rows = {r["run_id"]: r for r in csv.DictReader(fh)}
     assert cli_rows["csv-formula-run"]["model"].startswith("'=CMD")
