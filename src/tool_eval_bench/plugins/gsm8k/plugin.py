@@ -19,6 +19,7 @@ from tool_eval_bench.domain.plugin import (
 )
 from tool_eval_bench.domain.redaction import redact_urls
 from tool_eval_bench.plugins._runner import (
+    accuracy_interval_text,
     accuracy_result_details,
     escape_md_cell,
     rating_for_score_thresholds,
@@ -165,6 +166,7 @@ class GSM8KPlugin(BenchmarkPlugin):
                 total=total,
                 errors=error_count,
                 truncated=truncated_count,
+                interval=True,
                 extra={
                     "n_shots": n_shots,
                     "dataset_size": len(all_items),
@@ -247,10 +249,12 @@ class GSM8KPlugin(BenchmarkPlugin):
     def render_report_section(self, result: BenchmarkResult) -> list[str]:
         """Render GSM8K results as Markdown."""
         details = result.details
+        interval = accuracy_interval_text(details)
         md: list[str] = [
             "## GSM8K — Grade School Math",
             "",
             f"- **Accuracy**: **{result.score:.1f}%** ({details['correct']}/{details['total']})",
+            *([f"- **95% interval**: {interval}"] if interval else []),
             f"- **Rating**: {result.rating}",
             f"- **Few-shot examples**: {details.get('n_shots', 8)}-shot CoT",
             f"- **Dataset**: openai/gsm8k test ({details.get('dataset_size', '?')} total, "

@@ -10,6 +10,7 @@ from tool_eval_bench.adapters.base import (
     BackendAdapter,
     ChatCompletionResult,
 )
+from tool_eval_bench.plugins._runner import accuracy_interval_text, accuracy_result_details
 from tool_eval_bench.plugins.gsm8k.dataset import GSM8KItem
 from tool_eval_bench.plugins.gsm8k.plugin import GSM8KPlugin
 from tool_eval_bench.plugins.ifeval.dataset import IFEvalItem
@@ -166,6 +167,100 @@ async def test_plugin_errors_use_total_denominator_and_mark_incomplete() -> None
     )
     assert ifeval_result.score == 50.0
     assert ifeval_result.details["status"] == "incomplete"
+
+
+# Bounds solved separately as the roots of (p - k/n)^2 = 1.96^2 * p(1 - p) / n, not read off the code.
+@pytest.mark.parametrize(
+    ("correct", "total", "expected"),
+    [
+        (14, 20, [48.1, 85.5]),
+        (18, 20, [69.9, 97.2]),
+        (0, 20, [0.0, 16.1]),
+        (20, 20, [83.9, 100.0]),
+        (1, 1, [20.7, 100.0]),
+        (0, 0, None),
+    ],
+)
+def test_accuracy_interval_is_additive_and_matches_hand_worked_bounds(
+    correct: int, total: int, expected: list[float] | None
+) -> None:
+    plain = accuracy_result_details(correct=correct, total=total, errors=0)
+    with_interval = accuracy_result_details(correct=correct, total=total, errors=0, interval=True)
+
+    assert "accuracy_ci95" not in plain and accuracy_interval_text(plain) is None
+    stored = with_interval.pop("accuracy_ci95", None)
+    assert stored == expected
+    assert with_interval == plain
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("plugin", "reply", "items", "key"),
+    [
+        (
+            GSM8KPlugin(),
+            "#### 1",
+            [GSM8KItem(i, f"Q{i}", "#### 1", 1.0) for i in range(4)],
+            "accuracy",
+        ),
+        (
+            MMLUPlugin(),
+            "A",
+            {
+                "test": [
+                    MMLUItem(i, f"Q{i}", "anatomy", ["a", "b", "c", "d"], 0) for i in range(4)
+                ],
+                "dev": [],
+            },
+            "accuracy",
+        ),
+        (
+            MMLUProPlugin(),
+            "A",
+            {
+                "test": [
+                    MMLUProItem(i, f"Q{i}", "math", ["a", "b", "c", "d"], 0) for i in range(4)
+                ],
+                "validation": [],
+            },
+            "accuracy",
+        ),
+        (
+            IFEvalPlugin(),
+            "No commas here.",
+            # Two instructions per prompt: the interval counts 4 prompts, not 8 instructions.
+            [IFEvalItem(i, f"P{i}", ["punctuation:no_comma"] * 2, [{}, {}]) for i in range(4)],
+            "prompt_accuracy",
+        ),
+    ],
+    ids=["gsm8k", "mmlu", "mmlu-pro", "ifeval"],
+)
+async def test_accuracy_interval_uses_the_score_denominator(
+    plugin: Any, reply: str, items: Any, key: str
+) -> None:
+    result = await plugin.run(
+        MockAdapter(reply, fail_after=2),
+        model="m",
+        base_url="http://localhost:8000",
+        _preloaded_items=items,
+        n_shots=0,
+        concurrency=1,
+    )
+
+    # Two right and two errored: 2 of 4, as the score counts them. Over the two
+    # answered questions it would read 34.2 to 100.
+    assert (result.score, result.details["errors"]) == (50.0, 2)
+    assert {k: v for k, v in result.details.items() if k.endswith("_ci95")} == {
+        f"{key}_ci95": [15.0, 85.0]
+    }
+
+    lines = plugin.render_report_section(result)
+    shown = [line for line in lines if "15.0% to 85.0%" in line]
+    assert len(shown) == 1 and "95% interval" in shown[0].lower()
+
+    # A result without the field, such as one built before it existed, renders as before.
+    del result.details[f"{key}_ci95"]
+    assert plugin.render_report_section(result) == [line for line in lines if line != shown[0]]
 
 
 @pytest.mark.asyncio
@@ -459,6 +554,7 @@ def test_plugin_runners_complete_cached_lifecycles(
                 "errors": 1,
                 "answered": 2,
                 "completion_rate": 66.67,
+                "accuracy_ci95": [6.1, 79.2],
             },
             duration_seconds=1,
             total_tokens=10,
@@ -523,6 +619,7 @@ def test_plugin_runners_complete_cached_lifecycles(
                 "errors": 1,
                 "answered": 2,
                 "completion_rate": 66.67,
+                "prompt_accuracy_ci95": [6.3, 79.3],
                 "prompt_accuracy": 50.0,
                 "instructions_passed": 3,
                 "instructions_total": 4,
@@ -557,6 +654,7 @@ def test_plugin_runners_complete_cached_lifecycles(
                 "errors": 1,
                 "answered": 2,
                 "completion_rate": 66.67,
+                "accuracy_ci95": [6.2, 79.1],
                 "dataset": "clean",
                 "dataset_repo": "adamallcock/mmlu-pro-clean",
                 "categories": {"math": {"accuracy": 50.0}},
@@ -616,6 +714,19 @@ def test_plugin_runners_complete_cached_lifecycles(
     output = console.export_text()
     assert "MMLU-Pro Accuracy:" in output
     assert "IFEval Prompt Accuracy" in output
+    # The MMLU result above carries no interval, so its line must not show one.
+    interval_lines = [line for line in output.splitlines() if "95% interval" in line]
+    assert [line.split(":")[0].strip() for line in interval_lines] == [
+        "GSM8K Accuracy",
+        "MMLU-Pro Accuracy",
+        "IFEval Prompt Accuracy",
+    ]
+    assert [line.split("interval ")[1].strip() for line in interval_lines] == [
+        "6.1% to 79.2%",
+        "6.2% to 79.1%",
+        "6.3% to 79.3%",
+    ]
+    assert persisted[0]["scores"]["accuracy_ci95"] == [6.1, 79.2]
     assert output.count("counted in accuracy; 2/3 answered") == 4
     assert "excluded from accuracy" not in output
     assert all(item["scores"]["completion_rate"] == 66.67 for item in persisted)

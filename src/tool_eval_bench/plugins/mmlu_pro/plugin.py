@@ -24,6 +24,7 @@ from tool_eval_bench.domain.plugin import (
 )
 from tool_eval_bench.domain.redaction import redact_urls
 from tool_eval_bench.plugins._runner import (
+    accuracy_interval_text,
     accuracy_result_details,
     escape_md_cell,
     rating_for_score_thresholds,
@@ -300,6 +301,7 @@ class MMLUProPlugin(BenchmarkPlugin):
                 total=total,
                 errors=error_count,
                 truncated=truncated_count,
+                interval=True,
                 extra={
                     "n_shots": n_shots,
                     "dataset": variant,
@@ -330,10 +332,12 @@ class MMLUProPlugin(BenchmarkPlugin):
     def render_report_section(self, result: BenchmarkResult) -> list[str]:
         """Render Markdown report section for MMLU-Pro results."""
         d = result.details
+        interval = accuracy_interval_text(d)
         lines = [
             "## MMLU-Pro — 10-Choice Multitask Reasoning",
             "",
             f"**Accuracy:** {result.score:.1f}% ({d['correct']}/{d['total']})",
+            *([f"**95% Interval:** {interval}"] if interval else []),
             f"**Rating:** {result.rating}",
             f"**Dataset:** {d.get('dataset_repo', 'TIGER-Lab/MMLU-Pro')} ({d.get('dataset', 'original')})",
             f"**Duration:** {result.duration_seconds:.1f}s",

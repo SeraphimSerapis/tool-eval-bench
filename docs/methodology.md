@@ -357,6 +357,23 @@ All accuracy plugins divide by the total selected item count so request errors (
 generation stopped normally, GSM8K/MMLU/MMLU-Pro/IFEval grade reasoning text; `finish_reason == "length"`
 with empty `content` marks the item `truncated` and wrong.
 
+### Accuracy intervals
+
+GSM8K, MMLU-Pro, MMLU, and IFEval prompt-level accuracy are reported with a 95% Wilson interval,
+stored as `accuracy_ci95` (`prompt_accuracy_ci95` for IFEval) in percent. It uses the score's own
+counts, so errored and truncated items are misses in both. 14 of 20 right is 70.0% with an interval
+of 48.1% to 85.5%; 140 of 200 is 70.0% with 63.3% to 75.9%.
+
+- It covers the luck of which questions were asked, treating them as independent and typical of the
+  benchmark. It does not cover sampling temperature, prompt wording, or wrong answer keys. GSM8K
+  without `--gsm8k-shuffle` takes the first questions of the split, not a random draw.
+- It describes one run. Two overlapping intervals do not show that two models are equal, and two
+  runs over the same questions need a paired test.
+- MMLU and MMLU-Pro sample proportionally per subject or category, which usually makes the interval
+  slightly wider than needed.
+- IFEval instruction-level accuracy has none, because instructions in one prompt are not
+  independent. Needle and Decision models have none either. Toolscale reports its own per cell.
+
 GSM8K, MMLU, MMLU-Pro, and IFEval download via `datasets` (`[hf]` extra, pinned to fixed commits
 recorded in `<split>.manifest.json`) or the HuggingFace Datasets Server REST fallback
 (`plugins/hf_utils.py`, caching JSONL under `data/<benchmark>/`). Each run stores

@@ -18,6 +18,7 @@ from tool_eval_bench.domain.plugin import (
     raise_for_transport_error,
 )
 from tool_eval_bench.plugins._runner import (
+    accuracy_interval_text,
     accuracy_result_details,
     escape_md_cell,
     rating_for_score_thresholds,
@@ -214,6 +215,7 @@ class IFEvalPlugin(BenchmarkPlugin):
                 total=total,
                 errors=error_count,
                 truncated=truncated_count,
+                interval=True,
                 correct_key="prompts_passed",
                 accuracy_key="prompt_accuracy",
                 extra={
@@ -244,11 +246,13 @@ class IFEvalPlugin(BenchmarkPlugin):
     def render_report_section(self, result: BenchmarkResult) -> list[str]:
         """Render Markdown report section for IFEval results."""
         d = result.details
+        interval = accuracy_interval_text(d, accuracy_key="prompt_accuracy")
         lines = [
             "## IFEval — Instruction Following Evaluation",
             "",
             f"**Prompt-level Accuracy:** {d.get('prompt_accuracy', 0):.1f}% "
             f"({d['prompts_passed']}/{d['total']})",
+            *([f"**Prompt-level 95% Interval:** {interval}"] if interval else []),
             f"**Instruction-level Accuracy:** {d.get('instruction_accuracy', 0):.1f}% "
             f"({d.get('instructions_passed', 0)}/{d.get('instructions_total', 0)})",
             f"**Rating:** {result.rating}",

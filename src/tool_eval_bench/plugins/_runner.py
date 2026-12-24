@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import Any, TypeVar
 
@@ -35,6 +36,21 @@ def rating_for_score_thresholds(
     return _RATING_LABELS[-1]
 
 
+def wilson_interval(successes: int, total: int, z: float = 1.96) -> tuple[float, float]:
+    """95% Wilson score interval for a proportion, in percent.
+
+    Wilson rather than the normal approximation because scores near 0% or 100%
+    are common here, and the normal interval collapses to a point there.
+    """
+    if total <= 0:
+        return (0.0, 0.0)
+    p = successes / total
+    denom = 1 + z * z / total
+    centre = (p + z * z / (2 * total)) / denom
+    half = z * math.sqrt(p * (1 - p) / total + z * z / (4 * total * total)) / denom
+    return (round(max(0.0, centre - half) * 100, 1), round(min(1.0, centre + half) * 100, 1))
+
+
 def accuracy_result_details(
     *,
     correct: int,
@@ -43,9 +59,16 @@ def accuracy_result_details(
     truncated: int = 0,
     correct_key: str = "correct",
     accuracy_key: str = "accuracy",
+    interval: bool = False,
     extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build standard completion/accuracy summary fields for ``BenchmarkResult.details``."""
+    """Build standard completion/accuracy summary fields for ``BenchmarkResult.details``.
+
+    Set ``interval`` when the score is one right-or-wrong result per independent
+    question. It stores the 95% Wilson interval over the same ``correct`` and
+    ``total`` as the score, so errored and truncated items count as misses in
+    both. Leave it off for repeated items, designed grids, and weighted scores.
+    """
     answered = total - errors
     accuracy = (correct / total * 100) if total else 0.0
     details: dict[str, Any] = {
@@ -59,9 +82,22 @@ def accuracy_result_details(
         "truncated": truncated,
         accuracy_key: round(accuracy, 2),
     }
+    if interval and total > 0:
+        details[f"{accuracy_key}_ci95"] = list(wilson_interval(correct, total))
     if extra:
         details.update(extra)
     return details
+
+
+def accuracy_interval_text(
+    details: Mapping[str, Any], *, accuracy_key: str = "accuracy"
+) -> str | None:
+    """The stored interval as ``"48.1% to 85.5%"``, or ``None`` when there is none."""
+    interval = details.get(f"{accuracy_key}_ci95")
+    if not interval:
+        return None
+    low, high = interval
+    return f"{low:.1f}% to {high:.1f}%"
 
 
 async def run_concurrent_items(

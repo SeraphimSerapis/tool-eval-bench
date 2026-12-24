@@ -208,6 +208,8 @@ async def test_needle_plugin_execution_errors_truncation_and_lazy_build(
         {"context_tokens": 1024, "depth_percent": 0.0, "found": True},
         {"context_tokens": 1024, "depth_percent": 1.0, "found": False},
     ]
+    # Grid cells are not independent questions, so retrieval carries no interval.
+    assert "accuracy_ci95" not in partial.details
     report = "\n".join(plugin.render_report_section(partial))
     assert all(
         s in report
