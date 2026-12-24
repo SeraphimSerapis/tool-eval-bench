@@ -14,25 +14,25 @@ _VALID_LETTERS = {"A", "B", "C", "D"}
 # only in parentheses or when it ends the response ("the answer is b.").
 # Otherwise "the answer is clearly B" reads the C of "clearly", and "the answer
 # is a prime" reads the article as A.
-_EMPH = r"[*_`]*"
+_EMPH = r"[*_`]*+"
 _LETTER = (
     rf"{_EMPH}(?:"
     rf"\({_EMPH}([A-Da-d]){_EMPH}\)"
     rf"|([A-D])\b"
-    rf"|([a-d])(?={_EMPH}\s*[.)]?\s*$)"
+    rf"|([a-d])(?={_EMPH}\s*+[.)]?\s*+$)"
     rf")"
 )
 
 # Patterns ordered by priority
 _BOXED_RE = re.compile(r"\\boxed\{\s*(?:\\(?:text|mathrm|mathbf)\{\s*)?\(?([A-Da-d])\)?\s*\}?\s*\}")
-_ANSWER_IS_RE = re.compile(rf"(?i:(?:the\s+)?answer\s+is){_EMPH}\s*:?{_EMPH}\s*{_LETTER}")
-_ANSWER_COLON_RE = re.compile(rf"(?i:answer){_EMPH}\s*:{_EMPH}\s*{_LETTER}")
+_ANSWER_IS_RE = re.compile(rf"(?i:(?:the\s+)?answer\s+is){_EMPH}\s*+:?{_EMPH}\s*+{_LETTER}")
+_ANSWER_COLON_RE = re.compile(rf"(?i:answer){_EMPH}\s*+:{_EMPH}\s*+{_LETTER}")
 _STANDALONE_LETTER_RE = re.compile(r"\b([A-D])\b")
 _FINAL_ANSWER_RE = re.compile(
-    rf"(?i:final\s+answer|i\s+(?:choose|select|pick)){_EMPH}\s*(?i:is|:)?{_EMPH}\s*{_LETTER}"
+    rf"(?i:final\s+answer|i\s+(?:choose|select|pick)){_EMPH}\s*+(?i:is|:)?{_EMPH}\s*+{_LETTER}"
 )
 _SELECTION_RE = re.compile(
-    rf"(?i:(?:choose|select|pick)\s+|(?:option|choice|letter){_EMPH}\s*(?:is|:){_EMPH}\s*){_LETTER}"
+    rf"(?i:(?:choose|select|pick)\s+|(?:option|choice|letter){_EMPH}\s*+(?:is|:){_EMPH}\s*+){_LETTER}"
 )
 
 

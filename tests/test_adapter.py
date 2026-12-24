@@ -2900,3 +2900,88 @@ async def test_anthropic_stream_keeps_duplicate_argument_keys_for_strict_validat
         stream=True,
     )
     assert result.tool_calls[0].arguments_str == raw
+
+
+@pytest.mark.parametrize("adapter_cls", [OpenAICompatibleAdapter, AnthropicAdapter, GeminiAdapter])
+@pytest.mark.parametrize(
+    "raw_body",
+    [
+        b"\xff\xfe\xfd",
+        b"[" * 10000 + b"]" * 10000,
+    ],
+)
+async def test_stream_non_sse_fallback_degrades_on_invalid_bytes_and_deep_json(
+    adapter_cls: type[OpenAICompatibleAdapter | AnthropicAdapter | GeminiAdapter],
+    raw_body: bytes,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, content=raw_body, headers={"content-type": "application/json"}, request=request
+        )
+
+    adapter = adapter_cls(max_retries=0)
+    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))  # noqa: SLF001
+    try:
+        result = await adapter.chat_completion(
+            model="test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            base_url="http://localhost:8000",
+            stream=True,
+        )
+    finally:
+        await adapter.aclose()
+    assert result.malformed is True
+
+
+def test_sse_and_adapter_helpers_survive_deep_json_and_bad_ipv6_url() -> None:
+    from tool_eval_bench.adapters.anthropic import _apply_streamed_input_json, _parse_arguments
+    from tool_eval_bench.adapters.gemini import _to_gemini_contents, _tool_result_response
+    from tool_eval_bench.adapters.openai_compat import _is_complete_json
+    from tool_eval_bench.adapters.wire_format import detect_wire_format
+    from tool_eval_bench.utils.sse import PreEventLines, SseDataBuffer, parse_sse_error_field
+
+    deep = "[" * 10000 + "]" * 10000
+    assert parse_sse_error_field(deep) == deep
+    pel = PreEventLines()
+    pel.add(deep)
+    assert pel.json() is None
+    buf = SseDataBuffer()
+    assert buf.push_data(deep) is None
+    assert buf.push_data("{") is None
+    assert buf.push_data(deep) is None
+
+    assert _is_complete_json(deep) is False
+    assert _parse_arguments(deep) == {}
+    block: dict[str, Any] = {"type": "tool_use", "input": {}}
+    _apply_streamed_input_json(block, [deep])
+    assert block["input"] == {} and block["_raw_arguments"] == deep
+    assert _tool_result_response(deep, "fn") == {"result": deep}
+    contents, _ = _to_gemini_contents(
+        [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": deep}}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": deep},
+        ]
+    )
+    assert contents[0]["parts"][0]["functionCall"]["args"] == {}
+    assert detect_wire_format("http://[invalid") == "openai"
+
+
+def test_fuzz_json_repair_and_sse_never_crash() -> None:
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    from tool_eval_bench.utils.json_repair import repair_json_object
+    from tool_eval_bench.utils.sse import SseDataBuffer, parse_sse_error_field
+
+    @settings(max_examples=50, deadline=None)
+    @given(st.text(max_size=500))
+    def check(text: str) -> None:
+        repair_json_object(text)
+        parse_sse_error_field(text)
+        SseDataBuffer().push_data(text)
+
+    check()

@@ -129,7 +129,7 @@ def _parse_arguments(raw: Any) -> dict[str, Any]:
         return raw
     try:
         parsed = json.loads(raw or "{}")
-    except (json.JSONDecodeError, TypeError):
+    except (json.JSONDecodeError, TypeError, RecursionError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
 
@@ -358,7 +358,7 @@ def _apply_streamed_input_json(block: dict[str, Any], fragments: list[str]) -> N
         return
     try:
         parsed = json.loads(raw, object_pairs_hook=unique_json_object)
-    except ValueError:  # malformed JSON or a duplicate key
+    except (ValueError, RecursionError):  # malformed JSON, duplicate key, or excessive nesting
         block["input"] = {}
         block["_raw_arguments"] = raw
         return

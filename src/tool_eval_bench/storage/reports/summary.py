@@ -330,7 +330,7 @@ def write_summary_report(
             md.append(f"- Trial {i + 1}: `{_relative_report_path(rp, folder)}`")
         md.append("")
 
-    path.write_text("\n".join(md), encoding="utf-8")
+    path.write_text("\n".join(md), encoding="utf-8", errors="replace")
     return path
 
 

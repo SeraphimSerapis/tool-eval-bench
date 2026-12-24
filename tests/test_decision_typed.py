@@ -940,3 +940,52 @@ def test_decision_calibration_metrics_bar_and_registration() -> None:
         run_context=None,
     )
     assert calls == ["needle", "decision"] and stopped is True
+
+
+@pytest.mark.asyncio
+async def test_systemone_tolerates_malformed_usage_and_deep_json_and_kl_guards_inf() -> None:
+    question = {"q": YesNoQuestion("yes or no?")}
+
+    for raw_body in (
+        b'{"answers": {"q": {"noul": 0.5}}, "usage": {"input_tokens": [1, 2]}}',
+        b'{"answers": {"q": {"noul": 0.5}}, "usage": {"input_tokens": "abc"}}',
+        b'{"answers": {"q": {"noul": 0.5}}, "usage": {"input_tokens": 1e309}}',
+    ):
+        adapter = SystemOneAdapter(max_retries=0)
+        adapter._client = httpx.AsyncClient(  # noqa: SLF001
+            transport=httpx.MockTransport(
+                lambda req, body=raw_body: httpx.Response(
+                    200, content=body, headers={"content-type": "application/json"}, request=req
+                )
+            )
+        )
+        try:
+            res = await adapter.decide(
+                model="m", state="s", questions=question, base_url="http://localhost:8000"
+            )
+        finally:
+            await adapter.aclose()
+        assert res.input_tokens == 0
+
+    deep_adapter = SystemOneAdapter(max_retries=0)
+    deep_adapter._client = httpx.AsyncClient(  # noqa: SLF001
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(
+                200,
+                content=b"[" * 10000 + b"]" * 10000,
+                headers={"content-type": "application/json"},
+                request=req,
+            )
+        )
+    )
+    try:
+        with pytest.raises(ValueError, match="nesting limit"):
+            await deep_adapter.decide(
+                model="m", state="s", questions=question, base_url="http://localhost:8000"
+            )
+    finally:
+        await deep_adapter.aclose()
+
+    for bad_prob in (float("inf"), float("-inf"), float("nan")):
+        kl = kl_divergence({"a": 0.8, "b": 0.2}, {"a": bad_prob, "b": 0.2})
+        assert math.isfinite(kl)

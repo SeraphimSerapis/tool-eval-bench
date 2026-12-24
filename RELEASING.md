@@ -58,7 +58,7 @@ Checklist for publishing a new release.
    uv pip check --python /tmp/tool-eval-wheel-smoke/bin/python
    /tmp/tool-eval-wheel-smoke/bin/tool-eval-bench --version
    /tmp/tool-eval-wheel-smoke/bin/tool-eval-bench --help
-   for command in run probe bench spec-live decision-live plugin compare compare-report history leaderboard export resume delete serve card; do
+   for command in run probe doctor drift bench matrix spec-live decision-live plugin compare compare-report history leaderboard export resume delete serve card; do
      /tmp/tool-eval-wheel-smoke/bin/tool-eval-bench "$command" --help >/dev/null
    done
    ```

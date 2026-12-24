@@ -110,7 +110,7 @@ _QUANT_KEYWORDS: tuple[str, ...] = (
 
 def guess_quantization(model_name: str | None) -> str | None:
     """Infer quantization from model name heuristics."""
-    if not model_name:
+    if not isinstance(model_name, str) or not model_name:
         return None
     upper = model_name.upper()
     # AutoRound pattern (check before generic INT4/INT8)

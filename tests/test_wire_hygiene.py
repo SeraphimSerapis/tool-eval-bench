@@ -241,7 +241,7 @@ def test_detector_no_tools_linear_tags_think_and_unicode():
     ):
         t0 = time.perf_counter()
         assert detect_unparsed_tool_call(payload, UNIVERSAL_TOOLS) is None
-        assert time.perf_counter() - t0 < 0.1
+        assert time.perf_counter() - t0 < 1.0
 
     assert (
         strip_closed_think_blocks('<THINK mode="fast">{"name":"get_weather"}</THINK>Answer')

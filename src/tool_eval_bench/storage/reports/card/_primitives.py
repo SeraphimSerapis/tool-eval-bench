@@ -39,8 +39,7 @@ MID = " \u00b7 "
 HEADER_H = 32
 DOT_FILL = "#0B1020"
 
-# Heights a panel needs in its compact (summary-only) state and as a hint strip.
-COMPACT_H = 128.0
+# Height a panel needs as a hint strip.
 HINT_H = 88.0
 # Small labels (axes, legends) stay at least this size so a card shared at
 # phone width is still readable.

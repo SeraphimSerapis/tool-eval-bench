@@ -327,12 +327,14 @@ class TestWebEndpoint:
         _store(PARTIAL, status="running")
         app = create_app(token=TEST_TOKEN)
         session = app.state.live_hub.register(PARTIAL, model="m", backend="vllm", total=1)
-        session.task = asyncio.create_task(asyncio.sleep(30))
+        session.task = asyncio.create_task(asyncio.Event().wait())
         try:
             async with web_client(app) as client:
                 resp = await client.post("/api/runs/delete", json={"run_ids": [PARTIAL]})
         finally:
             session.task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await session.task
         assert resp.status_code == 409
         with RunRepository() as repo:
             assert repo.get(PARTIAL) is not None

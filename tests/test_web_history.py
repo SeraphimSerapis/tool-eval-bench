@@ -345,7 +345,7 @@ async def test_json_post_validation_and_bulk_delete_caps(seeded_db: str) -> None
 
         # Deleting a run that is still live in this server returns 409.
         live = app.state.live_hub.register("live-run", model="m", backend="vllm", total=1)
-        live.task = asyncio.create_task(asyncio.sleep(10))
+        live.task = asyncio.create_task(asyncio.Event().wait())
         try:
             conflict = await client.post("/api/runs/delete", json={"run_ids": ["live-run"]})
             assert conflict.status_code == 409

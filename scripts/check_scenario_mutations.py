@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -53,6 +55,12 @@ def run_contract(source: Path, selector: str, *, mutated: bool) -> None:
             str(report),
             "-q",
             "--tb=short",
+            "-p",
+            "no:cov",
+            "-p",
+            "no:xdist",
+            "-p",
+            "no:cacheprovider",
         ],
         cwd=source,
         capture_output=True,
@@ -77,20 +85,44 @@ def run_contract(source: Path, selector: str, *, mutated: bool) -> None:
         raise SystemExit(f"Expected a verdict assertion for {selector}\n{run.stdout}")
 
 
+def _prepare_copy(tmp: Path, name: str, mutation: tuple[str, str, str, str] | None) -> Path:
+    source = tmp / name / "src"
+    shutil.copytree(ROOT / "src", source, ignore=shutil.ignore_patterns("__pycache__"))
+    if mutation is not None:
+        module, before, after, _selector = mutation
+        path = source / "tool_eval_bench/evals/scenarios" / module
+        original = path.read_text(encoding="utf-8")
+        if original.count(before) != 1:
+            raise SystemExit(f"Update mutation for {module}: expected one matching expression")
+        path.write_text(original.replace(before, after), encoding="utf-8")
+    return source
+
+
 def main() -> None:
+    baseline_selector = " or ".join(f"({case[3]})" for case in MUTATIONS)
     with tempfile.TemporaryDirectory() as tmp:
-        source = Path(tmp) / "src"
-        shutil.copytree(ROOT / "src", source, ignore=shutil.ignore_patterns("__pycache__"))
-        run_contract(source, " or ".join(f"({case[3]})" for case in MUTATIONS), mutated=False)
-        for module, before, after, selector in MUTATIONS:
-            path = source / "tool_eval_bench/evals/scenarios" / module
-            original = path.read_text(encoding="utf-8")
-            if original.count(before) != 1:
-                raise SystemExit(f"Update mutation for {module}: expected one matching expression")
-            path.write_text(original.replace(before, after), encoding="utf-8")
-            run_contract(source, selector, mutated=True)
-            path.write_text(original, encoding="utf-8")
-            print(f"Detected scoring mutation in {module}")
+        tmp_path = Path(tmp)
+        tasks: list[tuple[str, Path, str, bool]] = [
+            ("baseline", _prepare_copy(tmp_path, "baseline", None), baseline_selector, False)
+        ]
+        for idx, mutation in enumerate(MUTATIONS):
+            source = _prepare_copy(tmp_path, f"mut-{idx}", mutation)
+            tasks.append((mutation[0], source, mutation[3], True))
+
+        max_workers = min(len(tasks), max(1, os.cpu_count() or 1))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [
+                (
+                    label,
+                    mutated,
+                    pool.submit(run_contract, source, selector, mutated=mutated),
+                )
+                for label, source, selector, mutated in tasks
+            ]
+            for label, mutated, future in futures:
+                future.result()
+                if mutated:
+                    print(f"Detected scoring mutation in {label}")
 
 
 if __name__ == "__main__":

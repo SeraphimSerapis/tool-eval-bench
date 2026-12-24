@@ -332,20 +332,6 @@ def window_capped_deep() -> CardData:
     )
 
 
-def _subset(**changes: object) -> ToolEvalSummary:
-    te = ToolEvalSummary(
-        score=100.0,
-        rating="★★★★★ Excellent",
-        passed=3,
-        partial=0,
-        failed=0,
-        total=3,
-        categories=(CategoryScore("A", "Tool Selection", 100.0),),
-        suite_size=69,
-    )
-    return replace(te, **changes)  # type: ignore[arg-type]
-
-
 def subset_3_of_69() -> CardData:
     return replace(real_sparse(), accuracy=())
 

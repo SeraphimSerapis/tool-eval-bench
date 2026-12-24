@@ -1313,3 +1313,21 @@ def test_s5_all_rejected_matrix_sweep_exits_1(
     assert ex.value.code == 1
     stored = run_queries.recent_runs(limit=1, run_type="matrix")[0]
     assert stored["status"] == "failed"
+
+
+@pytest.mark.parametrize(
+    ("filename", "content"),
+    [
+        ("deep.json", "[" * 10000 + "]" * 10000),
+        ("deep.yaml", "[" * 2000 + "]" * 2000),
+    ],
+)
+def test_load_matrix_spec_file_rejects_excessive_nesting(
+    tmp_path: Path, filename: str, content: str
+) -> None:
+    from tool_eval_bench.application.matrix import load_matrix_spec_file
+
+    spec_file = tmp_path / filename
+    spec_file.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid syntax"):
+        load_matrix_spec_file(spec_file)

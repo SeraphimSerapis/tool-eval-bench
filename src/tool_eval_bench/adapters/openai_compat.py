@@ -79,7 +79,7 @@ def _repair_streamed_tool_args(s: str) -> str:
 def _is_complete_json(raw: str) -> bool:
     try:
         json.loads(raw)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         return False
     return True
 

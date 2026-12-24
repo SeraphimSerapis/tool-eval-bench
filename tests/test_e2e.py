@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import tempfile
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -99,11 +100,10 @@ async def test_e2e_single_scenario_pipeline() -> None:
         assert scores["max_points"] == 2
 
         # --- Verify SQLite persistence ---
-        conn = sqlite3.connect(db_path)
-        rows = conn.execute("SELECT run_id, status FROM scenario_runs").fetchall()
+        with closing(sqlite3.connect(db_path)) as conn:
+            rows = conn.execute("SELECT run_id, status FROM scenario_runs").fetchall()
         assert len(rows) == 1
         assert rows[0][1] == "completed"
-        conn.close()
 
         # --- Verify Markdown report ---
         report_path = result["report_path"]
@@ -144,11 +144,10 @@ async def test_e2e_fail_scenario_persists() -> None:
         assert result["scores"]["total_points"] == 0
 
         # Still persisted
-        conn = sqlite3.connect(db_path)
-        rows = conn.execute("SELECT status FROM scenario_runs").fetchall()
+        with closing(sqlite3.connect(db_path)) as conn:
+            rows = conn.execute("SELECT status FROM scenario_runs").fetchall()
         assert len(rows) == 1
         assert rows[0][0] == "completed"
-        conn.close()
         repo.close()
 
 

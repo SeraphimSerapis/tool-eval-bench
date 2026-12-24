@@ -74,13 +74,13 @@ def _answer() -> ChatCompletionResult:
 
 
 class _FakeAdapter:
-    def __init__(self, delay_s: float = 0.0) -> None:
-        self.delay_s, self.calls = delay_s, 0
+    def __init__(self, release: asyncio.Event | None = None) -> None:
+        self.release, self.calls = release, 0
 
     async def chat_completion(self, **_: Any) -> ChatCompletionResult:
         self.calls += 1
-        if self.delay_s > 0:
-            await asyncio.sleep(self.delay_s)
+        if self.release is not None:
+            await self.release.wait()
         return _answer()
 
     async def aclose(self) -> None:
@@ -88,9 +88,14 @@ class _FakeAdapter:
 
 
 class _StallAfterFirst(_FakeAdapter):
+    def __init__(self) -> None:
+        super().__init__()
+        self.stalled = asyncio.Event()
+
     async def chat_completion(self, **_: Any) -> ChatCompletionResult:
         self.calls += 1
         if self.calls > 1:
+            self.stalled.set()
             await asyncio.Event().wait()
         return _answer()
 
@@ -183,14 +188,6 @@ def _store_run(db_path: str, run_id: str, *, status: str, **overrides: Any) -> N
                 "scores": {"scenario_results": []},
             }
         )
-
-
-async def _wait_for(predicate: Any, *, timeout: float = 5.0) -> None:
-    deadline = asyncio.get_running_loop().time() + timeout
-    while not predicate():
-        if asyncio.get_running_loop().time() > deadline:
-            raise AssertionError("condition not reached in time")
-        await asyncio.sleep(0.01)
 
 
 @pytest.mark.asyncio
@@ -563,11 +560,8 @@ async def test_stop_keeps_real_checkpoints_and_resume_replays_them(
     async with web_client(app) as client:
         run_id = (await client.post("/api/runs", json=_LAUNCH)).json()["run_id"]
         sess = app.state.live_hub.get(run_id)
-        await _wait_for(
-            lambda: (
-                any(e["event"] == "scenario_result" for e in sess.history) and stalling.calls >= 2
-            )
-        )
+        await asyncio.wait_for(stalling.stalled.wait(), timeout=5.0)
+        assert any(e["event"] == "scenario_result" for e in sess.history)
         sr = await client.post(f"/api/runs/{run_id}/stop", json={})
         assert sr.status_code == 200 and sr.json()["status"] == "interrupted"
         with RunRepository(db_path=launcher_env["db_path"]) as repo:
@@ -940,7 +934,7 @@ async def test_resume_web_run_guards_and_prior_session_id_inheritance(
 
     hub = LiveRunHub()
     live = hub.register("already-live", model="m", backend="vllm", total=1)
-    live.task = asyncio.create_task(asyncio.sleep(10))
+    live.task = asyncio.create_task(asyncio.Event().wait())
     try:
         with pytest.raises(RunConflict, match="already running"):
             await resume_web_run(hub, "already-live", {"base_url": _BASE_URL})
@@ -1111,7 +1105,7 @@ async def test_delete_runs_hub_eviction_and_resume_mutual_exclusion(
 
     hub_l = LiveRunHub()
     live_sess = hub_l.register("still-running", model="qwen", backend="vllm", total=1)
-    live_sess.task = asyncio.create_task(asyncio.sleep(10))
+    live_sess.task = asyncio.create_task(asyncio.Event().wait())
     try:
         hub_l.forget("still-running")
         assert hub_l.get("still-running") is live_sess
@@ -1185,12 +1179,13 @@ async def test_concurrent_resume_requests_allow_only_one_and_preserve_label_and_
         hub, {**_LAUNCH, "label": "canary-label"}, output_dir=launcher_env["output_dir"]
     )
     rid = started["run_id"]
-    await _wait_for(lambda: stalling.calls >= 2)
+    await asyncio.wait_for(stalling.stalled.wait(), timeout=5.0)
     await stop_web_run(hub, rid)
     with RunRepository(db_path=launcher_env["db_path"]) as repo:
         assert repo.get(rid)["metadata"]["label"] == "canary-label"
 
-    _use_adapter(monkeypatch, _FakeAdapter(delay_s=0.02))
+    release = asyncio.Event()
+    _use_adapter(monkeypatch, _FakeAdapter(release=release))
     outcomes = await asyncio.gather(
         resume_web_run(hub, rid, {"base_url": _BASE_URL}, output_dir=launcher_env["output_dir"]),
         resume_web_run(hub, rid, {"base_url": _BASE_URL}, output_dir=launcher_env["output_dir"]),
@@ -1200,6 +1195,7 @@ async def test_concurrent_resume_requests_allow_only_one_and_preserve_label_and_
         len([o for o in outcomes if isinstance(o, dict)]) == 1
         and len([o for o in outcomes if isinstance(o, RunConflict)]) == 1
     )
+    release.set()
     await hub.get(rid).task
     with RunRepository(db_path=launcher_env["db_path"]) as repo:
         done = repo.get(rid)

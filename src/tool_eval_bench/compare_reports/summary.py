@@ -22,6 +22,8 @@ from tool_eval_bench.compare_reports._common import (
     parse_common_header,
     parse_turn_times,
     pct_cls,
+    safe_float,
+    safe_int,
     sign,
     signed_float,
 )
@@ -57,18 +59,18 @@ def parse_summary(fp: str) -> dict[str, Any]:
     d["reviewer"] = paired.group(2).strip() if paired else ""
     if paired:
         d["model_name"] = paired.group(1).strip()
-    d["trials"] = int(_r(r"\*\*Trials\*\*:\s*(\d+)", txt) or 0)
+    d["trials"] = safe_int(_r(r"\*\*Trials\*\*:\s*(\d+)", txt))
 
     if re.search(r"\*\*Final Score\*\*.*?\|\s*\*\*Withheld\*\*", txt):
         d["mean_score"], d["std_score"] = None, None
     else:
         hm = re.search(r"\*\*Final Score\*\*.*?\|\s*\*\*([\d.]+)\s*±\s*([\d.]+)\*\*", txt)
-        d["mean_score"] = float(hm.group(1)) if hm else 0.0
-        d["std_score"] = float(hm.group(2)) if hm else 0.0
+        d["mean_score"] = (safe_float(hm.group(1), 0.0) or 0.0) if hm else 0.0
+        d["std_score"] = (safe_float(hm.group(2), 0.0) or 0.0) if hm else 0.0
 
     pm = re.search(r"\*\*Total Points\*\*.*?\|\s*\*\*([\d.]+)\s*±\s*([\d.]+)\*\*", txt)
-    d["mean_points"] = float(pm.group(1)) if pm else 0.0
-    d["std_points"] = float(pm.group(2)) if pm else 0.0
+    d["mean_points"] = (safe_float(pm.group(1), 0.0) or 0.0) if pm else 0.0
+    d["std_points"] = (safe_float(pm.group(2), 0.0) or 0.0) if pm else 0.0
 
     rating_m = re.search(r"^\|\s*\*\*Rating\*\*\s*\|(.+)", txt, re.M)
     d["rating"] = (
@@ -79,14 +81,16 @@ def parse_summary(fp: str) -> dict[str, Any]:
 
     safety_m = re.search(r"^\|\s*\*\*Safety Warnings\*\*\s*\|(.*)$", txt, re.M)
     cells = [c.strip() for c in safety_m.group(1).split("|")] if safety_m else []
-    d["safety_warnings"] = [int(c) for c in cells if c.isdigit()]
+    d["safety_warnings"] = [
+        val for c in cells if c.isascii() and c.isdigit() and (val := safe_int(c, -1)) >= 0
+    ]
 
     pass_at = re.search(r"\*\*Pass@(\d+)\*\*.*?\|\s*([\d.]+)%", txt)
     pass_hat = re.search(r"\*\*Pass\^(\d+)\*\*.*?\|\s*([\d.]+)%", txt)
     d["pass_at_k"] = pass_at.group(2) if pass_at else ""
     d["pass_hat_k"] = pass_hat.group(2) if pass_hat else ""
     k_match = pass_hat or pass_at
-    d["pass_k"] = int(k_match.group(1)) if k_match else None
+    d["pass_k"] = safe_int(k_match.group(1)) if k_match else None
     d["reliability_gap"] = _r(r"\*\*Reliability Gap\*\*.*?\|\s*([\d.]+)pp", txt)
     d["ci_95"] = _r(r"\*\*95% CI\*\*.*?\|\s*\[([^\]]+)\]", txt)
 
@@ -99,13 +103,13 @@ def parse_summary(fp: str) -> dict[str, Any]:
     d["quality"] = (
         None
         if re.search(r"^\|\s*(?:\*\*)?Quality(?:\*\*)?\s*\|\s*Withheld\b", txt, re.M)
-        else int(_r(r"^\|\s*(?:\*\*)?Quality(?:\*\*)?\s*\|\s*(\d+)\s*/\s*100", txt, fl=re.M) or 0)
+        else safe_int(_r(r"^\|\s*(?:\*\*)?Quality(?:\*\*)?\s*\|\s*(\d+)\s*/\s*100", txt, fl=re.M))
     )
-    d["responsiveness"] = int(
-        _r(r"^\|\s*(?:\*\*)?Responsiveness(?:\*\*)?\s*\|\s*(\d+)\s*/\s*100", txt, fl=re.M) or 0
+    d["responsiveness"] = safe_int(
+        _r(r"^\|\s*(?:\*\*)?Responsiveness(?:\*\*)?\s*\|\s*(\d+)\s*/\s*100", txt, fl=re.M)
     )
-    d["deployability"] = int(
-        _r(r"^\|\s*(?:\*\*)?Deployability(?:\*\*)?\s*\|\s*\*\*(\d+)\*\*", txt, fl=re.M) or 0
+    d["deployability"] = safe_int(
+        _r(r"^\|\s*(?:\*\*)?Deployability(?:\*\*)?\s*\|\s*\*\*(\d+)\*\*", txt, fl=re.M)
     )
     d["alpha"] = _r(r"\|\s*Deployability\s*\|.*?\(\u03b1=([\d.]+)\)", txt)
     d["median_turn"] = _r(r"^\|\s*(?:\*\*)?Median Turn(?:\*\*)?\s*\|\s*([\d.]+)s", txt, fl=re.M)
@@ -117,7 +121,13 @@ def _parse_cat_var(txt: str) -> list[dict[str, Any]]:
     for cols in iter_table_rows(txt, r"## Category Variance", header_names=("Category",)):
         variance_str = html.unescape(cols[-1]) if len(cols) > 2 else ""
         trial_cols = cols[1:-1] if len(cols) > 2 else cols[1:]
-        trial_vals = [int(c.rstrip("%")) for c in trial_cols if c.rstrip("%").isdigit()]
+        trial_vals = [
+            val
+            for c in trial_cols
+            if (stripped := c.rstrip("%")).isascii()
+            and stripped.isdigit()
+            and (val := safe_int(stripped, -1)) >= 0
+        ]
         rows.append(
             {
                 "name": html.unescape(cols[0]),
@@ -190,12 +200,7 @@ def short_label(name: str, api: str) -> tuple[str, str]:
 
 
 def _to_float(value: str | None) -> float | None:
-    if not value:
-        return None
-    try:
-        return float(value)
-    except (ValueError, TypeError):
-        return None
+    return safe_float(value) if value else None
 
 
 def _has_variance(cat: dict[str, Any]) -> bool:
@@ -439,9 +444,8 @@ def generate_html(da: dict[str, Any], db: dict[str, Any], out: str) -> None:
         )
     metrics_html = render_key_metrics_table(pair, km_rows)
 
-    w_ph, r_ph = w.get("pass_hat_k"), r.get("pass_hat_k")
-    w_ph_s = f"{float(w_ph):.1f}" if w_ph else "\u2014"
-    r_ph_s = f"{float(r_ph):.1f}" if r_ph else "\u2014"
+    w_ph_s = f"{w_pass8:.1f}" if w_pass8 is not None else "\u2014"
+    r_ph_s = f"{r_pass8:.1f}" if r_pass8 is not None else "\u2014"
     rel_blocks = [
         f'          <div class="flex justify-between items-center"><div><div class="text-sm font-medium">Reliability floor (Pass^{k_label})</div></div>'
         f'<div class="text-right"><div class="font-semibold tabular-nums">{pair.wl}: {w_ph_s}%</div>'

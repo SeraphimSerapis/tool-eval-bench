@@ -50,7 +50,10 @@ _ANTHROPIC_HOSTS: frozenset[str] = frozenset({"api.anthropic.com"})
 
 def detect_wire_format(base_url: str) -> WireFormat:
     """Infer the wire format an endpoint speaks from its URL."""
-    parsed = urlparse(base_url)
+    try:
+        parsed = urlparse(base_url)
+    except ValueError:
+        return "openai"
     host = (parsed.hostname or "").lower()
     segments = [seg for seg in parsed.path.split("/") if seg]
     if segments and segments[-1] == "messages":

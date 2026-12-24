@@ -12,15 +12,19 @@ tool-eval-bench probe
 tool-eval-bench probe --base-url http://localhost:8000
 tool-eval-bench probe --check-tools --base-url http://localhost:8000
 tool-eval-bench probe --check-tools --check-template --tokenizer /path/to/tokenizer.json --base-url http://localhost:8000
+tool-eval-bench probe --check-cache --base-url http://localhost:8000
+tool-eval-bench doctor --base-url http://localhost:8000
 ```
 
-Without `--check-tools` or `--check-template`, `probe` checks only the model
-listing and sends no chat-completion requests. Add `--check-tools` to send one
+Without `--check-tools`, `--check-template`, `--check-cache`, `--quick`, or `--full`, `probe`
+checks only the model listing and sends no chat-completion requests. Add `--check-tools` to send one
 tool-calling request and verify structured `tool_calls` parsing (printing
 server flag advice if raw markup leaks into `content`). Add `--check-template`
 to run four paired chat-template fidelity and special-token leak checks
 (`tool_replay` and `multi_turn`, each paired with a single-turn twin); pass
-`--tokenizer` to override local HuggingFace cache lookup for special tokens.
+`--tokenizer` to override local HuggingFace cache lookup for special tokens. Add `--check-cache` to
+check KV prefix-cache hit rates and SSE streaming bursts, or run `doctor` to combine all probes with
+a 12-scenario readiness canary (`--quick` skips the canary).
 
 Its exit code tells you where the problem is:
 
@@ -98,8 +102,11 @@ long between tokens, which is rare outside heavily loaded shared servers.
 
 ### A turn that hit the token ceiling
 
-Each turn is sent with `max_tokens` 16384 when thinking is enabled and 4096 under `--no-think`;
-the value is printed under Run Context. On OpenAI-compatible reasoning endpoints the thinking
+Each turn is sent with `max_tokens` 16384 when thinking is enabled and 4096 when thinking is
+disabled (via `--no-think`, `--effort off`, `reasoning_effort` `"off"`/`"none"`,
+`chat_template_kwargs.thinking: false`, `thinking: {"type": "disabled"}`, or
+`thinkingConfig.thinkingBudget: 0`); the value is printed under Run Context. On OpenAI-compatible
+reasoning endpoints the thinking
 tokens count against that ceiling. When a turn ends on `finish_reason=length` with no visible
 answer and no tool call, the scenario stops there, the trace carries a `truncated=` line, the
 evaluation note says how much reasoning was cut, and the failure kind is `reasoning_truncated`.

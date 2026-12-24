@@ -53,10 +53,6 @@ class Box:
     def bottom(self) -> float:
         return self.y + self.h
 
-    def inset(self, dx: float, dy: float | None = None) -> Box:
-        dy = dx if dy is None else dy
-        return Box(self.x + dx, self.y + dy, self.w - 2 * dx, self.h - 2 * dy)
-
 
 def defs(width: int, height: int) -> str:
     """Gradients, the background grid, and the glow filter. IDs are fixed so output is stable."""

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from functools import partial
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -28,9 +29,6 @@ from tool_eval_bench.runner.throughput import (
     warmup,
 )
 
-# Windows timers can wake asyncio.sleep slightly early, so TTFT assertions check half the delay.
-_FIRST_EVENT_DELAY_S = 0.05
-
 
 def _sse(data: dict) -> str:
     return f"data: {json.dumps(data)}\n\n"
@@ -44,14 +42,17 @@ class _StreamedBody(httpx.AsyncByteStream):
         yield self._data
 
 
-class _DelayedSSEStream(httpx.AsyncByteStream):
-    def __init__(self, chunks: list[bytes], delay_seconds: float) -> None:
+class _TickingSSEStream(httpx.AsyncByteStream):
+    def __init__(
+        self, chunks: list[bytes], advance: Callable[[float], None], step_s: float
+    ) -> None:
         self._chunks = chunks
-        self._delay_seconds = delay_seconds
+        self._advance = advance
+        self._step_s = step_s
 
     async def __aiter__(self):
         for chunk in self._chunks:
-            await asyncio.sleep(self._delay_seconds)
+            self._advance(self._step_s)
             yield chunk
 
 
@@ -341,7 +342,16 @@ async def test_stream_one_retries_and_errors(caplog: pytest.LogCaptureFixture) -
     "delta", [{"content": "ok"}, {"reasoning": "thinking"}, {"reasoning_content": "thinking"}]
 )
 @pytest.mark.asyncio
-async def test_stream_one_ttft_waits_for_first_event(delta: dict) -> None:
+async def test_stream_one_ttft_waits_for_first_event(
+    delta: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 100.0
+
+    def advance(step_s: float) -> None:
+        nonlocal now
+        now += step_s
+
+    monkeypatch.setattr(throughput, "time", SimpleNamespace(perf_counter=lambda: now))
     choice: dict = {"delta": delta}
     if "content" not in delta:
         choice["token_ids"] = [42]
@@ -349,18 +359,16 @@ async def test_stream_one_ttft_waits_for_first_event(delta: dict) -> None:
     sample = await _stream_with(
         lambda _r: httpx.Response(
             200,
-            stream=_DelayedSSEStream(chunks, _FIRST_EVENT_DELAY_S),
+            stream=_TickingSSEStream(chunks, advance, 0.05),
             headers={"content-type": "text/event-stream"},
         ),
         tg=1,
     )
-    assert sample.error is None and sample.ttft_ms >= _FIRST_EVENT_DELAY_S * 1000 / 2
+    assert sample.error is None
+    assert sample.ttft_ms == pytest.approx(50.0)
+    assert sample.total_ms == pytest.approx(100.0)
     if "content" not in delta:
-        assert (
-            sample.ttft_ms < sample.total_ms
-            and sample.tg_tokens == 1
-            and len(sample.token_timestamps) == 1
-        )
+        assert sample.tg_tokens == 1 and len(sample.token_timestamps) == 1
 
 
 @pytest.mark.asyncio

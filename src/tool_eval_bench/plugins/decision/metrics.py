@@ -77,16 +77,23 @@ def mean(values: Sequence[float]) -> float:
 KL_FLOOR = 1e-12
 
 
+def _finite_predicted(value: float, floor: float) -> float:
+    return max(value, floor) if math.isfinite(value) else floor
+
+
 def kl_divergence(
     gold: Mapping[str, float], predicted: Mapping[str, float], *, floor: float = KL_FLOOR
 ) -> float:
     """KL(gold ‖ predicted) in nats, summed over the answers gold supports.
 
     An answer with gold probability 0 contributes nothing.  A predicted
-    probability below ``floor``, including a missing answer, counts as ``floor``.
+    probability below ``floor``, including a missing or non-finite answer,
+    counts as ``floor``.
     """
     return sum(
-        g * math.log(g / max(predicted.get(k, 0.0), floor)) for k, g in gold.items() if g > 0
+        g * math.log(g / _finite_predicted(predicted.get(k, 0.0), floor))
+        for k, g in gold.items()
+        if g > 0
     )
 
 

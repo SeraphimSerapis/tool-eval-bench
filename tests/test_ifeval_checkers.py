@@ -745,3 +745,17 @@ class TestCheckerGapCoverage:
             check_instruction("length_constraints:nth_paragraph_first_word", response, kwargs)
             is expected
         )
+
+    @pytest.mark.parametrize(
+        "response",
+        [
+            "[" * 10000 + "]" * 10000,
+            "```json\n" + "[" * 10000 + "]" * 10000 + "\n```",
+        ],
+    )
+    def test_json_format_rejects_deeply_nested_json_without_crashing(self, response: str) -> None:
+        from tool_eval_bench.plugins.ifeval.evaluator import evaluate_prompt
+
+        assert check_instruction("detectable_format:json_format", response, {}) is False
+        res = evaluate_prompt(response, ["detectable_format:json_format"], [{}])
+        assert res.prompt_pass is False and res.instruction_results[0].error is None

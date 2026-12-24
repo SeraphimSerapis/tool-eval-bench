@@ -654,7 +654,7 @@ class RetryingHTTPAdapter:
         body = await response.aread()
         try:
             data = json.loads(body)
-        except (json.JSONDecodeError, TypeError):
+        except (json.JSONDecodeError, UnicodeDecodeError, TypeError, RecursionError):
             # Some servers omit the content-type header while still sending SSE.
             return None
         elapsed_ms = (time.perf_counter() - started) * 1000

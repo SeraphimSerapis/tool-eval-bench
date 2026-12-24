@@ -310,8 +310,8 @@ need chat completions only; Toolscale requires `tools` support; Decision models 
 - **Dataset:** `openai/gsm8k` (1,319 test questions), 8-shot CoT by default (`0 to 8` shots).
 - **Extraction & scoring:** first parseable `#### N` marker, then last `\boxed{N}`, then last "the
   answer is N", then last standalone number; exact numeric match after comma/currency/unit
-  normalization, including LaTeX digit grouping (`70{,}000`). A fraction given as the answer counts
-  as its value.
+  normalization, including LaTeX digit grouping (`70{,}000`) and Unicode minus signs (U+2212). A
+  fraction given as the answer counts as its value.
 
 ### MMLU-Pro (10-Choice Multitask Reasoning, Recommended)
 

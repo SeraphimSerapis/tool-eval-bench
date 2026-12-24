@@ -94,6 +94,11 @@ def _json_dumps(value: Any) -> str:
         return json.dumps(_sanitize_for_json(value), allow_nan=False)
 
 
+def _utf8_safe(text: str) -> str:
+    """Replace lone UTF-16 surrogates so SQLite UTF-8 binding never raises."""
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
 def _split_traces(scores: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
     """Return *scores* with per-scenario traces removed, plus the traces."""
     results = scores.get("scenario_results")
@@ -108,7 +113,7 @@ def _split_traces(scores: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str
         scenario_id = result.get("scenario_id")
         raw_log = result.get("raw_log")
         if scenario_id and raw_log:
-            traces[str(scenario_id)] = str(raw_log)
+            traces[_utf8_safe(str(scenario_id))] = _utf8_safe(str(raw_log))
             result = {k: v for k, v in result.items() if k != "raw_log"}
         stripped.append(result)
     return {**scores, "scenario_results": stripped}, traces
@@ -357,17 +362,21 @@ class RunRepository:
         status = (
             status_override if status_override is not None else run_data.get("status", "completed")
         )
+        raw_report_path = run_data.get("report_path")
+        report_path = (
+            _utf8_safe(raw_report_path) if isinstance(raw_report_path, str) else raw_report_path
+        )
         row = (
-            run_data["run_id"],
+            _utf8_safe(str(run_data["run_id"])),
             now,
-            status,
-            str(model_name),
+            _utf8_safe(str(status)),
+            _utf8_safe(str(model_name)),
             _json_dumps(config_dict),
             scores_json,
             metadata_json,
-            run_data.get("run_type", "tool_eval"),
-            run_data.get("report_path"),
-            session_id,
+            _utf8_safe(str(run_data.get("run_type", "tool_eval"))),
+            report_path,
+            _utf8_safe(session_id) if session_id is not None else None,
         )
         return row, traces, scores_is_null, has_scenario_results
 
@@ -429,8 +438,8 @@ class RunRepository:
 
     def claim_run(self, run_data: dict[str, Any], *, allow_running: bool = False) -> None:
         """Atomically claim *run_id* in ``running`` state for execution or resume."""
-        run_id = str(run_data["run_id"])
         row_values, _, _, _ = self._prepare_run_row(run_data, status_override="running")
+        run_id = row_values[0]
         with self._write_lock:
             with self._require_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
@@ -525,11 +534,18 @@ class RunRepository:
         results: list[dict[str, Any]] = []
         for (payload,) in rows:
             try:
-                results.append(json.loads(payload))
-            except json.JSONDecodeError:
+                decoded = json.loads(payload)
+            except (json.JSONDecodeError, TypeError, RecursionError):
                 logging.getLogger(__name__).warning(
                     "Discarding corrupt checkpoint in run %s", run_id
                 )
+                continue
+            if not isinstance(decoded, dict):
+                logging.getLogger(__name__).warning(
+                    "Discarding non-object checkpoint in run %s", run_id
+                )
+                continue
+            results.append(decoded)
         return results
 
     def get_checkpoints(self, run_id: str) -> List[dict[str, Any]]:
@@ -786,7 +802,7 @@ class RunRepository:
     def resolve_session_prefix(self, prefix: str) -> str | None:
         """Resolve a full session id or a unique prefix of it."""
         prefix = prefix.strip().lower()
-        if not prefix:
+        if not prefix or any(0xD800 <= ord(ch) <= 0xDFFF for ch in prefix):
             return None
         with self._read_snapshot() as conn:
             if conn.execute(

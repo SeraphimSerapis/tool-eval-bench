@@ -120,8 +120,10 @@ jobs:
               --cov=tool_eval_bench.runner.llama_benchy
               --cov-config=.coveragerc.perf --cov-report=term-missing --cov-fail-under=95
 
-      - name: Check scenario scoring mutations
-        run: uv run python scripts/check_scenario_mutations.py
+          # Runs in isolated temp source copies with coverage disabled, so it
+          # overlaps with Pytest instead of adding tail latency.
+          - name: Check scenario scoring mutations
+            run: uv run python scripts/check_scenario_mutations.py
 
       - name: Critical module coverage
         run: uv run python scripts/check_module_coverage.py coverage.json
@@ -248,6 +250,13 @@ jobs:
         with:
           python-version: '3.13'
 
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.10.8'
+          # The uv cache is saved by the `test` job; see the comment there.
+          save-cache: false
+
       # Anonymous Docker Hub pulls share a rate limit with every other job on the
       # runner's IP, which failed this job with 429s and auth-endpoint timeouts.
       # Google's pull-through cache serves the same digests, and the daemon falls
@@ -264,8 +273,7 @@ jobs:
           sudo systemctl restart docker
           docker info --format '{{json .RegistryConfig.Mirrors}}' | grep -F mirror.gcr.io
 
-      # Smoke-test each artifact as soon as it builds. Keep the lock check
-      # after both because it installs uv in the interpreter used to build the wheel.
+      # Smoke-test each artifact and verify the lockfile concurrently.
       - parallel:
           - name: Build and smoke-test image
             run: |
@@ -299,13 +307,11 @@ jobs:
 
           - name: Build and smoke-test isolated wheel
             run: |
-              python -m pip install --upgrade pip build
-              python -m build --wheel
+              uv build --wheel
 
-              python -m venv /tmp/tool-eval-wheel-smoke
-              /tmp/tool-eval-wheel-smoke/bin/python -m pip install --upgrade pip
-              /tmp/tool-eval-wheel-smoke/bin/python -m pip install dist/*.whl
-              /tmp/tool-eval-wheel-smoke/bin/python -m pip check
+              uv venv --python 3.13 /tmp/tool-eval-wheel-smoke
+              uv pip install --python /tmp/tool-eval-wheel-smoke/bin/python dist/*.whl
+              uv pip check --python /tmp/tool-eval-wheel-smoke/bin/python
 
               /tmp/tool-eval-wheel-smoke/bin/tool-eval-bench --version
               /tmp/tool-eval-wheel-smoke/bin/tool-eval-bench --help
@@ -340,10 +346,8 @@ jobs:
               assert not missing, f"wheel is missing card font files: {missing}"
               PY
 
-      - name: Verify the committed dependency lock
-        run: |
-          python -m pip install --disable-pip-version-check 'uv==0.10.8'
-          uv lock --check
+          - name: Verify the committed dependency lock
+            run: uv lock --check
 
   live-canary:
     if: github.event_name == 'workflow_dispatch'

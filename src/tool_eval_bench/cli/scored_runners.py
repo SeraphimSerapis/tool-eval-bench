@@ -127,10 +127,6 @@ def _report_model_label(display_name: str, args: argparse.Namespace) -> str:
     return f"{display_name} + reviewer {reviewer.model}" if reviewer is not None else display_name
 
 
-def _pack_attestations(args: Any) -> list[dict[str, Any]] | None:
-    return _commands.pack_attestations(args)
-
-
 def _score_stored_trial(
     result: dict[str, Any], args: argparse.Namespace, scenarios: list[ScenarioDefinition]
 ) -> ModelScoreSummary | None:
@@ -355,27 +351,6 @@ def _finalize_multi_trial_console(
         report_paths=[str(r["report_path"]) for r in results if r.get("report_path")],
         run_context=run_context,
         scenarios=scenarios,
-    )
-
-
-def _score_trials_and_summarize(
-    console: Console,
-    results: list[dict[str, Any]],
-    args: argparse.Namespace,
-    scenarios: list[ScenarioDefinition],
-    *,
-    display_name: str,
-    throughput_samples: list | None,
-    run_context: Any | None,
-) -> None:
-    _finalize_multi_trial_console(
-        console,
-        results,
-        args,
-        scenarios,
-        display_name=display_name,
-        throughput_samples=throughput_samples,
-        run_context=run_context,
     )
 
 

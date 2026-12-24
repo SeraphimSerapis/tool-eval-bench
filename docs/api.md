@@ -210,7 +210,7 @@ Validate external configurations against `get_schema()`:
 ```python
 from tool_eval_bench.schema import get_schema
 
-schema = get_schema()  # {"schema_version": "14", "args": [...], "commands": {...}}
+schema = get_schema()  # {"schema_version": "16", "args": [...], "commands": {...}}
 for arg in schema["args"]:
     print(f"{arg['name']}: {arg['type']} = {arg['default']}")
 ```

@@ -898,17 +898,15 @@ async def test_signal_during_idle_wait_exits_promptly(monkeypatch):
     monkeypatch.setattr(tty_mod, "setcbreak", lambda fd: None)
 
     loop = asyncio.get_running_loop()
-    monkeypatch.setattr(loop, "add_reader", lambda fd, cb: None)
+    reader_added = asyncio.Event()
+    monkeypatch.setattr(loop, "add_reader", lambda fd, cb: reader_added.set())
     monkeypatch.setattr(loop, "remove_reader", lambda fd: None)
 
     scrape_calls = 0
-    idle_waiting = asyncio.Event()
 
     async def scrape_snapshot(*args: Any, **kwargs: Any) -> None:
         nonlocal scrape_calls
         scrape_calls += 1
-        if scrape_calls >= 1:
-            idle_waiting.set()
         return None
 
     monkeypatch.setattr(display, "scrape_snapshot", scrape_snapshot)
@@ -916,8 +914,8 @@ async def test_signal_during_idle_wait_exits_promptly(monkeypatch):
     task = asyncio.create_task(
         display.run_spec_live("http://127.0.0.1:8000/v1", poll_interval=30.0)
     )
-    await asyncio.wait_for(idle_waiting.wait(), timeout=1.0)
-    await asyncio.sleep(0.05)
+    await asyncio.wait_for(reader_added.wait(), timeout=1.0)
+    assert scrape_calls >= 1
 
     loop.call_soon(handlers[signal.SIGINT])
     await asyncio.wait_for(task, timeout=1.0)

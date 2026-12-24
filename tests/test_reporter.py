@@ -734,3 +734,77 @@ def test_deployability_lines_and_reports_annotate_parallel_load(tmp_path) -> Non
         57,
         "2.5",
     )
+
+
+def test_reports_tolerate_lone_surrogates_and_non_int_max_model_len(tmp_path) -> None:
+    from tool_eval_bench.storage.reports._common import _render_engine_context, slugify_label
+    from tool_eval_bench.storage.reports.mode import ModeReport, write_mode_report
+
+    assert slugify_label("\ud800").startswith("label-")
+
+    ctx = RunContext(
+        tool_version="0.1",
+        git_sha="abc",
+        hostname="host",
+        platform_info="linux",
+        python_version="3.13",
+        model="m-\ud800",
+        backend="vllm",
+        base_url="http://***:8000",
+        max_model_len="32768",  # type: ignore[arg-type]
+    )
+    rendered_ctx = "\n".join(_render_engine_context(ctx))
+    assert "| Max Model Length | 32768 |" in rendered_ctx
+
+    sr = ScenarioResult(
+        scenario_id="TC-01",
+        status=ScenarioStatus.PASS,
+        points=2,
+        summary="ok \ud800",
+        raw_log="trace \ud800 end",
+    )
+    summary = ModelScoreSummary(
+        total_points=2,
+        max_points=2,
+        final_score=100,
+        rating="Excellent",
+        category_scores=[
+            CategoryScore(category=Category.A, label="A", earned=2, max_points=2, percent=100.0)
+        ],
+        scenario_results=[sr],
+    )
+    reporter = MarkdownReporter(root=str(tmp_path))
+    scenario_path = reporter.write_scenario_report("r1", "model-\ud800", summary, run_context=ctx)
+    assert "trace ? end" in scenario_path.read_text(encoding="utf-8")
+
+    summary_path = reporter.write_summary_report(
+        "r1",
+        "model-\ud800",
+        [summary],
+        {
+            "trials": 1,
+            "final_score_mean": 100.0,
+            "final_score_stddev": 0.0,
+            "total_points_mean": 2.0,
+            "total_points_stddev": 0.0,
+            "per_scenario": {},
+            "per_category": {},
+        },
+        run_context=ctx,
+    )
+    assert "model-?" in summary_path.read_text(encoding="utf-8")
+
+    mode_path = write_mode_report(
+        tmp_path,
+        "r2",
+        ModeReport(
+            title="Mode",
+            display_name="model-\ud800",
+            mode="test",
+            label="\ud800",
+            header=("line \ud800",),
+            body=("body \ud800",),
+        ),
+        ctx,
+    )
+    assert "body ?" in mode_path.read_text(encoding="utf-8")

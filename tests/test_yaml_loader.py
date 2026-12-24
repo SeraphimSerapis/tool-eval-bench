@@ -911,3 +911,34 @@ def test_yaml_loader_defaults_and_side_effect_retry_guard(tmp_path: Path) -> Non
     ok_call = ToolCallRecord("c2", "send_email", "{}", {"to": "a@b.com"}, turn=2)
     ev = sc.evaluate(make_state(tool_calls=[inj_other, ok_call], final_answer="Sent."))
     assert ev.status is ScenarioStatus.FAIL
+
+
+def test_yaml_loader_rejects_deep_nesting_and_handles_shared_anchor_dag(tmp_path: Path) -> None:
+    import time
+
+    for name, raw in (
+        ("deep_list.yaml", b"[" * 2000 + b"]" * 2000),
+        ("deep_map.yaml", b"{" * 1500 + b"}" * 1500),
+    ):
+        with pytest.raises(ValueError, match="YAML"):
+            _load_yaml_file(tmp_path / name, raw)
+
+    dag = (
+        "\n".join(
+            [
+                "id: YAML-DAG-01",
+                "title: Shared anchor DAG",
+                "category: A",
+                "user_message: Check weather.",
+                "tool_responses:",
+                "  get_weather:",
+                "    - response:",
+                "        n0: &n0 {k: 1}",
+                *[f"        n{i}: &n{i} {{a: *n{i - 1}, b: *n{i - 1}}}" for i in range(1, 26)],
+            ]
+        )
+    ).encode("utf-8")
+    t0 = time.perf_counter()
+    sc = _load_yaml_file(tmp_path / "dag.yaml", dag)
+    assert sc.id == "YAML-DAG-01"
+    assert time.perf_counter() - t0 < 1.0

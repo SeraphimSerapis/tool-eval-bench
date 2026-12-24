@@ -27,7 +27,7 @@ def parse_sse_error_field(value: str) -> object:
     text = value.strip()
     try:
         return json.loads(text)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         return text
 
 
@@ -61,7 +61,7 @@ class PreEventLines:
             return None
         try:
             return json.loads("\n".join(self._lines))
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             return None
 
 
@@ -82,6 +82,8 @@ class SseDataBuffer:
         if not self._lines:
             try:
                 return json.loads(payload)
+            except RecursionError:
+                return None
             except json.JSONDecodeError:
                 if payload.lstrip().startswith("{") and len(payload) <= self._limit:
                     self._lines.append(payload)
@@ -91,6 +93,9 @@ class SseDataBuffer:
         combined = "\n".join([*self._lines, payload])
         try:
             parsed = json.loads(combined)
+        except RecursionError:
+            self.reset()
+            return None
         except json.JSONDecodeError as exc:
             # A buffer ending in ``:``, ``[`` or ``,`` that is still a valid
             # prefix is ambiguous: the new line may continue it or be a fresh
@@ -102,7 +107,7 @@ class SseDataBuffer:
             if exc.pos < len(combined) or tail not in "[,:" or not payload[:1].isspace():
                 try:
                     solo = json.loads(payload)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError):
                     solo = None
                 if isinstance(solo, dict):
                     self.reset()

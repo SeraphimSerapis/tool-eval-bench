@@ -10,8 +10,9 @@ PrometheusSample = tuple[dict[str, str], float]
 PrometheusMetrics = dict[str, list[PrometheusSample]]
 
 # Disjoint character classes inside the quoted value avoid exponential
-# backtracking on unclosed quotes.
-_LABEL_PATTERN = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)="((?:[^"\\]|\\.)*)"')
+# backtracking on unclosed quotes, while the lookbehind and possessive
+# quantifier on the name prevent quadratic backtracking on long runs without '='.
+_LABEL_PATTERN = re.compile(r'(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*+)="((?:[^"\\]|\\.)*)"')
 _METRIC_NAME_RE = re.compile(r"^(?P<name>[A-Za-z_:][A-Za-z0-9_:]*)")
 _VALUE_TAIL_RE = re.compile(
     r"^[ \t]+(?P<value>[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?:[ \t]+.*)?$"

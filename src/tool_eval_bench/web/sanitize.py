@@ -20,36 +20,50 @@ _PUBLIC_SCENARIO_MAP = {scenario.id: scenario for scenario in ALL_SCENARIOS_WITH
 _URL_KEYS = frozenset({"base_url", "decision_judge_base_url", "metrics_url", "server"})
 
 
-def _sanitize_list(items: list[Any]) -> list[Any]:
-    cleaned: list[Any] = []
-    for item in items:
-        if isinstance(item, Mapping):
-            cleaned.append(sanitize_mapping(item))
-        elif isinstance(item, list):
-            cleaned.append(_sanitize_list(item))
+def _sanitize_container(root: Mapping[str, Any] | list[Any]) -> Any:
+    """Iteratively redact credential keys and URLs across arbitrarily nested values."""
+    root_out: Any = {} if isinstance(root, Mapping) else []
+    stack: list[tuple[Any, Any]] = [(root, root_out)]
+    while stack:
+        src, dst = stack.pop()
+        if isinstance(src, Mapping):
+            for key, value in src.items():
+                key_str = str(key)
+                if is_sensitive_key(key_str):
+                    continue
+                if key_str in _URL_KEYS and isinstance(value, str) and value:
+                    dst[key_str] = redact_url(value)
+                elif isinstance(value, Mapping):
+                    child_map: dict[str, Any] = {}
+                    dst[key_str] = child_map
+                    stack.append((value, child_map))
+                elif isinstance(value, list):
+                    child_list: list[Any] = []
+                    dst[key_str] = child_list
+                    stack.append((value, child_list))
+                else:
+                    dst[key_str] = value
         else:
-            cleaned.append(item)
-    return cleaned
+            for item in src:
+                if isinstance(item, Mapping):
+                    nested_map: dict[str, Any] = {}
+                    dst.append(nested_map)
+                    stack.append((item, nested_map))
+                elif isinstance(item, list):
+                    nested_list: list[Any] = []
+                    dst.append(nested_list)
+                    stack.append((item, nested_list))
+                else:
+                    dst.append(item)
+    return root_out
 
 
 def sanitize_mapping(data: Mapping[str, Any] | None) -> dict[str, Any]:
     """Return a copy of *data* with credential keys removed and URLs redacted."""
     if not isinstance(data, Mapping):
         return {}
-    cleaned: dict[str, Any] = {}
-    for key, value in data.items():
-        key_str = str(key)
-        if is_sensitive_key(key_str):
-            continue
-        if key_str in _URL_KEYS and isinstance(value, str) and value:
-            cleaned[key_str] = redact_url(value)
-        elif isinstance(value, Mapping):
-            cleaned[key_str] = sanitize_mapping(value)
-        elif isinstance(value, list):
-            cleaned[key_str] = _sanitize_list(value)
-        else:
-            cleaned[key_str] = value
-    return cleaned
+    result: dict[str, Any] = _sanitize_container(data)
+    return result
 
 
 def is_public_scenario_id(scenario_id: str) -> bool:

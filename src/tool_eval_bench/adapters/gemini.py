@@ -209,7 +209,7 @@ def _tool_result_response(content: Any, name: str) -> dict[str, Any]:
     if isinstance(content, str):
         try:
             parsed = json.loads(content)
-        except (json.JSONDecodeError, TypeError):
+        except (json.JSONDecodeError, TypeError, RecursionError):
             return {"result": content}
         if isinstance(parsed, dict):
             return parsed
@@ -276,7 +276,7 @@ def _to_gemini_contents(
                 else:
                     try:
                         parsed = json.loads(raw_args or "{}")
-                    except (json.JSONDecodeError, TypeError):
+                    except (json.JSONDecodeError, TypeError, RecursionError):
                         parsed = {}
                     args = parsed if isinstance(parsed, dict) else {}
                 function_call: dict[str, Any] = {"name": name, "args": args}

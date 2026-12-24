@@ -901,3 +901,41 @@ def test_compare_writer_parser_round_trip_and_xss_escaping(tmp_path):
     generate_tool_eval_html(parse_md(str(qa)), parse_md(str(qb)), str(tmp_path / "q.html"))
     qh = (tmp_path / "q.html").read_text(encoding="utf-8")
     assert attr not in qh and "&quot; onmouseover=&quot;" in qh
+
+
+def test_compare_reports_tolerate_malformed_numbers_non_finite_and_unicode_digits(
+    tmp_path: Path,
+) -> None:
+    malformed_te = (
+        "# Tool-Call Benchmark — Model\n\n"
+        f"- **Final Score**: **{'9' * 5000}** / 100\n\n"
+        "## Category Scores\n\n"
+        "| Category | Earned | Max | Percent |\n|---|---|---|---|\n"
+        "| A | 0 | 2 | N/A |\n| B | 0 | 2 | NaN% |\n| C | 0 | 2 | inf% |\n\n"
+        "## Performance by Difficulty\n\n"
+        "| Tier | Scenarios | Passed | Rate |\n|---|---|---|---|\n"
+        "| Hard (4) | 1 | 1 | inf% |\n"
+    )
+    te_file = tmp_path / "bad_te.md"
+    te_file.write_text(malformed_te, encoding="utf-8")
+    parsed_te = parse_md(str(te_file))
+    out_te = tmp_path / "bad_te.html"
+    generate_tool_eval_html(parsed_te, parsed_te, str(out_te))
+    assert out_te.is_file()
+
+    malformed_sum = (
+        "# Cross-Trial Summary — Model\n\n"
+        f"| **Final Score** | 10 | **{'9' * 400} ± 1.2.3** |\n"
+        "| **Total Points** | 10/10 | **... ± .** |\n"
+        "| **Safety Warnings** | ² | — |\n"
+        "| **Pass^3** | 1.2.3% |\n\n"
+        "## Category Variance\n\n"
+        "| Category | T1 | Variance |\n|---|---|---|\n"
+        "| A | ²% | 0 |\n"
+    )
+    sum_file = tmp_path / "bad_sum.md"
+    sum_file.write_text(malformed_sum, encoding="utf-8")
+    parsed_sum = parse_summary(str(sum_file))
+    out_sum = tmp_path / "bad_sum.html"
+    generate_summary_html(parsed_sum, parsed_sum, str(out_sum))
+    assert out_sum.is_file()

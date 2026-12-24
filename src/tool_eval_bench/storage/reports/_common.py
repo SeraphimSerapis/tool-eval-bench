@@ -74,7 +74,7 @@ def slugify_label(label: str | None, *, max_length: int = 80) -> str:
     slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", normalized.lower())
     slug = re.sub(r"-{2,}", "-", slug).strip("-._")
     if not slug:
-        digest = hashlib.sha256(label.encode("utf-8")).hexdigest()[:12]
+        digest = hashlib.sha256(label.encode("utf-8", errors="replace")).hexdigest()[:12]
         slug = f"label-{digest}"
     return slug[:max_length]
 
@@ -350,7 +350,12 @@ def _render_engine_context(ctx: RunContext) -> list[str]:
             version_str = f" {ctx.engine_version}" if ctx.engine_version else ""
             md.append(f"| Engine | {ctx.engine_name}{version_str} |")
         if ctx.max_model_len:
-            md.append(f"| Max Model Length | {ctx.max_model_len:,} |")
+            len_str = (
+                f"{ctx.max_model_len:,}"
+                if isinstance(ctx.max_model_len, int) and not isinstance(ctx.max_model_len, bool)
+                else str(ctx.max_model_len)
+            )
+            md.append(f"| Max Model Length | {len_str} |")
         if ctx.quantization:
             md.append(f"| Quantization | {ctx.quantization} |")
         if ctx.gpu_count:

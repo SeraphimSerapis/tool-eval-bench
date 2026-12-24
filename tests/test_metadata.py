@@ -631,3 +631,51 @@ async def test_model_discovery_fetch_fallback_and_listing() -> None:
         extract_model_entries("not-a-dict") is None
         and extract_model_entries({"data": ["not-a-dict"]}) is None
     )
+
+
+@pytest.mark.asyncio
+async def test_prometheus_quantization_and_engine_probe_adversarial_inputs() -> None:
+    import time
+
+    from tool_eval_bench.utils.engine_probe import (
+        _probe_json,
+        _probe_models,
+        _ProbeSession,
+        backend_from_response,
+    )
+    from tool_eval_bench.utils.prometheus import parse_labels, parse_prometheus_metrics
+    from tool_eval_bench.utils.quantization import guess_quantization
+
+    t0 = time.perf_counter()
+    long_ident = "a" * 50000
+    assert parse_labels(long_ident) == {}
+    assert parse_prometheus_metrics(f"metric{{{long_ident}}} 1.0") == {"metric": [({}, 1.0)]}
+    assert time.perf_counter() - t0 < 1.0
+
+    for non_str in (123, ["Q4_K_M"], {"id": "Q4_K_M"}, True):
+        assert guess_quantization(non_str) is None  # type: ignore[arg-type]
+
+    deep = b"[" * 10000 + b"]" * 10000
+    deep_resp = httpx.Response(200, content=deep, headers={"content-type": "application/json"})
+    assert backend_from_response(deep_resp) is None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(
+                200,
+                json={"data": [{"id": 123, "root": ["bad"], "max_model_len": "32768"}]},
+                request=request,
+            )
+        return httpx.Response(
+            200, content=deep, headers={"content-type": "application/json"}, request=request
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        sess = _ProbeSession(client)
+        probed = await _probe_models("http://localhost:8000", None, session=sess)
+        assert probed["server_model_id"] is None
+        assert probed["server_model_root"] is None
+        assert "max_model_len" not in probed
+        assert (
+            await _probe_json(sess, "http://localhost:8000/deep", headers={}, what="deep") is None
+        )

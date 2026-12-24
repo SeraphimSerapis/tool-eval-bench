@@ -696,3 +696,16 @@ def test_reviewer_drops_incompatible_inherited_reasoning_effort_across_wire_form
         main_extra_params={"reasoning_effort": "high"},
     )
     assert s_g3.extra_params["reasoning_effort"] == "high"
+
+
+def test_reviewer_backend_kwargs_rejects_deeply_nested_json() -> None:
+    import argparse
+
+    from tool_eval_bench.cli.reviewer import _parse_backend_kwargs
+
+    parser = argparse.ArgumentParser(prog="tool-eval-bench")
+    with pytest.raises(SystemExit) as exc:
+        _parse_backend_kwargs(
+            argparse.Namespace(reviewer_backend_kwargs="[" * 10000 + "]" * 10000), parser
+        )
+    assert exc.value.code == 2

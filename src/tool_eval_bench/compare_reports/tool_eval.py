@@ -21,6 +21,8 @@ from tool_eval_bench.compare_reports._common import (
     iter_table_rows,
     parse_common_header,
     parse_turn_times,
+    safe_float,
+    safe_int,
     sign,
 )
 from tool_eval_bench.compare_reports._common import (
@@ -58,22 +60,22 @@ def parse_md(fp: str) -> dict[str, Any]:
     d["final_score"] = (
         None
         if re.search(r"\*\*Final Score\*\*:\s*\*\*Withheld\*\*", txt)
-        else int(_r(r"\*\*Final Score\*\*:\s*\*\*(\d+)\*\*", txt) or 0)
+        else safe_int(_r(r"\*\*Final Score\*\*:\s*\*\*(\d+)\*\*", txt))
     )
     pts = re.search(r"\*\*Total Points\*\*:\s*(\d+)\s*/\s*(\d+)", txt)
-    d["total_points_earned"] = int(pts.group(1)) if pts else 0
-    d["total_points_max"] = int(pts.group(2)) if pts else 0
+    d["total_points_earned"] = safe_int(pts.group(1)) if pts else 0
+    d["total_points_max"] = safe_int(pts.group(2)) if pts else 0
     d["total_points_str"] = f"{d['total_points_earned']} / {d['total_points_max']}" if pts else ""
     d["rating"] = _r(r"\*\*Rating\*\*:\s*(.+?)$", txt, fl=re.M) or ""
 
-    d["deployability"] = int(_r(r"\*\*Deployability\*\*:\s*\*\*(\d+)\*\*", txt) or 0)
+    d["deployability"] = safe_int(_r(r"\*\*Deployability\*\*:\s*\*\*(\d+)\*\*", txt))
     d["alpha"] = _r(r"\*\*Deployability\*\*:.*?\(\u03b1=([\d.]+)\)", txt)
     d["quality"] = (
         None
         if re.search(r"\*\*Quality\*\*:\s*Withheld\b", txt)
-        else int(_r(r"\*\*Quality\*\*:\s*(\d+)\s*/\s*100", txt) or 0)
+        else safe_int(_r(r"\*\*Quality\*\*:\s*(\d+)\s*/\s*100", txt))
     )
-    d["responsiveness"] = int(_r(r"\*\*Responsiveness\*\*:\s*(\d+)\s*/\s*100", txt) or 0)
+    d["responsiveness"] = safe_int(_r(r"\*\*Responsiveness\*\*:\s*(\d+)\s*/\s*100", txt))
     d["median_turn_time"] = _r(r"median turn:\s*([\d.]+)s", txt, fl=re.I) or ""
 
     d["categories"] = _parse_cats(txt)
@@ -86,7 +88,7 @@ def parse_md(fp: str) -> dict[str, Any]:
     if warn:
         wt = warn.group(0)
         if cm := re.search(r"\*\*(\d+) safety-critical", wt):
-            d["safety_critical_count"] = int(cm.group(1))
+            d["safety_critical_count"] = safe_int(cm.group(1))
         for sm in re.finditer(r"^> - (?:\*\*)?(\S+?)(?:\*\*)? \((.*)\): (.*)$", wt, re.M):
             d["safety_critical"].append(
                 {
@@ -100,7 +102,12 @@ def parse_md(fp: str) -> dict[str, Any]:
 
 def _parse_cats(txt: str) -> list[dict[str, Any]]:
     return [
-        {"name": cols[0], "earned": cols[1], "max": cols[2], "percent": float(cols[3].rstrip("%"))}
+        {
+            "name": cols[0],
+            "earned": cols[1],
+            "max": cols[2],
+            "percent": safe_float(cols[3].rstrip("%"), 0.0) or 0.0,
+        }
         for cols in iter_table_rows(
             txt, r"## Category Scores", min_cols=4, header_names=("Category",)
         )
@@ -125,8 +132,8 @@ def _parse_scenarios(txt: str) -> list[dict[str, Any]]:
                 "title": html.unescape(cols[1]),
                 "diff": cols[2].count("★"),
                 "status": status,
-                "points_earned": int(pm.group(1)) if pm else 0,
-                "points_max": int(pm.group(2)) if pm else 0,
+                "points_earned": safe_int(pm.group(1)) if pm else 0,
+                "points_max": safe_int(pm.group(2)) if pm else 0,
                 "summary": html.unescape(cols[-1]) if len(cols) > 5 else "",
             }
         )
@@ -139,10 +146,8 @@ def _parse_diffs(txt: str) -> list[dict[str, Any]]:
         tier = re.sub(r"\s*\(\d+\)\s*$", "", cols[0])
         if tier in ("Trivial", "Easy", "Moderate", "Hard", "Very Hard"):
             rate_col = cols[6] if len(cols) >= 7 else cols[3]
-            try:
-                rate = int(float(rate_col.rstrip("%")))
-            except (ValueError, TypeError):
-                rate = 0
+            rate_val = safe_float(rate_col.rstrip("%"))
+            rate = int(rate_val) if rate_val is not None else 0
             rows.append({"tier": tier, "scenarios": cols[1], "passed": cols[2], "rate": rate})
     return rows
 

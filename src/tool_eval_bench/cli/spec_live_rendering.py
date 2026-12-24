@@ -74,12 +74,6 @@ def _utilization_bar(value: float, width: int = 12, label: str = "") -> Text:
     return bar
 
 
-def _mini_gauge(value: float, width: int = 12) -> Text:
-    bar = Text()
-    _fill_bar(bar, value, width, "▓", "░", _ar_color(value) if value <= 1.0 else "bright_red")
-    return bar
-
-
 def _sparkline(values: list[float], width: int = 40) -> Text:
     data = values[-width:]
     if not data:

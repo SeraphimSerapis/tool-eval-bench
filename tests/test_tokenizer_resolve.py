@@ -381,3 +381,27 @@ def test_probe_llamacpp_model_path_swallows_errors(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(httpx, "get", fake_get)
 
     assert perf._probe_llamacpp_model_path("http://localhost:8080/v1") is None
+
+
+def test_tokenizer_helpers_handle_unknown_tilde_corrupt_ref_and_deep_json(tmp_path: Path) -> None:
+    from tool_eval_bench.utils.tokenizers import extract_special_tokens
+
+    assert tokenizer_near_path("~nonexistent_user_xyz_99999") is None
+    assert extract_special_tokens("~nonexistent_user_xyz_99999") == frozenset()
+
+    repo = tmp_path / "models--org--corrupt-ref"
+    (repo / "refs").mkdir(parents=True)
+    (repo / "refs" / "main").write_bytes(b"\xff\xfe\x00\x80")
+    snap = repo / "snapshots" / "fallback"
+    snap.mkdir(parents=True)
+    (snap / "tokenizer.json").write_text("{}", encoding="utf-8")
+    assert tokenizer_in_repo(repo) == snap / "tokenizer.json"
+
+    deep_dir = tmp_path / "deep"
+    deep_dir.mkdir()
+    (deep_dir / "tokenizer.json").write_text("[" * 10000 + "]" * 10000, encoding="utf-8")
+    nested_list = "[" * 950 + '"<|im_end|>"' + "]" * 950
+    (deep_dir / "special_tokens_map.json").write_text(
+        '{"eos_token": ' + nested_list + "}", encoding="utf-8"
+    )
+    assert extract_special_tokens(deep_dir) == frozenset({"<|im_end|>"})
