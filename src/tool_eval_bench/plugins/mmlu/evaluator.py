@@ -35,6 +35,12 @@ _SELECTION_RE = re.compile(
     rf"(?i:(?:choose|select|pick)\s+|(?:option|choice|letter){_EMPH}\s*+(?:is|:){_EMPH}\s*+){_LETTER}"
 )
 
+# A line that repeats an option as the prompt lists it, "B. A higher price".  A
+# lower-case word after the label is prose about that option ("B) seems wrong").
+_OPTION_LINE_RE = re.compile(
+    rf"^{_EMPH}(?:\(([A-D])\)|([A-D]){_EMPH}[.)]){_EMPH}[ \t]+(?![a-z])\S", re.MULTILINE
+)
+
 
 def _cue_letter(match: re.Match[str]) -> str:
     return (match.group(1) or match.group(2) or match.group(3)).upper()
@@ -91,7 +97,13 @@ def extract_answer(response: str) -> tuple[str | None, str]:
     if matches:
         return _cue_letter(matches[-1]), "answer_pattern"
 
-    # 4. Without an explicit cue, use the last standalone answer letter.  A
+    # 4. The response opens with one option, letter and text.  The text can hold
+    # letters of its own ("C. Vitamin D", "D. Both A and B"), so the label wins.
+    options = list(_OPTION_LINE_RE.finditer(text))
+    if len(options) == 1 and options[0].start() == 0:
+        return options[0].group(1) or options[0].group(2), "first_letter"
+
+    # 5. Without an explicit cue, use the last standalone answer letter.  A
     # first-letter fallback incorrectly returns A for option lists such as
     # "A, B, C, D ... final choice D".  Preserve the historical method name
     # for the common single-candidate case.

@@ -46,6 +46,12 @@ _SELECTION_RE = re.compile(
     rf"(?i:(?:choose|select|pick)\s+|(?:option|choice|letter){_EMPH}\s*+(?:is|:){_EMPH}\s*+){_BARE_LETTER}"
 )
 
+# A line that repeats an option as the prompt lists it, "B. A higher price". A
+# lower-case word after the label is prose about that option ("B) seems wrong").
+_OPTION_LINE_RE = re.compile(
+    rf"^{_EMPH}(?:\(([A-J])\)|([A-J]){_EMPH}[.)]){_EMPH}[ \t]+(?![a-z])\S", re.MULTILINE
+)
+
 
 def _validate_num_options(num_options: int) -> str:
     if isinstance(num_options, bool) or not (1 <= num_options <= len(ANSWER_LETTERS)):
@@ -110,7 +116,15 @@ def extract_answer(response: str, *, num_options: int = 10) -> tuple[str | None,
         if found is not None:
             return found, "answer_pattern"
 
-    # 3. Fallback restricted to valid letters: check parenthesized (A)-(J)
+    # 3. The response opens with one option, letter and text. The text can hold
+    # letters of its own ("C. Vitamin D", "D. Both A and B"), so the label wins.
+    options = list(_OPTION_LINE_RE.finditer(text))
+    if len(options) == 1 and options[0].start() == 0:
+        letter = _cue_letter(options[0])
+        if letter in valid_set:
+            return letter, "first_letter"
+
+    # 4. Fallback restricted to valid letters: check parenthesized (A)-(J)
     # first, then standalone uppercase tokens on the final non-empty line.
     paren_matches = list(re.finditer(rf"\(([{valid_letters}])\)", text))
     if paren_matches:
