@@ -47,5 +47,4 @@ jobs:
         run: |
           uv export --frozen --no-emit-project --no-dev \
             --format requirements.txt -o requirements-audit.txt
-          python -m pip install --upgrade pip pip-audit
-          pip-audit --strict --desc -r requirements-audit.txt
+          uvx pip-audit --strict --desc -r requirements-audit.txt
