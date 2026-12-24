@@ -23,16 +23,16 @@ ANSWER_LETTERS = "ABCDEFGHIJ"
 
 DATASET_ORIGINAL = "original"
 DATASET_CLEAN = "clean"
-DATASET_VARIANTS: tuple[str, ...] = ("original", "clean")
+DATASET_VARIANTS: tuple[str, ...] = (DATASET_ORIGINAL, DATASET_CLEAN)
 DEFAULT_DATASET = DATASET_ORIGINAL
 
 DATASET_REPOS: dict[str, str] = {
-    "original": "TIGER-Lab/MMLU-Pro",
-    "clean": "adamallcock/mmlu-pro-clean",
+    DATASET_ORIGINAL: "TIGER-Lab/MMLU-Pro",
+    DATASET_CLEAN: "adamallcock/mmlu-pro-clean",
 }
 DATASET_REVISIONS: dict[str, str] = {
-    "original": "b189ec765aa7ed75c8acfea42df31fdae71f97be",
-    "clean": "6c9dccf25634824c0f3fe2027442e6309ae10a5c",
+    DATASET_ORIGINAL: "b189ec765aa7ed75c8acfea42df31fdae71f97be",
+    DATASET_CLEAN: "6c9dccf25634824c0f3fe2027442e6309ae10a5c",
 }
 CATEGORIES: tuple[str, ...] = (
     "biology",

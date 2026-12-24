@@ -17,7 +17,6 @@ from tool_eval_bench.cli.spec_live_rendering import (
     _format_uptime,
     _gauge_bar,
     _per_position_decay_summary,
-    _position_bars,
     _position_bars_horizontal,
     _sparkline,
     _spec_method_label,
@@ -785,9 +784,6 @@ class TestDashboardAndRenderingHelpers:
             "01:05",
             "1:01:01",
         )
-        assert _render(_position_bars({}), width=60).strip() == ""
-        bars = _render(_position_bars({0: 0.8, 1: 0.6, 2: 0.4, 3: 0.2}), width=60)
-        assert all(tok in bars for tok in ("p0", "80.0%", "p3"))
 
     @pytest.mark.parametrize(
         ("rates", "expected_substrings", "forbidden"),

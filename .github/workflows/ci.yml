@@ -315,8 +315,8 @@ jobs:
 
               /tmp/tool-eval-wheel-smoke/bin/tool-eval-bench --version
               /tmp/tool-eval-wheel-smoke/bin/tool-eval-bench --help
-              printf '%s\n' run probe bench spec-live decision-live plugin compare compare-report \
-                history leaderboard export resume delete serve card |
+              printf '%s\n' run probe doctor drift bench matrix spec-live decision-live plugin \
+                compare compare-report history leaderboard export resume delete serve card |
                 xargs -P 4 -n 1 bash -ec '
                   help=$(/tmp/tool-eval-wheel-smoke/bin/tool-eval-bench "$1" --help)
                   # Unknown commands can return top-level help with exit code zero.

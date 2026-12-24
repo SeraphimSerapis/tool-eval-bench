@@ -23,9 +23,16 @@ _URL_KEYS = frozenset({"base_url", "decision_judge_base_url", "metrics_url", "se
 def _sanitize_container(root: Mapping[str, Any] | list[Any]) -> Any:
     """Iteratively redact credential keys and URLs across arbitrarily nested values."""
     root_out: Any = {} if isinstance(root, Mapping) else []
+    ancestors: set[int] = set()
+    # A None dst marks exit from src once all of its pushed children finish.
     stack: list[tuple[Any, Any]] = [(root, root_out)]
     while stack:
         src, dst = stack.pop()
+        if dst is None:
+            ancestors.discard(id(src))
+            continue
+        ancestors.add(id(src))
+        stack.append((src, None))
         if isinstance(src, Mapping):
             for key, value in src.items():
                 key_str = str(key)
@@ -34,10 +41,14 @@ def _sanitize_container(root: Mapping[str, Any] | list[Any]) -> Any:
                 if key_str in _URL_KEYS and isinstance(value, str) and value:
                     dst[key_str] = redact_url(value)
                 elif isinstance(value, Mapping):
+                    if id(value) in ancestors:
+                        continue
                     child_map: dict[str, Any] = {}
                     dst[key_str] = child_map
                     stack.append((value, child_map))
                 elif isinstance(value, list):
+                    if id(value) in ancestors:
+                        continue
                     child_list: list[Any] = []
                     dst[key_str] = child_list
                     stack.append((value, child_list))
@@ -46,10 +57,14 @@ def _sanitize_container(root: Mapping[str, Any] | list[Any]) -> Any:
         else:
             for item in src:
                 if isinstance(item, Mapping):
+                    if id(item) in ancestors:
+                        continue
                     nested_map: dict[str, Any] = {}
                     dst.append(nested_map)
                     stack.append((item, nested_map))
                 elif isinstance(item, list):
+                    if id(item) in ancestors:
+                        continue
                     nested_list: list[Any] = []
                     dst.append(nested_list)
                     stack.append((item, nested_list))

@@ -103,9 +103,14 @@ def question_from_wire(raw: Mapping[str, Any]) -> DecisionQuestion:
     criteria = raw.get("criteria")
     if not isinstance(instructions, str):
         raise ValueError(f"{kind!r} question has no string 'instructions'")
-    if kind == "choice" and _is_str_map(criteria):
+    if kind == "choice" and _is_str_map(criteria) and criteria:
         return ChoiceQuestion(instructions, dict(criteria))
-    if kind == "score" and isinstance(criteria, list) and all(isinstance(c, str) for c in criteria):
+    if (
+        kind == "score"
+        and isinstance(criteria, list)
+        and criteria
+        and all(isinstance(c, str) for c in criteria)
+    ):
         return ScoreQuestion(instructions, tuple(criteria))
     if kind == "noul" and (criteria is None or _is_str_map(criteria)):
         return YesNoQuestion(instructions, None if criteria is None else dict(criteria))

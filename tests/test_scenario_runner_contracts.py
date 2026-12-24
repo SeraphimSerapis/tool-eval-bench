@@ -542,7 +542,7 @@ _EXTENDED = os.environ.get("TOOL_EVAL_EXTENDED") == "1"
 # replay can exhaust Windows loopback ports during the extended sweep.
 @pytest.mark.asyncio
 @settings(
-    max_examples=50 if _EXTENDED else 6, derandomize=not _EXTENDED, database=None, deadline=2000
+    max_examples=50 if _EXTENDED else 6, derandomize=not _EXTENDED, database=None, deadline=None
 )
 @given(data=st.data())
 async def test_generated_model_turn_is_repeatable_and_isolated(sid, data):

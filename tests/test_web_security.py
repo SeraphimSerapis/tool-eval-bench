@@ -463,6 +463,25 @@ def test_sanitize_mapping_scrubs_secrets_nested_in_lists() -> None:
     }
 
 
+def test_sanitize_mapping_handles_shared_dag_and_breaks_cycles() -> None:
+    shared: dict[str, object] = {"name": "primary", "api_key": "sk-secret"}
+    dag = {"items": [shared, shared], "nested": {"ref": shared}}
+    assert sanitize_mapping(dag) == {
+        "items": [{"name": "primary"}, {"name": "primary"}],
+        "nested": {"ref": {"name": "primary"}},
+    }
+
+    cyclic_dict: dict[str, object] = {"name": "root", "api_key": "sk-secret"}
+    cyclic_dict["self"] = cyclic_dict
+    cyclic_list: list[object] = [cyclic_dict]
+    cyclic_list.append(cyclic_list)
+    cyclic_dict["loop"] = cyclic_list
+    assert sanitize_mapping(cyclic_dict) == {
+        "name": "root",
+        "loop": [],
+    }
+
+
 def test_held_out_detection_skips_malformed_rows_and_unknown_rows_get_neutral_defaults() -> None:
     from tool_eval_bench.web.sanitize import enrich_scenario_result, stored_held_out_ids
 

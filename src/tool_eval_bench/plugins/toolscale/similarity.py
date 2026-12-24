@@ -118,15 +118,3 @@ class ToolSimilarity:
         score = self.space.cosine(self.vector_of(a), self.vector_of(b))
         self._pair_cache[key] = score
         return score
-
-
-def nearest_neighbour(
-    similarity: ToolSimilarity, target: Mapping[str, Any], others: Iterable[Mapping[str, Any]]
-) -> tuple[str, float] | None:
-    """The tool in *others* most similar to *target*, with its score."""
-    best: tuple[str, float] | None = None
-    for other in others:
-        score = similarity.between(target, other)
-        if best is None or score > best[1]:
-            best = (str(other.get("function", other).get("name", "")), score)
-    return best
