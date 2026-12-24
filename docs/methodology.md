@@ -295,7 +295,23 @@ separately from quality scores:
 | Pass@k / Pass^k & trajectory grading | `--trials`, full trace + phase audit | Partial | No | Yes |
 
 Methodological influences for Pass@k / Pass^k, error injection, and multiplicative safety gating
-draw on [Claw-Eval](https://arxiv.org/abs/2604.06132). See [related-work.md](related-work.md).
+draw on [Claw-Eval](https://arxiv.org/abs/2604.06132).
+
+| Benchmark | Focus | How tool-eval-bench differs |
+|---|---|---|
+| [BFCL](https://gorilla.cs.berkeley.edu/blogs/8_berkeley_function_calling_leaderboard.html) | Berkeley Function Calling Leaderboard, large-scale function-calling eval | Focuses on *agentic* multi-turn orchestration rather than single-turn completion. Our 69 standard scenarios (plus 40 opt-in Hard Mode scenarios) emphasize chained reasoning, error recovery, and safety boundaries. |
+| [ToolBench](https://github.com/OpenBMB/ToolBench) | API discovery across 16K+ real-world APIs | Uses deterministic mock tools with realistic payload noise for reproducible scoring, with no external API dependencies. |
+| [NexusRaven](https://nexusflow.ai/blogs/ravenv2) | Function-calling via fine-tuned models | Model-agnostic: any OpenAI-compatible, Gemini, or Anthropic endpoint works. Also measures throughput (pp/tg) alongside correctness. |
+| [API-Bank](https://github.com/AlibabaResearch/DAMO-ConvAI/tree/main/api-bank) | Multi-turn API usage (73 APIs) | Adds safety and boundary testing (Category K with 13 scenarios including prompt injection resistance), large-toolset scale testing (52 tools), and statistical rigor via `--trials`. |
+| [ToolCall-15](https://github.com/stevibe/ToolCall-15) | 15-scenario quick assessment | Our direct ancestor. Extended to 69 standard scenarios across categories A-O, plus 40 opt-in Hard Mode scenarios in Category P, with multi-turn orchestration, autonomous planning, creative composition, structured output evaluation, throughput benchmarking, and production-grade persistence. |
+| [PinchBench (OpenClaw)](https://github.com/open-claw/PinchBench) | Agentic task completion in real environments | PinchBench tests end-to-end task completion. We focus on the tool-calling substrate: does the model pick the right tool, pass the right params, and chain correctly? Complementary benchmarks. |
+
+**Key differentiators:** local-first (no cloud APIs required), deterministic scoring, multi-trial
+statistics with Pass@k/Pass^k, integrated throughput measurement, token efficiency tracking, and
+safety-critical failure detection with rating caps.
+
+Scenario methodology adapted from [ToolCall-15](https://github.com/stevibe/ToolCall-15) by
+[stevibe](https://x.com/stevibe) (MIT License).
 
 ## Accuracy benchmarks (pluggable)
 

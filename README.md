@@ -15,7 +15,7 @@ retrieval, toolset scale, accuracy, and llama.cpp `/v1/systemone` decision model
 
 Each tool-calling scenario observes one assistant conversation against deterministic mock tools
 with realistic payload noise (not open-ended multi-agent delegation). See
-[related work](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/related-work.md)
+[related work](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/methodology.md#comparison-with-other-benchmarks)
 for the full benchmark comparison.
 
 ![tool-eval-bench header](https://raw.githubusercontent.com/SeraphimSerapis/tool-eval-bench/main/docs/images/header.png)
@@ -81,7 +81,7 @@ estimate derived from time to first content token; see
 | **Perplexity-only quant checks** | Aggregate token log-likelihood on prose | `drift` measures exact top-K forward KL and JSD lower bounds on structured tool-calling, JSON, and turn-start prompts with portable `.kl.json.gz` packs |
 | **PinchBench / end-to-end agent suites** | Real-environment agent task completion | Uses deterministic mock tools without third-party tool dependencies to isolate tool selection, parameter fidelity, and recovery; complementary to full-environment suites |
 
-See [docs/related-work.md](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/related-work.md)
+See [comparison with other benchmarks](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/methodology.md#comparison-with-other-benchmarks)
 for details on ToolBench, NexusRaven, API-Bank, and ToolCall-15.
 
 ## Scoring and comparability
@@ -258,7 +258,7 @@ parameter and return field.
 - **Backends and deployment.** [backends](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/backends.md), [Docker](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/docker.md)
 - **Architecture and API.** [Python API](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/api.md), [architecture](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/architecture.md), [scoring decisions](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/decisions.md)
 - **Contributing.** [CONTRIBUTING.md](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/CONTRIBUTING.md), [add a scenario](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/adding-a-scenario.md), [add a plugin](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/adding-a-plugin.md), [add a backend adapter](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/adding-an-adapter.md), [releasing](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/RELEASING.md)
-- **Background.** [related work](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/related-work.md)
+- **Background.** [comparison with other benchmarks](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/methodology.md#comparison-with-other-benchmarks)
 
 ## Contributing and license
 
