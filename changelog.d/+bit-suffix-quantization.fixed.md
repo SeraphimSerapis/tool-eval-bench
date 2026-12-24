@@ -1,0 +1,1 @@
+**Quantization of MLX and bitsandbytes models**: names such as `mlx-community/Qwen3-8B-4bit` and `unsloth/Llama-3.2-3B-Instruct-bnb-4bit` are now recorded as `MLX-4bit` and `BNB4`. Reports, history, and the leaderboard left the quantization empty, because only names with `MLX-4bit` in one piece were recognized.
