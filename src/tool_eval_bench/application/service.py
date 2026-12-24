@@ -453,6 +453,7 @@ class BenchmarkService:
                     selected_audit_fn=selected_audit,
                     build_adapter_fn=build_decision_adapter,
                     run_audit_fn=run_decision_audit,
+                    concurrency=concurrency,
                 )
 
             run_data = build_completed_run_data(
@@ -487,7 +488,7 @@ class BenchmarkService:
                 raise asyncio.CancelledError
         except BaseException:
             if not finalized_completed and can_checkpoint:
-                self._mark_interrupted(run_id)
+                await _run_shielded_thread(self._mark_interrupted, run_id)
             raise
 
         if self.repo is not None:

@@ -481,12 +481,15 @@ def compute_mcnemar_stats(
     }
 
 
-_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_CSV_CONTROL_PREFIXES = ("\t", "\r", "\n")
+_CSV_FORMULA_TRIGGERS = ("=", "+", "-", "@")
 
 
 def _sanitize_csv_cell(value: Any) -> Any:
     """Neutralize spreadsheet formula injection on string CSV cells."""
-    if isinstance(value, str) and value.startswith(_CSV_FORMULA_PREFIXES):
+    if isinstance(value, str) and (
+        value.startswith(_CSV_CONTROL_PREFIXES) or value.lstrip().startswith(_CSV_FORMULA_TRIGGERS)
+    ):
         return f"'{value}"
     return value
 

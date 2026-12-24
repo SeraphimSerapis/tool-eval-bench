@@ -1,25 +1,27 @@
 // Head-to-head run comparison view with paired 3-tier statistics and McNemar's test.
 
-import { byId, h, icon, relTime, setChildren, splitModel } from "./dom.js";
+import { announce, byId, h, icon, preserveFocus, relTime, setChildren, splitModel } from "./dom.js";
 import { fetchJson, state } from "./state.js";
 import { chip, disclosureCell, emptyState, renderTable, ring, segmented, spacedBanner, stat } from "./components.js";
 
-export async function loadCompareView() {
+export async function loadCompareView({ refreshRuns = true } = {}) {
   const workspace = byId("compare-workspace");
   if (!workspace) return;
   const seq = ++state.compareRequestSeq;
   // Independent of the History filters, which would otherwise decide what
-  // the pickers can offer.
-  try {
-    const data = await fetchJson("/api/runs?limit=200&run_type=tool_eval");
-    if (seq !== state.compareRequestSeq) return;
-    state.compareRuns = data.runs || [];
-  } catch (err) {
-    if (seq !== state.compareRequestSeq) return;
-    if (!state.compareRuns.length) {
-      state.lastComparison = null;
-      setChildren(workspace, emptyState("alert", "Could not load runs to compare", err.message));
-      return;
+  // the pickers can offer. Dropdown changes and swaps reuse cached runs.
+  if (refreshRuns || !state.compareRuns.length) {
+    try {
+      const data = await fetchJson("/api/runs?limit=200&run_type=tool_eval");
+      if (seq !== state.compareRequestSeq) return;
+      state.compareRuns = data.runs || [];
+    } catch (err) {
+      if (seq !== state.compareRequestSeq) return;
+      if (!state.compareRuns.length) {
+        state.lastComparison = null;
+        setChildren(workspace, emptyState("alert", "Could not load runs to compare", err.message));
+        return;
+      }
     }
   }
   const toolRuns = state.compareRuns.filter((r) => r.scenario_count > 0);
@@ -182,7 +184,7 @@ export function renderCompareView(toolRuns) {
     { class: "versus" },
     vsCard("Baseline A", runA, "cmp-left-select", state.compareLeftId, toolRuns, (id) => {
       state.compareLeftId = id;
-      loadCompareView();
+      loadCompareView({ refreshRuns: false });
     }),
     h(
       "div",
@@ -197,7 +199,7 @@ export function renderCompareView(toolRuns) {
           title: "Swap A and B",
           onclick: () => {
             [state.compareLeftId, state.compareRightId] = [state.compareRightId, state.compareLeftId];
-            loadCompareView();
+            loadCompareView({ refreshRuns: false });
           },
         },
         icon("swap"),
@@ -206,7 +208,7 @@ export function renderCompareView(toolRuns) {
     ),
     vsCard("Candidate B", runB, "cmp-right-select", state.compareRightId, toolRuns, (id) => {
       state.compareRightId = id;
-      loadCompareView();
+      loadCompareView({ refreshRuns: false });
     })
   );
 
@@ -312,6 +314,7 @@ export function renderCompareView(toolRuns) {
                     .then(() => {
                       if (!(btn instanceof HTMLElement)) return;
                       btn.textContent = "Copied";
+                      announce("Copied --scenarios command");
                       setTimeout(() => {
                         btn.textContent = "Copy --scenarios";
                       }, 1500);
@@ -359,10 +362,10 @@ export function renderCompareView(toolRuns) {
       renderTable(
         ["Scenario", "Title", "Baseline A", "Candidate B", "Δ pts", { text: "Δ time", cls: "num" }, "Summary"],
         compareRows(deltas, cmp),
-        { emptyText: "No scenarios match this filter." }
+        { emptyText: "No scenarios match this filter.", ariaLabel: "Scenario comparison deltas" }
       )
     );
   }
 
-  setChildren(workspace, head, versus, ...body);
+  preserveFocus(workspace, () => setChildren(workspace, head, versus, ...body));
 }

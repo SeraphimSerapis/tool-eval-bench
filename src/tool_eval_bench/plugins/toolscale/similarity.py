@@ -107,6 +107,16 @@ class ToolSimilarity:
             self._vectors[name] = vector
         return vector
 
+    def between_names(self, name_a: str, name_b: str) -> float:
+        """Cosine similarity of two cached catalog tools by name."""
+        key = (name_a, name_b) if name_a <= name_b else (name_b, name_a)
+        cached = self._pair_cache.get(key)
+        if cached is not None:
+            return cached
+        score = self.space.cosine(self._vectors[name_a], self._vectors[name_b])
+        self._pair_cache[key] = score
+        return score
+
     def between(self, a: Mapping[str, Any], b: Mapping[str, Any]) -> float:
         """Cosine similarity of two tool definitions, cached symmetrically by name."""
         name_a = str(a.get("function", a).get("name", ""))

@@ -65,21 +65,45 @@ def _is_model_listing(resp: httpx.Response) -> bool:
     )
 
 
+async def _probe_port(client: httpx.AsyncClient, port: int) -> tuple[str, str, str, int] | None:
+    """Probe one localhost port for an OpenAI-compatible model listing."""
+    url = f"http://localhost:{port}"
+    try:
+        resp = await client.get(f"{url}/v1/models")
+        if resp.status_code == 404:
+            resp = await client.get(f"{url}/models")
+        if resp.status_code == 200 and _is_model_listing(resp):
+            backend, server_name = detect_backend_from_response(resp, port)
+            return url, backend, server_name, port
+    except httpx.HTTPError:
+        # Refused, timed out, or not speaking HTTP at all: not a server.
+        return None
+    return None
+
+
 async def _discover_async() -> tuple[str, str, str, int] | None:
-    """Async probe loop for discover_server."""
+    """Async probe loop for discover_server, preserving DISCOVERY_PORTS priority."""
     async with httpx.AsyncClient(timeout=3.0) as client:
-        for port, _hint, _label in DISCOVERY_PORTS:
-            url = f"http://localhost:{port}"
-            try:
-                resp = await client.get(f"{url}/v1/models")
-                if resp.status_code == 404:
-                    resp = await client.get(f"{url}/models")
-                if resp.status_code == 200 and _is_model_listing(resp):
-                    backend, server_name = detect_backend_from_response(resp, port)
-                    return url, backend, server_name, port
-            except httpx.HTTPError:
-                # Refused, timed out, or not speaking HTTP at all: not a server.
-                continue
+        tasks = [
+            asyncio.create_task(_probe_port(client, port))
+            for port, _hint, _label in DISCOVERY_PORTS
+        ]
+        try:
+            for idx, task in enumerate(tasks):
+                result = await task
+                if result is not None:
+                    rest = tasks[idx + 1 :]
+                    for remaining in rest:
+                        remaining.cancel()
+                    if rest:
+                        await asyncio.gather(*rest, return_exceptions=True)
+                    return result
+        finally:
+            pending_tasks = [t for t in tasks if not t.done()]
+            for task in pending_tasks:
+                task.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
     return None
 
 

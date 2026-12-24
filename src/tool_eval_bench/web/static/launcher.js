@@ -37,12 +37,26 @@ export function loadLiveView() {
 }
 
 function field(label, control, hint, forId) {
+  const targetId = forId || control.id;
+  const hintId = hint && targetId ? `${targetId}-hint` : null;
+  if (hintId) {
+    const targetEl =
+      control.id === targetId
+        ? control
+        : (control.children || []).find?.((c) => c?.id === targetId) ||
+          control.querySelector?.(`#${targetId}`);
+    if (targetEl) {
+      const existing = targetEl.getAttribute?.("aria-describedby");
+      const ids = existing ? `${existing} ${hintId}` : hintId;
+      targetEl.setAttribute?.("aria-describedby", ids);
+    }
+  }
   return h(
     "div",
     { class: "field" },
-    h("label", { class: "field-label", for: forId || control.id, text: label }),
+    h("label", { class: "field-label", for: targetId, text: label }),
     control,
-    hint ? h("span", { class: "field-hint", text: hint }) : null
+    hint ? h("span", { id: hintId, class: "field-hint", text: hint }) : null
   );
 }
 
@@ -258,7 +272,13 @@ function readReviewerFields() {
   if (!model) return { ok: true, fields: {} };
   const rounds = readNumericField("launch-reviewer-max-rounds", 1, "Reviews per turn");
   if (!rounds.ok) return rounds;
-  if (!Number.isInteger(rounds.value) || rounds.value < 1) return { ok: false, error: "Reviews per turn must be a whole number of at least 1." };
+  if (!Number.isInteger(rounds.value) || rounds.value < 1) {
+    return {
+      ok: false,
+      error: "Reviews per turn must be a whole number of at least 1.",
+      fieldId: "launch-reviewer-max-rounds",
+    };
+  }
   const tempRaw = byId("launch-reviewer-temperature")?.value.trim() || "";
   const temperature = tempRaw === "" ? { ok: true, value: undefined } : readNumericField("launch-reviewer-temperature", undefined, "Reviewer temperature");
   if (!temperature.ok) return temperature;
@@ -316,7 +336,14 @@ function renderLiveWorkspace() {
         "div",
         { class: "model-picker" },
         h("select", { id: "launch-model-select", class: "select", onchange: () => syncModelPicker({ focus: true }) }),
-        input("launch-model", { class: "input mono", placeholder: "e.g. Qwen/Qwen3-8B", autocomplete: "off", hidden: true })
+        h("input", {
+          id: "launch-model",
+          class: "input mono",
+          "aria-label": "Custom model ID",
+          placeholder: "e.g. Qwen/Qwen3-8B",
+          autocomplete: "off",
+          hidden: true,
+        })
       ),
       "Probe the endpoint to fill this list, or pick Custom model ID.",
       "launch-model-select"
@@ -356,7 +383,17 @@ function renderLiveWorkspace() {
         "div",
         { class: "checks", role: "group", "aria-label": "Categories" },
         (schema.categories || []).map((cat) =>
-          h("label", { class: "check-chip", title: cat.label }, h("input", { type: "checkbox", class: "launch-cat-cb", value: cat.id }), h("span", {}, h("b", { class: "mono", text: cat.id }), h("span", { class: "count", text: cat.count })))
+          h(
+            "label",
+            { class: "check-chip", title: cat.label },
+            h("input", {
+              type: "checkbox",
+              class: "launch-cat-cb",
+              value: cat.id,
+              "aria-label": `${cat.id}: ${cat.label} (${cat.count} scenarios)`,
+            }),
+            h("span", {}, h("b", { class: "mono", text: cat.id }), h("span", { class: "count", text: cat.count }))
+          )
         )
       ),
       field("Scenario IDs", input("launch-scenarios", { class: "input mono", placeholder: "TC-01, TC-12, TC-46" }), "Optional; overrides the categories.")
@@ -422,27 +459,55 @@ function renderLiveWorkspace() {
   setChildren(
     workspace,
     h("aside", { class: "launcher", "aria-label": "Launch a benchmark run" }, h("h1", { class: "rail-title", text: "Launch a run" }), h("div", { class: "section-spacer" }, form)),
-    h("section", { id: "live-observer-pane", class: "observer", "aria-label": "Live run progress", "aria-live": "polite" })
+    h("section", { id: "live-observer-pane", class: "observer", "aria-label": "Live run progress" })
   );
   fillModelPicker(state.probedModels, defaults.model || "");
   renderLiveObserverPane();
 }
 
-function showLaunchError(message) {
+function clearLaunchFieldErrors() {
+  for (const el of document.querySelectorAll?.("#launch-run-form [aria-invalid]") || []) {
+    el.removeAttribute?.("aria-invalid");
+    const desc = el.getAttribute?.("aria-describedby") || "";
+    const kept = desc
+      .split(/\s+/)
+      .filter((id) => id && id !== "launch-error-msg")
+      .join(" ");
+    if (kept) el.setAttribute?.("aria-describedby", kept);
+    else el.removeAttribute?.("aria-describedby");
+  }
+}
+
+function showLaunchError(message, fieldId = null) {
   const box = byId("launch-error-msg");
-  if (!box) return;
-  box.replaceChildren(icon("alert"), h("div", { text: message }));
-  box.hidden = false;
+  if (box) {
+    box.replaceChildren(icon("alert"), h("div", { text: message }));
+    box.hidden = false;
+  }
+  clearLaunchFieldErrors();
+  if (fieldId) {
+    const target = byId(fieldId);
+    if (target) {
+      target.setAttribute?.("aria-invalid", "true");
+      const existing = target.getAttribute?.("aria-describedby") || "";
+      const ids = existing.split(/\s+/).filter(Boolean);
+      if (!ids.includes("launch-error-msg")) ids.push("launch-error-msg");
+      target.setAttribute?.("aria-describedby", ids.join(" "));
+      const details = target.closest?.("details");
+      if (details) details.open = true;
+      target.focus?.();
+    }
+  }
 }
 
 function readNumericField(id, fallback, label) {
   const el = byId(id);
   if (!el) return { ok: true, value: fallback };
-  if (el.validity?.badInput) return { ok: false, error: `${label} must be a valid number.` };
+  if (el.validity?.badInput) return { ok: false, error: `${label} must be a valid number.`, fieldId: id };
   const raw = el.value.trim();
   if (raw === "") return { ok: true, value: fallback };
   const num = Number(raw);
-  if (!Number.isFinite(num)) return { ok: false, error: `${label} must be a finite number.` };
+  if (!Number.isFinite(num)) return { ok: false, error: `${label} must be a finite number.`, fieldId: id };
   return { ok: true, value: num };
 }
 
@@ -452,12 +517,12 @@ function readNumericField(id, fallback, label) {
 function readSeedField() {
   const el = byId("launch-seed");
   if (!el) return { ok: true, value: undefined };
-  if (el.validity?.badInput) return { ok: false, error: "Seed must be a whole number." };
+  if (el.validity?.badInput) return { ok: false, error: "Seed must be a whole number.", fieldId: "launch-seed" };
   const raw = el.value.trim();
   if (raw === "") return { ok: true, value: undefined };
   const num = Number(raw);
   if (!Number.isFinite(num) || !Number.isInteger(num)) {
-    return { ok: false, error: "Seed must be a whole number." };
+    return { ok: false, error: "Seed must be a whole number.", fieldId: "launch-seed" };
   }
   return { ok: true, value: num };
 }
@@ -466,6 +531,7 @@ async function submitLaunch(ev) {
   ev.preventDefault();
   const box = byId("launch-error-msg");
   if (box) box.hidden = true;
+  clearLaunchFieldErrors();
   const temperature = readNumericField("launch-temperature", 0, "Temperature");
   const concurrency = readNumericField("launch-parallel", 1, "Concurrency");
   const maxTurns = readNumericField("launch-max-turns", 8, "Max turns");
@@ -474,7 +540,7 @@ async function submitLaunch(ev) {
   const reviewer = readReviewerFields();
   for (const parsed of [temperature, concurrency, maxTurns, timeoutSeconds, seed, reviewer]) {
     if (!parsed.ok) {
-      showLaunchError(parsed.error);
+      showLaunchError(parsed.error, parsed.fieldId);
       return;
     }
   }
@@ -500,7 +566,9 @@ async function submitLaunch(ev) {
     ...reviewer.fields,
   };
   if (!payload.model) {
-    showLaunchError("Pick a probed model or enter a custom model ID.");
+    const customInput = byId("launch-model");
+    const targetId = customInput && !customInput.hidden ? "launch-model" : "launch-model-select";
+    showLaunchError("Pick a probed model or enter a custom model ID.", targetId);
     return;
   }
   const button = byId("launch-submit-btn");

@@ -15,6 +15,7 @@ export const state = {
   leaderboardCohort: "",
   leaderboardQuery: "",
   leaderboardCohorts: [],
+  leaderboardData: null,
   leaderboardRequestSeq: 0,
   compareLeftId: "",
   compareRightId: "",

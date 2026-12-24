@@ -1199,3 +1199,49 @@ def test_toolscale_catalog_rejects_deep_json_and_null_byte_path() -> None:
         parse_catalog(b"[" * 10000 + b"]" * 10000, source="custom")
     with pytest.raises(CatalogError, match="cannot read"):
         load_catalog_file("/tmp/bad\x00catalog.json")
+
+
+def test_toolscale_catalog_caches_tool_defs_and_indexes_lookups() -> None:
+    cat = _catalog()
+    tool = cat.tools[0]
+    assert cat.tools is cat.tools
+    assert cat.families is cat.families
+    assert cat.family_of(tool).id == tool.family
+    assert cat.domain_of(tool).id == tool.domain
+    assert tool.to_openai_tool("clean") is tool.to_openai_tool("clean")
+    assert tool.to_openai_tool("terse") is tool.to_openai_tool("terse")
+    assert tool.to_openai_tool("bare") is tool.to_openai_tool("bare")
+
+    items = _items(
+        cat, counts=[4, 8], similarities=["near", "distinct"], cues=["literal", "implied"]
+    )
+    sim = ToolSimilarity(t.to_openai_tool() for t in cat.tools)
+    defs = {t.name: t.to_openai_tool() for t in cat.tools}
+    assert aggregate._filler_crowding(items, sim) == aggregate._filler_crowding(items, sim, defs)
+    assert sim.between_names(cat.tools[0].name, cat.tools[1].name) == sim.between(
+        cat.tools[0].to_openai_tool(), cat.tools[1].to_openai_tool()
+    )
+    rows = [
+        {
+            "target_rank": 0,
+            "target": item.target.name,
+            "count": item.count,
+            "similarity": item.similarity,
+            "cue": item.cue,
+            "density": item.density,
+            "descriptions": item.descriptions,
+            "trial": item.trial,
+            "outcome": CORRECT if idx % 2 == 0 else WRONG_FILLER,
+            "correct": idx % 2 == 0,
+            "picked": item.target.name,
+            "position": idx % item.count,
+        }
+        for idx, item in enumerate(items)
+    ]
+    details = aggregate.summarize(rows, items, cat)
+    cell_index = report_mod._cell_index(details)
+    for cell in details["cells"]:
+        sl = {a: cell[a] for a, _ in report_mod.AXES}
+        assert report_mod._cell(
+            details, cell["count"], cell["similarity"], sl, cell_index=cell_index
+        ) == report_mod._cell(details, cell["count"], cell["similarity"], sl)

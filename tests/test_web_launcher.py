@@ -1382,8 +1382,12 @@ def test_live_js_state_machine_guards_via_node() -> None:
     es1.emit("scenario_result", {{ scenario_id: "TC-01", result: {{ scenario_id: "TC-01", status: "pass", points: 2, summary: "audited" }} }});
     if (state.liveResults.length !== 1 || state.liveResults[0].summary !== "audited") throw new Error("W2.2a failed");
     const stopBtn = findById(root, "live-stop-btn");
+    es1.emit("scenario_turn", {{ scenario_id: "TC-02", turn: 2, content: "t2-2" }});
+    if (findById(root, "live-stop-btn") !== stopBtn) throw new Error("live-stop-btn recreated on turn update");
     stopBtn.listeners.click[0]();
     if (!stopBtn.disabled) throw new Error("W4.5 failed: not disabled");
+    if (!findById(root, "launch-model").attributes["aria-label"]) throw new Error("launch-model missing aria-label");
+    if (!findById(root, "launch-api-key").attributes["aria-describedby"]) throw new Error("field hint missing aria-describedby");
     await launcher.openLiveRun("run-2");
     const es2 = MockEventSource.instances[1];
     es1.emit("run_complete", {{}});

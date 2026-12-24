@@ -210,6 +210,15 @@ async def test_list_runs_filters_and_strips_secrets_and_traces(seeded_db: str) -
         assert "TOP SECRET PROMPT AND TRACE" not in serialized
 
         for item in payload["runs"]:
+            assert "scores" not in item
+            assert "config" not in item
+            assert "metadata" not in item
+            assert item["safety_warnings_count"] >= 1
+            assert item["scenario_count"] >= 2
+
+        full_resp = await client.get("/api/runs", params={"detail": "full"})
+        assert full_resp.status_code == 200
+        for item in full_resp.json()["runs"]:
             assert item["config"]["max_tokens"] == 4096
             for sr in item["scores"].get("scenario_results", []):
                 assert "raw_log" not in sr
@@ -652,3 +661,95 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
         encoding="utf-8",
     )
     assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.asyncio
+async def test_gzip_compresses_json_but_skips_sse(seeded_db: str) -> None:
+    app = create_app(token=TEST_TOKEN)
+    async with web_client(app) as client:
+        json_resp = await client.get(
+            "/api/runs", params={"detail": "full"}, headers={"Accept-Encoding": "gzip"}
+        )
+        assert json_resp.status_code == 200
+        assert json_resp.headers.get("content-encoding") == "gzip"
+
+        sse_resp = await client.get(
+            "/api/runs/20261014T100000Z_run1/events",
+            headers={"Accept-Encoding": "gzip"},
+        )
+        assert sse_resp.status_code == 200
+        assert sse_resp.headers.get("content-encoding") != "gzip"
+        assert "event: run_started" in sse_resp.text
+
+
+def test_styles_wcag_contrast_layout_and_index_semantics() -> None:
+    import re
+    from pathlib import Path
+
+    static_dir = Path(__file__).resolve().parents[1] / "src" / "tool_eval_bench" / "web" / "static"
+    css = (static_dir / "styles.css").read_text(encoding="utf-8")
+    index_html = (static_dir / "index.html").read_text(encoding="utf-8")
+
+    # Heading hierarchy and persistent live regions in index.html.
+    assert '<h2 class="rail-title">Stored runs' in index_html
+    assert 'id="runs-list-container" class="rail-list">' in index_html
+    assert 'id="sr-status"' in index_html and 'id="sr-alert"' in index_html
+
+    # Layout, scroll padding, forced-colors focus outline, and narrow breakpoints.
+    assert "scroll-padding-top:" in css
+    assert "@media (max-width: 560px)" in css
+    assert ".input:focus, .select:focus { outline: 2px solid Highlight; }" in css
+    assert "min-height: 24px;" in css
+
+    def _srgb_lum(hex_color: str) -> float:
+        h = hex_color.lstrip("#")
+        channels = [int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4)]
+        lin = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+        return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+    def _blend_rgb(fg_rgb: tuple[int, int, int], alpha: float, bg_hex: str) -> str:
+        bh = bg_hex.lstrip("#")
+        bg = [int(bh[i : i + 2], 16) for i in (0, 2, 4)]
+        out = [round(fg_rgb[i] * alpha + bg[i] * (1.0 - alpha)) for i in range(3)]
+        return "#{:02x}{:02x}{:02x}".format(*out)
+
+    def _contrast(c1: str, c2: str) -> float:
+        l1, l2 = _srgb_lum(c1), _srgb_lum(c2)
+        hi, lo = max(l1, l2), min(l1, l2)
+        return (hi + 0.05) / (lo + 0.05)
+
+    def _extract_tokens(block: str) -> dict[str, str]:
+        return dict(re.findall(r"(--[a-z0-9-]+):\s*([^;]+);", block))
+
+    dark_block = css.split(":root {", 1)[1].split("}", 1)[0]
+    light_block = css.split("@media (prefers-color-scheme: light)", 1)[1].split("}", 1)[0]
+    dark = _extract_tokens(dark_block)
+    light = _extract_tokens(light_block)
+
+    # White text over all gradient stops.
+    stops = re.findall(r"#[0-9a-fA-F]{6}", dark["--gradient"])
+    assert stops
+    for stop in stops:
+        assert _contrast("#ffffff", stop) >= 4.5, f"gradient stop {stop}"
+
+    # Light-mode status text over tinted surfaces (14% tint on surface-3).
+    for token in ("--pass", "--partial", "--fail", "--info", "--neutral", "--accent-2"):
+        hx = light[token]
+        fg_rgb = (int(hx[1:3], 16), int(hx[3:5], 16), int(hx[5:7], 16))
+        tinted = _blend_rgb(fg_rgb, 0.14, light["--surface-3"])
+        assert _contrast(hx, tinted) >= 4.5, f"light {token} over tinted {tinted}"
+
+    assert _contrast(dark["--text-3"], dark["--surface-3"]) >= 4.5
+    assert _contrast(light["--text-3"], light["--surface-3"]) >= 4.5
+    assert _contrast(dark["--accent"], dark["--surface-3"]) >= 4.5
+
+    # Border strong >= 3.0 on surface-3 in both themes.
+    dark_border = _blend_rgb((148, 163, 184), 0.6, dark["--surface-3"])
+    light_border = _blend_rgb((15, 23, 42), 0.5, light["--surface-3"])
+    assert _contrast(dark_border, dark["--surface-3"]) >= 3.0
+    assert _contrast(light_border, light["--surface-3"]) >= 3.0
+
+    # Rank 3 badge stops.
+    rank3_line = next(ln for ln in css.splitlines() if ln.startswith(".rank-3 {"))
+    for stop in re.findall(r"#[0-9a-fA-F]{6}", rank3_line)[:2]:
+        assert _contrast("#431407", stop) >= 4.5, f"rank-3 stop {stop}"

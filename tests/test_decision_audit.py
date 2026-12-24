@@ -1421,3 +1421,53 @@ def test_identity_variant_remaps_audit_and_variant_gating():
     ):
         [v] = apply_variants([_all_by_id()[sid]], seed)
         assert (v.answer_audit is not None) is audited
+
+
+@pytest.mark.asyncio
+async def test_run_post_run_audits_respects_bounded_concurrency() -> None:
+    from types import SimpleNamespace
+
+    from tool_eval_bench.application.decision_audit import run_post_run_audits
+
+    sc = _all_by_id()["TC-89"]
+    results = [ScenarioResult(sc.id, ScenarioStatus.FAIL, 0, f"r{i}") for i in range(4)]
+    summary = SimpleNamespace(scenario_results=results)
+    in_flight = 0
+    max_seen = 0
+    two_entered = asyncio.Event()
+    release = asyncio.Event()
+    closed = False
+
+    class _FakeJudge:
+        async def aclose(self) -> None:
+            nonlocal closed
+            closed = True
+
+    async def _fake_audit(_judge, audit_dict, **_kwargs) -> None:
+        nonlocal in_flight, max_seen
+        in_flight += 1
+        max_seen = max(max_seen, in_flight)
+        if in_flight >= 2:
+            two_entered.set()
+        await asyncio.wait_for(two_entered.wait(), timeout=2.0)
+        release.set()
+        await asyncio.wait_for(release.wait(), timeout=2.0)
+        audit_dict["status"] = "completed"
+        in_flight -= 1
+
+    await run_post_run_audits(
+        summary,
+        [sc],
+        JUDGE_CONFIG,
+        judge_url=JUDGE_URL,
+        decision_judge_api_key=None,
+        on_scenario_audit=None,
+        audit_checkpoint=None,
+        selected_audit_fn=lambda s, _j: s.answer_audit,
+        build_adapter_fn=_FakeJudge,
+        run_audit_fn=_fake_audit,
+        concurrency=2,
+    )
+    assert max_seen == 2
+    assert closed is True
+    assert all(r.decision_audit["status"] == "completed" for r in results)

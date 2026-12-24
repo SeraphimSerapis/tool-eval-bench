@@ -1,10 +1,11 @@
 // SSE live observer pane: run progress, active turn cards, and finished scenario table.
 
-import { byId, fmtSeconds, h, icon, setChildren, splitModel } from "./dom.js";
+import { announce, byId, fmtSeconds, h, icon, setChildren, splitModel } from "./dom.js";
 import { AUTH_RELOGIN_HINT, postJson, resetLiveState, state } from "./state.js";
 import { bar, chip, emptyState, legend, renderTable, ring, spacedBanner, stat, tile } from "./components.js";
 
 let nav = null;
+let liveShell = null;
 
 export function initLive(navApi) {
   nav = navApi;
@@ -28,11 +29,83 @@ function turnRow(t) {
   );
 }
 
+function ensureLiveShell(pane) {
+  if (liveShell && liveShell.pane === pane && liveShell.runId === state.liveRunId && pane.children[0] === liveShell.hero) {
+    return liveShell;
+  }
+  const { org, name } = splitModel(state.liveModel || state.liveRunId);
+  const ringSlot = h("div", { class: "live-ring-slot" });
+  const orgEl = h("span", { class: "hero-org", text: org || "", hidden: !org });
+  const titleEl = h("h2", { class: "hero-name", text: name });
+  const metaEl = h("div", { class: "hero-meta" });
+  const progressEl = h("progress", { class: "visually-hidden", value: 0, max: 1, "aria-label": "Scenarios completed" });
+  const barSlot = h("div", { class: "live-bar-slot" });
+  const heroActions = h("div", { class: "hero-actions" });
+
+  const hero = h(
+    "div",
+    { class: "card live-hero", dataset: { liveRunId: state.liveRunId } },
+    ringSlot,
+    h("div", { class: "hero-title" }, orgEl, titleEl, metaEl, progressEl, barSlot),
+    heroActions
+  );
+  const noteSlot = h("div", { class: "live-note-slot" });
+  const statsSlot = h("div", { class: "live-stats-slot" });
+  const nowSlot = h("div", { class: "live-now-slot" });
+  const mapSlot = h("div", { class: "live-map-slot" });
+  const tableHeading = h("h2", { class: "section-title" }, "Finished scenarios", h("span", { class: "count", text: "newest first" }));
+  const tableSlot = h("div", { class: "live-table-slot" });
+
+  const stopBtn = h(
+    "button",
+    { type: "button", id: "live-stop-btn", class: "btn btn-danger", onclick: stopLiveRun },
+    icon("stop"),
+    "Stop"
+  );
+  const resumeBtn = h(
+    "button",
+    { type: "button", id: "live-resume-btn", class: "btn btn-primary", onclick: () => nav?.resumeRun(state.liveRunId) },
+    icon("play"),
+    "Resume"
+  );
+  const inspectBtn = h(
+    "button",
+    { type: "button", id: "live-inspect-btn", class: "btn btn-primary", onclick: () => nav?.openRun(state.liveRunId) },
+    icon("arrowRight"),
+    "Open in inspector"
+  );
+
+  setChildren(pane, hero, noteSlot, statsSlot, nowSlot, mapSlot, tableHeading, tableSlot);
+  liveShell = {
+    pane,
+    runId: state.liveRunId,
+    hero,
+    ringSlot,
+    orgEl,
+    titleEl,
+    metaEl,
+    progressEl,
+    barSlot,
+    heroActions,
+    noteSlot,
+    statsSlot,
+    nowSlot,
+    mapSlot,
+    tableSlot,
+    stopBtn,
+    resumeBtn,
+    inspectBtn,
+    actionKey: "",
+  };
+  return liveShell;
+}
+
 export function renderLiveObserverPane() {
   const pane = byId("live-observer-pane");
   if (!pane) return;
 
   if (!state.liveRunId) {
+    liveShell = null;
     const watchable = state.runs.filter((r) => r.status === "running" || r.status === "interrupted");
     setChildren(
       pane,
@@ -53,6 +126,7 @@ export function renderLiveObserverPane() {
     return;
   }
 
+  const shell = ensureLiveShell(pane);
   const results = state.liveResults;
   const done = results.length;
   const total = state.liveTotal || done || 1;
@@ -63,44 +137,53 @@ export function renderLiveObserverPane() {
   const running = state.liveRunStatus === "running";
   const { org, name } = splitModel(state.liveModel || state.liveRunId);
 
-  const actions = [
-    running && state.liveManaged
-      ? h("button", { type: "button", id: "live-stop-btn", class: "btn btn-danger", disabled: state.liveStoppingRunId === state.liveRunId, onclick: stopLiveRun }, icon("stop"), "Stop")
-      : null,
-    state.liveRunStatus === "interrupted" && state.livePersisted
-      ? h("button", { type: "button", id: "live-resume-btn", class: "btn btn-primary", disabled: state.resumingRunId === state.liveRunId, onclick: () => nav?.resumeRun(state.liveRunId) }, icon("play"), "Resume")
-      : null,
-    state.liveRunStatus === "completed"
-      ? h("button", { type: "button", id: "live-inspect-btn", class: "btn btn-primary", onclick: () => nav?.openRun(state.liveRunId) }, icon("arrowRight"), "Open in inspector")
-      : null,
-  ];
+  shell.orgEl.textContent = org || "";
+  shell.orgEl.hidden = !org;
+  shell.titleEl.textContent = name;
+  shell.progressEl.setAttribute("value", done);
+  shell.progressEl.setAttribute("max", total);
 
-  const hero = h(
-    "div",
-    { class: "card live-hero" },
-    ring(pct, { tier: "tier-info", label: `${pct}%`, title: `${done} of ${total} scenarios done` }),
+  setChildren(shell.ringSlot, ring(pct, { tier: "tier-info", label: `${pct}%`, title: `${done} of ${total} scenarios done` }));
+  setChildren(
+    shell.metaEl,
+    running ? h("span", { class: "live-dot", "aria-hidden": "true" }) : null,
+    chip(state.liveRunStatus),
+    // The score belongs to the pair; the heading stays the benchmarked model.
+    state.liveReviewer
+      ? h("span", { class: "meta-item", title: "Reviewed by a second model", text: `+ reviewer ${state.liveReviewer}` })
+      : null,
+    h("span", { class: "meta-item mono", text: state.liveRunId }),
+    h("span", { class: "meta-item progress-text", dataset: { progress: "" }, text: `${done}/${total} (${pct}%)` }),
+    state.liveManaged ? null : h("span", { class: "chip chip-plain", text: "started by another process" })
+  );
+  setChildren(shell.barSlot, bar(pct, `bar-live ${running ? "is-running" : ""}`));
+
+  const showStop = running && state.liveManaged;
+  const showResume = state.liveRunStatus === "interrupted" && state.livePersisted;
+  const showInspect = state.liveRunStatus === "completed";
+  shell.stopBtn.disabled = state.liveStoppingRunId === state.liveRunId;
+  shell.resumeBtn.disabled = state.resumingRunId === state.liveRunId;
+  const actionKey = `${showStop ? 1 : 0}${showResume ? 1 : 0}${showInspect ? 1 : 0}`;
+  if (actionKey !== shell.actionKey) {
+    shell.actionKey = actionKey;
+    const actions = [];
+    if (showStop) actions.push(shell.stopBtn);
+    if (showResume) actions.push(shell.resumeBtn);
+    if (showInspect) actions.push(shell.inspectBtn);
+    setChildren(shell.heroActions, ...actions);
+  }
+
+  setChildren(shell.noteSlot, state.liveNote ? spacedBanner("warn", "info", state.liveNote) : null);
+  setChildren(
+    shell.statsSlot,
     h(
       "div",
-      { class: "hero-title" },
-      org ? h("span", { class: "hero-org", text: org }) : null,
-      h("h2", { class: "hero-name", text: name }),
-      h(
-        "div",
-        { class: "hero-meta" },
-        running ? h("span", { class: "live-dot", "aria-hidden": "true" }) : null,
-        chip(state.liveRunStatus),
-        // The score belongs to the pair; the heading stays the benchmarked model.
-        state.liveReviewer
-          ? h("span", { class: "meta-item", title: "Reviewed by a second model", text: `+ reviewer ${state.liveReviewer}` })
-          : null,
-        h("span", { class: "meta-item mono", text: state.liveRunId }),
-        h("span", { class: "meta-item progress-text", dataset: { progress: "" }, text: `${done}/${total} (${pct}%)` }),
-        state.liveManaged ? null : h("span", { class: "chip chip-plain", text: "started by another process" })
-      ),
-      h("progress", { class: "visually-hidden", value: done, max: total, "aria-label": "Scenarios completed" }),
-      bar(pct, `bar-live ${running ? "is-running" : ""}`)
-    ),
-    h("div", { class: "hero-actions" }, actions)
+      { class: "stats" },
+      stat("Passed", passes, { cls: "stat-pass", icon: "check" }),
+      stat("Partial", partials, { cls: "stat-partial", icon: "minus" }),
+      stat("Failed", fails, { cls: "stat-fail", icon: "x" }),
+      stat("Remaining", Math.max(0, total - done), { icon: "clock" })
+    )
   );
 
   const activeEntries = state.liveActiveScenarios.size
@@ -126,6 +209,7 @@ export function renderLiveObserverPane() {
       turns.length ? h("ol", { class: "turns" }, turns.map(turnRow)) : h("p", { class: "muted", text: "Waiting for the first turn…" })
     );
   });
+  setChildren(shell.nowSlot, ...nowCards);
 
   const pending = Math.max(0, total - done - activeEntries.length);
   const map = h(
@@ -141,6 +225,7 @@ export function renderLiveObserverPane() {
     ),
     legend()
   );
+  setChildren(shell.mapSlot, map);
 
   const recent = results.slice().reverse();
   const table = renderTable(
@@ -157,26 +242,9 @@ export function renderLiveObserverPane() {
         h("td", { class: "cell-summary", text: r.summary || "" })
       )
     ),
-    { emptyText: "Waiting for the first scenario to finish…" }
+    { emptyText: "Waiting for the first scenario to finish…", ariaLabel: "Finished scenarios" }
   );
-
-  setChildren(
-    pane,
-    hero,
-    state.liveNote ? spacedBanner("warn", "info", state.liveNote) : null,
-    h(
-      "div",
-      { class: "stats" },
-      stat("Passed", passes, { cls: "stat-pass", icon: "check" }),
-      stat("Partial", partials, { cls: "stat-partial", icon: "minus" }),
-      stat("Failed", fails, { cls: "stat-fail", icon: "x" }),
-      stat("Remaining", Math.max(0, total - done), { icon: "clock" })
-    ),
-    nowCards,
-    map,
-    h("h2", { class: "section-title" }, "Finished scenarios", h("span", { class: "count", text: "newest first" })),
-    table
-  );
+  setChildren(shell.tableSlot, table);
 }
 
 function syncActiveScenario(preferredId) {
@@ -203,6 +271,7 @@ async function stopLiveRun() {
     if (state.liveStoppingRunId === runId) state.liveStoppingRunId = null;
     if (state.liveRunId !== runId) return;
     state.liveNote = `Could not stop the run: ${err.message}`;
+    announce(state.liveNote, { assertive: true });
     renderLiveObserverPane();
     return;
   }
@@ -213,6 +282,7 @@ async function stopLiveRun() {
   state.liveActiveScenario = null;
   state.liveTurns = [];
   setLiveBadge(false);
+  announce(`Run ${runId} interrupted.`);
   renderLiveObserverPane();
   nav?.refreshRuns();
 }
@@ -242,6 +312,8 @@ export function connectLiveStream(runId, initialMeta) {
     state.liveStoppingRunId = null;
     state.liveNote = note || null;
     setLiveBadge(false);
+    if (note) announce(note, { assertive: status === "disconnected" });
+    else if (status) announce(`Run ${runId} ${status}.`);
     renderLiveObserverPane();
     nav?.refreshRuns();
   };

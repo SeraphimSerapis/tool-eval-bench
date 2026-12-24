@@ -66,6 +66,35 @@ def recent_runs(
         return repo.list(limit=limit, **filters)
 
 
+def recent_run_summaries(
+    limit: int = 15,
+    *,
+    model: str | None = None,
+    run_type: str | None = None,
+    status: str | None = None,
+    search: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return lightweight run rows without loading tool_eval scenario arrays."""
+    filters = {
+        key: value
+        for key, value in (
+            ("model", model),
+            ("run_type", run_type),
+            ("status", status),
+            ("search", search),
+        )
+        if value
+    }
+    with closing(_repository()) as repo:
+        return repo.list_web_summaries(limit=limit, **filters)
+
+
+def leaderboard_freshness(limit: int = 500) -> tuple[int, str | None, int, int | None]:
+    """Return a cheap cache-validation fingerprint for completed tool_eval runs."""
+    with closing(_repository()) as repo:
+        return repo.leaderboard_freshness(limit=limit)
+
+
 def get_run(run_id: str, *, include_traces: bool = True) -> dict[str, Any] | None:
     """Return one stored run, or ``None`` when the id is unknown."""
     with closing(_repository()) as repo:
@@ -86,7 +115,11 @@ def get_runs(
 
 
 def resolve_run(
-    run_id: str, *, run_type: str | None = None, status: str | None = None
+    run_id: str,
+    *,
+    run_type: str | None = None,
+    status: str | None = None,
+    include_traces: bool = True,
 ) -> tuple[str, dict[str, Any]] | None:
     """Resolve a run id, accepting ``latest`` for the most recent run.
 
@@ -97,9 +130,13 @@ def resolve_run(
     """
     with closing(_repository()) as repo:
         if run_id.lower() == "latest":
-            run = repo.get_latest(run_type=run_type, status=status)
+            run = (
+                repo.get_latest(run_type=run_type, status=status)
+                if include_traces
+                else repo.get_latest(run_type=run_type, status=status, include_traces=False)
+            )
             return (run["run_id"], run) if run else None
-        run = repo.get(run_id)
+        run = repo.get(run_id) if include_traces else repo.get(run_id, include_traces=False)
         return (run_id, run) if run else None
 
 
