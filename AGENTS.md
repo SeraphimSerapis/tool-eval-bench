@@ -48,8 +48,9 @@ Read the matching pointer before editing:
   regenerate snapshots with `.venv/bin/python scripts/update_compat_snapshots.py`
   (`tests/test_api.py`).
 - **Stdlib `.env` and external dev tools.** `cli/helpers.py::load_dotenv_file()` loads `.env` using
-  stdlib only. Invoke `pre-commit` and `towncrier` via `uvx` or `uv tool install` (omitted from
-  `[dev]`).
+  stdlib only (honoring `TOOL_EVAL_ENV_FILE`, then cwd/module parents, then the primary Git
+  checkout root for linked worktrees). Invoke `pre-commit` and `towncrier` via `uvx` or
+  `uv tool install` (omitted from `[dev]`).
 - **Persistence order and redaction.** Write the Markdown report (`runs/YYYY/MM/`) before
   committing SQLite (`application/finalization.py`, `application/mode_runs.py`). Redact URLs and
   secrets via `domain/redaction.py`. Withhold held-out `--scenario-pack` titles, summaries, and
@@ -111,13 +112,16 @@ Run every Python check with `.venv/bin/...` (system Python silently skips `pytes
 .venv/bin/mypy
 for f in src/tool_eval_bench/web/static/*.js; do node --check "$f" || exit 1; done
 env -u FORCE_COLOR .venv/bin/python -m pytest tests/ \
+  -n auto --maxprocesses=4 \
   --ignore=tests/test_llama_benchy.py -m "not live" \
   --randomly-seed=104729 --cov=tool_eval_bench --cov-report=json --cov-fail-under=80
 .venv/bin/python scripts/check_module_coverage.py coverage.json
 ```
 
-- Pass `-n auto --maxprocesses=4` during local iteration, then run serially for coverage parity.
-  Include `tests/test_adapter.py` (mock HTTP, no live server).
+- That command matches the PR coverage job (`pytest-cov` combines worker data before checking
+  floors). Drop `-n auto --maxprocesses=4` (or pass `-n 0`) when hunting cross-test state leaks,
+  as the post-merge Python 3.11 extended job does. Include `tests/test_adapter.py` (mock HTTP,
+  no live server).
 - When editing `runner/llama_benchy.py` (requires `[perf]`):
 
 ```bash

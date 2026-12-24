@@ -50,13 +50,15 @@ Always run Python checks with `.venv/bin/...` rather than system Python (system 
 .venv/bin/mypy
 for f in src/tool_eval_bench/web/static/*.js; do node --check "$f" || exit 1; done
 env -u FORCE_COLOR .venv/bin/python -m pytest tests/ \
+  -n auto --maxprocesses=4 \
   --ignore=tests/test_llama_benchy.py -m "not live" \
   --randomly-seed=104729 --cov=tool_eval_bench --cov-report=json --cov-fail-under=80
 .venv/bin/python scripts/check_module_coverage.py coverage.json
 ```
 
-Add `-n auto --maxprocesses=4` to match the PR coverage job and speed up local iteration.
-Keep a serial run to catch shared-state bugs, as the Python 3.11 extended job does. When
+That command matches the PR coverage job (`pytest-cov` combines worker data before checking
+floors). Drop `-n auto --maxprocesses=4` (or pass `-n 0`) when checking for cross-test
+shared-state bugs, as the Python 3.11 extended job does. When
 editing `runner/llama_benchy.py`, also run the `.coveragerc.perf` gate (95% floor, seed `181081`;
 command in [`AGENTS.md`](AGENTS.md)).
 

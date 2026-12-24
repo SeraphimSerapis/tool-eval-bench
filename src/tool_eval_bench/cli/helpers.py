@@ -181,27 +181,78 @@ def _parse_dotenv(text: str) -> dict[str, str]:
     return parsed
 
 
+def _worktree_common_root(directory: Path) -> Path | None:
+    """Return the primary checkout root when *directory* is a linked Git worktree."""
+    git_pointer = directory / ".git"
+    if not git_pointer.is_file():
+        return None
+    try:
+        header = git_pointer.read_text(encoding="utf-8", errors="replace").strip()
+        if not header.startswith("gitdir:"):
+            return None
+        raw_gitdir = header[len("gitdir:") :].strip()
+        if not raw_gitdir:
+            return None
+        gitdir = directory / raw_gitdir
+        commondir_file = gitdir / "commondir"
+        if not commondir_file.is_file():
+            return None
+        raw_commondir = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+        if not raw_commondir:
+            return None
+        common_git = (gitdir / raw_commondir).resolve()
+    except OSError:
+        return None
+    return common_git.parent if common_git.name == ".git" else None
+
+
+def _find_dotenv_path(starts: list[Path]) -> Path | None:
+    """Return the first ``.env`` along *starts* ancestors, then primary worktree roots."""
+    for start in starts:
+        for directory in (start, *start.parents):
+            candidate = directory / ".env"
+            if candidate.is_file():
+                return candidate
+    for start in starts:
+        for directory in (start, *start.parents):
+            if not (directory / ".git").exists():
+                continue
+            primary = _worktree_common_root(directory)
+            if primary is not None and (candidate := primary / ".env").is_file():
+                return candidate
+            break
+    return None
+
+
 def load_dotenv_file() -> None:
-    """Prefer a cwd/parent .env, then the module's parents; keep existing env vars."""
+    """Load one ``.env`` file without overriding existing environment variables.
+
+    Precedence: ``TOOL_EVAL_ENV_FILE`` (explicit path, no fallback if missing),
+    then nearest ``.env`` walking up from cwd, then from the module path, then
+    the primary Git checkout root when running from a linked worktree.
+    """
     if os.environ.get("PYTHON_DOTENV_DISABLED", "").casefold() in {"1", "true", "t", "yes", "y"}:
         return
-    starts: list[Path] = []
-    try:
-        starts.append(Path.cwd())
-    except OSError:
-        pass
-    starts.append(Path(__file__).resolve().parent)
-    env_path = next(
-        (
-            candidate
-            for start in starts
-            for directory in (start, *start.parents)
-            if (candidate := directory / ".env").is_file()
-        ),
-        None,
-    )
-    if env_path is None:
-        return
+    explicit = os.environ.get("TOOL_EVAL_ENV_FILE", "").strip()
+    if explicit:
+        env_path = Path(explicit).expanduser()
+        if not env_path.is_file():
+            logger.warning(
+                "TOOL_EVAL_ENV_FILE=%s does not exist or is not a file; skipping .env load",
+                env_path,
+            )
+            return
+    else:
+        starts: list[Path] = []
+        try:
+            starts.append(Path.cwd())
+        except OSError:
+            pass
+        starts.append(Path(__file__).resolve().parent)
+        found = _find_dotenv_path(starts)
+        if found is None:
+            return
+        env_path = found
     text = env_path.read_text(encoding="utf-8-sig", errors="replace")
     for key, value in _parse_dotenv(text).items():
         os.environ.setdefault(key, value)

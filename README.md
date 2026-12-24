@@ -155,7 +155,8 @@ TOOL_EVAL_LOCAL_BASE_URL=http://gpu-box:8080
 ```
 
 Precedence is `CLI flags > environment variables > nearest .env > localhost auto-discovery`. Only
-one `.env` file loads per invocation, and the `gemini`, `openai`, and `anthropic` provider names
+one `.env` file loads per invocation (set `TOOL_EVAL_ENV_FILE=/path/to/.env` to pin a specific
+file), and the `gemini`, `openai`, and `anthropic` provider names
 also set the report's backend label. See
 [specifying the server](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/cli-reference.md#specifying-the-server)
 and [`.env.example`](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/.env.example).
