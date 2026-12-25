@@ -997,3 +997,13 @@ def test_display_lifecycle_guards_and_mark_aborted() -> None:
         status_icon({"outcome": "truncated", "prompt_pass": True}, key="prompt_pass") == "[red]✗[/]"
     )
     assert status_icon({"outcome": "correct", "found": False}, key="found") == "[green]✓[/]"
+
+
+def test_stratified_sample_balances_groups_deterministically() -> None:
+    from tool_eval_bench.plugins._runner import stratified_sample
+
+    items = [("b", 0), ("a", 1), ("b", 2), ("a", 3), ("c", 4), ("b", 5)]
+    assert stratified_sample(items, lambda it: it[0], 0) == items
+    assert stratified_sample(items, lambda it: it[0], 10) == items
+    # Quotas for limit=4 on {a:2, b:3, c:1}: base {a:1, b:2, c:0}, remainders a=2, c=4, b=0 -> +c.
+    assert stratified_sample(items, lambda it: it[0], 4) == [("b", 0), ("a", 1), ("b", 2), ("c", 4)]

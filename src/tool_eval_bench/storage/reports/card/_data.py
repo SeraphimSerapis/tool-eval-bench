@@ -237,7 +237,7 @@ def suite_tag(te: ToolEvalSummary) -> str | None:
 
 
 def scope_label(te: ToolEvalSummary, *, tag: bool = True) -> str:
-    """What the score covers: "subset: 3 of 69 scenarios", "97 scenarios · Hard Mode"."""
+    """What the score covers: "subset: 3 of 69 scenarios", "110 scenarios · Hard Mode"."""
     noun = "scenario" if te.total == 1 else "scenarios"
     if is_subset(te):
         label = f"subset: {te.total} of {te.suite_size} scenarios"

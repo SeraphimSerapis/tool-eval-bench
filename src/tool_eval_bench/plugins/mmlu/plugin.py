@@ -26,9 +26,11 @@ from tool_eval_bench.plugins._runner import (
     escape_md_cell,
     item_outcome_fields,
     rating_for_score_thresholds,
-    render_prompt_response_sample,
+    render_error_analysis,
+    render_failure_samples,
+    render_failure_table,
     run_concurrent_items,
-    wrap_collapsible_section,
+    stratified_sample,
 )
 from tool_eval_bench.plugins.hf_utils import items_sha256
 from tool_eval_bench.plugins.mmlu.dataset import (
@@ -82,28 +84,7 @@ def select_items(
     if subjects:
         wanted = resolve_subjects(subjects)
         pool = [it for it in pool if it.subject in wanted]
-    if limit <= 0 or limit >= len(pool):
-        return pool
-
-    by_subject: Counter[str] = Counter(it.subject for it in pool)
-    total = len(pool)
-    quotas: dict[str, int] = {}
-    remainders: list[tuple[int, str]] = []
-    for subject, count in by_subject.items():
-        quotas[subject], remainder = divmod(count * limit, total)
-        remainders.append((remainder, subject))
-    leftover = limit - sum(quotas.values())
-    remainders.sort(key=lambda r: (-r[0], r[1]))
-    for _, subject in remainders[:leftover]:
-        quotas[subject] += 1
-
-    taken: Counter[str] = Counter()
-    selected: list[MMLUItem] = []
-    for it in pool:
-        if taken[it.subject] < quotas[it.subject]:
-            taken[it.subject] += 1
-            selected.append(it)
-    return selected
+    return stratified_sample(pool, lambda it: it.subject, limit)
 
 
 def _rating_for_accuracy(accuracy: float) -> str:
@@ -356,77 +337,56 @@ class MMLUPlugin(BenchmarkPlugin):
         if not failures:
             return lines
 
-        errors = [r for r, o in failures if o is ItemOutcome.ERROR]
-        no_extract = [
-            r
-            for r, o in failures
-            if o is ItemOutcome.WRONG and r.get("extraction_method") == "none"
-        ]
-        wrong_answer = [
-            r
-            for r, o in failures
-            if o is ItemOutcome.WRONG
-            and r.get("extraction_method") != "none"
-            and r.get("extracted_answer") is not None
-        ]
-        truncated = [r for r, o in failures if o is ItemOutcome.TRUNCATED]
-
         lines.extend(
-            ["### Error Analysis", "", f"- **Total failures**: {len(failures)} / {d['total']}"]
-        )
-        if no_extract:
-            lines.append(
-                f"- **No answer extracted**: {len(no_extract)} — model did not "
-                "produce a recognizable A/B/C/D answer"
-            )
-        if wrong_answer:
-            lines.append(f"- **Wrong answer**: {len(wrong_answer)} — model chose the wrong option")
-        if truncated:
-            lines.append(
-                f"- **Truncated**: {len(truncated)}. The token budget ran out while "
-                "the model was still reasoning, before any answer."
-            )
-        if errors:
-            lines.append(f"- **Server errors**: {len(errors)} — timeouts or API failures")
-        lines.append("")
-
-        table_rows = [
-            "| # | Subject | Question (excerpt) | Expected | Got | Method | Response (excerpt) |",
-            "|---|---|---|---|---|---|---|",
-        ]
-        for f, _ in failures:
-            question = escape_md_cell(f.get("question"), 120)
-            resp = escape_md_cell(f.get("model_response"), 150)
-            table_rows.append(
-                f"| {f['index']} | {f.get('subject', '—')} | {question} "
-                f"| {f['ground_truth']} | {f.get('extracted_answer') or '—'} "
-                f"| {f.get('extraction_method', '—')} | {resp} |"
-            )
-        lines.extend(
-            wrap_collapsible_section(
-                f"### Failed Questions ({len(failures)} total)", table_rows, len(failures)
+            render_error_analysis(
+                failures,
+                d["total"],
+                no_extract_detail=" — model did not produce a recognizable A/B/C/D answer",
+                wrong_detail=" — model chose the wrong option",
+                truncated_detail=(
+                    ". The token budget ran out while the model was still reasoning, "
+                    "before any answer."
+                ),
+                error_detail=" — timeouts or API failures",
             )
         )
-
-        samples = [f for f, o in failures if o is not ItemOutcome.ERROR][:5]
-        if samples:
-            lines.extend(["### Detailed Failure Samples", ""])
-            for f in samples:
-                lines.extend(
-                    [
-                        f"#### Question #{f['index']} ({f.get('subject', '?')})",
-                        "",
-                        f"**Expected:** {f['ground_truth']} · "
-                        f"**Got:** {f.get('extracted_answer') or '(none)'} · "
-                        f"**Method:** {f.get('extraction_method', '?')}",
-                        "",
-                    ]
-                )
-                render_prompt_response_sample(
-                    lines,
-                    label="Question",
-                    text=f.get("question"),
-                    response=f.get("model_response"),
-                )
+        lines.extend(
+            render_failure_table(
+                failures,
+                heading_noun="Questions",
+                headers=(
+                    "#",
+                    "Subject",
+                    "Question (excerpt)",
+                    "Expected",
+                    "Got",
+                    "Method",
+                    "Response (excerpt)",
+                ),
+                alignments=("---",) * 7,
+                row_builder=lambda f: (
+                    f"{f['index']}",
+                    f"{f.get('subject', '—')}",
+                    escape_md_cell(f.get("question"), 120),
+                    f"{f['ground_truth']}",
+                    f"{f.get('extracted_answer') or '—'}",
+                    f"{f.get('extraction_method', '—')}",
+                    escape_md_cell(f.get("model_response"), 150),
+                ),
+            )
+        )
+        lines.extend(
+            render_failure_samples(
+                failures,
+                heading_builder=lambda f: f"#### Question #{f['index']} ({f.get('subject', '?')})",
+                meta_builder=lambda f: (
+                    f"**Expected:** {f['ground_truth']} · "
+                    f"**Got:** {f.get('extracted_answer') or '(none)'} · "
+                    f"**Method:** {f.get('extraction_method', '?')}"
+                ),
+                prompt_label="Question",
+                prompt_key="question",
+            )
+        )
 
         return lines

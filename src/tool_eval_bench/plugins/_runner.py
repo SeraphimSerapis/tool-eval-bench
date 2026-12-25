@@ -6,6 +6,7 @@ import asyncio
 import logging
 import math
 import re
+from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from enum import StrEnum
 from typing import Any, TypeVar
@@ -287,6 +288,133 @@ def wrap_collapsible_section(
     if collapsible:
         lines.extend(["", "</details>"])
     lines.append("")
+    return lines
+
+
+def stratified_sample(
+    items: Sequence[ItemT],
+    key: Callable[[ItemT], str],
+    limit: int,
+) -> list[ItemT]:
+    """Select up to *limit* items proportionally by *key*, preserving order."""
+    if limit <= 0 or limit >= len(items):
+        return list(items)
+
+    counts: Counter[str] = Counter(key(it) for it in items)
+    total = len(items)
+    quotas: dict[str, int] = {}
+    remainders: list[tuple[int, str]] = []
+    for group, count in counts.items():
+        quotas[group], remainder = divmod(count * limit, total)
+        remainders.append((remainder, group))
+    leftover = limit - sum(quotas.values())
+    remainders.sort(key=lambda r: (-r[0], r[1]))
+    for _, group in remainders[:leftover]:
+        quotas[group] += 1
+
+    taken: Counter[str] = Counter()
+    selected: list[ItemT] = []
+    for it in items:
+        group = key(it)
+        if taken[group] < quotas[group]:
+            taken[group] += 1
+            selected.append(it)
+    return selected
+
+
+def render_error_analysis(
+    failures: Sequence[tuple[dict[str, Any], ItemOutcome]],
+    total: int,
+    *,
+    total_label: str = "Total failures",
+    no_extract_detail: str | None = None,
+    wrong_label: str = "Wrong answer",
+    wrong_detail: str,
+    truncated_detail: str,
+    error_detail: str,
+) -> list[str]:
+    """Render the shared Error Analysis bullet section for plugin reports."""
+    errors = [r for r, o in failures if o is ItemOutcome.ERROR]
+    truncated = [r for r, o in failures if o is ItemOutcome.TRUNCATED]
+    if no_extract_detail is None:
+        no_extract: list[dict[str, Any]] = []
+        wrong_items = [r for r, o in failures if o is ItemOutcome.WRONG]
+    else:
+        no_extract = [
+            r
+            for r, o in failures
+            if o is ItemOutcome.WRONG and r.get("extraction_method") == "none"
+        ]
+        wrong_items = [
+            r
+            for r, o in failures
+            if o is ItemOutcome.WRONG
+            and r.get("extraction_method") != "none"
+            and r.get("extracted_answer") is not None
+        ]
+
+    lines = ["### Error Analysis", "", f"- **{total_label}**: {len(failures)} / {total}"]
+    if no_extract and no_extract_detail is not None:
+        lines.append(f"- **No answer extracted**: {len(no_extract)}{no_extract_detail}")
+    if wrong_items:
+        lines.append(f"- **{wrong_label}**: {len(wrong_items)}{wrong_detail}")
+    if truncated:
+        lines.append(f"- **Truncated**: {len(truncated)}{truncated_detail}")
+    if errors:
+        lines.append(f"- **Server errors**: {len(errors)}{error_detail}")
+    lines.append("")
+    return lines
+
+
+def render_failure_table(
+    failures: Sequence[tuple[dict[str, Any], ItemOutcome]],
+    *,
+    heading_noun: str,
+    headers: Sequence[str],
+    alignments: Sequence[str],
+    row_builder: Callable[[dict[str, Any]], Sequence[str]],
+    threshold: int = 30,
+) -> list[str]:
+    """Render a failed-item Markdown table wrapped in ``<details>`` above *threshold*."""
+    table_rows = [
+        "| " + " | ".join(headers) + " |",
+        "|" + "|".join(alignments) + "|",
+    ]
+    for item, _ in failures:
+        table_rows.append("| " + " | ".join(row_builder(item)) + " |")
+    return wrap_collapsible_section(
+        f"### Failed {heading_noun} ({len(failures)} total)",
+        table_rows,
+        len(failures),
+        threshold=threshold,
+    )
+
+
+def render_failure_samples(
+    failures: Sequence[tuple[dict[str, Any], ItemOutcome]],
+    *,
+    heading_builder: Callable[[dict[str, Any]], str],
+    meta_builder: Callable[[dict[str, Any]], str],
+    prompt_label: str,
+    prompt_key: str,
+    extra_blocks: Callable[[dict[str, Any]], list[str]] | None = None,
+    limit: int = 5,
+) -> list[str]:
+    """Render up to *limit* non-error failure samples with prompt and response excerpts."""
+    samples = [f for f, o in failures if o is not ItemOutcome.ERROR][:limit]
+    if not samples:
+        return []
+    lines: list[str] = ["### Detailed Failure Samples", ""]
+    for f in samples:
+        lines.extend([heading_builder(f), "", meta_builder(f), ""])
+        if extra_blocks is not None:
+            lines.extend(extra_blocks(f))
+        render_prompt_response_sample(
+            lines,
+            label=prompt_label,
+            text=f.get(prompt_key),
+            response=f.get("model_response"),
+        )
     return lines
 
 

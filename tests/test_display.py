@@ -1,4 +1,4 @@
-"""Tests for CLI display module: BenchmarkDisplay, _print_category_scores, _print_final_panel, print_final_report.
+"""Tests for CLI display module: BenchmarkDisplay, _print_category_scores, and _print_final_panel.
 
 Covers cli/display.py which was at 27% coverage. Uses constructed ModelScoreSummary
 objects and captured console output to verify formatting.
@@ -16,7 +16,6 @@ from tool_eval_bench.cli.display import (
     BenchmarkDisplay,
     _print_category_scores,
     _print_final_panel,
-    print_final_report,
 )
 from tool_eval_bench.domain.scenarios import (
     Category,
@@ -194,37 +193,8 @@ def test_category_scores_and_final_panel_variants() -> None:
     )
 
 
-def test_final_report_throughput_and_footer_states() -> None:
+def test_final_panel_throughput_and_footer_states() -> None:
     from tool_eval_bench.storage.reports._common import PP_ESTIMATED_NOTE
-
-    rep_out = _render_cli(
-        print_final_report, "test-model", _make_summary(num_results=3), elapsed=120.5
-    )
-    assert all(
-        s in rep_out
-        for s in (
-            "Category Breakdown",
-            "A Tool Selection",
-            "Scenario Details",
-            "TC-01",
-            "TC-02",
-            "TC-03",
-            "Expected",
-            "Called:",
-            "Benchmark Complete",
-            "test-model",
-        )
-    )
-
-    hm_summary = _make_summary(num_results=0)
-    hm_summary.scenario_results = [
-        ScenarioResult(
-            scenario_id="TC-84", status=ScenarioStatus.PARTIAL, points=1, summary="partial"
-        )
-    ]
-    assert "Long-Horizon Recovery" in _render_cli(
-        print_final_report, "test-model", hm_summary, elapsed=120.5
-    )
 
     tp_samples = [
         MagicMock(pp_tps=100.0, tg_tps=50.0, ttft_ms=100.0, concurrency=1, error=None),
@@ -232,7 +202,7 @@ def test_final_report_throughput_and_footer_states() -> None:
         MagicMock(pp_tps=300.0, tg_tps=150.0, ttft_ms=300.0, concurrency=4, error=None),
     ]
     tp_out = _render_cli(
-        print_final_report,
+        _print_final_panel,
         "test-model",
         _make_summary(),
         elapsed=120.5,
@@ -241,7 +211,7 @@ def test_final_report_throughput_and_footer_states() -> None:
     assert all(s in tp_out for s in ("Throughput", "pp t/s", "tg t/s", "Single:", "c2:", "c4:"))
 
     est_out = _render_cli(
-        print_final_report,
+        _print_final_panel,
         "test-model",
         _make_summary(),
         elapsed=120.5,
@@ -510,22 +480,12 @@ async def test_display_and_final_report_escape_dynamic_markup_and_preserve_title
     await disp.on_scenario_result(sc_plain, res_infra, 1, 2)
     disp.set_finished(summary)
 
-    print_final_report(
-        console,
-        "qwen[/][bad",
-        summary,
-        3.4,
-        run_context=run_ctx,
-    )
-
     rendered = buf.getvalue()
     assert "qwen[/][bad" in rendered
     assert "vLLM[/] 0.8[bad" in rendered
     assert "AWQ[/][bad" in rendered
     assert "/models/[bad]/qwen[/]" in rendered
     assert "TC-03: leaked [/] [bad" in rendered
-    assert "lookup([/])" in rendered
-    assert "Call safe_tool([/]) [bad" in rendered
 
 
 def test_plugin_lifecycle_and_spec_bench_redact_urls_on_interactive_console_and_escape_paths(

@@ -674,3 +674,23 @@ def test_perf_resume_mismatch_aborts_before_running_perf(cli: Cli) -> None:
     events, _ = _contract(outcome.out, outcome.err)
     assert events[-1]["error"] == "run_failed"
     assert "configuration mismatch" in events[-1]["message"]
+
+
+def test_write_json_output_is_strict_rfc8259_with_trailing_newline(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tool_eval_bench.cli.run_io import write_json_output
+
+    with pytest.raises(ValueError, match="Out of range float"):
+        write_json_output({"bad": float("nan")})
+
+    out = tmp_path / "nested" / "result.json"
+    write_json_output(
+        {"ok": True},
+        json_file=str(out),
+        completion_event={"event": "custom_complete", "json_file": str(out)},
+    )
+    text = out.read_text(encoding="utf-8")
+    assert text.endswith("\n") and json.loads(text) == {"ok": True}
+    (event_line,) = capsys.readouterr().err.splitlines()
+    assert json.loads(event_line) == {"event": "custom_complete", "json_file": str(out)}

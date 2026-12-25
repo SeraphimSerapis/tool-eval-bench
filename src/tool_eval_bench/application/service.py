@@ -12,7 +12,7 @@ from typing import Any, cast
 import httpx
 
 from tool_eval_bench.adapters.factory import build_adapter, build_decision_adapter
-from tool_eval_bench.adapters.openai_compat import RateLimitObserver
+from tool_eval_bench.adapters.http_retry import RateLimitObserver
 from tool_eval_bench.adapters.wire_format import resolve_wire_format
 from tool_eval_bench.application.decision_audit import (
     DecisionJudgeSet,

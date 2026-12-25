@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import json
 import logging
 import math
 import os
@@ -28,7 +27,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from tool_eval_bench.adapters.wire_format import resolve_wire_format
-from tool_eval_bench.cli.helpers import read_prompt_option
+from tool_eval_bench.cli.helpers import parse_json_object_arg, read_prompt_option
 from tool_eval_bench.cli.provider_env import ProviderSettings, resolve_provider
 from tool_eval_bench.domain.effort import effort_extra_params
 from tool_eval_bench.domain.review import (
@@ -315,17 +314,13 @@ def _validate_ranges(args: argparse.Namespace, parser: argparse.ArgumentParser) 
 def _parse_backend_kwargs(
     args: argparse.Namespace, parser: argparse.ArgumentParser
 ) -> dict[str, Any] | None:
-    raw = getattr(args, "reviewer_backend_kwargs", None)
-    if raw is None:
+    parsed = parse_json_object_arg(
+        getattr(args, "reviewer_backend_kwargs", None),
+        flag="--reviewer-backend-kwargs",
+        parser=parser,
+    )
+    if parsed is None:
         return None
-    try:
-        parsed = json.loads(raw)
-    except (json.JSONDecodeError, RecursionError) as exc:
-        parser.error(f"--reviewer-backend-kwargs is not valid JSON: {exc}")
-    if not isinstance(parsed, dict):
-        parser.error(
-            f"--reviewer-backend-kwargs must be a JSON object (dict), got {type(parsed).__name__}"
-        )
     reserved = sorted(REVIEWER_RESERVED_KEYS & parsed.keys())
     if reserved:
         parser.error(

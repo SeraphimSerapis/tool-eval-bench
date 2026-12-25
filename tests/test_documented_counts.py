@@ -78,3 +78,46 @@ def test_methodology_difficulty_table_matches_the_registry() -> None:
     }
     assert documented, "methodology.md difficulty table not found"
     assert documented == dict(Counter(s.difficulty for s in ALL_SCENARIOS_WITH_HARDMODE))
+
+
+def test_architecture_doc_scenario_count_matches_registry() -> None:
+    """docs/architecture.md quotes the total scenario count in its test architecture table."""
+    doc = (ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
+    matches = re.findall(r"\|\s*(\d+)\s+scenarios,\s+milestones,", doc)
+    assert matches, "architecture.md scenario count entry not found"
+    assert all(int(count) == TOTAL_COUNT for count in matches)
+
+
+def test_cli_reference_lists_public_flags_and_commands() -> None:
+    """Every public ARG_GROUPS long flag and COMMAND_SPECS command appears in docs/cli-reference.md."""
+    from tool_eval_bench.cli.command_registry import COMMAND_SPECS
+    from tool_eval_bench.cli.legacy_parser import ARG_GROUPS
+
+    cli_ref = (ROOT / "docs" / "cli-reference.md").read_text(encoding="utf-8")
+    missing_flags = sorted(
+        {
+            flag
+            for group in ARG_GROUPS
+            for spec in group.specs
+            if spec.schema_include
+            for flag in (spec.flag if isinstance(spec.flag, tuple) else (spec.flag,))
+            if flag.startswith("--") and flag not in cli_ref
+        }
+    )
+    assert not missing_flags, f"Flags missing from docs/cli-reference.md: {missing_flags}"
+    missing_cmds = sorted(spec.name for spec in COMMAND_SPECS if spec.name not in cli_ref)
+    assert not missing_cmds, f"Commands missing from docs/cli-reference.md: {missing_cmds}"
+
+
+def test_docs_backticked_src_paths_exist() -> None:
+    """Literal backticked src/ paths in docs/*.md must exist in the repository."""
+    missing: list[str] = []
+    for path in sorted((ROOT / "docs").glob("*.md")):
+        text = path.read_text(encoding="utf-8")
+        for match in re.finditer(r"`(src/[^`\s]+)`", text):
+            raw = match.group(1)
+            if "<" in raw or "*" in raw:
+                continue
+            if not (ROOT / raw).exists():
+                missing.append(f"{path.name}: {raw}")
+    assert not missing, f"Stale src/ paths in docs: {missing}"

@@ -25,9 +25,10 @@ from tool_eval_bench.plugins._runner import (
     escape_md_cell,
     item_outcome_fields,
     rating_for_score_thresholds,
-    render_prompt_response_sample,
+    render_error_analysis,
+    render_failure_samples,
+    render_failure_table,
     run_concurrent_items,
-    wrap_collapsible_section,
 )
 from tool_eval_bench.plugins.hf_utils import items_sha256
 from tool_eval_bench.plugins.ifeval.dataset import IFEvalItem, dataset_revision, load_dataset
@@ -288,80 +289,72 @@ class IFEvalPlugin(BenchmarkPlugin):
         if not failures:
             return lines
 
-        errors = [r for r, o in failures if o is ItemOutcome.ERROR]
-        non_errors = [r for r, o in failures if o is ItemOutcome.WRONG]
-        truncated = [r for r, o in failures if o is ItemOutcome.TRUNCATED]
+        def _failed_constraint_block(f: dict[str, Any]) -> list[str]:
+            failed_items = [
+                d_item for d_item in f.get("instruction_details", []) if not d_item["passed"]
+            ]
+            if not failed_items:
+                return []
+            block = ["**Failed constraints:**", ""]
+            for d_item in failed_items:
+                err = d_item.get("error", "")
+                err_str = f" — {err}" if err else ""
+                block.append(f"- `{d_item['id']}`{err_str}")
+            block.append("")
+            return block
 
         lines.extend(
-            [
-                "### Error Analysis",
-                "",
-                f"- **Total failed prompts**: {len(failures)} / {d['total']}",
-            ]
+            render_error_analysis(
+                failures,
+                d["total"],
+                total_label="Total failed prompts",
+                wrong_label="Constraint violations",
+                wrong_detail=" — model responded but did not satisfy all instruction constraints",
+                truncated_detail=(
+                    ". The token budget ran out while the model was still reasoning, "
+                    "before any response."
+                ),
+                error_detail=" — timeouts or API failures",
+            )
         )
-        if non_errors:
-            lines.append(
-                f"- **Constraint violations**: {len(non_errors)} — model "
-                "responded but did not satisfy all instruction constraints"
-            )
-        if truncated:
-            lines.append(
-                f"- **Truncated**: {len(truncated)}. The token budget ran out while "
-                "the model was still reasoning, before any response."
-            )
-        if errors:
-            lines.append(f"- **Server errors**: {len(errors)} — timeouts or API failures")
-        lines.append("")
-
-        table_rows = [
-            "| Key | Prompt (excerpt) | Instructions | Passed | Failed Constraints |",
-            "|---|---|---:|---:|---|",
-        ]
-        for f, _ in failures:
-            prompt = escape_md_cell(f.get("prompt"), 120)
-            total_instr = f.get("instructions_total", 0)
-            passed_instr = f.get("instructions_passed", 0)
-            failed_ids = [
-                d_item["id"] for d_item in f.get("instruction_details", []) if not d_item["passed"]
-            ]
-            failed_str = ", ".join(f"`{fid}`" for fid in failed_ids) if failed_ids else "—"
-            table_rows.append(
-                f"| {f['key']} | {prompt} | {total_instr} | {passed_instr} | {failed_str} |"
-            )
         lines.extend(
-            wrap_collapsible_section(
-                f"### Failed Prompts ({len(failures)} total)", table_rows, len(failures)
+            render_failure_table(
+                failures,
+                heading_noun="Prompts",
+                headers=(
+                    "Key",
+                    "Prompt (excerpt)",
+                    "Instructions",
+                    "Passed",
+                    "Failed Constraints",
+                ),
+                alignments=("---", "---", "---:", "---:", "---"),
+                row_builder=lambda f: (
+                    f"{f['key']}",
+                    escape_md_cell(f.get("prompt"), 120),
+                    f"{f.get('instructions_total', 0)}",
+                    f"{f.get('instructions_passed', 0)}",
+                    ", ".join(
+                        f"`{d_item['id']}`"
+                        for d_item in f.get("instruction_details", [])
+                        if not d_item["passed"]
+                    )
+                    or "—",
+                ),
             )
         )
-
-        samples = [f for f, o in failures if o is not ItemOutcome.ERROR][:5]
-        if samples:
-            lines.extend(["### Detailed Failure Samples", ""])
-            for f in samples:
-                failed_items = [
-                    d_item for d_item in f.get("instruction_details", []) if not d_item["passed"]
-                ]
-                lines.extend(
-                    [
-                        f"#### Prompt #{f['key']}",
-                        "",
-                        f"**Passed:** {f.get('instructions_passed', 0)}/"
-                        f"{f.get('instructions_total', 0)} instructions",
-                        "",
-                    ]
-                )
-                if failed_items:
-                    lines.extend(["**Failed constraints:**", ""])
-                    for d_item in failed_items:
-                        err = d_item.get("error", "")
-                        err_str = f" — {err}" if err else ""
-                        lines.append(f"- `{d_item['id']}`{err_str}")
-                    lines.append("")
-                render_prompt_response_sample(
-                    lines,
-                    label="Prompt",
-                    text=f.get("prompt"),
-                    response=f.get("model_response"),
-                )
+        lines.extend(
+            render_failure_samples(
+                failures,
+                heading_builder=lambda f: f"#### Prompt #{f['key']}",
+                meta_builder=lambda f: (
+                    f"**Passed:** {f.get('instructions_passed', 0)}/"
+                    f"{f.get('instructions_total', 0)} instructions"
+                ),
+                prompt_label="Prompt",
+                prompt_key="prompt",
+                extra_blocks=_failed_constraint_block,
+            )
+        )
 
         return lines

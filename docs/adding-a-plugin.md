@@ -43,13 +43,14 @@ progress bar and a running tally. Put `correct`, `is_error`, and the item's prom
    `SCHEMA_VERSION` in `schema.py`.
 
 4. **Expose it as a subcommand** in `cli/command_registry.py`: add the name to the `plugin`
-   command's `choices`, add its flags to `PLUGIN_LEGACY`, and add `--<name>-only` to
-   `legacy_flags`. The registry is the authority for both the subcommand form and the legacy flat
-   flags, so the two stay in step.
+   command's `choices`, add `(name, stem)` to `PLUGIN_FLAG_STEMS`, add its flags to `PLUGIN_LEGACY`,
+   and add `--<name>-only` to `legacy_flags`. The registry is the authority for both the subcommand
+   form and the legacy flat flags, so the two stay in step.
 
-5. **Wire the runner** in `cli/plugin_runners.py`: add a runner and list the name in
-   `run_selected_plugins`, which owns the shared selection, invocation, and early-stop lifecycle
-   for combined and `--<name>-only` runs. Report writing and persistence go through
+5. **Wire the runner** in `cli/plugin_runners.py`: add a runner, register its lazy `(module, attr)`
+   entry in `_DEFAULT_RUNNERS`, and let `run_selected_plugins` drive it via `PLUGIN_FLAG_STEMS`.
+   `run_selected_plugins` owns the shared selection, invocation, and early-stop lifecycle for
+   combined and `--<name>-only` runs. Report writing and persistence go through
    `cli/plugin_lifecycle.py::finalize_plugin_run`, which hands the run to
    `application/mode_runs.py::finalize_mode_run`.
 

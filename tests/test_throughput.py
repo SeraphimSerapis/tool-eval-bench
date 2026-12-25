@@ -13,9 +13,8 @@ import pytest
 
 from tests.conftest import MeasurementTestClient
 from tests.coverage_helpers import MagicAsyncClient
-from tests.coverage_helpers import throughput_sample as _cov_sample
 from tool_eval_bench.adapters.measurement import HTTPMeasurementClient
-from tool_eval_bench.runner import speculative, throughput, throughput_prompt
+from tool_eval_bench.runner import throughput, throughput_prompt
 from tool_eval_bench.runner.throughput import (
     CalibrationState,
     CapabilityProbeState,
@@ -28,8 +27,8 @@ from tool_eval_bench.runner.throughput import (
     _build_messages,
     _count_chunk_tokens,
     _stream_one,
+    _with_request_nonce,
     calibrate,
-    estimate_latency,
     warmup,
 )
 
@@ -156,19 +155,6 @@ def test_tokenizer_config_and_heuristic_filler() -> None:
     assert len(_build_filler_heuristic(50_000, c35)) == 175_000 and _build_filler_heuristic(
         100, c35
     )[:50] in _build_filler_heuristic(50_000, c35)
-
-
-@pytest.mark.parametrize(
-    ("timestamps", "check"),
-    [
-        ([], lambda p: p == 0.0),
-        ([100.0], lambda p: p == 0.0),
-        ([100.0 + i * 0.05 for i in range(10)], lambda p: p > 20.0),
-        ([100.0, 100.2, 100.4, 100.6, 100.8, 102.0, 102.5], lambda p: p == 5.0),
-    ],
-)
-def test_peak_tg_tps(timestamps: list[float], check) -> None:
-    assert check(ThroughputSample(token_timestamps=timestamps).peak_tg_tps)
 
 
 @pytest.mark.parametrize(
@@ -376,7 +362,7 @@ async def test_stream_one_ttft_waits_for_first_event(
 
 
 @pytest.mark.asyncio
-async def test_calibrate_and_estimate_latency_modes() -> None:
+async def test_calibrate_modes() -> None:
     seen_retry: list[dict] = []
 
     def handler(mode: str):
@@ -415,8 +401,6 @@ async def test_calibrate_and_estimate_latency_modes() -> None:
                         "usage": {"prompt_tokens": 220, "completion_tokens": 1},
                     },
                 )
-            if mode == "latency_ok":
-                return httpx.Response(200, json={"data": []})
             return httpx.Response(500)
 
         return inner
@@ -443,17 +427,11 @@ async def test_calibrate_and_estimate_latency_modes() -> None:
                 and cfg.calibration_confidence == conf
             )
 
-    async with MeasurementTestClient(transport=httpx.MockTransport(handler("latency_ok"))) as ok_c:
-        assert await estimate_latency(ok_c, "http://localhost:8000", rounds=3) >= 0.0
-    async with MeasurementTestClient(transport=httpx.MockTransport(handler("fail"))) as err_c:
-        assert await estimate_latency(err_c, "http://localhost:8000", rounds=3) == 0.0
-
 
 @pytest.mark.asyncio
-async def test_throughput_matrix_and_aggregation(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_build_exact_prompt_with_tokenize(monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = TokenizerConfig(has_tokenize_endpoint=True, chars_per_token=2.0)
     counts = iter([5, 15, 10])
-    monkeypatch.setattr(throughput_prompt, "_tokenize_text", _async_return(0))
     monkeypatch.setattr(
         throughput_prompt,
         "_tokenize_text",
@@ -462,88 +440,6 @@ async def test_throughput_matrix_and_aggregation(monkeypatch: pytest.MonkeyPatch
     assert await throughput_prompt._build_exact_prompt(
         MagicAsyncClient(), "url", "model", 10, None, cfg
     )
-
-    class Client:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args: object):
-            return None
-
-    seen: list[int] = []
-    with monkeypatch.context() as mp:
-        mp.setattr(throughput, "warmup", _async_return(1.0))
-        mp.setattr(throughput, "calibrate", _async_return(cfg))
-        mp.setattr(throughput, "estimate_latency", _async_return(2.0))
-        mp.setattr(
-            throughput,
-            "detect_spec_decoding",
-            _async_return(speculative.SpecDecodeInfo(active=True, method="mtp")),
-        )
-        mp.setattr(
-            throughput,
-            "measure_concurrent",
-            lambda *_a, depth=0, concurrency=1, **_kw: asyncio.sleep(
-                0, result=_cov_sample(depth=depth, concurrency=concurrency)
-            ),
-        )
-
-        async def callback(_sample: ThroughputSample, idx: int, _total: int) -> None:
-            seen.append(idx)
-
-        result = await throughput.run_throughput_matrix(
-            "url",
-            "model",
-            client_factory=lambda **_kw: Client(),
-            depths=[0, 10],
-            concurrency_levels=[2, 1],
-            on_sample=callback,
-        )
-        assert (
-            result.spec_decoding_detected is True
-            and [s.concurrency for s in result.samples] == [1, 2, 1, 2]
-            and seen == [0, 1, 2, 3]
-        )
-
-    monkeypatch.setattr(
-        throughput,
-        "_stream_one",
-        _async_return(_cov_sample(pp_tokens=10, tg_tokens=5, ttft_ms=2, pp_tps=100)),
-    )
-    assert (
-        await throughput.measure_single(MagicAsyncClient(), "url", "m", pp=10, tg=5, depth=2)
-    ).requested_depth == 2
-    agg = await throughput.measure_concurrent(
-        MagicAsyncClient(), "url", "m", pp=10, tg=5, depth=2, concurrency=2
-    )
-    assert (
-        agg.tg_tokens == 5
-        and agg.concurrency == 2
-        and agg.tg_tps == pytest.approx(10 / (agg.total_ms / 1000), rel=0.05)
-    )
-
-    for seq in (
-        [_cov_sample(error="bad"), RuntimeError("boom")],
-        [_cov_sample(pp_tokens=10, tg_tokens=5), _cov_sample(error="503 overloaded")],
-    ):
-        it = iter(seq)
-
-        async def next_item(*_a: object, _it=it, **_kw: object):
-            v = next(_it)
-            if isinstance(v, Exception):
-                raise v
-            return v
-
-        monkeypatch.setattr(throughput, "_stream_one", next_item)
-        failed = await throughput.measure_concurrent(
-            MagicAsyncClient(), "url", "m", pp=10, tg=5, depth=64, concurrency=2
-        )
-        assert (
-            failed.error
-            and failed.concurrency == 2
-            and failed.requested_pp == 10
-            and failed.requested_depth == 64
-        )
 
 
 @pytest.mark.asyncio
@@ -613,14 +509,19 @@ async def test_streamed_nulls_cancellation_and_fallback_prompts() -> None:
         ),
     ) as cc:
         with pytest.raises(asyncio.CancelledError):
-            await throughput.measure_concurrent(
-                cc,
-                "http://localhost:8000",
-                "m",
-                pp=32,
-                tg=8,
-                concurrency=2,
-                tok_cfg=TokenizerConfig(supports_return_token_ids=False),
+            await asyncio.gather(
+                *(
+                    _stream_one(
+                        cc,
+                        "http://localhost:8000",
+                        "m",
+                        [{"role": "user", "content": f"hi {i}"}],
+                        8,
+                        None,
+                        TokenizerConfig(supports_return_token_ids=False),
+                    )
+                    for i in range(2)
+                )
             )
 
     # Fallback heuristic for direct exact prompt and unreachable /tokenize
@@ -728,19 +629,27 @@ async def test_warmup_rewrites_probe_serialization_and_bounded_hi() -> None:
     assert cfg2.strip_sampling_params is True
     reqs.clear()
     async with MeasurementTestClient(transport=httpx.MockTransport(conc_handler)) as c2:
-        s = await throughput.measure_concurrent(
-            c2,
-            "http://localhost:8000/v1",
-            "m",
-            pp=16,
-            tg=2,
-            depth=0,
-            concurrency=4,
-            api_key=None,
-            tok_cfg=cfg2,
+        base_messages = await _build_messages(
+            c2, "http://localhost:8000/v1", "m", pp=16, depth=0, api_key=None, tok_cfg=cfg2
+        )
+        samples = await asyncio.gather(
+            *(
+                _stream_one(
+                    c2,
+                    "http://localhost:8000/v1",
+                    "m",
+                    _with_request_nonce(base_messages),
+                    2,
+                    None,
+                    cfg2,
+                )
+                for _ in range(4)
+            )
         )
     assert (
-        s.error is None and cfg2.supports_return_token_ids is False and "temperature" not in reqs[0]
+        all(s.error is None for s in samples)
+        and cfg2.supports_return_token_ids is False
+        and "temperature" not in reqs[0]
     )
     assert sum(1 for r in reqs if "return_token_ids" in r) == 1
     prompts = [r["messages"][0]["content"] for r in reqs if "return_token_ids" not in r]
@@ -1096,79 +1005,7 @@ def test_fit_prefill_floor_and_estimate_queue_waits() -> None:
 
 
 @pytest.mark.asyncio
-async def test_measure_concurrent_propagates_telemetry_and_buffered_flags(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from tool_eval_bench.runner import throughput as tp_mod
-    from tool_eval_bench.runner.throughput import (
-        ThroughputSample,
-        TokenizerConfig,
-        measure_concurrent,
-    )
-
-    samples = [
-        ThroughputSample(
-            pp_tokens=128,
-            tg_tokens=64,
-            depth=0,
-            concurrency=2,
-            ttft_ms=20.0,
-            total_ms=500.0,
-            pp_tps=1000.0,
-            tg_tps=80.0,
-            stream_buffered=True,
-            usage_present=True,
-            cached_tokens=64,
-            reasoning_tokens=10,
-        ),
-        ThroughputSample(
-            pp_tokens=128,
-            tg_tokens=64,
-            depth=0,
-            concurrency=2,
-            ttft_ms=24.0,
-            total_ms=520.0,
-            pp_tps=950.0,
-            tg_tps=76.0,
-            stream_buffered=False,
-            usage_present=True,
-            timings_present=True,
-            cached_tokens=32,
-            reasoning_tokens=6,
-        ),
-    ]
-    it = iter(samples)
-
-    async def fake_stream_one(*args: object, **kwargs: object) -> ThroughputSample:
-        return next(it)
-
-    monkeypatch.setattr(tp_mod, "_stream_one", fake_stream_one)
-
-    class _DummyClient:
-        pass
-
-    agg = await measure_concurrent(
-        _DummyClient(),  # type: ignore[arg-type]
-        "http://localhost:8000",
-        "m",
-        pp=128,
-        tg=64,
-        depth=0,
-        concurrency=2,
-        tok_cfg=TokenizerConfig(supports_return_token_ids=False),
-    )
-    assert agg.stream_buffered is True
-    assert agg.tg_req_tps == pytest.approx(78.0)
-    assert agg.usage_present is True
-    assert agg.timings_present is True
-    assert agg.cached_tokens == 96
-    assert agg.reasoning_tokens == 16
-
-
-@pytest.mark.asyncio
-async def test_recalibration_failure_and_matrix_heuristic_log(
-    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_recalibration_failure_modes() -> None:
     def fail_tokenize_handler(mode: str):
         def inner(req: httpx.Request) -> httpx.Response:
             if req.url.path.endswith("/tokenize"):
@@ -1206,37 +1043,6 @@ async def test_recalibration_failure_and_matrix_heuristic_log(
         and cfg_probe.has_tokenize_endpoint is False
         and cfg_probe.calibration_confidence == "probe"
     )
-
-    class _ClientCM:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args: object):
-            return None
-
-    with monkeypatch.context() as mp:
-        mp.setattr(throughput, "warmup", _async_return(1.0))
-        mp.setattr(throughput, "calibrate", _async_return(TokenizerConfig()))
-        mp.setattr(throughput, "estimate_latency", _async_return(1.0))
-        mp.setattr(
-            throughput,
-            "detect_spec_decoding",
-            _async_return(speculative.SpecDecodeInfo(active=False)),
-        )
-        mp.setattr(
-            throughput,
-            "measure_concurrent",
-            _async_return(_cov_sample(depth=0, concurrency=1)),
-        )
-        with caplog.at_level("INFO", logger="tool_eval_bench.runner.throughput"):
-            await throughput.run_throughput_matrix(
-                "url",
-                "model",
-                client_factory=lambda **_kw: _ClientCM(),
-                depths=[0],
-                concurrency_levels=[1],
-            )
-    assert any("chars/token (heuristic)" in rec.message for rec in caplog.records)
 
 
 @pytest.mark.asyncio

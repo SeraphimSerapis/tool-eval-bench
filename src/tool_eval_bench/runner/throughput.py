@@ -2,8 +2,8 @@
 
 Provides llama-bench style pp/tg measurement using SSE streaming:
 - warmup(): Prime the server with a small request before benchmarking.
-- measure_single(): One streaming request -> TTFT + pp t/s + tg t/s.
-- run_throughput_matrix(): Sweep over depth x concurrency.
+- _stream_one(): One streaming request -> TTFT + pp t/s + tg t/s.
+- fit_prefill_floor() / estimate_queue_waits(): Prefill floor regression.
 """
 
 from __future__ import annotations
@@ -14,15 +14,13 @@ import logging
 import math
 import random
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
 from tool_eval_bench.domain.adapters import extract_openai_usage_tokens
-from tool_eval_bench.domain.engines import LLAMACPP
 from tool_eval_bench.domain.measurement import MeasurementClient, MeasurementClientFactory
-from tool_eval_bench.runner.spec_detection import detect_spec_decoding
 from tool_eval_bench.runner.throughput_prompt import (
     _DEFAULT_CHARS_PER_TOKEN,
     _FILLER_PARAGRAPH,
@@ -64,11 +62,9 @@ __all__ = [
     "CalibrationState",
     "CapabilityProbeState",
     "KnobSupport",
-    "OnThroughputSample",
     "PendingCapabilityUpdates",
     "PrefillFloorFit",
     "StreamPhase",
-    "ThroughputMatrixResult",
     "ThroughputSample",
     "TokenizerConfig",
     "WARMUP_EXTRA_PARAMS",
@@ -88,12 +84,8 @@ __all__ = [
     "_with_request_nonce",
     "apply_rejection",
     "calibrate",
-    "estimate_latency",
     "estimate_queue_waits",
     "fit_prefill_floor",
-    "measure_concurrent",
-    "measure_single",
-    "run_throughput_matrix",
     "warmup",
 ]
 
@@ -155,27 +147,6 @@ class ThroughputSample:
         return 0.0
 
     @property
-    def peak_tg_tps(self) -> float:
-        """Peak token generation t/s over any 1-second sliding window."""
-        if len(self.token_timestamps) < 2:
-            return 0.0
-        ts = sorted(self.token_timestamps)
-        total_dur = ts[-1] - ts[0]
-        if total_dur <= 0:
-            return 0.0
-        if total_dur < 1.0:
-            return len(ts) / total_dur
-        max_tokens = 0
-        start_idx = 0
-        for end_idx in range(len(ts)):
-            while start_idx < end_idx and ts[start_idx] <= ts[end_idx] - 1.0:
-                start_idx += 1
-            count = end_idx - start_idx + 1
-            if count > max_tokens:
-                max_tokens = count
-        return float(max_tokens)
-
-    @property
     def label_pp(self) -> int:
         """PP value for display labels: requested value if set, else actual."""
         return self.requested_pp if self.requested_pp else self.pp_tokens
@@ -214,47 +185,6 @@ class ThroughputSample:
         if self.reasoning_tokens is not None:
             result["reasoning_tokens"] = self.reasoning_tokens
         return result
-
-
-@dataclass
-class ThroughputMatrixResult:
-    """Full matrix sweep result."""
-
-    model: str = ""
-    backend: str = ""
-    base_url: str = ""
-    warmup_ms: float = 0.0
-    latency_ms: float = 0.0
-    samples: list[ThroughputSample] = field(default_factory=list)
-    spec_decoding_detected: bool = False
-    spec_decoding_method: str = ""
-
-
-OnThroughputSample = Callable[[ThroughputSample, int, int], Awaitable[None]]
-
-
-async def estimate_latency(
-    client: MeasurementClient,
-    base_url: str,
-    api_key: str | None = None,
-    rounds: int = 3,
-) -> float:
-    """Estimate network latency by calling /v1/models repeatedly (median ms)."""
-    times: list[float] = []
-    for _ in range(rounds):
-        t0 = time.perf_counter()
-        try:
-            resp = await client.models()
-            resp.raise_for_status()
-        except Exception:
-            logger.debug("Latency probe round failed, skipping")
-            continue
-        times.append((time.perf_counter() - t0) * 1000)
-
-    if not times:
-        return 0.0
-    times.sort()
-    return times[len(times) // 2]
 
 
 WARMUP_MAX_TOKENS = 4
@@ -968,225 +898,3 @@ async def _stream_one(
             probe_lock.release()
 
     return acc.finalize(sample, tok_cfg)
-
-
-async def measure_single(
-    client: MeasurementClient,
-    base_url: str,
-    model: str,
-    *,
-    pp: int = 2048,
-    tg: int = 128,
-    depth: int = 0,
-    api_key: str | None = None,
-    tok_cfg: TokenizerConfig | None = None,
-) -> ThroughputSample:
-    """Measure throughput for a single configuration point."""
-    tok_cfg = tok_cfg or TokenizerConfig()
-    messages = _with_request_nonce(
-        await _build_messages(client, base_url, model, pp, depth, api_key, tok_cfg)
-    )
-    sample = await _stream_one(client, base_url, model, messages, tg, api_key, tok_cfg)
-    sample.depth = depth
-    sample.concurrency = 1
-    sample.requested_pp = pp
-    sample.requested_depth = depth
-    return sample
-
-
-async def measure_concurrent(
-    client: MeasurementClient,
-    base_url: str,
-    model: str,
-    *,
-    pp: int = 2048,
-    tg: int = 128,
-    depth: int = 0,
-    concurrency: int = 1,
-    api_key: str | None = None,
-    tok_cfg: TokenizerConfig | None = None,
-) -> ThroughputSample:
-    """Measure aggregate throughput with N concurrent requests."""
-    tok_cfg = tok_cfg or TokenizerConfig()
-    if concurrency <= 1:
-        return await measure_single(
-            client,
-            base_url,
-            model,
-            pp=pp,
-            tg=tg,
-            depth=depth,
-            api_key=api_key,
-            tok_cfg=tok_cfg,
-        )
-
-    base_messages = await _build_messages(client, base_url, model, pp, depth, api_key, tok_cfg)
-    t0 = time.perf_counter()
-    tasks = [
-        _stream_one(
-            client,
-            base_url,
-            model,
-            _with_request_nonce(base_messages),
-            tg,
-            api_key,
-            tok_cfg,
-        )
-        for _ in range(concurrency)
-    ]
-    raw_results = await asyncio.gather(*tasks, return_exceptions=True)
-    for r in raw_results:
-        if isinstance(r, BaseException) and not isinstance(r, Exception):
-            raise r
-    results: list[ThroughputSample] = [
-        r
-        if isinstance(r, ThroughputSample)
-        else ThroughputSample(error=str(r), concurrency=concurrency)
-        for r in raw_results
-    ]
-    total_wall_ms = (time.perf_counter() - t0) * 1000
-
-    errors = [r for r in results if r.error]
-    successes = [r for r in results if not r.error]
-    if errors:
-        error_msg = "; ".join(e.error or "?" for e in errors[:3])
-        if successes:
-            error_msg = f"{len(errors)}/{len(results)} requests failed: {error_msg}"
-        return ThroughputSample(
-            error=error_msg,
-            depth=depth,
-            concurrency=concurrency,
-            requested_pp=pp,
-            requested_depth=depth,
-        )
-
-    avg_ttft = sum(s.ttft_ms for s in successes) / len(successes)
-    total_tg_tokens = sum(s.tg_tokens for s in successes)
-    avg_tg_tokens = total_tg_tokens / len(successes)
-    avg_pp_tokens = sum(s.pp_tokens for s in successes) / len(successes)
-    total_tg_tps = (total_tg_tokens / (total_wall_ms / 1000)) if total_wall_ms > 0 else 0
-    avg_tg_req_tps = sum(s.tg_tps for s in successes) / len(successes)
-    cached_vals = [s.cached_tokens for s in successes if s.cached_tokens is not None]
-    reasoning_vals = [s.reasoning_tokens for s in successes if s.reasoning_tokens is not None]
-
-    return ThroughputSample(
-        pp_tokens=int(avg_pp_tokens),
-        tg_tokens=int(avg_tg_tokens),
-        depth=depth,
-        concurrency=concurrency,
-        ttft_ms=avg_ttft,
-        total_ms=total_wall_ms,
-        pp_tps=sum(s.pp_tps for s in successes) / len(successes),
-        tg_tps=total_tg_tps,
-        requested_pp=pp,
-        requested_depth=depth,
-        tg_req_tps=avg_tg_req_tps,
-        stream_buffered=any(s.stream_buffered for s in successes),
-        usage_present=any(s.usage_present for s in successes),
-        timings_present=any(s.timings_present for s in successes),
-        cached_tokens=sum(cached_vals) if cached_vals else None,
-        reasoning_tokens=sum(reasoning_vals) if reasoning_vals else None,
-    )
-
-
-async def run_throughput_matrix(
-    base_url: str,
-    model: str,
-    *,
-    pp: int = 2048,
-    tg: int = 128,
-    depths: list[int] | None = None,
-    concurrency_levels: list[int] | None = None,
-    api_key: str | None = None,
-    timeout: float = 180.0,
-    client_factory: MeasurementClientFactory,
-    on_sample: OnThroughputSample | None = None,
-) -> ThroughputMatrixResult:
-    """Run the full depth x concurrency sweep."""
-    depths = depths or [0, 4096, 8192]
-    concurrency_levels = concurrency_levels or [1, 2, 4]
-
-    tok_cfg = TokenizerConfig()
-    warmup_ms = await warmup(
-        base_url, model, api_key, client_factory=client_factory, tok_cfg=tok_cfg
-    )
-
-    async with client_factory(
-        base_url=base_url,
-        api_key=api_key,
-        timeout=timeout,
-        max_connections=50,
-        max_keepalive_connections=20,
-    ) as client:
-        tok_cfg = await calibrate(client, base_url, model, api_key, tok_cfg)
-        method = (
-            "/tokenize"
-            if tok_cfg.calibration_state is CalibrationState.TOKENIZE
-            else tok_cfg.calibration_state.value
-        )
-        logger.info(
-            "Using %.2f chars/token (%s) for prompt building", tok_cfg.chars_per_token, method
-        )
-
-        spec_detected = False
-        spec_method_name = ""
-        try:
-            spec_info = await detect_spec_decoding(client, base_url, api_key)
-            if spec_info.active:
-                spec_detected = True
-                spec_method_name = spec_info.method
-                logger.warning(
-                    "Speculative decoding detected on server (method: %s). "
-                    "Standard tg t/s under-reports real throughput for spec-decode models. "
-                    "Run with --spec-bench to measure acceptance rate and effective t/s.",
-                    spec_method_name or "auto",
-                )
-            elif spec_info.has_per_request_timings and spec_info.engine_name not in (
-                None,
-                LLAMACPP.display_name,
-            ):
-                logger.info(
-                    "%s backend detected; its draft counters are zero. If speculative "
-                    "decoding is enabled, run with --spec-bench to measure acceptance "
-                    "rate and effective t/s from per-request draft counts.",
-                    spec_info.engine_name,
-                )
-            elif spec_info.has_per_request_timings:
-                logger.info(
-                    "llama.cpp backend detected. If speculative decoding is enabled, "
-                    "run with --spec-bench --spec-method=mtp to measure acceptance rate "
-                    "and effective t/s via per-request timings.",
-                )
-        except Exception as exc:
-            logger.debug("Spec decode detection during throughput: %s", exc)
-
-        latency_ms = await estimate_latency(client, base_url, api_key)
-        result = ThroughputMatrixResult(
-            model=model,
-            base_url=base_url,
-            warmup_ms=warmup_ms,
-            latency_ms=latency_ms,
-            spec_decoding_detected=spec_detected,
-            spec_decoding_method=spec_method_name,
-        )
-
-        combos = [(d, c) for d in depths for c in sorted(concurrency_levels)]
-        total = len(combos)
-        for idx, (depth, conc) in enumerate(combos):
-            sample = await measure_concurrent(
-                client,
-                base_url,
-                model,
-                pp=pp,
-                tg=tg,
-                depth=depth,
-                concurrency=conc,
-                api_key=api_key,
-                tok_cfg=tok_cfg,
-            )
-            sample.calibration_confidence = tok_cfg.calibration_confidence
-            result.samples.append(sample)
-            if on_sample:
-                await on_sample(sample, idx, total)
-
-    return result

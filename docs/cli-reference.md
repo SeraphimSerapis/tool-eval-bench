@@ -476,6 +476,22 @@ For Python usage, return fields, and rating thresholds, see [api.md](api.md) and
 {"event": "probe_result", ...}                      // --probe only
 {"event": "tool_call_probe", "status": "ok", ...}   // --probe --check-tools only
 {"event": "template_probe", "status": "ok", ...}    // --probe --check-template only
+{"event": "cache_latency_probe", "status": "ok", ...}   // --probe --check-cache only
+{"event": "probe_summary", ...}                     // --probe summary event
+{"event": "doctor_summary", "status": "pass", ...}  // doctor JSON envelope (stdout or --json-file)
+{"event": "doctor_complete", "status": "pass", "json_file": "doctor.json"}   // doctor --json-file only
+{"event": "drift_capture", ...}                     // --drift-capture JSON envelope
+{"event": "drift_compare", ...}                     // --drift-ref JSON envelope
+{"event": "drift_diff", ...}                        // --drift-diff JSON envelope
+{"event": "matrix_dry_run", ...}                    // matrix --dry-run JSON envelope
+{"event": "matrix_start", ...}                      // matrix sweep start
+{"event": "matrix_cell_start", ...}                 // matrix cell start
+{"event": "matrix_cell_complete", ...}              // matrix cell completed
+{"event": "matrix_cell_rejected", ...}              // matrix cell rejected by preflight
+{"event": "matrix_cell_error", ...}                 // matrix cell failed
+{"event": "matrix_complete", "json_file": "matrix.json", ...}   // matrix --json-file only
+{"event": "dry_run", ...}                           // --dry-run JSON envelope
+{"event": "no_discordant_scenarios", ...}           // --scenarios-from-diff with 0 diffs
 {"event": "scenario_start", "scenario_id": "TC-01", "index": 0, "total": 15}
 {"event": "scenario_result", "scenario_id": "TC-01", "status": "pass", "points": 2, ...}
 {"event": "decision_audit_start", ...}              // with --decision-judge

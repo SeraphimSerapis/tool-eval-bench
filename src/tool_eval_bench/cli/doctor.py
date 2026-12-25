@@ -6,8 +6,6 @@ import argparse
 import asyncio
 import importlib
 import inspect
-import json
-import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -28,6 +26,7 @@ from tool_eval_bench.cli import arg_validation as _arg_validation
 from tool_eval_bench.cli import model_probe as _model_probe
 from tool_eval_bench.cli import probe as _probe_mod
 from tool_eval_bench.cli.legacy_parser import _make_parser
+from tool_eval_bench.cli.run_io import write_json_output
 from tool_eval_bench.domain.redaction import redact_value
 from tool_eval_bench.storage.reports.card import render_terminal_card
 from tool_eval_bench.utils.urls import redact_url, redact_urls
@@ -391,22 +390,17 @@ def _render_scorecard(
 
 
 def _emit_json_envelope(args: argparse.Namespace, envelope: dict[str, Any]) -> None:
-    payload = json.dumps(envelope, indent=2, allow_nan=False, default=str)
     json_file = getattr(args, "json_file", None)
-    if json_file:
-        out = Path(json_file)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(payload + "\n", encoding="utf-8")
-        sys.stderr.write(
-            json.dumps(
-                {"event": "doctor_complete", "status": envelope["status"], "json_file": str(out)}
-            )
-            + "\n"
-        )
-        sys.stderr.flush()
-    else:
-        sys.stdout.write(payload + "\n")
-        sys.stdout.flush()
+    completion_event = (
+        {
+            "event": "doctor_complete",
+            "status": envelope["status"],
+            "json_file": str(Path(json_file)),
+        }
+        if json_file
+        else None
+    )
+    write_json_output(envelope, json_file=json_file, completion_event=completion_event)
 
 
 def run_doctor_command(

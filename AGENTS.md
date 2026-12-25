@@ -91,9 +91,9 @@ comparability boundaries.
   inputs using `@pytest.mark.parametrize` for variants. Omit tautological constant/dataclass/stdlib
   assertions and mock-echo tests.
 - **Coverage floors.** CI enforces 80% total branch coverage (`pyproject.toml`), 30 per-module
-  floors in `scripts/check_module_coverage.py` (70% to 95%), and 95% on `runner/llama_benchy.py`
-  (`.coveragerc.perf`). Close gaps by testing real failure modes and edge cases through public entry
-  points or deleting unreachable dead code.
+  floors (70% to 95%) and 11 package `LAYER_FLOORS` in `scripts/check_module_coverage.py`, and 95%
+  on `runner/llama_benchy.py` (`.coveragerc.perf`). Close gaps by testing real failure modes and edge
+  cases through public entry points or deleting unreachable dead code.
 - **Deterministic and cross-platform.** Use `threading.Event` or mocked clocks instead of sleeps,
   deterministic HTTP mocks (mark live-server tests `@pytest.mark.live`; turn 1 streams SSE, so
   local HTTP mocks must handle `stream: true`), `encoding="utf-8"` on file I/O (Windows defaults to

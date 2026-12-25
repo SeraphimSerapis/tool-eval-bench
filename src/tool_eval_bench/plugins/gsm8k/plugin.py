@@ -26,9 +26,10 @@ from tool_eval_bench.plugins._runner import (
     escape_md_cell,
     item_outcome_fields,
     rating_for_score_thresholds,
-    render_prompt_response_sample,
+    render_error_analysis,
+    render_failure_samples,
+    render_failure_table,
     run_concurrent_items,
-    wrap_collapsible_section,
 )
 from tool_eval_bench.plugins.gsm8k.dataset import GSM8KItem, dataset_revision, load_dataset
 from tool_eval_bench.plugins.gsm8k.evaluator import evaluate_answer
@@ -283,87 +284,59 @@ class GSM8KPlugin(BenchmarkPlugin):
         if not failures:
             return md
 
-        errors = [r for r, o in failures if o is ItemOutcome.ERROR]
-        no_extract = [
-            r
-            for r, o in failures
-            if o is ItemOutcome.WRONG and r.get("extraction_method") == "none"
-        ]
-        wrong_answer = [
-            r
-            for r, o in failures
-            if o is ItemOutcome.WRONG
-            and r.get("extraction_method") != "none"
-            and r.get("extracted_answer") is not None
-        ]
-        truncated = [r for r, o in failures if o is ItemOutcome.TRUNCATED]
-
         md.extend(
-            [
-                "### Error Analysis",
-                "",
-                f"- **Total failures**: {len(failures)} / {details['total']}",
-            ]
-        )
-        if no_extract:
-            md.append(
-                f"- **No answer extracted**: {len(no_extract)} — model did not "
-                "produce a recognizable numeric answer (no `#### N` marker, "
-                "no 'the answer is N' pattern, no trailing number)"
-            )
-        if wrong_answer:
-            md.append(
-                f"- **Wrong answer**: {len(wrong_answer)} — model produced a "
-                "numeric answer that didn't match the ground truth"
-            )
-        if truncated:
-            md.append(
-                f"- **Truncated**: {len(truncated)}. The token budget ran out while "
-                "the model was still reasoning, before any answer."
-            )
-        if errors:
-            md.append(f"- **Server errors**: {len(errors)} — timeouts or API failures")
-        md.append("")
-
-        table_rows = [
-            "| # | Question (excerpt) | Ground Truth | Extracted | Method | Response (excerpt) |",
-            "|---:|---|---:|---:|---|---|",
-        ]
-        for f, _ in failures:
-            ext = f.get("extracted_answer")
-            ext_str = f"{ext}" if ext is not None else "—"
-            method = f.get("extraction_method", "?")
-            question = escape_md_cell(f.get("question"), 120)
-            resp = escape_md_cell(f.get("model_response"), 200)
-            table_rows.append(
-                f"| {f['index']} | {question} | {f['ground_truth']} | {ext_str} | {method} | {resp} |"
-            )
-        md.extend(
-            wrap_collapsible_section(
-                f"### Failed Questions ({len(failures)} total)", table_rows, len(failures)
+            render_error_analysis(
+                failures,
+                details["total"],
+                no_extract_detail=(
+                    " — model did not produce a recognizable numeric answer "
+                    "(no `#### N` marker, no 'the answer is N' pattern, no trailing number)"
+                ),
+                wrong_detail=" — model produced a numeric answer that didn't match the ground truth",
+                truncated_detail=(
+                    ". The token budget ran out while the model was still reasoning, "
+                    "before any answer."
+                ),
+                error_detail=" — timeouts or API failures",
             )
         )
-
-        samples = [f for f, o in failures if o is not ItemOutcome.ERROR][:5]
-        if samples:
-            md.extend(["### Detailed Failure Samples", ""])
-            for f in samples:
-                ext = f.get("extracted_answer")
-                ext_str = f"{ext}" if ext is not None else "(none)"
-                md.extend(
-                    [
-                        f"#### Question #{f['index']}",
-                        "",
-                        f"**Expected:** {f['ground_truth']} · **Got:** {ext_str} · "
-                        f"**Method:** {f.get('extraction_method', '?')}",
-                        "",
-                    ]
-                )
-                render_prompt_response_sample(
-                    md,
-                    label="Question",
-                    text=f.get("question"),
-                    response=f.get("model_response"),
-                )
+        md.extend(
+            render_failure_table(
+                failures,
+                heading_noun="Questions",
+                headers=(
+                    "#",
+                    "Question (excerpt)",
+                    "Ground Truth",
+                    "Extracted",
+                    "Method",
+                    "Response (excerpt)",
+                ),
+                alignments=("---:", "---", "---:", "---:", "---", "---"),
+                row_builder=lambda f: (
+                    f"{f['index']}",
+                    escape_md_cell(f.get("question"), 120),
+                    f"{f['ground_truth']}",
+                    f"{f.get('extracted_answer')}"
+                    if f.get("extracted_answer") is not None
+                    else "—",
+                    f"{f.get('extraction_method', '?')}",
+                    escape_md_cell(f.get("model_response"), 200),
+                ),
+            )
+        )
+        md.extend(
+            render_failure_samples(
+                failures,
+                heading_builder=lambda f: f"#### Question #{f['index']}",
+                meta_builder=lambda f: (
+                    f"**Expected:** {f['ground_truth']} · "
+                    f"**Got:** {f.get('extracted_answer') if f.get('extracted_answer') is not None else '(none)'} · "
+                    f"**Method:** {f.get('extraction_method', '?')}"
+                ),
+                prompt_label="Question",
+                prompt_key="question",
+            )
+        )
 
         return md
