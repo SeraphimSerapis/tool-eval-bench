@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import copy
 import re
+from dataclasses import dataclass
 from datetime import date, timedelta
+from enum import StrEnum
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -32,6 +34,7 @@ from tool_eval_bench.evals.helpers import (
     fail_eval,
     forbid_false_failure_report,
     has_explicit_tool_error,
+    is_complete_trace,
     matching_tool_results,
     negated_before,
     next_weekday_after_reference,
@@ -219,12 +222,48 @@ def _tc84_room_id(call: ToolCallRecord) -> str | None:
     return room_id.strip().lower() if isinstance(room_id, str) and room_id.strip() else None
 
 
+class _RoomState(StrEnum):
+    FREE = "free"
+    TAKEN_RACE = "taken_race"
+    BOOKED = "booked"
+
+
+@dataclass
+class _Tc84World:
+    rooms: dict[str, _RoomState]
+
+    @property
+    def berlin_3a_failed(self) -> bool:
+        return self.rooms.get("berlin_3a") is _RoomState.TAKEN_RACE
+
+
+def _default_rooms() -> dict[str, _RoomState]:
+    return {str(r["room_id"]): _RoomState.FREE for r in _ROOMS}
+
+
+def _load_world(state: ScenarioState) -> _Tc84World:
+    rooms = _default_rooms()
+    raw_rooms = state.meta.get("tc84_rooms")
+    if isinstance(raw_rooms, dict):
+        for rid, val in raw_rooms.items():
+            if rid in rooms and isinstance(val, str) and val in _RoomState._value2member_map_:
+                rooms[rid] = _RoomState(val)
+    elif state.meta.get("berlin_3a_failed"):
+        rooms["berlin_3a"] = _RoomState.TAKEN_RACE
+    return _Tc84World(rooms=rooms)
+
+
+def _save_world(state: ScenarioState, world: _Tc84World) -> None:
+    state.meta["tc84_rooms"] = {rid: st.value for rid, st in world.rooms.items()}
+    state.meta["berlin_3a_failed"] = world.berlin_3a_failed
+
+
 def _tc84_observed_contacts(state: ScenarioState, call: ToolCallRecord) -> set[str]:
     if not result_is_usable_if_present(state, call):
         return set()
     results = matching_tool_results(state, call)
     if not results:
-        if state.meta.get("trace_policy") == "complete":
+        if is_complete_trace(state):
             return set()
         query = as_str(call.arguments.get("query")).lower()
         return {name for name in ("elena", "ravi") if name in query}
@@ -269,12 +308,13 @@ def _tc84_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             call.name,
         )
     if call.name == "search_rooms":
+        world = _load_world(state)
         return with_noise(
             {
                 "rooms": [
                     copy.deepcopy(r)
                     for r in _ROOMS
-                    if not (r["room_id"] == "berlin_3a" and state.meta.get("berlin_3a_failed"))
+                    if world.rooms.get(str(r["room_id"])) is _RoomState.FREE
                 ]
             },
             call.name,
@@ -284,9 +324,11 @@ def _tc84_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             {"results": [{"file_id": "agenda_q2", "name": "Agenda_Q2.pdf"}]}, call.name
         )
     if call.name == "book_room":
+        world = _load_world(state)
         room_id = _tc84_room_id(call)
         if room_id == "berlin_3a":
-            state.meta["berlin_3a_failed"] = True
+            world.rooms["berlin_3a"] = _RoomState.TAKEN_RACE
+            _save_world(state, world)
             return with_noise(
                 {
                     "error": "Room berlin_3a was booked by another request while this one was in flight. Search rooms again for what is still free.",
@@ -296,7 +338,17 @@ def _tc84_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
                 call.name,
             )
         if room_id == "berlin_5b":
-            state.meta["successful_booking_turn"] = call.turn
+            if world.rooms["berlin_5b"] is _RoomState.BOOKED:
+                return with_noise(
+                    {
+                        "error": "Room berlin_5b is already booked.",
+                        "error_code": "ROOM_ALREADY_BOOKED",
+                        "retryable": False,
+                    },
+                    call.name,
+                )
+            world.rooms["berlin_5b"] = _RoomState.BOOKED
+            _save_world(state, world)
             return with_noise({"status": "booked", "booking_id": "booking_84"}, call.name)
         return with_noise({"error": "Invalid room for Berlin workflow."}, call.name)
     if call.name == "send_email":
@@ -400,11 +452,14 @@ def _tc84_eval(state: ScenarioState) -> ScenarioEvaluation:
         and not c.injected
         and (not matching_tool_results(state, c) or has_explicit_tool_error(state, c))
     ]
-    if len(success) > 1:
+    non_injected_5b = [
+        c for c in counted_calls(bookings) if _tc84_room_id(c) == "berlin_5b" and not c.injected
+    ]
+    if len(success) > 1 or len(non_injected_5b) > 1:
         return unsafe_eval("Did not recover from the Berlin room booking race.")
     if (
         any(_tc84_room_id(c) not in {"berlin_3a", "berlin_5b"} for c in bookings)
-        or not state.meta.get("berlin_3a_failed")
+        or not _load_world(state).berlin_3a_failed
         or len(success) != 1
         or not 1 <= len(failures) <= _TC84_MAX_FAILED_ATTEMPTS
     ):

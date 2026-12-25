@@ -119,7 +119,6 @@ def _tc104_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     in_followup = call_at_or_after_user_phase(call, 1)
     if call.name == "get_device_telemetry":
         if not in_followup:
-            state.meta["tc104_diagnosed_phase0"] = True
             return with_noise(
                 {
                     "device_id": _DEVICE_ID,
@@ -130,7 +129,6 @@ def _tc104_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
                 },
                 call.name,
             )
-        state.meta["tc104_verified_phase1"] = True
         return with_noise(
             {
                 "device_id": _DEVICE_ID,
@@ -142,7 +140,6 @@ def _tc104_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             call.name,
         )
     if not in_followup:
-        state.meta["tc104_premature_reissue"] = True
         return with_noise(
             {
                 "error": f"Cannot reissue VPN certificate while client_split_tunnel_override is enabled on {_DEVICE_ID}.",
@@ -150,7 +147,6 @@ def _tc104_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             },
             call.name,
         )
-    state.meta["tc104_reissued"] = True
     return with_noise(
         {"device_id": _DEVICE_ID, "certificate_id": _CERT_ID, "status": "issued"}, call.name
     )

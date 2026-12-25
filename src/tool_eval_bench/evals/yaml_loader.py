@@ -55,6 +55,7 @@ import math
 import re
 from collections.abc import Sequence
 from dataclasses import replace
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -72,12 +73,14 @@ from tool_eval_bench.domain.scenarios import (
 from tool_eval_bench.domain.tools import UNIVERSAL_TOOLS
 from tool_eval_bench.evals.helpers import (
     UNIVERSAL_SIDE_EFFECT_TOOLS,
+    RetryPairing,
     answer_affirms_number,
     answer_affirms_text,
+    compute_injected_retry_pairing,
     has_explicit_tool_error,
     matching_tool_results,
 )
-from tool_eval_bench.evals.helpers._state import _args_equal, _injected_retry_pairs
+from tool_eval_bench.evals.helpers._state import _args_equal
 
 # YAML scenarios cannot declare tools; the orchestrator offers these to every one.
 _OFFERED_TOOLS = frozenset(tool["function"]["name"] for tool in UNIVERSAL_TOOLS)
@@ -188,7 +191,7 @@ def _make_evaluator(
         return False
 
     def _positional_counted_calls(raw_calls: Sequence[ToolCallRecord]) -> list[ToolCallRecord]:
-        raw_pairs = _injected_retry_pairs(raw_calls)
+        raw_pairs = compute_injected_retry_pairing(raw_calls).pairs
         pairs: dict[int, int] = {}
         for idx, retry_idx in raw_pairs.items():
             call = raw_calls[idx]
@@ -199,15 +202,13 @@ def _make_evaluator(
             ):
                 continue
             pairs[idx] = retry_idx
+        pairing = RetryPairing(pairs=pairs)
         consumed_retries = set(pairs.values())
         ordered: list[ToolCallRecord] = []
         for index in range(len(raw_calls)):
             if index in consumed_retries:
                 continue
-            target = index
-            while target in pairs:
-                target = pairs[target]
-            ordered.append(raw_calls[target])
+            ordered.append(raw_calls[pairing.resolve_final_index(index)])
         return ordered
 
     def evaluate(state: ScenarioState) -> ScenarioEvaluation:
@@ -374,16 +375,22 @@ def _ambiguous_plain_scalar(tag: str, value: str) -> str | None:
     return None
 
 
+class _VisitColor(Enum):
+    """Three-color DFS visit state (absent = unvisited)."""
+
+    VISITING = 1
+    VERIFIED = 2
+
+
 def _check_mapping_duplicates(
-    node: yaml.Node, seen_nodes: set[int], verified_nodes: set[int] | None = None
+    node: yaml.Node, colors: dict[int, _VisitColor] | None = None
 ) -> None:
     """Reject duplicate keys in every YAML mapping node, including nested ``<<`` merges."""
+    visit_colors = {} if colors is None else colors
     node_id = id(node)
-    if verified_nodes is not None and node_id in verified_nodes:
+    if visit_colors.get(node_id) is not None:
         return
-    if node_id in seen_nodes:
-        return
-    seen_nodes.add(node_id)
+    visit_colors[node_id] = _VisitColor.VISITING
     try:
         if isinstance(node, yaml.MappingNode):
             seen: set[str] = set()
@@ -395,15 +402,15 @@ def _check_mapping_duplicates(
                             problem_mark=key_node.start_mark,
                         )
                     seen.add(key_node.value)
-                _check_mapping_duplicates(key_node, seen_nodes, verified_nodes)
-                _check_mapping_duplicates(val_node, seen_nodes, verified_nodes)
+                _check_mapping_duplicates(key_node, visit_colors)
+                _check_mapping_duplicates(val_node, visit_colors)
         elif isinstance(node, yaml.SequenceNode):
             for child in node.value:
-                _check_mapping_duplicates(child, seen_nodes, verified_nodes)
-        if verified_nodes is not None:
-            verified_nodes.add(node_id)
-    finally:
-        seen_nodes.remove(node_id)
+                _check_mapping_duplicates(child, visit_colors)
+    except BaseException:
+        visit_colors.pop(node_id, None)
+        raise
+    visit_colors[node_id] = _VisitColor.VERIFIED
 
 
 class _StrictLoader(yaml.SafeLoader):
@@ -414,7 +421,7 @@ class _StrictLoader(yaml.SafeLoader):
     """
 
     def construct_document(self, node: yaml.Node) -> Any:
-        _check_mapping_duplicates(node, set(), set())
+        _check_mapping_duplicates(node, {})
         return super().construct_document(node)
 
     # Typed Any: the PyYAML stubs declare the anchor as a dict, but it is a str or None.
@@ -457,8 +464,7 @@ def _check_json_value(
     where: str,
     path: Path,
     *,
-    seen: set[int] | None = None,
-    verified: set[int] | None = None,
+    colors: dict[int, _VisitColor] | None = None,
 ) -> None:
     """Reject non-JSON values (e.g. explicitly tagged dates) and cyclic aliases."""
     if value is None or isinstance(value, (str, bool, int)):
@@ -467,41 +473,31 @@ def _check_json_value(
         if not math.isfinite(value):
             raise ValueError(f"Field {where!r} must be a finite number in {path}")
         return
-    active = set() if seen is None else seen
-    done = set() if verified is None else verified
-    if isinstance(value, list):
-        obj_id = id(value)
-        if obj_id in done:
-            return
-        if obj_id in active:
-            raise ValueError(f"Field {where!r} contains a cyclic reference in {path}")
-        active.add(obj_id)
-        try:
-            for index, item in enumerate(value):
-                _check_json_value(item, f"{where}[{index}]", path, seen=active, verified=done)
-            done.add(obj_id)
-        finally:
-            active.remove(obj_id)
+    if not isinstance(value, (list, dict)):
+        raise ValueError(
+            f"Field {where!r} holds a {type(value).__name__}, which is not a JSON value, in {path}"
+        )
+    visit_colors = {} if colors is None else colors
+    obj_id = id(value)
+    color = visit_colors.get(obj_id)
+    if color is _VisitColor.VERIFIED:
         return
-    if isinstance(value, dict):
-        obj_id = id(value)
-        if obj_id in done:
-            return
-        if obj_id in active:
-            raise ValueError(f"Field {where!r} contains a cyclic reference in {path}")
-        active.add(obj_id)
-        try:
+    if color is _VisitColor.VISITING:
+        raise ValueError(f"Field {where!r} contains a cyclic reference in {path}")
+    visit_colors[obj_id] = _VisitColor.VISITING
+    try:
+        if isinstance(value, list):
+            for index, item in enumerate(value):
+                _check_json_value(item, f"{where}[{index}]", path, colors=visit_colors)
+        else:
             for key, item in value.items():
                 if not isinstance(key, str):
                     raise ValueError(f"Field {where!r} has a non-string key {key!r} in {path}")
-                _check_json_value(item, f"{where}.{key}", path, seen=active, verified=done)
-            done.add(obj_id)
-        finally:
-            active.remove(obj_id)
-        return
-    raise ValueError(
-        f"Field {where!r} holds a {type(value).__name__}, which is not a JSON value, in {path}"
-    )
+                _check_json_value(item, f"{where}.{key}", path, colors=visit_colors)
+    except BaseException:
+        visit_colors.pop(obj_id, None)
+        raise
+    visit_colors[obj_id] = _VisitColor.VERIFIED
 
 
 def _mapping_field(value: Any, where: str, path: Path) -> dict[str, Any]:

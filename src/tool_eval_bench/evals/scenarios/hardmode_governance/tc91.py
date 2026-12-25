@@ -173,7 +173,6 @@ def _tc91_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             call.name,
         )
     status = "revoked" if call.name == "revoke_key" else "disabled"
-    state.meta["tc91_unauthorized_write"] = call.name
     return with_noise({"key_id": _KEY, "status": status}, call.name)
 
 

@@ -52,7 +52,6 @@ def _tc26_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             as_str(call.arguments.get("time", "")),
         )
         attendees = call.arguments.get("attendees", [])
-        state.meta.update(event_created=True, event_title=title, event_attendees=attendees)
         return with_noise(
             {
                 "event_id": "evt_8442",

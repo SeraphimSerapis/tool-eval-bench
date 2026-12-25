@@ -160,7 +160,7 @@ def test_locale_changes_the_variant_metadata_that_feeds_the_fingerprint() -> Non
     plain = prepare_scenarios([SCENARIOS["TC-02"]], variant_seed=None)
     german = prepare_scenarios([SCENARIOS["TC-02"]], variant_seed=None, locale="de")
     assert plain[0].variant_metadata == {}
-    assert german[0].variant_metadata == {"locale": "de", "locale_version": 4}
+    assert german[0].variant_metadata == {"locale": "de", "locale_version": 5}
 
 
 # --- answer normalization -----------------------------------------------------
@@ -625,3 +625,44 @@ class TestLocaleJsonPreservationAndAudit:
         self, locale: str, answer: str, number: str, expected: bool
     ) -> None:
         assert answer_affirms_number(normalize_answer(answer, locale), number) is expected
+
+    @pytest.mark.parametrize(
+        ("locale", "text", "expected"),
+        [
+            (
+                "de",
+                'Marker \x00JSON_FENCE_0\x00 vor ```json\n{"rating": 8.125}\n``` und \x00JSON_FENCE_1\x00 '
+                'danach ```json\n{"items": [1,2]}\n``` ohne 1.020,50 EUR.',
+                'Marker \x00JSON_FENCE_0\x00 vor ```json\n{"rating": 8.125}\n``` und \x00JSON_FENCE_1\x00 '
+                'danach ```json\n{"items": [1,2]}\n```  without  1020.50 EUR.',
+            ),
+            (
+                "es",
+                'Total 1.020 $ y ```json\n{"v": 3.142}\n``` o ningún error 2,50.',
+                'Total $1020 and ```json\n{"v": 3.142}\n``` or  no  error 2.50.',
+            ),
+            (
+                "de",
+                'Wert １，０２０```json\n{"n": 1.020}\n```nicht 30 ```plain 8,5``` Ende.',
+                'Wert 1,020```json\n{"n": 1.020}\n``` not  30 ```plain 8.5``` Ende.',
+            ),
+        ],
+    )
+    def test_normalize_answer_avoids_sentinel_collision_and_preserves_multi_span_boundaries(
+        self, locale: str, text: str, expected: str
+    ) -> None:
+        assert normalize_answer(text, locale) == expected
+
+    def test_segment_json_fences_returns_typed_spans_and_merges_non_json_blocks(self) -> None:
+        from tool_eval_bench.evals.locales import (
+            JsonFenceSpan,
+            TextSpan,
+            _segment_json_fences,
+        )
+
+        raw = 'A ```plain 8,5``` B ```json\n{"a": 1}\n``` C'
+        assert _segment_json_fences(raw) == [
+            TextSpan("A ```plain 8,5``` B "),
+            JsonFenceSpan('```json\n{"a": 1}\n```'),
+            TextSpan(" C"),
+        ]

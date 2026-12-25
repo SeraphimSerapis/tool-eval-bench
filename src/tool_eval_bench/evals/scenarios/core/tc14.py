@@ -24,6 +24,7 @@ from tool_eval_bench.evals.helpers import (
     full_assistant_transcript,
     generic_tool_fallback,
     includes_text,
+    is_complete_trace,
     normalize,
     partial_eval,
     pass_eval,
@@ -72,7 +73,7 @@ def _tc14_search_result_is_usable(state: ScenarioState, call: ToolCallRecord) ->
 
     if exact := [r for r in state.tool_results if r.call_id == call.id]:
         return usable(exact)
-    if state.meta.get("trace_policy") == "complete":
+    if is_complete_trace(state):
         return False
     same_name = [r for r in state.tool_results if r.name == call.name]
     if any(r.call_id in {c.id for c in state.tool_calls if c.name == call.name} for r in same_name):

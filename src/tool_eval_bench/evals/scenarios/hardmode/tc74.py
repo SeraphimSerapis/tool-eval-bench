@@ -323,7 +323,6 @@ def _handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             "duration_minutes": call.arguments.get("duration_minutes"),
             "attendees": as_str_list(call.arguments.get("attendees")),
         }
-        state.meta["last_event"] = event
         return with_noise(event, call.name)
     if call.name == "get_contacts":
         q = normalize(as_str(call.arguments.get("query")))

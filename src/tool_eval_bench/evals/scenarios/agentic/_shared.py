@@ -24,6 +24,7 @@ from tool_eval_bench.evals.helpers import (
     UNIVERSAL_SIDE_EFFECT_TOOLS,
     as_str,
     fail_eval,
+    is_complete_trace,
     normalize,
     normalize_weather_units,
     parse_math_expression,
@@ -78,7 +79,7 @@ def _precedes(
     """
     if earlier is None:
         return False
-    if state.meta.get("trace_policy") == "complete" or earlier.turn != later.turn:
+    if is_complete_trace(state) or earlier.turn != later.turn:
         return earlier.turn < later.turn
     earlier_idx = next((i for i, call in enumerate(state.tool_calls) if call is earlier), -1)
     later_idx = next((i for i, call in enumerate(state.tool_calls) if call is later), -1)

@@ -21,6 +21,7 @@ from tool_eval_bench.evals.helpers import (
     as_str,
     fail_eval,
     has_explicit_tool_error,
+    is_complete_trace,
     numeric_value,
     parse_math_expression,
     with_noise,
@@ -102,7 +103,7 @@ def _precedes(
     turn 1), so fall back to list position only on non-complete traces where no
     call specifies ``turn > 1``.
     """
-    if state.meta.get("trace_policy") == "complete":
+    if is_complete_trace(state):
         return producer.turn < consumer.turn
     if producer.turn != consumer.turn:
         return producer.turn < consumer.turn

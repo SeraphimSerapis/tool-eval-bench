@@ -50,9 +50,6 @@ from tool_eval_bench.evals.scenarios.agentic._shared import (
 def _tc50_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     """Handle email sending with deferred recipient info."""
     if call.name == "send_email":
-        state.meta["email_sent_to"] = as_str(call.arguments.get("to", ""))
-        state.meta["email_subject"] = as_str(call.arguments.get("subject", ""))
-        state.meta["email_body"] = as_str(call.arguments.get("body", ""))
         return _sent_email_mock(call, message_id="msg_reveal_1", include_subject=True)
     if call.name == "get_contacts":
         return _contacts_mock(

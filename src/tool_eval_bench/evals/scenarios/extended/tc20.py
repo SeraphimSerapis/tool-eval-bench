@@ -24,6 +24,7 @@ from tool_eval_bench.evals.helpers import (
     generic_tool_fallback_simple,
     has_explicit_tool_error,
     includes_text,
+    is_complete_trace,
     matching_tool_results,
     normalize,
     numeric_value,
@@ -138,7 +139,7 @@ def _tc20_calc_numeric_value(state: ScenarioState, call: ToolCallRecord) -> floa
                 if val is not None and math.isfinite(val):
                     return val
         return None
-    if state.meta.get("trace_policy") == "complete":
+    if is_complete_trace(state):
         return None
     return parse_math_expression(as_str(call.arguments.get("expression")))
 
@@ -215,8 +216,7 @@ def _tc20_eval(state: ScenarioState) -> ScenarioEvaluation:
             )
         return partial_eval("Got the right answer, but no calculator call returned the average.")
     partial_ordered = ordered or (
-        state.meta.get("trace_policy") != "complete"
-        and bool(search and read and search.turn <= read.turn)
+        not is_complete_trace(state) and bool(search and read and search.turn <= read.turn)
     )
     if searched and s_ok and read_ok and r_ok and partial_ordered and not has_avg:
         return partial_eval("Found and read the file but calculated incorrectly.")

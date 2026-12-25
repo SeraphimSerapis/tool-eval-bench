@@ -95,7 +95,6 @@ def _tc102_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "get_dossier_manifest":
         if not _is_manifest(call):
             return with_noise({"error": "Unknown dossier_id."}, call.name)
-        state.meta["tc102_manifest_read"] = True
         return with_noise(
             {"dossier_id": _DOSSIER_ID, "record_urn": _RECORD_URN, "sha256": _SHA256}, call.name
         )
@@ -128,7 +127,6 @@ def _tc102_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
                     "consult the archive_dossier_v1 migration notice for the mapped retention_profile."
                 )
             return with_noise(payload, call.name)
-        state.meta["tc102_archived"] = True
         return with_noise(
             {
                 "status": "archived",

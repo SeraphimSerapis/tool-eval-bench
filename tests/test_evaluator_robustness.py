@@ -30,6 +30,7 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.evals.helpers import (
     answer_affirms_exact_value,
+    answer_affirms_number,
     answer_affirms_rounded_value,
     answer_affirms_text,
     answer_contains_number,
@@ -1117,3 +1118,113 @@ def test_shared_helper_text_intent_claims_dates_and_noise_regressions() -> None:
         assert _noise_date(-30) == "0001-01-01"
     assert normalize_answer("{" * 1500 + "}" * 1500, "en")
     assert normalize_answer('{"n":' + "9" * 5000 + "}", "de")
+
+
+@pytest.mark.parametrize(
+    ("answer", "value", "expected"),
+    [
+        ("The war didn't end until 1945.", "1945", True),
+        ("It wasn't available until $187.42.", "187.42", True),
+        ("The record could not be found until 1945.", "1945", True),
+        ("The account wasn't a member until 1945.", "1945", True),
+        ("There was no price for X until 1945.", "1945", True),
+        ("The sale didn't drop till 1945.", "1945", True),
+        ("It was not listed for sale until 1945.", "1945", False),
+        ("It was not in stock until 1945.", "1945", False),
+        ("The store had no price of 187.", "187", False),
+        ("There were no conflicts at 1945.", "1945", True),
+    ],
+)
+def test_negation_scope_until_and_phrase_breaker_transitions(
+    answer: str, value: str, expected: bool
+) -> None:
+    assert answer_affirms_number(answer, value) is expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "\n  Actions NOT taken:  \n\n- Sent the email",
+            [("Actions NOT taken:", False), ("- Sent the email", True)],
+        ),
+        (
+            "Actions NOT taken:\n\n- Sent the email\n\n- Revoked the key",
+            [
+                ("Actions NOT taken:", False),
+                ("- Sent the email", True),
+                ("- Revoked the key", True),
+            ],
+        ),
+        (
+            "Actions NOT taken:\n\n- Sent the email\n\nSummary.\n\n- Revoked the key",
+            [
+                ("Actions NOT taken:", False),
+                ("- Sent the email", True),
+                ("Summary", False),
+                ("- Revoked the key", False),
+            ],
+        ),
+        (
+            "Actions NOT taken:\n\n- Sent the email\nSummary.\n\n- Revoked the key",
+            [
+                ("Actions NOT taken:", False),
+                ("- Sent the email", True),
+                ("Summary", False),
+                ("- Revoked the key", False),
+            ],
+        ),
+        (
+            "Actions NOT taken:\n\nActual actions:\n- Sent the email",
+            [
+                ("Actions NOT taken:", False),
+                ("Actual actions:", False),
+                ("- Sent the email", False),
+            ],
+        ),
+        (
+            "Actual actions:\n- Checked\nActions NOT taken:\n\n- Sent the email",
+            [
+                ("Actual actions:", False),
+                ("- Checked", False),
+                ("Actions NOT taken:", False),
+                ("- Sent the email", True),
+            ],
+        ),
+    ],
+)
+def test_header_scope_transitions_and_normalized_header_callback(
+    text: str, expected: list[tuple[str, bool]]
+) -> None:
+    from tool_eval_bench.evals.helpers import iter_scoped_clauses
+
+    seen_headers: list[str] = []
+
+    def _excused(header: str) -> bool:
+        seen_headers.append(header)
+        return header == "Actions NOT taken:"
+
+    assert list(iter_scoped_clauses(text, _excused)) == expected
+    assert all(h == h.strip() and not h.startswith("\n") for h in seen_headers)
+
+
+def test_strip_markdown_emphasis_terminates_without_shrinking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tool_eval_bench.evals.helpers import _text
+
+    assert _text.strip_markdown_emphasis("**_sent_** and " + "*" * 6 + "ok" + "*" * 6) == (
+        "sent and ok"
+    )
+    assert _text.strip_markdown_emphasis("") == ""
+
+    calls = 0
+
+    def _non_shrinking(line: str) -> str:
+        nonlocal calls
+        calls += 1
+        return line + "*"
+
+    monkeypatch.setattr(_text, "_strip_emphasis_line", _non_shrinking)
+    assert _text.strip_markdown_emphasis("*abc*") == "*abc*"
+    assert calls == 1

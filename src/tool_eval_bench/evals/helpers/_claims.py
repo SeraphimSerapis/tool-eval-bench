@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from enum import Enum
 
 LIST_ITEM_RE = re.compile(r"^\s*(?:[-*\u2022\u2013\u2014]|\d+[.)])\s+")
 
@@ -115,6 +117,18 @@ NOT_YET_RE = re.compile(
 )
 
 
+class _HeaderScopeKind(Enum):
+    NONE = 1
+    PENDING_HEADER = 2
+    IN_LIST = 3
+
+
+@dataclass(frozen=True, slots=True)
+class _HeaderScope:
+    kind: _HeaderScopeKind
+    excused: bool = False
+
+
 def split_clauses(text: str, *, break_re: re.Pattern[str] = CLAUSE_BREAK_RE) -> list[str]:
     """Split text into non-empty clauses while preserving list markers and abbreviations."""
     clauses: list[str] = []
@@ -140,6 +154,30 @@ def is_list_header(text: str) -> bool:
     )
 
 
+def _header_scope(text: str, is_excused_header: Callable[[str], bool]) -> _HeaderScope:
+    if is_list_header(text) and bool(is_excused_header(text)):
+        return _HeaderScope(_HeaderScopeKind.PENDING_HEADER, excused=True)
+    return _HeaderScope(_HeaderScopeKind.NONE)
+
+
+def _split_paragraph_blocks(
+    raw_lines: list[str], lines: list[str]
+) -> tuple[str | None, str, str | None] | None:
+    list_start = next((i for i, line in enumerate(lines) if LIST_ITEM_RE.match(line)), None)
+    if list_start is None:
+        return None
+    list_end = list_start + 1
+    while list_end < len(raw_lines):
+        if LIST_ITEM_RE.match(lines[list_end]) or raw_lines[list_end][:1].isspace():
+            list_end += 1
+            continue
+        break
+    header = "\n".join(lines[:list_start]) if list_start > 0 else None
+    list_block = "\n".join(lines[list_start:list_end])
+    trailing = "\n".join(lines[list_end:]) if list_end < len(lines) else None
+    return header, list_block, trailing
+
+
 def iter_scoped_clause_groups(
     text: str,
     is_excused_header: Callable[[str], bool],
@@ -149,43 +187,40 @@ def iter_scoped_clause_groups(
     """Yield ``(clauses, under_excused_header)`` per paragraph/list group in ``text``.
 
     Handles both same-paragraph lead-ins (``header:\\n- item``) and blank-line-separated
-    lead-ins or headings (``header:\\n\\n- item``) without allowing an earlier header
-    to excuse a non-list follow-up paragraph.
+    lead-ins or headings (``header:\\n\\n- item``), including loose Markdown lists whose
+    consecutive blank-line-separated list items share the excused header, without allowing
+    an earlier header to excuse a non-list follow-up paragraph or a later separate list.
     """
-    prev_header_excuses = False
+    scope = _HeaderScope(_HeaderScopeKind.NONE)
     for para in re.split(r"\n\s*\n", text):
         raw_lines = [line for line in para.splitlines() if line.strip()]
         if not raw_lines:
             continue
         lines = [line.strip() for line in raw_lines]
-        first_list = next((i for i, line in enumerate(lines) if LIST_ITEM_RE.match(line)), None)
+        blocks = _split_paragraph_blocks(raw_lines, lines)
         groups: list[tuple[str, bool]] = []
-        if first_list is not None:
-            if first_list > 0:
-                header_text = "\n".join(lines[:first_list])
-                groups.append((header_text, False))
-                list_excuses = is_list_header(header_text) and bool(is_excused_header(header_text))
-            else:
-                list_excuses = prev_header_excuses
-            tail_idx = first_list + 1
-            while tail_idx < len(raw_lines):
-                raw_line = raw_lines[tail_idx]
-                if LIST_ITEM_RE.match(lines[tail_idx]) or raw_line[:1].isspace():
-                    tail_idx += 1
-                    continue
-                break
-            groups.append(("\n".join(lines[first_list:tail_idx]), list_excuses))
-            if tail_idx < len(lines):
-                rest_text = "\n".join(lines[tail_idx:])
-                groups.append((rest_text, False))
-                prev_header_excuses = is_list_header(rest_text) and bool(
-                    is_excused_header(rest_text)
-                )
-            else:
-                prev_header_excuses = list_excuses
+        if blocks is None:
+            joined = "\n".join(lines)
+            groups.append((joined, False))
+            scope = _header_scope(joined, is_excused_header)
         else:
-            groups = [("\n".join(lines), False)]
-            prev_header_excuses = is_list_header(para) and bool(is_excused_header(para))
+            header, list_block, trailing = blocks
+            if header is not None:
+                groups.append((header, False))
+                in_excused_list = _header_scope(header, is_excused_header).excused
+            else:
+                in_excused_list = (
+                    scope.kind in (_HeaderScopeKind.PENDING_HEADER, _HeaderScopeKind.IN_LIST)
+                    and scope.excused
+                )
+            groups.append((list_block, in_excused_list))
+            if trailing is not None:
+                groups.append((trailing, False))
+                scope = _header_scope(trailing, is_excused_header)
+            elif in_excused_list:
+                scope = _HeaderScope(_HeaderScopeKind.IN_LIST, excused=True)
+            else:
+                scope = _HeaderScope(_HeaderScopeKind.NONE)
 
         for group_text, under_excused_header in groups:
             clauses = split_fn(group_text)
