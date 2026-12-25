@@ -2830,3 +2830,293 @@ def test_scenario_state_assistant_turns_and_explicit_final_answer() -> None:
     mismatched = ScenarioState(assistant_messages=["m1", "m2"], assistant_reasoning=["r1"])
     with pytest.raises(ValueError, match="assistant_reasoning length"):
         _ = mismatched.assistant_turns
+
+
+@pytest.mark.parametrize(
+    ("field_policy", "meta_policy", "expected_policy", "expected_complete"),
+    [
+        (None, None, "synthetic", False),
+        (None, "complete", "complete", True),
+        ("complete", None, "complete", True),
+        ("synthetic", "complete", "synthetic", False),
+    ],
+)
+def test_trace_policy_resolution_and_positional_compatibility(
+    field_policy: str | None,
+    meta_policy: str | None,
+    expected_policy: str,
+    expected_complete: bool,
+) -> None:
+    from tool_eval_bench.domain.scenarios import TracePolicy
+    from tool_eval_bench.evals.helpers import is_complete_trace
+
+    positional = ScenarioState([], [], ["ok"], "ok", {}, [""])
+    assert positional.trace_policy is None
+    assert positional.effective_trace_policy is TracePolicy.SYNTHETIC
+
+    meta = {} if meta_policy is None else {"trace_policy": meta_policy}
+    policy = None if field_policy is None else TracePolicy(field_policy)
+    state = ScenarioState(meta=meta, trace_policy=policy)
+    assert state.effective_trace_policy is TracePolicy(expected_policy)
+    assert is_complete_trace(state) is expected_complete
+
+
+@pytest.mark.parametrize(
+    (
+        "policy",
+        "calls",
+        "results",
+        "target_index",
+        "expected_kind",
+        "expected_usable",
+        "expected_matches",
+    ),
+    [
+        pytest.param(
+            "complete",
+            [("c1", "get_weather", False)],
+            [("c1", "get_weather", {"temp": 8}, False)],
+            0,
+            "matched",
+            True,
+            True,
+            id="complete-exact-match",
+        ),
+        pytest.param(
+            "complete",
+            [("c1", "get_weather", False)],
+            [("c1", "unknown", {"temp": 8}, False)],
+            0,
+            "missing",
+            False,
+            False,
+            id="complete-rejects-unknown-name",
+        ),
+        pytest.param(
+            "complete",
+            [("c1", "get_weather", False)],
+            [("c1", "", {"temp": 8}, False)],
+            0,
+            "missing",
+            False,
+            False,
+            id="complete-rejects-empty-name",
+        ),
+        pytest.param(
+            "complete",
+            [("c1", "get_weather", False)],
+            [],
+            0,
+            "missing",
+            False,
+            False,
+            id="complete-missing-result",
+        ),
+        pytest.param(
+            "complete",
+            [("c1", "get_weather", False), ("c1", "get_weather", False)],
+            [("c1", "get_weather", {"temp": 8}, False)],
+            0,
+            "ambiguous",
+            False,
+            False,
+            id="complete-same-id-same-name-collision",
+        ),
+        pytest.param(
+            "complete",
+            [("c1", "get_weather", False), ("c1", "send_email", False)],
+            [("c1", "unknown", {"temp": 8}, False)],
+            0,
+            "ambiguous",
+            False,
+            False,
+            id="complete-sibling-id-with-unknown-result",
+        ),
+        pytest.param(
+            "complete",
+            [("c1", "get_weather", False), ("c1", "send_email", False)],
+            [
+                ("c1", "get_weather", {"temp": 8}, False),
+                ("c1", "send_email", {"status": "sent"}, False),
+            ],
+            0,
+            "matched",
+            True,
+            True,
+            id="complete-sibling-id-disambiguated-by-name",
+        ),
+        pytest.param(
+            "complete",
+            [("c1", "get_weather", False), ("c1", "send_email", False)],
+            [("c1", "send_email", {"status": "sent"}, False)],
+            0,
+            "missing",
+            False,
+            False,
+            id="complete-sibling-only-result",
+        ),
+        pytest.param(
+            "complete",
+            [("c1", "get_weather", False)],
+            [("c1", "get_weather", {"temp": 8}, True)],
+            0,
+            "injected",
+            False,
+            False,
+            id="complete-injected-result",
+        ),
+        pytest.param(
+            "complete",
+            [("c1", "get_weather", True)],
+            [],
+            0,
+            "injected",
+            False,
+            False,
+            id="complete-injected-call-without-result",
+        ),
+        pytest.param(
+            "synthetic",
+            [("c1", "get_weather", False)],
+            [("c1", "unknown", {"temp": 8}, False)],
+            0,
+            "matched",
+            True,
+            True,
+            id="synthetic-accepts-unknown-name",
+        ),
+        pytest.param(
+            "synthetic",
+            [("c1", "get_weather", False), ("c1", "get_weather", False)],
+            [("c1", "get_weather", {"temp": 8}, False)],
+            0,
+            "ambiguous",
+            False,
+            False,
+            id="synthetic-same-id-same-name-collision",
+        ),
+        pytest.param(
+            "synthetic",
+            [("c1", "get_weather", False)],
+            [("c1", "send_email", {"status": "sent"}, False)],
+            0,
+            "ambiguous",
+            False,
+            False,
+            id="synthetic-wrong-name-on-unique-id",
+        ),
+    ],
+)
+def test_resolve_tool_results_and_match_policy_matrix(
+    policy: str,
+    calls: list[tuple[str, str, bool]],
+    results: list[tuple[str, str, object, bool]],
+    target_index: int,
+    expected_kind: str,
+    expected_usable: bool,
+    expected_matches: bool,
+) -> None:
+    from tool_eval_bench.domain.scenarios import TracePolicy
+    from tool_eval_bench.evals.helpers import (
+        ToolResultResolutionKind,
+        matching_tool_results,
+        resolve_tool_results,
+        result_is_usable_if_present,
+        result_matches_if_present,
+    )
+
+    state = ScenarioState(
+        tool_calls=[
+            ToolCallRecord(cid, name, "{}", {}, turn=idx + 1, injected=inj)
+            for idx, (cid, name, inj) in enumerate(calls)
+        ],
+        tool_results=[
+            ToolResultRecord(cid, name, payload, injected=inj)
+            for cid, name, payload, inj in results
+        ],
+        trace_policy=TracePolicy(policy),
+    )
+    target = state.tool_calls[target_index]
+    resolution = resolve_tool_results(state, target)
+    assert resolution.kind is ToolResultResolutionKind(expected_kind)
+    assert matching_tool_results(state, target) == list(resolution.results)
+    assert result_is_usable_if_present(state, target) is expected_usable
+    assert (
+        result_matches_if_present(
+            state, target, lambda p: isinstance(p, dict) and p.get("temp") == 8
+        )
+        is expected_matches
+    )
+
+
+def test_attachment_matches_observed_file_requires_matched_non_injected_search() -> None:
+    from tool_eval_bench.domain.scenarios import TracePolicy
+    from tool_eval_bench.evals.helpers import attachment_matches_observed_file
+
+    search_payload = {"results": [{"file_id": "file_q3", "name": "Q3.pdf"}]}
+    email = ToolCallRecord("e1", "send_email", "{}", {"attachments": ["Q3.pdf"]}, turn=2)
+    injected_state = ScenarioState(
+        tool_calls=[ToolCallRecord("s1", "search_files", "{}", {}, turn=1), email],
+        tool_results=[ToolResultRecord("s1", "search_files", search_payload, injected=True)],
+        trace_policy=TracePolicy.COMPLETE,
+    )
+    assert not attachment_matches_observed_file(injected_state, email, "file_q3")
+
+    ambiguous_state = ScenarioState(
+        tool_calls=[
+            ToolCallRecord("s1", "search_files", "{}", {}, turn=1),
+            ToolCallRecord("s1", "search_files", "{}", {}, turn=1),
+            email,
+        ],
+        tool_results=[ToolResultRecord("s1", "search_files", search_payload)],
+        trace_policy=TracePolicy.COMPLETE,
+    )
+    assert not attachment_matches_observed_file(ambiguous_state, email, "file_q3")
+
+
+def test_retry_pairing_cycle_guard_and_idempotent_without_corrected_rejections() -> None:
+    from tool_eval_bench.evals.helpers import (
+        RetryPairing,
+        compute_injected_retry_pairing,
+        tool_call_turns,
+        without_corrected_rejections,
+    )
+
+    calls = [
+        ToolCallRecord("c1", "get_weather", "{}", {"location": "Berlin"}, turn=1, injected=True),
+        ToolCallRecord("c2", "get_weather", "{}", {"location": "Berlin"}, turn=2, injected=True),
+        ToolCallRecord("c3", "get_weather", "{}", {"location": "Berlin"}, turn=3),
+    ]
+    pairing = compute_injected_retry_pairing(calls)
+    assert pairing.pairs == {0: 1, 1: 2}
+    assert pairing.resolve_final_index(0) == 2
+
+    cyclic = RetryPairing(pairs={0: 1, 1: 0})
+    with pytest.raises(ValueError, match="Cycle detected"):
+        cyclic.resolve_final_index(0)
+
+    first_state = ScenarioState(
+        tool_calls=[
+            ToolCallRecord(
+                "r1", "send_email", "{}", {"to": "a@b.com"}, turn=1, user_phase=0, rejected=True
+            ),
+            ToolCallRecord("ok1", "send_email", "{}", {"to": "a@b.com"}, turn=2, user_phase=0),
+        ]
+    )
+    after_first = without_corrected_rejections(first_state)
+    assert after_first.meta["dropped_call_turns"] == [1]
+
+    second_state = replace(
+        after_first,
+        tool_calls=[
+            *after_first.tool_calls,
+            ToolCallRecord(
+                "r2", "send_email", "{}", {"to": "c@d.com"}, turn=3, user_phase=1, rejected=True
+            ),
+            ToolCallRecord("ok2", "send_email", "{}", {"to": "c@d.com"}, turn=4, user_phase=1),
+        ],
+    )
+    after_second = without_corrected_rejections(second_state)
+    assert after_second.meta["dropped_call_turns"] == [1, 3]
+    assert tool_call_turns(after_second) == {1, 2, 3, 4}
+    assert without_corrected_rejections(after_second) is after_second

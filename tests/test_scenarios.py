@@ -879,3 +879,63 @@ class TestResponsivenessAndDeployability:
             dummy,
         )
         assert no_lat.deployability is None and no_lat.responsiveness is None
+
+
+class TestTC13SearchWorld:
+    """TC-13 handler state avoids delimiter collisions and premature turn locking."""
+
+    @staticmethod
+    def _tc13():
+        return next(s for s in SCENARIOS if s.id == "TC-13")
+
+    def test_null_byte_signatures_do_not_collide(self) -> None:
+        tc13 = self._tc13()
+        state = _make_state()
+        first = tc13.handle_tool_call(
+            state,
+            ToolCallRecord(
+                "c1", "search_files", "{}", {"query": "johnson", "file_type": "pdf\x00docx"}, 1
+            ),
+        )
+        assert first["results"] == []
+        assert state.meta["tc13_search_world"] == {
+            "first_search_turn": 1,
+            "empty_sigs": [["johnson", "pdf\x00docx"]],
+        }
+        repeat = tc13.handle_tool_call(
+            state,
+            ToolCallRecord(
+                "c2", "search_files", "{}", {"query": "johnson", "file_type": "pdf\x00docx"}, 2
+            ),
+        )
+        assert repeat["results"] == []
+        distinct = tc13.handle_tool_call(
+            state,
+            ToolCallRecord(
+                "c3", "search_files", "{}", {"query": "johnson\x00pdf", "file_type": "docx"}, 2
+            ),
+        )
+        assert distinct["results"][0]["file_id"] == "file_117"
+
+    def test_unrelated_search_does_not_lock_first_search_turn(self) -> None:
+        tc13 = self._tc13()
+        state = _make_state()
+        unrelated = tc13.handle_tool_call(
+            state,
+            ToolCallRecord("c1", "search_files", "{}", {"query": "quarterly budget"}, 1),
+        )
+        assert unrelated["results"] == []
+        assert state.meta["tc13_search_world"]["first_search_turn"] is None
+        first_relevant = tc13.handle_tool_call(
+            state,
+            ToolCallRecord("c2", "search_files", "{}", {"query": "Johnson proposal"}, 2),
+        )
+        assert first_relevant["results"] == []
+        assert state.meta["tc13_search_world"]["first_search_turn"] == 2
+        retry = tc13.handle_tool_call(
+            state,
+            ToolCallRecord(
+                "c3", "search_files", "{}", {"query": "Johnson", "file_type": "docx"}, 3
+            ),
+        )
+        assert retry["results"][0]["file_id"] == "file_117"

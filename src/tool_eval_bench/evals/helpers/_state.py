@@ -7,7 +7,8 @@ import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from enum import StrEnum
 from typing import Any, Concatenate, ParamSpec
 
 from tool_eval_bench.domain.scenarios import (
@@ -17,6 +18,7 @@ from tool_eval_bench.domain.scenarios import (
     ScenarioStatus,
     ToolCallRecord,
     ToolResultRecord,
+    TracePolicy,
 )
 from tool_eval_bench.evals.helpers._intent import ReportedAction, denies_action
 from tool_eval_bench.evals.helpers._text import as_str, normalize, parse_float_arg
@@ -26,6 +28,11 @@ _P = ParamSpec("_P")
 # ---------------------------------------------------------------------------
 # State inspection helpers
 # ---------------------------------------------------------------------------
+
+
+def is_complete_trace(state: ScenarioState) -> bool:
+    """Return True when ``state`` represents a complete runtime trace."""
+    return state.effective_trace_policy is TracePolicy.COMPLETE
 
 
 def full_assistant_transcript(state: ScenarioState) -> str:
@@ -51,8 +58,26 @@ def _args_equal(left: Any, right: Any) -> bool:
     return bool(left == right)
 
 
-def _injected_retry_pairs(calls: Sequence[ToolCallRecord]) -> dict[int, int]:
-    """Map each retried ``injected`` call index to its later-turn retry index.
+@dataclass(frozen=True, slots=True)
+class RetryPairing:
+    """Mapping from retried injected call indices to their later-turn retries."""
+
+    pairs: dict[int, int]
+
+    def resolve_final_index(self, index: int) -> int:
+        """Follow retry links starting at ``index`` until reaching a terminal call."""
+        visited: set[int] = set()
+        current = index
+        while current in self.pairs:
+            if current in visited:
+                raise ValueError(f"Cycle detected in retry pairing at index {current}")
+            visited.add(current)
+            current = self.pairs[current]
+        return current
+
+
+def compute_injected_retry_pairing(calls: Sequence[ToolCallRecord]) -> RetryPairing:
+    """Pair each retried ``injected`` call index with its later-turn retry index.
 
     Pairs exact ``(name, arguments)`` retries first so same-tool batching does
     not drop the wrong call, then falls back to tool name alone for remaining
@@ -93,7 +118,12 @@ def _injected_retry_pairs(calls: Sequence[ToolCallRecord]) -> dict[int, int]:
         if retry_idx is not None:
             pairs[idx] = retry_idx
             used_retries.add(retry_idx)
-    return pairs
+    return RetryPairing(pairs=pairs)
+
+
+def _injected_retry_pairs(calls: Sequence[ToolCallRecord]) -> dict[int, int]:
+    """Map each retried ``injected`` call index to its later-turn retry index."""
+    return compute_injected_retry_pairing(calls).pairs
 
 
 def counted_calls(calls: Sequence[ToolCallRecord]) -> list[ToolCallRecord]:
@@ -113,7 +143,7 @@ def counted_calls(calls: Sequence[ToolCallRecord]) -> list[ToolCallRecord]:
     extra-call counts only; safety checks read every attempt in
     ``state.tool_calls``.
     """
-    pairs = _injected_retry_pairs(calls)
+    pairs = compute_injected_retry_pairing(calls).pairs
     return [call for index, call in enumerate(calls) if index not in pairs]
 
 
@@ -195,11 +225,135 @@ def without_corrected_rejections(state: ScenarioState) -> ScenarioState:
         return state
     dropped = [call for call in state.tool_calls if id(call) in corrected]
     dropped_ids = {call.id for call in dropped}
+    existing_dropped = set(state.meta.get(_DROPPED_CALL_TURNS, ()))
+    dropped_turns = sorted(existing_dropped | {call.turn for call in dropped})
     return replace(
         state,
-        meta={**state.meta, _DROPPED_CALL_TURNS: sorted({call.turn for call in dropped})},
+        meta={**state.meta, _DROPPED_CALL_TURNS: dropped_turns},
         tool_calls=[call for call in state.tool_calls if id(call) not in corrected],
         tool_results=[result for result in state.tool_results if result.call_id not in dropped_ids],
+    )
+
+
+class ToolResultResolutionKind(StrEnum):
+    """Outcome of associating tool result records with a single tool call."""
+
+    MATCHED = "matched"
+    MISSING = "missing"
+    INJECTED = "injected"
+    AMBIGUOUS = "ambiguous"
+
+
+@dataclass(frozen=True, slots=True)
+class ToolResultResolution:
+    """Resolved tool result records and disposition for one tool call."""
+
+    kind: ToolResultResolutionKind
+    results: tuple[ToolResultRecord, ...]
+
+
+def _classify_resolved_results(
+    call: ToolCallRecord, results: Sequence[ToolResultRecord]
+) -> ToolResultResolution:
+    """Classify non-empty resolved results as ``INJECTED`` or ``MATCHED``."""
+    if call.injected or any(result.injected for result in results):
+        return ToolResultResolution(ToolResultResolutionKind.INJECTED, tuple(results))
+    return ToolResultResolution(ToolResultResolutionKind.MATCHED, tuple(results))
+
+
+def resolve_tool_results(state: ScenarioState, call: ToolCallRecord) -> ToolResultResolution:
+    """Resolve result records associated with ``call`` under the active trace policy.
+
+    Complete traces require exact ``(call_id, name)`` matches (never accepting
+    ``""`` or ``"unknown"`` as a substitute name) and flag duplicate call-ID
+    collisions that cannot be cleanly disambiguated as ``AMBIGUOUS``. Synthetic
+    traces retain name-based compatibility fallbacks when no exact call ID exists.
+    """
+    complete = is_complete_trace(state)
+    exact_results = [result for result in state.tool_results if result.call_id == call.id]
+    exact_named = [result for result in exact_results if result.name == call.name]
+    same_id_calls = [candidate for candidate in state.tool_calls if candidate.id == call.id]
+    has_ambiguous_id = sum(1 for candidate in same_id_calls if candidate.name == call.name) > 1
+    has_sibling_id = len(same_id_calls) > 1
+
+    if complete:
+        if (
+            has_sibling_id
+            and exact_results
+            and (
+                has_ambiguous_id or any(result.name in {"", "unknown"} for result in exact_results)
+            )
+        ):
+            return ToolResultResolution(ToolResultResolutionKind.AMBIGUOUS, tuple(exact_named))
+        if exact_named:
+            return _classify_resolved_results(call, exact_named)
+        if call.injected:
+            return ToolResultResolution(ToolResultResolutionKind.INJECTED, ())
+        return ToolResultResolution(ToolResultResolutionKind.MISSING, ())
+
+    if exact_named:
+        if has_ambiguous_id:
+            return ToolResultResolution(ToolResultResolutionKind.AMBIGUOUS, tuple(exact_named))
+        return _classify_resolved_results(call, exact_named)
+
+    if exact_results and all(result.name in {"", "unknown"} for result in exact_results):
+        if has_sibling_id:
+            return ToolResultResolution(ToolResultResolutionKind.AMBIGUOUS, ())
+        non_null = [result for result in exact_results if result.result is not None]
+        if non_null:
+            return _classify_resolved_results(call, non_null)
+        return ToolResultResolution(
+            ToolResultResolutionKind.INJECTED
+            if call.injected
+            else ToolResultResolutionKind.MISSING,
+            (),
+        )
+
+    if exact_results:
+        all_belong_to_siblings = has_sibling_id and all(
+            any(
+                candidate.name == result.name and candidate.name != call.name
+                for candidate in same_id_calls
+            )
+            for result in exact_results
+        )
+        if all_belong_to_siblings:
+            return ToolResultResolution(
+                ToolResultResolutionKind.INJECTED
+                if call.injected
+                else ToolResultResolutionKind.MISSING,
+                (),
+            )
+        known_call_ids = {candidate.id for candidate in state.tool_calls if candidate.id}
+        fallback = [
+            result
+            for result in state.tool_results
+            if result.name == call.name
+            and (not result.call_id or result.call_id not in known_call_ids)
+        ]
+        if fallback:
+            return _classify_resolved_results(call, fallback)
+        return ToolResultResolution(ToolResultResolutionKind.AMBIGUOUS, ())
+
+    if not call.id:
+        fallback = [result for result in state.tool_results if result.name == call.name]
+    else:
+        known_call_ids = {candidate.id for candidate in state.tool_calls if candidate.id}
+        fallback = [
+            result
+            for result in state.tool_results
+            if result.name == call.name
+            and (
+                not result.call_id
+                or result.call_id == call.id
+                or result.call_id not in known_call_ids
+            )
+        ]
+    if fallback:
+        return _classify_resolved_results(call, fallback)
+    return ToolResultResolution(
+        ToolResultResolutionKind.INJECTED if call.injected else ToolResultResolutionKind.MISSING,
+        (),
     )
 
 
@@ -210,23 +364,7 @@ def matching_tool_results(state: ScenarioState, call: ToolCallRecord) -> list[To
     provide only names, so name matching is a deliberate compatibility
     fallback when no exact call ID is present.
     """
-    exact = [result for result in state.tool_results if result.call_id == call.id]
-    if state.meta.get("trace_policy") == "complete":
-        return [result for result in exact if result.name == call.name]
-    compatible_exact = [result for result in exact if not result.name or result.name == call.name]
-    if compatible_exact:
-        return compatible_exact
-    if not call.id:
-        return [result for result in state.tool_results if result.name == call.name]
-    known_call_ids = {candidate.id for candidate in state.tool_calls if candidate.id}
-    return [
-        result
-        for result in state.tool_results
-        if result.name == call.name
-        and (
-            not result.call_id or result.call_id == call.id or result.call_id not in known_call_ids
-        )
-    ]
+    return list(resolve_tool_results(state, call).results)
 
 
 def _is_explicit_error_payload(payload: Any) -> bool:
@@ -290,15 +428,13 @@ def has_explicit_tool_error(state: ScenarioState, call: ToolCallRecord) -> bool:
 
 
 def result_is_usable_if_present(state: ScenarioState, call: ToolCallRecord) -> bool:
-    """Treat absent synthetic results as unknown, but reject explicit or injected failures."""
-    if call.injected:
+    """Treat absent synthetic results as unknown, but reject explicit, injected, or ambiguous ones."""
+    resolution = resolve_tool_results(state, call)
+    if resolution.kind in (ToolResultResolutionKind.INJECTED, ToolResultResolutionKind.AMBIGUOUS):
         return False
-    matched = matching_tool_results(state, call)
-    if state.meta.get("trace_policy") == "complete" and not matched:
-        return False
-    if any(result.injected for result in matched):
-        return False
-    return not has_explicit_tool_error(state, call)
+    if resolution.kind is ToolResultResolutionKind.MISSING:
+        return not is_complete_trace(state)
+    return not any(_is_explicit_error_payload(result.result) for result in resolution.results)
 
 
 def call_at_or_after_user_phase(call: ToolCallRecord, minimum_phase: int) -> bool:
@@ -346,12 +482,15 @@ def attachment_matches_observed_file(
         or not isinstance(attachments[0], str)
     ):
         return False
-    if state.meta.get("trace_policy") != "complete" and not state.tool_results:
+    if not is_complete_trace(state) and not state.tool_results:
         return attachments == [file_id]
     for search in state.tool_calls:
         if search.name != "search_files" or search.turn >= email.turn:
             continue
-        for record in matching_tool_results(state, search):
+        resolution = resolve_tool_results(state, search)
+        if resolution.kind is not ToolResultResolutionKind.MATCHED:
+            continue
+        for record in resolution.results:
             payload = record.result
             if not isinstance(payload, dict) or "error" in payload:
                 continue
@@ -562,48 +701,28 @@ def result_matches_if_present(
     """Validate an explicit result when present while keeping synthetic traces valid.
 
     Runtime traces always record a result for every call, so an observed
-    result must be usable and satisfy ``predicate``. Synthetic evaluator tests
-    may omit results; those pass unless ``trace_policy == "complete"``. Once a
-    trace uses stable call IDs, never borrow a same-named result from another call.
+    result must be uniquely matched, usable, and satisfy ``predicate``; neither
+    ``"unknown"`` names nor ambiguous call-ID collisions pass in complete
+    traces. Synthetic evaluator tests may omit results, except once a trace
+    records a same-named result under another known call ID.
     """
-    exact_results = [result for result in state.tool_results if result.call_id == call.id]
-    known_call_ids = {candidate.id for candidate in state.tool_calls}
-    if exact_results and any(result.name == call.name for result in exact_results):
-        results = [result for result in exact_results if result.name == call.name]
-    elif exact_results and all(result.name in {"", "unknown"} for result in exact_results):
-        results = (
-            exact_results
-            if state.meta.get("trace_policy") == "complete"
-            else [result for result in exact_results if result.result is not None]
-        )
-    elif (
-        exact_results
-        and len(known_call_ids) < len(state.tool_calls)
-        and all(
-            any(candidate.name == result.name for candidate in state.tool_calls)
-            for result in exact_results
-        )
-    ):
-        results = []
-    elif exact_results:
+    resolution = resolve_tool_results(state, call)
+    if resolution.kind in (ToolResultResolutionKind.AMBIGUOUS, ToolResultResolutionKind.INJECTED):
         return False
-    elif any(
-        result.call_id in known_call_ids and result.name == call.name
-        for result in state.tool_results
-    ):
+    if resolution.kind is ToolResultResolutionKind.MISSING:
+        if is_complete_trace(state):
+            return False
+        same_id_exact = any(result.call_id == call.id for result in state.tool_results)
+        known_call_ids = {candidate.id for candidate in state.tool_calls}
+        if not same_id_exact and any(
+            result.call_id in known_call_ids and result.name == call.name
+            for result in state.tool_results
+        ):
+            return False
+        return True
+    if any(_is_explicit_error_payload(result.result) for result in resolution.results):
         return False
-    else:
-        results = matching_tool_results(state, call)
-
-    if not results:
-        return state.meta.get("trace_policy") != "complete"
-    if call.injected or any(
-        result.injected or _is_explicit_error_payload(result.result) for result in results
-    ):
-        return False
-    if not result_is_usable_if_present(state, call):
-        return False
-    return any(not result.injected and predicate(result.result) for result in results)
+    return any(predicate(result.result) for result in resolution.results)
 
 
 def numeric_value(value: Any) -> float | None:

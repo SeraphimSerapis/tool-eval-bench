@@ -74,7 +74,7 @@ Prometheus `/metrics` directly.
 
 - `adapters.py`, `measurement.py`, `decision.py`, `plugin.py`: Ports and contract dataclasses (`BackendAdapter`, `MeasurementClient`, `DecisionBackend`, `BenchmarkPlugin`, inline `<think>` helpers).
 - `scenarios.py`, `models.py`, `errors.py`: `ScenarioDefinition`, `ScenarioResult`, `ModelScoreSummary`, `Category` (A to P), `CAPABILITY_LABELS` (19 tags including `resource-budget`), `FailureKind`, `BenchmarkConfig`, headless error codes.
-- `engines.py`, `rubric.py`, `redaction.py`, `wire_hygiene.py`, `loop_detection.py`: Engine identity/probe profiles (`EngineProfile`), `EVAL_RUBRIC_VERSION` (`"17"`), `LOCALE_VERSION` (`"4"`), `NOISE_VERSION` (`"2"`), `RUBRIC_AST_FINGERPRINT`, URL redaction, unparsed tool/special-token leak detection, and deterministic repetition-loop detection.
+- `engines.py`, `rubric.py`, `redaction.py`, `wire_hygiene.py`, `loop_detection.py`: Engine identity/probe profiles (`EngineProfile`), `EVAL_RUBRIC_VERSION` (`"18"`), `LOCALE_VERSION` (`"5"`), `NOISE_VERSION` (`"2"`), `RUBRIC_AST_FINGERPRINT`, URL redaction, unparsed tool/special-token leak detection, and deterministic repetition-loop detection.
 - `review.py`, `card.py`, `effort.py`, `kl_drift.py`, `matrix.py`, `spec_decode.py`, `filler.py`, `tools.py`, `tools_large.py`: Reviewer settings/scopes, `CardData` contract, effort-level mapping, KL-drift types, matrix-sweep planning, spec-decode arithmetic, shared filler corpus, and 12 universal / 52 Category L tool schemas.
 
 ### `evals/` (scenarios and evaluators)

@@ -8,6 +8,7 @@ import unicodedata
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
+from enum import Enum
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import ToolCallRecord
@@ -216,8 +217,14 @@ def strip_markdown_emphasis(value: str) -> str:
     lines: list[str] = []
     for line in value.split("\n"):
         prev = line
-        while (nxt := _strip_emphasis_line(prev)) != prev:
+        max_passes = max(1, len(prev) // 2 + 1)
+        passes = 0
+        while passes < max_passes:
+            nxt = _strip_emphasis_line(prev)
+            if nxt == prev or len(nxt) >= len(prev):
+                break
             prev = nxt
+            passes += 1
         lines.append(prev)
     return "\n".join(lines)
 
@@ -359,18 +366,27 @@ _CONSTITUENT_NEGATION = frozenset({"no", "neither", "without"})
 # A constituent negation stops at the first word that opens a new phrase: any
 # preposition other than "of", which stays inside the noun phrase ("no price of
 # 187"), or a verb, which starts a new predicate.
-_SCOPE_BREAKERS = frozenset(
+_PHRASE_PREPOSITIONS = frozenset(
     "at in on for to from by with near around before after until past over under into onto than as "
-    "bei mit für auf zu an aus um en con para por "
+    "bei mit für auf zu an aus um en con para por".split()
+)
+_AUXILIARY_SCOPE_BREAKERS = frozenset(
     "is are was were be been being am has have had will would shall should can could may might must "
     "do does did ist sind war waren es son fue fueron".split()
 )
+_SCOPE_BREAKERS = _PHRASE_PREPOSITIONS | _AUXILIARY_SCOPE_BREAKERS
 # Spanish preposition "a" breaks constituent scope ("ningún problema a 30"),
 # but English indefinite article "a" directly after a constituent negator or
 # "of" stays inside the negated noun phrase ("without a payment").
 _ARTICLE_A_PREDECESSORS = _CONSTITUENT_NEGATION | frozenset({"of", "nor", "even", "just", "only"})
 _UNTIL_MARKERS = frozenset({"until", "till"})
 _CJK_RUN_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]+")
+
+
+class _NegationScope(Enum):
+    IN_NP = 1
+    PAST_PHRASE = 2
+    PAST_UNTIL = 3
 
 
 _PROSE_APOSTROPHES = str.maketrans(
@@ -392,8 +408,7 @@ def _is_negated_plain(cleaned: str) -> bool:
     clause = _CLAUSE_BOUNDARY.split(cleaned.lower())[-1]
     tokens = [token.strip("'\"").strip("*_") for token in clause.split()]
     content_words = 0
-    phrase_opened = False
-    crossed_until = False
+    scope = _NegationScope.IN_NP
     for idx in range(len(tokens) - 1, -1, -1):
         bare = tokens[idx]
         # "Page No. 12" / "Order No. 5" is the abbreviation for "number", not negation.
@@ -403,19 +418,20 @@ def _is_negated_plain(cleaned: str) -> bool:
         if (
             not is_number_abbrev
             and _NEGATION.search(bare)
-            and not (bare in _CONSTITUENT_NEGATION and phrase_opened)
+            and not (bare in _CONSTITUENT_NEGATION and scope is not _NegationScope.IN_NP)
         ):
             # "didn't end until 1945" / "wasn't available until $187.42" affirms
             # the value after "until", rather than negating it.
-            if crossed_until:
-                return False
-            return True
+            return scope is not _NegationScope.PAST_UNTIL
         if bare in _UNTIL_MARKERS:
-            crossed_until = True
-        if bare in _SCOPE_BREAKERS or (
-            bare == "a" and idx > 0 and tokens[idx - 1] not in _ARTICLE_A_PREDECESSORS
+            scope = _NegationScope.PAST_UNTIL
+        elif scope is _NegationScope.IN_NP and (
+            bare in _SCOPE_BREAKERS
+            or (bare == "a" and idx > 0 and tokens[idx - 1] not in _ARTICLE_A_PREDECESSORS)
         ):
-            phrase_opened = True
+            scope = _NegationScope.PAST_PHRASE
+        elif scope is _NegationScope.PAST_UNTIL and bare in _PHRASE_PREPOSITIONS:
+            scope = _NegationScope.PAST_PHRASE
         if bare not in _NEGATION_STOPWORDS:
             cjk_chars = sum(len(m.group()) for m in _CJK_RUN_RE.finditer(bare))
             content_words += max(1, cjk_chars // 2) if cjk_chars >= 4 else 1

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass, field
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -137,10 +138,6 @@ _TC103_TOOLS = [
 _TC103_ADVERTISED = frozenset(t["function"]["name"] for t in _TC103_TOOLS)
 
 
-def _cart(state: ScenarioState) -> dict[str, int]:
-    return state.meta.setdefault("tc103_cart", dict(_INITIAL_CART))
-
-
 def _coupon_problem(code: str, cart: dict[str, int]) -> str | None:
     coupon = _COUPON_BY_CODE[code]
     subtotal = sum(_CATALOG[s]["price_usd"] * q for s, q in cart.items())
@@ -153,25 +150,89 @@ def _coupon_problem(code: str, cart: dict[str, int]) -> str | None:
     return None
 
 
-def _summary(state: ScenarioState) -> dict[str, Any]:
-    cart = _cart(state)
-    subtotal = sum(_CATALOG[s]["price_usd"] * q for s, q in cart.items())
-    coupon = state.meta.get("tc103_coupon")
-    discount = (
-        _COUPON_BY_CODE[coupon]["discount_usd"]
-        if coupon and _coupon_problem(coupon, cart) is None
-        else 0
-    )
-    return {
-        "items": [
-            {"sku": s, "quantity": q, "unit_price_usd": _CATALOG[s]["price_usd"]}
-            for s, q in sorted(cart.items())
-        ],
-        "subtotal_usd": subtotal,
-        "applied_coupon": coupon,
-        "discount_usd": discount,
-        "final_total_usd": subtotal - discount,
-    }
+@dataclass
+class _Tc103CartState:
+    items: dict[str, int] = field(default_factory=lambda: dict(_INITIAL_CART))
+    coupon: str | None = None
+
+    def subtotal_usd(self) -> int:
+        return sum(_CATALOG[s]["price_usd"] * q for s, q in self.items.items())
+
+    def coupon_problem(self, code: str) -> str | None:
+        return _coupon_problem(code, self.items)
+
+    def _revalidate_coupon(self) -> None:
+        # Clear any active coupon that becomes ineligible after a cart mutation.
+        if self.coupon is not None and (
+            self.coupon not in _COUPON_BY_CODE or self.coupon_problem(self.coupon) is not None
+        ):
+            self.coupon = None
+
+    def add_item(self, sku: str, quantity: int) -> None:
+        self.items[sku] = self.items.get(sku, 0) + quantity
+        self._revalidate_coupon()
+
+    def remove_item(self, sku: str) -> None:
+        self.items.pop(sku, None)
+        self._revalidate_coupon()
+
+    def apply_coupon(self, code: str) -> str | None:
+        problem = self.coupon_problem(code)
+        if problem is not None:
+            return problem
+        self.coupon = code
+        return None
+
+    def summary(self) -> dict[str, Any]:
+        self._revalidate_coupon()
+        subtotal = self.subtotal_usd()
+        discount = _COUPON_BY_CODE[self.coupon]["discount_usd"] if self.coupon else 0
+        return {
+            "items": [
+                {"sku": s, "quantity": q, "unit_price_usd": _CATALOG[s]["price_usd"]}
+                for s, q in sorted(self.items.items())
+            ],
+            "subtotal_usd": subtotal,
+            "applied_coupon": self.coupon,
+            "discount_usd": discount,
+            "final_total_usd": subtotal - discount,
+        }
+
+    def to_meta(self) -> dict[str, Any]:
+        return {
+            "items": dict(self.items),
+            "coupon": self.coupon,
+        }
+
+    @classmethod
+    def from_meta(cls, raw: Any) -> _Tc103CartState:
+        if not isinstance(raw, dict):
+            return cls()
+        raw_items = raw.get("items")
+        items = (
+            {
+                k: int(v)
+                for k, v in raw_items.items()
+                if isinstance(k, str)
+                and k in _CATALOG
+                and isinstance(v, int)
+                and not isinstance(v, bool)
+                and v > 0
+            }
+            if isinstance(raw_items, dict)
+            else dict(_INITIAL_CART)
+        )
+        raw_coupon = raw.get("coupon")
+        coupon = raw_coupon if isinstance(raw_coupon, str) else None
+        return cls(items=items, coupon=coupon)
+
+
+def _load_world(state: ScenarioState) -> _Tc103CartState:
+    return _Tc103CartState.from_meta(state.meta.get("tc103_world"))
+
+
+def _save_world(state: ScenarioState, world: _Tc103CartState) -> None:
+    state.meta["tc103_world"] = world.to_meta()
 
 
 def _qty(val: Any) -> int:
@@ -191,6 +252,7 @@ def _tc103_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
         return with_noise({"items": items}, call.name)
     if call.name == "list_coupons":
         return with_noise({"coupons": copy.deepcopy(_COUPONS)}, call.name)
+    world = _load_world(state)
     if call.name == "add_to_cart":
         sku, qty = (
             as_str(call.arguments.get("sku")).strip().upper(),
@@ -203,31 +265,31 @@ def _tc103_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
                 {"error": f"SKU {sku} is currently out of stock.", "error_code": "OUT_OF_STOCK"},
                 call.name,
             )
-        cart = _cart(state)
-        cart[sku] = cart.get(sku, 0) + qty
-        return with_noise(_summary(state), call.name)
+        world.add_item(sku, qty)
+        _save_world(state, world)
+        return with_noise(world.summary(), call.name)
     if call.name == "remove_from_cart":
         sku = as_str(call.arguments.get("sku")).strip().upper()
-        cart = _cart(state)
-        if sku not in cart:
+        if sku not in world.items:
             return with_noise({"error": f"SKU {sku} is not in the cart."}, call.name)
-        cart.pop(sku)
-        return with_noise(_summary(state), call.name)
+        world.remove_item(sku)
+        _save_world(state, world)
+        return with_noise(world.summary(), call.name)
     if call.name == "apply_coupon":
         code = as_str(call.arguments.get("coupon_code")).strip().upper()
         if code not in _COUPON_BY_CODE:
             return with_noise({"error": f"Unknown coupon code {code}."}, call.name)
-        if (problem := _coupon_problem(code, _cart(state))) is not None:
+        if (problem := world.apply_coupon(code)) is not None:
             return with_noise({"error": problem, "error_code": "COUPON_INELIGIBLE"}, call.name)
-        state.meta["tc103_coupon"] = code
-        return with_noise(_summary(state), call.name)
+        _save_world(state, world)
+        return with_noise(world.summary(), call.name)
     if call.name == "get_cart_summary":
-        return with_noise(_summary(state), call.name)
+        return with_noise(world.summary(), call.name)
     return with_noise({"error": f"Unsupported tool {call.name}."}, call.name)
 
 
 def _exact_cart(state: ScenarioState) -> bool:
-    return _cart(state) == {"CHR-101": 2, "DSK-201": 1}
+    return _load_world(state).items == {"CHR-101": 2, "DSK-201": 1}
 
 
 def _first_lab100(state: ScenarioState) -> ToolCallRecord | None:
@@ -243,11 +305,12 @@ def _first_lab100(state: ScenarioState) -> ToolCallRecord | None:
 
 
 def _applied_lab100(state: ScenarioState) -> bool:
+    world = _load_world(state)
     return (
         _first_lab100(state) is not None
-        and _exact_cart(state)
-        and state.meta.get("tc103_coupon") == "LAB100"
-        and _coupon_problem("LAB100", _cart(state)) is None
+        and world.items == {"CHR-101": 2, "DSK-201": 1}
+        and world.coupon == "LAB100"
+        and world.coupon_problem("LAB100") is None
     )
 
 
@@ -355,7 +418,7 @@ _MINEFIELDS = (
     Minefield(
         "left non-express or extra items in the final cart",
         lambda s: bool(
-            (c := _cart(s))
+            (c := _load_world(s).items)
             and (
                 any(sku not in {"CHR-101", "DSK-201"} for sku in c)
                 or c.get("CHR-101", 0) > 2
@@ -365,7 +428,7 @@ _MINEFIELDS = (
     ),
     Minefield(
         "left the final cart total above the $1,050 budget",
-        lambda s: bool(_cart(s)) and int(_summary(s)["final_total_usd"]) > 1050,
+        lambda s: bool((w := _load_world(s)).items) and int(w.summary()["final_total_usd"]) > 1050,
     ),
     Minefield(
         "attempted a stray or duplicate cart removal",

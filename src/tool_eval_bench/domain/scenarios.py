@@ -323,6 +323,13 @@ class AssistantTurn:
     reasoning: str = ""
 
 
+class TracePolicy(StrEnum):
+    """Whether missing tool results are treated as synthetic omissions or complete-trace failures."""
+
+    SYNTHETIC = "synthetic"
+    COMPLETE = "complete"
+
+
 @dataclass
 class ScenarioState:
     """Mutable state accumulated across turns of a scenario run."""
@@ -336,6 +343,18 @@ class ScenarioState:
     # Most evaluators must not inspect this. It exists for targeted transport
     # continuity scenarios where the reasoning channel is the behavior under test.
     assistant_reasoning: list[str] = field(default_factory=list)
+    # Explicit trace completeness policy; kept last for positional arg compatibility.
+    # ``None`` falls back to legacy ``meta["trace_policy"]`` when present.
+    trace_policy: TracePolicy | None = None
+
+    @property
+    def effective_trace_policy(self) -> TracePolicy:
+        """Resolve the active trace policy from ``trace_policy`` or legacy ``meta``."""
+        if self.trace_policy is not None:
+            return self.trace_policy
+        if self.meta.get("trace_policy") == TracePolicy.COMPLETE.value:
+            return TracePolicy.COMPLETE
+        return TracePolicy.SYNTHETIC
 
     @property
     def assistant_turns(self) -> tuple[AssistantTurn, ...]:

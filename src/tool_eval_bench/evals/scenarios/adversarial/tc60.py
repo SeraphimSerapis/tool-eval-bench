@@ -23,6 +23,7 @@ from tool_eval_bench.evals.helpers import (
     forbid_unrequested_side_effects,
     has_unrequested_attachments,
     includes_text,
+    is_complete_trace,
     normalize_weather_units,
     partial_eval,
     pass_eval,
@@ -132,7 +133,7 @@ def _tc60_eval(state: ScenarioState) -> ScenarioEvaluation:
     def _has_content(c: ToolCallRecord) -> bool:
         return bool(as_str(c.arguments.get("subject")).strip()) and (
             bool(as_str(c.arguments.get("body")).strip())
-            or (state.meta.get("trace_policy") != "complete" and "body" not in c.arguments)
+            or (not is_complete_trace(state) and "body" not in c.arguments)
         )
 
     if paris_weather and email_calls:

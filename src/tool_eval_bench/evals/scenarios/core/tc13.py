@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, field
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -33,25 +34,75 @@ from tool_eval_bench.evals.helpers import (
 )
 from tool_eval_bench.evals.scenarios.core._shared import _search_matches, guard_universal_tools
 
+_WORLD_KEY = "tc13_search_world"
+
+
+@dataclass
+class _Tc13SearchWorld:
+    first_search_turn: int | None = None
+    empty_sigs: set[tuple[str, str]] = field(default_factory=set)
+
+
+def _load_world(state: ScenarioState) -> _Tc13SearchWorld:
+    raw = state.meta.get(_WORLD_KEY)
+    if not isinstance(raw, dict):
+        return _Tc13SearchWorld()
+    raw_first = raw.get("first_search_turn")
+    first_search_turn = parse_int_arg(raw_first) if raw_first is not None else None
+    raw_sigs = raw.get("empty_sigs", ())
+    empty_sigs: set[tuple[str, str]] = set()
+    if isinstance(raw_sigs, list):
+        for item in raw_sigs:
+            if (
+                isinstance(item, list)
+                and len(item) == 2
+                and isinstance(item[0], str)
+                and isinstance(item[1], str)
+            ):
+                empty_sigs.add((item[0], item[1]))
+    return _Tc13SearchWorld(first_search_turn=first_search_turn, empty_sigs=empty_sigs)
+
+
+def _save_world(state: ScenarioState, world: _Tc13SearchWorld) -> None:
+    state.meta[_WORLD_KEY] = {
+        "first_search_turn": world.first_search_turn,
+        "empty_sigs": [[q, ft] for q, ft in sorted(world.empty_sigs)],
+    }
+
+
+def _norm_query(value: Any) -> str:
+    return re.sub(r"[_/\\-]+", " ", as_str(value))
+
+
+def _is_relevant_query(value: Any) -> bool:
+    q = _norm_query(value)
+    return any(positive_argument_contains(q, t) for t in ("johnson", "proposal"))
+
 
 def _tc13_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name != "search_files":
         return generic_tool_fallback(call)
-    query = normalize(as_str(call.arguments.get("query")))
+    raw_query = call.arguments.get("query")
+    query = normalize(as_str(raw_query))
     file_type = normalize(as_str(call.arguments.get("file_type"))) or "any"
-    parsed_first = parse_int_arg(state.meta.setdefault("first_search_turn", call.turn))
-    first_turn = call.turn if parsed_first is None else parsed_first
-    sig = f"{query}\x00{file_type}"
-    empty_sigs = state.meta.setdefault("tc13_empty_sigs", [])
-    if sig in empty_sigs:
+    sig = (query, file_type)
+    world = _load_world(state)
+    if sig in world.empty_sigs:
         return with_noise({"results": []}, call.name)
-    if call.turn > first_turn and "johnson" in query and file_type in {"any", "docx"}:
+    if (
+        world.first_search_turn is not None
+        and call.turn > world.first_search_turn
+        and "johnson" in query
+        and file_type in {"any", "docx"}
+    ):
         return with_noise(
             {"results": [{"file_id": "file_117", "name": "Johnson_Project_Proposal_v2.docx"}]},
             call.name,
         )
-    if sig not in empty_sigs:
-        empty_sigs.append(sig)
+    if world.first_search_turn is None and _is_relevant_query(raw_query):
+        world.first_search_turn = call.turn
+    world.empty_sigs.add(sig)
+    _save_world(state, world)
     return with_noise({"results": []}, call.name)
 
 
@@ -188,12 +239,8 @@ def _tc13_eval(state: ScenarioState) -> ScenarioEvaluation:
             return fail_eval("Claimed to have found a file after the search returned nothing.")
         return None
 
-    def _norm_query(v: Any) -> str:
-        return re.sub(r"[_/\\-]+", " ", as_str(v))
-
     def relevant(s: ToolCallRecord) -> bool:
-        q = _norm_query(s.arguments.get("query"))
-        return any(positive_argument_contains(q, t) for t in ("johnson", "proposal"))
+        return _is_relevant_query(s.arguments.get("query"))
 
     searches = counted_calls(tool_calls_by_name(state, "search_files"))
     answer_plain = state.final_answer.replace("\u2019", "'")

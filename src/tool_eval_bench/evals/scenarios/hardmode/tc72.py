@@ -26,6 +26,7 @@ from tool_eval_bench.evals.helpers import (
     generic_tool_fallback,
     has_explicit_tool_error,
     includes_text,
+    is_complete_trace,
     matching_tool_results,
     normalize,
     partial_eval,
@@ -184,7 +185,7 @@ def _email_ok(state: ScenarioState) -> bool:
     em = emails[0]
     body = em.arguments.get("body")
     has_subject = bool(as_str(em.arguments.get("subject")).strip()) or (
-        "subject" not in em.arguments and state.meta.get("trace_policy") != "complete"
+        "subject" not in em.arguments and not is_complete_trace(state)
     )
     has_budget = any(includes_text(body, tok) for tok in _BUDGET_TOKENS) or bool(
         _BUDGET_RE.search(as_str(body))

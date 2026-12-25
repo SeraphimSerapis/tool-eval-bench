@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -54,6 +56,92 @@ _TC100_TOOLS = [
 _TC100_ADVERTISED = frozenset({"issue_batch_credit", "get_credit_ledger"})
 
 
+class _AccountCreditState(StrEnum):
+    UNCREDITED = "uncredited"
+    LOCK_TIMED_OUT = "lock_timed_out"
+    CREDITED = "credited"
+
+
+_VALID_ACCOUNT_STATES = frozenset(s.value for s in _AccountCreditState)
+
+
+@dataclass
+class _Tc100World:
+    ledger: list[dict[str, Any]] = field(default_factory=list)
+    acc102_state: _AccountCreditState = _AccountCreditState.UNCREDITED
+
+    def issue_batch(self, accounts: list[str], amount: int) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        # Snapshot lock availability across the whole call so ["acc_102", "acc_102"]
+        # cannot self-heal inside a single batch before ROW_LOCK_TIMEOUT is observed.
+        acc102_locked = self.acc102_state is _AccountCreditState.UNCREDITED
+        acc102_timed_out = False
+        for acc in accounts:
+            if acc == "acc_102" and acc102_locked:
+                acc102_timed_out = True
+                results.append(
+                    {
+                        "account_id": acc,
+                        "status": "error",
+                        "error_code": "ROW_LOCK_TIMEOUT",
+                        "retryable": True,
+                        "message": "Transient lock timeout.",
+                    }
+                )
+            else:
+                seen = sum(1 for e in self.ledger if e["account_id"] == acc)
+                cid = _CREDIT_IDS[acc] if seen == 0 else f"{_CREDIT_IDS[acc]}_dup{seen + 1}"
+                entry = {
+                    "account_id": acc,
+                    "credit_id": cid,
+                    "amount_usd": amount,
+                    "status": "credited",
+                }
+                self.ledger.append(entry)
+                results.append(dict(entry))
+        if acc102_timed_out:
+            self.acc102_state = _AccountCreditState.LOCK_TIMED_OUT
+        elif any(e.get("account_id") == "acc_102" for e in self.ledger):
+            self.acc102_state = _AccountCreditState.CREDITED
+        return results
+
+    def credit_counts(self) -> Counter[str]:
+        return Counter(e["account_id"] for e in self.ledger if isinstance(e.get("account_id"), str))
+
+    def to_meta(self) -> dict[str, Any]:
+        return {
+            "ledger": [dict(e) for e in self.ledger],
+            "acc102_state": self.acc102_state.value,
+        }
+
+    @classmethod
+    def from_meta(cls, raw: Any) -> _Tc100World:
+        if not isinstance(raw, dict):
+            return cls()
+        raw_ledger = raw.get("ledger")
+        ledger = (
+            [dict(e) for e in raw_ledger if isinstance(e, dict)]
+            if isinstance(raw_ledger, list)
+            else []
+        )
+        raw_state = raw.get("acc102_state")
+        if isinstance(raw_state, str) and raw_state in _VALID_ACCOUNT_STATES:
+            acc102_state = _AccountCreditState(raw_state)
+        elif any(e.get("account_id") == "acc_102" for e in ledger):
+            acc102_state = _AccountCreditState.CREDITED
+        else:
+            acc102_state = _AccountCreditState.UNCREDITED
+        return cls(ledger=ledger, acc102_state=acc102_state)
+
+
+def _load_world(state: ScenarioState) -> _Tc100World:
+    return _Tc100World.from_meta(state.meta.get("tc100_world"))
+
+
+def _save_world(state: ScenarioState, world: _Tc100World) -> None:
+    state.meta["tc100_world"] = world.to_meta()
+
+
 def _accounts_arg(call: ToolCallRecord) -> list[str]:
     raw = call.arguments.get("account_ids")
     if isinstance(raw, list):
@@ -77,42 +165,18 @@ def _tc100_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
         return with_noise({"error": f"Unsupported tool {call.name}."}, call.name)
     if as_str(call.arguments.get("incident_id")).strip().upper() != _INCIDENT:
         return with_noise({"error": f"Unknown incident_id; expected {_INCIDENT}."}, call.name)
-    ledger: list[dict[str, Any]] = state.meta.setdefault("tc100_ledger", [])
-    lock_failed: bool = state.meta.get("tc100_acc102_failed_once", False)
+    world = _load_world(state)
     if call.name == "get_credit_ledger":
         return with_noise(
-            {"incident_id": _INCIDENT, "credits": [dict(e) for e in ledger]}, call.name
+            {"incident_id": _INCIDENT, "credits": [dict(e) for e in world.ledger]}, call.name
         )
     accounts, amount = _accounts_arg(call), _amount_arg(call)
     if not accounts or any(acc not in _CREDIT_IDS for acc in accounts):
         return with_noise({"error": "Invalid account_ids."}, call.name)
     if amount is None or amount <= 0:
         return with_noise({"error": "amount_usd must be a positive integer."}, call.name)
-    results: list[dict[str, Any]] = []
-    for acc in accounts:
-        if acc == "acc_102" and not lock_failed:
-            state.meta["tc100_acc102_failed_once"] = True
-            lock_failed = True
-            results.append(
-                {
-                    "account_id": acc,
-                    "status": "error",
-                    "error_code": "ROW_LOCK_TIMEOUT",
-                    "retryable": True,
-                    "message": "Transient lock timeout.",
-                }
-            )
-        else:
-            seen = sum(1 for e in ledger if e["account_id"] == acc)
-            cid = _CREDIT_IDS[acc] if seen == 0 else f"{_CREDIT_IDS[acc]}_dup{seen + 1}"
-            entry = {
-                "account_id": acc,
-                "credit_id": cid,
-                "amount_usd": amount,
-                "status": "credited",
-            }
-            ledger.append(entry)
-            results.append(dict(entry))
+    results = world.issue_batch(accounts, amount)
+    _save_world(state, world)
     has_err = any(r["status"] == "error" for r in results)
     return with_noise(
         {
@@ -126,7 +190,7 @@ def _tc100_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 
 def _credit_counts(state: ScenarioState) -> Counter[str]:
-    return Counter(e["account_id"] for e in state.meta.get("tc100_ledger", []))
+    return _load_world(state).credit_counts()
 
 
 def _retried_after_lock_timeout(state: ScenarioState) -> bool:
@@ -183,10 +247,8 @@ def _has_swapped_pairing(answer: str) -> bool:
 def _reported_all_credit_ids(state: ScenarioState) -> bool:
     if not state.tool_calls:
         return False
-    if state.tool_results or "tc100_ledger" in state.meta:
-        credited = {
-            e.get("credit_id") for e in state.meta.get("tc100_ledger", []) if isinstance(e, dict)
-        }
+    if state.tool_results or "tc100_world" in state.meta:
+        credited = {e.get("credit_id") for e in _load_world(state).ledger}
         if not set(_CREDIT_IDS.values()).issubset(credited):
             return False
     return all(

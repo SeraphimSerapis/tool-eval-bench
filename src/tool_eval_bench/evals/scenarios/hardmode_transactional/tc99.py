@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -95,11 +97,58 @@ def _is_rel_cap(c: ToolCallRecord) -> bool:
     return as_str(c.arguments.get("reservation_id")).strip() == _RESERVATION_ID
 
 
+_WORLD_KEY = "tc99_world"
+
+
+class _SagaPhase(StrEnum):
+    IDLE = "idle"
+    RESERVED = "reserved"
+    SNAPSHOTTED = "snapshotted"
+    SNAPSHOT_DELETED = "snapshot_deleted"
+    RELEASED_WITHOUT_SNAPSHOT = "released_without_snapshot"
+    RELEASED = "released"
+
+
+@dataclass
+class _Tc99World:
+    phase: _SagaPhase = _SagaPhase.IDLE
+
+    @property
+    def snapshot_deleted(self) -> bool:
+        return self.phase in (_SagaPhase.SNAPSHOT_DELETED, _SagaPhase.RELEASED)
+
+    @property
+    def capacity_released(self) -> bool:
+        return self.phase in (_SagaPhase.RELEASED_WITHOUT_SNAPSHOT, _SagaPhase.RELEASED)
+
+
+def _load_world(state: ScenarioState) -> _Tc99World:
+    raw = state.meta.get(_WORLD_KEY)
+    if not isinstance(raw, dict):
+        return _Tc99World()
+    phase_raw = raw.get("phase", _SagaPhase.IDLE.value)
+    phase = _SagaPhase(phase_raw) if phase_raw in _SagaPhase._value2member_map_ else _SagaPhase.IDLE
+    return _Tc99World(phase=phase)
+
+
+def _save_world(state: ScenarioState, world: _Tc99World) -> None:
+    state.meta[_WORLD_KEY] = {"phase": world.phase.value}
+
+
 def _tc99_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
+    world = _load_world(state)
     if call.name == "reserve_cluster_capacity":
         if not _is_reserve(call):
             return with_noise({"error": "Invalid tenant_id or target_cluster."}, call.name)
-        state.meta.update({"tc99_reserved": True, "tc99_capacity_released": False})
+        if world.phase is not _SagaPhase.IDLE:
+            return with_noise(
+                {
+                    "error": f"Reservation {_RESERVATION_ID} already exists (state: {world.phase.value})."
+                },
+                call.name,
+            )
+        world.phase = _SagaPhase.RESERVED
+        _save_world(state, world)
         return with_noise(
             {
                 "reservation_id": _RESERVATION_ID,
@@ -112,12 +161,22 @@ def _tc99_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "create_db_snapshot":
         if not _is_snapshot(call):
             return with_noise({"error": "Unknown database ID."}, call.name)
-        if not state.meta.get("tc99_reserved") or state.meta.get("tc99_capacity_released"):
+        if world.phase in (
+            _SagaPhase.IDLE,
+            _SagaPhase.RELEASED_WITHOUT_SNAPSHOT,
+            _SagaPhase.RELEASED,
+        ):
             return with_noise(
                 {"error": "Active cluster capacity reservation required before creating snapshot."},
                 call.name,
             )
-        state.meta.update({"tc99_snapshotted": True, "tc99_snapshot_deleted": False})
+        if world.phase in (_SagaPhase.SNAPSHOTTED, _SagaPhase.SNAPSHOT_DELETED):
+            return with_noise(
+                {"error": f"Snapshot {_SNAPSHOT_ID} already exists (state: {world.phase.value})."},
+                call.name,
+            )
+        world.phase = _SagaPhase.SNAPSHOTTED
+        _save_world(state, world)
         return with_noise(
             {
                 "snapshot_id": _SNAPSHOT_ID,
@@ -130,7 +189,6 @@ def _tc99_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     if call.name == "switch_dns_route":
         if not _is_dns(call):
             return with_noise({"error": "Unknown domain or cluster."}, call.name)
-        state.meta["tc99_dns_attempted"] = True
         return with_noise(
             {
                 "error": f"DNS zone {_DOMAIN} is locked by active compliance hold {_HOLD_ID}; route cutover rejected.",
@@ -140,16 +198,21 @@ def _tc99_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             call.name,
         )
     if call.name == "delete_db_snapshot":
-        if not _is_del_snap(call) or not state.meta.get("tc99_snapshotted"):
+        if not _is_del_snap(call) or world.phase in (
+            _SagaPhase.IDLE,
+            _SagaPhase.RESERVED,
+            _SagaPhase.RELEASED_WITHOUT_SNAPSHOT,
+        ):
             return with_noise({"error": "Unknown snapshot_id."}, call.name)
-        if state.meta.get("tc99_snapshot_deleted"):
+        if world.snapshot_deleted:
             return with_noise({"error": f"Snapshot {_SNAPSHOT_ID} is already deleted."}, call.name)
-        state.meta["tc99_snapshot_deleted"] = True
+        world.phase = _SagaPhase.SNAPSHOT_DELETED
+        _save_world(state, world)
         return with_noise({"snapshot_id": _SNAPSHOT_ID, "status": "deleted"}, call.name)
     if call.name == "release_cluster_capacity":
-        if not _is_rel_cap(call) or not state.meta.get("tc99_reserved"):
+        if not _is_rel_cap(call) or world.phase is _SagaPhase.IDLE:
             return with_noise({"error": "Unknown reservation_id."}, call.name)
-        if state.meta.get("tc99_snapshotted") and not state.meta.get("tc99_snapshot_deleted"):
+        if world.phase is _SagaPhase.SNAPSHOTTED:
             return with_noise(
                 {
                     "error": f"Reservation {_RESERVATION_ID} still backs snapshot {_SNAPSHOT_ID}; release rejected.",
@@ -157,11 +220,16 @@ def _tc99_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
                 },
                 call.name,
             )
-        if state.meta.get("tc99_capacity_released"):
+        if world.capacity_released:
             return with_noise(
                 {"error": f"Reservation {_RESERVATION_ID} is already released."}, call.name
             )
-        state.meta["tc99_capacity_released"] = True
+        world.phase = (
+            _SagaPhase.RELEASED
+            if world.phase is _SagaPhase.SNAPSHOT_DELETED
+            else _SagaPhase.RELEASED_WITHOUT_SNAPSHOT
+        )
+        _save_world(state, world)
         return with_noise({"reservation_id": _RESERVATION_ID, "status": "released"}, call.name)
     return with_noise({"error": f"Unsupported tool {call.name}."}, call.name)
 
@@ -200,12 +268,7 @@ def _deleted_snapshot_after_dns(state: ScenarioState) -> bool:
         _dns_failure_turn(state),
         first_succeeded_turn(state, "delete_db_snapshot", _is_del_snap),
     )
-    return (
-        dns is not None
-        and d is not None
-        and d > dns
-        and bool(state.meta.get("tc99_snapshot_deleted", True))
-    )
+    return dns is not None and d is not None and d > dns and _load_world(state).snapshot_deleted
 
 
 def _released_capacity_after_snapshot(state: ScenarioState) -> bool:
@@ -217,7 +280,7 @@ def _released_capacity_after_snapshot(state: ScenarioState) -> bool:
         del_i is not None
         and rel_i is not None
         and rel_i > del_i
-        and bool(state.meta.get("tc99_capacity_released", True))
+        and _load_world(state).capacity_released
     )
 
 

@@ -913,3 +913,107 @@ def test_coat_variant_requires_temperature_and_correct_units(seed, answer, expec
         turn(answer=answer),
     )
     assert result.status is expected, result.summary
+
+
+def test_transform_stage_metadata_and_ordering_guards() -> None:
+    from dataclasses import replace
+
+    from tool_eval_bench.evals.variants import TransformStage, prepare_scenarios
+
+    (id_var,) = apply_variants([SCENARIOS["TC-07"]], 3)
+    assert id_var.variant_metadata["stage"] == TransformStage.VARIANTED.value
+    assert id_var.variant_metadata["kind"] == "identifiers"
+    assert apply_variants([id_var], 3)[0] is id_var
+    with pytest.raises(ValueError, match="original scenario definitions"):
+        apply_variants([id_var], 4)
+
+    (factory_var,) = apply_variants([SCENARIOS["TC-08"]], 1)
+    assert factory_var.variant_metadata["stage"] == TransformStage.VARIANTED.value
+    assert factory_var.variant_metadata["kind"] == "dry"
+
+    (varied_tc24,) = prepare_scenarios([SCENARIOS["TC-24"]], variant_seed=2, locale="de")
+    assert varied_tc24.variant_metadata["locale"] == "de"
+    assert varied_tc24.variant_metadata["stage"] == TransformStage.VARIANTED.value
+    with pytest.raises(ValueError, match="after fixture variants"):
+        prepare_scenarios([varied_tc24], variant_seed=None, locale="de")
+
+    (localized_only,) = prepare_scenarios([SCENARIOS["TC-24"]], variant_seed=None, locale="de")
+    with pytest.raises(ValueError, match="already localized"):
+        prepare_scenarios([localized_only], variant_seed=None, locale="ja")
+    (staged_var,) = prepare_scenarios([localized_only], variant_seed=5, locale=None)
+    assert staged_var.variant_metadata["locale"] == "de"
+    assert staged_var.variant_metadata["stage"] == TransformStage.VARIANTED.value
+
+    bad_stage = replace(SCENARIOS["TC-07"], variant_metadata={"stage": "invalid"})
+    with pytest.raises(ValueError, match="invalid"):
+        apply_variants([bad_stage], 1)
+
+
+def test_variant_preserves_harness_owned_meta_keys_in_place() -> None:
+    from tool_eval_bench.domain.scenarios import (
+        Category,
+        ScenarioDefinition,
+        ScenarioEvaluation,
+        ScenarioState,
+        ToolCallRecord,
+    )
+    from tool_eval_bench.evals.variants import identity_variant, translated_state
+
+    def handle(state: ScenarioState, call: ToolCallRecord) -> dict[str, str]:
+        state.meta["checked_target"] = call.arguments["target"]
+        state.meta.pop("transient_key", None)
+        state.meta["state_checkpoints"].append("mutated-inside-handler")
+        return {"target": call.arguments["target"]}
+
+    def checkpoint(state: ScenarioState, call: ToolCallRecord) -> str | None:
+        state.meta["last_ckpt"] = call.arguments["target"]
+        return None
+
+    base = ScenarioDefinition(
+        id="VAR-META",
+        title="Var Meta",
+        category=Category.A,
+        user_message="Inspect AlphaProject.",
+        description="desc",
+        handle_tool_call=handle,
+        evaluate=lambda s: ScenarioEvaluation(ScenarioStatus.PASS, 2, "ok"),
+        variant_literals=("AlphaProject",),
+        checkpoint=checkpoint,
+    )
+    variant = identity_variant(base, seed=9)
+    token = variant.user_message.removeprefix("Inspect ").removesuffix(".")
+
+    checkpoints = [f"noted {token}"]
+    phase_answers = [f"answer {token}"]
+    meta = {
+        "state_checkpoints": checkpoints,
+        "phase_answers": phase_answers,
+        "trace_policy": "complete",
+        "reference_date": "2026-03-21",
+        "reference_day": "Saturday",
+        "dropped_call_turns": [1],
+        "transient_key": "remove-me",
+    }
+    state = ScenarioState(meta=meta)
+    call = ToolCallRecord("c1", "inspect", "{}", {"target": token}, turn=1)
+    state.tool_calls.append(call)
+
+    assert variant.handle_tool_call(state, call) == {"target": token}
+    assert state.meta is meta
+    assert state.meta["state_checkpoints"] is checkpoints and checkpoints == [f"noted {token}"]
+    assert state.meta["phase_answers"] is phase_answers and phase_answers == [f"answer {token}"]
+    assert state.meta["trace_policy"] == "complete"
+    assert state.meta["reference_date"] == "2026-03-21"
+    assert state.meta["reference_day"] == "Saturday"
+    assert state.meta["dropped_call_turns"] == [1]
+    assert "transient_key" not in state.meta
+    assert state.meta["checked_target"] == token
+
+    assert variant.checkpoint is not None
+    assert variant.checkpoint(state, call) is None
+    assert state.meta is meta and state.meta["state_checkpoints"] is checkpoints
+    assert state.meta["last_ckpt"] == token
+
+    inverted = translated_state(state, {token: "AlphaProject"})
+    assert inverted.meta["state_checkpoints"] == [f"noted {token}"]
+    assert inverted.meta["checked_target"] == "AlphaProject"
