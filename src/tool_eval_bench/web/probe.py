@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -20,6 +21,28 @@ from tool_eval_bench.runner.review import (
 )
 from tool_eval_bench.utils.model_discovery import fetch_models_json, parse_model_listing
 from tool_eval_bench.utils.urls import ALLOWED_URL_SCHEMES, validate_http_url
+
+
+@dataclass(frozen=True)
+class TargetProbeConfig:
+    """Configuration for probing a benchmark target endpoint."""
+
+    base_url: str | None = None
+    api_key: str | None = None
+    wire_format: str = "auto"
+    redact: bool = False
+
+
+@dataclass(frozen=True)
+class ReviewerProbeConfig:
+    """Configuration for probing a reviewer endpoint (explicit URL, always redacted)."""
+
+    base_url: str
+    api_key: str | None = None
+    wire_format: str = "auto"
+
+
+ProbeConfig = TargetProbeConfig | ReviewerProbeConfig
 
 
 def sanitize_default_base_url(raw_url: str | None, *, redact: bool = False) -> str:
@@ -73,10 +96,28 @@ async def probe_endpoint_models(
     runs, and answers with the redacted origin and a scrubbed error only.
     """
     if not reviewer:
-        return await _probe_endpoint_models(
-            base_url=base_url, api_key=api_key, wire_format=wire_format, redact=redact
+        return await _probe_with_config(
+            TargetProbeConfig(
+                base_url=base_url,
+                api_key=api_key,
+                wire_format=wire_format,
+                redact=redact,
+            )
         )
     url = (base_url or "").strip()
+    if not url:
+        return {"reachable": False, "error": "Enter the reviewer's Base URL.", "models": []}
+    return await _probe_with_config(
+        ReviewerProbeConfig(base_url=url, api_key=api_key, wire_format=wire_format)
+    )
+
+
+async def _probe_with_config(config: ProbeConfig) -> dict[str, Any]:
+    """Execute a target or reviewer probe described by a typed config variant."""
+    if isinstance(config, TargetProbeConfig):
+        return await _fetch_probe_result(config)
+
+    url = config.base_url.strip()
     if not url:
         return {"reachable": False, "error": "Enter the reviewer's Base URL.", "models": []}
     try:
@@ -88,18 +129,20 @@ async def probe_endpoint_models(
             "models": [],
         }
     undo = mask_credentials_in_adapter_logs(
-        ReviewerSettings(model="(probe)", base_url=url, api_key=api_key),
+        ReviewerSettings(model="(probe)", base_url=url, api_key=config.api_key),
         api_key=None,
         headers=None,
     )
     try:
-        result = await _probe_endpoint_models(
-            base_url=url, api_key=api_key, wire_format=wire_format, redact=True, reviewer=True
+        result = await _fetch_probe_result(
+            ReviewerProbeConfig(
+                base_url=url, api_key=config.api_key, wire_format=config.wire_format
+            )
         )
     finally:
         undo()
     secrets = [
-        *credential_values(api_key, None),
+        *credential_values(config.api_key, None),
         *url_credential_values(url),
         *path_credential_values(url),
     ]
@@ -110,25 +153,23 @@ async def probe_endpoint_models(
     return result
 
 
-async def _probe_endpoint_models(
-    *,
-    base_url: str | None = None,
-    api_key: str | None = None,
-    wire_format: str = "auto",
-    redact: bool = False,
-    reviewer: bool = False,
-) -> dict[str, Any]:
+async def _fetch_probe_result(config: ProbeConfig) -> dict[str, Any]:
     """Discover a local server or probe an explicit base_url for available models.
 
     With ``redact`` set the response never echoes the endpoint unmasked, so the
     browser cannot fill in a discovered URL; the user types it instead.
-    ``reviewer`` probes a reviewer endpoint: it needs an explicit URL, and
-    ``TOOL_EVAL_API_KEY``, which belongs to the benchmarked server, is never
-    sent to it.
+    ``ReviewerProbeConfig`` always probes an explicit URL, redacts responses,
+    and never forwards ``TOOL_EVAL_API_KEY``.
     """
-    resolved_url = (base_url or "").strip()
+    if isinstance(config, ReviewerProbeConfig):
+        is_reviewer = True
+        redact = True
+    else:
+        is_reviewer = False
+        redact = config.redact
+    resolved_url = (config.base_url or "").strip()
     from_env = False
-    if resolved_url and not reviewer:
+    if resolved_url and not is_reviewer:
         restored = restore_env_base_url(resolved_url)
         from_env = restored != resolved_url
         resolved_url = restored
@@ -152,10 +193,12 @@ async def _probe_endpoint_models(
         if redact
         else (sanitize_default_base_url(resolved_url) if from_env else resolved_url)
     )
-    effective_key = api_key or (None if reviewer else os.getenv("TOOL_EVAL_API_KEY")) or None
+    effective_key = (
+        config.api_key or (None if is_reviewer else os.getenv("TOOL_EVAL_API_KEY")) or None
+    )
     try:
         validate_http_url(resolved_url, what="base_url")
-        resolved_format = resolve_wire_format(wire_format, resolved_url)
+        resolved_format = resolve_wire_format(config.wire_format, resolved_url)
     except ValueError as exc:
         return {"reachable": False, "error": redact_urls(str(exc)), "models": []}
 

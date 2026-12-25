@@ -38,7 +38,7 @@ from tool_eval_bench.web.launcher import (
     resume_web_run,
     stop_web_run,
 )
-from tool_eval_bench.web.live import stream_run_events
+from tool_eval_bench.web.live import LeaseKind, stream_run_events
 from tool_eval_bench.web.probe import probe_endpoint_models
 from tool_eval_bench.web.sanitize import (
     sanitize_result,
@@ -394,16 +394,20 @@ async def delete_runs_endpoint(request: Request) -> JSONResponse:
     hub = request.app.state.live_hub
     conflicts = hub.claim_delete(run_ids)
     if conflicts:
-        if any(hub.is_deleting(rid) for rid in conflicts) and not any(
-            hub.is_resuming(rid) or ((s := hub.get(rid)) is not None and s.is_live)
-            for rid in conflicts
-        ):
-            return _error(f"Deletion already in progress for: {', '.join(conflicts)}", 409)
-        return _error(
-            "Stop the run before deleting it: "
-            f"{', '.join(conflicts)} is still running or resuming here",
-            409,
-        )
+        kinds = hub.delete_conflicts(conflicts)
+        live = [rid for rid, kind in kinds.items() if kind is LeaseKind.LIVE]
+        resuming = [rid for rid, kind in kinds.items() if kind is LeaseKind.RESUMING]
+        deleting = [rid for rid, kind in kinds.items() if kind is LeaseKind.DELETING]
+        parts: list[str] = []
+        if live:
+            parts.append(
+                f"Stop the run before deleting it: {', '.join(live)} is still running here"
+            )
+        if resuming:
+            parts.append(f"Wait for resume to finish: {', '.join(resuming)} is resuming here")
+        if deleting:
+            parts.append(f"Deletion already in progress for: {', '.join(deleting)}")
+        return _error("; ".join(parts), 409)
     try:
         try:
             result = await run_in_threadpool(

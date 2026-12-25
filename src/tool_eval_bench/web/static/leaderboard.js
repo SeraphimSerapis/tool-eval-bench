@@ -14,26 +14,34 @@ export function initLeaderboard(navApi) {
 export async function loadLeaderboardView() {
   const workspace = byId("leaderboard-workspace");
   if (!workspace) return;
-  const seq = ++state.leaderboardRequestSeq;
+  const seq = ++state.leaderboard.seq;
+  state.leaderboard.phase = "loading";
+  state.leaderboard.error = null;
   try {
     const [data, schema] = await Promise.all([
       fetchJson("/api/leaderboard?limit=500"),
       ensureSchema().catch(() => null),
     ]);
-    if (seq !== state.leaderboardRequestSeq) return;
-    state.leaderboardData = data;
-    state.leaderboardCohorts = data.cohorts || state.leaderboardCohorts;
+    if (seq !== state.leaderboard.seq) return;
+    state.leaderboard.phase = "ready";
+    state.leaderboard.data = data;
+    state.leaderboard.cohorts = data.cohorts || [];
+    state.leaderboard.error = null;
     renderLeaderboardView(filterLeaderboardData(data), schema);
   } catch (err) {
-    if (seq !== state.leaderboardRequestSeq) return;
+    if (seq !== state.leaderboard.seq) return;
+    state.leaderboard.phase = "error";
+    state.leaderboard.data = null;
+    state.leaderboard.cohorts = [];
+    state.leaderboard.error = err.message;
     renderLeaderboardError(err.message);
   }
 }
 
 function filterLeaderboardData(data) {
   const allRows = data?.rows || [];
-  const cohortFilter = (state.leaderboardCohort || "").trim();
-  const search = (state.leaderboardQuery || "").trim().toLowerCase();
+  const cohortFilter = (state.leaderboard.cohort || "").trim();
+  const search = (state.leaderboard.query || "").trim().toLowerCase();
   let rows = allRows;
   if (cohortFilter) rows = rows.filter((r) => r.cohort_fingerprint === cohortFilter);
   if (search) {
@@ -50,15 +58,15 @@ function filterLeaderboardData(data) {
   }
   return {
     rows,
-    cohorts: data?.cohorts || state.leaderboardCohorts || [],
+    cohorts: data?.cohorts || state.leaderboard.cohorts || [],
     categories: [...cats].sort(),
   };
 }
 
 function rerenderFilteredLeaderboard() {
-  if (state.leaderboardData) {
-    renderLeaderboardView(filterLeaderboardData(state.leaderboardData), state.launcherSchema);
-  } else {
+  if (state.leaderboard.phase === "ready" && state.leaderboard.data) {
+    renderLeaderboardView(filterLeaderboardData(state.leaderboard.data), state.launcherSchema);
+  } else if (state.leaderboard.phase === "idle") {
     loadLeaderboardView();
   }
 }
@@ -142,7 +150,7 @@ function ensureLeaderboardShell(workspace, cohorts) {
       id: "lb-cohort-select",
       class: "select",
       onchange: (ev) => {
-        state.leaderboardCohort = ev.target.value;
+        state.leaderboard.cohort = ev.target.value;
         rerenderFilteredLeaderboard();
       },
     });
@@ -162,9 +170,9 @@ function ensureLeaderboardShell(workspace, cohorts) {
           id: "lb-search-input",
           class: "input",
           placeholder: "Filter models",
-          value: state.leaderboardQuery,
+          value: state.leaderboard.query,
           oninput: (ev) => {
-            state.leaderboardQuery = ev.target.value;
+            state.leaderboard.query = ev.target.value;
             clearTimeout(leaderboardDebounce);
             leaderboardDebounce = setTimeout(rerenderFilteredLeaderboard, 120);
           },
@@ -180,18 +188,18 @@ function ensureLeaderboardShell(workspace, cohorts) {
     h("option", { value: "", text: `All cohorts (${cohorts.length})` }),
     ...cohorts.map((c) => h("option", { value: c.cohort_fingerprint, text: `${c.cohort_label} · ${c.count}` })),
   ];
-  if (state.leaderboardCohort && !cohorts.some((c) => c.cohort_fingerprint === state.leaderboardCohort)) {
-    options.push(h("option", { value: state.leaderboardCohort, text: state.leaderboardCohort }));
+  if (state.leaderboard.cohort && !cohorts.some((c) => c.cohort_fingerprint === state.leaderboard.cohort)) {
+    options.push(h("option", { value: state.leaderboard.cohort, text: state.leaderboard.cohort }));
   }
   cohortSelect.replaceChildren(...options);
-  cohortSelect.value = state.leaderboardCohort;
+  cohortSelect.value = state.leaderboard.cohort;
   return results;
 }
 
 function renderLeaderboardError(message) {
   const workspace = byId("leaderboard-workspace");
   if (!workspace) return;
-  const results = ensureLeaderboardShell(workspace, state.leaderboardCohorts || []);
+  const results = ensureLeaderboardShell(workspace, state.leaderboard.cohorts || []);
   setChildren(results, emptyState("alert", "Could not load the leaderboard", message));
 }
 

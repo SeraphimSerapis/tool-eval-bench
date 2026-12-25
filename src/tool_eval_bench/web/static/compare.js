@@ -4,53 +4,101 @@ import { announce, byId, h, icon, preserveFocus, relTime, setChildren, splitMode
 import { fetchJson, state } from "./state.js";
 import { chip, disclosureCell, emptyState, renderTable, ring, segmented, spacedBanner, stat } from "./components.js";
 
+let activePairKey = "";
+
+function pairKeyFor(leftId, rightId) {
+  return leftId && rightId ? `${leftId}\0${rightId}` : "";
+}
+
+function syncComparePairState(leftId, rightId) {
+  const nextKey = pairKeyFor(leftId, rightId);
+  if (nextKey !== activePairKey) {
+    activePairKey = nextKey;
+    state.compareFilter = "all";
+    state.expandedCompareScenarios.clear();
+  }
+}
+
 export async function loadCompareView({ refreshRuns = true } = {}) {
   const workspace = byId("compare-workspace");
   if (!workspace) return;
-  const seq = ++state.compareRequestSeq;
+  const seq = ++state.compare.seq;
+  let runsRefreshError = null;
+  state.compare.payload = null;
+  state.compare.error = null;
+  state.compare.phase = "loading";
   // Independent of the History filters, which would otherwise decide what
   // the pickers can offer. Dropdown changes and swaps reuse cached runs.
-  if (refreshRuns || !state.compareRuns.length) {
+  if (refreshRuns || !state.compare.runs.length) {
     try {
       const data = await fetchJson("/api/runs?limit=200&run_type=tool_eval");
-      if (seq !== state.compareRequestSeq) return;
-      state.compareRuns = data.runs || [];
+      if (seq !== state.compare.seq) return;
+      state.compare.runs = data.runs || [];
     } catch (err) {
-      if (seq !== state.compareRequestSeq) return;
-      if (!state.compareRuns.length) {
-        state.lastComparison = null;
+      if (seq !== state.compare.seq) return;
+      if (!state.compare.runs.length) {
+        state.compare.payload = null;
+        state.compare.error = err.message;
+        state.compare.phase = "error";
         setChildren(workspace, emptyState("alert", "Could not load runs to compare", err.message));
         return;
       }
+      runsRefreshError = err.message;
     }
   }
-  const toolRuns = state.compareRuns.filter((r) => r.scenario_count > 0);
+  const toolRuns = state.compare.runs.filter((r) => r.scenario_count > 0);
   if (!toolRuns.length) {
-    state.compareLeftId = "";
-    state.compareRightId = "";
-    state.lastComparison = null;
+    state.compare.leftId = "";
+    state.compare.rightId = "";
+    state.compare.payload = null;
+    state.compare.error = runsRefreshError;
+    state.compare.phase = runsRefreshError ? "error" : "idle";
+    syncComparePairState("", "");
     renderCompareView(toolRuns);
     return;
   }
   const completed = toolRuns.filter((r) => r.status === "completed");
-  if (!state.compareLeftId && completed.length >= 2) state.compareLeftId = completed[1].run_id;
-  else if (!state.compareLeftId && completed.length === 1) state.compareLeftId = completed[0].run_id;
-  if (!state.compareRightId && completed.length >= 1) state.compareRightId = completed[0].run_id;
+  const pool = completed.length >= 2 ? completed : toolRuns;
+  if (!state.compare.leftId && pool.length >= 2) {
+    state.compare.leftId =
+      pool.find((r) => r.run_id !== state.compare.rightId && r !== pool[0])?.run_id ||
+      pool.find((r) => r.run_id !== state.compare.rightId)?.run_id ||
+      "";
+  } else if (!state.compare.leftId && pool.length === 1 && state.compare.rightId !== pool[0].run_id) {
+    state.compare.leftId = pool[0].run_id;
+  }
+  if (!state.compare.rightId && pool.length >= 1) {
+    state.compare.rightId = pool.find((r) => r.run_id !== state.compare.leftId)?.run_id || "";
+  }
 
-  if (!state.compareLeftId || !state.compareRightId) {
-    state.lastComparison = null;
+  syncComparePairState(state.compare.leftId, state.compare.rightId);
+
+  if (!state.compare.leftId || !state.compare.rightId || state.compare.leftId === state.compare.rightId) {
+    state.compare.payload = null;
+    state.compare.error = runsRefreshError;
+    state.compare.phase = "idle";
     renderCompareView(toolRuns);
     return;
   }
+  state.compare.payload = null;
+  state.compare.error = runsRefreshError;
+  state.compare.phase = "loading";
+  renderCompareView(toolRuns);
   try {
     const comparison = await fetchJson(
-      `/api/compare?left=${encodeURIComponent(state.compareLeftId)}&right=${encodeURIComponent(state.compareRightId)}`
+      `/api/compare?left=${encodeURIComponent(state.compare.leftId)}&right=${encodeURIComponent(state.compare.rightId)}`
     );
-    if (seq !== state.compareRequestSeq) return;
-    state.lastComparison = comparison;
+    if (seq !== state.compare.seq) return;
+    state.compare.payload = comparison;
+    state.compare.error = runsRefreshError;
+    state.compare.phase = "ready";
   } catch (err) {
-    if (seq !== state.compareRequestSeq) return;
-    state.lastComparison = { error: err.message };
+    if (seq !== state.compare.seq) return;
+    state.compare.payload = null;
+    state.compare.error = runsRefreshError
+      ? `${err.message} (runs list refresh also failed: ${runsRefreshError})`
+      : err.message;
+    state.compare.phase = "error";
   }
   renderCompareView(toolRuns);
 }
@@ -106,7 +154,7 @@ function compareRows(deltas, cmp) {
       const ws = byId("compare-workspace");
       const scroller = document.scrollingElement;
       const top = scroller.scrollTop;
-      renderCompareView(state.compareRuns.filter((r) => r.scenario_count > 0));
+      renderCompareView(state.compare.runs.filter((r) => r.scenario_count > 0));
       scroller.scrollTop = top;
       ws?.querySelector(`[data-scenario-id="${CSS.escape(sid)}"] .disclosure`)?.focus({ preventScroll: true });
     };
@@ -172,18 +220,24 @@ export function renderCompareView(toolRuns) {
     )
   );
   if (!toolRuns.length) {
-    setChildren(workspace, head, emptyState("swap", "Nothing to compare yet", "Complete at least two tool-call runs to compare them."));
+    setChildren(
+      workspace,
+      head,
+      state.compare.phase === "error" && state.compare.error
+        ? emptyState("alert", "Could not load runs to compare", state.compare.error)
+        : emptyState("swap", "Nothing to compare yet", "Complete at least two tool-call runs to compare them.")
+    );
     return;
   }
 
-  const cmp = state.lastComparison;
-  const runA = cmp?.run_a;
-  const runB = cmp?.run_b;
+  const cmp = state.compare.phase === "ready" ? state.compare.payload : null;
+  const runA = cmp?.run_a || toolRuns.find((r) => r.run_id === state.compare.leftId);
+  const runB = cmp?.run_b || toolRuns.find((r) => r.run_id === state.compare.rightId);
   const versus = h(
     "div",
     { class: "versus" },
-    vsCard("Baseline A", runA, "cmp-left-select", state.compareLeftId, toolRuns, (id) => {
-      state.compareLeftId = id;
+    vsCard("Baseline A", runA, "cmp-left-select", state.compare.leftId, toolRuns, (id) => {
+      state.compare.leftId = id;
       loadCompareView({ refreshRuns: false });
     }),
     h(
@@ -198,7 +252,7 @@ export function renderCompareView(toolRuns) {
           class: "btn btn-ghost",
           title: "Swap A and B",
           onclick: () => {
-            [state.compareLeftId, state.compareRightId] = [state.compareRightId, state.compareLeftId];
+            [state.compare.leftId, state.compare.rightId] = [state.compare.rightId, state.compare.leftId];
             loadCompareView({ refreshRuns: false });
           },
         },
@@ -206,16 +260,34 @@ export function renderCompareView(toolRuns) {
         h("span", { class: "visually-hidden", text: "Swap A and B" })
       )
     ),
-    vsCard("Candidate B", runB, "cmp-right-select", state.compareRightId, toolRuns, (id) => {
-      state.compareRightId = id;
+    vsCard("Candidate B", runB, "cmp-right-select", state.compare.rightId, toolRuns, (id) => {
+      state.compare.rightId = id;
       loadCompareView({ refreshRuns: false });
     })
   );
 
   const body = [];
-  if (cmp?.error) {
-    body.push(spacedBanner("danger", "alert", cmp.error));
-  } else if (cmp?.summary) {
+  if (state.compare.phase === "error") {
+    body.push(spacedBanner("danger", "alert", state.compare.error || "Could not compare runs."));
+  } else {
+    if (state.compare.error) {
+      body.push(
+        spacedBanner(
+          "warn",
+          "alert",
+          `Could not refresh runs list: ${state.compare.error}. Showing cached runs.`
+        )
+      );
+    }
+    if (state.compare.phase === "loading") {
+      body.push(spacedBanner("info", "info", "Loading comparison…"));
+    } else if (state.compare.leftId && state.compare.rightId && state.compare.leftId === state.compare.rightId) {
+      body.push(spacedBanner("info", "info", "Choose two different runs to compare."));
+    } else if (!state.compare.leftId || !state.compare.rightId) {
+      body.push(spacedBanner("info", "info", "Select a second run to compare."));
+    }
+  }
+  if (cmp?.summary) {
     const s = cmp.summary;
     const mc = cmp.mcnemar || {};
     const ps = cmp.paired_stats || {};

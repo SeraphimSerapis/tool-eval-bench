@@ -8,6 +8,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any
 
 from tool_eval_bench.application.run_queries import run_progress
@@ -22,6 +23,7 @@ from tool_eval_bench.web.sanitize import (
 )
 
 TERMINAL_EVENTS = frozenset({"run_complete", "run_interrupted", "stream_error", "stream_idle"})
+_KNOWN_STORED_STATUSES = frozenset({"running", "completed", "interrupted", "failed"})
 
 #: Finished sessions kept for late subscribers; older ones are dropped.
 MAX_FINISHED_SESSIONS = 20
@@ -35,7 +37,108 @@ HEARTBEAT_SECONDS = 15.0
 IDLE_TIMEOUT_SECONDS = 15 * 60.0
 
 _HEARTBEAT_FRAME = ": keep-alive\n\n"
-_PER_SCENARIO_EVENTS = frozenset({"scenario_start", "scenario_turn"})
+_PER_SCENARIO_EVENTS = frozenset({"scenario_start", "scenario_turn", "decision_audit"})
+
+
+class SessionPhase(StrEnum):
+    """Explicit lifecycle phase for an in-process live benchmark session."""
+
+    PENDING = "pending"
+    RUNNING = "running"
+    STOPPING = "stopping"
+    COMPLETED = "completed"
+    INTERRUPTED = "interrupted"
+
+
+_TERMINAL_PHASES = frozenset({SessionPhase.COMPLETED, SessionPhase.INTERRUPTED})
+_ACTIVE_PHASES = frozenset({SessionPhase.PENDING, SessionPhase.RUNNING, SessionPhase.STOPPING})
+_ALLOWED_SESSION_TRANSITIONS: dict[SessionPhase, frozenset[SessionPhase]] = {
+    SessionPhase.PENDING: frozenset(
+        {
+            SessionPhase.RUNNING,
+            SessionPhase.STOPPING,
+            SessionPhase.COMPLETED,
+            SessionPhase.INTERRUPTED,
+        }
+    ),
+    SessionPhase.RUNNING: frozenset(
+        {SessionPhase.STOPPING, SessionPhase.COMPLETED, SessionPhase.INTERRUPTED}
+    ),
+    SessionPhase.STOPPING: frozenset({SessionPhase.COMPLETED, SessionPhase.INTERRUPTED}),
+    SessionPhase.COMPLETED: frozenset(),
+    SessionPhase.INTERRUPTED: frozenset(),
+}
+
+
+class LeaseKind(StrEnum):
+    """Mutually exclusive operation lease held on a run ID in the web hub."""
+
+    LIVE = "live"
+    RESUMING = "resuming"
+    DELETING = "deleting"
+
+
+@dataclass(frozen=True)
+class RunLease:
+    """Single active lease record for a run ID."""
+
+    kind: LeaseKind
+    session: LiveRunSession | None = None
+
+
+class SubscriberState(StrEnum):
+    """Lifecycle state of a single SSE subscriber queue."""
+
+    ACTIVE = "active"
+    OVERFLOWED = "overflowed"
+    CLOSED = "closed"
+
+
+class _SubscriberStream:
+    """Bounded SSE subscriber queue with explicit active/overflowed/closed state."""
+
+    def __init__(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
+        self.queue = queue
+        self.state = SubscriberState.ACTIVE
+
+    def deliver(self, event: dict[str, Any], *, run_id: str, is_terminal: bool) -> bool:
+        """Enqueue *event*, draining stale items on overflow so terminal notices deliver first."""
+        if self.state is not SubscriberState.ACTIVE:
+            return False
+        try:
+            self.queue.put_nowait(event)
+            return True
+        except asyncio.QueueFull:
+            self.state = SubscriberState.OVERFLOWED
+            self._drain()
+            notice = (
+                event
+                if is_terminal
+                else {
+                    "event": "stream_error",
+                    "run_id": run_id,
+                    "error": "Subscriber fell behind; reconnect to resync",
+                }
+            )
+            with suppress(asyncio.QueueFull):
+                self.queue.put_nowait(notice)
+            return False
+
+    def close(self) -> None:
+        self.state = SubscriberState.CLOSED
+
+    def _drain(self) -> None:
+        while not self.queue.empty():
+            with suppress(asyncio.QueueEmpty):
+                self.queue.get_nowait()
+
+
+class TailState(StrEnum):
+    """State of the cross-process SQLite checkpoint tail loop."""
+
+    INIT = "init"
+    STREAMING = "streaming"
+    TERMINAL = "terminal"
 
 
 def format_sse(event_type: str, data: Mapping[str, Any]) -> str:
@@ -114,7 +217,7 @@ class LiveRunSession:
     model: str
     backend: str
     total: int
-    status: str = "running"
+    phase: SessionPhase = SessionPhase.PENDING
     held_out: frozenset[str] = field(default_factory=frozenset)
     index_offset: int = 0
     #: The reviewer a paired run is scored with, or None for a solo run.
@@ -122,18 +225,102 @@ class LiveRunSession:
     history: list[dict[str, Any]] = field(default_factory=list)
     subscribers: set[asyncio.Queue[dict[str, Any]]] = field(default_factory=set)
     task: asyncio.Task[Any] | None = None
-    stopping: bool = False
     persisted: bool = True
+    _terminal_published: bool = field(default=False, init=False, repr=False)
+    _subscriber_streams: dict[asyncio.Queue[dict[str, Any]], _SubscriberStream] = field(
+        default_factory=dict, init=False, repr=False
+    )
+
+    @property
+    def is_terminal(self) -> bool:
+        """Whether the session has reached a terminal phase."""
+        return self.phase in _TERMINAL_PHASES
+
+    @property
+    def status(self) -> str:
+        """Legacy status string derived from ``phase``."""
+        if self.phase in _ACTIVE_PHASES:
+            return "running"
+        return self.phase.value
+
+    @status.setter
+    def status(self, value: str) -> None:
+        if value == "running":
+            if self.phase is SessionPhase.PENDING:
+                self.transition(SessionPhase.RUNNING)
+            elif self.phase not in _ACTIVE_PHASES:
+                raise ValueError(f"Cannot set status 'running' from phase {self.phase}")
+        elif value == "completed":
+            if self.phase is not SessionPhase.COMPLETED:
+                self.transition(SessionPhase.COMPLETED)
+        elif value == "interrupted":
+            if self.phase is not SessionPhase.INTERRUPTED:
+                self.transition(SessionPhase.INTERRUPTED)
+        else:
+            raise ValueError(f"Unknown session status: {value!r}")
+
+    @property
+    def stopping(self) -> bool:
+        """Whether cancellation has been requested while the session is still active."""
+        return self.phase is SessionPhase.STOPPING
+
+    @stopping.setter
+    def stopping(self, value: bool) -> None:
+        if value:
+            self.request_stop()
+        elif self.phase is SessionPhase.STOPPING:
+            raise ValueError("Cannot clear stopping once stop has been requested")
 
     @property
     def is_live(self) -> bool:
         """Whether this server is still executing the run."""
-        return self.task is not None and not self.task.done()
+        return not self.is_terminal and self.task is not None and not self.task.done()
+
+    def transition(self, target: SessionPhase) -> None:
+        """Advance ``phase`` to *target* if the transition is valid."""
+        allowed = _ALLOWED_SESSION_TRANSITIONS[self.phase]
+        if target not in allowed:
+            raise ValueError(f"Invalid session phase transition: {self.phase} -> {target}")
+        self.phase = target
+
+    def attach_task(self, task: asyncio.Task[Any]) -> None:
+        """Attach the execution task and transition ``PENDING -> RUNNING``."""
+        if self.task is not None and self.task is not task:
+            raise RuntimeError(f"Session '{self.run_id}' already has a task attached")
+        self.task = task
+        if self.phase is SessionPhase.PENDING:
+            self.transition(SessionPhase.RUNNING)
+
+    def request_stop(self) -> bool:
+        """Move an active session to ``STOPPING``; return False if already stopping or done."""
+        if self.phase in {SessionPhase.PENDING, SessionPhase.RUNNING}:
+            self.transition(SessionPhase.STOPPING)
+            return True
+        return False
+
+    def mark_persisted(self) -> None:
+        """Record that the run row or final results have been committed to storage."""
+        self.persisted = True
+
+    def add_subscriber(self, queue: asyncio.Queue[dict[str, Any]]) -> _SubscriberStream:
+        """Register *queue* wrapped in a tracked subscriber stream."""
+        stream = _SubscriberStream(queue)
+        self.subscribers.add(queue)
+        self._subscriber_streams[queue] = stream
+        return stream
+
+    def remove_subscriber(self, stream: _SubscriberStream) -> None:
+        """Close *stream* and remove it from active subscriber tracking."""
+        stream.close()
+        self.subscribers.discard(stream.queue)
+        self._subscriber_streams.pop(stream.queue, None)
 
     def publish(self, event: dict[str, Any]) -> None:
-        # Once a scenario has a result, its start and turn events only matter
-        # to a subscriber that was watching at the time. Dropping them keeps
-        # the replay history to one result per scenario plus the active one.
+        if self._terminal_published or self.is_terminal:
+            return
+        # Once a scenario has a result, its start, turn, and earlier audit events
+        # only matter to a subscriber watching at the time. Dropping them keeps
+        # replay history to one result per scenario plus the active one.
         if event.get("event") == "scenario_result":
             sid = event.get("scenario_id")
             self.history = [
@@ -145,28 +332,19 @@ class LiveRunSession:
             ]
         self.history.append(event)
         is_terminal = event.get("event") in TERMINAL_EVENTS
+        if is_terminal:
+            self._terminal_published = True
+        stale_queues = [q for q in self._subscriber_streams if q not in self.subscribers]
+        for stale_q in stale_queues:
+            self._subscriber_streams.pop(stale_q).close()
         for queue in list(self.subscribers):
-            try:
-                queue.put_nowait(event)
-            except asyncio.QueueFull:
+            stream = self._subscriber_streams.get(queue)
+            if stream is None:
+                stream = _SubscriberStream(queue)
+                self._subscriber_streams[queue] = stream
+            if not stream.deliver(event, run_id=self.run_id, is_terminal=is_terminal):
                 self.subscribers.discard(queue)
-                if is_terminal:
-                    while queue.full():
-                        with suppress(asyncio.QueueEmpty):
-                            queue.get_nowait()
-                    with suppress(asyncio.QueueFull):
-                        queue.put_nowait(event)
-                else:
-                    with suppress(asyncio.QueueEmpty):
-                        queue.get_nowait()
-                    with suppress(asyncio.QueueFull):
-                        queue.put_nowait(
-                            {
-                                "event": "stream_error",
-                                "run_id": self.run_id,
-                                "error": "Subscriber fell behind; reconnect to resync",
-                            }
-                        )
+                self._subscriber_streams.pop(queue, None)
 
 
 class LiveRunHub:
@@ -174,55 +352,81 @@ class LiveRunHub:
 
     def __init__(self, *, max_finished: int = MAX_FINISHED_SESSIONS) -> None:
         self._sessions: dict[str, LiveRunSession] = {}
-        self._resuming: set[str] = set()
-        self._deleting: set[str] = set()
+        self._leases: dict[str, RunLease] = {}
         self._max_finished = max_finished
+
+    def _active_lease(self, run_id: str) -> RunLease | None:
+        lease = self._leases.get(run_id)
+        if lease is None:
+            return None
+        if lease.kind is LeaseKind.LIVE and (lease.session is None or lease.session.is_terminal):
+            del self._leases[run_id]
+            return None
+        return lease
+
+    def _release_live_lease(self, run_id: str, session: LiveRunSession) -> None:
+        lease = self._leases.get(run_id)
+        if lease is not None and lease.kind is LeaseKind.LIVE and lease.session is session:
+            del self._leases[run_id]
 
     def get(self, run_id: str) -> LiveRunSession | None:
         return self._sessions.get(run_id)
 
+    def lease_kind(self, run_id: str) -> LeaseKind | None:
+        """Return the active lease kind for ``run_id``, or None if unleased."""
+        lease = self._active_lease(run_id)
+        return lease.kind if lease is not None else None
+
     def is_resuming(self, run_id: str) -> bool:
-        return run_id in self._resuming
+        return self.lease_kind(run_id) is LeaseKind.RESUMING
 
     def is_deleting(self, run_id: str) -> bool:
-        return run_id in self._deleting
+        return self.lease_kind(run_id) is LeaseKind.DELETING
 
     def claim_resume(self, run_id: str) -> bool:
-        """Atomically mark ``run_id`` as resuming; return False if already claimed."""
-        if run_id in self._resuming:
+        """Atomically mark ``run_id`` as resuming; return False if any active lease exists."""
+        if self._active_lease(run_id) is not None:
             return False
-        self._resuming.add(run_id)
+        self._leases[run_id] = RunLease(LeaseKind.RESUMING)
         return True
 
     def release_resume(self, run_id: str) -> None:
-        self._resuming.discard(run_id)
+        lease = self._leases.get(run_id)
+        if lease is not None and lease.kind is LeaseKind.RESUMING:
+            del self._leases[run_id]
+
+    def delete_conflicts(self, run_ids: Iterable[str]) -> dict[str, LeaseKind]:
+        """Map each conflicting ID in *run_ids* to its active lease kind."""
+        unique_ids = list(dict.fromkeys(run_ids))
+        return {
+            rid: lease.kind for rid in unique_ids if (lease := self._active_lease(rid)) is not None
+        }
 
     def claim_delete(self, run_ids: Iterable[str]) -> list[str]:
-        """Mark *run_ids* as deleting unless any are live, resuming, or already deleting."""
+        """Mark *run_ids* as deleting unless any hold an active lease."""
         unique_ids = list(dict.fromkeys(run_ids))
-        conflicts = [
-            rid
-            for rid in unique_ids
-            if ((s := self._sessions.get(rid)) is not None and s.is_live)
-            or rid in self._resuming
-            or rid in self._deleting
-        ]
+        conflicts = self.delete_conflicts(unique_ids)
         if conflicts:
-            return conflicts
-        self._deleting.update(unique_ids)
+            return list(conflicts)
+        for rid in unique_ids:
+            self._leases[rid] = RunLease(LeaseKind.DELETING)
         return []
 
     def release_delete(self, run_ids: Iterable[str]) -> None:
-        self._deleting.difference_update(run_ids)
+        for run_id in run_ids:
+            lease = self._leases.get(run_id)
+            if lease is not None and lease.kind is LeaseKind.DELETING:
+                del self._leases[run_id]
 
     def active_sessions(self) -> list[LiveRunSession]:
-        return [s for s in self._sessions.values() if s.status == "running"]
+        return [s for s in self._sessions.values() if not s.is_terminal]
 
     def forget(self, *run_ids: str) -> None:
         """Drop finished sessions when runs are deleted from storage."""
         for run_id in run_ids:
             session = self._sessions.get(run_id)
-            if session is not None and not session.is_live:
+            if session is not None and not session.is_live and session.is_terminal:
+                self._active_lease(run_id)
                 del self._sessions[run_id]
 
     def register(
@@ -242,6 +446,12 @@ class LiveRunHub:
         Replaying preserved results lets a viewer of a resumed run see its true
         progress rather than only the scenarios still to run.
         """
+        existing = self._active_lease(run_id)
+        if existing is not None:
+            if existing.kind is LeaseKind.DELETING:
+                raise RuntimeError(f"Cannot register run '{run_id}' while deletion is in progress")
+            if existing.kind is LeaseKind.LIVE:
+                raise RuntimeError(f"Run '{run_id}' already has an active live session")
         preserved_list = list(preserved or ())
         session = LiveRunSession(
             run_id=run_id,
@@ -253,9 +463,10 @@ class LiveRunHub:
             reviewer_model=reviewer_model,
             persisted=persisted,
         )
-        # Re-registering (a resume) moves the run to the newest position.
+        # Re-registering (a resume) promotes RESUMING -> LIVE and moves the run to the newest position.
         self._sessions.pop(run_id, None)
         self._sessions[run_id] = session
+        self._leases[run_id] = RunLease(LeaseKind.LIVE, session=session)
         self._evict_finished()
         session.publish(
             _run_started_event(
@@ -277,8 +488,9 @@ class LiveRunHub:
         return session
 
     def _evict_finished(self) -> None:
-        finished = [rid for rid, s in self._sessions.items() if s.status != "running"]
+        finished = [rid for rid, s in self._sessions.items() if s.is_terminal]
         for rid in finished[: max(0, len(finished) - self._max_finished)]:
+            self._active_lease(rid)
             del self._sessions[rid]
 
     def make_callbacks(self, session: LiveRunSession) -> dict[str, Any]:
@@ -374,20 +586,23 @@ class LiveRunHub:
 
     def mark_complete(self, run_id: str, run_data: Mapping[str, Any]) -> None:
         session = self._sessions.get(run_id)
-        if session is None or session.status != "running":
+        if session is None or session.is_terminal:
             return
-        session.status = "completed"
         sanitized = sanitize_run_for_web(run_data, include_traces=False)
+        session.mark_persisted()
         session.publish(_run_complete_event(run_id, sanitized))
+        session.transition(SessionPhase.COMPLETED)
+        self._release_live_lease(run_id, session)
         self._evict_finished()
 
     def mark_interrupted(
         self, run_id: str, reason: str = "interrupted", *, persisted: bool = True
     ) -> None:
         session = self._sessions.get(run_id)
-        if session is None or session.status != "running":
+        if session is None or session.is_terminal:
             return
-        session.status = "interrupted"
+        if persisted:
+            session.mark_persisted()
         session.publish(
             {
                 "event": "run_interrupted",
@@ -397,6 +612,8 @@ class LiveRunHub:
                 "persisted": persisted,
             }
         )
+        session.transition(SessionPhase.INTERRUPTED)
+        self._release_live_lease(run_id, session)
         self._evict_finished()
 
 
@@ -417,6 +634,7 @@ async def stream_run_events(
         if resolved is not None
         else _tail_stored_run(
             run_id,
+            hub=hub,
             poll_interval=poll_interval,
             heartbeat_seconds=heartbeat_seconds,
             idle_timeout=idle_timeout,
@@ -429,7 +647,7 @@ async def stream_run_events(
 
 async def _stream_session(session: LiveRunSession, heartbeat_seconds: float) -> AsyncIterator[str]:
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=MAX_SUBSCRIBER_QUEUE)
-    session.subscribers.add(queue)
+    stream = session.add_subscriber(queue)
     try:
         for past in list(session.history):
             ev_type = str(past.get("event", "message"))
@@ -447,7 +665,7 @@ async def _stream_session(session: LiveRunSession, heartbeat_seconds: float) -> 
             if ev_type in TERMINAL_EVENTS:
                 return
     finally:
-        session.subscribers.discard(queue)
+        session.remove_subscriber(stream)
 
 
 def _unseen_result_frames(
@@ -479,6 +697,7 @@ def _unseen_result_frames(
 async def _tail_stored_run(
     run_id: str,
     *,
+    hub: LiveRunHub | None = None,
     poll_interval: float,
     heartbeat_seconds: float,
     idle_timeout: float,
@@ -487,26 +706,47 @@ async def _tail_stored_run(
     """Follow a run another process is writing, through its SQLite checkpoints."""
     seen_checkpoints: dict[str, str] = {}
     scenario_indices: dict[str, int] = {}
-    sent_header = False
+    state = TailState.INIT
     polls = 0
     last_progress = last_frame = time.monotonic()
-    while True:
+    while state is not TailState.TERMINAL:
+        if hub is not None and (live_session := hub.get(run_id)) is not None:
+            async for frame in _stream_session(live_session, heartbeat_seconds):
+                yield frame
+            state = TailState.TERMINAL
+            continue
+
         # SQLite reads block; keep them off the loop that runs web benchmarks.
         progress = await asyncio.to_thread(run_progress, run_id)
         if progress is None:
             yield format_sse(
                 "stream_error", {"event": "stream_error", "error": f"Run '{run_id}' not found"}
             )
-            return
+            state = TailState.TERMINAL
+            continue
 
         run, checkpoints = progress
         held_out = stored_held_out_ids(run)
         config = run.get("config") or {}
         total = int(config.get("scenario_count") or 0)
-        status = str(run.get("status") or "completed")
+        raw_status = run.get("status")
+        status = str(raw_status).strip() if raw_status is not None else ""
+        if not status:
+            status = "completed"
+        if status not in _KNOWN_STORED_STATUSES:
+            yield format_sse(
+                "stream_error",
+                {
+                    "event": "stream_error",
+                    "run_id": run_id,
+                    "error": f"Unknown stored run status: {status!r}",
+                },
+            )
+            state = TailState.TERMINAL
+            continue
 
-        if not sent_header:
-            sent_header = True
+        if state is TailState.INIT:
+            state = TailState.STREAMING
             last_frame = time.monotonic()
             reviewer = config.get("reviewer")
             yield format_sse(
@@ -548,14 +788,16 @@ async def _tail_stored_run(
             ):
                 yield frame
             yield format_sse("run_complete", _run_complete_event(run_id, sanitized_run))
-            return
+            state = TailState.TERMINAL
+            continue
 
         if status in {"interrupted", "failed"}:
             yield format_sse(
                 "run_interrupted",
                 {"event": "run_interrupted", "run_id": run_id, "reason": status},
             )
-            return
+            state = TailState.TERMINAL
+            continue
 
         now = time.monotonic()
         if now - last_progress >= idle_timeout:
@@ -565,7 +807,8 @@ async def _tail_stored_run(
                 f"No scenario finished in {minutes} min. The run's process may have "
                 "exited without marking it interrupted. Reconnect to keep watching.",
             )
-            return
+            state = TailState.TERMINAL
+            continue
         if now - last_frame >= heartbeat_seconds:
             last_frame = now
             yield _HEARTBEAT_FRAME
@@ -575,5 +818,6 @@ async def _tail_stored_run(
             yield _stream_idle_frame(
                 run_id, "Stream poll limit reached. Reconnect to keep watching."
             )
-            return
+            state = TailState.TERMINAL
+            continue
         await asyncio.sleep(poll_interval)

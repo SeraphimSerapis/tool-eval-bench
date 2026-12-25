@@ -7,6 +7,7 @@ not undo either. Everything the API or the live stream emits goes through here.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from enum import StrEnum
 from typing import Any
 
 from tool_eval_bench.application.run_summary import headline, run_type, type_label
@@ -20,19 +21,23 @@ _PUBLIC_SCENARIO_MAP = {scenario.id: scenario for scenario in ALL_SCENARIOS_WITH
 _URL_KEYS = frozenset({"base_url", "decision_judge_base_url", "metrics_url", "server"})
 
 
+class _DfsAction(StrEnum):
+    ENTER = "enter"
+    EXIT = "exit"
+
+
 def _sanitize_container(root: Mapping[str, Any] | list[Any]) -> Any:
     """Iteratively redact credential keys and URLs across arbitrarily nested values."""
     root_out: Any = {} if isinstance(root, Mapping) else []
     ancestors: set[int] = set()
-    # A None dst marks exit from src once all of its pushed children finish.
-    stack: list[tuple[Any, Any]] = [(root, root_out)]
+    stack: list[tuple[_DfsAction, Any, Any]] = [(_DfsAction.ENTER, root, root_out)]
     while stack:
-        src, dst = stack.pop()
-        if dst is None:
+        action, src, dst = stack.pop()
+        if action is _DfsAction.EXIT:
             ancestors.discard(id(src))
             continue
         ancestors.add(id(src))
-        stack.append((src, None))
+        stack.append((_DfsAction.EXIT, src, None))
         if isinstance(src, Mapping):
             for key, value in src.items():
                 key_str = str(key)
@@ -45,13 +50,13 @@ def _sanitize_container(root: Mapping[str, Any] | list[Any]) -> Any:
                         continue
                     child_map: dict[str, Any] = {}
                     dst[key_str] = child_map
-                    stack.append((value, child_map))
+                    stack.append((_DfsAction.ENTER, value, child_map))
                 elif isinstance(value, list):
                     if id(value) in ancestors:
                         continue
                     child_list: list[Any] = []
                     dst[key_str] = child_list
-                    stack.append((value, child_list))
+                    stack.append((_DfsAction.ENTER, value, child_list))
                 else:
                     dst[key_str] = value
         else:
@@ -61,13 +66,13 @@ def _sanitize_container(root: Mapping[str, Any] | list[Any]) -> Any:
                         continue
                     nested_map: dict[str, Any] = {}
                     dst.append(nested_map)
-                    stack.append((item, nested_map))
+                    stack.append((_DfsAction.ENTER, item, nested_map))
                 elif isinstance(item, list):
                     if id(item) in ancestors:
                         continue
                     nested_list: list[Any] = []
                     dst.append(nested_list)
-                    stack.append((item, nested_list))
+                    stack.append((_DfsAction.ENTER, item, nested_list))
                 else:
                     dst.append(item)
     return root_out

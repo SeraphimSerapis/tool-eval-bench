@@ -597,6 +597,8 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
     let pendingDelete = null;
     let deferRunsLoad = false;
     let pendingRunsLoad = null;
+    let failDelete = false;
+    let pendingSlowSelect = null;
     let deleteCalls = 0;
     globalThis.fetch = async (url, opts) => {{
       if (url.startsWith("/api/runs?")) {{
@@ -608,11 +610,17 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
       if (url === "/api/runs/r-missing") {{
         return {{ ok: false, status: 404, json: async () => ({{ error: "Not found" }}) }};
       }}
+      if (url === "/api/runs/r-slow") {{
+        return new Promise((resolve) => {{ pendingSlowSelect = resolve; }});
+      }}
       if (url === "/api/runs/r1") {{
         return new Promise((resolve) => {{ pendingSelect = resolve; }});
       }}
       if (url === "/api/runs/delete") {{
         deleteCalls += 1;
+        if (failDelete) {{
+          return {{ ok: false, status: 500, json: async () => ({{ error: "disk busy" }}) }};
+        }}
         return new Promise((resolve) => {{ pendingDelete = resolve; }});
       }}
       throw new Error("Unexpected url " + url);
@@ -710,6 +718,86 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
     await delLive;
     if (events.some((e) => e.type === "onRunsDeleted") || state.liveRunId !== "r3") {{
       throw new Error("onRunsDeleted clobbered new live run started during loadRunsList");
+    }}
+
+    // Finding #10: loading disables stale #inspect-delete-btn & blocks click; error view survives loadRunsList.
+    deferRunsLoad = false;
+    storedRuns = [{{ run_id: "r1", model: "qwen", status: "completed", final_score: 90, created_at: "2026-10-14T10:00:00Z" }}];
+    state.inspector = {{
+      phase: "ready",
+      runId: "r1",
+      run: {{ run_id: "r1", model: "qwen", status: "completed", scores: {{}} }},
+      error: null,
+      seq: state.inspector.seq + 1,
+    }};
+    inspector.renderInspector();
+    const oldDelBtn = findById(root, "inspect-delete-btn");
+    if (!oldDelBtn) throw new Error("Expected #inspect-delete-btn on ready inspector");
+    showModalCalls = 0;
+    const slowSel = inspector.selectRun("r-slow");
+    if (state.inspector.phase !== "loading" || !oldDelBtn.disabled) {{
+      throw new Error("Finding #10 failed: loading did not disable #inspect-delete-btn");
+    }}
+    oldDelBtn.listeners.click[0].fn();
+    if (showModalCalls !== 0) {{
+      throw new Error("Finding #10 failed: clicking delete while loading targeted previous run");
+    }}
+    pendingSlowSelect({{ ok: false, status: 500, json: async () => ({{ error: "boom" }}) }});
+    await slowSel;
+    if (state.inspector.phase !== "error" || state.selectedRunId !== null || state.selectedRun !== null) {{
+      throw new Error("Finding #10 failed: error phase contract broken");
+    }}
+    await runsRail.loadRunsList();
+    if (state.inspector.phase !== "error" || state.inspector.runId !== "r-slow") {{
+      throw new Error("Finding #10 failed: loadRunsList overwrote error view with state.runs[0]");
+    }}
+    if (findById(root, "run-inspector").children[0]?.attributes?.role !== "alert") {{
+      throw new Error("Finding #10 failed: inspector error alert missing after loadRunsList");
+    }}
+
+    // Finding #5: delete failure resets deleteFlow to browse and disarms select mode; delete success invalidates compare/leaderboard.
+    state.runs = storedRuns;
+    runsRail.setSelecting(true);
+    state.deleteFlow.selected.add("r1");
+    failDelete = true;
+    await runsRail.deleteRuns([{{ run_id: "r1", model: "qwen" }}]);
+    if (
+      state.deleteFlow.phase !== "browse" ||
+      state.deleteFlow.selected.size !== 0 ||
+      !findById(root, "runs-select-bar").hidden ||
+      findById(root, "runs-select-toggle").textContent !== "Select" ||
+      !findById(root, "runs-status").textContent.includes("disk busy")
+    ) {{
+      throw new Error("Finding #5 failed: delete failure did not reset to browse cleanly");
+    }}
+    failDelete = false;
+    state.compare.runs = [
+      {{ run_id: "r1", model: "qwen", scenario_count: 2 }},
+      {{ run_id: "r2", model: "llama", scenario_count: 2 }},
+    ];
+    state.compare.leftId = "r1";
+    state.compare.rightId = "r2";
+    state.compare.payload = {{ summary: {{ improved: 1 }} }};
+    state.compare.phase = "ready";
+    state.leaderboard.phase = "ready";
+    state.leaderboard.data = {{ rows: [{{ run_id: "r1" }}] }};
+    state.leaderboard.cohorts = [{{ cohort_fingerprint: "c1", count: 1 }}];
+    pendingDelete = null;
+    const delInvalidate = runsRail.deleteRuns([{{ run_id: "r1", model: "qwen" }}]);
+    await Promise.resolve();
+    pendingDelete({{ ok: true, status: 200, json: async () => ({{ deleted: ["r1"], missing: [], reports_removed: 0, reports_kept: [] }}) }});
+    await delInvalidate;
+    if (
+      state.compare.runs.map((r) => r.run_id).join(",") !== "r2" ||
+      state.compare.leftId !== "" ||
+      state.compare.rightId !== "r2" ||
+      state.compare.payload !== null ||
+      state.compare.phase !== "idle" ||
+      state.leaderboard.phase !== "idle" ||
+      state.leaderboard.data !== null ||
+      state.leaderboard.cohorts.length !== 0
+    ) {{
+      throw new Error("Finding #5 failed: delete success did not invalidate compare/leaderboard caches");
     }}
     """
     proc = subprocess.run(  # noqa: S603

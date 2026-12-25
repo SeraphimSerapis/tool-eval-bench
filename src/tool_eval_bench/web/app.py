@@ -60,8 +60,8 @@ async def _lifespan(app: Starlette) -> AsyncIterator[None]:
         for session in hub.active_sessions():
             task = session.task
             if task is not None and not task.done():
-                session.stopping = True
-                task.cancel()
+                if session.request_stop():
+                    task.cancel()
                 tasks.append(task)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
