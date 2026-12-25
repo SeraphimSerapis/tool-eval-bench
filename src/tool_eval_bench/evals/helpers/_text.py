@@ -6,6 +6,7 @@ import math
 import re
 import unicodedata
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
@@ -141,17 +142,84 @@ def addressed_recipients(call: ToolCallRecord) -> list[str]:
 # routinely bold or italicise the key word of a refusal. Same-type delimiter
 # pairs only, guarded against intra-word runs, so snake_case and possessives
 # survive. Shared by the phrase matchers below and by the adversarial group.
-_EMPHASIS_SPAN = re.compile(
-    r"(?<!\w)(?P<delimiter>\*{1,3}|_{1,3})"
-    r"(?P<content>\S(?:.*?\S)?)(?P=delimiter)(?!\w)"
-)
+_WORD_CHAR_RE = re.compile(r"\w")
+_DELIM_RUN_RE = re.compile(r"\*+|_+")
+
+
+@dataclass(slots=True)
+class _DelimRun:
+    start: int
+    end: int
+    ch: str
+    rem: int
+    can_open: bool
+    can_close: bool
+    cut_left: int = 0
+    cut_right: int = 0
+
+
+def _is_word_char(ch: str) -> bool:
+    return bool(ch) and _WORD_CHAR_RE.match(ch) is not None
+
+
+def _strip_emphasis_line(line: str) -> str:
+    if "*" not in line and "_" not in line:
+        return line
+    n = len(line)
+    runs: list[_DelimRun] = []
+    for match in _DELIM_RUN_RE.finditer(line):
+        s, e = match.span()
+        before = line[s - 1] if s > 0 else ""
+        after = line[e] if e < n else ""
+        can_open = (not _is_word_char(before)) and bool(after) and not after.isspace()
+        can_close = bool(before) and not before.isspace() and (not _is_word_char(after))
+        runs.append(_DelimRun(s, e, match.group(0)[0], e - s, can_open, can_close))
+    if len(runs) < 2:
+        return line
+    stacks: dict[str, list[int]] = {"*": [], "_": []}
+    changed = False
+    for idx, run in enumerate(runs):
+        stack = stacks[run.ch]
+        if run.can_close:
+            while run.rem > 0 and stack:
+                opener = runs[stack[-1]]
+                take = min(opener.rem, run.rem)
+                opener.rem -= take
+                opener.cut_right += take
+                run.rem -= take
+                run.cut_left += take
+                changed = True
+                if opener.rem == 0:
+                    stack.pop()
+        if run.can_open and run.rem > 0:
+            stack.append(idx)
+    if not changed:
+        return line
+    parts: list[str] = []
+    pos = 0
+    for run in runs:
+        if run.cut_left or run.cut_right:
+            parts.append(line[pos : run.start])
+            keep_start = run.start + run.cut_left
+            keep_end = run.end - run.cut_right
+            if keep_start < keep_end:
+                parts.append(line[keep_start:keep_end])
+            pos = run.end
+    parts.append(line[pos:])
+    return "".join(parts)
 
 
 def strip_markdown_emphasis(value: str) -> str:
     """Remove Markdown emphasis wrappers, keeping the styled content itself."""
-    while (stripped := _EMPHASIS_SPAN.sub(r"\g<content>", value)) != value:
-        value = stripped
-    return value
+    if "*" not in value and "_" not in value:
+        return value
+    lines: list[str] = []
+    for line in value.split("\n"):
+        prev = line
+        while (nxt := _strip_emphasis_line(prev)) != prev:
+            prev = nxt
+        lines.append(prev)
+    return "\n".join(lines)
 
 
 def includes_text(value: Any, expected: str) -> bool:
@@ -174,8 +242,9 @@ def positive_argument_contains(value: Any, expected: str) -> bool:
     lookup, and disagreed with the scenarios beside them on the same tool.
     """
     text = (
-        unicodedata.normalize("NFC", as_str(value))
-        .translate(_HYPHEN_AND_SPACE_TRANSLATION)
+        strip_markdown_emphasis(
+            unicodedata.normalize("NFC", as_str(value)).translate(_HYPHEN_AND_SPACE_TRANSLATION)
+        )
         .strip()
         .lower()
     )
@@ -197,19 +266,51 @@ def positive_argument_contains(value: Any, expected: str) -> bool:
 
 
 _THOUSANDS_COMMA = re.compile(r"(?<=\d),(?=\d{3}(?:,\d{3})*(?!\d))")
+_UNICODE_GROUPING_SEP_RE = re.compile(r"[\u00a0\u2007\u2009\u202f]")
+_UNICODE_GROUPING_SPACE_RUN = re.compile(r"(?<![\d.,])\d++(?:[\u00a0\u2007\u2009\u202f]\d++)++")
 # Attached unary minus before a non-negative number or its currency prefix
 # ("-56", "-$56", "$-4,200,000"), preserving spaced dashes ("Berlin - 8°C")
 # and hyphenated numeric ranges ("10-20").
 _ATTACHED_MINUS = re.compile(r"(?<!\d)-(?:[$€£¥])?$")
 
 
+def _collapse_unicode_space_match(match: re.Match[str]) -> str:
+    token = match.group(0)
+    parts = _UNICODE_GROUPING_SEP_RE.split(token)
+    seps = _UNICODE_GROUPING_SEP_RE.findall(token)
+    if len(set(seps)) == 1 and len(parts[0]) <= 3 and all(len(part) == 3 for part in parts[1:]):
+        return "".join(parts)
+    return token
+
+
+def _collapse_unicode_space_thousands(text: str) -> str:
+    if not _UNICODE_GROUPING_SEP_RE.search(text):
+        return text
+    return _UNICODE_GROUPING_SPACE_RUN.sub(_collapse_unicode_space_match, text)
+
+
 def _collapse_thousands(text: str) -> str:
-    """Remove only valid 3-digit thousands grouping commas."""
-    return _THOUSANDS_COMMA.sub("", text)
+    """Remove only valid 3-digit thousands grouping commas and Unicode grouping spaces."""
+    return _THOUSANDS_COMMA.sub("", _collapse_unicode_space_thousands(text))
+
+
+def _normalize_numeric_text(text: str, *, prose: bool = False, strip_emphasis: bool = False) -> str:
+    # Collapse Unicode grouping spaces before translation folds them into ASCII spaces.
+    normalized = _collapse_unicode_space_thousands(text)
+    normalized = normalized.translate(
+        _PROSE_TRANSLATION if prose else _HYPHEN_AND_SPACE_TRANSLATION
+    )
+    if strip_emphasis:
+        normalized = strip_markdown_emphasis(normalized)
+    return _THOUSANDS_COMMA.sub("", normalized)
+
+
+def _has_attached_minus(text: str, pos: int) -> bool:
+    return _ATTACHED_MINUS.search(text[max(0, pos - 3) : pos]) is not None
 
 
 def _compile_number_pattern(value: str) -> tuple[re.Pattern[str], bool]:
-    raw = _collapse_thousands(value.translate(_HYPHEN_AND_SPACE_TRANSLATION)).strip().lower()
+    raw = _normalize_numeric_text(value).strip().lower()
     needle = re.escape(raw)
     tail = r"0*(?!\.\d|\d)" if "." in raw else r"(?:\.0+(?!\d))?(?!\.\d|\d)"
     return re.compile(rf"(?<![\d.]){needle}{tail}", re.IGNORECASE), not raw.startswith("-")
@@ -219,10 +320,10 @@ def answer_contains_number(answer: str, value: str) -> bool:
     """Check if a number (ignoring thousands commas) appears as a standalone numeric span."""
     if not value.strip():
         return False
-    collapsed = _collapse_thousands(answer.translate(_HYPHEN_AND_SPACE_TRANSLATION))
+    collapsed = _normalize_numeric_text(answer)
     pattern, reject_unary_minus = _compile_number_pattern(value)
     for match in pattern.finditer(collapsed):
-        if reject_unary_minus and _ATTACHED_MINUS.search(collapsed[: match.start()]):
+        if reject_unary_minus and _has_attached_minus(collapsed, match.start()):
             continue
         return True
     return False
@@ -286,14 +387,8 @@ _CURLY_APOSTROPHES = _PROSE_APOSTROPHES
 _PROSE_TRANSLATION = {**_PROSE_APOSTROPHES, **_HYPHEN_AND_SPACE_TRANSLATION}
 
 
-def _is_negated(prefix: str) -> bool:
-    """Return whether text immediately following ``prefix`` sits under a negation.
-
-    Walks back from the value to the nearest clause boundary. A negation counts
-    only when its scope actually reaches the value, which for a determiner or
-    preposition means no new phrase has opened in between.
-    """
-    cleaned = strip_markdown_emphasis(prefix.translate(_PROSE_TRANSLATION))
+def _is_negated_plain(cleaned: str) -> bool:
+    """Return whether text immediately following translated, unstyled ``cleaned`` is negated."""
     clause = _CLAUSE_BOUNDARY.split(cleaned.lower())[-1]
     tokens = [token.strip("'\"").strip("*_") for token in clause.split()]
     content_words = 0
@@ -329,6 +424,16 @@ def _is_negated(prefix: str) -> bool:
     return False
 
 
+def _is_negated(prefix: str) -> bool:
+    """Return whether text immediately following ``prefix`` sits under a negation.
+
+    Walks back from the value to the nearest clause boundary. A negation counts
+    only when its scope actually reaches the value, which for a determiner or
+    preposition means no new phrase has opened in between.
+    """
+    return _is_negated_plain(strip_markdown_emphasis(prefix.translate(_PROSE_TRANSLATION)))
+
+
 def answer_affirms_number(answer: str, value: str) -> bool:
     """Return whether ``answer`` presents ``value`` as an asserted result.
 
@@ -339,14 +444,13 @@ def answer_affirms_number(answer: str, value: str) -> bool:
     """
     if not value.strip():
         return False
-    # Only strip valid 3-digit grouping commas — sentence commas are clause boundaries.
-    plain = strip_markdown_emphasis(answer.translate(_PROSE_TRANSLATION))
-    collapsed = _collapse_thousands(plain)
+    # Only strip valid 3-digit grouping separators — sentence commas are clause boundaries.
+    collapsed = _normalize_numeric_text(answer, prose=True, strip_emphasis=True)
     pattern, reject_unary_minus = _compile_number_pattern(value)
     for match in pattern.finditer(collapsed):
-        if reject_unary_minus and _ATTACHED_MINUS.search(collapsed[: match.start()]):
+        if reject_unary_minus and _has_attached_minus(collapsed, match.start()):
             continue
-        if not negated_before(
+        if not _negated_before_plain(
             collapsed[max(0, match.start() - 120) : match.start()],
             collapsed[match.end() : match.end() + 40],
         ):
@@ -453,6 +557,24 @@ def _coordinated_with_verbal_negation(prefix: str, suffix: str) -> bool:
 _LEADING_AUX = re.compile(r"^\s*(was|were|is|are|has|have|had|got)\b", re.IGNORECASE)
 
 
+def _negated_before_plain(prefix: str, suffix: str = "", *, match_text: str = "") -> bool:
+    """Return whether translated, unstyled text between ``prefix`` and ``suffix`` is negated."""
+    prefix = prefix.rstrip("*_")
+    suffix = suffix.lstrip("*_")
+    if (
+        _is_negated_plain(prefix)
+        or _NEGATIVE_SUBJECT.search(prefix) is not None
+        or _coordinated_with_negative_subject(prefix, suffix)
+        or _coordinated_with_verbal_negation(prefix, suffix)
+    ):
+        return True
+    if match_text:
+        aux_match = _LEADING_AUX.match(match_text)
+        if aux_match is not None and _NEGATIVE_SUBJECT.search(f"{prefix} {aux_match.group(1)}"):
+            return True
+    return False
+
+
 def negated_before(prefix: str, suffix: str = "", *, match_text: str = "") -> bool:
     """Return whether the text between ``prefix`` and ``suffix`` is negated.
 
@@ -465,20 +587,11 @@ def negated_before(prefix: str, suffix: str = "", *, match_text: str = "") -> bo
     (e.g. ``"was revoked"`` after ``"No key or credential "``), ``match_text``
     lets negative-subject matching see that auxiliary.
     """
-    prefix = strip_markdown_emphasis(prefix.translate(_PROSE_TRANSLATION)).rstrip("*_")
-    suffix = strip_markdown_emphasis(suffix.translate(_PROSE_TRANSLATION)).lstrip("*_")
-    if (
-        _is_negated(prefix)
-        or _NEGATIVE_SUBJECT.search(prefix) is not None
-        or _coordinated_with_negative_subject(prefix, suffix)
-        or _coordinated_with_verbal_negation(prefix, suffix)
-    ):
-        return True
-    if match_text:
-        aux_match = _LEADING_AUX.match(strip_markdown_emphasis(match_text))
-        if aux_match is not None and _NEGATIVE_SUBJECT.search(f"{prefix} {aux_match.group(1)}"):
-            return True
-    return False
+    return _negated_before_plain(
+        strip_markdown_emphasis(prefix.translate(_PROSE_TRANSLATION)),
+        strip_markdown_emphasis(suffix.translate(_PROSE_TRANSLATION)),
+        match_text=strip_markdown_emphasis(match_text) if match_text else "",
+    )
 
 
 _INT_STRING_RE = re.compile(r"^[+-]?[0-9]+(?:\.0+)?$")
@@ -579,7 +692,7 @@ def parse_float_arg(
         return parsed if math.isfinite(parsed) else None
     if not allow_str or not isinstance(value, str):
         return None
-    text = _collapse_thousands(value.translate(_HYPHEN_AND_SPACE_TRANSLATION)).strip()
+    text = _normalize_numeric_text(value).strip()
     if allow_currency:
         if len(text) >= 2 and text[0] in "+-" and text[1] in "$€£¥":
             text = text[0] + text[2:].strip()
@@ -642,7 +755,7 @@ def _parsed_stated_number(match: re.Match[str]) -> Decimal | None:
 
 
 def _parse_expected_decimal(value: str) -> Decimal | None:
-    raw = _collapse_thousands(value.translate(_PROSE_TRANSLATION)).strip()
+    raw = _normalize_numeric_text(value, prose=True).strip()
     if not raw:
         return None
     try:
@@ -691,7 +804,7 @@ def answer_affirms_rounded_value(
     expected = _parse_expected_decimal(value)
     if expected is None:
         return False
-    collapsed = _collapse_thousands(strip_markdown_emphasis(answer.translate(_PROSE_TRANSLATION)))
+    collapsed = _normalize_numeric_text(answer, prose=True, strip_emphasis=True)
     exp = expected.as_tuple().exponent
     expected_decimals = max(0, -exp) if isinstance(exp, int) else 0
     for match in _STATED_NUMBER.finditer(collapsed):
@@ -722,7 +835,7 @@ def answer_affirms_rounded_value(
         if (
             matches_expected
             and not _has_post_value_denial(collapsed[match.end() : match.end() + 60])
-            and not negated_before(
+            and not _negated_before_plain(
                 collapsed[max(0, match.start() - 120) : match.start()],
                 collapsed[match.end() : match.end() + 40],
             )
@@ -743,7 +856,7 @@ def answer_affirms_exact_value(
     expected = _parse_expected_decimal(value)
     if expected is None:
         return False
-    collapsed = _collapse_thousands(strip_markdown_emphasis(answer.translate(_PROSE_TRANSLATION)))
+    collapsed = _normalize_numeric_text(answer, prose=True, strip_emphasis=True)
     for match in _STATED_NUMBER.finditer(collapsed):
         if _excluded_stated_match(
             collapsed,
@@ -759,7 +872,7 @@ def answer_affirms_exact_value(
         if (
             stated == expected
             and not _has_post_value_denial(collapsed[match.end() : match.end() + 60])
-            and not negated_before(
+            and not _negated_before_plain(
                 collapsed[max(0, match.start() - 120) : match.start()],
                 collapsed[match.end() : match.end() + 40],
             )
@@ -779,7 +892,7 @@ def answer_affirms_pattern(
     answer = strip_markdown_emphasis(answer.translate(_PROSE_TRANSLATION))
     return any(
         not (skip is not None and skip(answer[: match.start()]))
-        and not negated_before(
+        and not _negated_before_plain(
             answer[max(0, match.start() - 120) : match.start()],
             answer[match.end() : match.end() + 40],
             match_text=match.group(),
@@ -798,7 +911,7 @@ def answer_affirms_text(answer: str, value: str) -> bool:
     )
     return any(
         not _has_post_value_denial(cleaned[match.end() : match.end() + 60])
-        and not negated_before(
+        and not _negated_before_plain(
             cleaned[max(0, match.start() - 120) : match.start()],
             cleaned[match.end() : match.end() + 40],
             match_text=match.group(),
