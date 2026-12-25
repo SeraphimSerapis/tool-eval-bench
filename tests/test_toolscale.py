@@ -29,6 +29,7 @@ from tool_eval_bench.plugins.toolscale.catalog import (
 from tool_eval_bench.plugins.toolscale.grid import (
     CONTROL,
     CORRECT,
+    ERROR,
     HALLUCINATED,
     NO_CALL,
     TRUNCATED,
@@ -1323,6 +1324,43 @@ def test_toolscale_catalog_caches_tool_defs_and_indexes_lookups() -> None:
         assert report_mod._cell(
             details, cell["count"], cell["similarity"], sl, cell_index=cell_index
         ) == report_mod._cell(details, cell["count"], cell["similarity"], sl)
+
+
+@pytest.mark.parametrize(
+    ("row_patch", "expected_cell"),
+    [
+        ({"outcome": TRUNCATED, "reply": "partial answer"}, "*(truncated)* partial answer"),
+        ({"outcome": TRUNCATED, "reply": None}, "*(truncated)*"),
+        ({"outcome": ERROR, "error": "timeout"}, "*(request failed)* timeout"),
+        ({"outcome": ERROR, "error": None}, "*(request failed)*"),
+    ],
+    ids=["truncated-with-reply", "truncated-empty", "error-with-msg", "error-empty"],
+)
+def test_failure_table_renders_truncated_and_error_explicitly(
+    row_patch: dict[str, object], expected_cell: str
+) -> None:
+    from tool_eval_bench.domain.plugin import BenchmarkResult
+
+    item = {
+        "item_id": "item-1",
+        "query": "run op",
+        "picked": None,
+        "correct": False,
+        "outcome": ERROR,
+        **row_patch,
+    }
+    res = BenchmarkResult(
+        plugin_name="toolscale",
+        score=0.0,
+        score_label="0%",
+        rating="",
+        details={"total": 1, "correct": 0, "errors": int(item["outcome"] == ERROR)},
+        item_results=[item],
+    )
+    report = "\n".join(ToolscalePlugin().render_report_section(res))
+    row = next(ln for ln in report.splitlines() if ln.startswith("| `item-1` |"))
+    assert row == f"| `item-1` | run op | {expected_cell} | {item['outcome']} |"
+    assert "*(no call)*" not in row and "*(none)*" not in row
 
 
 @pytest.mark.parametrize(

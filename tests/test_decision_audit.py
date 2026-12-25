@@ -1389,6 +1389,44 @@ def test_judged_and_unjudged_runs_share_fingerprint_and_report_table(tmp_path):
     assert "Semantic disagreement with the deterministic refusal check." in report
 
 
+@pytest.mark.parametrize(
+    ("audit", "expected"),
+    [
+        ({"status": "completed", "disagreement": True}, "disagreement"),
+        ({"status": "completed", "disagreement": False}, "agreement"),
+        ({"status": "completed"}, "unavailable"),
+        ({"status": "completed", "disagreement": "yes"}, "unavailable"),
+    ],
+)
+def test_report_audit_outcome_requires_boolean_disagreement(tmp_path, audit, expected):
+    from tool_eval_bench.domain.scenarios import ModelScoreSummary
+    from tool_eval_bench.storage.reports.scenario import write_scenario_report
+
+    result = ScenarioResult(
+        "TC-14",
+        ScenarioStatus.PASS,
+        2,
+        "baseline",
+        decision_audit={"check_id": "tc14-check", **audit},
+    )
+    report = write_scenario_report(
+        tmp_path,
+        "run",
+        "model",
+        ModelScoreSummary(
+            scenario_results=[result],
+            category_scores=[],
+            final_score=100,
+            total_points=2,
+            max_points=2,
+            rating="",
+        ),
+    ).read_text(encoding="utf-8")
+    section = report.split("## Decision-model audits", 1)[1].split("###", 1)[0]
+    row = next(ln for ln in section.splitlines() if ln.startswith("| TC-14 |"))
+    assert row.endswith(f"| {expected} |")
+
+
 def test_identity_variant_remaps_audit_and_variant_gating():
     import re
 

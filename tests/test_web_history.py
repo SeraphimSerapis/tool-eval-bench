@@ -535,6 +535,16 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
           for (const n of nodes) if (n) this.children.push(n);
         }},
         showModal() {{
+          showModalCalls += 1;
+          if (deferModal) {{
+            pendingClose = (val) => {{
+              this.returnValue = val;
+              const list = this.listeners.close || [];
+              this.listeners.close = list.filter((x) => !x.once);
+              for (const item of list) item.fn();
+            }};
+            return;
+          }}
           this.returnValue = "delete";
           const list = this.listeners.close || [];
           this.listeners.close = list.filter((x) => !x.once);
@@ -545,6 +555,9 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
         focus() {{}},
       }};
     }}
+    let deferModal = false;
+    let showModalCalls = 0;
+    let pendingClose = null;
     const root = makeEl("div");
     for (const id of [
       "runs-list-container", "runs-count", "runs-select-toggle", "runs-select-bar",
@@ -582,8 +595,14 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
     ];
     let pendingSelect = null;
     let pendingDelete = null;
+    let deferRunsLoad = false;
+    let pendingRunsLoad = null;
+    let deleteCalls = 0;
     globalThis.fetch = async (url, opts) => {{
       if (url.startsWith("/api/runs?")) {{
+        if (deferRunsLoad) {{
+          return new Promise((resolve) => {{ pendingRunsLoad = resolve; }});
+        }}
         return {{ ok: true, status: 200, json: async () => ({{ runs: storedRuns }}) }};
       }}
       if (url === "/api/runs/r-missing") {{
@@ -593,6 +612,7 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
         return new Promise((resolve) => {{ pendingSelect = resolve; }});
       }}
       if (url === "/api/runs/delete") {{
+        deleteCalls += 1;
         return new Promise((resolve) => {{ pendingDelete = resolve; }});
       }}
       throw new Error("Unexpected url " + url);
@@ -652,6 +672,44 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
     const delEvt = events.find((e) => e.type === "onRunsDeleted");
     if (!delEvt || delEvt.runsLen !== 0) {{
       throw new Error("W5.1b failed: onRunsDeleted ran before loadRunsList refreshed state.runs");
+    }}
+
+    // Re-entrant deleteRuns during confirmDelete calls showModal only once and clears flag on cancel.
+    deferModal = true;
+    showModalCalls = 0;
+    deleteCalls = 0;
+    const c1 = runsRail.deleteRuns([{{ run_id: "r2", model: "qwen" }}]);
+    const c2 = runsRail.deleteRuns([{{ run_id: "r2", model: "qwen" }}]);
+    if (showModalCalls !== 1 || !state.confirmingDelete) {{
+      throw new Error("confirmDelete re-entrancy guard failed: calls=" + showModalCalls);
+    }}
+    pendingClose("");
+    await Promise.all([c1, c2]);
+    if (state.confirmingDelete || deleteCalls !== 0) {{
+      throw new Error("confirmDelete cancel cleanup failed");
+    }}
+
+    // Starting a new live run while loadRunsList awaits after delete suppresses stale onRunsDeleted.
+    deferModal = false;
+    deferRunsLoad = true;
+    events.length = 0;
+    state.runs = [{{ run_id: "r2", model: "qwen", status: "running" }}];
+    state.liveRunId = "r2";
+    state.liveRunStatus = "running";
+    pendingDelete = null;
+    const delLive = runsRail.deleteRuns([{{ run_id: "r2", model: "qwen" }}]);
+    await Promise.resolve();
+    if (!pendingDelete) throw new Error("Expected pending delete for r2");
+    pendingDelete({{ ok: true, status: 200, json: async () => ({{ deleted: ["r2"], missing: [], reports_removed: 0, reports_kept: [] }}) }});
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    if (!pendingRunsLoad) throw new Error("Expected pending loadRunsList");
+    state.liveStreamSeq += 1;
+    state.liveRunId = "r3";
+    state.liveRunStatus = "running";
+    pendingRunsLoad({{ ok: true, status: 200, json: async () => ({{ runs: [] }}) }});
+    await delLive;
+    if (events.some((e) => e.type === "onRunsDeleted") || state.liveRunId !== "r3") {{
+      throw new Error("onRunsDeleted clobbered new live run started during loadRunsList");
     }}
     """
     proc = subprocess.run(  # noqa: S603

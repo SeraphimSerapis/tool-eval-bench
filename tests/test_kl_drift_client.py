@@ -796,3 +796,184 @@ class TestReviewRegressionsClient:
             )
             is True
         )
+
+    @pytest.mark.asyncio
+    async def test_chat_preflight_failure_does_not_latch_verified(self) -> None:
+        chat_calls = 0
+        chat_should_fail = True
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal chat_calls
+            if request.url.path == "/v1/chat/completions":
+                chat_calls += 1
+                if chat_should_fail:
+                    return httpx.Response(500, text="chat boom")
+                body = json.loads(request.content)
+                k = body["top_logprobs"]
+                toks = _diffuse_tokens(min(k, 8))
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "logprobs": {
+                                    "content": [
+                                        {
+                                            "token": "tok0",
+                                            "logprob": toks[0][2],
+                                            "top_logprobs": [
+                                                {
+                                                    "token": txt,
+                                                    "logprob": lp,
+                                                    "bytes": list(txt.encode("utf-8")),
+                                                }
+                                                for _, txt, lp in toks
+                                            ],
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(404)
+
+        async with HTTPDriftClient(
+            base_url="http://localhost:8000",
+            model="m",
+            transport=httpx.MockTransport(handler),
+        ) as client:
+            assert await client._ensure_chat_preflight(k=5, raise_on_error=False) is False
+            calls_after_first = chat_calls
+            assert calls_after_first == 1
+
+            # Second non-raising call returns False without claiming verified or re-hitting.
+            assert await client._ensure_chat_preflight(k=5, raise_on_error=False) is False
+            assert chat_calls == calls_after_first
+
+            # Raising call retries and propagates error instead of returning True.
+            with pytest.raises(DriftClientError):
+                await client.capture_distribution(
+                    _probe(interface="chat_turn_start", messages=(("user", "hi"),)), k=5
+                )
+            assert chat_calls == calls_after_first + 1
+
+            # Once endpoint recovers, raising preflight retries, verifies, and caches success.
+            chat_should_fail = False
+            assert await client._ensure_chat_preflight(k=5, raise_on_error=True) is True
+            calls_after_recover = chat_calls
+            assert await client._ensure_chat_preflight(k=5, raise_on_error=False) is True
+            assert chat_calls == calls_after_recover
+            # capture_distribution reuses the verified chat preflight without re-probing.
+            res = await client.capture_distribution(
+                _probe(interface="chat_turn_start", messages=(("user", "hi"),)), k=5
+            )
+            assert res.route_used == "openai_chat_turn_start"
+            assert chat_calls == calls_after_recover + 1
+
+    @pytest.mark.asyncio
+    async def test_concurrent_capture_distribution_preserves_per_request_prefix_ids(self) -> None:
+        import asyncio
+
+        a_started = asyncio.Event()
+        release_a = asyncio.Event()
+
+        def _completions_ok(k: int) -> httpx.Response:
+            toks = _diffuse_tokens(min(k, 8))
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "logprobs": {
+                                "top_logprobs": [{txt: lp for _, txt, lp in toks}],
+                            }
+                        }
+                    ]
+                },
+            )
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            prompt = body["prompt"]
+            k = body["logprobs"]
+            if prompt == [1, 2, 3]:
+                a_started.set()
+                await release_a.wait()
+                return _completions_ok(k)
+            if prompt == [4, 5, 6]:
+                return httpx.Response(400, json={"error": {"message": "prompt must be a string"}})
+            return _completions_ok(k)
+
+        async with HTTPDriftClient(
+            base_url="http://localhost:8000",
+            model="m",
+            route="openai_completions",
+            transport=httpx.MockTransport(handler),
+        ) as client:
+            task_a = asyncio.create_task(
+                client.capture_distribution(_probe(probe_id="A"), k=5, prefix_ids=(1, 2, 3))
+            )
+            await a_started.wait()
+            res_b = await client.capture_distribution(
+                _probe(probe_id="B"), k=5, prefix_ids=(4, 5, 6)
+            )
+            release_a.set()
+            res_a = await task_a
+
+        assert res_a.prefix_ids == (1, 2, 3)
+        assert res_b.prefix_ids is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("explicit_route", "fail_mode"),
+        [
+            ("openai_completions", "http_500"),
+            (None, "http_500"),
+            (None, "all_404"),
+            ("openai_completions", "renorm"),
+        ],
+    )
+    async def test_failed_reprobe_clears_stale_route_metadata(
+        self, explicit_route: str | None, fail_mode: str
+    ) -> None:
+        fail = False
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            k = body.get("logprobs", 5)
+            if not fail:
+                toks = _diffuse_tokens(min(k, 8))
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [{"logprobs": {"top_logprobs": [{t: lp for _, t, lp in toks}]}}]
+                    },
+                )
+            if fail_mode == "http_500":
+                return httpx.Response(500, text="server failed")
+            if fail_mode == "all_404":
+                return httpx.Response(404)
+            raw_probs = [0.40, 0.25, 0.15, 0.10, 0.05, 0.02, 0.01, 0.005][:k]
+            z = math.fsum(raw_probs)
+            renorm = {f"tok{i}": math.log(p / z) for i, p in enumerate(raw_probs)}
+            return httpx.Response(200, json={"choices": [{"logprobs": {"top_logprobs": [renorm]}}]})
+
+        async with HTTPDriftClient(
+            base_url="http://localhost:8000",
+            model="m",
+            route=explicit_route,  # type: ignore[arg-type]
+            transport=httpx.MockTransport(handler),
+        ) as client:
+            ok_cap = await client.probe_capability(k=5)
+            assert ok_cap.supported is True
+            assert client._active_route == "openai_completions"
+            assert client._identity_mode == "text_compat"
+            assert client._certified_top_k is True
+
+            fail = True
+            bad_cap = await client.probe_capability(k=5)
+            assert bad_cap.supported is False
+            assert client._active_route is None
+            assert client._identity_mode is None
+            assert client._certified_top_k is False

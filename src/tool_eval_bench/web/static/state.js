@@ -28,6 +28,7 @@ export const state = {
   probeAttempted: false,
   probeServerSeq: 0,
   probeReviewerSeq: 0,
+  liveStreamSeq: 0,
   liveRunId: null,
   liveRunStatus: null,
   liveModel: null,
@@ -40,12 +41,14 @@ export const state = {
   liveManaged: true,
   livePersisted: true,
   liveStoppingRunId: null,
+  liveReconnecting: false,
   liveNote: null,
   eventSource: null,
   liveViewReady: null,
   resumingRunId: null,
   runsRequestSeq: 0,
   selectRunSeq: 0,
+  confirmingDelete: false,
   deletingRuns: false,
   authRequired: false,
   compareRuns: [],
@@ -61,6 +64,7 @@ export function resetLiveState({
   reviewer = null,
   total = 0,
 } = {}) {
+  state.liveStreamSeq += 1;
   if (state.eventSource) {
     const prevEs = state.eventSource;
     state.eventSource = null;
@@ -78,6 +82,7 @@ export function resetLiveState({
   state.liveManaged = true;
   state.livePersisted = true;
   state.liveStoppingRunId = null;
+  state.liveReconnecting = false;
   state.liveNote = null;
 }
 

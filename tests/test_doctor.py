@@ -422,3 +422,50 @@ def test_doctor_latency_failure_not_pass_and_headers_and_parallel_explicit(
     )
     anth_summary = json.loads(capsys.readouterr().out)
     assert anth_summary["probes"]["cache_latency"]["status"] == "skipped"
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_status", "expected_detail"),
+    [
+        (
+            {"stream_buffered": True, "error": "boom"},
+            "fail",
+            "stream buffered (coarse TTFT/decode); boom",
+        ),
+        (
+            {"stream_buffered": True, "error": "boom", "idle": {"median_ms": 15.0}},
+            "warn",
+            "idle TTFT 15 ms; stream buffered (coarse TTFT/decode)",
+        ),
+    ],
+    ids=["no-metrics-fails", "with-metrics-warns"],
+)
+def test_doctor_buffered_stream_does_not_mask_error_without_metrics(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    payload: dict[str, Any],
+    expected_status: str,
+    expected_detail: str,
+) -> None:
+    _patch_probes(monkeypatch)
+    if expected_status == "fail":
+        with pytest.raises(SystemExit) as exc_info:
+            doctor_cli.run_doctor_command(
+                _args(doctor_quick=True, json=True),
+                Console(quiet=True),
+                _endpoint(),
+                latency_probe_fn=lambda *a, **kw: dict(payload),
+            )
+        assert exc_info.value.code == 1
+    else:
+        doctor_cli.run_doctor_command(
+            _args(doctor_quick=True, json=True),
+            Console(quiet=True),
+            _endpoint(),
+            latency_probe_fn=lambda *a, **kw: dict(payload),
+        )
+    envelope = json.loads(capsys.readouterr().out)
+    assert envelope["status"] == expected_status
+    probe = envelope["probes"]["cache_latency"]
+    assert probe["status"] == expected_status
+    assert probe["detail"] == expected_detail

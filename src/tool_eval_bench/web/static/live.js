@@ -173,7 +173,8 @@ export function renderLiveObserverPane() {
     setChildren(shell.heroActions, ...actions);
   }
 
-  setChildren(shell.noteSlot, state.liveNote ? spacedBanner("warn", "info", state.liveNote) : null);
+  const bannerNote = state.liveNote || (state.liveReconnecting ? "Connection lost, reconnecting…" : null);
+  setChildren(shell.noteSlot, bannerNote ? spacedBanner("warn", "info", bannerNote) : null);
   setChildren(
     shell.statsSlot,
     h(
@@ -262,21 +263,28 @@ function syncActiveScenario(preferredId) {
 async function stopLiveRun() {
   const runId = state.liveRunId;
   if (!runId || state.liveStoppingRunId === runId) return;
+  const streamSeq = state.liveStreamSeq;
   state.liveStoppingRunId = runId;
   const stopBtn = byId("live-stop-btn");
   if (stopBtn) stopBtn.disabled = true;
   try {
     await postJson(`/api/runs/${encodeURIComponent(runId)}/stop`);
   } catch (err) {
+    if (state.liveStreamSeq !== streamSeq || state.liveRunId !== runId) return;
     if (state.liveStoppingRunId === runId) state.liveStoppingRunId = null;
-    if (state.liveRunId !== runId) return;
     state.liveNote = `Could not stop the run: ${err.message}`;
     announce(state.liveNote, { assertive: true });
     renderLiveObserverPane();
     return;
   }
+  if (state.liveStreamSeq !== streamSeq || state.liveRunId !== runId) return;
   if (state.liveStoppingRunId === runId) state.liveStoppingRunId = null;
-  if (state.liveRunId !== runId) return;
+  if (state.eventSource) {
+    const prevEs = state.eventSource;
+    state.eventSource = null;
+    prevEs.close();
+  }
+  state.liveReconnecting = false;
   state.liveRunStatus = "interrupted";
   state.liveActiveScenarios.clear();
   state.liveActiveScenario = null;
@@ -295,14 +303,17 @@ export function connectLiveStream(runId, initialMeta) {
     reviewer: initialMeta?.reviewer || null,
     total: initialMeta?.total || 0,
   });
+  const streamSeq = state.liveStreamSeq;
   setLiveBadge(true);
   renderLiveObserverPane();
 
   const es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events`);
   state.eventSource = es;
+  const isCurrent = () =>
+    state.eventSource === es && state.liveStreamSeq === streamSeq && state.liveRunId === runId;
 
   const finish = (status, note) => {
-    if (state.eventSource !== es) return;
+    if (!isCurrent()) return;
     state.eventSource = null;
     es.close();
     if (status) state.liveRunStatus = status;
@@ -310,6 +321,7 @@ export function connectLiveStream(runId, initialMeta) {
     state.liveActiveScenario = null;
     state.liveTurns = [];
     state.liveStoppingRunId = null;
+    state.liveReconnecting = false;
     state.liveNote = note || null;
     setLiveBadge(false);
     if (note) announce(note, { assertive: status === "disconnected" });
@@ -319,19 +331,20 @@ export function connectLiveStream(runId, initialMeta) {
   };
 
   es.addEventListener("run_started", (ev) => {
-    if (state.eventSource !== es) return;
+    if (!isCurrent()) return;
     const data = JSON.parse(ev.data);
     state.liveModel = data.model || state.liveModel;
     state.liveReviewer = data.reviewer_model || state.liveReviewer;
     state.liveTotal = data.total || state.liveTotal;
     state.liveRunStatus = data.status || "running";
     state.liveManaged = data.managed !== false;
+    state.liveReconnecting = false;
     state.liveNote = null;
     renderLiveObserverPane();
   });
 
   es.addEventListener("scenario_start", (ev) => {
-    if (state.eventSource !== es) return;
+    if (!isCurrent()) return;
     const data = JSON.parse(ev.data);
     const sid = data.scenario_id;
     if (sid) state.liveActiveScenarios.set(sid, { scenario: data, turns: [] });
@@ -341,7 +354,7 @@ export function connectLiveStream(runId, initialMeta) {
   });
 
   es.addEventListener("scenario_turn", (ev) => {
-    if (state.eventSource !== es) return;
+    if (!isCurrent()) return;
     const data = JSON.parse(ev.data);
     const sid = data.scenario_id;
     if (sid) {
@@ -359,7 +372,7 @@ export function connectLiveStream(runId, initialMeta) {
   });
 
   es.addEventListener("scenario_result", (ev) => {
-    if (state.eventSource !== es) return;
+    if (!isCurrent()) return;
     const data = JSON.parse(ev.data);
     const sid = data.scenario_id || data.result?.scenario_id;
     // Preserved results replayed for a resume do not end the active scenario.
@@ -381,11 +394,11 @@ export function connectLiveStream(runId, initialMeta) {
   });
 
   es.addEventListener("run_complete", () => {
-    if (state.eventSource === es) finish("completed");
+    if (isCurrent()) finish("completed");
   });
 
   es.addEventListener("run_interrupted", (ev) => {
-    if (state.eventSource !== es) return;
+    if (!isCurrent()) return;
     const data = JSON.parse(ev.data);
     if (data.persisted === false) state.livePersisted = false;
     const reason = data.reason && data.reason !== "interrupted" ? data.reason : null;
@@ -395,17 +408,17 @@ export function connectLiveStream(runId, initialMeta) {
   // Named stream_error rather than "error", which EventSource reserves for
   // connection failures.
   es.addEventListener("stream_error", (ev) => {
-    if (state.eventSource === es) finish("disconnected", JSON.parse(ev.data).error || "The live stream reported an error.");
+    if (isCurrent()) finish("disconnected", JSON.parse(ev.data).error || "The live stream reported an error.");
   });
 
   es.addEventListener("stream_idle", (ev) => {
-    if (state.eventSource === es) finish("disconnected", JSON.parse(ev.data).message || "The live stream stopped after a long idle period.");
+    if (isCurrent()) finish("disconnected", JSON.parse(ev.data).message || "The live stream stopped after a long idle period.");
   });
 
   // EventSource reconnects on its own after a dropped connection, and the
   // server replays the run's history, so only a permanent failure ends it.
   es.onerror = () => {
-    if (state.eventSource !== es) return;
+    if (!isCurrent()) return;
     if (es.readyState === EventSource.CLOSED) {
       finish(
         "disconnected",
@@ -414,14 +427,14 @@ export function connectLiveStream(runId, initialMeta) {
           : "Live stream closed. If the server restarted, open the new link printed by tool-eval-bench serve, or reopen the run to keep watching."
       );
     } else {
-      state.liveNote = "Connection lost, reconnecting…";
+      state.liveReconnecting = true;
       renderLiveObserverPane();
     }
   };
   es.onopen = () => {
-    if (state.eventSource !== es) return;
-    if (state.liveNote === "Connection lost, reconnecting…") {
-      state.liveNote = null;
+    if (!isCurrent()) return;
+    if (state.liveReconnecting) {
+      state.liveReconnecting = false;
       renderLiveObserverPane();
     }
   };
