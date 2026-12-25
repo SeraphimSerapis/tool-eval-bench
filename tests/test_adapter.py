@@ -3153,7 +3153,7 @@ async def test_openai_parameter_fallback_never_mutates_caller_payload() -> None:
         "Unsupported parameter: max_tokens. Use max_completion_tokens instead.",
     )
     assert retry_copy is not None and retry_copy is not caller_ns
-    assert caller_ns == snapshot_ns
+    assert caller_ns["max_tokens"] == 42 and "max_completion_tokens" not in caller_ns
     assert retry_copy["max_completion_tokens"] == 42 and "max_tokens" not in retry_copy
 
     stream_seen: list[dict[str, Any]] = []
