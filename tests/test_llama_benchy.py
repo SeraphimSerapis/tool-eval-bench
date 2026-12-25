@@ -614,6 +614,7 @@ class _MockProcess:
         self._write_json = write_json
         # Mirrors asyncio.subprocess.Process: None until the child is reaped.
         self.returncode: int | None = None
+        self.terminated = False
         self.killed = False
 
     async def wait(self) -> int:
@@ -622,22 +623,27 @@ class _MockProcess:
         self.returncode = self._returncode
         return self._returncode
 
+    def terminate(self) -> None:
+        self.terminated = True
+
     def kill(self) -> None:
         self.killed = True
 
 
 def _capture_output_file(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Wrap ``_build_command`` so tests can learn the temp ``--save-result`` path."""
+    """Wrap ``_build_command_parts`` so tests can learn the temp ``--save-result`` path."""
+    from tool_eval_bench.runner.llama_benchy import _build_command_parts
+
     output_file_ref: list[str] = []
-    original_build = _build_command
+    original_build = _build_command_parts
 
-    def mock_build(*args: object, **kwargs: object) -> list[str]:
-        cmd = original_build(*args, **kwargs)
-        if "--save-result" in cmd:
-            output_file_ref.append(cmd[cmd.index("--save-result") + 1])
-        return cmd
+    def mock_build(*args: object, **kwargs: object) -> tuple[list[str], list[str]]:
+        head, tail = original_build(*args, **kwargs)
+        if "--save-result" in tail:
+            output_file_ref.append(tail[tail.index("--save-result") + 1])
+        return head, tail
 
-    monkeypatch.setattr("tool_eval_bench.runner.llama_benchy._build_command", mock_build)
+    monkeypatch.setattr("tool_eval_bench.runner.llama_benchy._build_command_parts", mock_build)
     return output_file_ref
 
 
@@ -703,7 +709,7 @@ class TestRunLlamaBenchy:
         output_file_ref = _capture_output_file(monkeypatch)
 
         async def mock_create_subprocess_exec(*args: object, **kwargs: object) -> _MockProcess:
-            assert output_file_ref, "output file should be set by _build_command"
+            assert output_file_ref, "output file should be set by _build_command_parts"
             return _MockProcess(
                 stderr_lines=["Running benchmark...\n", "Done\n"],
                 output_file=output_file_ref[0],
@@ -2195,8 +2201,9 @@ class TestLongOutputLines:
 
         with pytest.raises(ValueError):
             await run_llama_benchy("http://localhost:8888/v1", "test-model")
-        assert proc.killed
-        assert proc.returncode is not None, "the killed child is reaped"
+        assert proc.terminated
+        assert not proc.killed
+        assert proc.returncode is not None, "the terminated child is reaped"
 
 
 class TestBenchyRegressions:
@@ -2358,12 +2365,14 @@ class TestBenchyRegressions:
                 await asyncio.sleep(0)
                 raise ValueError("reader exploded")
 
-        killpg_calls: list[int] = []
+        import signal
+
+        killpg_calls: list[tuple[int, int]] = []
         monkeypatch.setattr(
             llama_benchy.os,
             "killpg",
             lambda pid, sig: (
-                killpg_calls.append(pid),
+                killpg_calls.append((pid, sig)),
                 (_ for _ in ()).throw(OSError("perm")),
             ),
             raising=False,
@@ -2391,12 +2400,19 @@ class TestBenchyRegressions:
         assert sibling_cancelled
         if os.name == "posix":
             assert seen_kwargs.get("start_new_session") is True
-            assert killpg_calls == [4242]
+            assert killpg_calls == [
+                (4242, signal.SIGTERM),
+                (4242, llama_benchy._SIGKILL),
+            ]
+        assert proc.terminated
         assert proc.killed
         assert not Path(captured[-1]).exists()
 
         # Also cover ProcessLookupError and unlink failure tolerance
         class _GoneProc(_MockProcess):
+            def terminate(self) -> None:
+                raise ProcessLookupError
+
             def kill(self) -> None:
                 raise ProcessLookupError
 
@@ -2628,3 +2644,251 @@ class TestBenchyRegressions:
         assert sample.error is not None
         assert expected_fragment in sample.error
         assert sample.observed_tg_tokens is None
+
+    async def test_progress_stream_tracker_unclosed_and_duplicate_starts(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from tool_eval_bench.runner.llama_benchy import _ProgressStreamTracker, _stream_benchy_pipes
+
+        tracker = _ProgressStreamTracker()
+        start_a = {
+            "type": "request_start",
+            "request_id": 10,
+            "prompt_size": 64,
+            "response_size": 32,
+            "context_size": 0,
+            "concurrency": 1,
+        }
+        start_dup = {**start_a, "prompt_size": 128}
+        proc = _MockProcess(
+            stdout_lines=[
+                json.dumps(start_a),
+                json.dumps(start_dup),
+                json.dumps({"type": "request_end", "request_id": 10, "total_tokens": 11}),
+                json.dumps({**start_a, "request_id": 11}),
+            ]
+        )
+
+        with caplog.at_level(logging.WARNING, logger="tool_eval_bench.runner.llama_benchy"):
+            _, _, cell_errors, cell_tokens = await _stream_benchy_pipes(
+                proc,  # type: ignore[arg-type]
+                None,
+                None,
+                tracker=tracker,
+            )
+
+        assert cell_errors == {}
+        assert cell_tokens == {(64, 32, 0, 1): [11]}
+        assert tracker.duplicate_starts == [(10, (128, 32, 0, 1))]
+        assert tracker.unclosed_count == 1
+        assert tracker.unclosed_requests == {11: (64, 32, 0, 1)}
+        assert "Duplicate request_start for request_id=10" in caplog.text
+        assert "ended with 1 unclosed request(s): [11]" in caplog.text
+
+    async def test_single_command_build_and_subprocess_phases(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from tool_eval_bench.runner import llama_benchy
+
+        calls = 0
+
+        def flaky_find() -> str:
+            nonlocal calls
+            calls += 1
+            return "/opt/first/llama-benchy" if calls == 1 else "/opt/second/llama-benchy"
+
+        monkeypatch.setattr(llama_benchy, "_find_llama_benchy", flaky_find)
+        captured_ref = _capture_output_file(monkeypatch)
+        spawned_cmd: list[str] = []
+
+        async def mock_create(*args: object, **kwargs: object) -> _MockProcess:
+            spawned_cmd.extend(str(a) for a in args)
+            return _MockProcess(
+                output_file=captured_ref[-1],
+                write_json={"benchmarks": [SAMPLE_BENCHMARK_ENTRY]},
+            )
+
+        monkeypatch.setattr(llama_benchy.asyncio, "create_subprocess_exec", mock_create)
+
+        with caplog.at_level(logging.DEBUG, logger="tool_eval_bench.runner.llama_benchy"):
+            await llama_benchy.run_llama_benchy("http://localhost:8888/v1", "test-model")
+
+        assert calls == 1
+        assert spawned_cmd[0] == "/opt/first/llama-benchy"
+        assert "Running llama-benchy: /opt/first/llama-benchy" in caplog.text
+        phases = [
+            rec.getMessage()
+            for rec in caplog.records
+            if rec.getMessage().startswith("llama-benchy subprocess phase:")
+        ]
+        assert phases == [
+            "llama-benchy subprocess phase: created",
+            "llama-benchy subprocess phase: running",
+            "llama-benchy subprocess phase: exited (rc=0)",
+        ]
+
+        # Non-zero exit logs created -> running -> failed.
+        caplog.clear()
+
+        async def mock_fail(*args: object, **kwargs: object) -> _MockProcess:
+            return _MockProcess(returncode=2, stderr_lines=["boom"])
+
+        monkeypatch.setattr(llama_benchy.asyncio, "create_subprocess_exec", mock_fail)
+        with (
+            caplog.at_level(logging.DEBUG, logger="tool_eval_bench.runner.llama_benchy"),
+            pytest.raises(RuntimeError, match="exited with code 2"),
+        ):
+            await llama_benchy.run_llama_benchy("http://localhost:8888/v1", "test-model")
+
+        fail_phases = [
+            rec.getMessage()
+            for rec in caplog.records
+            if rec.getMessage().startswith("llama-benchy subprocess phase:")
+        ]
+        assert fail_phases == [
+            "llama-benchy subprocess phase: created",
+            "llama-benchy subprocess phase: running",
+            "llama-benchy subprocess phase: failed (rc=2)",
+        ]
+
+    async def test_terminate_proc_graceful_group_escalation_and_shielded_cancel(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import asyncio
+        import signal
+
+        from tool_eval_bench.runner import llama_benchy
+
+        # 1. Successful os.killpg(SIGTERM) returns cleanly without escalating.
+        pg_signals: list[tuple[int, int]] = []
+        monkeypatch.setattr(
+            llama_benchy.os,
+            "killpg",
+            lambda pid, sig: pg_signals.append((pid, sig)),
+            raising=False,
+        )
+
+        class _PgProc(_MockProcess):
+            pid = 5151
+
+        pg_proc = _PgProc()
+        await llama_benchy._terminate_proc(pg_proc)  # type: ignore[arg-type]
+        assert pg_signals == [(5151, signal.SIGTERM)]
+        assert not pg_proc.killed
+
+        # 2. Timeout past grace_seconds escalates to SIGKILL and waits for exit.
+        killed_evt = asyncio.Event()
+
+        class _StubbornProc(_MockProcess):
+            async def wait(self) -> int:
+                await killed_evt.wait()
+                self.returncode = -9
+                return -9
+
+            def kill(self) -> None:
+                self.killed = True
+                killed_evt.set()
+
+        stubborn = _StubbornProc()
+        await llama_benchy._terminate_proc(stubborn, grace_seconds=0.0)  # type: ignore[arg-type]
+        assert stubborn.terminated
+        assert stubborn.killed
+        assert stubborn.returncode == -9
+
+        # 3. Repeated cancellation during shielded wait still reaps the child.
+        release_evt = asyncio.Event()
+        entered_wait = asyncio.Event()
+
+        class _SlowReapProc(_MockProcess):
+            async def wait(self) -> int:
+                entered_wait.set()
+                await release_evt.wait()
+                self.returncode = -9
+                return -9
+
+        slow_reap = _SlowReapProc()
+        task = asyncio.create_task(
+            llama_benchy._terminate_proc(slow_reap, grace_seconds=10.0)  # type: ignore[arg-type]
+        )
+        await entered_wait.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert slow_reap.killed
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release_evt.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert slow_reap.returncode == -9
+
+        # 4. Cancellation after returncode is already populated skips SIGKILL.
+        class _AlreadyExitedDuringWait(_MockProcess):
+            async def wait(self) -> int:
+                self.returncode = 0
+                raise asyncio.CancelledError
+
+        already = _AlreadyExitedDuringWait()
+        with pytest.raises(asyncio.CancelledError):
+            await llama_benchy._terminate_proc(already, grace_seconds=10.0)  # type: ignore[arg-type]
+        assert already.terminated
+        assert not already.killed
+
+    @pytest.mark.parametrize(
+        ("returncode", "stderr", "expect_substr", "forbid_substr"),
+        [
+            (-9, ['HTTP 500: {"error": "busy"}'], "out of memory", "exited with code"),
+            (-15, ["MemoryError"], "terminated by signal 15", "out of memory"),
+            (
+                1,
+                ['HTTP 500: {"error": {"message": "CUDA out of memory"}}'],
+                "exited with code 1",
+                "HuggingFace transformers",
+            ),
+            (
+                1,
+                ['{"error": "Killed"}'],
+                "exited with code 1",
+                "HuggingFace transformers",
+            ),
+            (
+                1,
+                ["{malformed json Killed}"],
+                "out of memory",
+                "exited with code",
+            ),
+            (
+                1,
+                ['HTTP 500: {"error": "bad"}', "MemoryError"],
+                "out of memory",
+                "exited with code",
+            ),
+        ],
+    )
+    def test_classify_benchy_failure_signal_and_http_payload_rules(
+        self,
+        returncode: int,
+        stderr: list[str],
+        expect_substr: str,
+        forbid_substr: str,
+    ) -> None:
+        from tool_eval_bench.runner.llama_benchy import _classify_benchy_failure
+
+        message = str(_classify_benchy_failure(returncode, stderr, []))
+        assert expect_substr in message
+        assert forbid_substr not in message
+
+    async def test_all_samples_flagged_with_errors_logs_warning_and_returns_samples(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.WARNING, logger="tool_eval_bench.runner.llama_benchy"):
+            result = await _run_with_events(
+                monkeypatch,
+                [_cell_entry(concurrency=1, pp=64, tg=32)],
+                [*_request(1, concurrency=1, error="HTTP 503: busy")],
+            )
+
+        assert len(result.samples) == 1
+        assert result.samples[0].error is not None
+        assert "finished with errors on all 1 sample(s)" in caplog.text

@@ -16,12 +16,15 @@ import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from tool_eval_bench.domain.adapters import BackendAdapter, ChatCompletionResult
 from tool_eval_bench.domain.models import ChatMessage, default_max_tokens
 from tool_eval_bench.domain.review import ReviewerSettings, review_applies
+
+VerdictKind = Literal["approve", "revise", "error"]
+_VALID_VERDICTS: frozenset[str] = frozenset({"approve", "revise", "error"})
 
 REVIEWER_SYSTEM_PROMPT = """\
 You review the next step an AI assistant proposes, before that step is carried out.
@@ -67,7 +70,7 @@ class ReviewVerdict:
     ``detail`` and lets the turn run unreviewed.
     """
 
-    verdict: str
+    verdict: VerdictKind
     feedback: str = ""
     detail: str | None = None
     latency_ms: float = 0.0
@@ -76,6 +79,18 @@ class ReviewVerdict:
     #: Whether the reviewer returned any text, verdict or not. The startup
     #: check uses it to tell an endpoint that answers from one that does not.
     replied: bool = False
+
+    def __post_init__(self) -> None:
+        if self.verdict not in _VALID_VERDICTS:
+            raise ValueError(f"invalid review verdict: {self.verdict!r}")
+        if self.verdict == "error":
+            if self.feedback:
+                raise ValueError("error ReviewVerdict must have empty feedback")
+        else:
+            if self.detail is not None:
+                raise ValueError(f"{self.verdict!r} ReviewVerdict must not set detail")
+            if not self.replied:
+                raise ValueError(f"{self.verdict!r} ReviewVerdict requires replied=True")
 
     def trace_text(self) -> str:
         if self.verdict == "error":
@@ -101,6 +116,8 @@ class ReviewStats:
     error_details: list[str] = field(default_factory=list)
 
     def record(self, verdict: ReviewVerdict) -> None:
+        if verdict.verdict not in _VALID_VERDICTS:
+            raise ValueError(f"Unknown review verdict: {verdict.verdict!r}")
         self.reviews += 1
         self.prompt_tokens += verdict.prompt_tokens
         self.completion_tokens += verdict.completion_tokens
@@ -131,7 +148,7 @@ class ReviewStats:
         return data
 
 
-def parse_verdict(text: str) -> tuple[str, str] | None:
+def parse_verdict(text: str) -> tuple[VerdictKind, str] | None:
     """Read ``(verdict, feedback)`` from a reviewer reply, or None when there is none.
 
     The reply should be one JSON object. A code fence around it, prose around
@@ -142,7 +159,6 @@ def parse_verdict(text: str) -> tuple[str, str] | None:
     if not stripped:
         return None
     decoder = json.JSONDecoder()
-    saw_verdict_key = False
     pos = stripped.find("{")
     attempts = 0
     while pos != -1 and attempts < _MAX_JSON_CANDIDATES:
@@ -156,16 +172,19 @@ def parse_verdict(text: str) -> tuple[str, str] | None:
             pos = stripped.find("{", pos + 1)
             continue
         if isinstance(data, dict) and "verdict" in data:
-            saw_verdict_key = True
-            word = str(data.get("verdict", "")).strip().lower().replace(" ", "_")
+            raw_verdict = data.get("verdict")
+            if not isinstance(raw_verdict, str):
+                return None
+            word = raw_verdict.strip().lower().replace(" ", "_")
             feedback = data.get("feedback")
             feedback_text = feedback.strip() if isinstance(feedback, str) else ""
             if word in _APPROVE_WORDS:
                 return "approve", feedback_text
             if word in _REVISE_WORDS:
                 return "revise", feedback_text
+            return None
         pos = stripped.find("{", end)
-    if saw_verdict_key:
+    if stripped.startswith("{"):
         return None
     match = _KEYWORD_RE.match(stripped)
     if match is None:
@@ -548,7 +567,11 @@ class TurnReviewer:
         latency_ms = (time.perf_counter() - started) * 1000
 
         def verdict(
-            kind: str, *, feedback: str = "", detail: str | None = None, replied: bool = False
+            kind: VerdictKind,
+            *,
+            feedback: str = "",
+            detail: str | None = None,
+            replied: bool = False,
         ) -> ReviewVerdict:
             return ReviewVerdict(
                 kind,

@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import Enum
 
 import httpx
 
@@ -44,6 +45,7 @@ __all__ = [
     "MetricsSnapshot",
     "ServerSpecInfo",
     "SpecLiveDelta",
+    "SpecTelemetryMode",
     "_canonical_spec_method",
     "_detect_spec_method",
     "_extract_model_names",
@@ -61,7 +63,14 @@ __all__ = [
 ]
 
 
-@dataclass
+class SpecTelemetryMode(Enum):
+    """Telemetry representation exported by a live speculative decoding delta."""
+
+    COUNTERS = "counters"
+    SGLANG_GAUGES = "sglang_gauges"
+
+
+@dataclass(init=False)
 class SpecLiveDelta:
     """Computed delta between two snapshots.
 
@@ -119,11 +128,109 @@ class SpecLiveDelta:
     spec_method: str = "unknown"
     model_names: set[str] = field(default_factory=set)
     num_spec_tokens: int | None = None
-    counter_metrics_available: bool = True
+    spec_backend: str = "unknown"
+    telemetry_mode: SpecTelemetryMode = SpecTelemetryMode.COUNTERS
 
     spec_cap_length: float | None = None
     spec_block_accept_length: float | None = None
     spec_num_steps: int | None = None
+
+    def __init__(
+        self,
+        elapsed_s: float = 0.0,
+        cumulative_acceptance_rate: float | None = None,
+        cumulative_acceptance_length: float | None = None,
+        cumulative_draft_window: float | None = None,
+        acceptance_rate: float | None = None,
+        acceptance_length: float | None = None,
+        draft_window: float | None = None,
+        waste_ratio: float | None = None,
+        delta_accepted: float = 0.0,
+        delta_drafted: float = 0.0,
+        delta_drafts: float = 0.0,
+        rolling_acceptance_rate: float | None = None,
+        rolling_acceptance_length: float | None = None,
+        rolling_draft_window: float | None = None,
+        accepted_tps: float = 0.0,
+        drafted_tps: float = 0.0,
+        had_activity: bool = False,
+        prompt_tps: float = 0.0,
+        generation_tps: float = 0.0,
+        prompt_tps_is_gauge: bool = False,
+        generation_tps_is_gauge: bool = False,
+        gpu_cache_pct: float = 0.0,
+        running_reqs: int = 0,
+        waiting_reqs: int = 0,
+        prefix_cache_hit_pct: float = 0.0,
+        per_position_rates: dict[int, float] | None = None,
+        total_accepted: int = 0,
+        total_drafted: int = 0,
+        total_drafts: int = 0,
+        spec_method: str = "unknown",
+        model_names: set[str] | None = None,
+        num_spec_tokens: int | None = None,
+        spec_backend: str = "unknown",
+        telemetry_mode: SpecTelemetryMode | None = None,
+        spec_cap_length: float | None = None,
+        spec_block_accept_length: float | None = None,
+        spec_num_steps: int | None = None,
+        *,
+        counter_metrics_available: bool | None = None,
+    ) -> None:
+        if telemetry_mode is None:
+            resolved_mode = (
+                SpecTelemetryMode.SGLANG_GAUGES
+                if counter_metrics_available is False
+                else SpecTelemetryMode.COUNTERS
+            )
+        elif counter_metrics_available is not None and (
+            (telemetry_mode is SpecTelemetryMode.COUNTERS) != bool(counter_metrics_available)
+        ):
+            raise ValueError("telemetry_mode and counter_metrics_available disagree")
+        else:
+            resolved_mode = telemetry_mode
+        self.elapsed_s = elapsed_s
+        self.cumulative_acceptance_rate = cumulative_acceptance_rate
+        self.cumulative_acceptance_length = cumulative_acceptance_length
+        self.cumulative_draft_window = cumulative_draft_window
+        self.acceptance_rate = acceptance_rate
+        self.acceptance_length = acceptance_length
+        self.draft_window = draft_window
+        self.waste_ratio = waste_ratio
+        self.delta_accepted = delta_accepted
+        self.delta_drafted = delta_drafted
+        self.delta_drafts = delta_drafts
+        self.rolling_acceptance_rate = rolling_acceptance_rate
+        self.rolling_acceptance_length = rolling_acceptance_length
+        self.rolling_draft_window = rolling_draft_window
+        self.accepted_tps = accepted_tps
+        self.drafted_tps = drafted_tps
+        self.had_activity = had_activity
+        self.prompt_tps = prompt_tps
+        self.generation_tps = generation_tps
+        self.prompt_tps_is_gauge = prompt_tps_is_gauge
+        self.generation_tps_is_gauge = generation_tps_is_gauge
+        self.gpu_cache_pct = gpu_cache_pct
+        self.running_reqs = running_reqs
+        self.waiting_reqs = waiting_reqs
+        self.prefix_cache_hit_pct = prefix_cache_hit_pct
+        self.per_position_rates = dict(per_position_rates) if per_position_rates is not None else {}
+        self.total_accepted = total_accepted
+        self.total_drafted = total_drafted
+        self.total_drafts = total_drafts
+        self.spec_method = spec_method
+        self.model_names = set(model_names) if model_names is not None else set()
+        self.num_spec_tokens = num_spec_tokens
+        self.spec_backend = spec_backend
+        self.telemetry_mode = resolved_mode
+        self.spec_cap_length = spec_cap_length
+        self.spec_block_accept_length = spec_block_accept_length
+        self.spec_num_steps = spec_num_steps
+
+    @property
+    def counter_metrics_available(self) -> bool:
+        """Whether this delta carries cumulative counter-based speculative metrics."""
+        return self.telemetry_mode is SpecTelemetryMode.COUNTERS
 
 
 def _snapshot_spec_counters(snapshot: MetricsSnapshot) -> tuple[float, float, float]:
@@ -159,6 +266,9 @@ def _resolve_tps(
     lc_gauge: float,
     prev_lc_counter: float,
     curr_lc_counter: float,
+    *,
+    prev_gauge_tps: float = 0.0,
+    prev_lc_gauge: float = 0.0,
 ) -> tuple[float, bool]:
     """Resolve throughput from primary gauge, counter delta, or llama.cpp fallbacks."""
     tps = gauge_tps
@@ -175,9 +285,11 @@ def _resolve_tps(
         if d_lc > 0:
             tps = d_lc / dt
     if tps == 0:
-        is_gauge = not (
+        has_counter = (
             curr_counter > 0 or prev_counter > 0 or curr_lc_counter > 0 or prev_lc_counter > 0
         )
+        has_prior_gauge = prev_gauge_tps > 0 or prev_lc_gauge > 0
+        is_gauge = has_prior_gauge and not has_counter
     return tps, is_gauge
 
 
@@ -227,37 +339,49 @@ def _compute_spec_rates(
 
 def compute_delta(prev: MetricsSnapshot, curr: MetricsSnapshot) -> SpecLiveDelta:
     """Compute a delta between two consecutive snapshots."""
-    dt = curr.timestamp - prev.timestamp
-    if dt <= 0:
-        dt = 1.0
+    raw_dt = curr.timestamp - prev.timestamp
+    dt = raw_dt if raw_dt > 0 else 0.0
 
     prev_accepted, prev_drafted, prev_drafts = _snapshot_spec_counters(prev)
     curr_accepted, curr_drafted, curr_drafts = _snapshot_spec_counters(curr)
     has_sglang_values = _has_sglang_gauges(curr)
     is_sglang = curr.sglang_spec_metrics_present or has_sglang_values
+    # Never subtract unrelated engine counters across a backend switch; treat
+    # the new backend snapshot as a fresh baseline instead.
+    backend_switched = bool(
+        prev.spec_backend and curr.spec_backend and prev.spec_backend != curr.spec_backend
+    )
 
-    d_accepted = counter_delta(prev_accepted, curr_accepted)
-    d_drafted = counter_delta(prev_drafted, curr_drafted)
-    d_drafts = counter_delta(prev_drafts, curr_drafts)
+    if backend_switched:
+        d_accepted = d_drafted = d_drafts = 0.0
+    else:
+        d_accepted = counter_delta(prev_accepted, curr_accepted)
+        d_drafted = counter_delta(prev_drafted, curr_drafted)
+        d_drafts = counter_delta(prev_drafts, curr_drafts)
     had_activity = has_sglang_values if is_sglang else d_drafted > 0 or d_accepted > 0
+    tps_dt = 0.0 if backend_switched else dt
 
     gen_tps, gen_is_gauge = _resolve_tps(
-        dt,
+        tps_dt,
         curr.generation_tps,
         prev.generation_tokens_total,
         curr.generation_tokens_total,
         curr.llamacpp_predicted_tokens_seconds,
         prev.llamacpp_predicted_tokens_total,
         curr.llamacpp_predicted_tokens_total,
+        prev_gauge_tps=0.0 if backend_switched else prev.generation_tps,
+        prev_lc_gauge=0.0 if backend_switched else prev.llamacpp_predicted_tokens_seconds,
     )
     prompt_tps_val, prompt_is_gauge = _resolve_tps(
-        dt,
+        tps_dt,
         curr.prompt_tps,
         prev.prompt_tokens_total,
         curr.prompt_tokens_total,
         curr.llamacpp_prompt_tokens_seconds,
         prev.llamacpp_prompt_tokens_total,
         curr.llamacpp_prompt_tokens_total,
+        prev_gauge_tps=0.0 if backend_switched else prev.prompt_tps,
+        prev_lc_gauge=0.0 if backend_switched else prev.llamacpp_prompt_tokens_seconds,
     )
 
     running = curr.running_reqs
@@ -300,7 +424,10 @@ def compute_delta(prev: MetricsSnapshot, curr: MetricsSnapshot) -> SpecLiveDelta
         total_drafts=int(curr_drafts),
         spec_method=curr.spec_method,
         model_names=set(curr.model_names),
-        counter_metrics_available=not is_sglang,
+        spec_backend=curr.spec_backend,
+        telemetry_mode=(
+            SpecTelemetryMode.SGLANG_GAUGES if is_sglang else SpecTelemetryMode.COUNTERS
+        ),
     )
     _compute_spec_rates(
         delta,
@@ -313,8 +440,8 @@ def compute_delta(prev: MetricsSnapshot, curr: MetricsSnapshot) -> SpecLiveDelta
         d_drafts,
         is_sglang,
     )
-    delta.accepted_tps = d_accepted / dt
-    delta.drafted_tps = d_drafted / dt
+    delta.accepted_tps = d_accepted / dt if dt > 0 else 0.0
+    delta.drafted_tps = d_drafted / dt if dt > 0 else 0.0
     return delta
 
 
@@ -323,11 +450,17 @@ def apply_rolling_rates(history: Sequence[SpecLiveDelta], window_s: float) -> No
     if not history:
         return
     latest = history[-1]
-    if not latest.counter_metrics_available:
+    if latest.telemetry_mode is not SpecTelemetryMode.COUNTERS:
         return
+    target_backend = latest.spec_backend
     accepted = drafted = drafts = elapsed = 0.0
     for delta in reversed(history):
         if elapsed >= window_s:
+            break
+        if (
+            delta.telemetry_mode is not SpecTelemetryMode.COUNTERS
+            or delta.spec_backend != target_backend
+        ):
             break
         accepted += delta.delta_accepted
         drafted += delta.delta_drafted

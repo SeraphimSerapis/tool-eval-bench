@@ -423,3 +423,22 @@ async def test_fragmented_parallel_calls_reasoning_and_usage_roundtrip():
     assert result.finish_reason == "tool_calls"
     assert result.completion_tokens == 20
     assert _assistant_message(result)["reasoning_content"] == result.reasoning
+
+
+def test_mixed_vllm_and_tensorfold_counters_are_not_summed():
+    mixed = (
+        "vllm:spec_decode_num_draft_tokens_total 10\n"
+        "vllm:spec_decode_num_accepted_tokens_total 6\n"
+        "vllm:spec_decode_num_drafts_total 4\n"
+        "vllm:num_requests_running 0\n"
+        "vllm:generation_tokens_total 12\n"
+        "tensorfold:spec_decode_num_draft_tokens_total 25\n"
+        "tensorfold:spec_decode_num_accepted_tokens_total 20\n"
+        "tensorfold:spec_decode_num_drafts_total 8\n"
+        "tensorfold:num_requests_running 5\n"
+        "tensorfold:generation_tokens_total 90\n"
+    )
+    snap = _parse_snapshot(mixed)
+    assert snap.spec_backend == "vllm"
+    assert (snap.draft_tokens, snap.accepted_tokens, snap.num_drafts) == (10.0, 6.0, 4.0)
+    assert (snap.running_reqs, snap.generation_tokens_total) == (0.0, 12.0)

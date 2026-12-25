@@ -23,12 +23,14 @@ import json
 import logging
 import math
 import os
+import re
 import shlex
 import shutil
 import signal
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -146,24 +148,25 @@ def redact_arguments(cmd: list[str]) -> list[str]:
     Covers the channels an endpoint credential can travel by: an ``--api-key``
     value, under any abbreviation llama-benchy accepts, and anything embedded
     in a URL argument. The ``--post-run-cmd`` value is withheld the same way.
+    A withheld option immediately followed by another ``--*`` option is left
+    as a dangling flag instead of swallowing the next option name.
     """
     redacted: list[str] = []
-    redact_next = False
-
-    for arg in cmd:
-        if redact_next:
-            redacted.append("<redacted>")
-            redact_next = False
-            continue
+    index = 0
+    while index < len(cmd):
+        arg = cmd[index]
         flag, separator, _ = arg.partition("=")
         if arg.startswith("--") and _withheld_option(flag):
             if separator:
                 redacted.append(f"{flag}=<redacted>")
             else:
                 redacted.append(arg)
-                redact_next = True
+                if index + 1 < len(cmd) and not cmd[index + 1].startswith("--"):
+                    redacted.append("<redacted>")
+                    index += 1
         else:
             redacted.append(_redact_argument(arg))
+        index += 1
 
     return redacted
 
@@ -734,12 +737,87 @@ _OOM_MARKERS = (
     "out of memory",
     "Cannot allocate memory",
 )
+_OOM_ERROR_MESSAGE = (
+    "llama-benchy was killed — likely out of memory (OOM).\n"
+    "This can happen when the HuggingFace transformers library "
+    "loads tokenizer data for large models, consuming excessive "
+    "RAM in the subprocess."
+)
+_HTTP_FAILURE_RE = re.compile(r"\bHTTP(?:/\d(?:\.\d)?)?\s+[45]\d\d\b")
+_SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
+_TERMINATE_GRACE_SECONDS = 2.0
+
+
+class _SubprocessPhase(Enum):
+    """Lifecycle states for a managed llama-benchy subprocess."""
+
+    CREATED = "created"
+    RUNNING = "running"
+    EXITED = "exited"
+    FAILED = "failed"
+
+
+class _ProgressStreamTracker:
+    """Tracks per-request lifecycle and cell outcomes from progress JSONL events.
+
+    Progress events carry no phase field, so requests stay correlated strictly
+    by the shared ``(prompt_size, response_size, context_size, concurrency)``
+    cell key.
+    """
+
+    def __init__(self) -> None:
+        self.request_cells: dict[int, tuple[int, int, int, int]] = {}
+        self.cell_errors: dict[tuple[int, int, int, int], list[str]] = {}
+        self.cell_tokens: dict[tuple[int, int, int, int], list[int]] = {}
+        self.duplicate_starts: list[tuple[int, tuple[int, int, int, int]]] = []
+
+    @property
+    def unclosed_requests(self) -> dict[int, tuple[int, int, int, int]]:
+        """Copy of request IDs that started without a matching ``request_end``."""
+        return dict(self.request_cells)
+
+    @property
+    def unclosed_count(self) -> int:
+        """Number of started requests that have not yet ended."""
+        return len(self.request_cells)
+
+    def handle_event(self, event: dict[str, Any]) -> None:
+        """Process one parsed JSONL progress event dict."""
+        event_type = event.get("type")
+        request_id = _coerce_int(event.get("request_id"))
+        if event_type == "request_start" and request_id is not None:
+            cell = _progress_cell_key(event)
+            if cell is not None:
+                if request_id in self.request_cells:
+                    logger.warning(
+                        "Duplicate request_start for request_id=%d (existing=%s, ignored=%s)",
+                        request_id,
+                        self.request_cells[request_id],
+                        cell,
+                    )
+                    self.duplicate_starts.append((request_id, cell))
+                else:
+                    self.request_cells[request_id] = cell
+        elif event_type == "request_end":
+            cell = self.request_cells.pop(request_id, None) if request_id is not None else None
+            if cell is None and ("prompt_size" in event or "response_size" in event):
+                cell = _progress_cell_key(event)
+            if cell is not None:
+                error = event.get("error")
+                if error:
+                    self.cell_errors.setdefault(cell, []).append(str(error))
+                else:
+                    total_tokens = event.get("total_tokens")
+                    if isinstance(total_tokens, int) and not isinstance(total_tokens, bool):
+                        self.cell_tokens.setdefault(cell, []).append(total_tokens)
 
 
 async def _stream_benchy_pipes(
     proc: asyncio.subprocess.Process,
     on_output: Callable[[str], None] | None,
     on_progress: Callable[[dict[str, Any]], None] | None,
+    *,
+    tracker: _ProgressStreamTracker | None = None,
 ) -> tuple[
     list[str],
     list[str],
@@ -750,9 +828,7 @@ async def _stream_benchy_pipes(
     stderr, stdout = proc.stderr, proc.stdout
     stderr_lines: list[str] = []
     stdout_lines: list[str] = []
-    request_cells: dict[int, tuple[int, int, int, int]] = {}
-    cell_errors: dict[tuple[int, int, int, int], list[str]] = {}
-    cell_tokens: dict[tuple[int, int, int, int], list[int]] = {}
+    progress_tracker = tracker if tracker is not None else _ProgressStreamTracker()
 
     async def _read_stderr() -> None:
         if stderr is None:
@@ -776,24 +852,7 @@ async def _stream_benchy_pipes(
                 if line:
                     stdout_lines.append(line)
                 continue
-            event_type = event.get("type")
-            request_id = _coerce_int(event.get("request_id"))
-            if event_type == "request_start" and request_id is not None:
-                cell = _progress_cell_key(event)
-                if cell is not None:
-                    request_cells[request_id] = cell
-            elif event_type == "request_end":
-                cell = request_cells.pop(request_id, None) if request_id is not None else None
-                if cell is None and ("prompt_size" in event or "response_size" in event):
-                    cell = _progress_cell_key(event)
-                if cell is not None:
-                    error = event.get("error")
-                    if error:
-                        cell_errors.setdefault(cell, []).append(str(error))
-                    else:
-                        total_tokens = event.get("total_tokens")
-                        if isinstance(total_tokens, int) and not isinstance(total_tokens, bool):
-                            cell_tokens.setdefault(cell, []).append(total_tokens)
+            progress_tracker.handle_event(event)
             if on_progress:
                 on_progress(event)
 
@@ -807,21 +866,45 @@ async def _stream_benchy_pipes(
                 task.cancel()
         await asyncio.gather(stderr_task, stdout_task, return_exceptions=True)
 
-    return stderr_lines, stdout_lines, cell_errors, cell_tokens
+    if progress_tracker.unclosed_count:
+        logger.warning(
+            "llama-benchy progress stream ended with %d unclosed request(s): %s",
+            progress_tracker.unclosed_count,
+            sorted(progress_tracker.unclosed_requests),
+        )
+
+    return stderr_lines, stdout_lines, progress_tracker.cell_errors, progress_tracker.cell_tokens
+
+
+def _is_http_error_payload(line: str) -> bool:
+    """Return whether *line* looks like a backend HTTP or JSON error payload."""
+    if _HTTP_FAILURE_RE.search(line):
+        return True
+    stripped = line.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            return isinstance(json.loads(stripped), dict)
+        except json.JSONDecodeError:
+            return False
+    return False
 
 
 def _classify_benchy_failure(
     returncode: int, stderr_lines: list[str], stdout_lines: list[str]
 ) -> RuntimeError:
     """Build a diagnostic RuntimeError for a non-zero llama-benchy exit."""
+    if returncode in (-9, 137):
+        return RuntimeError(_OOM_ERROR_MESSAGE)
+    if returncode < 0:
+        output_text = "\n".join([*stderr_lines[-20:], *stdout_lines[-20:]])
+        return RuntimeError(f"llama-benchy was terminated by signal {-returncode}:\n{output_text}")
+
     tail = stderr_lines[-30:] + stdout_lines[-30:]
-    if returncode in (-9, 137) or any(marker in line for line in tail for marker in _OOM_MARKERS):
-        return RuntimeError(
-            "llama-benchy was killed — likely out of memory (OOM).\n"
-            "This can happen when the HuggingFace transformers library "
-            "loads tokenizer data for large models, consuming excessive "
-            "RAM in the subprocess."
-        )
+    # Backend HTTP/JSON error bodies can quote strings like "out of memory" or
+    # "Killed" even when llama-benchy itself exited cleanly with an HTTP failure.
+    non_http_tail = [line for line in tail if not _is_http_error_payload(line)]
+    if any(marker in line for line in non_http_tail for marker in _OOM_MARKERS):
+        return RuntimeError(_OOM_ERROR_MESSAGE)
 
     is_offline_tokenizer = any(
         "couldn't find them in the cached files" in line or "Error loading tokenizer" in line
@@ -854,22 +937,66 @@ def _classify_benchy_failure(
     return RuntimeError(f"llama-benchy exited with code {returncode}:\n{output_text}")
 
 
-async def _terminate_proc(proc: asyncio.subprocess.Process | None) -> None:
-    """Terminate any lingering subprocess (and its process group on POSIX)."""
-    if proc is None or proc.returncode is not None:
-        return
+def _send_signal(proc: asyncio.subprocess.Process, sig: int, *, graceful: bool) -> None:
+    """Signal *proc* (and its process group on POSIX), tolerating exited children."""
     try:
         pid = getattr(proc, "pid", None)
         if os.name == "posix" and isinstance(pid, int):
             try:
-                os.killpg(pid, signal.SIGKILL)
+                os.killpg(pid, sig)
+                return
             except OSError:
-                proc.kill()
+                pass
+        if graceful:
+            proc.terminate()
         else:
             proc.kill()
     except ProcessLookupError:
         pass
-    await proc.wait()
+
+
+async def _terminate_proc(
+    proc: asyncio.subprocess.Process | None,
+    *,
+    grace_seconds: float = _TERMINATE_GRACE_SECONDS,
+) -> None:
+    """Terminate any lingering subprocess (and its process group on POSIX).
+
+    Sends SIGTERM first and waits up to *grace_seconds* before escalating to
+    SIGKILL, shielding ``proc.wait()`` against repeated cancellations so cleanup
+    completes cleanly.
+    """
+    if proc is None or proc.returncode is not None:
+        return
+
+    wait_task = asyncio.ensure_future(proc.wait())
+    cancelled: asyncio.CancelledError | None = None
+    _send_signal(proc, signal.SIGTERM, graceful=True)
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + grace_seconds
+    escalated = False
+
+    while not wait_task.done():
+        if not escalated:
+            remaining = max(0.0, deadline - loop.time())
+            try:
+                await asyncio.wait_for(asyncio.shield(wait_task), timeout=remaining)
+            except (TimeoutError, asyncio.CancelledError) as exc:
+                if isinstance(exc, asyncio.CancelledError):
+                    cancelled = exc
+                if proc.returncode is None:
+                    _send_signal(proc, _SIGKILL, graceful=False)
+                escalated = True
+        else:
+            try:
+                await asyncio.shield(wait_task)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+
+    if cancelled is not None:
+        raise cancelled
+    await wait_task
 
 
 async def run_llama_benchy(
@@ -921,30 +1048,14 @@ async def run_llama_benchy(
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False, mode="w") as f:
         output_file = f.name
 
+    phase = _SubprocessPhase.CREATED
+    logger.debug("llama-benchy subprocess phase: %s", phase.value)
     proc: asyncio.subprocess.Process | None = None
     try:
-        cmd = _build_command(
-            base_url,
-            model,
-            api_key=api_key,
-            tokenizer=tokenizer,
-            pp=pp,
-            tg=tg,
-            depths=depths,
-            concurrency_levels=concurrency_levels,
-            runs=runs,
-            latency_mode=latency_mode,
-            no_cache=no_cache,
-            skip_coherence=skip_coherence,
-            skip_warmup=skip_warmup,
-            backend=backend,
-            output_file=output_file,
-            extra_args=extra_args,
-            enable_prefix_caching=enable_prefix_caching,
-        )
-        # Build the logged argv without ever passing api_key into the builder
-        # so taint analysis sees no credential path into logger.info.
-        log_head, log_tail = _build_command_parts(
+        # Build the credential-free command parts once so the spawned argv and
+        # logged argv cannot diverge if PATH changes, while keeping api_key out
+        # of the builder feeding logger.info.
+        head, tail = _build_command_parts(
             base_url,
             model,
             tokenizer=tokenizer,
@@ -963,9 +1074,11 @@ async def run_llama_benchy(
             enable_prefix_caching=enable_prefix_caching,
         )
         if api_key and not _has_flag(extra_args, "--api-key"):
-            log_cmd = [*log_head, "--api-key", "<redacted>", *log_tail]
+            cmd = [*head, "--api-key", api_key, *tail]
+            log_cmd = [*head, "--api-key", "<redacted>", *tail]
         else:
-            log_cmd = [*log_head, *log_tail]
+            cmd = [*head, *tail]
+            log_cmd = [*head, *tail]
 
         logger.info("Running llama-benchy: %s", _redact_command(log_cmd))
 
@@ -985,13 +1098,20 @@ async def run_llama_benchy(
             limit=_PIPE_LINE_LIMIT,
             start_new_session=(os.name == "posix"),
         )
+        phase = _SubprocessPhase.RUNNING
+        logger.debug("llama-benchy subprocess phase: %s", phase.value)
 
+        tracker = _ProgressStreamTracker()
         stderr_lines, stdout_lines, cell_errors, cell_tokens = await _stream_benchy_pipes(
-            proc, on_output, on_progress
+            proc, on_output, on_progress, tracker=tracker
         )
         returncode = await proc.wait()
         if returncode != 0:
+            phase = _SubprocessPhase.FAILED
+            logger.debug("llama-benchy subprocess phase: %s (rc=%s)", phase.value, returncode)
             raise _classify_benchy_failure(returncode, stderr_lines, stdout_lines)
+        phase = _SubprocessPhase.EXITED
+        logger.debug("llama-benchy subprocess phase: %s (rc=%s)", phase.value, returncode)
 
         output_path = Path(output_file)
         if not output_path.exists() or output_path.stat().st_size == 0:
@@ -1021,7 +1141,19 @@ async def run_llama_benchy(
                 "every benchmark request failed.\n"
                 f"{_failure_hint(stdout_lines + stderr_lines)}"
             )
+        if all(sample.error for sample in result.samples):
+            logger.warning(
+                "llama-benchy finished with errors on all %d sample(s); returning "
+                "flagged samples for caller reporting.",
+                len(result.samples),
+            )
         return result
+
+    except BaseException:
+        if phase not in (_SubprocessPhase.FAILED, _SubprocessPhase.EXITED):
+            phase = _SubprocessPhase.FAILED
+            logger.debug("llama-benchy subprocess phase: %s", phase.value)
+        raise
 
     finally:
         try:

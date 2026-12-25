@@ -5,7 +5,8 @@ from __future__ import annotations
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import Enum
 
 from tool_eval_bench.domain.engines import (
     FLARE,
@@ -40,9 +41,13 @@ class SpecDecodeCounters:
 
     accepted_tokens: float = 0.0
     draft_tokens: float = 0.0
-    num_drafts: float = 0.0
+    num_drafts: float | None = None
     timestamp: float = 0.0
-    has_num_drafts: bool = True
+
+    @property
+    def has_num_drafts(self) -> bool:
+        """Whether the scrape exported a finite non-negative draft-step counter."""
+        return self.num_drafts is not None
 
     @property
     def acceptance_rate(self) -> float | None:
@@ -54,7 +59,7 @@ class SpecDecodeCounters:
     @property
     def acceptance_length(self) -> float | None:
         """Average output tokens per speculative step, including the verifier token."""
-        if self.num_drafts > 0:
+        if self.num_drafts is not None and self.num_drafts > 0:
             return 1.0 + self.accepted_tokens / self.num_drafts
         return None
 
@@ -132,16 +137,26 @@ def _has_namespaced_spec_counters(
 def _parse_counter_family(
     metrics: PrometheusMetrics, metric_names: dict[str, tuple[str, ...]]
 ) -> tuple[SpecDecodeCounters, bool]:
-    counters = SpecDecodeCounters(timestamp=time.time(), has_num_drafts=False)
+    counters = SpecDecodeCounters(timestamp=time.time())
     matched = False
     for field_name, names in metric_names.items():
         total = _sum_non_negative(metrics, names)
         if total is not None:
             matched = True
             setattr(counters, field_name, total)
-            if field_name == "num_drafts":
-                counters.has_num_drafts = True
     return counters, matched
+
+
+def _has_spec_decode_sample_line(text: str) -> bool:
+    """Whether *text* has a non-comment Prometheus sample whose name mentions ``spec_decode``."""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line[0] == "#":
+            continue
+        name = line.split("{", 1)[0].split(None, 1)[0]
+        if "spec_decode" in name:
+            return True
+    return False
 
 
 def parse_prometheus_spec_metrics(
@@ -313,7 +328,7 @@ async def scrape_spec_metrics(
             return counters
         # Also return if counters are all zero but the metric names are present
         # (server has spec decode but hasn't processed any requests yet)
-        if "spec_decode" in resp.text or _has_namespaced_spec_counters(resp.text):
+        if _has_spec_decode_sample_line(resp.text) or _has_namespaced_spec_counters(resp.text):
             return counters
         return None
     except Exception as exc:
@@ -326,22 +341,141 @@ async def scrape_spec_metrics(
 # ---------------------------------------------------------------------------
 
 
-@dataclass
+class SpecSourceMode(Enum):
+    """Highest-precedence source observed or detected for spec-decode metrics."""
+
+    NONE = "none"
+    PROMETHEUS = "prometheus"
+    TIMINGS = "timings"
+    RESPONSE = "response"
+
+
+_SOURCE_MODE_RANK: dict[SpecSourceMode, int] = {
+    SpecSourceMode.NONE: 0,
+    SpecSourceMode.PROMETHEUS: 1,
+    SpecSourceMode.TIMINGS: 2,
+    SpecSourceMode.RESPONSE: 3,
+}
+
+
+@dataclass(init=False)
 class SpecDecodeInfo:
     """Information about the server's speculative decoding configuration."""
 
     active: bool = False
     method: str = "unknown"  # mtp, draft_model, ngram, eagle, unknown
-    has_prometheus: bool = False
-    has_per_request_timings: bool = False  # llama.cpp: draft_n in response timings
-    # vLLM --per-request-spec-decode-metrics. Learned from the first response
-    # that carries it; once set, the Prometheus scrape around each request is
-    # skipped because the response body is exact and request-scoped.
-    has_per_request_metrics: bool = False
     detail: str = ""
     # Display name of the engine whose counter rules detection applied, or
     # None when no engine-specific rule matched. Log hints name it.
     engine_name: str | None = None
+    source_mode: SpecSourceMode = SpecSourceMode.NONE
+    _has_prometheus: bool = field(default=False, repr=False)
+    _has_per_request_timings: bool = field(default=False, repr=False)
+
+    def __init__(
+        self,
+        active: bool = False,
+        method: str = "unknown",
+        has_prometheus: bool = False,
+        has_per_request_timings: bool = False,
+        has_per_request_metrics: bool = False,
+        detail: str = "",
+        engine_name: str | None = None,
+        source_mode: SpecSourceMode = SpecSourceMode.NONE,
+    ) -> None:
+        self.active = active
+        self.method = method
+        self.detail = detail
+        self.engine_name = engine_name
+        self.source_mode = source_mode
+        self._has_prometheus = bool(has_prometheus) or source_mode is SpecSourceMode.PROMETHEUS
+        self._has_per_request_timings = (
+            bool(has_per_request_timings) or source_mode is SpecSourceMode.TIMINGS
+        )
+        if has_per_request_metrics:
+            self._promote_source(SpecSourceMode.RESPONSE)
+        if self._has_per_request_timings:
+            self._promote_source(SpecSourceMode.TIMINGS)
+        if self._has_prometheus:
+            self._promote_source(SpecSourceMode.PROMETHEUS)
+
+    def _promote_source(self, mode: SpecSourceMode) -> bool:
+        if _SOURCE_MODE_RANK[mode] > _SOURCE_MODE_RANK[self.source_mode]:
+            self.source_mode = mode
+            return True
+        return False
+
+    @property
+    def has_prometheus(self) -> bool:
+        """Whether Prometheus speculative counters were detected on /metrics."""
+        return self._has_prometheus
+
+    @has_prometheus.setter
+    def has_prometheus(self, value: bool) -> None:
+        enabled = bool(value)
+        self._has_prometheus = enabled
+        if enabled:
+            self._promote_source(SpecSourceMode.PROMETHEUS)
+        elif self.source_mode is SpecSourceMode.PROMETHEUS:
+            self.source_mode = (
+                SpecSourceMode.TIMINGS if self._has_per_request_timings else SpecSourceMode.NONE
+            )
+
+    @property
+    def has_per_request_timings(self) -> bool:
+        """Whether the engine reports draft counts in timings (absent ``draft_n`` means zero)."""
+        return self._has_per_request_timings
+
+    @has_per_request_timings.setter
+    def has_per_request_timings(self, value: bool) -> None:
+        enabled = bool(value)
+        self._has_per_request_timings = enabled
+        if enabled:
+            self._promote_source(SpecSourceMode.TIMINGS)
+        elif self.source_mode is SpecSourceMode.TIMINGS:
+            self.source_mode = (
+                SpecSourceMode.PROMETHEUS if self._has_prometheus else SpecSourceMode.NONE
+            )
+
+    @property
+    def has_per_request_metrics(self) -> bool:
+        """Whether responses carry exact per-request spec-decode metrics."""
+        return self.source_mode is SpecSourceMode.RESPONSE
+
+    @has_per_request_metrics.setter
+    def has_per_request_metrics(self, value: bool) -> None:
+        if value:
+            self._promote_source(SpecSourceMode.RESPONSE)
+        elif self.source_mode is SpecSourceMode.RESPONSE:
+            if self._has_per_request_timings:
+                self.source_mode = SpecSourceMode.TIMINGS
+            elif self._has_prometheus:
+                self.source_mode = SpecSourceMode.PROMETHEUS
+            else:
+                self.source_mode = SpecSourceMode.NONE
+
+    def record_per_request_source(
+        self,
+        source: SpecSourceMode,
+        *,
+        observed_drafts: bool = False,
+    ) -> bool:
+        """Record an observed per-request speculative metrics source.
+
+        Promotes ``source_mode`` monotonically (``NONE < PROMETHEUS < TIMINGS <
+        RESPONSE``) without clearing ``has_prometheus`` or changing
+        ``has_per_request_timings`` (which encodes ``absent_draft_n_is_zero``).
+        Sets ``active = True`` only when *observed_drafts* is True.
+
+        Returns True when ``source_mode`` or ``active`` changed.
+        """
+        if source not in (SpecSourceMode.TIMINGS, SpecSourceMode.RESPONSE):
+            raise ValueError(f"Expected a per-request SpecSourceMode, got {source!r}")
+        changed = self._promote_source(source)
+        if observed_drafts and not self.active:
+            self.active = True
+            changed = True
+        return changed
 
 
 async def detect_spec_decoding(
@@ -369,7 +503,9 @@ async def detect_spec_decoding(
             parsed = parse_prometheus_metrics(text)
 
             # vLLM, Flare, Splash, and compatible exporters: look for spec counters.
-            if "spec_decode" in text or _has_namespaced_spec_counters(text, parsed=parsed):
+            if _has_spec_decode_sample_line(text) or _has_namespaced_spec_counters(
+                text, parsed=parsed
+            ):
                 info.active = True
                 info.has_prometheus = True
                 info.detail = "Detected via Prometheus /metrics (spec_decode counters present)"
@@ -443,14 +579,11 @@ async def detect_spec_decoding(
             info.method = canonical
             if not info.active:
                 info.active = True
-                # Only assume per-request timings if we positively identified
-                # a llama.cpp backend from /metrics.  When /metrics is simply
-                # unreachable (e.g. vLLM behind a proxy), we don't know the
-                # backend and shouldn't claim per-request timings support.
-                if not info.has_per_request_timings:
-                    # Unknown backend — Prometheus may just be unreachable.
-                    # Spec bench will try Prometheus first, then per-request fallback.
-                    pass
-                info.detail = f"Assumed active via --spec-method={backend_hint}"
+                # Preserve engine-specific detail when per-request timings were
+                # already identified (e.g. llama.cpp/Splash) instead of overwriting it.
+                if info.has_per_request_timings and info.detail:
+                    info.detail = f"{info.detail} (assumed active via --spec-method={backend_hint})"
+                else:
+                    info.detail = f"Assumed active via --spec-method={backend_hint}"
 
     return info

@@ -17,6 +17,10 @@ from tests.coverage_helpers import throughput_sample as _cov_sample
 from tool_eval_bench.adapters.measurement import HTTPMeasurementClient
 from tool_eval_bench.runner import speculative, throughput, throughput_prompt
 from tool_eval_bench.runner.throughput import (
+    CalibrationState,
+    CapabilityProbeState,
+    KnobSupport,
+    StreamPhase,
     ThroughputSample,
     TokenizerConfig,
     _build_exact_prompt,
@@ -781,7 +785,11 @@ async def test_warmup_rewrites_probe_serialization_and_bounded_hi() -> None:
             )
             > 0
         )
-    assert cfg_tok.has_tokenize_endpoint is False
+    assert (
+        cfg_tok.has_tokenize_endpoint is False
+        and cfg_tok.calibration_confidence == "heuristic"
+        and cfg_tok.calibration_state is CalibrationState.HEURISTIC
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1155,3 +1163,279 @@ async def test_measure_concurrent_propagates_telemetry_and_buffered_flags(
     assert agg.timings_present is True
     assert agg.cached_tokens == 96
     assert agg.reasoning_tokens == 16
+
+
+@pytest.mark.asyncio
+async def test_recalibration_failure_and_matrix_heuristic_log(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_tokenize_handler(mode: str):
+        def inner(req: httpx.Request) -> httpx.Response:
+            if req.url.path.endswith("/tokenize"):
+                return httpx.Response(404)
+            if mode == "probe_ok":
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [{"message": {"content": "ok"}}],
+                        "usage": {"prompt_tokens": 120, "completion_tokens": 1},
+                    },
+                )
+            return httpx.Response(500)
+
+        return inner
+
+    cfg_fail = TokenizerConfig(calibration_state=CalibrationState.TOKENIZE, chars_per_token=3.2)
+    async with MeasurementTestClient(
+        transport=httpx.MockTransport(fail_tokenize_handler("probe_fail"))
+    ) as client:
+        await calibrate(client, "http://localhost:8000", "m", tok_cfg=cfg_fail)
+    assert (
+        cfg_fail.calibration_state is CalibrationState.HEURISTIC
+        and cfg_fail.has_tokenize_endpoint is False
+        and cfg_fail.calibration_confidence == "heuristic"
+    )
+
+    cfg_probe = TokenizerConfig(has_tokenize_endpoint=True, chars_per_token=3.2)
+    async with MeasurementTestClient(
+        transport=httpx.MockTransport(fail_tokenize_handler("probe_ok"))
+    ) as client:
+        await calibrate(client, "http://localhost:8000", "m", tok_cfg=cfg_probe)
+    assert (
+        cfg_probe.calibration_state is CalibrationState.PROBE
+        and cfg_probe.has_tokenize_endpoint is False
+        and cfg_probe.calibration_confidence == "probe"
+    )
+
+    class _ClientCM:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: object):
+            return None
+
+    with monkeypatch.context() as mp:
+        mp.setattr(throughput, "warmup", _async_return(1.0))
+        mp.setattr(throughput, "calibrate", _async_return(TokenizerConfig()))
+        mp.setattr(throughput, "estimate_latency", _async_return(1.0))
+        mp.setattr(
+            throughput,
+            "detect_spec_decoding",
+            _async_return(speculative.SpecDecodeInfo(active=False)),
+        )
+        mp.setattr(
+            throughput,
+            "measure_concurrent",
+            _async_return(_cov_sample(depth=0, concurrency=1)),
+        )
+        with caplog.at_level("INFO", logger="tool_eval_bench.runner.throughput"):
+            await throughput.run_throughput_matrix(
+                "url",
+                "model",
+                client_factory=lambda **_kw: _ClientCM(),
+                depths=[0],
+                concurrency_levels=[1],
+            )
+    assert any("chars/token (heuristic)" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_warmup_and_stream_probe_isolation() -> None:
+    # 1. warmup honors pre-set max_completion_tokens rather than hardcoding max_tokens
+    seen: list[dict] = []
+
+    def mct_handler(req: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(req.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    field_name = "max_completion_tokens"
+    cfg_mct = TokenizerConfig(output_token_field=field_name)
+    await warmup(
+        "http://localhost:8000/v1",
+        "m",
+        client_factory=partial(HTTPMeasurementClient, transport=httpx.MockTransport(mct_handler)),
+        tok_cfg=cfg_mct,
+    )
+    assert (
+        len(seen) == 1
+        and "max_completion_tokens" in seen[0]
+        and "max_tokens" not in seen[0]
+        and cfg_mct.max_tokens_support is KnobSupport.UNSUPPORTED
+    )
+
+    # 2. _include_token_ids=False does not latch return_token_ids or capability_state as PROBED
+    probe_bodies: list[dict] = []
+
+    def record_sse(req: httpx.Request) -> httpx.Response:
+        probe_bodies.append(json.loads(req.content))
+        return _sse_ok()
+
+    cfg_lazy = TokenizerConfig()
+    s_no_ids = await _stream_with(record_sse, tg=4, tok_cfg=cfg_lazy, _include_token_ids=False)
+    assert (
+        s_no_ids.error is None
+        and "return_token_ids" not in probe_bodies[0]
+        and cfg_lazy.supports_return_token_ids is None
+        and cfg_lazy.return_token_ids_support is KnobSupport.UNKNOWN
+        and cfg_lazy.capability_state is CapabilityProbeState.UNPROBED
+        and cfg_lazy.max_tokens_support is KnobSupport.SUPPORTED
+        and cfg_lazy.sampling_params_support is KnobSupport.SUPPORTED
+    )
+    # A second _include_token_ids=False skips locking; a default call then probes return_token_ids
+    assert cfg_lazy.needs_capability_probe(False) is False
+    assert cfg_lazy.needs_capability_probe(None) is True
+    s_with_ids = await _stream_with(record_sse, tg=4, tok_cfg=cfg_lazy)
+    assert (
+        s_with_ids.error is None
+        and probe_bodies[1]["return_token_ids"] is True
+        and cfg_lazy.supports_return_token_ids is True
+        and cfg_lazy.capability_state is CapabilityProbeState.PROBED
+    )
+
+    # 3. Retryable 400 followed by transient 503 leaves shared tok_cfg unmutated
+    def reject_then_503(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        if "max_tokens" in body:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "unsupported parameter: max_tokens; use max_completion_tokens"
+                    }
+                },
+            )
+        if "return_token_ids" in body:
+            return httpx.Response(
+                400, json={"error": {"message": "unsupported parameter: return_token_ids"}}
+            )
+        return httpx.Response(503, text="overloaded")
+
+    cfg_warmup_503 = TokenizerConfig()
+    with pytest.raises(httpx.HTTPStatusError):
+        await warmup(
+            "http://localhost:8000/v1",
+            "m",
+            client_factory=partial(
+                HTTPMeasurementClient, transport=httpx.MockTransport(reject_then_503)
+            ),
+            tok_cfg=cfg_warmup_503,
+        )
+    assert (
+        cfg_warmup_503.output_token_field == "max_tokens"
+        and cfg_warmup_503.max_tokens_support is KnobSupport.UNKNOWN
+    )
+
+    cfg_stream_503 = TokenizerConfig()
+    err_503 = await _stream_with(reject_then_503, tg=4, tok_cfg=cfg_stream_503)
+    assert (
+        err_503.error is not None
+        and cfg_stream_503.output_token_field == "max_tokens"
+        and cfg_stream_503.supports_return_token_ids is None
+        and cfg_stream_503.capability_state is CapabilityProbeState.UNPROBED
+    )
+
+    # 4. Explicit return_token_ids rejection followed by terminal 400 persists only that knob
+    def explicit_then_400(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        if "return_token_ids" in body:
+            return httpx.Response(
+                400, json={"error": {"message": "unsupported parameter: return_token_ids"}}
+            )
+        return httpx.Response(400, json={"error": {"message": "invalid model"}})
+
+    cfg_explicit_400 = TokenizerConfig()
+    err_400 = await _stream_with(explicit_then_400, tg=4, tok_cfg=cfg_explicit_400)
+    assert (
+        err_400.error is not None
+        and cfg_explicit_400.supports_return_token_ids is False
+        and cfg_explicit_400.capability_state is CapabilityProbeState.UNPROBED
+    )
+
+    # 5. Lock-free apply_rejection / commit_definitive_rejection branches (non-4xx ignored)
+    cfg_unlocked = TokenizerConfig()
+    pending = throughput.PendingCapabilityUpdates()
+    retry, reason = await throughput.apply_rejection(
+        cfg_unlocked, {"max_tokens": 4}, 500, "server error", pending=pending
+    )
+    assert retry is None and reason is None
+    pending.return_token_ids_explicit = True
+    await cfg_unlocked.commit_definitive_rejection(pending, 400, lock_held=False)
+    assert cfg_unlocked.return_token_ids_support is KnobSupport.UNSUPPORTED
+
+
+def test_stream_accumulator_phases_guards_and_engine_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    monkeypatch.setattr(throughput.time, "perf_counter", lambda: clock[0])
+
+    # 1. Coarse/mocked clock where mark_done() lands at end_of_stream_time == t0 + double finalize guard
+    sample = ThroughputSample()
+    acc = throughput._StreamMetricsAccumulator(t0=100.0)
+    assert acc.phase is StreamPhase.AWAITING_FIRST
+    assert acc.end_of_stream_time is None
+    acc.consume_chunk({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "t1"}]}}]}, sample)
+    assert acc.phase is StreamPhase.TOOL_DELTA_ONLY
+    acc.consume_chunk({"choices": [{"delta": {"content": "a"}}]}, sample)
+    assert acc.phase is StreamPhase.FIRST_BURST
+    clock[0] = 100.0
+    acc.mark_done()
+    assert acc.phase is StreamPhase.DONE and acc.end_of_stream_time == 100.0
+
+    # Advance clock after [DONE]: post-done consume/mark_done/finalize must not inflate total_ms
+    clock[0] = 105.0
+    acc.mark_done()
+    acc.consume_chunk({"choices": [{"delta": {"content": "late"}}]}, sample)
+    out1 = acc.finalize(sample, None)
+    assert (
+        acc.phase is StreamPhase.FINALIZED
+        and out1.total_ms == 0.0
+        and out1.visible_chunks == 1
+        and out1.stream_buffered is False
+    )
+    clock[0] = 110.0
+    out2 = acc.finalize(sample, None)
+    assert out2 is out1 and out2.total_ms == 0.0 and out2.stream_buffered is False
+
+    # 2. Explicit "speculative": None falls through to "tensorfold"; empty/None later chunks don't overwrite
+    s_eng = ThroughputSample()
+    acc2 = throughput._StreamMetricsAccumulator(t0=200.0)
+    clock[0] = 200.1
+    acc2.consume_chunk(
+        {
+            "speculative": None,
+            "tensorfold": {"draft_n": 6, "draft_n_accepted": 4},
+            "metrics": {
+                "speculative_decoding": {"accepted": 4},
+                "speculation": {"draft_tokens": 6},
+            },
+            "choices": [{"delta": {"content": "x"}}],
+        },
+        s_eng,
+    )
+    assert s_eng.tensorfold_spec_metrics == {"draft_n": 6, "draft_n_accepted": 4}
+    assert s_eng.spec_decode_metrics == {"accepted": 4}
+    assert s_eng.splash_spec_metrics == {"draft_tokens": 6}
+
+    clock[0] = 200.2
+    acc2.consume_chunk(
+        {
+            "speculative": {},
+            "tensorfold": None,
+            "metrics": {"speculative_decoding": {}, "speculation": {}},
+            "choices": [{"delta": {"content": "y"}}],
+        },
+        s_eng,
+    )
+    assert acc2.phase is StreamPhase.STREAMING
+    assert s_eng.tensorfold_spec_metrics == {"draft_n": 6, "draft_n_accepted": 4}
+    assert s_eng.spec_decode_metrics == {"accepted": 4}
+    assert s_eng.splash_spec_metrics == {"draft_tokens": 6}
+
+    # SSE error transitions accumulator to DONE and ignores subsequent chunks
+    err = acc2.consume_chunk({"error": {"type": "invalid_request_error", "message": "boom"}}, s_eng)
+    assert err is not None and err.error and acc2.phase is StreamPhase.DONE
+    assert (
+        acc2.consume_chunk({"choices": [{"delta": {"content": "ignored"}}]}, s_eng) is None
+        and acc2.visible_chunks == 2
+    )

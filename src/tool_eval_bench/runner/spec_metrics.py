@@ -25,38 +25,59 @@ from tool_eval_bench.utils.prometheus import (
 )
 
 _VLLM_PREFIXES = ("", "vllm:", "vllm_")
-_VLLM_OR_TENSORFOLD_PREFIXES = ("", "vllm:", "vllm_", "tensorfold:")
+_TENSORFOLD_PREFIXES = TENSORFOLD.metrics_prefixes
+_LLAMACPP_PREFIXES = ("llamacpp:",)
 _OPT_TOTAL = ("", "_total")
 
-# Declarative table mapping snapshot fields to candidate Prometheus metric names.
-_COUNTER_METRIC_NAMES: dict[str, tuple[str, ...]] = {
+_VLLM_SPEC_METRIC_NAMES: dict[str, tuple[str, ...]] = {
     "accepted_tokens": _counter_names(
-        _VLLM_OR_TENSORFOLD_PREFIXES, "spec_decode_num_accepted_tokens", _OPT_TOTAL
+        _VLLM_PREFIXES, "spec_decode_num_accepted_tokens", _OPT_TOTAL
     ),
-    "draft_tokens": _counter_names(
-        _VLLM_OR_TENSORFOLD_PREFIXES, "spec_decode_num_draft_tokens", _OPT_TOTAL
-    ),
-    "num_drafts": _counter_names(
-        _VLLM_OR_TENSORFOLD_PREFIXES, "spec_decode_num_drafts", _OPT_TOTAL
-    ),
+    "draft_tokens": _counter_names(_VLLM_PREFIXES, "spec_decode_num_draft_tokens", _OPT_TOTAL),
+    "num_drafts": _counter_names(_VLLM_PREFIXES, "spec_decode_num_drafts", _OPT_TOTAL),
+}
+_VLLM_ENGINE_METRIC_NAMES: dict[str, tuple[str, ...]] = {
     "prompt_tps": _counter_names(_VLLM_PREFIXES, "avg_prompt_throughput_toks_per_s", ("",)),
     "generation_tps": _counter_names(_VLLM_PREFIXES, "avg_generation_throughput_toks_per_s", ("",)),
     "gpu_cache_usage": _counter_names(_VLLM_PREFIXES, "gpu_cache_usage_perc", ("",)),
-    "kv_cache_usage": _counter_names(_VLLM_OR_TENSORFOLD_PREFIXES, "kv_cache_usage_perc", ("",)),
-    "running_reqs": _counter_names(_VLLM_OR_TENSORFOLD_PREFIXES, "num_requests_running", ("",)),
-    "waiting_reqs": _counter_names(_VLLM_OR_TENSORFOLD_PREFIXES, "num_requests_waiting", ("",)),
+    "kv_cache_usage": _counter_names(_VLLM_PREFIXES, "kv_cache_usage_perc", ("",)),
+    "running_reqs": _counter_names(_VLLM_PREFIXES, "num_requests_running", ("",)),
+    "waiting_reqs": _counter_names(_VLLM_PREFIXES, "num_requests_waiting", ("",)),
     "prefix_cache_hit": (
         *_counter_names(_VLLM_PREFIXES, "prefix_cache_hit_rate", ("",)),
         *_counter_names(_VLLM_PREFIXES, "gpu_prefix_cache_hit_rate", ("",)),
     ),
     "prefix_cache_queries": _counter_names(_VLLM_PREFIXES, "prefix_cache_queries", _OPT_TOTAL),
     "prefix_cache_hits": _counter_names(_VLLM_PREFIXES, "prefix_cache_hits", _OPT_TOTAL),
-    "prompt_tokens_total": _counter_names(
-        _VLLM_OR_TENSORFOLD_PREFIXES, "prompt_tokens_total", ("",)
+    "prompt_tokens_total": _counter_names(_VLLM_PREFIXES, "prompt_tokens_total", ("",)),
+    "generation_tokens_total": _counter_names(_VLLM_PREFIXES, "generation_tokens_total", ("",)),
+}
+_TENSORFOLD_SPEC_METRIC_NAMES: dict[str, tuple[str, ...]] = {
+    "accepted_tokens": _counter_names(
+        _TENSORFOLD_PREFIXES, "spec_decode_num_accepted_tokens", _OPT_TOTAL
     ),
+    "draft_tokens": _counter_names(
+        _TENSORFOLD_PREFIXES, "spec_decode_num_draft_tokens", _OPT_TOTAL
+    ),
+    "num_drafts": _counter_names(_TENSORFOLD_PREFIXES, "spec_decode_num_drafts", _OPT_TOTAL),
+}
+_TENSORFOLD_ENGINE_METRIC_NAMES: dict[str, tuple[str, ...]] = {
+    "kv_cache_usage": _counter_names(_TENSORFOLD_PREFIXES, "kv_cache_usage_perc", ("",)),
+    "running_reqs": _counter_names(_TENSORFOLD_PREFIXES, "num_requests_running", ("",)),
+    "waiting_reqs": _counter_names(_TENSORFOLD_PREFIXES, "num_requests_waiting", ("",)),
+    "prompt_tokens_total": _counter_names(_TENSORFOLD_PREFIXES, "prompt_tokens_total", ("",)),
     "generation_tokens_total": _counter_names(
-        _VLLM_OR_TENSORFOLD_PREFIXES, "generation_tokens_total", ("",)
+        _TENSORFOLD_PREFIXES, "generation_tokens_total", ("",)
     ),
+}
+_LLAMACPP_SPEC_METRIC_NAMES: dict[str, tuple[str, ...]] = {
+    "accepted_tokens": _counter_names(
+        _LLAMACPP_PREFIXES, "spec_decode_num_accepted_tokens", _OPT_TOTAL
+    ),
+    "draft_tokens": _counter_names(_LLAMACPP_PREFIXES, "spec_decode_num_draft_tokens", _OPT_TOTAL),
+    "num_drafts": _counter_names(_LLAMACPP_PREFIXES, "spec_decode_num_drafts", _OPT_TOTAL),
+}
+_LLAMACPP_ENGINE_METRIC_NAMES: dict[str, tuple[str, ...]] = {
     "llamacpp_prompt_tokens_total": ("llamacpp:prompt_tokens_total",),
     "llamacpp_predicted_tokens_total": ("llamacpp:tokens_predicted_total",),
     "llamacpp_prompt_tokens_seconds": ("llamacpp:prompt_tokens_seconds",),
@@ -64,13 +85,6 @@ _COUNTER_METRIC_NAMES: dict[str, tuple[str, ...]] = {
     "llamacpp_requests_processing": ("llamacpp:requests_processing",),
     "llamacpp_requests_deferred": ("llamacpp:requests_deferred",),
     "llamacpp_kv_cache_usage_ratio": ("llamacpp:kv_cache_usage_ratio",),
-    "llamacpp_accepted_tokens": _counter_names(
-        ("llamacpp:",), "spec_decode_num_accepted_tokens", _OPT_TOTAL
-    ),
-    "llamacpp_draft_tokens": _counter_names(
-        ("llamacpp:",), "spec_decode_num_draft_tokens", _OPT_TOTAL
-    ),
-    "llamacpp_num_drafts": _counter_names(("llamacpp:",), "spec_decode_num_drafts", _OPT_TOTAL),
 }
 
 _PER_POSITION_RATE_METRIC_NAMES = _counter_names(
@@ -80,7 +94,7 @@ _PER_POSITION_COUNTER_METRIC_NAMES = _counter_names(
     ("vllm:", "vllm_"), "spec_decode_num_accepted_tokens_per_pos", _OPT_TOTAL
 )
 _LLAMACPP_PER_POSITION_COUNTER_METRIC_NAMES = _counter_names(
-    ("llamacpp:",), "spec_decode_num_accepted_tokens_per_pos", _OPT_TOTAL
+    _LLAMACPP_PREFIXES, "spec_decode_num_accepted_tokens_per_pos", _OPT_TOTAL
 )
 _PER_POSITION_DRAFTED_METRIC_NAMES = _counter_names(
     ("vllm:", "vllm_"), "spec_decode_num_draft_tokens_per_pos", _OPT_TOTAL
@@ -157,13 +171,43 @@ _SUM_COUNTER_KEYS = frozenset(
         "generation_tokens_total",
         "llamacpp_prompt_tokens_total",
         "llamacpp_predicted_tokens_total",
-        "llamacpp_accepted_tokens",
-        "llamacpp_draft_tokens",
-        "llamacpp_num_drafts",
     }
 )
 # Gauges are normally one engine's state; request queues are additive across workers.
 _SUM_GAUGE_KEYS = frozenset({"running_reqs", "waiting_reqs"})
+_SUM_KEYS = _SUM_COUNTER_KEYS | _SUM_GAUGE_KEYS
+_CACHE_FIELDS = ("kv_cache_usage", "gpu_cache_usage")
+_SGLANG_FILL_FIELDS = ("generation_tps", "running_reqs", "waiting_reqs", "prefix_cache_hit")
+_FLARE_FILL_FIELDS = (
+    "prompt_tokens_total",
+    "generation_tokens_total",
+    "running_reqs",
+    "waiting_reqs",
+    "prefix_cache_queries",
+    "prefix_cache_hits",
+)
+_SPLASH_FILL_FIELDS = (
+    "prompt_tokens_total",
+    "generation_tokens_total",
+    "running_reqs",
+    "waiting_reqs",
+)
+_BACKEND_PRECEDENCE = ("tensorfold", "llamacpp", "sglang", FLARE.key, SPLASH.key)
+
+
+@dataclass
+class _EngineMetrics:
+    """Metrics parsed strictly from one engine family's Prometheus namespace."""
+
+    key: str
+    metrics_present: bool = False
+    spec_present: bool = False
+    spec_counters: dict[str, float] = field(default_factory=dict)
+    engine_values: dict[str, float] = field(default_factory=dict)
+    sglang_spec: dict[str, float] = field(default_factory=dict)
+    per_position_rates: dict[int, float] = field(default_factory=dict)
+    per_position_accepted: dict[int, float] = field(default_factory=dict)
+    per_position_drafted: dict[int, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -366,61 +410,24 @@ def _collect_metric_gauges(
     return out
 
 
-def _fill_if_zero(
-    snap: MetricsSnapshot, values: Mapping[str, float], fields: Iterable[str]
-) -> None:
-    for field_name in fields:
-        if getattr(snap, field_name) == 0:
-            setattr(snap, field_name, values.get(field_name, 0.0))
-
-
-def _parse_standard_counters(snap: MetricsSnapshot, metrics: PrometheusMetrics) -> set[str]:
-    present: set[str] = set()
-    for name, metric_names in _COUNTER_METRIC_NAMES.items():
+def _collect_metric_families(
+    metrics: PrometheusMetrics,
+    mapping: Mapping[str, tuple[str, ...]],
+) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for field_name, metric_names in mapping.items():
         matched_names = [m for m in metric_names if m in metrics]
         if not matched_names:
             continue
-        present.add(name)
-        if name in _SUM_COUNTER_KEYS or name in _SUM_GAUGE_KEYS:
-            setattr(snap, name, sum(val for m in matched_names for _, val in metrics[m]))
+        if field_name in _SUM_KEYS:
+            out[field_name] = sum(val for m in matched_names for _, val in metrics[m])
         else:
             matched_set = set(matched_names)
             first_key = next(k for k in metrics if k in matched_set)
             selected = _select_gauge_series(metrics[first_key])
             if selected is not None:
-                setattr(snap, name, selected)
-        if name in {"accepted_tokens", "draft_tokens", "num_drafts"}:
-            for metric_name in matched_names:
-                if metric_name.startswith(TENSORFOLD.metrics_prefixes):
-                    snap.tensorfold_spec_metrics_present = True
-                else:
-                    snap.vllm_spec_metrics_present = True
-        if name.startswith("llamacpp_"):
-            snap.llamacpp_metrics_present = True
-        if name in {"llamacpp_accepted_tokens", "llamacpp_draft_tokens", "llamacpp_num_drafts"}:
-            snap.llamacpp_spec_metrics_present = True
-    return present
-
-
-def _parse_sglang_metrics(snap: MetricsSnapshot, metrics: PrometheusMetrics) -> dict[str, float]:
-    spec_vals = _collect_metric_gauges(metrics, _SGLANG_SPEC_METRICS)
-    for field_name, value in spec_vals.items():
-        setattr(snap, f"sglang_{field_name}", value)
-        snap.sglang_spec_metrics_present = True
-    if snap.sglang_spec_metrics_present:
-        snap.spec_backend = "sglang"
-
-    engine_vals = _collect_metric_gauges(metrics, _SGLANG_ENGINE_METRICS)
-    if engine_vals:
-        snap.spec_backend = "sglang"
-        _fill_if_zero(
-            snap,
-            engine_vals,
-            ("generation_tps", "running_reqs", "waiting_reqs", "prefix_cache_hit"),
-        )
-        if snap.kv_cache_usage is None and snap.gpu_cache_usage is None:
-            snap.kv_cache_usage = engine_vals.get("cache_usage")
-    return engine_vals
+                out[field_name] = selected
+    return out
 
 
 def _accumulate_per_position(
@@ -438,7 +445,10 @@ def _accumulate_per_position(
     return found
 
 
-def _parse_per_position_metrics(snap: MetricsSnapshot, metrics: PrometheusMetrics) -> None:
+def _parse_vllm_metrics(metrics: PrometheusMetrics) -> _EngineMetrics:
+    spec_counters = _collect_metric_families(metrics, _VLLM_SPEC_METRIC_NAMES)
+    engine_values = _collect_metric_families(metrics, _VLLM_ENGINE_METRIC_NAMES)
+    per_pos_rates: dict[int, float] = {}
     for metric_name in _PER_POSITION_RATE_METRIC_NAMES:
         by_position: dict[int, list[PrometheusSample]] = {}
         for labels, value in metrics.get(metric_name, ()):
@@ -448,36 +458,78 @@ def _parse_per_position_metrics(snap: MetricsSnapshot, metrics: PrometheusMetric
         for position_index, series in by_position.items():
             selected = _select_gauge_series(series)
             if selected is not None:
-                snap.per_position_rates[position_index] = selected
+                per_pos_rates[position_index] = selected
 
-    if _accumulate_per_position(
-        metrics, _PER_POSITION_COUNTER_METRIC_NAMES, snap.per_position_counters
-    ):
-        snap.vllm_spec_metrics_present = True
-    if _accumulate_per_position(
-        metrics, _LLAMACPP_PER_POSITION_COUNTER_METRIC_NAMES, snap.llamacpp_per_position_counters
-    ):
-        snap.llamacpp_spec_metrics_present = True
-    _accumulate_per_position(
-        metrics, _PER_POSITION_DRAFTED_METRIC_NAMES, snap.per_position_drafted_counters
+    per_pos_accepted: dict[int, float] = {}
+    per_pos_drafted: dict[int, float] = {}
+    has_pos_accepted = _accumulate_per_position(
+        metrics, _PER_POSITION_COUNTER_METRIC_NAMES, per_pos_accepted
+    )
+    _accumulate_per_position(metrics, _PER_POSITION_DRAFTED_METRIC_NAMES, per_pos_drafted)
+    spec_present = bool(spec_counters) or has_pos_accepted
+    return _EngineMetrics(
+        key="vllm",
+        metrics_present=spec_present or bool(engine_values or per_pos_rates or per_pos_drafted),
+        spec_present=spec_present,
+        spec_counters=spec_counters,
+        engine_values=engine_values,
+        per_position_rates=per_pos_rates,
+        per_position_accepted=per_pos_accepted,
+        per_position_drafted=per_pos_drafted,
     )
 
 
-def _parse_flare_metrics(
-    snap: MetricsSnapshot, text: str, metrics: PrometheusMetrics
-) -> tuple[dict[str, float], dict[str, float], dict[int, float], dict[int, float]]:
-    spec_vals: dict[str, float] = {}
-    engine_vals: dict[str, float] = {}
+def _parse_tensorfold_metrics(metrics: PrometheusMetrics) -> _EngineMetrics:
+    spec_counters = _collect_metric_families(metrics, _TENSORFOLD_SPEC_METRIC_NAMES)
+    engine_values = _collect_metric_families(metrics, _TENSORFOLD_ENGINE_METRIC_NAMES)
+    spec_present = bool(spec_counters)
+    return _EngineMetrics(
+        key="tensorfold",
+        metrics_present=spec_present or bool(engine_values),
+        spec_present=spec_present,
+        spec_counters=spec_counters,
+        engine_values=engine_values,
+    )
+
+
+def _parse_llamacpp_metrics(metrics: PrometheusMetrics) -> _EngineMetrics:
+    spec_counters = _collect_metric_families(metrics, _LLAMACPP_SPEC_METRIC_NAMES)
+    engine_values = _collect_metric_families(metrics, _LLAMACPP_ENGINE_METRIC_NAMES)
+    per_pos_accepted: dict[int, float] = {}
+    has_pos_accepted = _accumulate_per_position(
+        metrics, _LLAMACPP_PER_POSITION_COUNTER_METRIC_NAMES, per_pos_accepted
+    )
+    spec_present = bool(spec_counters) or has_pos_accepted
+    return _EngineMetrics(
+        key="llamacpp",
+        metrics_present=spec_present or bool(engine_values),
+        spec_present=spec_present,
+        spec_counters=spec_counters,
+        engine_values=engine_values,
+        per_position_accepted=per_pos_accepted,
+    )
+
+
+def _parse_sglang_metrics(metrics: PrometheusMetrics) -> _EngineMetrics:
+    sglang_spec = _collect_metric_gauges(metrics, _SGLANG_SPEC_METRICS)
+    engine_values = _collect_metric_gauges(metrics, _SGLANG_ENGINE_METRICS)
+    spec_present = bool(sglang_spec)
+    return _EngineMetrics(
+        key="sglang",
+        metrics_present=spec_present or bool(engine_values),
+        spec_present=spec_present,
+        engine_values=engine_values,
+        sglang_spec=sglang_spec,
+    )
+
+
+def _parse_flare_metrics(text: str, metrics: PrometheusMetrics) -> _EngineMetrics:
+    if not metrics_namespace_present(text, FLARE):
+        return _EngineMetrics(key=FLARE.key)
+
+    spec_counters = _collect_metric_sums(metrics, _FLARE_SPEC_METRICS)
     per_pos_accepted: dict[int, float] = {}
     per_pos_drafted: dict[int, float] = {}
-    if not metrics_namespace_present(text, FLARE):
-        return spec_vals, engine_vals, per_pos_accepted, per_pos_drafted
-
-    spec_vals = _collect_metric_sums(metrics, _FLARE_SPEC_METRICS)
-    if spec_vals:
-        snap.flare_spec_metrics_present = True
-        snap.flare_metrics_present = True
-
     for labels, value in metrics.get(_FLARE_PER_POSITION_METRIC_NAME, ()):
         depth = _parse_position_index(labels.get("depth"))
         if depth is None or depth < 1:
@@ -486,53 +538,38 @@ def _parse_flare_metrics(
         outcome = labels.get("outcome")
         if outcome == "accepted":
             per_pos_accepted[pos] = per_pos_accepted.get(pos, 0.0) + value
-            snap.flare_spec_metrics_present = snap.flare_metrics_present = True
         elif outcome == "offered":
             per_pos_drafted[pos] = per_pos_drafted.get(pos, 0.0) + value
             per_pos_accepted.setdefault(pos, 0.0)
-            snap.flare_spec_metrics_present = snap.flare_metrics_present = True
 
-    engine_vals.update(_collect_metric_sums(metrics, _FLARE_ENGINE_SUM_METRICS))
-    engine_vals.update(_collect_metric_gauges(metrics, _FLARE_ENGINE_GAUGE_METRICS))
-    if engine_vals:
-        snap.flare_metrics_present = True
-        _fill_if_zero(
-            snap,
-            engine_vals,
-            (
-                "prompt_tokens_total",
-                "generation_tokens_total",
-                "running_reqs",
-                "waiting_reqs",
-                "prefix_cache_queries",
-                "prefix_cache_hits",
-            ),
+    engine_values = _collect_metric_sums(metrics, _FLARE_ENGINE_SUM_METRICS)
+    page_gauges = _collect_metric_gauges(metrics, _FLARE_ENGINE_GAUGE_METRICS)
+    engine_values.update(page_gauges)
+    total_pages = page_gauges.get("total_kv_pages")
+    free_pages = page_gauges.get("free_kv_pages")
+    if total_pages is not None and free_pages is not None and total_pages > 0:
+        engine_values["kv_cache_usage"] = max(
+            0.0, min(1.0, (total_pages - free_pages) / total_pages)
         )
-        if snap.kv_cache_usage is None and snap.gpu_cache_usage is None:
-            total_pages = engine_vals.get("total_kv_pages")
-            free_pages = engine_vals.get("free_kv_pages")
-            if total_pages is not None and free_pages is not None and total_pages > 0:
-                snap.kv_cache_usage = max(0.0, min(1.0, (total_pages - free_pages) / total_pages))
 
-    return spec_vals, engine_vals, per_pos_accepted, per_pos_drafted
+    spec_present = bool(spec_counters or per_pos_accepted or per_pos_drafted)
+    return _EngineMetrics(
+        key=FLARE.key,
+        metrics_present=spec_present or bool(engine_values),
+        spec_present=spec_present,
+        spec_counters=spec_counters,
+        engine_values=engine_values,
+        per_position_accepted=per_pos_accepted,
+        per_position_drafted=per_pos_drafted,
+    )
 
 
-def _parse_splash_metrics(
-    snap: MetricsSnapshot,
-    text: str,
-    metrics: PrometheusMetrics,
-    blocked_fields: set[str],
-) -> dict[str, float]:
-    spec_vals: dict[str, float] = {}
+def _parse_splash_metrics(text: str, metrics: PrometheusMetrics) -> _EngineMetrics:
     if not metrics_namespace_present(text, SPLASH):
-        return spec_vals
+        return _EngineMetrics(key=SPLASH.key)
 
-    snap.splash_metrics_present = True
-    spec_vals = _collect_metric_sums(metrics, _SPLASH_SPEC_METRICS)
-    if spec_vals:
-        snap.splash_spec_metrics_present = True
-
-    engine_vals = _collect_metric_sums(metrics, _SPLASH_ENGINE_SUM_METRICS)
+    spec_counters = _collect_metric_sums(metrics, _SPLASH_SPEC_METRICS)
+    engine_values = _collect_metric_sums(metrics, _SPLASH_ENGINE_SUM_METRICS)
     for field_name, metric_names in _SPLASH_PHASE_GROUPS:
         counts = [
             selected
@@ -540,79 +577,120 @@ def _parse_splash_metrics(
             if (selected := _select_gauge_series(metrics.get(name, []))) is not None
         ]
         if counts:
-            engine_vals[field_name] = sum(counts)
+            engine_values[field_name] = sum(counts)
 
-    for field_name, value in engine_vals.items():
-        if field_name not in blocked_fields:
-            setattr(snap, field_name, value)
-    return spec_vals
+    return _EngineMetrics(
+        key=SPLASH.key,
+        metrics_present=True,
+        spec_present=bool(spec_counters),
+        spec_counters=spec_counters,
+        engine_values=engine_values,
+    )
 
 
-def _finalize_spec_backend(
+def _fill_missing(
     snap: MetricsSnapshot,
-    flare_spec: dict[str, float],
-    flare_per_pos_accepted: dict[int, float],
-    flare_per_pos_drafted: dict[int, float],
-    splash_spec: dict[str, float],
+    populated: set[str],
+    values: Mapping[str, float],
+    fields: Iterable[str],
 ) -> None:
-    if snap.llamacpp_spec_metrics_present and not (
-        snap.vllm_spec_metrics_present or snap.tensorfold_spec_metrics_present
-    ):
-        snap.spec_backend = "llamacpp"
-        snap.accepted_tokens = snap.llamacpp_accepted_tokens
-        snap.draft_tokens = snap.llamacpp_draft_tokens
-        snap.num_drafts = snap.llamacpp_num_drafts
-        snap.per_position_counters = dict(snap.llamacpp_per_position_counters)
-    elif snap.vllm_spec_metrics_present:
-        snap.spec_backend = "strata" if snap.strata_metrics_present else "vllm"
-    elif snap.flare_spec_metrics_present and not snap.tensorfold_spec_metrics_present:
-        snap.accepted_tokens = flare_spec.get("accepted_tokens", 0.0)
-        snap.draft_tokens = flare_spec.get("draft_tokens", 0.0)
-        snap.num_drafts = flare_spec.get("num_drafts", 0.0)
-        if flare_per_pos_accepted:
-            snap.per_position_counters = dict(flare_per_pos_accepted)
-        if flare_per_pos_drafted:
-            snap.per_position_drafted_counters = dict(flare_per_pos_drafted)
-        if snap.spec_backend == "unknown":
-            snap.spec_backend = FLARE.key
-    elif snap.splash_spec_metrics_present and not snap.tensorfold_spec_metrics_present:
-        snap.accepted_tokens = splash_spec.get("accepted_tokens", 0.0)
-        snap.draft_tokens = splash_spec.get("draft_tokens", 0.0)
-        if snap.spec_backend == "unknown":
-            snap.spec_backend = SPLASH.key
+    """Copy present engine fields into *snap* without overwriting explicit values (even 0.0)."""
+    for field_name in fields:
+        if field_name not in populated and field_name in values:
+            setattr(snap, field_name, values[field_name])
+            populated.add(field_name)
+
+
+def _resolve_spec_backend(
+    engines: Mapping[str, _EngineMetrics],
+) -> tuple[str, _EngineMetrics | None]:
+    """Select the winning ``spec_backend`` and its metrics record without mutation."""
+    vllm = engines["vllm"]
+    if vllm.spec_present:
+        return (STRATA.key if engines["strata"].metrics_present else "vllm"), vllm
+
+    for key in _BACKEND_PRECEDENCE:
+        engine = engines[key]
+        if engine.spec_present:
+            return key, engine
 
     fallback_backends = (
-        (snap.tensorfold_spec_metrics_present, "tensorfold"),
-        (snap.llamacpp_metrics_present, "llamacpp"),
-        (snap.flare_metrics_present, FLARE.key),
-        (snap.splash_metrics_present, SPLASH.key),
+        ("sglang", engines["sglang"].metrics_present),
+        ("llamacpp", engines["llamacpp"].metrics_present),
+        (FLARE.key, engines[FLARE.key].metrics_present),
+        (SPLASH.key, engines[SPLASH.key].metrics_present),
+        (STRATA.key, engines[STRATA.key].metrics_present),
     )
-    if snap.spec_backend == "unknown":
-        for present, key in fallback_backends:
-            if present:
-                snap.spec_backend = key
-                break
+    for key, present in fallback_backends:
+        if present:
+            return key, None
+    return "unknown", None
 
 
 def _parse_snapshot(text: str) -> MetricsSnapshot:
     """Parse Prometheus text into a MetricsSnapshot."""
     snap = MetricsSnapshot(timestamp=time.time())
     metrics = _parse_prometheus_metrics(text)
-    snap.strata_metrics_present = metrics_namespace_present(text, STRATA)
 
-    present_fields = _parse_standard_counters(snap, metrics)
-    sglang_engine_vals = _parse_sglang_metrics(snap, metrics)
-    _parse_per_position_metrics(snap, metrics)
-    flare_spec, flare_engine_vals, flare_pos_acc, flare_pos_draft = _parse_flare_metrics(
-        snap, text, metrics
-    )
-    splash_spec = _parse_splash_metrics(
-        snap,
-        text,
-        metrics,
-        present_fields | set(flare_engine_vals) | set(sglang_engine_vals),
-    )
-    _finalize_spec_backend(snap, flare_spec, flare_pos_acc, flare_pos_draft, splash_spec)
+    vllm = _parse_vllm_metrics(metrics)
+    tensorfold = _parse_tensorfold_metrics(metrics)
+    llamacpp = _parse_llamacpp_metrics(metrics)
+    sglang = _parse_sglang_metrics(metrics)
+    flare = _parse_flare_metrics(text, metrics)
+    splash = _parse_splash_metrics(text, metrics)
+    strata = _EngineMetrics(key=STRATA.key, metrics_present=metrics_namespace_present(text, STRATA))
+    engines = {
+        engine.key: engine for engine in (vllm, tensorfold, llamacpp, sglang, flare, splash, strata)
+    }
+
+    snap.vllm_spec_metrics_present = vllm.spec_present
+    snap.tensorfold_spec_metrics_present = tensorfold.spec_present
+    snap.sglang_spec_metrics_present = sglang.spec_present
+    snap.llamacpp_spec_metrics_present = llamacpp.spec_present
+    snap.llamacpp_metrics_present = llamacpp.metrics_present
+    snap.flare_spec_metrics_present = flare.spec_present
+    snap.flare_metrics_present = flare.metrics_present
+    snap.splash_spec_metrics_present = splash.spec_present
+    snap.splash_metrics_present = splash.metrics_present
+    snap.strata_metrics_present = strata.metrics_present
+
+    # Populate shared engine gauges in deterministic precedence order using
+    # explicit field presence so legitimate 0.0 readings are never overwritten.
+    populated: set[str] = set()
+    _fill_missing(snap, populated, vllm.engine_values, vllm.engine_values.keys())
+    _fill_missing(snap, populated, tensorfold.engine_values, tensorfold.engine_values.keys())
+    _fill_missing(snap, populated, sglang.engine_values, _SGLANG_FILL_FIELDS)
+    if not populated.intersection(_CACHE_FIELDS) and "cache_usage" in sglang.engine_values:
+        snap.kv_cache_usage = sglang.engine_values["cache_usage"]
+        populated.add("kv_cache_usage")
+    _fill_missing(snap, populated, flare.engine_values, _FLARE_FILL_FIELDS)
+    if not populated.intersection(_CACHE_FIELDS) and "kv_cache_usage" in flare.engine_values:
+        snap.kv_cache_usage = flare.engine_values["kv_cache_usage"]
+        populated.add("kv_cache_usage")
+    _fill_missing(snap, populated, splash.engine_values, _SPLASH_FILL_FIELDS)
+
+    for field_name, value in sglang.sglang_spec.items():
+        setattr(snap, f"sglang_{field_name}", value)
+    for field_name, value in llamacpp.engine_values.items():
+        setattr(snap, field_name, value)
+    if "accepted_tokens" in llamacpp.spec_counters:
+        snap.llamacpp_accepted_tokens = llamacpp.spec_counters["accepted_tokens"]
+    if "draft_tokens" in llamacpp.spec_counters:
+        snap.llamacpp_draft_tokens = llamacpp.spec_counters["draft_tokens"]
+    if "num_drafts" in llamacpp.spec_counters:
+        snap.llamacpp_num_drafts = llamacpp.spec_counters["num_drafts"]
+    snap.llamacpp_per_position_counters = dict(llamacpp.per_position_accepted)
+
+    snap.spec_backend, winner = _resolve_spec_backend(engines)
+    if winner is not None and winner.key != "sglang":
+        snap.accepted_tokens = winner.spec_counters.get("accepted_tokens", 0.0)
+        snap.draft_tokens = winner.spec_counters.get("draft_tokens", 0.0)
+        snap.num_drafts = winner.spec_counters.get("num_drafts", 0.0)
+        snap.per_position_counters = dict(winner.per_position_accepted)
+        snap.per_position_drafted_counters = dict(winner.per_position_drafted)
+        snap.per_position_rates = dict(winner.per_position_rates)
+    elif winner is None and vllm.per_position_rates:
+        snap.per_position_rates = dict(vllm.per_position_rates)
 
     if (
         not snap.per_position_rates

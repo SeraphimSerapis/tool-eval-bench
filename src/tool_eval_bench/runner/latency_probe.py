@@ -6,6 +6,7 @@ import math
 import secrets
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any
 
 from tool_eval_bench.domain.filler import FILLER_PARAGRAPHS
@@ -32,6 +33,25 @@ _FULL_CACHED_GRID: tuple[tuple[int, int], ...] = (
 _WLS_TERM_NAMES = ("fixed", "cached", "fresh", "fresh_x_cached")
 _MIN_WLS_WEIGHT_LATENCY_S = 1e-3
 _NUMERICAL_ZERO_CONTRIBUTION_S = 1e-12
+
+
+class ProbeMode(Enum):
+    """Execution depth for the multi-stage latency and cache probe."""
+
+    QUICK = "quick"
+    STANDARD = "standard"
+    FULL = "full"
+
+    @classmethod
+    def from_flags(cls, *, quick: bool = False, full: bool = False) -> ProbeMode:
+        """Derive a validated probe mode from mutually exclusive quick/full flags."""
+        if quick and full:
+            raise ValueError("quick and full cannot both be True")
+        if quick:
+            return cls.QUICK
+        if full:
+            return cls.FULL
+        return cls.STANDARD
 
 
 @dataclass(frozen=True)
@@ -452,7 +472,7 @@ async def _run_stage2_idle_baseline(
     tok_cfg: TokenizerConfig,
     *,
     count: int,
-    stage4_points: list[tuple[int, int, float]],
+    stage4_points: list[tuple[int, int, float]] | None,
 ) -> IdleBaseline:
     ttfts: list[float] = []
     errors: list[str] = []
@@ -475,7 +495,11 @@ async def _run_stage2_idle_baseline(
             errors.append(redact_urls(sample.error))
             continue
         ttfts.append(sample.ttft_ms)
-        if (pt := _sample_stage4_point(sample, expected_cached=0, expected_fresh=16)) is not None:
+        if (
+            stage4_points is not None
+            and (pt := _sample_stage4_point(sample, expected_cached=0, expected_fresh=16))
+            is not None
+        ):
             stage4_points.append(pt)
 
     return IdleBaseline(
@@ -497,9 +521,9 @@ async def _run_stage3_cache_restore(
     api_key: str | None,
     tok_cfg: TokenizerConfig,
     *,
-    quick: bool,
-    stage4_points: list[tuple[int, int, float]],
-) -> tuple[CacheRestoreResult, str]:
+    mode: ProbeMode,
+    stage4_points: list[tuple[int, int, float]] | None,
+) -> tuple[CacheRestoreResult, str | None]:
     nonce = secrets.token_hex(6)
     prefix_text = f"[cache-probe:{nonce}] " + _build_filler_text(_CACHE_PRIME_TARGET_TOKENS)
     prime_messages: list[dict[str, Any]] = [
@@ -521,18 +545,22 @@ async def _run_stage3_cache_restore(
     if cold_sample.error is not None:
         return (
             CacheRestoreResult(error=redact_urls(cold_sample.error)),
-            prefix_text,
+            None,
         )
 
     prompt_tokens = cold_sample.pp_tokens
     cold_ttft_ms = cold_sample.ttft_ms
     if (
-        pt := _sample_stage4_point(
-            cold_sample,
-            expected_cached=0,
-            expected_fresh=prompt_tokens or _CACHE_PRIME_TARGET_TOKENS,
+        stage4_points is not None
+        and (
+            pt := _sample_stage4_point(
+                cold_sample,
+                expected_cached=0,
+                expected_fresh=prompt_tokens or _CACHE_PRIME_TARGET_TOKENS,
+            )
         )
-    ) is not None:
+        is not None
+    ):
         stage4_points.append(pt)
 
     hit_ttfts: list[float] = []
@@ -558,12 +586,16 @@ async def _run_stage3_cache_restore(
             hit_cached_values.append(hit_sample.cached_tokens)
         est_cached = max(0, (prompt_tokens or _CACHE_PRIME_TARGET_TOKENS) - 16)
         if (
-            pt := _sample_stage4_point(
-                hit_sample,
-                expected_cached=est_cached,
-                expected_fresh=16,
+            stage4_points is not None
+            and (
+                pt := _sample_stage4_point(
+                    hit_sample,
+                    expected_cached=est_cached,
+                    expected_fresh=16,
+                )
             )
-        ) is not None:
+            is not None
+        ):
             stage4_points.append(pt)
 
     if not hit_ttfts:
@@ -574,7 +606,7 @@ async def _run_stage3_cache_restore(
                 cold_cached_tokens=cold_sample.cached_tokens,
                 error=hit_errors[0] if hit_errors else "Cache repeat hits failed.",
             ),
-            prefix_text,
+            None,
         )
 
     cached_ttft_ms = percentile(hit_ttfts, 50.0)
@@ -594,7 +626,7 @@ async def _run_stage3_cache_restore(
 
     block_cached: list[int] = []
     kv_block_size: int | None = None
-    if not quick and hit_cached_tokens is not None and hit_cached_tokens > 0:
+    if mode is not ProbeMode.QUICK and hit_cached_tokens is not None and hit_cached_tokens > 0:
         for step_idx, prefix_tokens in enumerate(_BLOCK_PROBE_PREFIX_TOKENS, 1):
             sliced = _slice_prefix_for_tokens(prefix_text, prefix_tokens)
             block_msgs: list[dict[str, Any]] = [
@@ -617,12 +649,16 @@ async def _run_stage3_cache_restore(
             if block_sample.cached_tokens is not None and block_sample.cached_tokens > 0:
                 block_cached.append(block_sample.cached_tokens)
             if (
-                pt := _sample_stage4_point(
-                    block_sample,
-                    expected_cached=prefix_tokens,
-                    expected_fresh=12,
+                stage4_points is not None
+                and (
+                    pt := _sample_stage4_point(
+                        block_sample,
+                        expected_cached=prefix_tokens,
+                        expected_fresh=12,
+                    )
                 )
-            ) is not None:
+                is not None
+            ):
                 stage4_points.append(pt)
 
         distinct_positive = sorted({c for c in block_cached if c > 0})
@@ -723,8 +759,9 @@ async def run_latency_probe(
     headers: Mapping[str, str] | None = None,
 ) -> LatencyProbeReport:
     """Run the 4-stage streaming telemetry, idle TTFT, cache-restore, and latency probe."""
+    mode = ProbeMode.from_flags(quick=quick, full=full)
     tok_cfg = TokenizerConfig()
-    stage4_points: list[tuple[int, int, float]] = []
+    stage4_points: list[tuple[int, int, float]] | None = [] if mode is ProbeMode.FULL else None
 
     completion_headers = _completion_headers(api_key, headers)
     factory_kwargs: dict[str, Any] = {
@@ -737,7 +774,7 @@ async def run_latency_probe(
 
     async with client_factory(**factory_kwargs) as client:
         telemetry = await _run_stage1_telemetry(client, base_url, model, api_key, tok_cfg)
-        idle_count = 4 if quick else 8
+        idle_count = 4 if mode is ProbeMode.QUICK else 8
         idle_baseline = await _run_stage2_idle_baseline(
             client,
             base_url,
@@ -753,7 +790,7 @@ async def run_latency_probe(
             model,
             api_key,
             tok_cfg,
-            quick=quick,
+            mode=mode,
             stage4_points=stage4_points,
         )
         latency_model = (
@@ -766,7 +803,7 @@ async def run_latency_probe(
                 prefix_text=prefix_text,
                 stage4_points=stage4_points,
             )
-            if full
+            if stage4_points is not None and prefix_text is not None
             else None
         )
 
@@ -777,19 +814,20 @@ async def run_latency_probe(
         )
     elif telemetry.bursty_chunks:
         warnings.append("Bursty SSE chunking detected during telemetry check.")
-    if not telemetry.usage_present:
+    if telemetry.error is None and not telemetry.usage_present:
         warnings.append("Streaming usage statistics were not emitted despite include_usage=True.")
 
     passed = (
         telemetry.error is None
         and idle_baseline.successful_requests > 0
         and cache_restore.error is None
+        and (mode is not ProbeMode.FULL or latency_model is not None)
     )
     return LatencyProbeReport(
         model=model,
         base_url=redact_url(base_url),
-        quick=quick,
-        full=full,
+        quick=mode is ProbeMode.QUICK,
+        full=mode is ProbeMode.FULL,
         telemetry=telemetry,
         idle_baseline=idle_baseline,
         cache_restore=cache_restore,

@@ -140,12 +140,12 @@ def test_spec_decode_counters(
             500 / 750,
             3.5,
         ),
-        ("vllm:num_requests_running 0\n", 0, 0, 0, None, None),
+        ("vllm:num_requests_running 0\n", 0, 0, None, None, None),
         (
             "spec_decode_num_accepted_tokens 100\nspec_decode_num_draft_tokens 200\n",
             100,
             200,
-            0,
+            None,
             0.5,
             None,
         ),
@@ -162,11 +162,19 @@ def test_spec_decode_counters(
     ],
 )
 def test_parse_prometheus_spec_metrics(
-    text: str, acc: float, draft: float, steps: float, rate: float | None, length: float | None
+    text: str,
+    acc: float,
+    draft: float,
+    steps: float | None,
+    rate: float | None,
+    length: float | None,
 ) -> None:
     counters = parse_prometheus_spec_metrics(text)
-    assert (counters.accepted_tokens, counters.draft_tokens, counters.num_drafts) == pytest.approx(
-        (acc, draft, steps)
+    assert (counters.accepted_tokens, counters.draft_tokens) == pytest.approx((acc, draft))
+    assert (
+        counters.num_drafts is None
+        if steps is None
+        else counters.num_drafts == pytest.approx(steps)
     )
     assert (
         counters.acceptance_rate is None

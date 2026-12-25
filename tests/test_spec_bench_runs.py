@@ -915,3 +915,53 @@ def test_load_spec_prompt_file_rejects_deeply_nested_json_line(tmp_path: Path) -
     path.write_text("{" * 10000 + "}" * 10000, encoding="utf-8")
     with pytest.raises(ValueError, match="invalid JSON line"):
         load_spec_prompt_file(str(path))
+
+
+def test_pool_spec_samples_guards_provenance_step_shapes_and_unbiased_rates() -> None:
+    # Mixed provenance picks lowest-trust source and refuses to merge per_step_* arrays.
+    resp = _run(tg=80, total_ms=1100, drafted=84, accepted=67, steps=12)
+    resp.per_step_accepted = [1] * 12
+    resp.per_step_drafted = [7] * 12
+    prom = _run(tg=80, total_ms=1100, drafted=84, accepted=42, steps=12)
+    prom.acceptance_source = "prometheus"
+    prom.per_step_accepted = [1] * 12
+    prom.per_step_drafted = [7] * 12
+    mixed_src = pool_spec_samples([resp, prom])
+    assert mixed_src.acceptance_source == "prometheus"
+    assert mixed_src.per_step_accepted is None and mixed_src.per_step_drafted is None
+
+    # Mixed steps_cover_first_token refuses to pool incompatible step counts.
+    covers = _run(tg=80, total_ms=1100, drafted=80, accepted=40, steps=10)
+    covers.steps_cover_first_token = True
+    after_ttft = _run(tg=80, total_ms=1100, drafted=80, accepted=40, steps=10)
+    after_ttft.steps_cover_first_token = False
+    mixed_steps = pool_spec_samples([covers, after_ttft])
+    assert mixed_steps.num_drafts_delta is None and mixed_steps.acceptance_length is None
+    assert mixed_steps.acceptance_rate == pytest.approx(0.5)
+
+    # Unbiased goodput/draft_tps when one run lacks counters and has a much longer duration.
+    countered = _run(tg=100, total_ms=1100, ttft=100, drafted=100, accepted=80, steps=20)
+    no_counters = SpecDecodeSample(
+        pp_tokens=50, tg_tokens=100, total_ms=5100, ttft_ms=100, tg_tps=20.0
+    )
+    partial_pool = pool_spec_samples([countered, no_counters])
+    assert partial_pool.goodput == pytest.approx(80.0)
+    assert partial_pool.draft_tps == pytest.approx(100.0)
+    assert partial_pool.verify_steps_per_s == pytest.approx(20.0)
+    assert partial_pool.effective_tg_tps == pytest.approx(99 / 3.0)
+
+    # Asymmetric missing accepted_tokens_delta is excluded from paired acceptance_rate.
+    asym = SpecDecodeSample(
+        pp_tokens=50, tg_tokens=100, total_ms=1100, ttft_ms=100, draft_tokens_delta=100
+    )
+    asym_pool = pool_spec_samples([countered, asym])
+    assert asym_pool.acceptance_rate == pytest.approx(0.8)
+    assert asym_pool.acceptance_length == pytest.approx(5.0)
+
+    # Zero-step run paired with a stepless run clears num_drafts_delta instead of reporting 0.
+    zero_step = _run(tg=100, total_ms=1100, drafted=0, accepted=0, steps=0)
+    zero_step.acceptance_length = None
+    zero_pool = pool_spec_samples([zero_step, _stepless(100, 50)])
+    assert zero_pool.num_drafts_delta is None and zero_pool.acceptance_length is None
+    assert pool_spec_samples([asym, no_counters]).acceptance_rate is None
+    assert pool_spec_samples([asym, no_counters]).draft_tokens_delta == 100

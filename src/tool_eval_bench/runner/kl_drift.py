@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime, timezone
+from enum import Enum
 
 from tool_eval_bench.domain.engines import engine_profile, engine_profile_by_name
 from tool_eval_bench.domain.kl_drift import (
@@ -32,6 +34,14 @@ from tool_eval_bench.domain.kl_drift import (
 from tool_eval_bench.runner.kl_drift_fixtures import build_kl_drift_probes
 
 ProgressCallback = Callable[[int, int, DriftObservation], Awaitable[None] | None]
+
+
+class TokenizeMode(Enum):
+    """State of prefix tokenization and token-ID replay during drift capture."""
+
+    ENABLED = "enabled"
+    UNAVAILABLE = "unavailable"
+    IGNORED_BY_SERVER = "ignored_by_server"
 
 
 class DriftCapabilityError(RuntimeError):
@@ -134,29 +144,33 @@ async def run_drift_capture(
     repeat_ids = _select_repeat_subset(probe_tuple, repeat_subset_size) if repeats > 1 else set()
     manifest_sha = compute_probe_manifest_sha256(probe_tuple)
     observations: list[DriftObservation] = []
-    tokenize_supported = tokenize_prefixes
+    tokenize_mode = TokenizeMode.ENABLED if tokenize_prefixes else TokenizeMode.UNAVAILABLE
 
     total = len(probe_tuple)
     for idx, probe in enumerate(probe_tuple):
         ref_obs = reference_observations.get(probe.probe_id) if reference_observations else None
-        prefix_ids = ref_obs.prefix_ids if ref_obs is not None else None
+        prefix_ids = (
+            ref_obs.prefix_ids
+            if ref_obs is not None and tokenize_mode is TokenizeMode.ENABLED
+            else None
+        )
 
         if (
             prefix_ids is None
-            and tokenize_supported
+            and tokenize_mode is TokenizeMode.ENABLED
             and probe.interface == "completions"
             and capability.supports_token_id_input
         ):
             tok_ids = await probe_client.tokenize(probe.prompt_text)
             if tok_ids is None:
-                tokenize_supported = False
+                tokenize_mode = TokenizeMode.UNAVAILABLE
             else:
                 prefix_ids = tok_ids
 
         primary = await probe_client.capture_distribution(probe, k=k, prefix_ids=prefix_ids)
         used_prefix_ids = primary.prefix_ids
         if prefix_ids is not None and used_prefix_ids is None and probe.interface == "completions":
-            tokenize_supported = False
+            tokenize_mode = TokenizeMode.IGNORED_BY_SERVER
 
         extra_repeats: list[TokenDistribution] = []
         if probe.probe_id in repeat_ids:
@@ -182,6 +196,21 @@ async def run_drift_capture(
             maybe = on_progress(idx + 1, total, obs)
             if maybe is not None:
                 await maybe
+
+    cap_warnings = list(capability.warnings)
+    if tokenize_prefixes and tokenize_mode is TokenizeMode.UNAVAILABLE:
+        cap_warnings.append(
+            "Server /tokenize returned no prefix token IDs; fell back to text prompts."
+        )
+    elif tokenize_mode is TokenizeMode.IGNORED_BY_SERVER:
+        cap_warnings.append(
+            "Server ignored or rejected prefix_ids during capture; fell back to text prompts."
+        )
+    updated_capability = (
+        replace(capability, warnings=tuple(cap_warnings))
+        if len(cap_warnings) != len(capability.warnings)
+        else capability
+    )
 
     self_repeat_mean, self_repeat_pairs = _compute_self_repeat_kl(observations)
     updated_deployment = DriftDeploymentInfo(
@@ -210,7 +239,7 @@ async def run_drift_capture(
         certified_top_k=capability.certified_top_k
         and all(obs.distribution.certified_top_k for obs in observations),
         deployment=updated_deployment,
-        capability=capability,
+        capability=updated_capability,
         probes=probe_tuple,
         observations=tuple(observations),
         self_repeat_kl_mean=self_repeat_mean,

@@ -26,6 +26,9 @@ from tool_eval_bench.domain.wire_hygiene import (
 )
 from tool_eval_bench.runner.template_probe import (
     ChatTemplateProbe,
+    CheckOutcome,
+    TemplateProbeCheck,
+    _diagnose,
     probe_chat_template_fidelity,
 )
 from tool_eval_bench.utils.tokenizers import TokenizerResolution, extract_special_tokens
@@ -513,6 +516,7 @@ async def test_probe_retries_once_on_reasoning_truncation_and_allows_closed_thin
     )
     assert exhausted_probe.passed is False
     assert exhausted_probe.diagnosis == "tool_replay_template_error"
+    assert exhausted_probe.checks[0].outcome is CheckOutcome.TRUNCATED
     assert "exhausted token budget" in exhausted_probe.checks[0].detail
 
 
@@ -615,11 +619,11 @@ def test_check_chat_template_fidelity_console_headless_redaction_and_exit(
     assert payload["event"] == "template_probe"
     assert payload["status"] == "failed"
     assert payload["passed"] is False
-    assert payload["diagnosis"] == "tool_replay_template_error"
+    assert payload["diagnosis"] == "model_or_endpoint_failure"
     dumped = json.dumps(payload)
     assert "secret.internal" not in dumped
     assert "topsecretpw" not in dumped
-    assert "advice" in payload
+    assert "advice" not in payload
 
     # Multi-turn and non-parser token-leak advice branches in console mode.
     mt_buf = StringIO()
@@ -905,3 +909,77 @@ def test_cli_probe_check_template_missing_model_and_standalone_flag_validation(
     bad_event = json.loads(bad_err.strip())
     assert bad_event["error"] == "invalid_arguments"
     assert "--check-template requires probe or --probe" in bad_event["message"]
+
+
+def test_template_probe_check_outcome_and_diagnose_guards() -> None:
+    def _chk(name: str, **overrides: Any) -> TemplateProbeCheck:
+        fields: dict[str, Any] = {
+            "name": name,
+            "passed": True,
+            "content_matched": True,
+            "expected": ("A",),
+            "detail": "ok",
+        }
+        fields.update(overrides)
+        return TemplateProbeCheck(**fields)
+
+    assert _chk("a").outcome is CheckOutcome.PASS
+    assert _chk("a", passed=False, content_matched=False).outcome is CheckOutcome.MISMATCH
+    assert _chk("a", passed=False, content_matched=True).outcome is CheckOutcome.MISMATCH
+    assert (
+        _chk("a", passed=False, content_matched=False, truncated=True).outcome
+        is CheckOutcome.TRUNCATED
+    )
+    assert _chk("a", passed=False, leaked_tokens=("<turn|>",)).outcome is CheckOutcome.LEAK
+    assert (
+        _chk("a", passed=False, content_matched=False, error="HTTP 500").outcome
+        is CheckOutcome.TRANSPORT_ERROR
+    )
+
+    # TRANSPORT_ERROR on tool_replay must not be misattributed as tool_replay_template_error.
+    mixed = _diagnose(
+        (
+            _chk("tool_replay", passed=False, content_matched=False, error="HTTP 503"),
+            _chk("tool_replay_twin"),
+            _chk("multi_turn", passed=False, content_matched=False),
+            _chk("multi_turn_twin"),
+        ),
+        tokenizer_tokens_checked=0,
+    )
+    assert mixed.diagnoses == ("multi_turn_template_error", "model_or_endpoint_failure")
+
+    only_err = _diagnose(
+        (
+            _chk("tool_replay", passed=False, content_matched=False, error="timeout"),
+            _chk("tool_replay_twin"),
+            _chk("multi_turn"),
+            _chk("multi_turn_twin"),
+        ),
+        tokenizer_tokens_checked=0,
+    )
+    assert only_err.diagnoses == ("model_or_endpoint_failure",)
+    assert "transport or endpoint error" in only_err.detail
+
+    # unparsed_marker and parser_family must come from the SAME check.
+    paired_marker = _diagnose(
+        (
+            _chk("tool_replay", passed=False, unparsed_marker="<raw>", parser_family=None),
+            _chk(
+                "tool_replay_twin",
+                passed=False,
+                unparsed_marker="<channel|>",
+                parser_family="gemma4",
+            ),
+            _chk("multi_turn"),
+            _chk("multi_turn_twin"),
+        ),
+        tokenizer_tokens_checked=0,
+    )
+    assert (paired_marker.unparsed_marker, paired_marker.parser_family) == ("<raw>", None)
+
+    # Renamed / missing checks must not raise KeyError.
+    renamed = _diagnose(
+        (_chk("custom", passed=False, content_matched=False),),
+        tokenizer_tokens_checked=0,
+    )
+    assert renamed.diagnosis == "model_or_endpoint_failure"

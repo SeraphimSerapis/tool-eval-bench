@@ -26,10 +26,13 @@ from tool_eval_bench.domain.scenarios import (
 from tool_eval_bench.runner.context_pressure import (
     _RESERVED_FOR_OUTPUT,
     _RESERVED_FOR_SCENARIO,
+    CalibrationResult,
     ContextPressureConfig,
     KvCapacityInfo,
+    PressureSizingMode,
     build_pressure_messages,
     calibrate_pressure_messages,
+    calibrate_pressure_messages_result,
     compute_fill_budget,
     detect_context_size,
     detect_kv_capacity,
@@ -1385,3 +1388,98 @@ def test_llamacpp_reported_window_cli_and_sweep_wiring(
     assert "Context window: 81,920 tokens" in out.getvalue() and [
         item["run_type"] for item in persisted
     ] == ["context-pressure"]
+
+
+def test_pressure_sizing_mode_clamping_and_unprepared_guard() -> None:
+    unprepared = ContextPressureConfig()
+    assert unprepared.sizing_mode is PressureSizingMode.UNPREPARED
+    with pytest.raises(ValueError, match="unprepared"):
+        unprepared.budget_breakdown()
+
+    over = ContextPressureConfig(ratio=1.5, fill_tokens=100, detected_context=32768)
+    assert over.sizing_mode is PressureSizingMode.RATIO and over.ratio == 1.0
+    under = ContextPressureConfig(ratio=-0.5, fill_tokens=0, detected_context=32768)
+    assert under.sizing_mode is PressureSizingMode.RATIO and under.ratio == 0.0
+
+    fixed = ContextPressureConfig(
+        ratio=0.4, fill_tokens=5000, detected_context=32768, fill_tokens_requested=5000
+    )
+    assert fixed.sizing_mode is PressureSizingMode.FIXED_TOKENS
+
+
+@pytest.mark.asyncio
+async def test_calibrate_pressure_result_non_mutating_and_skips_redundant_recount() -> None:
+    async def cal_res(msgs: list[dict[str, Any]], target: int) -> CalibrationResult:
+        return await calibrate_pressure_messages_result(
+            msgs,
+            target,
+            "http://localhost",
+            "model",
+            client_factory=_unused_client_factory,
+            seed=42,
+        )
+
+    # Untrimmable (user text already at minimum length): skip recount.
+    min_msgs = [
+        {"role": "user", "content": "x" * 100},
+        {"role": "assistant", "content": "ok"},
+    ]
+    with patch(
+        "tool_eval_bench.runner.context_pressure.count_messages_tokens",
+        new_callable=AsyncMock,
+        return_value=5000,
+    ) as mock_count:
+        untrim = await cal_res(min_msgs, 1000)
+    assert untrim == CalibrationResult(messages=min_msgs, token_count=5000, source="measured")
+    assert mock_count.await_count == 1
+
+    # Tiny overage where chars_to_remove truncates to 0: skip recount.
+    tiny_msgs = [{"role": "user", "content": "x" * 10}]
+    with patch(
+        "tool_eval_bench.runner.context_pressure.count_messages_tokens",
+        new_callable=AsyncMock,
+        return_value=103,
+    ) as mock_count:
+        zero_cut = await cal_res(tiny_msgs, 100)
+    assert zero_cut == CalibrationResult(messages=tiny_msgs, token_count=103, source="measured")
+    assert mock_count.await_count == 1
+
+    # Trim recount fails: caller messages stay untouched and source is "estimated".
+    trim_msgs = [
+        {"role": "user", "content": "y" * 2000},
+        {"role": "assistant", "content": "ok"},
+    ]
+    orig_trim = trim_msgs[0]["content"]
+    with patch(
+        "tool_eval_bench.runner.context_pressure.count_messages_tokens",
+        new_callable=AsyncMock,
+        side_effect=[6000, None],
+    ):
+        trim_est = await cal_res(trim_msgs, 5000)
+    assert trim_msgs[0]["content"] == orig_trim
+    assert trim_est.source == "estimated" and trim_est.token_count == 5000
+    assert len(trim_est.messages[0]["content"]) < len(orig_trim)
+
+    # Extend with no user message: skip recount.
+    asst_only = [{"role": "assistant", "content": "ok"}]
+    with patch(
+        "tool_eval_bench.runner.context_pressure.count_messages_tokens",
+        new_callable=AsyncMock,
+        return_value=500,
+    ) as mock_count:
+        no_user = await cal_res(asst_only, 2000)
+    assert no_user == CalibrationResult(messages=asst_only, token_count=500, source="measured")
+    assert mock_count.await_count == 1
+
+    # Extend recount fails: caller messages stay untouched and source is "estimated".
+    ext_msgs = [{"role": "user", "content": "z" * 500}]
+    orig_ext = ext_msgs[0]["content"]
+    with patch(
+        "tool_eval_bench.runner.context_pressure.count_messages_tokens",
+        new_callable=AsyncMock,
+        side_effect=[1000, None],
+    ):
+        ext_est = await cal_res(ext_msgs, 2000)
+    assert ext_msgs[0]["content"] == orig_ext
+    assert ext_est.source == "estimated" and ext_est.token_count == 2000
+    assert len(ext_est.messages[0]["content"]) > len(orig_ext)

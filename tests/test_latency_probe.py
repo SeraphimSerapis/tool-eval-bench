@@ -18,6 +18,7 @@ from tool_eval_bench.runner.latency_probe import (
     IdleBaseline,
     LatencyModelFit,
     LatencyProbeReport,
+    ProbeMode,
     fit_latency_model_wls,
     run_latency_probe,
 )
@@ -51,6 +52,7 @@ def _make_probe_transport(
     b_fresh: float = 5e-4,
     c_inter: float = 1e-7,
     fail_all: bool = False,
+    fail_indices: frozenset[int] = frozenset(),
 ) -> tuple[httpx.MockTransport, list[dict[str, Any]]]:
     seen_payloads: list[dict[str, Any]] = []
     primed_prefixes: list[str] = []
@@ -58,7 +60,7 @@ def _make_probe_transport(
     def handler(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content)
         seen_payloads.append(body)
-        if fail_all:
+        if fail_all or len(seen_payloads) in fail_indices:
             return httpx.Response(503, json={"error": "server unavailable"})
 
         messages = body["messages"]
@@ -235,6 +237,7 @@ async def test_run_latency_probe_quick_buffered_uncached_and_errors(
     assert rep_f.telemetry.error is not None and "secret.internal" not in rep_f.telemetry.error
     assert rep_f.idle_baseline.successful_requests == 0
     assert rep_f.cache_restore.error is not None
+    assert not any("usage" in w.lower() for w in rep_f.warnings)
 
     # No-usage warning branch
     def no_usage_handler(_req: httpx.Request) -> httpx.Response:
@@ -328,3 +331,112 @@ def test_fit_latency_model_wls_backward_elimination_and_serialization() -> None:
     assert serialized["base_url"] == "http://***:8000/v1"
     assert serialized["latency_model"]["fixed_s"] == 0.02
     assert latency_probe._invert_matrix([[1.0, 2.0], [2.0, 4.0]]) is None  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    ("quick", "full", "expected"),
+    [
+        (False, False, ProbeMode.STANDARD),
+        (True, False, ProbeMode.QUICK),
+        (False, True, ProbeMode.FULL),
+    ],
+)
+def test_probe_mode_from_flags(quick: bool, full: bool, expected: ProbeMode) -> None:
+    assert ProbeMode.from_flags(quick=quick, full=full) is expected
+
+
+@pytest.mark.asyncio
+async def test_run_latency_probe_rejects_quick_and_full_together() -> None:
+    with pytest.raises(ValueError, match="quick and full cannot both be True"):
+        await run_latency_probe(
+            "http://localhost:8000/v1",
+            "m",
+            client_factory=HTTPMeasurementClient,
+            quick=True,
+            full=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_run_latency_probe_standard_skips_stage4_points(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [50.0]
+    monkeypatch.setattr(throughput.time, "perf_counter", lambda: clock[0])
+    stage4_calls = 0
+    orig_sample = latency_probe._sample_stage4_point  # noqa: SLF001
+
+    def spy_sample(*args: Any, **kwargs: Any) -> tuple[int, int, float] | None:
+        nonlocal stage4_calls
+        stage4_calls += 1
+        return orig_sample(*args, **kwargs)
+
+    monkeypatch.setattr(latency_probe, "_sample_stage4_point", spy_sample)
+    transport, seen = _make_probe_transport(clock)
+
+    report = await run_latency_probe(
+        "http://localhost:8000/v1",
+        "m",
+        client_factory=partial(HTTPMeasurementClient, transport=transport),
+    )
+
+    # 1 telemetry + 8 idle + 1 cold + 3 hits + 4 block probes = 17 requests (no Stage 4)
+    assert len(seen) == 17
+    assert stage4_calls == 0
+    assert report.passed is True
+    assert report.quick is False and report.full is False
+    assert report.latency_model is None
+
+
+@pytest.mark.parametrize(
+    ("fail_indices", "expected_requests"),
+    [
+        (frozenset({10}), 10),
+        (frozenset({11, 12, 13}), 13),
+    ],
+    ids=["cold_prime_error", "all_repeat_hits_error"],
+)
+@pytest.mark.asyncio
+async def test_run_latency_probe_full_gates_stage4_on_stage3_failure(
+    fail_indices: frozenset[int],
+    expected_requests: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [25.0]
+    monkeypatch.setattr(throughput.time, "perf_counter", lambda: clock[0])
+    transport, seen = _make_probe_transport(clock, fail_indices=fail_indices)
+
+    report = await run_latency_probe(
+        "http://localhost:8000/v1",
+        "m",
+        client_factory=partial(HTTPMeasurementClient, transport=transport),
+        full=True,
+    )
+
+    assert len(seen) == expected_requests
+    assert report.cache_restore.error is not None
+    assert report.latency_model is None
+    assert report.passed is False
+
+
+@pytest.mark.asyncio
+async def test_run_latency_probe_full_fails_when_latency_model_is_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [10.0]
+    monkeypatch.setattr(throughput.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(latency_probe, "fit_latency_model_wls", lambda _pts: None)
+    transport, _ = _make_probe_transport(clock)
+
+    report = await run_latency_probe(
+        "http://localhost:8000/v1",
+        "m",
+        client_factory=partial(HTTPMeasurementClient, transport=transport),
+        full=True,
+    )
+
+    assert report.telemetry.error is None
+    assert report.idle_baseline.successful_requests == 8
+    assert report.cache_restore.error is None
+    assert report.latency_model is None
+    assert report.passed is False

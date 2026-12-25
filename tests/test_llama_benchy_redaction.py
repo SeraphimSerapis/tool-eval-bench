@@ -216,6 +216,23 @@ class TestAbbreviatedOptions:
     def test_other_options_keep_their_values(self, args: list[str]) -> None:
         assert redact_arguments(args) == args
 
+    @pytest.mark.parametrize(
+        ("args", "expected"),
+        [
+            (["--api-key", "--model", "m"], ["--api-key", "--model", "m"]),
+            (["--api-key"], ["--api-key"]),
+            (
+                ["--api-key", "--post-run-cmd", "curl secret"],
+                ["--api-key", "--post-run-cmd", "<redacted>"],
+            ),
+            (["--po", "--pp", "512"], ["--po", "--pp", "512"]),
+        ],
+    )
+    def test_dangling_withheld_option_does_not_swallow_following_flag(
+        self, args: list[str], expected: list[str]
+    ) -> None:
+        assert redact_arguments(args) == expected
+
 
 class TestBuildCommandParts:
     def test_splits_after_model_without_credential_parameter(
