@@ -14,7 +14,15 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from tool_eval_bench.domain.adapters import BackendAdapter, ChatCompletionResult
+from tool_eval_bench.domain.adapters import (
+    BackendAdapter,
+    ChatCompletionResult,
+    CompletionSuccess,
+    MalformedPayload,
+    TransportRejection,
+    classify_completion_result,
+    is_visible_no_content_placeholder,
+)
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS
 
 # ---------------------------------------------------------------------------
@@ -101,14 +109,15 @@ def raise_for_transport_error(result: ChatCompletionResult) -> ChatCompletionRes
     call this inside the ``try`` that already turns request exceptions into
     error rows.
     """
-    if result.transport_error_status is not None:
-        raise TransportRejectedError(
-            f"server rejected the request with HTTP {result.transport_error_status}: "
-            f"{result.content[:200]}"
-        )
-    if result.malformed:
-        raise TransportRejectedError("server returned a response body that is not valid JSON")
-    return result
+    match classify_completion_result(result):
+        case TransportRejection(status=status, content=content):
+            raise TransportRejectedError(
+                f"server rejected the request with HTTP {status}: {content[:200]}"
+            )
+        case MalformedPayload():
+            raise TransportRejectedError("server returned a response body that is not valid JSON")
+        case CompletionSuccess():
+            return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,7 +225,7 @@ def final_answer_text(result: ChatCompletionResult) -> str | None:
     has_visible_content = bool(
         result.content
         and result.content.strip()
-        and not result.content.lstrip().startswith("[no content:")
+        and not is_visible_no_content_placeholder(result.content)
     )
     if has_visible_content:
         parsed = parse_thinking(result.content)

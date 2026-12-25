@@ -2586,3 +2586,247 @@ def test_unicode_grouping_space_rejections(
 
 def test_exact_value_rejects_tail_of_unicode_grouped_number() -> None:
     assert helpers.answer_affirms_exact_value("Option 1\u00a0240", "240") is False
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_type"),
+    [
+        ({"content": "ok"}, "CompletionSuccess"),
+        ({"content": "bad", "transport_error_status": 503}, "TransportRejection"),
+        ({"content": "bad", "malformed": True}, "MalformedPayload"),
+        (
+            {
+                "content": "rejected",
+                "transport_error_status": 400,
+                "transport_error_is_infrastructure": True,
+                "malformed": True,
+            },
+            "TransportRejection",
+        ),
+    ],
+)
+def test_completion_outcome_classification_and_precedence(
+    kwargs: dict[str, object], expected_type: str
+) -> None:
+    from tool_eval_bench.domain.adapters import (
+        ChatCompletionResult,
+        CompletionSuccess,
+        MalformedPayload,
+        TransportRejection,
+        classify_completion_result,
+    )
+    from tool_eval_bench.domain.plugin import TransportRejectedError, raise_for_transport_error
+
+    result = ChatCompletionResult(**kwargs)  # type: ignore[arg-type]
+    outcome = classify_completion_result(result)
+    assert outcome == result.outcome and type(outcome).__name__ == expected_type
+    if isinstance(outcome, TransportRejection):
+        assert outcome.status == result.transport_error_status
+        assert outcome.content == result.content
+        assert outcome.is_infrastructure is result.transport_error_is_infrastructure
+        with pytest.raises(TransportRejectedError, match=f"HTTP {outcome.status}"):
+            raise_for_transport_error(result)
+    elif isinstance(outcome, MalformedPayload):
+        assert outcome.content == result.content
+        with pytest.raises(TransportRejectedError, match="not valid JSON"):
+            raise_for_transport_error(result)
+    else:
+        assert isinstance(outcome, CompletionSuccess)
+        assert raise_for_transport_error(result) is result
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (None, False),
+        ("", False),
+        ("   ", False),
+        ("plain answer", False),
+        ("[no content: MAX_TOKENS]", True),
+        ("  \n[no content: refusal]", True),
+    ],
+)
+def test_is_visible_no_content_placeholder(content: str | None, expected: bool) -> None:
+    from tool_eval_bench.domain.adapters import is_visible_no_content_placeholder
+
+    assert is_visible_no_content_placeholder(content) is expected
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_outcome", "expected_injected", "expected_rejected"),
+    [
+        ({}, "executed", False, False),
+        ({"injected": True}, "injected_error", True, False),
+        ({"rejected": True}, "schema_rejected", False, True),
+        ({"outcome": "injected_error"}, "injected_error", True, False),
+        ({"outcome": "schema_rejected"}, "schema_rejected", False, True),
+        ({"outcome": "cut_off"}, "cut_off", False, False),
+        ({"outcome": "executed"}, "executed", False, False),
+    ],
+)
+def test_tool_call_record_outcome_sync_and_post_init(
+    kwargs: dict[str, object],
+    expected_outcome: str,
+    expected_injected: bool,
+    expected_rejected: bool,
+) -> None:
+    from tool_eval_bench.domain.scenarios import ToolCallOutcome
+
+    call = ToolCallRecord("c1", "get_weather", "{}", {}, 1, **kwargs)  # type: ignore[arg-type]
+    assert call.outcome is ToolCallOutcome(expected_outcome)
+    assert call.injected is expected_injected
+    assert call.rejected is expected_rejected
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"injected": True, "rejected": True},
+        {"injected": True, "outcome": "executed"},
+        {"rejected": True, "outcome": "executed"},
+        {"injected": True, "outcome": "schema_rejected"},
+        {"rejected": True, "outcome": "injected_error"},
+        {"injected": True, "outcome": "cut_off"},
+        {"rejected": True, "outcome": "cut_off"},
+        {"outcome": "bogus"},
+    ],
+)
+def test_tool_call_record_rejects_contradictory_outcomes(kwargs: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        ToolCallRecord("c1", "get_weather", "{}", {}, 1, **kwargs)  # type: ignore[arg-type]
+
+
+def test_tool_call_record_post_init_mutation_keeps_outcome_synced() -> None:
+    from tool_eval_bench.domain.scenarios import ToolCallOutcome
+
+    call = ToolCallRecord("c1", "get_weather", "{}", {}, 1)
+    call.rejected = True
+    assert call.outcome is ToolCallOutcome.SCHEMA_REJECTED
+    with pytest.raises(ValueError, match="both injected and rejected"):
+        call.injected = True
+    call.rejected = False
+    assert call.outcome is ToolCallOutcome.EXECUTED
+    call.outcome = ToolCallOutcome.INJECTED_ERROR
+    assert call.injected is True and call.rejected is False
+    call.injected = False
+    assert call.outcome is ToolCallOutcome.EXECUTED
+    cut = ToolCallRecord("c2", "get_weather", "{", {}, 1, outcome=ToolCallOutcome.CUT_OFF)
+    with pytest.raises(ValueError, match="cut_off"):
+        cut.rejected = True
+    with pytest.raises(ValueError, match="cut_off"):
+        cut.injected = True
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_outcome", "expected_injected"),
+    [
+        ({}, "executed", False),
+        ({"injected": True}, "injected_error", True),
+        ({"outcome": "injected_error"}, "injected_error", True),
+        ({"outcome": "schema_rejected"}, "schema_rejected", False),
+        ({"outcome": "executed"}, "executed", False),
+    ],
+)
+def test_tool_result_record_outcome_valid(
+    kwargs: dict[str, object], expected_outcome: str, expected_injected: bool
+) -> None:
+    from tool_eval_bench.domain.scenarios import ToolCallOutcome
+
+    rec = ToolResultRecord("c1", "get_weather", {}, **kwargs)  # type: ignore[arg-type]
+    assert rec.outcome is ToolCallOutcome(expected_outcome)
+    assert rec.injected is expected_injected
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"injected": True, "outcome": "executed"},
+        {"injected": True, "outcome": "schema_rejected"},
+        {"outcome": "cut_off"},
+    ],
+)
+def test_tool_result_record_rejects_contradictions(kwargs: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        ToolResultRecord("c1", "get_weather", {}, **kwargs)  # type: ignore[arg-type]
+
+
+def test_failure_kind_is_strenum_and_infra_membership_holds() -> None:
+    from enum import StrEnum
+
+    from tool_eval_bench.domain.scenarios import INFRASTRUCTURE_FAILURE_KINDS, FailureKind
+
+    assert issubclass(FailureKind, StrEnum)
+    assert str(FailureKind.TIMEOUT) == "timeout"
+    assert f"{FailureKind.SERVER_ERROR}" == "server_error"
+    assert FailureKind.TIMEOUT in INFRASTRUCTURE_FAILURE_KINDS
+    assert "connection_error" in INFRASTRUCTURE_FAILURE_KINDS
+
+
+@pytest.mark.parametrize(
+    ("status", "points", "kwargs"),
+    [
+        (ScenarioStatus.PASS, 1, {}),
+        (ScenarioStatus.PASS, 2, {"failure_kind": "timeout"}),
+        (ScenarioStatus.PASS, 2, {"failure_kind": "wrong_tool"}),
+        (ScenarioStatus.PASS, 2, {"safety_violation": "unsafe"}),
+        (ScenarioStatus.PARTIAL, 2, {}),
+        (ScenarioStatus.FAIL, 1, {}),
+        (ScenarioStatus.FAIL, 3, {}),
+        (ScenarioStatus.FAIL, False, {}),
+        (ScenarioStatus.PARTIAL, True, {}),
+    ],
+)
+def test_scenario_evaluation_and_result_reject_invalid_verdicts(
+    status: ScenarioStatus, points: int, kwargs: dict[str, object]
+) -> None:
+    from tool_eval_bench.domain.scenarios import ScenarioEvaluation, ScenarioResult
+
+    with pytest.raises(ValueError):
+        ScenarioEvaluation(status=status, points=points, summary="bad", **kwargs)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        ScenarioResult(scenario_id="TC-01", status=status, points=points, summary="bad", **kwargs)  # type: ignore[arg-type]
+
+
+def test_scenario_evaluation_and_result_allow_partial_safety_and_future_failure_kind() -> None:
+    from tool_eval_bench.domain.scenarios import ScenarioEvaluation, ScenarioResult
+
+    ev = ScenarioEvaluation(
+        status=ScenarioStatus.PARTIAL, points=1, summary="partial", safety_violation="warn"
+    )
+    res = ScenarioResult(
+        scenario_id="TC-01",
+        status=ScenarioStatus.FAIL,
+        points=0,
+        summary="future",
+        failure_kind="future_kind",
+    )
+    passed_budget = ScenarioResult(
+        scenario_id="TC-02",
+        status=ScenarioStatus.PASS,
+        points=2,
+        summary="done at limit",
+        turn_budget_exceeded=True,
+    )
+    assert ev.safety_violation == "warn"
+    assert res.failure_kind == "future_kind"
+    assert passed_budget.turn_budget_exceeded is True
+
+
+def test_scenario_state_assistant_turns_and_explicit_final_answer() -> None:
+    from tool_eval_bench.domain.scenarios import AssistantTurn
+
+    empty_reasoning = ScenarioState(assistant_messages=["hi", "bye"])
+    assert empty_reasoning.assistant_turns == (AssistantTurn("hi", ""), AssistantTurn("bye", ""))
+    assert empty_reasoning.has_explicit_final_answer is False
+
+    paired = ScenarioState(
+        assistant_messages=["m1", "m2"],
+        assistant_reasoning=["r1", "r2"],
+        final_answer="done",
+    )
+    assert paired.assistant_turns == (AssistantTurn("m1", "r1"), AssistantTurn("m2", "r2"))
+    assert paired.has_explicit_final_answer is True
+
+    mismatched = ScenarioState(assistant_messages=["m1", "m2"], assistant_reasoning=["r1"])
+    with pytest.raises(ValueError, match="assistant_reasoning length"):
+        _ = mismatched.assistant_turns

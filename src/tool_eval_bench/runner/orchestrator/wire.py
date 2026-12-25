@@ -19,6 +19,7 @@ from tool_eval_bench.domain.adapters import (
     RETRYABLE_STATUS_CODES,
     ChatCompletionResult,
     ProviderToolCall,
+    is_visible_no_content_placeholder,
 )
 from tool_eval_bench.domain.loop_detection import (
     LoopDetectionResult,
@@ -245,7 +246,7 @@ def _is_visible_answer(content: str | None) -> bool:
     """
     if not content or not content.strip():
         return False
-    return not content.startswith("[no content:")
+    return not is_visible_no_content_placeholder(content)
 
 
 def _detect_turn_degenerate_loop(

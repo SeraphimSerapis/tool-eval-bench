@@ -1071,3 +1071,93 @@ def test_cli_probe_check_tools_e2e(monkeypatch, capsys):
 )
 def test_detect_unparsed_tool_call_handles_degenerate_raw_json(payload: str) -> None:
     assert detect_unparsed_tool_call(payload, UNIVERSAL_TOOLS) is None
+
+
+@pytest.mark.parametrize(
+    ("match", "held_out", "expected"),
+    [
+        (
+            UnparsedToolCallMatch('raw JSON call to "secret"', "raw_json", "secret"),
+            True,
+            "raw JSON tool call",
+        ),
+        (
+            UnparsedToolCallMatch('<tool_call> "secret"', "hermes/qwen", "secret"),
+            True,
+            "hermes/qwen tool call",
+        ),
+        (
+            UnparsedToolCallMatch("<tool_call>", "hermes/qwen", None),
+            True,
+            "<tool_call>",
+        ),
+        (
+            UnparsedToolCallMatch("<tool_call>", "hermes/qwen", "secret"),
+            False,
+            "<tool_call>",
+        ),
+    ],
+)
+def test_display_marker_held_out_preserves_parser_family(match, held_out, expected) -> None:
+    from tool_eval_bench.domain.wire_hygiene import ParserFamily
+
+    typed = UnparsedToolCallMatch(
+        marker=match.marker,
+        parser_family=ParserFamily(match.parser_family),
+        tool_name=match.tool_name,
+    )
+    assert typed.display_marker(held_out=held_out) == expected
+
+
+def test_parser_consensus_variants_and_invariants() -> None:
+    from tool_eval_bench.domain.wire_hygiene import (
+        ParserConsensus,
+        ParserConsensusKind,
+        ParserFamily,
+        resolve_parser_consensus,
+    )
+
+    assert resolve_parser_consensus([None, "plain note"]) == ParserConsensus(
+        kind=ParserConsensusKind.UNKNOWN
+    )
+    assert resolve_parser_consensus(["unparsed raw JSON tool call"]) == ParserConsensus(
+        kind=ParserConsensusKind.SINGLE,
+        family=ParserFamily.RAW_JSON,
+        families=(ParserFamily.RAW_JSON,),
+    )
+    assert resolve_parser_consensus(
+        ["markup <tool_call>", 'raw JSON call to "get_weather"']
+    ) == ParserConsensus(
+        kind=ParserConsensusKind.SINGLE,
+        family=ParserFamily.HERMES_QWEN,
+        families=(ParserFamily.HERMES_QWEN,),
+    )
+    assert resolve_parser_consensus(["markup [TOOL_CALLS]", "markup <tool_call>"]) == (
+        ParserConsensus(
+            kind=ParserConsensusKind.AMBIGUOUS,
+            family=None,
+            families=(ParserFamily.HERMES_QWEN, ParserFamily.MISTRAL),
+        )
+    )
+    for bad_kwargs in (
+        {"kind": ParserConsensusKind.SINGLE, "family": None, "families": ()},
+        {"kind": ParserConsensusKind.SINGLE, "family": ParserFamily.MISTRAL, "families": ()},
+        {"kind": ParserConsensusKind.UNKNOWN, "family": ParserFamily.MISTRAL, "families": ()},
+        {
+            "kind": ParserConsensusKind.UNKNOWN,
+            "family": None,
+            "families": (ParserFamily.MISTRAL,),
+        },
+        {
+            "kind": ParserConsensusKind.AMBIGUOUS,
+            "family": ParserFamily.MISTRAL,
+            "families": (ParserFamily.MISTRAL, ParserFamily.GEMMA4),
+        },
+        {
+            "kind": ParserConsensusKind.AMBIGUOUS,
+            "family": None,
+            "families": (ParserFamily.MISTRAL,),
+        },
+    ):
+        with pytest.raises(ValueError):
+            ParserConsensus(**bad_kwargs)

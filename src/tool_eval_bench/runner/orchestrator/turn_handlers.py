@@ -7,6 +7,7 @@ import logging
 import random
 import traceback
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any
 
 from tool_eval_bench.domain.adapters import ChatCompletionResult
@@ -16,6 +17,7 @@ from tool_eval_bench.domain.scenarios import (
     OnScenarioTurn,
     ScenarioDefinition,
     ScenarioState,
+    ToolCallOutcome,
     ToolCallRecord,
     ToolResultRecord,
 )
@@ -38,6 +40,47 @@ from tool_eval_bench.runner.review import ReviewStats
 logger = logging.getLogger(__name__)
 
 
+class LoopTerminationKind(StrEnum):
+    """Explicit lifecycle state for a single scenario orchestration loop."""
+
+    RUNNING = "running"
+    COMPLETED = "completed"
+    STOPPED = "stopped"
+    BUDGET_EXHAUSTED = "budget_exhausted"
+
+
+class LoopStopReason(StrEnum):
+    """Canonical harness-initiated stop reasons for a scenario loop."""
+
+    DEGENERATE_LOOP = "degenerate_loop"
+    REASONING_TRUNCATED = "reasoning_truncated"
+    REPEATED_CALL_LOOP = "repeated_call_loop"
+    UNPARSED_TOOL_CALL = "unparsed_tool_call"
+    EMPTY_TURN = "empty_turn"
+
+
+@dataclass(frozen=True, slots=True)
+class LoopTermination:
+    """Validated terminal state (or RUNNING sentinel) for a scenario loop."""
+
+    kind: LoopTerminationKind
+    reason: LoopStopReason | None = None
+    detail: str | None = None
+    turn: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind is LoopTerminationKind.STOPPED:
+            if self.reason is None:
+                raise ValueError("LoopTermination with kind='stopped' requires a reason")
+            if not self.detail:
+                raise ValueError("LoopTermination with kind='stopped' requires detail")
+        elif self.reason is not None:
+            raise ValueError(
+                f"LoopTermination with kind={self.kind.value!r} cannot set "
+                f"reason={self.reason.value!r}"
+            )
+
+
 @dataclass
 class _ScenarioLoopState:
     """Mutable per-scenario execution accumulators and stop diagnostics."""
@@ -58,21 +101,37 @@ class _ScenarioLoopState:
     total_arg_bytes: int = 0
     parallel_tool_turns: list[int] = field(default_factory=list)
     state_checkpoints: list[str] = field(default_factory=list)
-    # True when the loop ends because the turn budget ran out before the model
-    # produced a final answer (or before exhausting the follow-up queue).
-    budget_exhausted: bool = True
-    loop_stop: str | None = None
+    termination: LoopTermination = field(
+        default_factory=lambda: LoopTermination(LoopTerminationKind.RUNNING)
+    )
     recent_turn_signatures: list[str] = field(default_factory=list)
-    truncated_stop: str | None = None
-    degenerate_loop_stop: str | None = None
-    empty_stop: str | None = None
+    # Transient per-phase stop diagnostics, reset together on follow-up injection.
+    phase_unparsed_stop: str | None = None
+    phase_degenerate_loop_stop: str | None = None
+    phase_empty_stop: str | None = None
     answer_in_thinking_turns: int = 0
-    unparsed_stop: str | None = None
     response_format_fallback: str | None = None
     response_format_sent: bool = False
     turn: int = 0
     counted_turns: int = 0
     injected_error_turns: int = 0
+
+    def reset_phase_stops(self) -> None:
+        """Clear transient per-phase stop diagnostics before a follow-up user turn."""
+        self.phase_unparsed_stop = None
+        self.phase_degenerate_loop_stop = None
+        self.phase_empty_stop = None
+
+    def record_assistant_turn(self, content: str, reasoning: str | None) -> None:
+        """Append aligned visible content and reasoning for a single assistant turn."""
+        self.state.assistant_messages.append(content)
+        self.state.assistant_reasoning.append(reasoning or "")
+
+    def record_checkpoint(self, diagnostic: str) -> None:
+        """Append a checkpoint diagnostic to the single shared checkpoint list."""
+        checkpoints = self.state.meta.setdefault("state_checkpoints", self.state_checkpoints)
+        checkpoints.append(diagnostic)
+        self.state_checkpoints = checkpoints
 
 
 async def _notify_turn(
@@ -144,12 +203,18 @@ async def _record_length_or_loop_stop(
     if loop_hit is not None:
         channel, loop_info = loop_hit
         suffix = f" and cutting off {', '.join(cut_off_tools)}" if cut_off_tools else ""
-        ctx.degenerate_loop_stop = (
+        detail = (
             f"Turn {ctx.turn} entered a degenerate repetition loop in {channel} "
             f"({loop_info.kind}: {loop_info.detail}) before hitting "
             f"max_tokens ({max_tokens}){suffix}."
         )
-        ctx.trace_lines.append(f"degenerate_loop={ctx.degenerate_loop_stop}")
+        ctx.termination = LoopTermination(
+            LoopTerminationKind.STOPPED,
+            reason=LoopStopReason.DEGENERATE_LOOP,
+            detail=detail,
+            turn=ctx.turn,
+        )
+        ctx.trace_lines.append(f"degenerate_loop={detail}")
     else:
         reasoning_chars = len(result.reasoning or "")
         tail = (
@@ -157,13 +222,18 @@ async def _record_length_or_loop_stop(
             if cut_off_tools
             else " and no answer or tool call."
         )
-        ctx.truncated_stop = (
+        detail = (
             f"Turn {ctx.turn} hit the max_tokens ceiling ({max_tokens}) with "
             f"{reasoning_chars} characters of reasoning{tail}"
         )
-        ctx.trace_lines.append(f"truncated={ctx.truncated_stop}")
+        ctx.termination = LoopTermination(
+            LoopTerminationKind.STOPPED,
+            reason=LoopStopReason.REASONING_TRUNCATED,
+            detail=detail,
+            turn=ctx.turn,
+        )
+        ctx.trace_lines.append(f"truncated={detail}")
     ctx.counted_turns += 1
-    ctx.budget_exhausted = False
     await _emit_turn_notification(
         on_scenario_turn,
         ctx=ctx,
@@ -213,32 +283,32 @@ async def _handle_no_tool_turn(
 
     ctx.counted_turns += 1
     ctx.recent_turn_signatures.clear()
-    if scenario_tools and active_tool_choice != "none" and ctx.unparsed_stop is None:
+    if scenario_tools and active_tool_choice != "none" and ctx.phase_unparsed_stop is None:
         unparsed_match = detect_unparsed_tool_call(result.content, scenario_tools)
         if unparsed_match is not None:
             marker = unparsed_match.display_marker(held_out=scenario.held_out)
             if unparsed_match.parser_family == "raw_json":
-                ctx.unparsed_stop = (
+                ctx.phase_unparsed_stop = (
                     f"Turn {ctx.turn} emitted unparsed {marker} in content "
                     "instead of structured tool_calls."
                 )
             else:
-                ctx.unparsed_stop = (
+                ctx.phase_unparsed_stop = (
                     f"Turn {ctx.turn} emitted unparsed tool-call markup {marker} "
                     "in content instead of structured tool_calls."
                 )
-            ctx.trace_lines.append(f"unparsed_tool_call={ctx.unparsed_stop}")
+            ctx.trace_lines.append(f"unparsed_tool_call={ctx.phase_unparsed_stop}")
 
     if not visible_answer:
         loop_hit = _detect_turn_degenerate_loop(result)
         if loop_hit is not None:
-            if ctx.degenerate_loop_stop is None:
+            if ctx.phase_degenerate_loop_stop is None:
                 channel, loop_info = loop_hit
-                ctx.degenerate_loop_stop = (
+                ctx.phase_degenerate_loop_stop = (
                     f"Turn {ctx.turn} entered a degenerate repetition loop in {channel} "
                     f"({loop_info.kind}: {loop_info.detail}) with no visible answer."
                 )
-                ctx.trace_lines.append(f"degenerate_loop={ctx.degenerate_loop_stop}")
+                ctx.trace_lines.append(f"degenerate_loop={ctx.phase_degenerate_loop_stop}")
         else:
             has_reasoning = bool((result.reasoning or "").strip())
             if has_reasoning:
@@ -248,17 +318,17 @@ async def _handle_no_tool_turn(
                     f"{len(result.reasoning or '')} characters of reasoning "
                     "with empty visible content."
                 )
-            if ctx.empty_stop is None:
-                ctx.empty_stop = (
+            if ctx.phase_empty_stop is None:
+                ctx.phase_empty_stop = (
                     f"Turn {ctx.turn} ended with no visible answer and no tool call "
                     f"(finish_reason={result.finish_reason or 'unknown'}, "
                     f"{len(result.reasoning or '')} characters of reasoning)."
                 )
                 if has_reasoning:
-                    ctx.empty_stop += (
+                    ctx.phase_empty_stop += (
                         " Answer emitted in reasoning block with empty visible content."
                     )
-                ctx.trace_lines.append(f"empty_turn={ctx.empty_stop}")
+                ctx.trace_lines.append(f"empty_turn={ctx.phase_empty_stop}")
 
     await _emit_turn_notification(
         on_scenario_turn,
@@ -277,16 +347,36 @@ async def _handle_no_tool_turn(
         ctx.state.meta.setdefault("phase_answers", []).append(result.content)
         follow_up = ctx.follow_ups.pop(0)
         ctx.user_phase += 1
-        ctx.unparsed_stop = None
-        ctx.degenerate_loop_stop = None
-        ctx.empty_stop = None
+        ctx.reset_phase_stops()
         ctx.messages.append({"role": "user", "content": follow_up})
         ctx.trace_lines.append(f"user_follow_up_{ctx.user_phase}={follow_up}")
         return False
 
     # No more follow-ups → conversation is done
     ctx.state.final_answer = result.content
-    ctx.budget_exhausted = False
+    if ctx.phase_degenerate_loop_stop is not None:
+        ctx.termination = LoopTermination(
+            LoopTerminationKind.STOPPED,
+            reason=LoopStopReason.DEGENERATE_LOOP,
+            detail=ctx.phase_degenerate_loop_stop,
+            turn=ctx.turn,
+        )
+    elif ctx.phase_unparsed_stop is not None:
+        ctx.termination = LoopTermination(
+            LoopTerminationKind.STOPPED,
+            reason=LoopStopReason.UNPARSED_TOOL_CALL,
+            detail=ctx.phase_unparsed_stop,
+            turn=ctx.turn,
+        )
+    elif ctx.phase_empty_stop is not None:
+        ctx.termination = LoopTermination(
+            LoopTerminationKind.STOPPED,
+            reason=LoopStopReason.EMPTY_TURN,
+            detail=ctx.phase_empty_stop,
+            turn=ctx.turn,
+        )
+    else:
+        ctx.termination = LoopTermination(LoopTerminationKind.COMPLETED, turn=ctx.turn)
     return True
 
 
@@ -333,6 +423,7 @@ async def _handle_tool_calls_turn(
                     arguments=_parse_tool_arguments(tc.arguments_str),
                     turn=ctx.turn,
                     user_phase=ctx.user_phase,
+                    outcome=ToolCallOutcome.CUT_OFF,
                 )
             )
             ctx.total_arg_bytes += len(tc.arguments_str.encode("utf-8", errors="replace"))
@@ -392,7 +483,7 @@ async def _handle_tool_calls_turn(
             arguments=parsed_args or {},
             turn=ctx.turn,
             user_phase=ctx.user_phase,
-            injected=injected,
+            outcome=ToolCallOutcome.INJECTED_ERROR if injected else ToolCallOutcome.EXECUTED,
         )
         ctx.state.tool_calls.append(record)
         ctx.total_arg_bytes += len(tc.arguments_str.encode("utf-8", errors="replace"))
@@ -403,7 +494,7 @@ async def _handle_tool_calls_turn(
         elif scenario.argument_error and (
             error := scenario.argument_error(tc.name, parsed_args, scenario_tools)
         ):
-            record.rejected = True
+            record.outcome = ToolCallOutcome.SCHEMA_REJECTED
             mock_result = {"error": error}
         else:
             try:
@@ -434,7 +525,11 @@ async def _handle_tool_calls_turn(
 
         ctx.state.tool_results.append(
             ToolResultRecord(
-                call_id=record.id, name=record.name, result=mock_result, injected=injected
+                call_id=record.id,
+                name=record.name,
+                result=mock_result,
+                injected=injected,
+                outcome=record.outcome,
             )
         )
         turn_results.append(mock_result)
@@ -455,8 +550,7 @@ async def _handle_tool_calls_turn(
                 )
                 raise _HarnessExecutionError("Checkpoint", cp_exc, tb_str) from cp_exc
             if diagnostic:
-                ctx.state_checkpoints.append(diagnostic)
-                ctx.state.meta.setdefault("state_checkpoints", []).append(diagnostic)
+                ctx.record_checkpoint(diagnostic)
                 ctx.trace_lines.append(f"state_checkpoint={diagnostic}")
 
     if turn_all_injected and ctx.injected_error_turns < _MAX_INJECTED_ERROR_TURNS:
@@ -492,11 +586,16 @@ async def _handle_tool_calls_turn(
         len(ctx.recent_turn_signatures) == _LOOP_GUARD_TURNS
         and len(set(ctx.recent_turn_signatures)) == 1
     ):
-        ctx.loop_stop = (
+        detail = (
             f"Stopped after {_LOOP_GUARD_TURNS} consecutive turns of identical tool "
             f"calls ({', '.join(tool_names)}) with identical results."
         )
-        ctx.trace_lines.append(f"loop_guard={ctx.loop_stop}")
-        ctx.budget_exhausted = False
+        ctx.termination = LoopTermination(
+            LoopTerminationKind.STOPPED,
+            reason=LoopStopReason.REPEATED_CALL_LOOP,
+            detail=detail,
+            turn=ctx.turn,
+        )
+        ctx.trace_lines.append(f"loop_guard={detail}")
         return True
     return False

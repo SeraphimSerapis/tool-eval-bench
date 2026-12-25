@@ -1370,3 +1370,145 @@ async def test_paired_surfaces_ttft_and_truncated_draft():
         and r_cut.review["reviews"] == 0
         and "truncated=" in r_cut.raw_log
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "max_rounds",
+        "draft",
+        "verdicts",
+        "revisions",
+        "expected_all",
+        "expected_accepted",
+        "expected_rejected",
+        "expected_final_unreviewed",
+        "expected_trace",
+        "expected_rev_errors",
+    ),
+    [
+        pytest.param(
+            1,
+            _res(calls=[PARIS]),
+            [_verdict("revise", "Use Berlin.")],
+            [_res(calls=[BERLIN])],
+            1,
+            1,
+            0,
+            True,
+            "review_1.1_note=revision accepted on final round (unreviewed)",
+            0,
+            id="final_round_accepted_unreviewed",
+        ),
+        pytest.param(
+            2,
+            _res(calls=[PARIS]),
+            [_verdict("revise", "Use Berlin."), _verdict("approve")],
+            [_res(calls=[BERLIN])],
+            1,
+            1,
+            0,
+            False,
+            "review_1.2=approve",
+            0,
+            id="approved_on_followup_round",
+        ),
+        pytest.param(
+            1,
+            _res(calls=[BERLIN]),
+            [_verdict("revise", "Change it.")],
+            [_res("", finish_reason="length")],
+            1,
+            0,
+            1,
+            False,
+            "revision_error_1.1=revision had no answer and no tool call",
+            1,
+            id="unusable_revision_rejected",
+        ),
+        pytest.param(
+            1,
+            _res(calls=[BERLIN]),
+            [_verdict("revise", "Change it.")],
+            [_res("[malformed]", transport_error_status=503, malformed=True)],
+            0,
+            0,
+            0,
+            False,
+            "revision_error_1.1=HTTP 503; kept the draft",
+            1,
+            id="transport_rejection_beats_malformed",
+        ),
+        pytest.param(
+            1,
+            _res("Prose only."),
+            [],
+            [],
+            0,
+            0,
+            0,
+            False,
+            None,
+            0,
+            id="not_applicable_scope_tools",
+        ),
+    ],
+)
+async def test_run_review_turn_structured_outcomes_and_error_precedence(
+    max_rounds,
+    draft,
+    verdicts,
+    revisions,
+    expected_all,
+    expected_accepted,
+    expected_rejected,
+    expected_final_unreviewed,
+    expected_trace,
+    expected_rev_errors,
+):
+    from tool_eval_bench.runner.orchestrator.review_hook import (
+        ReviewSession,
+        run_review_turn,
+    )
+
+    stats = ReviewStats()
+    trace_lines: list[str] = []
+    reviewer = TurnReviewer(
+        ScriptedAdapter(verdicts),
+        _resolved(max_rounds=max_rounds, scope="tools"),
+    )
+    session = ReviewSession(
+        reviewer=reviewer,
+        stats=stats,
+        trace_lines=trace_lines,
+        turn=1,
+        omitted_after_system=0,
+        conversation_id="conv-1",
+    )
+    pending = iter(revisions)
+
+    async def revise(_msg):
+        return next(pending)
+
+    result = await run_review_turn(
+        session,
+        draft,
+        messages=[{"role": "user", "content": "Weather in Berlin?"}],
+        tools=None,
+        revise=revise,
+    )
+    assert len(result.all_revisions) == expected_all
+    assert len(result.accepted_revisions) == expected_accepted
+    assert len(result.rejected_revisions) == expected_rejected
+    assert result.final_round_unreviewed is expected_final_unreviewed
+    assert stats.revision_errors == expected_rev_errors
+    if expected_accepted:
+        assert result.turn is result.accepted_revisions[-1]
+    else:
+        assert result.turn is draft
+    if expected_trace is None:
+        assert trace_lines == []
+    else:
+        assert any(expected_trace in line for line in trace_lines)
+    if not expected_final_unreviewed:
+        assert not any("_note=" in line for line in trace_lines)

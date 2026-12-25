@@ -11,7 +11,53 @@ import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
+
+
+class ParserFamily(StrEnum):
+    """Canonical tool-call parser family identifiers."""
+
+    HERMES_QWEN = "hermes/qwen"
+    QWEN3_CODER = "qwen3_coder"
+    MISTRAL = "mistral"
+    LLAMA3 = "llama3"
+    DEEPSEEK = "deepseek"
+    GEMMA4 = "gemma4"
+    RAW_JSON = "raw_json"
+
+
+class ParserConsensusKind(StrEnum):
+    """Outcome of reconciling parser-family evidence across diagnostic notes."""
+
+    UNKNOWN = "unknown"
+    SINGLE = "single"
+    AMBIGUOUS = "ambiguous"
+
+
+@dataclass(frozen=True, slots=True)
+class ParserConsensus:
+    """Reconciled parser-family consensus across diagnostic notes."""
+
+    kind: ParserConsensusKind
+    family: ParserFamily | None = None
+    families: tuple[ParserFamily, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.kind is ParserConsensusKind.SINGLE:
+            if self.family is None:
+                raise ValueError("ParserConsensus(SINGLE) requires a family")
+            if self.families != (self.family,):
+                raise ValueError("ParserConsensus(SINGLE) requires families == (family,)")
+        elif self.kind is ParserConsensusKind.UNKNOWN:
+            if self.family is not None or self.families:
+                raise ValueError("ParserConsensus(UNKNOWN) forbids family and families")
+        elif self.kind is ParserConsensusKind.AMBIGUOUS:
+            if self.family is not None or len(self.families) < 2:
+                raise ValueError(
+                    "ParserConsensus(AMBIGUOUS) requires family=None and at least 2 families"
+                )
+
 
 _QWEN3_CODER_FUNCTION_RE = re.compile(r"<function=[A-Za-z_][A-Za-z0-9_.-]*[ \t\r\n]*>")
 _GEMMA4_CALL_RE = re.compile(
@@ -90,18 +136,18 @@ _COMMON_HTML_TAGS: frozenset[str] = frozenset(
     }
 )
 
-_LITERAL_MARKERS: tuple[tuple[str, str, str], ...] = (
-    ("<|tool_calls_begin|>", "<|tool_calls_begin|>", "deepseek"),
-    ("<｜tool▁calls▁begin｜>", "<｜tool▁calls▁begin｜>", "deepseek"),
-    ("<|tool_call_begin|>", "<|tool_call_begin|>", "deepseek"),
-    ("<｜tool▁call▁begin｜>", "<｜tool▁call▁begin｜>", "deepseek"),
-    ("<|python_tag|>", "<|python_tag|>", "llama3"),
-    ("[TOOL_CALLS]", "[TOOL_CALLS]", "mistral"),
-    ("<|tool_call|>", "<|tool_call|>", "hermes/qwen"),
-    ("<|tool_call>", "<|tool_call>", "gemma4"),
-    ("<tool_call|>", "<tool_call|>", "gemma4"),
-    ("<channel|>", "<channel|>", "gemma4"),
-    ("<turn|>", "<turn|>", "gemma4"),
+_LITERAL_MARKERS: tuple[tuple[str, str, ParserFamily], ...] = (
+    ("<|tool_calls_begin|>", "<|tool_calls_begin|>", ParserFamily.DEEPSEEK),
+    ("<｜tool▁calls▁begin｜>", "<｜tool▁calls▁begin｜>", ParserFamily.DEEPSEEK),
+    ("<|tool_call_begin|>", "<|tool_call_begin|>", ParserFamily.DEEPSEEK),
+    ("<｜tool▁call▁begin｜>", "<｜tool▁call▁begin｜>", ParserFamily.DEEPSEEK),
+    ("<|python_tag|>", "<|python_tag|>", ParserFamily.LLAMA3),
+    ("[TOOL_CALLS]", "[TOOL_CALLS]", ParserFamily.MISTRAL),
+    ("<|tool_call|>", "<|tool_call|>", ParserFamily.HERMES_QWEN),
+    ("<|tool_call>", "<|tool_call>", ParserFamily.GEMMA4),
+    ("<tool_call|>", "<tool_call|>", ParserFamily.GEMMA4),
+    ("<channel|>", "<channel|>", ParserFamily.GEMMA4),
+    ("<turn|>", "<turn|>", ParserFamily.GEMMA4),
 )
 
 # Built-in chat-template, turn, channel, and tool-call control tokens checked
@@ -154,13 +200,13 @@ BUILTIN_TEMPLATE_LEAK_TOKENS: frozenset[str] = frozenset(
     }
 )
 
-PARSER_FLAG_BY_FAMILY: dict[str, str] = {
-    "hermes/qwen": "hermes",
-    "qwen3_coder": "qwen3_coder",
-    "mistral": "mistral",
-    "llama3": "llama3_json",
-    "deepseek": "deepseek_v3",
-    "gemma4": "gemma4",
+PARSER_FLAG_BY_FAMILY: dict[ParserFamily, str] = {
+    ParserFamily.HERMES_QWEN: "hermes",
+    ParserFamily.QWEN3_CODER: "qwen3_coder",
+    ParserFamily.MISTRAL: "mistral",
+    ParserFamily.LLAMA3: "llama3_json",
+    ParserFamily.DEEPSEEK: "deepseek_v3",
+    ParserFamily.GEMMA4: "gemma4",
 }
 
 
@@ -169,13 +215,16 @@ class UnparsedToolCallMatch:
     """Raw tool-call markup or JSON call payload detected in assistant text."""
 
     marker: str
-    parser_family: str
+    parser_family: ParserFamily
     tool_name: str | None = None
 
     def display_marker(self, *, held_out: bool = False) -> str:
         """Return a marker safe for traces and reports, redacting held-out tool names."""
-        if held_out and (self.tool_name is not None or self.parser_family == "raw_json"):
-            return "raw JSON tool call"
+        if held_out:
+            if self.parser_family == ParserFamily.RAW_JSON:
+                return "raw JSON tool call"
+            if self.tool_name is not None:
+                return f"{self.parser_family} tool call"
         return self.marker
 
 
@@ -315,7 +364,13 @@ _ASCII_LOWER_TABLE = str.maketrans(
 
 
 def strip_closed_think_blocks(text: str) -> str:
-    """Remove closed <think>...</think> blocks in one linear pass."""
+    """Remove closed <think>...</think> blocks in one linear pass.
+
+    Intentionally kept separate from ``parse_thinking``: unclosed ``<think>``
+    blocks must remain intact so stray reasoning tags are still caught as leaks,
+    and ASCII-only lowercasing preserves 1:1 slice indices across expanding
+    Unicode characters such as ``İ``.
+    """
     lower = text.translate(_ASCII_LOWER_TABLE)
     if "</think>" not in lower:
         return text
@@ -445,19 +500,21 @@ def detect_parser_marker(content: str | None) -> UnparsedToolCallMatch | None:
             return UnparsedToolCallMatch(marker=marker, parser_family=family)
 
     if _QWEN3_CODER_FUNCTION_RE.search(cleaned):
-        return UnparsedToolCallMatch(marker="<function=...>", parser_family="qwen3_coder")
+        return UnparsedToolCallMatch(
+            marker="<function=...>", parser_family=ParserFamily.QWEN3_CODER
+        )
 
     if _GEMMA4_CALL_RE.search(cleaned):
-        return UnparsedToolCallMatch(marker="call:<name>{...}", parser_family="gemma4")
+        return UnparsedToolCallMatch(marker="call:<name>{...}", parser_family=ParserFamily.GEMMA4)
 
     if _FENCED_TOOL_CALL_RE.search(cleaned):
-        return UnparsedToolCallMatch(marker="```tool_call", parser_family="hermes/qwen")
+        return UnparsedToolCallMatch(marker="```tool_call", parser_family=ParserFamily.HERMES_QWEN)
 
     if _has_tool_tag(cleaned, "<tool_call>", "</tool_call>"):
-        return UnparsedToolCallMatch(marker="<tool_call>", parser_family="hermes/qwen")
+        return UnparsedToolCallMatch(marker="<tool_call>", parser_family=ParserFamily.HERMES_QWEN)
 
     if _has_tool_tag(cleaned, "<tool_calls>", "</tool_calls>", allow_nested_tool_call=True):
-        return UnparsedToolCallMatch(marker="<tool_calls>", parser_family="hermes/qwen")
+        return UnparsedToolCallMatch(marker="<tool_calls>", parser_family=ParserFamily.HERMES_QWEN)
 
     return None
 
@@ -482,14 +539,14 @@ def detect_unparsed_tool_call(
     if matched_tool is not None:
         return UnparsedToolCallMatch(
             marker=f'raw JSON call to "{matched_tool}"',
-            parser_family="raw_json",
+            parser_family=ParserFamily.RAW_JSON,
             tool_name=matched_tool,
         )
 
     return None
 
 
-def infer_parser_family_from_text(text: str | None) -> str | None:
+def infer_parser_family_from_text(text: str | None) -> ParserFamily | None:
     """Recover the parser family from a stored diagnostic note when unambiguous."""
     if not text:
         return None
@@ -497,33 +554,49 @@ def infer_parser_family_from_text(text: str | None) -> str | None:
         if needle in text:
             return family
     if "<function=...>" in text:
-        return "qwen3_coder"
+        return ParserFamily.QWEN3_CODER
     if "call:<name>{...}" in text or _GEMMA4_CALL_RE.search(text):
-        return "gemma4"
+        return ParserFamily.GEMMA4
     if "```tool_call" in text or "<tool_call>" in text or "<tool_calls>" in text:
-        return "hermes/qwen"
+        return ParserFamily.HERMES_QWEN
     if 'raw JSON call to "' in text or "raw JSON tool call" in text:
-        return "raw_json"
+        return ParserFamily.RAW_JSON
     return None
 
 
-def dominant_parser_family(notes: Sequence[str | None]) -> str | None:
-    """Return a single parser family when observed diagnostics agree on one."""
-    specific: set[str] = set()
+def resolve_parser_consensus(notes: Sequence[str | None]) -> ParserConsensus:
+    """Reconcile parser-family evidence across diagnostic notes."""
+    specific: set[ParserFamily] = set()
     saw_raw_json = False
     for note in notes:
         family = infer_parser_family_from_text(note)
         if family is None:
             continue
-        if family == "raw_json":
+        if family is ParserFamily.RAW_JSON:
             saw_raw_json = True
         else:
             specific.add(family)
     if len(specific) == 1:
-        return next(iter(specific))
-    if not specific and saw_raw_json:
-        return "raw_json"
-    return None
+        sole = next(iter(specific))
+        return ParserConsensus(kind=ParserConsensusKind.SINGLE, family=sole, families=(sole,))
+    if len(specific) > 1:
+        return ParserConsensus(
+            kind=ParserConsensusKind.AMBIGUOUS,
+            family=None,
+            families=tuple(sorted(specific, key=lambda fam: fam.value)),
+        )
+    if saw_raw_json:
+        return ParserConsensus(
+            kind=ParserConsensusKind.SINGLE,
+            family=ParserFamily.RAW_JSON,
+            families=(ParserFamily.RAW_JSON,),
+        )
+    return ParserConsensus(kind=ParserConsensusKind.UNKNOWN)
+
+
+def dominant_parser_family(notes: Sequence[str | None]) -> ParserFamily | None:
+    """Return a single parser family when observed diagnostics agree on one."""
+    return resolve_parser_consensus(notes).family
 
 
 def format_tool_parser_advice(
@@ -532,7 +605,12 @@ def format_tool_parser_advice(
     parser_family: str | None = None,
 ) -> str:
     """Format concrete server-flag guidance for enabling tool-call parsing."""
-    suggested = PARSER_FLAG_BY_FAMILY.get(parser_family or "", "<parser>")
+    suggested = "<parser>"
+    if parser_family:
+        try:
+            suggested = PARSER_FLAG_BY_FAMILY.get(ParserFamily(parser_family), "<parser>")
+        except ValueError:
+            suggested = "<parser>"
     tokens = {
         (backend or "").strip().lower(),
         (engine_name or "").strip().lower(),

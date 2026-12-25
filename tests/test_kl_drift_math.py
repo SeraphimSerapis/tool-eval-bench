@@ -855,3 +855,98 @@ def test_kl_scalar_helpers_and_contradictory_pack_rejections(tmp_path: Path) -> 
         bad_path.write_bytes(gzip.compress(json.dumps(mutated).encode("utf-8"), mtime=0))
         with pytest.raises(DriftPackError, match=match):
             load_drift_pack(bad_path)
+
+
+def test_distribution_integrity_capability_and_pack_state_invariants() -> None:
+    from tool_eval_bench.domain.kl_drift import (
+        DistributionIntegrity,
+        SupportedCapability,
+        UnsupportedCapability,
+    )
+
+    exact = build_token_distribution(
+        [("id:1", math.log(0.7))], requested_k=1, identity_mode="token_id"
+    )
+    assert exact.integrity is DistributionIntegrity.EXACT
+
+    sum_rounded = replace(exact, sum_rounded=True)
+    assert sum_rounded.integrity is DistributionIntegrity.SUM_ROUNDED
+
+    repaired_and_rounded = replace(exact, repaired=True, repair_magnitude=1e-5, sum_rounded=True)
+    assert repaired_and_rounded.integrity is DistributionIntegrity.REPAIRED
+
+    for kwargs in (
+        {"repaired": True, "repair_magnitude": 0.0},
+        {"repaired": False, "repair_magnitude": 1e-6},
+        {"repaired": False, "repair_magnitude": -1e-6},
+        {"repaired": True, "repair_magnitude": math.nan},
+    ):
+        with pytest.raises(ValueError, match="repair_magnitude"):
+            replace(exact, **kwargs)
+
+    # SUM_ROUNDED Q intentionally regularizes rather than returning +inf
+    p = build_token_distribution(
+        [("id:1", math.log(0.7)), ("id:2", math.log(0.3))], requested_k=2, identity_mode="token_id"
+    )
+    q_sr = build_token_distribution([("id:1", 0.0)], requested_k=1, identity_mode="token_id")
+    q_sr = replace(q_sr, sum_rounded=True)
+    pos_sr = compare_distributions(p, q_sr)
+    assert math.isfinite(pos_sr.kl_lb_nats) and pos_sr.numerically_uncertain is True
+
+    sup_cap = DriftCapability(
+        supported=True,
+        route="openai_completions",
+        identity_mode="token_id",
+        certified_top_k=True,
+        supports_completions=True,
+        raw_logprobs=True,
+        logprobs_kind="raw",
+    )
+    assert sup_cap.is_supported is True
+    assert isinstance(sup_cap.as_outcome(), SupportedCapability)
+
+    unsup_cap = DriftCapability(
+        supported=False,
+        route="openai_completions",
+        identity_mode="text_compat",
+        certified_top_k=False,
+        raw_logprobs=False,
+        logprobs_kind="unsupported",
+        rejection_reason="no logprobs",
+    )
+    assert unsup_cap.is_supported is False
+    assert unsup_cap.as_outcome() == UnsupportedCapability(
+        route="openai_completions", rejection_reason="no logprobs"
+    )
+
+    with pytest.raises(ValueError, match="Inconsistent DriftCapability"):
+        DriftCapability(
+            supported=True,
+            route="openai_completions",
+            identity_mode="token_id",
+            certified_top_k=False,
+            raw_logprobs=True,
+            logprobs_kind="processed",
+        )
+    with pytest.raises(ValueError, match="Inconsistent DriftCapability"):
+        DriftCapability(
+            supported=True,
+            route="openai_completions",
+            identity_mode="token_id",
+            certified_top_k=False,
+            raw_logprobs=False,
+            logprobs_kind="raw",
+        )
+    with pytest.raises(ValueError, match="Inconsistent SupportedCapability"):
+        SupportedCapability(
+            route="openai_completions",
+            identity_mode="token_id",
+            certified_top_k=False,
+            raw_logprobs=True,
+            logprobs_kind="unknown",
+        )
+
+    unsealed = TestDriftPackStorage._sample_pack()
+    assert unsealed.is_sealed is False and unsealed.effective_content_sha256 is None
+    sealed = replace(unsealed, content_sha256="abc123")
+    assert sealed.is_sealed is True and sealed.effective_content_sha256 == "abc123"

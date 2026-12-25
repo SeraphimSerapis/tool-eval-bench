@@ -439,3 +439,95 @@ def test_scenario_report_blank_lines_and_lazy_exports(tmp_path) -> None:
         is domain_decision.DEFAULT_DECISION_JUDGE_SET
         == "recommended"
     )
+
+
+@pytest.mark.parametrize(
+    ("extra_params", "enabled", "label"),
+    [
+        (None, True, None),
+        ({"top_p": 0.9}, True, None),
+        ({"reasoning_effort": "high"}, True, "high"),
+        ({"reasoning_effort": "off"}, False, "off"),
+        ({"reasoning_effort": "none"}, False, "none"),
+        ({"chat_template_kwargs": {"enable_thinking": False}}, False, "off"),
+        ({"chat_template_kwargs": {"thinking": False}}, False, "off"),
+        (
+            {"chat_template_kwargs": {"reasoning_effort": "off"}},
+            False,
+            "off (chat_template_kwargs)",
+        ),
+        (
+            {"chat_template_kwargs": {"reasoning_effort": "none"}},
+            False,
+            "none (chat_template_kwargs)",
+        ),
+        (
+            {"chat_template_kwargs": {"reasoning_effort": "high"}},
+            True,
+            "high (chat_template_kwargs)",
+        ),
+        ({"thinking": False}, False, "off"),
+        ({"thinking": {"type": "disabled"}}, False, "off"),
+        ({"thinkingConfig": {"thinkingBudget": 0}}, False, "off"),
+        ({"thinkingConfig": {"thinkingLevel": "HIGH"}}, True, "high"),
+        ({"output_config": {"effort": "medium"}}, True, "medium"),
+        (
+            {"chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "high"},
+            False,
+            "off",
+        ),
+    ],
+)
+def test_thinking_config_and_extract_effort_label_agree(extra_params, enabled, label) -> None:
+    from tool_eval_bench.domain.effort import extract_effort_label
+    from tool_eval_bench.domain.models import (
+        ThinkingDisabled,
+        ThinkingEnabled,
+        resolve_thinking_config,
+        thinking_enabled_for,
+    )
+
+    cfg = resolve_thinking_config(extra_params)
+    assert isinstance(cfg, ThinkingEnabled if enabled else ThinkingDisabled)
+    assert thinking_enabled_for(extra_params) is enabled
+    assert extract_effort_label(extra_params) == label
+
+
+def test_loop_detection_and_reviewer_domain_invariants() -> None:
+    from tool_eval_bench.domain.loop_detection import (
+        LoopDetected,
+        LoopDetectionResult,
+        LoopKind,
+        NoLoop,
+    )
+    from tool_eval_bench.domain.review import (
+        InheritEndpoint,
+        ReviewerSettings,
+        SeparateEndpoint,
+        review_applies,
+    )
+
+    assert NoLoop() == LoopDetectionResult(False)
+    hit = LoopDetected(LoopKind.CHAR_RUN, detail="repeat")
+    assert hit.detected is True and hit.kind is LoopKind.CHAR_RUN
+    with pytest.raises(ValueError, match="forbids kind"):
+        LoopDetectionResult(detected=False, kind=LoopKind.CHAR_RUN)
+    with pytest.raises(ValueError, match="requires a kind"):
+        LoopDetectionResult(detected=True, kind=None)
+    with pytest.raises(ValueError, match="LoopDetectionResult.kind"):
+        LoopDetectionResult(detected=True, kind="bogus")  # type: ignore[arg-type]
+
+    same = ReviewerSettings(model="critic", api_key="secret")
+    assert isinstance(same.endpoint, InheritEndpoint)
+    sep = ReviewerSettings(
+        model="critic",
+        base_url="http://user:pass@critic.test:8001",
+        api_key="rk",
+        wire_format="openai",
+    )
+    assert isinstance(sep.endpoint, SeparateEndpoint)
+    assert "user:pass" not in repr(sep.endpoint) and "rk" not in repr(sep.endpoint)
+    with pytest.raises(ValueError, match="scope"):
+        ReviewerSettings(model="critic", scope="all")
+    with pytest.raises(ValueError, match="scope"):
+        review_applies("all", has_tool_calls=True, has_answer=True)

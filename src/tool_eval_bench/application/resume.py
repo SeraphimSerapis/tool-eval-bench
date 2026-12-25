@@ -230,9 +230,9 @@ def plan_stored_resume(
         decision_judge=None,
         wire_format=resolved_format,
     )
-    reviewer = _stored_reviewer(config.get("reviewer"), reviewer_base_url)
-    if reviewer is not None:
-        try:
+    try:
+        reviewer = _stored_reviewer(config.get("reviewer"), reviewer_base_url)
+        if reviewer is not None:
             stored_block = reviewer_config(
                 resolve_reviewer(
                     reviewer,
@@ -247,9 +247,11 @@ def plan_stored_resume(
                     extra_params=settings.extra_params,
                 )
             )
-        except ValueError as exc:
-            raise ResumeRejected(f"The stored reviewer cannot be rebuilt: {exc}") from exc
-        settings = replace(settings, reviewer=stored_block)
+            settings = replace(settings, reviewer=stored_block)
+    except ResumeRejected:
+        raise
+    except ValueError as exc:
+        raise ResumeRejected(f"The stored reviewer cannot be rebuilt: {exc}") from exc
     current = build_run_config(settings, scenarios=scenarios, metadata={}, scenario_packs=None)
     mismatches = resume_mismatches(config, current, base_url=base_url, wire_format=resolved_format)
     if mismatches:

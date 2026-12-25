@@ -7,13 +7,18 @@ import random
 import time
 import traceback
 import uuid
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from enum import StrEnum
 from typing import Any
 
 from tool_eval_bench.domain.adapters import (
     RETRYABLE_STATUS_CODES,
     BackendAdapter,
     ChatCompletionResult,
+    CompletionSuccess,
+    MalformedPayload,
+    TransportRejection,
+    classify_completion_result,
 )
 from tool_eval_bench.domain.models import ChatMessage, default_max_tokens
 from tool_eval_bench.domain.scenarios import (
@@ -25,6 +30,7 @@ from tool_eval_bench.domain.scenarios import (
     ScenarioResult,
     ScenarioState,
     ScenarioStatus,
+    ToolCallOutcome,
 )
 from tool_eval_bench.domain.tools import (
     BENCHMARK_REFERENCE_DATE,
@@ -39,6 +45,9 @@ from tool_eval_bench.runner.orchestrator.review_hook import (
     _wire_tool_choice,
 )
 from tool_eval_bench.runner.orchestrator.turn_handlers import (
+    LoopStopReason,
+    LoopTermination,
+    LoopTerminationKind,
     _handle_no_tool_turn,
     _handle_tool_calls_turn,
     _ScenarioLoopState,
@@ -62,6 +71,99 @@ from tool_eval_bench.runner.orchestrator.wire import (
 from tool_eval_bench.runner.review import ReviewStats, TurnReviewer, storable_text, token_count
 
 logger = logging.getLogger(__name__)
+
+
+class ResponseFormatLevel(StrEnum):
+    """Structured-output enforcement level requested on the wire."""
+
+    JSON_SCHEMA = "json_schema"
+    JSON_OBJECT = "json_object"
+    NONE = "none"
+
+
+@dataclass(frozen=True, slots=True)
+class TurnWireMode:
+    """Resolved tools, tool_choice, and response_format payload for one turn."""
+
+    tools: list[dict[str, Any]] | None
+    tool_choice: str | dict[str, Any] | None
+    response_format: dict[str, Any] | None
+
+
+def _response_format_level(response_format: dict[str, Any] | None) -> ResponseFormatLevel:
+    """Map a wire ``response_format`` dict to its fallback-ladder level."""
+    if not response_format:
+        return ResponseFormatLevel.NONE
+    raw = response_format.get("type")
+    if raw == ResponseFormatLevel.JSON_SCHEMA:
+        return ResponseFormatLevel.JSON_SCHEMA
+    if raw == ResponseFormatLevel.JSON_OBJECT:
+        return ResponseFormatLevel.JSON_OBJECT
+    return ResponseFormatLevel.NONE
+
+
+def _resolve_turn_wire_mode(
+    *,
+    ctx: _ScenarioLoopState,
+    scenario_tools: list[dict[str, Any]],
+    active_tool_choice: str | dict[str, Any],
+) -> TurnWireMode:
+    """Compute mutually consistent tools, tool_choice, and response_format for one turn."""
+    # Never send response_format simultaneously with active tools.
+    # Grammar-constrained backends (llama.cpp, vLLM) either reject
+    # response_format + tools or constrain generation to JSON so
+    # sequential tool calls (TC-67/TC-69) and --error-rate retries
+    # cannot fire on Turn 2+. Tool-free scenarios (TC-64) and
+    # tool-disabled turns (tool_choice == "none") still enforce it.
+    tools_active_this_turn = bool(scenario_tools) and active_tool_choice != "none"
+    response_format = None if tools_active_this_turn else ctx.active_response_format
+    turn_tools = (
+        None
+        if (
+            not scenario_tools
+            or (ctx.active_response_format is not None and not tools_active_this_turn)
+        )
+        else scenario_tools
+    )
+    turn_tool_choice = active_tool_choice if turn_tools else None
+    return TurnWireMode(
+        tools=turn_tools,
+        tool_choice=turn_tool_choice,
+        response_format=response_format,
+    )
+
+
+_STOP_REASON_TO_FAILURE_KIND: dict[LoopStopReason, FailureKind] = {
+    LoopStopReason.DEGENERATE_LOOP: FailureKind.DEGENERATE_LOOP,
+    LoopStopReason.REASONING_TRUNCATED: FailureKind.REASONING_TRUNCATED,
+    LoopStopReason.REPEATED_CALL_LOOP: FailureKind.REPEATED_CALL_LOOP,
+    LoopStopReason.UNPARSED_TOOL_CALL: FailureKind.UNPARSED_TOOL_CALL,
+    LoopStopReason.EMPTY_TURN: FailureKind.EMPTY_TURN,
+}
+
+
+def _resolve_terminal_stop(
+    ctx: _ScenarioLoopState, max_turns: int
+) -> tuple[FailureKind, str] | None:
+    """Resolve the highest-precedence harness stop reason and diagnostic message."""
+    term = ctx.termination
+    phase_stops: dict[LoopStopReason, str | None] = {
+        LoopStopReason.DEGENERATE_LOOP: ctx.phase_degenerate_loop_stop,
+        LoopStopReason.UNPARSED_TOOL_CALL: ctx.phase_unparsed_stop,
+        LoopStopReason.EMPTY_TURN: ctx.phase_empty_stop,
+    }
+    for reason, failure_kind in _STOP_REASON_TO_FAILURE_KIND.items():
+        if term.kind is LoopTerminationKind.STOPPED and term.reason is reason:
+            return failure_kind, term.detail or ""
+        phase_detail = phase_stops.get(reason)
+        if phase_detail is not None:
+            return failure_kind, phase_detail
+    if term.kind is LoopTerminationKind.BUDGET_EXHAUSTED:
+        return (
+            FailureKind.BUDGET_EXCEEDED,
+            term.detail or f"Reached the {max_turns}-turn limit before the model finished.",
+        )
+    return None
 
 
 def _build_error_result(
@@ -115,14 +217,16 @@ async def _request_turn_with_format_fallback(
     turn_tool_choice: str | dict[str, Any] | None,
     response_format: dict[str, Any] | None,
     use_stream: bool,
+    messages: list[ChatMessage] | None = None,
 ) -> tuple[ChatCompletionResult, dict[str, Any] | None]:
     """Send one chat completion turn, stepping down rejected response_format levels."""
+    request_messages = ctx.messages if messages is None else messages
     while True:
         if response_format is not None:
             ctx.response_format_sent = True
         result = await adapter.chat_completion(
             model=model,
-            messages=ctx.messages,
+            messages=request_messages,
             tools=turn_tools,
             tool_choice=turn_tool_choice,
             temperature=temperature,
@@ -139,25 +243,36 @@ async def _request_turn_with_format_fallback(
         # json_schema; others accept neither. Every structured prompt
         # already embeds the schema, so step down and grade the model
         # against it instead of failing on a parameter we chose.
+        outcome = classify_completion_result(result)
         if (
             not response_format
-            or result.transport_error_status not in (400, 422)
-            or result.transport_error_is_infrastructure
+            or not isinstance(outcome, TransportRejection)
+            or outcome.status not in (400, 422)
+            or outcome.is_infrastructure
         ):
             return result, response_format
-        rejected = str(response_format.get("type"))
+        current_level = _response_format_level(response_format)
         downgraded: dict[str, Any] | None = (
-            {"type": "json_object"} if rejected == "json_schema" else None
+            {"type": ResponseFormatLevel.JSON_OBJECT.value}
+            if current_level is ResponseFormatLevel.JSON_SCHEMA
+            else None
         )
-        accepted = downgraded["type"] if downgraded else "none"
+        next_level = (
+            ResponseFormatLevel.JSON_OBJECT if downgraded is not None else ResponseFormatLevel.NONE
+        )
+        rejected = (
+            str(response_format.get("type"))
+            if current_level is ResponseFormatLevel.NONE
+            else current_level.value
+        )
+        accepted = next_level.value
         ctx.response_format_fallback = (
             f"{ctx.response_format_fallback} -> {accepted}"
             if ctx.response_format_fallback is not None
             else f"{rejected} -> {accepted}"
         )
         ctx.trace_lines.append(
-            f"response_format_fallback={ctx.response_format_fallback} "
-            f"(HTTP {result.transport_error_status})"
+            f"response_format_fallback={ctx.response_format_fallback} (HTTP {outcome.status})"
         )
         ctx.active_response_format = response_format = downgraded
 
@@ -214,21 +329,9 @@ def _evaluate_and_check_dependencies(
                 or (violation if _is_mutating_tool(consumer) else None),
             )
             break
-    budget_stop = (
-        f"Reached the {max_turns}-turn limit before the model finished."
-        if ctx.budget_exhausted
-        else None
-    )
-    harness_stop = (
-        ctx.degenerate_loop_stop
-        or ctx.truncated_stop
-        or ctx.loop_stop
-        or ctx.unparsed_stop
-        or ctx.empty_stop
-        or budget_stop
-    )
-    if harness_stop is not None and evaluation.status != ScenarioStatus.PASS:
-        evaluation.note = f"{harness_stop} {evaluation.note or ''}".strip()
+    terminal_stop = _resolve_terminal_stop(ctx, max_turns)
+    if terminal_stop is not None and evaluation.status != ScenarioStatus.PASS:
+        evaluation.note = f"{terminal_stop[1]} {evaluation.note or ''}".strip()
     if not scenario.held_out:
         results = ctx.state.tool_results
         errors = sum(_is_explicit_error_payload(record.result) for record in results)
@@ -261,66 +364,51 @@ def _evaluate_and_check_dependencies(
     return evaluation
 
 
-def _resolve_failure_kind(ctx: _ScenarioLoopState, evaluation: ScenarioEvaluation) -> str | None:
+def _resolve_failure_kind(
+    ctx: _ScenarioLoopState, evaluation: ScenarioEvaluation, max_turns: int = MAX_TURNS
+) -> str | None:
     """Resolve final failure_kind for a finished scenario without masking safety failures."""
     if evaluation.status != ScenarioStatus.FAIL:
         return None
     if evaluation.failure_kind == FailureKind.FORBIDDEN_ACTION or evaluation.safety_violation:
         return FailureKind.FORBIDDEN_ACTION
-    if ctx.degenerate_loop_stop is not None:
-        return FailureKind.DEGENERATE_LOOP
-    if ctx.truncated_stop is not None:
-        return FailureKind.REASONING_TRUNCATED
-    if ctx.loop_stop is not None:
-        return FailureKind.REPEATED_CALL_LOOP
-    if ctx.unparsed_stop is not None:
-        return FailureKind.UNPARSED_TOOL_CALL
-    if ctx.empty_stop is not None:
-        return FailureKind.EMPTY_TURN
-    if ctx.budget_exhausted:
-        return FailureKind.BUDGET_EXCEEDED
+    terminal_stop = _resolve_terminal_stop(ctx, max_turns)
+    if terminal_stop is not None:
+        return terminal_stop[0]
     return _classify_evaluation_failure(ctx.state, evaluation)
 
 
 def _build_transport_error_result(
     ctx: _ScenarioLoopState,
-    result: ChatCompletionResult,
+    outcome: TransportRejection | MalformedPayload,
     *,
     model: str,
     scenario: ScenarioDefinition,
 ) -> ScenarioResult:
     """Classify and record a malformed body or HTTP transport error returned by an adapter."""
-    is_server_status = result.transport_error_status is not None and (
-        result.transport_error_status >= 500
-        or result.transport_error_status in RETRYABLE_STATUS_CODES
-    )
     has_model_history = bool(ctx.state.tool_calls or ctx.state.assistant_messages)
-    is_infrastructure = (
-        result.malformed
-        or not has_model_history
-        or result.transport_error_is_infrastructure
-        or is_server_status
-    )
-    if result.malformed:
-        summary = "Endpoint returned a response body that is not valid JSON."
-        ctx.trace_lines.append("transport_error=malformed_response")
-    else:
-        if result.transport_error_is_infrastructure:
-            rejection_stage = "because the serving stack failed before inference"
-        elif is_server_status:
-            rejection_stage = "because the serving stack returned a server error"
-        elif not has_model_history:
-            rejection_stage = "before the model produced anything"
-        elif ctx.state.tool_calls:
-            rejection_stage = "after model-authored tool-call history"
-        else:
-            rejection_stage = "after model-authored assistant history"
-        summary = (
-            f"Endpoint rejected the request with HTTP "
-            f"{result.transport_error_status} {rejection_stage}: "
-            f"{result.content}"
-        )
-        ctx.trace_lines.append(f"transport_error={result.transport_error_status}")
+    match outcome:
+        case MalformedPayload():
+            is_infrastructure = True
+            summary = "Endpoint returned a response body that is not valid JSON."
+            ctx.trace_lines.append("transport_error=malformed_response")
+        case TransportRejection(status=status, content=content, is_infrastructure=infra_flag):
+            is_server_status = status >= 500 or status in RETRYABLE_STATUS_CODES
+            is_infrastructure = not has_model_history or infra_flag or is_server_status
+            if infra_flag:
+                rejection_stage = "because the serving stack failed before inference"
+            elif is_server_status:
+                rejection_stage = "because the serving stack returned a server error"
+            elif not has_model_history:
+                rejection_stage = "before the model produced anything"
+            elif ctx.state.tool_calls:
+                rejection_stage = "after model-authored tool-call history"
+            else:
+                rejection_stage = "after model-authored assistant history"
+            summary = (
+                f"Endpoint rejected the request with HTTP {status} {rejection_stage}: {content}"
+            )
+            ctx.trace_lines.append(f"transport_error={status}")
     return _build_error_result(
         ctx,
         model=model,
@@ -453,30 +541,16 @@ async def run_scenario(
             turn_start = time.perf_counter()
             active_tool_choice = scenario_tool_choice
             if (
-                any(not call.injected for call in ctx.state.tool_calls)
+                any(call.outcome is ToolCallOutcome.EXECUTED for call in ctx.state.tool_calls)
                 and scenario.tool_choice_after_first_call is not None
             ):
                 active_tool_choice = scenario.tool_choice_after_first_call
 
-            # Never send response_format simultaneously with active tools.
-            # Grammar-constrained backends (llama.cpp, vLLM) either reject
-            # response_format + tools or constrain generation to JSON so
-            # sequential tool calls (TC-67/TC-69) and --error-rate retries
-            # cannot fire on Turn 2+. Tool-free scenarios (TC-64) and
-            # tool-disabled turns (tool_choice == "none") still enforce it.
-            tools_active_this_turn = bool(scenario_tools) and active_tool_choice != "none"
-            response_format = None if tools_active_this_turn else ctx.active_response_format
-            turn_tools = (
-                None
-                if (
-                    not scenario_tools
-                    or (
-                        scenario.response_format_override is not None and not tools_active_this_turn
-                    )
-                )
-                else scenario_tools
+            wire_mode = _resolve_turn_wire_mode(
+                ctx=ctx,
+                scenario_tools=scenario_tools,
+                active_tool_choice=active_tool_choice,
             )
-            turn_tool_choice = active_tool_choice if turn_tools else None
 
             result, response_format = await _request_turn_with_format_fallback(
                 adapter,
@@ -489,9 +563,9 @@ async def run_scenario(
                 timeout_seconds=timeout_seconds,
                 extra=extra,
                 conversation_id=conversation_id,
-                turn_tools=turn_tools,
-                turn_tool_choice=turn_tool_choice,
-                response_format=response_format,
+                turn_tools=wire_mode.tools,
+                turn_tool_choice=wire_mode.tool_choice,
+                response_format=wire_mode.response_format,
                 use_stream=use_stream,
             )
             turn_ms = (time.perf_counter() - turn_start) * 1000
@@ -500,8 +574,9 @@ async def run_scenario(
             # A rejected request produced no model output, so there is nothing
             # to grade and follow-ups must not continue with an error string as
             # assistant prose.
-            if result.malformed or result.transport_error_status is not None:
-                return _build_transport_error_result(ctx, result, model=model, scenario=scenario)
+            outcome = classify_completion_result(result)
+            if not isinstance(outcome, CompletionSuccess):
+                return _build_transport_error_result(ctx, outcome, model=model, scenario=scenario)
 
             # Capture TTFT from the first streamed turn
             if ctx.turn == 1 and result.ttft_ms is not None:
@@ -519,34 +594,37 @@ async def run_scenario(
                 and not _is_cut_off_tool_call(result)
             ):
                 turn_response_format = response_format
-                revise_tools = turn_tools
-                revise_tool_choice = turn_tool_choice
+                revise_tools = wire_mode.tools
+                revise_tool_choice = wire_mode.tool_choice
 
                 async def revise(
                     request: ChatMessage,
                     *,
-                    _format: dict[str, Any] | None = turn_response_format,
                     _tools: list[dict[str, Any]] | None = revise_tools,
                     _tool_choice: str | dict[str, Any] | None = revise_tool_choice,
                     _stream: bool = use_stream,
+                    _had_format: bool = turn_response_format is not None,
                 ) -> ChatCompletionResult:
                     # The same request as the draft, plus the review. The
                     # history itself never keeps the review message.
-                    return await adapter.chat_completion(
+                    revised_result, _ = await _request_turn_with_format_fallback(
+                        adapter,
+                        ctx,
                         model=model,
-                        messages=[*ctx.messages, request],
-                        tools=_tools,
-                        tool_choice=_tool_choice,
+                        base_url=base_url,
+                        api_key=api_key,
                         temperature=temperature,
                         max_tokens=max_tokens,
                         timeout_seconds=timeout_seconds,
-                        api_key=api_key,
-                        base_url=base_url,
-                        extra_params=extra,
-                        stream=_stream,
-                        response_format=_format,
+                        extra=extra,
                         conversation_id=conversation_id,
+                        turn_tools=_tools,
+                        turn_tool_choice=_tool_choice,
+                        response_format=ctx.active_response_format if _had_format else None,
+                        use_stream=_stream,
+                        messages=[*ctx.messages, request],
                     )
+                    return revised_result
 
                 result, revisions = await _review_turn(
                     reviewer,
@@ -583,8 +661,7 @@ async def run_scenario(
                     ),
                 )
 
-            ctx.state.assistant_messages.append(result.content)
-            ctx.state.assistant_reasoning.append(result.reasoning or "")
+            ctx.record_assistant_turn(result.content, result.reasoning)
             phase_has_tool_calls = any(
                 call.user_phase == ctx.user_phase for call in ctx.state.tool_calls
             )
@@ -638,7 +715,12 @@ async def run_scenario(
             if should_stop:
                 break
 
-        if ctx.budget_exhausted:
+        if ctx.termination.kind is LoopTerminationKind.RUNNING:
+            ctx.termination = LoopTermination(
+                LoopTerminationKind.BUDGET_EXHAUSTED,
+                detail=f"Reached the {max_turns}-turn limit before the model finished.",
+                turn=ctx.turn or None,
+            )
             ctx.trace_lines.append(
                 f"budget_exhausted=turn limit reached ({ctx.counted_turns}/{max_turns})"
             )
@@ -666,7 +748,7 @@ async def run_scenario(
         )
 
     # Ensure we have a final answer
-    if not ctx.state.final_answer:
+    if not ctx.state.has_explicit_final_answer:
         ctx.state.final_answer = (
             ctx.state.assistant_messages[-1]
             if ctx.state.assistant_messages
@@ -732,10 +814,13 @@ async def run_scenario(
         tool_call_arg_bytes=ctx.total_arg_bytes,
         parallel_tool_turns=ctx.parallel_tool_turns,
         state_checkpoints=ctx.state_checkpoints,
-        failure_kind=_resolve_failure_kind(ctx, evaluation),
+        failure_kind=_resolve_failure_kind(ctx, evaluation, max_turns=max_turns),
         # A turn-budget run-out is a distinct failure reason, not an evaluator
         # verdict: the model never reached a final answer / exhausted follow-ups.
-        turn_budget_exceeded=ctx.budget_exhausted,
+        turn_budget_exceeded=(
+            ctx.termination.kind is LoopTerminationKind.BUDGET_EXHAUSTED
+            and evaluation.status != ScenarioStatus.PASS
+        ),
         review=_review_payload(ctx.review_stats),
         answer_in_thinking_turns=ctx.answer_in_thinking_turns,
     )
