@@ -119,21 +119,28 @@ def _json_equal(left: Any, right: Any) -> bool:
     return bool(left == right)
 
 
+def _configured_response(
+    rules: list[dict[str, Any]], record: ToolCallRecord
+) -> dict[str, Any] | str | None:
+    """Return the first matching rule's response, or None for an unmatched call."""
+    defaults = _TOOL_DEFAULTS.get(record.name, {})
+    effective_args = {**defaults, **record.arguments} if defaults else record.arguments
+    for rule in rules:
+        match = rule.get("match") or {}
+        if all(k in effective_args and _json_equal(effective_args[k], v) for k, v in match.items()):
+            return rule.get("response", {"result": "ok"})
+    return None
+
+
 def _make_handler(
     tool_responses: dict[str, list[dict[str, Any]]],
 ) -> Any:
     """Build a handle_tool_call callable from declarative response rules."""
 
     def handle_tool_call(state: ScenarioState, record: ToolCallRecord) -> Any:
-        rules = tool_responses.get(record.name, [])
-        defaults = _TOOL_DEFAULTS.get(record.name, {})
-        effective_args = {**defaults, **record.arguments} if defaults else record.arguments
-        for rule in rules:
-            match = rule.get("match") or {}
-            if all(
-                k in effective_args and _json_equal(effective_args[k], v) for k, v in match.items()
-            ):
-                return copy.deepcopy(rule.get("response", {"result": "ok"}))
+        response = _configured_response(tool_responses.get(record.name, []), record)
+        if response is not None:
+            return copy.deepcopy(response)
         # No rule matched — return a generic empty success so the conversation
         # can continue; the evaluator will flag the mismatch.
         return {"result": "ok"}
@@ -267,10 +274,8 @@ def _make_evaluator(
                         summary=f"Argument {key} mismatch for {tool}.",
                     )
             rules = configured_responses.get(tool)
-            if rules and not any(
-                _json_equal(rule.get("response", {"result": "ok"}), {"result": "ok"})
-                for rule in rules
-            ):
+            # Only the rule selected by these arguments can authorize a generic success.
+            if rules and not _json_equal(_configured_response(rules, actual), {"result": "ok"}):
                 recorded = matching_tool_results(state, actual)
                 if recorded and all(
                     not r.injected and _json_equal(r.result, {"result": "ok"}) for r in recorded
