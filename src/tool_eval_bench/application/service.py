@@ -363,7 +363,6 @@ class BenchmarkService:
             adapter=adapter,
         )
 
-        phase = RunPhase.UNCLAIMED
         claim_task = asyncio.create_task(
             asyncio.to_thread(
                 self._claim_run,
@@ -386,17 +385,12 @@ class BenchmarkService:
             try:
                 if claim_outcome is _ClaimOutcome.CLAIMED:
                     await _run_shielded_thread(self._mark_interrupted, run_id)
-                    phase = RunPhase.INTERRUPTED
             finally:
                 await _cleanup_run_adapters(adapter, turn_reviewer, unmask_logs)
             raise asyncio.CancelledError
 
-        if claim_outcome is _ClaimOutcome.CLAIMED:
-            phase = RunPhase.RUNNING
-            can_checkpoint = True
-        else:
-            phase = RunPhase.UNTRACKED
-            can_checkpoint = False
+        phase = RunPhase.RUNNING if claim_outcome is _ClaimOutcome.CLAIMED else RunPhase.UNTRACKED
+        can_checkpoint = phase is RunPhase.RUNNING
         try:
             checkpointing_result_cb = self._checkpointing_callback(
                 run_id, on_scenario_result, skip_write=not can_checkpoint
@@ -542,7 +536,6 @@ class BenchmarkService:
         except BaseException:
             if phase in (RunPhase.RUNNING, RunPhase.FINALIZING):
                 await _run_shielded_thread(self._mark_interrupted, run_id)
-                phase = RunPhase.INTERRUPTED
             raise
 
         if self.repo is not None:
