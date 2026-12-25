@@ -2168,7 +2168,7 @@ async def test_consumers_handle_withheld_scores_and_diagnostics(
         agg_one["final_score_median"],
         agg_one["final_score_ci95"],
         agg_one["withheld_trials"],
-    ) == (100.0, 0.0, 100.0, (100.0, 100.0), 1)
+    ) == (100.0, 0.0, 100.0, None, 1)
     agg_two = aggregate_trials(
         [scored, w1, score_results([ScenarioResult("S1", _F, 0, "fail")], [_diag_sc("S1")])]
     )

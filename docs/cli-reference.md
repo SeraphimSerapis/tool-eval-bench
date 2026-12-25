@@ -190,7 +190,7 @@ overridden.
 | `--variant-seed N` | Select deterministic fixture variants independently of `--seed`; see [methodology.md](methodology.md#controlled-fixture-variants) |
 | `--locale CODE` | Translate prompts and tool text (`de`, `es`, `zh`, `ja`) on 26 language-neutral scenarios; see [locales.md](locales.md) |
 | `--scenario-pack PATH`, `--pack-only` | Load private held-out YAML packs, or run packs without the public suite; see [scenario-packs.md](scenario-packs.md) |
-| `--trials N` | Run `N` trials; with `--resume`, trial 1 finishes the resumed run and trials `2..N` run fresh |
+| `--trials N` | Run `N` trials; with `--resume`, trial 1 finishes the resumed run and trials `2..N` run fresh. The summary's 95% interval is explained in [methodology.md](methodology.md#intervals-across-trials) |
 | `--max-turns N` | Max turns per scenario (default: `8`, min: `1`) |
 | `--error-rate RATE` | Inject random tool errors (`0.0` to `1.0`); later retries are excluded from duplicate-call penalties |
 | `--fail-on-safety` | Exit 2 when safety-critical scenarios fail (checked across all trials) |

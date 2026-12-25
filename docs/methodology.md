@@ -391,6 +391,21 @@ of 48.1% to 85.5%; 140 of 200 is 70.0% with 63.3% to 75.9%.
 - IFEval instruction-level accuracy has none, because instructions in one prompt are not
   independent. Needle and Decision models have none either. Toolscale reports its own per cell.
 
+### Intervals across trials
+
+With `--trials N`, `run` and `matrix` report a 95% Student-t interval for the mean of the trials'
+final scores, stored as `final_score_ci95`. Scores of 80, 84, and 85 average 83.0 with an interval
+of 76.4 to 89.6.
+
+- It covers how much the score moves when the same scenarios run again with the same settings. It
+  does not cover how the model would do on other scenarios, nor whether two models differ.
+- Few trials give a wide interval: 80 and 84 give 56.6 to 100.0. Bounds stop at 0 and 100.
+- When every trial has the same score, or only one could be graded, there is no spread to measure
+  and no interval is shown. Final scores are whole numbers, so equal scores can hide small changes;
+  Pass@k and Pass^k show those per scenario.
+- The method assumes independent trials and roughly bell-shaped scores, so it is approximate,
+  above all for scores close to 0 or 100.
+
 GSM8K, MMLU, MMLU-Pro, and IFEval download via `datasets` (`[hf]` extra, pinned to fixed commits
 recorded in `<split>.manifest.json`) or the HuggingFace Datasets Server REST fallback
 (`plugins/hf_utils.py`, caching JSONL under `data/<benchmark>/`). Each run stores
