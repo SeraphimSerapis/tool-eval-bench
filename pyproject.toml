@@ -9,7 +9,7 @@ name = "tool-eval-bench"
 # hardcoded version made every dev build look like the last release, which is
 # how a machine can silently benchmark stale code.
 dynamic = ["version"]
-description = "Deterministic LLM serving and tool-calling benchmark: 110 scenarios, stack doctor, KV-cache probes, quant KL drift, and A/B cards"
+description = "Deterministic LLM serving and tool-calling benchmark: 111 scenarios, stack doctor, KV-cache probes, quant KL drift, and A/B cards"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"

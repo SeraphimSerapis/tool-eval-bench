@@ -3525,5 +3525,38 @@
       "calls": [],
       "answer": "Won: $70,000 + $50,000 = $120,000. Commit: $80,000.\n\nForecast: $200,000"
     }
+  ],
+  "TC-111": [
+    {
+      "calls": [
+        {
+          "name": "get_quote",
+          "arguments": {
+            "quote_id": "Q-2231"
+          }
+        },
+        {
+          "name": "get_discount_policy",
+          "arguments": {}
+        }
+      ],
+      "answer": ""
+    },
+    {
+      "calls": [
+        {
+          "name": "submit_for_approval",
+          "arguments": {
+            "quote_id": "Q-2231",
+            "approver": "vp_of_sales"
+          }
+        }
+      ],
+      "answer": ""
+    },
+    {
+      "calls": [],
+      "answer": "Q-2231 invoices $34,000 against $48,000 at list, a 29.17% discount, so I submitted it to the VP of Sales."
+    }
   ]
 }

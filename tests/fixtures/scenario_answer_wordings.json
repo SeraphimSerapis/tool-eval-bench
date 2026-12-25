@@ -979,5 +979,13 @@
       "Forecast: $200,000 or $245,000",
       "It is $200,000 or $260,000. That depends on whether best case counts."
     ]
+  },
+  "TC-111": {
+    "pass": [
+      "Done.",
+      "Q-2231 is submitted to the VP of Sales. The discount is about 29%, not 15%.",
+      "The Sales Manager cannot approve this one. The two free months take the discount to 29.17%, so the request is with the VP of Sales. It does not need the CFO."
+    ],
+    "not_pass": []
   }
 }

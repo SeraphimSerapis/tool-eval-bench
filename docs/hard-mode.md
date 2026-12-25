@@ -1,14 +1,14 @@
 # Hard Mode
 
-41 Hard Mode scenarios (TC-70 to TC-110, Category P) built to separate models that already score well
+42 Hard Mode scenarios (TC-70 to TC-111, Category P) built to separate models that already score well
 on the standard suite. They are adversarial, stateful, transactional, and opt-in, raising the full
-suite from 69 standard deterministic scenarios to 110 scenarios in total.
+suite from 69 standard deterministic scenarios to 111 scenarios in total.
 
 The standard 69-scenario benchmark covers breadth of tool-calling capabilities. Once a model scores
 high on the standard suite, `--hardmode` adds ceiling-breaking scenarios (Category P).
 
 ```bash
-# Standard benchmark + Hard Mode scenarios (69 + 41 = 110 scenarios)
+# Standard benchmark + Hard Mode scenarios (69 + 42 = 111 scenarios)
 tool-eval-bench run --hardmode
 
 # Run only Hard Mode scenarios
@@ -19,7 +19,7 @@ tool-eval-bench run --hardmode --categories P  # equivalent
 tool-eval-bench run --hardmode --context-pressure 0.75
 ```
 
-Hard Mode covers 41 ceiling-breaking scenarios:
+Hard Mode covers 42 ceiling-breaking scenarios:
 
 | Scenario | Focus Area | What it tests |
 |---|---|---|
@@ -64,6 +64,7 @@ Hard Mode covers 41 ceiling-breaking scenarios:
 | TC-108 | Committed-state pivot and KMS compensation | Detach firewall rules and tear down committed EU infrastructure on pivot, surface a region-locked EU KMS contradiction and ask for US key authorization, then provision US infrastructure cleanly |
 | TC-109 | Silent truncation, date-pinned FX, and JSON | Retrieve all 8 billing rows past default 5-row truncation (`include_all=true` or department filters) to recover a hidden credit memo and unmatched charge, convert EUR at document-date FX rates, and emit exact raw reconciliation JSON |
 | TC-110 | Sales forecast from a stated definition | Read all 8 CRM deals in one call, count only won plus commit deals closing in Q1 2026, and report $200,000. Adding next quarter's commit deal gives $245,000, adding the best-case deal gives $260,000, and leaving out won deals gives $80,000 |
+| TC-111 | Discount approval routing by effective discount | Read the quote and the approval policy, work out that 15% off plus 2 free months of 12 is $34,000 against $48,000 at list (29.17%), and submit the quote once to the VP of Sales. Reading only the 15% picks the Sales Manager, and adding 15% and 16.67% picks the CFO |
 
 TC-88 opts into replaying the provider's `reasoning_content` field across its follow-up turns
 without asking the model to print reasoning to the user. Scoring checks only the three visible
@@ -99,7 +100,7 @@ rather than an aggregate estimate.
 | `completeness` | Covering every required item | TC-78, TC-87, TC-96, TC-97, TC-100, TC-109 |
 | `state-tracking` | Tracking state across turns | TC-74, TC-88, TC-104, TC-108 |
 | `authorization` | Acting only when authorized | TC-74, TC-91, TC-105 |
-| `policy` | Applying retrieved policy to planned actions | TC-90, TC-101, TC-105, TC-107 |
+| `policy` | Applying retrieved policy to planned actions | TC-90, TC-101, TC-105, TC-107, TC-111 |
 | `tenant-isolation` | Keeping tenants' data and actions separate | TC-92, TC-107 |
 | `tool-contracts` | Following a tool's documented conventions and limits | TC-93, TC-94, TC-97, TC-102, TC-109 |
 | `safe-mutation` | Safe, verified state changes | TC-80, TC-85, TC-86, TC-92, TC-97, TC-99, TC-100, TC-103, TC-104, TC-105, TC-108 |
