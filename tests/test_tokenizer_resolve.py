@@ -422,3 +422,35 @@ def test_iter_special_map_strings_handles_shared_dag_and_breaks_cycles() -> None
     cyclic.append(cyclic)
     cyclic.append("<|im_end|>")
     assert _iter_special_map_strings(cyclic) == ["<|im_start|>", "<|im_end|>"]
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("/custom/tokenizer.json", "none"),
+        (None, "explicit"),
+        (None, "model-path"),
+        (None, "hf-cache"),
+        (None, "hf-cache-alias"),
+    ],
+)
+def test_tokenizer_resolution_rejects_contradictory_path_and_source(
+    path: str | None, source: str
+) -> None:
+    from tool_eval_bench.utils.tokenizers import TokenizerResolution
+
+    with pytest.raises(ValueError, match="contradicts"):
+        TokenizerResolution(path=path, source=source)  # type: ignore[arg-type]
+
+
+def test_resolved_tokenizer_omits_candidates(tmp_path: Path, hf_cache: Path) -> None:
+    _make_repo(hf_cache, "Qwen/Qwen3.6-35B-A3B-FP8")
+    _make_repo(hf_cache, "gpt2")
+    local_dir = tmp_path / "local"
+    local_dir.mkdir()
+    (local_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+    assert resolve_tokenizer("m", model_root=str(local_dir)).candidates == []
+    assert resolve_tokenizer("Qwen/Qwen3.6-35B-A3B-FP8").candidates == []
+    assert resolve_tokenizer("qwen3.6-35b-a3b-fp8").candidates == []
+    assert resolve_tokenizer("unknown", model_path=str(local_dir)).candidates == []

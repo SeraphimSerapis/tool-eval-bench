@@ -35,7 +35,7 @@ import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from tool_eval_bench.domain.wire_hygiene import is_control_special_token
 
@@ -44,6 +44,8 @@ logger = logging.getLogger(__name__)
 _TOKENIZER_FILE = "tokenizer.json"
 _SPECIAL_TOKENS_MAP_FILE = "special_tokens_map.json"
 _REPO_PREFIX = "models--"
+
+TokenizerSource = Literal["none", "explicit", "model-path", "hf-cache", "hf-cache-alias"]
 
 
 @dataclass(frozen=True)
@@ -55,9 +57,15 @@ class TokenizerResolution:
     """
 
     path: str | None = None
-    source: str = "none"
+    source: TokenizerSource = "none"
     detail: str = ""
     candidates: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if (self.path is None) != (self.source == "none"):
+            raise ValueError(
+                f"TokenizerResolution path={self.path!r} contradicts source={self.source!r}"
+            )
 
     def __bool__(self) -> bool:
         return self.path is not None
@@ -283,9 +291,7 @@ def resolve_tokenizer(
             continue
         found = tokenizer_near_path(value)
         if found:
-            return TokenizerResolution(
-                path=str(found), source="model-path", detail=value, candidates=candidates
-            )
+            return TokenizerResolution(path=str(found), source="model-path", detail=value)
 
     # 3. Exact HF repo id.
     for value in ids:
@@ -294,9 +300,7 @@ def resolve_tokenizer(
             continue
         found = tokenizer_in_repo(repo_dir)
         if found:
-            return TokenizerResolution(
-                path=str(found), source="hf-cache", detail=value, candidates=candidates
-            )
+            return TokenizerResolution(path=str(found), source="hf-cache", detail=value)
 
     # 4. Alias → unique cached repo.
     for value in ids:
@@ -306,20 +310,13 @@ def resolve_tokenizer(
         repo_id, repo_dir = match
         found = tokenizer_in_repo(repo_dir)
         if found:
-            return TokenizerResolution(
-                path=str(found),
-                source="hf-cache-alias",
-                detail=repo_id,
-                candidates=candidates,
-            )
+            return TokenizerResolution(path=str(found), source="hf-cache-alias", detail=repo_id)
 
     # 5. Backend-reported weights path (llama.cpp GGUF sibling).
     if model_path:
         found = tokenizer_near_path(model_path)
         if found:
-            return TokenizerResolution(
-                path=str(found), source="model-path", detail=model_path, candidates=candidates
-            )
+            return TokenizerResolution(path=str(found), source="model-path", detail=model_path)
 
     # 6. Nothing usable — report what the cache does hold.
     return TokenizerResolution(candidates=candidates)

@@ -59,12 +59,25 @@ def completion_stream_error(chunk: dict[str, Any]) -> tuple[int, str] | None:
 
 
 _SAMPLING_KEYS = ("temperature", "top_p", "top_k")
+_SAMPLING_REJECTION_INDICATORS = (
+    "unsupported",
+    "not supported",
+    "disallowed",
+    "not allowed",
+    "unknown",
+    "unrecognized",
+    "deprecated",
+    "cannot be set",
+    "conflict",
+    "must be default",
+    "only the default",
+)
 
 
 def sampling_retry_payload(
     payload: dict[str, Any], status_code: int, response_text: str
 ) -> dict[str, Any] | None:
-    """Drop sampling knobs when an endpoint rejects them by name.
+    """Drop sampling knobs when an endpoint rejects them as unsupported or disallowed.
 
     Current Claude models return HTTP 400 for ``temperature``, ``top_p``, and
     ``top_k`` rather than ignoring them.  The benchmark's ``temperature=0``
@@ -75,6 +88,10 @@ def sampling_retry_payload(
         return None
     text = response_text.lower()
     present = [key for key in _SAMPLING_KEYS if key in payload]
-    if not present or not any(key in text for key in present):
+    if (
+        not present
+        or not any(key in text for key in present)
+        or not any(marker in text for marker in _SAMPLING_REJECTION_INDICATORS)
+    ):
         return None
     return {k: v for k, v in payload.items() if k not in _SAMPLING_KEYS}

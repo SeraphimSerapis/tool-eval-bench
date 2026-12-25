@@ -10,7 +10,9 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any
 
 import httpx
@@ -56,6 +58,14 @@ def _is_pre_inference_backend_error(body: str) -> bool:
     return "failed to initialize samplers" in body.lower()
 
 
+class _ParameterFallbackRetry(Exception):
+    """Internal signal carrying a replacement payload without mutating the caller's dict."""
+
+    def __init__(self, payload: dict[str, Any]) -> None:
+        super().__init__("parameter fallback retry")
+        self.payload = payload
+
+
 # Re-exported for callers and tests that reach for the retry policy through the
 # adapter module it used to live in.
 __all__ = [
@@ -76,36 +86,62 @@ def _repair_streamed_tool_args(s: str) -> str:
     return repair_json_object(s)
 
 
-def _is_complete_json(raw: str) -> bool:
+def _has_complete_object_json(raw: str) -> bool:
+    """Return whether *raw* parses as a complete JSON object (not an array or scalar)."""
     try:
-        json.loads(raw)
+        parsed = json.loads(raw)
     except (json.JSONDecodeError, RecursionError):
         return False
-    return True
+    return isinstance(parsed, dict)
+
+
+class _IdOrigin(Enum):
+    """Whether a streamed tool-call slot's ID came from the server or was synthesized locally."""
+
+    SYNTHETIC = "synthetic"
+    EXPLICIT = "explicit"
+
+
+class _StreamPhase(Enum):
+    """Lifecycle phase for one OpenAI SSE stream accumulator."""
+
+    STREAMING = "streaming"
+    FAILED = "failed"
+    FINALIZED = "finalized"
+
+
+@dataclass(slots=True)
+class _ToolCallSlot:
+    """Mutable assembly state for one streamed tool-call slot."""
+
+    id: str
+    id_origin: _IdOrigin
+    name: str = ""
+    arguments: str = ""
+    extra_content: dict[str, Any] | None = None
 
 
 def _starts_new_call(
-    slot: dict,
-    func: dict,
-    ids_seen: dict[str, int],
+    slot: _ToolCallSlot,
+    func: dict[str, Any],
     incoming_id: str | None = None,
 ) -> bool:
     """Whether a delta with an unseen id at an occupied index is a separate call.
 
     Splits when the occupied slot holds only a synthetic id and the delta
-    carries an explicit id and function name, or when the slot holds a real id,
-    the delta carries a name or arguments, and either the delta names a
-    function or the slot's arguments are already complete JSON.  A server that
-    sends a fresh id on every fragment of one call therefore still merges its
-    fragments, and an id-only delta never opens an empty call.
+    carries an explicit id and function name, or when the slot holds an explicit
+    id, the delta carries a name or arguments, and either the delta names a
+    function or the slot's arguments are already a complete JSON object.  A
+    server that sends a fresh id on every fragment of one call therefore still
+    merges its fragments, and an id-only delta never opens an empty call.
     """
-    if slot["id"] not in ids_seen:
+    if slot.id_origin is _IdOrigin.SYNTHETIC:
         return bool(incoming_id and func.get("name"))
     if not func.get("name") and not func.get("arguments"):
         return False
     if func.get("name"):
         return True
-    return _is_complete_json(slot["arguments"])
+    return _has_complete_object_json(slot.arguments)
 
 
 @dataclass
@@ -114,7 +150,7 @@ class _OpenAIStreamAccumulator:
 
     ttft_ms: float | None = None
     content_parts: list[str] = field(default_factory=list)
-    tool_calls_map: dict[int, dict[str, Any]] = field(default_factory=dict)
+    tool_calls_map: dict[int, _ToolCallSlot] = field(default_factory=dict)
     tool_call_indices_by_id: dict[str, int] = field(default_factory=dict)
     # Where a server's explicit index points after a split or out-of-order match.
     slot_for_index: dict[int, int] = field(default_factory=dict)
@@ -123,6 +159,7 @@ class _OpenAIStreamAccumulator:
     reasoning_parts: list[str] = field(default_factory=list)
     stream_usage: dict[str, Any] = field(default_factory=dict)
     finish_reason: str | None = None
+    _phase: _StreamPhase = _StreamPhase.STREAMING
 
     def _alloc_slot(self) -> int:
         while self.next_tool_call_index in self.tool_calls_map:
@@ -130,6 +167,30 @@ class _OpenAIStreamAccumulator:
         idx = self.next_tool_call_index
         self.next_tool_call_index += 1
         return idx
+
+    def _set_slot_explicit_id(self, idx: int, slot: _ToolCallSlot, call_id: str) -> None:
+        """Assign an explicit *call_id* to *slot* while keeping explicit-ID lookup accurate."""
+        previous_id = slot.id if slot.id_origin is _IdOrigin.EXPLICIT else None
+        slot.id = call_id
+        slot.id_origin = _IdOrigin.EXPLICIT
+        if (
+            previous_id is not None
+            and previous_id != call_id
+            and self.tool_call_indices_by_id.get(previous_id) == idx
+        ):
+            replacement = next(
+                (
+                    other_idx
+                    for other_idx, other_slot in self.tool_calls_map.items()
+                    if other_slot.id_origin is _IdOrigin.EXPLICIT and other_slot.id == previous_id
+                ),
+                None,
+            )
+            if replacement is not None:
+                self.tool_call_indices_by_id[previous_id] = replacement
+            else:
+                del self.tool_call_indices_by_id[previous_id]
+        self.tool_call_indices_by_id.setdefault(call_id, idx)
 
     def _resolve_slot_index(
         self,
@@ -143,11 +204,15 @@ class _OpenAIStreamAccumulator:
             if raw_idx in self.slot_for_index:
                 idx = self.slot_for_index[raw_idx]
                 slot = self.tool_calls_map.get(idx)
-                if call_id and slot is not None and slot["id"] != call_id:
+                if (
+                    call_id
+                    and slot is not None
+                    and (slot.id_origin is _IdOrigin.SYNTHETIC or slot.id != call_id)
+                ):
                     if call_id in self.tool_call_indices_by_id:
                         idx = self.tool_call_indices_by_id[call_id]
                         self.slot_for_index[raw_idx] = idx
-                    elif _starts_new_call(slot, func, self.tool_call_indices_by_id, call_id):
+                    elif _starts_new_call(slot, func, call_id):
                         idx = self._alloc_slot()
                         self.slot_for_index[raw_idx] = idx
                 return idx
@@ -157,8 +222,8 @@ class _OpenAIStreamAccumulator:
                 prior_slot = self.tool_calls_map[prior_idx]
                 # Parallel streamed calls at distinct indices can share one call_id;
                 # allocate a new slot unless this is an id-bearing continuation over
-                # incomplete arguments without a function name.
-                if func.get("name") or _is_complete_json(prior_slot["arguments"]):
+                # incomplete object arguments without a function name.
+                if func.get("name") or _has_complete_object_json(prior_slot.arguments):
                     idx = raw_idx if raw_idx not in self.tool_calls_map else self._alloc_slot()
                 else:
                     idx = prior_idx
@@ -170,8 +235,8 @@ class _OpenAIStreamAccumulator:
             if (
                 call_id
                 and slot is not None
-                and slot["id"] != call_id
-                and _starts_new_call(slot, func, self.tool_call_indices_by_id, call_id)
+                and (slot.id_origin is _IdOrigin.SYNTHETIC or slot.id != call_id)
+                and _starts_new_call(slot, func, call_id)
             ):
                 idx = self._alloc_slot()
             self.slot_for_index[raw_idx] = idx
@@ -189,10 +254,13 @@ class _OpenAIStreamAccumulator:
         return self._alloc_slot()
 
     def consume(self, chunk: dict[str, Any], started: float) -> ChatCompletionResult | None:
+        if self._phase is not _StreamPhase.STREAMING:
+            return None
         err_result = OpenAICompatibleAdapter._stream_error_result(
             chunk, (time.perf_counter() - started) * 1000, self.ttft_ms
         )
         if err_result is not None:
+            self._phase = _StreamPhase.FAILED
             return err_result
 
         usage_chunk = chunk.get("usage")
@@ -242,32 +310,28 @@ class _OpenAIStreamAccumulator:
             idx = self._resolve_slot_index(tc_delta.get("index"), call_id, func, filled_in_delta)
             filled_in_delta.add(idx)
 
+            slot = self.tool_calls_map.get(idx)
+            if slot is None:
+                slot = _ToolCallSlot(id=f"tool_call_{idx + 1}", id_origin=_IdOrigin.SYNTHETIC)
+                self.tool_calls_map[idx] = slot
             if call_id:
-                self.tool_call_indices_by_id.setdefault(call_id, idx)
-            if idx not in self.tool_calls_map:
-                self.tool_calls_map[idx] = {
-                    "id": call_id or f"tool_call_{idx + 1}",
-                    "name": "",
-                    "arguments": "",
-                    "extra_content": None,
-                }
+                self._set_slot_explicit_id(idx, slot, call_id)
             if func.get("name"):
-                self.tool_calls_map[idx]["name"] = str(func["name"])
+                slot.name = str(func["name"])
             arg_fragment = func.get("arguments")
             if arg_fragment:
-                self.tool_calls_map[idx]["arguments"] += (
+                slot.arguments += (
                     arg_fragment if isinstance(arg_fragment, str) else json.dumps(arg_fragment)
                 )
-            if call_id:
-                self.tool_calls_map[idx]["id"] = call_id
             if isinstance(tc_delta.get("extra_content"), dict):
-                self.tool_calls_map[idx]["extra_content"] = tc_delta["extra_content"]
+                slot.extra_content = tc_delta["extra_content"]
 
         if isinstance(delta.get("extra_content"), dict):
             self.message_extra_content = delta["extra_content"]
         return None
 
     def finalize(self, elapsed_ms: float, *, saw_done: bool) -> ChatCompletionResult:
+        self._phase = _StreamPhase.FINALIZED
         content = "".join(self.content_parts)
         reasoning_str = "".join(self.reasoning_parts) or None
         skip_repair = self.finish_reason == "length" or (
@@ -277,7 +341,7 @@ class _OpenAIStreamAccumulator:
         tool_calls: list[ProviderToolCall] = []
         for idx in sorted(self.tool_calls_map):
             tc = self.tool_calls_map[idx]
-            raw_args = tc["arguments"]
+            raw_args = tc.arguments
             repaired_args = raw_args if skip_repair else _repair_streamed_tool_args(raw_args)
             if repaired_args != raw_args:
                 logger.debug(
@@ -288,10 +352,10 @@ class _OpenAIStreamAccumulator:
                 )
             tool_calls.append(
                 ProviderToolCall(
-                    id=tc["id"],
-                    name=tc["name"] or "unknown_tool",
+                    id=tc.id,
+                    name=tc.name or "unknown_tool",
                     arguments_str=repaired_args,
-                    extra_content=tc["extra_content"],
+                    extra_content=tc.extra_content,
                 )
             )
 
@@ -428,17 +492,48 @@ class OpenAICompatibleAdapter(RetryingHTTPAdapter, BackendAdapter):
             request_fn=self._stream_request if stream else self._non_stream_request,
         )
 
+    def _normalize_token_key(self, payload: dict[str, Any], url: str) -> dict[str, Any]:
+        endpoint = (url, str(payload.get("model", "")))
+        if endpoint in self._max_completion_tokens_endpoints and "max_tokens" in payload:
+            updated = dict(payload)
+            updated["max_completion_tokens"] = updated.pop("max_tokens")
+            return updated
+        return dict(payload)
+
     def _retry_with_max_completion_tokens(
         self, payload: dict[str, Any], url: str, status: int, body: str
-    ) -> bool:
+    ) -> dict[str, Any] | None:
         retry_payload = max_tokens_retry_payload(payload, status, body)
         if retry_payload is None:
-            return False
-        payload.clear()
-        payload.update(retry_payload)
-        self._max_completion_tokens_endpoints.add((url, str(payload.get("model", ""))))
+            return None
+        self._max_completion_tokens_endpoints.add((url, str(retry_payload.get("model", ""))))
         logger.info("Endpoint rejected max_tokens; retrying with max_completion_tokens")
-        return True
+        return retry_payload
+
+    async def _execute_with_max_tokens_fallback(
+        self,
+        payload: dict[str, Any],
+        url: str,
+        execute: Callable[
+            [dict[str, Any], Callable[[int, str], bool] | None],
+            Awaitable[ChatCompletionResult],
+        ],
+    ) -> ChatCompletionResult:
+        request_payload = self._normalize_token_key(payload, url)
+
+        def on_error(status: int, body: str) -> bool:
+            retry_payload = self._retry_with_max_completion_tokens(
+                request_payload, url, status, body
+            )
+            if retry_payload is None:
+                return False
+            raise _ParameterFallbackRetry(retry_payload)
+
+        try:
+            return await execute(request_payload, on_error)
+        except _ParameterFallbackRetry as retry:
+            await self._rate_limits.acquire()
+            return await execute(retry.payload, None)
 
     @classmethod
     def _parse_json_dict(cls, data: Any, elapsed_ms: float) -> ChatCompletionResult | None:
@@ -452,21 +547,25 @@ class OpenAICompatibleAdapter(RetryingHTTPAdapter, BackendAdapter):
         headers: dict[str, str],
         timeout: httpx.Timeout | None = None,
     ) -> ChatCompletionResult:
-        return await self._execute_json_request(
-            client,
-            url,
-            payload,
-            headers,
-            parse_body=self._parse_json_dict,
-            timeout=timeout,
-            retry_on_error=lambda status, body: self._retry_with_max_completion_tokens(
-                payload, url, status, body
-            ),
-            error_label="Server",
-            error_log_level=lambda status: _rejection_log_level(payload, status),
-            is_infrastructure_error=_is_pre_inference_backend_error,
-            target_logger=logger,
-        )
+        async def _send(
+            active_payload: dict[str, Any],
+            retry_on_error: Callable[[int, str], bool] | None,
+        ) -> ChatCompletionResult:
+            return await self._execute_json_request(
+                client,
+                url,
+                active_payload,
+                headers,
+                parse_body=self._parse_json_dict,
+                timeout=timeout,
+                retry_on_error=retry_on_error,
+                error_label="Server",
+                error_log_level=lambda status: _rejection_log_level(active_payload, status),
+                is_infrastructure_error=_is_pre_inference_backend_error,
+                target_logger=logger,
+            )
+
+        return await self._execute_with_max_tokens_fallback(payload, url, _send)
 
     async def _stream_request(
         self,
@@ -477,24 +576,29 @@ class OpenAICompatibleAdapter(RetryingHTTPAdapter, BackendAdapter):
         timeout: httpx.Timeout | None = None,
     ) -> ChatCompletionResult:
         """Stream SSE response, measuring TTFT accurately."""
-        return await self._execute_sse_stream(
-            client,
-            url,
-            payload,
-            headers,
-            make_accumulator=_OpenAIStreamAccumulator,
-            parse_fallback_body=self._parse_json_dict,
-            timeout=timeout,
-            retry_on_error=lambda status, body: self._retry_with_max_completion_tokens(
-                payload, url, status, body
-            ),
-            error_label="Server",
-            stream_error_label="Stream request",
-            error_log_level=lambda status: _rejection_log_level(payload, status),
-            is_infrastructure_error=_is_pre_inference_backend_error,
-            handle_error_line=True,
-            target_logger=logger,
-        )
+
+        async def _send(
+            active_payload: dict[str, Any],
+            retry_on_error: Callable[[int, str], bool] | None,
+        ) -> ChatCompletionResult:
+            return await self._execute_sse_stream(
+                client,
+                url,
+                active_payload,
+                headers,
+                make_accumulator=_OpenAIStreamAccumulator,
+                parse_fallback_body=self._parse_json_dict,
+                timeout=timeout,
+                retry_on_error=retry_on_error,
+                error_label="Server",
+                stream_error_label="Stream request",
+                error_log_level=lambda status: _rejection_log_level(active_payload, status),
+                is_infrastructure_error=_is_pre_inference_backend_error,
+                handle_error_line=True,
+                target_logger=logger,
+            )
+
+        return await self._execute_with_max_tokens_fallback(payload, url, _send)
 
     @staticmethod
     def _stream_error_result(

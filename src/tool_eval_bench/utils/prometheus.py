@@ -6,6 +6,8 @@ import math
 import re
 from collections.abc import Iterable
 
+from tool_eval_bench.utils.json_repair import ScanState
+
 PrometheusSample = tuple[dict[str, str], float]
 PrometheusMetrics = dict[str, list[PrometheusSample]]
 
@@ -54,19 +56,18 @@ def _split_metric_line(line: str) -> tuple[str, str | None, str] | None:
     # Scan label block linearly while respecting quoted escapes so '}' inside a
     # label value does not prematurely terminate the block.
     idx = pos + 1
-    in_quotes = False
-    escaped = False
+    state = ScanState.OUTSIDE
     while idx < n:
         ch = line[idx]
-        if in_quotes:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
+        if state is ScanState.ESCAPED:
+            state = ScanState.IN_STRING
+        elif state is ScanState.IN_STRING:
+            if ch == "\\":
+                state = ScanState.ESCAPED
             elif ch == '"':
-                in_quotes = False
+                state = ScanState.OUTSIDE
         elif ch == '"':
-            in_quotes = True
+            state = ScanState.IN_STRING
         elif ch == "}":
             return name, line[pos + 1 : idx], line[idx + 1 :]
         idx += 1

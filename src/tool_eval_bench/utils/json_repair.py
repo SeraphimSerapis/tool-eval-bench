@@ -4,9 +4,18 @@ from __future__ import annotations
 
 import json
 import logging
+from enum import Enum
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+class ScanState(Enum):
+    """Quoted-string scanner state eliminating impossible escaped-outside combinations."""
+
+    OUTSIDE = "outside"
+    IN_STRING = "in_string"
+    ESCAPED = "escaped"
 
 
 def _reject_non_finite_constant(token: str) -> Any:
@@ -43,20 +52,20 @@ def repair_json_object(
 
     repaired = s
     stack: list[str] = []
-    in_string = False
-    escaped = False
+    state = ScanState.OUTSIDE
     for char in s:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
+        if state is ScanState.ESCAPED:
+            state = ScanState.IN_STRING
+            continue
+        if state is ScanState.IN_STRING:
+            if char == "\\":
+                state = ScanState.ESCAPED
             elif char == '"':
-                in_string = False
+                state = ScanState.OUTSIDE
             continue
 
         if char == '"':
-            in_string = True
+            state = ScanState.IN_STRING
         elif char == "{":
             stack.append("}")
         elif char == "[":
@@ -69,9 +78,9 @@ def repair_json_object(
 
     # Close an unfinished escape before closing the string so a trailing
     # backslash does not escape the appended quote.
-    if in_string:
-        if escaped:
-            repaired += "\\"
+    if state is ScanState.ESCAPED:
+        repaired += '\\"'
+    elif state is ScanState.IN_STRING:
         repaired += '"'
     repaired += "".join(reversed(stack))
 

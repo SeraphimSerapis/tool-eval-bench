@@ -305,6 +305,125 @@ async def test_an_answer_between_timeouts_resets_the_count() -> None:
         assert await get("/fine2") is None
 
 
+async def test_probe_outcome_classification_and_circuit_state_transitions(caplog) -> None:
+    from tool_eval_bench.utils.engine_probe import (
+        _probe_get_outcome,
+        _ProbeCircuitState,
+        _ProbeOutcomeKind,
+        _ProbeSession,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/ok":
+            return httpx.Response(404)
+        if request.url.path.startswith("/slow"):
+            raise httpx.ReadTimeout("slow", request=request)
+        if request.url.path == "/proto":
+            raise httpx.RemoteProtocolError("bad http", request=request)
+        if request.url.path == "/down":
+            raise httpx.ConnectError("refused", request=request)
+        if request.url.path == "/oserr":
+            raise OSError("network down")
+        raise AssertionError(f"unexpected path: {request.url.path}")
+
+    async with _REAL_CLIENT(transport=httpx.MockTransport(handler)) as client:
+        session = _ProbeSession(client)
+        assert session.circuit_state is _ProbeCircuitState.HEALTHY
+
+        ok = await _probe_get_outcome(session, "http://test/ok", headers={}, what="/ok")
+        assert ok.kind is _ProbeOutcomeKind.RESPONSE and ok.response is not None
+        assert session.circuit_state is _ProbeCircuitState.HEALTHY
+
+        proto_ok = await _probe_get_outcome(session, "http://test/proto", headers={}, what="/proto")
+        assert proto_ok.kind is _ProbeOutcomeKind.HTTP_FAILED and proto_ok.response is None
+        assert session.circuit_state is _ProbeCircuitState.HEALTHY
+
+        slow1 = await _probe_get_outcome(session, "http://test/slow1", headers={}, what="/slow1")
+        assert slow1.kind is _ProbeOutcomeKind.TIMED_OUT and slow1.response is None
+        assert session.circuit_state is _ProbeCircuitState.DEGRADED
+        assert not session.unreachable
+
+        # An HTTP protocol failure leaves DEGRADED intact rather than resetting or opening.
+        cached_proto = await _probe_get_outcome(
+            session, "http://test/proto", headers={}, what="/proto"
+        )
+        assert cached_proto is proto_ok
+        assert session.circuit_state is _ProbeCircuitState.DEGRADED
+
+        # Recovery on a real response resets DEGRADED -> HEALTHY.
+        session2 = _ProbeSession(client)
+        assert (
+            await _probe_get_outcome(session2, "http://test/slow1", headers={}, what="/slow1")
+        ).kind is _ProbeOutcomeKind.TIMED_OUT
+        assert session2.circuit_state is _ProbeCircuitState.DEGRADED
+        assert (
+            await _probe_get_outcome(session2, "http://test/ok", headers={}, what="/ok")
+        ).kind is _ProbeOutcomeKind.RESPONSE
+        assert session2.circuit_state is _ProbeCircuitState.HEALTHY
+
+        # Two consecutive timeouts open the breaker; further uncached fetches short-circuit.
+        with caplog.at_level(logging.INFO, logger="tool_eval_bench.utils.engine_probe"):
+            slow2 = await _probe_get_outcome(
+                session, "http://test/slow2", headers={}, what="/slow2"
+            )
+        assert slow2.kind is _ProbeOutcomeKind.TIMED_OUT
+        assert session.circuit_state is _ProbeCircuitState.OPEN
+        assert session.unreachable
+        short = await _probe_get_outcome(session, "http://test/down", headers={}, what="/down")
+        assert short.kind is _ProbeOutcomeKind.UNREACHABLE and short.response is None
+        assert session.outcome("http://test/down", headers={}) is None
+        assert session.outcome("http://test/slow2", headers={}) is slow2
+        # Confirm ConnectError and non-timeout OSError each open a fresh session as UNREACHABLE.
+        for path in ("/down", "/oserr"):
+            fresh = _ProbeSession(client)
+            err = await _probe_get_outcome(fresh, f"http://test{path}", headers={}, what=path)
+            assert err.kind is _ProbeOutcomeKind.UNREACHABLE
+            assert fresh.circuit_state is _ProbeCircuitState.OPEN
+
+
+async def test_concurrent_probe_completion_after_open_keeps_latch_and_logs_once(caplog) -> None:
+    from tool_eval_bench.utils.engine_probe import (
+        _probe_get_outcome,
+        _ProbeCircuitState,
+        _ProbeOutcomeKind,
+        _ProbeSession,
+    )
+
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    class _ConcurrentClient:
+        async def get(self, url: str, headers: dict[str, str] | None = None) -> httpx.Response:
+            if url.endswith("/slow-flight"):
+                started.set()
+                await gate.wait()
+                return httpx.Response(200, request=httpx.Request("GET", url))
+            raise httpx.ReadTimeout("timed out", request=httpx.Request("GET", url))
+
+    session = _ProbeSession(_ConcurrentClient())
+    in_flight = asyncio.create_task(
+        _probe_get_outcome(session, "http://test/slow-flight", headers={}, what="/slow-flight")
+    )
+    await started.wait()
+
+    with caplog.at_level(logging.INFO, logger="tool_eval_bench.utils.engine_probe"):
+        await _probe_get_outcome(session, "http://test/t1", headers={}, what="/t1")
+        await _probe_get_outcome(session, "http://test/t2", headers={}, what="/t2")
+        assert session.circuit_state is _ProbeCircuitState.OPEN
+        gate.set()
+        late = await in_flight
+
+    assert late.kind is _ProbeOutcomeKind.RESPONSE
+    assert session.circuit_state is _ProbeCircuitState.OPEN
+    assert session.unreachable
+    info_logs = [
+        r
+        for r in caplog.records
+        if r.name == "tool_eval_bench.utils.engine_probe" and r.levelno == logging.INFO
+    ]
+    assert len(info_logs) == 1
+
+
 async def test_a_silent_server_still_lets_an_api_run_start(monkeypatch) -> None:
     scenario = next(s for s in ALL_SCENARIOS if s.id == "TC-01")
     summary = score_results([ScenarioResult("TC-01", ScenarioStatus.PASS, 2, "ok")], [scenario])

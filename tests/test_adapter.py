@@ -2936,7 +2936,7 @@ async def test_stream_non_sse_fallback_degrades_on_invalid_bytes_and_deep_json(
 def test_sse_and_adapter_helpers_survive_deep_json_and_bad_ipv6_url() -> None:
     from tool_eval_bench.adapters.anthropic import _apply_streamed_input_json, _parse_arguments
     from tool_eval_bench.adapters.gemini import _to_gemini_contents, _tool_result_response
-    from tool_eval_bench.adapters.openai_compat import _is_complete_json
+    from tool_eval_bench.adapters.openai_compat import _has_complete_object_json
     from tool_eval_bench.adapters.wire_format import detect_wire_format
     from tool_eval_bench.utils.sse import PreEventLines, SseDataBuffer, parse_sse_error_field
 
@@ -2950,7 +2950,10 @@ def test_sse_and_adapter_helpers_survive_deep_json_and_bad_ipv6_url() -> None:
     assert buf.push_data("{") is None
     assert buf.push_data(deep) is None
 
-    assert _is_complete_json(deep) is False
+    assert _has_complete_object_json(deep) is False
+    assert _has_complete_object_json("[1, 2]") is False
+    assert _has_complete_object_json("42") is False
+    assert _has_complete_object_json('{"ok": true}') is True
     assert _parse_arguments(deep) == {}
     block: dict[str, Any] = {"type": "tool_use", "input": {}}
     _apply_streamed_input_json(block, [deep])
@@ -2985,3 +2988,305 @@ def test_fuzz_json_repair_and_sse_never_crash() -> None:
         SseDataBuffer().push_data(text)
 
     check()
+
+
+def _tc_event(
+    *,
+    index: int | None = 0,
+    call_id: str | None = None,
+    name: str = "",
+    arguments: str = "",
+) -> dict[str, Any]:
+    delta: dict[str, Any] = {"function": {"name": name, "arguments": arguments}}
+    if index is not None:
+        delta["index"] = index
+    if call_id is not None:
+        delta["id"] = call_id
+    return {"choices": [{"delta": {"tool_calls": [delta]}}]}
+
+
+def test_openai_stream_accumulator_synthetic_collision_bijection_and_non_object_args() -> None:
+    from tool_eval_bench.adapters.openai_compat import _IdOrigin, _OpenAIStreamAccumulator
+
+    # Real explicit ID colliding with synthetic "tool_call_1" splits instead of merging.
+    acc = _OpenAIStreamAccumulator()
+    acc.consume(_tc_event(index=0, call_id=None, name="", arguments='{"a": 1}'), 0.0)
+    assert acc.tool_calls_map[0].id == "tool_call_1"
+    assert acc.tool_calls_map[0].id_origin is _IdOrigin.SYNTHETIC
+    assert acc.tool_call_indices_by_id == {}
+
+    acc.consume(
+        _tc_event(index=0, call_id="tool_call_1", name="real_fn", arguments='{"b": 2}'), 0.0
+    )
+    assert acc.tool_call_indices_by_id == {"tool_call_1": 1}
+    assert acc.tool_calls_map[0].id_origin is _IdOrigin.SYNTHETIC
+    assert acc.tool_calls_map[1].id_origin is _IdOrigin.EXPLICIT
+    res = acc.finalize(1.0, saw_done=True)
+    assert [(c.id, c.name, c.arguments) for c in res.tool_calls] == [
+        ("tool_call_1", "unknown_tool", {"a": 1}),
+        ("tool_call_1", "real_fn", {"b": 2}),
+    ]
+
+    # Unnamed continuation carrying explicit "tool_call_1" promotes the synthetic slot.
+    acc_promo = _OpenAIStreamAccumulator()
+    acc_promo.consume(_tc_event(index=0, call_id=None, name="fn_a", arguments='{"a": '), 0.0)
+    acc_promo.consume(_tc_event(index=0, call_id="tool_call_1", arguments="1}"), 0.0)
+    assert acc_promo.tool_calls_map[0].id_origin is _IdOrigin.EXPLICIT
+    assert acc_promo.tool_call_indices_by_id == {"tool_call_1": 0}
+    res_promo = acc_promo.finalize(1.0, saw_done=True)
+    assert [(c.id, c.name, c.arguments) for c in res_promo.tool_calls] == [
+        ("tool_call_1", "fn_a", {"a": 1})
+    ]
+
+    # Explicit "tool_call_1" at slot 1 routes away from synthetic "tool_call_1" at slot 0,
+    # and renaming slot 1 must not bind the synthetic slot into tool_call_indices_by_id.
+    acc_route = _OpenAIStreamAccumulator()
+    acc_route.consume(_tc_event(index=0, call_id=None, name="syn_fn", arguments='{"s": 0}'), 0.0)
+    acc_route.consume(
+        _tc_event(index=1, call_id="tool_call_1", name="exp_fn", arguments='{"e": '), 0.0
+    )
+    acc_route.consume(_tc_event(index=0, call_id="tool_call_1", arguments="1}"), 0.0)
+    assert acc_route.tool_calls_map[0].arguments == '{"s": 0}'
+    assert acc_route.tool_calls_map[1].arguments == '{"e": 1}'
+    # Rename explicit slot 1 while synthetic slot 0 still holds id="tool_call_1".
+    acc_route.consume(_tc_event(index=1, call_id="renamed_1", arguments=""), 0.0)
+    assert acc_route.tool_call_indices_by_id == {"renamed_1": 1}
+
+    # Explicit ID rename removes stale key; repeated same explicit ID is a no-op.
+    acc_rename = _OpenAIStreamAccumulator()
+    acc_rename.consume(_tc_event(index=0, call_id="frag_1", name="fn", arguments='{"k": '), 0.0)
+    acc_rename.consume(_tc_event(index=0, call_id="frag_1", arguments='"v'), 0.0)
+    assert acc_rename.tool_call_indices_by_id == {"frag_1": 0}
+    acc_rename.consume(_tc_event(index=0, call_id="frag_2", arguments='"}'), 0.0)
+    assert acc_rename.tool_call_indices_by_id == {"frag_2": 0}
+
+    # Parallel duplicate explicit IDs keep lookup accurate across primary and secondary renames.
+    acc_dup = _OpenAIStreamAccumulator()
+    acc_dup.consume(_tc_event(index=0, call_id="dup", name="f0", arguments='{"a": '), 0.0)
+    acc_dup.consume(_tc_event(index=1, call_id="dup", name="f1", arguments='{"b": '), 0.0)
+    assert acc_dup.tool_call_indices_by_id == {"dup": 0}
+    # Renaming the primary slot transfers "dup" lookup to slot 1.
+    acc_dup.consume(_tc_event(index=0, call_id="dup_0", arguments="1}"), 0.0)
+    assert acc_dup.tool_call_indices_by_id == {"dup": 1, "dup_0": 0}
+    # Renaming a non-primary duplicate leaves the primary mapping intact.
+    acc_dup.consume(_tc_event(index=2, call_id="dup", name="f2", arguments='{"c": '), 0.0)
+    acc_dup.consume(_tc_event(index=2, call_id="dup_2", arguments="3}"), 0.0)
+    assert acc_dup.tool_call_indices_by_id == {"dup": 1, "dup_0": 0, "dup_2": 2}
+
+
+@pytest.mark.parametrize("non_object_args", ["[1, 2]", "42"])
+def test_openai_stream_accumulator_non_object_json_does_not_split(non_object_args: str) -> None:
+    from tool_eval_bench.adapters.openai_compat import _OpenAIStreamAccumulator
+
+    # Occupied explicit slot with complete non-object JSON stays open for unnamed fragments.
+    acc = _OpenAIStreamAccumulator()
+    acc.consume(_tc_event(index=0, call_id="c1", name="fn", arguments=non_object_args), 0.0)
+    acc.consume(_tc_event(index=0, call_id="c2", arguments="tail"), 0.0)
+    assert list(acc.tool_calls_map) == [0]
+    assert acc.tool_calls_map[0].id == "c2"
+    assert acc.tool_calls_map[0].arguments == f"{non_object_args}tail"
+    assert acc.tool_call_indices_by_id == {"c2": 0}
+
+    # Distinct index sharing call_id with non-object prior arguments routes back to prior_idx.
+    acc_cross = _OpenAIStreamAccumulator()
+    acc_cross.consume(_tc_event(index=0, call_id="c1", name="fn", arguments=non_object_args), 0.0)
+    acc_cross.consume(_tc_event(index=1, call_id="c1", arguments="more"), 0.0)
+    assert list(acc_cross.tool_calls_map) == [0]
+    assert acc_cross.tool_calls_map[0].arguments == f"{non_object_args}more"
+
+
+def test_openai_stream_accumulator_phase_guards_post_error_and_post_finalize() -> None:
+    from tool_eval_bench.adapters.openai_compat import _OpenAIStreamAccumulator, _StreamPhase
+
+    acc_err = _OpenAIStreamAccumulator()
+    assert acc_err._phase is _StreamPhase.STREAMING  # noqa: SLF001
+    err = acc_err.consume({"error": {"message": "boom", "type": "invalid_request_error"}}, 0.0)
+    assert err is not None and err.transport_error_status == 400
+    assert acc_err._phase is _StreamPhase.FAILED  # noqa: SLF001
+    assert acc_err.consume({"choices": [{"delta": {"content": "late"}}]}, 0.0) is None
+    assert acc_err.content_parts == []
+    assert acc_err.tool_calls_map == {}
+
+    acc_done = _OpenAIStreamAccumulator()
+    acc_done.consume({"choices": [{"delta": {"content": "ok"}}]}, 0.0)
+    result = acc_done.finalize(1.0, saw_done=True)
+    assert result.content == "ok"
+    assert acc_done._phase is _StreamPhase.FINALIZED  # noqa: SLF001
+    assert acc_done.consume({"choices": [{"delta": {"content": "after"}}]}, 0.0) is None
+    assert acc_done.content_parts == ["ok"]
+
+
+@pytest.mark.asyncio
+async def test_openai_parameter_fallback_never_mutates_caller_payload() -> None:
+    url = "http://localhost:8000/v1/chat/completions"
+    non_stream_seen: list[dict[str, Any]] = []
+
+    def ns_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        non_stream_seen.append(body)
+        if "max_tokens" in body:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Unsupported parameter: max_tokens. Use max_completion_tokens instead."
+                    }
+                },
+            )
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    adapter = OpenAICompatibleAdapter()
+    caller_ns = {"model": "m-ns", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 42}
+    snapshot_ns = dict(caller_ns)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(ns_handler)) as client:
+        res_ns = await adapter._non_stream_request(client, url, caller_ns, {})  # noqa: SLF001
+    assert res_ns.content == "ok"
+    assert caller_ns == snapshot_ns
+    assert "max_tokens" in non_stream_seen[0]
+    assert non_stream_seen[1]["max_completion_tokens"] == 42
+    assert "max_tokens" not in non_stream_seen[1]
+    assert adapter._retry_with_max_completion_tokens(caller_ns, url, 400, "unrelated") is None  # noqa: SLF001
+    retry_copy = adapter._retry_with_max_completion_tokens(  # noqa: SLF001
+        caller_ns,
+        url,
+        400,
+        "Unsupported parameter: max_tokens. Use max_completion_tokens instead.",
+    )
+    assert retry_copy is not None and retry_copy is not caller_ns
+    assert caller_ns["max_tokens"] == 42 and "max_completion_tokens" not in caller_ns
+    assert retry_copy["max_completion_tokens"] == 42 and "max_tokens" not in retry_copy
+
+    stream_seen: list[dict[str, Any]] = []
+
+    def stream_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        stream_seen.append(body)
+        if "max_tokens" in body:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Unsupported parameter: max_tokens. Use max_completion_tokens instead."
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            content=_sse_lines(json.dumps({"choices": [{"delta": {"content": "ok"}}]})).encode(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    caller_s = {
+        "model": "m-s",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 17,
+        "stream": True,
+    }
+    snapshot_s = dict(caller_s)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(stream_handler)) as client:
+        res_s = await adapter._stream_request(client, url, caller_s, {})  # noqa: SLF001
+    assert res_s.content == "ok"
+    assert caller_s == snapshot_s
+    assert "max_tokens" in stream_seen[0]
+    assert stream_seen[1]["max_completion_tokens"] == 17
+    assert "max_tokens" not in stream_seen[1]
+
+
+def test_wave1_utils_sse_scanstate_and_sampling_retry_contracts() -> None:
+    from tool_eval_bench.utils.json_repair import repair_json_object
+    from tool_eval_bench.utils.openai_compat import sampling_retry_payload
+    from tool_eval_bench.utils.prometheus import parse_prometheus_metrics
+    from tool_eval_bench.utils.sse import (
+        FrameResult,
+        FrameStatus,
+        PreEventLines,
+        PreEventOutcome,
+        PreEventStatus,
+        SseDataBuffer,
+    )
+
+    # PreEventLines.outcome(), read-only overflowed property, and _chars reset on overflow.
+    lines = PreEventLines(limit=10)
+    assert lines.outcome() == PreEventOutcome(PreEventStatus.EMPTY)
+    assert lines.overflowed is False
+    with pytest.raises(AttributeError):
+        lines.overflowed = True  # type: ignore[misc]
+    lines.add("not-json")
+    assert lines.outcome() == PreEventOutcome(PreEventStatus.INVALID)
+    assert lines.json() is None
+
+    parsed_lines = PreEventLines(limit=20)
+    parsed_lines.add('{"ok": 1}')
+    assert parsed_lines.outcome() == PreEventOutcome(PreEventStatus.PARSED, {"ok": 1})
+    null_lines = PreEventLines(limit=20)
+    null_lines.add("null")
+    assert null_lines.outcome() == PreEventOutcome(PreEventStatus.PARSED, None)
+    assert null_lines.json() is None
+
+    ov_lines = PreEventLines(limit=10)
+    ov_lines.add("123456789")
+    assert ov_lines.overflowed is False
+    ov_lines.add("")
+    assert ov_lines.overflowed is True
+    assert ov_lines._chars == 0  # noqa: SLF001
+    assert ov_lines.outcome() == PreEventOutcome(PreEventStatus.OVERFLOWED)
+    ov_lines.add('{"ignored": true}')
+    assert ov_lines._chars == 0  # noqa: SLF001
+    assert ov_lines.outcome() == PreEventOutcome(PreEventStatus.OVERFLOWED)
+
+    # SseDataBuffer.feed_result() exact-limit + 1 newline overflow on IDLE -> BUFFERING & flush().
+    overflow_buf = SseDataBuffer(limit=5)
+    assert overflow_buf.feed_result('{"a":') == FrameResult(FrameStatus.DROPPED_OVERFLOW)
+    assert overflow_buf.flush() == FrameResult(FrameStatus.PENDING)
+
+    fit_buf = SseDataBuffer(limit=6)
+    assert fit_buf.feed_result('{"a":') == FrameResult(FrameStatus.PENDING)
+    assert fit_buf.flush() == FrameResult(FrameStatus.DROPPED_OVERFLOW)
+    assert fit_buf.flush() == FrameResult(FrameStatus.PENDING)
+
+    buf_ov = SseDataBuffer(limit=10)
+    assert buf_ov.feed_result('{"a":') == FrameResult(FrameStatus.PENDING)
+    assert buf_ov.feed_result(' "hello"') == FrameResult(FrameStatus.DROPPED_OVERFLOW)
+    assert buf_ov.feed_result('{"ok": 1}') == FrameResult(FrameStatus.PARSED, {"ok": 1})
+
+    # ScanState string/escape edge cases in json_repair and prometheus.
+    assert json.loads(repair_json_object('{"msg": "a } b", "k": "v\\')) == {
+        "msg": "a } b",
+        "k": "v\\",
+    }
+    assert json.loads(repair_json_object('{"msg": "escaped \\" } brace')) == {
+        "msg": 'escaped " } brace'
+    }
+    assert json.loads(repair_json_object('{"msg": "even \\\\')) == {"msg": "even \\"}
+
+    prom_text = (
+        'http_requests_total{path="/a}b",note="say \\"hi\\" }",esc="a\\\\nb\\n",'
+        'dir="C:\\\\"} 7\n'
+        'broken_metric{label="unclosed\\ \n'
+    )
+    metrics = parse_prometheus_metrics(prom_text)
+    assert metrics == {
+        "http_requests_total": [
+            (
+                {"path": "/a}b", "note": 'say "hi" }', "esc": "a\\nb\n", "dir": "C:\\"},
+                7.0,
+            )
+        ]
+    }
+
+    # sampling_retry_payload rejects range errors and preserves caller dict on valid rejection.
+    payload = {"model": "claude", "temperature": 0.5, "max_tokens": 100}
+    for msg in (
+        "temperature must be >= 0",
+        "temperature must be between 0 and 1",
+        "temperature out of range",
+        "invalid temperature value",
+    ):
+        assert sampling_retry_payload(payload, 400, msg) is None
+    retried = sampling_retry_payload(payload, 400, "Unsupported parameter: temperature")
+    assert retried == {"model": "claude", "max_tokens": 100}
+    assert payload == {"model": "claude", "temperature": 0.5, "max_tokens": 100}
+    assert sampling_retry_payload(payload, 400, "temperature must be default") == {
+        "model": "claude",
+        "max_tokens": 100,
+    }

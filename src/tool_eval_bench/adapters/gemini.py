@@ -24,7 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import httpx
@@ -430,6 +430,7 @@ class _Chunks:
     raw_finish_reason: str | None = None
     block_reason: str | None = None
     thought_signature: str | None = None
+    _terminated: bool = False
 
     def add(self, chunk: dict[str, Any]) -> bool:
         """Merge one chunk; return whether it carried generated output."""
@@ -465,7 +466,10 @@ class _Chunks:
         return bool(texts or thoughts or calls)
 
     def consume(self, chunk: dict[str, Any], started: float) -> ChatCompletionResult | None:
+        if self._terminated:
+            return None
         if chunk.get("error") is not None:
+            self._terminated = True
             return _stream_error_result(chunk, (time.perf_counter() - started) * 1000, self.ttft_ms)
         if self.add(chunk) and self.ttft_ms is None:
             self.ttft_ms = (time.perf_counter() - started) * 1000
@@ -476,9 +480,20 @@ class _Chunks:
 
     def result(self, elapsed_ms: float, ttft_ms: float | None = None) -> ChatCompletionResult:
         content = "".join(self.texts)
+        reasoning = "".join(self.thoughts) or None
+        finish_reason = self.finish_reason
         if not content and not self.tool_calls:
-            reason = self.raw_finish_reason or self.block_reason
-            if reason and reason != "STOP":
+            # A blocked prompt can arrive with finishReason="STOP" and no output;
+            # surface the block reason so it is not masked as a normal stop.
+            is_stop_or_empty = (
+                not self.raw_finish_reason or self.raw_finish_reason.upper() == "STOP"
+            )
+            if not reasoning and self.block_reason and is_stop_or_empty:
+                reason: str | None = self.block_reason
+                finish_reason = _finish_reason(reason)
+            else:
+                reason = self.raw_finish_reason or self.block_reason
+            if reason and reason.upper() != "STOP":
                 content = f"[no content: {reason}]"
         return ChatCompletionResult(
             content=content,
@@ -486,13 +501,13 @@ class _Chunks:
             raw_response={},
             elapsed_ms=elapsed_ms,
             ttft_ms=ttft_ms,
-            reasoning="".join(self.thoughts) or None,
+            reasoning=reasoning,
             message_extra_content=(
                 {"thoughtSignature": self.thought_signature} if self.thought_signature else None
             ),
             prompt_tokens=optional_token_count(self.usage.get("promptTokenCount")),
             completion_tokens=_completion_tokens(self.usage),
-            finish_reason=self.finish_reason,
+            finish_reason=finish_reason,
             cached_tokens=optional_token_count(self.usage.get("cachedContentTokenCount")),
             reasoning_tokens=optional_token_count(self.usage.get("thoughtsTokenCount")),
         )
@@ -548,11 +563,11 @@ def _parse_parts(
 
 
 def _assign_call_ids(tool_calls: list[ProviderToolCall]) -> list[ProviderToolCall]:
-    """Give every call an id, since the API only sends one for some models."""
-    for index, call in enumerate(tool_calls):
-        if not call.id:
-            call.id = f"tool_call_{index + 1}"
-    return tool_calls
+    """Return calls with synthetic ids filled in on copies, leaving inputs untouched."""
+    return [
+        call if call.id else replace(call, id=f"tool_call_{index + 1}")
+        for index, call in enumerate(tool_calls)
+    ]
 
 
 class GeminiAdapter(RetryingHTTPAdapter, BackendAdapter):

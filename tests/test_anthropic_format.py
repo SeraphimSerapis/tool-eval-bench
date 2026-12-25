@@ -15,10 +15,19 @@ from tool_eval_bench.adapters.anthropic import (
     _AnthropicStreamAccumulator,
     _apply_extra_params,
     _apply_streamed_input_json,
+    _BlockState,
+    _ParsedArgs,
+    _RawArgs,
+    _RedactedThinkingBlock,
+    _StreamingArgs,
+    _TextBlock,
+    _ThinkingBlock,
     _to_anthropic_messages,
     _to_anthropic_tools,
     _to_output_format,
     _to_tool_choice,
+    _ToolUseBlock,
+    _UnknownBlock,
 )
 from tool_eval_bench.adapters.factory import build_adapter
 from tool_eval_bench.adapters.openai_compat import OpenAICompatibleAdapter
@@ -1354,6 +1363,245 @@ def test_stream_post_error_consume_is_noop() -> None:
         acc.consume({"type": "error", "error": {"type": "api_error", "message": "second"}}, 0.0)
         is None
     )
-    assert acc.blocks[0]["text"] == "before"
+    assert isinstance(acc.blocks[0], _TextBlock) and acc.blocks[0].text == "before"
     assert acc.usage == {}
     assert acc.finish_reason is None
+
+
+def test_stream_block_adt_transitions_args_and_replayable_fields() -> None:
+    acc = _AnthropicStreamAccumulator(url="http://x")
+    # Non-dict content_block becomes _UnknownBlock; unknown orphan delta is ignored.
+    acc.consume({"type": "content_block_start", "index": 0, "content_block": "bad"}, 0.0)
+    assert isinstance(acc.blocks[0], _UnknownBlock)
+    acc.consume(_cbd(9, {"type": "unknown_delta", "text": "skip"}), 0.0)
+    assert 9 not in acc.blocks
+
+    # Text block: open -> delta -> stop -> ignore post-stop delta -> reopen via start.
+    acc.consume(_cbs(1, {"type": "text", "text": "a"}), 0.0)
+    assert isinstance(acc.blocks[1], _TextBlock) and acc.blocks[1].state is _BlockState.OPEN
+    acc.consume(_cbd(1, {"type": "text_delta", "text": "b"}), 0.0)
+    acc.consume({"type": "content_block_stop", "index": 1}, 0.0)
+    assert acc.blocks[1].state is _BlockState.STOPPED
+    acc.consume(_cbd(1, {"type": "text_delta", "text": "ignored"}), 0.0)
+    assert acc.blocks[1].text == "ab"
+    acc.consume(_cbs(1, {"type": "text", "text": "fresh"}), 0.0)
+    assert isinstance(acc.blocks[1], _TextBlock) and acc.blocks[1].state is _BlockState.OPEN
+    assert acc.blocks[1].text == "fresh"
+
+    # Thinking with extra replayable fields + signature preserved verbatim.
+    thinking_start = {
+        "type": "thinking",
+        "thinking": "step1",
+        "cache_control": {"type": "ephemeral"},
+    }
+    acc.consume(_cbs(2, thinking_start), 0.0)
+    acc.consume(_cbd(2, {"type": "thinking_delta", "thinking": "-step2"}), 0.0)
+    acc.consume(_cbd(2, {"type": "signature_delta", "signature": "sig-1"}), 0.0)
+    assert isinstance(acc.blocks[2], _ThinkingBlock)
+    acc.consume({"type": "content_block_stop", "index": 2}, 0.0)
+    acc.consume(_cbd(2, {"type": "thinking_delta", "thinking": "-late"}), 0.0)
+    acc.consume(_cbd(2, {"type": "signature_delta", "signature": "-late"}), 0.0)
+    assert (acc.blocks[2].thinking, acc.blocks[2].signature) == ("step1-step2", "sig-1")
+
+    # Redacted thinking preserves all fields verbatim.
+    redacted_start = {
+        "type": "redacted_thinking",
+        "data": "opaque==",
+        "cache_control": {"type": "ephemeral"},
+    }
+    acc.consume(_cbs(3, redacted_start), 0.0)
+    assert isinstance(acc.blocks[3], _RedactedThinkingBlock)
+    acc.consume({"type": "content_block_stop", "index": 3}, 0.0)
+
+    # Tool-use args ADT: _StreamingArgs -> _ParsedArgs (valid dict) or _RawArgs (malformed/non-dict).
+    acc.consume(_cbs(4, {"type": "tool_use", "id": "t_ok", "name": "f", "input": {}}), 0.0)
+    assert isinstance(acc.blocks[4], _ToolUseBlock) and isinstance(
+        acc.blocks[4].args, _StreamingArgs
+    )
+    acc.consume(_cbd(4, {"type": "input_json_delta", "partial_json": '{"k": 1}'}), 0.0)
+    acc.consume({"type": "content_block_stop", "index": 4}, 0.0)
+    assert acc.blocks[4].state is _BlockState.STOPPED
+    assert acc.blocks[4].args == _ParsedArgs(data={"k": 1})
+
+    acc.consume(_cbs(5, {"type": "tool_use", "id": "t_bad", "name": "g", "input": {}}), 0.0)
+    acc.consume(_cbd(5, {"type": "input_json_delta", "partial_json": "{broken"}), 0.0)
+    acc.consume({"type": "content_block_stop", "index": 5}, 0.0)
+    assert isinstance(acc.blocks[5], _ToolUseBlock) and acc.blocks[5].args == _RawArgs(
+        raw="{broken"
+    )
+
+    acc.consume(_cbs(6, {"type": "tool_use", "id": "t_list", "name": "h", "input": {}}), 0.0)
+    acc.consume(_cbd(6, {"type": "input_json_delta", "partial_json": "[1, 2]"}), 0.0)
+    acc.consume({"type": "content_block_stop", "index": 6}, 0.0)
+    assert isinstance(acc.blocks[6], _ToolUseBlock) and acc.blocks[6].args == _RawArgs(raw="[1, 2]")
+
+    # Signature-only thinking block (empty thinking text) still replays without adding empty reasoning.
+    acc.consume(_cbs(7, {"type": "thinking", "thinking": "", "signature": "sig-only"}), 0.0)
+    acc.consume({"type": "content_block_stop", "index": 7}, 0.0)
+
+    # Mutating original input dicts must not corrupt accumulated state.
+    thinking_start["cache_control"] = {"type": "mutated"}
+    redacted_start["data"] = "mutated"
+
+    res = acc.finalize(1.0, saw_done=True)
+    assert res.content == "fresh"
+    assert res.reasoning == "step1-step2"
+    assert [(c.id, c.arguments_str) for c in res.tool_calls] == [
+        ("t_ok", '{"k": 1}'),
+        ("t_bad", "{broken"),
+        ("t_list", "[1, 2]"),
+    ]
+    assert res.message_extra_content == {
+        "anthropic": {
+            "thinking_blocks": [
+                {
+                    "type": "thinking",
+                    "thinking": "step1-step2",
+                    "signature": "sig-1",
+                    "cache_control": {"type": "ephemeral"},
+                },
+                {
+                    "type": "redacted_thinking",
+                    "data": "opaque==",
+                    "cache_control": {"type": "ephemeral"},
+                },
+                {
+                    "type": "thinking",
+                    "thinking": "",
+                    "signature": "sig-only",
+                },
+            ]
+        }
+    }
+    assert all(b.state is _BlockState.STOPPED for b in acc.blocks.values())
+
+    # Legacy dict helper shares _parse_streamed_input_json cleanly across all paths.
+    empty_blk: dict[str, Any] = {"type": "tool_use", "input": {"keep": 1}}
+    _apply_streamed_input_json(empty_blk, [])
+    assert empty_blk == {"type": "tool_use", "input": {"keep": 1}}
+    ws_keep: dict[str, Any] = {"type": "tool_use", "input": {"keep": 1}}
+    _apply_streamed_input_json(ws_keep, ["  "])
+    assert ws_keep == {"type": "tool_use", "input": {"keep": 1}}
+    ws_null: dict[str, Any] = {"type": "tool_use", "input": None}
+    _apply_streamed_input_json(ws_null, ["\n"])
+    assert ws_null == {"type": "tool_use", "input": {}}
+    bad_blk: dict[str, Any] = {"type": "tool_use", "input": {"old": 1}}
+    _apply_streamed_input_json(bad_blk, ["[1, 2]"])
+    assert bad_blk == {"type": "tool_use", "input": {}, "_raw_arguments": "[1, 2]"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_sampling_range_error_does_not_fallback_and_retry_keeps_caller_payload_immutable(
+    stream: bool,
+) -> None:
+    def make_sse(text: str) -> httpx.Response:
+        body = "\n".join(
+            _events(
+                _cbd(0, {"type": "text_delta", "text": text}),
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+            )
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=body)
+
+    seen_range: list[dict[str, Any]] = []
+
+    def range_handler(req: httpx.Request) -> httpx.Response:
+        seen_range.append(json.loads(req.content))
+        return httpx.Response(400, json={"error": {"message": "temperature must be >= 0"}})
+
+    adapter = AnthropicAdapter()
+    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(range_handler))  # noqa: SLF001
+    try:
+        caller_payload: dict[str, Any] = {
+            "model": "claude-opus-5",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 16,
+            "temperature": -1.0,
+            "top_p": 0.9,
+        }
+        snapshot = dict(caller_payload)
+        req_fn = adapter._stream_request if stream else adapter._non_stream_request  # noqa: SLF001
+        res = await req_fn(adapter._client, ZEN_URL, caller_payload, {})  # noqa: SLF001
+        assert res.transport_error_status == 400
+        assert len(seen_range) == 1
+        assert not adapter._sampling_rejected_endpoints  # noqa: SLF001
+        assert caller_payload == snapshot
+    finally:
+        await adapter.aclose()
+
+    seen_reject: list[dict[str, Any]] = []
+
+    def reject_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        seen_reject.append(body)
+        if "temperature" in body:
+            return httpx.Response(400, json={"error": {"message": "temperature is not supported"}})
+        if stream:
+            return make_sse("ok-without-sampling")
+        return httpx.Response(
+            200,
+            json={
+                "content": [{"type": "text", "text": "ok-without-sampling"}],
+                "stop_reason": "end_turn",
+            },
+        )
+
+    adapter2 = AnthropicAdapter()
+    adapter2._client = httpx.AsyncClient(transport=httpx.MockTransport(reject_handler))  # noqa: SLF001
+    try:
+        caller_payload2: dict[str, Any] = {
+            "model": "claude-opus-5",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 16,
+            "temperature": 0.0,
+            "top_p": 0.9,
+        }
+        snapshot2 = dict(caller_payload2)
+        req_fn2 = adapter2._stream_request if stream else adapter2._non_stream_request  # noqa: SLF001
+        res2 = await req_fn2(adapter2._client, ZEN_URL, caller_payload2, {})  # noqa: SLF001
+        assert res2.content == "ok-without-sampling"
+        assert len(seen_reject) == 2
+        assert "temperature" in seen_reject[0]
+        assert not ({"temperature", "top_p"} & seen_reject[1].keys())
+        assert caller_payload2 == snapshot2
+        assert (ZEN_URL, "claude-opus-5") in adapter2._sampling_rejected_endpoints  # noqa: SLF001
+    finally:
+        await adapter2.aclose()
+
+
+@pytest.mark.asyncio
+async def test_transient_retry_after_sampling_fallback_keeps_sampling_stripped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(http_retry, "_backoff_delay", lambda *args: 0.0)
+    seen: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        seen.append(body)
+        if len(seen) == 1:
+            return httpx.Response(400, json={"error": {"message": "temperature is not supported"}})
+        if len(seen) == 2:
+            return httpx.Response(503, json={"error": {"type": "overloaded_error"}})
+        return httpx.Response(
+            200,
+            json={"content": [{"type": "text", "text": "recovered"}], "stop_reason": "end_turn"},
+        )
+
+    adapter = AnthropicAdapter(max_retries=1)
+    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))  # noqa: SLF001
+    try:
+        res = await adapter.chat_completion(
+            model="claude-opus-5",
+            messages=[{"role": "user", "content": "hi"}],
+            base_url=ZEN_URL,
+            extra_params={"top_p": 0.9},
+        )
+        assert res.content == "recovered"
+        assert len(seen) == 3
+        assert "temperature" in seen[0] and "top_p" in seen[0]
+        assert not ({"temperature", "top_p", "top_k"} & seen[1].keys())
+        assert not ({"temperature", "top_p", "top_k"} & seen[2].keys())
+    finally:
+        await adapter.aclose()
