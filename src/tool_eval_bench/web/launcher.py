@@ -198,13 +198,23 @@ def _optional_text(payload: Mapping[str, Any], key: str) -> str | None:
     return raw.strip() or None
 
 
+def _boolean(payload: Mapping[str, Any], key: str, default: bool = False) -> bool:
+    """Read a boolean flag from the request, rejecting non-boolean values."""
+    raw = payload.get(key)
+    if raw is None:
+        return default
+    if not isinstance(raw, bool):
+        raise ValueError(f"{key} must be a boolean")
+    return raw
+
+
 def _api_key(payload: Mapping[str, Any]) -> str | None:
     """The caller's key, else ``TOOL_EVAL_API_KEY``, matching the CLI's precedence."""
     return _optional_text(payload, "api_key") or os.getenv("TOOL_EVAL_API_KEY") or None
 
 
 def _resolve_base_url(payload: Mapping[str, Any], *, missing_message: str) -> str:
-    submitted = str(payload.get("base_url") or "").strip()
+    submitted = _optional_text(payload, "base_url") or ""
     base_url = (
         restore_env_base_url(submitted)
         if submitted
@@ -265,31 +275,42 @@ def _resolve_launcher_scenarios(
             "Held-out scenario packs are only supported from the CLI (--scenario-pack)"
         )
     raw_preset = payload.get("preset")
-    preset = "short" if raw_preset in (None, "") else str(raw_preset).strip().lower()
+    if raw_preset is None or raw_preset == "":
+        preset = "short"
+    elif not isinstance(raw_preset, str):
+        raise ValueError("preset must be a string")
+    else:
+        preset = raw_preset.strip().lower()
     if preset not in _VALID_PRESETS:
         raise ValueError(
             f"Unsupported preset {raw_preset!r}. Choose from: {', '.join(sorted(_VALID_PRESETS))}"
         )
     raw_categories = payload.get("categories")
-    categories = (
-        [str(c).upper() for c in raw_categories if str(c).strip()]
-        if isinstance(raw_categories, list)
-        else None
-    )
+    if raw_categories is None:
+        categories = None
+    elif not isinstance(raw_categories, list) or not all(
+        isinstance(c, str) for c in raw_categories
+    ):
+        raise ValueError("categories must be a list of strings")
+    else:
+        categories = [c.strip().upper() for c in raw_categories if c.strip()]
     raw_scenarios = payload.get("scenarios")
-    if isinstance(raw_scenarios, str):
+    if raw_scenarios is None:
+        scenarios_list = None
+    elif isinstance(raw_scenarios, str):
         scenarios_list = [
             s.strip().upper() for s in raw_scenarios.replace(",", " ").split() if s.strip()
         ]
-    elif isinstance(raw_scenarios, list):
-        scenarios_list = [str(s).strip().upper() for s in raw_scenarios if str(s).strip()]
+    elif isinstance(raw_scenarios, list) and all(isinstance(s, str) for s in raw_scenarios):
+        scenarios_list = [s.strip().upper() for s in raw_scenarios if s.strip()]
     else:
-        scenarios_list = None
+        raise ValueError("scenarios must be a string or list of strings")
+    hardmode_flag = _boolean(payload, "hardmode", False)
 
     ns = argparse.Namespace(
         short=preset == "short",
         hardmode=preset == "hardmode"
-        or bool(payload.get("hardmode", False))
+        or hardmode_flag
         or (categories is not None and "P" in categories),
         hardmode_only=preset == "hardmode_only",
         scenarios=scenarios_list or None,
@@ -529,17 +550,17 @@ async def launch_web_run(
 ) -> dict[str, Any]:
     """Validate a run request, claim a run ID, and start the benchmark in the background."""
     base_url = _resolve_base_url(payload, missing_message="base_url is required")
-    model = str(payload.get("model") or os.getenv("TOOL_EVAL_MODEL") or "").strip()
+    model = _optional_text(payload, "model") or (os.getenv("TOOL_EVAL_MODEL") or "").strip()
     if not model:
         raise ValueError("model is required")
 
     api_key = _api_key(payload)
     wire_format = resolve_wire_format(
-        str(payload.get("wire_format") or "auto").strip().lower(), base_url
+        (_optional_text(payload, "wire_format") or "auto").lower(), base_url
     )
     reviewer = _reviewer_from_payload(payload, base_url=base_url, api_key=api_key)
 
-    backend_raw = str(payload.get("backend") or "unknown").strip().lower()
+    backend_raw = (_optional_text(payload, "backend") or "unknown").lower()
     if backend_raw not in ACCEPTED_BACKEND_LABELS:
         raise ValueError(
             f"Unsupported backend {payload.get('backend')!r}. "
@@ -559,7 +580,7 @@ async def launch_web_run(
     alpha = _number(payload, "alpha", _DEFAULT_ALPHA)
     seed_raw = payload.get("seed")
     seed = None if seed_raw in (None, "") else _integer(payload, "seed", 0)
-    weight_by_difficulty = bool(payload.get("weight_by_difficulty", False))
+    weight_by_difficulty = _boolean(payload, "weight_by_difficulty", False)
     label = _optional_text(payload, "label")
     system_prompt_raw = _optional_text(payload, "system_prompt")
     system_prompt = normalize_system_prompt(system_prompt_raw) if system_prompt_raw else None

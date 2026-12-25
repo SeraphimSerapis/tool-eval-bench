@@ -13,8 +13,10 @@ from statistics import fmean, stdev
 
 
 def sample_stddev(values: Sequence[float]) -> float:
-    """Sample standard deviation, 0 for fewer than two values."""
-    return stdev(values) if len(values) >= 2 else 0.0
+    """Sample standard deviation, 0 for fewer than two or non-finite values."""
+    if len(values) < 2 or not all(math.isfinite(v) for v in values):
+        return 0.0
+    return stdev(values)
 
 
 def bootstrap_mean_interval(
@@ -25,17 +27,21 @@ def bootstrap_mean_interval(
     The toolscale contrasts are paired: each value is one target's difference
     between two cells, so resampling targets keeps each pair together.
     """
-    if not values:
+    if resamples < 1:
+        raise ValueError("resamples must be >= 1")
+    if not (math.isfinite(ci) and 0.0 < ci < 1.0):
+        raise ValueError("ci must be a finite number strictly between 0 and 1")
+    if not values or not all(math.isfinite(v) for v in values):
         return (0.0, 0.0)
     if len(values) == 1:
         return (values[0], values[0])
     rng = random.Random(104729)
     n = len(values)
     means = sorted(fmean(rng.choices(values, k=n)) for _ in range(resamples))
-    alpha = 1 - ci
-    low = means[int(alpha / 2 * resamples)]
-    high = means[int((1 - alpha / 2) * resamples) - 1]
-    return (low, high)
+    alpha = 1.0 - ci
+    low_idx = min(resamples - 1, max(0, int(alpha / 2 * resamples)))
+    high_idx = min(resamples - 1, max(low_idx, int((1.0 - alpha / 2) * resamples) - 1))
+    return (means[low_idx], means[high_idx])
 
 
 def repeat_design_effect(targets: Sequence[tuple[int, int]]) -> float:
@@ -53,16 +59,18 @@ def repeat_design_effect(targets: Sequence[tuple[int, int]]) -> float:
     same. The upper value is also used when the variance cannot be measured:
     a single target, or a cell that is all right or all wrong.
     """
-    total = sum(trials for _, trials in targets)
+    valid = [(min(trials, max(0, hits)), trials) for hits, trials in targets if trials > 0]
+    total = sum(trials for _, trials in valid)
     if total <= 0:
         return 1.0
-    correct = sum(hits for hits, _ in targets)
-    repeats_add_nothing = sum(trials * trials for _, trials in targets) / total
-    if len(targets) < 2 or correct in (0, total):
+    correct = sum(hits for hits, _ in valid)
+    repeats_add_nothing = sum(trials * trials for _, trials in valid) / total
+    if len(valid) < 2 or correct in (0, total):
         return repeats_add_nothing
     p = correct / total
-    spread = sum((hits - trials * p) ** 2 for hits, trials in targets)
-    measured = len(targets) / (len(targets) - 1) * spread / (total * p * (1 - p))
+    q = (total - correct) / total
+    spread = sum((hits - trials * p) ** 2 for hits, trials in valid)
+    measured = len(valid) / (len(valid) - 1) * spread / (total * p * q)
     return min(repeats_add_nothing, max(1.0, measured))
 
 
@@ -70,8 +78,11 @@ def slope_per_doubling(points: Sequence[tuple[int, float]]) -> float | None:
     """Least-squares slope of accuracy against log2(tool count).
 
     Read as "points of accuracy lost (negative) or gained per doubling of the
-    tool list". ``None`` when fewer than two distinct counts were measured.
+    tool list". ``None`` when any count is non-positive, any accuracy is
+    non-finite, or fewer than two distinct counts were measured.
     """
+    if any(count <= 0 or not math.isfinite(acc) for count, acc in points):
+        return None
     xs = [math.log2(count) for count, _ in points]
     ys = [acc for _, acc in points]
     if len(set(xs)) < 2:

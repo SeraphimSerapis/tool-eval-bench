@@ -42,14 +42,20 @@ _GGUF_NATIVE_TYPE = re.compile(
     + r")(?![A-Z0-9]|_\d)"
 )
 # K-quants with llama.cpp's S/M/L sizes and Unsloth's XL. The lookbehind keeps
-# ik_llama.cpp's IQ4_K, a different type, from reading as Q4_K.
-_GGUF_K_QUANT = re.compile(r"(?<![A-Z0-9])(Q\d+_K(?:_(?:XL|[SML]))?)")
+# ik_llama.cpp's IQ4_K, a different type, from reading as Q4_K, and the branch
+# lookaheads reject unknown suffixed variants (e.g. Q4_K_MYCUSTOM, Q4_K_XL2)
+# instead of backtracking to plain Q4_K.
+_GGUF_K_QUANT = re.compile(
+    r"(?<![A-Z0-9])(Q\d+_K(?:_(?:XL|[SML])(?![A-Z0-9])|(?![A-Z0-9]|_[A-Z])))"
+)
 # Delimited MLX / bit-width / bitsandbytes tokens so names like
 # "mlx-community/Qwen3-8B-4bit", "Qwen3-8B-4bit-MLX", and "…-bnb-4bit" match
 # without false positives on "Airbnb-4bit" or "1bitLLM".
 _MLX_WORD = re.compile(r"(?<![A-Z0-9])MLX(?![A-Z0-9])")
 _BIT_WIDTH = re.compile(r"(?<![A-Z0-9])(\d+)BIT(?![A-Z0-9])")
 _BNB_BIT = re.compile(r"(?<![A-Z0-9])(?:BNB[-_]([48])BIT|([48])BIT[-_]BNB)(?![A-Z0-9])")
+_AUTOROUND_WORD = re.compile(r"(?<![A-Z0-9])AUTOROUND(?![A-Z0-9])")
+_AUTOROUND_INT = re.compile(r"(?<![A-Z0-9])INT(\d+)(?![A-Z0-9])")
 
 # llama_ftype_name() in llama.cpp's src/llama-model-loader.cpp, which /props
 # reports as model_ftype, mapped to the labels guess_quantization produces.
@@ -112,6 +118,9 @@ _QUANT_KEYWORDS: tuple[str, ...] = (
     "FP16",
     "BF16",
 )
+_QUANT_KEYWORD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (kw, re.compile(rf"(?<![A-Z0-9]){kw}(?![A-Z0-9])")) for kw in _QUANT_KEYWORDS
+)
 
 
 def guess_quantization(model_name: str | None) -> str | None:
@@ -120,8 +129,8 @@ def guess_quantization(model_name: str | None) -> str | None:
         return None
     upper = model_name.upper()
     # AutoRound pattern (check before generic INT4/INT8)
-    if "AUTOROUND" in upper:
-        int_match = re.search(r"INT(\d+)", upper)
+    if _AUTOROUND_WORD.search(upper):
+        int_match = _AUTOROUND_INT.search(upper)
         return f"INT{int_match.group(1)}-AutoRound" if int_match else "AutoRound"
     # GGUF quantization levels like Q4_K_M, Q5_K_S (check before generic GGUF)
     gguf_match = _GGUF_K_QUANT.search(upper)
@@ -137,8 +146,8 @@ def guess_quantization(model_name: str | None) -> str | None:
         bit_match = _BIT_WIDTH.search(upper)
         if bit_match:
             return f"MLX-{bit_match.group(1)}bit"
-    for keyword in _QUANT_KEYWORDS:
-        if keyword in upper:
+    for keyword, pattern in _QUANT_KEYWORD_PATTERNS:
+        if pattern.search(upper):
             return keyword
     return None
 

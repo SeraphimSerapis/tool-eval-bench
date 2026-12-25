@@ -199,6 +199,19 @@ async def test_individual_probes() -> None:
         ("org/model-bnb-4bitnet", None),
         ("org/model-bnb-2bit", None),
         ("my-mlx-cache/Llama-3.2-3B-bnb-4bit", "BNB4"),
+        ("sprint8-chat-bf16", "BF16"),
+        ("Hint4-7B-FP16", "FP16"),
+        ("RawQ-7B", None),
+        ("POINT4-AutoRound", "AutoRound"),
+        ("model-myautoround", None),
+        ("model-autoround2", None),
+        ("model-INT4X-AutoRound", "AutoRound"),
+        ("Model-Q4_K_MYCUSTOM", None),
+        ("Model-Q4_K_XL2", None),
+        ("Model-Q4_K_XXS", None),
+        ("Model-Q4_K_M_foo", "Q4_K_M"),
+        ("Model-Q4_K_00001", "Q4_K"),
+        ("Model-Q4_K_XL2-GGUF", "GGUF"),
     ],
 )
 def test_guess_quantization(name: str | None, expected: str | None) -> None:
@@ -696,3 +709,104 @@ async def test_prometheus_quantization_and_engine_probe_adversarial_inputs() -> 
         assert (
             await _probe_json(sess, "http://localhost:8000/deep", headers={}, what="deep") is None
         )
+
+
+def test_parse_model_listing_rejects_malformed_and_strips_valid() -> None:
+    from tool_eval_bench.utils.model_discovery import DiscoveredModel, parse_model_listing
+
+    payload = {
+        "data": [
+            {"id": True},
+            {"id": 123},
+            {"id": ["bad"]},
+            {"id": {"nested": "bad"}},
+            {"id": "   "},
+            {"id": "  ", "name": "models/   "},
+            {"name": True},
+            {"name": 42},
+            {"id": 999, "name": "  models/gemini-2.5  "},
+            {
+                "id": "  alias-1  ",
+                "root": "  ",
+                "displayName": True,
+                "display_name": "  Friendly Name  ",
+            },
+            {
+                "id": "alias-2",
+                "root": ["bad"],
+                "displayName": "  Display Two  ",
+                "display_name": "ignored",
+            },
+            {
+                "id": "alias-3",
+                "root": {"bad": 1},
+                "displayName": 7,
+                "display_name": "   ",
+            },
+        ]
+    }
+    assert parse_model_listing(payload) == [
+        DiscoveredModel(id="gemini-2.5", display_name="gemini-2.5"),
+        DiscoveredModel(id="alias-1", display_name="Friendly Name"),
+        DiscoveredModel(id="alias-2", display_name="Display Two"),
+        DiscoveredModel(id="alias-3", display_name="alias-3"),
+    ]
+    assert parse_model_listing(payload, prefer_root_display_name=False) == [
+        DiscoveredModel(id="gemini-2.5", display_name="gemini-2.5"),
+        DiscoveredModel(id="alias-1", display_name="alias-1"),
+        DiscoveredModel(id="alias-2", display_name="alias-2"),
+        DiscoveredModel(id="alias-3", display_name="alias-3"),
+    ]
+
+
+def test_quantization_and_model_listing_hypothesis_invariants() -> None:
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    from tool_eval_bench.utils.model_discovery import parse_model_listing
+    from tool_eval_bench.utils.quantization import guess_quantization
+
+    @settings(max_examples=80, deadline=None)
+    @given(name=st.text(max_size=200))
+    def check_quantization(name: str) -> None:
+        result = guess_quantization(name)
+        assert result is None or (isinstance(result, str) and bool(result))
+
+    scalars = st.none() | st.booleans() | st.integers() | st.text(max_size=30)
+    entries = st.one_of(
+        scalars,
+        st.dictionaries(
+            st.sampled_from(["id", "name", "root", "displayName", "display_name", "other"]),
+            st.one_of(
+                scalars,
+                st.lists(scalars, max_size=2),
+                st.dictionaries(st.text(max_size=4), scalars, max_size=2),
+            ),
+            max_size=5,
+        ),
+    )
+
+    @settings(max_examples=80, deadline=None)
+    @given(
+        data=st.one_of(
+            scalars,
+            st.dictionaries(
+                st.sampled_from(["data", "models", "other"]),
+                st.one_of(scalars, st.lists(entries, max_size=5)),
+                max_size=3,
+            ),
+        ),
+        prefer_root=st.booleans(),
+    )
+    def check_listing(data: Any, prefer_root: bool) -> None:
+        models = parse_model_listing(data, prefer_root_display_name=prefer_root)
+        for model in models:
+            assert isinstance(model.id, str) and model.id and model.id == model.id.strip()
+            assert (
+                isinstance(model.display_name, str)
+                and model.display_name
+                and model.display_name == model.display_name.strip()
+            )
+
+    check_quantization()
+    check_listing()

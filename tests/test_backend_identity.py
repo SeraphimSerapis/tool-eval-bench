@@ -587,3 +587,182 @@ async def test_explicit_rapid_mlx_label_is_trusted(monkeypatch):
     assert info["engine_name"] == "Rapid-MLX"
     service = BenchmarkService(repo=None, reporter=None)
     assert isinstance(service._adapter_for("rapid-mlx"), OpenAICompatibleAdapter)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ({"version": None}, {}),
+        ({"version": ""}, {}),
+        ({"version": "   "}, {}),
+        ({"version": 123}, {}),
+        ({"version": True}, {}),
+        ({"version": ["0.5.1"]}, {}),
+        ({"version": "  0.5.1  "}, {"engine_name": "vLLM", "engine_version": "0.5.1"}),
+    ],
+)
+async def test_probe_vllm_version_rejects_malformed_and_strips_valid(monkeypatch, body, expected):
+    _install(
+        monkeypatch,
+        lambda req: (
+            httpx.Response(200, json=body) if req.url.path == "/version" else httpx.Response(404)
+        ),
+    )
+    assert await metadata._probe_vllm_version("http://test", None) == expected
+
+
+@pytest.mark.parametrize(
+    ("headers", "body", "expected"),
+    [
+        ({"x-litellm-version": "   "}, {"status": "ok"}, {}),
+        (
+            {"x-litellm-version": "  1.40.0  "},
+            {"litellm_version": "1.39.0"},
+            {"engine_name": "LiteLLM", "engine_version": "1.40.0"},
+        ),
+        (
+            {"x-litellm-version": ""},
+            {"litellm_version": "  1.39.0  "},
+            {"engine_name": "LiteLLM", "engine_version": "1.39.0"},
+        ),
+        ({}, {"litellm_version": None}, {}),
+        ({}, {"litellm_version": ""}, {}),
+        ({}, {"litellm_version": "   "}, {}),
+        ({}, {"litellm_version": 140}, {}),
+        ({}, {"litellm_version": True}, {}),
+    ],
+)
+async def test_probe_litellm_strips_and_validates_versions(monkeypatch, headers, body, expected):
+    _install(
+        monkeypatch,
+        lambda req: (
+            httpx.Response(200, json=body, headers=headers)
+            if req.url.path == "/health"
+            else httpx.Response(404)
+        ),
+    )
+    assert await metadata._probe_litellm("http://test", None) == expected
+
+
+@pytest.mark.parametrize(
+    ("props", "expected_version"),
+    [
+        ({"build_info": None, "build_number": 5000}, "b5000"),
+        ({"build_info": "   ", "build_number": 5000}, "b5000"),
+        ({"build_info": "  b42  ", "build_number": 5000}, "b42"),
+        (
+            {
+                "build_info": None,
+                "build_number": True,
+                "default_generation_settings": {},
+                "total_slots": 2,
+            },
+            None,
+        ),
+    ],
+)
+async def test_probe_props_handles_null_or_blank_build_info(monkeypatch, props, expected_version):
+    _install(
+        monkeypatch,
+        lambda req: (
+            httpx.Response(200, json=props) if req.url.path == "/props" else httpx.Response(404)
+        ),
+    )
+    res = await metadata._probe_props("http://test")
+    assert res["engine_name"] == "llama.cpp"
+    assert res.get("engine_version") == expected_version
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (
+            {
+                "data": [
+                    "bad",
+                    {"id": "relay", "owned_by": "custom"},
+                    {"id": "m", "owned_by": "ninfer"},
+                ]
+            },
+            ("ninfer", "NInfer"),
+        ),
+        (
+            {"data": [{"id": "relay"}, {"id": "m", "flare": {"max_concurrency": 4}}]},
+            ("flare", "Flare"),
+        ),
+        ({"data": [None, 123, {"id": "relay", "owned_by": "unknown"}]}, None),
+    ],
+)
+def test_backend_from_models_scans_all_dict_entries(body, expected):
+    assert metadata.backend_from_models(body) == expected
+
+
+@pytest.mark.parametrize(
+    ("first_owner", "model", "entry_owner", "expected_owner"),
+    [
+        ("tensorfold", "target", "vllm", "tensorfold"),
+        (None, "target", "ninfer", "ninfer"),
+        ("", "target", "ninfer", "ninfer"),
+        ("   ", "target", "ninfer", "ninfer"),
+        (123, "target", "ninfer", "ninfer"),
+        (None, "target", "", None),
+        (None, "missing", "ninfer", None),
+    ],
+)
+async def test_probe_models_owned_by_preserves_first_and_falls_back_to_entry(
+    monkeypatch, first_owner, model, entry_owner, expected_owner
+):
+    from tool_eval_bench.utils.engine_probe import _probe_models
+
+    payload = {
+        "data": [
+            {"id": "first", "owned_by": first_owner},
+            {"id": "target", "owned_by": entry_owner},
+        ]
+    }
+    _install(
+        monkeypatch,
+        lambda req: (
+            httpx.Response(200, json=payload)
+            if req.url.path == "/v1/models"
+            else httpx.Response(404)
+        ),
+    )
+    probed = await _probe_models("http://test", None, model=model)
+    assert probed["owned_by"] == expected_owner
+
+
+def test_engine_probe_hypothesis_invariants():
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    from tool_eval_bench.utils.engine_probe import _extract_vllm_version
+
+    json_scalars = st.none() | st.booleans() | st.integers() | st.text(max_size=30)
+    json_values = st.recursive(
+        json_scalars,
+        lambda children: (
+            st.lists(children, max_size=4)
+            | st.dictionaries(st.text(max_size=12), children, max_size=4)
+        ),
+        max_leaves=10,
+    )
+
+    @settings(max_examples=80, deadline=None)
+    @given(body=json_values)
+    def check_backend_from_models(body):
+        res = metadata.backend_from_models(body)
+        if res is not None:
+            assert isinstance(res, tuple) and len(res) == 2
+            assert all(isinstance(part, str) and part for part in res)
+
+    @settings(max_examples=80, deadline=None)
+    @given(body=st.dictionaries(st.text(max_size=12), json_values, max_size=5))
+    def check_vllm_version(body):
+        res = _extract_vllm_version(body)
+        if "engine_version" in res:
+            ver = res["engine_version"]
+            assert isinstance(ver, str) and ver == ver.strip() and bool(ver)
+
+    check_backend_from_models()
+    check_vllm_version()

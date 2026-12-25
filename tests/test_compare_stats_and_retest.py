@@ -6,15 +6,19 @@ import argparse
 import csv
 import io
 import json
+import math
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from rich.console import Console
 
 from tests.web_support import TEST_TOKEN, web_client
 from tool_eval_bench.application.comparison import (
+    _paired_bootstrap_ci95,
     build_run_comparison,
     compute_paired_comparison,
     exact_two_sided_sign_p_value,
@@ -1108,3 +1112,74 @@ class TestWebCompareAndComparisonExports:
         ] == {"Safety": 95}
         with pytest.raises(ValueError, match="Unsupported"):
             format_leaderboard_export(rows, "xml")
+
+
+@pytest.mark.parametrize(("regressed", "improved"), [(-1, 0), (0, -1), (-5, -3)])
+def test_exact_two_sided_sign_p_value_rejects_negative_counts(
+    regressed: int, improved: int
+) -> None:
+    with pytest.raises(ValueError, match="non-negative"):
+        exact_two_sided_sign_p_value(regressed, improved)
+
+
+def test_exact_two_sided_sign_p_value_edge_and_large_n() -> None:
+    assert exact_two_sided_sign_p_value(0, 0) == 1.0
+    assert exact_two_sided_sign_p_value(600, 600) == 1.0
+    extreme = exact_two_sided_sign_p_value(0, 1200)
+    assert math.isfinite(extreme) and 0.0 <= extreme < 1e-300
+    p_lo = exact_two_sided_sign_p_value(550, 650)
+    p_hi = exact_two_sided_sign_p_value(650, 550)
+    assert p_lo == p_hi and 0.0 < p_lo < 1.0
+
+
+@given(st.integers(0, 80), st.integers(0, 80))
+@settings(max_examples=80, deadline=None)
+def test_exact_two_sided_sign_p_value_properties(regressed: int, improved: int) -> None:
+    p = exact_two_sided_sign_p_value(regressed, improved)
+    assert math.isfinite(p) and 0.0 <= p <= 1.0
+    assert p == exact_two_sided_sign_p_value(improved, regressed)
+    if regressed == improved:
+        assert p == 1.0
+
+
+@pytest.mark.parametrize(
+    ("pct_deltas", "mean_pct_delta"),
+    [
+        ([0.0, 50.0], math.nan),
+        ([0.0, 50.0], math.inf),
+        ([0.0, 50.0], -math.inf),
+        ([0.0, math.nan], 0.0),
+        ([0.0, math.inf], 0.0),
+        ([0.0, -math.inf], 0.0),
+    ],
+)
+def test_paired_bootstrap_ci95_non_finite_returns_zero_pair(
+    pct_deltas: list[float], mean_pct_delta: float
+) -> None:
+    assert _paired_bootstrap_ci95(
+        pct_deltas, mean_pct_delta=mean_pct_delta, bootstrap_samples=100, seed=0
+    ) == (0.0, 0.0)
+
+
+@given(
+    pct_deltas=st.lists(
+        st.floats(-1e6, 1e6, allow_nan=False, allow_infinity=False), min_size=1, max_size=25
+    ),
+    bootstrap_samples=st.integers(1, 80),
+    seed=st.integers(0, 1000),
+)
+@settings(max_examples=80, deadline=None)
+def test_paired_bootstrap_ci95_properties(
+    pct_deltas: list[float], bootstrap_samples: int, seed: int
+) -> None:
+    mean_delta = sum(pct_deltas) / len(pct_deltas)
+    lo, hi = _paired_bootstrap_ci95(
+        pct_deltas, mean_pct_delta=mean_delta, bootstrap_samples=bootstrap_samples, seed=seed
+    )
+    assert (lo, hi) == _paired_bootstrap_ci95(
+        pct_deltas, mean_pct_delta=mean_delta, bootstrap_samples=bootstrap_samples, seed=seed
+    )
+    assert math.isfinite(lo) and math.isfinite(hi)
+    low_bound, high_bound = min(pct_deltas), max(pct_deltas)
+    tol = max(1e-9, max(abs(low_bound), abs(high_bound)) * 1e-9)
+    assert low_bound - tol <= lo <= hi <= high_bound + tol

@@ -5,28 +5,32 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from tool_eval_bench.domain.plugin import strip_thinking
+from tool_eval_bench.plugins._mcq import (
+    EMPH,
+    build_opening_patterns,
+    cue_letter,
+    normalize_mcq_text,
+    opening_option_letter,
+)
 from tool_eval_bench.plugins.mmlu_pro.dataset import ANSWER_LETTERS
-
-_EMPH = r"[*_`]*+"
 
 # Cue words match case-insensitively, while bare letters require uppercase A-J
 # (lowercase matches only inside parentheses or at end of line). Guard bare "I"
 # and "A" against contractions and prose continuation where noted.
 _BARE_LETTER_PROSE_SAFE = (
-    rf"{_EMPH}(?:"
-    rf"\({_EMPH}([A-Ja-j]){_EMPH}\)"
-    rf"|([AI])\b(?![\'’][A-Za-z]|{_EMPH}[ \t]+[A-Za-z])"
+    rf"{EMPH}(?:"
+    rf"\({EMPH}([A-Ja-j]){EMPH}\)"
+    rf"|([AI])\b(?![\'’][A-Za-z]|{EMPH}[ \t]+[A-Za-z])"
     rf"|([B-HJ])\b(?![\'’][A-Za-z])"
-    rf"|([a-j])(?={_EMPH}\s*+[.)]?\s*+$)"
+    rf"|([a-j])(?={EMPH}\s*+[.)]?\s*+$)"
     rf")"
 )
 _BARE_LETTER = (
-    rf"{_EMPH}(?:"
-    rf"\({_EMPH}([A-Ja-j]){_EMPH}\)"
-    rf"|([I])\b(?![\'’][A-Za-z]|{_EMPH}[ \t]+[A-Za-z])"
+    rf"{EMPH}(?:"
+    rf"\({EMPH}([A-Ja-j]){EMPH}\)"
+    rf"|([I])\b(?![\'’][A-Za-z]|{EMPH}[ \t]+[A-Za-z])"
     rf"|([A-HJ])\b(?![\'’][A-Za-z])"
-    rf"|([a-j])(?={_EMPH}\s*+[.)]?\s*+$)"
+    rf"|([a-j])(?={EMPH}\s*+[.)]?\s*+$)"
     rf")"
 )
 
@@ -34,52 +38,18 @@ _BOXED_RE = re.compile(
     r"\\boxed\{\s*(?:\\(?:text|mathrm|mathbf|textbf)\{\s*)?\(?([A-Ja-j])\)?\s*\}?\s*\}"
 )
 _PAREN_CUE_RE = re.compile(
-    rf"(?i:(?:(?:final\s+)?answer|(?:option|choice|letter)){_EMPH}\s*+(?:is{_EMPH}\s*+:?|:))"
-    rf"{_EMPH}\s*+{_EMPH}\({_EMPH}([A-Ja-j]){_EMPH}\)"
+    rf"(?i:(?:(?:final\s+)?answer|(?:option|choice|letter)){EMPH}\s*+(?:is{EMPH}\s*+:?|:))"
+    rf"{EMPH}\s*+{EMPH}\({EMPH}([A-Ja-j]){EMPH}\)"
 )
 _FINAL_ANSWER_RE = re.compile(
-    rf"(?i:final\s+answer|i\s+(?:choose|select|pick)){_EMPH}\s*+(?i:is|:)?{_EMPH}\s*+{_BARE_LETTER}"
+    rf"(?i:final\s+answer|i\s+(?:choose|select|pick)){EMPH}\s*+(?i:is|:)?{EMPH}\s*+{_BARE_LETTER}"
 )
-_ANSWER_IS_RE = re.compile(rf"(?i:(?:the\s+)?answer\s+is){_EMPH}\s*+:?{_EMPH}\s*+{_BARE_LETTER}")
-_ANSWER_COLON_RE = re.compile(rf"(?i:answer){_EMPH}\s*+:{_EMPH}\s*+{_BARE_LETTER_PROSE_SAFE}")
+_ANSWER_IS_RE = re.compile(rf"(?i:(?:the\s+)?answer\s+is){EMPH}\s*+:?{EMPH}\s*+{_BARE_LETTER}")
+_ANSWER_COLON_RE = re.compile(rf"(?i:answer){EMPH}\s*+:{EMPH}\s*+{_BARE_LETTER_PROSE_SAFE}")
 _SELECTION_RE = re.compile(
-    rf"(?i:(?:choose|select|pick)\s+|(?:option|choice|letter){_EMPH}\s*+(?:is|:){_EMPH}\s*+){_BARE_LETTER}"
+    rf"(?i:(?:choose|select|pick)\s+|(?:option|choice|letter){EMPH}\s*+(?:is|:){EMPH}\s*+){_BARE_LETTER}"
 )
-
-# A line that repeats an option as the prompt lists it, "(C) Vitamin D",
-# "**H.** Hepatitis B", "(**H**) ...", or "(D). ...". A lower-case word after
-# the label (even emphasized) is prose about that option.
-_OPTION_LINE_RE = re.compile(
-    rf"^{_EMPH}(?:\({_EMPH}([A-J]){_EMPH}\)\.?|([A-J]){_EMPH}[.)]){_EMPH}[ \t]++{_EMPH}(?![a-z])\S"
-)
-_OTHER_OPTION_LINE_RE = re.compile(
-    rf"^[ \t]*+(?:[-*•+][ \t]++)?{_EMPH}(?:\({_EMPH}[A-J]{_EMPH}\)\.?|[A-J]{_EMPH}[.)]){_EMPH}[ \t]++\S",
-    re.MULTILINE,
-)
-# A first line that holds only the label ("C", "C.", "**(C)**"), with the
-# explanation below it.  Another label-only line naming a different valid
-# option means the reply lists labels.
-_LABEL_LINE_RE = re.compile(
-    rf"^{_EMPH}(?:\({_EMPH}([A-J]){_EMPH}\){_EMPH}\.?|([A-J]){_EMPH}[.)]?){_EMPH}[ \t]*+\r?\n"
-)
-_OTHER_LABEL_LINE_RE = re.compile(
-    rf"^[ \t]*+(?:[-*•+][ \t]++)?{_EMPH}"
-    rf"(?:\({_EMPH}([A-J]){_EMPH}\){_EMPH}\.?|([A-J]){_EMPH}[.)]?){_EMPH}[ \t]*+\r?$",
-    re.MULTILINE,
-)
-# Roman-numeral outline continuation ("I. First...\nII. Next..." or
-# "I.\nFirst...\nII.\nNext...") so step I is not mistaken for option I.
-_ROMAN_II_RE = re.compile(
-    rf"^[ \t]*+(?:[-*•+][ \t]++)?{_EMPH}II{_EMPH}(?:[.)][ \t]++\S|[.)]?{_EMPH}[ \t]*+\r?$)",
-    re.MULTILINE,
-)
-_INLINE_OPTION_LIST_RE = re.compile(rf"[,;/|][ \t]++{_EMPH}[A-J]{_EMPH}[.)][ \t]++\S")
-_CONCLUSION_CUE_RE = re.compile(
-    rf"(?i:\b(?:therefore|thus|hence|so|clearly|only|leaving)\b[,:]?[ \t]++)"
-    rf"{_EMPH}(?:\({_EMPH}([A-J]){_EMPH}\)"
-    rf"|([A-J])(?={_EMPH}(?:[.!?]?[ \t]*+(?:\r?\n|$)|(?i:[ \t]++(?:is[ \t]++(?:correct|right|true)|fits\b)))))"
-)
-_INITIAL_PAIR_RE = re.compile(rf"^{_EMPH}[A-J]\.[ \t]++[A-Z]\.(?:[ \t]|$)")
+_OPENING_PATTERNS = build_opening_patterns("A-J")
 
 
 def _validate_num_options(num_options: int) -> str:
@@ -88,47 +58,13 @@ def _validate_num_options(num_options: int) -> str:
     return ANSWER_LETTERS[:num_options]
 
 
-def _cue_letter(match: re.Match[str]) -> str:
-    return next((g.upper() for g in match.groups() if g is not None), "")
-
-
 def _last_valid_match(
     pattern: re.Pattern[str],
     text: str,
     valid_set: set[str],
 ) -> str | None:
-    matches = [letter for m in pattern.finditer(text) if (letter := _cue_letter(m)) in valid_set]
+    matches = [letter for m in pattern.finditer(text) if (letter := cue_letter(m)) in valid_set]
     return matches[-1] if matches else None
-
-
-def _opening_option_letter(text: str, valid_letters: str, valid_set: set[str]) -> str | None:
-    """Return the option letter when *text* opens with one repeated option."""
-    match = _OPTION_LINE_RE.match(text) or _LABEL_LINE_RE.match(text)
-    if match is None:
-        return None
-    letter = _cue_letter(match)
-    if letter not in valid_set:
-        return None
-    first_line, _, rest = text.partition("\n")
-    if rest:
-        if _OTHER_OPTION_LINE_RE.search(rest):
-            return None
-        if any(
-            (other := _cue_letter(m)) in valid_set and other != letter
-            for m in _OTHER_LABEL_LINE_RE.finditer(rest)
-        ):
-            return None
-        if letter == "I" and _ROMAN_II_RE.search(rest):
-            return None
-    if _INLINE_OPTION_LIST_RE.search(first_line[match.end() :]):
-        return None
-    for cm in _CONCLUSION_CUE_RE.finditer(text):
-        c_letter = _cue_letter(cm)
-        if c_letter in valid_set and c_letter != letter:
-            return None
-    if _INITIAL_PAIR_RE.match(text) and re.search(rf"\(([{valid_letters}])\)", text[match.end() :]):
-        return None
-    return letter
 
 
 @dataclass(slots=True)
@@ -151,7 +87,7 @@ def extract_answer(response: str, *, num_options: int = 10) -> tuple[str | None,
     valid_letters = _validate_num_options(num_options)
     valid_set = set(valid_letters)
 
-    text = (strip_thinking(response, fallback_to_thought=True) or "").strip()
+    text = normalize_mcq_text(response)
     if not text:
         return None, "none"
 
@@ -177,7 +113,13 @@ def extract_answer(response: str, *, num_options: int = 10) -> tuple[str | None,
 
     # 3. The response opens with one option, letter and text. The text can hold
     # letters of its own ("C. Vitamin D", "D. Both A and B"), so the label wins.
-    option = _opening_option_letter(text, valid_letters, valid_set)
+    option = opening_option_letter(
+        text,
+        patterns=_OPENING_PATTERNS,
+        valid_letters=valid_letters,
+        valid_set=valid_set,
+        check_roman_ii=True,
+    )
     if option is not None:
         return option, "first_letter"
 
@@ -194,7 +136,7 @@ def extract_answer(response: str, *, num_options: int = 10) -> tuple[str | None,
         other_letters = "".join(c for c in valid_letters if c not in ("A", "I"))
         parts: list[str] = []
         if ai_letters:
-            parts.append(rf"[{ai_letters}]\b(?![\'’][A-Za-z]|{_EMPH}[ \t]+[A-Za-z])")
+            parts.append(rf"[{ai_letters}]\b(?![\'’][A-Za-z]|{EMPH}[ \t]+[A-Za-z])")
         if other_letters:
             parts.append(rf"[{other_letters}]\b")
         standalone_re = re.compile(rf"\b(?:{'|'.join(parts)})")

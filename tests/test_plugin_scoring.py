@@ -1629,30 +1629,81 @@ async def test_mmlu_pro_evaluate_resolve_select_prompts_and_run(monkeypatch, tmp
     assert "**Wrong answer**: 1" in "\n".join(MMLUProPlugin().render_report_section(wrong_res))
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("####\u00a0\ufe6318\r\n", (-18.0, "marker")),
+        ("Answer\uff1a\u2003\uff0d18", (-18.0, "answer_pattern")),
+        ("####\u202f5\u00a01/2\r", (5.5, "marker")),
+        ("The\u2002answer\u2007is\uff1a\u2009\u221212.5", (-12.5, "answer_pattern")),
+        ("Answer\uff1a\r1.\u00a0Step\r2.\u00a018", (18.0, "last_number")),
+        ("Range: 10\u201318", (18.0, "last_number")),
+        ("Total\u201418", (18.0, "last_number")),
+        (r"\boxed{\textbf{18}}", (18.0, "last_number")),
+    ],
+)
+def test_gsm8k_unicode_and_crlf_normalization(text: str, expected: tuple[float, str]) -> None:
+    assert gsm8k_extract(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        ("\u00a0B\u2009", ("B", "exact")),
+        ("The\u00a0answer\u202fis\uff1a\uff08B\uff09\r\n", ("B", "answer_pattern")),
+        ("C\uff0e\u2003Vitamin\u2002D", ("C", "first_letter")),
+        ("\uff08D\uff09\u00a0Both A and B", ("D", "first_letter")),
+        ("C\uff0e\rReasoning\uff1a\u2007B is wrong.\r", ("C", "first_letter")),
+    ],
+)
+def test_mcq_unicode_and_crlf_invariance(response: str, expected: tuple[str | None, str]) -> None:
+    assert mmlu_extract(response) == expected
+    assert mmlu_pro_extract(response, num_options=4) == expected
+    assert mmlu_pro_extract(
+        "I\uff0e\rFirst step\u00a0\rII\uff0e\u2002Second step\rResult is 5.", num_options=10
+    ) == (None, "none")
+
+
 def test_mmlu_and_mmlu_pro_avoid_backtracking_and_fuzz_scorers() -> None:
+    import math
     import time
 
     from hypothesis import given, settings
     from hypothesis import strategies as st
 
-    from tool_eval_bench.plugins.gsm8k.evaluator import evaluate_answer as eval_gsm8k
-    from tool_eval_bench.plugins.mmlu.evaluator import extract_answer as extract_mmlu
-    from tool_eval_bench.plugins.mmlu_pro.evaluator import extract_answer as extract_mmlu_pro
+    from tool_eval_bench.plugins.mmlu_pro.dataset import ANSWER_LETTERS
 
     hostile = "The answer is " + "*" * 5000 + "!"
     hostile_option = "A. X\n" + " " * 2000 + "*" * 2000 + "!\n" + ", " * 1000
-    t0 = time.perf_counter()
-    assert extract_mmlu(hostile) == (None, "none")
-    assert extract_mmlu_pro(hostile) == (None, "none")
-    assert extract_mmlu(hostile_option) == ("A", "first_letter")
-    assert extract_mmlu_pro(hostile_option) == ("A", "first_letter")
-    assert time.perf_counter() - t0 < 1.0
+    hostile_roman = "I.\n" + "II.\n" * 1000 + " " * 2000 + "*" * 2000
+    hostile_gsm_calc = "The answer is: " + "1 + " * 1500 + "!"
+    hostile_gsm_boxed = r"\boxed{" + "{}" * 1500 + "a"
+    hostile_gsm_digits = "#### " + "9" * 4000
 
-    @settings(max_examples=50, deadline=None)
-    @given(st.text(max_size=500))
-    def check(text: str) -> None:
-        eval_gsm8k(text, 42.0)
-        extract_mmlu(text)
-        extract_mmlu_pro(text, num_options=10)
+    t0 = time.perf_counter()
+    assert mmlu_extract(hostile) == (None, "none")
+    assert mmlu_pro_extract(hostile) == (None, "none")
+    assert mmlu_extract(hostile_option) == ("A", "first_letter")
+    assert mmlu_pro_extract(hostile_option) == ("A", "first_letter")
+    assert mmlu_pro_extract(hostile_roman) == (None, "none")
+    assert gsm8k_extract(hostile_gsm_calc) == (1.0, "answer_pattern")
+    assert gsm8k_extract(hostile_gsm_boxed) == (None, "none")
+    assert gsm8k_extract(hostile_gsm_digits) == (None, "none")
+    assert time.perf_counter() - t0 < 0.5
+
+    @settings(max_examples=80, deadline=None)
+    @given(st.text(max_size=500), st.integers(min_value=1, max_value=10))
+    def check(text: str, num_options: int) -> None:
+        g_val, g_method = gsm8k_extract(text)
+        assert g_val is None or (isinstance(g_val, float) and math.isfinite(g_val))
+        assert g_method in {"marker", "boxed", "answer_pattern", "last_number", "none"}
+
+        m_val, m_method = mmlu_extract(text)
+        assert m_val is None or (len(m_val) == 1 and m_val in "ABCD")
+        assert m_method in {"exact", "answer_pattern", "first_letter", "last_letter", "none"}
+
+        mp_val, mp_method = mmlu_pro_extract(text, num_options=num_options)
+        assert mp_val is None or (len(mp_val) == 1 and mp_val in ANSWER_LETTERS[:num_options])
+        assert mp_method in {"exact", "answer_pattern", "first_letter", "last_letter", "none"}
 
     check()

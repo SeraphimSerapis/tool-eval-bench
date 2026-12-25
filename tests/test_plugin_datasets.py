@@ -631,3 +631,225 @@ def test_mmlu_pro_variants_options_cache_and_downloads(
         mmlu_pro, "_download_dataset", lambda *a, **k: pytest.fail("unexpected download")
     )
     assert mmlu_pro.load_dataset("test", dataset="clean") == loaded_clean
+
+
+def test_hf_utils_url_encoding_preserves_slash_and_escapes_delimiters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tool_eval_bench.plugins import hf_utils
+
+    seen_urls: list[str] = []
+
+    def fake_fetch(url: str, **kwargs: object) -> dict[str, Any]:
+        seen_urls.append(url)
+        if "/info?" in url:
+            return {"dataset_info": {"splits": {"train split&1?a#b": {"num_examples": 1}}}}
+        return {"rows": [{"row": {"q": "ok"}}]}
+
+    monkeypatch.setattr(hf_utils, "_fetch_with_retry", fake_fetch)
+    rows = hf_utils.download_rows_paginated(
+        "openai/gsm8k", "cfg &? #1", "train split&1?a#b", page_size=1
+    )
+    assert rows == [{"q": "ok"}]
+    assert seen_urls == [
+        "https://datasets-server.huggingface.co/info?dataset=openai/gsm8k&config=cfg+%26%3F+%231",
+        "https://datasets-server.huggingface.co/rows?dataset=openai/gsm8k&config=cfg+%26%3F+%231&split=train+split%261%3Fa%23b&offset=0&length=1",
+    ]
+
+
+@pytest.mark.parametrize("payload", [b"[1, 2]", b'"text"', b"null", b"42"])
+def test_fetch_with_retry_rejects_non_dict_json_without_retrying(
+    monkeypatch: pytest.MonkeyPatch, payload: bytes
+) -> None:
+    from tool_eval_bench.plugins import hf_utils
+
+    attempts = 0
+    slept: list[float] = []
+
+    class _Resp:
+        def read(self) -> bytes:
+            return payload
+
+        def __enter__(self) -> _Resp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def fake_urlopen(url: str, timeout: int | None = None) -> _Resp:
+        nonlocal attempts
+        attempts += 1
+        return _Resp()
+
+    monkeypatch.setattr(hf_utils.time, "sleep", slept.append)
+    monkeypatch.setattr(hf_utils.urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(ValueError, match="Expected JSON object"):
+        hf_utils._fetch_with_retry("https://example.test/rows", max_retries=3)
+    assert attempts == 1 and slept == []
+
+
+def test_fetch_with_retry_decodes_utf8_and_retries_invalid_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tool_eval_bench.plugins import hf_utils
+
+    bodies = [b'{"q": "\xff\xfe"}', '{"q": "café"}'.encode()]
+    attempts = 0
+
+    class _Resp:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self) -> _Resp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def fake_urlopen(url: str, timeout: int | None = None) -> _Resp:
+        nonlocal attempts
+        body = bodies[attempts]
+        attempts += 1
+        return _Resp(body)
+
+    monkeypatch.setattr(hf_utils.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(hf_utils.urllib.request, "urlopen", fake_urlopen)
+    assert hf_utils._fetch_with_retry("https://example.test/rows", max_retries=3) == {"q": "café"}
+    assert attempts == 2
+
+
+@pytest.mark.parametrize("bad_page_size", [0, -1, True, False, 1.5, "10"])
+def test_download_rows_paginated_rejects_invalid_page_size_before_network(
+    monkeypatch: pytest.MonkeyPatch, bad_page_size: Any
+) -> None:
+    from tool_eval_bench.plugins import hf_utils
+
+    monkeypatch.setattr(
+        hf_utils, "get_dataset_info", lambda *a, **k: pytest.fail("unexpected network call")
+    )
+    with pytest.raises(ValueError, match="page_size must be a positive integer"):
+        hf_utils.download_rows_paginated("ds", "cfg", "test", page_size=bad_page_size)
+
+
+@pytest.mark.parametrize(
+    "bad_info",
+    [
+        [],
+        {},
+        {"dataset_info": "bad"},
+        {"dataset_info": {"splits": "bad"}},
+        {"dataset_info": {"splits": {"test": "bad"}}},
+        {"dataset_info": {"splits": {"test": {"num_examples": True}}}},
+        {"dataset_info": {"splits": {"test": {"num_examples": False}}}},
+        {"dataset_info": {"splits": {"test": {"num_examples": -1}}}},
+        {"dataset_info": {"splits": {"test": {"num_examples": "5"}}}},
+        {"dataset_info": {"splits": {"test": {"num_examples": 1.5}}}},
+        {"dataset_info": {"splits": {"test": {}}}},
+    ],
+)
+def test_download_rows_paginated_rejects_malformed_dataset_info(
+    monkeypatch: pytest.MonkeyPatch, bad_info: Any
+) -> None:
+    from tool_eval_bench.plugins import hf_utils
+
+    monkeypatch.setattr(hf_utils, "get_dataset_info", lambda ds, cfg: bad_info)
+    with pytest.raises(ValueError, match="Malformed dataset info"):
+        hf_utils.download_rows_paginated("ds", "cfg", "test", page_size=10)
+
+
+@pytest.mark.parametrize(
+    ("bad_page", "expected_msg"),
+    [
+        (["not-a-dict"], "expected JSON object"),
+        ({}, "expected 'rows' list"),
+        ({"rows": None}, "expected 'rows' list"),
+        ({"rows": "bad"}, "expected 'rows' list"),
+        ({"rows": ["bad"]}, "Malformed HF row entry 0"),
+        ({"rows": [{}]}, "Malformed HF row entry 0"),
+        ({"rows": [{"row": ["not-a-dict"]}]}, "Malformed HF row entry 0"),
+    ],
+)
+def test_download_rows_paginated_rejects_malformed_rows_payload(
+    monkeypatch: pytest.MonkeyPatch, bad_page: Any, expected_msg: str
+) -> None:
+    from tool_eval_bench.plugins import hf_utils
+
+    monkeypatch.setattr(
+        hf_utils,
+        "get_dataset_info",
+        lambda ds, cfg: {"dataset_info": {"splits": {"test": {"num_examples": 2}}}},
+    )
+    monkeypatch.setattr(hf_utils, "_fetch_with_retry", lambda url, **kw: bad_page)
+    with pytest.raises(ValueError, match=expected_msg):
+        hf_utils.download_rows_paginated("ds", "cfg", "test", page_size=2)
+
+
+def test_download_rows_paginated_handles_zero_examples(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tool_eval_bench.plugins import hf_utils
+
+    monkeypatch.setattr(
+        hf_utils,
+        "get_dataset_info",
+        lambda ds, cfg: {"dataset_info": {"splits": {"test": {"num_examples": 0}}}},
+    )
+    monkeypatch.setattr(
+        hf_utils, "_fetch_with_retry", lambda *a, **k: pytest.fail("unexpected page fetch")
+    )
+    assert hf_utils.download_rows_paginated("ds", "cfg", "test", page_size=10) == []
+
+
+def test_save_jsonl_items_is_atomic_on_replace_and_serialize_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tool_eval_bench.plugins import hf_utils
+
+    cache = tmp_path / "cache.jsonl"
+    hf_utils.save_jsonl_items(cache, [{"a": "héllo"}], lambda x: x)
+    original = cache.read_text(encoding="utf-8")
+    assert original == '{"a": "héllo"}\n'
+
+    def fail_replace(src: str | Path, dst: str | Path) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(hf_utils.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="disk full"):
+        hf_utils.save_jsonl_items(cache, [{"a": "corrupted"}], lambda x: x)
+    assert cache.read_text(encoding="utf-8") == original
+    assert list(tmp_path.iterdir()) == [cache]
+
+    def fail_second(item: dict[str, str]) -> dict[str, str]:
+        if item["a"] == "bad":
+            raise RuntimeError("serialize boom")
+        return item
+
+    with pytest.raises(RuntimeError, match="serialize boom"):
+        hf_utils.save_jsonl_items(cache, [{"a": "ok"}, {"a": "bad"}], fail_second)
+    assert cache.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize(
+    ("content", "line_no", "snippet"),
+    [
+        ('{"ok": 1}\n\n{bad json\n', 3, "Corrupt JSONL cache file"),
+        ('{"ok": 1}\n[1, 2, 3]\n', 2, "expected JSON object, got list"),
+        ('{"ok": 1}\n"str"\n', 2, "expected JSON object, got str"),
+    ],
+)
+def test_load_jsonl_items_reports_path_line_and_recovery_hint(
+    tmp_path: Path, content: str, line_no: int, snippet: str
+) -> None:
+    from tool_eval_bench.plugins import hf_utils
+
+    cache = tmp_path / "broken.jsonl"
+    cache.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError) as exc_info:
+        hf_utils.load_jsonl_items(cache, lambda row: row)
+    msg = str(exc_info.value)
+    assert str(cache) in msg
+    assert f"line {line_no}" in msg
+    assert snippet in msg
+    assert "force_download=True" in msg
+    assert "Delete the cache file" in msg

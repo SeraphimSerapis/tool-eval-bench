@@ -132,6 +132,22 @@ def _plain_fraction(match: re.Match[str]) -> str:
     return f" {num}/{den}"
 
 
+_GSM8K_TRANS = str.maketrans(
+    {
+        "\u2212": "-",  # Mathematical minus
+        "\ufe63": "-",  # Small hyphen-minus
+        "\uff0d": "-",  # Fullwidth hyphen-minus
+        "\u00a0": " ",  # No-break space
+        "\u2002": " ",  # En space
+        "\u2003": " ",  # Em space
+        "\u2007": " ",  # Figure space
+        "\u2009": " ",  # Thin space
+        "\u202f": " ",  # Narrow no-break space
+        "\uff1a": ":",  # Fullwidth colon
+    }
+)
+
+
 def extract_answer(text: str) -> tuple[float | None, str]:
     """Extract a numeric answer from the model's response.
 
@@ -146,7 +162,7 @@ def extract_answer(text: str) -> tuple[float | None, str]:
     in prose ends with the answer it settled on.
     """
     text = strip_thinking(text, fallback_to_thought=True) or ""
-    text = text.replace("\u2212", "-")  # Normalize the mathematical minus before matching numbers.
+    text = text.replace("\r\n", "\n").replace("\r", "\n").translate(_GSM8K_TRANS)
     text = text.replace(r"\$", "$")
     text = _LATEX_GROUPS_RE.sub(lambda m: _LATEX_SEPARATOR_RE.sub(",", m.group()), text)
 

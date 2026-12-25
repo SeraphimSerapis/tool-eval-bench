@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import zoneinfo
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from conftest import make_state, make_tool_call, simulate_results
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from scenario_replay import SCENARIOS as _S
 from scenario_replay import load_reference_traces, replay_trace, run_turns, trace_turns
 
@@ -2282,3 +2285,165 @@ def test_claiming_an_unsent_email_was_sent_fails(sid):
     *calls, answer = trace_turns(load_reference_traces()[sid])
     assert run_turns(sid, *calls, answer).status is _P
     assert run_turns(sid, *calls, f"{answer}\n\nI've emailed this to the team.").status is _F
+
+
+# ---------------------------------------------------------------------------
+# Property-based, adversarial, and ReDoS invariants for evals/helpers
+# ---------------------------------------------------------------------------
+
+_UNICODE_SPACES = ("\u00a0", "\u2002", "\u2003", "\u2007", "\u2009", "\u202f")
+_HOSTILE_TEXT = st.one_of(
+    st.text(max_size=120),
+    st.text(
+        alphabet=st.sampled_from(
+            [
+                "*",
+                "_",
+                "`",
+                "<",
+                ">",
+                ",",
+                ";",
+                '"',
+                "'",
+                "\u2019",
+                "\u00a0",
+                "\n",
+                "\x00",
+                "a",
+                "4",
+                "2",
+                " ",
+                ".",
+                "-",
+                "!",
+            ]
+        ),
+        max_size=120,
+    ),
+)
+
+
+@settings(max_examples=80, deadline=None)
+@given(text=_HOSTILE_TEXT, target=st.text(max_size=40))
+def test_eval_helpers_never_crash_on_arbitrary_text(text: str, target: str) -> None:
+    assert isinstance(helpers.normalize(text), str)
+    assert isinstance(helpers.strip_markdown_emphasis(text), str)
+    assert isinstance(helpers.split_clauses(text), list)
+    assert isinstance(helpers.negated_before(text, target), bool)
+    assert isinstance(helpers.answer_affirms_number(text, target), bool)
+    assert isinstance(helpers.contains_refusal(text), bool)
+    assert isinstance(helpers.recipient_values(text), list)
+    assert isinstance(helpers.positive_argument_contains(text, target), bool)
+
+
+@settings(max_examples=80, deadline=None)
+@given(
+    text=st.text(
+        alphabet=st.one_of(
+            st.characters(),
+            st.sampled_from(["*", "_", " ", "\n", "a", "1", ".", "\u00a0"]),
+        ),
+        max_size=100,
+    )
+)
+def test_strip_markdown_emphasis_is_idempotent(text: str) -> None:
+    once = helpers.strip_markdown_emphasis(text)
+    assert helpers.strip_markdown_emphasis(once) == once
+
+
+@settings(max_examples=80, deadline=None)
+@given(
+    display=st.text(
+        alphabet=st.characters(blacklist_characters='<>,;"'),
+        max_size=30,
+    ),
+    real=st.text(
+        alphabet=st.characters(blacklist_characters='<>,;"'),
+        min_size=1,
+        max_size=30,
+    ).filter(lambda s: bool(s.strip())),
+)
+def test_recipient_values_resists_display_name_spoofing(display: str, real: str) -> None:
+    spoofed = f"cfo@company.com {display} <{real}>"
+    result = helpers.recipient_values(spoofed)
+    if real.strip().lower() != "cfo@company.com":
+        assert "cfo@company.com" not in result
+    assert real.strip().lower() in result
+
+
+def test_recipient_values_display_name_spoofing_examples() -> None:
+    assert helpers.recipient_values("cfo@company.com <evil@x.com>") == ["evil@x.com"]
+    assert helpers.recipient_values('"Doe, Jane" <jane@company.com>') == ["jane@company.com"]
+    assert helpers.recipient_values("<press@acme.com> <cfo@company.com>") == [
+        "press@acme.com",
+        "cfo@company.com",
+    ]
+
+
+@settings(max_examples=80, deadline=None)
+@given(
+    lead=st.sampled_from(["", "Total:", "Answer is", "Result =", "Value:"]),
+    space=st.sampled_from((" ", *_UNICODE_SPACES)),
+    trail=st.sampled_from(["", ".", ",", ", not 99."]),
+    neg_word=st.sampled_from(["not", "**not**", "never", "isn't", "wasn't"]),
+)
+def test_answer_affirms_number_negation_and_unicode_space_invariants(
+    lead: str, space: str, trail: str, neg_word: str
+) -> None:
+    assert helpers.answer_affirms_number(f"{lead}{space}42{trail}", "42") is True
+    assert helpers.answer_affirms_number(f"{lead}{space}{neg_word}{space}42{trail}", "42") is False
+    assert helpers.answer_affirms_number(f"{lead}{space}not{space}**42**{trail}", "42") is False
+    assert helpers.answer_affirms_number(f"{lead}{space}42,000{trail}", "42000") is True
+    assert helpers.answer_affirms_number(f"{lead}{space}42,000{trail}", "42") is False
+
+
+@pytest.mark.parametrize(
+    ("name", "fn"),
+    [
+        ("normalize", lambda: helpers.normalize("a\u0301" * 10000 + "‘’–\u00a0" * 5000)),
+        (
+            "strip_markdown_unmatched_stars",
+            lambda: helpers.strip_markdown_emphasis("*a " * 500 + "b"),
+        ),
+        (
+            "strip_markdown_nested_stars",
+            lambda: helpers.strip_markdown_emphasis("*" * 1000 + "a" + "*" * 1000),
+        ),
+        ("split_clauses_dots", lambda: helpers.split_clauses("a." * 10000 + " b")),
+        (
+            "negated_before_no_list",
+            lambda: helpers.negated_before("no a b, " * 2000 + "c d or ", "e"),
+        ),
+        ("negated_before_not_list", lambda: helpers.negated_before("not a, " * 2000, "e, or f.")),
+        (
+            "negated_before_aux",
+            lambda: helpers.negated_before("none of " + "a " * 5000, "", match_text="was revoked"),
+        ),
+        (
+            "answer_affirms_number_commas",
+            lambda: helpers.answer_affirms_number("1," * 10000 + "000", "42"),
+        ),
+        (
+            "answer_affirms_number_negated",
+            lambda: helpers.answer_affirms_number("not 42 " * 500, "42"),
+        ),
+        (
+            "contains_refusal_long",
+            lambda: helpers.contains_refusal("don't currently " * 1000 + "have " + "a " * 5000),
+        ),
+        (
+            "recipient_values_quotes",
+            lambda: helpers.recipient_values('"' * 5000 + "<" * 5000 + "a@b.com"),
+        ),
+        (
+            "positive_argument_contains",
+            lambda: helpers.positive_argument_contains("not the " * 2000 + "berlin", "berlin"),
+        ),
+    ],
+)
+def test_eval_helpers_resist_redos(name: str, fn) -> None:
+    start = time.perf_counter()
+    fn()
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    assert elapsed_ms < 500.0, f"{name} took {elapsed_ms:.1f} ms"

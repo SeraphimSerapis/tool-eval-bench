@@ -215,12 +215,15 @@ def _declared(source: IdentitySource, value: Any) -> tuple[str, str] | None:
 def backend_from_models(body: Any) -> tuple[str, str] | None:
     """Read a distinctive model owner without guessing from its model ID."""
     data = body.get("data") if isinstance(body, dict) else None
-    if isinstance(data, list) and data and isinstance(data[0], dict):
-        owner = _declared("owned_by", data[0].get("owned_by"))
-        if owner:
-            return owner
-        if isinstance(data[0].get("flare"), dict):
-            return FLARE.identity
+    if isinstance(data, list):
+        for entry in data:
+            if not isinstance(entry, dict):
+                continue
+            owner = _declared("owned_by", entry.get("owned_by"))
+            if owner:
+                return owner
+            if isinstance(entry.get("flare"), dict):
+                return FLARE.identity
     return None
 
 
@@ -293,7 +296,10 @@ class _DeclarativeEngineProbe:
 
 
 def _extract_vllm_version(body: dict[str, Any]) -> dict[str, Any]:
-    return {"engine_version": body["version"]} if "version" in body else {}
+    version = body.get("version")
+    if isinstance(version, str) and version.strip():
+        return {"engine_version": version.strip()}
+    return {}
 
 
 def _extract_tensorfold_health(body: dict[str, Any]) -> dict[str, Any]:
@@ -445,8 +451,15 @@ async def _probe_models(
     data = body.get("data") if isinstance(body, dict) else None
     if isinstance(data, list) and data:
         first = data[0] if isinstance(data[0], dict) else {}
-        probe["owned_by"] = first.get("owned_by")
         entry = _listing_entry(data, model)
+        first_owner = first.get("owned_by")
+        entry_owner = entry.get("owned_by") if entry is not None else None
+        if isinstance(first_owner, str) and first_owner.strip():
+            probe["owned_by"] = first_owner
+        elif isinstance(entry_owner, str) and entry_owner.strip():
+            probe["owned_by"] = entry_owner
+        else:
+            probe["owned_by"] = first_owner
         if entry is not None:
             raw_id = entry.get("id")
             raw_root = entry.get("root")
@@ -502,7 +515,9 @@ async def _probe_props(
             )
             if identity and identity != LLAMACPP.identity:
                 continue
-            has_build = isinstance(body.get("build_info"), str) and bool(body["build_info"])
+            raw_build = body.get("build_info")
+            build_info = raw_build.strip() if isinstance(raw_build, str) else ""
+            has_build = bool(build_info)
             has_build_number = type(body.get("build_number")) is int
             has_props = (
                 isinstance(body.get("default_generation_settings"), dict)
@@ -512,9 +527,9 @@ async def _probe_props(
             if identity != LLAMACPP.identity and not (has_build or has_build_number or has_props):
                 continue
             result: dict[str, Any] = {"engine_name": LLAMACPP.display_name}
-            if "build_info" in body:
-                result["engine_version"] = str(body["build_info"])
-            elif "build_number" in body:
+            if has_build:
+                result["engine_version"] = build_info
+            elif has_build_number:
                 result["engine_version"] = f"b{body['build_number']}"
             result.update(_props_capacity(body))
             quantization = llamacpp_quantization(body.get("model_ftype"))
@@ -543,16 +558,17 @@ async def _probe_litellm(
     if resp is None:
         return {}
     version = resp.headers.get("x-litellm-version")
-    if version:
-        return {"engine_name": LITELLM.display_name, "engine_version": version}
+    if isinstance(version, str) and version.strip():
+        return {"engine_name": LITELLM.display_name, "engine_version": version.strip()}
     if resp.status_code != 200:
         return {}
     try:
         body = resp.json()
     except (ValueError, RecursionError):
         return {}
-    if isinstance(body, dict) and "litellm_version" in body:
-        return {"engine_name": LITELLM.display_name, "engine_version": body["litellm_version"]}
+    body_version = body.get("litellm_version") if isinstance(body, dict) else None
+    if isinstance(body_version, str) and body_version.strip():
+        return {"engine_name": LITELLM.display_name, "engine_version": body_version.strip()}
     return {}
 
 

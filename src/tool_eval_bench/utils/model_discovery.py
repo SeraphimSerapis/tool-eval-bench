@@ -135,6 +135,14 @@ def extract_model_entries(data: Any) -> list[dict[str, Any]] | None:
     return listed
 
 
+def _non_empty_str(value: Any) -> str | None:
+    """Return *value* stripped when it is a non-empty string, else None."""
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
 def parse_model_listing(
     data: Any, *, prefer_root_display_name: bool = True
 ) -> list[DiscoveredModel]:
@@ -149,16 +157,26 @@ def parse_model_listing(
     for entry in listed:
         if not isinstance(entry, Mapping):
             continue
-        api_id = entry.get("id") or str(entry.get("name", "")).removeprefix("models/")
-        if not api_id:
-            continue
-        api_id_str = str(api_id)
-        if prefer_root_display_name:
-            root = entry.get("root") or entry.get("displayName") or entry.get("display_name", "")
-            display = str(root) if root and str(root) != api_id_str else api_id_str
+        raw_id = _non_empty_str(entry.get("id"))
+        if raw_id is not None:
+            api_id = raw_id
         else:
-            display = api_id_str
-        models.append(DiscoveredModel(id=api_id_str, display_name=display))
+            raw_name = _non_empty_str(entry.get("name"))
+            if raw_name is None:
+                continue
+            api_id = raw_name.removeprefix("models/").strip()
+            if not api_id:
+                continue
+        if prefer_root_display_name:
+            root = (
+                _non_empty_str(entry.get("root"))
+                or _non_empty_str(entry.get("displayName"))
+                or _non_empty_str(entry.get("display_name"))
+            )
+            display = root if root is not None and root != api_id else api_id
+        else:
+            display = api_id
+        models.append(DiscoveredModel(id=api_id, display_name=display))
     return models
 
 

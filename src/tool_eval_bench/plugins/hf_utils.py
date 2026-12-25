@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime, timezone
@@ -111,7 +112,10 @@ def _fetch_with_retry(
     for attempt in range(1, max_retries + 1):
         try:
             with urllib.request.urlopen(url, timeout=30) as resp:
-                return json.loads(resp.read().decode())
+                parsed = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError(f"Expected JSON object from {url}, got {type(parsed).__name__}")
+            return parsed
         except urllib.error.HTTPError as exc:
             if exc.code == 429:
                 # Rate limited — check Retry-After header
@@ -175,7 +179,8 @@ def get_dataset_info(
     config: str,
 ) -> dict[str, Any]:
     """Fetch dataset info (splits, sizes) from HuggingFace."""
-    url = f"https://datasets-server.huggingface.co/info?dataset={dataset}&config={config}"
+    params = urllib.parse.urlencode({"dataset": dataset, "config": config}, safe="/")
+    url = f"https://datasets-server.huggingface.co/info?{params}"
     return _fetch_with_retry(url)
 
 
@@ -249,8 +254,18 @@ def _download_rows_paginated_impl(
     on_progress: OnDownloadProgress | None = None,
     on_retry: OnRetry | None = None,
 ) -> list[dict[str, Any]]:
+    if isinstance(page_size, bool) or not isinstance(page_size, int) or page_size < 1:
+        raise ValueError(f"page_size must be a positive integer, got {page_size!r}")
     info = get_dataset_info(dataset, config)
-    total = info["dataset_info"]["splits"][split]["num_examples"]
+    dataset_info = info.get("dataset_info") if isinstance(info, dict) else None
+    splits = dataset_info.get("splits") if isinstance(dataset_info, dict) else None
+    split_info = splits.get(split) if isinstance(splits, dict) else None
+    total = split_info.get("num_examples") if isinstance(split_info, dict) else None
+    if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+        raise ValueError(
+            f"Malformed dataset info for {dataset}/{config} split {split!r}: "
+            f"expected non-negative integer num_examples, got {total!r}"
+        )
     logger.info("%s/%s %s split has %d items", dataset, config, split, total)
 
     # Resume support: check for existing partial file
@@ -277,20 +292,44 @@ def _download_rows_paginated_impl(
     all_rows: list[dict[str, Any]] = []
 
     while offset < total:
-        url = (
-            f"{_HF_API_BASE}?dataset={dataset}&config={config}"
-            f"&split={split}&offset={offset}&length={page_size}"
+        params = urllib.parse.urlencode(
+            {
+                "dataset": dataset,
+                "config": config,
+                "split": split,
+                "offset": offset,
+                "length": page_size,
+            },
+            safe="/",
         )
+        url = f"{_HF_API_BASE}?{params}"
         data = _fetch_with_retry(url, on_retry=on_retry)
 
-        rows = data.get("rows", [])
+        if not isinstance(data, dict):
+            raise ValueError(
+                f"Malformed HF rows response at offset {offset}/{total} "
+                f"for {dataset}/{config} {split}: expected JSON object, got {type(data).__name__}"
+            )
+        rows = data.get("rows")
+        if rows is None or not isinstance(rows, list):
+            raise ValueError(
+                f"Malformed HF rows response at offset {offset}/{total} "
+                f"for {dataset}/{config} {split}: expected 'rows' list, got {type(rows).__name__}"
+            )
         if not rows:
             raise RuntimeError(
                 f"HF datasets-server returned empty page at offset {offset}/{total} "
                 f"for {dataset}/{config} {split}"
             )
 
-        page_rows = [row_obj["row"] for row_obj in rows]
+        page_rows: list[dict[str, Any]] = []
+        for idx, row_obj in enumerate(rows):
+            if not isinstance(row_obj, dict) or not isinstance(row_obj.get("row"), dict):
+                raise ValueError(
+                    f"Malformed HF row entry {idx} at offset {offset}/{total} "
+                    f"for {dataset}/{config} {split}: expected dict with dict 'row'"
+                )
+            page_rows.append(row_obj["row"])
         all_rows.extend(page_rows)
 
         # Incremental save if partial_path is set
@@ -491,11 +530,9 @@ def save_jsonl_items(
     items: Sequence[ItemT],
     serialize: Callable[[ItemT], dict[str, Any]],
 ) -> None:
-    """Write dataset items to a UTF-8 JSONL cache file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
-        for item in items:
-            f.write(json.dumps(serialize(item), ensure_ascii=False) + "\n")
+    """Write dataset items atomically to a UTF-8 JSONL cache file."""
+    content = "".join(json.dumps(serialize(item), ensure_ascii=False) + "\n" for item in items)
+    atomic_write_text(path, content)
 
 
 def load_jsonl_items(
@@ -505,10 +542,24 @@ def load_jsonl_items(
     """Read dataset items from a UTF-8 JSONL cache file."""
     items: list[ItemT] = []
     with path.open("r", encoding="utf-8") as f:
-        for line in f:
+        for line_no, line in enumerate(f, start=1):
             text = line.strip()
-            if text:
-                items.append(deserialize(json.loads(text)))
+            if not text:
+                continue
+            try:
+                row = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Corrupt JSONL cache file {path} at line {line_no}: {exc}. "
+                    "Delete the cache file or re-run with force_download=True."
+                ) from exc
+            if not isinstance(row, dict):
+                raise ValueError(
+                    f"Corrupt JSONL cache file {path} at line {line_no}: "
+                    f"expected JSON object, got {type(row).__name__}. "
+                    "Delete the cache file or re-run with force_download=True."
+                )
+            items.append(deserialize(row))
     return items
 
 

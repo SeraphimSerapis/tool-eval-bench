@@ -162,7 +162,10 @@ async def _run_ping_probe(
 def _ping_arguments_intact(result: ChatCompletionResult) -> bool:
     """Return whether the first tool call is ``probe_ping`` with a non-empty ``value``."""
     call = result.tool_calls[0]
-    return call.name == "probe_ping" and bool(str(call.arguments.get("value", "")).strip())
+    if call.name != "probe_ping" or not isinstance(call.arguments, dict):
+        return False
+    raw_value = call.arguments.get("value")
+    return raw_value is not None and bool(str(raw_value).strip())
 
 
 @dataclass(frozen=True)
