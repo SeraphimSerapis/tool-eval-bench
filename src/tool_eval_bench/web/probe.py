@@ -10,7 +10,6 @@ from urllib.parse import urlsplit, urlunsplit
 from tool_eval_bench.adapters.wire_format import resolve_wire_format
 from tool_eval_bench.application.reviewer import mask_credentials_in_adapter_logs, reviewer_origin
 from tool_eval_bench.application.run_context import identify_backend
-from tool_eval_bench.cli.server import _discover_async
 from tool_eval_bench.domain.redaction import redact_url, redact_urls
 from tool_eval_bench.domain.review import ReviewerSettings
 from tool_eval_bench.runner.review import (
@@ -20,6 +19,7 @@ from tool_eval_bench.runner.review import (
     url_credential_values,
 )
 from tool_eval_bench.utils.model_discovery import fetch_models_json, parse_model_listing
+from tool_eval_bench.utils.server_discovery import discover_local_server as _discover_async
 from tool_eval_bench.utils.urls import ALLOWED_URL_SCHEMES, validate_http_url
 
 

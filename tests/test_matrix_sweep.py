@@ -1123,6 +1123,21 @@ def test_n6_redaction_and_held_out_withholding_in_markdown_and_json(
     assert sidecar["server"] == "https://***:9443/v1"
 
 
+def test_redact_matrix_value_masks_nested_tuples_and_breaks_cycles() -> None:
+    from tool_eval_bench.application.matrix import redact_matrix_value
+
+    payload: dict[str, Any] = {
+        "base_url": "admin:pw@internal.corp:8000/v1",
+        "items": ({"api_key": "sk-secret"}, "error at http://u:p@internal.corp:9000/v1"),
+    }
+    payload["self"] = payload
+
+    assert redact_matrix_value(payload) == {
+        "base_url": "***:8000/v1",
+        "items": [{"api_key": "***"}, "error at http://***:9000/v1"],
+    }
+
+
 def test_2d_pivot_tables_multi_trial_json_file_and_fail_on_safety(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

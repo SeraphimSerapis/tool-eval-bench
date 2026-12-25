@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from typing import Any
 
+from tool_eval_bench.application.scenarios import resolve_scenarios as _select_scenarios
 from tool_eval_bench.domain.scenarios import ScenarioDefinition
 from tool_eval_bench.evals.packs import ScenarioPack, load_scenario_packs
 
@@ -53,76 +54,16 @@ def resolve_scenarios(args: argparse.Namespace) -> list[ScenarioDefinition]:
     --hardmode adds Category P scenarios to whichever base set is selected.
     --scenario-pack appends held-out packs; --pack-only runs those alone.
     """
-    from tool_eval_bench.evals.scenarios import (
-        ALL_SCENARIOS,
-        ALL_SCENARIOS_WITH_HARDMODE,
-        HARDMODE_SCENARIOS,
-        SCENARIOS,
+    return _select_scenarios(
+        short=bool(args.short),
+        scenarios=args.scenarios,
+        categories=args.categories,
+        hardmode=bool(getattr(args, "hardmode", False)),
+        hardmode_only=bool(getattr(args, "hardmode_only", False)),
+        pack_scenarios=resolve_pack_scenarios(args),
+        pack_only=bool(getattr(args, "pack_only", False)),
+        locale=getattr(args, "locale", None),
     )
-
-    pack_scenarios = resolve_pack_scenarios(args)
-
-    # Determine the base scenario pool. Explicit IDs are resolved against the
-    # complete public registry so a named Hard Mode scenario opts in on its
-    # own. ``--hardmode-only`` and ``--pack-only`` remain restrictive pools.
-    if getattr(args, "pack_only", False):
-        if not pack_scenarios:
-            raise ValueError("--pack-only requires at least one --scenario-pack")
-        base = list(pack_scenarios)
-    elif getattr(args, "hardmode_only", False):
-        base = list(HARDMODE_SCENARIOS)
-    elif args.scenarios:
-        base = list(ALL_SCENARIOS_WITH_HARDMODE)
-    elif args.short:
-        base = list(SCENARIOS)
-        if getattr(args, "hardmode", False):
-            base.extend(HARDMODE_SCENARIOS)
-    elif getattr(args, "hardmode", False):
-        base = list(ALL_SCENARIOS_WITH_HARDMODE)
-    else:
-        base = list(ALL_SCENARIOS)
-
-    # load_scenario_packs has already rejected IDs that collide with the
-    # public suite, whatever the selection flags.
-    if pack_scenarios and not getattr(args, "pack_only", False):
-        base.extend(pack_scenarios)
-
-    if args.scenarios:
-        requested = set(args.scenarios)
-        known_ids = {scenario.id for scenario in base}
-        unknown = sorted(requested - known_ids)
-        if unknown:
-            raise ValueError(f"Unknown scenarios: {', '.join(unknown)}")
-        selected = [s for s in base if s.id in requested]
-    elif args.categories:
-        cats = {c.upper() for c in args.categories}
-        selected = [s for s in base if s.category.value in cats]
-    else:
-        selected = base
-    return _locale_subset(args, selected)
-
-
-def _locale_subset(
-    args: argparse.Namespace, selected: list[ScenarioDefinition]
-) -> list[ScenarioDefinition]:
-    """Keep the scenarios ``--locale`` supports, so previews and totals match the run.
-
-    Explicitly named IDs that cannot run in a locale are an error rather than a
-    silent skip.
-    """
-    locale = getattr(args, "locale", None)
-    if locale is None:
-        return selected
-    from tool_eval_bench.evals.locales import ineligible_ids, is_eligible
-
-    if args.scenarios and (named := ineligible_ids(selected)):
-        raise ValueError(
-            f"--locale {locale} does not support {', '.join(named)}; see docs/locales.md."
-        )
-    kept = [s for s in selected if is_eligible(s.id)]
-    if not kept:
-        raise ValueError(f"None of the selected scenarios support --locale {locale}.")
-    return kept
 
 
 def resolve_all_scenarios_for_ids(

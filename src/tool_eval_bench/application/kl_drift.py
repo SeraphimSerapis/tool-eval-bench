@@ -30,7 +30,7 @@ from tool_eval_bench.domain.kl_drift import (
     StratumDriftSummary,
 )
 from tool_eval_bench.domain.models import RunContext
-from tool_eval_bench.domain.redaction import is_sensitive_key, redact_url, redact_urls
+from tool_eval_bench.domain.redaction import redact_url, redact_urls, redact_value
 from tool_eval_bench.runner.kl_drift import (
     ProgressCallback,
     run_drift_capture,
@@ -38,7 +38,7 @@ from tool_eval_bench.runner.kl_drift import (
 )
 from tool_eval_bench.runner.kl_drift_fixtures import build_kl_drift_probes
 from tool_eval_bench.storage.kl_pack import encode_kl_scalar, load_drift_pack, save_drift_pack
-from tool_eval_bench.storage.reports._common import _code_cell, _markdown_table_cell
+from tool_eval_bench.storage.reports import code_cell, markdown_table_cell
 from tool_eval_bench.storage.reports.mode import ModeReport
 from tool_eval_bench.utils.metadata import collect_run_context
 from tool_eval_bench.utils.urls import endpoint_identity
@@ -175,21 +175,6 @@ def comparison_to_dict(comparison: DriftComparison) -> dict[str, Any]:
     }
 
 
-def _sanitize_mapping(mapping: Mapping[str, Any]) -> dict[str, Any]:
-    """Strip sensitive credential keys and redact URLs in values."""
-    clean: dict[str, Any] = {}
-    for key, val in mapping.items():
-        if is_sensitive_key(key):
-            continue
-        if isinstance(val, str):
-            clean[key] = redact_urls(val)
-        elif isinstance(val, Mapping):
-            clean[key] = _sanitize_mapping(val)
-        else:
-            clean[key] = val
-    return clean
-
-
 def _fmt_nats(val: float) -> str:
     return "inf" if math.isinf(val) else f"{val:.4f}"
 
@@ -287,10 +272,10 @@ def build_drift_mode_report(
     )
     for pos in top_drifted:
         body.append(
-            f"| {_code_cell(pos.probe_id)} | {_markdown_table_cell(pos.stratum)} "
-            f"| {_markdown_table_cell(pos.template_style)} | {_fmt_nats(pos.kl_lb_nats)} "
+            f"| {code_cell(pos.probe_id)} | {markdown_table_cell(pos.stratum)} "
+            f"| {markdown_table_cell(pos.template_style)} | {_fmt_nats(pos.kl_lb_nats)} "
             f"| {pos.jsd_lb_bits:.4f} | {'yes' if pos.same_top1 else 'no'} "
-            f"| {_code_cell(pos.ref_top1_key)} | {_code_cell(pos.cand_top1_key)} |"
+            f"| {code_cell(pos.ref_top1_key)} | {code_cell(pos.cand_top1_key)} |"
         )
 
     if comparison.warnings:
@@ -547,7 +532,7 @@ async def compare_live_drift(
         cand_pack_sha256=cand_sha,
     )
 
-    config: dict[str, Any] = _sanitize_mapping(
+    config: dict[str, Any] = redact_value(
         {
             "model": model,
             "backend": backend,
@@ -562,7 +547,8 @@ async def compare_live_drift(
             "ref_model": ref_pack.deployment.model,
             "ref_backend": ref_pack.deployment.backend,
             "ref_endpoint_identity": ref_pack.deployment.endpoint_identity,
-        }
+        },
+        sensitive_mode="drop",
     )
     # Keep raw base_url for finalize_mode_run's with_config_fingerprint to compute
     # endpoint_identity before redacting config["base_url"].

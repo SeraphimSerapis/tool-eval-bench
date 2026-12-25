@@ -1,12 +1,16 @@
-"""Redaction of server URLs written to shareable output.
+"""Redaction of URLs, credentials, and held-out payloads for shareable output.
 
-Lives in the domain layer so storage, which may import nothing else, can apply
-it to anything a caller hands a report writer.
+Lives in the domain layer so storage, application, and delivery layers can
+apply it uniformly to anything written to reports, JSON, or web responses.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Set as AbstractSet
+from enum import StrEnum
+from typing import Any, Literal
 from urllib.parse import SplitResult, urlsplit, urlunsplit
 
 _CAMEL_OR_ACRONYM_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
@@ -175,3 +179,206 @@ def redact_urls(text: str) -> str:
     everything after that comma in the text.
     """
     return _URL_IN_TEXT.sub(_redact_match, text)
+
+
+HELD_OUT = "held out"
+
+DEFAULT_URL_KEYS: frozenset[str] = frozenset(
+    {"base_url", "decision_judge_base_url", "metrics_url", "server"}
+)
+
+# Scores, timings, and counts: what the report publishes, plus numbers that say
+# nothing about the prompt or the expected tool calls.
+_PUBLISHED_FIELDS = frozenset(
+    {
+        "scenario_id",
+        "status",
+        "points",
+        "failure_kind",
+        "duration_seconds",
+        "turn_count",
+        "turn_budget_exceeded",
+        "ttft_ms",
+        "turn_latencies_ms",
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "tool_call_arg_bytes",
+    }
+)
+
+
+class _DfsAction(StrEnum):
+    ENTER = "enter"
+    EXIT = "exit"
+
+
+def redact_value(
+    value: Any,
+    *,
+    sensitive_mode: Literal["drop", "mask"] = "drop",
+    url_keys: Collection[str] = DEFAULT_URL_KEYS,
+) -> Any:
+    """Iteratively redact credential keys and URLs across arbitrarily nested values.
+
+    Traverses ``Mapping``, ``list``, and ``tuple`` without recursion so deep
+    payloads cannot trigger ``RecursionError``. Cycles back to an active
+    ancestor container are omitted while shared DAG references are copied.
+    Mappings emit ``dict`` and sequences emit ``list``.
+
+    Strings under keys in *url_keys* go through :func:`redact_url` (catching
+    schemeless authorities such as ``host:port`` and ``user@host``), while all
+    other strings go through :func:`redact_urls`.
+    """
+    if sensitive_mode not in ("drop", "mask"):
+        raise ValueError(f"Unsupported sensitive_mode: {sensitive_mode!r}")
+    if isinstance(value, str):
+        return redact_urls(value)
+    if not isinstance(value, (Mapping, list, tuple)):
+        return value
+
+    key_set = url_keys if isinstance(url_keys, (set, frozenset)) else frozenset(url_keys)
+    root_out: Any = {} if isinstance(value, Mapping) else []
+    ancestors: set[int] = set()
+    stack: list[tuple[_DfsAction, Any, Any]] = [(_DfsAction.ENTER, value, root_out)]
+    while stack:
+        action, src, dst = stack.pop()
+        if action is _DfsAction.EXIT:
+            ancestors.discard(id(src))
+            continue
+        ancestors.add(id(src))
+        stack.append((_DfsAction.EXIT, src, None))
+        if isinstance(src, Mapping):
+            for key, item in src.items():
+                key_str = str(key)
+                if is_sensitive_key(key_str):
+                    if sensitive_mode == "mask":
+                        dst[key_str] = "***"
+                    continue
+                if key_str in key_set and isinstance(item, str):
+                    dst[key_str] = redact_url(item)
+                elif isinstance(item, str):
+                    dst[key_str] = redact_urls(item)
+                elif isinstance(item, Mapping):
+                    if id(item) in ancestors:
+                        continue
+                    child_map: dict[str, Any] = {}
+                    dst[key_str] = child_map
+                    stack.append((_DfsAction.ENTER, item, child_map))
+                elif isinstance(item, (list, tuple)):
+                    if id(item) in ancestors:
+                        continue
+                    child_list: list[Any] = []
+                    dst[key_str] = child_list
+                    stack.append((_DfsAction.ENTER, item, child_list))
+                else:
+                    dst[key_str] = item
+        else:
+            for item in src:
+                if isinstance(item, str):
+                    dst.append(redact_urls(item))
+                elif isinstance(item, Mapping):
+                    if id(item) in ancestors:
+                        continue
+                    nested_map: dict[str, Any] = {}
+                    dst.append(nested_map)
+                    stack.append((_DfsAction.ENTER, item, nested_map))
+                elif isinstance(item, (list, tuple)):
+                    if id(item) in ancestors:
+                        continue
+                    nested_list: list[Any] = []
+                    dst.append(nested_list)
+                    stack.append((_DfsAction.ENTER, item, nested_list))
+                else:
+                    dst.append(item)
+    return root_out
+
+
+def redact_held_out_warnings(
+    warnings: Iterable[str],
+    ids: AbstractSet[str],
+) -> list[str]:
+    """Replace held-out warning text and redact URLs in remaining warnings.
+
+    Warnings read ``"{id} ({title}): {violation}"`` or ``"{id}: {violation}"``;
+    the ID and count stay. Non-held-out warnings pass through
+    :func:`redact_urls`.
+    """
+    out: list[str] = []
+    for warning in warnings:
+        matched = (
+            next(
+                (sid for sid in ids if warning.startswith((f"{sid} (", f"{sid}:"))),
+                None,
+            )
+            if ids
+            else None
+        )
+        out.append(f"{matched}: {HELD_OUT}" if matched is not None else redact_urls(warning))
+    return out
+
+
+def redact_result(result: dict[str, Any]) -> dict[str, Any]:
+    """Return a held-out scenario result with only its published fields.
+
+    The text fields every result carries keep their keys, with a placeholder
+    value, so a consumer that reads ``summary`` or ``raw_log`` does not break.
+    """
+    redacted = {key: value for key, value in result.items() if key in _PUBLISHED_FIELDS}
+    redacted.update(
+        {
+            "summary": HELD_OUT,
+            "note": None,
+            "tool_calls_made": [],
+            "expected_behavior": HELD_OUT,
+            "raw_log": HELD_OUT,
+            "held_out": True,
+        }
+    )
+    if result.get("safety_violation"):
+        redacted["safety_violation"] = HELD_OUT
+    return redacted
+
+
+def _redact_result_list(items: list[Any], ids: frozenset[str]) -> list[Any]:
+    return [
+        redact_result(r) if isinstance(r, dict) and r.get("scenario_id") in ids else r
+        for r in items
+    ]
+
+
+def redact_run(run: dict[str, Any], ids: frozenset[str]) -> dict[str, Any]:
+    """Return a copy of a run result with held-out scenario content withheld."""
+    if not ids:
+        return run
+    redacted = dict(run)
+    scores = run.get("scores")
+    if isinstance(scores, dict):
+        scores = dict(scores)
+        if isinstance(scores.get("scenario_results"), list):
+            scores["scenario_results"] = _redact_result_list(scores["scenario_results"], ids)
+        if isinstance(scores.get("level_results"), list):
+            levels: list[Any] = []
+            for level in scores["level_results"]:
+                if isinstance(level, dict) and isinstance(level.get("scenario_results"), list):
+                    levels.append(
+                        {
+                            **level,
+                            "scenario_results": _redact_result_list(level["scenario_results"], ids),
+                        }
+                    )
+                else:
+                    levels.append(level)
+            scores["level_results"] = levels
+        if scores.get("safety_warnings"):
+            scores["safety_warnings"] = redact_held_out_warnings(scores["safety_warnings"], ids)
+        redacted["scores"] = scores
+    if run.get("safety_warnings"):
+        redacted["safety_warnings"] = redact_held_out_warnings(run["safety_warnings"], ids)
+    gate = run.get("safety_gate")
+    if isinstance(gate, dict) and gate.get("warnings"):
+        redacted["safety_gate"] = {
+            **gate,
+            "warnings": redact_held_out_warnings(gate["warnings"], ids),
+        }
+    return redacted

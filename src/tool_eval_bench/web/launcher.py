@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import contextlib
 import logging
@@ -26,13 +25,13 @@ from tool_eval_bench.application.reviewer import (
 from tool_eval_bench.application.run_config import RunSettings, build_run_config
 from tool_eval_bench.application.run_context import build_run_context, identify_backend
 from tool_eval_bench.application.run_queries import get_run, resume_state
+from tool_eval_bench.application.scenarios import resolve_scenarios
 from tool_eval_bench.application.service import (
     BenchmarkService,
     await_shielded_task,
     open_benchmark_service,
     validate_run_parameters,
 )
-from tool_eval_bench.cli.commands import resolve_scenarios
 from tool_eval_bench.domain.engines import ACCEPTED_BACKEND_LABELS, BACKEND_LABELS
 from tool_eval_bench.domain.models import (
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
@@ -310,7 +309,7 @@ def _resolve_launcher_scenarios(
         raise ValueError("scenarios must be a string or list of strings")
     hardmode_flag = _boolean(payload, "hardmode", False)
 
-    ns = argparse.Namespace(
+    resolved = resolve_scenarios(
         short=preset == "short",
         hardmode=preset == "hardmode"
         or hardmode_flag
@@ -318,10 +317,7 @@ def _resolve_launcher_scenarios(
         hardmode_only=preset == "hardmode_only",
         scenarios=scenarios_list or None,
         categories=categories or None,
-        scenario_pack=None,
-        pack_only=False,
     )
-    resolved = resolve_scenarios(ns)
     if not resolved:
         raise ValueError("No scenarios matched the selected filters")
     return resolved, None, frozenset()

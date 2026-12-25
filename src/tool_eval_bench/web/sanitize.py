@@ -7,82 +7,28 @@ not undo either. Everything the API or the live stream emits goes through here.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from enum import StrEnum
 from typing import Any
 
 from tool_eval_bench.application.run_summary import headline, run_type, type_label
-from tool_eval_bench.cli.held_out import HELD_OUT, redact_result, redact_run
-from tool_eval_bench.domain.redaction import is_sensitive_key, redact_url, redact_urls
+from tool_eval_bench.domain.redaction import (
+    HELD_OUT,
+    redact_result,
+    redact_run,
+    redact_urls,
+    redact_value,
+)
+from tool_eval_bench.domain.redaction import is_sensitive_key as is_sensitive_key
 from tool_eval_bench.domain.scenarios import CATEGORY_LABELS
 from tool_eval_bench.evals.scenarios import ALL_SCENARIOS_WITH_HARDMODE
 
 _PUBLIC_SCENARIO_MAP = {scenario.id: scenario for scenario in ALL_SCENARIOS_WITH_HARDMODE}
-
-_URL_KEYS = frozenset({"base_url", "decision_judge_base_url", "metrics_url", "server"})
-
-
-class _DfsAction(StrEnum):
-    ENTER = "enter"
-    EXIT = "exit"
-
-
-def _sanitize_container(root: Mapping[str, Any] | list[Any]) -> Any:
-    """Iteratively redact credential keys and URLs across arbitrarily nested values."""
-    root_out: Any = {} if isinstance(root, Mapping) else []
-    ancestors: set[int] = set()
-    stack: list[tuple[_DfsAction, Any, Any]] = [(_DfsAction.ENTER, root, root_out)]
-    while stack:
-        action, src, dst = stack.pop()
-        if action is _DfsAction.EXIT:
-            ancestors.discard(id(src))
-            continue
-        ancestors.add(id(src))
-        stack.append((_DfsAction.EXIT, src, None))
-        if isinstance(src, Mapping):
-            for key, value in src.items():
-                key_str = str(key)
-                if is_sensitive_key(key_str):
-                    continue
-                if key_str in _URL_KEYS and isinstance(value, str) and value:
-                    dst[key_str] = redact_url(value)
-                elif isinstance(value, Mapping):
-                    if id(value) in ancestors:
-                        continue
-                    child_map: dict[str, Any] = {}
-                    dst[key_str] = child_map
-                    stack.append((_DfsAction.ENTER, value, child_map))
-                elif isinstance(value, list):
-                    if id(value) in ancestors:
-                        continue
-                    child_list: list[Any] = []
-                    dst[key_str] = child_list
-                    stack.append((_DfsAction.ENTER, value, child_list))
-                else:
-                    dst[key_str] = value
-        else:
-            for item in src:
-                if isinstance(item, Mapping):
-                    if id(item) in ancestors:
-                        continue
-                    nested_map: dict[str, Any] = {}
-                    dst.append(nested_map)
-                    stack.append((_DfsAction.ENTER, item, nested_map))
-                elif isinstance(item, list):
-                    if id(item) in ancestors:
-                        continue
-                    nested_list: list[Any] = []
-                    dst.append(nested_list)
-                    stack.append((_DfsAction.ENTER, item, nested_list))
-                else:
-                    dst.append(item)
-    return root_out
 
 
 def sanitize_mapping(data: Mapping[str, Any] | None) -> dict[str, Any]:
     """Return a copy of *data* with credential keys removed and URLs redacted."""
     if not isinstance(data, Mapping):
         return {}
-    result: dict[str, Any] = _sanitize_container(data)
+    result: dict[str, Any] = redact_value(data, sensitive_mode="drop")
     return result
 
 

@@ -40,6 +40,7 @@ LAYER_IMPORT_RULES: dict[str, frozenset[str]] = {
     ),
     "adapters": frozenset({"adapters", "domain", "utils"}),
     "utils": frozenset({"domain", "utils"}),
+    "compare_reports": frozenset({"compare_reports"}),
     "cli": frozenset(
         {
             "adapters",
@@ -59,16 +60,11 @@ LAYER_IMPORT_RULES: dict[str, frozenset[str]] = {
     "web": frozenset(
         {
             "adapters",
-            "api",
             "application",
-            "cli",
-            "compare_reports",
             "domain",
             "evals",
-            "plugins",
             "runner",
             "schema",
-            "storage",
             "utils",
             "web",
         }
@@ -84,7 +80,6 @@ FORBIDDEN_MODULES: dict[str, frozenset[str]] = {
     # module that opens its own repository leaks a WAL connection on every
     # early return, which is exactly how it went wrong before.
     "cli": frozenset({"tool_eval_bench.storage.db"}),
-    "web": frozenset({"tool_eval_bench.storage.db"}),
 }
 
 # Compatibility modules may deliberately point against the normal dependency
@@ -139,6 +134,49 @@ def test_a_layer_cannot_reach_a_module_barred_to_it(layer: str) -> None:
         for imported in _internal_imports(path)
         if imported in barred
     ]
+
+    assert violations == []
+
+
+def _internal_import_symbols(path: Path) -> frozenset[tuple[str, str]]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imports: set[tuple[str, str]] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            if node.module.startswith("tool_eval_bench"):
+                imports.update((node.module, alias.name) for alias in node.names)
+        elif isinstance(node, ast.Import):
+            imports.update(
+                (alias.name, "") for alias in node.names if alias.name.startswith("tool_eval_bench")
+            )
+    return frozenset(imports)
+
+
+def _is_private_cross_layer_import(relative_path: str, module: str, name: str) -> bool:
+    importing_layer = relative_path.split("/", 1)[0]
+    parts = module.split(".")
+    if (
+        importing_layer != "storage"
+        and len(parts) >= 3
+        and parts[1] == "storage"
+        and parts[2] == "reports"
+    ):
+        if any(segment.startswith("_") for segment in parts[3:]) or name.startswith("_"):
+            return True
+    if importing_layer != "cli" and len(parts) >= 2 and parts[1] == "cli":
+        if any(segment.startswith("_") for segment in parts[2:]) or name.startswith("_"):
+            return True
+    return False
+
+
+def test_no_cross_layer_imports_of_private_report_or_cli_internals() -> None:
+    violations: list[str] = []
+    for path in sorted(PACKAGE_ROOT.rglob("*.py")):
+        relative_path = path.relative_to(PACKAGE_ROOT).as_posix()
+        for module, name in sorted(_internal_import_symbols(path)):
+            if _is_private_cross_layer_import(relative_path, module, name):
+                target = f"{module}.{name}" if name else module
+                violations.append(f"{relative_path}: {target}")
 
     assert violations == []
 

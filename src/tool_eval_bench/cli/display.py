@@ -45,7 +45,7 @@ from tool_eval_bench.evals.scenarios import (
     ALL_DISPLAY_DETAILS,
     ALL_SCENARIOS_WITH_HARDMODE,
 )
-from tool_eval_bench.storage.reports._common import (
+from tool_eval_bench.storage.reports import (
     PP_ESTIMATED_NOTE,
     safe_label_text,
     sample_pp_estimated,

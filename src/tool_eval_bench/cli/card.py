@@ -20,7 +20,7 @@ from tool_eval_bench.application import run_queries
 from tool_eval_bench.application.card_data import CardDataUnavailable, load_card_data
 from tool_eval_bench.application.comparison import build_run_comparison
 from tool_eval_bench.domain.card import CardData
-from tool_eval_bench.storage.reports import _default_reports_root, slugify_label
+from tool_eval_bench.storage.reports import default_reports_root, slugify_label
 
 _RENDERER_MODULE = "tool_eval_bench.storage.reports.card"
 MIN_SCALE = 0.25
@@ -105,7 +105,7 @@ def _resolve_output_paths(
         if suffix != ".svg":
             target = target.with_name(target.name + ".svg")
         return target, target.with_suffix(".png") if png else None
-    svg = Path(output_dir or _default_reports_root()) / "cards" / default_name
+    svg = Path(output_dir or default_reports_root()) / "cards" / default_name
     return svg, svg.with_suffix(".png") if png else None
 
 
