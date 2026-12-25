@@ -1,7 +1,7 @@
 // Head-to-head run comparison view with paired 3-tier statistics and McNemar's test.
 
 import { announce, byId, h, icon, preserveFocus, relTime, setChildren, splitModel } from "./dom.js";
-import { fetchJson, state } from "./state.js";
+import { fetchJson, fetchScenarioTrace, getCachedScenarioTrace, state } from "./state.js";
 import { chip, disclosureCell, emptyState, renderTable, ring, segmented, spacedBanner, stat } from "./components.js";
 
 let activePairKey = "";
@@ -86,7 +86,7 @@ export async function loadCompareView({ refreshRuns = true } = {}) {
   renderCompareView(toolRuns);
   try {
     const comparison = await fetchJson(
-      `/api/compare?left=${encodeURIComponent(state.compare.leftId)}&right=${encodeURIComponent(state.compare.rightId)}`
+      `/api/compare?left=${encodeURIComponent(state.compare.leftId)}&right=${encodeURIComponent(state.compare.rightId)}&include_traces=0`
     );
     if (seq !== state.compare.seq) return;
     state.compare.payload = comparison;
@@ -143,20 +143,145 @@ function vsCard(side, run, selectId, selectedId, toolRuns, onPick) {
   );
 }
 
+function cssEscape(value) {
+  return typeof CSS !== "undefined" && CSS.escape ? CSS.escape(value) : String(value);
+}
+
+function toggleClassToken(el, token, present) {
+  if (!el) return;
+  if (el.classList?.toggle) {
+    el.classList.toggle(token, present);
+    return;
+  }
+  const classes = new Set(String(el.className || "").split(/\s+/).filter(Boolean));
+  if (present) classes.add(token);
+  else classes.delete(token);
+  el.className = [...classes].join(" ");
+}
+
+function compareTraceState(runObj, sid, entry, sideLabel) {
+  if (!entry) return { text: `Not present in run ${sideLabel}`, busy: false, needsFetch: false };
+  if (entry.held_out) return { text: "held out", busy: false, needsFetch: false };
+  if (typeof entry.raw_log === "string") {
+    return { text: entry.raw_log || "No raw trace available.", busy: false, needsFetch: false };
+  }
+  const cached = getCachedScenarioTrace(runObj?.run_id, sid);
+  if (cached) {
+    return {
+      text: cached.held_out ? "held out" : cached.raw_log || "No raw trace available.",
+      busy: false,
+      needsFetch: false,
+    };
+  }
+  return { text: "Loading trace…", busy: true, needsFetch: true };
+}
+
+function patchCompareTrace(sid, side, text, busy) {
+  const ws = byId("compare-workspace");
+  const pre = ws?.querySelector?.(`[data-detail-for="${cssEscape(sid)}"] [data-trace-side="${side}"]`);
+  if (!pre) return;
+  pre.textContent = text;
+  if (busy) pre.setAttribute?.("aria-busy", "true");
+  else pre.removeAttribute?.("aria-busy");
+}
+
+function ensureCompareTraces(cmp, d) {
+  const sid = d?.scenario_id;
+  if (!sid) return;
+  const seq = state.compare.seq;
+  for (const [side, label, runObj, entry] of [
+    ["a", "A", cmp.run_a, d.a],
+    ["b", "B", cmp.run_b, d.b],
+  ]) {
+    const info = compareTraceState(runObj, sid, entry, label);
+    if (!info.needsFetch || !runObj?.run_id) continue;
+    fetchScenarioTrace(runObj.run_id, sid)
+      .then((res) => {
+        if (state.compare.seq !== seq || !state.expandedCompareScenarios.has(sid)) return;
+        patchCompareTrace(sid, side, res.held_out ? "held out" : res.raw_log || "No raw trace available.", false);
+      })
+      .catch((err) => {
+        if (state.compare.seq !== seq || !state.expandedCompareScenarios.has(sid)) return;
+        patchCompareTrace(sid, side, `Could not load trace: ${err.message}`, false);
+      });
+  }
+}
+
+function compareDetailRow(d, cmp) {
+  const sid = d.scenario_id;
+  const traceA = compareTraceState(cmp.run_a, sid, d.a, "A");
+  const traceB = compareTraceState(cmp.run_b, sid, d.b, "B");
+  return h(
+    "tr",
+    { class: "detail-row", dataset: { detailFor: sid } },
+    h(
+      "td",
+      { colspan: 7 },
+      h(
+        "div",
+        { class: "detail trace-pair" },
+        h(
+          "div",
+          {},
+          h("div", { class: "eyebrow", text: `A · ${splitModel(cmp.run_a.model).name}` }),
+          h("pre", {
+            class: "trace",
+            tabindex: "0",
+            dataset: { traceSide: "a" },
+            "aria-busy": traceA.busy ? "true" : null,
+            text: traceA.text,
+          })
+        ),
+        h(
+          "div",
+          {},
+          h("div", { class: "eyebrow", text: `B · ${splitModel(cmp.run_b.model).name}` }),
+          h("pre", {
+            class: "trace",
+            tabindex: "0",
+            dataset: { traceSide: "b" },
+            "aria-busy": traceB.busy ? "true" : null,
+            text: traceB.text,
+          })
+        )
+      )
+    )
+  );
+}
+
 function compareRows(deltas, cmp) {
   const rows = [];
   for (const d of deltas) {
     const sid = d.scenario_id;
     const open = state.expandedCompareScenarios.has(sid);
     const toggle = () => {
-      if (open) state.expandedCompareScenarios.delete(sid);
-      else state.expandedCompareScenarios.add(sid);
+      const opening = !state.expandedCompareScenarios.has(sid);
+      if (opening) state.expandedCompareScenarios.add(sid);
+      else state.expandedCompareScenarios.delete(sid);
       const ws = byId("compare-workspace");
+      const escaped = cssEscape(sid);
+      const summaryRow = ws?.querySelector?.(`[data-scenario-id="${escaped}"]`);
+      if (summaryRow && summaryRow.parentNode?.insertBefore) {
+        toggleClassToken(summaryRow, "row-open", opening);
+        summaryRow.querySelector?.(".disclosure")?.setAttribute?.("aria-expanded", String(opening));
+        if (opening) {
+          const next = summaryRow.nextSibling;
+          if (next?.dataset?.detailFor !== sid) {
+            summaryRow.parentNode.insertBefore(compareDetailRow(d, cmp), next || null);
+          }
+          ensureCompareTraces(cmp, d);
+        } else {
+          const next = summaryRow.nextSibling;
+          if (next?.dataset?.detailFor === sid) next.remove?.();
+        }
+        return;
+      }
       const scroller = document.scrollingElement;
       const top = scroller.scrollTop;
       renderCompareView(state.compare.runs.filter((r) => r.scenario_count > 0));
       scroller.scrollTop = top;
-      ws?.querySelector(`[data-scenario-id="${CSS.escape(sid)}"] .disclosure`)?.focus({ preventScroll: true });
+      ws?.querySelector?.(`[data-scenario-id="${escaped}"] .disclosure`)?.focus?.({ preventScroll: true });
+      if (opening) ensureCompareTraces(cmp, d);
     };
     const pDelta = d.points_delta;
     rows.push(
@@ -184,24 +309,7 @@ function compareRows(deltas, cmp) {
         h("td", { class: "cell-summary", text: d.b?.summary || d.a?.summary || "" })
       )
     );
-    if (open) {
-      rows.push(
-        h(
-          "tr",
-          { class: "detail-row" },
-          h(
-            "td",
-            { colspan: 7 },
-            h(
-              "div",
-              { class: "detail trace-pair" },
-              h("div", {}, h("div", { class: "eyebrow", text: `A · ${splitModel(cmp.run_a.model).name}` }), h("pre", { class: "trace", tabindex: "0", text: d.a?.raw_log || "Not present in run A" })),
-              h("div", {}, h("div", { class: "eyebrow", text: `B · ${splitModel(cmp.run_b.model).name}` }), h("pre", { class: "trace", tabindex: "0", text: d.b?.raw_log || "Not present in run B" }))
-            )
-          )
-        )
-      );
-    }
+    if (open) rows.push(compareDetailRow(d, cmp));
   }
   return rows;
 }
@@ -440,4 +548,9 @@ export function renderCompareView(toolRuns) {
   }
 
   preserveFocus(workspace, () => setChildren(workspace, head, versus, ...body));
+  if (cmp?.deltas) {
+    for (const d of cmp.deltas) {
+      if (state.expandedCompareScenarios.has(d.scenario_id)) ensureCompareTraces(cmp, d);
+    }
+  }
 }

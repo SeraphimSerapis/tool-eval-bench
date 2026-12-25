@@ -1,11 +1,38 @@
 // SSE live observer pane: run progress, active turn cards, and finished scenario table.
 
 import { announce, byId, fmtSeconds, h, icon, setChildren, splitModel } from "./dom.js";
-import { AUTH_RELOGIN_HINT, postJson, resetLiveState, state } from "./state.js";
-import { bar, chip, emptyState, legend, renderTable, ring, spacedBanner, stat, tile } from "./components.js";
+import { AUTH_RELOGIN_HINT, postJson, recordLiveResult, resetLiveState, state } from "./state.js";
+import { chip, emptyState, legend, spacedBanner, tile } from "./components.js";
 
 let nav = null;
 let liveShell = null;
+let renderScheduled = false;
+let pendingRenderFrame = null;
+
+function cancelScheduledLiveRender() {
+  if (pendingRenderFrame !== null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(pendingRenderFrame);
+  }
+  pendingRenderFrame = null;
+  renderScheduled = false;
+}
+
+function scheduleLiveRender() {
+  if (renderScheduled) return;
+  if (typeof requestAnimationFrame !== "function") {
+    renderLiveObserverPane();
+    return;
+  }
+  renderScheduled = true;
+  const scheduledStreamSeq = state.live.streamSeq;
+  const handle = requestAnimationFrame(() => {
+    pendingRenderFrame = null;
+    renderScheduled = false;
+    if (state.live.streamSeq !== scheduledStreamSeq) return;
+    renderLiveObserverPane();
+  });
+  pendingRenderFrame = handle ?? null;
+}
 
 export function initLive(navApi) {
   nav = navApi;
@@ -29,18 +56,167 @@ function turnRow(t) {
   );
 }
 
+function makeStatCard(label, cls, iconName) {
+  const valueEl = h("div", { class: "stat-value", text: "0" });
+  const card = h("div", { class: `card stat ${cls || ""}` }, h("div", { class: "stat-label" }, iconName ? icon(iconName) : null, label), valueEl);
+  return { card, valueEl };
+}
+
+function syncResultTile(el, status, title) {
+  el.className = `tile tile-${status}`;
+  el.setAttribute("title", title);
+  el.setAttribute("aria-label", title);
+}
+
+function makeActiveCard(entry, done, total) {
+  const active = entry.scenario;
+  const sidEl = h("span", { class: "mono muted", text: active.scenario_id });
+  const titleEl = h("strong", { text: active.title });
+  const catEl = h("span", { class: "chip chip-info", text: `Category ${active.category}` });
+  const countEl = h("span", { class: "muted", text: `scenario ${Math.min(done + 1, total)} of ${total}` });
+  const turnsList = h("ol", { class: "turns" });
+  const waitingEl = h("p", { class: "muted", text: "Waiting for the first turn…" });
+  const card = h(
+    "div",
+    { class: "card now-running", dataset: { activeScenario: active.scenario_id } },
+    h("div", { class: "now-head" }, h("span", { class: "eyebrow" }, "Now running"), sidEl, titleEl, catEl, countEl),
+    waitingEl
+  );
+  return {
+    card,
+    titleEl,
+    catEl,
+    countEl,
+    turnsList,
+    waitingEl,
+    turnCount: 0,
+    hasTurns: false,
+    title: active.title,
+    category: active.category,
+    countText: `scenario ${Math.min(done + 1, total)} of ${total}`,
+  };
+}
+
+function syncActiveCard(rec, entry, done, total) {
+  const active = entry.scenario;
+  if (rec.title !== active.title) {
+    rec.title = active.title;
+    rec.titleEl.textContent = active.title;
+  }
+  if (rec.category !== active.category) {
+    rec.category = active.category;
+    rec.catEl.textContent = `Category ${active.category}`;
+  }
+  const countText = `scenario ${Math.min(done + 1, total)} of ${total}`;
+  if (rec.countText !== countText) {
+    rec.countText = countText;
+    rec.countEl.textContent = countText;
+  }
+  const turns = entry.turns || [];
+  if (turns.length > 0) {
+    if (!rec.hasTurns) {
+      rec.hasTurns = true;
+      if (typeof rec.waitingEl.remove === "function" && typeof rec.card.appendChild === "function") {
+        rec.waitingEl.remove();
+        rec.card.appendChild(rec.turnsList);
+      } else {
+        setChildren(rec.card, rec.card.children[0], rec.turnsList);
+      }
+    }
+    if (turns.length < rec.turnCount) {
+      rec.turnsList.replaceChildren();
+      rec.turnCount = 0;
+    }
+    for (let i = rec.turnCount; i < turns.length; i += 1) {
+      rec.turnsList.appendChild(turnRow(turns[i]));
+    }
+    rec.turnCount = turns.length;
+  }
+}
+
+function makeResultRow(r) {
+  const sidEl = h("td", { class: "mono muted", text: r.scenario_id });
+  const titleText = h("span", { class: "cell-title", text: r.title || r.scenario_id });
+  const keptChip = h("span", { class: "chip chip-plain", text: "kept" });
+  const titleTd = h("td", {}, titleText, r.preserved ? [" ", keptChip] : null);
+  const verdictTd = h("td", {}, chip(r.status));
+  const ptsTd = h("td", { class: "num", text: `${r.points ?? 0}/2` });
+  const durTd = h("td", { class: "num", text: fmtSeconds(r.duration_seconds) });
+  const summaryTd = h("td", { class: "cell-summary", text: r.summary || "" });
+  const tr = h("tr", { dataset: { resultScenario: r.scenario_id } }, sidEl, titleTd, verdictTd, ptsTd, durTd, summaryTd);
+  return {
+    tr,
+    titleText,
+    keptChip,
+    titleTd,
+    verdictTd,
+    ptsTd,
+    durTd,
+    summaryTd,
+    title: r.title || r.scenario_id,
+    preserved: Boolean(r.preserved),
+    status: r.status,
+    points: r.points ?? 0,
+    duration: fmtSeconds(r.duration_seconds),
+    summary: r.summary || "",
+  };
+}
+
+function syncResultRow(rec, r) {
+  const nextTitle = r.title || r.scenario_id;
+  const nextPreserved = Boolean(r.preserved);
+  if (rec.title !== nextTitle || rec.preserved !== nextPreserved) {
+    rec.title = nextTitle;
+    rec.preserved = nextPreserved;
+    rec.titleText.textContent = nextTitle;
+    setChildren(rec.titleTd, rec.titleText, nextPreserved ? [" ", rec.keptChip] : null);
+  }
+  if (rec.status !== r.status) {
+    rec.status = r.status;
+    setChildren(rec.verdictTd, chip(r.status));
+  }
+  const nextPts = r.points ?? 0;
+  if (rec.points !== nextPts) {
+    rec.points = nextPts;
+    rec.ptsTd.textContent = `${nextPts}/2`;
+  }
+  const nextDur = fmtSeconds(r.duration_seconds);
+  if (rec.duration !== nextDur) {
+    rec.duration = nextDur;
+    rec.durTd.textContent = nextDur;
+  }
+  const nextSummary = r.summary || "";
+  if (rec.summary !== nextSummary) {
+    rec.summary = nextSummary;
+    rec.summaryTd.textContent = nextSummary;
+  }
+}
+
 function ensureLiveShell(pane) {
   const runId = state.live.runId;
   if (liveShell && liveShell.pane === pane && liveShell.runId === runId && pane.children[0] === liveShell.hero) {
     return liveShell;
   }
   const { org, name } = splitModel(state.live.model || runId);
-  const ringSlot = h("div", { class: "live-ring-slot" });
+  const ringLabelEl = h("span", { class: "ring-label", text: "0%" });
+  const ringEl = h(
+    "div",
+    { class: "ring tier-info", role: "img", "aria-label": "0 of 1 scenarios done", style: { "--value": 0 } },
+    ringLabelEl
+  );
+  const ringSlot = h("div", { class: "live-ring-slot" }, ringEl);
   const orgEl = h("span", { class: "hero-org", text: org || "", hidden: !org });
   const titleEl = h("h2", { class: "hero-name", text: name });
+  const liveDotEl = h("span", { class: "live-dot", "aria-hidden": "true" });
+  const reviewerEl = h("span", { class: "meta-item", title: "Reviewed by a second model", text: "" });
+  const runIdEl = h("span", { class: "meta-item mono", text: runId });
+  const progressTextEl = h("span", { class: "meta-item progress-text", dataset: { progress: "" }, text: "0/1 (0%)" });
+  const unmanagedChipEl = h("span", { class: "chip chip-plain", text: "started by another process" });
   const metaEl = h("div", { class: "hero-meta" });
   const progressEl = h("progress", { class: "visually-hidden", value: 0, max: 1, "aria-label": "Scenarios completed" });
-  const barSlot = h("div", { class: "live-bar-slot" });
+  const barFillEl = h("span", { style: { "--value": 0 } });
+  const barEl = h("div", { class: "bar bar-live is-running", role: "presentation" }, barFillEl);
+  const barSlot = h("div", { class: "live-bar-slot" }, barEl);
   const heroActions = h("div", { class: "hero-actions" });
 
   const hero = h(
@@ -51,11 +227,49 @@ function ensureLiveShell(pane) {
     heroActions
   );
   const noteSlot = h("div", { class: "live-note-slot" });
-  const statsSlot = h("div", { class: "live-stats-slot" });
+  const statPass = makeStatCard("Passed", "stat-pass", "check");
+  const statPartial = makeStatCard("Partial", "stat-partial", "minus");
+  const statFail = makeStatCard("Failed", "stat-fail", "x");
+  const statRemaining = makeStatCard("Remaining", "", "clock");
+  const statsSlot = h(
+    "div",
+    { class: "live-stats-slot" },
+    h("div", { class: "stats" }, statPass.card, statPartial.card, statFail.card, statRemaining.card)
+  );
   const nowSlot = h("div", { class: "live-now-slot" });
-  const mapSlot = h("div", { class: "live-map-slot" });
+  const tileGridEl = h("div", { class: "tile-grid", role: "group", "aria-label": "Scenario outcomes so far" });
+  const mapSlot = h(
+    "div",
+    { class: "live-map-slot" },
+    h("div", { class: "card card-pad section-spacer" }, h("div", { class: "eyebrow", text: "Scenario map" }), tileGridEl, legend())
+  );
   const tableHeading = h("h2", { class: "section-title" }, "Finished scenarios", h("span", { class: "count", text: "newest first" }));
-  const tableSlot = h("div", { class: "live-table-slot" });
+  const emptyRowEl = h("tr", {}, h("td", { colspan: 6, class: "muted", text: "Waiting for the first scenario to finish…" }));
+  const tbodyEl = h("tbody", {}, emptyRowEl);
+  const tableEl = h(
+    "div",
+    { class: "table-wrap", tabindex: "0", role: "region", "aria-label": "Finished scenarios" },
+    h(
+      "table",
+      { class: "table" },
+      h(
+        "thead",
+        {},
+        h(
+          "tr",
+          {},
+          h("th", { scope: "col", text: "Scenario" }),
+          h("th", { scope: "col", text: "Title" }),
+          h("th", { scope: "col", text: "Verdict" }),
+          h("th", { scope: "col", class: "num", text: "Pts" }),
+          h("th", { scope: "col", class: "num", text: "Duration" }),
+          h("th", { scope: "col", text: "Summary" })
+        )
+      ),
+      tbodyEl
+    )
+  );
+  const tableSlot = h("div", { class: "live-table-slot" }, tableEl);
 
   const stopBtn = h(
     "button",
@@ -81,17 +295,40 @@ function ensureLiveShell(pane) {
     pane,
     runId,
     hero,
-    ringSlot,
+    ringEl,
+    ringLabelEl,
     orgEl,
     titleEl,
     metaEl,
+    liveDotEl,
+    reviewerEl,
+    runIdEl,
+    progressTextEl,
+    unmanagedChipEl,
+    statusChipEl: null,
+    metaKey: "",
     progressEl,
-    barSlot,
+    barEl,
+    barFillEl,
     heroActions,
     noteSlot,
-    statsSlot,
+    noteKey: "",
+    statEls: {
+      pass: statPass.valueEl,
+      partial: statPartial.valueEl,
+      fail: statFail.valueEl,
+      remaining: statRemaining.valueEl,
+    },
     nowSlot,
-    mapSlot,
+    nowCardsById: new Map(),
+    tileGridEl,
+    resultTilesById: new Map(),
+    activeTilesById: new Map(),
+    pendingTileEls: [],
+    tbodyEl,
+    emptyRowEl,
+    resultRowsById: new Map(),
+    resultOrder: [],
     tableSlot,
     stopBtn,
     resumeBtn,
@@ -102,6 +339,7 @@ function ensureLiveShell(pane) {
 }
 
 export function renderLiveObserverPane() {
+  cancelScheduledLiveRender();
   const pane = byId("live-observer-pane");
   if (!pane) return;
 
@@ -133,9 +371,7 @@ export function renderLiveObserverPane() {
   const done = results.length;
   const total = live.total || done || 1;
   const pct = Math.min(100, Math.round((done / Math.max(total, 1)) * 100));
-  const passes = results.filter((r) => r.status === "pass").length;
-  const partials = results.filter((r) => r.status === "partial").length;
-  const fails = results.filter((r) => r.status === "fail").length;
+  const counts = live.counts || { pass: 0, partial: 0, fail: 0 };
   const running = live.runStatus === "running";
   const { org, name } = splitModel(live.model || live.runId);
 
@@ -145,20 +381,30 @@ export function renderLiveObserverPane() {
   shell.progressEl.setAttribute("value", done);
   shell.progressEl.setAttribute("max", total);
 
-  setChildren(shell.ringSlot, ring(pct, { tier: "tier-info", label: `${pct}%`, title: `${done} of ${total} scenarios done` }));
-  setChildren(
-    shell.metaEl,
-    running ? h("span", { class: "live-dot", "aria-hidden": "true" }) : null,
-    chip(live.runStatus),
-    // The score belongs to the pair; the heading stays the benchmarked model.
-    live.reviewer
-      ? h("span", { class: "meta-item", title: "Reviewed by a second model", text: `+ reviewer ${live.reviewer}` })
-      : null,
-    h("span", { class: "meta-item mono", text: live.runId }),
-    h("span", { class: "meta-item progress-text", dataset: { progress: "" }, text: `${done}/${total} (${pct}%)` }),
-    live.managed ? null : h("span", { class: "chip chip-plain", text: "started by another process" })
-  );
-  setChildren(shell.barSlot, bar(pct, `bar-live ${running ? "is-running" : ""}`));
+  shell.ringEl.style.setProperty("--value", String(pct));
+  shell.ringEl.setAttribute("aria-label", `${done} of ${total} scenarios done`);
+  shell.ringLabelEl.textContent = `${pct}%`;
+
+  shell.progressTextEl.textContent = `${done}/${total} (${pct}%)`;
+  const metaKey = `${running ? 1 : 0}|${live.runStatus}|${live.reviewer || ""}|${live.managed ? 1 : 0}`;
+  if (metaKey !== shell.metaKey) {
+    shell.metaKey = metaKey;
+    shell.statusChipEl = chip(live.runStatus);
+    shell.reviewerEl.textContent = live.reviewer ? `+ reviewer ${live.reviewer}` : "";
+    setChildren(
+      shell.metaEl,
+      running ? shell.liveDotEl : null,
+      shell.statusChipEl,
+      // The score belongs to the pair; the heading stays the benchmarked model.
+      live.reviewer ? shell.reviewerEl : null,
+      shell.runIdEl,
+      shell.progressTextEl,
+      live.managed ? null : shell.unmanagedChipEl
+    );
+  }
+
+  shell.barEl.className = `bar bar-live ${running ? "is-running" : ""}`;
+  shell.barFillEl.style.setProperty("--value", String(pct));
 
   const showStop = running && live.managed;
   const showResume = live.runStatus === "interrupted" && live.persisted;
@@ -176,78 +422,138 @@ export function renderLiveObserverPane() {
   }
 
   const bannerNote = live.errorMessage || (live.phase === "reconnecting" ? "Connection lost, reconnecting…" : null);
-  setChildren(shell.noteSlot, bannerNote ? spacedBanner("warn", "info", bannerNote) : null);
-  setChildren(
-    shell.statsSlot,
-    h(
-      "div",
-      { class: "stats" },
-      stat("Passed", passes, { cls: "stat-pass", icon: "check" }),
-      stat("Partial", partials, { cls: "stat-partial", icon: "minus" }),
-      stat("Failed", fails, { cls: "stat-fail", icon: "x" }),
-      stat("Remaining", Math.max(0, total - done), { icon: "clock" })
-    )
-  );
+  const noteKey = bannerNote || "";
+  if (noteKey !== shell.noteKey) {
+    shell.noteKey = noteKey;
+    setChildren(shell.noteSlot, bannerNote ? spacedBanner("warn", "info", bannerNote) : null);
+  }
+
+  shell.statEls.pass.textContent = String(counts.pass);
+  shell.statEls.partial.textContent = String(counts.partial);
+  shell.statEls.fail.textContent = String(counts.fail);
+  shell.statEls.remaining.textContent = String(Math.max(0, total - done));
 
   const activeEntries = live.activeScenarios.size
     ? [...live.activeScenarios.values()]
     : live.activeScenario
       ? [{ scenario: live.activeScenario, turns: live.turns }]
       : [];
-  const nowCards = activeEntries.map((entry) => {
-    const active = entry.scenario;
-    const turns = entry.turns || [];
-    return h(
-      "div",
-      { class: "card now-running" },
-      h(
-        "div",
-        { class: "now-head" },
-        h("span", { class: "eyebrow" }, "Now running"),
-        h("span", { class: "mono muted", text: active.scenario_id }),
-        h("strong", { text: active.title }),
-        h("span", { class: "chip chip-info", text: `Category ${active.category}` }),
-        h("span", { class: "muted", text: `scenario ${Math.min(done + 1, total)} of ${total}` })
-      ),
-      turns.length ? h("ol", { class: "turns" }, turns.map(turnRow)) : h("p", { class: "muted", text: "Waiting for the first turn…" })
-    );
-  });
-  setChildren(shell.nowSlot, ...nowCards);
+  const canPatchNow = typeof shell.nowSlot.appendChild === "function";
+  const activeIds = new Set();
+  const orderedNowCards = [];
+  for (const entry of activeEntries) {
+    const sid = entry.scenario.scenario_id;
+    activeIds.add(sid);
+    let rec = shell.nowCardsById.get(sid);
+    if (!rec) {
+      rec = makeActiveCard(entry, done, total);
+      shell.nowCardsById.set(sid, rec);
+      if (canPatchNow && typeof rec.card.remove === "function") shell.nowSlot.appendChild(rec.card);
+    }
+    syncActiveCard(rec, entry, done, total);
+    orderedNowCards.push(rec.card);
+  }
+  let removedNow = false;
+  for (const [sid, rec] of shell.nowCardsById) {
+    if (!activeIds.has(sid)) {
+      shell.nowCardsById.delete(sid);
+      if (typeof rec.card.remove === "function") rec.card.remove();
+      else removedNow = true;
+    }
+  }
+  if (removedNow || typeof orderedNowCards[0]?.remove !== "function") {
+    setChildren(shell.nowSlot, ...orderedNowCards);
+  }
 
   const pending = Math.max(0, total - done - activeEntries.length);
-  const map = h(
-    "div",
-    { class: "card card-pad section-spacer" },
-    h("div", { class: "eyebrow", text: "Scenario map" }),
-    h(
-      "div",
-      { class: "tile-grid", role: "group", "aria-label": "Scenario outcomes so far" },
-      results.map((r) => tile(r.held_out ? "held" : r.status, `${r.scenario_id} · ${r.title || ""} · ${r.status}`)),
-      activeEntries.map((entry) => tile("active", `${entry.scenario.scenario_id} · running`)),
-      Array.from({ length: pending }, () => tile("pending", "Not started"))
-    ),
-    legend()
-  );
-  setChildren(shell.mapSlot, map);
+  const canInsertTiles = typeof shell.tileGridEl.insertBefore === "function";
+  const orderedTiles = [];
+  let tilesDirty = false;
+  for (const r of results) {
+    const sid = r.scenario_id;
+    const status = r.held_out ? "held" : r.status;
+    const title = `${sid} · ${r.title || ""} · ${r.status}`;
+    let rec = shell.resultTilesById.get(sid);
+    if (!rec) {
+      const el = tile(status, title, { dataset: { tileScenario: sid } });
+      rec = { el, status, title };
+      shell.resultTilesById.set(sid, rec);
+      tilesDirty = true;
+    } else if (rec.status !== status || rec.title !== title) {
+      rec.status = status;
+      rec.title = title;
+      syncResultTile(rec.el, status, title);
+    }
+    orderedTiles.push(rec.el);
+  }
+  const nextActiveTileIds = new Set();
+  for (const entry of activeEntries) {
+    const sid = entry.scenario.scenario_id;
+    nextActiveTileIds.add(sid);
+    let el = shell.activeTilesById.get(sid);
+    if (!el) {
+      el = tile("active", `${sid} · running`, { dataset: { tileScenario: sid } });
+      shell.activeTilesById.set(sid, el);
+      tilesDirty = true;
+    }
+    orderedTiles.push(el);
+  }
+  for (const [sid, el] of shell.activeTilesById) {
+    if (!nextActiveTileIds.has(sid)) {
+      shell.activeTilesById.delete(sid);
+      el.remove?.();
+      tilesDirty = true;
+    }
+  }
+  while (shell.pendingTileEls.length < pending) {
+    const el = tile("pending", "Not started");
+    shell.pendingTileEls.push(el);
+    tilesDirty = true;
+  }
+  while (shell.pendingTileEls.length > pending) {
+    const el = shell.pendingTileEls.pop();
+    el?.remove?.();
+    tilesDirty = true;
+  }
+  orderedTiles.push(...shell.pendingTileEls);
+  if (tilesDirty) {
+    if (canInsertTiles) {
+      for (let i = 0; i < orderedTiles.length; i += 1) {
+        const want = orderedTiles[i];
+        const cur = shell.tileGridEl.children[i];
+        if (cur !== want) shell.tileGridEl.insertBefore(want, cur || null);
+      }
+    } else {
+      setChildren(shell.tileGridEl, ...orderedTiles);
+    }
+  }
 
-  const recent = results.slice().reverse();
-  const table = renderTable(
-    ["Scenario", "Title", "Verdict", { text: "Pts", cls: "num" }, { text: "Duration", cls: "num" }, "Summary"],
-    recent.map((r) =>
-      h(
-        "tr",
-        {},
-        h("td", { class: "mono muted", text: r.scenario_id }),
-        h("td", {}, h("span", { class: "cell-title", text: r.title || r.scenario_id }), r.preserved ? [" ", h("span", { class: "chip chip-plain", text: "kept" })] : null),
-        h("td", {}, chip(r.status)),
-        h("td", { class: "num", text: `${r.points ?? 0}/2` }),
-        h("td", { class: "num", text: fmtSeconds(r.duration_seconds) }),
-        h("td", { class: "cell-summary", text: r.summary || "" })
-      )
-    ),
-    { emptyText: "Waiting for the first scenario to finish…", ariaLabel: "Finished scenarios" }
-  );
-  setChildren(shell.tableSlot, table);
+  const canInsertRows = typeof shell.tbodyEl.insertBefore === "function";
+  let rowsOrderDirty = false;
+  for (let i = 0; i < results.length; i += 1) {
+    const r = results[i];
+    const sid = r.scenario_id;
+    const existing = shell.resultRowsById.get(sid);
+    if (existing) {
+      syncResultRow(existing, r);
+    } else {
+      const rec = makeResultRow(r);
+      shell.resultRowsById.set(sid, rec);
+      shell.resultOrder.unshift(sid);
+      rowsOrderDirty = true;
+      if (canInsertRows) {
+        if (shell.emptyRowEl.parentNode === shell.tbodyEl && typeof shell.emptyRowEl.remove === "function") {
+          shell.emptyRowEl.remove();
+        }
+        shell.tbodyEl.insertBefore(rec.tr, shell.tbodyEl.firstChild || null);
+      }
+    }
+  }
+  if (!results.length) {
+    setChildren(shell.tbodyEl, shell.emptyRowEl);
+  } else if (rowsOrderDirty && !canInsertRows) {
+    setChildren(shell.tbodyEl, ...shell.resultOrder.map((sid) => shell.resultRowsById.get(sid).tr));
+  }
 }
 
 function phaseFromStatus(status) {
@@ -313,11 +619,13 @@ async function stopLiveRun() {
   state.live.turns = [];
   setLiveBadge(false);
   announce(`Run ${runId} interrupted.`);
+  cancelScheduledLiveRender();
   renderLiveObserverPane();
   nav?.refreshRuns();
 }
 
 export function connectLiveStream(runId, initialMeta) {
+  cancelScheduledLiveRender();
   resetLiveState({
     runId,
     status: "running",
@@ -337,6 +645,7 @@ export function connectLiveStream(runId, initialMeta) {
 
   const finish = (status, note) => {
     if (!isCurrent()) return;
+    cancelScheduledLiveRender();
     state.live.eventSource = null;
     state.live.streamSeq += 1;
     es.close();
@@ -381,7 +690,7 @@ export function connectLiveStream(runId, initialMeta) {
     state.live.activeScenarios.set(sid, { scenario: data, turns: [] });
     syncActiveScenario(sid);
     state.live.total = data.total || state.live.total;
-    renderLiveObserverPane();
+    scheduleLiveRender();
   });
 
   es.addEventListener("scenario_turn", (ev) => {
@@ -396,7 +705,7 @@ export function connectLiveStream(runId, initialMeta) {
     }
     entry.turns.push(data);
     syncActiveScenario(state.live.activeScenario?.scenario_id || sid);
-    renderLiveObserverPane();
+    scheduleLiveRender();
   });
 
   es.addEventListener("scenario_result", (ev) => {
@@ -416,11 +725,9 @@ export function connectLiveStream(runId, initialMeta) {
     if (data.result) {
       const baseItem = data.result.scenario_id ? data.result : { ...data.result, scenario_id: sid };
       const item = data.preserved ? { ...baseItem, preserved: true } : baseItem;
-      const existingIdx = state.live.results.findIndex((r) => r.scenario_id === item.scenario_id);
-      if (existingIdx >= 0) state.live.results[existingIdx] = item;
-      else state.live.results.push(item);
+      recordLiveResult(item);
     }
-    renderLiveObserverPane();
+    scheduleLiveRender();
   });
 
   es.addEventListener("run_complete", () => {

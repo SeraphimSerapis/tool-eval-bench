@@ -607,13 +607,13 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
         }}
         return {{ ok: true, status: 200, json: async () => ({{ runs: storedRuns }}) }};
       }}
-      if (url === "/api/runs/r-missing") {{
+      if (url === "/api/runs/r-missing?include_traces=0") {{
         return {{ ok: false, status: 404, json: async () => ({{ error: "Not found" }}) }};
       }}
-      if (url === "/api/runs/r-slow") {{
+      if (url === "/api/runs/r-slow?include_traces=0") {{
         return new Promise((resolve) => {{ pendingSlowSelect = resolve; }});
       }}
-      if (url === "/api/runs/r1") {{
+      if (url === "/api/runs/r1?include_traces=0") {{
         return new Promise((resolve) => {{ pendingSelect = resolve; }});
       }}
       if (url === "/api/runs/delete") {{
@@ -810,6 +810,348 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
 
 
 @pytest.mark.asyncio
+async def test_get_run_include_traces_flag_and_lazy_trace_endpoint(seeded_db: str) -> None:
+    with RunRepository(db_path=seeded_db) as repo:
+        run_no_trace = _sample_run("20261014T120000Z_notrace", model="Qwen/Qwen3-8B")
+        run_no_trace["scores"]["scenario_results"] = [
+            {
+                "scenario_id": "TC-01",
+                "status": "pass",
+                "points": 2,
+                "summary": "No trace stored.",
+                "raw_log": "",
+            },
+            {
+                "scenario_id": "TC-02",
+                "status": "fail",
+                "points": 0,
+                "summary": "Failed with URL.",
+                "raw_log": "Error calling http://user:secret@gpu.internal:8000/v1?api_key=sk-123",
+            },
+        ]
+        repo.upsert_scenario_run(run_no_trace)
+
+    app = create_app(token=TEST_TOKEN)
+    async with web_client(app) as client:
+        # include_traces=0 omits raw_log while default retains it.
+        slim = await client.get("/api/runs/20261014T100000Z_run1", params={"include_traces": "0"})
+        assert slim.status_code == 200
+        slim_by_id = {r["scenario_id"]: r for r in slim.json()["scores"]["scenario_results"]}
+        assert "raw_log" not in slim_by_id["TC-01"]
+        assert "raw_log" not in slim_by_id["PACK-99"]
+        assert slim_by_id["PACK-99"]["held_out"] is True
+
+        # Lazy trace endpoint returns public trace, redacts URLs, redacts held-out, handles empty & 404.
+        pub_trace = await client.get("/api/runs/20261014T100000Z_run1/scenarios/TC-01/trace")
+        assert pub_trace.status_code == 200
+        assert pub_trace.json() == {
+            "run_id": "20261014T100000Z_run1",
+            "scenario_id": "TC-01",
+            "raw_log": "model=Qwen/Qwen3-8B\nscenario=TC-01\nverdict=pass",
+            "held_out": False,
+        }
+
+        url_trace = await client.get("/api/runs/20261014T120000Z_notrace/scenarios/TC-02/trace")
+        assert url_trace.status_code == 200
+        assert url_trace.json()["raw_log"] == "Error calling http://***:8000/v1"
+        assert "secret" not in url_trace.text
+        assert "gpu.internal" not in url_trace.text
+        assert "sk-123" not in url_trace.text
+
+        empty_trace = await client.get("/api/runs/20261014T120000Z_notrace/scenarios/TC-01/trace")
+        assert empty_trace.status_code == 200
+        assert empty_trace.json()["raw_log"] == ""
+        assert empty_trace.json()["held_out"] is False
+
+        held_trace = await client.get("/api/runs/20261014T100000Z_run1/scenarios/PACK-99/trace")
+        assert held_trace.status_code == 200
+        assert held_trace.json() == {
+            "run_id": "20261014T100000Z_run1",
+            "scenario_id": "PACK-99",
+            "raw_log": "held out",
+            "held_out": True,
+        }
+        assert "TOP SECRET" not in held_trace.text
+
+        # Non-public ID without pack attestation is still withheld.
+        unlisted = await client.get("/api/runs/20261014T110000Z_run2/scenarios/HO-777/trace")
+        assert unlisted.status_code == 200
+        assert unlisted.json()["held_out"] is True
+        assert unlisted.json()["raw_log"] == "held out"
+
+        latest_trace = await client.get("/api/runs/latest/scenarios/TC-01/trace")
+        assert latest_trace.status_code == 200
+        assert latest_trace.json()["run_id"] == "20261014T120000Z_notrace"
+
+        assert (
+            await client.get("/api/runs/does-not-exist/scenarios/TC-01/trace")
+        ).status_code == 404
+        assert (
+            await client.get("/api/runs/20261014T120000Z_notrace/scenarios/TC-99/trace")
+        ).status_code == 404
+
+
+def test_list_session_summaries_projects_without_tool_eval_blobs(tmp_path) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    from tool_eval_bench.application.run_summary import session_entry
+
+    db_path = str(tmp_path / "benchmarks.sqlite")
+    with RunRepository(db_path=db_path) as repo:
+        repo.upsert_scenario_run(
+            {
+                **_sample_run("sess-tool-1", final_score=91),
+                "metadata": {"session_id": "sess-xyz"},
+            }
+        )
+        repo.upsert_scenario_run(
+            {
+                **_sample_run("sess-tool-2", final_score=84),
+                "metadata": {"session_id": "sess-xyz"},
+            }
+        )
+        repo.upsert_scenario_run(
+            {
+                "run_id": "sess-spec",
+                "run_type": "spec-bench",
+                "status": "completed",
+                "config": {"model": "Qwen/Qwen3-8B"},
+                "metadata": {"session_id": "sess-xyz"},
+                "scores": {"results": [{"effective_tg_tps": 120.5, "acceptance_rate": 0.75}]},
+            }
+        )
+        # Verify invalid JSON returns None safely rather than crashing.
+        with closing(sqlite3.connect(db_path)) as conn, conn:
+            conn.execute(
+                "INSERT INTO scenario_runs(run_id, created_at, status, model, config_json, scores_json, metadata_json, run_type, session_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "sess-bad-json",
+                    "2099-10-14T13:00:00Z",
+                    "completed",
+                    "Qwen/Qwen3-8B",
+                    "{not-json",
+                    "{not-json",
+                    "{}",
+                    "tool_eval",
+                    "sess-xyz",
+                ),
+            )
+
+        siblings = repo.list_session_summaries("sess-xyz", exclude_run_id="sess-tool-1")
+        assert [row["run_id"] for row in siblings] == ["sess-tool-2", "sess-spec", "sess-bad-json"]
+        assert siblings[0]["scores"] is None
+        assert siblings[0]["final_score"] == 84
+        assert "config" not in siblings[0]
+        assert siblings[1]["scores"] is not None
+        assert siblings[2]["final_score"] is None
+
+        entries = [session_entry(row) for row in siblings]
+        assert entries[0]["final_score"] == 84
+        assert entries[0]["headline"] is None
+        assert entries[1]["headline"]["label"] == "effective decode"
+        assert entries[2]["final_score"] is None
+        assert set(entries[0]) == {
+            "run_id",
+            "run_type",
+            "type_label",
+            "status",
+            "created_at",
+            "final_score",
+            "rating",
+            "headline",
+        }
+
+
+def test_inspector_lazy_trace_fetch_patch_and_category_a11y_via_node() -> None:
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+
+    static_dir = Path(__file__).resolve().parents[1] / "src" / "tool_eval_bench" / "web" / "static"
+    state_url = (static_dir / "state.js").as_uri()
+    inspector_url = (static_dir / "inspector.js").as_uri()
+
+    script = f"""
+    function makeEl(tag) {{
+      const el = {{
+        tagName: tag.toUpperCase(),
+        id: "",
+        className: "",
+        textContent: "",
+        value: "",
+        hidden: false,
+        disabled: false,
+        scrollTop: 0,
+        parentNode: null,
+        dataset: {{}},
+        attributes: {{}},
+        children: [],
+        listeners: {{}},
+        style: {{ setProperty(k, v) {{ this[k] = v; }} }},
+        get nextSibling() {{
+          if (!this.parentNode) return null;
+          const idx = this.parentNode.children.indexOf(this);
+          return idx >= 0 ? this.parentNode.children[idx + 1] || null : null;
+        }},
+        setAttribute(k, v) {{ this.attributes[k] = String(v); if (k === "id") this.id = String(v); }},
+        removeAttribute(k) {{ delete this.attributes[k]; }},
+        addEventListener(t, fn) {{ (this.listeners[t] ||= []).push(fn); }},
+        appendChild(c) {{ c.parentNode = this; this.children.push(c); return c; }},
+        insertBefore(node, ref) {{
+          node.parentNode = this;
+          const idx = ref ? this.children.indexOf(ref) : -1;
+          if (idx >= 0) this.children.splice(idx, 0, node);
+          else this.children.push(node);
+          return node;
+        }},
+        remove() {{
+          if (!this.parentNode) return;
+          const idx = this.parentNode.children.indexOf(this);
+          if (idx >= 0) this.parentNode.children.splice(idx, 1);
+          this.parentNode = null;
+        }},
+        replaceChildren(...nodes) {{
+          this.children = [];
+          for (const n of nodes) if (n) this.appendChild(n);
+        }},
+        querySelector(sel) {{ return queryAll(this, sel)[0] || null; }},
+        querySelectorAll(sel) {{ return queryAll(this, sel); }},
+        closest() {{ return null; }},
+        focus() {{}},
+        scrollIntoView() {{}},
+      }};
+      return el;
+    }}
+    function matchesSel(el, sel) {{
+      if (sel.startsWith(".")) return String(el.className || "").split(/\\s+/).includes(sel.slice(1));
+      const m = sel.match(/^\\[data-([a-z-]+)="([^"]+)"\\]$/);
+      if (m) {{
+        const key = m[1].replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        return el.dataset?.[key] === m[2];
+      }}
+      return false;
+    }}
+    function queryAll(node, sel, acc = []) {{
+      for (const c of node.children || []) {{
+        if (matchesSel(c, sel)) acc.push(c);
+        queryAll(c, sel, acc);
+      }}
+      return acc;
+    }}
+    const pane = makeEl("div");
+    pane.id = "run-inspector";
+    globalThis.Node = Object;
+    globalThis.HTMLElement = Object;
+    globalThis.CSS = {{ escape: (s) => s }};
+    globalThis.window = {{ matchMedia: () => ({{ matches: false }}) }};
+    globalThis.requestAnimationFrame = () => {{}};
+    globalThis.document = {{
+      createElement: makeEl,
+      createElementNS: (_ns, tag) => makeEl(tag),
+      createTextNode: (t) => ({{ textContent: String(t), children: [] }}),
+      getElementById: (id) => (id === "run-inspector" ? pane : null),
+      querySelectorAll: () => [],
+      activeElement: null,
+      scrollingElement: {{ scrollTop: 0 }},
+    }};
+
+    const calls = [];
+    globalThis.fetch = async (url) => {{
+      calls.push(url);
+      if (url === "/api/runs/run-lazy?include_traces=0") {{
+        return {{
+          ok: true, status: 200,
+          json: async () => ({{
+            run_id: "run-lazy",
+            model: "qwen",
+            status: "completed",
+            final_score: 50,
+            scores: {{
+              scenario_results: [
+                {{ scenario_id: "TC-01", title: "Public", category: "A", category_label: "Tool Selection", status: "pass", points: 2, summary: "ok" }},
+                {{ scenario_id: "PACK-01", title: "held out", category: "held_out", category_label: "Held-Out Pack", status: "fail", points: 0, held_out: true, summary: "held out" }},
+              ],
+            }},
+          }}),
+        }};
+      }}
+      if (url === "/api/runs/run-lazy/scenarios/TC-01/trace") {{
+        return {{
+          ok: true, status: 200,
+          json: async () => ({{ run_id: "run-lazy", scenario_id: "TC-01", raw_log: "LAZY TRACE BODY", held_out: false }}),
+        }};
+      }}
+      throw new Error("Unexpected url: " + url);
+    }};
+
+    const inspector = await import({json.dumps(inspector_url)});
+    await import({json.dumps(state_url)});
+    await inspector.selectRun("run-lazy");
+    if (calls.join(",") !== "/api/runs/run-lazy?include_traces=0") {{
+      throw new Error("Expected include_traces=0 fetch, got: " + calls.join(","));
+    }}
+    const heroBefore = pane.querySelector(".hero");
+    const tc01Row = pane.querySelector('[data-scenario-id="TC-01"]');
+    const catLetter = tc01Row.querySelector(".cat-letter");
+    const catHidden = tc01Row.querySelector(".visually-hidden");
+    if (catLetter.attributes["aria-hidden"] !== "true" || catHidden.textContent !== "Tool Selection") {{
+      throw new Error("Category accessibility markup missing in inspector row");
+    }}
+
+    // Expand TC-01: patches row in place and fetches trace once.
+    tc01Row.querySelector(".disclosure").listeners.click[0]();
+    for (let i = 0; i < 16; i++) await Promise.resolve();
+    if (pane.querySelector(".hero") !== heroBefore) {{
+      throw new Error("Expanding scenario tore down inspector hero instead of patching row");
+    }}
+    const traceEl = pane.querySelector('[data-trace-for="TC-01"]');
+    if (!traceEl || traceEl.textContent !== "LAZY TRACE BODY") {{
+      throw new Error("Lazy trace not patched into expanded row");
+    }}
+    if (calls.filter((u) => u.endsWith("/TC-01/trace")).length !== 1) {{
+      throw new Error("Expected exactly 1 trace fetch for TC-01");
+    }}
+
+    // Collapse and re-expand TC-01: hits cache with 0 extra fetches.
+    tc01Row.querySelector(".disclosure").listeners.click[0]();
+    if (pane.querySelector('[data-detail-for="TC-01"]')) {{
+      throw new Error("Collapsing row did not remove detail row");
+    }}
+    tc01Row.querySelector(".disclosure").listeners.click[0]();
+    if (pane.querySelector('[data-trace-for="TC-01"]').textContent !== "LAZY TRACE BODY") {{
+      throw new Error("Cached trace missing on re-expand");
+    }}
+    if (calls.filter((u) => u.endsWith("/TC-01/trace")).length !== 1) {{
+      throw new Error("Re-expanding TC-01 should reuse cache");
+    }}
+
+    // Held-out row shows "held out" with 0 trace fetches.
+    const packRow = pane.querySelector('[data-scenario-id="PACK-01"]');
+    packRow.querySelector(".disclosure").listeners.click[0]();
+    if (pane.querySelector('[data-trace-for="PACK-01"]').textContent !== "held out") {{
+      throw new Error("Held-out row did not render redacted trace text");
+    }}
+    if (calls.some((u) => u.includes("PACK-01"))) {{
+      throw new Error("Held-out row must not fetch trace endpoint");
+    }}
+    """
+    proc = subprocess.run(  # noqa: S603
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.asyncio
 async def test_gzip_compresses_json_but_skips_sse(seeded_db: str) -> None:
     app = create_app(token=TEST_TOKEN)
     async with web_client(app) as client:
@@ -906,3 +1248,67 @@ def test_styles_wcag_contrast_layout_and_index_semantics() -> None:
     rank3_line = next(ln for ln in css.splitlines() if ln.startswith(".rank-3 {"))
     for stop in re.findall(r"#[0-9a-fA-F]{6}", rank3_line)[:2]:
         assert _contrast("#431407", stop) >= 4.5, f"rank-3 stop {stop}"
+
+    # Chip background mixes onto var(--surface) (not transparent) and meets 4.5:1 OKLab contrast.
+    chip_block = css.split(".chip {", 1)[1].split("}", 1)[0]
+    assert "color-mix(in oklab, var(--chip, var(--neutral)) 14%, var(--surface))" in chip_block
+    assert "transparent);" not in chip_block.split("background:", 1)[1].split(";", 1)[0]
+
+    def _srgb_to_lin(c: float) -> float:
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    def _oklab_mix_lum(fg_hex: str, alpha: float, bg_hex: str) -> float:
+        def _to_lin(hx: str) -> tuple[float, float, float]:
+            h = hx.lstrip("#")
+            return tuple(_srgb_to_lin(int(h[i : i + 2], 16) / 255.0) for i in (0, 2, 4))  # type: ignore[return-value]
+
+        def _to_oklab(r: float, g: float, b: float) -> tuple[float, float, float]:
+            lc = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b) ** (1.0 / 3.0)
+            mc = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b) ** (1.0 / 3.0)
+            sc = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b) ** (1.0 / 3.0)
+            return (
+                0.2104542553 * lc + 0.7936177850 * mc - 0.0040720468 * sc,
+                1.9779984951 * lc - 2.4285922050 * mc + 0.4505937099 * sc,
+                0.0259040371 * lc + 0.7827717662 * mc - 0.8086757660 * sc,
+            )
+
+        fl, fa, fb = _to_oklab(*_to_lin(fg_hex))
+        bl, ba, bb = _to_oklab(*_to_lin(bg_hex))
+        ml = fl * alpha + bl * (1.0 - alpha)
+        ma = fa * alpha + ba * (1.0 - alpha)
+        mb = fb * alpha + bb * (1.0 - alpha)
+        l_val = (ml + 0.3963377774 * ma + 0.2158037573 * mb) ** 3
+        m_val = (ml - 0.1055613458 * ma - 0.0638541728 * mb) ** 3
+        s_val = (ml - 0.0894841775 * ma - 1.2914855480 * mb) ** 3
+        rr = max(0.0, min(1.0, 4.0767416621 * l_val - 3.3077115913 * m_val + 0.2309699292 * s_val))
+        gg = max(0.0, min(1.0, -1.2684380046 * l_val + 2.6097574011 * m_val - 0.3413193965 * s_val))
+        bb_out = max(
+            0.0, min(1.0, -0.0041960863 * l_val - 0.7034186147 * m_val + 1.7076147010 * s_val)
+        )
+        return 0.2126 * rr + 0.7152 * gg + 0.0722 * bb_out
+
+    chip_tokens = (
+        "--pass",
+        "--partial",
+        "--fail",
+        "--info",
+        "--accent",
+        "--text-3",
+        "--accent-2",
+        "--neutral",
+    )
+    for mode, tokens in (("dark", dark), ("light", light)):
+        for tok in chip_tokens:
+            fg_lum = _srgb_lum(tokens[tok])
+            bg_lum = _oklab_mix_lum(tokens[tok], 0.14, tokens["--surface"])
+            ratio = (max(fg_lum, bg_lum) + 0.05) / (min(fg_lum, bg_lum) + 0.05)
+            assert ratio >= 4.5, f"{mode} chip {tok} contrast {ratio:.2f} < 4.5"
+
+    # Verdict and discordant selector wrap cleanly on narrow viewports.
+    verdict_block = css.split(".verdict {", 1)[1].split("\n}", 1)[0]
+    assert "flex-wrap: wrap;" in verdict_block
+    assert "& .chip { white-space: normal;" in verdict_block
+    assert "& .mono { min-width: 0; overflow-wrap: anywhere; }" in verdict_block
+    selector_block = css.split("#cmp-discordant-selector {", 1)[1].split("}", 1)[0]
+    assert "min-width: 0;" in selector_block
+    assert "overflow-wrap: anywhere;" in selector_block

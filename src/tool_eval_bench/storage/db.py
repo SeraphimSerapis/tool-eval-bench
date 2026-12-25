@@ -733,6 +733,15 @@ class RunRepository:
             ).fetchall()
         return {scenario_id: raw_log for scenario_id, raw_log in rows}
 
+    def get_scenario_trace(self, run_id: str, scenario_id: str) -> str | None:
+        """Return the externalized raw trace for one scenario, or ``None`` if absent."""
+        with self._read_snapshot() as conn:
+            row = conn.execute(
+                "SELECT raw_log FROM scenario_traces WHERE run_id=? AND scenario_id=?",
+                (run_id, scenario_id),
+            ).fetchone()
+        return str(row[0]) if row is not None else None
+
     def _get_in_snapshot(
         self, conn: sqlite3.Connection, run_id: str, *, include_traces: bool = True
     ) -> dict[str, Any] | None:
@@ -996,6 +1005,56 @@ class RunRepository:
                 (session_id,),
             ).fetchall()
         return [_run_from_row(r) for r in rows]
+
+    def list_session_summaries(
+        self, session_id: str, *, exclude_run_id: str | None = None
+    ) -> List[dict[str, Any]]:
+        """Return lightweight sibling session rows without loading tool_eval blobs or config."""
+        where = (
+            " WHERE session_id = ? AND run_id != ?"
+            if exclude_run_id is not None
+            else " WHERE session_id = ?"
+        )
+        params: tuple[str, ...] = (
+            (session_id, exclude_run_id) if exclude_run_id is not None else (session_id,)
+        )
+        query = (
+            "SELECT run_id, run_type, status, created_at, "
+            "CASE WHEN COALESCE(run_type, 'tool_eval') = 'tool_eval' "
+            "THEN json_extract(CASE WHEN json_valid(scores_json) THEN scores_json END, '$.final_score') "
+            "ELSE NULL END, "
+            "CASE WHEN COALESCE(run_type, 'tool_eval') = 'tool_eval' "
+            "THEN json_extract(CASE WHEN json_valid(scores_json) THEN scores_json END, '$.rating') "
+            "ELSE NULL END, "
+            "CASE WHEN COALESCE(run_type, 'tool_eval') != 'tool_eval' THEN scores_json ELSE NULL END "
+            "FROM scenario_runs"
+        )
+        query += where + " ORDER BY created_at, rowid"
+        with self._read_snapshot() as conn:
+            rows = conn.execute(query, params).fetchall()
+        summaries: list[dict[str, Any]] = []
+        for r in rows:
+            scores_raw = r[6]
+            scores_obj: dict[str, Any] | None = None
+            if scores_raw:
+                try:
+                    parsed = json.loads(scores_raw)
+                except (json.JSONDecodeError, TypeError, RecursionError):
+                    parsed = None
+                if isinstance(parsed, dict):
+                    scores_obj = parsed
+            summaries.append(
+                {
+                    "run_id": r[0],
+                    "run_type": r[1],
+                    "status": r[2],
+                    "created_at": r[3],
+                    "final_score": r[4],
+                    "rating": r[5],
+                    "scores": scores_obj,
+                }
+            )
+        return summaries
 
     def latest_session_id(
         self,

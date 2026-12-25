@@ -1,8 +1,8 @@
 // Cohort leaderboard view.
 
-import { byId, fmtTokens, h, heatClass, icon, setChildren, tierFor } from "./dom.js";
+import { byId, fmtTokens, h, heatClass, icon, preserveFocus, setChildren, splitModel, tierFor } from "./dom.js";
 import { ensureSchema, fetchJson, state } from "./state.js";
-import { bar, emptyState, modelBlock, ppfBar, renderTable } from "./components.js";
+import { bar, categoryLegend, emptyState, ppfBar, renderTable } from "./components.js";
 
 let nav = null;
 let leaderboardDebounce = null;
@@ -74,25 +74,35 @@ function rerenderFilteredLeaderboard() {
 function leaderboardRow(row, categories) {
   const total = (row.passes || 0) + (row.partials || 0) + (row.fails || 0);
   const open = () => nav?.openRun(row.run_id);
+  const { org, name } = splitModel(row.model);
+  const ariaLabel = row.reviewer_model
+    ? `Open run for ${row.model} with reviewer ${row.reviewer_model}`
+    : `Open run for ${row.model}`;
   return h(
     "tr",
     {
       class: "lb-row row-click",
-      dataset: { runId: row.run_id },
-      tabindex: "0",
-      onclick: open,
-      onkeydown: (ev) => {
-        if (ev.key === "Enter" || ev.key === " ") {
-          ev.preventDefault();
-          open();
-        }
+      onclick: (ev) => {
+        if (!ev.target.closest("button")) open();
       },
     },
     h("td", { class: "sticky-col sticky-rank" }, h("span", { class: `rank ${row.cohort_rank <= 3 ? `rank-${row.cohort_rank}` : ""}`, text: row.cohort_rank })),
     h(
       "td",
       { class: "sticky-col sticky-model" },
-      modelBlock(row.model, "model-cell"),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "model-cell lb-model-btn",
+          dataset: { runId: row.run_id },
+          "aria-label": ariaLabel,
+          title: row.model,
+          onclick: open,
+        },
+        org ? h("span", { class: "org", text: org }) : null,
+        h("span", { class: "name", text: name })
+      ),
       // A paired score belongs to the model and its reviewer together.
       row.reviewer_model ? h("div", { class: "run-meta muted", text: `+ reviewer ${row.reviewer_model}` }) : null
     ),
@@ -257,9 +267,7 @@ export function renderLeaderboardView(data, schema) {
     )
   );
 
-  const catLegend = categories.length
-    ? h("div", { class: "cat-legend" }, categories.map((cat) => h("span", {}, h("b", { text: cat }), ` ${labels[cat] || ""}`)))
-    : null;
+  const catLegend = categoryLegend(categories.map((cat) => ({ id: cat, label: labels[cat] || "" })));
 
-  setChildren(results, ...tables, catLegend);
+  preserveFocus(results, () => setChildren(results, ...tables, catLegend));
 }

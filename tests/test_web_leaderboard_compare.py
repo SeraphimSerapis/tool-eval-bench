@@ -1134,6 +1134,248 @@ async def test_compare_excludes_infrastructure_failures_from_summary_and_deltas(
     assert by_id["TC-02"]["duration_delta"] is None
 
 
+def test_leaderboard_a11y_button_and_compare_lazy_trace_via_node() -> None:
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+
+    static_dir = Path(__file__).resolve().parents[1] / "src" / "tool_eval_bench" / "web" / "static"
+    state_url = (static_dir / "state.js").as_uri()
+    compare_url = (static_dir / "compare.js").as_uri()
+    lb_url = (static_dir / "leaderboard.js").as_uri()
+
+    script = f"""
+    function makeEl(tag) {{
+      return {{
+        tagName: tag.toUpperCase(),
+        id: "",
+        className: "",
+        textContent: "",
+        value: "",
+        hidden: false,
+        disabled: false,
+        parentNode: null,
+        dataset: {{}},
+        attributes: {{}},
+        children: [],
+        listeners: {{}},
+        style: {{ setProperty(k, v) {{ this[k] = v; }} }},
+        get nextSibling() {{
+          if (!this.parentNode) return null;
+          const idx = this.parentNode.children.indexOf(this);
+          return idx >= 0 ? this.parentNode.children[idx + 1] || null : null;
+        }},
+        setAttribute(k, v) {{ this.attributes[k] = String(v); if (k === "id") this.id = String(v); }},
+        removeAttribute(k) {{ delete this.attributes[k]; }},
+        addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }},
+        appendChild(c) {{ c.parentNode = this; this.children.push(c); return c; }},
+        insertBefore(node, ref) {{
+          node.parentNode = this;
+          const idx = ref ? this.children.indexOf(ref) : -1;
+          if (idx >= 0) this.children.splice(idx, 0, node);
+          else this.children.push(node);
+          return node;
+        }},
+        remove() {{
+          if (!this.parentNode) return;
+          const idx = this.parentNode.children.indexOf(this);
+          if (idx >= 0) this.parentNode.children.splice(idx, 1);
+          this.parentNode = null;
+        }},
+        replaceChildren(...nodes) {{
+          this.children = [];
+          for (const n of nodes) if (n) this.appendChild(n);
+        }},
+        contains(target) {{
+          if (target === this) return true;
+          return this.children.some((c) => c.contains?.(target));
+        }},
+        querySelector(sel) {{ return queryAll(this, sel)[0] || null; }},
+        querySelectorAll(sel) {{ return queryAll(this, sel); }},
+        focus() {{ focusCalls.push(this.dataset?.runId || this.id || this.tagName); }},
+      }};
+    }}
+    function matchesSel(el, sel) {{
+      if (sel.includes(" ")) {{
+        const [parentSel, childSel] = sel.split(" ", 2);
+        return matchesSel(el, parentSel) && queryAll(el, childSel).length > 0;
+      }}
+      if (sel.startsWith(".")) return String(el.className || "").split(/\\s+/).includes(sel.slice(1));
+      const m = sel.match(/^\\[data-([a-z-]+)="([^"]+)"\\]$/);
+      if (m) {{
+        const key = m[1].replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        return el.dataset?.[key] === m[2];
+      }}
+      return false;
+    }}
+    function queryAll(node, sel, acc = []) {{
+      if (sel.includes(" ")) {{
+        const [pSel, cSel] = sel.split(" ", 2);
+        for (const p of queryAll(node, pSel)) queryAll(p, cSel, acc);
+        return acc;
+      }}
+      for (const c of node.children || []) {{
+        if (matchesSel(c, sel)) acc.push(c);
+        queryAll(c, sel, acc);
+      }}
+      return acc;
+    }}
+    const focusCalls = [];
+    const root = makeEl("div");
+    const cmpWs = makeEl("div"); cmpWs.id = "compare-workspace";
+    const lbWs = makeEl("div"); lbWs.id = "leaderboard-workspace";
+    root.appendChild(cmpWs);
+    root.appendChild(lbWs);
+    const findById = (n, id) => n.id === id ? n : (n.children || []).reduce((a, c) => a || findById(c, id), null);
+    globalThis.Node = Object;
+    globalThis.HTMLElement = Object;
+    globalThis.CSS = {{ escape: (s) => s }};
+    globalThis.window = {{ matchMedia: () => ({{ matches: false }}) }};
+    globalThis.requestAnimationFrame = () => {{}};
+    globalThis.document = {{
+      createElement: makeEl,
+      createElementNS: (_ns, tag) => makeEl(tag),
+      createTextNode: (t) => ({{ textContent: String(t), children: [] }}),
+      getElementById: (id) => findById(root, id),
+      querySelectorAll: () => [],
+      activeElement: null,
+      scrollingElement: {{ scrollTop: 0 }},
+    }};
+
+    const calls = [];
+    globalThis.fetch = async (url) => {{
+      calls.push(url);
+      if (url.startsWith("/api/compare?")) {{
+        return {{
+          ok: true, status: 200,
+          json: async () => ({{
+            run_a: {{ run_id: "run-a", model: "org/alpha", final_score: 50 }},
+            run_b: {{ run_id: "run-b", model: "org/beta", final_score: 100 }},
+            summary: {{ improved: 1, regressed: 0, unchanged: 0, total_points_a: 0, total_points_b: 2, total_delta: 2, score_a: 50, score_b: 100, score_delta: 50 }},
+            mcnemar: {{ discordant_pairs: 1, significant: false, p_value: 1, chi2: 0, a_only_pass: 0, b_only_pass: 1 }},
+            paired_stats: {{ verdict: "inconclusive_noise", shared_count: 1, mean_pct_delta: 100, ci95_low_pct: 100, ci95_high_pct: 100, sign_p_value: 1 }},
+            deltas: [
+              {{ scenario_id: "TC-01", title: "One", outcome: "improved", points_delta: 2, duration_delta: 0.1, a: {{ status: "fail", points: 0 }}, b: {{ status: "pass", points: 2 }} }},
+              {{ scenario_id: "PACK-01", title: "held out", outcome: "unchanged", points_delta: 0, duration_delta: 0, a: {{ status: "pass", points: 2, held_out: true }}, b: {{ status: "pass", points: 2, held_out: true }} }},
+            ],
+          }}),
+        }};
+      }}
+      if (url === "/api/runs/run-a/scenarios/TC-01/trace") {{
+        return {{ ok: true, status: 200, json: async () => ({{ run_id: "run-a", scenario_id: "TC-01", raw_log: "TRACE-A", held_out: false }}) }};
+      }}
+      if (url === "/api/runs/run-b/scenarios/TC-01/trace") {{
+        return {{ ok: true, status: 200, json: async () => ({{ run_id: "run-b", scenario_id: "TC-01", raw_log: "TRACE-B", held_out: false }}) }};
+      }}
+      throw new Error("Unexpected url " + url);
+    }};
+
+    const {{ state }} = await import({json.dumps(state_url)});
+    const lb = await import({json.dumps(lb_url)});
+    const cmp = await import({json.dumps(compare_url)});
+
+    const opened = [];
+    lb.initLeaderboard({{ openRun: (id) => opened.push(id) }});
+    const lbData = {{
+      rows: [
+        {{ run_id: "r1", model: "Qwen/Qwen3-8B", reviewer_model: "critic-7b", cohort_rank: 1, cohort_fingerprint: "c1", cohort_label: "Cohort 1", passes: 1, partials: 0, fails: 0, cat_scores: {{ A: 90 }} }},
+        {{ run_id: "r2", model: "Llama-3", cohort_rank: 2, cohort_fingerprint: "c1", cohort_label: "Cohort 1", passes: 0, partials: 1, fails: 0, cat_scores: {{ A: 50 }} }},
+      ],
+      cohorts: [{{ cohort_fingerprint: "c1", cohort_label: "Cohort 1", count: 2 }}],
+      categories: ["A"],
+    }};
+    const schema = {{ categories: [{{ id: "A", label: "Tool Selection" }}] }};
+    lb.renderLeaderboardView(lbData, schema);
+    const lbRows = queryAll(findById(root, "lb-results"), ".lb-row");
+    if (lbRows.length !== 2) throw new Error("Expected 2 lb rows");
+    if (lbRows[0].attributes.tabindex !== undefined || lbRows[0].listeners.keydown) {{
+      throw new Error("lb-row must not carry tabindex or keydown");
+    }}
+    if (lbRows[0].dataset.runId !== undefined) {{
+      throw new Error("dataset.runId must live on the button, not tr");
+    }}
+    const btn1 = lbRows[0].querySelector(".lb-model-btn");
+    const btn2 = lbRows[1].querySelector(".lb-model-btn");
+    if (!btn1 || btn1.attributes.type !== "button" || btn1.dataset.runId !== "r1") {{
+      throw new Error("Expected accessible button with dataset.runId=r1");
+    }}
+    if (!btn1.attributes["aria-label"].includes("Qwen/Qwen3-8B") || !btn1.attributes["aria-label"].includes("critic-7b")) {{
+      throw new Error("Reviewer missing from aria-label: " + btn1.attributes["aria-label"]);
+    }}
+    if (!btn2.attributes["aria-label"].includes("Llama-3") || btn2.attributes["aria-label"].includes("reviewer")) {{
+      throw new Error("Unexpected aria-label for solo row: " + btn2.attributes["aria-label"]);
+    }}
+    // Clicking inside button ignores tr.onclick; clicking non-button cell opens run.
+    lbRows[0].listeners.click[0]({{ target: {{ closest: (s) => (s === "button" ? btn1 : null) }} }});
+    if (opened.length !== 0) throw new Error("tr.onclick should ignore clicks inside button");
+    lbRows[0].listeners.click[0]({{ target: {{ closest: () => null }} }});
+    if (opened.join(",") !== "r1") throw new Error("tr.onclick should open run on cell click");
+    btn1.listeners.click[0]();
+    if (opened.join(",") !== "r1,r1") throw new Error("button onclick should open run");
+
+    // preserveFocus restores focus to the runId button across re-render.
+    globalThis.document.activeElement = btn1;
+    lb.renderLeaderboardView(lbData, schema);
+    if (focusCalls.at(-1) !== "r1") {{
+      throw new Error("preserveFocus did not restore focus to r1 button");
+    }}
+    if (!queryAll(findById(root, "lb-results"), ".cat-legend").length) {{
+      throw new Error("Expected shared cat-legend in leaderboard");
+    }}
+
+    // Compare requests include_traces=0 and patches row DOM in place with lazy trace fetch + cache.
+    state.compare.runs = [
+      {{ run_id: "run-a", model: "org/alpha", status: "completed", scenario_count: 2 }},
+      {{ run_id: "run-b", model: "org/beta", status: "completed", scenario_count: 2 }},
+    ];
+    state.compare.leftId = "run-a";
+    state.compare.rightId = "run-b";
+    await cmp.loadCompareView({{ refreshRuns: false }});
+    if (!calls[0].includes("include_traces=0")) {{
+      throw new Error("Compare must request include_traces=0, got " + calls[0]);
+    }}
+    const headBefore = cmpWs.querySelector(".page-head");
+    const cmpRow = cmpWs.querySelector('[data-scenario-id="TC-01"]');
+    cmpRow.querySelector(".disclosure").listeners.click[0]();
+    for (let i = 0; i < 16; i++) await Promise.resolve();
+    if (cmpWs.querySelector(".page-head") !== headBefore) {{
+      throw new Error("Expanding compare row rebuilt workspace instead of patching row");
+    }}
+    if (cmpWs.querySelector('[data-detail-for="TC-01"] [data-trace-side="a"]').textContent !== "TRACE-A") {{
+      throw new Error("Compare side A trace not patched");
+    }}
+    if (cmpWs.querySelector('[data-detail-for="TC-01"] [data-trace-side="b"]').textContent !== "TRACE-B") {{
+      throw new Error("Compare side B trace not patched");
+    }}
+    const traceFetches = calls.filter((u) => u.endsWith("/trace")).length;
+    cmpRow.querySelector(".disclosure").listeners.click[0]();
+    cmpRow.querySelector(".disclosure").listeners.click[0]();
+    if (calls.filter((u) => u.endsWith("/trace")).length !== traceFetches || traceFetches !== 2) {{
+      throw new Error("Compare re-expand should hit trace cache");
+    }}
+    const packRow = cmpWs.querySelector('[data-scenario-id="PACK-01"]');
+    packRow.querySelector(".disclosure").listeners.click[0]();
+    if (cmpWs.querySelector('[data-detail-for="PACK-01"] [data-trace-side="a"]').textContent !== "held out") {{
+      throw new Error("Compare held-out row should display held out");
+    }}
+    if (calls.some((u) => u.includes("PACK-01"))) {{
+      throw new Error("Compare held-out row must not fetch trace");
+    }}
+    """
+    proc = subprocess.run(  # noqa: S603
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
 @pytest.mark.asyncio
 async def test_leaderboard_cache_hits_and_invalidates_on_write(
     leaderboard_db: str, monkeypatch: pytest.MonkeyPatch

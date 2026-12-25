@@ -14,6 +14,46 @@ function deriveLivePhase(live) {
   return live.runId ? "connecting" : "idle";
 }
 
+function syncLiveResultIndex(live) {
+  const index = new Map();
+  const counts = { pass: 0, partial: 0, fail: 0 };
+  const arr = Array.isArray(live.results) ? live.results : [];
+  for (let i = 0; i < arr.length; i += 1) {
+    const item = arr[i];
+    const sid = item?.scenario_id;
+    if (sid) index.set(sid, i);
+    const status = item?.status;
+    if (status === "pass" || status === "partial" || status === "fail") {
+      counts[status] += 1;
+    }
+  }
+  live.resultIndex = index;
+  live.counts = counts;
+}
+
+export function recordLiveResult(item) {
+  const live = state.live;
+  const sid = item?.scenario_id;
+  if (!sid) return false;
+  const existingIdx = live.resultIndex.get(sid);
+  const isUpdate = existingIdx !== undefined && live.results[existingIdx]?.scenario_id === sid;
+  if (isUpdate) {
+    const prevStatus = live.results[existingIdx]?.status;
+    if (prevStatus === "pass" || prevStatus === "partial" || prevStatus === "fail") {
+      live.counts[prevStatus] = Math.max(0, live.counts[prevStatus] - 1);
+    }
+    live.results[existingIdx] = item;
+  } else {
+    live.resultIndex.set(sid, live.results.length);
+    live.results.push(item);
+  }
+  const nextStatus = item.status;
+  if (nextStatus === "pass" || nextStatus === "partial" || nextStatus === "fail") {
+    live.counts[nextStatus] += 1;
+  }
+  return isUpdate;
+}
+
 export const state = {
   activeView: "history",
   runs: [],
@@ -42,6 +82,8 @@ export const state = {
     activeScenarios: new Map(),
     turns: [],
     results: [],
+    resultIndex: new Map(),
+    counts: { pass: 0, partial: 0, fail: 0 },
     managed: true,
     persisted: true,
     stoppingRunId: null,
@@ -181,6 +223,7 @@ export const state = {
   },
   set liveResults(value) {
     this.live.results = value;
+    syncLiveResultIndex(this.live);
   },
   get liveManaged() {
     return this.live.managed;
@@ -460,6 +503,8 @@ export function resetLiveState({
   state.live.activeScenario = null;
   state.live.turns = [];
   state.live.results = [];
+  state.live.resultIndex = new Map();
+  state.live.counts = { pass: 0, partial: 0, fail: 0 };
   state.live.managed = true;
   state.live.persisted = true;
   state.live.stoppingRunId = null;
@@ -506,4 +551,34 @@ export function postJson(url, body, options) {
 export async function ensureSchema() {
   if (!state.launcherSchema) state.launcherSchema = await fetchJson("/api/schema");
   return state.launcherSchema;
+}
+
+const scenarioTraceCache = new Map();
+const scenarioTraceInFlight = new Map();
+
+function traceCacheKey(runId, scenarioId) {
+  return `${runId}\0${scenarioId}`;
+}
+
+export function getCachedScenarioTrace(runId, scenarioId) {
+  if (!runId || !scenarioId) return undefined;
+  return scenarioTraceCache.get(traceCacheKey(runId, scenarioId));
+}
+
+export function fetchScenarioTrace(runId, scenarioId) {
+  const key = traceCacheKey(runId, scenarioId);
+  if (scenarioTraceCache.has(key)) return Promise.resolve(scenarioTraceCache.get(key));
+  if (scenarioTraceInFlight.has(key)) return scenarioTraceInFlight.get(key);
+  const url = `/api/runs/${encodeURIComponent(runId)}/scenarios/${encodeURIComponent(scenarioId)}/trace`;
+  const promise = fetchJson(url)
+    .then((res) => {
+      const entry = { raw_log: res.raw_log ?? "", held_out: Boolean(res.held_out) };
+      scenarioTraceCache.set(key, entry);
+      return entry;
+    })
+    .finally(() => {
+      scenarioTraceInFlight.delete(key);
+    });
+  scenarioTraceInFlight.set(key, promise);
+  return promise;
 }

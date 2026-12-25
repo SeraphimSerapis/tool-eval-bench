@@ -2,7 +2,7 @@
 
 import { byId, h, icon, setChildren } from "./dom.js";
 import { ensureSchema, MODEL_CUSTOM, postJson, state } from "./state.js";
-import { emptyState } from "./components.js";
+import { categoryLegend, emptyState } from "./components.js";
 import { connectLiveStream, renderLiveObserverPane } from "./live.js";
 
 let nav = null;
@@ -479,7 +479,8 @@ function renderLiveWorkspace() {
           )
         )
       ),
-      field("Scenario IDs", input("launch-scenarios", { class: "input mono", placeholder: "TC-01, TC-12, TC-46" }), "Optional; overrides the categories.")
+      field("Scenario IDs", input("launch-scenarios", { class: "input mono", placeholder: "TC-01, TC-12, TC-46" }), "Optional; overrides the categories."),
+      categoryLegend((schema.categories || []).map((cat) => ({ id: cat.id, label: cat.label })))
     )
   );
 
