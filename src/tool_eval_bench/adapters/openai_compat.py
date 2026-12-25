@@ -81,6 +81,35 @@ __all__ = [
 ]
 
 
+def _extract_content_text(value: Any, *, reasoning: bool = False, joiner: str = "") -> str:
+    """Extract text from a string, structured content/reasoning part list, or scalar."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts: list[str] = []
+        for part in value:
+            if not isinstance(part, dict):
+                continue
+            part_type = part.get("type")
+            if reasoning:
+                if part_type in ("thinking", "reasoning") and isinstance(part.get("thinking"), str):
+                    parts.append(part["thinking"])
+                elif part_type in (
+                    None,
+                    "text",
+                    "reasoning",
+                    "reasoning_text",
+                    "summary_text",
+                ) and isinstance(part.get("text"), str):
+                    parts.append(part["text"])
+            elif part_type == "text" and isinstance(part.get("text"), str):
+                parts.append(part["text"])
+        return joiner.join(parts)
+    return str(value)
+
+
 def _repair_streamed_tool_args(s: str) -> str:
     """Repair truncated JSON from streamed tool-call arguments."""
     return repair_json_object(s)
@@ -286,15 +315,20 @@ class _OpenAIStreamAccumulator:
             self.finish_reason = str(choices[0]["finish_reason"])
         raw_delta = choices[0].get("delta")
         delta = raw_delta if isinstance(raw_delta, dict) else {}
-        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+        raw_content = delta.get("content")
+        raw_reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+        content_text = _extract_content_text(raw_content) if raw_content else ""
+        reasoning_text = (
+            _extract_content_text(raw_reasoning, reasoning=True) if raw_reasoning else ""
+        )
 
-        if self.ttft_ms is None and (reasoning or delta.get("content") or delta.get("tool_calls")):
+        if self.ttft_ms is None and (reasoning_text or content_text or delta.get("tool_calls")):
             self.ttft_ms = (time.perf_counter() - started) * 1000
 
-        if delta.get("content"):
-            self.content_parts.append(str(delta["content"]))
-        if reasoning:
-            self.reasoning_parts.append(str(reasoning))
+        if content_text:
+            self.content_parts.append(content_text)
+        if reasoning_text:
+            self.reasoning_parts.append(reasoning_text)
 
         raw_tc_deltas = delta.get("tool_calls")
         filled_in_delta: set[int] = set()
@@ -639,20 +673,20 @@ class OpenAICompatibleAdapter(RetryingHTTPAdapter, BackendAdapter):
                 message = raw_message
             finish_reason = choices[0].get("finish_reason") or None
 
-        content = message.get("content") or ""
-        if isinstance(content, list):
-            content = " ".join(
-                part["text"]
-                for part in content
-                if isinstance(part, dict)
-                and part.get("type") == "text"
-                and isinstance(part.get("text"), str)
-            ).strip()
-        elif not isinstance(content, str):
-            content = str(content)
+        raw_content = message.get("content")
+        content = _extract_content_text(raw_content, joiner=" ")
+        if isinstance(raw_content, list):
+            content = content.strip()
 
         tool_calls = _normalize_tool_calls(message.get("tool_calls"))
-        reasoning = message.get("reasoning_content") or message.get("reasoning")
+        raw_reasoning = message.get("reasoning_content") or message.get("reasoning")
+        reasoning_text: str | None = (
+            _extract_content_text(raw_reasoning, reasoning=True)
+            if raw_reasoning is not None
+            else None
+        )
+        if isinstance(raw_reasoning, list) and not reasoning_text:
+            reasoning_text = None
 
         # Extract token usage (most OpenAI-compatible servers include this)
         raw_usage = data.get("usage")
@@ -667,7 +701,7 @@ class OpenAICompatibleAdapter(RetryingHTTPAdapter, BackendAdapter):
             tool_calls=tool_calls,
             raw_response=data,
             elapsed_ms=elapsed_ms,
-            reasoning=str(reasoning) if reasoning is not None else None,
+            reasoning=reasoning_text,
             message_extra_content=extra_content if isinstance(extra_content, dict) else None,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,

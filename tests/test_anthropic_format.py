@@ -1605,3 +1605,49 @@ async def test_transient_retry_after_sampling_fallback_keeps_sampling_stripped(
         assert not ({"temperature", "top_p", "top_k"} & seen[2].keys())
     finally:
         await adapter.aclose()
+
+
+def test_openai_endpoint_suffix_normalization() -> None:
+    from tool_eval_bench.utils.urls import (
+        canonical_endpoint_path,
+        chat_completions_url,
+        completions_url,
+        endpoint_identity,
+        legacy_endpoint_identities,
+        legacy_endpoint_identity,
+        models_url,
+        root_url,
+        versioned_base_url,
+    )
+
+    anth_openai = f"{ANTHROPIC_URL}/v1/chat/completions"
+    assert versioned_base_url(anth_openai) == f"{ANTHROPIC_URL}/v1"
+    assert chat_completions_url(anth_openai) == f"{ANTHROPIC_URL}/v1/chat/completions"
+    assert completions_url(anth_openai) == f"{ANTHROPIC_URL}/v1/completions"
+    assert models_url(anth_openai) == f"{ANTHROPIC_URL}/v1/models"
+    assert root_url(anth_openai) == ANTHROPIC_URL
+    assert canonical_endpoint_path("/v1/chat/completions", wire_format="openai") == ""
+    assert canonical_endpoint_path("/v1/completions", wire_format="openai") == ""
+    assert canonical_endpoint_path("/v1/models", wire_format="openai") == ""
+    assert canonical_endpoint_path("/v1/models", wire_format="gemini") == "/v1/models"
+    assert versioned_base_url("https://proxy.example/chat/completions?k=1") == (
+        "https://proxy.example/v1?k=1"
+    )
+    assert root_url("https://proxy.example/inference/v1/models?k=1") == (
+        "https://proxy.example/inference?k=1"
+    )
+    assert endpoint_identity(anth_openai, wire_format="openai") == endpoint_identity(
+        f"{ANTHROPIC_URL}/v1", wire_format="openai"
+    )
+    assert legacy_endpoint_identity(anth_openai) in legacy_endpoint_identities(
+        f"{ANTHROPIC_URL}/v1", wire_format="openai"
+    )
+    assert legacy_endpoint_identity(f"{ANTHROPIC_URL}/v1") in legacy_endpoint_identities(
+        anth_openai, wire_format="openai"
+    )
+    assert legacy_endpoint_identity("http://h/v1") not in legacy_endpoint_identities(
+        "http://h/v1/v1/chat/completions", wire_format="openai"
+    )
+    assert legacy_endpoint_identity("http://h/v1") != endpoint_identity(
+        "http://h/v1/v1/chat/completions", wire_format="openai"
+    )

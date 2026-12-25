@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 from tool_eval_bench.domain.plugin import BenchmarkResult
+from tool_eval_bench.plugins._runner import escape_md_cell
 from tool_eval_bench.plugins.decision.metrics import HIGH_CONFIDENCE
 from tool_eval_bench.plugins.decision.typed_decisions import (
     PRIOR_ACCURACY,
@@ -29,8 +30,7 @@ def bar(fraction: float, width: int = _BAR_WIDTH) -> str:
 
 
 def _cell(text: str, limit: int = 90) -> str:
-    flat = text.replace("|", "\\|").replace("\n", " ").strip()
-    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+    return escape_md_cell(text, limit)
 
 
 def attribution_line(d: dict[str, Any]) -> str:

@@ -1771,3 +1771,161 @@ def test_gsm8k_report_partitions_contradictory_outcome_without_double_counting()
     assert "**Truncated**: 1" in report
     assert "**Wrong answer**" not in report
     assert "**Server errors**" not in report
+
+
+def test_orphan_closing_think_handling() -> None:
+    assert strip_thinking("Step 1.\n</think>\n42") == "42"
+    assert strip_thinking("Step 1.\n</THINK>\n<think>Step 2.</think>\n42") == "42"
+    assert strip_thinking("Only reasoning\n</think>\n", fallback_to_thought=False) is None
+    assert (
+        strip_thinking("Only reasoning\n</think>\n", fallback_to_thought=True) == "Only reasoning\n"
+    )
+    assert strip_thinking("Step 1.\n</think>\n<think>unfinished", fallback_to_thought=False) is None
+    assert strip_thinking("Step 1.\n</think>\n<think>unfinished", fallback_to_thought=True) == ""
+    assert strip_thinking("   ", fallback_to_thought=False) == "   "
+    assert (
+        final_answer_text(
+            ChatCompletionResult(content="Only reasoning\n</think>\n", finish_reason="stop")
+        )
+        == "Only reasoning\n"
+    )
+    assert (
+        final_answer_text(
+            ChatCompletionResult(content="Only reasoning\n</think>\n", finish_reason="length")
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("#### 18 + 2 = 20", (20.0, "last_number")),
+        ("#### 18 - 2 = 16", (16.0, "last_number")),
+        ("#### 18 * 2 = 36", (36.0, "last_number")),
+        ("#### 18/2 = 9", (9.0, "last_number")),
+        ("#### 18/day", (18.0, "marker")),
+        ("#### 18 **dollars**", (18.0, "marker")),
+        ("1/2", (0.5, "last_number")),
+        ("The fraction is 1/2", (0.5, "last_number")),
+        ("Total is 5 1/2", (5.5, "last_number")),
+        ("Date: 12/25/2020", (None, "none")),
+        ("#### 10 20", (10.0, "marker")),
+        (r"\boxed{10 20}", (20.0, "last_number")),
+        ("#### 70 000", (70000.0, "marker")),
+        (r"\boxed{1 234 567.5}", (1234567.5, "boxed")),
+    ],
+)
+def test_gsm8k_batch1a_regressions(text: str, expected: tuple[float | None, str]) -> None:
+    assert gsm8k_extract(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        ("Final answer: A prime number.", (None, "none")),
+        ("The answer is A cat.", (None, "none")),
+        ("Option: A better choice.", (None, "none")),
+        ("A ball rolls down.", (None, "none")),
+        ("I choose A over B.", ("A", "answer_pattern")),
+        (r"Hence \boxed{\textbf{C}}.", ("C", "answer_pattern")),
+        ("Option: (A) is wrong. The answer is B.", ("B", "answer_pattern")),
+        ("Option: (A) is wrong. Answer: C.", ("C", "answer_pattern")),
+        ("Option: (A) is wrong. Final answer: D.", ("D", "answer_pattern")),
+        ("Final answer: B. Wait, the answer is C.", ("C", "answer_pattern")),
+        ("The answer is B. Wait, final answer: C.", ("C", "answer_pattern")),
+        ("The answer is B. Wait, answer: C.", ("C", "answer_pattern")),
+    ],
+)
+def test_mcq_batch1a_regressions(response: str, expected: tuple[str | None, str]) -> None:
+    assert mmlu_extract(response) == expected
+    assert mmlu_pro_extract(response, num_options=4) == expected
+
+
+def test_ifeval_and_needle_batch1a_regressions() -> None:
+    from tool_eval_bench.plugins.ifeval.checkers import check_instruction
+    from tool_eval_bench.plugins.needle.haystack import NeedleCase, grade_response
+
+    assert check_instruction(
+        "language:response_language", "This is a response in English.", {"language": "en-US"}
+    )
+    assert check_instruction("language:response_language", "Hello world", {"language": "en"})
+    assert check_instruction(
+        "language:response_language",
+        "Esta es una respuesta en español para el proyecto.",
+        {"language": "es-MX"},
+    )
+    assert not check_instruction(
+        "language:response_language",
+        "Esta es una respuesta en español para el proyecto.",
+        {"language": "en"},
+    )
+    assert check_instruction(
+        "language:response_language",
+        "Ceci est une réponse en français pour le projet.",
+        {"language": "fr-CA"},
+    )
+    assert not check_instruction(
+        "language:response_language",
+        "Ceci est une réponse en français pour le projet.",
+        {"language": "en"},
+    )
+    assert not check_instruction(
+        "language:response_language",
+        "Das ist eine deutsche Antwort und die Aussage ist klar.",
+        {"language": "en"},
+    )
+    assert not check_instruction(
+        "language:response_language", "你好世界这是中文回复", {"language": "ja-JP"}
+    )
+    assert check_instruction(
+        "language:response_language", "こんにちは世界これは日本語です", {"language": "ja-JP"}
+    )
+
+    assert not check_instruction(
+        "detectable_format:constrained_response",
+        "I am tired.",
+        {"allowed_responses": ["red", "blue"]},
+    )
+    assert not check_instruction(
+        "detectable_format:constrained_response",
+        "I know.",
+        {"allowed_responses": ["yes", "no"]},
+    )
+    assert check_instruction(
+        "detectable_format:constrained_response",
+        "I choose red.",
+        {"allowed_responses": ["red", "blue"]},
+    )
+
+    assert not check_instruction(
+        "detectable_content:postscript", "Visit app.s.com today.", {"postscript_marker": "P.S."}
+    )
+    assert not check_instruction(
+        "detectable_content:postscript", "p.s.com", {"postscript_marker": "P.S."}
+    )
+    assert not check_instruction(
+        "detectable_content:postscript", "Visit app.p.s.com", {"postscript_marker": "P.P.S"}
+    )
+    assert check_instruction(
+        "detectable_content:postscript", "Main text. P.S. Call me.", {"postscript_marker": "P.S."}
+    )
+    assert check_instruction(
+        "detectable_content:postscript", "**P.S.** Note", {"postscript_marker": "P.S."}
+    )
+
+    assert not check_instruction("detectable_format:json_format", '{"x": NaN}', {})
+    assert not check_instruction("detectable_format:json_format", '{"x": Infinity}', {})
+    assert not check_instruction("detectable_format:json_format", '{"x": -Infinity}', {})
+
+    case = NeedleCase(
+        context_tokens=1024,
+        depth_percent=0.5,
+        needle="n",
+        question="q",
+        answer="4821",
+    )
+    for bad in ("4821.5", "4821.0", "0.4821", ".4821", "-4821", "\u22124821"):
+        assert grade_response(case, bad) is False
+    for good in ("The answer is 4821.", "4,821 pallets"):
+        assert grade_response(case, good) is True

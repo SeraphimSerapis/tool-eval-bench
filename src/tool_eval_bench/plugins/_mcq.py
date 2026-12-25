@@ -33,6 +33,117 @@ ROMAN_II_RE = re.compile(
 
 
 @dataclass(frozen=True, slots=True)
+class MCQCuePatterns:
+    """Compiled regexes for explicit MCQ answer cues and boxed answers."""
+
+    boxed_re: re.Pattern[str]
+    final_answer_re: re.Pattern[str]
+    answer_is_re: re.Pattern[str]
+    answer_colon_re: re.Pattern[str]
+    selection_re: re.Pattern[str]
+
+
+def _bare_letter_pattern(letter_class: str, valid_letters: str) -> str:
+    """Build a cue-target pattern guarding bare ``A`` and ``I`` against prose continuation.
+
+    Allows explicit option comparisons such as ``I choose A over B.`` while
+    rejecting indefinite-article and pronoun prose such as ``Answer: A ball
+    rolls down`` or ``Answer: I cannot solve this``.
+    """
+    lc = letter_class.lower()
+    other_letters = "".join(ch for ch in valid_letters if ch not in ("A", "I"))
+    parts = [rf"\({EMPH}([{letter_class}{lc}]){EMPH}\)"]
+    if "A" in valid_letters:
+        parts.append(
+            rf"(A)\b(?![\'’][A-Za-z]|{EMPH}[ \t]+"
+            rf"(?!(?i:over)[ \t]+{EMPH}\(?[{letter_class}]\)?(?![A-Za-z]))[A-Za-z])"
+        )
+    if "I" in valid_letters:
+        parts.append(rf"(I)\b(?![\'’][A-Za-z]|{EMPH}[ \t]+[A-Za-z])")
+    if other_letters:
+        parts.append(rf"([{other_letters}])\b(?![\'’][A-Za-z])")
+    parts.append(rf"([{lc}])(?={EMPH}\s*+[.)]?\s*+$)")
+    return rf"{EMPH}(?:{'|'.join(parts)})"
+
+
+def build_cue_patterns(letter_class: str, valid_letters: str) -> MCQCuePatterns:
+    """Compile shared MCQ answer-cue regexes for a range like ``'A-D'`` or ``'A-J'``."""
+    lc = letter_class.lower()
+    letter = _bare_letter_pattern(letter_class, valid_letters)
+    return MCQCuePatterns(
+        boxed_re=re.compile(
+            rf"\\boxed\{{\s*(?:\\(?:text|mathrm|mathbf|textbf)\{{\s*)?\(?([{letter_class}{lc}])\)?\s*\}}?\s*\}}"
+        ),
+        final_answer_re=re.compile(
+            rf"(?i:final\s+answer|i\s+(?:choose|select|pick)){EMPH}\s*+(?i:is|:)?{EMPH}\s*+{letter}"
+        ),
+        answer_is_re=re.compile(rf"(?i:(?:the\s+)?answer\s+is){EMPH}\s*+:?{EMPH}\s*+{letter}"),
+        answer_colon_re=re.compile(rf"(?i:answer){EMPH}\s*+:{EMPH}\s*+{letter}"),
+        selection_re=re.compile(
+            rf"(?i:(?:choose|select|pick)\s+|(?:option|choice|letter){EMPH}\s*+(?:is{EMPH}\s*+:?|:){EMPH}\s*+){letter}"
+        ),
+    )
+
+
+def build_standalone_letter_re(valid_letters: str) -> re.Pattern[str]:
+    """Compile a standalone-letter fallback regex guarding bare ``A`` and ``I`` prose."""
+    ai_letters = "".join(ch for ch in ("A", "I") if ch in valid_letters)
+    other_letters = "".join(ch for ch in valid_letters if ch not in ("A", "I"))
+    parts: list[str] = []
+    if ai_letters:
+        parts.append(rf"[{ai_letters}]\b(?![\'’][A-Za-z]|{EMPH}[ \t]+[A-Za-z])")
+    if other_letters:
+        parts.append(rf"[{other_letters}]\b")
+    return re.compile(rf"\b(?:{'|'.join(parts)})")
+
+
+def _last_valid_match(
+    pattern: re.Pattern[str],
+    text: str,
+    valid_set: set[str],
+) -> tuple[re.Match[str], str] | None:
+    matches = [
+        (m, letter) for m in pattern.finditer(text) if (letter := cue_letter(m)) in valid_set
+    ]
+    return matches[-1] if matches else None
+
+
+def extract_cue_answer(
+    text: str,
+    *,
+    patterns: MCQCuePatterns,
+    valid_set: set[str],
+) -> str | None:
+    """Return the highest-priority explicit MCQ answer cue in *text*, or ``None``.
+
+    ``\\boxed{...}`` wins first, then explicit final-answer cues (``Final
+    answer:``, ``I choose/select/pick``, ``The answer is``, ``Answer:``), where
+    the latest cue in *text* wins over earlier ones. Lower-confidence selection
+    cues (``Option:``, ``Choice:``, ``Letter:``, bare ``choose/select/pick``)
+    run only when no explicit final-answer cue matches.
+    """
+    boxed = _last_valid_match(patterns.boxed_re, text, valid_set)
+    if boxed is not None:
+        return boxed[1]
+
+    best_final: tuple[int, int, str] | None = None
+    for tiebreak, pattern in enumerate(
+        (patterns.answer_colon_re, patterns.answer_is_re, patterns.final_answer_re)
+    ):
+        found = _last_valid_match(pattern, text, valid_set)
+        if found is None:
+            continue
+        candidate = (found[0].end(), tiebreak, found[1])
+        if best_final is None or candidate > best_final:
+            best_final = candidate
+    if best_final is not None:
+        return best_final[2]
+
+    selected = _last_valid_match(patterns.selection_re, text, valid_set)
+    return selected[1] if selected is not None else None
+
+
+@dataclass(frozen=True, slots=True)
 class OpeningOptionPatterns:
     """Compiled regexes for detecting a response that opens with one option."""
 
