@@ -10,6 +10,7 @@ import math
 import random
 from dataclasses import replace
 from io import StringIO
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -65,6 +66,7 @@ from tool_eval_bench.runner.orchestrator import (
     _parse_tool_arguments,
     _repair_json_str,
     _scenario_seed_offset,
+    probe_tool_call_parsing,
     probe_tool_choice_required,
     run_all_scenarios,
     run_scenario,
@@ -1598,6 +1600,57 @@ async def test_malformed_response_guard_runner_and_probe() -> None:
         and "inconclusive; probe response was not valid JSON" in probe.detail
         and "finish_reason=None" in probe.detail
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("probe_fn", "attr"),
+    [
+        (probe_tool_choice_required, "enforced"),
+        (probe_tool_call_parsing, "parsed"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("call", "expected_intact"),
+    [
+        pytest.param(ProviderToolCall("c1", "probe_ping", '{"value": "ok"}'), True, id="intact"),
+        pytest.param(
+            ProviderToolCall("c1", "probe_ping", '{"value": null}'), False, id="value_none"
+        ),
+        pytest.param(
+            ProviderToolCall("c1", "probe_ping", '{"value": "   "}'), False, id="value_whitespace"
+        ),
+        pytest.param(ProviderToolCall("c1", "probe_ping", "{}"), False, id="value_missing"),
+        pytest.param(
+            SimpleNamespace(id="c1", name="probe_ping", arguments=None), False, id="args_none"
+        ),
+        pytest.param(
+            SimpleNamespace(id="c1", name="probe_ping", arguments=["ok"]), False, id="args_list"
+        ),
+        pytest.param(
+            SimpleNamespace(id="c1", name="probe_ping", arguments="ok"), False, id="args_str"
+        ),
+        pytest.param(
+            SimpleNamespace(id="c1", name="probe_ping", arguments=42), False, id="args_int"
+        ),
+        pytest.param(
+            ProviderToolCall("c1", "other_tool", '{"value": "ok"}'), False, id="wrong_name"
+        ),
+    ],
+)
+async def test_ping_probe_arguments_intact_validation(
+    probe_fn: Any,
+    attr: str,
+    call: Any,
+    expected_intact: bool,
+) -> None:
+    resp = ChatCompletionResult(content="", tool_calls=[call], finish_reason="tool_calls")
+    probe = await probe_fn(
+        _ma(resp), model="m", base_url="http://x", api_key=None, timeout_seconds=5
+    )
+    assert getattr(probe, attr) is True
+    assert probe.arguments_intact is expected_intact
+    assert ("empty arguments" in probe.detail) is (not expected_intact)
 
 
 def test_infra_failure_exclusion_and_error_classification() -> None:

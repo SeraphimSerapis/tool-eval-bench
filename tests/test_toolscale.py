@@ -6,9 +6,12 @@ import argparse
 import functools
 import json
 import logging
+import math
 from itertools import combinations_with_replacement
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from tool_eval_bench.domain.adapters import ChatCompletionResult, ProviderToolCall
 from tool_eval_bench.domain.tools_large import LARGE_TOOLSET
@@ -44,6 +47,7 @@ from tool_eval_bench.plugins.toolscale.similarity import TfidfSpace, ToolSimilar
 from tool_eval_bench.plugins.toolscale.stats import (
     bootstrap_mean_interval,
     repeat_design_effect,
+    sample_stddev,
     slope_per_doubling,
 )
 
@@ -1319,3 +1323,126 @@ def test_toolscale_catalog_caches_tool_defs_and_indexes_lookups() -> None:
         assert report_mod._cell(
             details, cell["count"], cell["similarity"], sl, cell_index=cell_index
         ) == report_mod._cell(details, cell["count"], cell["similarity"], sl)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [[], [42.0], [math.nan, 1.0], [math.inf, 1.0], [-math.inf, 1.0]],
+)
+def test_sample_stddev_edge_cases(values: list[float]) -> None:
+    assert sample_stddev(values) == 0.0
+
+
+@given(st.lists(st.floats(-1e6, 1e6, allow_nan=False, allow_infinity=False), max_size=30))
+@settings(max_examples=80, deadline=None)
+def test_sample_stddev_properties(values: list[float]) -> None:
+    sd = sample_stddev(values)
+    assert math.isfinite(sd) and sd >= 0.0
+    if len(values) < 2 or len(set(values)) == 1:
+        assert sd == 0.0
+
+
+@pytest.mark.parametrize(
+    ("resamples", "ci"),
+    [
+        (0, 0.95),
+        (-5, 0.95),
+        (10, 0.0),
+        (10, 1.0),
+        (10, -0.5),
+        (10, 1.5),
+        (10, math.nan),
+        (10, math.inf),
+        (10, -math.inf),
+    ],
+)
+def test_bootstrap_mean_interval_rejects_invalid_params(resamples: int, ci: float) -> None:
+    with pytest.raises(ValueError):
+        bootstrap_mean_interval([], resamples=resamples, ci=ci)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [[], [math.nan], [1.0, math.inf], [1.0, -math.inf]],
+)
+def test_bootstrap_mean_interval_empty_or_non_finite(values: list[float]) -> None:
+    assert bootstrap_mean_interval(values) == (0.0, 0.0)
+
+
+@given(
+    values=st.lists(
+        st.floats(-1e6, 1e6, allow_nan=False, allow_infinity=False), min_size=1, max_size=20
+    ),
+    resamples=st.integers(1, 60),
+    ci=st.floats(1e-4, 1.0 - 1e-4, allow_nan=False, allow_infinity=False),
+)
+@settings(max_examples=80, deadline=None)
+def test_bootstrap_mean_interval_properties(values: list[float], resamples: int, ci: float) -> None:
+    lo, hi = bootstrap_mean_interval(values, resamples=resamples, ci=ci)
+    assert (lo, hi) == bootstrap_mean_interval(values, resamples=resamples, ci=ci)
+    assert math.isfinite(lo) and math.isfinite(hi)
+    low_bound, high_bound = min(values), max(values)
+    tol = max(1e-9, max(abs(low_bound), abs(high_bound)) * 1e-9)
+    assert low_bound - tol <= lo <= hi <= high_bound + tol
+    if len(values) == 1 or resamples == 1:
+        assert lo == hi
+
+
+def test_repeat_design_effect_clamps_invalid_counts_and_handles_skew() -> None:
+    assert repeat_design_effect([(-2, 4), (10, 4), (2, 0), (1, -3)]) == repeat_design_effect(
+        [(0, 4), (4, 4)]
+    )
+    assert repeat_design_effect([(10**20, 10**20), (0, 1)]) == pytest.approx(2.0)
+
+
+@given(st.lists(st.tuples(st.integers(-10, 30), st.integers(-5, 20)), max_size=15))
+@settings(max_examples=80, deadline=None)
+def test_repeat_design_effect_properties(targets: list[tuple[int, int]]) -> None:
+    effect = repeat_design_effect(targets)
+    assert math.isfinite(effect) and effect >= 1.0
+    valid = [(min(t, max(0, h)), t) for h, t in targets if t > 0]
+    if not valid:
+        assert effect == 1.0
+    else:
+        upper = sum(t * t for _, t in valid) / sum(t for _, t in valid)
+        assert effect <= upper + 1e-12
+        assert effect == repeat_design_effect(valid)
+
+
+@pytest.mark.parametrize(
+    "points",
+    [
+        [],
+        [(0, 50.0), (4, 60.0)],
+        [(-2, 50.0), (4, 60.0)],
+        [(2, math.nan), (4, 60.0)],
+        [(2, math.inf), (4, 60.0)],
+        [(2, -math.inf), (4, 60.0)],
+        [(4, 10.0), (4, 20.0)],
+    ],
+)
+def test_slope_per_doubling_returns_none_on_invalid_or_degenerate_points(
+    points: list[tuple[int, float]],
+) -> None:
+    assert slope_per_doubling(points) is None
+
+
+@given(
+    st.lists(
+        st.tuples(
+            st.integers(1, 256),
+            st.floats(-1e6, 1e6, allow_nan=False, allow_infinity=False),
+        ),
+        min_size=2,
+        max_size=15,
+    )
+)
+@settings(max_examples=80, deadline=None)
+def test_slope_per_doubling_properties(points: list[tuple[int, float]]) -> None:
+    slope = slope_per_doubling(points)
+    if len({c for c, _ in points}) < 2:
+        assert slope is None
+    else:
+        assert slope is not None and math.isfinite(slope)
+        negated = slope_per_doubling([(c, -a) for c, a in points])
+        assert negated == pytest.approx(-slope)

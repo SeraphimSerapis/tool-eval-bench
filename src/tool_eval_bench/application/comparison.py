@@ -117,6 +117,8 @@ def _paired_bootstrap_ci95(
     seed: int,
 ) -> tuple[float, float]:
     """Compute a deterministic paired 95% percentile-bootstrap CI on the mean."""
+    if not math.isfinite(mean_pct_delta) or not all(math.isfinite(v) for v in pct_deltas):
+        return (0.0, 0.0)
     n = len(pct_deltas)
     if n == 0 or bootstrap_samples <= 0 or len(set(pct_deltas)) <= 1:
         return (mean_pct_delta, mean_pct_delta)
@@ -131,6 +133,8 @@ def _paired_bootstrap_ci95(
 
 def exact_two_sided_sign_p_value(regressed_count: int, improved_count: int) -> float:
     """Compute the exact two-sided binomial sign test p-value under p = 0.5."""
+    if regressed_count < 0 or improved_count < 0:
+        raise ValueError("regressed_count and improved_count must be non-negative")
     n_discordant = regressed_count + improved_count
     if n_discordant == 0:
         return 1.0

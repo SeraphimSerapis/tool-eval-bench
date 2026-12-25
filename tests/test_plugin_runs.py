@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from tool_eval_bench.adapters.base import (
     BackendAdapter,
     ChatCompletionResult,
 )
-from tool_eval_bench.plugins._runner import accuracy_interval_text, accuracy_result_details
+from tool_eval_bench.plugins._runner import (
+    accuracy_interval_text,
+    accuracy_result_details,
+    wilson_interval,
+)
 from tool_eval_bench.plugins.gsm8k.dataset import GSM8KItem
 from tool_eval_bench.plugins.gsm8k.plugin import GSM8KPlugin
 from tool_eval_bench.plugins.ifeval.dataset import IFEvalItem
@@ -890,3 +897,51 @@ def test_plugin_lifecycle_makes_live_transient_on_failure(
 
     assert orig_transient == [False]
     assert displays[-1]._live.transient is True
+
+
+@pytest.mark.parametrize(
+    ("successes", "total", "z", "expected"),
+    [
+        (math.nan, 10.0, 1.96, (0.0, 0.0)),
+        (math.inf, 10.0, 1.96, (0.0, 0.0)),
+        (-math.inf, 10.0, 1.96, (0.0, 0.0)),
+        (5.0, math.nan, 1.96, (0.0, 0.0)),
+        (5.0, math.inf, 1.96, (0.0, 0.0)),
+        (5.0, -math.inf, 1.96, (0.0, 0.0)),
+        (5.0, 10.0, math.nan, (0.0, 0.0)),
+        (5.0, 10.0, math.inf, (0.0, 0.0)),
+        (5.0, 10.0, -math.inf, (0.0, 0.0)),
+        (5.0, 0.0, 1.96, (0.0, 0.0)),
+        (5.0, -5.0, 1.96, (0.0, 0.0)),
+        (5.0, 10.0, -1.96, (0.0, 0.0)),
+        (-10.0, 10.0, 1.96, (0.0, 27.8)),
+        (15.0, 10.0, 1.96, (72.2, 100.0)),
+        (5.0, 1.0, 1e200, (0.0, 100.0)),
+        (5.0, 10.0, 0.0, (50.0, 50.0)),
+    ],
+)
+def test_wilson_interval_edge_cases(
+    successes: float, total: float, z: float, expected: tuple[float, float]
+) -> None:
+    assert wilson_interval(successes, total, z) == expected
+
+
+@given(
+    successes=st.floats(allow_nan=True, allow_infinity=True),
+    total=st.floats(allow_nan=True, allow_infinity=True),
+    z=st.floats(allow_nan=True, allow_infinity=True),
+)
+@settings(max_examples=80, deadline=None)
+def test_wilson_interval_properties(successes: float, total: float, z: float) -> None:
+    lo, hi = wilson_interval(successes, total, z)
+    assert math.isfinite(lo) and math.isfinite(hi)
+    assert 0.0 <= lo <= hi <= 100.0
+    if (
+        not (math.isfinite(successes) and math.isfinite(total) and math.isfinite(z))
+        or total <= 0
+        or z < 0
+    ):
+        assert (lo, hi) == (0.0, 0.0)
+    else:
+        clamped = min(total, max(0.0, successes))
+        assert (lo, hi) == wilson_interval(clamped, total, z)

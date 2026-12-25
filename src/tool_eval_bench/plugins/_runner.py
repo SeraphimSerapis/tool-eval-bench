@@ -43,13 +43,20 @@ def wilson_interval(successes: float, total: float, z: float = 1.96) -> tuple[fl
     are common here, and the normal interval collapses to a point there. Counts
     may be fractional, for an effective sample size.
     """
-    if total <= 0:
+    if not (math.isfinite(successes) and math.isfinite(total) and math.isfinite(z)):
         return (0.0, 0.0)
-    p = successes / total
-    denom = 1 + z * z / total
-    centre = (p + z * z / (2 * total)) / denom
-    half = z * math.sqrt(p * (1 - p) / total + z * z / (4 * total * total)) / denom
-    return (round(max(0.0, centre - half) * 100, 1), round(min(1.0, centre + half) * 100, 1))
+    if total <= 0 or z < 0:
+        return (0.0, 0.0)
+    p = min(1.0, max(0.0, successes / total))
+    t = (z / total) * z
+    if not math.isfinite(t):
+        return (0.0, 100.0)
+    denom = 1.0 + t
+    centre = (p + t / 2) / denom
+    half = math.hypot(math.sqrt(t * p * (1.0 - p)), t / 2) / denom
+    lo = round(min(1.0, max(0.0, centre - half)) * 100, 1)
+    hi = round(min(1.0, max(0.0, centre + half)) * 100, 1)
+    return (lo, max(lo, hi))
 
 
 def accuracy_result_details(

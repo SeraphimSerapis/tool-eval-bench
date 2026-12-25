@@ -524,13 +524,79 @@ def test_numeric_defaults_have_the_declared_types() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("field", ["system_prompt", "label", "api_key"])
+@pytest.mark.parametrize(
+    "field",
+    [
+        "system_prompt",
+        "label",
+        "api_key",
+        "model",
+        "backend",
+        "wire_format",
+        "base_url",
+        "preset",
+    ],
+)
+@pytest.mark.parametrize("bad_value", [123, ["foo"]])
 async def test_launch_rejects_non_string_optional_text_fields(
-    launcher_env: dict[str, str], field: str
+    launcher_env: dict[str, str], field: str, bad_value: Any
 ) -> None:
     async with web_client(_app(launcher_env)) as client:
-        resp = await client.post("/api/runs", json={**_LAUNCH, field: 123})
+        resp = await client.post("/api/runs", json={**_LAUNCH, field: bad_value})
     assert resp.status_code == 400 and f"{field} must be a string" in resp.json()["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"hardmode": "false"}, "hardmode must be a boolean"),
+        ({"hardmode": 1}, "hardmode must be a boolean"),
+        ({"preset": "hardmode", "hardmode": "false"}, "hardmode must be a boolean"),
+        ({"weight_by_difficulty": "false"}, "weight_by_difficulty must be a boolean"),
+        ({"weight_by_difficulty": 1}, "weight_by_difficulty must be a boolean"),
+        ({"categories": "A"}, "categories must be a list of strings"),
+        ({"categories": ["A", 1]}, "categories must be a list of strings"),
+        ({"scenarios": 123}, "scenarios must be a string or list of strings"),
+        ({"scenarios": ["TC-01", 2]}, "scenarios must be a string or list of strings"),
+    ],
+)
+async def test_launch_rejects_malformed_booleans_and_filters_with_400(
+    launcher_env: dict[str, str], overrides: dict[str, Any], message: str
+) -> None:
+    async with web_client(_app(launcher_env)) as client:
+        resp = await client.post("/api/runs", json={**_LAUNCH, **overrides})
+    assert resp.status_code == 400 and message in resp.json()["error"]
+
+
+@pytest.mark.asyncio
+async def test_launch_accepts_valid_booleans_and_none_filters(
+    launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_adapter(monkeypatch, _FakeAdapter())
+    app = _app(launcher_env)
+    async with web_client(app) as client:
+        resp = await client.post(
+            "/api/runs",
+            json={
+                **_LAUNCH,
+                "hardmode": True,
+                "weight_by_difficulty": True,
+                "categories": None,
+            },
+        )
+        assert resp.status_code == 202
+        run_id = resp.json()["run_id"]
+        await _await_session(app, run_id)
+    stored = await asyncio.to_thread(get_run, run_id, include_traces=False)
+    assert stored is not None and stored["config"]["weight_by_difficulty"] is True
+    assert _resolve_launcher_scenarios({"preset": "custom", "categories": [" p "]})[0]
+    assert (
+        len(
+            _resolve_launcher_scenarios({"preset": "short", "hardmode": None, "scenarios": None})[0]
+        )
+        == 15
+    )
 
 
 @pytest.mark.asyncio
@@ -1265,7 +1331,7 @@ async def test_web_launcher_rejects_non_http_urls_unknown_backends_packs_and_pre
         ({"pack_only": False}, "Held-out scenario packs are only supported from the CLI"),
         ({"preset": "everything"}, "Unsupported preset"),
         ({"preset": "   "}, "Unsupported preset"),
-        ({"preset": 123}, "Unsupported preset"),
+        ({"preset": 123}, "preset must be a string"),
     ]
     async with web_client(
         create_app(token=TEST_TOKEN, output_dir=launcher_env["output_dir"])
