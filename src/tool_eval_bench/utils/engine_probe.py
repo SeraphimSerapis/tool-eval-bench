@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -68,26 +68,15 @@ class _ProbeOutcome:
     response: httpx.Response | None = None
 
 
-class _ProbeSession:
-    """One connection pool shared across an endpoint's probes.
+class ProbeOutcomeCache:
+    """Loop-agnostic cache of probe outcomes and breaker state for one endpoint.
 
-    Memoizes probe outcomes by ``(url, Authorization)`` so a keyless refusal
-    never answers a keyed request, and latches the circuit breaker ``OPEN`` on
-    connect failures or ``_TIMEOUTS_BEFORE_UNREACHABLE`` consecutive timeouts.
+    Stores ``(url, Authorization)`` outcomes and circuit-breaker state without
+    retaining an ``httpx.AsyncClient`` or asyncio primitive, so callers can
+    share results across separate ``asyncio.run()`` calls.
     """
 
-    def __init__(
-        self,
-        client: Any,
-        purpose: str = "metadata",
-        *,
-        timeout: float | None = None,
-        log: logging.Logger | None = None,
-    ) -> None:
-        self.client = client
-        self.purpose = purpose
-        self.timeout = _PROBE_TIMEOUT if timeout is None else timeout
-        self.log = logger if log is None else log
+    def __init__(self) -> None:
         self._lock = threading.Lock()
         self._circuit = _ProbeCircuitState.HEALTHY
         self._consecutive_timeouts = 0
@@ -103,10 +92,25 @@ class _ProbeSession:
         with self._lock:
             return self._circuit is _ProbeCircuitState.OPEN
 
-    def outcome(self, url: str, *, headers: dict[str, str]) -> _ProbeOutcome | None:
+    def outcome(self, url: str, *, headers: Mapping[str, str]) -> _ProbeOutcome | None:
         key = (url, headers.get("Authorization"))
         with self._lock:
             return self._outcomes.get(key)
+
+    def seed_response(
+        self,
+        url: str,
+        response: httpx.Response,
+        *,
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
+        """Record an already-fetched HTTP response for reuse by later probes."""
+        key = (url, headers.get("Authorization") if headers else None)
+        with self._lock:
+            self._outcomes[key] = _ProbeOutcome(_ProbeOutcomeKind.RESPONSE, response)
+            if self._circuit is not _ProbeCircuitState.OPEN:
+                self._consecutive_timeouts = 0
+                self._circuit = _ProbeCircuitState.HEALTHY
 
     def _cached_or_open_outcome(self, key: tuple[str, str | None]) -> _ProbeOutcome | None:
         with self._lock:
@@ -140,6 +144,49 @@ class _ProbeSession:
             return False, self._consecutive_timeouts
 
 
+class _ProbeSession:
+    """One connection pool shared across an endpoint's probes.
+
+    Memoizes probe outcomes by ``(url, Authorization)`` so a keyless refusal
+    never answers a keyed request, and latches the circuit breaker ``OPEN`` on
+    connect failures or ``_TIMEOUTS_BEFORE_UNREACHABLE`` consecutive timeouts.
+    """
+
+    def __init__(
+        self,
+        client: Any,
+        purpose: str = "metadata",
+        *,
+        timeout: float | None = None,
+        log: logging.Logger | None = None,
+        cache: ProbeOutcomeCache | None = None,
+    ) -> None:
+        self.client = client
+        self.purpose = purpose
+        self.timeout = _PROBE_TIMEOUT if timeout is None else timeout
+        self.log = logger if log is None else log
+        self._cache = ProbeOutcomeCache() if cache is None else cache
+
+    @property
+    def circuit_state(self) -> _ProbeCircuitState:
+        return self._cache.circuit_state
+
+    @property
+    def unreachable(self) -> bool:
+        return self._cache.unreachable
+
+    def outcome(self, url: str, *, headers: Mapping[str, str]) -> _ProbeOutcome | None:
+        return self._cache.outcome(url, headers=headers)
+
+    def _cached_or_open_outcome(self, key: tuple[str, str | None]) -> _ProbeOutcome | None:
+        return self._cache._cached_or_open_outcome(key)
+
+    def _record_outcome(
+        self, key: tuple[str, str | None], outcome: _ProbeOutcome
+    ) -> tuple[bool, int]:
+        return self._cache._record_outcome(key, outcome)
+
+
 @asynccontextmanager
 async def _probe_session(
     session: _ProbeSession | None,
@@ -147,6 +194,7 @@ async def _probe_session(
     *,
     timeout: float | None = None,
     log: logging.Logger | None = None,
+    cache: ProbeOutcomeCache | None = None,
 ) -> AsyncIterator[_ProbeSession]:
     """Yield *session*, or open a short-lived one for a standalone probe."""
     if session is not None:
@@ -154,7 +202,7 @@ async def _probe_session(
         return
     effective_timeout = _PROBE_TIMEOUT if timeout is None else timeout
     async with httpx.AsyncClient(timeout=effective_timeout) as client:
-        yield _ProbeSession(client, purpose, timeout=effective_timeout, log=log)
+        yield _ProbeSession(client, purpose, timeout=effective_timeout, log=log, cache=cache)
 
 
 async def _probe_get_outcome(
@@ -685,10 +733,45 @@ async def _identify_unlabelled(
     base_url: str, api_key: str | None, *, session: _ProbeSession
 ) -> tuple[str | None, str | None]:
     """Choose the metadata probe for a server the caller did not label."""
+    auth_headers = _auth_headers(api_key)
+    vllm_url = _root_endpoint_url(base_url, _ENGINE_PROBE_SPECS[VLLM.key].steps[0].path)
+    health_url = _root_endpoint_url(base_url, "/health")
+    # Only fan out once reachability is established (e.g. /v1/models responded),
+    # keeping degraded single-timeout probes sequential for the breaker.
+    if session.circuit_state is _ProbeCircuitState.HEALTHY:
+        await asyncio.gather(
+            _probe_get_outcome(session, vllm_url, headers=auth_headers, what="vLLM /version"),
+            _probe_get_outcome(session, health_url, headers=auth_headers, what="LiteLLM /health"),
+        )
     if await _probe_vllm_version(base_url, api_key, session=session):
         return VLLM.identity
     if await _probe_litellm(base_url, api_key, session=session):
         return LITELLM.identity
+    for path in ("/v1/models", "/health"):
+        resp = await _probe_get(
+            session,
+            _root_endpoint_url(base_url, path),
+            headers=auth_headers,
+            what=f"identity {path}",
+        )
+        identity = _endpoint_identity(path, resp)
+        if identity:
+            return identity
+    if session.unreachable:
+        return (None, None)
+    remaining_paths = tuple(path for path in _DECLARED_FIELDS if path != "/health")
+    if session.circuit_state is _ProbeCircuitState.HEALTHY:
+        await asyncio.gather(
+            *(
+                _probe_get_outcome(
+                    session,
+                    _root_endpoint_url(base_url, path),
+                    headers=auth_headers,
+                    what=f"identity {path}",
+                )
+                for path in remaining_paths
+            )
+        )
     identity = await _probe_declared_identity(base_url, api_key, session=session)
     return identity if identity is not None else (None, None)
 
@@ -699,18 +782,64 @@ async def probe_backend_hint(
     *,
     timeout: float | None = None,
     log: logging.Logger | None = None,
+    probe_cache: ProbeOutcomeCache | None = None,
 ) -> tuple[str, str] | None:
     """Best-effort identification of an arbitrary inference server."""
-    async with _probe_session(None, "backend detection", timeout=timeout, log=log) as active:
-        url, headers = metrics_request_target(base_url, None, api_key)
-        resp = await _probe_get(active, url, headers=headers, what="/metrics")
-        if resp is not None and resp.status_code == 200:
-            hit = detect_backend_from_metrics(resp.text)
-            if hit:
+    async with _probe_session(
+        None, "backend detection", timeout=timeout, log=log, cache=probe_cache
+    ) as active:
+        auth_headers = _auth_headers(api_key)
+        metrics_url, metrics_headers = metrics_request_target(base_url, None, api_key)
+        vllm_url = _root_endpoint_url(base_url, _ENGINE_PROBE_SPECS[VLLM.key].steps[0].path)
+        models_url = _root_endpoint_url(base_url, "/v1/models")
+
+        cached_models = active.outcome(models_url, headers=auth_headers)
+        if cached_models is not None and cached_models.kind is _ProbeOutcomeKind.RESPONSE:
+            metrics_outcome, _ = await asyncio.gather(
+                _probe_get_outcome(active, metrics_url, headers=metrics_headers, what="/metrics"),
+                _probe_get_outcome(active, vllm_url, headers=auth_headers, what="vLLM /version"),
+            )
+            if (
+                metrics_outcome.response is not None
+                and metrics_outcome.response.status_code == 200
+                and (hit := detect_backend_from_metrics(metrics_outcome.response.text))
+            ):
                 return hit
+        else:
+            metrics_resp = await _probe_get(
+                active, metrics_url, headers=metrics_headers, what="/metrics"
+            )
+            if metrics_resp is not None and metrics_resp.status_code == 200:
+                hit = detect_backend_from_metrics(metrics_resp.text)
+                if hit:
+                    return hit
+            if active.unreachable:
+                return None
 
         if await _probe_vllm_version(base_url, api_key, session=active):
             return VLLM.identity
+
+        models_resp = await _probe_get(
+            active, models_url, headers=auth_headers, what="identity /v1/models"
+        )
+        models_identity = _endpoint_identity("/v1/models", models_resp)
+        if models_identity:
+            return models_identity
+
+        if active.unreachable:
+            return None
+        if active.circuit_state is _ProbeCircuitState.HEALTHY:
+            await asyncio.gather(
+                *(
+                    _probe_get_outcome(
+                        active,
+                        _root_endpoint_url(base_url, path),
+                        headers=auth_headers,
+                        what=f"identity {path}",
+                    )
+                    for path in _DECLARED_FIELDS
+                )
+            )
 
         identity = await _probe_declared_identity(base_url, api_key, session=active)
         if identity:
@@ -730,6 +859,7 @@ async def _probe_engine(
     model: str | None = None,
     timeout: float | None = None,
     log: logging.Logger | None = None,
+    probe_cache: ProbeOutcomeCache | None = None,
 ) -> dict[str, Any]:
     """Run the engine probes for *backend* and merge results. Best-effort."""
     result: dict[str, Any] = {}
@@ -738,7 +868,9 @@ async def _probe_engine(
     if profile is not None and profile.hosted:
         return {"engine_name": profile.display_name}
 
-    async with _probe_session(None, "engine metadata", timeout=timeout, log=log) as active:
+    async with _probe_session(
+        None, "engine metadata", timeout=timeout, log=log, cache=probe_cache
+    ) as active:
         result.update(await _probe_models(base_url, api_key, model=model, session=active))
 
         identified_name: str | None = None

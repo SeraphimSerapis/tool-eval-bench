@@ -1460,6 +1460,98 @@ def test_bootstrap_mean_interval_properties(values: list[float], resamples: int,
         assert lo == hi
 
 
+def test_bootstrap_constant_fast_path_fallback_and_bounded_cache() -> None:
+    import random
+    from statistics import fmean
+
+    from tool_eval_bench.plugins.toolscale import stats as stats_mod
+
+    assert bootstrap_mean_interval([7.5, 7.5, 7.5, 7.5]) == (7.5, 7.5)
+
+    values = [0.0, 100.0, 50.0, 100.0, 0.0, 100.0, 25.0]
+    n = len(values)
+    resamples = 200
+    rng = random.Random(104729)
+    ref_means = sorted(fmean(rng.choices(values, k=n)) for _ in range(resamples))
+    expected = (ref_means[int(0.025 * resamples)], ref_means[int(0.975 * resamples) - 1])
+    assert bootstrap_mean_interval(values, resamples=resamples) == expected
+
+    getter_means = stats_mod._resample_means_getters(values, resamples)
+    assert getter_means == ref_means
+    assert stats_mod._cached_resample_weights.cache_info().maxsize == stats_mod._MAX_CACHED_PLANS
+    assert stats_mod._cached_resample_getters.cache_info().maxsize == stats_mod._MAX_CACHED_PLANS
+
+    # Inputs above the cache work threshold still match without growing the LRU cache.
+    stats_mod._cached_resample_weights.cache_clear()
+    large_values = [float(i) for i in range(60)]
+    large_resamples = (stats_mod._MAX_CACHED_PLAN_WORK // len(large_values)) + 1
+    lo, hi = bootstrap_mean_interval(large_values, resamples=large_resamples)
+    assert lo < fmean(large_values) < hi
+    assert stats_mod._cached_resample_weights.cache_info().currsize == 0
+
+
+def test_similarity_check_and_filler_crowding_deduplicate_variants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Sequence
+
+    cat = _catalog()
+    base_items = _items(
+        cat,
+        counts=[4, 8],
+        similarities=["near", "distinct"],
+        cues=["literal"],
+        descriptions=["clean"],
+    )
+    variant_items = _items(
+        cat,
+        counts=[4, 8],
+        similarities=["near", "distinct"],
+        cues=["literal", "implied"],
+        descriptions=["clean", "terse", "bare"],
+    )
+
+    sim_base = ToolSimilarity(t.to_openai_tool() for t in cat.tools)
+    sim_variants = ToolSimilarity(t.to_openai_tool() for t in cat.tools)
+    calls = 0
+    orig = sim_variants.between_names
+
+    def counting(a: str, b: str) -> float:
+        nonlocal calls
+        calls += 1
+        return orig(a, b)
+
+    monkeypatch.setattr(sim_variants, "between_names", counting)
+    base_check = similarity_check(base_items, cat, sim=sim_base)
+    variant_check = similarity_check(variant_items, cat, sim=sim_variants)
+
+    assert variant_check == base_check
+    # Six cue x description variants must scan each unique (similarity, target, roles) once.
+    expected_pair_calls = sum(len(item.tools) - 1 for item in base_items)
+    assert calls == expected_pair_calls
+
+    # Identical filler sets across trials reuse nearest_similarities instead of recomputing.
+    from dataclasses import replace
+
+    sim_crowd = ToolSimilarity(t.to_openai_tool() for t in cat.tools)
+    nearest_calls = 0
+    orig_nearest = sim_crowd.nearest_similarities
+
+    def counting_nearest(names: Sequence[str]) -> list[float]:
+        nonlocal nearest_calls
+        nearest_calls += 1
+        return orig_nearest(names)
+
+    monkeypatch.setattr(sim_crowd, "nearest_similarities", counting_nearest)
+    item_n8 = next(item for item in base_items if item.count == 8)
+    crowding_items = [item_n8, replace(item_n8, trial=item_n8.trial + 1)]
+    defs = {t.name: t.to_openai_tool() for t in cat.tools}
+    assert aggregate._filler_crowding(crowding_items, sim_crowd) == aggregate._filler_crowding(
+        crowding_items, sim_crowd, defs
+    )
+    assert nearest_calls == 1
+
+
 def test_repeat_design_effect_clamps_invalid_counts_and_handles_skew() -> None:
     assert repeat_design_effect([(-2, 4), (10, 4), (2, 0), (1, -3)]) == repeat_design_effect(
         [(0, 4), (4, 4)]

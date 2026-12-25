@@ -8,8 +8,46 @@ from __future__ import annotations
 
 import math
 import random
-from collections.abc import Sequence
+import sys
+from collections.abc import Callable, Sequence
+from functools import lru_cache
+from operator import itemgetter
 from statistics import fmean, stdev
+
+_BOOTSTRAP_SEED = 104729
+_MAX_CACHED_PLANS = 32
+_MAX_CACHED_PLAN_WORK = 100_000
+
+
+def _build_resample_weights(n: int, resamples: int) -> tuple[tuple[int, ...], ...]:
+    rng = random.Random(_BOOTSTRAP_SEED)
+    population = range(n)
+    plan: list[tuple[int, ...]] = []
+    for _ in range(resamples):
+        counts = [0] * n
+        for idx in rng.choices(population, k=n):
+            counts[idx] += 1
+        plan.append(tuple(counts))
+    return tuple(plan)
+
+
+@lru_cache(maxsize=_MAX_CACHED_PLANS)
+def _cached_resample_weights(n: int, resamples: int) -> tuple[tuple[int, ...], ...]:
+    return _build_resample_weights(n, resamples)
+
+
+@lru_cache(maxsize=_MAX_CACHED_PLANS)
+def _cached_resample_getters(
+    n: int, resamples: int
+) -> tuple[Callable[[Sequence[float]], tuple[float, ...]], ...]:
+    rng = random.Random(_BOOTSTRAP_SEED)
+    population = range(n)
+    return tuple(itemgetter(*rng.choices(population, k=n)) for _ in range(resamples))
+
+
+def _resample_means_getters(values: Sequence[float], resamples: int) -> list[float]:
+    getters = _cached_resample_getters(len(values), resamples)
+    return sorted(fmean(getter(values)) for getter in getters)
 
 
 def sample_stddev(values: Sequence[float]) -> float:
@@ -33,11 +71,19 @@ def bootstrap_mean_interval(
         raise ValueError("ci must be a finite number strictly between 0 and 1")
     if not values or not all(math.isfinite(v) for v in values):
         return (0.0, 0.0)
-    if len(values) == 1:
-        return (values[0], values[0])
-    rng = random.Random(104729)
+    first = values[0]
+    if len(values) == 1 or all(v == first for v in values[1:]):
+        return (first, first)
     n = len(values)
-    means = sorted(fmean(rng.choices(values, k=n)) for _ in range(resamples))
+    if n * resamples > _MAX_CACHED_PLAN_WORK:
+        rng = random.Random(_BOOTSTRAP_SEED)
+        means = sorted(fmean(rng.choices(values, k=n)) for _ in range(resamples))
+    elif sys.version_info >= (3, 12):
+        sumprod = math.sumprod
+        plan = _cached_resample_weights(n, resamples)
+        means = sorted(sumprod(values, weights) / n for weights in plan)
+    else:
+        means = _resample_means_getters(values, resamples)
     alpha = 1.0 - ci
     low_idx = min(resamples - 1, max(0, int(alpha / 2 * resamples)))
     high_idx = min(resamples - 1, max(low_idx, int((1.0 - alpha / 2) * resamples) - 1))
