@@ -23,6 +23,7 @@ import json
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any
 
 from tool_eval_bench.domain.adapters import BackendAdapter, ChatCompletionResult
@@ -59,6 +60,16 @@ _TEMPLATE_PROBE_TOOLS: list[dict[str, Any]] = [
         },
     }
 ]
+
+
+class CheckOutcome(Enum):
+    """Classified outcome of a single chat-template probe check."""
+
+    PASS = "pass"
+    MISMATCH = "mismatch"
+    TRUNCATED = "truncated"
+    LEAK = "leak"
+    TRANSPORT_ERROR = "transport_error"
 
 
 @dataclass(frozen=True)
@@ -170,6 +181,19 @@ class TemplateProbeCheck:
     parser_family: str | None = None
     response_preview: str = ""
     error: str | None = None
+    truncated: bool = False
+
+    @property
+    def outcome(self) -> CheckOutcome:
+        if self.error is not None:
+            return CheckOutcome.TRANSPORT_ERROR
+        if self.leaked_tokens or self.unparsed_marker is not None:
+            return CheckOutcome.LEAK
+        if self.truncated and not self.content_matched:
+            return CheckOutcome.TRUNCATED
+        if not self.content_matched or not self.passed:
+            return CheckOutcome.MISMATCH
+        return CheckOutcome.PASS
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -293,6 +317,7 @@ def _evaluate_reply(
     parser_family = parser_match.parser_family if parser_match is not None else None
 
     passed = content_matched and not leaked and unparsed_marker is None
+    truncated = False
     issues: list[str] = []
     if not content_matched:
         if result.tool_calls and not visible.strip():
@@ -301,6 +326,7 @@ def _evaluate_reply(
                 f"re-called tool ({called}) instead of replying with {', '.join(case.expected)}"
             )
         elif result.finish_reason == "length" and not visible.strip():
+            truncated = True
             issues.append("exhausted token budget without emitting a visible answer")
         else:
             issues.append(f"missing expected {', '.join(missing)}")
@@ -324,6 +350,7 @@ def _evaluate_reply(
         unparsed_marker=unparsed_marker,
         parser_family=parser_family,
         response_preview=_preview(visible or raw_content),
+        truncated=truncated,
     )
 
 
@@ -384,6 +411,19 @@ async def _run_case(
     return last_check
 
 
+def _is_paired_replay_error(
+    replay: TemplateProbeCheck | None, twin: TemplateProbeCheck | None
+) -> bool:
+    return (
+        replay is not None
+        and twin is not None
+        and replay.outcome is not CheckOutcome.TRANSPORT_ERROR
+        and twin.outcome is not CheckOutcome.TRANSPORT_ERROR
+        and not replay.content_matched
+        and twin.content_matched
+    )
+
+
 def _diagnose(
     checks: tuple[TemplateProbeCheck, ...],
     *,
@@ -391,19 +431,19 @@ def _diagnose(
 ) -> ChatTemplateProbe:
     """Derive a causal diagnosis from the 4 paired replay/twin checks."""
     by_name = {check.name: check for check in checks}
-    tool_replay = by_name["tool_replay"]
-    tool_twin = by_name["tool_replay_twin"]
-    multi_turn = by_name["multi_turn"]
-    multi_twin = by_name["multi_turn_twin"]
+    tool_replay = by_name.get("tool_replay")
+    tool_twin = by_name.get("tool_replay_twin")
+    multi_turn = by_name.get("multi_turn")
+    multi_twin = by_name.get("multi_turn_twin")
 
     all_leaked = tuple(sorted({tok for check in checks for tok in check.leaked_tokens}))
     first_marker: str | None = None
     first_family: str | None = None
     for check in checks:
-        if check.unparsed_marker is not None and first_marker is None:
+        if check.unparsed_marker is not None or check.parser_family is not None:
             first_marker = check.unparsed_marker
-        if check.parser_family is not None and first_family is None:
             first_family = check.parser_family
+            break
 
     passed = all(check.passed for check in checks)
     if passed:
@@ -415,10 +455,13 @@ def _diagnose(
             tokenizer_tokens_checked=tokenizer_tokens_checked,
         )
 
-    tool_replay_error = (not tool_replay.content_matched) and tool_twin.content_matched
-    multi_turn_error = (not multi_turn.content_matched) and multi_twin.content_matched
+    tool_replay_error = _is_paired_replay_error(tool_replay, tool_twin)
+    multi_turn_error = _is_paired_replay_error(multi_turn, multi_twin)
+    has_transport_error = any(check.outcome is CheckOutcome.TRANSPORT_ERROR for check in checks)
     has_leak = bool(all_leaked) or first_marker is not None
-    twin_failure = (not tool_twin.content_matched) or (not multi_twin.content_matched)
+    twin_failure = (tool_twin is not None and not tool_twin.content_matched) or (
+        multi_twin is not None and not multi_twin.content_matched
+    )
 
     diagnoses: list[str] = []
     reasons: list[str] = []
@@ -442,13 +485,15 @@ def _diagnose(
         reasons.append(
             f"special or parser control tokens leaked into visible output ({', '.join(leak_items)})"
         )
-    if twin_failure or not diagnoses:
+    if twin_failure or has_transport_error or not diagnoses:
         diagnoses.append("model_or_endpoint_failure")
         if twin_failure:
             reasons.append(
                 "single-turn baseline twin check failed, pointing to a model or endpoint failure "
                 "rather than a chat-template replay bug"
             )
+        elif has_transport_error:
+            reasons.append("one or more probe checks hit a transport or endpoint error")
         else:
             reasons.append("template probe check failed")
 

@@ -32,7 +32,8 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from typing import Any
 
 from tool_eval_bench.domain.engines import LLAMACPP, engine_profile_by_declared_name
@@ -43,6 +44,9 @@ from tool_eval_bench.runner.spec_detection import (
 )
 from tool_eval_bench.runner.spec_detection import (
     SpecDecodeInfo as SpecDecodeInfo,
+)
+from tool_eval_bench.runner.spec_detection import (
+    SpecSourceMode as SpecSourceMode,
 )
 from tool_eval_bench.runner.spec_detection import (
     detect_spec_decoding as detect_spec_decoding,
@@ -63,6 +67,23 @@ from tool_eval_bench.runner.throughput import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class SpecAcceptanceSource(StrEnum):
+    """Where a sample's speculative-decoding acceptance counters originated."""
+
+    RESPONSE = "response"
+    TIMINGS = "timings"
+    PROMETHEUS = "prometheus"
+
+
+# Lowest-trust source wins when pooling mixed-provenance runs so a cell never
+# advertises exact per-request counts if any contributing run used Prometheus.
+_ACCEPTANCE_SOURCE_TRUST: dict[str, int] = {
+    SpecAcceptanceSource.PROMETHEUS: 0,
+    SpecAcceptanceSource.TIMINGS: 1,
+    SpecAcceptanceSource.RESPONSE: 2,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -218,7 +239,7 @@ class SpecDecodeSample:
     # metrics, exact), "prometheus" (server-wide counter deltas, subject to
     # cross-talk), "timings" (llama.cpp and Strata response timings, exact),
     # or None when unavailable.
-    acceptance_source: str | None = None
+    acceptance_source: SpecAcceptanceSource | str | None = None
     # Configured draft length, when the server reports it directly.
     num_spec_tokens: int | None = None
     # Per-step arrays from vLLM ``detailed`` mode; None in ``summary`` mode.
@@ -241,6 +262,16 @@ class SpecDecodeSample:
     # averaged over fewer runs than requested says so.
     failed_runs: int = 0
     acceptance_rate_range: tuple[float, float] | None = None
+    # Mean generation window (ms) of the subset of pooled runs that carried
+    # paired draft/accepted counters, avoiding bias when other runs lack them.
+    _counter_gen_ms: float | None = field(default=None, repr=False)
+
+    def _generation_ms(self, *, for_counters: bool = False) -> float:
+        if for_counters and self._counter_gen_ms is not None:
+            return self._counter_gen_ms
+        if self.total_ms <= 0:
+            return 0.0
+        return self.total_ms - self.ttft_ms if self.ttft_ms > 0 else self.total_ms
 
     @property
     def effective_tg_tps(self) -> float:
@@ -253,7 +284,7 @@ class SpecDecodeSample:
         """
         if self.total_ms > 0 and self.tg_tokens > 0:
             # Subtract TTFT to measure generation phase only
-            gen_ms = self.total_ms - self.ttft_ms if self.ttft_ms > 0 else self.total_ms
+            gen_ms = self._generation_ms()
             tokens = (
                 self.tg_tokens - 1 if self.ttft_ms > 0 and self.tg_tokens > 1 else self.tg_tokens
             )
@@ -271,10 +302,9 @@ class SpecDecodeSample:
         """
         if self.accepted_tokens_delta is None:
             return None
-        if self.total_ms > 0:
-            gen_ms = self.total_ms - self.ttft_ms if self.ttft_ms > 0 else self.total_ms
-            if gen_ms > 0:
-                return self.accepted_tokens_delta / (gen_ms / 1000)
+        gen_ms = self._generation_ms(for_counters=True)
+        if gen_ms > 0:
+            return self.accepted_tokens_delta / (gen_ms / 1000)
         return 0.0
 
     @property
@@ -291,12 +321,8 @@ class SpecDecodeSample:
         Shows how fast the draft model runs, regardless of acceptance.
         Compare with goodput to see how much draft compute is wasted.
         """
-        if (
-            self.draft_tokens_delta is not None
-            and self.draft_tokens_delta > 0
-            and self.total_ms > 0
-        ):
-            gen_ms = self.total_ms - self.ttft_ms if self.ttft_ms > 0 else self.total_ms
+        if self.draft_tokens_delta is not None and self.draft_tokens_delta > 0:
+            gen_ms = self._generation_ms(for_counters=True)
             if gen_ms > 0:
                 return self.draft_tokens_delta / (gen_ms / 1000)
         return None
@@ -329,8 +355,8 @@ class SpecDecodeSample:
         """
         if self.steps_cover_first_token:
             return None
-        if self.num_drafts_delta is not None and self.num_drafts_delta > 0 and self.total_ms > 0:
-            gen_ms = self.total_ms - self.ttft_ms if self.ttft_ms > 0 else self.total_ms
+        if self.num_drafts_delta is not None and self.num_drafts_delta > 0:
+            gen_ms = self._generation_ms(for_counters=True)
             if gen_ms > 0:
                 return self.num_drafts_delta / (gen_ms / 1000)
         return None
@@ -417,13 +443,18 @@ class SpecDecodeSample:
         self.per_step_accepted = metrics.per_step_accepted
         self.per_step_drafted = metrics.per_step_drafted
         self.steps_cover_first_token = metrics.steps_cover_first_token
-        self.acceptance_source = "response"
-        if metrics.num_draft_tokens > 0:
-            self.acceptance_rate = metrics.num_accepted_draft_tokens / metrics.num_draft_tokens
-        if metrics.num_spec_steps is not None and metrics.num_spec_steps > 0:
-            self.acceptance_length = (
-                1.0 + metrics.num_accepted_draft_tokens / metrics.num_spec_steps
-            )
+        self.acceptance_source = SpecAcceptanceSource.RESPONSE
+        # Clear any previously populated rates before filling from this payload.
+        self.acceptance_rate = (
+            metrics.num_accepted_draft_tokens / metrics.num_draft_tokens
+            if metrics.num_draft_tokens > 0
+            else None
+        )
+        self.acceptance_length = (
+            1.0 + metrics.num_accepted_draft_tokens / metrics.num_spec_steps
+            if metrics.num_spec_steps is not None and metrics.num_spec_steps > 0
+            else None
+        )
 
     @classmethod
     def from_throughput_sample(
@@ -477,6 +508,38 @@ def pool_spec_samples(samples: list[SpecDecodeSample]) -> SpecDecodeSample:
         present = [v for v in values if v is not None]
         return round(sum(present) / len(present)) if present else None
 
+    countered = [
+        s for s in ok if s.draft_tokens_delta is not None and s.accepted_tokens_delta is not None
+    ]
+    sources = {s.acceptance_source for s in ok if s.acceptance_source is not None}
+    pooled_source = (
+        next(iter(sources))
+        if len(sources) == 1
+        else min(sources, key=lambda src: _ACCEPTANCE_SOURCE_TRUST.get(src, -1))
+        if sources
+        else None
+    )
+    pooled_draft_delta = (
+        mean_counter([s.draft_tokens_delta for s in countered])
+        if countered
+        else mean_counter([s.draft_tokens_delta for s in ok])
+    )
+    pooled_accepted_delta = (
+        mean_counter([s.accepted_tokens_delta for s in countered])
+        if countered
+        else mean_counter([s.accepted_tokens_delta for s in ok])
+    )
+    stepped = [s for s in countered if s.num_drafts_delta is not None]
+    step_cover_modes = {s.steps_cover_first_token for s in stepped}
+    compatible_steps = len(step_cover_modes) <= 1
+    pooled_steps_cover_first = next(iter(step_cover_modes)) if len(step_cover_modes) == 1 else False
+    pooled_num_drafts = (
+        mean_counter([s.num_drafts_delta for s in stepped]) if compatible_steps else None
+    )
+    counter_gen_ms: float | None = None
+    if 0 < len(countered) < n:
+        counter_gen_ms = sum(s._generation_ms() for s in countered) / len(countered)
+
     pooled = SpecDecodeSample(
         pp_tokens=round(mean([s.pp_tokens for s in ok])),
         tg_tokens=round(mean([s.tg_tokens for s in ok])),
@@ -486,12 +549,10 @@ def pool_spec_samples(samples: list[SpecDecodeSample]) -> SpecDecodeSample:
         total_ms=mean([s.total_ms for s in ok]),
         pp_tps=mean([s.pp_tps for s in ok]),
         tg_tps=mean([s.tg_tps for s in ok]),
-        draft_tokens_delta=mean_counter([s.draft_tokens_delta for s in ok]),
-        accepted_tokens_delta=mean_counter([s.accepted_tokens_delta for s in ok]),
-        num_drafts_delta=mean_counter([s.num_drafts_delta for s in ok]),
-        acceptance_source=next(
-            (s.acceptance_source for s in ok if s.acceptance_source is not None), None
-        ),
+        draft_tokens_delta=pooled_draft_delta,
+        accepted_tokens_delta=pooled_accepted_delta,
+        num_drafts_delta=pooled_num_drafts,
+        acceptance_source=pooled_source,
         num_spec_tokens=next(
             (s.num_spec_tokens for s in ok if s.num_spec_tokens is not None), None
         ),
@@ -500,36 +561,53 @@ def pool_spec_samples(samples: list[SpecDecodeSample]) -> SpecDecodeSample:
         prompt_type=first.prompt_type,
         runs=n,
         failed_runs=failed,
-        steps_cover_first_token=any(s.steps_cover_first_token for s in ok),
+        steps_cover_first_token=pooled_steps_cover_first,
+        _counter_gen_ms=counter_gen_ms,
     )
-    # Rates from the pooled counters, not the mean of per-run rates, so a
-    # short run does not weigh as much as a long one.
-    drafted = sum(s.draft_tokens_delta or 0 for s in ok)
-    accepted = sum(s.accepted_tokens_delta or 0 for s in ok)
+    # Rates from the pooled paired counters, not the mean of per-run rates, so
+    # a short run does not weigh as much as a long one and None is never 0.
+    drafted = sum(s.draft_tokens_delta for s in countered if s.draft_tokens_delta is not None)
+    accepted = sum(
+        s.accepted_tokens_delta for s in countered if s.accepted_tokens_delta is not None
+    )
     if drafted > 0:
         pooled.acceptance_rate = accepted / drafted
-    # τ, draft window, and Steps/s need a step count, and under cross-traffic
-    # only some runs get one (measure_spec_single borrows it only from a clean
-    # delta). Dividing every run's accepted tokens by the steps of a few would
-    # overstate τ, so these come from the runs that have steps.
-    stepped = [s for s in ok if s.num_drafts_delta is not None]
-    steps = sum(s.num_drafts_delta or 0 for s in stepped)
-    if steps > 0:
-        stepped_accepted = sum(s.accepted_tokens_delta or 0 for s in stepped)
-        stepped_drafted = sum(s.draft_tokens_delta or 0 for s in stepped)
-        pooled.acceptance_length = 1.0 + stepped_accepted / steps
-        if len(stepped) < n:
-            # draft_window divides the all-run draft mean by this, so scale the
-            # step mean to keep the stepped runs' drafted-per-step ratio.
-            pooled.num_drafts_delta = (
-                round(pooled.draft_tokens_delta * steps / stepped_drafted)
-                if stepped_drafted > 0 and pooled.draft_tokens_delta is not None
-                else None
+    # τ, draft window, and Steps/s need compatible step counts. Dividing every
+    # run's accepted tokens by the steps of a few would overstate τ, and
+    # mixing steps_cover_first_token shapes would conflate incompatible intervals.
+    if compatible_steps and stepped:
+        steps = sum(s.num_drafts_delta for s in stepped if s.num_drafts_delta is not None)
+        if steps > 0:
+            stepped_accepted = sum(
+                s.accepted_tokens_delta for s in stepped if s.accepted_tokens_delta is not None
             )
+            stepped_drafted = sum(
+                s.draft_tokens_delta for s in stepped if s.draft_tokens_delta is not None
+            )
+            pooled.acceptance_length = 1.0 + stepped_accepted / steps
+            if len(stepped) < len(countered):
+                # draft_window divides the paired draft mean by this, so scale
+                # the step mean to keep the stepped runs' drafted-per-step ratio.
+                pooled.num_drafts_delta = (
+                    round(pooled.draft_tokens_delta * steps / stepped_drafted)
+                    if stepped_drafted > 0 and pooled.draft_tokens_delta is not None
+                    else None
+                )
+        elif len(stepped) < len(countered):
+            pooled.num_drafts_delta = None
     rates = [s.acceptance_rate for s in ok if s.acceptance_rate is not None]
     if rates:
         pooled.acceptance_rate_range = (min(rates), max(rates))
-    if all(s.per_step_accepted is not None and s.per_step_drafted is not None for s in ok):
+    if (
+        len(sources) <= 1
+        and len({s.steps_cover_first_token for s in ok}) == 1
+        and all(
+            s.per_step_accepted is not None
+            and s.per_step_drafted is not None
+            and len(s.per_step_accepted) == len(s.per_step_drafted)
+            for s in ok
+        )
+    ):
         pooled.per_step_accepted = [v for s in ok for v in (s.per_step_accepted or [])]
         pooled.per_step_drafted = [v for s in ok for v in (s.per_step_drafted or [])]
     return pooled
@@ -676,6 +754,11 @@ async def measure_spec_single(
         per_request = parse_splash_spec_metrics(sample.splash_spec_metrics)
     if per_request is not None:
         spec_sample.apply_per_request_metrics(per_request)
+        observed_drafts = per_request.num_draft_tokens > 0
+        if observed_drafts or spec_info.active:
+            spec_info.record_per_request_source(
+                SpecSourceMode.RESPONSE, observed_drafts=observed_drafts
+            )
         return spec_sample
 
     # Scrape counters AFTER generation and compute deltas
@@ -691,7 +774,7 @@ async def measure_spec_single(
         ):
             raw_steps = (
                 int(counters_after.num_drafts - counters_before.num_drafts)
-                if counters_before.has_num_drafts and counters_after.has_num_drafts
+                if counters_before.num_drafts is not None and counters_after.num_drafts is not None
                 else None
             )
             steps_delta = raw_steps if raw_steps is None or raw_steps >= 0 else None
@@ -729,7 +812,8 @@ async def measure_spec_single(
         spec_sample.apply_per_request_metrics(
             PerRequestSpecMetrics(draft_n, accepted, num_spec_steps=steps)
         )
-        spec_sample.acceptance_source = "timings"
+        spec_sample.acceptance_source = SpecAcceptanceSource.TIMINGS
+        spec_info.record_per_request_source(SpecSourceMode.TIMINGS, observed_drafts=draft_n > 0)
         return spec_sample
 
     if prometheus_delta is not None:
@@ -737,7 +821,7 @@ async def measure_spec_single(
         spec_sample.draft_tokens_delta = drafted
         spec_sample.accepted_tokens_delta = accepted_delta
         spec_sample.num_drafts_delta = steps_delta
-        spec_sample.acceptance_source = "prometheus"
+        spec_sample.acceptance_source = SpecAcceptanceSource.PROMETHEUS
         if drafted > 0:
             spec_sample.acceptance_rate = accepted_delta / drafted
         if steps_delta and steps_delta > 0:
@@ -836,7 +920,7 @@ async def run_spec_bench(
         combos = [(d, pt) for d in depths for pt in prompt_types]
         total = len(combos)
         samples: list[SpecDecodeSample] = []
-        logged_acceptance_source = False
+        logged_acceptance_source: SpecAcceptanceSource | None = None
 
         for idx, (depth, prompt_type) in enumerate(combos):
             cell: list[SpecDecodeSample] = []
@@ -859,27 +943,50 @@ async def run_spec_bench(
                         custom_prompts=custom_prompts,
                     )
                 )
-                # Learn the source from the very first response so the
-                # remaining runs of this cell already skip the scrape.
-                if cell[-1].acceptance_source == "response":
-                    spec_info.has_per_request_metrics = True
-                    if (cell[-1].draft_tokens_delta or 0) > 0:
-                        spec_info.active = True
+                # Learn the source from the first response without letting a
+                # zero-draft response permanently disable Prometheus while inactive.
+                latest = cell[-1]
+                observed_drafts = (latest.draft_tokens_delta or 0) > 0
+                if latest.acceptance_source == SpecAcceptanceSource.RESPONSE and (
+                    observed_drafts or spec_info.active
+                ):
+                    spec_info.record_per_request_source(
+                        SpecSourceMode.RESPONSE, observed_drafts=observed_drafts
+                    )
+                elif latest.acceptance_source == SpecAcceptanceSource.TIMINGS:
+                    spec_info.record_per_request_source(
+                        SpecSourceMode.TIMINGS, observed_drafts=observed_drafts
+                    )
             spec_sample = pool_spec_samples(cell)
             samples.append(spec_sample)
 
             # The source is only known once a response has come back, so the
             # cross-talk caveat waits for the first cell with a source instead
             # of firing on every server that happens to expose /metrics.
-            if not logged_acceptance_source and spec_sample.acceptance_source == "response":
-                logged_acceptance_source = True
+            if (
+                logged_acceptance_source is None
+                and spec_sample.acceptance_source == SpecAcceptanceSource.RESPONSE
+            ):
+                logged_acceptance_source = SpecAcceptanceSource.RESPONSE
                 logger.info(
                     "Server returns per-request spec decode metrics in the response body. "
                     "Prometheus deltas are not needed, so concurrent traffic does not "
                     "affect these measurements.",
                 )
-            elif not logged_acceptance_source and spec_sample.acceptance_source == "prometheus":
-                logged_acceptance_source = True
+            elif (
+                logged_acceptance_source is None
+                and spec_sample.acceptance_source == SpecAcceptanceSource.TIMINGS
+            ):
+                logged_acceptance_source = SpecAcceptanceSource.TIMINGS
+                logger.info(
+                    "Server returns per-request spec decode counts in response timings. "
+                    "Per-request stats are exact for each measurement.",
+                )
+            elif (
+                logged_acceptance_source is not SpecAcceptanceSource.PROMETHEUS
+                and spec_sample.acceptance_source == SpecAcceptanceSource.PROMETHEUS
+            ):
+                logged_acceptance_source = SpecAcceptanceSource.PROMETHEUS
                 logger.warning(
                     "Prometheus /metrics acceptance-rate counters are server-wide aggregates. "
                     "If other models are serving concurrent traffic on this endpoint, "

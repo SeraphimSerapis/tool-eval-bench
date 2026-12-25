@@ -11,6 +11,9 @@ from tool_eval_bench.cli.server import detect_backend_from_response
 from tool_eval_bench.domain.engines import FLARE, engine_profile
 from tool_eval_bench.runner.context_pressure import reported_context_window
 from tool_eval_bench.runner.spec_detection import (
+    SpecDecodeCounters,
+    SpecDecodeInfo,
+    SpecSourceMode,
     detect_spec_decoding,
     parse_prometheus_spec_metrics,
     scrape_spec_metrics,
@@ -494,3 +497,152 @@ def test_spec_live_flare_ignores_invalid_depth_labels() -> None:
     assert snap.per_position_counters == {0: 3.0}
     assert snap.per_position_drafted_counters == {0: 4.0}
     assert snap.per_position_rates == pytest.approx({0: 0.75})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scrape_text",
+    [
+        "# HELP vllm:spec_decode_num_draft_tokens_total Draft tokens.\n"
+        "# TYPE vllm:spec_decode_num_draft_tokens_total counter\n",
+        'other_metric{label="spec_decode_num_draft_tokens"} 1\n',
+    ],
+    ids=["comment-only", "label-only"],
+)
+async def test_spec_decode_comments_and_labels_do_not_activate_detection(
+    scrape_text: str,
+) -> None:
+    client = _MetricsClient(scrape_text)
+    assert await scrape_spec_metrics(client, "http://flare.test") is None  # type: ignore[arg-type]
+    info = await detect_spec_decoding(client, "http://flare.test")  # type: ignore[arg-type]
+    assert (info.active, info.has_prometheus, info.source_mode) == (
+        False,
+        False,
+        SpecSourceMode.NONE,
+    )
+
+
+def test_spec_decode_info_source_mode_transitions_and_invariants() -> None:
+    info = SpecDecodeInfo(active=False, has_prometheus=True)
+    assert (
+        info.source_mode,
+        info.has_prometheus,
+        info.has_per_request_timings,
+        info.has_per_request_metrics,
+    ) == (SpecSourceMode.PROMETHEUS, True, False, False)
+
+    # Zero-draft response promotes to RESPONSE without disabling Prometheus or setting active.
+    assert info.record_per_request_source(SpecSourceMode.RESPONSE, observed_drafts=False) is True
+    assert (
+        info.active,
+        info.source_mode,
+        info.has_prometheus,
+        info.has_per_request_metrics,
+    ) == (False, SpecSourceMode.RESPONSE, True, True)
+    assert info.record_per_request_source(SpecSourceMode.RESPONSE, observed_drafts=False) is False
+
+    # Observed drafts activate; TIMINGS never downgrades RESPONSE.
+    assert info.record_per_request_source(SpecSourceMode.RESPONSE, observed_drafts=True) is True
+    assert info.active is True
+    assert info.record_per_request_source(SpecSourceMode.TIMINGS, observed_drafts=False) is False
+    assert info.source_mode is SpecSourceMode.RESPONSE
+
+    # TIMINGS promotes source_mode without flipping absent_draft_n_is_zero (has_per_request_timings).
+    strata = SpecDecodeInfo(has_prometheus=True, engine_name="Strata")
+    assert strata.record_per_request_source(SpecSourceMode.TIMINGS, observed_drafts=True) is True
+    assert (strata.source_mode, strata.has_per_request_timings, strata.active) == (
+        SpecSourceMode.TIMINGS,
+        False,
+        True,
+    )
+
+    with pytest.raises(ValueError, match="per-request SpecSourceMode"):
+        info.record_per_request_source(SpecSourceMode.PROMETHEUS, observed_drafts=False)
+
+    # Property setters demote source_mode cleanly instead of leaving contradictory states.
+    info.has_per_request_metrics = False
+    assert info.source_mode is SpecSourceMode.PROMETHEUS
+    info.has_prometheus = False
+    assert info.source_mode is SpecSourceMode.NONE
+    info.has_per_request_timings = True
+    assert info.source_mode is SpecSourceMode.TIMINGS
+    info.has_per_request_metrics = True
+    info.has_per_request_metrics = False
+    assert info.source_mode is SpecSourceMode.TIMINGS
+    info.has_per_request_timings = False
+    assert info.source_mode is SpecSourceMode.NONE
+
+    assert SpecDecodeInfo(source_mode=SpecSourceMode.PROMETHEUS).has_prometheus is True
+    assert SpecDecodeInfo(source_mode=SpecSourceMode.TIMINGS).has_per_request_timings is True
+    assert SpecDecodeInfo(source_mode=SpecSourceMode.RESPONSE).has_per_request_metrics is True
+
+
+def test_spec_decode_counters_default_none_vs_observed_zero() -> None:
+    empty = SpecDecodeCounters()
+    zero = SpecDecodeCounters(num_drafts=0.0)
+    assert (empty.num_drafts, empty.has_num_drafts, empty.acceptance_length) == (
+        None,
+        False,
+        None,
+    )
+    assert (zero.num_drafts, zero.has_num_drafts, zero.acceptance_length) == (0.0, True, None)
+
+
+def test_spec_live_mixed_sglang_flare_zero_gauges_and_strata_fallback() -> None:
+    # Non-spec SGLang gauges must not hijack spec_backend from Flare counters.
+    mixed = (
+        "sglang:gen_throughput 42.0\n"
+        "sglang:num_running_reqs 0\n"
+        "sglang:token_usage 0.5\n"
+        "flare_accepted_draft_tokens_total 5\n"
+        "flare_verification_draft_tokens_total 10\n"
+        "flare_draft_request_rounds_total 4\n"
+        "flare_active_requests 9\n"
+        "flare_total_kv_pages 100\n"
+        "flare_free_kv_pages 10\n"
+    )
+    snap = _parse_snapshot(mixed)
+    assert snap.spec_backend == "flare"
+    assert (snap.accepted_tokens, snap.draft_tokens, snap.num_drafts) == (5.0, 10.0, 4.0)
+    assert (snap.generation_tps, snap.running_reqs, snap.kv_cache_usage) == (42.0, 0.0, 0.5)
+
+    # SGLang spec gauges take precedence over Flare counters without copying Flare totals.
+    sglang_spec_mixed = (
+        "sglang:spec_accept_rate 0.5\n"
+        "flare_accepted_draft_tokens_total 5\n"
+        "flare_verification_draft_tokens_total 10\n"
+        "flare_draft_request_rounds_total 4\n"
+    )
+    ss = _parse_snapshot(sglang_spec_mixed)
+    assert ss.spec_backend == "sglang"
+    assert (ss.accepted_tokens, ss.draft_tokens, ss.num_drafts) == (0.0, 0.0, 0.0)
+
+    # Legitimate vLLM 0.0 gauges must not be overwritten by SGLang/Flare fallbacks.
+    zero_vllm = (
+        "vllm:avg_generation_throughput_toks_per_s 0.0\n"
+        "vllm:num_requests_running 0.0\n"
+        "vllm:kv_cache_usage_perc 0.0\n"
+        "sglang:gen_throughput 88.0\n"
+        "flare_active_requests 7\n"
+        "flare_total_kv_pages 100\n"
+        "flare_free_kv_pages 20\n"
+    )
+    zv = _parse_snapshot(zero_vllm)
+    assert (zv.generation_tps, zv.running_reqs, zv.kv_cache_usage) == (0.0, 0.0, 0.0)
+
+    # Strata load-only namespace resolves through fallback_backends.
+    strata = _parse_snapshot('strata:live_state{state="generating"} 1\n')
+    assert (strata.spec_backend, strata.spec_method) == ("strata", "mtp")
+
+
+@pytest.mark.asyncio
+async def test_detect_spec_decoding_preserves_llamacpp_detail_with_hint() -> None:
+    info = await detect_spec_decoding(
+        _MetricsClient("llamacpp:prompt_tokens_total 10\n"),  # type: ignore[arg-type]
+        "http://llama.test",
+        backend_hint="mtp",
+    )
+    assert info.active is True
+    assert info.method == "mtp"
+    assert "llama.cpp detected" in info.detail
+    assert "--spec-method=mtp" in info.detail

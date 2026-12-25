@@ -308,7 +308,7 @@ class TestComputeDelta:
                 50.0,
                 0.0,
                 False,
-                True,
+                False,
             ),
             (
                 {"generation_tokens_total": 150},
@@ -316,16 +316,24 @@ class TestComputeDelta:
                 0.0,
                 0.0,
                 False,
+                False,
+            ),
+            ({}, {}, 0.0, 0.0, False, False),
+            (
+                {"generation_tps": 45.0, "prompt_tps": 120.0},
+                {"generation_tps": 0.0, "prompt_tps": 0.0},
+                0.0,
+                0.0,
+                True,
                 True,
             ),
-            ({}, {}, 0.0, 0.0, True, True),
             (
                 {"generation_tokens_total": 500.0, "generation_tps": 80.0},
                 {"generation_tokens_total": 0.0, "generation_tps": 0.0},
                 0.0,
                 0.0,
                 False,
-                True,
+                False,
             ),
         ],
     )
@@ -413,10 +421,27 @@ class TestComputeDelta:
         ) == (None, None, None)
 
         z = compute_delta(
-            _snap(timestamp=100.0, accepted_tokens=100, draft_tokens=400),
+            _snap(
+                timestamp=100.0,
+                accepted_tokens=100,
+                draft_tokens=400,
+                generation_tokens_total=50,
+            ),
+            _snap(
+                timestamp=100.0,
+                accepted_tokens=200,
+                draft_tokens=800,
+                generation_tokens_total=120,
+            ),
+        )
+        assert (z.elapsed_s, z.accepted_tps, z.drafted_tps, z.generation_tps) == pytest.approx(
+            (0.0, 0.0, 0.0, 0.0)
+        )
+        neg = compute_delta(
+            _snap(timestamp=105.0, accepted_tokens=100, draft_tokens=400),
             _snap(timestamp=100.0, accepted_tokens=200, draft_tokens=800),
         )
-        assert (z.elapsed_s, z.accepted_tps) == pytest.approx((1.0, 100.0))
+        assert (neg.elapsed_s, neg.accepted_tps, neg.drafted_tps) == (0.0, 0.0, 0.0)
 
     def test_counter_reset_never_produces_negative_rates(self):
         prev = _snap(
@@ -1155,3 +1180,89 @@ class TestScrapeAndProbe:
     async def test_probe_handles_connection_failure(self):
         info = await probe_server_spec_info("http://localhost:1", primary_model="test")
         assert info.spec_method is None and info.draft_model_name is None
+
+
+def test_spec_telemetry_mode_and_read_only_property() -> None:
+    d_sg = SpecLiveDelta(counter_metrics_available=False)
+    assert (
+        d_sg.telemetry_mode is spec_live.SpecTelemetryMode.SGLANG_GAUGES
+        and d_sg.counter_metrics_available is False
+    )
+    d_cnt = SpecLiveDelta(telemetry_mode=spec_live.SpecTelemetryMode.COUNTERS)
+    assert d_cnt.counter_metrics_available is True
+    with pytest.raises(AttributeError):
+        d_cnt.counter_metrics_available = False  # type: ignore[misc]
+    with pytest.raises(ValueError, match="disagree"):
+        SpecLiveDelta(
+            telemetry_mode=spec_live.SpecTelemetryMode.SGLANG_GAUGES,
+            counter_metrics_available=True,
+        )
+
+
+def test_compute_delta_backend_switch_isolates_counters_and_gauges() -> None:
+    prev = _snap(
+        timestamp=100.0,
+        spec_backend="vllm",
+        accepted_tokens=100,
+        draft_tokens=200,
+        num_drafts=50,
+        generation_tokens_total=1000,
+        generation_tps=50.0,
+    )
+    curr = _snap(
+        timestamp=102.0,
+        spec_backend="llamacpp",
+        accepted_tokens=300,
+        draft_tokens=600,
+        num_drafts=100,
+        generation_tokens_total=5000,
+        generation_tps=0.0,
+    )
+    d = compute_delta(prev, curr)
+    assert d.spec_backend == "llamacpp"
+    assert (d.delta_accepted, d.delta_drafted, d.delta_drafts) == (0.0, 0.0, 0.0)
+    assert (d.had_activity, d.accepted_tps, d.drafted_tps) == (False, 0.0, 0.0)
+    assert (d.generation_tps, d.generation_tps_is_gauge) == (0.0, False)
+    assert d.cumulative_acceptance_rate == pytest.approx(0.5)
+
+
+def test_apply_rolling_rates_excludes_incompatible_mode_and_backend() -> None:
+    vllm_old = SpecLiveDelta(
+        elapsed_s=5.0,
+        delta_accepted=90,
+        delta_drafted=100,
+        delta_drafts=25,
+        spec_backend="vllm",
+        telemetry_mode=spec_live.SpecTelemetryMode.COUNTERS,
+    )
+    sglang_mid = SpecLiveDelta(
+        elapsed_s=5.0,
+        delta_accepted=50,
+        delta_drafted=100,
+        delta_drafts=25,
+        spec_backend="sglang",
+        telemetry_mode=spec_live.SpecTelemetryMode.SGLANG_GAUGES,
+    )
+    lc_new = SpecLiveDelta(
+        elapsed_s=5.0,
+        delta_accepted=20,
+        delta_drafted=100,
+        delta_drafts=20,
+        spec_backend="llamacpp",
+        telemetry_mode=spec_live.SpecTelemetryMode.COUNTERS,
+    )
+    history = deque([vllm_old, sglang_mid, lc_new])
+    spec_live.apply_rolling_rates(history, window_s=30.0)
+    assert lc_new.rolling_acceptance_rate == pytest.approx(0.2)
+    assert lc_new.rolling_acceptance_length == pytest.approx(2.0)
+
+    vllm_after = SpecLiveDelta(
+        elapsed_s=5.0,
+        delta_accepted=40,
+        delta_drafted=100,
+        delta_drafts=20,
+        spec_backend="vllm",
+        telemetry_mode=spec_live.SpecTelemetryMode.COUNTERS,
+    )
+    spec_live.apply_rolling_rates(deque([vllm_old, sglang_mid, vllm_after]), window_s=30.0)
+    assert vllm_after.rolling_acceptance_rate == pytest.approx(0.4)

@@ -31,6 +31,8 @@ import random
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import Enum
+from typing import Literal
 
 from tool_eval_bench.domain.engines import TENSORFOLD, engine_profile_by_name
 from tool_eval_bench.domain.filler import (
@@ -71,6 +73,26 @@ _MIN_FILL_TOKENS = 50
 # ---------------------------------------------------------------------------
 
 
+class PressureSizingMode(Enum):
+    """How a ``ContextPressureConfig`` fill budget was determined."""
+
+    UNPREPARED = "unprepared"
+    RATIO = "ratio"
+    FIXED_TOKENS = "fixed_tokens"
+
+
+CalibrationSource = Literal["measured", "estimated"]
+
+
+@dataclass(frozen=True, slots=True)
+class CalibrationResult:
+    """Result of calibrating filler messages to a target token count."""
+
+    messages: list[ChatMessage]
+    token_count: int
+    source: CalibrationSource
+
+
 @dataclass(slots=True)
 class ContextPressureConfig:
     """Configuration for context pressure pre-filling."""
@@ -80,6 +102,19 @@ class ContextPressureConfig:
     fill_tokens: int = 0  # Computed: actual tokens to fill
     detected_context: int = 0  # Actual context size used
     fill_tokens_requested: int | None = None  # --context-fill-tokens; ratio is then derived
+
+    def __post_init__(self) -> None:
+        if self.fill_tokens_requested is None:
+            self.ratio = max(0.0, min(1.0, self.ratio))
+
+    @property
+    def sizing_mode(self) -> PressureSizingMode:
+        """Return whether this config is unprepared, ratio-sized, or fixed-token-sized."""
+        if self.detected_context <= 0:
+            return PressureSizingMode.UNPREPARED
+        if self.fill_tokens_requested is not None:
+            return PressureSizingMode.FIXED_TOKENS
+        return PressureSizingMode.RATIO
 
     def summary(self) -> str:
         """Human-readable summary for display."""
@@ -97,6 +132,11 @@ class ContextPressureConfig:
 
     def budget_breakdown(self, *, tool_tokens: int = 0) -> dict[str, int]:
         """Return a consistent token budget breakdown for display/reporting."""
+        if self.sizing_mode is PressureSizingMode.UNPREPARED:
+            raise ValueError(
+                "ContextPressureConfig is unprepared (detected_context must be positive); "
+                "call prepare_context_pressure() before budget_breakdown()."
+            )
         scenario_budget = self.detected_context - self.fill_tokens - _RESERVED_FOR_OUTPUT
         remaining_headroom = scenario_budget - tool_tokens
         return {
@@ -544,6 +584,143 @@ def build_pressure_messages(
 _MIN_FILLER_USER_CHARS = 100
 
 
+async def calibrate_pressure_messages_result(
+    messages: list[ChatMessage],
+    target_tokens: int,
+    base_url: str,
+    model: str,
+    api_key: str | None = None,
+    *,
+    client_factory: MeasurementClientFactory,
+    seed: int | None = None,
+) -> CalibrationResult:
+    """Calibrate filler messages to hit the exact token target without mutating inputs.
+
+    Returns a :class:`CalibrationResult` tagging whether ``token_count`` came
+    from ``/tokenize`` (``"measured"``) or a fallback estimate (``"estimated"``).
+    """
+    if not messages or target_tokens <= 0:
+        return CalibrationResult(messages=list(messages), token_count=0, source="measured")
+
+    actual = await count_messages_tokens(
+        messages, base_url, model, api_key, client_factory=client_factory
+    )
+    if actual is None:
+        # Tokenizer unavailable — return char-based estimate
+        est = sum(len(m.get("content") or "") / CHARS_PER_TOKEN_ESTIMATE for m in messages)
+        logger.debug(
+            "Tokenizer unavailable, using char estimate: ~%d tokens",
+            int(est),
+        )
+        return CalibrationResult(messages=list(messages), token_count=int(est), source="estimated")
+
+    delta = actual - target_tokens
+    if abs(delta) <= target_tokens * 0.02:
+        # Within 2% — close enough
+        logger.info(
+            "Filler calibration: %d actual tokens vs %d target (%.1f%% off, OK)",
+            actual,
+            target_tokens,
+            abs(delta) / target_tokens * 100,
+        )
+        return CalibrationResult(messages=list(messages), token_count=actual, source="measured")
+
+    if delta > 0:
+        # Over target — distribute trimming proportionally across all user
+        # filler chunks while keeping every message pair intact (never removing
+        # a pair, which changes prompt structure and can re-introduce
+        # alternating pass/fail) and preserving a minimum viable length per chunk.
+        user_indices = [i for i, m in enumerate(messages) if m["role"] == "user"]
+        total_chars = sum(len(m.get("content") or "") for m in messages)
+        measured_cpt = total_chars / actual if actual > 0 else CHARS_PER_TOKEN_ESTIMATE
+        chars_to_remove = int(delta * measured_cpt * 1.05)  # slight over-trim
+        trimmable = [
+            max(0, len(messages[i].get("content") or "") - _MIN_FILLER_USER_CHARS)
+            for i in user_indices
+        ]
+        total_trimmable = sum(trimmable)
+        if total_trimmable <= 0 or chars_to_remove <= 0:
+            logger.info(
+                "Filler calibration: %d actual tokens vs %d target (cannot trim further)",
+                actual,
+                target_tokens,
+            )
+            return CalibrationResult(messages=list(messages), token_count=actual, source="measured")
+
+        candidate: list[ChatMessage] = [m.copy() for m in messages]
+        if chars_to_remove >= total_trimmable:
+            for i, avail in zip(user_indices, trimmable, strict=True):
+                if avail > 0:
+                    content = candidate[i].get("content") or ""
+                    candidate[i]["content"] = content[: len(content) - avail]
+        else:
+            cuts = [
+                min(avail, int(chars_to_remove * avail / total_trimmable)) for avail in trimmable
+            ]
+            remainder = chars_to_remove - sum(cuts)
+            for idx in range(len(cuts) - 1, -1, -1):
+                if remainder <= 0:
+                    break
+                spare = trimmable[idx] - cuts[idx]
+                extra_cut = min(spare, remainder)
+                cuts[idx] += extra_cut
+                remainder -= extra_cut
+            for i, cut in zip(user_indices, cuts, strict=True):
+                if cut > 0:
+                    content = candidate[i].get("content") or ""
+                    candidate[i]["content"] = content[:-cut]
+
+        # Re-measure after trim
+        recounted = await count_messages_tokens(
+            candidate, base_url, model, api_key, client_factory=client_factory
+        )
+        source: CalibrationSource = "estimated" if recounted is None else "measured"
+        final = actual - delta if recounted is None else recounted
+        logger.info(
+            "Filler calibrated: %d → %d tokens (target %d, %.1f%% accuracy)",
+            actual,
+            final,
+            target_tokens,
+            (1 - abs(final - target_tokens) / target_tokens) * 100,
+        )
+        return CalibrationResult(messages=candidate, token_count=final, source=source)
+
+    # Under target — extend the last user message with more filler
+    shortfall = -delta
+    if seed is not None:
+        cal_rng = random.Random(seed ^ hash(target_tokens) ^ 0xCA1)
+    else:
+        cal_rng = random.Random()
+    extra_text = build_filler_text(
+        shortfall,
+        chunk_idx=999,
+        rng=cal_rng,
+    )
+    candidate = [m.copy() for m in messages]
+    extended = False
+    for i in range(len(candidate) - 1, -1, -1):
+        if candidate[i]["role"] == "user":
+            candidate[i]["content"] = (candidate[i].get("content") or "") + "\n\n" + extra_text
+            extended = True
+            break
+    if not extended:
+        return CalibrationResult(messages=list(messages), token_count=actual, source="measured")
+
+    recounted = await count_messages_tokens(
+        candidate, base_url, model, api_key, client_factory=client_factory
+    )
+    source = "estimated" if recounted is None else "measured"
+    final = actual + shortfall if recounted is None else recounted
+    logger.info(
+        "Filler calibrated: %d → %d tokens (target %d, %.1f%% accuracy)",
+        actual,
+        final,
+        target_tokens,
+        (1 - abs(final - target_tokens) / target_tokens) * 100,
+    )
+    return CalibrationResult(messages=candidate, token_count=final, source=source)
+
+
 async def calibrate_pressure_messages(
     messages: list[ChatMessage],
     target_tokens: int,
@@ -566,126 +743,18 @@ async def calibrate_pressure_messages(
     the char-based estimate and calls *on_estimated*, so a caller that
     persists the count can mark it as an estimate rather than a measurement.
     """
-    if not messages or target_tokens <= 0:
-        return messages, 0
-
-    actual = await count_messages_tokens(
-        messages, base_url, model, api_key, client_factory=client_factory
-    )
-    if actual is None:
-        # Tokenizer unavailable — return char-based estimate
-        est = sum(len(m.get("content") or "") / CHARS_PER_TOKEN_ESTIMATE for m in messages)
-        logger.debug(
-            "Tokenizer unavailable, using char estimate: ~%d tokens",
-            int(est),
-        )
-        if on_estimated is not None:
-            on_estimated()
-        return messages, int(est)
-
-    delta = actual - target_tokens
-    if abs(delta) <= target_tokens * 0.02:
-        # Within 2% — close enough
-        logger.info(
-            "Filler calibration: %d actual tokens vs %d target (%.1f%% off, OK)",
-            actual,
-            target_tokens,
-            abs(delta) / target_tokens * 100,
-        )
-        return messages, actual
-
-    if delta > 0:
-        # Over target — distribute trimming proportionally across all user
-        # filler chunks while keeping every message pair intact (never removing
-        # a pair, which changes prompt structure and can re-introduce
-        # alternating pass/fail) and preserving a minimum viable length per chunk.
-        user_indices = [i for i, m in enumerate(messages) if m["role"] == "user"]
-        total_chars = sum(len(m.get("content") or "") for m in messages)
-        measured_cpt = total_chars / actual if actual > 0 else CHARS_PER_TOKEN_ESTIMATE
-        chars_to_remove = int(delta * measured_cpt * 1.05)  # slight over-trim
-        trimmable = [
-            max(0, len(messages[i].get("content") or "") - _MIN_FILLER_USER_CHARS)
-            for i in user_indices
-        ]
-        total_trimmable = sum(trimmable)
-        if total_trimmable > 0 and chars_to_remove > 0:
-            if chars_to_remove >= total_trimmable:
-                for i, avail in zip(user_indices, trimmable, strict=True):
-                    if avail > 0:
-                        content = messages[i].get("content") or ""
-                        messages[i]["content"] = content[: len(content) - avail]
-            else:
-                cuts = [
-                    min(avail, int(chars_to_remove * avail / total_trimmable))
-                    for avail in trimmable
-                ]
-                remainder = chars_to_remove - sum(cuts)
-                for idx in range(len(cuts) - 1, -1, -1):
-                    if remainder <= 0:
-                        break
-                    spare = trimmable[idx] - cuts[idx]
-                    extra_cut = min(spare, remainder)
-                    cuts[idx] += extra_cut
-                    remainder -= extra_cut
-                for i, cut in zip(user_indices, cuts, strict=True):
-                    if cut > 0:
-                        content = messages[i].get("content") or ""
-                        messages[i]["content"] = content[:-cut]
-
-        # Re-measure after trim
-        recounted = await count_messages_tokens(
-            messages, base_url, model, api_key, client_factory=client_factory
-        )
-        if recounted is None:
-            if on_estimated is not None:
-                on_estimated()
-            final = actual - delta
-        else:
-            final = recounted
-        logger.info(
-            "Filler calibrated: %d → %d tokens (target %d, %.1f%% accuracy)",
-            actual,
-            final,
-            target_tokens,
-            (1 - abs(final - target_tokens) / target_tokens) * 100,
-        )
-        return messages, final
-
-    # Under target — extend the last user message with more filler
-    shortfall = -delta
-
-    if seed is not None:
-        cal_rng = random.Random(seed ^ hash(target_tokens) ^ 0xCA1)
-    else:
-        cal_rng = random.Random()
-    extra_text = build_filler_text(
-        shortfall,
-        chunk_idx=999,
-        rng=cal_rng,
-    )
-    # Find last user message and append
-    for i in range(len(messages) - 1, -1, -1):
-        if messages[i]["role"] == "user":
-            messages[i]["content"] = (messages[i].get("content") or "") + "\n\n" + extra_text
-            break
-
-    recounted = await count_messages_tokens(
-        messages, base_url, model, api_key, client_factory=client_factory
-    )
-    if recounted is None:
-        if on_estimated is not None:
-            on_estimated()
-        final = actual + shortfall
-    else:
-        final = recounted
-    logger.info(
-        "Filler calibrated: %d → %d tokens (target %d, %.1f%% accuracy)",
-        actual,
-        final,
+    result = await calibrate_pressure_messages_result(
+        messages,
         target_tokens,
-        (1 - abs(final - target_tokens) / target_tokens) * 100,
+        base_url,
+        model,
+        api_key,
+        client_factory=client_factory,
+        seed=seed,
     )
-    return messages, final
+    if result.source == "estimated" and on_estimated is not None:
+        on_estimated()
+    return result.messages, result.token_count
 
 
 # ---------------------------------------------------------------------------

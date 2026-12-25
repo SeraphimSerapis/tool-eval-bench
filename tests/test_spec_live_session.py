@@ -23,6 +23,7 @@ from tool_eval_bench.cli.spec_live_display import _build_dashboard
 from tool_eval_bench.runner.spec_live import (
     MetricsSnapshot,
     SpecLiveDelta,
+    SpecTelemetryMode,
     _parse_snapshot,
     apply_rolling_rates,
     per_position_rates_from_counters,
@@ -654,7 +655,7 @@ def test_rolling_window_spans_idle_polls_and_stays_none_without_drafts() -> None
 
 def test_rolling_window_leaves_gauge_backends_alone() -> None:
     sglang = _delta(50, 100, 25)
-    sglang.counter_metrics_available = False
+    sglang.telemetry_mode = SpecTelemetryMode.SGLANG_GAUGES
     history = deque([sglang])
     apply_rolling_rates(history, window_s=30.0)
     assert sglang.rolling_acceptance_rate is None

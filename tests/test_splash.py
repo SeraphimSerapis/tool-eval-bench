@@ -348,7 +348,7 @@ async def test_splash_prometheus_detection_and_speculation_parsing() -> None:
         counters.num_drafts,
         counters.has_num_drafts,
         counters.acceptance_length,
-    ) == (583927.0, 269948.0, 0.0, False, None)
+    ) == (583927.0, 269948.0, None, False, None)
     assert counters.acceptance_rate == pytest.approx(269948 / 583927)
 
     mixed = (
@@ -796,3 +796,11 @@ def test_spec_live_splash_counters_precedence_and_edge_cases() -> None:
         5,
         4,
     )
+
+    sglang_splash = _parse_snapshot("sglang:gen_throughput 55.0\n" + SPLASH_METRICS_T1)
+    assert (
+        sglang_splash.spec_backend,
+        sglang_splash.draft_tokens,
+        sglang_splash.accepted_tokens,
+        sglang_splash.generation_tps,
+    ) == ("splash", 583695.0, 269850.0, 55.0)

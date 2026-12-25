@@ -298,8 +298,8 @@ async def test_measure_spec_single_source_precedence(monkeypatch: pytest.MonkeyP
     ).num_drafts_delta is None  # type: ignore[arg-type]
 
     # Strata timings vs prometheus fallback & llama.cpp zero drafts
-    strata_before = SpecDecodeCounters(accepted_tokens=90, draft_tokens=120, has_num_drafts=False)
-    strata_after = SpecDecodeCounters(accepted_tokens=150, draft_tokens=200, has_num_drafts=False)
+    strata_before = SpecDecodeCounters(accepted_tokens=90, draft_tokens=120)
+    strata_after = SpecDecodeCounters(accepted_tokens=150, draft_tokens=200)
     strata_info = SpecDecodeInfo(has_prometheus=True, method="mtp")
     set_stream(ThroughputSample(tg_tokens=64, draft_n=48, draft_n_accepted=30))
     _patch_scrape_sequence(monkeypatch, strata_before, strata_after)
@@ -564,3 +564,149 @@ def test_cli_and_markdown_report_acceptance_sources(
             "Acceptance Source" not in rep_none
             and "Acceptance rate metrics were not available" in rep_none
         )
+
+
+def test_apply_per_request_metrics_clears_stale_rates_and_uses_enum() -> None:
+    sample = SpecDecodeSample(
+        acceptance_rate=0.9,
+        acceptance_length=5.0,
+        acceptance_source=speculative.SpecAcceptanceSource.PROMETHEUS,
+    )
+    assert speculative.SpecAcceptanceSource.RESPONSE == "response"
+    assert speculative.SpecAcceptanceSource.TIMINGS == "timings"
+    sample.apply_per_request_metrics(
+        speculative.PerRequestSpecMetrics(
+            num_draft_tokens=0, num_accepted_draft_tokens=0, num_spec_steps=0
+        )
+    )
+    assert sample.acceptance_source is speculative.SpecAcceptanceSource.RESPONSE
+    assert sample.acceptance_rate is None and sample.acceptance_length is None
+
+
+@pytest.mark.asyncio
+async def test_zero_draft_response_preserves_prometheus_while_inactive(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    zero_payload = {
+        "num_draft_tokens": 0,
+        "num_accepted_draft_tokens": 0,
+        "num_spec_steps": 0,
+    }
+    responses = iter(
+        [
+            ThroughputSample(tg_tokens=16, spec_decode_metrics=zero_payload),
+            ThroughputSample(tg_tokens=16),
+        ]
+    )
+
+    async def fake_stream(*_a: object, **_kw: object) -> ThroughputSample:
+        return next(responses)
+
+    monkeypatch.setattr(speculative, "_stream_one", fake_stream)
+    c_calls = _patch_scrape_sequence(
+        monkeypatch, _LLAMACPP_BEFORE, _LLAMACPP_BEFORE, _LLAMACPP_AFTER
+    )
+    info = SpecDecodeInfo(has_prometheus=True, active=False)
+
+    first = await speculative.measure_spec_single(
+        None, "url", "m", prompt_type="code", spec_info=info
+    )  # type: ignore[arg-type]
+    assert first.acceptance_source is speculative.SpecAcceptanceSource.RESPONSE
+    assert info.has_prometheus is True and info.has_per_request_metrics is False and not info.active
+
+    second = await speculative.measure_spec_single(
+        None, "url", "m", prompt_type="code", spec_info=info
+    )  # type: ignore[arg-type]
+    assert second.acceptance_source is speculative.SpecAcceptanceSource.PROMETHEUS
+    assert second.draft_tokens_delta == 98 and len(c_calls) == 3
+
+    class Client:
+        async def __aenter__(self) -> Client:
+            return self
+
+        async def __aexit__(self, *_a: object) -> None:
+            return None
+
+    async def fake_calibrate(*_a: object, **_kw: object) -> speculative.TokenizerConfig:
+        return speculative.TokenizerConfig()
+
+    run_info = SpecDecodeInfo(has_prometheus=True, active=False)
+
+    async def fake_detect(*_a: object, **_kw: object) -> SpecDecodeInfo:
+        return run_info
+
+    seq = iter(
+        [
+            SpecDecodeSample(
+                prompt_type="filler",
+                acceptance_source=speculative.SpecAcceptanceSource.RESPONSE,
+                draft_tokens_delta=0,
+            ),
+            SpecDecodeSample(
+                prompt_type="code",
+                acceptance_source=speculative.SpecAcceptanceSource.TIMINGS,
+                draft_tokens_delta=10,
+            ),
+            SpecDecodeSample(
+                prompt_type="structured",
+                acceptance_source=speculative.SpecAcceptanceSource.PROMETHEUS,
+                draft_tokens_delta=20,
+            ),
+        ]
+    )
+
+    async def fake_measure(*_a: object, **_kw: object) -> SpecDecodeSample:
+        return next(seq)
+
+    monkeypatch.setattr(speculative, "calibrate", fake_calibrate)
+    monkeypatch.setattr(speculative, "detect_spec_decoding", fake_detect)
+    monkeypatch.setattr(speculative, "measure_spec_single", fake_measure)
+    caplog.clear()
+    with caplog.at_level("INFO", logger=speculative.logger.name):
+        await speculative.run_spec_bench(
+            "url",
+            "m",
+            client_factory=lambda **_kw: Client(),
+            prompt_types=["filler", "code", "structured"],
+        )
+    assert run_info.active is True and run_info.has_per_request_metrics is False
+    # Zero-draft response logs first; subsequent prometheus fallback still warns once.
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("response body" in m for m in msgs)
+    assert any("server-wide aggregates" in m for m in msgs)
+
+    tim_seq = iter(
+        [
+            SpecDecodeSample(
+                prompt_type="filler",
+                acceptance_source=speculative.SpecAcceptanceSource.TIMINGS,
+                draft_tokens_delta=10,
+            ),
+            SpecDecodeSample(
+                prompt_type="code",
+                acceptance_source=speculative.SpecAcceptanceSource.TIMINGS,
+                draft_tokens_delta=12,
+            ),
+            SpecDecodeSample(
+                prompt_type="structured",
+                acceptance_source=speculative.SpecAcceptanceSource.PROMETHEUS,
+                draft_tokens_delta=20,
+            ),
+        ]
+    )
+    monkeypatch.setattr(speculative, "measure_spec_single", lambda *_a, **_kw: _next_async(tim_seq))
+    caplog.clear()
+    with caplog.at_level("INFO", logger=speculative.logger.name):
+        await speculative.run_spec_bench(
+            "url",
+            "m",
+            client_factory=lambda **_kw: Client(),
+            prompt_types=["filler", "code", "structured"],
+        )
+    tim_msgs = [r.getMessage() for r in caplog.records]
+    assert sum("response timings" in m for m in tim_msgs) == 1
+    assert sum("server-wide aggregates" in m for m in tim_msgs) == 1
+
+
+async def _next_async(it):
+    return next(it)

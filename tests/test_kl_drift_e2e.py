@@ -33,6 +33,7 @@ from tool_eval_bench.domain.kl_drift import (
 from tool_eval_bench.runner.kl_drift import (
     DriftAlignmentError,
     DriftCapabilityError,
+    TokenizeMode,
     run_drift_capture,
     run_drift_comparison,
 )
@@ -1009,3 +1010,112 @@ def test_cli_drift_compare_preserves_reference_k_and_sanitizes_filename(
     )
     cap_res = run_drift_cli(args_col, HeadlessConsole(), transport=t_cap)
     assert ":" not in cap_res.path.name and cap_res.path.exists()
+
+
+@pytest.mark.asyncio
+async def test_tokenize_mode_downgrade_stops_sending_ref_prefix_ids_and_warns() -> None:
+    from tool_eval_bench.domain.kl_drift import CapturedDistribution, DriftObservation
+
+    probes = build_kl_drift_probes(strata=("prose",), template_styles=("plain",))
+    assert len(probes) >= 2
+    dep = DriftDeploymentInfo(
+        model="m", backend="vllm", base_url="http://***:8000", route_used="openai_completions"
+    )
+    dist = build_token_distribution(
+        [TokenAlternative("bytes:61", 0.0, 1.0, None, "a", b"a")],
+        requested_k=4,
+        identity_mode="bytes",
+    )
+
+    def _ref_obs(probe: DriftProbeSpec, ids: tuple[int, ...]) -> DriftObservation:
+        return DriftObservation(
+            probe_id=probe.probe_id,
+            stratum=probe.stratum,
+            template_style=probe.template_style,
+            interface=probe.interface,
+            prompt_sha256=probe.prompt_sha256,
+            distribution=dist,
+            prefix_ids=ids,
+        )
+
+    class _RecordingProbe:
+        def __init__(self, *, tokenize_result: tuple[int, ...] | None, echo_ids: bool) -> None:
+            self.tokenize_result = tokenize_result
+            self.echo_ids = echo_ids
+            self.tokenize_calls = 0
+            self.received_prefix_ids: list[tuple[int, ...] | None] = []
+
+        async def probe_capability(self, k: int = 20) -> DriftCapability:
+            return DriftCapability(
+                supported=True,
+                route="openai_completions",
+                identity_mode="bytes",
+                certified_top_k=True,
+                supports_token_id_input=True,
+                supports_completions=True,
+            )
+
+        async def tokenize(self, text: str) -> tuple[int, ...] | None:
+            self.tokenize_calls += 1
+            return self.tokenize_result
+
+        async def capture_distribution(
+            self, probe: DriftProbeSpec, *, k: int, prefix_ids: tuple[int, ...] | None = None
+        ) -> CapturedDistribution:
+            self.received_prefix_ids.append(prefix_ids)
+            return CapturedDistribution(
+                distribution=dist,
+                prefix_ids=prefix_ids if self.echo_ids else None,
+                latency_ms=1.0,
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    # Mode values are stable public contract.
+    assert {m.name for m in TokenizeMode} == {"ENABLED", "UNAVAILABLE", "IGNORED_BY_SERVER"}
+
+    # IGNORED_BY_SERVER: probe 1 sends ref prefix_ids and server drops them;
+    # probe 2 must NOT keep sending ref_obs.prefix_ids.
+    refs_all = {p.probe_id: _ref_obs(p, (11, 22)) for p in probes}
+    ignored_client = _RecordingProbe(tokenize_result=(99,), echo_ids=False)
+    ignored_pack = await run_drift_capture(
+        ignored_client,
+        deployment=dep,
+        probes=probes,
+        k=4,
+        reference_observations=refs_all,
+    )
+    assert ignored_client.received_prefix_ids == [(11, 22), *(None for _ in probes[1:])]
+    assert ignored_client.tokenize_calls == 0
+    assert any("ignored or rejected prefix_ids" in w for w in ignored_pack.capability.warnings)
+
+    # UNAVAILABLE: probe 1 fails /tokenize; probe 2 has ref prefix_ids and must NOT send them.
+    refs_later = {probes[1].probe_id: _ref_obs(probes[1], (33, 44))}
+    unavail_client = _RecordingProbe(tokenize_result=None, echo_ids=True)
+    unavail_pack = await run_drift_capture(
+        unavail_client,
+        deployment=dep,
+        probes=probes,
+        k=4,
+        reference_observations=refs_later,
+    )
+    assert unavail_client.tokenize_calls == 1
+    assert unavail_client.received_prefix_ids == [None for _ in probes]
+    assert any(
+        "/tokenize returned no prefix token IDs" in w for w in unavail_pack.capability.warnings
+    )
+
+    # Explicitly disabled tokenize_prefixes=False skips ref prefix_ids with no downgrade warning.
+    disabled_client = _RecordingProbe(tokenize_result=(99,), echo_ids=True)
+    disabled_pack = await run_drift_capture(
+        disabled_client,
+        deployment=dep,
+        probes=probes,
+        k=4,
+        reference_observations=refs_all,
+        tokenize_prefixes=False,
+    )
+    assert disabled_client.tokenize_calls == 0
+    assert disabled_client.received_prefix_ids == [None for _ in probes]
+    assert disabled_pack.capability.warnings == ()

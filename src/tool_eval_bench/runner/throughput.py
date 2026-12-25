@@ -16,6 +16,7 @@ import random
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any
 
 from tool_eval_bench.domain.adapters import extract_openai_usage_tokens
@@ -26,20 +27,24 @@ from tool_eval_bench.runner.throughput_prompt import (
     _DEFAULT_CHARS_PER_TOKEN,
     _FILLER_PARAGRAPH,
     _REJECTION_STATUS_CODES,
+    CalibrationState,
+    CapabilityProbeState,
+    KnobSupport,
+    PendingCapabilityUpdates,
     TokenizerConfig,
     _build_depth_system_text,
     _build_exact_prompt,
     _build_filler_heuristic,
     _build_messages,
+    _is_return_token_ids_rejection,
     _tokenize_text,
     _with_request_nonce,
+    apply_rejection,
     calibrate,
 )
 from tool_eval_bench.utils.openai_compat import (
     completion_stream_error,
-    max_tokens_retry_payload,
     output_token_limit_reached,
-    sampling_retry_payload,
 )
 from tool_eval_bench.utils.sse import SseDataBuffer, sse_payload
 
@@ -56,8 +61,13 @@ _SLOPE_EPS = 1e-10
 
 __all__ = [
     "BURST_GAP_SECONDS",
+    "CalibrationState",
+    "CapabilityProbeState",
+    "KnobSupport",
     "OnThroughputSample",
+    "PendingCapabilityUpdates",
     "PrefillFloorFit",
+    "StreamPhase",
     "ThroughputMatrixResult",
     "ThroughputSample",
     "TokenizerConfig",
@@ -71,10 +81,12 @@ __all__ = [
     "_build_filler_heuristic",
     "_build_messages",
     "_count_chunk_tokens",
+    "_is_return_token_ids_rejection",
     "_sse_payload",
     "_stream_one",
     "_tokenize_text",
     "_with_request_nonce",
+    "apply_rejection",
     "calibrate",
     "estimate_latency",
     "estimate_queue_waits",
@@ -273,13 +285,14 @@ async def warmup(
     if request is None:
         completion_url = None
         completion_headers = None
+        output_field = tok_cfg.output_token_field if tok_cfg is not None else "max_tokens"
         payload: dict[str, Any] = {
             "model": model,
             "messages": [
                 {"role": "system", "content": "You are a helpful assistant."},
                 {"role": "user", "content": "Say hello."},
             ],
-            "max_tokens": WARMUP_MAX_TOKENS,
+            output_field: WARMUP_MAX_TOKENS,
             **WARMUP_EXTRA_PARAMS,
         }
         if not (tok_cfg is not None and tok_cfg.strip_sampling_params):
@@ -287,6 +300,7 @@ async def warmup(
     else:
         completion_url, payload, completion_headers = request
 
+    pending = PendingCapabilityUpdates()
     t0 = time.perf_counter()
     async with client_factory(
         base_url=base_url,
@@ -302,17 +316,19 @@ async def warmup(
                 break
             if resp.status_code not in _REJECTION_STATUS_CODES:
                 break
-            retry_payload = max_tokens_retry_payload(payload, resp.status_code, resp.text)
+            retry_payload, reason = await apply_rejection(
+                tok_cfg,
+                payload,
+                resp.status_code,
+                resp.text,
+                pending=pending,
+                include_token_ids=False,
+            )
             if retry_payload is not None:
-                if tok_cfg is not None:
-                    tok_cfg.output_token_field = "max_completion_tokens"
-                logger.debug("Warm-up rejected max_tokens; retrying with max_completion_tokens")
-            elif (
-                retry_payload := sampling_retry_payload(payload, resp.status_code, resp.text)
-            ) is not None:
-                if tok_cfg is not None:
-                    tok_cfg.strip_sampling_params = True
-                logger.debug("Warm-up rejected sampling parameters; retrying without them")
+                if reason == "max_tokens":
+                    logger.debug("Warm-up rejected max_tokens; retrying with max_completion_tokens")
+                elif reason == "sampling":
+                    logger.debug("Warm-up rejected sampling parameters; retrying without them")
             else:
                 retry_payload = _without_optional_hints(payload)
                 if retry_payload is None:
@@ -324,6 +340,13 @@ async def warmup(
             payload = retry_payload
         if not output_token_limit_reached(resp.status_code, resp.text):
             resp.raise_for_status()
+        if tok_cfg is not None:
+            await tok_cfg.commit_capabilities(
+                pending,
+                sent_max_tokens="max_tokens" in payload,
+                sent_sampling="temperature" in payload,
+                requested_token_ids=False,
+            )
     return (time.perf_counter() - t0) * 1000
 
 
@@ -351,34 +374,6 @@ async def _completion_lines(response: Any) -> Any:
                 return
     async for line in response.aiter_lines():
         yield line.rstrip("\r")
-
-
-_TOKEN_IDS_REJECTION_MARKERS = (
-    "unknown field",
-    "unknown parameter",
-    "unknown name",
-    "unsupported parameter",
-    "unsupported field",
-    "unrecognized",
-    "extra inputs",
-    "extra_forbidden",
-    "additional properties",
-    "unexpected keyword",
-)
-
-
-def _is_return_token_ids_rejection(
-    status_code: int, response_text: str, *, allow_generic: bool
-) -> tuple[bool, bool]:
-    """Return ``(should_retry, explicit_mention)`` for a ``return_token_ids`` 4xx."""
-    if status_code not in _REJECTION_STATUS_CODES:
-        return False, False
-    text = response_text.lower()
-    if "return_token_ids" in text:
-        return True, True
-    if allow_generic and any(marker in text for marker in _TOKEN_IDS_REJECTION_MARKERS):
-        return True, False
-    return False, False
 
 
 def _positive_finite_float(value: Any) -> float | None:
@@ -575,15 +570,27 @@ def estimate_queue_waits(
     }
 
 
+class StreamPhase(Enum):
+    """Lifecycle phase for one SSE stream metrics accumulator."""
+
+    AWAITING_FIRST = "awaiting_first"
+    TOOL_DELTA_ONLY = "tool_delta_only"
+    FIRST_BURST = "first_burst"
+    STREAMING = "streaming"
+    DONE = "done"
+    FINALIZED = "finalized"
+
+
 @dataclass
 class _StreamMetricsAccumulator:
     """Accumulate timing, token counts, and engine-specific SSE telemetry."""
 
     t0: float
+    phase: StreamPhase = StreamPhase.AWAITING_FIRST
     first_usable_time: float | None = None
     first_content_time: float | None = None
     last_content_time: float = field(init=False)
-    end_of_stream_time: float = field(init=False)
+    end_of_stream_time: float | None = None
     stream_token_count: int = 0
     server_completion_tokens: int = 0
     prompt_tokens: int = 0
@@ -593,27 +600,34 @@ class _StreamMetricsAccumulator:
     first_burst_chars: int = 0
     first_burst_end_time: float | None = None
     total_visible_chars: int = 0
-    _first_burst_closed: bool = False
     usage_seen: bool = False
 
     def __post_init__(self) -> None:
         self.last_content_time = self.t0
-        self.end_of_stream_time = self.t0
 
     def mark_done(self) -> None:
         """Record stream end on ``[DONE]``."""
+        if self.phase in (StreamPhase.DONE, StreamPhase.FINALIZED):
+            return
         self.end_of_stream_time = time.perf_counter()
+        self.phase = StreamPhase.DONE
 
     def consume_chunk(
         self, chunk: dict[str, Any], sample: ThroughputSample
     ) -> ThroughputSample | None:
         """Update counters/timestamps from one parsed SSE JSON object."""
+        if self.phase in (StreamPhase.DONE, StreamPhase.FINALIZED):
+            return None
+
         error = completion_stream_error(chunk)
         if error is not None:
             status, message = error
+            now = time.perf_counter()
+            self.end_of_stream_time = now
+            self.phase = StreamPhase.DONE
             return ThroughputSample(
                 error=f"[server error {status}] {message}",
-                total_ms=(time.perf_counter() - self.t0) * 1000,
+                total_ms=(now - self.t0) * 1000,
             )
 
         usage = chunk.get("usage")
@@ -633,13 +647,16 @@ class _StreamMetricsAccumulator:
 
         metrics = chunk.get("metrics")
         if isinstance(metrics, dict):
-            if isinstance(spec_metrics := metrics.get("speculative_decoding"), dict):
+            if (
+                isinstance(spec_metrics := metrics.get("speculative_decoding"), dict)
+                and spec_metrics
+            ):
                 sample.spec_decode_metrics = spec_metrics
-            if isinstance(splash_metrics := metrics.get("speculation"), dict):
+            if isinstance(splash_metrics := metrics.get("speculation"), dict) and splash_metrics:
                 sample.splash_spec_metrics = splash_metrics
 
-        tensorfold = chunk.get("speculative", chunk.get("tensorfold"))
-        if isinstance(tensorfold, dict):
+        tensorfold = chunk.get("speculative") or chunk.get("tensorfold")
+        if isinstance(tensorfold, dict) and tensorfold:
             sample.tensorfold_spec_metrics = tensorfold
 
         timings = chunk.get("timings")
@@ -676,8 +693,11 @@ class _StreamMetricsAccumulator:
             if part
         )
         now = time.perf_counter()
-        if self.first_usable_time is None and (visible_text or tool_delta):
+        if self.phase is StreamPhase.AWAITING_FIRST and (visible_text or tool_delta):
             self.first_usable_time = now
+            if not visible_text:
+                self.phase = StreamPhase.TOOL_DELTA_ONLY
+                return None
         if not visible_text:
             return None
 
@@ -688,12 +708,16 @@ class _StreamMetricsAccumulator:
             self.first_content_time = now
             self.first_burst_chars = chars
             self.first_burst_end_time = now
+            self.phase = StreamPhase.FIRST_BURST
         else:
-            if not self._first_burst_closed and (now - self.last_content_time) <= BURST_GAP_SECONDS:
+            if (
+                self.phase is StreamPhase.FIRST_BURST
+                and (now - self.last_content_time) <= BURST_GAP_SECONDS
+            ):
                 self.first_burst_chars += chars
                 self.first_burst_end_time = now
             else:
-                self._first_burst_closed = True
+                self.phase = StreamPhase.STREAMING
         self.last_content_time = now
 
         chunk_tokens = _count_chunk_tokens(choices, visible_text)
@@ -718,9 +742,12 @@ class _StreamMetricsAccumulator:
         self, sample: ThroughputSample, tok_cfg: TokenizerConfig | None
     ) -> ThroughputSample:
         """Populate throughput rates and counts onto *sample* after stream completion."""
-        if self.end_of_stream_time == self.t0:
+        if self.phase is StreamPhase.FINALIZED:
+            return sample
+        if self.end_of_stream_time is None:
             self.end_of_stream_time = time.perf_counter()
-        total_ms = (time.perf_counter() - self.t0) * 1000
+        self.phase = StreamPhase.FINALIZED
+        total_ms = (self.end_of_stream_time - self.t0) * 1000
 
         if self.mtp_detected and tok_cfg is not None and not tok_cfg.mtp_warned:
             tok_cfg.mtp_warned = True
@@ -826,36 +853,43 @@ async def _stream_one(
     acc = _StreamMetricsAccumulator(time.perf_counter())
 
     probe_lock: asyncio.Lock | None = None
-    if tok_cfg is not None and (
-        not tok_cfg._capability_probed
-        or (_include_token_ids is None and tok_cfg.supports_return_token_ids is None)
-    ):
+    if tok_cfg is not None and tok_cfg.needs_capability_probe(_include_token_ids):
         probe_lock = tok_cfg.capability_lock()
         await probe_lock.acquire()
-        if tok_cfg._capability_probed and (
-            _include_token_ids is not None or tok_cfg.supports_return_token_ids is not None
-        ):
+        if not tok_cfg.needs_capability_probe(_include_token_ids):
             probe_lock.release()
             probe_lock = None
+        elif _include_token_ids is not False:
+            tok_cfg.capability_state = CapabilityProbeState.PROBING
 
-    include_token_ids_override = _include_token_ids
-    stripped_token_ids = False
-    explicit_token_ids_rejection = False
+    pending = PendingCapabilityUpdates()
     try:
         for _attempt in range(4):
+            output_field = (
+                "max_completion_tokens"
+                if pending.max_tokens_support is KnobSupport.UNSUPPORTED
+                else (tok_cfg.output_token_field if tok_cfg is not None else "max_tokens")
+            )
+            strip_sampling = pending.sampling_params_support is KnobSupport.UNSUPPORTED or (
+                tok_cfg is not None and tok_cfg.strip_sampling_params
+            )
             include_token_ids = (
-                include_token_ids_override
-                if include_token_ids_override is not None
-                else tok_cfg is None or tok_cfg.supports_return_token_ids is not False
+                False
+                if pending.return_token_ids_support is KnobSupport.UNSUPPORTED
+                else (
+                    _include_token_ids
+                    if _include_token_ids is not None
+                    else tok_cfg is None or tok_cfg.supports_return_token_ids is not False
+                )
             )
             payload: dict[str, Any] = {
                 "model": model,
                 "messages": messages,
-                (tok_cfg.output_token_field if tok_cfg else "max_tokens"): tg,
+                output_field: tg,
                 "stream": True,
                 "stream_options": {"include_usage": True},
             }
-            if not (tok_cfg is not None and tok_cfg.strip_sampling_params):
+            if not strip_sampling:
                 payload["temperature"] = temperature
             if include_token_ids:
                 payload["return_token_ids"] = True
@@ -867,11 +901,15 @@ async def _stream_one(
                         await response.aread()
                     response.raise_for_status()
                     if tok_cfg is not None:
-                        tok_cfg._capability_probed = True
-                        if stripped_token_ids:
-                            tok_cfg.supports_return_token_ids = False
-                        elif include_token_ids and tok_cfg.supports_return_token_ids is None:
-                            tok_cfg.supports_return_token_ids = True
+                        await tok_cfg.commit_capabilities(
+                            pending,
+                            sent_max_tokens="max_tokens" in payload,
+                            sent_sampling="temperature" in payload,
+                            requested_token_ids=(
+                                include_token_ids or pending.return_token_ids_support is not None
+                            ),
+                            lock_held=probe_lock is not None,
+                        )
                     if probe_lock is not None:
                         probe_lock.release()
                         probe_lock = None
@@ -903,49 +941,30 @@ async def _stream_one(
                         error=str(exc), total_ms=(time.perf_counter() - acc.t0) * 1000
                     )
                 await error_response.aread()
-                if (
-                    max_tokens_retry_payload(
-                        payload, error_response.status_code, error_response.text
-                    )
-                    is not None
-                ):
-                    if tok_cfg is None:
-                        tok_cfg = TokenizerConfig()
-                    tok_cfg.output_token_field = "max_completion_tokens"
-                    continue
-                if (
-                    sampling_retry_payload(payload, error_response.status_code, error_response.text)
-                    is not None
-                ):
-                    if tok_cfg is not None:
-                        tok_cfg.strip_sampling_params = True
-                    else:
-                        tok_cfg = TokenizerConfig(strip_sampling_params=True)
-                    continue
-                allow_generic = tok_cfg is None or tok_cfg.supports_return_token_ids is None
-                should_retry_token_ids, explicit = (
-                    _is_return_token_ids_rejection(
-                        error_response.status_code,
-                        error_response.text,
-                        allow_generic=allow_generic,
-                    )
-                    if include_token_ids
-                    else (False, False)
+                retry_payload, _reason = await apply_rejection(
+                    tok_cfg,
+                    payload,
+                    error_response.status_code,
+                    error_response.text,
+                    pending=pending,
+                    include_token_ids=include_token_ids,
+                    lock_held=probe_lock is not None,
                 )
-                if should_retry_token_ids:
-                    include_token_ids_override = False
-                    stripped_token_ids = True
-                    explicit_token_ids_rejection = explicit_token_ids_rejection or explicit
-                    if explicit and tok_cfg is not None:
-                        tok_cfg.supports_return_token_ids = False
+                if retry_payload is not None:
                     continue
-                if stripped_token_ids and tok_cfg is not None and explicit_token_ids_rejection:
-                    tok_cfg.supports_return_token_ids = False
+                if tok_cfg is not None:
+                    await tok_cfg.commit_definitive_rejection(
+                        pending,
+                        error_response.status_code,
+                        lock_held=probe_lock is not None,
+                    )
                 return ThroughputSample(
                     error=str(exc), total_ms=(time.perf_counter() - acc.t0) * 1000
                 )
     finally:
         if probe_lock is not None and probe_lock.locked():
+            if tok_cfg is not None and tok_cfg.capability_state is CapabilityProbeState.PROBING:
+                tok_cfg.capability_state = CapabilityProbeState.UNPROBED
             probe_lock.release()
 
     return acc.finalize(sample, tok_cfg)
@@ -1100,7 +1119,11 @@ async def run_throughput_matrix(
         max_keepalive_connections=20,
     ) as client:
         tok_cfg = await calibrate(client, base_url, model, api_key, tok_cfg)
-        method = "/tokenize" if tok_cfg.has_tokenize_endpoint else "probe"
+        method = (
+            "/tokenize"
+            if tok_cfg.calibration_state is CalibrationState.TOKENIZE
+            else tok_cfg.calibration_state.value
+        )
         logger.info(
             "Using %.2f chars/token (%s) for prompt building", tok_cfg.chars_per_token, method
         )

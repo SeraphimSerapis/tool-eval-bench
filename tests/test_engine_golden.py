@@ -476,7 +476,7 @@ _SPEC_CASES: list[tuple[str, str | None, str, tuple[bool, str, bool, bool, str]]
         "llamacpp-load-only-hint",
         LLAMACPP_LOAD,
         "mtp",
-        (True, "mtp", False, True, "Assumed active via --spec-method=mtp"),
+        (True, "mtp", False, True, f"{LC_NO_COUNTERS} (assumed active via --spec-method=mtp)"),
     ),
     (
         "strata-zero",
@@ -528,7 +528,7 @@ _SPEC_CASES: list[tuple[str, str | None, str, tuple[bool, str, bool, bool, str]]
         "splash-zero-hint",
         SPLASH_ZERO_SPEC,
         "dflash",
-        (True, "dflash", True, True, "Assumed active via --spec-method=dflash"),
+        (True, "dflash", True, True, f"{SPLASH_DETAIL} (assumed active via --spec-method=dflash)"),
     ),
     (
         # The counters parsed are Splash's, so a load-only namespace of another
@@ -656,7 +656,7 @@ _LIVE_CASES: list[tuple[str, str, tuple[str, bool, str]]] = [
         _counters("vllm:", 10, 5, 4, labels='model_name="acme/strata:7b"'),
         ("vllm", True, "unknown"),
     ),
-    ("strata-without-counters", STRATA_NS, ("unknown", True, "unknown")),
+    ("strata-without-counters", STRATA_NS, ("strata", True, "mtp")),
     ("sglang-gauges", SGLANG_SPEC, ("sglang", False, "unknown")),
     ("sglang-engine-only", SGLANG_ENGINE, ("sglang", True, "unknown")),
     ("sglang+vllm", SGLANG_SPEC + _counters("vllm:", 10, 5, 4), ("vllm", False, "unknown")),

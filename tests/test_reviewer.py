@@ -31,6 +31,8 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.runner.orchestrator import _wire_tool_choice, run_all_scenarios, run_scenario
 from tool_eval_bench.runner.review import (
+    ReviewStats,
+    ReviewVerdict,
     TurnReviewer,
     credential_values,
     parse_verdict,
@@ -215,10 +217,50 @@ def test_parse_verdict_reads_json_and_keywords(text, expected):
         "Reject the notion that this is wrong; the step is fine.",
         "Approved steps are listed below, however this one failed.",
         "Revise your expectations: this was actually correct.",
+        '{"verdict": "maybe"} {"verdict": "approve"}',
+        '{"verdict": 123} {"verdict": "approve"}',
+        "{approve}",
+        "{revise: fix it}",
     ],
 )
 def test_parse_verdict_returns_none_without_a_verdict(text):
     assert parse_verdict(text) is None
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"verdict": "maybe", "replied": True},
+        {"verdict": "error", "feedback": "unexpected"},
+        {"verdict": "approve", "detail": "extra", "replied": True},
+        {"verdict": "approve", "replied": False},
+        {"verdict": "revise", "replied": False},
+    ],
+)
+def test_review_verdict_rejects_invalid_combinations(kwargs):
+    with pytest.raises(ValueError):
+        ReviewVerdict(**kwargs)
+
+
+def test_review_stats_record_rejects_unknown_verdict_without_mutation():
+    assert ReviewVerdict("approve", replied=True).trace_text() == "approve"
+    assert ReviewVerdict("error").trace_text() == "error: unknown"
+    assert ReviewVerdict("error", detail="no verdict", replied=True).replied is True
+
+    stats = ReviewStats()
+    bad = ReviewVerdict(
+        "approve", prompt_tokens=10, completion_tokens=5, latency_ms=2.5, replied=True
+    )
+    object.__setattr__(bad, "verdict", "bogus")
+    with pytest.raises(ValueError, match="Unknown review verdict"):
+        stats.record(bad)
+    assert (
+        stats.reviews,
+        stats.prompt_tokens,
+        stats.completion_tokens,
+        stats.latency_ms,
+        stats.reviewer_errors,
+    ) == (0, 0, 0, 0.0, 0)
 
 
 @pytest.mark.parametrize(
