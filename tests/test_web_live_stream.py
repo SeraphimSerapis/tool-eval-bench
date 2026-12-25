@@ -687,8 +687,9 @@ def test_live_session_publish_evicts_full_subscriber_without_raising() -> None:
     drained = []
     while not slow_q.empty():
         drained.append(slow_q.get_nowait())
-    assert drained[-1]["event"] == "stream_error"
-    assert "reconnect" in drained[-1]["error"]
+    assert len(drained) == 1
+    assert drained[0]["event"] == "stream_error"
+    assert "reconnect" in drained[0]["error"]
 
 
 @pytest.mark.asyncio
@@ -838,9 +839,8 @@ def test_publish_evicts_oldest_frame_to_deliver_terminal_event_on_full_queue(
     drained: list[dict[str, Any]] = []
     while not slow_q.empty():
         drained.append(slow_q.get_nowait())
-    assert len(drained) == MAX_SUBSCRIBER_QUEUE
-    assert drained[0]["seq"] == 1
-    assert drained[-1]["event"] == terminal_event
+    assert len(drained) == 1
+    assert drained[0]["event"] == terminal_event
 
 
 @pytest.mark.asyncio
@@ -932,3 +932,259 @@ async def test_run_events_endpoint_streams_resolved_session_even_if_evicted_befo
     assert captured and captured[0] is not None
     events = _parse_sse_frames(resp.text)
     assert [ev for ev, _ in events] == ["run_started", "run_interrupted"]
+
+
+@pytest.mark.asyncio
+async def test_session_phase_transitions_and_stop_guards(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from tool_eval_bench.web.launcher import RunConflict, stop_web_run
+    from tool_eval_bench.web.live import SessionPhase
+
+    db_path = str(tmp_path / "benchmarks.sqlite")
+    _store(db_path, "stopping-no-task", "running", [])
+    _store(db_path, "resuming-run", "running", [])
+    _store(db_path, "just-done", "running", [])
+    monkeypatch.setattr(
+        "tool_eval_bench.application.run_queries._repository",
+        lambda: RunRepository(db_path=db_path),
+    )
+
+    hub = LiveRunHub()
+    sess = hub.register("stopping-no-task", model="m", backend="vllm", total=1, persisted=False)
+    assert sess.phase is SessionPhase.PENDING
+    assert sess.status == "running"
+    assert sess.persisted is False
+    sess.mark_persisted()
+    assert sess.persisted is True
+
+    task = asyncio.create_task(asyncio.sleep(0))
+    other = asyncio.create_task(asyncio.sleep(0))
+    try:
+        sess.attach_task(task)
+        assert sess.phase is SessionPhase.RUNNING
+        with pytest.raises(RuntimeError, match="already has a task"):
+            sess.attach_task(other)
+    finally:
+        await asyncio.gather(task, other)
+
+    sess.task = None
+    assert sess.request_stop() is True
+    assert sess.request_stop() is False
+    assert sess.stopping is True
+    with pytest.raises(ValueError, match="Cannot clear stopping"):
+        sess.stopping = False
+    with pytest.raises(ValueError, match="Invalid session phase transition"):
+        sess.transition(SessionPhase.RUNNING)
+    with pytest.raises(RunConflict, match="already stopping in this server") as stop_err:
+        await stop_web_run(hub, "stopping-no-task")
+    assert "another process" not in str(stop_err.value)
+
+    hub.mark_interrupted("stopping-no-task", "cancelled", persisted=False)
+    assert sess.phase is SessionPhase.INTERRUPTED
+    assert sess.stopping is False
+    with pytest.raises(ValueError, match="Invalid session phase transition"):
+        sess.transition(SessionPhase.COMPLETED)
+    with pytest.raises(ValueError, match="Unknown session status"):
+        sess.status = "paused"
+
+    assert hub.claim_resume("resuming-run") is True
+    with pytest.raises(RunConflict, match="resuming in this server") as res_err:
+        await stop_web_run(hub, "resuming-run")
+    assert "another process" not in str(res_err.value)
+    hub.release_resume("resuming-run")
+
+    hub.register("just-done", model="m", backend="vllm", total=1)
+    hub.mark_complete("just-done", {"run_id": "just-done", "status": "completed", "scores": {}})
+    with pytest.raises(RunConflict, match="completed, not running") as done_err:
+        await stop_web_run(hub, "just-done")
+    assert "another process" not in str(done_err.value)
+
+
+@pytest.mark.asyncio
+async def test_hub_leases_mutual_exclusion_and_mixed_delete_conflicts() -> None:
+    from tool_eval_bench.web.live import LeaseKind
+
+    app = create_app(token=TEST_TOKEN)
+    hub: LiveRunHub = app.state.live_hub
+
+    # LIVE without attached task still blocks resume, register overwrite, and delete.
+    hub.register("live-id", model="m", backend="vllm", total=1)
+    assert hub.lease_kind("live-id") is LeaseKind.LIVE
+    assert hub.claim_resume("live-id") is False
+    with pytest.raises(RuntimeError, match="active live session"):
+        hub.register("live-id", model="m", backend="vllm", total=1)
+
+    # RESUMING promotes cleanly to LIVE, and release_resume keeps the promoted LIVE lease.
+    assert hub.claim_resume("res-promote") is True
+    hub.register("res-promote", model="m", backend="vllm", total=1)
+    hub.release_resume("res-promote")
+    assert hub.lease_kind("res-promote") is LeaseKind.LIVE
+
+    # DELETING blocks claim_resume and register.
+    assert hub.claim_delete(["del-id"]) == []
+    assert hub.claim_resume("del-id") is False
+    with pytest.raises(RuntimeError, match="deletion is in progress"):
+        hub.register("del-id", model="m", backend="vllm", total=1)
+
+    assert hub.claim_resume("res-id") is True
+    assert hub.delete_conflicts(["live-id", "res-id", "del-id"]) == {
+        "live-id": LeaseKind.LIVE,
+        "res-id": LeaseKind.RESUMING,
+        "del-id": LeaseKind.DELETING,
+    }
+    async with web_client(app) as client:
+        resp = await client.post(
+            "/api/runs/delete", json={"run_ids": ["live-id", "res-id", "del-id"]}
+        )
+    assert resp.status_code == 409
+    err = resp.json()["error"]
+    assert "Stop the run before deleting it: live-id" in err
+    assert "res-id is resuming here" in err
+    assert "Deletion already in progress for: del-id" in err
+
+
+def test_subscriber_stream_overflow_post_terminal_and_audit_pruning() -> None:
+    import asyncio
+
+    from tool_eval_bench.web.live import SubscriberState
+
+    hub = LiveRunHub()
+    session = hub.register("s-guard", model="m", backend="vllm", total=2)
+    q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=2)
+    stream = session.add_subscriber(q)
+    assert stream.state is SubscriberState.ACTIVE
+
+    session.publish(_event("scenario_start", "TC-01"))
+    session.publish(_event("decision_audit", "TC-01"))
+    session.publish(_event("decision_audit", "TC-02"))
+    assert stream.state is SubscriberState.OVERFLOWED
+    assert q not in session.subscribers
+    drained = [q.get_nowait() for _ in range(q.qsize())]
+    assert len(drained) == 1 and drained[0]["event"] == "stream_error"
+    session.remove_subscriber(stream)
+    assert stream.state is SubscriberState.CLOSED
+
+    session.publish(_event("scenario_result", "TC-01"))
+    kept = [(e["event"], e.get("scenario_id")) for e in session.history]
+    assert ("decision_audit", "TC-01") not in kept
+    assert ("decision_audit", "TC-02") in kept
+    assert ("scenario_result", "TC-01") in kept
+
+    session.publish({"event": "stream_error", "run_id": "s-guard", "error": "boom"})
+    terminal_len = len(session.history)
+    session.publish(_event("scenario_turn", "TC-02"))
+    assert len(session.history) == terminal_len
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_status", [None, "", "bogus_state"])
+async def test_tail_stored_run_validates_status(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, stored_status: str | None
+) -> None:
+    db_path = str(tmp_path / "benchmarks.sqlite")
+    _store(db_path, "stat-run", "completed", [])
+    orig_progress = __import__(
+        "tool_eval_bench.application.run_queries", fromlist=["run_progress"]
+    ).run_progress
+
+    def _patched(run_id: str) -> Any:
+        loaded = orig_progress(run_id)
+        assert loaded is not None
+        run, cps = loaded
+        run = dict(run, status=stored_status)
+        return run, cps
+
+    monkeypatch.setattr(
+        "tool_eval_bench.application.run_queries._repository",
+        lambda: RunRepository(db_path=db_path),
+    )
+    monkeypatch.setattr("tool_eval_bench.web.live.run_progress", _patched)
+
+    frames = _parse_sse_frames(
+        "".join([f async for f in stream_run_events(LiveRunHub(), "stat-run", poll_interval=0.0)])
+    )
+    if stored_status == "bogus_state":
+        assert [ev for ev, _ in frames] == ["stream_error"]
+        assert "bogus_state" in frames[0][1]["error"]
+    else:
+        assert [ev for ev, _ in frames] == ["run_started", "run_complete"]
+
+
+@pytest.mark.asyncio
+async def test_tail_stored_run_hands_off_to_concurrently_registered_hub_session(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = str(tmp_path / "benchmarks.sqlite")
+    _store(db_path, "handoff-run", "running", [])
+    hub = LiveRunHub()
+    orig_progress = __import__(
+        "tool_eval_bench.application.run_queries", fromlist=["run_progress"]
+    ).run_progress
+    polls = 0
+
+    def _patched(run_id: str) -> Any:
+        nonlocal polls
+        polls += 1
+        return orig_progress(run_id)
+
+    async def _register_on_sleep(_delay: float) -> None:
+        hub.register("handoff-run", model="m", backend="vllm", total=1)
+        hub.mark_complete(
+            "handoff-run", {"run_id": "handoff-run", "status": "completed", "scores": {}}
+        )
+
+    monkeypatch.setattr(
+        "tool_eval_bench.application.run_queries._repository",
+        lambda: RunRepository(db_path=db_path),
+    )
+    monkeypatch.setattr("tool_eval_bench.web.live.run_progress", _patched)
+    monkeypatch.setattr("tool_eval_bench.web.live.asyncio.sleep", _register_on_sleep)
+
+    frames = _parse_sse_frames(
+        "".join([f async for f in stream_run_events(hub, "handoff-run", poll_interval=0.0)])
+    )
+    assert polls == 1
+    assert [ev for ev, _ in frames] == [
+        "run_started",
+        "run_started",
+        "run_complete",
+    ]
+    assert frames[0][1]["managed"] is False
+    assert frames[1][1]["managed"] is True
+
+
+@pytest.mark.asyncio
+async def test_open_service_async_forwards_body_exception_to_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import contextlib
+
+    from tool_eval_bench.web.launcher import _open_service_async
+
+    captured: list[tuple[Any, Any, Any]] = []
+
+    class _RecordingCM(contextlib.AbstractContextManager[object]):
+        def __enter__(self) -> object:
+            return object()
+
+        def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+            captured.append((exc_type, exc_val, exc_tb))
+            return False
+
+    monkeypatch.setattr(
+        "tool_eval_bench.web.launcher.open_benchmark_service",
+        lambda output_dir=None: _RecordingCM(),
+    )
+
+    with pytest.raises(RuntimeError, match="body boom"):
+        async with _open_service_async(None):
+            raise RuntimeError("body boom")
+
+    assert len(captured) == 1
+    exc_type, exc_val, exc_tb = captured[0]
+    assert exc_type is RuntimeError
+    assert str(exc_val) == "body boom"
+    assert exc_tb is not None

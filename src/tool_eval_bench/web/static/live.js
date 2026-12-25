@@ -30,10 +30,11 @@ function turnRow(t) {
 }
 
 function ensureLiveShell(pane) {
-  if (liveShell && liveShell.pane === pane && liveShell.runId === state.liveRunId && pane.children[0] === liveShell.hero) {
+  const runId = state.live.runId;
+  if (liveShell && liveShell.pane === pane && liveShell.runId === runId && pane.children[0] === liveShell.hero) {
     return liveShell;
   }
-  const { org, name } = splitModel(state.liveModel || state.liveRunId);
+  const { org, name } = splitModel(state.live.model || runId);
   const ringSlot = h("div", { class: "live-ring-slot" });
   const orgEl = h("span", { class: "hero-org", text: org || "", hidden: !org });
   const titleEl = h("h2", { class: "hero-name", text: name });
@@ -44,7 +45,7 @@ function ensureLiveShell(pane) {
 
   const hero = h(
     "div",
-    { class: "card live-hero", dataset: { liveRunId: state.liveRunId } },
+    { class: "card live-hero", dataset: { liveRunId: runId } },
     ringSlot,
     h("div", { class: "hero-title" }, orgEl, titleEl, metaEl, progressEl, barSlot),
     heroActions
@@ -64,13 +65,13 @@ function ensureLiveShell(pane) {
   );
   const resumeBtn = h(
     "button",
-    { type: "button", id: "live-resume-btn", class: "btn btn-primary", onclick: () => nav?.resumeRun(state.liveRunId) },
+    { type: "button", id: "live-resume-btn", class: "btn btn-primary", onclick: () => nav?.resumeRun(state.live.runId) },
     icon("play"),
     "Resume"
   );
   const inspectBtn = h(
     "button",
-    { type: "button", id: "live-inspect-btn", class: "btn btn-primary", onclick: () => nav?.openRun(state.liveRunId) },
+    { type: "button", id: "live-inspect-btn", class: "btn btn-primary", onclick: () => nav?.openRun(state.live.runId) },
     icon("arrowRight"),
     "Open in inspector"
   );
@@ -78,7 +79,7 @@ function ensureLiveShell(pane) {
   setChildren(pane, hero, noteSlot, statsSlot, nowSlot, mapSlot, tableHeading, tableSlot);
   liveShell = {
     pane,
-    runId: state.liveRunId,
+    runId,
     hero,
     ringSlot,
     orgEl,
@@ -104,7 +105,8 @@ export function renderLiveObserverPane() {
   const pane = byId("live-observer-pane");
   if (!pane) return;
 
-  if (!state.liveRunId) {
+  const live = state.live;
+  if (!live.runId) {
     liveShell = null;
     const watchable = state.runs.filter((r) => r.status === "running" || r.status === "interrupted");
     setChildren(
@@ -127,15 +129,15 @@ export function renderLiveObserverPane() {
   }
 
   const shell = ensureLiveShell(pane);
-  const results = state.liveResults;
+  const results = live.results;
   const done = results.length;
-  const total = state.liveTotal || done || 1;
+  const total = live.total || done || 1;
   const pct = Math.min(100, Math.round((done / Math.max(total, 1)) * 100));
   const passes = results.filter((r) => r.status === "pass").length;
   const partials = results.filter((r) => r.status === "partial").length;
   const fails = results.filter((r) => r.status === "fail").length;
-  const running = state.liveRunStatus === "running";
-  const { org, name } = splitModel(state.liveModel || state.liveRunId);
+  const running = live.runStatus === "running";
+  const { org, name } = splitModel(live.model || live.runId);
 
   shell.orgEl.textContent = org || "";
   shell.orgEl.hidden = !org;
@@ -147,22 +149,22 @@ export function renderLiveObserverPane() {
   setChildren(
     shell.metaEl,
     running ? h("span", { class: "live-dot", "aria-hidden": "true" }) : null,
-    chip(state.liveRunStatus),
+    chip(live.runStatus),
     // The score belongs to the pair; the heading stays the benchmarked model.
-    state.liveReviewer
-      ? h("span", { class: "meta-item", title: "Reviewed by a second model", text: `+ reviewer ${state.liveReviewer}` })
+    live.reviewer
+      ? h("span", { class: "meta-item", title: "Reviewed by a second model", text: `+ reviewer ${live.reviewer}` })
       : null,
-    h("span", { class: "meta-item mono", text: state.liveRunId }),
+    h("span", { class: "meta-item mono", text: live.runId }),
     h("span", { class: "meta-item progress-text", dataset: { progress: "" }, text: `${done}/${total} (${pct}%)` }),
-    state.liveManaged ? null : h("span", { class: "chip chip-plain", text: "started by another process" })
+    live.managed ? null : h("span", { class: "chip chip-plain", text: "started by another process" })
   );
   setChildren(shell.barSlot, bar(pct, `bar-live ${running ? "is-running" : ""}`));
 
-  const showStop = running && state.liveManaged;
-  const showResume = state.liveRunStatus === "interrupted" && state.livePersisted;
-  const showInspect = state.liveRunStatus === "completed";
-  shell.stopBtn.disabled = state.liveStoppingRunId === state.liveRunId;
-  shell.resumeBtn.disabled = state.resumingRunId === state.liveRunId;
+  const showStop = running && live.managed;
+  const showResume = live.runStatus === "interrupted" && live.persisted;
+  const showInspect = live.runStatus === "completed";
+  shell.stopBtn.disabled = live.phase === "stopping" || live.stoppingRunId === live.runId;
+  shell.resumeBtn.disabled = state.resumingRunId === live.runId;
   const actionKey = `${showStop ? 1 : 0}${showResume ? 1 : 0}${showInspect ? 1 : 0}`;
   if (actionKey !== shell.actionKey) {
     shell.actionKey = actionKey;
@@ -173,7 +175,7 @@ export function renderLiveObserverPane() {
     setChildren(shell.heroActions, ...actions);
   }
 
-  const bannerNote = state.liveNote || (state.liveReconnecting ? "Connection lost, reconnecting…" : null);
+  const bannerNote = live.errorMessage || (live.phase === "reconnecting" ? "Connection lost, reconnecting…" : null);
   setChildren(shell.noteSlot, bannerNote ? spacedBanner("warn", "info", bannerNote) : null);
   setChildren(
     shell.statsSlot,
@@ -187,10 +189,10 @@ export function renderLiveObserverPane() {
     )
   );
 
-  const activeEntries = state.liveActiveScenarios.size
-    ? [...state.liveActiveScenarios.values()]
-    : state.liveActiveScenario
-      ? [{ scenario: state.liveActiveScenario, turns: state.liveTurns }]
+  const activeEntries = live.activeScenarios.size
+    ? [...live.activeScenarios.values()]
+    : live.activeScenario
+      ? [{ scenario: live.activeScenario, turns: live.turns }]
       : [];
   const nowCards = activeEntries.map((entry) => {
     const active = entry.scenario;
@@ -248,47 +250,67 @@ export function renderLiveObserverPane() {
   setChildren(shell.tableSlot, table);
 }
 
+function phaseFromStatus(status) {
+  if (status === "completed" || status === "interrupted" || status === "disconnected") {
+    return status;
+  }
+  return state.live.eventSource ? "streaming" : "connecting";
+}
+
 function syncActiveScenario(preferredId) {
-  const entries = [...state.liveActiveScenarios.values()];
+  const entries = [...state.live.activeScenarios.values()];
   if (!entries.length) {
-    state.liveActiveScenario = null;
-    state.liveTurns = [];
+    state.live.activeScenario = null;
+    state.live.turns = [];
     return;
   }
-  const chosen = (preferredId && state.liveActiveScenarios.get(preferredId)) || entries[entries.length - 1];
-  state.liveActiveScenario = chosen.scenario;
-  state.liveTurns = chosen.turns;
+  const chosen = (preferredId && state.live.activeScenarios.get(preferredId)) || entries[entries.length - 1];
+  state.live.activeScenario = chosen.scenario;
+  state.live.turns = chosen.turns;
 }
 
 async function stopLiveRun() {
-  const runId = state.liveRunId;
-  if (!runId || state.liveStoppingRunId === runId) return;
-  const streamSeq = state.liveStreamSeq;
-  state.liveStoppingRunId = runId;
+  const live = state.live;
+  const runId = live.runId;
+  if (!runId || live.phase === "stopping" || live.stoppingRunId === runId) return;
+  const streamSeq = live.streamSeq;
+  const prevPhase = live.phase;
+  live.stoppingRunId = runId;
+  live.phase = "stopping";
   const stopBtn = byId("live-stop-btn");
   if (stopBtn) stopBtn.disabled = true;
   try {
     await postJson(`/api/runs/${encodeURIComponent(runId)}/stop`);
   } catch (err) {
-    if (state.liveStreamSeq !== streamSeq || state.liveRunId !== runId) return;
-    if (state.liveStoppingRunId === runId) state.liveStoppingRunId = null;
-    state.liveNote = `Could not stop the run: ${err.message}`;
-    announce(state.liveNote, { assertive: true });
+    if (state.live.streamSeq !== streamSeq || state.live.runId !== runId) return;
+    if (state.live.stoppingRunId === runId) state.live.stoppingRunId = null;
+    if (state.live.phase === "stopping") {
+      state.live.phase =
+        prevPhase === "reconnecting"
+          ? "reconnecting"
+          : state.live.eventSource
+            ? "streaming"
+            : "connecting";
+    }
+    state.live.errorMessage = `Could not stop the run: ${err.message}`;
+    announce(state.live.errorMessage, { assertive: true });
     renderLiveObserverPane();
     return;
   }
-  if (state.liveStreamSeq !== streamSeq || state.liveRunId !== runId) return;
-  if (state.liveStoppingRunId === runId) state.liveStoppingRunId = null;
-  if (state.eventSource) {
-    const prevEs = state.eventSource;
-    state.eventSource = null;
+  if (state.live.streamSeq !== streamSeq || state.live.runId !== runId) return;
+  if (state.live.stoppingRunId === runId) state.live.stoppingRunId = null;
+  const prevEs = state.live.eventSource;
+  state.live.eventSource = null;
+  // Advance streamSeq before closing so trailing EventSource callbacks are ignored.
+  state.live.streamSeq += 1;
+  if (prevEs) {
     prevEs.close();
   }
-  state.liveReconnecting = false;
-  state.liveRunStatus = "interrupted";
-  state.liveActiveScenarios.clear();
-  state.liveActiveScenario = null;
-  state.liveTurns = [];
+  state.live.runStatus = "interrupted";
+  state.live.phase = "interrupted";
+  state.live.activeScenarios.clear();
+  state.live.activeScenario = null;
+  state.live.turns = [];
   setLiveBadge(false);
   announce(`Run ${runId} interrupted.`);
   renderLiveObserverPane();
@@ -303,26 +325,32 @@ export function connectLiveStream(runId, initialMeta) {
     reviewer: initialMeta?.reviewer || null,
     total: initialMeta?.total || 0,
   });
-  const streamSeq = state.liveStreamSeq;
+  const streamSeq = state.live.streamSeq;
   setLiveBadge(true);
   renderLiveObserverPane();
 
   const es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events`);
-  state.eventSource = es;
+  state.live.eventSource = es;
+  state.live.phase = "streaming";
   const isCurrent = () =>
-    state.eventSource === es && state.liveStreamSeq === streamSeq && state.liveRunId === runId;
+    state.live.eventSource === es && state.live.streamSeq === streamSeq && state.live.runId === runId;
 
   const finish = (status, note) => {
     if (!isCurrent()) return;
-    state.eventSource = null;
+    state.live.eventSource = null;
+    state.live.streamSeq += 1;
     es.close();
-    if (status) state.liveRunStatus = status;
-    state.liveActiveScenarios.clear();
-    state.liveActiveScenario = null;
-    state.liveTurns = [];
-    state.liveStoppingRunId = null;
-    state.liveReconnecting = false;
-    state.liveNote = note || null;
+    if (status) {
+      state.live.runStatus = status;
+      state.live.phase = phaseFromStatus(status);
+    } else if (state.live.phase === "reconnecting" || state.live.phase === "stopping") {
+      state.live.phase = "idle";
+    }
+    state.live.activeScenarios.clear();
+    state.live.activeScenario = null;
+    state.live.turns = [];
+    state.live.stoppingRunId = null;
+    state.live.errorMessage = note || null;
     setLiveBadge(false);
     if (note) announce(note, { assertive: status === "disconnected" });
     else if (status) announce(`Run ${runId} ${status}.`);
@@ -333,13 +361,15 @@ export function connectLiveStream(runId, initialMeta) {
   es.addEventListener("run_started", (ev) => {
     if (!isCurrent()) return;
     const data = JSON.parse(ev.data);
-    state.liveModel = data.model || state.liveModel;
-    state.liveReviewer = data.reviewer_model || state.liveReviewer;
-    state.liveTotal = data.total || state.liveTotal;
-    state.liveRunStatus = data.status || "running";
-    state.liveManaged = data.managed !== false;
-    state.liveReconnecting = false;
-    state.liveNote = null;
+    state.live.model = data.model || state.live.model;
+    state.live.reviewer = data.reviewer_model || state.live.reviewer;
+    state.live.total = data.total || state.live.total;
+    state.live.runStatus = data.status || "running";
+    state.live.managed = data.managed !== false;
+    if (state.live.phase !== "stopping") {
+      state.live.phase = phaseFromStatus(state.live.runStatus);
+    }
+    state.live.errorMessage = null;
     renderLiveObserverPane();
   });
 
@@ -347,9 +377,10 @@ export function connectLiveStream(runId, initialMeta) {
     if (!isCurrent()) return;
     const data = JSON.parse(ev.data);
     const sid = data.scenario_id;
-    if (sid) state.liveActiveScenarios.set(sid, { scenario: data, turns: [] });
+    if (!sid) return;
+    state.live.activeScenarios.set(sid, { scenario: data, turns: [] });
     syncActiveScenario(sid);
-    state.liveTotal = data.total || state.liveTotal;
+    state.live.total = data.total || state.live.total;
     renderLiveObserverPane();
   });
 
@@ -357,17 +388,14 @@ export function connectLiveStream(runId, initialMeta) {
     if (!isCurrent()) return;
     const data = JSON.parse(ev.data);
     const sid = data.scenario_id;
-    if (sid) {
-      let entry = state.liveActiveScenarios.get(sid);
-      if (!entry) {
-        entry = { scenario: { scenario_id: sid, title: sid, category: "?" }, turns: [] };
-        state.liveActiveScenarios.set(sid, entry);
-      }
-      entry.turns.push(data);
-      syncActiveScenario(state.liveActiveScenario?.scenario_id || sid);
-    } else {
-      state.liveTurns.push(data);
+    if (!sid) return;
+    let entry = state.live.activeScenarios.get(sid);
+    if (!entry) {
+      entry = { scenario: { scenario_id: sid, title: sid, category: "?" }, turns: [] };
+      state.live.activeScenarios.set(sid, entry);
     }
+    entry.turns.push(data);
+    syncActiveScenario(state.live.activeScenario?.scenario_id || sid);
     renderLiveObserverPane();
   });
 
@@ -375,20 +403,22 @@ export function connectLiveStream(runId, initialMeta) {
     if (!isCurrent()) return;
     const data = JSON.parse(ev.data);
     const sid = data.scenario_id || data.result?.scenario_id;
+    if (!sid) return;
     // Preserved results replayed for a resume do not end the active scenario.
-    if (!data.preserved && sid) {
-      state.liveActiveScenarios.delete(sid);
+    if (!data.preserved) {
+      state.live.activeScenarios.delete(sid);
       syncActiveScenario(
-        state.liveActiveScenario && state.liveActiveScenario.scenario_id !== sid
-          ? state.liveActiveScenario.scenario_id
+        state.live.activeScenario && state.live.activeScenario.scenario_id !== sid
+          ? state.live.activeScenario.scenario_id
           : null
       );
     }
     if (data.result) {
-      const item = data.preserved ? { ...data.result, preserved: true } : data.result;
-      const existingIdx = state.liveResults.findIndex((r) => r.scenario_id === item.scenario_id);
-      if (existingIdx >= 0) state.liveResults[existingIdx] = item;
-      else state.liveResults.push(item);
+      const baseItem = data.result.scenario_id ? data.result : { ...data.result, scenario_id: sid };
+      const item = data.preserved ? { ...baseItem, preserved: true } : baseItem;
+      const existingIdx = state.live.results.findIndex((r) => r.scenario_id === item.scenario_id);
+      if (existingIdx >= 0) state.live.results[existingIdx] = item;
+      else state.live.results.push(item);
     }
     renderLiveObserverPane();
   });
@@ -400,7 +430,7 @@ export function connectLiveStream(runId, initialMeta) {
   es.addEventListener("run_interrupted", (ev) => {
     if (!isCurrent()) return;
     const data = JSON.parse(ev.data);
-    if (data.persisted === false) state.livePersisted = false;
+    if (data.persisted === false) state.live.persisted = false;
     const reason = data.reason && data.reason !== "interrupted" ? data.reason : null;
     finish("interrupted", reason ? `Run stopped: ${reason}` : null);
   });
@@ -426,15 +456,15 @@ export function connectLiveStream(runId, initialMeta) {
           ? `Live stream closed. ${AUTH_RELOGIN_HINT}`
           : "Live stream closed. If the server restarted, open the new link printed by tool-eval-bench serve, or reopen the run to keep watching."
       );
-    } else {
-      state.liveReconnecting = true;
+    } else if (state.live.phase !== "stopping") {
+      state.live.phase = "reconnecting";
       renderLiveObserverPane();
     }
   };
   es.onopen = () => {
     if (!isCurrent()) return;
-    if (state.liveReconnecting) {
-      state.liveReconnecting = false;
+    if (state.live.phase === "reconnecting") {
+      state.live.phase = "streaming";
       renderLiveObserverPane();
     }
   };

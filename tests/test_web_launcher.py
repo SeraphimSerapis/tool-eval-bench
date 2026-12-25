@@ -1572,6 +1572,197 @@ def test_live_js_state_machine_guards_via_node() -> None:
     }}
     esB.readyState = MockEventSource.CLOSED; esB.triggerError();
     if (state.liveRunStatus !== "interrupted") throw new Error("Trailing onerror overwrote interrupted status");
+
+    // Finding #3: falsy sid events must never alias active scenarios, turns, or results.
+    await launcher.openLiveRun("run-falsy");
+    const esF = MockEventSource.instances.at(-1);
+    esF.emit("scenario_start", {{ scenario_id: "TC-10", title: "Ten", category: "A", total: 2 }});
+    esF.emit("scenario_start", {{ scenario_id: "", title: "Ghost", category: "A", total: 2 }});
+    esF.emit("scenario_turn", {{ scenario_id: "", turn: 1, content: "ghost-turn" }});
+    esF.emit("scenario_turn", {{ turn: 2, content: "missing-sid-turn" }});
+    esF.emit("scenario_result", {{ scenario_id: "", result: {{ status: "fail", points: 0 }} }});
+    esF.emit("scenario_result", {{ result: {{ status: "fail", points: 0 }} }});
+    if (state.live.activeScenarios.size !== 1 || !state.live.activeScenarios.has("TC-10")) {{
+      throw new Error("Falsy scenario_id polluted activeScenarios");
+    }}
+    if (state.live.activeScenarios.get("TC-10").turns.length !== 0 || state.live.turns.length !== 0) {{
+      throw new Error("Falsy scenario_id polluted turns");
+    }}
+    if (state.live.results.length !== 0) throw new Error("Falsy scenario_id polluted results");
+
+    // Finding #4: AbortController aborts invalidated server/reviewer probes and ignores AbortError.
+    const abortP = probeBtn.listeners.click[0]();
+    const abortReq = deferred.filter((d) => d.url === "/api/probe").at(-1);
+    if (!abortReq.opts?.signal || abortReq.opts.signal.aborted || state.serverProbe.phase !== "probing") {{
+      throw new Error("Expected active AbortSignal on server probe");
+    }}
+    baseInput.value = "http://localhost:9400"; baseInput.listeners.input[0]();
+    if (!abortReq.opts.signal.aborted || state.serverProbe.phase !== "idle" || state.serverProbe.abortController !== null || probeBtn.disabled) {{
+      throw new Error("Server probe invalidation did not abort and reset state");
+    }}
+    const abortErr = new Error("aborted"); abortErr.name = "AbortError";
+    fetchImpl = async () => {{ throw abortErr; }};
+    const abortIgnoreP = probeBtn.listeners.click[0]();
+    await abortIgnoreP;
+    if (probeFb.className.includes("is-error")) throw new Error("AbortError surfaced as probe error");
+    fetchImpl = async (u, o) => u === "/api/schema" ? ({{ ok: true, status: 200, json: async () => schemaData }}) : new Promise((resolve) => deferred.push({{ url: u, opts: o, resolve }}));
+
+    // Reviewer probe invalidates and aborts on reviewer key input/change and reviewer URL change.
+    const revKeyInput = findById(root, "launch-reviewer-api-key");
+    const fire = (el, type) => {{ for (const fn of el.listeners[type] || []) fn(); }};
+    revKeyInput.value = "";
+    for (const trigger of [
+      () => fire(revKeyInput, "input"),
+      () => fire(revKeyInput, "change"),
+      () => {{ revInput.value = "http://critic.test:8003"; fire(revInput, "change"); }},
+    ]) {{
+      const rp = revBtn.listeners.click[0]();
+      const rReq = deferred.filter((d) => d.url === "/api/probe").at(-1);
+      trigger();
+      if (!rReq.opts?.signal?.aborted || state.reviewerProbe.phase !== "idle" || revBtn.disabled) {{
+        throw new Error("Reviewer probe did not abort/reset on field event");
+      }}
+      rReq.resolve({{ ok: true, status: 200, json: async () => ({{ reachable: true, models: [] }}) }});
+      await rp;
+    }}
+
+    // Finding #8: reviewer key binding uses state.reviewerKeyBinding (not dataset) and blocks submit/resume on origin change.
+    baseInput.value = "http://localhost:8000"; revInput.value = "";
+    revKeyInput.value = "sk-critic-1"; revKeyInput.listeners.input[0]();
+    if (state.reviewerKeyBinding.boundOrigin !== "http://localhost:8000" || revKeyInput.dataset.origin !== undefined) {{
+      throw new Error("Expected reviewer key bound in state rather than dataset");
+    }}
+    baseInput.value = "http://other.test:9000"; baseInput.listeners.change[0]();
+    if (revKeyInput.value !== "" || !state.reviewerKeyBinding.clearedNoticePending || revKeyInput.dataset.cleared !== undefined) {{
+      throw new Error("Expected base URL change to clear reviewer key in state");
+    }}
+    const runsBeforeClear = deferred.filter((d) => d.url === "/api/runs").length;
+    modelSelect.value = ""; modelCustom.hidden = false; modelCustom.value = "qwen-custom";
+    await launchForm.listeners.submit[0]({{ preventDefault() {{}} }});
+    if (deferred.filter((d) => d.url === "/api/runs").length !== runsBeforeClear) {{
+      throw new Error("submitLaunch silently sent request after reviewer key cleared");
+    }}
+    if (findById(root, "launch-error-msg").hidden || state.reviewerKeyBinding.clearedNoticePending) {{
+      throw new Error("Expected submitLaunch to show cleared-key error and consume pending flag");
+    }}
+    revKeyInput.value = "sk-critic-2"; revKeyInput.listeners.input[0]();
+    baseInput.value = "http://third.test:9001"; baseInput.listeners.change[0]();
+    const resumesBeforeClear = deferred.filter((d) => d.url.includes("/resume")).length;
+    await launcher.resumeInterruptedRun("run-resume-guard");
+    if (deferred.filter((d) => d.url.includes("/resume")).length !== resumesBeforeClear) {{
+      throw new Error("resumeInterruptedRun silently sent request after reviewer key cleared");
+    }}
+    if (state.resumingRunId !== null || findById(root, "launch-error-msg").hidden) {{
+      throw new Error("resumeInterruptedRun failed to reset state or show cleared-key error");
+    }}
+
+    // Finding #9: double-launch guard and liveNavSeq stale navigation fencing across awaits.
+    const runsBeforeLaunch = deferred.filter((d) => d.url === "/api/runs").length;
+    const launchA = launchForm.listeners.submit[0]({{ preventDefault() {{}} }});
+    if (!state.launching) throw new Error("Expected state.launching true during submit");
+    await launchForm.listeners.submit[0]({{ preventDefault() {{}} }});
+    if (deferred.filter((d) => d.url === "/api/runs").length !== runsBeforeLaunch + 1) {{
+      throw new Error("Double launch was not prevented");
+    }}
+    await launcher.openLiveRun("run-nav-winner");
+    deferred.filter((d) => d.url === "/api/runs").at(-1).resolve({{ ok: true, status: 202, json: async () => ({{ run_id: "run-nav-stale", model: "m", total_scenarios: 1 }}) }});
+    await launchA;
+    if (state.live.runId !== "run-nav-winner" || state.launching) {{
+      throw new Error("Stale launch completion hijacked live observer or leaked state.launching");
+    }}
+    const resumeStaleP = launcher.resumeInterruptedRun("run-res-stale");
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    const resumeStaleReq = deferred.filter((d) => d.url === "/api/runs/run-res-stale/resume").at(-1);
+    await launcher.openLiveRun("run-nav-winner-2");
+    resumeStaleReq.resolve({{ ok: true, status: 202, json: async () => ({{ run_id: "run-res-stale", model: "m", total_scenarios: 1 }}) }});
+    await resumeStaleP;
+    if (state.live.runId !== "run-nav-winner-2" || state.resumingRunId !== null) {{
+      throw new Error("Stale resume completion hijacked live observer or leaked resumingRunId");
+    }}
+    // Stale openLiveRun awaiting schema must not hijack a newer openLiveRun.
+    state.launcherSchema = null;
+    state.liveViewInit.phase = "idle"; state.liveViewInit.promise = null;
+    const schemaDeferred = [];
+    fetchImpl = async (u, o) => u === "/api/schema" ? new Promise((resolve) => schemaDeferred.push(resolve)) : new Promise((resolve) => deferred.push({{ url: u, opts: o, resolve }}));
+    const openOld = launcher.openLiveRun("run-open-old");
+    const openNew = launcher.openLiveRun("run-open-new");
+    schemaDeferred[0]({{ ok: true, status: 200, json: async () => schemaData }});
+    await Promise.all([openOld, openNew]);
+    if (state.live.runId !== "run-open-new" || state.liveViewInit.phase !== "ready") {{
+      throw new Error("Stale openLiveRun hijacked live observer or left liveViewInit unready");
+    }}
+    """
+    proc = subprocess.run(  # noqa: S603
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_app_js_switch_view_and_facade_via_node() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    app_url = (_STATIC_DIR / "app.js").as_uri()
+    script = f"""
+    function makeEl(tag, id = "") {{
+      return {{
+        tagName: tag.toUpperCase(), id, className: "", textContent: "", value: "", hidden: false, disabled: false,
+        tabIndex: -1, dataset: {{}}, attributes: {{}}, children: [], listeners: {{}},
+        style: {{ setProperty(k, v) {{ this[k] = v; }} }},
+        setAttribute(k, v) {{ this.attributes[k] = String(v); }},
+        addEventListener(t, fn) {{ (this.listeners[t] ||= []).push(fn); }},
+        appendChild(c) {{ this.children.push(c); return c; }},
+        replaceChildren(...nodes) {{ this.children = nodes.filter(Boolean); }},
+        focus() {{}},
+      }};
+    }}
+    const views = ["history", "live", "leaderboard", "compare"];
+    const sections = Object.fromEntries(views.map((v) => {{
+      const el = makeEl("section", `view-${{v}}`);
+      el.hidden = v !== "history";
+      return [el.id, el];
+    }}));
+    const tabs = views.map((v) => {{
+      const t = makeEl("button");
+      t.dataset.view = v;
+      t.attributes["aria-selected"] = String(v === "history");
+      return t;
+    }});
+    globalThis.Node = Object; globalThis.HTMLElement = Object; globalThis.CSS = {{ escape: (s) => s }};
+    globalThis.window = {{ matchMedia: () => ({{ matches: false }}) }};
+    globalThis.requestAnimationFrame = () => {{}};
+    globalThis.fetch = async () => ({{ ok: true, status: 200, json: async () => ({{ runs: [], total: 0 }}) }});
+    globalThis.document = {{
+      readyState: "loading",
+      createElement: makeEl,
+      createElementNS: (_n, t) => makeEl(t),
+      createTextNode: (t) => ({{ textContent: String(t), children: [] }}),
+      getElementById: (id) => sections[id] || null,
+      querySelectorAll: (sel) => (sel === ".tab" ? tabs : []),
+      addEventListener() {{}},
+      scrollingElement: {{ scrollTop: 0 }},
+    }};
+    await import({json.dumps(app_url)});
+    const wb = globalThis.window.webWorkbench;
+    if (!wb || typeof wb.switchView !== "function") throw new Error("Missing webWorkbench facade");
+    if (wb.switchView("unknown-view") !== false) throw new Error("Expected unknown switchView to return false");
+    if (wb.state.activeView !== "history" || sections["view-history"].hidden) {{
+      throw new Error("Unknown switchView hid active section or changed activeView");
+    }}
+    if (views.slice(1).some((v) => !sections[`view-${{v}}`].hidden)) {{
+      throw new Error("Unknown switchView revealed another section");
+    }}
+    if (tabs[0].attributes["aria-selected"] !== "true") throw new Error("Unknown switchView mutated tabs");
+    let threw = false;
+    try {{ wb.state.activeView = "live"; }} catch {{ threw = true; }}
+    if (!threw || wb.state.activeView !== "history") throw new Error("webWorkbench.state must be frozen");
+    if (wb.switchView("live") !== true || wb.state.activeView !== "live" || sections["view-live"].hidden || !sections["view-history"].hidden) {{
+      throw new Error("Valid switchView failed to switch sections");
+    }}
+    if (!Object.isFrozen(wb) || !Object.isFrozen(wb.state.live)) throw new Error("Facade or state slice not frozen");
     """
     proc = subprocess.run(  # noqa: S603
         [node, "--input-type=module", "-e", script],

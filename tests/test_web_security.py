@@ -740,3 +740,53 @@ async def test_web_json_endpoints_reject_deeply_nested_json_and_sanitize_iterati
         ):
             resp = await client.post(endpoint, content=deep_body, headers=headers)
             assert resp.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_probe_config_variants_enforce_reviewer_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import fields
+
+    from tool_eval_bench.web.probe import (
+        ReviewerProbeConfig,
+        TargetProbeConfig,
+        _probe_with_config,
+    )
+
+    reviewer_fields = {f.name for f in fields(ReviewerProbeConfig)}
+    assert "redact" not in reviewer_fields
+    assert "base_url" in reviewer_fields
+
+    monkeypatch.setenv("TOOL_EVAL_API_KEY", "sk-target-secret")
+    seen: list[tuple[str, str | None]] = []
+
+    async def _fake_fetch(url: str, api_key: str | None = None, **kwargs: Any) -> Any:
+        seen.append((url, api_key))
+        return {"data": [{"id": "m1"}]}
+
+    async def _fake_identify(*args: Any, **kwargs: Any) -> Any:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(backend="vllm", server_name="vLLM")
+
+    monkeypatch.setattr("tool_eval_bench.web.probe.fetch_models_json", _fake_fetch)
+    monkeypatch.setattr("tool_eval_bench.web.probe.identify_backend", _fake_identify)
+
+    rev_res = await _probe_with_config(
+        ReviewerProbeConfig(base_url="http://user:pw@critic.internal:8001/v1?key=q")
+    )
+    assert rev_res["reachable"] is True
+    assert rev_res["base_url"] == "http://***:8001"
+    assert "resolved_base_url" not in rev_res
+    assert seen[-1][1] is None
+
+    empty_rev = await _probe_with_config(ReviewerProbeConfig(base_url="   "))
+    assert empty_rev["reachable"] is False
+
+    target_res = await _probe_with_config(
+        TargetProbeConfig(base_url="http://127.0.0.1:8000/v1", redact=False)
+    )
+    assert target_res["reachable"] is True
+    assert target_res["resolved_base_url"] == "http://127.0.0.1:8000/v1"
+    assert seen[-1][1] == "sk-target-secret"

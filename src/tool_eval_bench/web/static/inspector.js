@@ -46,23 +46,42 @@ export function initInspector(navApi) {
 }
 
 export async function selectRun(runId) {
-  state.selectedRunId = runId;
+  const seq = state.inspector.seq + 1;
+  state.inspector = {
+    phase: "loading",
+    runId,
+    run: null,
+    error: null,
+    seq,
+  };
   state.expandedScenarios.clear();
   state.scenarioFilter = "all";
+  const pendingDeleteBtn = byId("inspect-delete-btn");
+  if (pendingDeleteBtn) pendingDeleteBtn.disabled = true;
   nav?.onRunsChanged?.();
   const pane = byId("run-inspector");
   if (!pane) return;
-  const seq = ++state.selectRunSeq;
   try {
     const run = await fetchJson(`/api/runs/${encodeURIComponent(runId)}`);
-    if (seq !== state.selectRunSeq) return;
-    state.selectedRun = run;
+    if (seq !== state.inspector.seq) return;
+    state.inspector = {
+      phase: "ready",
+      runId: run.run_id ?? runId,
+      run,
+      error: null,
+      seq,
+    };
     pane.scrollTop = 0;
     renderInspector({ animate: true });
   } catch (err) {
-    if (seq !== state.selectRunSeq) return;
-    state.selectedRunId = null;
-    state.selectedRun = null;
+    if (seq !== state.inspector.seq) return;
+    state.inspector = {
+      phase: "error",
+      runId,
+      run: null,
+      error: err.message,
+      seq,
+    };
     nav?.onRunsChanged?.();
     setChildren(pane, emptyState("alert", `Could not load run ${runId}`, err.message));
   }
@@ -275,7 +294,18 @@ function modeBody(detail) {
 export function renderInspector(opts = {}) {
   const pane = byId("run-inspector");
   if (!pane) return;
-  const run = state.selectedRun;
+  if (state.inspector.phase === "error") {
+    setChildren(
+      pane,
+      emptyState(
+        "alert",
+        `Could not load run ${state.inspector.runId || ""}`.trim(),
+        state.inspector.error || ""
+      )
+    );
+    return;
+  }
+  const run = state.inspector.phase === "ready" ? state.inspector.run : null;
   if (!run) {
     setChildren(
       pane,
@@ -302,7 +332,7 @@ export function renderInspector(opts = {}) {
             class: "btn",
             id: "inspect-compare-btn",
             onclick: () => {
-              state.compareLeftId = run.run_id;
+              state.compare.leftId = run.run_id;
               nav?.switchView("compare");
             },
           },
@@ -333,8 +363,15 @@ export function renderInspector(opts = {}) {
         type: "button",
         class: "btn btn-danger",
         id: "inspect-delete-btn",
-        disabled: state.deletingRuns,
-        onclick: () => nav?.deleteRuns([run]),
+        disabled:
+          state.deleteFlow.phase === "confirming" ||
+          state.deleteFlow.phase === "deleting" ||
+          state.inspector.phase !== "ready" ||
+          !state.inspector.run,
+        onclick: () => {
+          if (state.inspector.phase !== "ready" || !state.inspector.run) return;
+          nav?.deleteRuns([state.inspector.run]);
+        },
       },
       icon("trash"),
       "Delete"

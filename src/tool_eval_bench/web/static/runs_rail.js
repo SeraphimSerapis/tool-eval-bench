@@ -38,12 +38,12 @@ export async function loadRunsList() {
     // Only runs still on screen may stay selected, so a delete never
     // reaches a run the current filters hide.
     const shown = new Set(state.runs.map((r) => r.run_id));
-    for (const id of state.deleteSelection) if (!shown.has(id)) state.deleteSelection.delete(id);
+    for (const id of state.deleteFlow.selected) if (!shown.has(id)) state.deleteFlow.selected.delete(id);
     renderRunsList();
     updateSelectBar();
-    if (!state.selectedRunId && state.runs.length > 0) {
+    if (state.inspector.phase === "empty" && state.runs.length > 0) {
       selectRun(state.runs[0].run_id);
-    } else if (!state.runs.length && !state.selectedRunId) {
+    } else if (!state.runs.length && state.inspector.phase === "empty") {
       renderInspector();
     }
   } catch (err) {
@@ -58,20 +58,23 @@ export function scheduleRunsListLoad() {
 }
 
 function runCard(run) {
-  const selected = run.run_id === state.selectedRunId;
-  const picked = state.selecting && state.deleteSelection.has(run.run_id);
+  const selected =
+    (state.inspector.phase === "loading" || state.inspector.phase === "ready") &&
+    run.run_id === state.inspector.runId;
+  const selecting = state.deleteFlow.phase === "selecting";
+  const picked = selecting && state.deleteFlow.selected.has(run.run_id);
   const score = run.final_score;
   return h(
     "button",
     {
       type: "button",
-      class: state.selecting ? "run-card run-item is-selecting" : "run-card run-item",
+      class: selecting ? "run-card run-item is-selecting" : "run-card run-item",
       dataset: { runId: run.run_id },
-      "aria-current": selected && !state.selecting ? "true" : null,
-      "aria-pressed": state.selecting ? String(picked) : null,
-      onclick: () => (state.selecting ? toggleDeleteSelection(run.run_id) : selectRun(run.run_id)),
+      "aria-current": selected && !selecting ? "true" : null,
+      "aria-pressed": selecting ? String(picked) : null,
+      onclick: () => (selecting ? toggleDeleteSelection(run.run_id) : selectRun(run.run_id)),
     },
-    state.selecting ? h("span", { class: "run-check", "aria-hidden": "true" }, picked ? icon("check") : null) : null,
+    selecting ? h("span", { class: "run-check", "aria-hidden": "true" }, picked ? icon("check") : null) : null,
     modelBlock(run.model, "run-model"),
     run.reviewer_model ? h("span", { class: "run-meta muted", text: `+ reviewer ${run.reviewer_model}` }) : null,
     isToolEval(run)
@@ -124,9 +127,11 @@ export function renderRunsList() {
   preserveFocus(container, () => setChildren(container, ...state.runs.map(runCard)));
 }
 
-export function setSelecting(on) {
-  state.selecting = on;
-  state.deleteSelection.clear();
+function isDeleteBusy() {
+  return state.deleteFlow.phase === "confirming" || state.deleteFlow.phase === "deleting";
+}
+
+function syncSelectModeUi(on) {
   const toggle = byId("runs-select-toggle");
   if (toggle) {
     toggle.setAttribute("aria-pressed", String(on));
@@ -134,13 +139,26 @@ export function setSelecting(on) {
   }
   const selectBar = byId("runs-select-bar");
   if (selectBar) selectBar.hidden = !on;
+}
+
+function syncInspectDeleteButton() {
+  const btn = byId("inspect-delete-btn");
+  if (!btn) return;
+  btn.disabled = isDeleteBusy() || state.inspector.phase !== "ready" || !state.inspector.run;
+}
+
+export function setSelecting(on) {
+  if (isDeleteBusy()) return;
+  state.deleteFlow.phase = on ? "selecting" : "browse";
+  state.deleteFlow.selected.clear();
+  syncSelectModeUi(on);
   renderRunsList();
   updateSelectBar();
 }
 
 function toggleDeleteSelection(runId) {
-  if (state.deleteSelection.has(runId)) state.deleteSelection.delete(runId);
-  else state.deleteSelection.add(runId);
+  if (state.deleteFlow.selected.has(runId)) state.deleteFlow.selected.delete(runId);
+  else state.deleteFlow.selected.add(runId);
   renderRunsList();
   updateSelectBar();
   // Re-rendering replaced the button; keep keyboard focus on the same run.
@@ -148,21 +166,27 @@ function toggleDeleteSelection(runId) {
 }
 
 function updateSelectBar() {
-  const count = state.deleteSelection.size;
+  const count = state.deleteFlow.selected.size;
+  const busy = isDeleteBusy();
   const label = byId("runs-select-count");
   if (label) label.textContent = `${count} selected`;
   const del = byId("runs-delete-selected");
-  if (del) del.disabled = state.deletingRuns || count === 0;
+  if (del) del.disabled = busy || count === 0;
   const all = byId("runs-select-all");
   if (all) {
     all.textContent = count > 0 && count === state.runs.length ? "Clear" : "Select all";
-    all.disabled = state.deletingRuns || state.runs.length === 0;
+    all.disabled = busy || state.runs.length === 0;
   }
+  const toggle = byId("runs-select-toggle");
+  if (toggle) toggle.disabled = busy;
 }
 
 export function toggleSelectAll() {
-  if (state.runs.length && state.deleteSelection.size === state.runs.length) state.deleteSelection.clear();
-  else for (const run of state.runs) state.deleteSelection.add(run.run_id);
+  if (state.runs.length && state.deleteFlow.selected.size === state.runs.length) {
+    state.deleteFlow.selected.clear();
+  } else {
+    for (const run of state.runs) state.deleteFlow.selected.add(run.run_id);
+  }
   renderRunsList();
   updateSelectBar();
 }
@@ -217,21 +241,40 @@ function confirmDelete(runs) {
   });
 }
 
+function resetDeleteFlowToBrowse(wasSelecting) {
+  state.deleteFlow.phase = "browse";
+  state.deleteFlow.selected.clear();
+  if (wasSelecting) {
+    syncSelectModeUi(false);
+    renderRunsList();
+  }
+  updateSelectBar();
+  syncInspectDeleteButton();
+}
+
 export async function deleteRuns(runs) {
-  if (state.deletingRuns || state.confirmingDelete || !runs.length) return;
+  if (isDeleteBusy() || !runs.length) return;
+  const wasSelecting = state.deleteFlow.phase === "selecting";
   let confirmed = false;
-  state.confirmingDelete = true;
+  state.deleteFlow.phase = "confirming";
+  updateSelectBar();
+  syncInspectDeleteButton();
   try {
     confirmed = await confirmDelete(runs);
-  } finally {
-    state.confirmingDelete = false;
+  } catch (err) {
+    resetDeleteFlowToBrowse(wasSelecting);
+    throw err;
   }
-  if (!confirmed) return;
+  if (!confirmed) {
+    state.deleteFlow.phase = wasSelecting ? "selecting" : "browse";
+    updateSelectBar();
+    syncInspectDeleteButton();
+    return;
+  }
   setRunsStatus("");
-  state.deletingRuns = true;
+  state.deleteFlow.phase = "deleting";
   updateSelectBar();
-  const inspectDelBtn = byId("inspect-delete-btn");
-  if (inspectDelBtn) inspectDelBtn.disabled = true;
+  syncInspectDeleteButton();
   let res;
   try {
     res = await postJson("/api/runs/delete", { run_ids: runs.map((r) => r.run_id) });
@@ -239,26 +282,51 @@ export async function deleteRuns(runs) {
     setRunsStatus(`Could not delete: ${err.message}`, "error");
     return;
   } finally {
-    state.deletingRuns = false;
-    updateSelectBar();
-    const curInspectDelBtn = byId("inspect-delete-btn");
-    if (curInspectDelBtn) curInspectDelBtn.disabled = false;
+    resetDeleteFlowToBrowse(wasSelecting);
   }
   const gone = new Set([...res.deleted, ...res.missing]);
-  if (gone.has(state.selectedRunId)) {
-    state.selectRunSeq += 1;
-    state.selectedRunId = null;
-    state.selectedRun = null;
+  if (gone.has(state.inspector.runId)) {
+    state.inspector = {
+      phase: "empty",
+      runId: null,
+      run: null,
+      error: null,
+      seq: state.inspector.seq + 1,
+    };
     // Clear the deleted run now; loadRunsList then opens the newest one.
     renderInspector();
   }
-  if (gone.has(state.compareLeftId)) state.compareLeftId = "";
-  if (gone.has(state.compareRightId)) state.compareRightId = "";
-  if (!state.compareLeftId || !state.compareRightId) state.lastComparison = null;
+  const hadCompareRuns = state.compare.runs.length > 0;
+  const hadToolRuns = state.compare.runs.some((r) => r.scenario_count > 0);
+  state.compare.runs = state.compare.runs.filter((r) => !gone.has(r.run_id));
+  const hasToolRuns = state.compare.runs.some((r) => r.scenario_count > 0);
+  const leftGone = gone.has(state.compare.leftId);
+  const rightGone = gone.has(state.compare.rightId);
+  const compareEmptied =
+    (hadCompareRuns && state.compare.runs.length === 0) || (hadToolRuns && !hasToolRuns);
+  if (leftGone || compareEmptied) state.compare.leftId = "";
+  if (rightGone || compareEmptied) state.compare.rightId = "";
+  if (
+    leftGone ||
+    rightGone ||
+    compareEmptied ||
+    !state.compare.leftId ||
+    !state.compare.rightId ||
+    state.compare.phase === "loading"
+  ) {
+    state.compare.seq += 1;
+    state.compare.payload = null;
+    state.compare.error = null;
+    state.compare.phase = "idle";
+  }
+  state.leaderboard.seq += 1;
+  state.leaderboard.phase = "idle";
+  state.leaderboard.data = null;
+  state.leaderboard.cohorts = [];
+  state.leaderboard.error = null;
   const deletedLive = gone.has(state.liveRunId);
   if (deletedLive) resetLiveState();
   const liveSeqAfterReset = state.liveStreamSeq;
-  if (state.selecting) setSelecting(false);
   const runCount = res.deleted.length;
   const reportCount = res.reports_removed;
   let message = `Deleted ${runCount} ${runCount === 1 ? "run" : "runs"} and ${reportCount} ${reportCount === 1 ? "report" : "reports"}.`;

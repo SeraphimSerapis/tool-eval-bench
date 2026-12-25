@@ -14,26 +14,41 @@ export function initLauncher(navApi) {
 // Builds the launcher form once. Later calls only refresh the observer pane,
 // so switching tabs or resuming never resets what the user typed.
 export function loadLiveView() {
-  if (!state.liveViewReady) {
-    state.liveViewReady = (async () => {
-      const workspace = byId("live-workspace");
-      if (!workspace) return false;
-      try {
-        await ensureSchema();
-      } catch (err) {
-        setChildren(workspace, emptyState("alert", "Could not load the launcher", err.message));
-        state.liveViewReady = null; // allow a retry on the next visit
-        return false;
-      }
-      renderLiveWorkspace();
-      return true;
-    })();
-    return state.liveViewReady;
+  const init = state.liveViewInit;
+  if (init.phase === "ready") {
+    renderLiveObserverPane();
+    return Promise.resolve(true);
   }
-  return state.liveViewReady.then((ready) => {
-    if (ready) renderLiveObserverPane();
-    return ready;
-  });
+  if (init.phase === "loading" && init.promise) {
+    return init.promise.then((ready) => {
+      if (ready) renderLiveObserverPane();
+      return ready;
+    });
+  }
+  const workspace = byId("live-workspace");
+  if (!workspace) {
+    init.phase = "idle";
+    init.promise = null;
+    return Promise.resolve(false);
+  }
+  init.phase = "loading";
+  const promise = (async () => {
+    try {
+      await ensureSchema();
+    } catch (err) {
+      setChildren(workspace, emptyState("alert", "Could not load the launcher", err.message));
+      if (init.promise === promise) {
+        init.phase = "idle";
+        init.promise = null; // allow a retry on the next visit
+      }
+      return false;
+    }
+    renderLiveWorkspace();
+    if (init.promise === promise) init.phase = "ready";
+    return true;
+  })();
+  init.promise = promise;
+  return promise;
 }
 
 function field(label, control, hint, forId) {
@@ -100,7 +115,7 @@ function fillModelPicker(models, preferred = "") {
 
   const options = list.length
     ? list.map((m) => h("option", { value: m.id, text: m.display_name || m.id }))
-    : [h("option", { value: "", text: state.probeAttempted ? "Endpoint reported no models" : "Probe the endpoint to list models", disabled: true })];
+    : [h("option", { value: "", text: state.serverProbe.attempted ? "Endpoint reported no models" : "Probe the endpoint to list models", disabled: true })];
   options.push(h("option", { value: MODEL_CUSTOM, text: "Custom model ID…" }));
   selectEl.replaceChildren(...options);
 
@@ -114,8 +129,14 @@ function fillModelPicker(models, preferred = "") {
   syncModelPicker();
 }
 
-function invalidateProbe({ seqKey, btnId, feedbackId, idleText = "" }) {
-  state[seqKey] += 1;
+function invalidateProbe({ probe, btnId, feedbackId, idleText = "" }) {
+  if (probe.abortController) {
+    const controller = probe.abortController;
+    probe.abortController = null;
+    controller.abort();
+  }
+  probe.seq += 1;
+  probe.phase = "idle";
   const btn = byId(btnId);
   if (btn) btn.disabled = false;
   const feedback = byId(feedbackId);
@@ -124,31 +145,69 @@ function invalidateProbe({ seqKey, btnId, feedbackId, idleText = "" }) {
   }
 }
 
-async function runProbe({ seqKey, btnId, feedbackId, busyText, payload, onReachable, onUnreachable }) {
-  const seq = ++state[seqKey];
+function invalidateReviewerProbe() {
+  invalidateProbe({
+    probe: state.reviewerProbe,
+    btnId: "probe-reviewer-btn",
+    feedbackId: "reviewer-probe-feedback",
+    idleText: "",
+  });
+}
+
+function invalidateServerAndMaybeReviewerProbe() {
+  invalidateProbe({
+    probe: state.serverProbe,
+    btnId: "probe-server-btn",
+    feedbackId: "probe-feedback",
+    idleText: "Leave empty to auto-discover a local server.",
+  });
+  if (!(byId("launch-reviewer-base-url")?.value.trim() || "")) {
+    invalidateReviewerProbe();
+  }
+}
+
+async function runProbe({ probe, btnId, feedbackId, busyText, payload, onReachable, onUnreachable }) {
+  if (probe.abortController) {
+    const prev = probe.abortController;
+    probe.abortController = null;
+    prev.abort();
+  }
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  probe.abortController = controller;
+  const seq = ++probe.seq;
+  probe.phase = "probing";
   const btn = byId(btnId);
   if (btn) btn.disabled = true;
   setFeedback(feedbackId, "busy", busyText);
   try {
-    const res = await postJson("/api/probe", payload);
-    if (seq !== state[seqKey]) return;
+    const options = controller ? { signal: controller.signal } : undefined;
+    const res = await postJson("/api/probe", payload, options);
+    if (seq !== probe.seq) return;
+    probe.abortController = null;
     if (!res.reachable) {
+      probe.phase = "error";
       setFeedback(feedbackId, "error", onUnreachable ? onUnreachable(res) : res.error || "Unreachable");
       return;
     }
+    probe.phase = "ready";
     setFeedback(feedbackId, "ok", onReachable(res));
   } catch (err) {
-    if (seq !== state[seqKey]) return;
+    if (err?.name === "AbortError" || seq !== probe.seq) return;
+    probe.abortController = null;
+    probe.phase = "error";
     setFeedback(feedbackId, "error", err.message);
   } finally {
-    if (seq === state[seqKey] && btn) btn.disabled = false;
+    if (seq === probe.seq) {
+      probe.abortController = null;
+      if (btn) btn.disabled = false;
+    }
   }
 }
 
 async function probeServer() {
   const urlInput = byId("launch-base-url");
   await runProbe({
-    seqKey: "probeServerSeq",
+    probe: state.serverProbe,
     btnId: "probe-server-btn",
     feedbackId: "probe-feedback",
     busyText: "Probing server…",
@@ -158,13 +217,13 @@ async function probeServer() {
       api_key: byId("launch-api-key")?.value.trim() || undefined,
     },
     onReachable: (res) => {
-      state.probedModels = res.models || [];
-      state.probeAttempted = true;
+      state.serverProbe.models = res.models || [];
+      state.serverProbe.attempted = true;
       if (urlInput && !urlInput.value.trim() && res.resolved_base_url) urlInput.value = res.resolved_base_url;
       const backendSel = byId("launch-backend");
       if (backendSel && res.backend && res.backend !== "unknown") backendSel.value = res.backend;
-      fillModelPicker(state.probedModels);
-      return `Connected to ${res.server_name || res.backend || "server"} · ${state.probedModels.length} model${state.probedModels.length === 1 ? "" : "s"}`;
+      fillModelPicker(state.serverProbe.models);
+      return `Connected to ${res.server_name || res.backend || "server"} · ${state.serverProbe.models.length} model${state.serverProbe.models.length === 1 ? "" : "s"}`;
     },
   });
 }
@@ -189,10 +248,11 @@ function effectiveReviewerOrigin() {
 // A reviewer key belongs to the server it was typed for. When the effective
 // reviewer origin changes, the key is cleared, so it never travels there.
 function bindReviewerKeyToOrigin() {
+  invalidateReviewerProbe();
   const key = byId("launch-reviewer-api-key");
   if (!key) return;
-  key.dataset.origin = effectiveReviewerOrigin();
-  delete key.dataset.cleared;
+  state.reviewerKeyBinding.boundOrigin = key.value ? effectiveReviewerOrigin() : "";
+  state.reviewerKeyBinding.clearedNoticePending = false;
 }
 
 // Returns whether it cleared the key.
@@ -200,18 +260,19 @@ function forgetReviewerKeyOnNewOrigin() {
   const key = byId("launch-reviewer-api-key");
   if (!key || !key.value) return false;
   const now = effectiveReviewerOrigin();
-  const bound = key.dataset.origin;
-  if (bound === undefined || bound === "") {
+  const bound = state.reviewerKeyBinding.boundOrigin;
+  if (!bound) {
     // Typed before either URL was known: it belongs to the first one entered.
-    key.dataset.origin = now;
+    state.reviewerKeyBinding.boundOrigin = now;
     return false;
   }
   if (bound !== now) {
     key.value = "";
-    delete key.dataset.origin;
-    // Remembered until the next probe reports it: the URL field's change
-    // event usually clears the key before the probe button's click runs.
-    key.dataset.cleared = "1";
+    state.reviewerKeyBinding.boundOrigin = "";
+    // Remembered until the next probe, launch, or resume reports it: the URL
+    // field's change event usually clears the key before a button click runs.
+    state.reviewerKeyBinding.clearedNoticePending = true;
+    invalidateReviewerProbe();
     setFeedback("reviewer-probe-feedback", "error", "The reviewer API key was cleared: it was entered for another server.");
     return true;
   }
@@ -219,9 +280,8 @@ function forgetReviewerKeyOnNewOrigin() {
 }
 
 async function probeReviewer() {
-  const keyInput = byId("launch-reviewer-api-key");
-  const cleared = forgetReviewerKeyOnNewOrigin() || keyInput?.dataset.cleared === "1";
-  if (keyInput) delete keyInput.dataset.cleared;
+  const cleared = forgetReviewerKeyOnNewOrigin() || state.reviewerKeyBinding.clearedNoticePending;
+  state.reviewerKeyBinding.clearedNoticePending = false;
   // A blank reviewer URL means the benchmarked server, as for a launch, and
   // then the benchmark's wire format applies too.
   const ownUrl = byId("launch-reviewer-base-url")?.value.trim() || "";
@@ -238,7 +298,7 @@ async function probeReviewer() {
   const runKey = byId("launch-api-key")?.value.trim() || "";
   const sentKey = ownKey || (sameOrigin ? runKey : "");
   await runProbe({
-    seqKey: "probeReviewerSeq",
+    probe: state.reviewerProbe,
     btnId: "probe-reviewer-btn",
     feedbackId: "reviewer-probe-feedback",
     busyText: "Probing reviewer…",
@@ -258,6 +318,8 @@ async function probeReviewer() {
     },
     onReachable: (res) => {
       const models = (res.models || []).filter((m) => m && m.id);
+      state.reviewerProbe.models = models;
+      state.reviewerProbe.attempted = true;
       setChildren(byId("launch-reviewer-models"), ...models.map((m) => h("option", { value: m.id, text: m.display_name || m.id })));
       const modelInput = byId("launch-reviewer-model");
       const current = modelInput ? modelInput.value.trim() : "";
@@ -279,7 +341,14 @@ async function probeReviewer() {
 
 // Reviewer fields go out only with a reviewer model: a blank model is a solo run.
 function readReviewerFields() {
-  forgetReviewerKeyOnNewOrigin();
+  if (forgetReviewerKeyOnNewOrigin()) {
+    state.reviewerKeyBinding.clearedNoticePending = false;
+    return {
+      ok: false,
+      error: "The reviewer API key was cleared because the server changed. Re-enter it for this server or submit again to continue without it.",
+      fieldId: "launch-reviewer-api-key",
+    };
+  }
   const model = byId("launch-reviewer-model")?.value.trim() || "";
   if (!model) return { ok: true, fields: {} };
   const rounds = readNumericField("launch-reviewer-max-rounds", 1, "Reviews per turn");
@@ -332,21 +401,10 @@ function renderLiveWorkspace() {
           placeholder: "http://localhost:8000",
           value: defaults.base_url || "",
           autocomplete: "off",
-          oninput: () => {
-            invalidateProbe({
-              seqKey: "probeServerSeq",
-              btnId: "probe-server-btn",
-              feedbackId: "probe-feedback",
-              idleText: "Leave empty to auto-discover a local server.",
-            });
-            if (!(byId("launch-reviewer-base-url")?.value.trim() || "")) {
-              invalidateProbe({
-                seqKey: "probeReviewerSeq",
-                btnId: "probe-reviewer-btn",
-                feedbackId: "reviewer-probe-feedback",
-                idleText: "",
-              });
-            }
+          oninput: invalidateServerAndMaybeReviewerProbe,
+          onchange: () => {
+            forgetReviewerKeyOnNewOrigin();
+            invalidateServerAndMaybeReviewerProbe();
           },
         }),
         h("button", { type: "button", id: "probe-server-btn", class: "btn", onclick: probeServer }, icon("radio"), "Probe")
@@ -441,6 +499,15 @@ function renderLiveWorkspace() {
     h("div", { class: "section-spacer" }, field("Run label", input("launch-label", { placeholder: "e.g. vllm-0.11-fp8-baseline" })))
   );
 
+  const reviewerBaseUrlInput = input("launch-reviewer-base-url", {
+    class: "input mono",
+    placeholder: "Blank: the benchmarked server",
+    autocomplete: "off",
+    oninput: invalidateReviewerProbe,
+    onchange: forgetReviewerKeyOnNewOrigin,
+  });
+  reviewerBaseUrlInput.addEventListener?.("change", invalidateReviewerProbe);
+
   const reviewerSection = h(
     "details",
     { class: "card launcher-section advanced", id: "launch-reviewer-section" },
@@ -451,20 +518,7 @@ function renderLiveWorkspace() {
       h(
         "div",
         { class: "input-row" },
-        input("launch-reviewer-base-url", {
-          class: "input mono",
-          placeholder: "Blank: the benchmarked server",
-          autocomplete: "off",
-          oninput: () => {
-            invalidateProbe({
-              seqKey: "probeReviewerSeq",
-              btnId: "probe-reviewer-btn",
-              feedbackId: "reviewer-probe-feedback",
-              idleText: "",
-            });
-          },
-          onchange: forgetReviewerKeyOnNewOrigin,
-        }),
+        reviewerBaseUrlInput,
         h("button", { type: "button", id: "probe-reviewer-btn", class: "btn", onclick: probeReviewer }, icon("radio"), "Probe")
       ),
       null,
@@ -473,7 +527,7 @@ function renderLiveWorkspace() {
     h("div", { id: "reviewer-probe-feedback", class: "probe-status", role: "status" }),
     field("Reviewer model", input("launch-reviewer-model", { class: "input mono", placeholder: "Probe to list models, or type an ID", autocomplete: "off", list: "launch-reviewer-models" })),
     h("datalist", { id: "launch-reviewer-models" }),
-    field("Reviewer API key", input("launch-reviewer-api-key", { type: "password", class: "input mono", placeholder: "Blank: the run's key, on the same server only", autocomplete: "off", oninput: bindReviewerKeyToOrigin }), "Sent to the reviewer only; never stored."),
+    field("Reviewer API key", input("launch-reviewer-api-key", { type: "password", class: "input mono", placeholder: "Blank: the run's key, on the same server only", autocomplete: "off", oninput: bindReviewerKeyToOrigin, onchange: bindReviewerKeyToOrigin }), "Sent to the reviewer only; never stored."),
     h(
       "div",
       { class: "grid-2" },
@@ -499,7 +553,7 @@ function renderLiveWorkspace() {
     h("aside", { class: "launcher", "aria-label": "Launch a benchmark run" }, h("h1", { class: "rail-title", text: "Launch a run" }), h("div", { class: "section-spacer" }, form)),
     h("section", { id: "live-observer-pane", class: "observer", "aria-label": "Live run progress" })
   );
-  fillModelPicker(state.probedModels, defaults.model || "");
+  fillModelPicker(state.serverProbe.models, defaults.model || "");
   renderLiveObserverPane();
 }
 
@@ -567,9 +621,20 @@ function readSeedField() {
 
 async function submitLaunch(ev) {
   ev.preventDefault();
+  if (state.launching) return;
   const box = byId("launch-error-msg");
   if (box) box.hidden = true;
   clearLaunchFieldErrors();
+  const reviewerKeyCleared =
+    forgetReviewerKeyOnNewOrigin() || state.reviewerKeyBinding.clearedNoticePending;
+  if (reviewerKeyCleared) {
+    state.reviewerKeyBinding.clearedNoticePending = false;
+    showLaunchError(
+      "The reviewer API key was cleared because the server changed. Re-enter it for this server or submit again to continue without it.",
+      "launch-reviewer-api-key"
+    );
+    return;
+  }
   const temperature = readNumericField("launch-temperature", 0, "Temperature");
   const concurrency = readNumericField("launch-parallel", 1, "Concurrency");
   const maxTurns = readNumericField("launch-max-turns", 8, "Max turns");
@@ -609,21 +674,27 @@ async function submitLaunch(ev) {
     showLaunchError("Pick a probed model or enter a custom model ID.", targetId);
     return;
   }
+  const navSeq = ++state.liveNavSeq;
+  state.launching = true;
   const button = byId("launch-submit-btn");
   if (button) button.disabled = true;
   try {
     const started = await postJson("/api/runs", payload);
+    if (state.liveNavSeq !== navSeq) return;
     connectLiveStream(started.run_id, { model: started.model, reviewer: started.reviewer_model, total: started.total_scenarios });
     nav?.refreshRuns();
   } catch (err) {
+    if (state.liveNavSeq !== navSeq) return;
     showLaunchError(err.message);
   } finally {
+    state.launching = false;
     if (button) button.disabled = false;
   }
 }
 
 export async function resumeInterruptedRun(runId) {
   if (!runId || state.resumingRunId) return;
+  const navSeq = ++state.liveNavSeq;
   state.resumingRunId = runId;
   const inspectBtn = byId("inspect-resume-btn");
   const liveBtn = byId("live-resume-btn");
@@ -634,11 +705,23 @@ export async function resumeInterruptedRun(runId) {
     // loadLiveView renders the form only once, so values typed earlier are
     // still there to read.
     const ready = await loadLiveView();
-    if (!ready) return;
+    if (!ready || state.liveNavSeq !== navSeq) return;
+    const reviewerKeyCleared =
+      forgetReviewerKeyOnNewOrigin() || state.reviewerKeyBinding.clearedNoticePending;
+    if (reviewerKeyCleared) {
+      state.reviewerKeyBinding.clearedNoticePending = false;
+      const msg =
+        "The reviewer API key was cleared because the server changed. Re-enter it for this server or resume again to continue without it.";
+      showLaunchError(msg, "launch-reviewer-api-key");
+      if (state.live.runId === runId) {
+        state.live.errorMessage = msg;
+        renderLiveObserverPane();
+      }
+      return;
+    }
     const baseUrl = byId("launch-base-url")?.value.trim() || "";
     const apiKey = byId("launch-api-key")?.value.trim() || "";
     const wireFormat = byId("launch-wire-format")?.value || "auto";
-    forgetReviewerKeyOnNewOrigin();
     const res = await postJson(`/api/runs/${encodeURIComponent(runId)}/resume`, {
       base_url: baseUrl || undefined,
       api_key: apiKey || undefined,
@@ -647,17 +730,19 @@ export async function resumeInterruptedRun(runId) {
       reviewer_base_url: byId("launch-reviewer-base-url")?.value.trim() || undefined,
       reviewer_api_key: byId("launch-reviewer-api-key")?.value.trim() || undefined,
     });
+    if (state.liveNavSeq !== navSeq) return;
     state.resumingRunId = null;
     connectLiveStream(res.run_id, { model: res.model, reviewer: res.reviewer_model, total: res.total_scenarios });
   } catch (err) {
+    if (state.liveNavSeq !== navSeq) return;
     state.resumingRunId = null;
     showLaunchError(err.message);
-    if (state.liveRunId === runId) {
-      state.liveNote = `Could not resume the run: ${err.message}`;
+    if (state.live.runId === runId) {
+      state.live.errorMessage = `Could not resume the run: ${err.message}`;
       renderLiveObserverPane();
     }
   } finally {
-    state.resumingRunId = null;
+    if (state.resumingRunId === runId) state.resumingRunId = null;
     const curInspect = byId("inspect-resume-btn");
     const curLive = byId("live-resume-btn");
     if (curInspect) curInspect.disabled = false;
@@ -666,8 +751,9 @@ export async function resumeInterruptedRun(runId) {
 }
 
 export async function openLiveRun(runId) {
+  const navSeq = ++state.liveNavSeq;
   nav?.switchView("live");
   const ready = await loadLiveView();
-  if (!ready) return;
+  if (!ready || state.liveNavSeq !== navSeq) return;
   connectLiveStream(runId);
 }

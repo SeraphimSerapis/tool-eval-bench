@@ -10,7 +10,10 @@ import math
 import os
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from types import TracebackType
 
 from tool_eval_bench.adapters.wire_format import resolve_wire_format
 from tool_eval_bench.application.resume import plan_stored_resume
@@ -53,7 +56,7 @@ from tool_eval_bench.schema import ARGS_SCHEMA, get_schema
 from tool_eval_bench.utils.ids import build_run_id
 from tool_eval_bench.utils.system_prompt import normalize_system_prompt
 from tool_eval_bench.utils.urls import is_same_origin, validate_http_url
-from tool_eval_bench.web.live import LiveRunHub, LiveRunSession
+from tool_eval_bench.web.live import LiveRunHub, LiveRunSession, SessionPhase
 from tool_eval_bench.web.probe import probe_endpoint_models as probe_endpoint_models
 from tool_eval_bench.web.probe import restore_env_base_url, sanitize_default_base_url
 from tool_eval_bench.web.sanitize import sanitize_result, stored_held_out_ids
@@ -334,6 +337,21 @@ async def _safe_get_run(run_id: str) -> dict[str, Any] | None:
         return None
 
 
+async def _exit_cm(
+    cm: contextlib.AbstractContextManager[BenchmarkService],
+    exc_type: type[BaseException] | None = None,
+    exc_val: BaseException | None = None,
+    exc_tb: TracebackType | None = None,
+) -> bool:
+    """Exit *cm* in a worker thread without letting cancellation abort cleanup."""
+    exit_task = asyncio.create_task(asyncio.to_thread(cm.__exit__, exc_type, exc_val, exc_tb))
+    cancelled = await await_shielded_task(exit_task)
+    exc = None if exit_task.cancelled() else exit_task.exception()
+    if exc is not None:
+        raise exc
+    return cancelled
+
+
 @contextlib.asynccontextmanager
 async def _open_service_async(output_dir: str | None) -> AsyncIterator[BenchmarkService]:
     """Open and close ``BenchmarkService`` off the event loop.
@@ -345,26 +363,30 @@ async def _open_service_async(output_dir: str | None) -> AsyncIterator[Benchmark
     """
     cm = open_benchmark_service(output_dir=output_dir)
     enter_task = asyncio.create_task(asyncio.to_thread(cm.__enter__))
+    entered = False
+    exc_type: type[BaseException] | None = None
+    exc_val: BaseException | None = None
+    exc_tb: TracebackType | None = None
     try:
         service = await asyncio.shield(enter_task)
-    except BaseException:
-        with contextlib.suppress(BaseException):
-            await await_shielded_task(enter_task)
-            if not enter_task.cancelled() and enter_task.exception() is None:
-                await await_shielded_task(
-                    asyncio.create_task(asyncio.to_thread(cm.__exit__, None, None, None))
-                )
-        raise
-    try:
+        entered = True
         yield service
+    except BaseException as exc:
+        if entered:
+            exc_type = type(exc)
+            exc_val = exc
+            exc_tb = exc.__traceback__
+        raise
     finally:
-        exit_task = asyncio.create_task(asyncio.to_thread(cm.__exit__, None, None, None))
-        cancelled = await await_shielded_task(exit_task)
-        exc = None if exit_task.cancelled() else exit_task.exception()
-        if exc is not None:
-            raise exc
-        if cancelled:
-            raise asyncio.CancelledError
+        if not entered:
+            with contextlib.suppress(BaseException):
+                await await_shielded_task(enter_task)
+                if not enter_task.cancelled() and enter_task.exception() is None:
+                    await _exit_cm(cm)
+        else:
+            exit_cancelled = await _exit_cm(cm, exc_type, exc_val, exc_tb)
+            if exit_cancelled and exc_val is None:
+                raise asyncio.CancelledError
 
 
 async def _finalize_stopped_session(
@@ -412,7 +434,7 @@ def _start_task(
         hub.mark_complete(run_id, run_data)
 
     def _on_done(done_task: asyncio.Task[Any]) -> None:
-        if session.status != "running":
+        if session.is_terminal:
             return
         if done_task.cancelled():
             hub.mark_interrupted(run_id, "stopped by user", persisted=session.persisted)
@@ -423,7 +445,7 @@ def _start_task(
 
     task = asyncio.create_task(_execute(), name=f"web-run-{run_id}")
     task.add_done_callback(_on_done)
-    session.task = task
+    session.attach_task(task)
 
 
 def _start_run_session(
@@ -666,24 +688,34 @@ async def stop_web_run(hub: LiveRunHub, run_id: str) -> dict[str, Any]:
     row would not stop the process, which would later overwrite the change.
     """
     session = hub.get(run_id)
-    if session is not None and session.is_live and session.task is not None:
-        if not session.stopping:
-            session.stopping = True
+    if (
+        session is not None
+        and session.task is not None
+        and (session.is_live or session.phase is SessionPhase.STOPPING)
+    ):
+        if session.request_stop():
             session.task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await session.task
-        if session.status == "completed":
+        if session.phase is SessionPhase.COMPLETED:
             raise RunConflict(f"Run '{run_id}' is completed, not running")
-        if session.status == "running" and await _finalize_stopped_session(
+        if not session.is_terminal and await _finalize_stopped_session(
             hub, run_id, "stopped by user"
         ):
             raise RunConflict(f"Run '{run_id}' is completed, not running")
         return {"run_id": run_id, "status": RUN_STATUS_INTERRUPTED}
 
+    if hub.is_resuming(run_id):
+        raise RunConflict(f"Run '{run_id}' is currently resuming in this server")
+    if session is not None:
+        if session.phase is SessionPhase.STOPPING:
+            raise RunConflict(f"Run '{run_id}' is already stopping in this server")
+        if session.is_terminal:
+            raise RunConflict(f"Run '{run_id}' is {session.status}, not running")
+        raise RunConflict(f"Run '{run_id}' is {session.phase.value} in this server")
+
     run = await asyncio.to_thread(get_run, run_id, include_traces=False)
     if run is None:
-        if session is not None:
-            raise RunConflict(f"Run '{run_id}' is {session.status}, not running")
         raise KeyError(run_id)
     status = run.get("status") or "completed"
     if status == RUN_STATUS_RUNNING:
@@ -708,12 +740,9 @@ async def resume_web_run(
     whose process is gone. The conditions come from the stored config and must
     pass the same compatibility check the CLI applies.
     """
-    session = hub.get(run_id)
-    if session is not None and session.is_live:
-        raise RunConflict("This run is already running in this server")
-    if hub.is_deleting(run_id):
-        raise RunConflict("This run is currently being deleted")
     if not hub.claim_resume(run_id):
+        if hub.is_deleting(run_id):
+            raise RunConflict("This run is currently being deleted")
         raise RunConflict("This run is already running in this server")
 
     try:

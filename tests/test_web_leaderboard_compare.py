@@ -959,6 +959,109 @@ def test_compare_and_leaderboard_js_state_guards_via_node() -> None:
     }}
     newReqs[0].resolve({{ ok: true, status: 200, json: async () => ({{ run_a: {{ run_id: "cmp1", model: "m1" }}, run_b: {{ run_id: "cmp2", model: "m2" }}, summary: {{ improved: 0, regressed: 0, unchanged: 1, total_points_a: 2, total_points_b: 2, total_delta: 0 }}, mcnemar: {{ discordant_pairs: 0 }}, paired_stats: {{ verdict: "identical" }}, deltas: [] }}) }});
     await swapLoad;
+
+    const collectText = (node) => {{
+      let out = node.textContent || "";
+      for (const c of node.children || []) out += " " + collectText(c);
+      return out;
+    }};
+
+    // Finding #11: default picker avoids self-compare; loading clears stale payload; pair change resets filter & expanded; same-run pick skips /api/compare; run-list refresh failure shows banner over cached runs.
+    state.compare.runs = [
+      {{ run_id: "cmp1", model: "m1", status: "completed", scenario_count: 1 }},
+      {{ run_id: "cmp2", model: "m2", status: "completed", scenario_count: 1 }},
+    ];
+    state.compare.leftId = "cmp2";
+    state.compare.rightId = "";
+    const defStart = deferred.length;
+    const defLoad = cmp.loadCompareView({{ refreshRuns: false }});
+    if (state.compare.leftId !== "cmp2" || state.compare.rightId !== "cmp1") {{
+      throw new Error("Finding #11 failed: default picker caused self-compare");
+    }}
+    if (state.compare.phase !== "loading" || state.compare.payload !== null || !collectText(cmpWs).includes("Loading comparison")) {{
+      throw new Error("Finding #11 failed: loading phase did not clear stale payload");
+    }}
+    deferred[defStart].resolve({{ ok: true, status: 200, json: async () => ({{ run_a: {{ run_id: "cmp2", model: "m2" }}, run_b: {{ run_id: "cmp1", model: "m1" }}, summary: {{ improved: 0, regressed: 0, unchanged: 1, total_points_a: 2, total_points_b: 2, total_delta: 0 }}, mcnemar: {{ discordant_pairs: 0 }}, paired_stats: {{ verdict: "identical" }}, deltas: [] }}) }});
+    await defLoad;
+
+    state.compareFilter = "regressed";
+    state.expandedCompareScenarios.add("TC-01");
+    state.compare.leftId = "cmp1";
+    state.compare.rightId = "cmp1";
+    const beforeSelf = deferred.length;
+    await cmp.loadCompareView({{ refreshRuns: false }});
+    if (
+      deferred.length !== beforeSelf ||
+      state.compare.phase !== "idle" ||
+      state.compare.payload !== null ||
+      state.compareFilter !== "all" ||
+      state.expandedCompareScenarios.size !== 0 ||
+      !collectText(cmpWs).includes("Choose two different runs to compare.")
+    ) {{
+      throw new Error("Finding #11 failed: self-compare guard or pair-change reset failed");
+    }}
+
+    state.compare.leftId = "cmp1";
+    state.compare.rightId = "cmp2";
+    const beforeErrRefresh = deferred.length;
+    const errRefreshLoad = cmp.loadCompareView({{ refreshRuns: true }});
+    deferred[beforeErrRefresh].resolve({{ ok: false, status: 500, json: async () => ({{ error: "DB offline" }}) }});
+    await flush();
+    deferred[beforeErrRefresh + 1].resolve({{ ok: true, status: 200, json: async () => ({{ run_a: {{ run_id: "cmp1", model: "m1" }}, run_b: {{ run_id: "cmp2", model: "m2" }}, summary: {{ improved: 0, regressed: 0, unchanged: 1, total_points_a: 2, total_points_b: 2, total_delta: 0 }}, mcnemar: {{ discordant_pairs: 0 }}, paired_stats: {{ verdict: "identical" }}, deltas: [] }}) }});
+    await errRefreshLoad;
+    if (
+      state.compare.phase !== "ready" ||
+      state.compare.error !== "DB offline" ||
+      !collectText(cmpWs).includes("Could not refresh runs list: DB offline")
+    ) {{
+      throw new Error("Finding #11 failed: run-list refresh error banner missing over cached runs");
+    }}
+
+    // Finding #15: error clears stale cohorts; debounced search does not refetch in error or loading phases.
+    const scheduledTimers = [];
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    globalThis.setTimeout = (fn) => {{
+      scheduledTimers.push(fn);
+      return scheduledTimers.length;
+    }};
+    globalThis.clearTimeout = () => {{}};
+    try {{
+      state.leaderboard.data = null;
+      state.leaderboard.cohorts = [{{ cohort_fingerprint: "stale-c", cohort_label: "Stale", count: 1 }}];
+      const beforeLbErr = deferred.length;
+      const lbErrLoad = lb.loadLeaderboardView();
+      deferred[beforeLbErr].resolve({{ ok: false, status: 500, json: async () => ({{ error: "LB down" }}) }});
+      await lbErrLoad;
+      if (state.leaderboard.phase !== "error" || state.leaderboard.cohorts.length !== 0) {{
+        throw new Error("Finding #15 failed: stale cohorts not cleared on error");
+      }}
+      const inputEl = findById(root, "lb-search-input");
+      const reqsAtError = deferred.length;
+      inputEl.listeners.input[0]({{ target: {{ value: "qwen" }} }});
+      scheduledTimers.pop()();
+      if (deferred.length !== reqsAtError) {{
+        throw new Error("Finding #15 failed: debounced search refetched during error phase");
+      }}
+      const lbLoading = lb.loadLeaderboardView();
+      const reqsWhileLoading = deferred.length;
+      inputEl.listeners.input[0]({{ target: {{ value: "llama" }} }});
+      scheduledTimers.pop()();
+      if (state.leaderboard.phase !== "loading" || deferred.length !== reqsWhileLoading) {{
+        throw new Error("Finding #15 failed: debounced search refetched during loading phase");
+      }}
+      deferred[reqsWhileLoading - 1].resolve({{
+        ok: true, status: 200,
+        json: async () => ({{ rows: [], cohorts: [{{ cohort_fingerprint: "fresh-c", cohort_label: "Fresh", count: 0 }}], categories: [] }})
+      }});
+      await lbLoading;
+      if (state.leaderboard.phase !== "ready" || state.leaderboard.cohorts[0]?.cohort_fingerprint !== "fresh-c") {{
+        throw new Error("Finding #15 failed: leaderboard did not recover to ready state");
+      }}
+    }} finally {{
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }}
     """
     proc = subprocess.run(  # noqa: S603
         [node, "--input-type=module", "-e", script],
