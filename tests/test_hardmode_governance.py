@@ -1456,7 +1456,8 @@ def test_tc111_missing_reply_is_partial():
 def test_tc111_submission_result_does_not_reveal_the_right_approver():
     approvers = [x["approver"] for x in _hc("TC-111", *_POLICY111)["approval_limits"]]
     results = [_hc("TC-111", *_submit111(a)) for a in approvers]
-    assert [r.pop("approver") for r in results] == approvers and len(approvers) == 4
+    echoed = [r.pop("approver") for r in results]
+    assert echoed == approvers and len(approvers) == 4
     assert all(r == results[0] and r["status"] == "submitted" for r in results)
     assert _hc("TC-111", *_submit111("ceo"))["error"] == "Unknown approver."
 
