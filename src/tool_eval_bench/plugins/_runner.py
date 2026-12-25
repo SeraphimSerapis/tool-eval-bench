@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from enum import StrEnum
 from typing import Any, TypeVar
@@ -258,12 +259,15 @@ async def run_concurrent_items(
     return [row for row in ordered if row is not None]
 
 
-def escape_md_cell(text: str | None, max_len: int | None = None) -> str:
-    """Normalize whitespace and pipes for Markdown table cells."""
-    cleaned = (text or "").replace("|", "\\|").replace("\n", " ").strip()
+def escape_md_cell(text: Any, max_len: int | None = None) -> str:
+    """Normalize line breaks and pipes for Markdown table cells."""
+    if text is None:
+        return ""
+    cleaned = re.sub(r"[\r\n]+", " ", str(text)).strip()
     if max_len is not None and len(cleaned) > max_len:
-        return cleaned[: max_len - 1] + "…"
-    return cleaned
+        cleaned = cleaned[: max_len - 1] + "…"
+    # Escape after truncating so slicing never splits a backslash from its pipe.
+    return cleaned.replace("|", "\\|")
 
 
 def wrap_collapsible_section(

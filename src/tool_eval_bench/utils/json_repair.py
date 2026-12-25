@@ -4,10 +4,22 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from enum import Enum
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_TRUNCATED_LITERAL_RE = re.compile(
+    r"(?<=[\s,:\[{])(?:"
+    r"t(?:ru?)?"
+    r"|f(?:a(?:ls?)?)?"
+    r"|n(?:ul?)?"
+    r"|-"
+    r"|-?(?:0|[1-9]\d*)(?:\.|(?:\.\d+)?[eE][+-]?)"
+    r")$"
+)
 
 
 class ScanState(Enum):
@@ -20,6 +32,55 @@ class ScanState(Enum):
 
 def _reject_non_finite_constant(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+def _strip_trailing_string(text: str) -> str | None:
+    """Strip a complete trailing JSON string literal, handling escaped quotes."""
+    if not text.endswith('"'):
+        return None
+    idx = len(text) - 2
+    while idx >= 0:
+        if text[idx] == '"':
+            backslashes = 0
+            probe = idx - 1
+            while probe >= 0 and text[probe] == "\\":
+                backslashes += 1
+                probe -= 1
+            if backslashes % 2 == 0:
+                return text[:idx]
+        idx -= 1
+    return None
+
+
+def _trim_truncated_tail(text: str, stack: list[str]) -> str:
+    """Trim trailing commas, dangling keys/colons, and truncated literals."""
+    trimmed = text
+    in_object = bool(stack) and stack[-1] == "}"
+    while True:
+        stripped = trimmed.rstrip()
+        if stripped != trimmed:
+            trimmed = stripped
+            continue
+        if trimmed.endswith(","):
+            trimmed = trimmed[:-1]
+            continue
+        literal = _TRUNCATED_LITERAL_RE.search(trimmed)
+        if literal is not None:
+            trimmed = trimmed[: literal.start()]
+            continue
+        if in_object:
+            if trimmed.endswith(":"):
+                without_key = _strip_trailing_string(trimmed[:-1].rstrip())
+                if without_key is not None:
+                    trimmed = without_key
+                    continue
+            elif trimmed.endswith('"'):
+                without_key = _strip_trailing_string(trimmed)
+                if without_key is not None and without_key.rstrip().endswith(("{", ",")):
+                    trimmed = without_key
+                    continue
+        break
+    return trimmed
 
 
 def repair_json_object(
@@ -53,11 +114,24 @@ def repair_json_object(
     repaired = s
     stack: list[str] = []
     state = ScanState.OUTSIDE
-    for char in s:
+    unicode_escape_idx: int | None = None
+    unicode_hex_left = 0
+    for idx, char in enumerate(s):
         if state is ScanState.ESCAPED:
+            if char == "u":
+                unicode_escape_idx = idx - 1
+                unicode_hex_left = 4
             state = ScanState.IN_STRING
             continue
         if state is ScanState.IN_STRING:
+            if unicode_hex_left > 0:
+                if char in _HEX_DIGITS:
+                    unicode_hex_left -= 1
+                    if unicode_hex_left == 0:
+                        unicode_escape_idx = None
+                    continue
+                unicode_escape_idx = None
+                unicode_hex_left = 0
             if char == "\\":
                 state = ScanState.ESCAPED
             elif char == '"':
@@ -76,21 +150,37 @@ def repair_json_object(
                 return fail_return
             stack.pop()
 
-    # Close an unfinished escape before closing the string so a trailing
-    # backslash does not escape the appended quote.
+    # Drop an incomplete trailing \uXXXX escape, or close an unfinished escape
+    # before closing the string so a trailing backslash does not escape the quote.
     if state is ScanState.ESCAPED:
         repaired += '\\"'
     elif state is ScanState.IN_STRING:
+        if unicode_escape_idx is not None:
+            repaired = repaired[:unicode_escape_idx]
         repaired += '"'
-    repaired += "".join(reversed(stack))
 
+    closing = "".join(reversed(stack))
+    candidate = repaired + closing
     try:
-        parsed = json.loads(repaired, parse_constant=parse_constant)
-    except (json.JSONDecodeError, ValueError, RecursionError):
+        parsed = json.loads(candidate, parse_constant=parse_constant)
+    except RecursionError:
         logger.warning("Could not repair truncated JSON object: %.80s", s)
         return fail_return
+    except (json.JSONDecodeError, ValueError):
+        if not stack:
+            logger.warning("Could not repair truncated JSON object: %.80s", s)
+            return fail_return
+        candidate = _trim_truncated_tail(repaired, stack) + closing
+        if candidate == "{}":
+            logger.warning("Could not repair truncated JSON object: %.80s", s)
+            return fail_return
+        try:
+            parsed = json.loads(candidate, parse_constant=parse_constant)
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            logger.warning("Could not repair truncated JSON object: %.80s", s)
+            return fail_return
 
     if isinstance(parsed, dict):
-        return repaired
+        return candidate
     logger.warning("Could not repair truncated JSON into an object: %.80s", s)
     return fail_return

@@ -58,9 +58,24 @@ def append_url_path(base_url: str, path: str) -> str:
     return urlunsplit(parts._replace(path=endpoint_path, fragment=""))
 
 
+_OPENAI_ENDPOINT_SUFFIXES: tuple[str, ...] = (
+    "/chat/completions",
+    "/completions",
+    "/models",
+)
+
+
+def _strip_openai_endpoint_suffix(path: str) -> str:
+    """Strip at most one OpenAI endpoint suffix from a trimmed URL path."""
+    for suffix in _OPENAI_ENDPOINT_SUFFIXES:
+        if path.endswith(suffix):
+            return path[: -len(suffix)]
+    return path
+
+
 def versioned_base_url(base_url: str) -> str:
     parts = urlsplit(base_url)
-    base_path = parts.path.rstrip("/")
+    base_path = _strip_openai_endpoint_suffix(parts.path.rstrip("/"))
     if not base_path.endswith("/v1"):
         base_path = f"{base_path}/v1"
     return urlunsplit(parts._replace(path=base_path, fragment=""))
@@ -109,16 +124,16 @@ def systemone_url(base_url: str) -> str:
 
 
 def root_url(base_url: str) -> str:
-    """Strip a trailing ``/v1`` (and any trailing slash) from a base URL.
+    """Strip a trailing OpenAI endpoint suffix and ``/v1`` from a base URL.
 
-    Engine-identity endpoints — vLLM's ``/version``, llama.cpp's ``/props``
-    and ``/health`` — live at the server root, *not* under ``/v1``.  Callers
-    that naively append to ``base_url`` request ``/v1/props`` and get a 404
-    whenever the user passes the ``http://host:port/v1`` form, silently
+    Engine-identity endpoints, such as vLLM's ``/version`` and llama.cpp's
+    ``/props`` and ``/health``, live at the server root, *not* under ``/v1``.
+    Callers that naively append to ``base_url`` request ``/v1/props`` and get
+    a 404 whenever the user passes the ``http://host:port/v1`` form, silently
     losing engine version metadata.
     """
     parts = urlsplit(base_url)
-    path = parts.path.rstrip("/")
+    path = _strip_openai_endpoint_suffix(parts.path.rstrip("/"))
     if path.endswith("/v1"):
         path = path[:-3]
     return urlunsplit(parts._replace(path=path, fragment=""))
@@ -176,16 +191,19 @@ def canonical_endpoint_path(path: str, *, wire_format: str = "openai") -> str:
     """Reduce a base URL, or just its path, to the root its requests are built from.
 
     The OpenAI and Anthropic request builders treat ``…``, ``…/`` and ``…/v1``
-    as one base (``_normalize_base``, ``anthropic_base_url``), and the
-    Anthropic one also accepts a pasted ``…/v1/messages``, so those spellings
-    collapse to the root form. A Gemini base keeps its version segment: there a
-    bare host means ``v1beta``, so ``/v1`` is a different API.
+    as one base (``versioned_base_url``, ``anthropic_base_url``). OpenAI also
+    accepts pasted ``…/chat/completions``, ``…/completions``, and ``…/models``
+    URLs, and Anthropic accepts ``…/v1/messages``, so those spellings collapse
+    to the root form. A Gemini base keeps its version segment: there a bare
+    host means ``v1beta``, so ``/v1`` is a different API.
     """
     trimmed = path.rstrip("/")
     if wire_format == "gemini":
         return trimmed
     if wire_format == "anthropic" and trimmed.endswith("/messages"):
         trimmed = trimmed[: -len("/messages")]
+    elif wire_format == "openai":
+        trimmed = _strip_openai_endpoint_suffix(trimmed)
     if trimmed.endswith("/v1"):
         trimmed = trimmed[: -len("/v1")]
     return trimmed
@@ -249,6 +267,12 @@ def legacy_endpoint_identities(url: str, *, wire_format: str = "openai") -> froz
         (f"{root}/messages", "anthropic"),
         (f"{root}/v1/messages", "anthropic"),
     ]
+    if wire_format == "openai":
+        candidates.extend(
+            (f"{root}{prefix}{suffix}", "openai")
+            for prefix in ("", "/v1")
+            for suffix in _OPENAI_ENDPOINT_SUFFIXES
+        )
     return frozenset(
         legacy_endpoint_identity(urlunsplit(parts._replace(path=path)))
         for path, candidate_format in candidates

@@ -1363,6 +1363,40 @@ def test_failure_table_renders_truncated_and_error_explicitly(
     assert "*(no call)*" not in row and "*(none)*" not in row
 
 
+def test_markdown_table_cell_escaping_shared_helper() -> None:
+    from tool_eval_bench.domain.plugin import BenchmarkResult
+    from tool_eval_bench.plugins._runner import escape_md_cell
+    from tool_eval_bench.plugins.decision.render import _cell as decision_cell
+
+    assert escape_md_cell(None) == ""
+    assert escape_md_cell(0) == "0"
+    assert escape_md_cell("  a\r\nb\rc\n\nd  ") == "a b c d"
+    # Truncate before escaping so slicing never separates a backslash from its pipe.
+    assert escape_md_cell("a|b|c", 4) == r"a\|b…"
+    assert decision_cell("  x|y\r\nz  ", 4) == r"x\|y…"
+
+    query = "a" * 97 + "|b|c\r\ntail"
+    res = BenchmarkResult(
+        plugin_name="toolscale",
+        score=0.0,
+        score_label="0%",
+        rating="",
+        details={"total": 1, "correct": 0, "errors": 0},
+        item_results=[
+            {
+                "item_id": "pipe-1",
+                "query": query,
+                "picked": "tool|one\rline",
+                "correct": False,
+                "outcome": "wrong_neighbour",
+            }
+        ],
+    )
+    report = "\n".join(ToolscalePlugin().render_report_section(res))
+    row = next(ln for ln in report.splitlines() if ln.startswith("| `pipe-1` |"))
+    assert row == f"| `pipe-1` | {'a' * 97}\\|b… | `tool\\|one line` | wrong_neighbour |"
+
+
 @pytest.mark.parametrize(
     "values",
     [[], [42.0], [math.nan, 1.0], [math.inf, 1.0], [-math.inf, 1.0]],

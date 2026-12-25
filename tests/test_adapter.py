@@ -3290,3 +3290,101 @@ def test_wave1_utils_sse_scanstate_and_sampling_retry_contracts() -> None:
         "model": "claude",
         "max_tokens": 100,
     }
+
+
+def test_openai_structured_parts_and_extended_json_repair() -> None:
+    from tool_eval_bench.adapters.openai_compat import _OpenAIStreamAccumulator
+    from tool_eval_bench.utils.json_repair import repair_json_object
+
+    # Structured list content/reasoning parts in streaming preserve whitespace-only tokens
+    # and ignore empty/non-text parts without triggering TTFT.
+    acc = _OpenAIStreamAccumulator()
+    acc.consume({"choices": [{"delta": {"content": [{"type": "text", "text": None}]}}]}, 0.0)
+    acc.consume(
+        {"choices": [{"delta": {"reasoning": [{"type": "redacted_thinking", "data": "x"}]}}]},
+        0.0,
+    )
+    assert acc.ttft_ms is None
+    acc.consume(
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "reasoning": [
+                            {"type": "thinking", "thinking": "step"},
+                            {"type": "reasoning_text", "text": " "},
+                            {"type": "summary_text", "text": "one"},
+                        ],
+                        "content": [{"type": "text", "text": "Hi"}],
+                    }
+                }
+            ]
+        },
+        0.0,
+    )
+    acc.consume({"choices": [{"delta": {"content": [{"type": "text", "text": " "}]}}]}, 0.0)
+    acc.consume({"choices": [{"delta": {"content": [{"type": "text", "text": "there"}]}}]}, 0.0)
+    streamed = acc.finalize(10.0, saw_done=True)
+    assert streamed.content == "Hi there"
+    assert streamed.reasoning == "step one"
+    assert streamed.ttft_ms is not None
+
+    parsed_reasoning = OpenAICompatibleAdapter._parse_response(  # noqa: SLF001
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": "ok",
+                        "reasoning": [
+                            {"type": "thinking", "thinking": "a"},
+                            {"type": "text", "text": "b"},
+                            {"type": "redacted_thinking", "data": "secret"},
+                        ],
+                    }
+                }
+            ]
+        },
+        1.0,
+    )
+    assert parsed_reasoning.reasoning == "ab"
+    parsed_empty_reasoning = OpenAICompatibleAdapter._parse_response(  # noqa: SLF001
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": "ok",
+                        "reasoning": [{"type": "redacted_thinking", "data": "secret"}],
+                    }
+                }
+            ]
+        },
+        1.0,
+    )
+    assert parsed_empty_reasoning.reasoning is None
+
+    # Extended truncated JSON repairs.
+    for raw, expected in [
+        ('{"a": 1,', {"a": 1}),
+        ('{"a": [1, 2,', {"a": [1, 2]}),
+        ('{"a": 1, "b"', {"a": 1}),
+        ('{"a": 1, "b":', {"a": 1}),
+        ('{"a": 1, "b": {"c":', {"a": 1, "b": {}}),
+        ('{"a": "hi\\u', {"a": "hi"}),
+        ('{"a": "hi\\u00', {"a": "hi"}),
+        ('{"a": "hi\\\\\\u0', {"a": "hi\\"}),
+        ('{"a": "hi\\\\u00', {"a": "hi\\u00"}),
+        ('{"a": "hi\\u0041', {"a": "hiA"}),
+        ('{"a": 1, "k\\u0', {"a": 1}),
+        ('{"a": 1, "b": tru', {"a": 1}),
+        ('{"a": 1, "b": fals', {"a": 1}),
+        ('{"a": 1, "b": nul', {"a": 1}),
+        ('{"a": 1, "b": 1.', {"a": 1}),
+        ('{"a": 1, "b": 1e', {"a": 1}),
+        ('{"a": 1, "b": 1.5e-', {"a": 1}),
+        ('{"a": 1, "b": -', {"a": 1}),
+        ('{"a": [1, tru', {"a": [1]}),
+        ('{"a": [nul', {"a": []}),
+    ]:
+        assert json.loads(repair_json_object(raw, fallback="{}")) == expected, raw
+    # Non-truncated malformed objects stay rejected.
+    assert repair_json_object('{"a": 1,}', fallback="{}") == "{}"

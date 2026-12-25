@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 
 from tool_eval_bench.plugins._mcq import (
-    EMPH,
+    build_cue_patterns,
     build_opening_patterns,
-    cue_letter,
+    build_standalone_letter_re,
+    extract_cue_answer,
     normalize_mcq_text,
     opening_option_letter,
 )
@@ -16,30 +16,8 @@ from tool_eval_bench.plugins._mcq import (
 _VALID_LETTERS = "ABCD"
 _VALID_SET = set(_VALID_LETTERS)
 
-# The cue words are matched case-insensitively, but the letter is not: a bare
-# letter must be an upper-case A-D standing alone.  A lower-case letter counts
-# only in parentheses or when it ends the response ("the answer is b.").
-# Otherwise "the answer is clearly B" reads the C of "clearly", and "the answer
-# is a prime" reads the article as A.
-_LETTER = (
-    rf"{EMPH}(?:"
-    rf"\({EMPH}([A-Da-d]){EMPH}\)"
-    rf"|([A-D])\b"
-    rf"|([a-d])(?={EMPH}\s*+[.)]?\s*+$)"
-    rf")"
-)
-
-# Patterns ordered by priority
-_BOXED_RE = re.compile(r"\\boxed\{\s*(?:\\(?:text|mathrm|mathbf)\{\s*)?\(?([A-Da-d])\)?\s*\}?\s*\}")
-_ANSWER_IS_RE = re.compile(rf"(?i:(?:the\s+)?answer\s+is){EMPH}\s*+:?{EMPH}\s*+{_LETTER}")
-_ANSWER_COLON_RE = re.compile(rf"(?i:answer){EMPH}\s*+:{EMPH}\s*+{_LETTER}")
-_STANDALONE_LETTER_RE = re.compile(r"\b([A-D])\b")
-_FINAL_ANSWER_RE = re.compile(
-    rf"(?i:final\s+answer|i\s+(?:choose|select|pick)){EMPH}\s*+(?i:is|:)?{EMPH}\s*+{_LETTER}"
-)
-_SELECTION_RE = re.compile(
-    rf"(?i:(?:choose|select|pick)\s+|(?:option|choice|letter){EMPH}\s*+(?:is|:){EMPH}\s*+){_LETTER}"
-)
+_CUE_PATTERNS = build_cue_patterns("A-D", _VALID_LETTERS)
+_STANDALONE_LETTER_RE = build_standalone_letter_re(_VALID_LETTERS)
 _OPENING_PATTERNS = build_opening_patterns("A-D")
 
 
@@ -69,32 +47,12 @@ def extract_answer(response: str) -> tuple[str | None, str]:
     if cleaned.upper() in _VALID_SET and len(cleaned) == 1:
         return cleaned.upper(), "exact"
 
-    # 2. Prefer LaTeX \boxed{A} or explicit final-answer/selection cues.  Use
-    # the last match because a response may discuss an earlier candidate before
-    # committing to its final choice.
-    boxed = list(_BOXED_RE.finditer(text))
-    if boxed:
-        return boxed[-1].group(1).upper(), "answer_pattern"
+    # 2. Prefer LaTeX \boxed{A} or explicit final-answer/selection cues.
+    cue = extract_cue_answer(text, patterns=_CUE_PATTERNS, valid_set=_VALID_SET)
+    if cue is not None:
+        return cue, "answer_pattern"
 
-    matches = list(_FINAL_ANSWER_RE.finditer(text))
-    if matches:
-        return cue_letter(matches[-1]), "answer_pattern"
-
-    # 3. "The answer is B" / "Answer: C".  Again, the final explicit answer
-    # wins when the response contains a quoted earlier answer.
-    matches = list(_ANSWER_IS_RE.finditer(text))
-    if matches:
-        return cue_letter(matches[-1]), "answer_pattern"
-
-    matches = list(_ANSWER_COLON_RE.finditer(text))
-    if matches:
-        return cue_letter(matches[-1]), "answer_pattern"
-
-    matches = list(_SELECTION_RE.finditer(text))
-    if matches:
-        return cue_letter(matches[-1]), "answer_pattern"
-
-    # 4. The response opens with one option, letter and text.  The text can hold
+    # 3. The response opens with one option, letter and text.  The text can hold
     # letters of its own ("C. Vitamin D", "D. Both A and B"), so the label wins.
     option = opening_option_letter(
         text,
@@ -105,14 +63,14 @@ def extract_answer(response: str) -> tuple[str | None, str]:
     if option is not None:
         return option, "first_letter"
 
-    # 5. Without an explicit cue, use the last standalone answer letter.  A
+    # 4. Without an explicit cue, use the last standalone answer letter.  A
     # first-letter fallback incorrectly returns A for option lists such as
     # "A, B, C, D ... final choice D".  Preserve the historical method name
     # for the common single-candidate case.
     candidates = list(_STANDALONE_LETTER_RE.finditer(text))
     if candidates:
         method = "first_letter" if len(candidates) == 1 else "last_letter"
-        return candidates[-1].group(1).upper(), method
+        return candidates[-1].group(0).upper(), method
 
     return None, "none"
 

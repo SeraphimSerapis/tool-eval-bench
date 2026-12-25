@@ -44,7 +44,10 @@ _LATEX_SEPARATOR_RE = re.compile(r"\{,\}|\\,|,\\!")
 _UNIT_RE = re.compile(r"(?<=\d)(?:\s|~|\\[,;: ])*(?:[A-Za-z][A-Za-z\s.]*)?$")
 
 _MARKER_RE = re.compile(r"####\s*([^\n]+)")
-_MARKER_LEAD_RE = re.compile(rf"^\s*\$?({_LATEX_LEAD}|{_FRACTION}|{_NUMBER})")
+_ARITH_OP_TAIL = (
+    r"(?![ \t]*(?:\\(?:times|cdot|div)\b|[+\-=]|\*(?!\*))|[ \t]+/|/(?![A-Za-z])[^=\n]*=)"
+)
+_MARKER_LEAD_RE = re.compile(rf"^\s*\$?({_LATEX_LEAD}|(?:{_FRACTION}|{_NUMBER}){_ARITH_OP_TAIL})")
 _BOXED_RE = re.compile(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}")
 _LATEX_TEXT_RE = re.compile(r"\\(?:text|mathrm|mathbf)\{([^{}]*)\}")
 # "The final answer is: 18", "Correct answer is 18", and "**Answer:** 18".
@@ -65,10 +68,14 @@ _SAME_LINE_CALC_RE = re.compile(
 )
 _LIST_ITEM_TAIL_RE = re.compile(rf"^{_EMPH}[.)]{_EMPH}[ \t]++\S")
 # Standalone numbers: not glued to a word, a decimal point, or a fraction slash.
-# A LaTeX fraction is one number, so its denominator never stands alone.
+# LaTeX and plain fractions stay intact so their denominators never stand alone.
 _STANDALONE_RE = re.compile(
-    rf"(?:(?<![\w.,/]){_SIGN_CURRENCY}(?:{_WHOLE}[ \t]*)?)?{_LATEX_FRACTION}|(?<![\w./]){_NUMBER}(?!/)"
+    rf"(?:(?<![\w.,/]){_SIGN_CURRENCY}(?:{_WHOLE}[ \t]*)?)?{_LATEX_FRACTION}"
+    rf"|(?<![\w.,/]){_FRACTION}"
+    rf"|(?<![\w./]){_NUMBER}(?!/)"
 )
+_THOUSANDS_SPACE_RE = re.compile(r"^\d{1,3}(?:[ \t]+\d{3})+(?:\.\d+)?$")
+_NUMBER_PREFIX_RE = re.compile(rf"^(?:-?{_CURRENCY}?|{_CURRENCY}-?)\s*")
 
 
 @dataclass(slots=True)
@@ -203,17 +210,26 @@ def extract_answer(text: str) -> tuple[float | None, str]:
 
 
 def _parse_number(s: str) -> float | None:
-    """Parse a numeric string, stripping common formatting."""
+    """Parse a numeric string, keeping thousands-group spaces without merging separate numbers."""
     s = s.strip()
-    # Remove currency symbols, commas, spaces
-    s = re.sub(r"[$€£¥,\s]", "", s)
-    # Remove trailing period that isn't decimal (e.g. "42.")
-    if s.endswith("."):
-        s = s[:-1]
     if not s:
         return None
+    prefix = _NUMBER_PREFIX_RE.match(s)
+    sign = "-" if prefix and "-" in prefix.group(0) else ""
+    body = s[prefix.end() :] if prefix else s
+    # Remove trailing period that isn't decimal (e.g. "42.")
+    if body.endswith("."):
+        body = body[:-1]
+    if not body:
+        return None
+    if re.search(r"\s", body):
+        if not _THOUSANDS_SPACE_RE.fullmatch(body):
+            return None
+        body = re.sub(r"[ \t]+", "", body)
+    else:
+        body = body.replace(",", "")
     try:
-        val = float(s)
+        val = float(sign + body)
     except ValueError:
         return None
     return val if math.isfinite(val) else None

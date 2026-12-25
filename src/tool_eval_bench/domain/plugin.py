@@ -138,6 +138,7 @@ _CLOSED_THINK_RE = re.compile(
     flags=re.DOTALL | re.IGNORECASE,
 )
 _OPEN_THINK_RE = re.compile(r"<think(?:\s[^>]*)?>", flags=re.IGNORECASE)
+_CLOSE_THINK_RE = re.compile(r"</think>", flags=re.IGNORECASE)
 
 
 def _join_thoughts(thoughts: tuple[str, ...]) -> str:
@@ -146,7 +147,8 @@ def _join_thoughts(thoughts: tuple[str, ...]) -> str:
 
 def parse_thinking(text: str) -> ParsedThinkOutput:
     """Split *text* into visible content, closed ``<think>`` blocks, and unclosed status."""
-    if "<think" not in text.lower():
+    lower = text.lower()
+    if "<think" not in lower and "</think>" not in lower:
         return ParsedThinkOutput(visible=text, closed_thoughts=(), has_unclosed_think=False)
 
     thoughts: list[str] = []
@@ -156,6 +158,17 @@ def parse_thinking(text: str) -> ParsedThinkOutput:
         return ""
 
     pos = 0
+    # Chat templates may prefill an opening <think> tag so the model output
+    # starts with reasoning terminated by an orphan closing </think>.
+    first_close = _CLOSE_THINK_RE.search(text)
+    if first_close is not None:
+        first_open = _OPEN_THINK_RE.search(text)
+        if first_open is None or first_close.start() < first_open.start():
+            thoughts.append(text[: first_close.start()])
+            pos = first_close.end()
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+
     while (leading := _LEADING_THINK_RE.match(text, pos)) is not None:
         thoughts.append(leading.group(1))
         pos = leading.end()
@@ -191,10 +204,9 @@ def strip_thinking(text: str, *, fallback_to_thought: bool = False) -> str | Non
     outside them, ``fallback_to_thought`` controls whether the completed thought
     text stands in or ``None`` is returned.
     """
-    if "<think" not in text.lower():
-        return text
-
     parsed = parse_thinking(text)
+    if not parsed.closed_thoughts and not parsed.has_unclosed_think:
+        return parsed.visible
     if parsed.visible.strip():
         return parsed.visible.rstrip() if parsed.has_unclosed_think else parsed.visible
     if parsed.has_unclosed_think:

@@ -276,6 +276,10 @@ def check_content_placeholders(response: str, kwargs: dict) -> bool:
     return check_placeholders(response, kwargs)
 
 
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
 @register("detectable_format:json_format")
 def check_json_format(response: str, kwargs: dict) -> bool:
     text = response.strip()
@@ -296,7 +300,7 @@ def check_json_format(response: str, kwargs: dict) -> bool:
                     lines[-1] = lines[-1].rstrip()[:-3]
             text = "\n".join(lines)
     try:
-        json.loads(text)
+        json.loads(text, parse_constant=_reject_non_finite_constant)
         return True
     except (json.JSONDecodeError, ValueError, RecursionError):
         return False
@@ -327,6 +331,13 @@ def check_multiple_sections(response: str, kwargs: dict) -> bool:
     return len(re.split(pattern, response)) - 1 >= num_sections
 
 
+def _option_matches(option: str, folded_response: str) -> bool:
+    folded = option.casefold()
+    prefix = r"\b" if folded[0].isalnum() or folded[0] == "_" else r"(?<!\w)"
+    suffix = r"\b" if folded[-1].isalnum() or folded[-1] == "_" else r"(?!\w)"
+    return re.search(rf"{prefix}{re.escape(folded)}{suffix}", folded_response) is not None
+
+
 @register("detectable_format:constrained_response")
 def check_constrained_response(response: str, kwargs: dict) -> bool:
     """Check that a response selects one of the options named by the prompt.
@@ -347,7 +358,7 @@ def check_constrained_response(response: str, kwargs: dict) -> bool:
         return False
 
     folded_response = response_text.casefold()
-    matched = {option.casefold() for option in allowed if option.casefold() in folded_response}
+    matched = {option.casefold() for option in allowed if _option_matches(option, folded_response)}
     # A response that repeats the complete list is not a constrained choice.
     return len(matched) == 1
 
@@ -510,9 +521,11 @@ def check_two_responses(response: str, kwargs: dict) -> bool:
 
 _LANGUAGE_ALIASES: dict[str, str] = {
     "english": "en",
+    "french": "fr",
     "german": "de",
     "italian": "it",
     "portuguese": "pt",
+    "spanish": "es",
     "finnish": "fi",
     "swahili": "sw",
     "vietnamese": "vi",
@@ -549,6 +562,7 @@ _SCRIPT_RANGES: dict[str, tuple[tuple[str, str], ...]] = {
     "kannada": (("\u0c80", "\u0cff"),),
     "thai": (("\u0e00", "\u0e7f"),),
     "hangul": (("\uac00", "\ud7af"),),
+    "kana": (("\u3040", "\u30ff"),),
     "kana_or_cjk": (("\u3040", "\u30ff"), ("\u3400", "\u9fff")),
     "cjk": (("\u3400", "\u9fff"),),
 }
@@ -576,12 +590,37 @@ _LANGUAGE_SCRIPTS: dict[str, str] = {
 
 _LATIN_MARKERS: dict[str, frozenset[str]] = {
     "de": frozenset({"aber", "das", "der", "die", "eine", "ist", "nicht", "und"}),
+    "es": frozenset(
+        {"con", "del", "el", "en", "es", "la", "las", "los", "para", "por", "que", "una", "y"}
+    ),
     "fi": frozenset({"että", "ja", "joka", "kun", "mutta", "myös", "olla", "on"}),
+    "fr": frozenset({"avec", "dans", "des", "est", "et", "le", "les", "pas", "pour", "que", "une"}),
     "it": frozenset({"che", "con", "della", "il", "non", "per", "sono", "una"}),
     "pt": frozenset({"com", "dos", "está", "não", "para", "que", "são", "uma"}),
     "sw": frozenset({"hii", "katika", "kwa", "lakini", "na", "ni", "wa", "ya"}),
     "vi": frozenset({"cho", "có", "của", "không", "là", "những", "trong", "và"}),
 }
+
+_ENGLISH_MARKERS: frozenset[str] = frozenset(
+    {
+        "and",
+        "are",
+        "be",
+        "for",
+        "have",
+        "in",
+        "is",
+        "it",
+        "not",
+        "of",
+        "that",
+        "the",
+        "this",
+        "to",
+        "with",
+        "you",
+    }
+)
 
 
 def _is_latin_letter(char: str) -> bool:
@@ -596,18 +635,22 @@ def _in_script_ranges(char: str, ranges: tuple[tuple[str, str], ...]) -> bool:
 
 @register("language:response_language")
 def check_response_language(response: str, kwargs: dict) -> bool:
-    """Heuristically check that the response uses the requested script.
+    """Heuristically check that the response uses the requested script and language cues.
 
-    Unicode scripts cannot distinguish every language that shares an alphabet
-    (for example German and English), but they can still reject a response in
-    an unrelated script.  Unknown language codes fail closed instead of being
-    treated as passing constraints.
+    Normalizes BCP-47 tags to their primary subtag (for example ``en-US`` to
+    ``en``), requires kana for Japanese so pure CJK Chinese text does not pass,
+    and rejects prose that clearly matches another Latin-script marker set when
+    English is requested. Unknown language codes fail closed.
     """
     language = kwargs.get("language")
     if not language:
         return True
-    lang = str(language).lower().replace("_", "-")
+    lang = str(language).strip().lower().replace("_", "-")
     lang = _LANGUAGE_ALIASES.get(lang, lang)
+    if lang not in _LANGUAGE_SCRIPTS and lang not in _LATIN_MARKERS and lang != "en":
+        primary = lang.split("-", 1)[0]
+        if primary:
+            lang = _LANGUAGE_ALIASES.get(primary, primary)
 
     letters = [char for char in response if char.isalpha()]
     if not letters:
@@ -624,18 +667,29 @@ def check_response_language(response: str, kwargs: dict) -> bool:
         return len(words & _LATIN_MARKERS[lang]) >= 2
 
     if lang == "en":
-        return has_majority(_is_latin_letter)
+        if not has_majority(_is_latin_letter):
+            return False
+        words = set(re.findall(r"[^\W\d_]+", response.casefold(), re.UNICODE))
+        en_hits = len(words & _ENGLISH_MARKERS)
+        return not any(
+            (other_hits := len(words & markers)) >= 2 and other_hits > en_hits
+            for markers in _LATIN_MARKERS.values()
+        )
 
     script = _LANGUAGE_SCRIPTS.get(lang)
     if script is None:
         return False
     ranges = _SCRIPT_RANGES[script]
-    return has_majority(lambda ch: _in_script_ranges(ch, ranges))
+    if not has_majority(lambda ch: _in_script_ranges(ch, ranges)):
+        return False
+    if lang == "ja":
+        return any(_in_script_ranges(ch, _SCRIPT_RANGES["kana"]) for ch in letters)
+    return True
 
 
 @register("detectable_content:postscript")
 def check_postscript(response: str, kwargs: dict) -> bool:
-    """Find the requested postscript marker on any line, case-insensitively.
+    """Find the requested postscript marker at a word or line boundary, case-insensitively.
 
     Mirrors the official ``PostscriptChecker``.  Case-insensitivity matters:
     several prompts pair the postscript with ``english_lowercase``, and a
@@ -645,10 +699,11 @@ def check_postscript(response: str, kwargs: dict) -> bool:
     if not isinstance(marker, str) or not marker.strip():
         return False
     marker = marker.strip()
+    lead = r"(?:^|(?<=[\s(\[\"'*]))"
     if marker == "P.P.S":
-        pattern = r"\s*p\.\s?p\.\s?s.*$"
+        pattern = lead + r"p\.\s?p\.\s?s(?:$|(?=[\s.,;:!?)\"'\*]))"
     elif marker == "P.S.":
-        pattern = r"\s*p\.\s?s\..*$"
+        pattern = lead + r"p\.\s?s\.(?:$|(?=[\s,:;!?)\"'\*]))"
     else:
-        pattern = r"\s*" + re.escape(marker.lower()) + r".*$"
-    return bool(re.findall(pattern, response.lower(), flags=re.MULTILINE))
+        pattern = lead + re.escape(marker.lower()) + r"(?:$|(?=[\s.,;:!?)\"'\*]))"
+    return re.search(pattern, response.lower(), flags=re.MULTILINE) is not None

@@ -195,7 +195,7 @@ def grade_response(case: NeedleCase, response: str) -> bool:
         return False
     body = r"[^a-z0-9]*".join(parts)
     if case.answer.isdigit():
-        pattern = rf"(?<!\d){body}(?!\d)"
+        pattern = rf"(?<![\d.\-−]){body}(?!\d|\.\d)"
     else:
         pattern = rf"(?<![a-z0-9]){body}(?![a-z0-9])"
     return re.search(pattern, text) is not None

@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any
 
 from tool_eval_bench.domain.plugin import BenchmarkResult
+from tool_eval_bench.plugins._runner import escape_md_cell
 from tool_eval_bench.plugins.toolscale.aggregate import _label, _slices
 from tool_eval_bench.plugins.toolscale.grid import AXES, ERROR, TRUNCATED
 
@@ -96,19 +96,6 @@ def _slice_heading(slice_: dict[str, str], present: dict[str, list[str]]) -> str
         if len(present[axis]) > 1:
             parts.append(f"{slice_[axis]} {_AXIS_NOUNS[axis]}")
     return ", ".join(parts)
-
-
-def _table_text(value: Any, limit: int) -> str:
-    """Model or catalog text made safe for one Markdown table cell.
-
-    GFM splits a row on any unescaped pipe, even inside a code span, and
-    CommonMark ends a line at a lone carriage return, so both are neutralised.
-    """
-    text = re.sub(r"[\r\n]+", " ", str(value))
-    if len(text) > limit:
-        text = text[: limit - 1] + "…"
-    # Escape after truncating, so a cut never separates a backslash from its pipe.
-    return text.replace("|", "\\|")
 
 
 def _signed(value: float) -> str:
@@ -496,18 +483,20 @@ def _render_failures(result: BenchmarkResult, d: dict[str, Any]) -> list[str]:
     failures.sort(key=lambda f: (f.get("picked") is None, f["item_id"]))
     lines.extend(["| Item | Query | Picked | Outcome |", "|---|---|---|---|"])
     for f in failures[:_MAX_LISTED_FAILURES]:
-        query = _table_text(f.get("query", ""), 100)
+        query = escape_md_cell(f.get("query", ""), 100)
         outcome = f.get("outcome")
         if outcome == ERROR:
             err = f.get("error")
-            picked = f"*(request failed)* {_table_text(err, 80)}" if err else "*(request failed)*"
+            picked = (
+                f"*(request failed)* {escape_md_cell(err, 80)}" if err else "*(request failed)*"
+            )
         elif outcome == TRUNCATED:
             reply = f.get("reply")
-            picked = f"*(truncated)* {_table_text(reply, 80)}" if reply else "*(truncated)*"
+            picked = f"*(truncated)* {escape_md_cell(reply, 80)}" if reply else "*(truncated)*"
         elif f.get("picked"):
-            picked = f"`{_table_text(f['picked'], 80)}`"
+            picked = f"`{escape_md_cell(f['picked'], 80)}`"
         elif f.get("reply"):
-            picked = f"*(no call)* {_table_text(f['reply'], 80)}"
+            picked = f"*(no call)* {escape_md_cell(f['reply'], 80)}"
         else:
             picked = "*(none)*"
         lines.append(f"| `{f['item_id']}` | {query} | {picked} | {f['outcome']} |")
