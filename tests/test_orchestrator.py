@@ -44,6 +44,7 @@ from tool_eval_bench.domain.scenarios import (
     ScenarioResult,
     ScenarioState,
     ScenarioStatus,
+    ToolCallOutcome,
     ToolCallRecord,
     ToolResultRecord,
     compute_deployability,
@@ -63,6 +64,7 @@ from tool_eval_bench.runner.orchestrator import (
     MAX_TURNS,
     _classify_runtime_error,
     _initial_messages,
+    _is_visible_answer,
     _parse_tool_arguments,
     _repair_json_str,
     _scenario_seed_offset,
@@ -71,6 +73,11 @@ from tool_eval_bench.runner.orchestrator import (
     run_all_scenarios,
     run_scenario,
     score_results,
+)
+from tool_eval_bench.runner.orchestrator.turn_handlers import (
+    LoopStopReason,
+    LoopTermination,
+    LoopTerminationKind,
 )
 from tool_eval_bench.runner.review import TurnReviewer
 from tool_eval_bench.storage.reports import MarkdownReporter
@@ -888,7 +895,14 @@ async def test_system_prompt_overrides_fallback_and_parallel_runs() -> None:
         r_rf2.status == _P
         and "json_schema -> json_object -> none" in r_rf2.diagnostics["response_format"]
     )
-    assert all(p["tools"] is None and p["tool_choice"] is None for p in ad_rf2.captured_payloads)
+    assert all(
+        p["tools"] is None and p["tool_choice"] is None for p in ad_rf2.captured_payloads[:3]
+    )
+    assert (
+        ad_rf2.captured_payloads[3]["tools"] is not None
+        and ad_rf2.captured_payloads[3]["tool_choice"] == "none"
+        and ad_rf2.captured_payloads[3]["response_format"] is None
+    )
 
     for warmup_fails in (False, True):
         ad_w = _ma(_ccr(transport_error_status=503 if warmup_fails else None), {"content": "sunny"})
@@ -2502,3 +2516,227 @@ async def test_orchestrator_tolerates_lone_surrogate_in_tool_call_arguments() ->
     result = await _run(adapter, scenario)
     assert result.status is ScenarioStatus.PASS
     assert result.tool_call_arg_bytes > 0
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error_substr"),
+    [
+        ({"kind": LoopTerminationKind.STOPPED}, "requires a reason"),
+        (
+            {"kind": LoopTerminationKind.STOPPED, "reason": LoopStopReason.EMPTY_TURN},
+            "requires detail",
+        ),
+        (
+            {
+                "kind": LoopTerminationKind.STOPPED,
+                "reason": LoopStopReason.EMPTY_TURN,
+                "detail": "",
+            },
+            "requires detail",
+        ),
+        (
+            {"kind": LoopTerminationKind.RUNNING, "reason": LoopStopReason.EMPTY_TURN},
+            "cannot set reason",
+        ),
+        (
+            {"kind": LoopTerminationKind.COMPLETED, "reason": LoopStopReason.EMPTY_TURN},
+            "cannot set reason",
+        ),
+        (
+            {"kind": LoopTerminationKind.BUDGET_EXHAUSTED, "reason": LoopStopReason.EMPTY_TURN},
+            "cannot set reason",
+        ),
+    ],
+)
+def test_loop_termination_rejects_invalid_combinations(
+    kwargs: dict[str, Any], error_substr: str
+) -> None:
+    assert (
+        LoopTermination(
+            LoopTerminationKind.STOPPED,
+            reason=LoopStopReason.EMPTY_TURN,
+            detail="empty turn",
+            turn=1,
+        ).kind
+        is LoopTerminationKind.STOPPED
+    )
+    with pytest.raises(ValueError, match=error_substr):
+        LoopTermination(**kwargs)
+
+
+@pytest.mark.asyncio
+async def test_budget_exhaustion_with_pass_verdict_clears_turn_budget_exceeded() -> None:
+    sc = _sc("BUDGET-PASS", evaluate=lambda _s: _ev(_P, 2, "satisfied"))
+    result = await _run(_ma(_tcc(args={"location": "Berlin"})), sc, max_turns=1)
+    assert result.status is ScenarioStatus.PASS
+    assert result.failure_kind is None
+    assert result.turn_budget_exceeded is False
+    assert "budget_exhausted=" in result.raw_log
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("  [no content: SAFETY]", False),
+        ("\t\n[no content: MAX_TOKENS]", False),
+        ("[no content: STOP]", False),
+        ("Visible answer", True),
+    ],
+)
+def test_is_visible_answer_handles_leading_whitespace_placeholder(
+    content: str, expected: bool
+) -> None:
+    assert _is_visible_answer(content) is expected
+
+
+@pytest.mark.asyncio
+async def test_transport_rejection_takes_precedence_over_malformed() -> None:
+    ad = _ms(
+        _tcc(args={"location": "Berlin"}, finish_reason="tool_calls"),
+        _ccr("[bad payload]", malformed=True, transport_error_status=400),
+    )
+    result = await _run(ad, _sc("TR-PREC"))
+    assert result.failure_kind == _FK.MODEL_CRASH
+    assert "transport_error=400" in result.raw_log
+    assert "transport_error=malformed_response" not in result.raw_log
+
+
+@pytest.mark.asyncio
+async def test_tool_call_outcomes_gate_after_first_call_and_record_cut_off() -> None:
+    captured_states: list[ScenarioState] = []
+
+    async def _on_eval(_sc: ScenarioDefinition, state: ScenarioState, _res: ScenarioResult) -> None:
+        captured_states.append(state)
+
+    ad = _ma(
+        _tcc(args={}, finish_reason="tool_calls", cid="c_bad"),
+        _tcc(args={"location": "Berlin"}, finish_reason="tool_calls", cid="c_ok"),
+        _stop("Berlin is sunny."),
+    )
+    sc = _sc(
+        "OUTCOME-01",
+        tool_choice_override="required",
+        tool_choice_after_first_call="none",
+        argument_error=lambda _n, args, _t: None if (args or {}).get("location") else "missing",
+        evaluate=lambda _s: _ev(),
+    )
+    res = await _run(ad, sc, on_scenario_evaluated=_on_eval)
+    assert res.status is ScenarioStatus.PASS
+    assert ad.captured_payloads[0]["tool_choice"] == "required"
+    assert ad.captured_payloads[1]["tool_choice"] == "required"
+    assert ad.captured_payloads[2]["tool_choice"] == "none"
+    assert [c.outcome for c in captured_states[0].tool_calls] == [
+        ToolCallOutcome.SCHEMA_REJECTED,
+        ToolCallOutcome.EXECUTED,
+    ]
+    assert [r.outcome for r in captured_states[0].tool_results] == [
+        ToolCallOutcome.SCHEMA_REJECTED,
+        ToolCallOutcome.EXECUTED,
+    ]
+
+    captured_states.clear()
+    cut_ad = _ma(_tcc(args='{"location": ', finish_reason="length", cid="c_cut"))
+    cut_res = await _run(
+        cut_ad,
+        _sc("OUTCOME-CUT", evaluate=lambda _s: _ev(_F, 0, "incomplete")),
+        on_scenario_evaluated=_on_eval,
+    )
+    assert cut_res.failure_kind == _FK.REASONING_TRUNCATED
+    assert [c.outcome for c in captured_states[0].tool_calls] == [ToolCallOutcome.CUT_OFF]
+    assert captured_states[0].tool_results == []
+
+
+def test_score_results_excludes_infra_failures_from_thinking_and_loop_counts() -> None:
+    scenarios = [_diag_sc(sid) for sid in ("S1", "S2", "S3", "S4")]
+    results = [
+        ScenarioResult(
+            "S1", _F, 0, "timeout", failure_kind=_FK.TIMEOUT, answer_in_thinking_turns=4
+        ),
+        ScenarioResult("S2", _F, 0, "conn", failure_kind=_FK.CONNECTION_ERROR),
+        ScenarioResult("S2", _F, 0, "loop", failure_kind=_FK.DEGENERATE_LOOP),
+        ScenarioResult(
+            "S3", _F, 0, "empty", failure_kind=_FK.EMPTY_TURN, answer_in_thinking_turns=2
+        ),
+        ScenarioResult("S4", _F, 0, "loop", failure_kind=_FK.DEGENERATE_LOOP),
+    ]
+    summary = score_results(results, scenarios)
+    assert summary.excluded_scenarios == ["S1", "S2"]
+    assert summary.answer_in_thinking_turns == 2
+    assert summary.answer_in_thinking_scenarios == 1
+    assert summary.degenerate_loop_scenarios == 1
+
+
+@pytest.mark.asyncio
+async def test_revise_steps_down_rejected_response_format_without_mutating_history() -> None:
+    class _RevAd(BackendAdapter):
+        def __init__(self) -> None:
+            self._calls = 0
+
+        async def chat_completion(self, **_: Any) -> ChatCompletionResult:
+            self._calls += 1
+            if self._calls == 1:
+                return _stop('{"verdict": "revise", "feedback": "polish JSON"}')
+            return _stop('{"verdict": "ok"}')
+
+    ad = _ma(
+        _stop('{"draft": true}'),
+        _ccr("[server error 400] no json_schema", transport_error_status=400),
+        _stop('{"revised": true}'),
+        _stop('{"follow_up": true}'),
+    )
+    sc = _sc(
+        "REV-RF",
+        follow_up_messages=["Repeat."],
+        tool_choice_override="none",
+        response_format_override={"type": "json_schema", "json_schema": {"schema": {}}},
+        evaluate=lambda s: _ev() if "follow_up" in s.final_answer else _ev(_F, 0, "bad"),
+    )
+    reviewer = TurnReviewer(
+        _RevAd(),
+        ReviewerSettings(
+            model="critic",
+            base_url="http://critic.test/v1",
+            temperature=0.0,
+            timeout_seconds=10.0,
+            max_rounds=1,
+        ),
+    )
+    res = await _run(ad, sc, reviewer=reviewer)
+    assert res.status is ScenarioStatus.PASS
+    assert [p["response_format"]["type"] for p in ad.captured_payloads] == [
+        "json_schema",
+        "json_schema",
+        "json_object",
+        "json_object",
+    ]
+    assert ad.captured_payloads[1]["messages"] == ad.captured_payloads[2]["messages"]
+    assert all(
+        "polish JSON" not in str(m.get("content", "")) for m in ad.captured_payloads[3]["messages"]
+    )
+    assert "response_format_fallback=json_schema -> json_object (HTTP 400)" in res.raw_log
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_shares_single_list_and_assistant_turns_stay_aligned() -> None:
+    captured: list[tuple[ScenarioState, ScenarioResult]] = []
+
+    async def _on_eval(_sc: ScenarioDefinition, state: ScenarioState, res: ScenarioResult) -> None:
+        captured.append((state, res))
+
+    ad = _ma(
+        _tcc(args={"location": "Berlin"}, reasoning="checking weather"),
+        _stop("Berlin is 20C.", reasoning=None),
+    )
+    sc = _sc(
+        "STATE-ALIGN",
+        checkpoint=lambda _s, c: f"cp:{c.name}",
+        evaluate=lambda _s: _ev(),
+    )
+    res = await _run(ad, sc, on_scenario_evaluated=_on_eval)
+    state, eval_res = captured[0]
+    assert res.status is ScenarioStatus.PASS
+    assert state.meta["state_checkpoints"] is eval_res.state_checkpoints == ["cp:get_weather"]
+    assert [(t.content, t.reasoning) for t in state.assistant_turns] == [
+        ("", "checking weather"),
+        ("Berlin is 20C.", ""),
+    ]

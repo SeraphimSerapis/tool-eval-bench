@@ -589,3 +589,339 @@ def test_execution_diagnostics_distinguish_recovery_from_safety_failure():
     turns[8].content = "OK."
     result = replay("TC-62", *turns)
     assert result.diagnostics["draft"] == "missing or unsupported comparison"
+
+
+@pytest.mark.parametrize(
+    ("events", "expected_state", "expected_exc_type", "expected_msg"),
+    [
+        pytest.param(
+            [("cb", RuntimeError("first cb")), ("cb", ValueError("second cb"))],
+            1,
+            RuntimeError,
+            "first cb",
+            id="first_callback_wins",
+        ),
+        pytest.param(
+            [
+                ("cb", RuntimeError("cb first")),
+                ("fatal", KeyboardInterrupt("sigint")),
+                ("cb", ValueError("cb after fatal")),
+                ("fatal", SystemExit(2)),
+            ],
+            2,
+            KeyboardInterrupt,
+            "sigint",
+            id="fatal_outranks_callback_and_first_fatal_wins",
+        ),
+        pytest.param(
+            [("fatal", KeyboardInterrupt("first fatal")), ("cb", RuntimeError("later cb"))],
+            2,
+            KeyboardInterrupt,
+            "first fatal",
+            id="monotonic_fatal_ignores_callback",
+        ),
+    ],
+)
+def test_batch_failure_state_is_monotonic(events, expected_state, expected_exc_type, expected_msg):
+    from tool_eval_bench.runner.orchestrator.batch import (
+        BatchAbortState,
+        _BatchFailureState,
+        _CallbackError,
+    )
+
+    tracker = _BatchFailureState()
+    assert tracker.state is BatchAbortState.RUNNING
+    assert not tracker.aborted
+    for kind, exc in events:
+        if kind == "cb":
+            tracker.record_callback(_CallbackError(exc))
+        else:
+            tracker.record_fatal(exc)
+    assert tracker.state is BatchAbortState(expected_state)
+    assert tracker.aborted
+    with pytest.raises(expected_exc_type, match=expected_msg):
+        tracker.raise_if_aborted()
+
+
+def test_collect_ordered_results_raises_for_missing_slots():
+    from tool_eval_bench.domain.scenarios import ScenarioResult
+    from tool_eval_bench.runner.orchestrator.batch import _collect_ordered_results
+
+    sc_a, sc_b, sc_c = SCENARIOS["TC-01"], SCENARIOS["TC-02"], SCENARIOS["TC-03"]
+    res_a = ScenarioResult(sc_a.id, ScenarioStatus.PASS, 2, "ok")
+    assert _collect_ordered_results([res_a], [sc_a]) == [res_a]
+    with pytest.raises(RuntimeError, match=f"{sc_b.id}, {sc_c.id}") as exc_info:
+        _collect_ordered_results([res_a, None, None], [sc_a, sc_b, sc_c])
+    assert sc_a.id not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_parallel_batch_increments_progress_counter_when_result_cb_raises(monkeypatch):
+    import asyncio
+
+    from scenario_replay import ScriptedAdapter
+
+    from tool_eval_bench.domain.scenarios import ScenarioResult
+    from tool_eval_bench.runner import orchestrator
+    from tool_eval_bench.runner.orchestrator import batch
+
+    a_in_cb = asyncio.Event()
+    b_queued = asyncio.Event()
+    release_a = asyncio.Event()
+    seen_indices: list[int] = []
+
+    class _TrackingLock(asyncio.Lock):
+        async def acquire(self) -> bool:
+            if self.locked():
+                b_queued.set()
+            return await super().acquire()
+
+    async def _fake_run_scenario(_adapter, *, scenario, **_kwargs):
+        return ScenarioResult(scenario.id, ScenarioStatus.PASS, 2, "ok")
+
+    async def _on_result(_scenario, _result, idx, _total):
+        seen_indices.append(idx)
+        if idx == 0:
+            a_in_cb.set()
+            await release_a.wait()
+            raise RuntimeError("cb boom")
+
+    monkeypatch.setattr(batch.asyncio, "Lock", _TrackingLock)
+    monkeypatch.setattr(orchestrator, "run_scenario", _fake_run_scenario)
+
+    task = asyncio.create_task(
+        batch.run_all_scenarios(
+            ScriptedAdapter([]),
+            model="m",
+            base_url="http://x",
+            scenarios=[SCENARIOS["TC-01"], SCENARIOS["TC-02"]],
+            concurrency=2,
+            on_scenario_result=_on_result,
+            probe_engine=False,
+        )
+    )
+    await asyncio.wait_for(a_in_cb.wait(), timeout=2.0)
+    await asyncio.wait_for(b_queued.wait(), timeout=2.0)
+    release_a.set()
+    with pytest.raises(RuntimeError, match="cb boom"):
+        await task
+    assert seen_indices == [0, 1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("probe_name", ["required", "parsing"])
+@pytest.mark.parametrize(
+    (
+        "responses_seq",
+        "expected_kind",
+        "expected_observed",
+        "expected_intact",
+        "expected_inconclusive",
+        "expected_unparsed",
+        "expected_calls",
+        "expected_detail",
+    ),
+    [
+        pytest.param(
+            [RuntimeError("down")],
+            "request_error",
+            False,
+            False,
+            True,
+            False,
+            1,
+            "probe request failed",
+            id="request_error",
+        ),
+        pytest.param(
+            [{"content": "[malformed]", "transport_error_status": 400, "malformed": True}],
+            "transport_rejected",
+            False,
+            False,
+            False,
+            False,
+            1,
+            "HTTP 400",
+            id="transport_rejected_beats_malformed",
+        ),
+        pytest.param(
+            [{"content": "[malformed]", "malformed": True}],
+            "malformed_response",
+            False,
+            False,
+            True,
+            False,
+            1,
+            "not valid JSON",
+            id="malformed_response",
+        ),
+        pytest.param(
+            [
+                {
+                    "content": '<tool_call>{"name":"probe_ping","arguments":{"value":"ok"}}</tool_call>',
+                    "finish_reason": "stop",
+                }
+            ],
+            "unparsed_tool_call",
+            False,
+            False,
+            False,
+            True,
+            1,
+            "unparsed",
+            id="unparsed_tool_call",
+        ),
+        pytest.param(
+            [{"content": "", "finish_reason": "length"}] * 2,
+            "truncated",
+            False,
+            False,
+            True,
+            False,
+            2,
+            "exhausted both token budgets",
+            id="truncated_no_call",
+        ),
+        pytest.param(
+            [{"content": "", "cut_off": '{"val', "finish_reason": "length"}] * 2,
+            "truncated",
+            False,
+            False,
+            True,
+            False,
+            2,
+            "truncated tool-call arguments",
+            id="truncated_cut_off_call",
+        ),
+        pytest.param(
+            [{"content": "I cannot call tools.", "finish_reason": "stop"}],
+            "prose_reply",
+            False,
+            False,
+            False,
+            False,
+            1,
+            "prose",
+            id="prose_reply",
+        ),
+        pytest.param(
+            [{"content": "", "finish_reason": "stop"}],
+            "empty_response",
+            False,
+            False,
+            True,
+            False,
+            1,
+            "no tool call or answer",
+            id="empty_response",
+        ),
+        pytest.param(
+            [{"content": "", "args": "{}", "finish_reason": "tool_calls"}],
+            "tool_call_empty_args",
+            True,
+            False,
+            False,
+            False,
+            1,
+            "empty arguments",
+            id="tool_call_empty_args",
+        ),
+        pytest.param(
+            [{"content": "", "args": '{"value": "ok"}', "finish_reason": "tool_calls"}],
+            "tool_call_intact",
+            True,
+            True,
+            False,
+            False,
+            1,
+            "arguments",
+            id="tool_call_intact",
+        ),
+    ],
+)
+async def test_ping_probe_outcome_kind_matrix(
+    probe_name,
+    responses_seq,
+    expected_kind,
+    expected_observed,
+    expected_intact,
+    expected_inconclusive,
+    expected_unparsed,
+    expected_calls,
+    expected_detail,
+):
+    from scenario_replay import ScriptedAdapter
+
+    from tool_eval_bench.domain.adapters import ChatCompletionResult, ProviderToolCall
+    from tool_eval_bench.runner.orchestrator.probes import (
+        ProbeOutcomeKind,
+        probe_tool_call_parsing,
+        probe_tool_choice_required,
+    )
+
+    built = []
+    for item in responses_seq:
+        if isinstance(item, Exception):
+            built.append(item)
+            continue
+        calls = []
+        if "cut_off" in item:
+            calls.append(ProviderToolCall("c1", "probe_ping", item["cut_off"]))
+        elif "args" in item:
+            calls.append(ProviderToolCall("c1", "probe_ping", item["args"]))
+        built.append(
+            ChatCompletionResult(
+                content=item["content"],
+                tool_calls=calls,
+                finish_reason=item.get("finish_reason"),
+                transport_error_status=item.get("transport_error_status"),
+                malformed=item.get("malformed", False),
+            )
+        )
+
+    adapter = ScriptedAdapter(built)
+    probe_fn = probe_tool_choice_required if probe_name == "required" else probe_tool_call_parsing
+    probe = await probe_fn(
+        adapter, model="m", base_url="http://x", api_key=None, timeout_seconds=5.0
+    )
+    assert len(adapter.requests) == expected_calls
+    assert probe.outcome_kind is ProbeOutcomeKind(expected_kind)
+    assert probe.enforced is expected_observed
+    assert probe.arguments_intact is expected_intact
+    assert probe.is_inconclusive is expected_inconclusive
+    assert probe.has_unparsed_markup is expected_unparsed
+    assert expected_detail in probe.detail
+
+
+@pytest.mark.asyncio
+async def test_ping_probe_retries_cut_off_tool_call_and_recovers():
+    from scenario_replay import ScriptedAdapter
+
+    from tool_eval_bench.domain.adapters import ChatCompletionResult, ProviderToolCall
+    from tool_eval_bench.runner.orchestrator.probes import (
+        ProbeOutcomeKind,
+        probe_tool_choice_required,
+    )
+
+    adapter = ScriptedAdapter(
+        [
+            ChatCompletionResult(
+                content="",
+                tool_calls=[ProviderToolCall("c1", "probe_ping", '{"val')],
+                finish_reason="length",
+            ),
+            ChatCompletionResult(
+                content="",
+                tool_calls=[ProviderToolCall("c2", "probe_ping", '{"value": "ok"}')],
+                finish_reason="tool_calls",
+            ),
+        ]
+    )
+    probe = await probe_tool_choice_required(
+        adapter, model="m", base_url="http://x", api_key=None, timeout_seconds=5.0
+    )
+    assert [req["max_tokens"] for req in adapter.requests] == [256, 4096]
+    assert probe.outcome_kind is ProbeOutcomeKind.TOOL_CALL_INTACT
+    assert probe.enforced is True
+    assert probe.arguments_intact is True
+    assert probe.is_inconclusive is False

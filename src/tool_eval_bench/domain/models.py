@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import Any, TypedDict
 
@@ -20,33 +21,82 @@ MAX_TOKENS_THINKING = 16384
 MAX_TOKENS_NO_THINK = 4096
 
 
-def thinking_enabled_for(extra_params: dict[str, Any] | None) -> bool:
-    """Whether the request asks the model to think, from the run's extra params."""
+@dataclass(frozen=True, slots=True)
+class ThinkingDisabled:
+    """Thinking/reasoning is explicitly disabled in request ``extra_params``."""
+
+    label: str = "off"
+
+
+@dataclass(frozen=True, slots=True)
+class ThinkingEnabled:
+    """Thinking/reasoning is enabled, with an optional explicit effort label."""
+
+    level: str | None = None
+
+
+ThinkingConfig = ThinkingDisabled | ThinkingEnabled
+
+
+def resolve_thinking_config(extra_params: Mapping[str, Any] | None) -> ThinkingConfig:
+    """Resolve canonical thinking/effort state from request ``extra_params``.
+
+    Explicit off/none/disabled settings always take precedence so
+    :func:`thinking_enabled_for` and ``domain.effort.extract_effort_label``
+    stay consistent. Nested ``chat_template_kwargs.reasoning_effort`` strings
+    keep their ``(chat_template_kwargs)`` suffix in the resolved label.
+    """
     params = extra_params or {}
     kwargs = params.get("chat_template_kwargs")
-    if isinstance(kwargs, dict):
+    if isinstance(kwargs, Mapping):
         if kwargs.get("enable_thinking") is False or kwargs.get("thinking") is False:
-            return False
+            return ThinkingDisabled()
         tpl_effort = kwargs.get("reasoning_effort")
         if isinstance(tpl_effort, str) and tpl_effort.strip().lower() in ("off", "none"):
-            return False
+            return ThinkingDisabled(label=f"{tpl_effort.strip().lower()} (chat_template_kwargs)")
     top_effort = params.get("reasoning_effort")
     if isinstance(top_effort, str) and top_effort.strip().lower() in ("off", "none"):
-        return False
+        return ThinkingDisabled(label=top_effort.strip().lower())
     thinking = params.get("thinking")
-    if isinstance(thinking, dict) and str(thinking.get("type", "")).strip().lower() == "disabled":
-        return False
+    if thinking is False:
+        return ThinkingDisabled()
+    if (
+        isinstance(thinking, Mapping)
+        and str(thinking.get("type", "")).strip().lower() == "disabled"
+    ):
+        return ThinkingDisabled()
     thinking_cfg = params.get("thinkingConfig")
     if (
-        isinstance(thinking_cfg, dict)
+        isinstance(thinking_cfg, Mapping)
         and not isinstance(thinking_cfg.get("thinkingBudget"), bool)
         and thinking_cfg.get("thinkingBudget") == 0
     ):
-        return False
-    return True
+        return ThinkingDisabled()
+
+    if isinstance(top_effort, str) and top_effort.strip():
+        return ThinkingEnabled(level=top_effort.strip().lower())
+    if isinstance(kwargs, Mapping):
+        nested = kwargs.get("reasoning_effort")
+        if isinstance(nested, str) and nested.strip():
+            return ThinkingEnabled(level=f"{nested.strip().lower()} (chat_template_kwargs)")
+    out_cfg = params.get("output_config")
+    if isinstance(out_cfg, Mapping):
+        effort = out_cfg.get("effort")
+        if isinstance(effort, str) and effort.strip():
+            return ThinkingEnabled(level=effort.strip().lower())
+    if isinstance(thinking_cfg, Mapping):
+        level = thinking_cfg.get("thinkingLevel")
+        if isinstance(level, str) and level.strip():
+            return ThinkingEnabled(level=level.strip().lower())
+    return ThinkingEnabled(level=None)
 
 
-def default_max_tokens(extra_params: dict[str, Any] | None) -> int:
+def thinking_enabled_for(extra_params: Mapping[str, Any] | None) -> bool:
+    """Whether the request asks the model to think, from the run's extra params."""
+    return isinstance(resolve_thinking_config(extra_params), ThinkingEnabled)
+
+
+def default_max_tokens(extra_params: Mapping[str, Any] | None) -> int:
     """The per-turn ceiling a run sends unless --backend-kwargs overrides it."""
     explicit = (extra_params or {}).get("max_tokens") or (extra_params or {}).get(
         "max_completion_tokens"

@@ -219,10 +219,10 @@ def score_results(
                 scored_by_id[scenario.id].points - scored_by_id[control].points
             )
 
-    answer_in_thinking_turns = sum(r.answer_in_thinking_turns for r in results)
-    answer_in_thinking_scenarios = sum(1 for r in results if r.answer_in_thinking_turns > 0)
+    answer_in_thinking_turns = sum(r.answer_in_thinking_turns for r in scored_results)
+    answer_in_thinking_scenarios = sum(1 for r in scored_results if r.answer_in_thinking_turns > 0)
     degenerate_loop_scenarios = sum(
-        1 for r in results if r.failure_kind == FailureKind.DEGENERATE_LOOP
+        1 for r in scored_results if r.failure_kind == FailureKind.DEGENERATE_LOOP
     )
 
     return ModelScoreSummary(

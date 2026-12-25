@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from tool_eval_bench.domain.redaction import is_sensitive_key
 
@@ -22,7 +22,9 @@ from tool_eval_bench.domain.redaction import is_sensitive_key
 #: ``turns``: every turn that calls a tool or answers.
 #: ``tools``: only turns that call a tool.
 #: ``final``: only replies without a tool call, the turns that end a phase.
+ReviewScope = Literal["turns", "tools", "final"]
 REVIEW_SCOPES: tuple[str, ...] = ("turns", "tools", "final")
+VALID_REVIEW_SCOPES: frozenset[str] = frozenset(REVIEW_SCOPES)
 DEFAULT_REVIEW_SCOPE = "turns"
 #: Reviews per turn. Each review that asks for a change triggers one revision,
 #: and the turn left after the last allowed revision runs without another review.
@@ -180,6 +182,25 @@ def inheritable_extra_params(extra_params: Mapping[str, Any] | None) -> dict[str
 
 
 @dataclass(frozen=True)
+class InheritEndpoint:
+    """Reviewer uses the benchmarked run's endpoint (may still override auth/headers)."""
+
+
+@dataclass(frozen=True)
+class SeparateEndpoint:
+    """Reviewer uses its own explicit endpoint URL and connection settings."""
+
+    base_url: str = field(repr=False)
+    api_key: str | None = field(default=None, repr=False)
+    wire_format: str | None = None
+    extra_headers: Mapping[str, str] | None = field(default=None, repr=False)
+    session_header: str | None = None
+
+
+ReviewerEndpoint = InheritEndpoint | SeparateEndpoint
+
+
+@dataclass(frozen=True)
 class ReviewerSettings:
     """How to reach the reviewer and how it samples.
 
@@ -189,7 +210,9 @@ class ReviewerSettings:
     credential-like keys. Connection settings (``api_key``, ``wire_format``,
     ``extra_headers``, ``session_header``) are inherited only when ``base_url``
     is ``None``, that is when the reviewer uses the benchmarked endpoint: a
-    credential issued for one server never travels to another.
+    credential issued for one server never travels to another. Explicit
+    connection overrides remain allowed when ``base_url`` is ``None`` for a
+    same-endpoint reviewer with its own credentials.
 
     ``system_prompt`` ``None`` selects the built-in reviewer prompt; the run's
     own system prompt describes the assistant, not the reviewer, and is never
@@ -212,6 +235,25 @@ class ReviewerSettings:
     max_rounds: int = DEFAULT_REVIEW_MAX_ROUNDS
     system_prompt: str | None = None
 
+    def __post_init__(self) -> None:
+        if self.scope not in VALID_REVIEW_SCOPES:
+            raise ValueError(
+                f"reviewer scope must be one of {', '.join(REVIEW_SCOPES)}, got {self.scope!r}"
+            )
+
+    @property
+    def endpoint(self) -> ReviewerEndpoint:
+        """Typed view of whether this reviewer inherits or specifies its own endpoint."""
+        if self.base_url is None:
+            return InheritEndpoint()
+        return SeparateEndpoint(
+            base_url=self.base_url,
+            api_key=self.api_key,
+            wire_format=self.wire_format,
+            extra_headers=self.extra_headers,
+            session_header=self.session_header,
+        )
+
 
 def review_applies(scope: str, *, has_tool_calls: bool, has_answer: bool) -> bool:
     """Whether a turn with these contents falls under ``scope``.
@@ -220,6 +262,8 @@ def review_applies(scope: str, *, has_tool_calls: bool, has_answer: bool) -> boo
     turn) is never reviewed: the harness already tags it, and a reviewer has
     nothing to judge.
     """
+    if scope not in VALID_REVIEW_SCOPES:
+        raise ValueError(f"reviewer scope must be one of {', '.join(REVIEW_SCOPES)}, got {scope!r}")
     if scope == "tools":
         return has_tool_calls
     if scope == "final":

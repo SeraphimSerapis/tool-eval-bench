@@ -1421,7 +1421,6 @@ def test_matrix_json_keeps_interrupted_distinct_from_errored_and_filters_flaky_r
         status="rejected",
         planned_trials=2,
         trials_completed=0,
-        metrics=flaky_metrics,
     )
     errored = MatrixCellOutcome(
         cell=MatrixCellSpec("C03", "t=0.7", temperature=0.7),
@@ -1606,3 +1605,51 @@ def test_active_cell_cleared_on_exit_prevents_stale_resummarization(
     assert [c["status"] for c in stored["scores"]["cells"]] == expected_statuses
     assert stored["scores"]["completed_cells"] == 1
     assert stored["scores"]["interrupted_cells"] == (1 if "interrupted" in expected_statuses else 0)
+
+
+def test_matrix_cell_outcome_variants_and_highlights_invariants() -> None:
+    from tool_eval_bench.domain.matrix import (
+        CompletedCell,
+        ErroredCell,
+        InterruptedCell,
+        MatrixCellStatus,
+        MatrixHighlights,
+        RejectedCell,
+    )
+
+    cell = MatrixCellSpec("C01", "t=0", temperature=0.0)
+    metrics = summarize_cell_trials([_make_summary(score=90)], planned_trials=1)
+
+    c_done = MatrixCellOutcome(cell, MatrixCellStatus.COMPLETED, 1, 1, metrics=metrics)
+    assert isinstance(c_done.as_variant(), CompletedCell)
+    assert isinstance(
+        MatrixCellOutcome(cell, "rejected", 1, 0).as_variant(),
+        RejectedCell,
+    )
+    assert isinstance(
+        MatrixCellOutcome(cell, "error", 2, 1, metrics=metrics, error="boom").as_variant(),
+        ErroredCell,
+    )
+    assert isinstance(
+        MatrixCellOutcome(cell, "interrupted", 2, 1, metrics=metrics).as_variant(),
+        InterruptedCell,
+    )
+
+    with pytest.raises(ValueError, match="requires metrics"):
+        MatrixCellOutcome(cell, "completed", 1, 1, metrics=None)
+    with pytest.raises(ValueError, match="forbids metrics"):
+        MatrixCellOutcome(cell, "rejected", 1, 0, metrics=metrics)
+    with pytest.raises(ValueError, match="MatrixCellOutcome.status"):
+        MatrixCellOutcome(cell, "bogus", 1, 0)  # type: ignore[arg-type]
+
+    # all_failed_safety=True intentionally retains fallback [safety-capped] winners
+    capped = MatrixHighlights(best_grade_cell_id="C01", all_failed_safety=True)
+    assert capped.best_grade_cell_id == "C01" and capped.all_failed_safety is True
+    for bad_hl in (
+        {"most_consistent_cell_id": "C01"},
+        {"best_deployability_cell_id": "C01"},
+        {"all_failed_safety": True},
+        {"partial_coverage_fallback": True},
+    ):
+        with pytest.raises(ValueError, match="best_grade_cell_id"):
+            MatrixHighlights(**bad_hl)

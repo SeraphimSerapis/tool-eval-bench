@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from enum import StrEnum
+from typing import NamedTuple
 
 NGRAM_SIZE = 20
 NGRAM_REPEAT_THRESHOLD = 3
@@ -32,13 +34,50 @@ _SINGLE_CHAR_RUN_RE = re.compile(rf"(.)\1{{{CHAR_RUN_THRESHOLD - 1},}}", re.DOTA
 _SHORT_PATTERN_RE = re.compile(rf"(.{{2,4}})\1{{{SHORT_PATTERN_REPEAT_THRESHOLD - 1},}}", re.DOTALL)
 
 
+class LoopKind(StrEnum):
+    """Kind of degenerate repetition loop detected in generated text."""
+
+    NGRAM_REPETITION = "ngram_repetition"
+    CHAR_RUN = "char_run"
+
+
+_VALID_LOOP_KINDS: frozenset[str] = frozenset(kind.value for kind in LoopKind)
+
+
+class _GramState(NamedTuple):
+    """Running occurrence count and end word index for an observed n-gram."""
+
+    occurrences: int
+    last_end: int
+
+
 @dataclass(frozen=True)
 class LoopDetectionResult:
     """Outcome of checking text for a degenerate repetition loop."""
 
     detected: bool
-    kind: str | None = None
+    kind: LoopKind | None = None
     detail: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.detected and self.kind is not None:
+            raise ValueError(f"LoopDetectionResult(detected=False) forbids kind={self.kind!r}")
+        if self.detected and self.kind is None:
+            raise ValueError("LoopDetectionResult(detected=True) requires a kind")
+        if self.kind is not None and self.kind not in _VALID_LOOP_KINDS:
+            raise ValueError(
+                f"LoopDetectionResult.kind must be one of {sorted(_VALID_LOOP_KINDS)}, got {self.kind!r}"
+            )
+
+
+def NoLoop(detail: str = "") -> LoopDetectionResult:
+    """Construct a negative :class:`LoopDetectionResult` preserving exact dataclass equality."""
+    return LoopDetectionResult(detected=False, detail=detail)
+
+
+def LoopDetected(kind: LoopKind, detail: str = "") -> LoopDetectionResult:
+    """Construct a positive :class:`LoopDetectionResult` with a required :class:`LoopKind`."""
+    return LoopDetectionResult(detected=True, kind=kind, detail=detail)
 
 
 def _detect_ngram_repetition(text: str) -> LoopDetectionResult | None:
@@ -50,8 +89,7 @@ def _detect_ngram_repetition(text: str) -> LoopDetectionResult | None:
     has_alnum = [any(ch.isalnum() for ch in word) for word in words]
     window_alnum = sum(has_alnum[:NGRAM_SIZE])
 
-    # Maps n-gram tuple -> (occurrence_count, end_index_of_last_counted_occurrence).
-    seen: dict[tuple[str, ...], tuple[int, int]] = {}
+    seen: dict[tuple[str, ...], _GramState] = {}
     limit = len(words) - NGRAM_SIZE + 1
 
     for idx in range(limit):
@@ -67,27 +105,26 @@ def _detect_ngram_repetition(text: str) -> LoopDetectionResult | None:
         gram = tuple(words[idx : idx + NGRAM_SIZE])
         entry = seen.get(gram)
         if entry is None:
-            seen[gram] = (1, idx + NGRAM_SIZE)
+            seen[gram] = _GramState(occurrences=1, last_end=idx + NGRAM_SIZE)
             continue
 
-        count, last_end = entry
+        occurrences, last_end = entry.occurrences, entry.last_end
         # Low-diversity spans (e.g. "0 0 0..." or "| N/A | N/A |...") require
         # non-overlapping occurrences so matrices and tables do not false-positive.
         if len(set(gram)) < _DIVERSE_NGRAM_UNIQUE_TOKENS and idx < last_end:
             continue
 
-        count += 1
-        if count >= NGRAM_REPEAT_THRESHOLD:
+        occurrences += 1
+        if occurrences >= NGRAM_REPEAT_THRESHOLD:
             excerpt = " ".join(gram[:6])
-            return LoopDetectionResult(
-                detected=True,
-                kind="ngram_repetition",
+            return LoopDetected(
+                LoopKind.NGRAM_REPETITION,
                 detail=(
-                    f"{NGRAM_SIZE}-word sequence repeated {count}+ times "
+                    f"{NGRAM_SIZE}-word sequence repeated {occurrences}+ times "
                     f'(starting with "{excerpt}...")'
                 ),
             )
-        seen[gram] = (count, idx + NGRAM_SIZE)
+        seen[gram] = _GramState(occurrences=occurrences, last_end=idx + NGRAM_SIZE)
 
     return None
 
@@ -102,9 +139,8 @@ def _detect_char_run(text: str) -> LoopDetectionResult | None:
         run_len = match.end() - match.start()
         threshold = RULE_CHAR_RUN_THRESHOLD if ch in _RULE_CHARS else CHAR_RUN_THRESHOLD
         if run_len >= threshold:
-            return LoopDetectionResult(
-                detected=True,
-                kind="char_run",
+            return LoopDetected(
+                LoopKind.CHAR_RUN,
                 detail=f"Character {ch!r} repeated {run_len} times consecutively",
             )
 
@@ -117,9 +153,8 @@ def _detect_char_run(text: str) -> LoopDetectionResult | None:
         if all(ch in _TABLE_RULE_CHARS for ch in unit) and matched_len < RULE_CHAR_RUN_THRESHOLD:
             continue
         repeats = matched_len // len(unit)
-        return LoopDetectionResult(
-            detected=True,
-            kind="char_run",
+        return LoopDetected(
+            LoopKind.CHAR_RUN,
             detail=f"Pattern {unit!r} repeated {repeats} times consecutively",
         )
 
@@ -130,13 +165,13 @@ def detect_degenerate_loop(text: str | None) -> LoopDetectionResult:
     """Return whether ``text`` contains a degenerate repetition loop.
 
     Checks for:
-      1. Any 20-word n-gram repeated at least 3 times (``kind="ngram_repetition"``).
+      1. Any 20-word n-gram repeated at least 3 times (``kind=LoopKind.NGRAM_REPETITION``).
       2. A degenerate run of identical characters (>= 120 for ordinary/whitespace
          characters, >= 200 for rule/table border characters) or a 2-4 character
-         pattern repeated >= 40 times consecutively (``kind="char_run"``).
+         pattern repeated >= 40 times consecutively (``kind=LoopKind.CHAR_RUN``).
     """
     if not text:
-        return LoopDetectionResult(detected=False)
+        return NoLoop()
 
     ngram_hit = _detect_ngram_repetition(text)
     if ngram_hit is not None:
@@ -146,7 +181,7 @@ def detect_degenerate_loop(text: str | None) -> LoopDetectionResult:
     if char_hit is not None:
         return char_hit
 
-    return LoopDetectionResult(detected=False)
+    return NoLoop()
 
 
 def detect_script_collapse(

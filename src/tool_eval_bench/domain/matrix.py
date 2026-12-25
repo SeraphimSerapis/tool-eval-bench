@@ -11,6 +11,7 @@ import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any, Literal
 
 from tool_eval_bench.domain.effort import normalize_effort
@@ -66,6 +67,18 @@ _PLURAL_AXIS_HINTS: dict[str, str] = {
 }
 
 CellStatus = Literal["completed", "rejected", "error", "interrupted"]
+
+
+class MatrixCellStatus(StrEnum):
+    """Explicit execution status enum for matrix sweep cells."""
+
+    COMPLETED = "completed"
+    REJECTED = "rejected"
+    ERROR = "error"
+    INTERRUPTED = "interrupted"
+
+
+_VALID_CELL_STATUSES: frozenset[str] = frozenset(status.value for status in MatrixCellStatus)
 
 
 # ---------------------------------------------------------------------------
@@ -377,11 +390,41 @@ class MatrixCellMetrics:
 
 
 @dataclass(frozen=True, slots=True)
-class MatrixCellOutcome:
-    """Execution outcome of one cell in a matrix sweep."""
+class CompletedCell:
+    """Completed cell outcome with guaranteed aggregated metrics."""
 
     cell: MatrixCellSpec
-    status: CellStatus
+    planned_trials: int
+    trials_completed: int
+    metrics: MatrixCellMetrics
+    run_ids: tuple[str, ...] = ()
+    report_paths: tuple[str, ...] = ()
+    summary_report_path: str | None = None
+    error: str | None = None
+    http_status: int | None = None
+    duration_seconds: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class RejectedCell:
+    """Server-rejected cell outcome (no scored metrics)."""
+
+    cell: MatrixCellSpec
+    planned_trials: int
+    trials_completed: int = 0
+    run_ids: tuple[str, ...] = ()
+    report_paths: tuple[str, ...] = ()
+    summary_report_path: str | None = None
+    error: str | None = None
+    http_status: int | None = None
+    duration_seconds: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class ErroredCell:
+    """Errored cell outcome; may carry partial ``metrics`` from earlier completed trials."""
+
+    cell: MatrixCellSpec
     planned_trials: int
     trials_completed: int
     run_ids: tuple[str, ...] = ()
@@ -394,8 +437,115 @@ class MatrixCellOutcome:
 
 
 @dataclass(frozen=True, slots=True)
+class InterruptedCell:
+    """Interrupted cell outcome; may carry partial ``metrics`` from earlier completed trials."""
+
+    cell: MatrixCellSpec
+    planned_trials: int
+    trials_completed: int
+    run_ids: tuple[str, ...] = ()
+    report_paths: tuple[str, ...] = ()
+    summary_report_path: str | None = None
+    metrics: MatrixCellMetrics | None = None
+    error: str | None = None
+    http_status: int | None = None
+    duration_seconds: float = 0.0
+
+
+MatrixCellVariant = CompletedCell | RejectedCell | ErroredCell | InterruptedCell
+
+
+@dataclass(frozen=True, slots=True)
+class MatrixCellOutcome:
+    """Execution outcome of one cell in a matrix sweep."""
+
+    cell: MatrixCellSpec
+    status: CellStatus | MatrixCellStatus
+    planned_trials: int
+    trials_completed: int
+    run_ids: tuple[str, ...] = ()
+    report_paths: tuple[str, ...] = ()
+    summary_report_path: str | None = None
+    metrics: MatrixCellMetrics | None = None
+    error: str | None = None
+    http_status: int | None = None
+    duration_seconds: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.status not in _VALID_CELL_STATUSES:
+            raise ValueError(
+                f"MatrixCellOutcome.status must be one of {sorted(_VALID_CELL_STATUSES)}, got {self.status!r}"
+            )
+        if self.status == MatrixCellStatus.COMPLETED and self.metrics is None:
+            raise ValueError("MatrixCellOutcome(status='completed') requires metrics")
+        if self.status == MatrixCellStatus.REJECTED and self.metrics is not None:
+            raise ValueError("MatrixCellOutcome(status='rejected') forbids metrics")
+
+    def as_variant(self) -> MatrixCellVariant:
+        """Convert this outcome into its typed per-status variant dataclass."""
+        status = MatrixCellStatus(self.status)
+        if status is MatrixCellStatus.COMPLETED:
+            if self.metrics is None:
+                raise ValueError("MatrixCellOutcome(status='completed') requires metrics")
+            return CompletedCell(
+                cell=self.cell,
+                planned_trials=self.planned_trials,
+                trials_completed=self.trials_completed,
+                metrics=self.metrics,
+                run_ids=self.run_ids,
+                report_paths=self.report_paths,
+                summary_report_path=self.summary_report_path,
+                error=self.error,
+                http_status=self.http_status,
+                duration_seconds=self.duration_seconds,
+            )
+        if status is MatrixCellStatus.REJECTED:
+            return RejectedCell(
+                cell=self.cell,
+                planned_trials=self.planned_trials,
+                trials_completed=self.trials_completed,
+                run_ids=self.run_ids,
+                report_paths=self.report_paths,
+                summary_report_path=self.summary_report_path,
+                error=self.error,
+                http_status=self.http_status,
+                duration_seconds=self.duration_seconds,
+            )
+        if status is MatrixCellStatus.ERROR:
+            return ErroredCell(
+                cell=self.cell,
+                planned_trials=self.planned_trials,
+                trials_completed=self.trials_completed,
+                run_ids=self.run_ids,
+                report_paths=self.report_paths,
+                summary_report_path=self.summary_report_path,
+                metrics=self.metrics,
+                error=self.error,
+                http_status=self.http_status,
+                duration_seconds=self.duration_seconds,
+            )
+        return InterruptedCell(
+            cell=self.cell,
+            planned_trials=self.planned_trials,
+            trials_completed=self.trials_completed,
+            run_ids=self.run_ids,
+            report_paths=self.report_paths,
+            summary_report_path=self.summary_report_path,
+            metrics=self.metrics,
+            error=self.error,
+            http_status=self.http_status,
+            duration_seconds=self.duration_seconds,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class MatrixHighlights:
-    """Best-cell selections separating grade, consistency, and deployability."""
+    """Best-cell selections separating grade, consistency, and deployability.
+
+    When ``all_failed_safety=True``, ``application.matrix.select_matrix_highlights``
+    deliberately still populates ``best_*_cell_id`` from the eligible pool so
+    reports can render fallback winners tagged ``[safety-capped]``.
+    """
 
     best_grade_cell_id: str | None = None
     most_consistent_cell_id: str | None = None
@@ -404,6 +554,18 @@ class MatrixHighlights:
     partial_coverage_fallback: bool = False
     tradeoff_note: str | None = None
     warnings: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.best_grade_cell_id is None and (
+            self.most_consistent_cell_id is not None
+            or self.best_deployability_cell_id is not None
+            or self.all_failed_safety
+            or self.partial_coverage_fallback
+        ):
+            raise ValueError(
+                "MatrixHighlights requires best_grade_cell_id when secondary winners "
+                "or fallback/safety flags are set"
+            )
 
 
 # ---------------------------------------------------------------------------

@@ -11,6 +11,7 @@ import hashlib
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Literal, Protocol, runtime_checkable
 
 DRIFT_PACK_FORMAT_VERSION = 1
@@ -34,6 +35,15 @@ IdentityMode = Literal["token_id", "bytes", "text_compat"]
 ProbeInterface = Literal["completions", "chat_turn_start"]
 TemplateStyle = Literal["chatml", "glm", "plain"]
 ComparisonScope = Literal["same_engine_drift", "cross_deployment_drift"]
+
+
+class DistributionIntegrity(StrEnum):
+    """Numerical integrity state of a validated top-K token distribution."""
+
+    EXACT = "exact"
+    SUM_ROUNDED = "sum_rounded"
+    REPAIRED = "repaired"
+
 
 IDENTITY_MODE_RANK: dict[IdentityMode, int] = {
     "token_id": 3,
@@ -97,6 +107,29 @@ class TokenDistribution:
     repaired: bool = False
     repair_magnitude: float = 0.0
     sum_rounded: bool = False
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.repair_magnitude) or self.repair_magnitude < 0.0:
+            raise ValueError(
+                f"TokenDistribution.repair_magnitude must be finite and >= 0.0, got {self.repair_magnitude!r}"
+            )
+        if self.repaired and self.repair_magnitude <= 0.0:
+            raise ValueError(
+                f"TokenDistribution(repaired=True) requires repair_magnitude > 0.0, got {self.repair_magnitude!r}"
+            )
+        if not self.repaired and self.repair_magnitude > 0.0:
+            raise ValueError(
+                f"TokenDistribution(repaired=False) forbids repair_magnitude > 0.0, got {self.repair_magnitude!r}"
+            )
+
+    @property
+    def integrity(self) -> DistributionIntegrity:
+        """Canonical integrity state; ``REPAIRED`` takes precedence over ``SUM_ROUNDED``."""
+        if self.repaired:
+            return DistributionIntegrity.REPAIRED
+        if self.sum_rounded:
+            return DistributionIntegrity.SUM_ROUNDED
+        return DistributionIntegrity.EXACT
 
 
 def _tail_from_probs(probs: Sequence[float]) -> tuple[float, float]:
@@ -218,6 +251,42 @@ class DriftDeploymentInfo:
 
 
 @dataclass(frozen=True, slots=True)
+class SupportedCapability:
+    """Supported endpoint capability view extracted from :class:`DriftCapability`."""
+
+    route: str
+    identity_mode: IdentityMode
+    certified_top_k: bool
+    supports_token_id_input: bool = False
+    supports_completions: bool = False
+    supports_native_completion: bool = False
+    supports_chat_turn_start: bool = False
+    max_top_logprobs: int | None = None
+    raw_logprobs: bool = True
+    logprobs_kind: str = "raw"
+    warnings: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.raw_logprobs != (self.logprobs_kind == "raw"):
+            raise ValueError(
+                f"Inconsistent SupportedCapability: raw_logprobs={self.raw_logprobs!r} "
+                f"does not match logprobs_kind={self.logprobs_kind!r}"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class UnsupportedCapability:
+    """Unsupported endpoint capability view extracted from :class:`DriftCapability`."""
+
+    route: str
+    rejection_reason: str | None = None
+    warnings: tuple[str, ...] = ()
+
+
+CapabilityOutcome = SupportedCapability | UnsupportedCapability
+
+
+@dataclass(frozen=True, slots=True)
 class DriftCapability:
     """Preflight capability probe result for a logprobs endpoint."""
 
@@ -234,6 +303,40 @@ class DriftCapability:
     logprobs_kind: str = "raw"
     warnings: tuple[str, ...] = ()
     rejection_reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.supported and self.raw_logprobs != (self.logprobs_kind == "raw"):
+            raise ValueError(
+                f"Inconsistent DriftCapability: supported=True with raw_logprobs={self.raw_logprobs!r} "
+                f"and logprobs_kind={self.logprobs_kind!r}"
+            )
+
+    @property
+    def is_supported(self) -> bool:
+        """Whether the endpoint supports KL-drift logprob capture."""
+        return self.supported
+
+    def as_outcome(self) -> CapabilityOutcome:
+        """Return a typed :class:`SupportedCapability` or :class:`UnsupportedCapability` view."""
+        if self.supported:
+            return SupportedCapability(
+                route=self.route,
+                identity_mode=self.identity_mode,
+                certified_top_k=self.certified_top_k,
+                supports_token_id_input=self.supports_token_id_input,
+                supports_completions=self.supports_completions,
+                supports_native_completion=self.supports_native_completion,
+                supports_chat_turn_start=self.supports_chat_turn_start,
+                max_top_logprobs=self.max_top_logprobs,
+                raw_logprobs=self.raw_logprobs,
+                logprobs_kind=self.logprobs_kind,
+                warnings=self.warnings,
+            )
+        return UnsupportedCapability(
+            route=self.route,
+            rejection_reason=self.rejection_reason,
+            warnings=self.warnings,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +358,16 @@ class DriftPack:
     self_repeat_kl_mean: float | None = None
     self_repeat_pair_count: int = 0
     content_sha256: str = ""
+
+    @property
+    def is_sealed(self) -> bool:
+        """Whether this pack carries a non-empty persisted content checksum."""
+        return bool(self.content_sha256)
+
+    @property
+    def effective_content_sha256(self) -> str | None:
+        """Return the content SHA-256 digest when sealed, otherwise ``None``."""
+        return self.content_sha256 or None
 
 
 @dataclass(frozen=True, slots=True)
@@ -844,8 +957,11 @@ def compare_distributions(
     r_q = min(1.0, math.fsum([alt.prob for alt in b_alts] + [q_dist.tail_mass]))
 
     numerically_uncertain = False
+    # SUM_ROUNDED (unrepaired float32/float64 rounding overshoot) intentionally
+    # regularizes rather than returning +inf so rounding noise never emits a false inf
+    # (see test_tiny_sub_tolerance_tail_and_float32_overshoot_never_emit_false_inf).
     q_unrepaired_exact = (
-        not q_dist.repaired and not q_dist.sum_rounded and q_dist.censored_count == 0
+        q_dist.integrity is DistributionIntegrity.EXACT and q_dist.censored_count == 0
     )
 
     p_common_orig = [p_map[key].prob for key in common_keys]

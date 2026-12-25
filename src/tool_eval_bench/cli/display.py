@@ -65,7 +65,7 @@ STATUS_LABELS = {
 # Rendering a timeout as "FAIL 0/2" states two things that are untrue: that the
 # model got it wrong, and that it scored zero. The scenario is dropped from the
 # numerator and the denominator, so it scored nothing at all.
-INFRA_LABELS = {
+INFRA_LABELS: dict[str, tuple[str, str]] = {
     FailureKind.TIMEOUT: ("⏱  TIMEOUT", "yellow"),
     FailureKind.CONNECTION_ERROR: ("🔌 NO CONN", "yellow"),
     FailureKind.SERVER_ERROR: ("🛑 SERVER", "yellow"),

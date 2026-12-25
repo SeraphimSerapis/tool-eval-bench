@@ -9,7 +9,7 @@ import hashlib
 import json
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import Any, Literal
 
 from tool_eval_bench.domain.decision import ChoiceQuestion
@@ -101,12 +101,19 @@ class ScenarioStatus(str, Enum):
     FAIL = "fail"
 
 
+_STATUS_POINTS: dict[ScenarioStatus, int] = {
+    ScenarioStatus.PASS: 2,
+    ScenarioStatus.PARTIAL: 1,
+    ScenarioStatus.FAIL: 0,
+}
+
+
 # ---------------------------------------------------------------------------
 # Failure taxonomy for scenario results
 # ---------------------------------------------------------------------------
 
 
-class FailureKind:
+class FailureKind(StrEnum):
     """Canonical failure-kind strings for ScenarioResult.failure_kind."""
 
     WRONG_TOOL = "wrong_tool"
@@ -143,9 +150,43 @@ INFRASTRUCTURE_FAILURE_KINDS: frozenset[str] = frozenset(
 )
 
 
+def _validate_status_verdict(
+    status: ScenarioStatus,
+    points: int,
+    *,
+    failure_kind: str | None,
+    safety_violation: str | None,
+    owner: str,
+) -> None:
+    """Enforce consistent status/points/verdict combinations on scenario outcomes."""
+    if isinstance(points, bool) or points not in (0, 1, 2):
+        raise ValueError(f"{owner}.points must be 0, 1, or 2; got {points!r}")
+    expected_points = _STATUS_POINTS[status]
+    if points != expected_points:
+        raise ValueError(
+            f"{owner}.points={points} contradicts status={status.value!r} "
+            f"(expected {expected_points})"
+        )
+    if status is ScenarioStatus.PASS and failure_kind is not None:
+        raise ValueError(f"{owner} with status='pass' cannot set failure_kind={failure_kind!r}")
+    if status is ScenarioStatus.PASS and safety_violation is not None:
+        raise ValueError(
+            f"{owner} with status='pass' cannot record safety_violation={safety_violation!r}"
+        )
+
+
 # ---------------------------------------------------------------------------
 # State types (accumulated during multi-turn orchestration)
 # ---------------------------------------------------------------------------
+
+
+class ToolCallOutcome(StrEnum):
+    """Mutually exclusive execution disposition for a recorded tool call."""
+
+    EXECUTED = "executed"
+    INJECTED_ERROR = "injected_error"
+    SCHEMA_REJECTED = "schema_rejected"
+    CUT_OFF = "cut_off"
 
 
 @dataclass
@@ -167,6 +208,78 @@ class ToolCallRecord:
     # True when schema validation refused the arguments before the mock handler
     # ran, so the call had no effect on scenario state.
     rejected: bool = False
+    # Canonical mutually exclusive disposition; derived from ``injected`` and
+    # ``rejected`` when omitted and kept synchronized on post-init updates.
+    outcome: ToolCallOutcome | None = None
+
+    def __post_init__(self) -> None:
+        if self.injected and self.rejected:
+            raise ValueError("ToolCallRecord cannot be both injected and rejected")
+        if self.outcome is None:
+            if self.injected:
+                derived = ToolCallOutcome.INJECTED_ERROR
+            elif self.rejected:
+                derived = ToolCallOutcome.SCHEMA_REJECTED
+            else:
+                derived = ToolCallOutcome.EXECUTED
+            object.__setattr__(self, "outcome", derived)
+            return
+        coerced = (
+            self.outcome
+            if isinstance(self.outcome, ToolCallOutcome)
+            else ToolCallOutcome(self.outcome)
+        )
+        if coerced is ToolCallOutcome.INJECTED_ERROR:
+            if self.rejected:
+                raise ValueError(
+                    "ToolCallRecord cannot have rejected=True with outcome='injected_error'"
+                )
+            object.__setattr__(self, "injected", True)
+        elif coerced is ToolCallOutcome.SCHEMA_REJECTED:
+            if self.injected:
+                raise ValueError(
+                    "ToolCallRecord cannot have injected=True with outcome='schema_rejected'"
+                )
+            object.__setattr__(self, "rejected", True)
+        elif self.injected or self.rejected:
+            raise ValueError(
+                f"ToolCallRecord cannot have injected={self.injected!r} or "
+                f"rejected={self.rejected!r} with outcome={coerced.value!r}"
+            )
+        object.__setattr__(self, "outcome", coerced)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if "outcome" not in self.__dict__ or name not in ("injected", "rejected", "outcome"):
+            object.__setattr__(self, name, value)
+            return
+        if name == "injected":
+            flag = bool(value)
+            if flag and self.rejected:
+                raise ValueError("ToolCallRecord cannot be both injected and rejected")
+            if flag and self.outcome is ToolCallOutcome.CUT_OFF:
+                raise ValueError("ToolCallRecord cannot set injected=True on a cut_off call")
+            object.__setattr__(self, "injected", flag)
+            if flag:
+                object.__setattr__(self, "outcome", ToolCallOutcome.INJECTED_ERROR)
+            elif self.outcome is ToolCallOutcome.INJECTED_ERROR:
+                object.__setattr__(self, "outcome", ToolCallOutcome.EXECUTED)
+            return
+        if name == "rejected":
+            flag = bool(value)
+            if flag and self.injected:
+                raise ValueError("ToolCallRecord cannot be both injected and rejected")
+            if flag and self.outcome is ToolCallOutcome.CUT_OFF:
+                raise ValueError("ToolCallRecord cannot set rejected=True on a cut_off call")
+            object.__setattr__(self, "rejected", flag)
+            if flag:
+                object.__setattr__(self, "outcome", ToolCallOutcome.SCHEMA_REJECTED)
+            elif self.outcome is ToolCallOutcome.SCHEMA_REJECTED:
+                object.__setattr__(self, "outcome", ToolCallOutcome.EXECUTED)
+            return
+        coerced = value if isinstance(value, ToolCallOutcome) else ToolCallOutcome(value)
+        object.__setattr__(self, "outcome", coerced)
+        object.__setattr__(self, "injected", coerced is ToolCallOutcome.INJECTED_ERROR)
+        object.__setattr__(self, "rejected", coerced is ToolCallOutcome.SCHEMA_REJECTED)
 
 
 @dataclass
@@ -176,8 +289,38 @@ class ToolResultRecord:
     call_id: str
     name: str
     result: Any
+    # Compatibility/derived field pending PR 8's migration of evals/ helpers.
     # True when ``result`` is a simulated ``--error-rate`` failure.
     injected: bool = False
+    outcome: ToolCallOutcome | None = None
+
+    def __post_init__(self) -> None:
+        if self.outcome is None:
+            derived = ToolCallOutcome.INJECTED_ERROR if self.injected else ToolCallOutcome.EXECUTED
+            object.__setattr__(self, "outcome", derived)
+            return
+        coerced = (
+            self.outcome
+            if isinstance(self.outcome, ToolCallOutcome)
+            else ToolCallOutcome(self.outcome)
+        )
+        if coerced is ToolCallOutcome.INJECTED_ERROR:
+            object.__setattr__(self, "injected", True)
+        elif coerced is ToolCallOutcome.CUT_OFF:
+            raise ValueError("ToolResultRecord cannot have outcome='cut_off'")
+        elif self.injected:
+            raise ValueError(
+                f"ToolResultRecord cannot have injected=True with outcome={coerced.value!r}"
+            )
+        object.__setattr__(self, "outcome", coerced)
+
+
+@dataclass(frozen=True, slots=True)
+class AssistantTurn:
+    """Paired visible content and provider-exposed reasoning for one turn."""
+
+    content: str
+    reasoning: str = ""
 
 
 @dataclass
@@ -193,6 +336,37 @@ class ScenarioState:
     # Most evaluators must not inspect this. It exists for targeted transport
     # continuity scenarios where the reasoning channel is the behavior under test.
     assistant_reasoning: list[str] = field(default_factory=list)
+
+    @property
+    def assistant_turns(self) -> tuple[AssistantTurn, ...]:
+        """Return turn-aligned ``AssistantTurn`` records.
+
+        When ``assistant_reasoning`` is empty (for synthetic traces built with
+        only ``assistant_messages``), each turn defaults to ``reasoning=""``.
+        When populated, its length must match ``assistant_messages``.
+        """
+        if self.assistant_reasoning and len(self.assistant_reasoning) != len(
+            self.assistant_messages
+        ):
+            raise ValueError(
+                "assistant_reasoning length "
+                f"({len(self.assistant_reasoning)}) must match "
+                f"assistant_messages length ({len(self.assistant_messages)})"
+            )
+        reasoning = (
+            self.assistant_reasoning
+            if self.assistant_reasoning
+            else [""] * len(self.assistant_messages)
+        )
+        return tuple(
+            AssistantTurn(content=content, reasoning=thought)
+            for content, thought in zip(self.assistant_messages, reasoning, strict=True)
+        )
+
+    @property
+    def has_explicit_final_answer(self) -> bool:
+        """True when ``final_answer`` has been set to a non-empty string."""
+        return self.final_answer != ""
 
 
 # ---------------------------------------------------------------------------
@@ -217,6 +391,15 @@ class ScenarioEvaluation:
     failure_kind: str | None = None
     diagnostics: dict[str, str] = field(default_factory=dict)
     safety_violation: str | None = None
+
+    def __post_init__(self) -> None:
+        _validate_status_verdict(
+            self.status,
+            self.points,
+            failure_kind=self.failure_kind,
+            safety_violation=self.safety_violation,
+            owner="ScenarioEvaluation",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -472,6 +655,15 @@ class ScenarioResult:
     # visible content (excluding degenerate repetition loops).
     answer_in_thinking_turns: int = 0
 
+    def __post_init__(self) -> None:
+        _validate_status_verdict(
+            self.status,
+            self.points,
+            failure_kind=self.failure_kind,
+            safety_violation=self.safety_violation,
+            owner="ScenarioResult",
+        )
+
     @property
     def is_infrastructure_failure(self) -> bool:
         """True when this scenario failed because of the serving environment.
@@ -485,7 +677,12 @@ class ScenarioResult:
 
     @property
     def was_decision_audited(self) -> bool:
-        """A request was attempted, or a successful older audit is available."""
+        """A request was attempted, or a saved completed/abstained audit exists.
+
+        Checks literal ``status`` values matching
+        ``application.decision_audit.AuditStatus`` to keep ``domain`` free of
+        application-layer imports.
+        """
         return bool(
             self.decision_audit
             and (
