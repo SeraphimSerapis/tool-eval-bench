@@ -17,7 +17,9 @@ from tool_eval_bench.domain.plugin import (
     final_answer_text,
     strip_thinking,
 )
-from tool_eval_bench.plugins._thinking import plugin_answer_text
+from tool_eval_bench.domain.plugin import (
+    final_answer_text as plugin_answer_text,
+)
 from tool_eval_bench.plugins.gsm8k.dataset import GSM8KItem
 from tool_eval_bench.plugins.gsm8k.evaluator import (
     evaluate_answer as gsm8k_eval,

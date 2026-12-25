@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import os
 import sys
 import uuid
@@ -29,6 +28,7 @@ from tool_eval_bench.application.service import open_benchmark_service
 from tool_eval_bench.cli.commands import resolve_packs
 from tool_eval_bench.cli.headless import exit_invalid_arguments
 from tool_eval_bench.cli.history import STATUS_SYMBOLS, _format_signed_pct
+from tool_eval_bench.cli.run_io import write_json_output
 from tool_eval_bench.domain.engines import ACCEPTED_BACKEND_LABELS, BACKEND_LABELS
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS
 from tool_eval_bench.domain.scenarios import ScenarioDefinition
@@ -102,27 +102,16 @@ def apply_scenarios_from_diff(
     discordant_ids = list(paired["discordant_scenario_ids"])
     if not discordant_ids:
         if getattr(args, "json", False):
-            text = (
-                json.dumps(
-                    {
-                        "event": "no_discordant_scenarios",
-                        "run_a": id_a,
-                        "run_b": id_b,
-                        "discordant_scenario_ids": [],
-                        "verdict": paired["verdict"],
-                    },
-                    indent=2,
-                )
-                + "\n"
+            write_json_output(
+                {
+                    "event": "no_discordant_scenarios",
+                    "run_a": id_a,
+                    "run_b": id_b,
+                    "discordant_scenario_ids": [],
+                    "verdict": paired["verdict"],
+                },
+                json_file=getattr(args, "json_file", None),
             )
-            if json_file := getattr(args, "json_file", None):
-                from pathlib import Path
-
-                out_path = Path(json_file)
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                out_path.write_text(text, encoding="utf-8")
-            else:
-                sys.stdout.write(text)
         else:
             console.print(
                 f"\n  [green]Runs '{escape(id_a)}' and '{escape(id_b)}' have 0 discordant scenarios; nothing to re-run.[/]\n"

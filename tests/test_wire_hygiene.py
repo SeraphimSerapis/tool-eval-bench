@@ -17,7 +17,6 @@ from scenario_replay import ScriptedAdapter as _ScriptedAdapter
 from tool_eval_bench.cli.display import (
     BenchmarkDisplay,
     _print_final_panel,
-    print_final_report,
 )
 from tool_eval_bench.cli.probe import check_tool_call_wire_parsing
 from tool_eval_bench.compare_reports.tool_eval import parse_md
@@ -809,7 +808,7 @@ async def test_display_and_markdown_report_unparsed_warnings(tmp_path):
         max_points=4,
         rating="★ Poor",
     )
-    pbuf, rbuf = StringIO(), StringIO()
+    pbuf = StringIO()
     _print_final_panel(
         Console(file=pbuf, width=220, no_color=True),
         "Qwen/Qwen3-32B",
@@ -817,16 +816,9 @@ async def test_display_and_markdown_report_unparsed_warnings(tmp_path):
         3.2,
         run_context=ctx_vllm,
     )
-    print_final_report(
-        Console(file=rbuf, width=220, no_color=True),
-        "Qwen/Qwen3-32B",
-        summary,
-        3.2,
-        run_context=ctx_vllm,
-    )
-    for txt in (pbuf.getvalue(), rbuf.getvalue()):
-        assert "2 scenarios failed with unparsed_tool_call" in txt
-        assert "--enable-auto-tool-choice --tool-call-parser mistral" in txt
+    txt = pbuf.getvalue()
+    assert "2 scenarios failed with unparsed_tool_call" in txt
+    assert "--enable-auto-tool-choice --tool-call-parser mistral" in txt
 
     ctx_sg = _run_context(backend="sglang", engine_name="SGLang")
     r_md = ScenarioResult(

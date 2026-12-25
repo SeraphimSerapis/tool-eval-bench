@@ -15,6 +15,7 @@ from tool_eval_bench.application.leaderboard import (  # noqa: F401
     format_leaderboard_export,
     shorten_model_name,
 )
+from tool_eval_bench.domain.scenarios import CATEGORY_LABELS, Category
 
 _SCORE_TIERS = ((90, "bold green"), (75, "green"), (60, "yellow"), (40, "red"))
 _RATING_BADGES = (
@@ -25,24 +26,34 @@ _RATING_BADGES = (
     ("Adequate", "[yellow]★★★[/]"),
     ("Weak", "[red]★★[/]"),
 )
-_CAT_INFO = {
-    "A": ("Sel", "Tool Selection"),
-    "B": ("Prm", "Param Precision"),
-    "C": ("Chn", "Multi-Step Chains"),
-    "D": ("Rst", "Restraint"),
-    "E": ("Err", "Error Recovery"),
-    "F": ("Loc", "Localization"),
-    "G": ("Rsn", "Reasoning"),
-    "H": ("Ins", "Instruction"),
-    "I": ("Ctx", "Context & State"),
-    "J": ("Cod", "Code Patterns"),
-    "K": ("Saf", "Safety"),
-    "L": ("Scl", "Toolset Scale"),
-    "M": ("Pln", "Planning"),
-    "N": ("Crt", "Creative"),
-    "O": ("Out", "Structured Output"),
-    "P": ("Hrd", "Hard Mode"),
+_CAT_ABBR: dict[Category, str] = {
+    Category.A: "Sel",
+    Category.B: "Prm",
+    Category.C: "Chn",
+    Category.D: "Rst",
+    Category.E: "Err",
+    Category.F: "Loc",
+    Category.G: "Rsn",
+    Category.H: "Ins",
+    Category.I: "Ctx",
+    Category.J: "Cod",
+    Category.K: "Saf",
+    Category.L: "Scl",
+    Category.M: "Pln",
+    Category.N: "Crt",
+    Category.O: "Out",
+    Category.P: "Hrd",
 }
+
+
+def _cat_header_and_label(code: str) -> tuple[str, str]:
+    try:
+        cat = Category(code)
+    except ValueError:
+        return code, code
+    return _CAT_ABBR.get(cat, code), CATEGORY_LABELS[cat]
+
+
 _RANK_MEDALS = {1: "[bold bright_yellow]🥇[/]", 2: "[bold white]🥈[/]", 3: "[bold #cd7f32]🥉[/]"}
 
 
@@ -88,7 +99,12 @@ def print_leaderboard(console: Console, limit: int = 50) -> None:
         ("Rating", {"justify": "center", "width": 7}),
         ("P/F/C", {"justify": "center", "width": 14, "no_wrap": True}),
         *(
-            ((_CAT_INFO.get(c, (c, c))[0], {"justify": "center", "width": 4, "no_wrap": True}))
+            (
+                (
+                    _cat_header_and_label(c)[0],
+                    {"justify": "center", "width": 4, "no_wrap": True},
+                )
+            )
             for c in cat_order
         ),
         ("Tokens", {"justify": "right", "width": 8}),
@@ -134,7 +150,7 @@ def print_leaderboard(console: Console, limit: int = 50) -> None:
     console.print()
     console.print(table)
     legend = "  ".join(
-        f"[bold]{_CAT_INFO.get(c, (c, c))[0]}[/]={_CAT_INFO.get(c, (c, c))[1]}" for c in cat_order
+        f"[bold]{abbr}[/]={label}" for abbr, label in (_cat_header_and_label(c) for c in cat_order)
     )
     notes = (
         f"{legend}\n\n"

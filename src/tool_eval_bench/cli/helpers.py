@@ -32,6 +32,21 @@ from tool_eval_bench.utils.urls import redact_urls as _redact_urls
 logger = logging.getLogger(__name__)
 
 
+def parse_json_object_arg(
+    raw: str | None, *, flag: str, parser: argparse.ArgumentParser
+) -> dict[str, Any] | None:
+    """Parse a CLI option expected to hold a JSON object, or return ``None`` when unset."""
+    if raw is None:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, RecursionError) as exc:
+        parser.error(f"{flag} is not valid JSON: {exc}")
+    if not isinstance(parsed, dict):
+        parser.error(f"{flag} must be a JSON object (dict), got {type(parsed).__name__}")
+    return parsed
+
+
 def read_prompt_option(
     inline: str | None,
     path: str | None,

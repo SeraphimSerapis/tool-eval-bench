@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import math
-import sys
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -33,6 +31,7 @@ from tool_eval_bench.cli.headless import (
     report_run_saved,
 )
 from tool_eval_bench.cli.modes import offline_drift_diff
+from tool_eval_bench.cli.run_io import write_json_output
 from tool_eval_bench.domain.kl_drift import DriftComparison
 from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.domain.redaction import redact_url, redact_urls
@@ -45,17 +44,6 @@ def _fmt_kl(val: float) -> str:
 
 def _fmt_pct(rate: float) -> str:
     return f"{rate * 100:.1f}%"
-
-
-def _emit_json_payload(payload: dict[str, Any], *, json_file: str | None = None) -> None:
-    text = json.dumps(payload, indent=2) + "\n"
-    if json_file:
-        target = Path(json_file)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
-    else:
-        sys.stdout.write(text)
-        sys.stdout.flush()
 
 
 def _capture_result_to_dict(result: DriftCaptureResult) -> dict[str, Any]:
@@ -281,7 +269,7 @@ def run_drift_diff_command(
 
     if json_mode:
         payload = {"event": "drift_diff", **comparison_to_dict(comparison)}
-        _emit_json_payload(payload, json_file=json_file)
+        write_json_output(payload, json_file=json_file)
     else:
         render_drift_comparison(console, comparison)
     return comparison
@@ -369,7 +357,7 @@ def run_drift_cli(
                     "report_path": str(live_result.finalized.report_path),
                     **comparison_to_dict(live_result.comparison),
                 }
-                _emit_json_payload(payload, json_file=json_file)
+                write_json_output(payload, json_file=json_file)
             else:
                 render_drift_comparison(console, live_result.comparison)
                 console.print(
@@ -416,7 +404,7 @@ def run_drift_cli(
         _fail_cli(console, str(exc), json_mode=json_mode, code=1)
 
     if json_mode:
-        _emit_json_payload(_capture_result_to_dict(capture_result), json_file=json_file)
+        write_json_output(_capture_result_to_dict(capture_result), json_file=json_file)
     else:
         render_drift_capture(console, capture_result)
     return capture_result

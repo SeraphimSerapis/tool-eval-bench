@@ -177,7 +177,7 @@ def render_matrix_dry_run(args: argparse.Namespace, console: Console) -> None:
                 for cell in plan.cells
             ],
         }
-        sys.stdout.write(json.dumps(output, indent=2) + "\n")
+        _run_io.write_json_output(output)
         raise SystemExit(0)
 
     console.print(
@@ -335,22 +335,18 @@ def _emit_matrix_json_envelope(
         "report_path": str(report_path),
         "json_path": str(json_path),
     }
-    text = json.dumps(envelope, indent=2, default=str)
-    if json_file:
-        out_path = Path(json_file)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(text + "\n", encoding="utf-8")
-        _emit_event(
-            {
-                "event": "matrix_complete",
-                "run_id": json_payload["run_id"],
-                "json_file": str(out_path),
-                "report_path": str(report_path),
-                "json_path": str(json_path),
-            }
-        )
-    else:
-        print(text)
+    completion_event = (
+        {
+            "event": "matrix_complete",
+            "run_id": json_payload["run_id"],
+            "json_file": str(Path(json_file)),
+            "report_path": str(report_path),
+            "json_path": str(json_path),
+        }
+        if json_file
+        else None
+    )
+    _run_io.write_json_output(envelope, json_file=json_file, completion_event=completion_event)
 
 
 def _summarize_partial_results(

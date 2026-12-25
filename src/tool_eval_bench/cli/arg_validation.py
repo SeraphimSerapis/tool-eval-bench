@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import math
 import os
@@ -19,7 +18,7 @@ from tool_eval_bench.application.decision_audit import (
 )
 from tool_eval_bench.application.matrix import load_matrix_spec_file
 from tool_eval_bench.cli import commands as _commands
-from tool_eval_bench.cli.helpers import read_prompt_option
+from tool_eval_bench.cli.helpers import parse_json_object_arg, read_prompt_option
 from tool_eval_bench.cli.modes import _drift_requested
 from tool_eval_bench.cli.modes import matrix_requested as _matrix_requested
 from tool_eval_bench.cli.modes import mode_conflict as _mode_conflict
@@ -98,13 +97,7 @@ def _parse_backend_kwargs_dict(
     raw = getattr(args, "backend_kwargs", None)
     if not raw:
         return {}
-    try:
-        bk = json.loads(raw)
-    except (json.JSONDecodeError, RecursionError) as exc:
-        parser.error(f"--backend-kwargs is not valid JSON: {exc}")
-    if not isinstance(bk, dict):
-        parser.error(f"--backend-kwargs must be a JSON object (dict), got {type(bk).__name__}")
-    return bk
+    return parse_json_object_arg(raw, flag="--backend-kwargs", parser=parser) or {}
 
 
 def _build_extra_params(

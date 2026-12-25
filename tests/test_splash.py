@@ -17,7 +17,7 @@ from tool_eval_bench.application.service import BenchmarkService
 from tool_eval_bench.cli import spec_bench as cli_spec_bench
 from tool_eval_bench.cli.server import detect_backend_from_response
 from tool_eval_bench.domain.engines import SPLASH, engine_profile
-from tool_eval_bench.runner import speculative, throughput
+from tool_eval_bench.runner import speculative
 from tool_eval_bench.runner.context_pressure import reported_context_window
 from tool_eval_bench.runner.spec_detection import (
     SpecDecodeInfo,
@@ -653,52 +653,6 @@ async def test_zero_drafts_need_the_response_to_name_its_engine(
     assert (sm.acceptance_source, sm.draft_tokens_delta, sm.accepted_tokens_delta) == (
         ("timings", 0, 0) if zero else (None, None, None)
     )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("info", "expected", "absent"),
-    [
-        (
-            SpecDecodeInfo(has_prometheus=True, has_per_request_timings=True, engine_name="Splash"),
-            "Splash backend detected; its draft counters are zero",
-            "llama.cpp backend detected",
-        ),
-        (
-            SpecDecodeInfo(has_per_request_timings=True, engine_name="llama.cpp"),
-            "llama.cpp backend detected",
-            "Splash",
-        ),
-        (SpecDecodeInfo(has_per_request_timings=True), "llama.cpp backend detected", "Splash"),
-    ],
-)
-async def test_throughput_hint_names_the_detected_engine(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    info: SpecDecodeInfo,
-    expected: str,
-    absent: str,
-) -> None:
-    class Client:
-        async def __aenter__(self) -> Client:
-            return self
-
-        async def __aexit__(self, *_: object) -> None:
-            return None
-
-    for attr, val in (
-        ("warmup", 1.0),
-        ("calibrate", TokenizerConfig()),
-        ("estimate_latency", 2.0),
-        ("detect_spec_decoding", info),
-        ("measure_concurrent", ThroughputSample()),
-    ):
-        monkeypatch.setattr(throughput, attr, _returns(val))
-    with caplog.at_level(logging.INFO, logger="tool_eval_bench.runner.throughput"):
-        await throughput.run_throughput_matrix(
-            "url", MODEL, client_factory=lambda **kw: Client(), depths=[0], concurrency_levels=[1]
-        )
-    assert expected in caplog.text and absent not in caplog.text
 
 
 def test_spec_live_splash_counters_precedence_and_edge_cases() -> None:

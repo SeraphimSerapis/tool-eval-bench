@@ -24,7 +24,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from tool_eval_bench.adapters.openai_compat import RateLimitStatus
+from tool_eval_bench.adapters.http_retry import RateLimitStatus
 from tool_eval_bench.cli.held_out import HELD_OUT
 from tool_eval_bench.cli.timeout_advice import infrastructure_note, timeout_advice
 from tool_eval_bench.domain.scenarios import (
@@ -40,10 +40,6 @@ from tool_eval_bench.domain.wire_hygiene import (
     dominant_parser_family,
     format_tool_parser_advice,
     infer_parser_family_from_text,
-)
-from tool_eval_bench.evals.scenarios import (
-    ALL_DISPLAY_DETAILS,
-    ALL_SCENARIOS_WITH_HARDMODE,
 )
 from tool_eval_bench.storage.reports import (
     PP_ESTIMATED_NOTE,
@@ -756,75 +752,4 @@ def _print_final_panel(
     )
     console.print(
         Panel(content, title="[bold]🏆 Benchmark Complete[/]", border_style=border, padding=(1, 2))
-    )
-
-
-# ---------------------------------------------------------------------------
-# Detailed report (used by --no-live path and for expanded diagnostics)
-# ---------------------------------------------------------------------------
-
-
-def print_final_report(
-    console: Console,
-    model: str,
-    summary: ModelScoreSummary,
-    elapsed: float,
-    *,
-    throughput_samples: list | None = None,
-    run_context: Any | None = None,
-    reviewer_model: str | None = None,
-) -> None:
-    """Print a detailed static report with per-scenario diagnostics."""
-    _print_category_scores(console, summary)
-    console.print()
-    titles = {s.id: s.title for s in ALL_SCENARIOS_WITH_HARDMODE}
-    detail_table = Table(
-        title="[bold]Scenario Details[/]",
-        show_header=True,
-        header_style="bold",
-        border_style="dim",
-        expand=True,
-    )
-    for col, kw in (
-        ("ID", {"width": 6, "style": "bold"}),
-        ("Title", {"min_width": 22, "no_wrap": True}),
-        ("Result", {"width": 12, "justify": "center", "no_wrap": True}),
-        ("Pts", {"width": 5, "justify": "center"}),
-        ("Time", {"width": 6, "justify": "right"}),
-        ("Summary", {"ratio": 1}),
-    ):
-        detail_table.add_column(col, **kw)
-    for r in summary.scenario_results:
-        label, color = STATUS_LABELS.get(r.status, ("?", "white"))
-        if r.status == ScenarioStatus.PASS:
-            summary_text = f"[dim]{escape(r.summary)}[/]"
-        else:
-            parts = [
-                f"[{color}]{escape(r.summary)}[/]",
-                f"[dim]Called: {escape(', '.join(r.tool_calls_made)) if r.tool_calls_made else '(no tools)'}[/]",
-            ]
-            dd = ALL_DISPLAY_DETAILS.get(r.scenario_id)
-            if expected := (r.expected_behavior or (dd.success_case if dd else "")):
-                parts.append(
-                    f"[dim]{'Expected' if r.status == ScenarioStatus.FAIL else 'For full pass'}: {escape(expected)}[/]"
-                )
-            summary_text = "\n".join(parts)
-        detail_table.add_row(
-            escape(r.scenario_id),
-            escape(titles.get(r.scenario_id, "?")),
-            f"[bold {color}]{label}[/]",
-            f"{r.points}/2",
-            f"[dim]{r.duration_seconds:.1f}s[/]",
-            summary_text,
-        )
-    console.print(detail_table)
-    console.print()
-    _print_final_panel(
-        console,
-        model,
-        summary,
-        elapsed,
-        throughput_samples=throughput_samples,
-        run_context=run_context,
-        reviewer_model=reviewer_model,
     )

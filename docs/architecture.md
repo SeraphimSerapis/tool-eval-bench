@@ -74,7 +74,7 @@ Prometheus `/metrics` directly.
 
 - `adapters.py`, `measurement.py`, `decision.py`, `plugin.py`: Ports and contract dataclasses (`BackendAdapter`, `MeasurementClient`, `DecisionBackend`, `BenchmarkPlugin`, inline `<think>` helpers).
 - `scenarios.py`, `models.py`, `errors.py`: `ScenarioDefinition`, `ScenarioResult`, `ModelScoreSummary`, `Category` (A to P), `CAPABILITY_LABELS` (19 tags including `resource-budget`), `FailureKind`, `BenchmarkConfig`, headless error codes.
-- `engines.py`, `rubric.py`, `redaction.py`, `wire_hygiene.py`, `loop_detection.py`: Engine identity/probe profiles (`EngineProfile`), `EVAL_RUBRIC_VERSION` (`"18"`), `LOCALE_VERSION` (`"5"`), `NOISE_VERSION` (`"2"`), `RUBRIC_AST_FINGERPRINT`, URL redaction, unparsed tool/special-token leak detection, and deterministic repetition-loop detection.
+- `engines.py`, `rubric.py`, `redaction.py`, `wire_hygiene.py`, `loop_detection.py`: Engine identity/probe profiles (`EngineProfile`), `EVAL_RUBRIC_VERSION` (`"19"`), `LOCALE_VERSION` (`"5"`), `NOISE_VERSION` (`"2"`), `RUBRIC_AST_FINGERPRINT`, URL redaction, unparsed tool/special-token leak detection, and deterministic repetition-loop detection.
 - `review.py`, `card.py`, `effort.py`, `kl_drift.py`, `matrix.py`, `spec_decode.py`, `filler.py`, `tools.py`, `tools_large.py`: Reviewer settings/scopes, `CardData` contract, effort-level mapping, KL-drift types, matrix-sweep planning, spec-decode arithmetic, shared filler corpus, and 12 universal / 52 Category L tool schemas.
 
 ### `evals/` (scenarios and evaluators)
@@ -111,8 +111,8 @@ matching and `answer_contains` for [held-out packs](scenario-packs.md).
 
 ### `runner/` (orchestration and measurement)
 
-- `orchestrator/`: `__init__.py` facade over `scenario_runner.py` (single-scenario loop and verdict assembly), `turn_handlers.py` (per-turn execution and state recording), `batch.py` (concurrent batch runner and warm-up), `probes.py` (`tool_choice="required"` diagnostic probe), `review_hook.py`, `scoring.py`, and `wire.py` (using `utils/json_repair.py`).
-- `review.py`, `template_probe.py`, `service.py`: Turn reviewer, chat-template replay/token-leak probe, and allowlisted compatibility re-export of `application.service`.
+- `orchestrator/`: `__init__.py` facade over `scenario_runner.py` (single-scenario loop and verdict assembly), `loop.py` (turn execution loop), `turn_handlers.py` (per-turn execution and state recording), `batch.py` (concurrent batch runner and warm-up), `probes.py` (`tool_choice="required"` diagnostic probe), `review_hook.py`, `scoring.py`, and `wire.py` (using `utils/json_repair.py`).
+- `review.py`, `template_probe.py`, `latency_probe.py`, `service.py`: Turn reviewer, chat-template replay/token-leak probe, cache/latency probe, and allowlisted compatibility re-export of `application.service`.
 - `throughput.py`, `throughput_prompt.py`: Built-in streaming pp/tg measurement and tokenizer-calibrated prompt building (decoupled from `speculative.py`).
 - `spec_detection.py`, `speculative.py`, `spec_live.py`, `spec_metrics.py`: Prometheus counter detection (imports no other `runner` module), spec-decode benchmarking, declarative per-engine metric snapshot parser (`spec_metrics.py`), and live monitor.
 - `llama_benchy.py`, `perf_presets.py`, `context_pressure.py`, `kl_drift.py`, `kl_drift_fixtures.py`: `llama-benchy` subprocess runner, `short`/`long` grid planner, context filler/KV-cap sweep logic, and KL-drift capture/fixtures.
@@ -127,8 +127,7 @@ matching and `answer_contains` for [held-out packs](scenario-packs.md).
 ### `plugins/` (pluggable benchmarks)
 
 Shared execution, concurrency, ratings, and Markdown helpers live in `_runner.py`, HuggingFace
-loading (`load_hf_dataset` + REST fallback) in `hf_utils.py`, registry lookup in `registry.py`, and
-compat `<think>` re-exports in `_thinking.py`:
+loading (`load_hf_dataset` + REST fallback) in `hf_utils.py`, and registry lookup in `registry.py`:
 
 - `gsm8k/` (`openai/gsm8k`), `mmlu_pro/` (`TIGER-Lab/MMLU-Pro` and `adamallcock/mmlu-pro-clean`), `ifeval/` (`google/IFEval`), `mmlu/` (legacy `cais/mmlu`)
 - `needle/` (`domain/filler.py` long-context retrieval grid)
@@ -139,7 +138,7 @@ compat `<think>` re-exports in `_thinking.py`:
 
 - `service.py`, `finalization.py`, `mode_runs.py`: `BenchmarkService`, write-before-commit finalization for scored and mode runs (`perf`, `spec-bench`, `context-pressure`, plugins).
 - `run_config.py`, `run_context.py`, `reviewer.py`, `decision_audit.py`: Single declaration `RUN_CONFIG_FIELDS`, backend detection + `RunContext`, reviewer validation/inheritance, isolated `/v1/systemone` answer audits.
-- `leaderboard.py`, `comparison.py`, `resume.py`, `card_data.py`, `kl_drift.py`, `matrix.py`, `run_queries.py`, `run_summary.py`, `run_deletion.py`: Rubric-versioned cohort fingerprints, CSV/JSON export, paired 3-tier bootstrap CI + sign/McNemar comparison, resume planning, card assembly, KL-drift capture/diff orchestration, matrix sweeps, and transaction-safe SQLite queries/deletion.
+- `leaderboard.py`, `comparison.py`, `resume.py`, `card_data.py`, `kl_drift.py`, `matrix.py`, `scenarios.py`, `run_queries.py`, `run_summary.py`, `run_deletion.py`: Rubric-versioned cohort fingerprints, CSV/JSON export, paired 3-tier bootstrap CI + sign/McNemar comparison, resume planning, card assembly, KL-drift capture/diff orchestration, matrix sweeps, scenario selection, and transaction-safe SQLite queries/deletion.
 
 ### `storage/` & `compare_reports/`
 
@@ -152,7 +151,7 @@ compat `<think>` re-exports in `_thinking.py`:
 
 - **`cli/`:** `bench.py` (compat entrypoint), `dispatch.py`, `command_registry.py` (17 subcommands plus `compare-report` alias), `parser.py` (table-driven translation), `legacy_parser.py` (`ArgSpec` / `ARG_GROUPS` generating both `make_parser()` and `schema.py::ARGS_SCHEMA`), `arg_validation.py`, `session_setup.py`, `scored_run.py`, `scored_runners.py`, `probe.py`, `model_probe.py`, `doctor.py`, `drift.py`, `matrix.py`, `server.py`, `provider_env.py`, `reviewer.py`, `perf.py`, `perf_mode.py`, `spec_bench.py`, `pressure.py`, `resume_mode.py`, `retest_diffs.py`, `plugin_{runners,lifecycle,accuracy,needle,toolscale,decision,datasets,progress}.py`, `_live_tty.py`, `spec_live_{display,dashboard,rendering}.py`, `decision_live_display.py`, `display.py`, `headless.py`, `held_out.py`, `helpers.py` (stdlib `.env`), `commands.py`, `modes.py`, `run_io.py`, `local_commands.py`, `history.py`, `leaderboard.py`, `compare_report.py`, `delete.py`, `card.py`, `timeout_advice.py`.
 - **`web/`:** `__init__.py`, `app.py` (Starlette ASGI + `_STATIC_MIME_TYPES`), `routes.py`, `launcher.py`, `probe.py`, `live.py` (SSE hub + SQLite checkpoint tailing), `sanitize.py`, `security.py`, and native ES modules in `web/static/` (`app.js`, `dom.js`, `state.js`, `components.js`, `runs_rail.js`, `inspector.js`, `leaderboard.js`, `compare.js`, `launcher.js`, `live.js`, `index.html`, `styles.css`).
-- **`utils/`:** `ids.py`, `fingerprint.py`, `headers.py`, `metadata.py`, `engine_probe.py`, `model_discovery.py`, `openai_compat.py`, `prometheus.py`, `quantization.py`, `json_repair.py`, `sse.py`, `system_prompt.py`, `tokenizers.py`, `urls.py`.
+- **`utils/`:** `ids.py`, `fingerprint.py`, `headers.py`, `metadata.py`, `engine_probe.py`, `model_discovery.py`, `server_discovery.py`, `openai_compat.py`, `prometheus.py`, `quantization.py`, `json_repair.py`, `sse.py`, `system_prompt.py`, `tokenizers.py`, `urls.py`.
 
 ## Data flow
 
@@ -197,12 +196,12 @@ CLI / Python API
 
 | Layer | Representative Test Files | Coverage |
 |---|---|---|
-| Scenario contracts & variants | `test_evaluator_contract.py`, `test_evaluators_extended.py`, `test_planning_scenarios.py`, `test_structured_output.py`, `test_hardmode*.py`, `test_milestones.py`, `test_scenario_runner_contracts.py`, `test_scenario_variants.py`, `test_side_effect_hygiene.py`, `test_evaluator_robustness.py` | 109 scenarios, milestones, variants, side effects |
+| Scenario contracts & variants | `test_evaluator_contract.py`, `test_evaluators_extended.py`, `test_planning_scenarios.py`, `test_structured_output.py`, `test_hardmode*.py`, `test_milestones.py`, `test_scenario_runner_contracts.py`, `test_scenario_variants.py`, `test_side_effect_hygiene.py`, `test_evaluator_robustness.py` | 110 scenarios, milestones, variants, side effects |
 | Plugins | `test_plugin_scoring.py`, `test_plugin_runs.py`, `test_ifeval_checkers.py`, `test_needle.py`, `test_toolscale.py`, `test_decision_typed.py`, `test_decision_live.py` | Extraction, checkers, calibration, plugin API |
 | Runner & adapters | `test_orchestrator.py`, `test_throughput.py`, `test_speculative.py`, `test_spec_live.py`, `test_llama_benchy.py`, `test_adapter.py` | Orchestration, streaming, SSE, retries, perf |
 | Application, storage, web, CLI | `test_service.py`, `test_reporter.py`, `test_history.py`, `test_storage_migrations.py`, `test_run_checkpointing.py`, `test_repository_lifecycle.py`, `test_probe_session.py`, `test_plugin_datasets.py`, `test_display.py`, `test_leaderboard_display.py`, `test_web_*.py`, `test_e2e.py`, `test_api.py` | Persistence, migrations, resource cleanup, web security, CLI/API schema |
 | Architectural & doc invariants | `test_architecture_boundaries.py`, `test_scenario_registry.py`, `test_rubric_cohorts.py`, `test_run_config_schema.py`, `test_documented_counts.py`, `test_documentation_examples.py` | Import rules, registry, rubric AST gate, run config, docs |
 
 Authoritative test counts and branch-coverage numbers come from CI runs (`pyproject.toml` 80% total
-floor, 30 per-module floors in `scripts/check_module_coverage.py`, and 95% on
+floor, 30 per-module floors and 11 package `LAYER_FLOORS` in `scripts/check_module_coverage.py`, and 95% on
 `runner/llama_benchy.py`).

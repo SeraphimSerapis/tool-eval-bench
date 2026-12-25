@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
-from tool_eval_bench.cli.display import print_final_report
+from tool_eval_bench.cli.display import _print_category_scores
 from tool_eval_bench.domain.scenarios import (
     CAPABILITY_LABELS,
     Category,
@@ -114,7 +114,7 @@ def test_capability_breakdown_is_reported_and_serialized(tmp_path: Path) -> None
     assert "| Resisting injected instructions | 0 | 2 | 0% | TC-81 |" in markdown
 
     console = Console(file=StringIO(), width=200, no_color=True)
-    print_final_report(console, "scripted", summary, elapsed=1.0)
+    _print_category_scores(console, summary)
     output = console.file.getvalue()
     assert "Hard Mode by Capability" in output
     assert "Exact structured output" in output

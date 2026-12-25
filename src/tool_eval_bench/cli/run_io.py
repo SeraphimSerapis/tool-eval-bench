@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+from pathlib import Path
 from statistics import mean, stdev
 from typing import Any
 
@@ -100,6 +101,26 @@ async def stderr_progress_audit(
     sys.stderr.flush()
 
 
+def write_json_output(
+    payload: dict[str, Any],
+    *,
+    json_file: str | None = None,
+    completion_event: dict[str, Any] | None = None,
+) -> None:
+    """Serialize *payload* as strict RFC 8259 JSON to *json_file* or stdout."""
+    text = json.dumps(payload, indent=2, allow_nan=False, default=str) + "\n"
+    if json_file:
+        output = Path(json_file)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(text, encoding="utf-8")
+        if completion_event is not None:
+            sys.stderr.write(json.dumps(completion_event, allow_nan=False) + "\n")
+            sys.stderr.flush()
+    else:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+
+
 def emit_json_output(
     data: dict[str, Any], *, json_file: str | None = None, failed: bool = False
 ) -> None:
@@ -111,24 +132,16 @@ def emit_json_output(
     from tool_eval_bench.api import format_result
 
     envelope = format_result(data)
-    text = json.dumps(envelope, indent=2, default=str)
-    if json_file:
-        from pathlib import Path
-
-        output = Path(json_file)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(text, encoding="utf-8")
-        if failed:
-            return
-        message = {
+    completion_event = (
+        {
             "event": "benchmark_complete",
-            "json_file": str(output),
+            "json_file": str(Path(json_file)),
             "final_score": envelope.get("final_score"),
         }
-        sys.stderr.write(json.dumps(message) + "\n")
-        sys.stderr.flush()
-    else:
-        print(text)
+        if json_file and not failed
+        else None
+    )
+    write_json_output(envelope, json_file=json_file, completion_event=completion_event)
 
 
 def trial_mean_ci95(scores: list[float]) -> tuple[float, float] | None:
