@@ -10,7 +10,11 @@ from typing import Any
 import httpx
 import pytest
 
-from tool_eval_bench.adapters.measurement import HTTPMeasurementClient
+from tool_eval_bench.adapters.http_retry import ClientLifecycleState
+from tool_eval_bench.adapters.measurement import (
+    HTTPMeasurementClient,
+    _ConfiguredMeasurementClient,
+)
 from tool_eval_bench.runner import context_pressure, speculative, throughput
 
 
@@ -205,29 +209,74 @@ async def test_http_measurement_client_lifecycle_lazy_reentrant_and_aclose() -> 
         timeout=1.0,
         transport=httpx.MockTransport(handler),
     )
-    assert client._owned_client is None  # noqa: SLF001
+    assert client._lifecycle.state is ClientLifecycleState.UNOPENED  # noqa: SLF001
+    assert client._client is None  # noqa: SLF001
     await client.aclose()  # safe no-op when never entered
+    assert client._lifecycle.state is ClientLifecycleState.CLOSED  # noqa: SLF001
 
     async with client:
-        first_pool = client._owned_client  # noqa: SLF001
+        first_pool = client._client  # noqa: SLF001
         assert first_pool is not None
+        assert client._lifecycle.state is ClientLifecycleState.OPEN  # noqa: SLF001
+        with pytest.raises(RuntimeError, match="already open"):
+            async with client:
+                pass
         assert (await client.models()).json()["count"] == 1
-    assert client._owned_client is None  # noqa: SLF001
+    assert client._lifecycle.state is ClientLifecycleState.CLOSED  # noqa: SLF001
+    assert client._client is None  # noqa: SLF001
     assert first_pool.is_closed
 
     async with client:
-        second_pool = client._owned_client  # noqa: SLF001
+        second_pool = client._client  # noqa: SLF001
         assert second_pool is not None and second_pool is not first_pool
+        assert client._lifecycle.state is ClientLifecycleState.OPEN  # noqa: SLF001
         assert (await client.models()).json()["count"] == 2
+    assert client._lifecycle.state is ClientLifecycleState.CLOSED  # noqa: SLF001
     assert second_pool.is_closed
 
-    # Standalone usage without async with + explicit aclose()
+    # Standalone usage without async with + external close reconciliation
     assert (await client.models()).json()["count"] == 3
-    standalone_pool = client._owned_client  # noqa: SLF001
+    standalone_pool = client._client  # noqa: SLF001
     assert standalone_pool is not None
+    assert client._lifecycle.state is ClientLifecycleState.OPEN  # noqa: SLF001
+    await standalone_pool.aclose()
+    assert client._lifecycle.state is ClientLifecycleState.CLOSED  # noqa: SLF001
+    assert client._client is None  # noqa: SLF001
+
+    # Reopens cleanly after external close and supports explicit _client injection
+    injected = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client._client = injected  # noqa: SLF001
+    assert client._lifecycle.state is ClientLifecycleState.OPEN  # noqa: SLF001
+    assert client._client is injected  # noqa: SLF001
+    assert (await client.models()).json()["count"] == 4
     await client.aclose()
-    assert client._owned_client is None  # noqa: SLF001
-    assert standalone_pool.is_closed
+    assert client._lifecycle.state is ClientLifecycleState.CLOSED  # noqa: SLF001
+    assert client._client is None  # noqa: SLF001
+    assert injected.is_closed
+
+    # Standalone call followed by explicit aclose()
+    assert (await client.models()).json()["count"] == 5
+    final_pool = client._client  # noqa: SLF001
+    assert final_pool is not None
+    await client.aclose()
+    assert client._client is None  # noqa: SLF001
+    assert final_pool.is_closed
+
+
+@pytest.mark.asyncio
+async def test_configured_measurement_client_requires_client_when_none() -> None:
+    unconfigured = _ConfiguredMeasurementClient(base_url="http://test", api_key=None)
+    with pytest.raises(RuntimeError, match="not configured"):
+        await unconfigured.models()
+
+    injected = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"data": []}))
+    )
+    try:
+        configured = _ConfiguredMeasurementClient(injected, base_url="http://test", api_key=None)
+        assert (await configured.models()).json() == {"data": []}
+    finally:
+        await injected.aclose()
 
 
 @pytest.mark.asyncio

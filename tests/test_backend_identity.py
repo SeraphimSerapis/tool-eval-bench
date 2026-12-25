@@ -766,3 +766,109 @@ def test_engine_probe_hypothesis_invariants():
 
     check_backend_from_models()
     check_vllm_version()
+
+
+@pytest.mark.parametrize(
+    ("version_result", "expected_engine_name"),
+    [
+        (httpx.ReadTimeout("slow"), None),
+        (httpx.RemoteProtocolError("bad response"), None),
+        (httpx.ConnectError("refused"), None),
+        (httpx.Response(404), "vLLM"),
+    ],
+    ids=["single-timeout-degraded", "http-protocol-error", "connect-error", "http-404-response"],
+)
+async def test_vllm_label_requires_response_not_just_non_open_circuit(
+    monkeypatch, version_result, expected_engine_name
+):
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/version":
+            if isinstance(version_result, Exception):
+                raise version_result
+            return version_result
+        return httpx.Response(404)
+
+    _install(monkeypatch, respond)
+    info = await metadata._probe_engine("http://test", None, "vllm")
+    assert info.get("engine_name") == expected_engine_name
+
+
+async def test_vllm_label_omitted_when_models_connect_error_short_circuits_version(monkeypatch):
+    def respond(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    _install(monkeypatch, respond)
+    info = await metadata._probe_engine("http://test", None, "vllm")
+    assert "engine_name" not in info
+
+
+@pytest.mark.parametrize(
+    ("first_body", "expected_paths", "expected_max_len"),
+    [
+        ({"max_model_len": 4096}, ["/first"], 4096),
+        ({}, ["/first", "/second"], 8192),
+    ],
+    ids=["stops-after-step-populates-key", "continues-when-key-absent"],
+)
+async def test_run_declarative_probe_evaluates_stop_key_post_step(
+    first_body, expected_paths, expected_max_len
+):
+    from tool_eval_bench.utils.engine_probe import (
+        _DeclarativeEngineProbe,
+        _JsonProbeStep,
+        _ProbeSession,
+        _run_declarative_probe,
+    )
+
+    seen_paths: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        if request.url.path == "/first":
+            return httpx.Response(200, json=first_body)
+        return httpx.Response(200, json={"max_model_len": 8192})
+
+    spec = _DeclarativeEngineProbe(
+        display_name="TestEngine",
+        steps=(
+            _JsonProbeStep(
+                "/first",
+                "first",
+                lambda b: {"max_model_len": b["max_model_len"]} if "max_model_len" in b else {},
+                stop_if_key_present="max_model_len",
+            ),
+            _JsonProbeStep("/second", "second", lambda b: {"max_model_len": b["max_model_len"]}),
+        ),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        result = await _run_declarative_probe(
+            spec, "http://test", None, session=_ProbeSession(client)
+        )
+
+    assert seen_paths == expected_paths
+    assert result == {"engine_name": "TestEngine", "max_model_len": expected_max_len}
+
+
+async def test_identify_unlabelled_returns_none_on_miss_before_props_fallback(monkeypatch):
+    from tool_eval_bench.utils.engine_probe import _identify_unlabelled, _ProbeSession
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda req: httpx.Response(404))
+    ) as client:
+        assert await _identify_unlabelled("http://test", None, session=_ProbeSession(client)) == (
+            None,
+            None,
+        )
+
+    # _probe_engine still falls back to llama.cpp /props shape detection on (None, None).
+    _install(
+        monkeypatch,
+        lambda req: (
+            httpx.Response(200, json=LLAMA_PROPS)
+            if req.url.path == "/props"
+            else httpx.Response(404)
+        ),
+    )
+    info = await metadata._probe_engine("http://test", None, "unknown")
+    assert info["engine_name"] == "llama.cpp"
+    assert info["engine_version"] == "b11418-9871df591"

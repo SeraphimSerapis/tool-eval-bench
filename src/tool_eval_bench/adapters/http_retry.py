@@ -17,10 +17,10 @@ import math
 import random
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from enum import Enum
 from typing import Any, Protocol, TypeVar
 
 import httpx
@@ -198,15 +198,19 @@ class _StreamAccumulator(Protocol):
 
 
 __all__ = [
+    "AsyncClientLifecycle",
+    "ClientLifecycleState",
     "DEFAULT_MAX_RATE_LIMIT_RETRIES",
     "DEFAULT_MAX_RETRIES",
     "MAX_PRE_EVENT_CHARS",
     "PreEventLines",
     "RateLimitCoordinator",
     "RateLimitObserver",
+    "RateLimitPermit",
     "RateLimitStatus",
     "RetryingHTTPAdapter",
     "SseDataBuffer",
+    "ThrottlePhase",
     "_backoff_delay",
     "_daily_quota_exhaustion",
     "_rate_limit_delay",
@@ -216,6 +220,99 @@ __all__ = [
     "sse_payload",
     "stream_error_is_infrastructure",
 ]
+
+
+class ClientLifecycleState(Enum):
+    """Explicit lifecycle state for a lazily created ``httpx.AsyncClient``."""
+
+    UNOPENED = "unopened"
+    OPEN = "open"
+    CLOSED = "closed"
+
+
+class AsyncClientLifecycle:
+    """Own creation, entry, external-close sync, and shutdown of one ``httpx.AsyncClient``.
+
+    Defaults to strict one-shot semantics: double ``aenter()`` raises
+    ``RuntimeError("HTTP client is already open")`` and post-close access raises
+    ``RuntimeError("HTTP client is closed")``. Callers that intentionally reuse
+    an adapter object after ``aclose()`` pass ``allow_reopen=True``.
+    """
+
+    def __init__(
+        self,
+        client_factory: Callable[[], httpx.AsyncClient],
+        *,
+        allow_reopen: bool = False,
+    ) -> None:
+        self._client_factory = client_factory
+        self._allow_reopen = allow_reopen
+        self._client: httpx.AsyncClient | None = None
+        self._state = ClientLifecycleState.UNOPENED
+
+    def _sync_closed_state(self) -> None:
+        if self._client is not None and self._client.is_closed:
+            self._client = None
+            self._state = ClientLifecycleState.CLOSED
+
+    @property
+    def state(self) -> ClientLifecycleState:
+        """Current lifecycle state, reconciled if the underlying client closed externally."""
+        self._sync_closed_state()
+        return self._state
+
+    @property
+    def client(self) -> httpx.AsyncClient | None:
+        """Active open client, or None when unopened or closed."""
+        self._sync_closed_state()
+        return self._client
+
+    def set_client(self, client: httpx.AsyncClient | None) -> None:
+        """Install or clear a client instance (primarily for test injection)."""
+        self._client = client
+        if client is None:
+            self._state = ClientLifecycleState.UNOPENED
+        elif client.is_closed:
+            self._state = ClientLifecycleState.CLOSED
+        else:
+            self._state = ClientLifecycleState.OPEN
+
+    def get_client(self) -> httpx.AsyncClient:
+        """Return the active client, creating it lazily on first use."""
+        self._sync_closed_state()
+        if self._state is ClientLifecycleState.CLOSED and not self._allow_reopen:
+            raise RuntimeError("HTTP client is closed")
+        if self._client is None:
+            self._client = self._client_factory()
+            self._state = ClientLifecycleState.OPEN
+        return self._client
+
+    async def aenter(self) -> httpx.AsyncClient:
+        """Create and enter a fresh client, rejecting double-enter and post-close reuse."""
+        self._sync_closed_state()
+        if self._state is ClientLifecycleState.CLOSED and not self._allow_reopen:
+            raise RuntimeError("HTTP client is closed")
+        if self._state is ClientLifecycleState.OPEN:
+            raise RuntimeError("HTTP client is already open")
+        client = self._client_factory()
+        self._client = client
+        self._state = ClientLifecycleState.OPEN
+        try:
+            await client.__aenter__()
+        except BaseException:
+            if self._client is client:
+                self._client = None
+                self._state = ClientLifecycleState.CLOSED
+            raise
+        return client
+
+    async def aclose(self) -> None:
+        """Detach and close the active client idempotently."""
+        client = self._client
+        self._client = None
+        self._state = ClientLifecycleState.CLOSED
+        if client is not None and not client.is_closed:
+            await client.aclose()
 
 
 def _backoff_delay(attempt: int, response: httpx.Response | None = None) -> float:
@@ -252,11 +349,22 @@ class RateLimitStatus:
     pacing_seconds: float
 
 
-RateLimitObserver = Callable[[RateLimitStatus], None]
+class ThrottlePhase(Enum):
+    """Coarse throttling phase of a ``RateLimitCoordinator``."""
 
-_ACQUIRED_GENERATION: ContextVar[tuple[RateLimitCoordinator, int] | None] = ContextVar(
-    "_acquired_generation", default=None
-)
+    IDLE = "idle"
+    PAUSED = "paused"
+    PACING = "pacing"
+
+
+@dataclass(frozen=True, slots=True)
+class RateLimitPermit:
+    """Generation token issued by ``RateLimitCoordinator.acquire()``."""
+
+    generation: int
+
+
+RateLimitObserver = Callable[[RateLimitStatus], None]
 
 
 class RateLimitCoordinator:
@@ -294,6 +402,15 @@ class RateLimitCoordinator:
         self._total_wait = 0.0
 
     @property
+    def phase(self) -> ThrottlePhase:
+        """Current throttling phase relative to the monotonic clock."""
+        if time.monotonic() < self._pause_until:
+            return ThrottlePhase.PAUSED
+        if self._min_interval > 0.0:
+            return ThrottlePhase.PACING
+        return ThrottlePhase.IDLE
+
+    @property
     def min_interval(self) -> float:
         """Current spacing between request starts (0.0 when unthrottled)."""
         return self._min_interval
@@ -321,7 +438,7 @@ class RateLimitCoordinator:
         except Exception:  # pragma: no cover - display must never break a run
             logger.debug("Rate-limit observer raised", exc_info=True)
 
-    async def acquire(self) -> int:
+    async def acquire(self) -> RateLimitPermit:
         """Wait for this request's turn under the current pacing and pause."""
         while True:
             async with self._lock:
@@ -337,11 +454,12 @@ class RateLimitCoordinator:
                     try:
                         await asyncio.sleep(delay)
                     except BaseException:
-                        if (
-                            self._pressure_generation == generation
-                            and self._next_slot == reserved_next
-                        ):
-                            self._next_slot = start
+                        async with self._lock:
+                            if (
+                                self._pressure_generation == generation
+                                and self._next_slot == reserved_next
+                            ):
+                                self._next_slot = start
                         raise
 
                 async with self._lock:
@@ -357,18 +475,28 @@ class RateLimitCoordinator:
                         # waiting for the same slot rather than reserving another.
                         delay = start - now
                         continue
-                    _ACQUIRED_GENERATION.set((self, generation))
-                    return generation
+                    return RateLimitPermit(generation=generation)
 
-    async def on_rate_limited(self, delay: float, *, generation: int | None = None) -> None:
+    async def on_rate_limited(
+        self,
+        delay: float,
+        *,
+        permit: RateLimitPermit | None = None,
+        generation: int | None = None,
+    ) -> None:
         """Record a 429: pause everyone and widen the spacing."""
+        resolved_generation = permit.generation if permit is not None else generation
         async with self._lock:
             now = time.monotonic()
-            target_pause = now + delay
-            if generation is not None and generation < self._pressure_generation:
+            target_pause = now + max(0.0, delay)
+            # Count only the non-overlapping extension beyond any active pause.
+            effective_wait = max(0.0, target_pause - max(now, self._pause_until))
+            if resolved_generation is not None and resolved_generation < self._pressure_generation:
                 if target_pause > self._pause_until:
-                    self._total_wait += target_pause - max(now, self._pause_until)
                     self._pause_until = target_pause
+                    self._total_wait += effective_wait
+                    self._pressure_generation += 1
+                    self._successes = 0
                 self._next_slot = max(self._next_slot, self._pause_until)
                 self._retries += 1
                 interval = self._min_interval
@@ -381,17 +509,25 @@ class RateLimitCoordinator:
                 self._pressure_generation += 1
                 self._successes = 0
                 self._retries += 1
-                self._total_wait += delay
+                self._total_wait += effective_wait
                 interval = self._min_interval
         logger.debug("Rate limited; pacing requests %.2fs apart", interval)
         self._notify()
 
-    async def on_success(self, generation: int | None = None) -> None:
+    async def on_success(
+        self,
+        permit: RateLimitPermit | None = None,
+        *,
+        generation: int | None = None,
+    ) -> None:
         """Record a healthy response, relaxing pacing after a quiet stretch."""
+        resolved_generation = permit.generation if permit is not None else generation
         async with self._lock:
             if self._min_interval <= 0.0:
                 return
-            if generation is not None and generation != self._pressure_generation:
+            if resolved_generation is not None and resolved_generation != self._pressure_generation:
+                return
+            if time.monotonic() < self._pause_until:
                 return
             self._successes += 1
             if self._successes < _PACING_DECAY_AFTER_SUCCESSES:
@@ -402,6 +538,47 @@ class RateLimitCoordinator:
             interval = self._min_interval
         logger.debug("Rate limit eased; pacing now %.2fs apart", interval)
         self._notify()
+
+
+class _RetryKind(Enum):
+    """Disposition of a retryable attempt failure."""
+
+    RATE_LIMIT = "rate_limit"
+    TRANSIENT = "transient"
+
+
+@dataclass(frozen=True, slots=True)
+class _RetryAction:
+    """Explicit retry decision produced by classifying a failed attempt."""
+
+    kind: _RetryKind
+    delay: float
+    reason: str
+    attempt: int
+    total_attempts: int
+
+
+class _SsePhase(Enum):
+    """Lifecycle phase for a single SSE response stream."""
+
+    PRE_EVENT = "pre_event"
+    STREAMING = "streaming"
+    DONE = "done"
+
+
+@dataclass(frozen=True, slots=True)
+class _SseRetryRequired:
+    """Outcome signaling one parameter-fallback retry after a 4xx rejection."""
+
+
+@dataclass(frozen=True, slots=True)
+class _SseCompleted:
+    """Outcome carrying the terminal result of one SSE stream attempt."""
+
+    result: ChatCompletionResult
+
+
+_SseAttemptOutcome = _SseRetryRequired | _SseCompleted
 
 
 class RetryingHTTPAdapter:
@@ -428,13 +605,32 @@ class RetryingHTTPAdapter:
         session_header: str | None = None,
         max_concurrency: int | None = None,
     ) -> None:
-        self._client: httpx.AsyncClient | None = None
         self._max_retries = max_retries
         self._max_rate_limit_retries = max_rate_limit_retries
         self._rate_limits = RateLimitCoordinator(observer=rate_limit_observer)
         self._default_headers: dict[str, str] = dict(default_headers or {})
         self._session_header = session_header or None
         self._max_concurrency = max_concurrency
+        self._lifecycle = AsyncClientLifecycle(self._build_client, allow_reopen=True)
+
+    @property
+    def _client(self) -> httpx.AsyncClient | None:
+        return self._lifecycle.client
+
+    @_client.setter
+    def _client(self, client: httpx.AsyncClient | None) -> None:
+        self._lifecycle.set_client(client)
+
+    def _build_client(self) -> httpx.AsyncClient:
+        """Create the shared client without a fixed timeout (overridden per request)."""
+        concurrency = self._max_concurrency or 0
+        return httpx.AsyncClient(
+            timeout=httpx.Timeout(120.0),  # generous default; overridden per-request
+            limits=httpx.Limits(
+                max_connections=max(20, concurrency + 4),
+                max_keepalive_connections=max(10, concurrency),
+            ),
+        )
 
     def _request_headers(
         self, headers: Mapping[str, str], conversation_id: str | None
@@ -453,23 +649,11 @@ class RetryingHTTPAdapter:
         per-request timeouts to avoid mismatch between warm-up (60s),
         throughput (180s), and scenario requests.
         """
-        if self._client is None or self._client.is_closed:
-            concurrency = self._max_concurrency or 0
-            self._client = httpx.AsyncClient(
-                timeout=httpx.Timeout(120.0),  # generous default; overridden per-request
-                limits=httpx.Limits(
-                    max_connections=max(20, concurrency + 4),
-                    max_keepalive_connections=max(10, concurrency),
-                ),
-            )
-        return self._client
+        return self._lifecycle.get_client()
 
     async def aclose(self) -> None:
         """Close the underlying HTTP client (releases connections)."""
-        client = self._client
-        self._client = None
-        if client is not None and not client.is_closed:
-            await client.aclose()
+        await self._lifecycle.aclose()
 
     @property
     def rate_limit_status(self) -> RateLimitStatus:
@@ -480,17 +664,12 @@ class RetryingHTTPAdapter:
         """Route rate-limit status changes to a progress display."""
         self._rate_limits.set_observer(observer)
 
-    def _resolved_generation(self, pre_generation: int) -> int:
-        acquired = _ACQUIRED_GENERATION.get()
-        if acquired is not None and acquired[0] is self._rate_limits:
-            return acquired[1]
-        return pre_generation
-
-    async def _with_retries(
+    async def _run_with_retries(
         self,
-        attempt: Callable[[], Awaitable[_T]],
+        attempt: Callable[[RateLimitPermit], Awaitable[_T]],
         *,
         url: str,
+        acquire_permit: bool,
         max_retries: int | None = None,
         max_rate_limit_retries: int | None = None,
     ) -> _T:
@@ -511,23 +690,23 @@ class RetryingHTTPAdapter:
         retry_index = 0
         rate_limit_retries = 0
         while True:
-            rate_limited = False
-            pre_generation = self._rate_limits.generation
-            token = _ACQUIRED_GENERATION.set(None)
-            generation = pre_generation
+            permit = (
+                await self._rate_limits.acquire()
+                if acquire_permit
+                else RateLimitPermit(generation=self._rate_limits.generation)
+            )
+            action: _RetryAction
             try:
-                result = await attempt()
-                generation = self._resolved_generation(pre_generation)
+                result = await attempt(permit)
                 err_status = getattr(result, "transport_error_status", None)
                 is_malformed = bool(getattr(result, "malformed", False))
                 if not is_malformed and (
                     err_status is None
                     or (err_status < 500 and err_status not in RETRYABLE_STATUS_CODES)
                 ):
-                    await self._rate_limits.on_success(generation)
+                    await self._rate_limits.on_success(permit)
                 return result
             except httpx.HTTPStatusError as exc:
-                generation = self._resolved_generation(pre_generation)
                 # The message quotes the full request URL. Callers keep str(exc)
                 # in traces, reports and stored scores, so redact it in place
                 # before any of the re-raises below; type and response survive.
@@ -535,8 +714,7 @@ class RetryingHTTPAdapter:
                 status = exc.response.status_code
                 if status not in RETRYABLE_STATUS_CODES:
                     raise
-                rate_limited = status == 429
-                if rate_limited:
+                if status == 429:
                     exhaustion = _daily_quota_exhaustion(exc.response)
                     if exhaustion is not None:
                         logger.warning(
@@ -548,46 +726,78 @@ class RetryingHTTPAdapter:
                     if rate_limit_retries >= rate_limit_budget:
                         raise
                     rate_limit_retries += 1
-                    delay = _rate_limit_delay(rate_limit_retries - 1, exc.response)
-                    attempt_label = (rate_limit_retries, rate_limit_budget)
+                    action = _RetryAction(
+                        kind=_RetryKind.RATE_LIMIT,
+                        delay=_rate_limit_delay(rate_limit_retries - 1, exc.response),
+                        reason=f"HTTP {status}",
+                        attempt=rate_limit_retries,
+                        total_attempts=rate_limit_budget,
+                    )
                 else:
                     if retry_index >= budget:
                         raise
                     delay = _backoff_delay(retry_index, exc.response)
                     retry_index += 1
-                    attempt_label = (retry_index + 1, budget + 1)
-                reason = f"HTTP {status}"
+                    action = _RetryAction(
+                        kind=_RetryKind.TRANSIENT,
+                        delay=delay,
+                        reason=f"HTTP {status}",
+                        attempt=retry_index + 1,
+                        total_attempts=budget + 1,
+                    )
             except (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError) as exc:
                 if retry_index >= budget:
                     raise
                 delay = _backoff_delay(retry_index)
                 retry_index += 1
-                attempt_label = (retry_index + 1, budget + 1)
-                reason = type(exc).__name__
-            finally:
-                _ACQUIRED_GENERATION.reset(token)
+                action = _RetryAction(
+                    kind=_RetryKind.TRANSIENT,
+                    delay=delay,
+                    reason=type(exc).__name__,
+                    attempt=retry_index + 1,
+                    total_attempts=budget + 1,
+                )
 
-            if rate_limited:
+            if action.kind is _RetryKind.RATE_LIMIT:
                 # Hold every other in-flight request too, and widen the spacing
                 # between requests so the retry does not walk into the same wall.
-                await self._rate_limits.on_rate_limited(delay, generation=generation)
+                await self._rate_limits.on_rate_limited(action.delay, permit=permit)
                 # Logged at debug: throttling is surfaced through the progress
                 # display instead, so it does not interleave with result lines.
                 logger.debug(
                     "Rate limited by %s; waiting %.2fs before retry %d/%d",
                     _redact_url(url),
-                    delay,
-                    *attempt_label,
+                    action.delay,
+                    action.attempt,
+                    action.total_attempts,
                 )
             else:
                 logger.info(
                     "Transient failure from %s (%s); retrying in %.2fs (attempt %d/%d)",
                     _redact_url(url),
-                    reason,
-                    delay,
-                    *attempt_label,
+                    action.reason,
+                    action.delay,
+                    action.attempt,
+                    action.total_attempts,
                 )
-                await asyncio.sleep(delay)
+                await asyncio.sleep(action.delay)
+
+    async def _with_retries(
+        self,
+        attempt: Callable[[], Awaitable[_T]],
+        *,
+        url: str,
+        max_retries: int | None = None,
+        max_rate_limit_retries: int | None = None,
+    ) -> _T:
+        """Compatibility wrapper for callers that manage acquisition inside ``attempt``."""
+        return await self._run_with_retries(
+            lambda _permit: attempt(),
+            url=url,
+            acquire_permit=False,
+            max_retries=max_retries,
+            max_rate_limit_retries=max_rate_limit_retries,
+        )
 
     @staticmethod
     def _malformed_result(elapsed_ms: float) -> ChatCompletionResult:
@@ -684,13 +894,14 @@ class RetryingHTTPAdapter:
         """Merge headers, acquire rate-limit pacing, and dispatch with shared retries."""
         merged_headers = self._request_headers(headers, conversation_id)
         req_timeout = httpx.Timeout(timeout_seconds)
+        # Keep the caller's dict untouched if a parameter-fallback callback updates payload.
+        attempt_payload = dict(payload)
 
-        async def attempt() -> ChatCompletionResult:
-            await self._rate_limits.acquire()
+        async def attempt(_permit: RateLimitPermit) -> ChatCompletionResult:
             client = self._get_client()
-            return await request_fn(client, url, payload, merged_headers, req_timeout)
+            return await request_fn(client, url, attempt_payload, merged_headers, req_timeout)
 
-        return await self._with_retries(attempt, url=url)
+        return await self._run_with_retries(attempt, url=url, acquire_permit=True)
 
     async def _execute_json_request(
         self,
@@ -712,16 +923,19 @@ class RetryingHTTPAdapter:
         active_logger = target_logger or logger
         for attempt_idx in range(max_attempts):
             started = time.perf_counter()
-            response = await client.post(url, json=payload, headers=headers, timeout=timeout)
+            response = await client.post(url, json=dict(payload), headers=headers, timeout=timeout)
             elapsed_ms = (time.perf_counter() - started) * 1000
             try:
                 response.raise_for_status()
             except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                if status >= 500 or status in RETRYABLE_STATUS_CODES:
+                    raise
                 body_text = exc.response.text
                 if (
                     attempt_idx == 0
                     and retry_on_error is not None
-                    and retry_on_error(exc.response.status_code, body_text)
+                    and retry_on_error(status, body_text)
                 ):
                     await self._rate_limits.acquire()
                     continue
@@ -732,9 +946,7 @@ class RetryingHTTPAdapter:
                     body_text,
                     label=error_label,
                     log_level=(
-                        error_log_level(exc.response.status_code)
-                        if error_log_level is not None
-                        else logging.WARNING
+                        error_log_level(status) if error_log_level is not None else logging.WARNING
                     ),
                     is_infrastructure=(
                         is_infrastructure_error(body_text)
@@ -743,7 +955,7 @@ class RetryingHTTPAdapter:
                     ),
                     target_logger=active_logger,
                 )
-                if graceful is None:
+                if graceful is None:  # pragma: no cover - guarded by status check above
                     raise
                 return graceful
             try:
@@ -758,6 +970,136 @@ class RetryingHTTPAdapter:
                 return self._malformed_result(elapsed_ms)
             return parsed
         raise AssertionError("unreachable")  # pragma: no cover
+
+    async def _consume_sse_response(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        *,
+        attempt_idx: int,
+        make_accumulator: Callable[[], _StreamAccumulator],
+        parse_fallback_body: Callable[[Any, float], ChatCompletionResult | None],
+        timeout: httpx.Timeout | None,
+        retry_on_error: Callable[[int, str], bool] | None,
+        label: str,
+        error_log_level: Callable[[int], int] | None,
+        is_infrastructure_error: Callable[[str], bool] | None,
+        handle_error_line: bool,
+        active_logger: logging.Logger,
+    ) -> _SseAttemptOutcome:
+        """Consume one streaming POST response and return a tagged retry or completion outcome."""
+        started = time.perf_counter()
+        accumulator = make_accumulator()
+        phase = _SsePhase.PRE_EVENT
+        unparsed_lines = PreEventLines()
+        pending_graceful: tuple[httpx.HTTPStatusError, str] | None = None
+        early_result: ChatCompletionResult | None = None
+        fallback_result: ChatCompletionResult | None = None
+
+        async with client.stream(
+            "POST", url, json=payload, headers=headers, timeout=timeout
+        ) as response:
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                if status >= 500 or status in RETRYABLE_STATUS_CODES:
+                    await exc.response.aread()
+                    raise
+                body_bytes = await exc.response.aread()
+                full_body_text = body_bytes.decode("utf-8", errors="replace")
+                if (
+                    attempt_idx == 0
+                    and retry_on_error is not None
+                    and retry_on_error(status, full_body_text)
+                ):
+                    return _SseRetryRequired()
+                pending_graceful = (exc, full_body_text)
+            else:
+                non_sse = await self._try_non_sse_json_fallback(
+                    response, url, started, parse_fallback_body, active_logger
+                )
+                if non_sse is not None:
+                    fallback_result = non_sse
+                else:
+                    sse_buffer = SseDataBuffer()
+                    async for raw_line in response.aiter_lines():
+                        line = raw_line.rstrip("\r")
+                        if phase is _SsePhase.PRE_EVENT:
+                            unparsed_lines.add(line)
+                        if handle_error_line and line.startswith("error:"):
+                            sse_buffer.reset()
+                            chunk: dict[str, Any] = {"error": parse_sse_error_field(line[6:])}
+                            phase = _SsePhase.STREAMING
+                            early = accumulator.consume(chunk, started)
+                            if early is not None:
+                                early_result = early
+                                break
+                            continue
+
+                        payload_str = sse_payload(line)
+                        if payload_str is None:
+                            if line == "" or line.startswith(("event:", "id:", "retry:")):
+                                sse_buffer.reset()
+                            continue
+                        if not payload_str.strip():
+                            sse_buffer.reset()
+                            continue
+                        if payload_str.strip() == "[DONE]":
+                            sse_buffer.reset()
+                            # Transition directly to DONE so a bare [DONE] with zero
+                            # prior events never falsely records STREAMING phase.
+                            phase = _SsePhase.DONE
+                            break
+
+                        parsed_chunk = sse_buffer.push_data(payload_str)
+                        if not isinstance(parsed_chunk, dict):
+                            continue
+                        phase = _SsePhase.STREAMING
+                        early = accumulator.consume(parsed_chunk, started)
+                        if early is not None:
+                            early_result = early
+                            break
+
+        if fallback_result is not None:
+            return _SseCompleted(fallback_result)
+        if early_result is not None:
+            return _SseCompleted(early_result)
+
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        if pending_graceful is not None:
+            graceful_exc, full_body_text = pending_graceful
+            status = graceful_exc.response.status_code
+            graceful = self._graceful_error(
+                graceful_exc,
+                url,
+                elapsed_ms,
+                full_body_text,
+                label=label,
+                log_level=(
+                    error_log_level(status) if error_log_level is not None else logging.WARNING
+                ),
+                is_infrastructure=(
+                    is_infrastructure_error(full_body_text)
+                    if is_infrastructure_error is not None
+                    else False
+                ),
+                target_logger=active_logger,
+            )
+            if graceful is None:  # pragma: no cover - guarded by status check above
+                raise graceful_exc
+            return _SseCompleted(graceful)
+
+        if phase is _SsePhase.PRE_EVENT:
+            data = unparsed_lines.json()
+            parsed = parse_fallback_body(data, elapsed_ms) if data is not None else None
+            if parsed is not None:
+                return _SseCompleted(parsed)
+            active_logger.warning("Malformed stream from %s: no SSE data event", _redact_url(url))
+            return _SseCompleted(self._malformed_result(elapsed_ms))
+        return _SseCompleted(accumulator.finalize(elapsed_ms, saw_done=(phase is _SsePhase.DONE)))
 
     async def _execute_sse_stream(
         self,
@@ -782,111 +1124,24 @@ class RetryingHTTPAdapter:
         active_logger = target_logger or logger
         label = stream_error_label or error_label
         for attempt_idx in range(max_attempts):
-            started = time.perf_counter()
-            accumulator = make_accumulator()
-            saw_event = False
-            saw_done = False
-            unparsed_lines = PreEventLines()
-            retry_needed = False
-
-            async with client.stream(
-                "POST", url, json=payload, headers=headers, timeout=timeout
-            ) as response:
-                try:
-                    response.raise_for_status()
-                except httpx.HTTPStatusError as exc:
-                    elapsed_ms = (time.perf_counter() - started) * 1000
-                    if (
-                        exc.response.status_code >= 500
-                        or exc.response.status_code in RETRYABLE_STATUS_CODES
-                    ):
-                        await exc.response.aread()
-                        raise
-                    body_bytes = await exc.response.aread()
-                    full_body_text = body_bytes.decode("utf-8", errors="replace")
-                    if (
-                        attempt_idx == 0
-                        and retry_on_error is not None
-                        and retry_on_error(exc.response.status_code, full_body_text)
-                    ):
-                        retry_needed = True
-                    else:
-                        graceful = self._graceful_error(
-                            exc,
-                            url,
-                            elapsed_ms,
-                            full_body_text,
-                            label=label,
-                            log_level=(
-                                error_log_level(exc.response.status_code)
-                                if error_log_level is not None
-                                else logging.WARNING
-                            ),
-                            is_infrastructure=(
-                                is_infrastructure_error(full_body_text)
-                                if is_infrastructure_error is not None
-                                else False
-                            ),
-                            target_logger=active_logger,
-                        )
-                        if graceful is None:
-                            raise
-                        return graceful
-
-                if not retry_needed:
-                    non_sse = await self._try_non_sse_json_fallback(
-                        response, url, started, parse_fallback_body, active_logger
-                    )
-                    if non_sse is not None:
-                        return non_sse
-
-                    sse_buffer = SseDataBuffer()
-                    async for raw_line in response.aiter_lines():
-                        line = raw_line.rstrip("\r")
-                        if not saw_event:
-                            unparsed_lines.add(line)
-                        if handle_error_line and line.startswith("error:"):
-                            sse_buffer.reset()
-                            chunk: dict[str, Any] = {"error": parse_sse_error_field(line[6:])}
-                            saw_event = True
-                            early = accumulator.consume(chunk, started)
-                            if early is not None:
-                                return early
-                            continue
-
-                        payload_str = sse_payload(line)
-                        if payload_str is None:
-                            if line == "" or line.startswith(("event:", "id:", "retry:")):
-                                sse_buffer.reset()
-                            continue
-                        if not payload_str.strip():
-                            sse_buffer.reset()
-                            continue
-                        if payload_str.strip() == "[DONE]":
-                            sse_buffer.reset()
-                            saw_event = True
-                            saw_done = True
-                            break
-
-                        parsed_chunk = sse_buffer.push_data(payload_str)
-                        if not isinstance(parsed_chunk, dict):
-                            continue
-                        saw_event = True
-                        early = accumulator.consume(parsed_chunk, started)
-                        if early is not None:
-                            return early
-
-            if retry_needed:
+            outcome = await self._consume_sse_response(
+                client,
+                url,
+                dict(payload),
+                headers,
+                attempt_idx=attempt_idx,
+                make_accumulator=make_accumulator,
+                parse_fallback_body=parse_fallback_body,
+                timeout=timeout,
+                retry_on_error=retry_on_error,
+                label=label,
+                error_log_level=error_log_level,
+                is_infrastructure_error=is_infrastructure_error,
+                handle_error_line=handle_error_line,
+                active_logger=active_logger,
+            )
+            if isinstance(outcome, _SseRetryRequired):
                 await self._rate_limits.acquire()
                 continue
-            break
-
-        elapsed_ms = (time.perf_counter() - started) * 1000
-        if not saw_event:
-            data = unparsed_lines.json()
-            parsed = parse_fallback_body(data, elapsed_ms) if data is not None else None
-            if parsed is not None:
-                return parsed
-            active_logger.warning("Malformed stream from %s: no SSE data event", _redact_url(url))
-            return self._malformed_result(elapsed_ms)
-        return accumulator.finalize(elapsed_ms, saw_done=saw_done)
+            return outcome.result
+        raise AssertionError("unreachable")  # pragma: no cover

@@ -19,6 +19,7 @@ from typing import Any, Protocol, cast
 
 import httpx
 
+from tool_eval_bench.adapters.http_retry import AsyncClientLifecycle
 from tool_eval_bench.domain.measurement import MeasurementResponse
 from tool_eval_bench.utils.urls import (
     chat_completions_url,
@@ -55,7 +56,7 @@ class _ConfiguredMeasurementClient:
 
     def __init__(
         self,
-        client: _HTTPClient,
+        client: _HTTPClient | None = None,
         *,
         base_url: str,
         api_key: str | None,
@@ -68,7 +69,7 @@ class _ConfiguredMeasurementClient:
         from *base_url*, which is how a non-OpenAI wire format reuses this
         client without a second implementation.
         """
-        self._client = client
+        self._configured_client = client
         self._base_url = base_url
         self._api_key = api_key
         self._completion_url = completion_url or chat_completions_url(base_url)
@@ -88,7 +89,9 @@ class _ConfiguredMeasurementClient:
 
     def _get_http_client(self) -> _HTTPClient:
         """Return the client used to issue measurement requests."""
-        return self._client
+        if self._configured_client is None:
+            raise RuntimeError("HTTP client is not configured")
+        return self._configured_client
 
     async def tokenize(self, *, model: str, text: str) -> MeasurementResponse:
         """Count tokens server-side, for prompt sizing that matches the model.
@@ -250,7 +253,6 @@ class HTTPMeasurementClient(_ConfiguredMeasurementClient):
         silently mix one explicit bound with httpx's default for the other.
         """
         super().__init__(
-            cast(_HTTPClient, None),
             base_url=base_url,
             api_key=api_key,
             completion_url=completion_url,
@@ -260,7 +262,17 @@ class HTTPMeasurementClient(_ConfiguredMeasurementClient):
         self._max_connections = max_connections
         self._max_keepalive_connections = max_keepalive_connections
         self._transport = transport
-        self._owned_client: httpx.AsyncClient | None = None
+        # Existing callers and tests re-enter `async with client` across phases
+        # and make standalone calls after exit, so allow reopening after close.
+        self._lifecycle = AsyncClientLifecycle(self._build_client, allow_reopen=True)
+
+    @property
+    def _client(self) -> httpx.AsyncClient | None:
+        return self._lifecycle.client
+
+    @_client.setter
+    def _client(self, client: httpx.AsyncClient | None) -> None:
+        self._lifecycle.set_client(client)
 
     def _build_client(self) -> httpx.AsyncClient:
         if self._max_connections is not None and self._max_keepalive_connections is not None:
@@ -274,30 +286,16 @@ class HTTPMeasurementClient(_ConfiguredMeasurementClient):
         return httpx.AsyncClient(timeout=httpx.Timeout(self._timeout), transport=self._transport)
 
     def _get_http_client(self) -> _HTTPClient:
-        if self._owned_client is None or self._owned_client.is_closed:
-            self._owned_client = self._build_client()
-            self._client = cast(_HTTPClient, self._owned_client)
-        return cast(_HTTPClient, self._owned_client)
+        return cast(_HTTPClient, self._lifecycle.get_client())
 
     async def __aenter__(self) -> HTTPMeasurementClient:
         """Open the underlying connection pool."""
-        client = (
-            self._build_client()
-            if self._owned_client is None or self._owned_client.is_closed
-            else self._owned_client
-        )
-        await client.__aenter__()
-        self._owned_client = client
-        self._client = cast(_HTTPClient, client)
+        await self._lifecycle.aenter()
         return self
 
     async def aclose(self) -> None:
         """Close the owned connection pool if one has been created."""
-        client = self._owned_client
-        self._owned_client = None
-        self._client = cast(_HTTPClient, None)
-        if client is not None and not client.is_closed:
-            await client.aclose()
+        await self._lifecycle.aclose()
 
     async def __aexit__(self, *args: object) -> None:
         """Close the pool, whether or not the measurement run succeeded."""

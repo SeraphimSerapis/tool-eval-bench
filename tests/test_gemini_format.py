@@ -13,6 +13,7 @@ from tool_eval_bench.adapters import http_retry
 from tool_eval_bench.adapters.factory import build_adapter
 from tool_eval_bench.adapters.gemini import (
     GeminiAdapter,
+    _Chunks,
     _generation_config,
     _to_gemini_contents,
     _to_gemini_schema,
@@ -862,3 +863,123 @@ async def test_gemini_adapter_wire_payload_effort_and_explicit_override() -> Non
 
     assert seen_payloads[0]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "XHIGH"}
     assert seen_payloads[1]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 4096}
+
+
+def test_chunks_result_does_not_mutate_tool_calls_in_place() -> None:
+    chunks = _Chunks()
+    chunks.add(_cand(_fc_part("first"), _fc_part("second", call_id="explicit_2")))
+
+    first = chunks.result(elapsed_ms=1.0)
+    second = chunks.result(elapsed_ms=2.0)
+
+    assert [c.id for c in first.tool_calls] == ["tool_call_1", "explicit_2"]
+    assert [c.id for c in second.tool_calls] == ["tool_call_1", "explicit_2"]
+    assert chunks.tool_calls[0].id == ""
+    assert chunks.tool_calls[1].id == "explicit_2"
+    assert first.tool_calls[0] is not chunks.tool_calls[0]
+
+
+@pytest.mark.parametrize(
+    ("chunk_list", "expected_content", "expected_finish", "expected_reasoning"),
+    [
+        (
+            [
+                {"promptFeedback": {"blockReason": "SAFETY"}},
+                _cand(finish="STOP"),
+            ],
+            "[no content: SAFETY]",
+            "safety",
+            None,
+        ),
+        (
+            [
+                {"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}},
+            ],
+            "[no content: PROHIBITED_CONTENT]",
+            "prohibited_content",
+            None,
+        ),
+        (
+            [
+                {"promptFeedback": {"blockReason": "SAFETY"}},
+                _cand({"text": "allowed"}, finish="STOP"),
+            ],
+            "allowed",
+            "stop",
+            None,
+        ),
+        (
+            [
+                {"promptFeedback": {"blockReason": "SAFETY"}},
+                _cand({"text": "thinking", "thought": True}, finish="STOP"),
+            ],
+            "",
+            "stop",
+            "thinking",
+        ),
+        (
+            [
+                {"promptFeedback": {"blockReason": "SAFETY"}},
+                _cand(_fc_part("lookup"), finish="STOP"),
+            ],
+            "",
+            "stop",
+            None,
+        ),
+        (
+            [
+                {"promptFeedback": {"blockReason": "SAFETY"}},
+                _cand(finish="MAX_TOKENS"),
+            ],
+            "[no content: MAX_TOKENS]",
+            "length",
+            None,
+        ),
+        (
+            [_cand(finish="STOP")],
+            "",
+            "stop",
+            None,
+        ),
+    ],
+)
+def test_chunks_block_reason_precedence(
+    chunk_list: list[dict[str, Any]],
+    expected_content: str,
+    expected_finish: str | None,
+    expected_reasoning: str | None,
+) -> None:
+    chunks = _Chunks()
+    for chunk in chunk_list:
+        chunks.add(chunk)
+
+    res = chunks.result(elapsed_ms=1.0)
+    assert res.content == expected_content
+    assert res.finish_reason == expected_finish
+    assert res.reasoning == expected_reasoning
+
+
+def test_chunks_consume_ignores_chunks_after_error() -> None:
+    chunks = _Chunks()
+    assert chunks.consume(_cand({"text": "prefix"}), started=0.0) is None
+    err = chunks.consume({"error": {"code": 503, "message": "overloaded"}}, started=0.0)
+    assert err is not None
+    assert err.transport_error_status == 503
+    assert chunks._terminated is True  # noqa: SLF001
+
+    assert (
+        chunks.consume(
+            _cand(
+                {"text": "late"},
+                _fc_part("should_not_appear"),
+                finish="STOP",
+                usageMetadata={"promptTokenCount": 99},
+            ),
+            started=0.0,
+        )
+        is None
+    )
+    assert chunks.texts == ["prefix"]
+    assert chunks.tool_calls == []
+    assert chunks.raw_finish_reason is None
+    assert chunks.usage == {}

@@ -14,6 +14,18 @@ from tool_eval_bench.adapters.kl_client import (
     DriftProtocolError,
     DriftRouteError,
     HTTPDriftClient,
+    LogprobsKind,
+    _ActiveRoute,
+    _ChatFailed,
+    _ChatNotRun,
+    _ChatVerified,
+    _InvariantCheckFailed,
+    _InvariantCheckPassed,
+    _ProbeFailure,
+    _Rejected,
+    _SelectedCandidate,
+    _TokenIdState,
+    _Unprobed,
     validate_neutral_sampling,
 )
 from tool_eval_bench.domain.kl_drift import DriftProbeSpec, compute_prompt_sha256
@@ -852,15 +864,20 @@ class TestReviewRegressionsClient:
             assert chat_calls == calls_after_first
 
             # Raising call retries and propagates error instead of returning True.
+            assert isinstance(client._chat_preflight_state, _ChatFailed)
+            with pytest.raises(DriftClientError):
+                await client._ensure_chat_preflight(k=5, raise_on_error=True)
+            assert chat_calls == calls_after_first + 1
             with pytest.raises(DriftClientError):
                 await client.capture_distribution(
                     _probe(interface="chat_turn_start", messages=(("user", "hi"),)), k=5
                 )
-            assert chat_calls == calls_after_first + 1
+            assert chat_calls == calls_after_first + 2
 
             # Once endpoint recovers, raising preflight retries, verifies, and caches success.
             chat_should_fail = False
             assert await client._ensure_chat_preflight(k=5, raise_on_error=True) is True
+            assert isinstance(client._chat_preflight_state, _ChatVerified)
             calls_after_recover = chat_calls
             assert await client._ensure_chat_preflight(k=5, raise_on_error=False) is True
             assert chat_calls == calls_after_recover
@@ -965,15 +982,299 @@ class TestReviewRegressionsClient:
             route=explicit_route,  # type: ignore[arg-type]
             transport=httpx.MockTransport(handler),
         ) as client:
+            assert isinstance(client._chat_preflight_state, _ChatNotRun)
+            assert client._token_id_state is _TokenIdState.ENABLED
+            if explicit_route is None:
+                assert isinstance(client._probe_state, _Unprobed)
+            else:
+                assert client._probe_state == _ActiveRoute(
+                    route="openai_completions",
+                    identity_mode=None,
+                    certified_top_k=False,
+                    explicit=True,
+                )
+
             ok_cap = await client.probe_capability(k=5)
             assert ok_cap.supported is True
-            assert client._active_route == "openai_completions"
-            assert client._identity_mode == "text_compat"
-            assert client._certified_top_k is True
+            assert client._probe_state == _ActiveRoute(
+                route="openai_completions",
+                identity_mode="text_compat",
+                certified_top_k=True,
+                explicit=explicit_route is not None,
+            )
 
             fail = True
             bad_cap = await client.probe_capability(k=5)
             assert bad_cap.supported is False
-            assert client._active_route is None
-            assert client._identity_mode is None
-            assert client._certified_top_k is False
+            assert isinstance(client._probe_state, _Rejected)
+            assert client._probe_state.reason == bad_cap.rejection_reason
+            assert client._probe_state.explicit_route == explicit_route
+            if explicit_route is not None:
+                assert client._candidate_routes() == [explicit_route]
+                with pytest.raises(DriftRouteError, match="Explicit route"):
+                    await client.capture_distribution(
+                        _probe(interface="chat_turn_start", messages=(("user", "hi"),)), k=5
+                    )
+
+    @pytest.mark.asyncio
+    async def test_failed_chat_reprobe_clears_verified_chat_state(self) -> None:
+        fail = False
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if fail:
+                return httpx.Response(500, text="chat down")
+            body = json.loads(request.content)
+            k = body["top_logprobs"]
+            toks = _diffuse_tokens(min(k, 8))
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "logprobs": {
+                                "content": [
+                                    {
+                                        "token": "tok0",
+                                        "logprob": toks[0][2],
+                                        "top_logprobs": [
+                                            {
+                                                "token": txt,
+                                                "logprob": lp,
+                                                "bytes": list(txt.encode("utf-8")),
+                                            }
+                                            for _, txt, lp in toks
+                                        ],
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+
+        async with HTTPDriftClient(
+            base_url="http://localhost:8000",
+            model="m",
+            route="openai_chat_turn_start",
+            transport=httpx.MockTransport(handler),
+        ) as client:
+            ok_cap = await client.probe_capability(k=5)
+            assert ok_cap.supported is True
+            assert isinstance(client._probe_state, _ActiveRoute)
+            assert isinstance(client._chat_preflight_state, _ChatVerified)
+
+            fail = True
+            bad_cap = await client.probe_capability(k=5)
+            assert bad_cap.supported is False
+            assert isinstance(client._probe_state, _Rejected)
+            assert client._probe_state.explicit_route == "openai_chat_turn_start"
+            assert isinstance(client._chat_preflight_state, _ChatFailed)
+            assert client._chat_preflight_state.error == bad_cap.rejection_reason
+
+    @pytest.mark.asyncio
+    async def test_explicit_route_unverified_capture_and_token_id_state(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            if isinstance(body["prompt"], list):
+                return httpx.Response(400, json={"error": {"message": "prompt must be a string"}})
+            k = body["logprobs"]
+            toks = _diffuse_tokens(min(k, 8))
+            return httpx.Response(
+                200,
+                json={"choices": [{"logprobs": {"top_logprobs": [{t: lp for _, t, lp in toks}]}}]},
+            )
+
+        async with HTTPDriftClient(
+            base_url="http://localhost:8000",
+            model="m",
+            route="openai_completions",
+            transport=httpx.MockTransport(handler),
+        ) as client:
+            assert client._probe_state == _ActiveRoute(
+                route="openai_completions",
+                identity_mode=None,
+                certified_top_k=False,
+                explicit=True,
+            )
+            assert client._token_id_state is _TokenIdState.ENABLED
+            captured = await client.capture_distribution(_probe(), k=5, prefix_ids=(1, 2, 3))
+            assert captured.distribution.certified_top_k is False
+            assert captured.prefix_ids is None
+            assert client._token_id_state is _TokenIdState.DISABLED
+
+    @pytest.mark.parametrize(
+        ("kind", "expected_raw"),
+        [
+            ("raw", True),
+            ("processed", False),
+            ("unknown", False),
+        ],
+    )
+    def test_invariant_check_result_raw_logprobs_consistency(
+        self, kind: LogprobsKind, expected_raw: bool
+    ) -> None:
+        passed = _InvariantCheckPassed(
+            uniform_mode="token_id",
+            certified_top_k=expected_raw,
+            logprobs_kind=kind,
+            max_top_k=5,
+            warnings=(),
+        )
+        failed = _InvariantCheckFailed(
+            reason="rejected",
+            logprobs_kind=kind,
+            max_top_k=5,
+        )
+        assert passed.raw_logprobs is expected_raw
+        assert failed.raw_logprobs is expected_raw
+
+    @pytest.mark.asyncio
+    async def test_select_candidate_route_and_midturn_auto_probe_guards(self) -> None:
+        comp_calls = 0
+
+        def partial_fail_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal comp_calls
+            if request.url.path == "/v1/completions":
+                comp_calls += 1
+                if comp_calls == 1:
+                    # Peaked top1 >= 0.98 triggers a second diffuse prompt on the same route.
+                    return httpx.Response(
+                        200,
+                        json={
+                            "choices": [{"logprobs": {"top_logprobs": [{"tok0": math.log(0.99)}]}}]
+                        },
+                    )
+                return httpx.Response(500, text="second diffuse prompt failed")
+            if request.url.path == "/completion":
+                body = json.loads(request.content)
+                toks = _diffuse_tokens(min(body["n_probs"], 8))
+                return httpx.Response(
+                    200,
+                    json={
+                        "completion_probabilities": [
+                            {
+                                "id": 100,
+                                "token": "tok0",
+                                "logprob": toks[0][2],
+                                "top_logprobs": [
+                                    {"id": tid, "token": txt, "logprob": lp}
+                                    for tid, txt, lp in toks
+                                ],
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(404)
+
+        async with HTTPDriftClient(
+            base_url="http://localhost:8000",
+            model="m",
+            transport=httpx.MockTransport(partial_fail_handler),
+        ) as client:
+            selection = await client._select_candidate_route(
+                ["openai_completions", "llamacpp_native"], k=5, pinned_route=None
+            )
+            assert isinstance(selection, _SelectedCandidate)
+            assert selection.route == "llamacpp_native"
+            assert comp_calls == 2
+
+            # Pinned route returns _ProbeFailure immediately on non-absent failure.
+            comp_calls = 0
+            pinned_failure = await client._select_candidate_route(
+                ["openai_completions", "llamacpp_native"],
+                k=5,
+                pinned_route="openai_completions",
+            )
+            assert isinstance(pinned_failure, _ProbeFailure)
+            assert pinned_failure.route == "openai_completions"
+            assert "second diffuse prompt failed" in pinned_failure.reason
+
+        # Auto-probe selecting chat-only refuses mid-turn completions probe.
+        def chat_only_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/chat/completions":
+                body = json.loads(request.content)
+                toks = _diffuse_tokens(min(body["top_logprobs"], 8))
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "logprobs": {
+                                    "content": [
+                                        {
+                                            "token": "tok0",
+                                            "logprob": toks[0][2],
+                                            "top_logprobs": [
+                                                {
+                                                    "token": txt,
+                                                    "logprob": lp,
+                                                    "bytes": list(txt.encode("utf-8")),
+                                                }
+                                                for _, txt, lp in toks
+                                            ],
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(404)
+
+        async with HTTPDriftClient(
+            base_url="http://localhost:8000",
+            model="m",
+            transport=httpx.MockTransport(chat_only_handler),
+        ) as chat_only_client:
+            with pytest.raises(DriftRouteError, match="chat fallback is forbidden"):
+                await chat_only_client.capture_distribution(_probe(interface="completions"), k=5)
+
+        # Auto-probe failing all routes raises DriftProtocolError for mid-turn probe.
+        async with HTTPDriftClient(
+            base_url="http://localhost:8000",
+            model="m",
+            transport=httpx.MockTransport(lambda _r: httpx.Response(404)),
+        ) as absent_client:
+            with pytest.raises(DriftProtocolError, match="HTTP 404"):
+                await absent_client.capture_distribution(_probe(interface="completions"), k=5)
+
+        # Exhausting all diffuse prompts with peaked top1 still returns last candidate.
+        async with HTTPDriftClient(
+            base_url="http://localhost:8000",
+            model="m",
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(
+                    200,
+                    json={"choices": [{"logprobs": {"top_logprobs": [{"tok0": math.log(0.99)}]}}]},
+                )
+            ),
+        ) as peaked_client:
+            peaked_sel = await peaked_client._select_candidate_route(
+                ["openai_completions"], k=5, pinned_route="openai_completions"
+            )
+            assert isinstance(peaked_sel, _SelectedCandidate)
+            assert peaked_sel.probe.probe_id == "__capability_diffuse_2"
+
+    @pytest.mark.asyncio
+    async def test_lifecycle_guards_double_enter_and_post_close(self) -> None:
+        client = HTTPDriftClient(
+            base_url="http://localhost:8000",
+            model="m",
+            transport=httpx.MockTransport(lambda _r: httpx.Response(404)),
+        )
+        # Lazy creation works before explicit close.
+        assert client._get_client().is_closed is False
+        # Double-enter while already open is rejected.
+        with pytest.raises(RuntimeError, match="already open"):
+            await client.__aenter__()
+
+        await client.aclose()
+        # Repeated aclose() is idempotent.
+        await client.aclose()
+        # Post-close access and re-entry are rejected because allow_reopen=False.
+        with pytest.raises(RuntimeError, match="closed"):
+            client._get_client()
+        with pytest.raises(RuntimeError, match="closed"):
+            await client.__aenter__()
+        with pytest.raises(RuntimeError, match="closed"):
+            await client.probe_capability(k=5)

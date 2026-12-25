@@ -15,7 +15,14 @@ import httpx
 import pytest
 
 from tool_eval_bench.adapters import http_retry
-from tool_eval_bench.adapters.http_retry import RetryingHTTPAdapter, _daily_quota_exhaustion
+from tool_eval_bench.adapters.http_retry import (
+    AsyncClientLifecycle,
+    ClientLifecycleState,
+    RateLimitPermit,
+    RetryingHTTPAdapter,
+    ThrottlePhase,
+    _daily_quota_exhaustion,
+)
 from tool_eval_bench.adapters.openai_compat import (
     DEFAULT_MAX_RATE_LIMIT_RETRIES,
     DEFAULT_MAX_RETRIES,
@@ -662,12 +669,12 @@ async def test_rate_limit_coordinator_stale_success_locked_cancel_and_burst_coal
 ) -> None:
     # A1.1: pre-429 responses (stale generation) do not relax pacing after a 429.
     coord = RateLimitCoordinator(step_seconds=0.5, max_interval_seconds=4.0)
-    gen0 = await coord.acquire()
-    assert gen0 == 0
-    await coord.on_rate_limited(0.0, generation=gen0)
+    permit0 = await coord.acquire()
+    assert permit0 == RateLimitPermit(generation=0)
+    await coord.on_rate_limited(0.0, permit=permit0)
     assert coord.min_interval == 0.5
     for _ in range(8):
-        await coord.on_success(gen0)
+        await coord.on_success(permit0)
     assert coord.min_interval == 0.5
     assert coord._successes == 0  # noqa: SLF001
 
@@ -679,16 +686,16 @@ async def test_rate_limit_coordinator_stale_success_locked_cancel_and_burst_coal
         nonlocal notifications
         notifications += 1
 
-    gen1 = coord.generation
+    permit1 = RateLimitPermit(generation=coord.generation)
     for _ in range(7):
-        await coord.on_success(gen1)
+        await coord.on_success(generation=permit1.generation)
     assert coord.min_interval == 0.5
-    await asyncio.gather(*(coord.on_success(gen1) for _ in range(4)))
+    await asyncio.gather(*(coord.on_success(permit1) for _ in range(4)))
     assert coord.min_interval == 0.0
     assert coord._successes == 0  # noqa: SLF001
     assert notifications == 1
 
-    # A1.3: cancelling acquire while _lock is held still rolls back _next_slot.
+    # A1.3: cancelling acquire while _lock is held waits for _lock before rolling back _next_slot.
     coord_cancel = RateLimitCoordinator(step_seconds=5.0, max_interval_seconds=10.0)
     await coord_cancel.on_rate_limited(5.0)
     slot_before = coord_cancel._next_slot  # noqa: SLF001
@@ -699,15 +706,17 @@ async def test_rate_limit_coordinator_stale_success_locked_cancel_and_burst_coal
     assert coord_cancel._next_slot > slot_before  # noqa: SLF001
     async with coord_cancel._lock:  # noqa: SLF001
         waiter.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await waiter
+        await _REAL_SLEEP(0)
+        assert coord_cancel._next_slot > slot_before  # noqa: SLF001
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
     assert coord_cancel._next_slot == pytest.approx(slot_before)  # noqa: SLF001
     virtual_clock.sleep_gate.set()
 
     # A1.4: simultaneous 429 burst from same generation coalesces interval, wait, and preserves _next_slot.
     coord_burst = RateLimitCoordinator(step_seconds=0.5, max_interval_seconds=8.0)
-    g = await coord_burst.acquire()
-    await coord_burst.on_rate_limited(2.0, generation=g)
+    permit = await coord_burst.acquire()
+    await coord_burst.on_rate_limited(2.0, permit=permit)
     # Queue a gen-1 waiter so _next_slot advances ahead of _pause_until.
     virtual_clock.requested.clear()
     virtual_clock.sleep_gate = asyncio.Event()
@@ -715,16 +724,18 @@ async def test_rate_limit_coordinator_stale_success_locked_cancel_and_burst_coal
     while not virtual_clock.requested:
         await _REAL_SLEEP(0)
     slot_after_queue = coord_burst._next_slot  # noqa: SLF001
-    # Coalesced 429 from stale generation=g with shorter delay must not double interval,
-    # double-count overlapping wait, or pull _next_slot backward.
-    await coord_burst.on_rate_limited(1.0, generation=g)
+    # Coalesced 429 from stale permit with shorter delay must not double interval,
+    # double-count overlapping wait, bump generation, or pull _next_slot backward.
+    await coord_burst.on_rate_limited(1.0, permit=permit)
     assert coord_burst.min_interval == pytest.approx(0.5)
     assert coord_burst.status().total_wait_seconds == pytest.approx(2.0)
+    assert coord_burst.generation == 1
     assert coord_burst._next_slot == pytest.approx(slot_after_queue)  # noqa: SLF001
-    # Coalesced 429 with longer delay only adds the non-overlapping extension.
-    await coord_burst.on_rate_limited(3.5, generation=g)
+    # Coalesced 429 with longer delay only adds the non-overlapping extension and bumps generation.
+    await coord_burst.on_rate_limited(3.5, permit=permit)
     assert coord_burst.min_interval == pytest.approx(0.5)
     assert coord_burst.status().total_wait_seconds == pytest.approx(3.5)
+    assert coord_burst.generation == 2
     assert coord_burst._next_slot >= coord_burst._pause_until  # noqa: SLF001
     virtual_clock.sleep_gate.set()
     await queued
@@ -800,3 +811,337 @@ async def test_with_retries_ignores_malformed_and_stale_pre429_successes_and_acl
     await close_task
     assert adapter2._client is recreated  # noqa: SLF001
     await adapter2.aclose()
+
+
+@pytest.mark.asyncio
+async def test_throttle_phase_pause_blocks_decay_and_overlapping_waits(
+    virtual_clock: _VirtualClock,
+) -> None:
+    coord = RateLimitCoordinator(step_seconds=0.5, max_interval_seconds=4.0)
+    assert coord.phase is ThrottlePhase.IDLE
+
+    p0 = await coord.acquire()
+    await coord.on_rate_limited(5.0, permit=p0)
+    assert coord.phase is ThrottlePhase.PAUSED
+    assert coord.min_interval == pytest.approx(0.5)
+    assert coord.status().total_wait_seconds == pytest.approx(5.0)
+    assert coord.generation == 1
+
+    # Overlapping current-generation 429 inside the active pause does not double-count wait.
+    await coord.on_rate_limited(2.0, generation=coord.generation)
+    assert coord.status().total_wait_seconds == pytest.approx(5.0)
+    assert coord.min_interval == pytest.approx(1.0)
+    assert coord.generation == 2
+
+    # Extending past the active pause adds only the marginal extension.
+    await coord.on_rate_limited(7.0, generation=coord.generation)
+    assert coord.status().total_wait_seconds == pytest.approx(7.0)
+    assert coord.min_interval == pytest.approx(2.0)
+    assert coord.generation == 3
+
+    # Successes during an active pause cannot decay _min_interval or advance _successes.
+    active = RateLimitPermit(generation=coord.generation)
+    for _ in range(16):
+        await coord.on_success(active)
+    assert coord.phase is ThrottlePhase.PAUSED
+    assert coord.min_interval == pytest.approx(2.0)
+    assert coord._successes == 0  # noqa: SLF001
+
+    # Once the pause expires, phase moves to PACING and sustained successes relax to IDLE.
+    virtual_clock._now += 7.0  # noqa: SLF001
+    assert coord.phase is ThrottlePhase.PACING
+    for _ in range(24):
+        await coord.on_success(active)
+    assert coord.min_interval == pytest.approx(0.0)
+    assert coord.phase is ThrottlePhase.IDLE
+
+
+@pytest.mark.asyncio
+async def test_execute_chat_permit_flow_payload_isolation_and_429_guard(
+    virtual_clock: _VirtualClock,
+) -> None:
+    calls = 0
+    seen_payloads: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json=_OK)
+
+    adapter = _adapter(handler)
+    adapter._rate_limits = RateLimitCoordinator(step_seconds=0.5, max_interval_seconds=4.0)  # noqa: SLF001
+    await adapter._rate_limits.on_rate_limited(0.0)  # noqa: SLF001
+    adapter._rate_limits._successes = 7  # noqa: SLF001
+    assert adapter._rate_limits.generation == 1  # noqa: SLF001
+
+    # Queue _execute_chat behind a sleep, then bump generation to 2 before acquire finishes.
+    virtual_clock.sleep_gate = asyncio.Event()
+
+    async def mutating_request(
+        _client: httpx.AsyncClient,
+        _url: str,
+        req_payload: dict[str, object],
+        _headers: dict[str, str],
+        _timeout: httpx.Timeout,
+    ) -> ChatCompletionResult:
+        seen_payloads.append(dict(req_payload))
+        req_payload["mutated"] = True
+        return ChatCompletionResult(content="ok")
+
+    caller_payload: dict[str, object] = {"model": "m"}
+    task = asyncio.create_task(
+        adapter._execute_chat(  # noqa: SLF001
+            url="http://x/v1/chat/completions",
+            payload=caller_payload,
+            headers={},
+            timeout_seconds=5.0,
+            conversation_id=None,
+            request_fn=mutating_request,
+        )
+    )
+    await _REAL_SLEEP(0)
+    # Pause and bump generation while the waiter is still inside acquire().
+    await adapter._rate_limits.on_rate_limited(0.5)  # noqa: SLF001
+    adapter._rate_limits._successes = 7  # noqa: SLF001
+    virtual_clock.sleep_gate.set()
+    result = await task
+    assert result.content == "ok"
+    assert caller_payload == {"model": "m"}
+    assert seen_payloads == [{"model": "m"}]
+    # The request acquired generation=2 inside _run_with_retries, so its success relaxed gen 2.
+    assert adapter._rate_limits.min_interval == pytest.approx(0.5)  # noqa: SLF001
+
+    # Cancelling a waiter after a newer 429 bumped generation must not roll back the new slot.
+    coord_gen_change = RateLimitCoordinator(step_seconds=5.0, max_interval_seconds=10.0)
+    await coord_gen_change.on_rate_limited(5.0)
+    virtual_clock.requested.clear()
+    virtual_clock.sleep_gate = asyncio.Event()
+    waiter = asyncio.create_task(coord_gen_change.acquire())
+    while not virtual_clock.requested:
+        await _REAL_SLEEP(0)
+    await coord_gen_change.on_rate_limited(8.0)
+    slot_after_new_429 = coord_gen_change._next_slot  # noqa: SLF001
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert coord_gen_change._next_slot == pytest.approx(slot_after_new_429)  # noqa: SLF001
+    virtual_clock.sleep_gate.set()
+    await adapter.aclose()
+
+
+@pytest.mark.asyncio
+async def test_execute_json_request_does_not_bypass_429_tracking(no_sleep) -> None:
+    rl_calls = 0
+
+    def rl_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal rl_calls
+        rl_calls += 1
+        if rl_calls == 1:
+            return httpx.Response(429, text="slow down")
+        return httpx.Response(200, json=_OK)
+
+    rl_adapter = _adapter(rl_handler)
+    rl_adapter._rate_limits = RateLimitCoordinator(step_seconds=0.5, max_interval_seconds=4.0)  # noqa: SLF001
+    retry_predicate_calls = 0
+
+    def always_retry(_status: int, _body: str) -> bool:
+        nonlocal retry_predicate_calls
+        retry_predicate_calls += 1
+        return True
+
+    async def json_req(
+        client: httpx.AsyncClient,
+        url: str,
+        req_payload: dict[str, object],
+        headers: dict[str, str],
+        timeout: httpx.Timeout,
+    ) -> ChatCompletionResult:
+        return await rl_adapter._execute_json_request(  # noqa: SLF001
+            client,
+            url,
+            req_payload,
+            headers,
+            parse_body=lambda _data, elapsed: ChatCompletionResult(
+                content="ok", elapsed_ms=elapsed
+            ),
+            timeout=timeout,
+            retry_on_error=always_retry,
+        )
+
+    res2 = await rl_adapter._execute_chat(  # noqa: SLF001
+        url="http://x/v1/chat/completions",
+        payload={"model": "m"},
+        headers={},
+        timeout_seconds=5.0,
+        conversation_id=None,
+        request_fn=json_req,
+    )
+    assert res2.content == "ok"
+    assert retry_predicate_calls == 0
+    assert rl_adapter.rate_limit_status.retries == 1
+    await rl_adapter.aclose()
+
+
+@pytest.mark.asyncio
+async def test_async_client_lifecycle_state_machine() -> None:
+    created: list[httpx.AsyncClient] = []
+
+    def factory() -> httpx.AsyncClient:
+        client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=_OK))
+        )
+        created.append(client)
+        return client
+
+    # Closing an unopened lifecycle transitions to CLOSED and blocks subsequent use.
+    closed_unused = AsyncClientLifecycle(factory)
+    assert closed_unused.state is ClientLifecycleState.UNOPENED
+    assert closed_unused.client is None
+    await closed_unused.aclose()
+    assert closed_unused.state is ClientLifecycleState.CLOSED
+    with pytest.raises(RuntimeError, match="HTTP client is closed"):
+        closed_unused.get_client()
+    with pytest.raises(RuntimeError, match="HTTP client is closed"):
+        await closed_unused.aenter()
+    assert created == []
+
+    # Open via aenter(), reject double aenter(), reconcile external close.
+    strict = AsyncClientLifecycle(factory)
+    c1 = await strict.aenter()
+    assert strict.state is ClientLifecycleState.OPEN
+    assert strict.get_client() is c1
+    with pytest.raises(RuntimeError, match="HTTP client is already open"):
+        await strict.aenter()
+    await c1.aclose()
+    assert strict.state is ClientLifecycleState.CLOSED
+    assert strict.client is None
+    with pytest.raises(RuntimeError, match="HTTP client is closed"):
+        strict.get_client()
+
+    # Failing __aenter__ resets state cleanly to CLOSED, without clobbering a replacement.
+    class _BoomClient:
+        is_closed = False
+
+        async def __aenter__(self) -> _BoomClient:
+            raise OSError("enter failed")
+
+        async def aclose(self) -> None:
+            self.is_closed = True
+
+    failing = AsyncClientLifecycle(lambda: _BoomClient())  # type: ignore[arg-type, return-value]
+    with pytest.raises(OSError, match="enter failed"):
+        await failing.aenter()
+    assert failing.state is ClientLifecycleState.CLOSED
+    assert failing.client is None
+
+    replacement = factory()
+
+    class _ReplacedBoomClient:
+        is_closed = False
+
+        async def __aenter__(self) -> _ReplacedBoomClient:
+            replaced_lifecycle.set_client(replacement)
+            raise OSError("replaced enter failed")
+
+        async def aclose(self) -> None:
+            self.is_closed = True
+
+    replaced_lifecycle = AsyncClientLifecycle(lambda: _ReplacedBoomClient())  # type: ignore[arg-type, return-value]
+    with pytest.raises(OSError, match="replaced enter failed"):
+        await replaced_lifecycle.aenter()
+    assert replaced_lifecycle.client is replacement
+    assert replaced_lifecycle.state is ClientLifecycleState.OPEN
+    await replaced_lifecycle.aclose()
+
+    # allow_reopen=True permits reuse after aclose() and set_client() keeps state synced.
+    reusable = AsyncClientLifecycle(factory, allow_reopen=True)
+    c2 = await reusable.aenter()
+    await reusable.aclose()
+    assert reusable.state is ClientLifecycleState.CLOSED
+    c3 = reusable.get_client()
+    assert c3 is not c2 and reusable.state is ClientLifecycleState.OPEN
+    await c3.aclose()
+    reusable.set_client(c3)
+    assert reusable.state is ClientLifecycleState.CLOSED
+    reusable.set_client(None)
+    assert reusable.state is ClientLifecycleState.UNOPENED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw_body",
+    [
+        b"data: [DONE]\n\n",
+        b'data: {"partial\n\ndata: [DONE]\n\n',
+    ],
+)
+async def test_sse_bare_done_stays_out_of_streaming_phase(raw_body: bytes) -> None:
+    class _SpyAccumulator:
+        def __init__(self) -> None:
+            self.consume_calls = 0
+            self.finalize_calls: list[tuple[float, bool]] = []
+
+        def consume(self, chunk: dict[str, object], started: float) -> ChatCompletionResult | None:
+            self.consume_calls += 1
+            return None
+
+        def finalize(self, elapsed_ms: float, *, saw_done: bool) -> ChatCompletionResult:
+            self.finalize_calls.append((elapsed_ms, saw_done))
+            return ChatCompletionResult(content="", tool_calls=[], elapsed_ms=elapsed_ms)
+
+    spy = _SpyAccumulator()
+    adapter = _adapter(
+        lambda _r: httpx.Response(
+            200, content=raw_body, headers={"content-type": "text/event-stream"}
+        )
+    )
+    result = await adapter._execute_sse_stream(  # noqa: SLF001
+        adapter._get_client(),  # noqa: SLF001
+        "http://x/v1/chat/completions",
+        {"model": "m", "stream": True},
+        {},
+        make_accumulator=lambda: spy,
+        parse_fallback_body=lambda _data, _elapsed: None,
+    )
+    assert result.content == ""
+    assert result.malformed is False
+    assert result.elapsed_ms >= 0.0
+    assert spy.consume_calls == 0
+    assert len(spy.finalize_calls) == 1
+    assert spy.finalize_calls[0][1] is True
+    await adapter.aclose()
+
+
+@pytest.mark.asyncio
+async def test_sse_non_terminal_error_line_continues_to_done() -> None:
+    chunks: list[dict[str, object]] = []
+
+    class _RecordingAccumulator:
+        def consume(self, chunk: dict[str, object], started: float) -> ChatCompletionResult | None:
+            chunks.append(chunk)
+            return None
+
+        def finalize(self, elapsed_ms: float, *, saw_done: bool) -> ChatCompletionResult:
+            return ChatCompletionResult(
+                content="ok" if saw_done else "", tool_calls=[], elapsed_ms=elapsed_ms
+            )
+
+    adapter = _adapter(
+        lambda _r: httpx.Response(
+            200,
+            content=b'error: {"message": "warn"}\n\ndata: [DONE]\n\n',
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+    result = await adapter._execute_sse_stream(  # noqa: SLF001
+        adapter._get_client(),  # noqa: SLF001
+        "http://x/v1/chat/completions",
+        {"model": "m", "stream": True},
+        {},
+        make_accumulator=_RecordingAccumulator,
+        parse_fallback_body=lambda _data, _elapsed: None,
+        handle_error_line=True,
+    )
+    assert result.content == "ok"
+    assert chunks == [{"error": {"message": "warn"}}]
+    await adapter.aclose()

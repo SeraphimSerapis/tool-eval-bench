@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any
 
 import httpx
@@ -47,12 +49,31 @@ _PROBE_TIMEOUT: float = 5  # seconds — tight timeout for engine probes
 _TIMEOUTS_BEFORE_UNREACHABLE = 2
 
 
+class _ProbeCircuitState(Enum):
+    HEALTHY = "healthy"
+    DEGRADED = "degraded"
+    OPEN = "open"
+
+
+class _ProbeOutcomeKind(Enum):
+    RESPONSE = "response"
+    TIMED_OUT = "timed_out"
+    UNREACHABLE = "unreachable"
+    HTTP_FAILED = "http_failed"
+
+
+@dataclass(frozen=True, slots=True)
+class _ProbeOutcome:
+    kind: _ProbeOutcomeKind
+    response: httpx.Response | None = None
+
+
 class _ProbeSession:
     """One connection pool shared across an endpoint's probes.
 
-    Memoizes responses by ``(url, Authorization)`` so a keyless refusal never
-    answers a keyed request, and latches ``unreachable`` on connect failures or
-    ``_TIMEOUTS_BEFORE_UNREACHABLE`` consecutive timeouts.
+    Memoizes probe outcomes by ``(url, Authorization)`` so a keyless refusal
+    never answers a keyed request, and latches the circuit breaker ``OPEN`` on
+    connect failures or ``_TIMEOUTS_BEFORE_UNREACHABLE`` consecutive timeouts.
     """
 
     def __init__(
@@ -67,9 +88,56 @@ class _ProbeSession:
         self.purpose = purpose
         self.timeout = _PROBE_TIMEOUT if timeout is None else timeout
         self.log = logger if log is None else log
-        self.unreachable = False
-        self.consecutive_timeouts = 0
-        self.responses: dict[tuple[str, str | None], httpx.Response | None] = {}
+        self._lock = threading.Lock()
+        self._circuit = _ProbeCircuitState.HEALTHY
+        self._consecutive_timeouts = 0
+        self._outcomes: dict[tuple[str, str | None], _ProbeOutcome] = {}
+
+    @property
+    def circuit_state(self) -> _ProbeCircuitState:
+        with self._lock:
+            return self._circuit
+
+    @property
+    def unreachable(self) -> bool:
+        with self._lock:
+            return self._circuit is _ProbeCircuitState.OPEN
+
+    def outcome(self, url: str, *, headers: dict[str, str]) -> _ProbeOutcome | None:
+        key = (url, headers.get("Authorization"))
+        with self._lock:
+            return self._outcomes.get(key)
+
+    def _cached_or_open_outcome(self, key: tuple[str, str | None]) -> _ProbeOutcome | None:
+        with self._lock:
+            cached = self._outcomes.get(key)
+            if cached is not None:
+                return cached
+            if self._circuit is _ProbeCircuitState.OPEN:
+                return _ProbeOutcome(_ProbeOutcomeKind.UNREACHABLE)
+            return None
+
+    def _record_outcome(
+        self, key: tuple[str, str | None], outcome: _ProbeOutcome
+    ) -> tuple[bool, int]:
+        with self._lock:
+            self._outcomes[key] = outcome
+            if self._circuit is _ProbeCircuitState.OPEN:
+                return False, self._consecutive_timeouts
+            if outcome.kind is _ProbeOutcomeKind.UNREACHABLE:
+                self._circuit = _ProbeCircuitState.OPEN
+                return False, self._consecutive_timeouts
+            if outcome.kind is _ProbeOutcomeKind.TIMED_OUT:
+                self._consecutive_timeouts += 1
+                if self._consecutive_timeouts >= _TIMEOUTS_BEFORE_UNREACHABLE:
+                    self._circuit = _ProbeCircuitState.OPEN
+                    return True, self._consecutive_timeouts
+                self._circuit = _ProbeCircuitState.DEGRADED
+                return False, self._consecutive_timeouts
+            if outcome.kind is _ProbeOutcomeKind.RESPONSE:
+                self._consecutive_timeouts = 0
+                self._circuit = _ProbeCircuitState.HEALTHY
+            return False, self._consecutive_timeouts
 
 
 @asynccontextmanager
@@ -89,48 +157,53 @@ async def _probe_session(
         yield _ProbeSession(client, purpose, timeout=effective_timeout, log=log)
 
 
-async def _probe_get(
+async def _probe_get_outcome(
     session: _ProbeSession, url: str, *, headers: dict[str, str], what: str
-) -> httpx.Response | None:
-    """GET *url*, returning ``None`` rather than raising on any failure."""
+) -> _ProbeOutcome:
+    """GET *url*, classifying failures into an explicit ``_ProbeOutcome``."""
     key = (url, headers.get("Authorization"))
-    if key in session.responses:
-        return session.responses[key]
-    if session.unreachable:
-        return None
-    resp = None
+    cached = session._cached_or_open_outcome(key)
+    if cached is not None:
+        return cached
     try:
         # httpx's timeout bounds each read, not the response: a server that
         # sends headers and then trickles its body would never trip it.
         async with asyncio.timeout(session.timeout):
             resp = await session.client.get(url, headers=headers)
     except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
-        session.unreachable = True
+        outcome = _ProbeOutcome(_ProbeOutcomeKind.UNREACHABLE)
         session.log.debug("%s probe failed, endpoint unreachable: %s", what, exc)
     # Before OSError, which the builtin TimeoutError subclasses.
     except (httpx.TimeoutException, TimeoutError) as exc:
-        session.consecutive_timeouts += 1
+        outcome = _ProbeOutcome(_ProbeOutcomeKind.TIMED_OUT)
         session.log.debug("%s probe timed out: %r", what, exc)
-        if session.consecutive_timeouts >= _TIMEOUTS_BEFORE_UNREACHABLE:
-            session.unreachable = True
-            # INFO, not WARNING: outside --json the CLI configures no logging,
-            # so a warning would print as bare text in the middle of Rich output.
-            session.log.info(
-                "The server did not answer %d probes in a row within %s s; "
-                "skipping the remaining %s probes",
-                session.consecutive_timeouts,
-                session.timeout,
-                session.purpose,
-            )
     except OSError as exc:
-        session.unreachable = True
+        outcome = _ProbeOutcome(_ProbeOutcomeKind.UNREACHABLE)
         session.log.debug("%s probe failed, endpoint unreachable: %s", what, exc)
     except httpx.HTTPError as exc:
+        outcome = _ProbeOutcome(_ProbeOutcomeKind.HTTP_FAILED)
         session.log.debug("%s probe failed: %s", what, exc)
     else:
-        session.consecutive_timeouts = 0
-    session.responses[key] = resp
-    return resp
+        outcome = _ProbeOutcome(_ProbeOutcomeKind.RESPONSE, resp)
+    opened_by_timeout, timeout_count = session._record_outcome(key, outcome)
+    if opened_by_timeout:
+        # INFO, not WARNING: outside --json the CLI configures no logging,
+        # so a warning would print as bare text in the middle of Rich output.
+        session.log.info(
+            "The server did not answer %d probes in a row within %s s; "
+            "skipping the remaining %s probes",
+            timeout_count,
+            session.timeout,
+            session.purpose,
+        )
+    return outcome
+
+
+async def _probe_get(
+    session: _ProbeSession, url: str, *, headers: dict[str, str], what: str
+) -> httpx.Response | None:
+    """GET *url*, returning ``None`` rather than raising on any failure."""
+    return (await _probe_get_outcome(session, url, headers=headers, what=what)).response
 
 
 async def _probe_json(
@@ -402,8 +475,6 @@ async def _run_declarative_probe(
     extracted: dict[str, Any] = {}
     matched = False
     for step in spec.steps:
-        if step.stop_if_key_present and step.stop_if_key_present in extracted:
-            break
         url = (
             _models_url(base_url)
             if step.use_models_url
@@ -612,14 +683,14 @@ async def _probe_rapid_mlx(
 
 async def _identify_unlabelled(
     base_url: str, api_key: str | None, *, session: _ProbeSession
-) -> tuple[str, str | None]:
+) -> tuple[str | None, str | None]:
     """Choose the metadata probe for a server the caller did not label."""
     if await _probe_vllm_version(base_url, api_key, session=session):
         return VLLM.identity
     if await _probe_litellm(base_url, api_key, session=session):
         return LITELLM.identity
     identity = await _probe_declared_identity(base_url, api_key, session=session)
-    return identity if identity else (LLAMACPP.key, None)
+    return identity if identity is not None else (None, None)
 
 
 async def probe_backend_hint(
@@ -671,6 +742,7 @@ async def _probe_engine(
         result.update(await _probe_models(base_url, api_key, model=model, session=active))
 
         identified_name: str | None = None
+        key: str | None
         if str(result.get("owned_by", "")).lower() == TENSORFOLD.declared_name("owned_by"):
             key = TENSORFOLD.key
         elif profile is None:
@@ -678,17 +750,21 @@ async def _probe_engine(
         else:
             key = profile.key
 
-        if key in _ENGINE_PROBE_SPECS:
+        if key is not None and key in _ENGINE_PROBE_SPECS:
             result.update(
                 await _run_declarative_probe(
                     _ENGINE_PROBE_SPECS[key], base_url, api_key, session=active
                 )
             )
-            if key == VLLM.key and not active.unreachable:
-                result.setdefault("engine_name", VLLM.display_name)
+            if key == VLLM.key:
+                vllm_url = _root_endpoint_url(base_url, _ENGINE_PROBE_SPECS[VLLM.key].steps[0].path)
+                vllm_outcome = active.outcome(vllm_url, headers=_auth_headers(api_key))
+                if vllm_outcome is not None and vllm_outcome.kind is _ProbeOutcomeKind.RESPONSE:
+                    result.setdefault("engine_name", VLLM.display_name)
         elif key == FLARE.key:
             result.update(await _probe_flare(base_url, api_key, model=model, session=active))
-        elif key == LLAMACPP.key:
+        elif key is None or key == LLAMACPP.key:
+            # Unlabelled misses fall back to llama.cpp /props shape detection.
             props = await _probe_props(base_url, api_key, session=active)
             # A GGUF file type cannot tell UD-Q4_K_XL or Q4_K_L from Q4_K_M, so
             # it only fills in for a name that identifies no specific type.
