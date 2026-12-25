@@ -41,6 +41,17 @@ _SELECTION_RE = re.compile(
 _OPTION_LINE_RE = re.compile(
     rf"^{_EMPH}(?:\({_EMPH}([A-D]){_EMPH}\)\.?|([A-D]){_EMPH}[.)]){_EMPH}[ \t]++{_EMPH}(?![a-z])\S"
 )
+# A first line that holds only the label ("C", "C.", "**(C)**"), with the
+# explanation below it.  Another label-only line naming a different option
+# means the reply lists labels.
+_LABEL_LINE_RE = re.compile(
+    rf"^{_EMPH}(?:\({_EMPH}([A-D]){_EMPH}\){_EMPH}\.?|([A-D]){_EMPH}[.)]?){_EMPH}[ \t]*+\r?\n"
+)
+_OTHER_LABEL_LINE_RE = re.compile(
+    rf"^[ \t]*+(?:[-*•+][ \t]++)?{_EMPH}"
+    rf"(?:\({_EMPH}([A-D]){_EMPH}\){_EMPH}\.?|([A-D]){_EMPH}[.)]?){_EMPH}[ \t]*+\r?$",
+    re.MULTILINE,
+)
 # Broader detector for subsequent option lines (indented, bulleted, or followed
 # by lower-case prose) so multi-option lists or eliminations fall through.
 _OTHER_OPTION_LINE_RE = re.compile(
@@ -55,7 +66,7 @@ _INLINE_OPTION_LIST_RE = re.compile(rf"[,;/|][ \t]++{_EMPH}[A-D]{_EMPH}[.)][ \t]
 _CONCLUSION_CUE_RE = re.compile(
     rf"(?i:\b(?:therefore|thus|hence|so|clearly|only|leaving)\b[,:]?[ \t]++)"
     rf"{_EMPH}(?:\({_EMPH}([A-D]){_EMPH}\)"
-    rf"|([A-D])(?={_EMPH}(?:[.!?]?[ \t]*+(?:\n|$)|(?i:[ \t]++(?:is[ \t]++(?:correct|right|true)|fits\b)))))"
+    rf"|([A-D])(?={_EMPH}(?:[.!?]?[ \t]*+(?:\r?\n|$)|(?i:[ \t]++(?:is[ \t]++(?:correct|right|true)|fits\b)))))"
 )
 # Bare name initials at the start of prose ("B. F. Skinner ...").
 _INITIAL_PAIR_RE = re.compile(rf"^{_EMPH}[A-D]\.[ \t]++[A-Z]\.(?:[ \t]|$)")
@@ -68,12 +79,15 @@ def _cue_letter(match: re.Match[str]) -> str:
 
 def _opening_option_letter(text: str) -> str | None:
     """Return the option letter when *text* opens with one repeated option."""
-    match = _OPTION_LINE_RE.match(text)
+    match = _OPTION_LINE_RE.match(text) or _LABEL_LINE_RE.match(text)
     if match is None:
         return None
     letter = match.group(1) or match.group(2)
     first_line, _, rest = text.partition("\n")
-    if rest and _OTHER_OPTION_LINE_RE.search(rest):
+    if rest and (
+        _OTHER_OPTION_LINE_RE.search(rest)
+        or any((m.group(1) or m.group(2)) != letter for m in _OTHER_LABEL_LINE_RE.finditer(rest))
+    ):
         return None
     if _INLINE_OPTION_LIST_RE.search(first_line[match.end() :]):
         return None

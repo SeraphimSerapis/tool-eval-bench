@@ -343,7 +343,8 @@ need chat completions only; Toolscale requires `tools` support; Decision models 
   across categories (recording `"sampling": "stratified"`). Unknown category or dataset variant names
   fail up front. Extraction checks exact single letters, `\boxed{...}`, explicit answer cues
   (prioritizing parenthesized `(X)` cues before bare letters), the label of an option repeated with
-  its text (`(C) Vitamin D`), parenthesized `(A)` to `(J)` options, and final-line standalone `A-J`
+  its text (`(C) Vitamin D`) or alone on the first line above an explanation, parenthesized `(A)` to
+  `(J)` options, and final-line standalone `A-J`
   tokens while filtering English `"I"` and `"A"` prose tokens.
 
 ### MMLU (Legacy, Massive Multitask Language Understanding)
@@ -355,7 +356,8 @@ need chat completions only; Toolscale requires `tools` support; Decision models 
 - **Sampling & scoring:** `--mmlu-limit` draws a deterministic proportional stratified sample across
   subjects (ignoring `--seed`, recording `"sampling": "stratified"`). Unknown subject/category names
   fail up front. Extraction matches single letter, explicit final answer, the label of an option
-  repeated with its text (`C. Vitamin D`), or final standalone `A-D`.
+  repeated with its text (`C. Vitamin D`) or alone on the first line above an explanation, or final
+  standalone `A-D`.
 
 ### IFEval (Instruction Following Evaluation)
 

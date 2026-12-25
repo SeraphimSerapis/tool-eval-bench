@@ -1301,6 +1301,19 @@ def test_gsm8k_evaluate_answer_cases():
         ("C. Vitamin D is wrong.\n\nTherefore, B.", ("B", "last_letter")),
         ("B. F. Skinner studied operant conditioning, so D.", ("D", "last_letter")),
         ("B. F. Skinner studied operant conditioning. (D)", ("D", "last_letter")),
+        ("C.\n\nReasoning: B is too small.", ("C", "first_letter")),
+        ("D\n\nA, B and C are all incorrect.", ("D", "first_letter")),
+        ("**(B)**\nA and C ignore the second clause.", ("B", "first_letter")),
+        ("C\n\nTherefore, B.", ("B", "last_letter")),
+        ("A\nB\nC", ("C", "last_letter")),
+        ("C.\r\n\r\nReasoning: B is too small.", ("C", "first_letter")),
+        ("C\r\n\r\nTherefore, B.\r\n", ("B", "last_letter")),
+        ("A\n- B\n- C", ("C", "last_letter")),
+        ("A.\n* B.\n* C.", ("C", "last_letter")),
+        ("A\n• B\n• C", ("C", "last_letter")),
+        ("C.\n\nReasoning: B is too small.\n\nC.", ("C", "first_letter")),
+        ("**(B)**.\nA and C ignore the second clause.", ("B", "first_letter")),
+        ("(C))\n\nReasoning: B is too small.", ("B", "last_letter")),
         ("The answer is a prime number.", (None, "none")),
         ("I choose a different approach here.", (None, "none")),
         ("", (None, "none")),
@@ -1431,6 +1444,17 @@ def test_mmlu_extract_letter_evaluate_subjects_and_prompts():
         ),
         ("J. K. Rowling wrote this series, so (B).", ("B", "first_letter")),
         ("A. Red, B. Blue, C. Green", ("C", "last_letter")),
+        ("J.\n\nReasoning: (B) is too small.", ("J", "first_letter")),
+        ("H\n\nA, B and C are all incorrect.", ("H", "first_letter")),
+        ("C\n\nTherefore (B).", ("B", "first_letter")),
+        ("J.\r\n\r\nReasoning: (B) is too small.", ("J", "first_letter")),
+        ("A\nB\nC", ("C", "first_letter")),
+        ("A\n- B\n- C", ("C", "first_letter")),
+        ("(A)\n- (B)\n- (C)", ("C", "last_letter")),
+        ("I.\nFirst step.\nII.\nSecond step.\nResult is 5.", (None, "none")),
+        ("I.\nFirst step.\nII.\nSecond step gives (C).", ("C", "first_letter")),
+        ("I\nFirst step.\nII\nSecond step gives (C).", ("C", "first_letter")),
+        ("C.\n\nReasoning: (B) is too small, so C works.\n\nC.", ("C", "first_letter")),
         ("", (None, "none")),
     ],
 )
@@ -1451,6 +1475,11 @@ async def test_mmlu_pro_evaluate_resolve_select_prompts_and_run(monkeypatch, tmp
     assert mmlu_pro_extract("The answer is (H).", num_options=4) == (None, "none")
     assert mmlu_pro_extract("(H) Only valid if ten", num_options=4) == (None, "none")
     assert mmlu_pro_extract("(D) Both (A) and (B)", num_options=4) == ("D", "first_letter")
+    assert mmlu_pro_extract("H\n\nReasoning: (B) is right.", num_options=4) == ("B", "first_letter")
+    assert mmlu_pro_extract("C\n\nElement symbol:\nH\nNot (B).", num_options=4) == (
+        "C",
+        "first_letter",
+    )
     assert mmlu_pro_extract("Consider (A) or (H).", num_options=4) == ("A", "first_letter")
     assert mmlu_pro_extract("Option A.", num_options=1) == ("A", "first_letter")
     assert mmlu_pro_extract("Option B.", num_options=4) == ("B", "first_letter")
