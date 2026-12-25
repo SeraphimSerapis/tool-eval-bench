@@ -47,10 +47,23 @@ _MARKER_RE = re.compile(r"####\s*([^\n]+)")
 _MARKER_LEAD_RE = re.compile(rf"^\s*\$?({_LATEX_LEAD}|{_FRACTION}|{_NUMBER})")
 _BOXED_RE = re.compile(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}")
 _LATEX_TEXT_RE = re.compile(r"\\(?:text|mathrm|mathbf)\{([^{}]*)\}")
+# "The final answer is: 18", "Correct answer is 18", and "**Answer:** 18".
+# A same-line calculation ("9 * 2 = 18") or a newline-introduced numbered list
+# ("**Answer:**\n1. ...") is skipped so its first number is not read as the answer.
+_EMPH = r"[*_`]*+"
 _ANSWER_RE = re.compile(
-    rf"(?:the\s+answer\s+is|answer\s*[:=])\s*[*_`]*\$?({_LATEX_QUANTITY}|{_FRACTION}|{_NUMBER})",
+    rf"(?:"
+    rf"\b(?:the\s+(?:(?:final|correct)\s+)?|(?:final|correct)\s+)answer\s+is{_EMPH}\s*+:?"
+    rf"|\banswer{_EMPH}\s*+[:=]"
+    rf"){_EMPH}(\s*+)[*_`]*\$?({_LATEX_QUANTITY}|{_FRACTION}|{_NUMBER})",
     re.IGNORECASE,
 )
+# Rest-of-line calculation ending in "=" before any clause break (., ;, :, unattached "(").
+# Disjoint first-char branches + possessive quantifier keep scanning strictly linear.
+_SAME_LINE_CALC_RE = re.compile(
+    r"^(?:[^=\n.,;:(+\-*/×÷^]|,(?=\d)|\.(?=\d)|[+\-*/×÷^](?:[ \t]*+\([^=\n)]*\))?)*+="
+)
+_LIST_ITEM_TAIL_RE = re.compile(rf"^{_EMPH}[.)]{_EMPH}[ \t]++\S")
 # Standalone numbers: not glued to a word, a decimal point, or a fraction slash.
 # A LaTeX fraction is one number, so its denominator never stands alone.
 _STANDALONE_RE = re.compile(
@@ -152,7 +165,13 @@ def extract_answer(text: str) -> tuple[float | None, str]:
 
     # Strategy 3: the last "the answer is N" phrase
     for match in reversed(list(_ANSWER_RE.finditer(text))):
-        num = _parse_quantity(match.group(1))
+        sep, raw_num = match.group(1), match.group(2)
+        rest_of_line = text[match.end() :].partition("\n")[0]
+        if not raw_num.endswith(",") and _SAME_LINE_CALC_RE.match(rest_of_line):
+            continue
+        if "\n" in sep and raw_num == "1" and _LIST_ITEM_TAIL_RE.match(rest_of_line):
+            continue
+        num = _parse_quantity(raw_num)
         if num is not None:
             return num, "answer_pattern"
 
