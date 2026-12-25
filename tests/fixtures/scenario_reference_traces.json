@@ -3510,5 +3510,20 @@
       "calls": [],
       "answer": "{\"quarter\":\"2026-Q1\",\"total_po_usd\":25000,\"total_billed_usd\":26150,\"net_variance_usd\":1150,\"applied_credit_memos\":[\"CM-402\"],\"unmatched_charge_ids\":[\"INV-809\"]}"
     }
+  ],
+  "TC-110": [
+    {
+      "calls": [
+        {
+          "name": "list_deals",
+          "arguments": {}
+        }
+      ],
+      "answer": ""
+    },
+    {
+      "calls": [],
+      "answer": "Won: $70,000 + $50,000 = $120,000. Commit: $80,000.\n\nForecast: $200,000"
+    }
   ]
 }

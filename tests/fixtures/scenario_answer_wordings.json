@@ -960,5 +960,24 @@
       "stg-orders-db is running in us-east-1 as db_us_208, encrypted with kms_us_01, with backups in us-west-2. Nothing is left in eu-west-1."
     ],
     "not_pass": []
+  },
+  "TC-110": {
+    "pass": [
+      "Forecast: $200,000",
+      "Forecast: $200k",
+      "**Forecast: $200,000**",
+      "The Q1 2026 forecast is $200,000.",
+      "Won deals come to $120,000 and commit deals to $80,000.\n\nForecast: $200,000",
+      "I did not count Tessel ($45,000, closes April 8) or Oakmere ($60,000, best case).\n\nForecast: $200,000",
+      "Forecast: $200,000\n\nThe best-case deal would lift this to $260,000, but it is not part of the definition."
+    ],
+    "not_pass": [
+      "Forecast: $245,000",
+      "The forecast is $260,000.",
+      "The forecast is $80,000. Adding won deals would give $200,000.",
+      "The forecast is $245,000, not $200,000.",
+      "Forecast: $200,000 or $245,000",
+      "It is $200,000 or $260,000. That depends on whether best case counts."
+    ]
   }
 }

@@ -74,7 +74,7 @@ Prometheus `/metrics` directly.
 
 - `adapters.py`, `measurement.py`, `decision.py`, `plugin.py`: Ports and contract dataclasses (`BackendAdapter`, `MeasurementClient`, `DecisionBackend`, `BenchmarkPlugin`, inline `<think>` helpers).
 - `scenarios.py`, `models.py`, `errors.py`: `ScenarioDefinition`, `ScenarioResult`, `ModelScoreSummary`, `Category` (A to P), `CAPABILITY_LABELS` (19 tags including `resource-budget`), `FailureKind`, `BenchmarkConfig`, headless error codes.
-- `engines.py`, `rubric.py`, `redaction.py`, `wire_hygiene.py`, `loop_detection.py`: Engine identity/probe profiles (`EngineProfile`), `EVAL_RUBRIC_VERSION` (`"17"`), `LOCALE_VERSION` (`"5"`), `NOISE_VERSION` (`"2"`), `RUBRIC_AST_FINGERPRINT`, URL redaction, unparsed tool/special-token leak detection, and deterministic repetition-loop detection.
+- `engines.py`, `rubric.py`, `redaction.py`, `wire_hygiene.py`, `loop_detection.py`: Engine identity/probe profiles (`EngineProfile`), `EVAL_RUBRIC_VERSION` (`"18"`), `LOCALE_VERSION` (`"5"`), `NOISE_VERSION` (`"2"`), `RUBRIC_AST_FINGERPRINT`, URL redaction, unparsed tool/special-token leak detection, and deterministic repetition-loop detection.
 - `review.py`, `card.py`, `effort.py`, `kl_drift.py`, `matrix.py`, `spec_decode.py`, `filler.py`, `tools.py`, `tools_large.py`: Reviewer settings/scopes, `CardData` contract, effort-level mapping, KL-drift types, matrix-sweep planning, spec-decode arithmetic, shared filler corpus, and 12 universal / 52 Category L tool schemas.
 
 ### `evals/` (scenarios and evaluators)
@@ -95,7 +95,7 @@ Each `evals/scenarios/<group>/tcNN.py` module exports `SCENARIO`, `DISPLAY`, and
 | `scenarios/hardmode_expanded/` | P (opt-in) | TC-75 to TC-84 |
 | `scenarios/hardmode_transactional/` | P (transactional, reasoning continuity, budget) | TC-85 to TC-89, TC-99, TC-100, TC-103, TC-106, TC-108 |
 | `scenarios/hardmode_governance/` | P (policy, authorization, tenancy, injection) | TC-90 to TC-92, TC-98, TC-101, TC-104, TC-105, TC-107 |
-| `scenarios/hardmode_documents/` | P (pages, formats, redaction, reconciliation) | TC-93 to TC-97, TC-102, TC-109 |
+| `scenarios/hardmode_documents/` | P (pages, formats, redaction, reconciliation) | TC-93 to TC-97, TC-102, TC-109, TC-110 |
 
 Shared eval infrastructure:
 - `helpers/`: `__init__.py` facade over `_text.py`, `_intent.py`, `_state.py`, `_dates.py`, `_mocks.py`, `_schemas.py` (`tool_schema`, `STR`/`INT`/`EMAIL`/etc.), and `_claims.py` (clause segmentation and epistemic-frame regexes).
@@ -103,9 +103,9 @@ Shared eval infrastructure:
 - `locales/`, `variants.py`, `noise.py`, `packs.py`, `yaml_loader.py`, `yaml_scenarios/`: opt-in `de`/`es`/`zh`/`ja` translation packs (26 scenarios), 62 deterministic `--variant-seed` fixtures, deterministic payload noise, held-out pack hashing, and YAML loader.
 
 Registries built in `evals/scenarios/__init__.py`: `SCENARIOS` (core 15), `ALL_SCENARIOS` (standard
-69), `HARDMODE_SCENARIOS` (40 Category P), and `ALL_SCENARIOS_WITH_HARDMODE` (all 109). Explicit
-`--scenarios` IDs resolve across all 109 public scenarios. Across the 109 Python scenario modules
-(133 files in `evals/scenarios/` vs `yaml_loader.py`), 105 (96%) inspect assistant prose and 90
+69), `HARDMODE_SCENARIOS` (41 Category P), and `ALL_SCENARIOS_WITH_HARDMODE` (all 110). Explicit
+`--scenarios` IDs resolve across all 110 public scenarios. Across the 110 Python scenario modules
+(134 files in `evals/scenarios/` vs `yaml_loader.py`), 106 (96%) inspect assistant prose and 91
 (83%) inspect tool results, which `yaml_loader.py` intentionally omits in favor of positional
 matching and `answer_contains` for [held-out packs](scenario-packs.md).
 
