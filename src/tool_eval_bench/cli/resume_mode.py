@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Mapping
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from rich.console import Console
@@ -19,23 +18,15 @@ from tool_eval_bench.application.resume import (
 from tool_eval_bench.application.run_config import build_run_config, resume_mismatches
 from tool_eval_bench.cli import commands as _commands
 from tool_eval_bench.cli.headless import report_run_failed
-from tool_eval_bench.cli.scored_run import _UNSET, ScoredRun, _UnsetType
-from tool_eval_bench.cli.session_setup import _PerfSweep, _PressureFill, _Target
+from tool_eval_bench.cli.scored_run import _UNSET, ResumePlan, ScoredRun, _UnsetType
 from tool_eval_bench.domain.scenarios import ScenarioDefinition
 
 if TYPE_CHECKING:
+    from tool_eval_bench.cli.session_setup import _PerfSweep, _PressureFill, _Target
     from tool_eval_bench.domain.review import ReviewerSettings
 
 
-@dataclass(frozen=True)
-class ResumePlan:
-    """Resolved checkpoint recovery plan for one invocation."""
-
-    run_id: str | None = None
-    prior_results: list[dict[str, Any]] | None = None
-    scenarios: list[ScenarioDefinition] | None = None
-    remaining_scenarios: list[ScenarioDefinition] | None = None
-    allow_running_claim: bool = False
+__all__ = ["ResumePlan"]
 
 
 def _resume_config_mismatches(

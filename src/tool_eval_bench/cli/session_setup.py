@@ -57,7 +57,11 @@ from tool_eval_bench.cli.reviewer import (
     reviewer_requested,
     same_server,
 )
-from tool_eval_bench.cli.scored_run import DECISION_JUDGE_API_KEY_ENV, DECISION_JUDGE_MODEL_ENV
+from tool_eval_bench.cli.scored_run import (
+    DECISION_JUDGE_API_KEY_ENV,
+    DECISION_JUDGE_MODEL_ENV,
+    ResumePlan,
+)
 from tool_eval_bench.cli.server import DISCOVERY_PORTS as _DISCOVERY_PORTS
 from tool_eval_bench.domain.engines import ACCEPTED_BACKEND_LABELS, BACKEND_LABELS
 from tool_eval_bench.domain.errors import NO_SERVER
@@ -78,7 +82,6 @@ from tool_eval_bench.utils.headers import (
 )
 
 if TYPE_CHECKING:
-    from tool_eval_bench.cli.resume_mode import ResumePlan
     from tool_eval_bench.evals.packs import ScenarioPack
     from tool_eval_bench.runner.throughput import ThroughputSample
 

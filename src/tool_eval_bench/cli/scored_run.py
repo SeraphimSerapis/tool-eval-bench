@@ -13,9 +13,9 @@ from __future__ import annotations
 
 import argparse
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from typing import Any, Protocol
 
 from tool_eval_bench.application.decision_audit import decision_judge_config, with_selected_checks
 from tool_eval_bench.application.reviewer import resolve_reviewer, reviewer_config
@@ -23,10 +23,6 @@ from tool_eval_bench.application.run_config import RunSettings
 from tool_eval_bench.domain.models import ChatMessage, RunContext
 from tool_eval_bench.domain.review import ReviewerSettings
 from tool_eval_bench.domain.scenarios import ScenarioDefinition
-
-if TYPE_CHECKING:
-    from tool_eval_bench.cli.resume_mode import ResumePlan
-    from tool_eval_bench.cli.session_setup import _PerfSweep
 
 DECISION_JUDGE_API_KEY_ENV = "TOOL_EVAL_DECISION_JUDGE_API_KEY"
 DECISION_JUDGE_BASE_URL_ENV = "TOOL_EVAL_DECISION_JUDGE_BASE_URL"
@@ -38,6 +34,33 @@ class _UnsetType:
 
 
 _UNSET = _UnsetType()
+
+
+class _PerfPlanLike(Protocol):
+    @property
+    def passes(self) -> Sequence[Any]: ...
+
+    @property
+    def stored_preset(self) -> str | None: ...
+
+
+class _PerfSweepLike(Protocol):
+    @property
+    def plan(self) -> _PerfPlanLike: ...
+
+    @property
+    def incomplete(self) -> bool: ...
+
+
+@dataclass(frozen=True)
+class ResumePlan:
+    """Resolved checkpoint recovery plan for one invocation."""
+
+    run_id: str | None = None
+    prior_results: list[dict[str, Any]] | None = None
+    scenarios: list[ScenarioDefinition] | None = None
+    remaining_scenarios: list[ScenarioDefinition] | None = None
+    allow_running_claim: bool = False
 
 
 @dataclass(frozen=True)
@@ -138,7 +161,7 @@ class ScoredRun:
         session_header: str | None | _UnsetType = _UNSET,
         reviewer: ReviewerSettings | None | _UnsetType = _UNSET,
         resume_plan: ResumePlan | None | _UnsetType = _UNSET,
-        perf_sweep: _PerfSweep | None | _UnsetType = _UNSET,
+        perf_sweep: _PerfSweepLike | None | _UnsetType = _UNSET,
     ) -> ScoredRun:
         """Read the run from ``args`` at the moment of the call.
 
@@ -343,7 +366,7 @@ class ScoredRun:
 
 
 def _perf_fields(
-    args: argparse.Namespace, *, perf_sweep: _PerfSweep | None | _UnsetType = _UNSET
+    args: argparse.Namespace, *, perf_sweep: _PerfSweepLike | None | _UnsetType = _UNSET
 ) -> dict[str, Any]:
     """The throughput plan fields of a ``--perf`` run, or none without ``--perf``.
 
