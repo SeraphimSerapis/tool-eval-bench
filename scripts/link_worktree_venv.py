@@ -39,6 +39,7 @@ def _git(*args: str, cwd: Path) -> str:
         stderr=subprocess.DEVNULL,
         env=_clean_git_env(),
         text=True,
+        encoding="utf-8",
     ).strip()
 
 

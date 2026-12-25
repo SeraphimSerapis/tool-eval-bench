@@ -465,6 +465,7 @@ def test_dotenv_discovery_from_installed_module(
         cwd=work,
         env=env,
         text=True,
+        encoding="utf-8",
         capture_output=True,
         check=True,
     )
@@ -684,6 +685,7 @@ def test_dotenv_linked_worktree_fallback(tmp_path: Path, monkeypatch: pytest.Mon
         cwd=scratch,
         env=env,
         text=True,
+        encoding="utf-8",
         capture_output=True,
         check=True,
     )

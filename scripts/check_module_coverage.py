@@ -40,6 +40,22 @@ MODULE_FLOORS = {
     "src/tool_eval_bench/web/security.py": 90.0,
 }
 
+# Weighted line+branch coverage floors per package prefix, calibrated ~2.2-2.8 pp
+# below measured coverage so regressions fail without noisy false alarms.
+LAYER_FLOORS = {
+    "src/tool_eval_bench/adapters/": 91.5,
+    "src/tool_eval_bench/application/": 94.0,
+    "src/tool_eval_bench/cli/": 92.0,
+    "src/tool_eval_bench/domain/": 91.0,
+    "src/tool_eval_bench/evals/": 92.0,
+    "src/tool_eval_bench/plugins/": 93.5,
+    "src/tool_eval_bench/runner/": 95.0,
+    "src/tool_eval_bench/runner/orchestrator/": 96.0,
+    "src/tool_eval_bench/storage/": 91.5,
+    "src/tool_eval_bench/utils/": 95.0,
+    "src/tool_eval_bench/web/": 93.5,
+}
+
 
 def check_module_coverage(report_path: Path) -> list[str]:
     """Return human-readable failures from a coverage.py JSON report.
@@ -64,12 +80,41 @@ def check_module_coverage(report_path: Path) -> list[str]:
     return failures
 
 
+def check_layer_coverage(report_path: Path) -> list[str]:
+    """Return weighted line+branch coverage failures per package prefix."""
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    files = {path.replace("\\", "/"): details for path, details in report.get("files", {}).items()}
+    failures: list[str] = []
+    for prefix, floor in LAYER_FLOORS.items():
+        matched = [details["summary"] for path, details in files.items() if path.startswith(prefix)]
+        if not matched:
+            failures.append(f"{prefix}: absent from coverage report")
+            continue
+        covered = sum(
+            int(summary.get("covered_lines", 0)) + int(summary.get("covered_branches", 0))
+            for summary in matched
+        )
+        total = sum(
+            int(summary.get("num_statements", 0)) + int(summary.get("num_branches", 0))
+            for summary in matched
+        )
+        if total == 0:
+            failures.append(f"{prefix}: no coverable statements or branches")
+            continue
+        actual = 100.0 * covered / total
+        if actual < floor:
+            failures.append(f"{prefix}: {actual:.2f}% < {floor:.2f}%")
+        else:
+            print(f"PASS {prefix}: {actual:.2f}% >= {floor:.2f}%")
+    return failures
+
+
 def main() -> int:
     report_path = Path(sys.argv[1] if len(sys.argv) > 1 else "coverage.json")
-    failures = check_module_coverage(report_path)
+    failures = [*check_module_coverage(report_path), *check_layer_coverage(report_path)]
     if not failures:
         return 0
-    print("Critical module coverage gate failed:", file=sys.stderr)
+    print("Coverage gate failed:", file=sys.stderr)
     for failure in failures:
         print(f"- {failure}", file=sys.stderr)
     return 1

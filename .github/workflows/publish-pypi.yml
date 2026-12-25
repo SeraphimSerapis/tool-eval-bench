@@ -42,6 +42,7 @@ jobs:
     # skip with it through `needs`.
     if: github.event_name == 'workflow_dispatch' || vars.PYPI_PUBLISH_ON_RELEASE == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     env:
@@ -97,27 +98,7 @@ jobs:
           /tmp/smoke/bin/python -m pip install --upgrade pip
           /tmp/smoke/bin/python -m pip install dist/*.whl
           /tmp/smoke/bin/python -m pip check
-          /tmp/smoke/bin/tool-eval-bench --version
-          /tmp/smoke/bin/tool-eval-bench --help
-          /tmp/smoke/bin/tool-eval-bench run --help
-          /tmp/smoke/bin/tool-eval-bench plugin --help
-
-      - name: Check the bundled scenarios survive packaging
-        run: |
-          /tmp/smoke/bin/python - <<'PY'
-          from importlib.resources import files
-          from tool_eval_bench.evals.scenarios import (
-              ALL_DISPLAY_DETAILS,
-              ALL_SCENARIOS,
-              ALL_SCENARIOS_WITH_HARDMODE,
-          )
-
-          assert (files("tool_eval_bench.evals.yaml_scenarios") / "weather.yaml").is_file()
-          assert len(ALL_SCENARIOS) == 69, len(ALL_SCENARIOS)
-          assert len(ALL_SCENARIOS_WITH_HARDMODE) == 110, len(ALL_SCENARIOS_WITH_HARDMODE)
-          assert set(ALL_DISPLAY_DETAILS) == {s.id for s in ALL_SCENARIOS_WITH_HARDMODE}
-          print("packaged scenarios verified")
-          PY
+          /tmp/smoke/bin/python scripts/smoke_test_wheel.py
 
       - name: Upload the distributions
         uses: actions/upload-artifact@v7
@@ -134,6 +115,7 @@ jobs:
     needs: build
     if: github.event_name == 'release' || inputs.target == 'pypi'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment:
       name: pypi
       url: https://pypi.org/project/tool-eval-bench/
@@ -156,6 +138,7 @@ jobs:
     needs: build
     if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment:
       name: testpypi
       url: https://test.pypi.org/project/tool-eval-bench/

@@ -220,6 +220,7 @@ def _merge_base(root: Path, base_sha: str, head_sha: str) -> str:
         check=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
     if result.returncode != 0:
         raise SystemExit(

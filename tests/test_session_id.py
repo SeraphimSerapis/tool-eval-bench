@@ -11,6 +11,7 @@ import os
 import re
 import sqlite3
 import sys
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -83,11 +84,10 @@ def _run(
 
 
 def _columns_and_indexes(db_path: Path) -> tuple[set[str], set[str], int]:
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(scenario_runs)")}
         indexes = {row[1] for row in conn.execute("PRAGMA index_list(scenario_runs)")}
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-    conn.close()
     return columns, indexes, version
 
 
@@ -103,7 +103,7 @@ def test_fresh_database_has_the_session_column_and_index(tmp_path: Path) -> None
 
 def test_v4_database_migrates_and_keeps_old_rows_untagged(tmp_path: Path) -> None:
     db_path = tmp_path / "v4.sqlite"
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         conn.execute(
             "CREATE TABLE scenario_runs (run_id TEXT PRIMARY KEY, created_at TEXT NOT NULL, "
             "status TEXT NOT NULL, model TEXT NOT NULL, config_json TEXT NOT NULL, "
@@ -126,7 +126,6 @@ def test_v4_database_migrates_and_keeps_old_rows_untagged(tmp_path: Path) -> Non
             "'completed', 'm', '{}', '{}', '{\"session_id\": \"x\"}', 'perf', NULL)"
         )
         conn.execute("PRAGMA user_version = 4")
-    conn.close()
 
     repo = open_repository(db_path=str(db_path))
     columns, indexes, version = _columns_and_indexes(db_path)
@@ -147,9 +146,8 @@ def test_upsert_tags_from_metadata_and_leaves_untagged_runs_null(tmp_path: Path)
     repo.upsert_scenario_run(_run("untagged", session_id=None))
     repo.upsert_scenario_run({**_run("no-metadata", session_id=None), "metadata": None})
 
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn:
         rows = dict(conn.execute("SELECT run_id, session_id FROM scenario_runs"))
-    conn.close()
     assert rows == {"tagged": SESSION, "untagged": None, "no-metadata": None}
 
 
@@ -298,9 +296,8 @@ def test_a_blank_session_id_is_stored_as_null(tmp_path: Path, blank: str) -> Non
     repo.upsert_scenario_run(_run("blank", session_id=blank))
     repo.upsert_scenario_run(_run("padded", session_id=f"  {SESSION} "))
 
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn:
         rows = dict(conn.execute("SELECT run_id, session_id FROM scenario_runs"))
-    conn.close()
     assert rows == {"blank": None, "padded": SESSION}
     assert repo.latest_session_id() == SESSION
 
