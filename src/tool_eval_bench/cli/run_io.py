@@ -140,13 +140,16 @@ def trial_mean_ci95(scores: list[float]) -> tuple[float, float] | None:
     show no spread (one score, or every score equal): the interval would have
     zero width, which reads as certainty that so few trials cannot give.
     """
-    if len(set(scores)) < 2:
+    if not all(math.isfinite(score) for score in scores) or len(set(scores)) < 2:
         return None
     degrees_of_freedom = len(scores) - 1
     t = _T_975[min(degrees_of_freedom, len(_T_975)) - 1]
     center = mean(scores)
     margin = t * stdev(scores) / math.sqrt(len(scores))
-    return (round(max(0.0, center - margin), 1), round(min(100.0, center + margin), 1))
+    return (
+        round(min(100.0, max(0.0, center - margin)), 1),
+        round(max(0.0, min(100.0, center + margin)), 1),
+    )
 
 
 def median(values: list[float]) -> float:

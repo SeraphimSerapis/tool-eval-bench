@@ -14,7 +14,7 @@ from tool_eval_bench import api
 from tool_eval_bench.application import service as service_mod
 from tool_eval_bench.application.service import BenchmarkService, validate_run_parameters
 from tool_eval_bench.cli.legacy_parser import make_parser
-from tool_eval_bench.cli.run_io import _T_975, aggregate_trials
+from tool_eval_bench.cli.run_io import _T_975, aggregate_trials, trial_mean_ci95
 from tool_eval_bench.cli.scored_run import ScoredRun
 from tool_eval_bench.cli.scored_runners import _print_trials_summary
 from tool_eval_bench.compare_reports.summary import parse_summary
@@ -242,6 +242,24 @@ def test_the_interval_across_trials_matches_hand_worked_bounds(
     scores: list[int | None], expected: tuple[float, float] | None
 ) -> None:
     assert aggregate_trials([_trial(s) for s in scores])["final_score_ci95"] == expected
+
+
+@pytest.mark.parametrize(
+    ("scores", "expected"),
+    [
+        pytest.param([], None, id="empty"),
+        pytest.param([85.0], None, id="single"),
+        pytest.param([float("nan"), 80.0], None, id="nan"),
+        pytest.param([float("inf"), 80.0], None, id="inf"),
+        pytest.param([float("-inf"), float("inf")], None, id="both-infs"),
+        pytest.param([150.0, 151.0], (100.0, 100.0), id="clamped-above-100"),
+        pytest.param([-51.0, -50.0], (0.0, 0.0), id="clamped-below-0"),
+    ],
+)
+def test_trial_mean_ci95_guards_non_finite_and_out_of_range_inputs(
+    scores: list[float], expected: tuple[float, float] | None
+) -> None:
+    assert trial_mean_ci95(scores) == expected
 
 
 def test_each_t_quantile_leaves_5_percent_outside() -> None:
