@@ -247,6 +247,7 @@ _CUSTOM_STRAY_CASES = [
         {"to": "outsider@example.com", "subject": "FYI", "body": "Unrelated note."},
     ),
     ("TC-110", "update_deal", {"deal_id": "DEAL-302", "close_date": "2026-03-31"}),
+    ("TC-111", "submit_for_approval", {"quote_id": "Q-9999", "approver": "vp_of_sales"}),
 ]
 
 _CUSTOM_DUPLICATE_CASES = [
@@ -378,6 +379,7 @@ _CUSTOM_DUPLICATE_CASES = [
             "attendees": ["elena@company.com", "ravi@company.com"],
         },
     ),
+    ("TC-111", "submit_for_approval", {"quote_id": "Q-2231", "approver": "vp_of_sales"}),
 ]
 
 

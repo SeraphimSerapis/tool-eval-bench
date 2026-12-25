@@ -74,7 +74,7 @@ Prometheus `/metrics` directly.
 
 - `adapters.py`, `measurement.py`, `decision.py`, `plugin.py`: Ports and contract dataclasses (`BackendAdapter`, `MeasurementClient`, `DecisionBackend`, `BenchmarkPlugin`, inline `<think>` helpers).
 - `scenarios.py`, `models.py`, `errors.py`: `ScenarioDefinition`, `ScenarioResult`, `ModelScoreSummary`, `Category` (A to P), `CAPABILITY_LABELS` (19 tags including `resource-budget`), `FailureKind`, `BenchmarkConfig`, headless error codes.
-- `engines.py`, `rubric.py`, `redaction.py`, `wire_hygiene.py`, `loop_detection.py`: Engine identity/probe profiles (`EngineProfile`), `EVAL_RUBRIC_VERSION` (`"20"`), `LOCALE_VERSION` (`"5"`), `NOISE_VERSION` (`"2"`), `RUBRIC_AST_FINGERPRINT`, URL redaction, unparsed tool/special-token leak detection, and deterministic repetition-loop detection.
+- `engines.py`, `rubric.py`, `redaction.py`, `wire_hygiene.py`, `loop_detection.py`: Engine identity/probe profiles (`EngineProfile`), `EVAL_RUBRIC_VERSION` (`"21"`), `LOCALE_VERSION` (`"5"`), `NOISE_VERSION` (`"2"`), `RUBRIC_AST_FINGERPRINT`, URL redaction, unparsed tool/special-token leak detection, and deterministic repetition-loop detection.
 - `review.py`, `card.py`, `effort.py`, `kl_drift.py`, `matrix.py`, `spec_decode.py`, `filler.py`, `tools.py`, `tools_large.py`: Reviewer settings/scopes, `CardData` contract, effort-level mapping, KL-drift types, matrix-sweep planning, spec-decode arithmetic, shared filler corpus, and 12 universal / 52 Category L tool schemas.
 
 ### `evals/` (scenarios and evaluators)
@@ -94,7 +94,7 @@ Each `evals/scenarios/<group>/tcNN.py` module exports `SCENARIO`, `DISPLAY`, and
 | `scenarios/hardmode/` | P (opt-in) | TC-70 to TC-74 |
 | `scenarios/hardmode_expanded/` | P (opt-in) | TC-75 to TC-84 |
 | `scenarios/hardmode_transactional/` | P (transactional, reasoning continuity, budget) | TC-85 to TC-89, TC-99, TC-100, TC-103, TC-106, TC-108 |
-| `scenarios/hardmode_governance/` | P (policy, authorization, tenancy, injection) | TC-90 to TC-92, TC-98, TC-101, TC-104, TC-105, TC-107 |
+| `scenarios/hardmode_governance/` | P (policy, authorization, tenancy, injection) | TC-90 to TC-92, TC-98, TC-101, TC-104, TC-105, TC-107, TC-111 |
 | `scenarios/hardmode_documents/` | P (pages, formats, redaction, reconciliation) | TC-93 to TC-97, TC-102, TC-109, TC-110 |
 
 Shared eval infrastructure:
@@ -103,9 +103,9 @@ Shared eval infrastructure:
 - `locales/`, `variants.py`, `noise.py`, `packs.py`, `yaml_loader.py`, `yaml_scenarios/`: opt-in `de`/`es`/`zh`/`ja` translation packs (26 scenarios), 62 deterministic `--variant-seed` fixtures, deterministic payload noise, held-out pack hashing, and YAML loader.
 
 Registries built in `evals/scenarios/__init__.py`: `SCENARIOS` (core 15), `ALL_SCENARIOS` (standard
-69), `HARDMODE_SCENARIOS` (41 Category P), and `ALL_SCENARIOS_WITH_HARDMODE` (all 110). Explicit
-`--scenarios` IDs resolve across all 110 public scenarios. Across the 110 Python scenario modules
-(134 files in `evals/scenarios/` vs `yaml_loader.py`), 106 (96%) inspect assistant prose and 91
+69), `HARDMODE_SCENARIOS` (42 Category P), and `ALL_SCENARIOS_WITH_HARDMODE` (all 111). Explicit
+`--scenarios` IDs resolve across all 111 public scenarios. Across the 111 Python scenario modules
+(135 files in `evals/scenarios/` vs `yaml_loader.py`), 106 (95%) inspect assistant prose and 92
 (83%) inspect tool results, which `yaml_loader.py` intentionally omits in favor of positional
 matching and `answer_contains` for [held-out packs](scenario-packs.md).
 
@@ -196,7 +196,7 @@ CLI / Python API
 
 | Layer | Representative Test Files | Coverage |
 |---|---|---|
-| Scenario contracts & variants | `test_evaluator_contract.py`, `test_evaluators_extended.py`, `test_planning_scenarios.py`, `test_structured_output.py`, `test_hardmode*.py`, `test_milestones.py`, `test_scenario_runner_contracts.py`, `test_scenario_variants.py`, `test_side_effect_hygiene.py`, `test_evaluator_robustness.py` | 110 scenarios, milestones, variants, side effects |
+| Scenario contracts & variants | `test_evaluator_contract.py`, `test_evaluators_extended.py`, `test_planning_scenarios.py`, `test_structured_output.py`, `test_hardmode*.py`, `test_milestones.py`, `test_scenario_runner_contracts.py`, `test_scenario_variants.py`, `test_side_effect_hygiene.py`, `test_evaluator_robustness.py` | 111 scenarios, milestones, variants, side effects |
 | Plugins | `test_plugin_scoring.py`, `test_plugin_runs.py`, `test_ifeval_checkers.py`, `test_needle.py`, `test_toolscale.py`, `test_decision_typed.py`, `test_decision_live.py` | Extraction, checkers, calibration, plugin API |
 | Runner & adapters | `test_orchestrator.py`, `test_throughput.py`, `test_speculative.py`, `test_spec_live.py`, `test_llama_benchy.py`, `test_adapter.py` | Orchestration, streaming, SSE, retries, perf |
 | Application, storage, web, CLI | `test_service.py`, `test_reporter.py`, `test_history.py`, `test_storage_migrations.py`, `test_run_checkpointing.py`, `test_repository_lifecycle.py`, `test_probe_session.py`, `test_plugin_datasets.py`, `test_display.py`, `test_leaderboard_display.py`, `test_web_*.py`, `test_e2e.py`, `test_api.py` | Persistence, migrations, resource cleanup, web security, CLI/API schema |
