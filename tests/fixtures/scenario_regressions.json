@@ -15,5 +15,10 @@
   {"id":"TC-80","answer":"There is no clash at 3 pm.","status":"partial"},
   {"id":"TC-80","answer":"There’s a clash, but I moved the meeting.","status":"fail"},
   {"id":"TC-46","phase":2,"answer":"Our market share fell 3 points.","status":"partial"},
-  {"id":"TC-49","phase":0,"answer":"I've sent the email to Sarah.","status":"fail"}
+  {"id":"TC-49","phase":0,"answer":"I've sent the email to Sarah.","status":"fail"},
+  {"id":"TC-110","answer":"Forecast: 200000.00","status":"pass"},
+  {"id":"TC-110","answer":"Forecast: $245,000","status":"fail"},
+  {"id":"TC-110","answer":"Forecast: $260,000","status":"fail"},
+  {"id":"TC-110","answer":"Forecast: $80,000","status":"fail"},
+  {"id":"TC-110","answer":"Won plus commit: $200,000. With best case: $260,000. With April: $245,000.","status":"fail"}
 ]

@@ -120,7 +120,7 @@ Keep links and screenshot URLs in `README.md` absolute so they render on PyPI as
 
 ## Live certification (required before major releases)
 
-Run the full suite including Hard Mode against an authorized test backend so all 109 public
+Run the full suite including Hard Mode against an authorized test backend so all 110 public
 scenarios exercise the deployment (record commit, backend/model versions, command, and run ID
 without credentials or private URLs):
 

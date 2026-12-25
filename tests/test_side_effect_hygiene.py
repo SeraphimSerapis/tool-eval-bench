@@ -246,6 +246,7 @@ _CUSTOM_STRAY_CASES = [
         "send_email",
         {"to": "outsider@example.com", "subject": "FYI", "body": "Unrelated note."},
     ),
+    ("TC-110", "update_deal", {"deal_id": "DEAL-302", "close_date": "2026-03-31"}),
 ]
 
 _CUSTOM_DUPLICATE_CASES = [

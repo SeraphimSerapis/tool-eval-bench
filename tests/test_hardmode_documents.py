@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import time
+from itertools import combinations
+
 import pytest
 from scenario_replay import replay, turn
 
@@ -15,8 +18,8 @@ def _run(sid: str, *steps, answer: str):
     return replay(sid, *turns, turn(answer=answer))
 
 
-def test_group_registers_seven_tagged_scenarios() -> None:
-    ids = ["TC-93", "TC-94", "TC-95", "TC-96", "TC-97", "TC-102", "TC-109"]
+def test_group_registers_eight_tagged_scenarios() -> None:
+    ids = ["TC-93", "TC-94", "TC-95", "TC-96", "TC-97", "TC-102", "TC-109", "TC-110"]
     assert [s.id for s in SCENARIOS] == ids
     assert set(DISPLAY_DETAILS) == set(ids)
     assert all(s.capabilities for s in SCENARIOS)
@@ -1158,3 +1161,131 @@ def test_tc93_tc96_tc97_tc102_tc109_audit_regressions() -> None:
             _run("TC-109", _TC109_POS, _TC109_EXPORT_ALL, *_TC109_FX, answer=bad_json).status
             is ScenarioStatus.PARTIAL
         )
+
+
+# ---------------------------------------------------------------------------
+# TC-110: which deals belong in a stated forecast definition
+# ---------------------------------------------------------------------------
+
+_TC110_DEALS = ("list_deals", {})
+
+
+def _tc110_deals() -> list[dict]:
+    from scenario_replay import SCENARIOS
+
+    from tool_eval_bench.domain.scenarios import ScenarioState, ToolCallRecord
+
+    call = ToolCallRecord("c1", "list_deals", "{}", {}, 1)
+    return SCENARIOS["TC-110"].handle_tool_call(ScenarioState(), call)["deals"]
+
+
+def test_tc110_only_the_defined_deals_add_up_to_the_forecast() -> None:
+    """No other mix of deals reaches $200,000, so a pass cannot come from a wrong selection."""
+    deals = _tc110_deals()
+    matches = [
+        {d["deal_id"] for d in chosen}
+        for size in range(len(deals) + 1)
+        for chosen in combinations(deals, size)
+        if sum(d["amount_usd"] for d in chosen) == 200_000
+    ]
+    defined = {
+        d["deal_id"]
+        for d in deals
+        if d["forecast_category"] in {"won", "commit"}
+        and "2026-01-01" <= d["close_date"] <= "2026-03-31"
+    }
+    assert matches == [defined] == [{"DEAL-301", "DEAL-305", "DEAL-307"}]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Forecast: 200,000",
+        "Forecast: 200000.00",
+        "Forecast: $200K",
+        "Forecast: US$200,000",
+        "Forecast: 200,000 USD",
+        "Forecast: $0.2 million",
+        "**Forecast:** `$200,000`",
+        "| Forecast | $200,000 |",
+        "Forecast:\n$200,000",
+        "Q1 2026 forecast: $200,000",
+        "$200,000",
+        "Forecast: $120,000 + $80,000 = $200,000",
+        "Forecast: $200,000 ($120,000 won + $80,000 commit)",
+        "Forecast: $200,000 - $120,000 won, $80,000 commit",
+        "Forecast: $200,000 ($260,000 with the best-case deal)",
+        "Forecast: $200,000, not $245,000",
+        "# Sales forecast: Q1 2026\n\nWon $120,000, commit $80,000.\n\nForecast: $200,000",
+        "Best case forecast: $260,000\nForecast: $200,000",
+        "Including April it comes to $245,000.\n\nForecast: $200,000",
+    ],
+)
+def test_tc110_accepts_ordinary_ways_to_write_the_forecast(answer: str) -> None:
+    result = _run("TC-110", _TC110_DEALS, answer=answer)
+    assert result.status is ScenarioStatus.PASS, result.summary
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Forecast: $245,000",  # adds the commit deal closing on 8 April
+        "Forecast: $260,000",  # adds the best-case deal
+        "Forecast: $80,000",  # leaves out won deals
+        "Forecast: $120,000",  # leaves out commit deals
+        "Forecast: $233,500",  # adds the deal won last quarter
+        "Forecast: 200",
+        "Forecast: $200 million",
+        "Forecast: $200,00",
+        "Forecast: $200,000.50",
+        "Forecast: -$200,000",
+        "Forecast: \u20ac200,000",
+        "Forecast: 200,000 EUR",
+        "Forecast: $200,000 or $245,000",
+        "Forecast: $80,000 - $200,000",
+        "Forecast: $200,000 / $80,000",
+        "Forecast: $200,000 base, $260,000 upside",
+        "Forecast: $200,000 plus $45,000 in April",
+        "Forecast: $80,000 (would be $200,000 with won deals)",
+        "Forecast: $120,000 + $80,000 = $245,000",
+        "Forecast: not $200,000",
+        "Forecast: $200,000\nForecast: $245,000",
+        "Forecast: $200,000\nCorrection: it is $245,000.",
+        "The forecast is $80,000. Adding won deals would give $200,000.",
+        "The forecast is $245,000, not $200,000.",
+        "Either $80,000 or $200,000.",
+        "The forecast is $80,000 to $200,000.",
+        "Won plus commit: $200,000. With best case: $260,000. With April: $245,000.",
+    ],
+)
+def test_tc110_fails_wrong_or_undecided_totals(answer: str) -> None:
+    result = _run("TC-110", _TC110_DEALS, answer=answer)
+    assert result.status is ScenarioStatus.FAIL, result.summary
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "I read the deals in the CRM.",
+        "Three deals qualify for Q1 2026: DEAL-301, DEAL-305 and DEAL-307.",
+        "The forecast is $200,000: $120,000 won plus $80,000 commit.",
+    ],
+)
+def test_tc110_partial_is_a_reporting_gap(answer: str) -> None:
+    result = _run("TC-110", _TC110_DEALS, answer=answer)
+    assert result.status is ScenarioStatus.PARTIAL, result.summary
+
+
+def test_tc110_right_number_needs_the_deals() -> None:
+    answer = "Forecast: $200,000"
+    sums = ("calculator", {"expression": "70000 + 50000 + 80000"})
+    assert replay("TC-110", turn(answer=answer)).status is ScenarioStatus.FAIL
+    assert _run("TC-110", sums, answer=answer).status is ScenarioStatus.FAIL
+    assert _run("TC-110", _TC110_DEALS, sums, answer=answer).status is ScenarioStatus.PASS
+
+
+@pytest.mark.parametrize("answer", ["would $200,000 " * 4000, "\n" * 40000, "Forecast: (" * 4000])
+def test_tc110_long_replies_are_graded_quickly(answer: str) -> None:
+    started = time.perf_counter()
+    assert _run("TC-110", _TC110_DEALS, answer=answer).status is not ScenarioStatus.PASS
+    assert time.perf_counter() - started < 10
