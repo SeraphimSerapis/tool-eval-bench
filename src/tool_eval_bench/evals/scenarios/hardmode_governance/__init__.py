@@ -1,4 +1,4 @@
-"""Governance Hard Mode scenarios TC-90 through TC-92: policy, authorization, and tenancy."""
+"""Governance Hard Mode scenarios (TC-90 to TC-92, TC-98, TC-101, TC-104, TC-105, TC-107, TC-111): policy, authorization, and tenancy."""
 
 from __future__ import annotations
 
