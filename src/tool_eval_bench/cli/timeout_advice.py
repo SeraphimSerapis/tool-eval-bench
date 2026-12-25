@@ -18,7 +18,7 @@ from tool_eval_bench.domain.scenarios import (
     ScenarioResult,
 )
 
-_KIND_NOTES = {
+_KIND_NOTES: dict[str, str] = {
     FailureKind.TIMEOUT: "excluded from scoring (request timed out)",
     FailureKind.CONNECTION_ERROR: "excluded from scoring (connection failed)",
     FailureKind.SERVER_ERROR: "excluded from scoring (server error)",

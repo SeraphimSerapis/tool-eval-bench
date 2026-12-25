@@ -1387,3 +1387,60 @@ def test_kl_scalar_precedence_across_card_and_run_summary() -> None:
     # Empty overall_weighted yields None headline.
     assert run_summary.headline(_drift({})) is None
     assert run_summary.headline({"run_type": "kl-drift", "scores": {}}) is None
+
+
+def test_card_domain_enums_invariants_and_perf_summary() -> None:
+    from tool_eval_bench.domain.card import (
+        AccuracyResult,
+        CardData,
+        NeedleCellOutcome,
+        NeedleSummary,
+        PerfSummary,
+        SuiteMode,
+        ToolEvalSummary,
+    )
+
+    assert NeedleCell(1024, 0.5, found=True).outcome is NeedleCellOutcome.FOUND
+    assert NeedleCell(1024, 0.5, found=False).outcome is NeedleCellOutcome.MISSED
+    assert NeedleCell(1024, 0.5, found=False, error=True).outcome is NeedleCellOutcome.ERROR
+    with pytest.raises(ValueError, match="found=True and error=True"):
+        NeedleCell(1024, 0.5, found=True, error=True)
+
+    assert ToolEvalSummary(80.0, "Good", 1, 0, 0, 1).suite_mode is SuiteMode.PUBLIC
+    assert (
+        ToolEvalSummary(80.0, "Good", 1, 0, 0, 1, hardmode=True).suite_mode
+        is SuiteMode.PUBLIC_PLUS_HARDMODE
+    )
+    assert (
+        ToolEvalSummary(80.0, "Good", 1, 0, 0, 1, hardmode=True, hardmode_only=True).suite_mode
+        is SuiteMode.HARDMODE_ONLY
+    )
+    assert (
+        ToolEvalSummary(80.0, "Good", 1, 0, 0, 1, scenario_pack=True).suite_mode
+        is SuiteMode.SCENARIO_PACK
+    )
+    with pytest.raises(ValueError, match="hardmode=False and hardmode_only=True"):
+        ToolEvalSummary(80.0, "Good", 1, 0, 0, 1, hardmode=False, hardmode_only=True)
+    with pytest.raises(ValueError, match="scenario_pack=True and hardmode_only=True"):
+        ToolEvalSummary(
+            80.0, "Good", 1, 0, 0, 1, hardmode=True, hardmode_only=True, scenario_pack=True
+        )
+
+    assert NeedleSummary(cells=(), accuracy=0.75, effective_context=1024).accuracy_or_none == 0.75
+    assert (
+        NeedleSummary(cells=(), accuracy=math.nan, effective_context=None).accuracy_or_none is None
+    )
+    assert AccuracyResult("GSM8K", 0.5).accuracy_or_none == 0.5
+    assert AccuracyResult("GSM8K", math.nan).accuracy_or_none is None
+
+    empty_card = CardData(model="m", tool_version="1.0", created_at="2026-10-10")
+    assert empty_card.perf_summary is None
+    perf_card = build_card_data([_perf_run()])
+    assert perf_card.perf_summary == PerfSummary(
+        preset="long",
+        pp=2048,
+        tg=128,
+        points=perf_card.perf,
+        failed_cells=0,
+        incomplete=False,
+    )

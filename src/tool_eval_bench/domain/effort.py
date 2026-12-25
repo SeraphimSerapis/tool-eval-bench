@@ -13,6 +13,8 @@ from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlparse
 
+from tool_eval_bench.domain.models import ThinkingDisabled, resolve_thinking_config
+
 #: CLI/config choices accepted for ``--effort`` (``none`` canonicalizes to ``off``).
 EFFORT_CHOICES: tuple[str, ...] = (
     "off",
@@ -317,23 +319,7 @@ def resolve_effort_override_conflicts(
 
 def extract_effort_label(extra_params: Mapping[str, Any] | None) -> str | None:
     """Return a display string for the configured reasoning effort, or None."""
-    params = extra_params or {}
-    top = params.get("reasoning_effort")
-    if isinstance(top, str) and top.strip():
-        return top.strip().lower()
-    ctk = params.get("chat_template_kwargs")
-    if isinstance(ctk, Mapping):
-        nested = ctk.get("reasoning_effort")
-        if isinstance(nested, str) and nested.strip():
-            return f"{nested.strip().lower()} (chat_template_kwargs)"
-    out_cfg = params.get("output_config")
-    if isinstance(out_cfg, Mapping):
-        effort = out_cfg.get("effort")
-        if isinstance(effort, str) and effort.strip():
-            return effort.strip().lower()
-    thinking_cfg = params.get("thinkingConfig")
-    if isinstance(thinking_cfg, Mapping):
-        level = thinking_cfg.get("thinkingLevel")
-        if isinstance(level, str) and level.strip():
-            return level.strip().lower()
-    return None
+    cfg = resolve_thinking_config(extra_params)
+    if isinstance(cfg, ThinkingDisabled):
+        return cfg.label
+    return cfg.level

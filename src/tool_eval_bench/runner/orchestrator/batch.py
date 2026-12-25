@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from enum import IntEnum
 from typing import Any
 
 from tool_eval_bench.domain.adapters import BackendAdapter
@@ -33,12 +35,70 @@ from tool_eval_bench.runner.review import TurnReviewer
 logger = logging.getLogger(__name__)
 
 
+class BatchAbortState(IntEnum):
+    """Monotonic abort severity for the parallel scenario batch loop."""
+
+    RUNNING = 0
+    CALLBACK_ERROR = 1
+    FATAL_BASE_EXC = 2
+
+
 class _CallbackError(Exception):
     """A caller's progress callback raised; ``original`` is what it raised."""
 
     def __init__(self, original: Exception) -> None:
         super().__init__(str(original))
         self.original = original
+
+
+@dataclass
+class _BatchFailureState:
+    """Tracks the highest-severity abort failure seen while running or draining tasks."""
+
+    state: BatchAbortState = BatchAbortState.RUNNING
+    callback_error: _CallbackError | None = None
+    fatal_base_exc: BaseException | None = None
+
+    def record_fatal(self, exc: BaseException) -> None:
+        """Record a non-``Exception`` base exception; first fatal wins."""
+        if self.fatal_base_exc is None:
+            self.fatal_base_exc = exc
+        if self.state < BatchAbortState.FATAL_BASE_EXC:
+            self.state = BatchAbortState.FATAL_BASE_EXC
+
+    def record_callback(self, exc: _CallbackError) -> None:
+        """Record a callback error unless already escalated to a fatal base exception."""
+        if self.state >= BatchAbortState.FATAL_BASE_EXC:
+            return
+        if self.callback_error is None:
+            self.callback_error = exc
+        if self.state < BatchAbortState.CALLBACK_ERROR:
+            self.state = BatchAbortState.CALLBACK_ERROR
+
+    @property
+    def aborted(self) -> bool:
+        return self.state is not BatchAbortState.RUNNING
+
+    def raise_if_aborted(self) -> None:
+        if self.state is BatchAbortState.FATAL_BASE_EXC and self.fatal_base_exc is not None:
+            raise self.fatal_base_exc
+        if self.state is BatchAbortState.CALLBACK_ERROR and self.callback_error is not None:
+            raise self.callback_error.original
+
+
+def _collect_ordered_results(
+    ordered_results: list[ScenarioResult | None],
+    target_scenarios: list[ScenarioDefinition],
+) -> list[ScenarioResult]:
+    """Return populated scenario results in order, raising if any slot is missing."""
+    missing_ids = [
+        sc.id for sc, res in zip(target_scenarios, ordered_results, strict=True) if res is None
+    ]
+    if missing_ids:
+        raise RuntimeError(
+            f"Parallel scenario batch finished with missing results: {', '.join(missing_ids)}"
+        )
+    return [r for r in ordered_results if r is not None]
 
 
 def _tag_errors(callback: Callable[..., Awaitable[None]]) -> Callable[..., Awaitable[None]]:
@@ -292,15 +352,16 @@ async def run_all_scenarios(
             ordered_results[idx] = _attach_probe(result)
             if result_cb:
                 async with progress_lock:
-                    await result_cb(scenario, result, progress_counter, total)
-                    progress_counter += 1
+                    try:
+                        await result_cb(scenario, result, progress_counter, total)
+                    finally:
+                        progress_counter += 1
 
     task_to_idx = {
         asyncio.create_task(_run_one(idx, sc)): idx for idx, sc in enumerate(target_scenarios)
     }
     pending: set[asyncio.Task[None]] = set(task_to_idx)
-    callback_error: _CallbackError | None = None
-    fatal_base_exc: BaseException | None = None
+    failures = _BatchFailureState()
 
     try:
         while pending:
@@ -313,12 +374,10 @@ async def run_all_scenarios(
                 if exc is None:
                     continue
                 if not isinstance(exc, Exception):
-                    if fatal_base_exc is None:
-                        fatal_base_exc = exc
+                    failures.record_fatal(exc)
                 elif isinstance(exc, _CallbackError):
                     # The caller's callback failed, not the model; abort sibling tasks.
-                    if callback_error is None:
-                        callback_error = exc
+                    failures.record_callback(exc)
                 elif ordered_results[idx] is None:
                     sc = target_scenarios[idx]
                     logger.error("Scenario %s crashed: %s", sc.id, exc)
@@ -330,7 +389,7 @@ async def run_all_scenarios(
                         tool_call_arg_bytes=0,
                         failure_kind=_classify_runtime_error(exc),
                     )
-            if fatal_base_exc is not None or callback_error is not None:
+            if failures.aborted:
                 for task in pending:
                     task.cancel()
                 break
@@ -345,16 +404,12 @@ async def run_all_scenarios(
                     isinstance(res, BaseException)
                     and not isinstance(res, Exception)
                     and not isinstance(res, asyncio.CancelledError)
-                    and fatal_base_exc is None
                 ):
-                    fatal_base_exc = res
+                    failures.record_fatal(res)
 
-    if fatal_base_exc is not None:
-        raise fatal_base_exc
-    if callback_error is not None:
-        raise callback_error.original
+    failures.raise_if_aborted()
 
-    final_results = [r for r in ordered_results if r is not None]
+    final_results = _collect_ordered_results(ordered_results, target_scenarios)
     return score_results(
         final_results,
         target_scenarios,

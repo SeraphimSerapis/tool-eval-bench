@@ -5,16 +5,48 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any, Literal
 
-from tool_eval_bench.domain.adapters import BackendAdapter, ChatCompletionResult
+from tool_eval_bench.domain.adapters import (
+    BackendAdapter,
+    ChatCompletionResult,
+    CompletionSuccess,
+    MalformedPayload,
+    TransportRejection,
+    classify_completion_result,
+)
 from tool_eval_bench.domain.wire_hygiene import (
     detect_unparsed_tool_call,
     format_tool_parser_advice,
 )
-from tool_eval_bench.runner.orchestrator.wire import DEFAULT_TIMEOUT_SECONDS
+from tool_eval_bench.runner.orchestrator.wire import DEFAULT_TIMEOUT_SECONDS, _parses_as_json
 
 logger = logging.getLogger(__name__)
+
+
+class ProbeOutcomeKind(StrEnum):
+    """Canonical classification of a ``probe_ping`` diagnostic probe."""
+
+    REQUEST_ERROR = "request_error"
+    TRANSPORT_REJECTED = "transport_rejected"
+    MALFORMED_RESPONSE = "malformed_response"
+    UNPARSED_TOOL_CALL = "unparsed_tool_call"
+    TRUNCATED = "truncated"
+    PROSE_REPLY = "prose_reply"
+    EMPTY_RESPONSE = "empty_response"
+    TOOL_CALL_EMPTY_ARGS = "tool_call_empty_args"
+    TOOL_CALL_INTACT = "tool_call_intact"
+
+
+_INCONCLUSIVE_PROBE_OUTCOMES: frozenset[ProbeOutcomeKind] = frozenset(
+    {
+        ProbeOutcomeKind.REQUEST_ERROR,
+        ProbeOutcomeKind.MALFORMED_RESPONSE,
+        ProbeOutcomeKind.TRUNCATED,
+        ProbeOutcomeKind.EMPTY_RESPONSE,
+    }
+)
 
 # A trivial call for checking the endpoint's required-tool-call response path.
 # Success does not prove server-side enforcement rather than model cooperation.
@@ -51,6 +83,17 @@ class ToolChoiceProbe:
     enforced: bool
     arguments_intact: bool
     detail: str
+    outcome_kind: ProbeOutcomeKind | None = None
+
+    @property
+    def is_inconclusive(self) -> bool:
+        """Whether the probe ended without establishing tool-call behavior."""
+        return self.outcome_kind in _INCONCLUSIVE_PROBE_OUTCOMES
+
+    @property
+    def has_unparsed_markup(self) -> bool:
+        """Whether the endpoint emitted unparsed tool-call markup or raw JSON."""
+        return self.outcome_kind is ProbeOutcomeKind.UNPARSED_TOOL_CALL
 
 
 @dataclass(frozen=True)
@@ -62,11 +105,22 @@ class ToolCallWireProbe:
     detail: str
     unparsed_marker: str | None = None
     parser_family: str | None = None
+    outcome_kind: ProbeOutcomeKind | None = None
 
     @property
     def enforced(self) -> bool:
         """Compatibility alias matching ToolChoiceProbe.enforced."""
         return self.parsed
+
+    @property
+    def is_inconclusive(self) -> bool:
+        """Whether the probe ended without establishing tool-call behavior."""
+        return self.outcome_kind in _INCONCLUSIVE_PROBE_OUTCOMES
+
+    @property
+    def has_unparsed_markup(self) -> bool:
+        """Whether the endpoint emitted unparsed tool-call markup or raw JSON."""
+        return self.outcome_kind is ProbeOutcomeKind.UNPARSED_TOOL_CALL
 
 
 @dataclass(frozen=True)
@@ -76,6 +130,15 @@ class _PingProbeOutcome:
     result: ChatCompletionResult | None
     attempts: tuple[str, ...]
     error: Exception | None = None
+
+
+def _has_cut_off_tool_call(result: ChatCompletionResult) -> bool:
+    """Whether ``result`` stopped at ``max_tokens`` mid-way through tool arguments."""
+    return (
+        result.finish_reason == "length"
+        and bool(result.tool_calls)
+        and any(not _parses_as_json(tc.arguments_str) for tc in result.tool_calls)
+    )
 
 
 def _strip_probe_max_tokens(extra_params: dict[str, Any] | None) -> dict[str, Any]:
@@ -148,12 +211,11 @@ async def _run_ping_probe(
                 f"{label}: max_tokens={max_tokens}, finish_reason={result.finish_reason}, "
                 f"completion_tokens={result.completion_tokens}"
             )
-        if (
-            result.transport_error_status is not None
-            or result.malformed
-            or result.tool_calls
-            or result.finish_reason != "length"
-        ):
+        if not isinstance(classify_completion_result(result), CompletionSuccess):
+            break
+        if result.tool_calls and not _has_cut_off_tool_call(result):
+            break
+        if result.finish_reason != "length":
             break
 
     return _PingProbeOutcome(result=result, attempts=tuple(attempts))
@@ -189,6 +251,7 @@ class _ClassifiedPingProbe:
     observed: bool
     arguments_intact: bool
     detail: str
+    kind: ProbeOutcomeKind
     unparsed_marker: str | None = None
     parser_family: str | None = None
 
@@ -258,9 +321,10 @@ async def _run_classified_ping_probe(
     attempts_suffix = "; ".join(outcome.attempts)
     if outcome.error is not None or outcome.result is None:
         return _ClassifiedPingProbe(
-            False,
-            False,
-            f"{spec.error_prefix(outcome.error)}; {attempts_suffix}",
+            observed=False,
+            arguments_intact=False,
+            detail=f"{spec.error_prefix(outcome.error)}; {attempts_suffix}",
+            kind=ProbeOutcomeKind.REQUEST_ERROR,
         )
 
     result = outcome.result
@@ -269,41 +333,61 @@ async def _run_classified_ping_probe(
     unparsed_marker: str | None = None
     parser_family: str | None = None
 
-    if result.transport_error_status is not None:
-        detail = f"probe request rejected with HTTP {result.transport_error_status}"
-    elif result.malformed:
-        detail = "inconclusive; probe response was not valid JSON"
-    elif not result.tool_calls:
-        unparsed_match = detect_unparsed_tool_call(result.content, _TOOL_CHOICE_PROBE_TOOLS)
-        if unparsed_match is not None:
-            advice = format_tool_parser_advice(parser_family=unparsed_match.parser_family)
-            formatter = (
-                spec.unparsed_raw_json
-                if unparsed_match.parser_family == "raw_json"
-                else spec.unparsed_markup
-            )
-            detail = formatter(unparsed_match.marker, advice)
-            unparsed_marker = unparsed_match.marker
-            parser_family = unparsed_match.parser_family
-        elif result.finish_reason == "length":
-            detail = "inconclusive; probe exhausted both token budgets without a tool call"
-            # Truncated text may be prose or a call cut off before it parsed,
-            # so it is reported, not read as non-enforcement.
-            if result.content.strip():
-                detail += ", leaving partial text"
-        elif result.content.strip():
-            detail = spec.prose_detail
-        else:
-            detail = "inconclusive; probe returned no tool call or answer"
-    else:
-        observed = True
-        arguments_intact = _ping_arguments_intact(result)
-        detail = spec.intact_detail if arguments_intact else spec.empty_args_detail
+    match classify_completion_result(result):
+        case TransportRejection(status=status):
+            kind = ProbeOutcomeKind.TRANSPORT_REJECTED
+            detail = f"probe request rejected with HTTP {status}"
+        case MalformedPayload():
+            kind = ProbeOutcomeKind.MALFORMED_RESPONSE
+            detail = "inconclusive; probe response was not valid JSON"
+        case CompletionSuccess():
+            if not result.tool_calls:
+                unparsed_match = detect_unparsed_tool_call(result.content, _TOOL_CHOICE_PROBE_TOOLS)
+                if unparsed_match is not None:
+                    kind = ProbeOutcomeKind.UNPARSED_TOOL_CALL
+                    advice = format_tool_parser_advice(parser_family=unparsed_match.parser_family)
+                    formatter = (
+                        spec.unparsed_raw_json
+                        if unparsed_match.parser_family == "raw_json"
+                        else spec.unparsed_markup
+                    )
+                    detail = formatter(unparsed_match.marker, advice)
+                    unparsed_marker = unparsed_match.marker
+                    parser_family = unparsed_match.parser_family
+                elif result.finish_reason == "length":
+                    kind = ProbeOutcomeKind.TRUNCATED
+                    detail = "inconclusive; probe exhausted both token budgets without a tool call"
+                    # Truncated text may be prose or a call cut off before it parsed,
+                    # so it is reported, not read as non-enforcement.
+                    if result.content.strip():
+                        detail += ", leaving partial text"
+                elif result.content.strip():
+                    kind = ProbeOutcomeKind.PROSE_REPLY
+                    detail = spec.prose_detail
+                else:
+                    kind = ProbeOutcomeKind.EMPTY_RESPONSE
+                    detail = "inconclusive; probe returned no tool call or answer"
+            elif _has_cut_off_tool_call(result):
+                kind = ProbeOutcomeKind.TRUNCATED
+                detail = (
+                    "inconclusive; probe exhausted both token budgets with truncated "
+                    "tool-call arguments"
+                )
+            else:
+                observed = True
+                arguments_intact = _ping_arguments_intact(result)
+                kind = (
+                    ProbeOutcomeKind.TOOL_CALL_INTACT
+                    if arguments_intact
+                    else ProbeOutcomeKind.TOOL_CALL_EMPTY_ARGS
+                )
+                detail = spec.intact_detail if arguments_intact else spec.empty_args_detail
 
     return _ClassifiedPingProbe(
         observed=observed,
         arguments_intact=arguments_intact,
         detail=f"{detail}; {attempts_suffix}",
+        kind=kind,
         unparsed_marker=unparsed_marker,
         parser_family=parser_family,
     )
@@ -335,7 +419,12 @@ async def probe_tool_choice_required(
         extra_params=extra_params,
         spec=_REQUIRED_PROBE_SPEC,
     )
-    return ToolChoiceProbe(classified.observed, classified.arguments_intact, classified.detail)
+    return ToolChoiceProbe(
+        classified.observed,
+        classified.arguments_intact,
+        classified.detail,
+        outcome_kind=classified.kind,
+    )
 
 
 async def probe_tool_call_parsing(
@@ -363,6 +452,7 @@ async def probe_tool_call_parsing(
         classified.detail,
         unparsed_marker=classified.unparsed_marker,
         parser_family=classified.parser_family,
+        outcome_kind=classified.kind,
     )
 
 

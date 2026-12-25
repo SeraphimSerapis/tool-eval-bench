@@ -9,10 +9,29 @@ hostname, or server URL belongs on a card, so none has a field.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Literal
 
 CardLayout = Literal["portrait", "landscape"]
+
+
+class NeedleCellOutcome(StrEnum):
+    """Mutually exclusive outcome of one needle-in-a-haystack cell."""
+
+    FOUND = "found"
+    MISSED = "missed"
+    ERROR = "error"
+
+
+class SuiteMode(StrEnum):
+    """Mutually exclusive suite classification for a card's tool-eval section."""
+
+    PUBLIC = "public"
+    PUBLIC_PLUS_HARDMODE = "public_plus_hardmode"
+    HARDMODE_ONLY = "hardmode_only"
+    SCENARIO_PACK = "scenario_pack"
 
 
 @dataclass(frozen=True)
@@ -41,6 +60,18 @@ class PerfPoint:
 
 
 @dataclass(frozen=True)
+class PerfSummary:
+    """Grouped throughput sweep summary derived from :class:`CardData`."""
+
+    preset: str | None = None
+    pp: int | None = None
+    tg: int | None = None
+    points: tuple[PerfPoint, ...] = ()
+    failed_cells: int = 0
+    incomplete: bool = False
+
+
+@dataclass(frozen=True)
 class NeedleCell:
     """One grid cell. An errored cell got no answer and has ``found=False``."""
 
@@ -48,6 +79,19 @@ class NeedleCell:
     depth_percent: float
     found: bool
     error: bool = False
+
+    def __post_init__(self) -> None:
+        if self.found and self.error:
+            raise ValueError("NeedleCell cannot have both found=True and error=True")
+
+    @property
+    def outcome(self) -> NeedleCellOutcome:
+        """Mutually exclusive outcome for this cell."""
+        if self.error:
+            return NeedleCellOutcome.ERROR
+        if self.found:
+            return NeedleCellOutcome.FOUND
+        return NeedleCellOutcome.MISSED
 
 
 @dataclass(frozen=True)
@@ -67,6 +111,11 @@ class NeedleSummary:
     accuracy: float
     effective_context: int | None
     errors: int = 0
+
+    @property
+    def accuracy_or_none(self) -> float | None:
+        """Return ``accuracy`` when finite, or ``None`` when non-finite (e.g. NaN)."""
+        return self.accuracy if math.isfinite(self.accuracy) else None
 
 
 @dataclass(frozen=True)
@@ -112,6 +161,25 @@ class ToolEvalSummary:
     #: The reviewer model of a paired run, whose score belongs to the pair.
     reviewer: str | None = None
 
+    def __post_init__(self) -> None:
+        if not self.hardmode and self.hardmode_only:
+            raise ValueError("ToolEvalSummary cannot have hardmode=False and hardmode_only=True")
+        if self.scenario_pack and self.hardmode_only:
+            raise ValueError(
+                "ToolEvalSummary cannot have scenario_pack=True and hardmode_only=True"
+            )
+
+    @property
+    def suite_mode(self) -> SuiteMode:
+        """Mutually exclusive suite classification for this summary."""
+        if self.scenario_pack:
+            return SuiteMode.SCENARIO_PACK
+        if self.hardmode_only:
+            return SuiteMode.HARDMODE_ONLY
+        if self.hardmode:
+            return SuiteMode.PUBLIC_PLUS_HARDMODE
+        return SuiteMode.PUBLIC
+
 
 @dataclass(frozen=True)
 class AccuracyResult:
@@ -128,6 +196,11 @@ class AccuracyResult:
     detail: str | None = None
     errors: int = 0
     items: int | None = None
+
+    @property
+    def accuracy_or_none(self) -> float | None:
+        """Return ``accuracy`` when finite, or ``None`` when non-finite (e.g. NaN)."""
+        return self.accuracy if math.isfinite(self.accuracy) else None
 
 
 @dataclass(frozen=True)
@@ -174,3 +247,24 @@ class CardData:
     perf_failed_cells: int = 0
     perf_incomplete: bool = False
     drift: DriftCardSummary | None = None
+
+    @property
+    def perf_summary(self) -> PerfSummary | None:
+        """Grouped throughput view, or ``None`` when no perf fields are populated."""
+        if (
+            self.perf_preset is None
+            and self.perf_pp is None
+            and self.perf_tg is None
+            and not self.perf
+            and self.perf_failed_cells == 0
+            and not self.perf_incomplete
+        ):
+            return None
+        return PerfSummary(
+            preset=self.perf_preset,
+            pp=self.perf_pp,
+            tg=self.perf_tg,
+            points=self.perf,
+            failed_cells=self.perf_failed_cells,
+            incomplete=self.perf_incomplete,
+        )

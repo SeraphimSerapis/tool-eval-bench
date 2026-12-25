@@ -85,6 +85,54 @@ class ProviderToolCall:
             return {}
 
 
+@dataclass(frozen=True, slots=True)
+class CompletionSuccess:
+    """The backend returned a readable completion payload."""
+
+
+@dataclass(frozen=True, slots=True)
+class TransportRejection:
+    """The backend rejected the request with an HTTP error status."""
+
+    status: int
+    content: str
+    is_infrastructure: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class MalformedPayload:
+    """The backend answered, but the response body was not valid JSON."""
+
+    content: str
+
+
+CompletionOutcome = CompletionSuccess | TransportRejection | MalformedPayload
+
+
+def classify_completion_result(result: ChatCompletionResult) -> CompletionOutcome:
+    """Classify *result* into one mutually exclusive transport outcome.
+
+    Precedence is canonical across runners and plugins: an HTTP rejection
+    (``transport_error_status is not None``) takes precedence over a body-parse
+    failure (``malformed``), because the server never accepted the request for
+    a normal completion response.
+    """
+    if result.transport_error_status is not None:
+        return TransportRejection(
+            status=result.transport_error_status,
+            content=result.content,
+            is_infrastructure=result.transport_error_is_infrastructure,
+        )
+    if result.malformed:
+        return MalformedPayload(content=result.content)
+    return CompletionSuccess()
+
+
+def is_visible_no_content_placeholder(content: str | None) -> bool:
+    """Return True when *content* is an adapter ``[no content: ...]`` placeholder."""
+    return content is not None and content.lstrip().startswith("[no content:")
+
+
 @dataclass
 class ChatCompletionResult:
     """Result of a single chat completion request."""
@@ -118,6 +166,11 @@ class ChatCompletionResult:
     malformed: bool = False
     cached_tokens: int | None = None
     reasoning_tokens: int | None = None
+
+    @property
+    def outcome(self) -> CompletionOutcome:
+        """Return the canonical transport outcome for this result."""
+        return classify_completion_result(self)
 
 
 class BackendAdapter(ABC):

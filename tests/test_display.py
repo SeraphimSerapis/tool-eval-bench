@@ -687,7 +687,7 @@ async def test_benchmark_display_parallel_active_and_context_cleanup() -> None:
                 ScenarioResult(
                     scenario_id=SCENARIOS[0].id,
                     status=ScenarioStatus.PASS,
-                    points=1,
+                    points=2,
                     summary="ok",
                 ),
                 1,

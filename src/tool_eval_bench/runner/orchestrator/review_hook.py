@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from enum import StrEnum
 from typing import Any
 
-from tool_eval_bench.domain.adapters import ChatCompletionResult
+from tool_eval_bench.domain.adapters import (
+    ChatCompletionResult,
+    CompletionSuccess,
+    MalformedPayload,
+    TransportRejection,
+    classify_completion_result,
+)
 from tool_eval_bench.domain.models import ChatMessage
 from tool_eval_bench.domain.wire_hygiene import detect_unparsed_tool_call
 from tool_eval_bench.runner.orchestrator.wire import (
@@ -24,8 +31,211 @@ from tool_eval_bench.runner.review import (
 )
 
 
+class ReviewRoundKind(StrEnum):
+    """Outcome of a single review round."""
+
+    NOT_APPLICABLE = "not_applicable"
+    VERDICT_STOP = "verdict_stop"
+    REVISION_ERROR = "revision_error"
+    REVISION_UNUSABLE = "revision_unusable"
+    REVISED = "revised"
+
+
+@dataclass(frozen=True)
+class ReviewRoundOutcome:
+    """Structured outcome for one iteration of the review loop."""
+
+    kind: ReviewRoundKind
+    draft: ChatCompletionResult
+    revision: ChatCompletionResult | None = None
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class ReviewSession:
+    """Per-turn review context shared across all rounds of a turn."""
+
+    reviewer: TurnReviewer
+    stats: ReviewStats
+    trace_lines: list[str]
+    turn: int
+    omitted_after_system: int
+    conversation_id: str
+    tool_choice: str | dict[str, Any] | None = None
+    detect_unparsed: bool = True
+
+
+@dataclass(frozen=True)
+class ReviewTurnResult:
+    """Final turn and categorized revision history returned by ``run_review_turn``."""
+
+    turn: ChatCompletionResult
+    all_revisions: list[ChatCompletionResult]
+    accepted_revisions: list[ChatCompletionResult]
+    rejected_revisions: list[ChatCompletionResult]
+    final_round_unreviewed: bool
+
+
 def _review_payload(stats: ReviewStats | None) -> dict[str, Any] | None:
     return stats.to_dict() if stats is not None else None
+
+
+async def _run_review_round(
+    session: ReviewSession,
+    draft: ChatCompletionResult,
+    *,
+    round_no: int,
+    messages: list[ChatMessage],
+    tools: list[dict[str, Any]] | None,
+    revise: Callable[[ChatMessage], Awaitable[ChatCompletionResult]],
+) -> tuple[ReviewRoundOutcome, ChatCompletionResult | None]:
+    from tool_eval_bench.runner import orchestrator as _orchestrator_pkg
+
+    if not session.reviewer.applies(
+        has_tool_calls=bool(draft.tool_calls), has_answer=_is_visible_answer(draft.content)
+    ):
+        return ReviewRoundOutcome(kind=ReviewRoundKind.NOT_APPLICABLE, draft=draft), None
+    verdict = await session.reviewer.review(
+        messages=messages,
+        tools=tools,
+        draft=draft,
+        omitted_after_system=session.omitted_after_system,
+        conversation_id=session.conversation_id,
+        tool_choice=session.tool_choice,
+    )
+    session.stats.record(verdict)
+    tag = f"{session.turn}.{round_no}"
+    session.trace_lines.append(f"review_{tag}={verdict.trace_text()}")
+    if verdict.verdict != "revise":
+        return ReviewRoundOutcome(kind=ReviewRoundKind.VERDICT_STOP, draft=draft), None
+    try:
+        raw_revision = await revise(revision_request(draft, verdict.feedback))
+    except Exception as exc:  # noqa: BLE001 - keep the draft, as for a reviewer error
+        session.stats.revision_errors += 1
+        # The type only: exception text can quote a server's reply.
+        reason = type(exc).__name__
+        session.trace_lines.append(f"revision_error_{tag}={reason}; kept the draft")
+        return (
+            ReviewRoundOutcome(kind=ReviewRoundKind.REVISION_ERROR, draft=draft, reason=reason),
+            None,
+        )
+    match classify_completion_result(raw_revision):
+        case TransportRejection(status=status):
+            reason = f"HTTP {status}"
+            session.stats.revision_errors += 1
+            session.trace_lines.append(f"revision_error_{tag}={reason}; kept the draft")
+            return (
+                ReviewRoundOutcome(kind=ReviewRoundKind.REVISION_ERROR, draft=draft, reason=reason),
+                None,
+            )
+        case MalformedPayload():
+            reason = "malformed response"
+            session.stats.revision_errors += 1
+            session.trace_lines.append(f"revision_error_{tag}={reason}; kept the draft")
+            return (
+                ReviewRoundOutcome(kind=ReviewRoundKind.REVISION_ERROR, draft=draft, reason=reason),
+                None,
+            )
+        case CompletionSuccess():
+            pass
+
+    # The revision becomes model output in the trace and the report, both
+    # written as UTF-8; a lone surrogate from a JSON escape would break them.
+    storable_revised = _storable_revision(raw_revision)
+    try:
+        # A revision is judged by the same markup rule as the turn path,
+        # which follows the scenario's choice, not a wire override.
+        detect = tools if session.detect_unparsed else None
+        unusable = _orchestrator_pkg._unusable_revision(storable_revised, detect)
+    except Exception as exc:  # noqa: BLE001 - a revision we cannot inspect is not used
+        unusable = f"revision could not be inspected ({type(exc).__name__})"
+    if unusable is not None:
+        session.stats.revision_errors += 1
+        session.trace_lines.append(f"revision_error_{tag}={unusable}; kept the draft")
+        return (
+            ReviewRoundOutcome(
+                kind=ReviewRoundKind.REVISION_UNUSABLE,
+                draft=draft,
+                revision=raw_revision,
+                reason=unusable,
+            ),
+            raw_revision,
+        )
+    session.trace_lines.append(
+        f"rejected_draft_{tag}={storable_text(draft.content or '') or '[tool_calls_only]'}"
+    )
+    for call in draft.tool_calls:
+        session.trace_lines.append(
+            f"rejected_tool_call_{tag}={storable_text(call.name)} "
+            f"{storable_text(call.arguments_str)}"
+        )
+    session.stats.revised += 1
+    return (
+        ReviewRoundOutcome(kind=ReviewRoundKind.REVISED, draft=draft, revision=storable_revised),
+        raw_revision,
+    )
+
+
+async def run_review_turn(
+    session: ReviewSession,
+    draft: ChatCompletionResult,
+    *,
+    messages: list[ChatMessage],
+    tools: list[dict[str, Any]] | None,
+    revise: Callable[[ChatMessage], Awaitable[ChatCompletionResult]],
+) -> ReviewTurnResult:
+    """Review ``draft`` and let the benchmarked model revise it on feedback.
+
+    Returns the turn to act on and every revision the model produced, grouped
+    into all, accepted, and rejected revisions, plus whether the final round
+    accepted a revision without a subsequent review.
+    """
+    current_draft = draft
+    all_revisions: list[ChatCompletionResult] = []
+    accepted_revisions: list[ChatCompletionResult] = []
+    rejected_revisions: list[ChatCompletionResult] = []
+    final_round_unreviewed = False
+
+    for round_no in range(1, session.reviewer.max_rounds + 1):
+        outcome, raw_revision = await _run_review_round(
+            session,
+            current_draft,
+            round_no=round_no,
+            messages=messages,
+            tools=tools,
+            revise=revise,
+        )
+        if raw_revision is not None:
+            all_revisions.append(raw_revision)
+        match outcome.kind:
+            case ReviewRoundKind.REVISED:
+                if outcome.revision is not None:
+                    accepted_revisions.append(outcome.revision)
+                    current_draft = outcome.revision
+                if round_no == session.reviewer.max_rounds:
+                    final_round_unreviewed = True
+                    session.trace_lines.append(
+                        f"review_{session.turn}.{round_no}_note="
+                        "revision accepted on final round (unreviewed)"
+                    )
+            case ReviewRoundKind.REVISION_UNUSABLE:
+                if raw_revision is not None:
+                    rejected_revisions.append(raw_revision)
+                break
+            case (
+                ReviewRoundKind.NOT_APPLICABLE
+                | ReviewRoundKind.VERDICT_STOP
+                | ReviewRoundKind.REVISION_ERROR
+            ):
+                break
+
+    return ReviewTurnResult(
+        turn=current_draft,
+        all_revisions=all_revisions,
+        accepted_revisions=accepted_revisions,
+        rejected_revisions=rejected_revisions,
+        final_round_unreviewed=final_round_unreviewed,
+    )
 
 
 async def _review_turn(
@@ -52,69 +262,24 @@ async def _review_turn(
     failed one. Replaced drafts appear only in the trace, never in
     ``messages`` or the scenario state.
     """
-    from tool_eval_bench.runner import orchestrator as _orchestrator_pkg
-
-    revisions: list[ChatCompletionResult] = []
-    for round_no in range(1, reviewer.max_rounds + 1):
-        if not reviewer.applies(
-            has_tool_calls=bool(draft.tool_calls), has_answer=_is_visible_answer(draft.content)
-        ):
-            break
-        verdict = await reviewer.review(
-            messages=messages,
-            tools=tools,
-            draft=draft,
-            omitted_after_system=omitted_after_system,
-            conversation_id=conversation_id,
-            tool_choice=tool_choice,
-        )
-        stats.record(verdict)
-        tag = f"{turn}.{round_no}"
-        trace_lines.append(f"review_{tag}={verdict.trace_text()}")
-        if verdict.verdict != "revise":
-            break
-        try:
-            revised = await revise(revision_request(draft, verdict.feedback))
-        except Exception as exc:  # noqa: BLE001 - keep the draft, as for a reviewer error
-            stats.revision_errors += 1
-            # The type only: exception text can quote a server's reply.
-            trace_lines.append(f"revision_error_{tag}={type(exc).__name__}; kept the draft")
-            break
-        if revised.malformed or revised.transport_error_status is not None:
-            stats.revision_errors += 1
-            reason = (
-                "malformed response"
-                if revised.malformed
-                else f"HTTP {revised.transport_error_status}"
-            )
-            trace_lines.append(f"revision_error_{tag}={reason}; kept the draft")
-            break
-        revisions.append(revised)
-        # The revision becomes model output in the trace and the report, both
-        # written as UTF-8; a lone surrogate from a JSON escape would break them.
-        revised = _storable_revision(revised)
-        try:
-            # A revision is judged by the same markup rule as the turn path,
-            # which follows the scenario's choice, not a wire override.
-            detect = tools if detect_unparsed else None
-            unusable = _orchestrator_pkg._unusable_revision(revised, detect)
-        except Exception as exc:  # noqa: BLE001 - a revision we cannot inspect is not used
-            unusable = f"revision could not be inspected ({type(exc).__name__})"
-        if unusable is not None:
-            stats.revision_errors += 1
-            trace_lines.append(f"revision_error_{tag}={unusable}; kept the draft")
-            break
-        trace_lines.append(
-            f"rejected_draft_{tag}={storable_text(draft.content or '') or '[tool_calls_only]'}"
-        )
-        for call in draft.tool_calls:
-            trace_lines.append(
-                f"rejected_tool_call_{tag}={storable_text(call.name)} "
-                f"{storable_text(call.arguments_str)}"
-            )
-        stats.revised += 1
-        draft = revised
-    return draft, revisions
+    session = ReviewSession(
+        reviewer=reviewer,
+        stats=stats,
+        trace_lines=trace_lines,
+        turn=turn,
+        omitted_after_system=omitted_after_system,
+        conversation_id=conversation_id,
+        tool_choice=tool_choice,
+        detect_unparsed=detect_unparsed,
+    )
+    result = await run_review_turn(
+        session,
+        draft,
+        messages=messages,
+        tools=tools,
+        revise=revise,
+    )
+    return result.turn, result.all_revisions
 
 
 def _wire_tool_choice(
