@@ -223,7 +223,7 @@ def _print_trials_summary(console: Console, agg: dict) -> None:
             f"  [bold]Median:[/]  {median:.1f}" if median is not None else "  [bold]Median:[/]  —",
             f"  [bold]95% CI:[/]  [{ci[0]:.1f}, {ci[1]:.1f}]"
             if ci is not None
-            else "  [bold]95% CI:[/]  —",
+            else "  [bold]95% CI:[/]  — [dim](no spread between trials to measure)[/]",
         ]
     lines.append(
         f"  [bold]Points:[/]  {agg['total_points_mean']:.1f} ± {agg['total_points_stddev']:.1f}"

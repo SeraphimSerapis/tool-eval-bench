@@ -106,15 +106,13 @@ def test_resolve_scenarios_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def test_cli_parsing_json_and_trial_aggregation(tmp_path: Path, capsys) -> None:
-    from statistics import mean
-
     from tool_eval_bench.cli.bench import (
         _aggregate_trials,
         _emit_json_output,
         _parse_int_list,
         _parse_sweep_range,
     )
-    from tool_eval_bench.cli.run_io import bootstrap_ci, median
+    from tool_eval_bench.cli.run_io import median
     from tool_eval_bench.domain.scenarios import (
         CategoryScore,
         ModelScoreSummary,
@@ -157,15 +155,6 @@ def test_cli_parsing_json_and_trial_aggregation(tmp_path: Path, capsys) -> None:
     _emit_json_output({"final_score": 75})
     assert json.loads(capsys.readouterr().out)["final_score"] == 75
 
-    assert bootstrap_ci([85.0]) == (85.0, 85.0) and bootstrap_ci([90.0] * 4) == (90.0, 90.0)
-    vals = [80.0, 85.0, 90.0, 82.0, 88.0]
-    lo, hi = bootstrap_ci(vals)
-    assert lo <= mean(vals) <= hi and bootstrap_ci([70.0, 80.0, 90.0]) == bootstrap_ci(
-        [70.0, 80.0, 90.0]
-    )
-    assert (lambda r1, r2: (r1[1] - r1[0]) < (r2[1] - r2[0]))(
-        bootstrap_ci([89.0, 90.0, 91.0, 90.0, 90.0]), bootstrap_ci([60.0, 80.0, 100.0, 70.0, 90.0])
-    )
     assert (
         median([1.0, 3.0, 5.0]) == 3.0
         and median([1.0, 2.0, 3.0, 4.0]) == 2.5

@@ -29,6 +29,7 @@ from tool_eval_bench.cli import scored_runners as _scored_runners
 from tool_eval_bench.cli.legacy_parser import _make_parser
 from tool_eval_bench.cli.matrix import render_matrix_dry_run, run_matrix_sweep
 from tool_eval_bench.cli.parser import parse_cli_args
+from tool_eval_bench.cli.run_io import aggregate_trials
 from tool_eval_bench.cli.session_setup import _Target
 from tool_eval_bench.domain.matrix import (
     MatrixCellOutcome,
@@ -445,6 +446,17 @@ def test_b6_flake_count_matches_reliability_gap() -> None:
     assert metrics.pass_hat_k == 75.0
     assert metrics.reliability_gap == round(100.0 * 1 / 4, 1) == 25.0
     assert metrics.full_coverage is True
+
+
+def test_cell_interval_comes_from_the_trial_statistics_and_is_absent_without_spread() -> None:
+    varied = [_make_summary(score=score) for score in (80, 84, 85)]
+    metrics = summarize_cell_trials(varied, planned_trials=3, agg=aggregate_trials(varied))
+    assert metrics.final_score_ci95 == (76.4, 89.6)
+
+    one_graded = [_make_summary(score=90), _make_summary(score=None)]
+    for agg in (aggregate_trials(one_graded), None):
+        metrics = summarize_cell_trials(one_graded, planned_trials=2, agg=agg)
+        assert (metrics.final_score_mean, metrics.final_score_ci95) == (90.0, None)
 
 
 def test_b1_coverage_gated_highlights_fallback_and_s1_tie_suppression() -> None:

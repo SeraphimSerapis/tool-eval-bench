@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import json
-import random
+import math
 import sys
 from statistics import mean, stdev
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import AuditPhase, ScenarioDefinition, ScenarioResult
+
+# 97.5% quantiles of Student's t for 1 to 30 degrees of freedom. More trials use
+# the last value, which makes the interval at most 4.2% too wide, never too narrow.
+# fmt: off
+_T_975 = (
+    12.7062, 4.3027, 3.1824, 2.7764, 2.5706, 2.4469, 2.3646, 2.3060, 2.2622, 2.2281,
+    2.2010, 2.1788, 2.1604, 2.1448, 2.1314, 2.1199, 2.1098, 2.1009, 2.0930, 2.0860,
+    2.0796, 2.0739, 2.0687, 2.0639, 2.0595, 2.0555, 2.0518, 2.0484, 2.0452, 2.0423,
+)
+# fmt: on
 
 
 def _scenario_start_event(
@@ -121,20 +131,22 @@ def emit_json_output(
         print(text)
 
 
-def bootstrap_ci(
-    values: list[float], n_resamples: int = 1000, ci: float = 0.95
-) -> tuple[float, float]:
-    """Compute a deterministic percentile-bootstrap interval for the mean."""
-    if len(values) <= 1:
-        value = values[0] if values else 0.0
-        return (value, value)
+def trial_mean_ci95(scores: list[float]) -> tuple[float, float] | None:
+    """Return a 95% Student-t interval for the mean 0-100 score of repeated trials.
 
-    rng = random.Random(42)
-    means = sorted(mean(rng.choices(values, k=len(values))) for _ in range(n_resamples))
-    alpha = 1 - ci
-    low_index = int(alpha / 2 * n_resamples)
-    high_index = int((1 - alpha / 2) * n_resamples) - 1
-    return (round(means[low_index], 1), round(means[high_index], 1))
+    It covers how much the score moves when the same scenarios run again, not
+    how it would move on other scenarios. The bounds stop at 0 and 100 because
+    the mean score cannot lie outside them. Returns ``None`` when the trials
+    show no spread (one score, or every score equal): the interval would have
+    zero width, which reads as certainty that so few trials cannot give.
+    """
+    if len(set(scores)) < 2:
+        return None
+    degrees_of_freedom = len(scores) - 1
+    t = _T_975[min(degrees_of_freedom, len(_T_975)) - 1]
+    center = mean(scores)
+    margin = t * stdev(scores) / math.sqrt(len(scores))
+    return (round(max(0.0, center - margin), 1), round(min(100.0, center + margin), 1))
 
 
 def median(values: list[float]) -> float:
@@ -168,13 +180,13 @@ def aggregate_trials(summaries: list) -> dict:
         final_score_mean: float | None = round(mean(final_scores), 1)
         final_score_stddev: float | None = round(stdev(final_scores), 1)
         final_score_median: float | None = round(median(score_floats), 1)
-        final_score_ci95: tuple[float, float] | None = bootstrap_ci(score_floats)
+        final_score_ci95: tuple[float, float] | None = trial_mean_ci95(score_floats)
     elif len(final_scores) == 1:
         sole = round(float(final_scores[0]), 1)
         final_score_mean = sole
         final_score_stddev = 0.0
         final_score_median = sole
-        final_score_ci95 = (sole, sole)
+        final_score_ci95 = None
     else:
         final_score_mean = None
         final_score_stddev = None

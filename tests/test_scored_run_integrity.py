@@ -7,19 +7,23 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from rich.console import Console
 from scenario_replay import StubAdapter, replay, turn
 
 from tool_eval_bench import api
 from tool_eval_bench.application import service as service_mod
 from tool_eval_bench.application.service import BenchmarkService, validate_run_parameters
 from tool_eval_bench.cli.legacy_parser import make_parser
-from tool_eval_bench.cli.run_io import aggregate_trials
+from tool_eval_bench.cli.run_io import _T_975, aggregate_trials
 from tool_eval_bench.cli.scored_run import ScoredRun
+from tool_eval_bench.cli.scored_runners import _print_trials_summary
+from tool_eval_bench.compare_reports.summary import parse_summary
 from tool_eval_bench.domain.adapters import BackendAdapter, ChatCompletionResult
 from tool_eval_bench.domain.models import RUN_STATUS_INTERRUPTED
 from tool_eval_bench.domain.scenarios import (
     Category,
     FailureKind,
+    ModelScoreSummary,
     ScenarioDefinition,
     ScenarioEvaluation,
     ScenarioResult,
@@ -201,6 +205,86 @@ def test_scenarios_and_categories_come_from_every_trial() -> None:
     assert stats["per_scenario"]["S-2"]["points"] == [0]
     assert (stats["pass_at_k"], stats["pass_hat_k"]) == (50, 50)
     assert set(stats["per_category"]) == {Category.A.value, Category.B.value}
+
+
+def _trial(score: int | None) -> ModelScoreSummary:
+    return ModelScoreSummary(
+        scenario_results=[],
+        category_scores=[],
+        final_score=score,
+        total_points=0,
+        max_points=0,
+        rating="",
+    )
+
+
+@pytest.mark.parametrize(
+    ("scores", "expected"),
+    [
+        # mean 83, SD sqrt(7), 2 df: 83 +/- 4.3027 * 2.6458 / sqrt(3) = 83 +/- 6.57
+        pytest.param([80, 84, 85], (76.4, 89.6), id="three"),
+        pytest.param([80, None, 84, 85], (76.4, 89.6), id="withheld-trial-is-not-counted"),
+        # mean 82, SD sqrt(8), 1 df: 82 +/- 12.7062 * 2 = 82 +/- 25.41, so 107.4 stops at 100
+        pytest.param([80, 84], (56.6, 100.0), id="stops-at-100"),
+        # mean 12 +/- 25.41, so -13.4 stops at 0
+        pytest.param([10, 14], (0.0, 37.4), id="stops-at-0"),
+        # mean 75, SD sqrt(250 / 9), 9 df: 75 +/- 2.2622 * 1.6667 = 75 +/- 3.77
+        pytest.param([70, 80] * 5, (71.2, 78.8), id="ten"),
+        # mean 50, SD sqrt(3200 / 31), past the table: 50 +/- 2.0423 * 1.7961 = 50 +/- 3.67
+        pytest.param([40, 60] * 16, (46.3, 53.7), id="thirty-two"),
+        pytest.param([90, 90, 90], None, id="tied"),
+        pytest.param([100, 100], None, id="tied-at-100"),
+        pytest.param([90, None], None, id="one-graded-trial"),
+        pytest.param([None, None], None, id="all-withheld"),
+    ],
+)
+def test_the_interval_across_trials_matches_hand_worked_bounds(
+    scores: list[int | None], expected: tuple[float, float] | None
+) -> None:
+    assert aggregate_trials([_trial(s) for s in scores])["final_score_ci95"] == expected
+
+
+def test_each_t_quantile_leaves_5_percent_outside() -> None:
+    """Check the table against the exact two-sided probability for whole degrees of freedom."""
+    for df, t in enumerate(_T_975, start=1):
+        angle = math.atan(t / math.sqrt(df))
+        odd = df % 2
+        term, series = math.cos(angle) if odd else 1.0, 0.0
+        for step in range(1, df // 2 + 1):
+            series += term
+            term *= math.cos(angle) ** 2 * (2 * step - 1 + odd) / (2 * step + odd)
+        inside = math.sin(angle) * series
+        if odd:
+            inside = (angle + inside) * 2 / math.pi
+        assert inside == pytest.approx(0.95, abs=1e-5), df
+
+
+@pytest.mark.parametrize(
+    ("scores", "shown", "parsed"),
+    [
+        ([80, 84, 85], "[76.4, 89.6]", "76.4, 89.6"),
+        ([90, 90, 90], "— (no spread between trials to measure)", ""),
+        ([90, None], "— (no spread between trials to measure)", ""),
+    ],
+)
+def test_console_and_reports_show_the_interval_or_why_there_is_none(
+    scores: list[int | None], shown: str, parsed: str, tmp_path: Path
+) -> None:
+    trials = [_trial(s) for s in scores]
+    stats = aggregate_trials(trials)
+
+    console = Console(record=True, width=120)
+    _print_trials_summary(console, stats)
+    assert f"95% CI:  {shown}" in console.export_text()
+
+    report = MarkdownReporter(root=str(tmp_path)).write_summary_report("r", "m", trials, stats)
+    text = report.read_text(encoding="utf-8")
+    assert f"| **95% CI** | {shown} |" in text
+    assert parse_summary(str(report))["ci_95"] == parsed
+
+    # Reports written before this change printed tied trials as a zero-width interval.
+    report.write_text(text.replace(shown, "[90.0, 90.0]"), encoding="utf-8")
+    assert parse_summary(str(report))["ci_95"] == "90.0, 90.0"
 
 
 # -- run settings -----------------------------------------------------------------

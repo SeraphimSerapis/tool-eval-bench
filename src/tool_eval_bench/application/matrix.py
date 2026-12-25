@@ -358,7 +358,7 @@ def summarize_cell_trials(
             final_mean = round(scores[0], 1)
             final_std = 0.0
             final_med = final_mean
-            final_ci = (final_mean, final_mean)
+            final_ci = None
         else:
             final_mean = final_std = final_med = None
             final_ci = None

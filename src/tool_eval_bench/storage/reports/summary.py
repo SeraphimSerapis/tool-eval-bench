@@ -137,7 +137,10 @@ def write_summary_report(
     pass_hat = agg.get("pass_hat_k", 0)
     gap = agg.get("reliability_gap", 0)
     ci = agg.get("final_score_ci95")
-    ci_text = "—" if ci is None else f"[{ci[0]:.1f}, {ci[1]:.1f}]"
+    if ci is not None:
+        ci_text = f"[{ci[0]:.1f}, {ci[1]:.1f}]"
+    else:
+        ci_text = "—" if mean_score is None else "— (no spread between trials to measure)"
 
     md.extend(
         [
