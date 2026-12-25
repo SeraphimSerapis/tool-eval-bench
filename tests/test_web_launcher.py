@@ -1419,8 +1419,10 @@ def test_live_js_state_machine_guards_via_node() -> None:
       addEventListener(t, fn) {{ (this.listeners[t] ||= []).push(fn); }}
       emit(t, p) {{ for (const fn of this.listeners[t] || []) fn({{ data: JSON.stringify(p) }}); }}
       triggerError() {{ if (this.onerror) this.onerror(); }}
+      triggerOpen() {{ if (this.onopen) this.onopen(); }}
       close() {{ this.closed = true; this.readyState = 2; }}
     }}
+    const collectText = (n) => n ? (n.textContent || "") + (n.children || []).map(collectText).join("") : "";
     globalThis.EventSource = MockEventSource;
     const schemaData = {{ backends: ["vllm"], wire_formats: ["auto"], presets: [{{ id: "short", label: "Core 15" }}], categories: [{{ id: "A", label: "Cat A", count: 1 }}], defaults: {{ base_url: "http://localhost:8000", model: "qwen", backend: "vllm" }} }};
     let fetchImpl = async () => ({{ ok: false, status: 500, json: async () => ({{ error: "boom" }}) }});
@@ -1477,14 +1479,99 @@ def test_live_js_state_machine_guards_via_node() -> None:
     const es5 = MockEventSource.instances[4]; es5.readyState = MockEventSource.CLOSED; es5.triggerError();
     if (state.liveRunStatus !== "disconnected") throw new Error("W4.4 CLOSED failed");
     const probeBtn = findById(root, "probe-server-btn");
+    const probeFb = findById(root, "probe-feedback");
     const p1 = probeBtn.listeners.click[0]();
     if (!probeBtn.disabled) throw new Error("W4.3 failed");
     const baseInput = findById(root, "launch-base-url"); baseInput.value = "http://localhost:9000"; baseInput.listeners.input[0]();
+    if (probeBtn.disabled || probeFb.className.includes("is-busy")) throw new Error("probe button stayed disabled on URL edit");
     const p2 = probeBtn.listeners.click[0]();
     const pr = deferred.filter((d) => d.url === "/api/probe");
     pr[1].resolve({{ ok: true, status: 200, json: async () => ({{ reachable: true, server_name: "New", models: [{{ id: "new-m" }}] }}) }}); await p2;
     pr[0].resolve({{ ok: true, status: 200, json: async () => ({{ reachable: true, server_name: "Old", models: [{{ id: "old-m" }}] }}) }}); await p1;
     if (state.probedModels[0]?.id !== "new-m") throw new Error("W4.3 stale probe overwrote");
+
+    // Invalidate server probe without starting a new one: button must not deadlock.
+    const p3 = probeBtn.listeners.click[0]();
+    if (!probeBtn.disabled || !probeFb.className.includes("is-busy")) throw new Error("Expected server probe busy");
+    baseInput.value = "http://localhost:9100"; baseInput.listeners.input[0]();
+    if (probeBtn.disabled || probeFb.className.includes("is-busy")) throw new Error("Server probe deadlocked on URL edit");
+    deferred.filter((d) => d.url === "/api/probe").at(-1).resolve({{ ok: true, status: 200, json: async () => ({{ reachable: true, server_name: "Stale", models: [{{ id: "stale-m" }}] }}) }});
+    await p3;
+    if (probeBtn.disabled || state.probedModels[0]?.id !== "new-m") throw new Error("Stale invalidated probe broke state");
+
+    // Reviewer probe invalidates on base URL edit when blank, and on reviewer URL edit when set.
+    const revBtn = findById(root, "probe-reviewer-btn");
+    const revInput = findById(root, "launch-reviewer-base-url");
+    const revFb = findById(root, "reviewer-probe-feedback");
+    revInput.value = "";
+    const rp1 = revBtn.listeners.click[0]();
+    if (!revBtn.disabled || !revFb.className.includes("is-busy")) throw new Error("Expected reviewer probe busy");
+    baseInput.value = "http://localhost:9200"; baseInput.listeners.input[0]();
+    if (revBtn.disabled || revFb.className.includes("is-busy")) throw new Error("Reviewer probe deadlocked on base URL edit");
+    deferred.filter((d) => d.url === "/api/probe").at(-1).resolve({{ ok: true, status: 200, json: async () => ({{ reachable: true, models: [] }}) }});
+    await rp1;
+    revInput.value = "http://critic.test:8001";
+    const rp2 = revBtn.listeners.click[0]();
+    baseInput.value = "http://localhost:9300"; baseInput.listeners.input[0]();
+    if (!revBtn.disabled) throw new Error("Expected separate reviewer probe to stay busy on base URL edit");
+    revInput.value = "http://critic.test:8002"; revInput.listeners.input[0]();
+    if (revBtn.disabled || revFb.className.includes("is-busy")) throw new Error("Reviewer probe deadlocked on reviewer URL edit");
+    deferred.filter((d) => d.url === "/api/probe").at(-1).resolve({{ ok: true, status: 200, json: async () => ({{ reachable: true, models: [] }}) }});
+    await rp2;
+
+    // readModelField returns typed custom ID when select is empty and custom input is visible.
+    const modelSelect = findById(root, "launch-model-select");
+    const modelCustom = findById(root, "launch-model");
+    const launchForm = findById(root, "launch-run-form");
+    modelSelect.value = ""; modelCustom.hidden = false; modelCustom.value = "  custom/typed-id  ";
+    const sub1 = launchForm.listeners.submit[0]({{ preventDefault() {{}} }});
+    const runReq1 = deferred.filter((d) => d.url === "/api/runs").at(-1);
+    if (!runReq1 || JSON.parse(runReq1.opts.body).model !== "custom/typed-id") throw new Error("readModelField missed custom ID");
+    runReq1.resolve({{ ok: true, status: 202, json: async () => ({{ run_id: "run-custom", model: "custom/typed-id", total_scenarios: 1 }}) }});
+    await sub1;
+    const beforeHiddenCount = deferred.filter((d) => d.url === "/api/runs").length;
+    modelSelect.value = ""; modelCustom.hidden = true; modelCustom.value = "hidden-stale-id";
+    await launchForm.listeners.submit[0]({{ preventDefault() {{}} }});
+    if (deferred.filter((d) => d.url === "/api/runs").length !== beforeHiddenCount) throw new Error("hidden custom input should not submit");
+
+    // liveReconnecting preserves error notes; stopLiveRun closes EventSource and ignores stale /stop after resume of same runId.
+    await launcher.openLiveRun("run-same");
+    const esA = MockEventSource.instances.at(-1);
+    const stopFailP = findById(root, "live-stop-btn").listeners.click[0]();
+    deferred.filter((d) => d.url === "/api/runs/run-same/stop").at(-1).resolve({{ ok: false, status: 500, json: async () => ({{ error: "stop failed" }}) }});
+    await stopFailP;
+    if (!state.liveNote?.includes("stop failed")) throw new Error("Expected stop error note");
+    esA.readyState = MockEventSource.OPEN; esA.triggerError();
+    const paneText = collectText(findById(root, "live-observer-pane"));
+    if (!state.liveReconnecting || !state.liveNote?.includes("stop failed") || !paneText.includes("stop failed") || paneText.includes("Connection lost")) {{
+      throw new Error("liveReconnecting clobbered error note");
+    }}
+    esA.triggerOpen();
+    if (state.liveReconnecting || !state.liveNote?.includes("stop failed")) throw new Error("onopen cleared error note");
+
+    findById(root, "live-stop-btn").listeners.click[0]();
+    const staleStopReq = deferred.filter((d) => d.url === "/api/runs/run-same/stop").at(-1);
+    await launcher.openLiveRun("run-same");
+    const esB = MockEventSource.instances.at(-1);
+    if (!esA.closed || state.eventSource !== esB) throw new Error("Expected new EventSource on resume");
+    staleStopReq.resolve({{ ok: true, status: 200, json: async () => ({{ run_id: "run-same", status: "interrupted" }}) }});
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    esA.emit("run_complete", {{}});
+    if (state.liveRunStatus !== "running" || state.eventSource !== esB || esB.closed) {{
+      throw new Error("Stale /stop or SSE clobbered resumed stream of same runId");
+    }}
+    esB.readyState = MockEventSource.OPEN; esB.triggerError();
+    if (!state.liveReconnecting || !collectText(findById(root, "live-observer-pane")).includes("Connection lost, reconnecting")) {{
+      throw new Error("Expected reconnect banner when liveNote is null");
+    }}
+    const stopOkP = findById(root, "live-stop-btn").listeners.click[0]();
+    deferred.filter((d) => d.url === "/api/runs/run-same/stop").at(-1).resolve({{ ok: true, status: 200, json: async () => ({{ run_id: "run-same", status: "interrupted" }}) }});
+    await stopOkP;
+    if (!esB.closed || state.eventSource !== null || state.liveReconnecting || state.liveRunStatus !== "interrupted") {{
+      throw new Error("stopLiveRun failed to close EventSource and clear liveReconnecting");
+    }}
+    esB.readyState = MockEventSource.CLOSED; esB.triggerError();
+    if (state.liveRunStatus !== "interrupted") throw new Error("Trailing onerror overwrote interrupted status");
     """
     proc = subprocess.run(  # noqa: S603
         [node, "--input-type=module", "-e", script],

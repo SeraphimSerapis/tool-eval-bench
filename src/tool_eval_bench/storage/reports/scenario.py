@@ -66,7 +66,12 @@ _REVIEW_COUNTERS = (
 def _audit_outcome(audit: Mapping[str, Any]) -> str:
     status = audit.get("status")
     if status == "completed":
-        return "disagreement" if audit.get("disagreement") is True else "agreement"
+        disagreement = audit.get("disagreement")
+        if disagreement is True:
+            return "disagreement"
+        if disagreement is False:
+            return "agreement"
+        return "unavailable"
     if status in ("abstained", "pending"):
         return str(status)
     return "unavailable"

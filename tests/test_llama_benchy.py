@@ -2414,3 +2414,217 @@ class TestBenchyRegressions:
         monkeypatch.setattr(llama_benchy.asyncio, "create_subprocess_exec", mock_create_gone)
         with pytest.raises(ValueError, match="reader exploded"):
             await llama_benchy.run_llama_benchy("http://localhost:8888/v1", "m")
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            (0, 0),
+            (42, 42),
+            (-7, -7),
+            ("0", 0),
+            (" 42 ", 42),
+            ("-7", -7),
+            (True, None),
+            (False, None),
+            (1.5, None),
+            ("abc", None),
+            ("", None),
+            ("-", None),
+            ("--1", None),
+            ("1_000", None),
+            ("١", None),
+            (None, None),
+        ],
+    )
+    def test_coerce_int_strict_rules(self, raw: object, expected: int | None) -> None:
+        from tool_eval_bench.runner.llama_benchy import _coerce_int
+
+        assert _coerce_int(raw) == expected
+
+    @pytest.mark.parametrize(
+        ("event", "expected"),
+        [
+            ({"prompt_size": "64", "response_size": 32}, (64, 32, 0, 1)),
+            ({"prompt_size": 64, "response_size": "x", "concurrency": 1}, None),
+            ({"prompt_size": True, "response_size": 32}, None),
+            ({"prompt_size": -1, "response_size": 32}, None),
+            ({"prompt_size": 64, "response_size": 32, "concurrency": 0}, None),
+        ],
+    )
+    def test_progress_cell_key_validation(
+        self, event: dict[str, object], expected: tuple[int, int, int, int] | None
+    ) -> None:
+        from tool_eval_bench.runner.llama_benchy import _progress_cell_key
+
+        assert _progress_cell_key(event) == expected
+
+    def test_parse_json_output_skips_observed_lookup_for_invalid_cell_key(self) -> None:
+        entry = {
+            **_cell_entry(concurrency=1, pp=64, tg=32),
+            "prompt_size": True,
+        }
+        result = parse_json_output(
+            {"benchmarks": [entry]},
+            observed_tg_tokens={(1, 32, 0, 1): 9.0},
+        )
+        assert result.samples[0].observed_tg_tokens is None
+
+    async def test_malformed_progress_events_do_not_abort_stream_or_hijack_requests(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tool_eval_bench.runner import llama_benchy
+
+        monkeypatch.setattr(llama_benchy, "_find_llama_benchy", lambda: "lb")
+        captured = _capture_output_file(monkeypatch)
+        events = [
+            {
+                "type": "request_start",
+                "request_id": "abc",
+                "prompt_size": 64,
+                "response_size": 32,
+                "context_size": 0,
+                "concurrency": 1,
+            },
+            {
+                "type": "request_start",
+                "request_id": False,
+                "prompt_size": 64,
+                "response_size": 32,
+                "context_size": 0,
+                "concurrency": 1,
+            },
+            {
+                "type": "request_start",
+                "request_id": 3,
+                "prompt_size": "x",
+                "response_size": 32,
+                "context_size": 0,
+                "concurrency": 1,
+            },
+            {
+                "type": "request_start",
+                "request_id": 0,
+                "prompt_size": 64,
+                "response_size": 32,
+                "context_size": 0,
+                "concurrency": 1,
+            },
+            {
+                "type": "request_start",
+                "request_id": 1,
+                "prompt_size": 64,
+                "response_size": 32,
+                "context_size": 0,
+                "concurrency": 1,
+            },
+            {
+                "type": "request_start",
+                "request_id": "2",
+                "prompt_size": 64,
+                "response_size": 32,
+                "context_size": 0,
+                "concurrency": 1,
+            },
+            {"type": "request_end", "request_id": True, "error": "hijack attempt"},
+            {"type": "request_end", "request_id": 0, "total_tokens": 10},
+            {"type": "request_end", "request_id": 1, "total_tokens": 12},
+            {"type": "request_end", "request_id": 2, "total_tokens": 14},
+        ]
+        stderr_out: list[str] = []
+        proc = _MockProcess(
+            stdout_lines=[f"{json.dumps(event)}\n" for event in events],
+            stderr_lines=["line-1\n", "line-2\n"],
+            returncode=0,
+            write_json={"benchmarks": [_cell_entry(concurrency=1, pp=64, tg=32)]},
+        )
+
+        async def mock_create(*args: object, **kwargs: object) -> _MockProcess:
+            proc._output_file = captured[-1]
+            return proc
+
+        monkeypatch.setattr(llama_benchy.asyncio, "create_subprocess_exec", mock_create)
+        result = await llama_benchy.run_llama_benchy(
+            "http://localhost:8888/v1",
+            "test-model",
+            on_output=stderr_out.append,
+        )
+
+        assert stderr_out == ["line-1", "line-2"]
+        (sample,) = result.samples
+        assert sample.error is None
+        assert sample.observed_tg_tokens == pytest.approx(12.0)
+
+    async def test_request_end_partial_or_invalid_fallback_coordinates_ignored(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        benchmarks = [
+            _cell_entry(concurrency=1, pp=0, tg=0),
+            _cell_entry(concurrency=1, pp=0, tg=32),
+            _cell_entry(concurrency=1, pp=64, tg=32),
+        ]
+        bad_fallbacks = [
+            {"type": "request_end", "concurrency": 1, "error": "concurrency only"},
+            {
+                "type": "request_end",
+                "context_size": 0,
+                "concurrency": 1,
+                "error": "context and concurrency only",
+            },
+            {
+                "type": "request_end",
+                "prompt_size": "x",
+                "response_size": 32,
+                "concurrency": 1,
+                "error": "bad prompt",
+            },
+            {
+                "type": "request_end",
+                "prompt_size": 64,
+                "response_size": 32,
+                "concurrency": True,
+                "error": "bool concurrency",
+            },
+        ]
+        result = await _run_with_events(monkeypatch, benchmarks, bad_fallbacks)
+        assert [sample.error for sample in result.samples] == [None, None, None]
+
+    @pytest.mark.parametrize(
+        ("error_value", "expected_fragment"),
+        [
+            (True, "True"),
+            (500, "500"),
+            ({"code": 500, "msg": "boom"}, "boom"),
+            (["timeout"], "timeout"),
+        ],
+    )
+    async def test_request_end_truthy_non_string_error_skips_total_tokens(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        error_value: object,
+        expected_fragment: str,
+    ) -> None:
+        result = await _run_with_events(
+            monkeypatch,
+            [_cell_entry(concurrency=1, pp=64, tg=32)],
+            [
+                {
+                    "type": "request_start",
+                    "request_id": 1,
+                    "prompt_size": 64,
+                    "response_size": 32,
+                    "context_size": 0,
+                    "concurrency": 1,
+                },
+                {
+                    "type": "request_end",
+                    "request_id": 1,
+                    "error": error_value,
+                    "total_tokens": 9,
+                },
+            ],
+        )
+
+        (sample,) = result.samples
+        assert sample.error is not None
+        assert expected_fragment in sample.error
+        assert sample.observed_tg_tokens is None

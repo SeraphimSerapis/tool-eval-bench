@@ -112,22 +112,24 @@ def _summarize_latency_probe(raw: Any) -> dict[str, Any]:
         else data.get("kv_block_size", getattr(raw, "kv_block_size", None))
     )
 
-    detail_parts: list[str] = []
+    metric_parts: list[str] = []
     idle_ok = idle.get("successful_requests") if isinstance(idle, Mapping) else None
     if (
         isinstance(idle_med, (int, float))
         and not isinstance(idle_med, bool)
         and (idle_ok is None or (isinstance(idle_ok, int) and idle_ok > 0) or idle_med > 0)
     ):
-        detail_parts.append(f"idle TTFT {idle_med:.0f} ms")
+        metric_parts.append(f"idle TTFT {idle_med:.0f} ms")
     if isinstance(speedup, (int, float)) and not isinstance(speedup, bool):
-        detail_parts.append(f"cache {speedup:.1f}x")
+        metric_parts.append(f"cache {speedup:.1f}x")
     if isinstance(kv_block, int) and not isinstance(kv_block, bool) and kv_block > 0:
-        detail_parts.append(f"KV block {kv_block} tok")
+        metric_parts.append(f"KV block {kv_block} tok")
+
+    detail_parts = list(metric_parts)
     if stream_buffered:
         detail_parts.append("stream buffered (coarse TTFT/decode)")
 
-    probe_failed = passed_raw is False or (bool(errors) and not detail_parts)
+    probe_failed = passed_raw is False or (bool(errors) and not metric_parts)
     if probe_failed:
         status = "fail"
         if errors:

@@ -596,18 +596,48 @@ def _sample_cell_key(sample: ThroughputSample) -> tuple[int, int, int, int]:
     return (sample.pp_tokens, sample.tg_tokens, sample.depth, sample.concurrency)
 
 
-def _progress_cell_key(event: dict[str, Any]) -> tuple[int, int, int, int]:
+_CELL_COORD_RULES = (
+    ("prompt_size", 0, 0),
+    ("response_size", 0, 0),
+    ("context_size", 0, 0),
+    ("concurrency", 1, 1),
+)
+
+
+def _coerce_int(value: Any) -> int | None:
+    """Return *value* as an ``int`` when it is an exact integer or integer string.
+
+    Booleans are rejected because ``bool`` subclasses ``int``.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        stripped = value.strip()
+        digits = stripped[1:] if stripped.startswith("-") else stripped
+        if digits.isascii() and digits.isdigit():
+            return int(stripped)
+    return None
+
+
+def _progress_cell_key(event: dict[str, Any]) -> tuple[int, int, int, int] | None:
     """Return the matrix coordinates of a progress event or a benchmark entry.
 
     Both use llama-benchy's configured ``prompt_size``, ``response_size``,
-    ``context_size``, and ``concurrency``.
+    ``context_size``, and ``concurrency``. Returns ``None`` when any present
+    coordinate fails strict integer coercion or falls below its minimum bound.
     """
-    return (
-        int(event.get("prompt_size", 0)),
-        int(event.get("response_size", 0)),
-        int(event.get("context_size", 0)),
-        int(event.get("concurrency", 1)),
-    )
+    coords: list[int] = []
+    for field_name, default, min_value in _CELL_COORD_RULES:
+        if field_name in event:
+            value = _coerce_int(event[field_name])
+            if value is None or value < min_value:
+                return None
+            coords.append(value)
+        else:
+            coords.append(default)
+    return (coords[0], coords[1], coords[2], coords[3])
 
 
 # One request error can echo a whole request body. The text lands in the
@@ -677,10 +707,11 @@ def parse_json_output(
     prefix_caching_enabled = data.get("prefix_caching_enabled") is True
     observed = observed_tg_tokens or {}
     for entry in data.get("benchmarks", []):
+        cell_key = _progress_cell_key(entry)
         sample = _parse_benchmark_entry(
             entry,
             prefix_caching_enabled=prefix_caching_enabled,
-            observed_tg_tokens=observed.get(_progress_cell_key(entry)),
+            observed_tg_tokens=None if cell_key is None else observed.get(cell_key),
         )
         result.samples.append(sample)
 
@@ -746,26 +777,23 @@ async def _stream_benchy_pipes(
                     stdout_lines.append(line)
                 continue
             event_type = event.get("type")
-            request_id = event.get("request_id")
+            request_id = _coerce_int(event.get("request_id"))
             if event_type == "request_start" and request_id is not None:
-                request_cells[int(request_id)] = _progress_cell_key(event)
+                cell = _progress_cell_key(event)
+                if cell is not None:
+                    request_cells[request_id] = cell
             elif event_type == "request_end":
-                cell = request_cells.pop(int(request_id), None) if request_id is not None else None
-                if cell is None and any(
-                    key in event
-                    for key in ("prompt_size", "response_size", "context_size", "concurrency")
-                ):
+                cell = request_cells.pop(request_id, None) if request_id is not None else None
+                if cell is None and ("prompt_size" in event or "response_size" in event):
                     cell = _progress_cell_key(event)
-                error = event.get("error")
-                total_tokens = event.get("total_tokens")
-                if cell is not None and isinstance(error, str) and error:
-                    cell_errors.setdefault(cell, []).append(error)
-                elif (
-                    cell is not None
-                    and isinstance(total_tokens, int)
-                    and not isinstance(total_tokens, bool)
-                ):
-                    cell_tokens.setdefault(cell, []).append(total_tokens)
+                if cell is not None:
+                    error = event.get("error")
+                    if error:
+                        cell_errors.setdefault(cell, []).append(str(error))
+                    else:
+                        total_tokens = event.get("total_tokens")
+                        if isinstance(total_tokens, int) and not isinstance(total_tokens, bool):
+                            cell_tokens.setdefault(cell, []).append(total_tokens)
             if on_progress:
                 on_progress(event)
 

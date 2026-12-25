@@ -12,7 +12,9 @@ import pytest
 from tool_eval_bench.adapters import http_retry
 from tool_eval_bench.adapters.anthropic import (
     AnthropicAdapter,
+    _AnthropicStreamAccumulator,
     _apply_extra_params,
+    _apply_streamed_input_json,
     _to_anthropic_messages,
     _to_anthropic_tools,
     _to_output_format,
@@ -1244,3 +1246,114 @@ async def test_anthropic_adapter_wire_payload_with_effort_and_schema() -> None:
 
     assert seen[0]["output_config"]["effort"] == "max"
     assert seen[0]["output_config"]["format"]["type"] == "json_schema"
+
+
+def test_stream_unindexed_block_after_sparse_index_and_orphan_delta() -> None:
+    res = _stream(
+        _events(
+            _cbs(1, {"type": "text", "text": "first"}),
+            {"type": "content_block_start", "content_block": {"type": "text", "text": "second"}},
+            _cbd(4, {"type": "text_delta", "text": "orphan"}),
+            {"type": "content_block_start", "content_block": {"type": "text", "text": "third"}},
+        )
+    )
+    assert res.content == "firstsecondorphanthird"
+
+
+def test_stream_post_stop_input_json_delta_ignored_and_reopen_allowed() -> None:
+    res = _stream(
+        _events(
+            _cbs(0, {"type": "tool_use", "id": "t0", "name": "f", "input": {}}),
+            _cbd(0, {"type": "input_json_delta", "partial_json": '{"city": "Paris"}'}),
+            {"type": "content_block_stop", "index": 0},
+            _cbd(0, {"type": "input_json_delta", "partial_json": "{corrupt"}),
+            {"type": "content_block_stop", "index": 2},
+            _cbd(2, {"type": "input_json_delta", "partial_json": '{"ghost": 1}'}),
+            _cbs(2, {"type": "tool_use", "id": "t2", "name": "g", "input": {}}),
+            _cbd(2, {"type": "input_json_delta", "partial_json": '{"ok": true}'}),
+            {"type": "content_block_stop", "index": 2},
+        )
+    )
+    assert [(c.id, c.name, c.arguments) for c in res.tool_calls] == [
+        ("t0", "f", {"city": "Paris"}),
+        ("t2", "g", {"ok": True}),
+    ]
+
+
+def test_stream_strips_server_and_stale_raw_arguments() -> None:
+    res = _stream(
+        _events(
+            _cbs(
+                0,
+                {
+                    "type": "tool_use",
+                    "id": "t0",
+                    "name": "f",
+                    "input": {"a": 1},
+                    "_raw_arguments": "forged",
+                },
+            ),
+            {"type": "content_block_stop", "index": 0},
+        )
+    )
+    assert [(c.id, c.arguments_str) for c in res.tool_calls] == [("t0", '{"a": 1}')]
+
+    block: dict[str, Any] = {"type": "tool_use", "input": {}, "_raw_arguments": "stale"}
+    _apply_streamed_input_json(block, ['{"ok": 2}'])
+    assert block == {"type": "tool_use", "input": {"ok": 2}}
+
+
+def test_stream_ignores_mismatched_and_non_string_delta_types() -> None:
+    acc = _AnthropicStreamAccumulator(url="http://x")
+    acc.consume(_cbs(0, {"type": "text", "text": "hi"}), 0.0)
+    acc.consume(_cbs(1, {"type": "tool_use", "id": "t1", "name": "f", "input": {}}), 0.0)
+    acc.consume(_cbs(2, {"type": "thinking", "thinking": "plan"}), 0.0)
+    acc.consume(_cbs(3, {"text": ""}), 0.0)
+
+    # Mismatched deltas must not mutate incompatible blocks.
+    acc.consume(_cbd(0, {"type": "input_json_delta", "partial_json": '{"bad": 1}'}), 0.0)
+    acc.consume(_cbd(0, {"type": "thinking_delta", "thinking": "bad"}), 0.0)
+    acc.consume(_cbd(0, {"type": "signature_delta", "signature": "bad"}), 0.0)
+    acc.consume(_cbd(1, {"type": "text_delta", "text": "bad"}), 0.0)
+    acc.consume(_cbd(1, {"type": "signature_delta", "signature": "bad"}), 0.0)
+    acc.consume(_cbd(2, {"type": "text_delta", "text": "bad"}), 0.0)
+    acc.consume(_cbd(2, {"type": "input_json_delta", "partial_json": '{"bad": 1}'}), 0.0)
+    # Non-string delta type is ignored safely.
+    acc.consume(_cbd(0, {"type": None, "text": "ignored"}), 0.0)
+    # Block with missing type still accepts text_delta.
+    acc.consume(_cbd(3, {"type": "text_delta", "text": "ok"}), 0.0)
+
+    res = acc.finalize(1.0, saw_done=True)
+    assert res.content == "hi"
+    assert res.reasoning == "plan"
+    assert [(c.id, c.arguments) for c in res.tool_calls] == [("t1", {})]
+    assert "signature" not in res.message_extra_content["anthropic"]["thinking_blocks"][0]  # type: ignore[index]
+
+
+def test_stream_post_error_consume_is_noop() -> None:
+    acc = _AnthropicStreamAccumulator(url="http://x")
+    acc.consume(_cbs(0, {"type": "text", "text": "before"}), 0.0)
+    err = acc.consume(
+        {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}, 0.0
+    )
+    assert err is not None and err.transport_error_status == 529
+
+    assert acc.consume(_cbd(0, {"type": "text_delta", "text": "after"}), 0.0) is None
+    assert (
+        acc.consume(
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 99},
+            },
+            0.0,
+        )
+        is None
+    )
+    assert (
+        acc.consume({"type": "error", "error": {"type": "api_error", "message": "second"}}, 0.0)
+        is None
+    )
+    assert acc.blocks[0]["text"] == "before"
+    assert acc.usage == {}
+    assert acc.finish_reason is None

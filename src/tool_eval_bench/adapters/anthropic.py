@@ -114,6 +114,13 @@ _STREAM_ERROR_STATUS: dict[str, int] = {
     "overloaded_error": 529,
 }
 
+_DELTA_BLOCK_TYPES: dict[str, str] = {
+    "input_json_delta": "tool_use",
+    "text_delta": "text",
+    "thinking_delta": "thinking",
+    "signature_delta": "thinking",
+}
+
 
 def _finish_reason(value: Any) -> str | None:
     """Map ``stop_reason`` onto the OpenAI vocabulary the runner reads."""
@@ -364,6 +371,7 @@ def _apply_streamed_input_json(block: dict[str, Any], fragments: list[str]) -> N
         return
     if isinstance(parsed, dict):
         block["input"] = parsed
+        block.pop("_raw_arguments", None)
     else:
         block["input"] = {}
         block["_raw_arguments"] = raw
@@ -427,6 +435,9 @@ class _AnthropicStreamAccumulator:
     ttft_ms: float | None = None
     blocks: dict[int, dict[str, Any]] = field(default_factory=dict)
     partial_json: dict[int, list[str]] = field(default_factory=dict)
+    closed_blocks: set[int] = field(default_factory=set)
+    next_block_index: int = 0
+    _terminated: bool = False
     usage: dict[str, Any] = field(default_factory=dict)
     finish_reason: str | None = None
     raw_stop_reason: str | None = None
@@ -446,6 +457,8 @@ class _AnthropicStreamAccumulator:
         raw_delta = event.get("delta")
         delta = raw_delta if isinstance(raw_delta, dict) else {}
         delta_type = delta.get("type")
+        if delta_type == "input_json_delta" and index in self.closed_blocks:
+            return
         if index not in self.blocks:
             if delta_type in ("thinking_delta", "signature_delta"):
                 self.blocks[index] = {"type": "thinking", "thinking": ""}
@@ -453,7 +466,18 @@ class _AnthropicStreamAccumulator:
                 self.blocks[index] = {"type": "tool_use", "input": {}}
             else:
                 self.blocks[index] = {"type": "text", "text": ""}
+            self.next_block_index = max(self.next_block_index, index + 1)
         block = self.blocks[index]
+        expected_block_type = (
+            _DELTA_BLOCK_TYPES.get(delta_type) if isinstance(delta_type, str) else None
+        )
+        block_type = block.get("type")
+        if (
+            expected_block_type is not None
+            and block_type is not None
+            and block_type != expected_block_type
+        ):
+            return
 
         if delta_type == "text_delta":
             delta_val = delta.get("text")
@@ -479,6 +503,8 @@ class _AnthropicStreamAccumulator:
             self._stamp_ttft(started)
 
     def consume(self, event: dict[str, Any], started: float) -> ChatCompletionResult | None:
+        if self._terminated:
+            return None
         kind = event.get("type")
         if kind == "message_start":
             msg_obj = event.get("message")
@@ -495,9 +521,12 @@ class _AnthropicStreamAccumulator:
                     self.stop_details = msg_obj["stop_details"]
         elif kind == "content_block_start":
             explicit_index = optional_stream_index(event.get("index"))
-            index = len(self.blocks) if explicit_index is None else explicit_index
+            index = self.next_block_index if explicit_index is None else explicit_index
+            self.next_block_index = max(self.next_block_index, index + 1)
+            self.closed_blocks.discard(index)
             raw_block = event.get("content_block")
             block = dict(raw_block) if isinstance(raw_block, dict) else {}
+            block.pop("_raw_arguments", None)
             for key in ("text", "thinking", "signature"):
                 if key in block and not isinstance(block[key], str):
                     block[key] = ""
@@ -510,6 +539,7 @@ class _AnthropicStreamAccumulator:
             self._handle_delta(event, started)
         elif kind == "content_block_stop":
             index = self._open_block_index(event)
+            self.closed_blocks.add(index)
             fragments = self.partial_json.pop(index, None)
             if fragments is not None and index in self.blocks:
                 _apply_streamed_input_json(self.blocks[index], fragments)
@@ -535,6 +565,7 @@ class _AnthropicStreamAccumulator:
                 if isinstance(delta_obj.get("stop_details"), dict):
                     self.stop_details = delta_obj["stop_details"]
         elif kind == "error":
+            self._terminated = True
             raw_err = event.get("error") or {}
             err_obj = raw_err if isinstance(raw_err, dict) else {"message": str(raw_err)}
             error_type = str(err_obj.get("type") or "api_error")

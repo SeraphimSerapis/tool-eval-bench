@@ -218,7 +218,15 @@ function confirmDelete(runs) {
 }
 
 export async function deleteRuns(runs) {
-  if (state.deletingRuns || !runs.length || !(await confirmDelete(runs))) return;
+  if (state.deletingRuns || state.confirmingDelete || !runs.length) return;
+  let confirmed = false;
+  state.confirmingDelete = true;
+  try {
+    confirmed = await confirmDelete(runs);
+  } finally {
+    state.confirmingDelete = false;
+  }
+  if (!confirmed) return;
   setRunsStatus("");
   state.deletingRuns = true;
   updateSelectBar();
@@ -249,6 +257,7 @@ export async function deleteRuns(runs) {
   if (!state.compareLeftId || !state.compareRightId) state.lastComparison = null;
   const deletedLive = gone.has(state.liveRunId);
   if (deletedLive) resetLiveState();
+  const liveSeqAfterReset = state.liveStreamSeq;
   if (state.selecting) setSelecting(false);
   const runCount = res.deleted.length;
   const reportCount = res.reports_removed;
@@ -266,5 +275,5 @@ export async function deleteRuns(runs) {
       byId("history-search");
     nextTarget?.focus?.({ preventScroll: true });
   }
-  if (deletedLive || !state.liveRunId) nav?.onRunsDeleted();
+  if ((deletedLive && state.liveStreamSeq === liveSeqAfterReset) || !state.liveRunId) nav?.onRunsDeleted();
 }

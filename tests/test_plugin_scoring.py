@@ -191,9 +191,13 @@ def test_final_answer_text_and_strip_thinking():
         ("Answer: C\n<think>post-answer scratchpad", None, "length", "Answer: C"),
         ("<think>unfinished", "#### 4", "stop", "#### 4"),
         ("", "<think>inner</think>#### 8", "stop", "#### 8"),
-        ("[no content: MAX_TOKENS]", "partial thought", "length", None),
-        ("[no content: refusal (cyber)]", None, "refusal", ""),
-        ("<think>ans</think>\n<think>unfinished", None, "stop", "ans"),
+        ("  [no content: MAX_TOKENS]", "partial thought", "length", None),
+        (" \n[no content: refusal (cyber)]", None, "refusal", ""),
+        ("\t[no content: empty]", "#### 9", "stop", "#### 9"),
+        ("<think>ans</think>\n<think>unfinished", None, "stop", ""),
+        ("<think>done</think><think>unfinished", None, "stop", ""),
+        ("<think>done</think><think>unfinished", "#### 4", "stop", "#### 4"),
+        ("<think>   </think>", "#### 4", "stop", "#### 4"),
         ("<think>ans</think>\n<think>unfinished", None, "length", None),
     ]:
         assert (
@@ -204,15 +208,17 @@ def test_final_answer_text_and_strip_thinking():
         )
 
     assert strip_thinking('<THINK mode="fast">step 1</THINK>Answer: B') == "Answer: B"
+    assert strip_thinking("Answer: C\n<think>post") == "Answer: C"
     assert strip_thinking("<think>done</think>   ", fallback_to_thought=False) is None
+    assert strip_thinking("<think>done</think>   ", fallback_to_thought=True) == "done"
     assert strip_thinking("<think>unfinished reasoning", fallback_to_thought=False) is None
     assert strip_thinking("<think>unfinished reasoning", fallback_to_thought=True) == ""
     assert (
         strip_thinking("<think>ans</think>\n<think>unfinished", fallback_to_thought=False) is None
     )
-    assert (
-        strip_thinking("<think>ans</think>\n<think>unfinished", fallback_to_thought=True) == "ans"
-    )
+    assert strip_thinking("<think>ans</think>\n<think>unfinished", fallback_to_thought=True) == ""
+    assert strip_thinking("<think>done</think><think>unfinished", fallback_to_thought=False) is None
+    assert strip_thinking("<think>done</think><think>unfinished", fallback_to_thought=True) == ""
     assert strip_thinking("<think>  </think><think>unfinished", fallback_to_thought=True) == ""
     for literal in (
         "The answer is 42.",

@@ -554,7 +554,7 @@ class HTTPDriftClient:
         self._supports_token_id_input: bool = True
         self._identity_mode: IdentityMode | None = None
         self._certified_top_k: bool = True
-        self._chat_preflight_done: bool = False
+        self._chat_preflight_state: Literal["not_run", "verified", "failed"] = "not_run"
         self._chat_identity_mode: IdentityMode | None = None
         self._chat_certified_top_k: bool = False
 
@@ -704,20 +704,25 @@ class HTTPDriftClient:
         prefix_ids: tuple[int, ...] | None = None,
         forced_identity_mode: IdentityMode | None = None,
         certified_top_k: bool = True,
-    ) -> tuple[TokenDistribution, float]:
+    ) -> tuple[TokenDistribution, float, bool]:
+        use_prefix_ids = (
+            prefix_ids is not None
+            and self._supports_token_id_input
+            and route in ("openai_completions", "llamacpp_native")
+        )
         url, payload = self._build_payload(
-            route, probe, k=k, temperature=temperature, prefix_ids=prefix_ids
+            route,
+            probe,
+            k=k,
+            temperature=temperature,
+            prefix_ids=prefix_ids if use_prefix_ids else None,
         )
         resp, elapsed_ms = await self._post_json(url, payload)
 
         # If token-ID array input was rejected with 400/422, degrade cleanly to prompt_text.
-        if (
-            prefix_ids is not None
-            and self._supports_token_id_input
-            and route in ("openai_completions", "llamacpp_native")
-            and _looks_like_token_id_rejection(resp.status_code, resp.text)
-        ):
+        if use_prefix_ids and _looks_like_token_id_rejection(resp.status_code, resp.text):
             self._supports_token_id_input = False
+            use_prefix_ids = False
             url, payload = self._build_payload(
                 route, probe, k=k, temperature=temperature, prefix_ids=None
             )
@@ -758,7 +763,7 @@ class HTTPDriftClient:
                 )
         except ValueError as exc:
             raise DriftProtocolError(str(exc)) from exc
-        return dist, elapsed_ms
+        return dist, elapsed_ms, use_prefix_ids
 
     @staticmethod
     def _make_diffuse_probe(idx: int, route: DriftRoute) -> DriftProbeSpec:
@@ -789,6 +794,12 @@ class HTTPDriftClient:
             messages=msgs,
         )
 
+    def _reject_capability(self, route: DriftRoute, reason: str) -> DriftCapability:
+        self._active_route = None
+        self._identity_mode = None
+        self._certified_top_k = False
+        return _rejected_capability(route, reason)
+
     async def probe_capability(self, k: int = 20, *, probe_chat: bool = False) -> DriftCapability:
         """Verify logprobs support, detect top-K renormalization and processed logprobs."""
         if type(k) is not int or k <= 0:
@@ -805,7 +816,7 @@ class HTTPDriftClient:
             try:
                 for idx in range(len(_DIFFUSE_PROBE_PROMPTS)):
                     probe = self._make_diffuse_probe(idx, route)
-                    dist, _ = await self._request_step(route, probe, k=k, temperature=1.0)
+                    dist, _, _ = await self._request_step(route, probe, k=k, temperature=1.0)
                     chosen_route = route
                     first_dist = dist
                     chosen_probe = probe
@@ -818,15 +829,15 @@ class HTTPDriftClient:
                 continue
             except (DriftProtocolError, DriftClientError) as exc:
                 if self._explicit_route is not None:
-                    return _rejected_capability(route, str(exc))
+                    return self._reject_capability(route, str(exc))
                 if first_failure is None:
                     first_failure = (route, str(exc))
                 continue
 
         if chosen_route is None or first_dist is None or chosen_probe is None:
             if first_failure is not None:
-                return _rejected_capability(*first_failure)
-            return _rejected_capability(
+                return self._reject_capability(*first_failure)
+            return self._reject_capability(
                 routes[0],
                 last_absent_reason or "No supported logprobs endpoint found",
             )
@@ -842,11 +853,13 @@ class HTTPDriftClient:
             warnings,
         ) = await self._verify_route_invariants(chosen_route, chosen_probe, first_dist, k=k)
         if not invariance_ok:
-            return _rejected_capability(chosen_route, invariance_err or "Invariance check failed")
+            return self._reject_capability(
+                chosen_route, invariance_err or "Invariance check failed"
+            )
 
         supports_chat = chosen_route == "openai_chat_turn_start"
         if supports_chat:
-            self._chat_preflight_done = True
+            self._chat_preflight_state = "verified"
             self._chat_identity_mode = uniform_mode
             self._chat_certified_top_k = certified_top_k
         elif probe_chat:
@@ -982,7 +995,7 @@ class HTTPDriftClient:
                 "with non-zero tail mass; top-K certification disabled."
             )
         try:
-            d_t05, _ = await self._request_step(
+            d_t05, _, _ = await self._request_step(
                 route,
                 chosen_probe,
                 k=k_temp,
@@ -1018,15 +1031,17 @@ class HTTPDriftClient:
         )
 
     async def _ensure_chat_preflight(self, *, k: int, raise_on_error: bool = False) -> bool:
-        if self._chat_preflight_done:
+        if self._chat_preflight_state == "verified":
             return True
+        if self._chat_preflight_state == "failed" and not raise_on_error:
+            return False
         chat_k = min(k, 5) if k > 5 else k
         try:
             chosen_probe = self._make_diffuse_probe(0, "openai_chat_turn_start")
             first_dist: TokenDistribution | None = None
             for idx in range(len(_DIFFUSE_PROBE_PROMPTS)):
                 probe = self._make_diffuse_probe(idx, "openai_chat_turn_start")
-                dist, _ = await self._request_step(
+                dist, _, _ = await self._request_step(
                     "openai_chat_turn_start", probe, k=chat_k, temperature=1.0
                 )
                 chosen_probe = probe
@@ -1040,16 +1055,16 @@ class HTTPDriftClient:
             )
             self._chat_identity_mode = uniform_mode
             self._chat_certified_top_k = bool(ok and cert)
-            self._chat_preflight_done = True
+            self._chat_preflight_state = "verified"
             if not ok and err:
                 logger.warning("Chat turn-start preflight failed (%s); top-K uncertified", err)
             return True
         except (DriftProtocolError, DriftClientError, _EndpointAbsentError):
-            if raise_on_error:
-                raise
             self._chat_identity_mode = None
             self._chat_certified_top_k = False
-            self._chat_preflight_done = True
+            self._chat_preflight_state = "failed"
+            if raise_on_error:
+                raise
             return False
 
     async def capture_distribution(
@@ -1076,7 +1091,7 @@ class HTTPDriftClient:
                 forced_mode = self._identity_mode
                 step_certified = self._certified_top_k
             else:
-                if not self._chat_preflight_done:
+                if self._chat_preflight_state != "verified":
                     await self._ensure_chat_preflight(k=k, raise_on_error=True)
                 forced_mode = self._chat_identity_mode
                 step_certified = self._chat_certified_top_k
@@ -1108,7 +1123,7 @@ class HTTPDriftClient:
             step_certified = self._certified_top_k
 
         try:
-            dist, elapsed_ms = await self._request_step(
+            dist, elapsed_ms, used_prefix = await self._request_step(
                 target_route,
                 probe,
                 k=k,
@@ -1120,13 +1135,7 @@ class HTTPDriftClient:
         except _EndpointAbsentError as exc:
             raise DriftRouteError(str(exc)) from exc
 
-        used_prefix_ids = (
-            prefix_ids
-            if prefix_ids is not None
-            and target_route != "openai_chat_turn_start"
-            and self._supports_token_id_input
-            else None
-        )
+        used_prefix_ids = prefix_ids if used_prefix else None
         return CapturedDistribution(
             distribution=dist,
             prefix_ids=used_prefix_ids,

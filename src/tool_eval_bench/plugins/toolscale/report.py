@@ -7,7 +7,7 @@ from typing import Any
 
 from tool_eval_bench.domain.plugin import BenchmarkResult
 from tool_eval_bench.plugins.toolscale.aggregate import _label, _slices
-from tool_eval_bench.plugins.toolscale.grid import AXES
+from tool_eval_bench.plugins.toolscale.grid import AXES, ERROR, TRUNCATED
 
 # Failures listed in the Markdown report. Every item is still counted; past
 # this the list stops being readable and the cell tables carry the signal.
@@ -497,10 +497,15 @@ def _render_failures(result: BenchmarkResult, d: dict[str, Any]) -> list[str]:
     lines.extend(["| Item | Query | Picked | Outcome |", "|---|---|---|---|"])
     for f in failures[:_MAX_LISTED_FAILURES]:
         query = _table_text(f.get("query", ""), 100)
-        if f.get("picked"):
+        outcome = f.get("outcome")
+        if outcome == ERROR:
+            err = f.get("error")
+            picked = f"*(request failed)* {_table_text(err, 80)}" if err else "*(request failed)*"
+        elif outcome == TRUNCATED:
+            reply = f.get("reply")
+            picked = f"*(truncated)* {_table_text(reply, 80)}" if reply else "*(truncated)*"
+        elif f.get("picked"):
             picked = f"`{_table_text(f['picked'], 80)}`"
-        elif f.get("error"):
-            picked = f"*(request failed)* {_table_text(f['error'], 80)}"
         elif f.get("reply"):
             picked = f"*(no call)* {_table_text(f['reply'], 80)}"
         else:

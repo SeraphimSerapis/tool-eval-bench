@@ -83,7 +83,9 @@ function syncModelPicker(options = {}) {
 
 function readModelField() {
   const selectEl = byId("launch-model-select");
-  if (!selectEl || selectEl.value === MODEL_CUSTOM) return (byId("launch-model")?.value || "").trim();
+  const customInput = byId("launch-model");
+  if (!selectEl || selectEl.value === MODEL_CUSTOM) return (customInput?.value || "").trim();
+  if (selectEl.value === "" && customInput && !customInput.hidden) return (customInput.value || "").trim();
   return selectEl.value;
 }
 
@@ -110,6 +112,16 @@ function fillModelPicker(models, preferred = "") {
     if (wanted) customInput.value = wanted;
   }
   syncModelPicker();
+}
+
+function invalidateProbe({ seqKey, btnId, feedbackId, idleText = "" }) {
+  state[seqKey] += 1;
+  const btn = byId(btnId);
+  if (btn) btn.disabled = false;
+  const feedback = byId(feedbackId);
+  if (feedback && /\bis-busy\b/.test(feedback.className || "")) {
+    setFeedback(feedbackId, "", idleText);
+  }
 }
 
 async function runProbe({ seqKey, btnId, feedbackId, busyText, payload, onReachable, onUnreachable }) {
@@ -321,7 +333,20 @@ function renderLiveWorkspace() {
           value: defaults.base_url || "",
           autocomplete: "off",
           oninput: () => {
-            state.probeServerSeq += 1;
+            invalidateProbe({
+              seqKey: "probeServerSeq",
+              btnId: "probe-server-btn",
+              feedbackId: "probe-feedback",
+              idleText: "Leave empty to auto-discover a local server.",
+            });
+            if (!(byId("launch-reviewer-base-url")?.value.trim() || "")) {
+              invalidateProbe({
+                seqKey: "probeReviewerSeq",
+                btnId: "probe-reviewer-btn",
+                feedbackId: "reviewer-probe-feedback",
+                idleText: "",
+              });
+            }
           },
         }),
         h("button", { type: "button", id: "probe-server-btn", class: "btn", onclick: probeServer }, icon("radio"), "Probe")
@@ -426,7 +451,20 @@ function renderLiveWorkspace() {
       h(
         "div",
         { class: "input-row" },
-        input("launch-reviewer-base-url", { class: "input mono", placeholder: "Blank: the benchmarked server", autocomplete: "off", onchange: forgetReviewerKeyOnNewOrigin }),
+        input("launch-reviewer-base-url", {
+          class: "input mono",
+          placeholder: "Blank: the benchmarked server",
+          autocomplete: "off",
+          oninput: () => {
+            invalidateProbe({
+              seqKey: "probeReviewerSeq",
+              btnId: "probe-reviewer-btn",
+              feedbackId: "reviewer-probe-feedback",
+              idleText: "",
+            });
+          },
+          onchange: forgetReviewerKeyOnNewOrigin,
+        }),
         h("button", { type: "button", id: "probe-reviewer-btn", class: "btn", onclick: probeReviewer }, icon("radio"), "Probe")
       ),
       null,

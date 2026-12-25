@@ -111,8 +111,17 @@ def raise_for_transport_error(result: ChatCompletionResult) -> ChatCompletionRes
     return result
 
 
+@dataclass(frozen=True, slots=True)
+class ParsedThinkOutput:
+    """Result of splitting inline ``<think>`` blocks from model text."""
+
+    visible: str
+    closed_thoughts: tuple[str, ...]
+    has_unclosed_think: bool
+
+
 _LEADING_THINK_RE = re.compile(
-    r"^\s*<think(?:\s[^>]*)?>(.*?)</think>\s*",
+    r"\s*<think(?:\s[^>]*)?>(.*?)</think>\s*",
     flags=re.DOTALL | re.IGNORECASE,
 )
 _CLOSED_THINK_RE = re.compile(
@@ -120,6 +129,41 @@ _CLOSED_THINK_RE = re.compile(
     flags=re.DOTALL | re.IGNORECASE,
 )
 _OPEN_THINK_RE = re.compile(r"<think(?:\s[^>]*)?>", flags=re.IGNORECASE)
+
+
+def _join_thoughts(thoughts: tuple[str, ...]) -> str:
+    return "\n".join(t for t in thoughts if t.strip())
+
+
+def parse_thinking(text: str) -> ParsedThinkOutput:
+    """Split *text* into visible content, closed ``<think>`` blocks, and unclosed status."""
+    if "<think" not in text.lower():
+        return ParsedThinkOutput(visible=text, closed_thoughts=(), has_unclosed_think=False)
+
+    thoughts: list[str] = []
+
+    def _collect(match: re.Match[str]) -> str:
+        thoughts.append(match.group(1))
+        return ""
+
+    pos = 0
+    while (leading := _LEADING_THINK_RE.match(text, pos)) is not None:
+        thoughts.append(leading.group(1))
+        pos = leading.end()
+    cleaned = _CLOSED_THINK_RE.sub(_collect, text[pos:])
+
+    open_match = _OPEN_THINK_RE.search(cleaned)
+    if open_match is not None:
+        return ParsedThinkOutput(
+            visible=cleaned[: open_match.start()],
+            closed_thoughts=tuple(thoughts),
+            has_unclosed_think=True,
+        )
+    return ParsedThinkOutput(
+        visible=cleaned,
+        closed_thoughts=tuple(thoughts),
+        has_unclosed_think=False,
+    )
 
 
 def strip_thinking(text: str, *, fallback_to_thought: bool = False) -> str | None:
@@ -133,40 +177,22 @@ def strip_thinking(text: str, *, fallback_to_thought: bool = False) -> str | Non
     When *text* contains an unclosed ``<think>`` tag, any non-whitespace prefix
     before it is returned; otherwise an unclosed ``<think>`` returns ``None``
     when ``fallback_to_thought`` is ``False`` and ``""`` when ``True``, never
-    the unfinished scratchpad.  When only closed ``<think>...</think>`` blocks
-    are present with no visible text outside them, ``fallback_to_thought``
-    controls whether the completed thought text stands in or ``None`` is
-    returned.
+    the unfinished scratchpad or earlier closed ``<think>`` blocks.  When only
+    closed ``<think>...</think>`` blocks are present with no visible text
+    outside them, ``fallback_to_thought`` controls whether the completed thought
+    text stands in or ``None`` is returned.
     """
     if "<think" not in text.lower():
         return text
 
-    thoughts: list[str] = []
-
-    def _collect(match: re.Match[str]) -> str:
-        thoughts.append(match.group(1))
-        return ""
-
-    cleaned = text
-    while True:
-        next_cleaned = _LEADING_THINK_RE.sub(_collect, cleaned, count=1)
-        if next_cleaned == cleaned:
-            break
-        cleaned = next_cleaned
-    cleaned = _CLOSED_THINK_RE.sub(_collect, cleaned)
-
-    open_match = _OPEN_THINK_RE.search(cleaned)
-    if open_match is not None:
-        prefix = cleaned[: open_match.start()]
-        if prefix.strip():
-            return prefix.rstrip()
-    elif cleaned.strip():
-        return cleaned
-
+    parsed = parse_thinking(text)
+    if parsed.visible.strip():
+        return parsed.visible.rstrip() if parsed.has_unclosed_think else parsed.visible
+    if parsed.has_unclosed_think:
+        return None if not fallback_to_thought else ""
     if not fallback_to_thought:
         return None
-    joined = "\n".join(t for t in thoughts if t.strip())
-    return joined if joined else ""
+    return _join_thoughts(parsed.closed_thoughts)
 
 
 def final_answer_text(result: ChatCompletionResult) -> str | None:
@@ -180,24 +206,28 @@ def final_answer_text(result: ChatCompletionResult) -> str | None:
     - ``finish_reason == "length"`` returns ``None`` so callers record the item
       as truncated rather than grading unfinished reasoning.
     - An unclosed ``<think>`` block returns ``""`` when generation stopped
-      without a separate ``reasoning`` fallback, never the half-written tail.
+      without a separate ``reasoning`` fallback, never the half-written tail or
+      earlier closed ``<think>`` blocks.
     - Otherwise completed inline ``<think>...</think>`` text or
       ``result.reasoning`` stands in for models that place their final answer in
       reasoning and stop normally.
     """
     finished = result.finish_reason != "length"
     has_visible_content = bool(
-        result.content and result.content.strip() and not result.content.startswith("[no content:")
+        result.content
+        and result.content.strip()
+        and not result.content.lstrip().startswith("[no content:")
     )
     if has_visible_content:
-        stripped = strip_thinking(result.content, fallback_to_thought=False)
-        if stripped is not None and stripped.strip():
-            return stripped
+        parsed = parse_thinking(result.content)
+        if parsed.visible.strip():
+            return parsed.visible.rstrip() if parsed.has_unclosed_think else parsed.visible
         if not finished:
             return None
-        from_thought = strip_thinking(result.content, fallback_to_thought=True) or ""
-        if from_thought.strip():
-            return from_thought
+        if not parsed.has_unclosed_think:
+            from_thought = _join_thoughts(parsed.closed_thoughts)
+            if from_thought:
+                return from_thought
 
     if not finished:
         return None
