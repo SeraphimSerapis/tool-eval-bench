@@ -15,6 +15,8 @@ concurrency:
 # Single-version jobs pin 3.13. The supported floor (3.11) and Windows are
 # covered by .github/workflows/test-extended.yml on main.
 
+permissions: {}
+
 jobs:
   # Ruff and mypy are version-independent — mypy is pinned to
   # python_version = "3.11" in pyproject regardless of the interpreter it runs
@@ -23,9 +25,14 @@ jobs:
   # mirror, which is a minor version behind and would disagree on the margins.
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Setup Python
         uses: actions/setup-python@v7
@@ -54,11 +61,17 @@ jobs:
       - name: Mypy
         run: uv run mypy
 
+      - name: JS syntax check
+        run: for f in src/tool_eval_bench/web/static/*.js; do node --check "$f" || exit 1; done
+
   # The gating test run. One interpreter, with the perf extra installed so the
   # llama-benchy integration is covered here rather than in its own job, and
   # the card extra so the PNG export tests run instead of skipping.
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -66,6 +79,7 @@ jobs:
           # setuptools-scm derives the version from tags; a shallow clone would
           # make every CI build report an unattributable version.
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Python
         uses: actions/setup-python@v7
@@ -132,6 +146,9 @@ jobs:
     # The hooks are the local feedback loop; without this they rot silently and
     # only bite the next contributor who installs them.
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
     env:
       # Ruff already ran in `lint`, from the locked version rather than the
       # mirror's pin. Running it twice per pull request only invites the two to
@@ -141,6 +158,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Setup Python
         uses: actions/setup-python@v7
@@ -158,6 +177,9 @@ jobs:
   # jobs; nothing about them ran in parallel that mattered.
   packaging:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout
@@ -166,6 +188,7 @@ jobs:
           # setuptools-scm derives the version from tags; a shallow clone would
           # make every CI build report an unattributable version.
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Python
         uses: actions/setup-python@v7
@@ -230,43 +253,12 @@ jobs:
           - name: Build and smoke-test isolated wheel
             run: |
               uv build --wheel
+              uv run --no-project --with twine python -m twine check --strict dist/*
 
               uv venv --python 3.13 /tmp/tool-eval-wheel-smoke
               uv pip install --python /tmp/tool-eval-wheel-smoke/bin/python dist/*.whl
               uv pip check --python /tmp/tool-eval-wheel-smoke/bin/python
-
-              /tmp/tool-eval-wheel-smoke/bin/tool-eval-bench --version
-              /tmp/tool-eval-wheel-smoke/bin/tool-eval-bench --help
-              printf '%s\n' run probe doctor drift bench matrix spec-live decision-live plugin \
-                compare compare-report history leaderboard export resume delete serve card |
-                xargs -P 4 -n 1 bash -ec '
-                  help=$(/tmp/tool-eval-wheel-smoke/bin/tool-eval-bench "$1" --help)
-                  # Unknown commands can return top-level help with exit code zero.
-                  if [[ "$help" != "usage: tool-eval-bench $1 "* ]]; then
-                    echo "Missing command help for $1" >&2
-                    exit 1
-                  fi
-                ' check-help
-              /tmp/tool-eval-wheel-smoke/bin/python - <<'PY'
-              from importlib.resources import as_file, files
-
-              from tool_eval_bench.evals.yaml_loader import load_yaml_scenarios
-              from tool_eval_bench.storage.reports.card._fonts import font_file_names
-
-              resource = files("tool_eval_bench.evals.yaml_scenarios").joinpath("weather.yaml")
-              assert resource.is_file(), "bundled weather.yaml is missing"
-              with as_file(resource) as path:
-                  scenarios = load_yaml_scenarios(path.parent)
-              assert any(scenario.id == "YAML-01" for scenario in scenarios)
-
-              # PNG export loads these fonts by name, and the OFL requires its text
-              # to travel with them.
-              fonts = files("tool_eval_bench.storage.reports.card").joinpath("fonts")
-              licences = ("Inter-OFL.txt", "JetBrainsMono-OFL.txt", "SOURCES.txt")
-              missing = [n for n in (*font_file_names(), *licences) if not fonts.joinpath(n).is_file()]
-              assert font_file_names(), "no bundled card fonts are declared"
-              assert not missing, f"wheel is missing card font files: {missing}"
-              PY
+              /tmp/tool-eval-wheel-smoke/bin/python scripts/smoke_test_wheel.py
 
           - name: Verify the committed dependency lock
             run: uv lock --check

@@ -1045,7 +1045,7 @@ async def run_llama_benchy(
     FileNotFoundError
         If llama-benchy is not installed and uvx is not available.
     """
-    with tempfile.NamedTemporaryFile(suffix=".json", delete=False, mode="w") as f:
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False, mode="wb") as f:
         output_file = f.name
 
     phase = _SubprocessPhase.CREATED

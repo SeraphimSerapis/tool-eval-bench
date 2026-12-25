@@ -2163,13 +2163,15 @@ class TestLongOutputLines:
                 out = sys.argv[sys.argv.index("--save-result") + 1]
                 sys.stderr.write("HTTP 422: " + "E" * 100_000 + "\\n")
                 sys.stderr.flush()
-                json.dump({"benchmarks": [{"concurrency": 1, "context_size": 0,
-                    "prompt_size": 64, "response_size": 8,
-                    "pp_throughput": {"mean": 100.0}, "tg_throughput": {"mean": 50.0},
-                    "e2e_ttft": {"mean": 10.0}, "ttfr": {"mean": 10.0},
-                    "est_ppt": {"mean": 9.0}}]}, open(out, "w"))
+                with open(out, "w", encoding="utf-8") as fh:
+                    json.dump({"benchmarks": [{"concurrency": 1, "context_size": 0,
+                        "prompt_size": 64, "response_size": 8,
+                        "pp_throughput": {"mean": 100.0}, "tg_throughput": {"mean": 50.0},
+                        "e2e_ttft": {"mean": 10.0}, "ttfr": {"mean": 10.0},
+                        "est_ppt": {"mean": 9.0}}]}, fh)
                 """
-            )
+            ),
+            encoding="utf-8",
         )
         monkeypatch.setattr(llama_benchy, "_find_llama_benchy", lambda: f"{sys.executable} {fake}")
 

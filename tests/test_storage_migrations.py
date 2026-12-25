@@ -57,14 +57,12 @@ def test_old_database_is_migrated_to_current_schema(tmp_path: Path) -> None:
 
 
 def _make_pre_v1_database(path: Path) -> None:
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute(
             "CREATE TABLE scenario_runs (run_id TEXT PRIMARY KEY, created_at TEXT NOT NULL, "
             "status TEXT NOT NULL, model TEXT NOT NULL, config_json TEXT NOT NULL, "
             "scores_json TEXT, metadata_json TEXT)"
         )
-    # The context manager commits but does not close; Windows needs the close.
-    conn.close()
 
 
 def _open_after_barrier(paths: tuple[str, ...], barrier: Any, outcomes: Any) -> None:

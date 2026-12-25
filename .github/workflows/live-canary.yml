@@ -12,9 +12,14 @@ on:
         required: false
         type: string
 
+permissions: {}
+
 jobs:
   live-canary:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout
@@ -23,6 +28,7 @@ jobs:
           # setuptools-scm derives the version from tags; a shallow clone would
           # make every CI build report an unattributable version.
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Python
         uses: actions/setup-python@v7

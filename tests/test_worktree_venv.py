@@ -14,7 +14,11 @@ _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "link_worktree_venv.
 
 def _git(*args: str, cwd: Path) -> str:
     return subprocess.check_output(  # noqa: S603 — fixed Git executable
-        ["git", *args], cwd=cwd, env=_git_env_without_repository(), text=True
+        ["git", *args],
+        cwd=cwd,
+        env=_git_env_without_repository(),
+        text=True,
+        encoding="utf-8",
     ).strip()
 
 

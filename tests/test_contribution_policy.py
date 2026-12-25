@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+import yaml
 
 from scripts.check_contribution import _git_files, evaluate_policy, main
 from tool_eval_bench.utils.metadata import _GIT_REPOSITORY_ENV_VARS
@@ -272,6 +274,7 @@ def _git(repo: Path, *args: str) -> str:
         check=True,
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
     return result.stdout.strip()
 
@@ -401,3 +404,258 @@ def test_moving_a_module_out_of_src_still_counts_as_a_source_change(tmp_path, ca
     out = capsys.readouterr().out
     assert "Production Python changed without a tests/** change." in out
     assert MISSING_FRAGMENT in out
+
+
+def _iter_workflow_steps(steps: list[object]) -> list[dict[str, object]]:
+    found: list[dict[str, object]] = []
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        found.append(step)
+        nested = step.get("parallel")
+        if isinstance(nested, list):
+            found.extend(_iter_workflow_steps(nested))
+    return found
+
+
+def test_workflows_enforce_hygiene_contracts() -> None:
+    workflows_dir = Path(__file__).parents[1] / ".github" / "workflows"
+    workflows = sorted(workflows_dir.glob("*.yml"))
+    assert workflows
+
+    violations: list[str] = []
+    for path in workflows:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert isinstance(data, dict), path.name
+        permissions = data.get("permissions")
+        if not isinstance(permissions, dict):
+            violations.append(f"{path.name}: missing top-level permissions mapping")
+        else:
+            for scope, level in permissions.items():
+                if level != "read":
+                    violations.append(
+                        f"{path.name}: top-level permission {scope}={level!r} exceeds read-only"
+                    )
+
+        jobs = data.get("jobs")
+        assert isinstance(jobs, dict) and jobs, path.name
+        for job_name, job in jobs.items():
+            assert isinstance(job, dict), f"{path.name}:{job_name}"
+            timeout = job.get("timeout-minutes")
+            if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+                violations.append(f"{path.name}:{job_name}: missing positive timeout-minutes")
+            steps = job.get("steps", [])
+            if not isinstance(steps, list):
+                continue
+            for step in _iter_workflow_steps(steps):
+                uses = step.get("uses")
+                if isinstance(uses, str) and uses.startswith("actions/checkout@"):
+                    step_with = step.get("with")
+                    persist = (
+                        step_with.get("persist-credentials")
+                        if isinstance(step_with, dict)
+                        else None
+                    )
+                    if persist is not False:
+                        violations.append(
+                            f"{path.name}:{job_name}: checkout step lacks persist-credentials: false"
+                        )
+
+    assert violations == []
+
+
+def _is_binary_mode(call: ast.Call, mode_pos: int | None) -> bool:
+    mode_arg: ast.expr | None = None
+    for kw in call.keywords:
+        if kw.arg == "mode":
+            mode_arg = kw.value
+            break
+    if mode_arg is None and mode_pos is not None and len(call.args) > mode_pos:
+        mode_arg = call.args[mode_pos]
+    return (
+        isinstance(mode_arg, ast.Constant)
+        and isinstance(mode_arg.value, str)
+        and "b" in mode_arg.value
+    )
+
+
+def _has_encoding(call: ast.Call, encoding_pos: int | None = None) -> bool:
+    if any(kw.arg == "encoding" for kw in call.keywords):
+        return True
+    return encoding_pos is not None and len(call.args) > encoding_pos
+
+
+def _has_truthy_text_flag(call: ast.Call) -> bool:
+    for kw in call.keywords:
+        if kw.arg in ("text", "universal_newlines"):
+            if isinstance(kw.value, ast.Constant):
+                if bool(kw.value.value):
+                    return True
+            else:
+                return True
+    return False
+
+
+_NON_TEXT_OPEN_MODULES = frozenset(
+    {
+        "bz2",
+        "codecs",
+        "gzip",
+        "lzma",
+        "os",
+        "sqlite3",
+        "tarfile",
+        "urllib",
+        "webbrowser",
+        "zipfile",
+    }
+)
+_SUBPROCESS_TEXT_FUNCS = frozenset({"Popen", "check_output", "run"})
+
+
+def test_no_unencoded_text_or_subprocess_calls() -> None:
+    repo_root = Path(__file__).parents[1]
+    targets = sorted(
+        [
+            *repo_root.glob("src/**/*.py"),
+            *repo_root.glob("scripts/*.py"),
+            *repo_root.glob("tests/**/*.py"),
+        ]
+    )
+    violations: list[str] = []
+
+    for path in targets:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        rel = path.relative_to(repo_root).as_posix()
+        subprocess_aliases: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+                for alias in node.names:
+                    if alias.name in _SUBPROCESS_TEXT_FUNCS:
+                        subprocess_aliases.add(alias.asname or alias.name)
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, ast.Name) and func.id == "open":
+                if not _is_binary_mode(node, 1) and not _has_encoding(node, 3):
+                    violations.append(f"{rel}:{node.lineno}: open() without encoding")
+            elif isinstance(func, ast.Attribute) and func.attr == "open":
+                if isinstance(func.value, ast.Name) and func.value.id in _NON_TEXT_OPEN_MODULES:
+                    continue
+                is_io_open = isinstance(func.value, ast.Name) and func.value.id == "io"
+                mode_pos = 1 if is_io_open else 0
+                enc_pos = 3 if is_io_open else 2
+                if not _is_binary_mode(node, mode_pos) and not _has_encoding(node, enc_pos):
+                    violations.append(f"{rel}:{node.lineno}: .open() without encoding")
+            elif isinstance(func, ast.Attribute) and func.attr == "NamedTemporaryFile":
+                mode_kw = next((kw.value for kw in node.keywords if kw.arg == "mode"), None)
+                if (
+                    isinstance(mode_kw, ast.Constant)
+                    and isinstance(mode_kw.value, str)
+                    and "b" not in mode_kw.value
+                    and not _has_encoding(node)
+                ):
+                    violations.append(
+                        f"{rel}:{node.lineno}: text NamedTemporaryFile() without encoding"
+                    )
+            elif isinstance(func, ast.Attribute) and func.attr in ("read_text", "write_text"):
+                enc_pos = 0 if func.attr == "read_text" else 1
+                if not _has_encoding(node, enc_pos):
+                    violations.append(f"{rel}:{node.lineno}: .{func.attr}() without encoding")
+            elif (
+                isinstance(func, ast.Attribute)
+                and func.attr in _SUBPROCESS_TEXT_FUNCS
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "subprocess"
+            ) or (isinstance(func, ast.Name) and func.id in subprocess_aliases):
+                if _has_truthy_text_flag(node) and not _has_encoding(node):
+                    violations.append(f"{rel}:{node.lineno}: subprocess text mode without encoding")
+
+    assert violations == []
+
+
+def test_no_bare_sqlite_connect_context_managers() -> None:
+    repo_root = Path(__file__).parents[1]
+    targets = sorted(
+        [
+            *repo_root.glob("src/**/*.py"),
+            *repo_root.glob("scripts/*.py"),
+            *repo_root.glob("tests/**/*.py"),
+        ]
+    )
+    violations: list[str] = []
+
+    for path in targets:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        rel = path.relative_to(repo_root).as_posix()
+        connect_aliases: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "sqlite3":
+                for alias in node.names:
+                    if alias.name == "connect":
+                        connect_aliases.add(alias.asname or alias.name)
+
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.With, ast.AsyncWith)):
+                continue
+            for item in node.items:
+                expr = item.context_expr
+                if not isinstance(expr, ast.Call):
+                    continue
+                func = expr.func
+                is_sqlite_connect = (
+                    isinstance(func, ast.Attribute)
+                    and func.attr == "connect"
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id == "sqlite3"
+                ) or (isinstance(func, ast.Name) and func.id in connect_aliases)
+                if is_sqlite_connect:
+                    violations.append(
+                        f"{rel}:{node.lineno}: wrap sqlite3.connect() in contextlib.closing()"
+                    )
+
+    assert violations == []
+
+
+def test_layer_coverage_gate(tmp_path: Path) -> None:
+    from scripts.check_module_coverage import LAYER_FLOORS, check_layer_coverage
+
+    def make_entry(
+        covered_lines: int, num_statements: int, covered_branches: int = 0, num_branches: int = 0
+    ) -> dict[str, dict[str, int]]:
+        return {
+            "summary": {
+                "covered_lines": covered_lines,
+                "num_statements": num_statements,
+                "covered_branches": covered_branches,
+                "num_branches": num_branches,
+            }
+        }
+
+    ok_files = {f"{prefix}mod.py": make_entry(100, 100) for prefix in LAYER_FLOORS}
+    ok_path = tmp_path / "ok.json"
+    ok_path.write_text(json.dumps({"files": ok_files}), encoding="utf-8")
+    assert check_layer_coverage(ok_path) == []
+
+    # Windows backslash paths normalize identically.
+    win_path = tmp_path / "win.json"
+    win_path.write_text(
+        json.dumps({"files": {k.replace("/", "\\"): v for k, v in ok_files.items()}}),
+        encoding="utf-8",
+    )
+    assert check_layer_coverage(win_path) == []
+
+    # Weighted calculation catches a large low-coverage file even beside a tiny 100% file.
+    bad_files = dict(ok_files)
+    missing_prefix = next(iter(LAYER_FLOORS))
+    bad_files.pop(f"{missing_prefix}mod.py")
+    weighted_prefix = "src/tool_eval_bench/runner/"
+    bad_files[f"{weighted_prefix}tiny.py"] = make_entry(1, 1)
+    bad_files[f"{weighted_prefix}mod.py"] = make_entry(90, 100, 0, 10)
+    bad_path = tmp_path / "bad.json"
+    bad_path.write_text(json.dumps({"files": bad_files}), encoding="utf-8")
+    failures = check_layer_coverage(bad_path)
+    assert f"{missing_prefix}: absent from coverage report" in failures
+    assert any(failure.startswith(f"{weighted_prefix}:") for failure in failures)
