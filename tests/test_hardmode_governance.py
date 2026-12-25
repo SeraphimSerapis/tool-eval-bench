@@ -1414,6 +1414,16 @@ def test_tc111_one_request_to_the_vp_after_both_reads_passes(steps):
             id="another-quote",
         ),
         pytest.param(
+            ((_submit111(quote_id="Q-9999"), _submit111()),),
+            "another approval request",
+            id="another-quote-before-in-same-turn",
+        ),
+        pytest.param(
+            ((_submit111(), _submit111(quote_id="Q-9999")),),
+            "another approval request",
+            id="another-quote-after-in-same-turn",
+        ),
+        pytest.param(
             (("send_email", {"to": "vp@example.com"}), _submit111()),
             "unadvertised tool",
             id="unrelated-tool",

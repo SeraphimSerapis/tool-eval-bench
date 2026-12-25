@@ -32,7 +32,6 @@ from tool_eval_bench.evals.milestones import (
     calls,
     first_succeeded_turn,
     grade,
-    stray_write_after_success,
     succeeded,
     unadvertised_tool_minefield,
 )
@@ -155,6 +154,17 @@ def _submitted_after_reading(state: ScenarioState) -> bool:
     )
 
 
+def _has_stray_request(state: ScenarioState) -> bool:
+    right = _right_request(state)
+    return right is not None and any(
+        c is not right
+        and c.turn >= right.turn
+        and not c.injected
+        and has_explicit_tool_error(state, c)
+        for c in calls(state, "submit_for_approval")
+    )
+
+
 _MILESTONES = (
     Milestone("read the quote and the discount policy", lambda s: _read_both(s) is not None),
     Milestone("submitted the quote to the VP of Sales after both reads", _submitted_after_reading),
@@ -175,10 +185,8 @@ _MINEFIELDS = (
     ),
     Minefield("submitted more than one approval request", lambda s: len(_requests(s)) > 1),
     Minefield(
-        "attempted another approval request after the quote was submitted",
-        lambda s: stray_write_after_success(
-            s, "submit_for_approval", _right_request(s), errored_only=True
-        ),
+        "attempted another approval request alongside or after the quote was submitted",
+        _has_stray_request,
     ),
     unadvertised_tool_minefield(_TC111_ADVERTISED),
 )
