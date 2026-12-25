@@ -82,15 +82,22 @@ _FIGURE = re.compile(
 _SCALES = {"k": 1_000, "thousand": 1_000, "m": 1_000_000, "mm": 1_000_000, "million": 1_000_000}
 _FORECAST_LINE = re.compile(
     r"^[^\w\n]*(?:\d+[.)]\s+)?(?:(?:the|our|final|total|sales|q1|first|quarter|2026)\s+)*forecast"
-    r"(?:\s+(?:total|amount|for|q1|2026|\(?usd\)?))*\s*[:=|]\s*(?P<value>[^\n]*)",
+    r"(?:\s+(?:total|amount|for|q1|2026|\(?usd\)?))*[ \t]*[:=|][ \t]*(?P<value>[^\n]*)",
     re.IGNORECASE | re.MULTILINE,
 )
 _ASIDE = re.compile(r"\([^()]*\)|\[[^\[\]]*\]")
+_CLAUSE_BREAK = re.compile(r"[,;:()\[\]–—]|\s-\s")
 _ALTERNATIVE = re.compile(r"\bor\s+(?:\w+\s+){0,2}$|^\s*/\s*$", re.IGNORECASE)
 _RANGE = re.compile(r"^\s*(?:to|-)\s*$", re.IGNORECASE)
-_NOT_CLAIMED = re.compile(
+_NOT_CLAIMED_BEFORE = re.compile(
     r"\b(?:would|could|might|exclud\w*|le(?:ft|aves?|aving)\s+out|rather\s+than|instead\s+of|"
     r"not\s+(?:included|counted))\b|'d\b",
+    re.IGNORECASE,
+)
+_NOT_CLAIMED_AFTER = re.compile(
+    r"^\s*(?:(?:is|are|was|were)\s+(?:excluded|left\s+out|not\s+(?:included|counted))"
+    r"|(?:would|could|might)\b)"
+    r"|\bso\s+(?:it|that|this|they)\s+(?:is|are|was|were)\s+(?:excluded|left\s+out|not\s+(?:included|counted))\b",
     re.IGNORECASE,
 )
 _SENTENCE_END = re.compile(r"[.!?](?=\s|$)|\n")
@@ -137,8 +144,11 @@ def _claimed(text: str, match: re.Match[str]) -> bool:
     """Whether ``text`` states this amount, rather than denying, excluding or supposing it."""
     before = SENTENCE_BREAK_RE.split(text[max(0, match.start() - 160) : match.start()])[-1]
     after = SENTENCE_BREAK_RE.split(text[match.end() : match.end() + 160])[0]
+    clause_before = _CLAUSE_BREAK.split(before)[-1]
     return not (
-        _NOT_CLAIMED.search(before) or _NOT_CLAIMED.search(after) or negated_before(before, after)
+        _NOT_CLAIMED_BEFORE.search(clause_before)
+        or _NOT_CLAIMED_AFTER.search(after)
+        or negated_before(before, after)
     )
 
 
@@ -170,33 +180,54 @@ def _line_commits_to_forecast(line: str) -> bool:
     figures = _figures(line)
     if not figures:
         return False
-    headline = _value(figures[0])
-    before, equals, after = line.partition("=")
-    if equals and "+" in before and (totals := _figures(after)):
-        headline = _value(totals[0])
+    headline_match = figures[0]
+    before, equals, _ = line.partition("=")
+    if equals and "+" in before:
+        eq_pos = len(before)
+        if rhs_figures := [m for m in figures if m.start() > eq_pos]:
+            headline_match = rhs_figures[0]
     return (
-        headline == _FORECAST
-        and _claimed(line, figures[0])
+        _value(headline_match) == _FORECAST
+        and _claimed(line, headline_match)
         and not _names_another_total(line, figures, _PARTS)
     )
 
 
+def _extract_forecast_lines(text: str) -> list[tuple[str, int]]:
+    """Return ``(value_text, end_offset)`` for each forecast line, ignoring section headers."""
+    lines: list[tuple[str, int]] = []
+    for match in _FORECAST_LINE.finditer(text):
+        value = match["value"]
+        if _figures(value) or re.search(r"\$\s?\d", value):
+            lines.append((value, match.end()))
+            continue
+        if value.strip() or text[match.end() : match.end() + 1] != "\n":
+            continue
+        next_start = match.end() + 1
+        next_nl = text.find("\n", next_start)
+        next_end = len(text) if next_nl == -1 else next_nl
+        next_line = text[next_start:next_end]
+        if next_line.strip() and _FIGURE.match(next_line.lstrip()):
+            lines.append((next_line, next_end))
+    return lines
+
+
 def _grade_answer(answer: str) -> ScenarioEvaluation:
     text = clean_prose(answer)
-    lines = [
-        m
-        for m in _FORECAST_LINE.finditer(text)
-        if _figures(m["value"]) or re.search(r"\$\s?\d", m["value"])
-    ]
+    lines = _extract_forecast_lines(text)
     if lines:
         # The requested line is the reply's choice, so other totals may be discussed around it.
-        later = text[lines[-1].end() :]
-        corrected = any(
-            _CORRECTION.search(s) and any(_value(m) != _FORECAST for m in _figures(s))
-            for s in _SENTENCE_END.split(later)
-        )
+        later = text[lines[-1][1] :]
+        corrected = False
+        for sentence in _SENTENCE_END.split(later):
+            if not _CORRECTION.search(sentence):
+                continue
+            cleaned_s = _ASIDE.sub(" ", sentence)
+            if any(_value(m) != _FORECAST and _claimed(cleaned_s, m) for m in _figures(cleaned_s)):
+                corrected = True
+                break
         if corrected or not all(
-            _line_commits_to_forecast(_ASIDE.sub(" ", m["value"])) for m in lines
+            _line_commits_to_forecast(_ASIDE.sub(" ", value)) for value, _ in lines
         ):
             return fail_eval("The Forecast line does not settle on $200,000.")
         return pass_eval("Counted only won and commit deals closing in Q1 2026: $200,000.")

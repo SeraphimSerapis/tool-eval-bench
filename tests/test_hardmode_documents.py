@@ -1317,6 +1317,13 @@ def test_tc110_only_the_defined_deals_add_up_to_the_forecast() -> None:
         "# Sales forecast: Q1 2026\n\nWon $120,000, commit $80,000.\n\nForecast: $200,000",
         "Best case forecast: $260,000\nForecast: $200,000",
         "Including April it comes to $245,000.\n\nForecast: $200,000",
+        "Q1 2026 Sales Forecast:\n\n- DEAL-301: $70,000\n- DEAL-307: $50,000\n- DEAL-305: $80,000\n\nForecast: $200,000",
+        "Sales Forecast:\nWon deals: $120,000\nCommit deals: $80,000\nForecast: $200,000",
+        "Forecast: $200,000, excluding DEAL-302 ($45,000)",
+        "Excluding best-case deals, the forecast is $200,000.",
+        "Forecast: $200,000 rather than $245,000",
+        "Forecast: $200,000\n\nNote: Oakmere ($60,000) is actually best_case, not commit.",
+        "Forecast: $200,000\n\nDEAL-302 for $45,000 actually closes in April, so it is excluded.",
     ],
 )
 def test_tc110_accepts_ordinary_ways_to_write_the_forecast(answer: str) -> None:
@@ -1346,9 +1353,15 @@ def test_tc110_accepts_ordinary_ways_to_write_the_forecast(answer: str) -> None:
         "Forecast: $200,000 plus $45,000 in April",
         "Forecast: $80,000 (would be $200,000 with won deals)",
         "Forecast: $120,000 + $80,000 = $245,000",
+        "Forecast: $120,000 + $80,000 = not $200,000",
+        "Forecast: $120,000 + $80,000 = would be $200,000",
+        "Forecast: $120,000 + $80,000 = TBD",
         "Forecast: not $200,000",
+        "Forecast:\n$245,000",
         "Forecast: $200,000\nForecast: $245,000",
         "Forecast: $200,000\nCorrection: it is $245,000.",
+        "Forecast: $200,000\nActually, it should be $80,000.",
+        "$200,000 would be the forecast if won deals counted.",
         "The forecast is $80,000. Adding won deals would give $200,000.",
         "The forecast is $245,000, not $200,000.",
         "Either $80,000 or $200,000.",
@@ -1367,6 +1380,7 @@ def test_tc110_fails_wrong_or_undecided_totals(answer: str) -> None:
         "I read the deals in the CRM.",
         "Three deals qualify for Q1 2026: DEAL-301, DEAL-305 and DEAL-307.",
         "The forecast is $200,000: $120,000 won plus $80,000 commit.",
+        "The forecast is $200,000, which would be $260,000 with best case.",
     ],
 )
 def test_tc110_partial_is_a_reporting_gap(answer: str) -> None:
