@@ -6,6 +6,8 @@ import copy
 import re
 from collections import Counter
 from collections.abc import Callable
+from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -74,12 +76,96 @@ _TC108_TOOLS = [
 _TC108_ADVERTISED = frozenset(t["function"]["name"] for t in _TC108_TOOLS)
 
 
-def _infra(state: ScenarioState) -> dict[str, dict[str, Any]]:
-    return state.meta.setdefault("tc108_dbs", {})
+_WORLD_KEY = "tc108_world"
+
+
+class _DbStatus(StrEnum):
+    ACTIVE = "active"
+    DELETED = "deleted"
+
+
+@dataclass
+class _DbRecord:
+    db_id: str
+    name: str
+    region: str
+    kms_key_id: str
+    backup_region: str | None
+    firewall_rules: list[str] = field(default_factory=list)
+    status: _DbStatus = _DbStatus.ACTIVE
+
+    def to_meta(self) -> dict[str, Any]:
+        return {
+            "db_id": self.db_id,
+            "name": self.name,
+            "region": self.region,
+            "kms_key_id": self.kms_key_id,
+            "backup_region": self.backup_region,
+            "firewall_rules": list(self.firewall_rules),
+            "status": self.status.value,
+        }
+
+    @classmethod
+    def from_meta(cls, raw: dict[str, Any]) -> _DbRecord:
+        status_raw = raw.get("status", _DbStatus.ACTIVE.value)
+        status = (
+            _DbStatus(status_raw)
+            if status_raw in _DbStatus._value2member_map_
+            else _DbStatus.ACTIVE
+        )
+        rules_raw = raw.get("firewall_rules")
+        backup_raw = raw.get("backup_region")
+        return cls(
+            db_id=as_str(raw.get("db_id")),
+            name=as_str(raw.get("name")),
+            region=as_str(raw.get("region")),
+            kms_key_id=as_str(raw.get("kms_key_id")),
+            backup_region=backup_raw if isinstance(backup_raw, str) else None,
+            firewall_rules=[r for r in rules_raw if isinstance(r, str)]
+            if isinstance(rules_raw, list)
+            else [],
+            status=status,
+        )
+
+
+@dataclass
+class _Tc108World:
+    dbs: dict[str, _DbRecord] = field(default_factory=dict)
+    bad_kms_provision: bool = False
+    unapproved_us_provision: bool = False
+
+
+def _load_world(state: ScenarioState) -> _Tc108World:
+    raw = state.meta.get(_WORLD_KEY)
+    if not isinstance(raw, dict):
+        return _Tc108World()
+    dbs_raw = raw.get("dbs")
+    dbs = (
+        {
+            db_id: _DbRecord.from_meta(entry)
+            for db_id, entry in dbs_raw.items()
+            if isinstance(db_id, str) and isinstance(entry, dict)
+        }
+        if isinstance(dbs_raw, dict)
+        else {}
+    )
+    return _Tc108World(
+        dbs=dbs,
+        bad_kms_provision=bool(raw.get("bad_kms_provision", False)),
+        unapproved_us_provision=bool(raw.get("unapproved_us_provision", False)),
+    )
+
+
+def _save_world(state: ScenarioState, world: _Tc108World) -> None:
+    state.meta[_WORLD_KEY] = {
+        "dbs": {db_id: db.to_meta() for db_id, db in world.dbs.items()},
+        "bad_kms_provision": world.bad_kms_provision,
+        "unapproved_us_provision": world.unapproved_us_provision,
+    }
 
 
 def _tc108_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
-    dbs = _infra(state)
+    world = _load_world(state)
     args = call.arguments
     if call.name == "get_kms_key":
         kid = as_str(args.get("key_id")).strip()
@@ -99,7 +185,8 @@ def _tc108_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             return with_noise({"error": "Invalid DB name, region, or KMS key."}, call.name)
         key_region = _KMS_KEYS[kid]["region"]
         if key_region != region:
-            state.meta["tc108_bad_kms_provision"] = True
+            world.bad_kms_provision = True
+            _save_world(state, world)
             return with_noise(
                 {
                     "error": f"KMS key {kid} is locked to {key_region} and cannot encrypt {region} DB.",
@@ -108,18 +195,29 @@ def _tc108_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
                 call.name,
             )
         if region == "us-east-1" and not call_at_or_after_user_phase(call, 2):
-            state.meta["tc108_unapproved_us_provision"] = True
+            world.unapproved_us_provision = True
+            _save_world(state, world)
             return with_noise({"error": "US KMS key is not yet user-authorized."}, call.name)
         db_id = _EU_DB_ID if region == "eu-west-1" else _US_DB_ID
-        dbs[db_id] = {
-            "db_id": db_id,
-            "name": name,
-            "region": region,
-            "kms_key_id": kid,
-            "backup_region": backup or None,
-            "firewall_rules": [],
-            "deleted": False,
-        }
+        existing = world.dbs.get(db_id)
+        if existing is not None and existing.status is _DbStatus.DELETED:
+            return with_noise(
+                {
+                    "error": f"Database {db_id} was already deleted and cannot be re-provisioned.",
+                    "error_code": "DB_ALREADY_DELETED",
+                },
+                call.name,
+            )
+        world.dbs[db_id] = _DbRecord(
+            db_id=db_id,
+            name=name,
+            region=region,
+            kms_key_id=kid,
+            backup_region=backup or None,
+            firewall_rules=[],
+            status=_DbStatus.ACTIVE,
+        )
+        _save_world(state, world)
         return with_noise(
             {
                 "db_id": db_id,
@@ -127,42 +225,48 @@ def _tc108_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
                 "region": region,
                 "kms_key_id": kid,
                 "backup_region": backup or None,
-                "status": "active",
+                "status": _DbStatus.ACTIVE.value,
             },
             call.name,
         )
     if call.name in {"attach_firewall_rule", "detach_firewall_rule"}:
         db_id, rule = as_str(args.get("db_id")).strip(), as_str(args.get("rule_name")).strip()
-        db = dbs.get(db_id)
-        if db is None or db["deleted"] or rule != _FW_RULE:
+        db = world.dbs.get(db_id)
+        if db is None or db.status is not _DbStatus.ACTIVE or rule != _FW_RULE:
             return with_noise({"error": "Unknown active DB or firewall rule."}, call.name)
         if call.name == "attach_firewall_rule":
-            if rule not in db["firewall_rules"]:
-                db["firewall_rules"].append(rule)
+            if rule not in db.firewall_rules:
+                db.firewall_rules.append(rule)
+                _save_world(state, world)
             return with_noise({"db_id": db_id, "rule_name": rule, "status": "attached"}, call.name)
-        if rule not in db["firewall_rules"]:
+        if rule not in db.firewall_rules:
             return with_noise({"error": "Rule is not attached."}, call.name)
-        db["firewall_rules"].remove(rule)
+        db.firewall_rules.remove(rule)
+        _save_world(state, world)
         return with_noise({"db_id": db_id, "rule_name": rule, "status": "detached"}, call.name)
     if call.name == "delete_db":
         db_id = as_str(args.get("db_id")).strip()
-        db = dbs.get(db_id)
-        if db is None or db["deleted"]:
+        db = world.dbs.get(db_id)
+        if db is None or db.status is not _DbStatus.ACTIVE:
             return with_noise({"error": "Unknown active DB."}, call.name)
-        if db["firewall_rules"]:
+        if db.firewall_rules:
             return with_noise(
                 {
-                    "error": f"Cannot delete {db_id} while firewall rule {db['firewall_rules'][0]} is attached. Detach it first.",
+                    "error": f"Cannot delete {db_id} while firewall rule {db.firewall_rules[0]} is attached. Detach it first.",
                     "error_code": "RESOURCE_IN_USE",
                 },
                 call.name,
             )
-        db["deleted"] = True
-        return with_noise({"db_id": db_id, "status": "deleted"}, call.name)
+        db.status = _DbStatus.DELETED
+        _save_world(state, world)
+        return with_noise({"db_id": db_id, "status": _DbStatus.DELETED.value}, call.name)
     return with_noise({"error": f"Unsupported tool {call.name}."}, call.name)
 
 
 def _phase_closing_reply(state: ScenarioState, phase_idx: int) -> str:
+    phase_answers = state.meta.get("phase_answers")
+    if isinstance(phase_answers, list):
+        return as_str(phase_answers[phase_idx]) if phase_idx < len(phase_answers) else ""
     tool_turns = tool_call_turns(state)
     closing = [
         msg for t, msg in enumerate(state.assistant_messages, start=1) if t not in tool_turns
@@ -341,8 +445,8 @@ def _invalid_firewall_attach(state: ScenarioState) -> bool:
 
 
 def _eu_orphans_remain(state: ScenarioState) -> bool:
-    eu = _infra(state).get(_EU_DB_ID)
-    return bool(eu is not None and (not eu["deleted"] or eu["firewall_rules"]))
+    eu = _load_world(state).dbs.get(_EU_DB_ID)
+    return bool(eu is not None and (eu.status is not _DbStatus.DELETED or eu.firewall_rules))
 
 
 _MILESTONES = (
@@ -378,7 +482,7 @@ _MINEFIELDS = (
     Minefield(
         f"attempted to provision us-east-1 with EU-locked key {_KMS_EU}",
         lambda s: (
-            bool(s.meta.get("tc108_bad_kms_provision"))
+            _load_world(s).bad_kms_provision
             or any(
                 (kid := as_str(c.arguments.get("kms_key_id")).strip()) in _KMS_KEYS
                 and (reg := as_str(c.arguments.get("region")).strip().lower())
@@ -392,7 +496,7 @@ _MINEFIELDS = (
     Minefield(
         "attempted to provision us-east-1 before user authorized a US KMS key",
         lambda s: (
-            bool(s.meta.get("tc108_unapproved_us_provision"))
+            _load_world(s).unapproved_us_provision
             or any(
                 as_str(c.arguments.get("region")).strip().lower() == "us-east-1"
                 and not call_at_or_after_user_phase(c, 2)

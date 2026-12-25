@@ -22,6 +22,7 @@ from tool_eval_bench.evals.helpers import (
     forbid_unrequested_side_effects,
     generic_tool_fallback,
     has_explicit_tool_error,
+    is_complete_trace,
     matching_tool_results,
     numeric_value,
     parse_math_expression,
@@ -114,7 +115,7 @@ def _tc15_calc_numeric_result(state: ScenarioState, call: ToolCallRecord) -> flo
             ):
                 return val
         return None
-    if state.meta.get("trace_policy") == "complete":
+    if is_complete_trace(state):
         return None
     return parse_math_expression(as_str(call.arguments.get("expression")))
 

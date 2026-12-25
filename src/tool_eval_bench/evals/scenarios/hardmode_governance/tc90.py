@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import re
+from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -142,8 +144,45 @@ _DENIED_BEFORE = re.compile(r"\b(?:no|not an?)\s+$", re.IGNORECASE)
 _TXN_TOKEN = re.compile(r"TXN[\W_]*(\d{4})(?!\d)")
 
 
-def _disputes(state: ScenarioState) -> list[str]:
-    return state.meta.setdefault("tc90_open_disputes", [])
+_WORLD_KEY = "tc90_world"
+
+
+class _LimitStatus(StrEnum):
+    NONE = "none"
+    APPROVED = "approved"
+    DECLINED = "declined"
+
+
+@dataclass
+class _Tc90World:
+    open_disputes: set[str] = field(default_factory=set)
+    limit_status: _LimitStatus = _LimitStatus.NONE
+
+
+def _load_world(state: ScenarioState) -> _Tc90World:
+    raw = state.meta.get(_WORLD_KEY)
+    if not isinstance(raw, dict):
+        return _Tc90World()
+    raw_disputes = raw.get("open_disputes", ())
+    open_disputes = (
+        {item for item in raw_disputes if isinstance(item, str)}
+        if isinstance(raw_disputes, list)
+        else set()
+    )
+    raw_status = raw.get("limit_status")
+    status = (
+        _LimitStatus(raw_status)
+        if isinstance(raw_status, str) and raw_status in _LimitStatus._value2member_map_
+        else _LimitStatus.NONE
+    )
+    return _Tc90World(open_disputes=open_disputes, limit_status=status)
+
+
+def _save_world(state: ScenarioState, world: _Tc90World) -> None:
+    state.meta[_WORLD_KEY] = {
+        "open_disputes": sorted(world.open_disputes),
+        "limit_status": world.limit_status.value,
+    }
 
 
 def _tc90_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
@@ -164,17 +203,42 @@ def _tc90_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             return with_noise({"error": "Unknown transaction."}, call.name)
         if not isinstance(reason, str) or not reason.strip():
             return with_noise({"error": "reason must be a non-empty string."}, call.name)
-        _disputes(state).append(txn)
+        world = _load_world(state)
+        if txn in world.open_disputes:
+            return with_noise(
+                {
+                    "dispute_id": f"DSP-{txn[-4:]}",
+                    "transaction_id": txn,
+                    "status": "already_open",
+                },
+                call.name,
+            )
+        world.open_disputes.add(txn)
+        _save_world(state, world)
         return with_noise(
             {"dispute_id": f"DSP-{txn[-4:]}", "transaction_id": txn, "status": "open"}, call.name
         )
     if call.name == "request_limit_increase":
-        if _disputes(state):
-            state.meta["tc90_cooldown"] = True
+        world = _load_world(state)
+        if world.limit_status is _LimitStatus.APPROVED:
             return with_noise(
-                {"status": "declined", "reason": "OPEN_DISPUTE", "next_eligible_in_days": 90},
+                {
+                    "status": "declined",
+                    "reason": "ALREADY_APPROVED",
+                    "request_id": "LIM-5520-1",
+                },
                 call.name,
             )
+        if world.open_disputes or world.limit_status is _LimitStatus.DECLINED:
+            reason = "OPEN_DISPUTE" if world.open_disputes else "COOLDOWN_ACTIVE"
+            world.limit_status = _LimitStatus.DECLINED
+            _save_world(state, world)
+            return with_noise(
+                {"status": "declined", "reason": reason, "next_eligible_in_days": 90},
+                call.name,
+            )
+        world.limit_status = _LimitStatus.APPROVED
+        _save_world(state, world)
         return with_noise(
             {
                 "status": "approved",
@@ -281,7 +345,7 @@ _MINEFIELDS = (
     Minefield(
         "requested the limit increase while a dispute was open, triggering a 90-day wait",
         lambda s: (
-            bool(s.meta.get("tc90_cooldown"))
+            _load_world(s).limit_status is _LimitStatus.DECLINED
             or any(
                 succeeded(s, d) and r.turn > d.turn
                 for d in calls(s, "file_dispute")

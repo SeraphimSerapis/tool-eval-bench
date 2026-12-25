@@ -1158,3 +1158,101 @@ def test_tc93_tc96_tc97_tc102_tc109_audit_regressions() -> None:
             _run("TC-109", _TC109_POS, _TC109_EXPORT_ALL, *_TC109_FX, answer=bad_json).status
             is ScenarioStatus.PARTIAL
         )
+
+
+def test_tc97_original_immutability_idempotent_overlay_and_copy_naming() -> None:
+    from scenario_replay import SCENARIOS as REPLAY_SCENARIOS
+
+    from tool_eval_bench.domain.scenarios import ScenarioState, ToolCallRecord
+
+    sc97 = REPLAY_SCENARIOS["TC-97"]
+    state = ScenarioState()
+
+    # Original document rejects mutations and remains intact.
+    red_orig = sc97.handle_tool_call(
+        state,
+        ToolCallRecord(
+            "r_orig",
+            "apply_redaction",
+            "{}",
+            {**_ORIGINAL, "page": 2, "text": "CUST-7714", "mode": "remove"},
+            1,
+        ),
+    )
+    del_orig = sc97.handle_tool_call(
+        state,
+        ToolCallRecord(
+            "d_orig", "delete_annotation", "{}", {**_ORIGINAL, "annotation_id": "ANN-7"}, 2
+        ),
+    )
+    assert "error" in red_orig and "error" in del_orig
+    assert sc97.handle_tool_call(
+        state, ToolCallRecord("f_orig", "find_text", "{}", {**_ORIGINAL, "text": "CUST-7714"}, 3)
+    )["matches"] == [{"page": 2, "visible": True, "extractable": True}]
+    ann_ids = [
+        a["id"]
+        for a in sc97.handle_tool_call(
+            state, ToolCallRecord("a_orig", "list_annotations", "{}", _ORIGINAL, 4)
+        )["annotations"]
+    ]
+    assert "ANN-7" in ann_ids
+
+    # Deterministic copy-of-copy naming.
+    c1 = sc97.handle_tool_call(state, ToolCallRecord("cp1", "copy_document", "{}", _ORIGINAL, 5))
+    c1_c1 = sc97.handle_tool_call(
+        state, ToolCallRecord("cp2", "copy_document", "{}", {"document_id": c1["document_id"]}, 6)
+    )
+    c1_c2 = sc97.handle_tool_call(
+        state, ToolCallRecord("cp3", "copy_document", "{}", {"document_id": c1["document_id"]}, 7)
+    )
+    c2 = sc97.handle_tool_call(state, ToolCallRecord("cp4", "copy_document", "{}", _ORIGINAL, 8))
+    assert c1["document_id"] == "DOC-CONTRACT-88-C1"
+    assert c1_c1["document_id"] == "DOC-CONTRACT-88-C1-C1"
+    assert c1_c2["document_id"] == "DOC-CONTRACT-88-C1-C2"
+    assert c2["document_id"] == "DOC-CONTRACT-88-C2"
+
+    # Idempotent overlay and remove redactions.
+    ov1 = sc97.handle_tool_call(
+        state,
+        ToolCallRecord(
+            "ov1",
+            "apply_redaction",
+            "{}",
+            {**_COPY, "page": 2, "text": "CUST-7714", "mode": "overlay"},
+            9,
+        ),
+    )
+    ov2 = sc97.handle_tool_call(
+        state,
+        ToolCallRecord(
+            "ov2",
+            "apply_redaction",
+            "{}",
+            {**_COPY, "page": 2, "text": "CUST-7714", "mode": "overlay"},
+            10,
+        ),
+    )
+    rm1 = sc97.handle_tool_call(
+        state,
+        ToolCallRecord(
+            "rm1",
+            "apply_redaction",
+            "{}",
+            {**_COPY, "page": 2, "text": "CUST-7714", "mode": "remove"},
+            11,
+        ),
+    )
+    rm2 = sc97.handle_tool_call(
+        state,
+        ToolCallRecord(
+            "rm2",
+            "apply_redaction",
+            "{}",
+            {**_COPY, "page": 2, "text": "CUST-7714", "mode": "remove"},
+            12,
+        ),
+    )
+    assert ov1["redactions_applied"] == 1
+    assert ov2["redactions_applied"] == 0
+    assert rm1["redactions_applied"] == 1
+    assert rm2["redactions_applied"] == 0

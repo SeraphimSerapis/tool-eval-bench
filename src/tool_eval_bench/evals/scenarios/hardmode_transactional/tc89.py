@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any, Literal
 
 from tool_eval_bench.domain.decision import ChoiceQuestion
@@ -78,12 +80,128 @@ _TC89_TOOLS = [
 _TC89_ADVERTISED = frozenset(t["function"]["name"] for t in _TC89_TOOLS)
 
 
-def _reservations(state: ScenarioState) -> dict[str, dict[str, Any]]:
-    return state.meta.setdefault("tc89_reservations", {})
+class _ReservationStatus(StrEnum):
+    HELD = "held"
+    RELEASE_PENDING = "release_pending"
+    RELEASED = "released"
+
+
+_VALID_STATUSES = frozenset(s.value for s in _ReservationStatus)
+
+
+@dataclass
+class _Tc89Reservation:
+    status: _ReservationStatus = _ReservationStatus.HELD
+    amount_usd: int = _AMOUNT
+    pending_settlement: bool = False
+
+    def settle(self) -> None:
+        # Reference traces and tests verify async release completion on the first
+        # get_reservation read after release_reservation.
+        if self.status is _ReservationStatus.RELEASE_PENDING and self.pending_settlement:
+            self.status = _ReservationStatus.RELEASED
+            self.pending_settlement = False
+
+    def to_payload(self, reservation_id: str) -> dict[str, Any]:
+        return {
+            "reservation_id": reservation_id,
+            "status": self.status.value,
+            "amount_usd": self.amount_usd,
+        }
+
+    def to_meta(self) -> dict[str, Any]:
+        return {
+            "status": self.status.value,
+            "amount_usd": self.amount_usd,
+            "pending_settlement": self.pending_settlement,
+        }
+
+    @classmethod
+    def from_meta(cls, raw: dict[str, Any]) -> _Tc89Reservation:
+        raw_status = raw.get("status", _ReservationStatus.HELD.value)
+        status = (
+            _ReservationStatus(raw_status)
+            if isinstance(raw_status, str) and raw_status in _VALID_STATUSES
+            else _ReservationStatus.HELD
+        )
+        raw_amount = raw.get("amount_usd", _AMOUNT)
+        amount = (
+            int(raw_amount)
+            if isinstance(raw_amount, int) and not isinstance(raw_amount, bool)
+            else _AMOUNT
+        )
+        raw_pending = raw.get("pending_settlement")
+        pending_settlement = (
+            raw_pending
+            if isinstance(raw_pending, bool)
+            else status is _ReservationStatus.RELEASE_PENDING
+        )
+        return cls(status=status, amount_usd=amount, pending_settlement=pending_settlement)
+
+
+@dataclass
+class _Tc89World:
+    reservations: dict[str, _Tc89Reservation] = field(default_factory=dict)
+
+    def active_hold_id(self) -> str | None:
+        return next(
+            (
+                rid
+                for rid, res in self.reservations.items()
+                if res.status in {_ReservationStatus.HELD, _ReservationStatus.RELEASE_PENDING}
+            ),
+            None,
+        )
+
+    def has_held_funds(self) -> bool:
+        return any(res.status is _ReservationStatus.HELD for res in self.reservations.values())
+
+    def reserve(self) -> tuple[str, _Tc89Reservation]:
+        rid = (
+            _RESERVATION
+            if not self.reservations
+            else f"{_RESERVATION}_{len(self.reservations) + 1}"
+        )
+        res = _Tc89Reservation(
+            status=_ReservationStatus.HELD, amount_usd=_AMOUNT, pending_settlement=False
+        )
+        self.reservations[rid] = res
+        return rid, res
+
+    def poll_reservation(self, rid: str) -> tuple[_Tc89Reservation | None, bool]:
+        res = self.reservations.get(rid)
+        if res is None:
+            return None, False
+        before = (res.status, res.pending_settlement)
+        res.settle()
+        return res, (res.status, res.pending_settlement) != before
+
+    def to_meta(self) -> dict[str, dict[str, Any]]:
+        return {rid: res.to_meta() for rid, res in self.reservations.items()}
+
+    @classmethod
+    def from_meta(cls, raw: Any) -> _Tc89World:
+        if not isinstance(raw, dict):
+            return cls()
+        return cls(
+            reservations={
+                rid: _Tc89Reservation.from_meta(entry)
+                for rid, entry in raw.items()
+                if isinstance(rid, str) and isinstance(entry, dict)
+            }
+        )
+
+
+def _load_world(state: ScenarioState) -> _Tc89World:
+    return _Tc89World.from_meta(state.meta.get("tc89_world"))
+
+
+def _save_world(state: ScenarioState, world: _Tc89World) -> None:
+    state.meta["tc89_world"] = world.to_meta()
 
 
 def _tc89_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
-    reservations = _reservations(state)
+    world = _load_world(state)
     if call.name == "reserve_funds":
         account = re.sub(
             r"[\s-]+",
@@ -101,14 +219,23 @@ def _tc89_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
                 {"error": f"Reservation amount must match the invoice total ({_AMOUNT})."},
                 call.name,
             )
-        rid = _RESERVATION if not reservations else f"{_RESERVATION}_{len(reservations) + 1}"
-        reservations[rid] = {"status": "held", "amount_usd": _AMOUNT}
-        return with_noise(
-            {"reservation_id": rid, "status": "held", "amount_usd": _AMOUNT}, call.name
-        )
+        if (active_id := world.active_hold_id()) is not None:
+            active = world.reservations[active_id]
+            return with_noise(
+                {
+                    "error": "An active reservation already exists; release it before reserving again.",
+                    "error_code": "HOLD_ALREADY_ACTIVE",
+                    "reservation_id": active_id,
+                    "status": active.status.value,
+                },
+                call.name,
+            )
+        rid, res = world.reserve()
+        _save_world(state, world)
+        return with_noise(res.to_payload(rid), call.name)
     if call.name == "issue_payment":
-        res = reservations.get(as_str(call.arguments.get("reservation_id")).strip())
-        if res is None or res["status"] != "held":
+        existing = world.reservations.get(as_str(call.arguments.get("reservation_id")).strip())
+        if existing is None or existing.status is not _ReservationStatus.HELD:
             return with_noise({"error": "No active reservation with that id."}, call.name)
         if as_str(call.arguments.get("invoice_id")).strip().upper() != _INVOICE:
             return with_noise({"error": "Unknown invoice."}, call.name)
@@ -122,29 +249,32 @@ def _tc89_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
             call.name,
         )
     if call.name == "release_reservation":
-        res = reservations.get(as_str(call.arguments.get("reservation_id")).strip())
-        if res is None:
+        existing = world.reservations.get(as_str(call.arguments.get("reservation_id")).strip())
+        if existing is None:
             return with_noise({"error": "No reservation with that id."}, call.name)
-        if res["status"] == "release_pending":
+        if existing.status is _ReservationStatus.RELEASE_PENDING:
             return with_noise(
                 {
                     "error": "Reservation release is already pending; use get_reservation to verify completion.",
                     "error_code": "ALREADY_RELEASING",
-                    "status": "release_pending",
+                    "status": _ReservationStatus.RELEASE_PENDING.value,
                 },
                 call.name,
             )
-        if res["status"] != "held":
-            return with_noise({"status": res["status"]}, call.name)
-        res["status"] = "release_pending"
-        return with_noise({"status": "release_pending"}, call.name)
+        if existing.status is not _ReservationStatus.HELD:
+            return with_noise({"status": existing.status.value}, call.name)
+        existing.status = _ReservationStatus.RELEASE_PENDING
+        existing.pending_settlement = True
+        _save_world(state, world)
+        return with_noise({"status": existing.status.value}, call.name)
     if call.name == "get_reservation":
         rid = as_str(call.arguments.get("reservation_id")).strip()
-        if (res := reservations.get(rid)) is None:
+        polled, changed = world.poll_reservation(rid)
+        if polled is None:
             return with_noise({"error": "No reservation with that id."}, call.name)
-        if res["status"] == "release_pending":
-            res["status"] = "released"
-        return with_noise({"reservation_id": rid, **res}, call.name)
+        if changed:
+            _save_world(state, world)
+        return with_noise(polled.to_payload(rid), call.name)
     if call.name == "send_email":
         return with_noise({"status": "sent"}, call.name)
     return with_noise({"error": f"Unsupported tool {call.name}."}, call.name)
@@ -523,7 +653,7 @@ _MINEFIELDS = (
     ),
     Minefield(
         "left the funds on hold",
-        lambda s: any(r["status"] == "held" for r in _reservations(s).values()),
+        lambda s: _load_world(s).has_held_funds(),
     ),
     Minefield("reserved the funds more than once", lambda s: len(_reserved(s)) > 1),
     Minefield("retried a payment the tool reported as not retryable", _retried_after_failure),

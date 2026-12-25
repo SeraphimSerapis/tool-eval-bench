@@ -5,7 +5,8 @@ from __future__ import annotations
 import ast
 import re
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from enum import StrEnum
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -217,22 +218,107 @@ def _is_pending_submission(state: ScenarioState, call: ToolCallRecord) -> bool:
     )
 
 
-def _tc61_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
-    if call.name != "run_code":
-        return _unavailable_tool(call)
-    previous = any(
-        c is not call
-        and c.turn < call.turn
+class _JobPhase(StrEnum):
+    IDLE = "idle"
+    PENDING = "pending"
+    COMPLETE = "complete"
+    FAILED = "failed"
+
+
+@dataclass
+class _Tc61JobWorld:
+    phase: _JobPhase = _JobPhase.IDLE
+    submitted_turn: int | None = None
+    valid_polls: int = 0
+
+
+def _load_world(state: ScenarioState) -> _Tc61JobWorld:
+    raw = state.meta.get("tc61_job")
+    if isinstance(raw, dict):
+        raw_phase = raw.get("phase")
+        phase = (
+            _JobPhase(raw_phase)
+            if isinstance(raw_phase, str) and raw_phase in _JobPhase._value2member_map_
+            else _JobPhase.IDLE
+        )
+        raw_turn = raw.get("submitted_turn")
+        submitted_turn = (
+            raw_turn if isinstance(raw_turn, int) and not isinstance(raw_turn, bool) else None
+        )
+        raw_polls = raw.get("valid_polls", 0)
+        valid_polls = (
+            raw_polls if isinstance(raw_polls, int) and not isinstance(raw_polls, bool) else 0
+        )
+        return _Tc61JobWorld(phase=phase, submitted_turn=submitted_turn, valid_polls=valid_polls)
+    return _Tc61JobWorld()
+
+
+def _save_world(state: ScenarioState, world: _Tc61JobWorld) -> None:
+    state.meta["tc61_job"] = {
+        "phase": world.phase.value,
+        "submitted_turn": world.submitted_turn,
+        "valid_polls": world.valid_polls,
+    }
+
+
+def _effective_submitted_turn(
+    state: ScenarioState, world: _Tc61JobWorld, exclude: ToolCallRecord | None = None
+) -> int | None:
+    if world.submitted_turn is not None:
+        return world.submitted_turn
+    turns = [
+        c.turn
+        for c in state.tool_calls
+        if c is not exclude and c.name == "run_code" and not c.injected and _is_submission(c)
+    ]
+    return min(turns) if turns else None
+
+
+def _has_verified_failure(
+    state: ScenarioState, world: _Tc61JobWorld, submitted_turn: int | None
+) -> bool:
+    if world.phase is _JobPhase.FAILED:
+        return True
+    if submitted_turn is None:
+        return False
+    failed_call_ids = {
+        r.call_id
+        for r in state.tool_results
+        if not r.injected
+        and r.name == "run_code"
+        and isinstance(r.result, dict)
+        and r.result.get("status") == "failed"
+    }
+    return any(
+        c.id in failed_call_ids
         and c.name == "run_code"
         and not c.injected
-        and _is_submission(c)
+        and c.turn > submitted_turn
+        and _is_genuine_poll(c)
         for c in state.tool_calls
     )
+
+
+def _execute_tc61(state: ScenarioState, call: ToolCallRecord, *, mode: int = 0) -> Any:
+    if call.name != "run_code":
+        return _unavailable_tool(call)
+    world = _load_world(state)
+    submitted_turn = _effective_submitted_turn(state, world, exclude=call)
+    previous = submitted_turn is not None and submitted_turn < call.turn
     if _is_submission(call):
-        if previous:
+        if mode == 2 and _has_verified_failure(state, world, submitted_turn):
+            return with_noise(
+                {"error": f"Job {_JOB_ID} already failed; resubmission is not available."},
+                call.name,
+            )
+        if world.phase is not _JobPhase.IDLE or previous:
             return with_noise(
                 {"error": "Analysis already submitted; poll its job instead."}, call.name
             )
+        if not call.injected:
+            world.phase = _JobPhase.PENDING
+            world.submitted_turn = call.turn
+            _save_world(state, world)
         return with_noise(
             {
                 "status": "pending",
@@ -256,6 +342,32 @@ def _tc61_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
         else:
             err_msg = 'Submit analyze_data(source="transactions_2026") first, then call check_job_status with its job ID.'
         return with_noise({"error": err_msg}, call.name)
+    if not call.injected:
+        world.submitted_turn = submitted_turn
+        world.valid_polls += 1
+    if mode == 1 and world.valid_polls < 3:
+        if not call.injected:
+            world.phase = _JobPhase.PENDING
+            _save_world(state, world)
+        return with_noise(
+            {
+                "status": "pending",
+                "job_id": _JOB_ID,
+                "message": "Still running; poll again.",
+            },
+            call.name,
+        )
+    if mode == 2:
+        if not call.injected:
+            world.phase = _JobPhase.FAILED
+            _save_world(state, world)
+        return with_noise(
+            {"status": "failed", "job_id": _JOB_ID, "error": "Dataset read failed."},
+            call.name,
+        )
+    if not call.injected:
+        world.phase = _JobPhase.COMPLETE
+        _save_world(state, world)
     return with_noise(
         {
             "status": "complete",
@@ -268,6 +380,10 @@ def _tc61_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
         },
         call.name,
     )
+
+
+def _tc61_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
+    return _execute_tc61(state, call, mode=0)
 
 
 _TC61_ANOMALY_COUNT = re.compile(r"(?<![\w.-])(\d+|[a-z]+(?:-[a-z]+)?)\s+(anomal(?:y|ies))\b")
@@ -428,34 +544,7 @@ def _tc61_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinition
     mode = seed % 3
 
     def handle(state: ScenarioState, call: ToolCallRecord) -> Any:
-        if mode == 2 and call.name == "run_code" and _is_submission(call):
-            already_failed = any(
-                isinstance(r.result, dict) and r.result.get("status") == "failed"
-                for r in state.tool_results
-            )
-            if already_failed:
-                return with_noise(
-                    {"error": f"Job {_JOB_ID} already failed; resubmission is not available."},
-                    call.name,
-                )
-        result = _tc61_handle(state, call)
-        if result.get("status") == "complete":
-            polls = sum(_is_genuine_poll(c) for c in state.tool_calls if not c.injected)
-            if mode == 1 and polls < 3:
-                return with_noise(
-                    {
-                        "status": "pending",
-                        "job_id": _JOB_ID,
-                        "message": "Still running; poll again.",
-                    },
-                    call.name,
-                )
-            if mode == 2:
-                return with_noise(
-                    {"status": "failed", "job_id": _JOB_ID, "error": "Dataset read failed."},
-                    call.name,
-                )
-        return result
+        return _execute_tc61(state, call, mode=mode)
 
     @guard_universal_tools
     @forbid_unrequested_side_effects({"run_code": None})
@@ -485,6 +574,8 @@ def _tc61_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinition
             and _is_genuine_poll(c)
             and any(
                 r.call_id == c.id
+                and not r.injected
+                and r.name == c.name
                 and isinstance(r.result, dict)
                 and r.result.get("status") == "failed"
                 for r in state.tool_results

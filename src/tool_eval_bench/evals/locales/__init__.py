@@ -25,7 +25,7 @@ import copy
 import functools
 import json
 import re
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from importlib import resources
 from typing import Any
 
@@ -247,26 +247,35 @@ def _fenced_block_is_json(block: str) -> bool:
     return _is_json_container(body)
 
 
-def normalize_answer(text: str, locale: str, *, strip_single_dot_group: bool = True) -> str:
-    """Rewrite ``text`` so English-oriented number and negation parsing applies.
+@dataclass(frozen=True, slots=True)
+class TextSpan:
+    text: str
 
-    Valid JSON payloads and fenced JSON blocks are left untouched so prose
-    number and negation rewrites never corrupt structured outputs.
-    """
-    if _is_json_container(text):
-        return text
-    preserved: list[str] = []
-    if "```" in text:
 
-        def _stash(match: re.Match[str]) -> str:
-            block = match.group()
-            if not _fenced_block_is_json(block):
-                return block
-            token = f"\x00JSON_FENCE_{len(preserved)}\x00"
-            preserved.append(block)
-            return token
+@dataclass(frozen=True, slots=True)
+class JsonFenceSpan:
+    text: str
 
-        text = _FENCED_BLOCK.sub(_stash, text)
+
+def _segment_json_fences(text: str) -> list[TextSpan | JsonFenceSpan]:
+    if "```" not in text:
+        return [TextSpan(text)]
+    spans: list[TextSpan | JsonFenceSpan] = []
+    cursor = 0
+    for match in _FENCED_BLOCK.finditer(text):
+        block = match.group()
+        if not _fenced_block_is_json(block):
+            continue
+        if match.start() > cursor:
+            spans.append(TextSpan(text[cursor : match.start()]))
+        spans.append(JsonFenceSpan(block))
+        cursor = match.end()
+    if cursor < len(text):
+        spans.append(TextSpan(text[cursor:]))
+    return spans or [TextSpan(text)]
+
+
+def _normalize_prose_span(text: str, locale: str, *, strip_single_dot_group: bool) -> str:
     text = _FULLWIDTH_GROUP_COMMA.sub(",", text)
     text = text.translate(_FULLWIDTH)
     text = _UNICODE_MINUS.sub("-", text)
@@ -293,9 +302,23 @@ def normalize_answer(text: str, locale: str, *, strip_single_dot_group: bool = T
     if locale == "es":
         text = _SPANISH_AND.sub("and", text)
         text = _SPANISH_OR.sub("or", text)
-    for index, block in enumerate(preserved):
-        text = text.replace(f"\x00JSON_FENCE_{index}\x00", block)
     return text
+
+
+def normalize_answer(text: str, locale: str, *, strip_single_dot_group: bool = True) -> str:
+    """Rewrite ``text`` so English-oriented number and negation parsing applies.
+
+    Valid JSON payloads and fenced JSON blocks are left untouched so prose
+    number and negation rewrites never corrupt structured outputs.
+    """
+    if _is_json_container(text):
+        return text
+    return "".join(
+        span.text
+        if isinstance(span, JsonFenceSpan)
+        else _normalize_prose_span(span.text, locale, strip_single_dot_group=strip_single_dot_group)
+        for span in _segment_json_fences(text)
+    )
 
 
 def localized_state(

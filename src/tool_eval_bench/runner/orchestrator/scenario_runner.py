@@ -31,6 +31,7 @@ from tool_eval_bench.domain.scenarios import (
     ScenarioState,
     ScenarioStatus,
     ToolCallOutcome,
+    TracePolicy,
 )
 from tool_eval_bench.domain.tools import (
     BENCHMARK_REFERENCE_DATE,
@@ -454,8 +455,8 @@ async def run_scenario(
     # One scenario is one conversation: every turn carries the same id so a
     # gateway that routes or caches per conversation sees it as one.
     conversation_id = uuid.uuid4().hex
-    state = ScenarioState()
-    state.meta["trace_policy"] = "complete"
+    state = ScenarioState(trace_policy=TracePolicy.COMPLETE)
+    state.meta["trace_policy"] = TracePolicy.COMPLETE.value
     # Meta must match the reference date actually injected into the prompt:
     # _initial_messages falls back to the benchmark default when None.
     state.meta["reference_date"] = reference_date or BENCHMARK_REFERENCE_DATE

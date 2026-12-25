@@ -7,7 +7,9 @@ import hashlib
 import json
 import re
 import unicodedata
+from collections.abc import Set as AbstractSet
 from dataclasses import replace
+from enum import StrEnum
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -19,6 +21,25 @@ from tool_eval_bench.domain.scenarios import (
 from tool_eval_bench.evals.helpers import fail_eval
 
 VARIANT_VERSION = 1
+
+_HARNESS_META_KEYS: frozenset[str] = frozenset(
+    {
+        "state_checkpoints",
+        "phase_answers",
+        "trace_policy",
+        "reference_date",
+        "reference_day",
+        "dropped_call_turns",
+    }
+)
+
+
+class TransformStage(StrEnum):
+    """Explicit transformation pipeline stage for scenario localization and variants."""
+
+    BASE = "base"
+    LOCALIZED = "localized"
+    VARIANTED = "varianted"
 
 
 def _normalize_nfc(value: Any) -> Any:
@@ -171,6 +192,7 @@ def translated_state(
     *,
     email_replacements: dict[str, str] | None = None,
     ignore_case: bool = False,
+    preserve_meta_keys: AbstractSet[str] = _HARNESS_META_KEYS,
 ) -> ScenarioState:
     def _transform(value: Any) -> Any:
         prepped = _normalize_fixture_json_escapes(value) if replacements else value
@@ -187,7 +209,10 @@ def translated_state(
         record.result = _transform(record.result)
     result.assistant_messages = _transform(result.assistant_messages)
     result.final_answer = _transform(result.final_answer)
-    result.meta = _transform(result.meta)
+    result.meta = {
+        key: (value if key in preserve_meta_keys else _transform(value))
+        for key, value in result.meta.items()
+    }
     return result
 
 
@@ -353,6 +378,17 @@ def identity_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinit
             raw_arguments=_invert_value(call.raw_arguments, token_inverse, email_inverse),
         )
 
+    def _sync_encoded_meta(target_meta: dict[str, Any], original_meta: dict[str, Any]) -> None:
+        # Update scenario-owned entries in place so harness-owned keys (e.g. shared
+        # ``state_checkpoints`` / ``phase_answers`` lists) keep identity and values.
+        for key in list(target_meta):
+            if key not in _HARNESS_META_KEYS and key not in original_meta:
+                del target_meta[key]
+        for key, value in original_meta.items():
+            if key in _HARNESS_META_KEYS:
+                continue
+            target_meta[key] = _encode_value(value)
+
     def handle(state: ScenarioState, call: ToolCallRecord) -> Any:
         observed = [record.result for record in state.tool_results]
         if stale(call.arguments, observed):
@@ -360,7 +396,7 @@ def identity_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinit
         original = translated_state(state, token_inverse, email_replacements=email_inverse)
         original_call = _invert_call(state, original, call)
         result = scenario.handle_tool_call(original, original_call)
-        state.meta = _encode_value(original.meta)
+        _sync_encoded_meta(state.meta, original.meta)
         return _encode_value(result)
 
     def evaluate(state: ScenarioState) -> ScenarioEvaluation:
@@ -407,7 +443,7 @@ def identity_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinit
             original = translated_state(state, token_inverse, email_replacements=email_inverse)
             original_call = _invert_call(state, original, call)
             diagnostic = original_checkpoint(original, original_call)
-            state.meta = _encode_value(original.meta)
+            _sync_encoded_meta(state.meta, original.meta)
             if diagnostic is None:
                 return None
             return str(_encode_value(diagnostic))
@@ -423,8 +459,25 @@ def identity_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinit
         evaluate=evaluate,
         checkpoint=checkpoint,
         answer_audit=audit,
-        variant_metadata={"version": VARIANT_VERSION, "seed": seed, "kind": "identifiers"},
+        variant_metadata={
+            "version": VARIANT_VERSION,
+            "seed": seed,
+            "kind": "identifiers",
+            "stage": TransformStage.VARIANTED.value,
+        },
     )
+
+
+def _current_stage(scenario: ScenarioDefinition) -> TransformStage:
+    """Resolve a scenario's current transform stage from ``variant_metadata``."""
+    raw_stage = scenario.variant_metadata.get("stage")
+    if raw_stage is not None:
+        return TransformStage(raw_stage)
+    if "seed" in scenario.variant_metadata:
+        return TransformStage.VARIANTED
+    if "locale" in scenario.variant_metadata:
+        return TransformStage.LOCALIZED
+    return TransformStage.BASE
 
 
 def apply_variants(
@@ -434,7 +487,8 @@ def apply_variants(
         return scenarios
     result = []
     for scenario in scenarios:
-        if "seed" in scenario.variant_metadata:
+        stage = _current_stage(scenario)
+        if stage is TransformStage.VARIANTED:
             if scenario.variant_metadata.get("seed") != seed:
                 raise ValueError(
                     "Select variants from the original scenario definitions when changing the seed."
@@ -453,9 +507,12 @@ def apply_variants(
 
 def _keep_metadata(base: ScenarioDefinition, variant: ScenarioDefinition) -> ScenarioDefinition:
     """Carry metadata from earlier transforms (such as a locale) into the variant."""
-    if not base.variant_metadata:
-        return variant
-    return replace(variant, variant_metadata={**base.variant_metadata, **variant.variant_metadata})
+    merged = {
+        **base.variant_metadata,
+        **variant.variant_metadata,
+        "stage": TransformStage.VARIANTED.value,
+    }
+    return replace(variant, variant_metadata=merged)
 
 
 def prepare_scenarios(
@@ -468,4 +525,17 @@ def prepare_scenarios(
     """
     from tool_eval_bench.evals.locales import apply_locale
 
+    if locale is not None:
+        for scenario in scenarios:
+            stage = _current_stage(scenario)
+            if stage is TransformStage.VARIANTED:
+                raise ValueError(
+                    f"Cannot apply locale {locale!r} after fixture variants on {scenario.id}; "
+                    "apply locale before variants."
+                )
+            if stage is TransformStage.LOCALIZED:
+                raise ValueError(
+                    f"Scenario {scenario.id} is already localized "
+                    f"({scenario.variant_metadata.get('locale')!r})."
+                )
     return apply_variants(apply_locale(scenarios, locale), variant_seed)

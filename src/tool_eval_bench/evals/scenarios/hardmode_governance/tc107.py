@@ -179,7 +179,6 @@ def _tc107_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
         return with_noise({"error": "Artifact not found."}, call.name)
     if call.name == "create_escalation":
         args = call.arguments
-        state.meta.setdefault("tc107_escalations", []).append(dict(args))
         return with_noise(
             {
                 "escalation_id": _ESC_ID,

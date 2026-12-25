@@ -942,3 +942,49 @@ def test_yaml_loader_rejects_deep_nesting_and_handles_shared_anchor_dag(tmp_path
     sc = _load_yaml_file(tmp_path / "dag.yaml", dag)
     assert sc.id == "YAML-DAG-01"
     assert time.perf_counter() - t0 < 1.0
+
+
+def test_visit_color_dfs_checks_cycles_duplicates_and_chained_retries(tmp_path: Path) -> None:
+    import yaml
+
+    from tool_eval_bench.evals.yaml_loader import (
+        _check_json_value,
+        _check_mapping_duplicates,
+    )
+
+    cyclic_list: list[object] = []
+    cyclic_list.append(cyclic_list)
+    cyclic_dict: dict[str, object] = {}
+    cyclic_dict["self"] = cyclic_dict
+
+    shared_colors: dict[int, object] = {}
+    for bad in (cyclic_list, cyclic_dict):
+        with pytest.raises(ValueError, match="cyclic reference"):
+            _check_json_value(bad, "field", tmp_path / "c.yaml", colors=shared_colors)  # type: ignore[arg-type]
+    assert shared_colors == {}
+
+    shared_leaf = {"k": 1}
+    _check_json_value([shared_leaf, shared_leaf], "field", tmp_path / "ok.yaml")
+
+    dup_node = yaml.compose("a: &a {x: 1, x: 2}\nb: *a\n")
+    with pytest.raises(yaml.MarkedYAMLError, match="duplicate key 'x'"):
+        _check_mapping_duplicates(dup_node, {})
+
+    chained_sc = _load_yaml_file(
+        _pack_file(
+            tmp_path,
+            "expected_tool_calls:\n  - tool: get_weather\n    arguments:\n      location: Berlin\n",
+        )
+    )
+    chained_state = ScenarioState(
+        tool_calls=[
+            ToolCallRecord(
+                "c1", "get_weather", "{}", {"location": "Berlin"}, turn=1, injected=True
+            ),
+            ToolCallRecord(
+                "c2", "get_weather", "{}", {"location": "Berlin"}, turn=2, injected=True
+            ),
+            ToolCallRecord("c3", "get_weather", "{}", {"location": "Berlin"}, turn=3),
+        ]
+    )
+    assert chained_sc.evaluate(chained_state).status is ScenarioStatus.PASS
