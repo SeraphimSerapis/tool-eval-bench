@@ -19,6 +19,7 @@ unparsed native parser markers.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Iterable
@@ -529,10 +530,9 @@ async def probe_chat_template_fidelity(
     )
     leak_tokens = BUILTIN_TEMPLATE_LEAK_TOKENS | caller_tokens
 
-    results: list[TemplateProbeCheck] = []
-    for case in _PROBE_CASES:
-        results.append(
-            await _run_case(
+    results = await asyncio.gather(
+        *(
+            _run_case(
                 adapter,
                 case,
                 model=model,
@@ -542,7 +542,9 @@ async def probe_chat_template_fidelity(
                 probe_extra=probe_extra,
                 leak_tokens=leak_tokens,
             )
+            for case in _PROBE_CASES
         )
+    )
 
     return _diagnose(
         tuple(results),

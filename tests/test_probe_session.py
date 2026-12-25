@@ -439,8 +439,112 @@ async def test_a_silent_server_still_lets_an_api_run_start(monkeypatch) -> None:
     run_all.assert_awaited_once()
     assert result["status"] == "completed"
     assert result["metadata"]["backend"] == "unknown"
-    # Detection and metadata are separate sessions: two timeouts each, not one per rung.
-    assert paths == ["/metrics", "/version", "/v1/models", "/version"]
+    # Backend detection and run-context collection share a ProbeOutcomeCache,
+    # so the OPEN circuit latched after two timeouts skips run-context probes.
+    assert paths == ["/metrics", "/version"]
+
+
+def test_probe_outcome_cache_shares_across_separate_event_loops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(request.url.path)
+        return httpx.Response(404, request=request)
+
+    monkeypatch.setattr(
+        metadata.httpx,
+        "AsyncClient",
+        lambda **kw: _REAL_CLIENT(transport=httpx.MockTransport(handler), **kw),
+    )
+
+    cache = metadata.ProbeOutcomeCache()
+    assert asyncio.run(metadata.probe_backend_hint("http://test", probe_cache=cache)) is None
+    assert (
+        asyncio.run(metadata._probe_engine("http://test", None, "unknown", probe_cache=cache)) == {}
+    )
+    assert len(requested) == len(LADDER)
+    assert set(requested) == LADDER
+
+
+async def test_collect_run_context_overlaps_git_sha_with_engine_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    git_started = threading.Event()
+    probe_started = threading.Event()
+    both_started = threading.Event()
+
+    def fake_git_sha() -> str:
+        git_started.set()
+        if probe_started.is_set():
+            both_started.set()
+        assert both_started.wait(timeout=2.0), "_git_sha did not overlap with _probe_engine"
+        return "abc1234"
+
+    async def fake_probe_engine(*args: object, **kwargs: object) -> dict[str, object]:
+        probe_started.set()
+        if git_started.is_set():
+            both_started.set()
+        # Wait on the shared threading.Event in a worker thread without blocking the loop.
+        assert await asyncio.to_thread(both_started.wait, 2.0), (
+            "_probe_engine did not overlap with _git_sha"
+        )
+        return {"engine_name": "vLLM"}
+
+    monkeypatch.setattr(metadata, "_git_sha", fake_git_sha)
+    monkeypatch.setattr(metadata, "_probe_engine", fake_probe_engine)
+
+    ctx = await metadata.collect_run_context(model="m", backend="vllm", base_url="http://test")
+    assert ctx.git_sha == "abc1234"
+    assert ctx.engine_name == "vLLM"
+
+
+async def test_probe_backend_hint_fans_out_when_models_response_is_preseeded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requested: list[str] = []
+    started = asyncio.Event()
+    in_flight = 0
+
+    class _BarrierClient:
+        async def get(self, url: str, headers: dict[str, str] | None = None) -> httpx.Response:
+            nonlocal in_flight
+            path = httpx.URL(url).path
+            requested.append(path)
+            if path in {"/metrics", "/version"}:
+                in_flight += 1
+                if in_flight == 2:
+                    started.set()
+                await asyncio.wait_for(started.wait(), timeout=2.0)
+            return httpx.Response(404, request=httpx.Request("GET", url))
+
+        async def __aenter__(self) -> _BarrierClient:
+            return self
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+    monkeypatch.setattr(metadata.httpx, "AsyncClient", lambda **_: _BarrierClient())
+    cache = metadata.ProbeOutcomeCache()
+    cache.seed_response(
+        "http://test/v1/models",
+        httpx.Response(
+            200,
+            json={"data": [{"id": "m", "owned_by": "local"}]},
+            headers={"Server": "Splash"},
+            request=httpx.Request("GET", "http://test/v1/models"),
+        ),
+    )
+
+    assert await metadata.probe_backend_hint("http://test", probe_cache=cache) == (
+        "splash",
+        "Splash",
+    )
+    assert set(requested) == {"/metrics", "/version"}
+    assert "/v1/models" not in requested
 
 
 async def test_a_real_socket_that_never_answers_costs_two_timeouts(monkeypatch) -> None:

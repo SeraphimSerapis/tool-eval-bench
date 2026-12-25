@@ -221,6 +221,45 @@ async def test_web_model_fallback_preserves_query_parameters(
 
 
 @pytest.mark.asyncio
+async def test_web_probe_reuses_models_response_and_server_header_for_detection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tool_eval_bench.utils import metadata
+    from tool_eval_bench.web.probe import probe_endpoint_models as probe_models
+
+    requested: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requested.append(request.url.path)
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "qwen3-8b"}]},
+                headers={"Server": "Splash"},
+                request=request,
+            )
+        return httpx.Response(404, request=request)
+
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "tool_eval_bench.utils.model_discovery.httpx.AsyncClient",
+        lambda **kw: real_async_client(transport=httpx.MockTransport(respond)),
+    )
+    monkeypatch.setattr(
+        metadata.httpx,
+        "AsyncClient",
+        lambda **kw: real_async_client(transport=httpx.MockTransport(respond)),
+    )
+
+    res = await probe_models(base_url="http://localhost:8000", wire_format="openai")
+    assert res["reachable"] is True
+    assert res["backend"] == "splash"
+    assert res["server_name"] == "Splash"
+    assert res["models"] == [{"id": "qwen3-8b", "display_name": "qwen3-8b"}]
+    assert requested.count("/v1/models") == 1
+
+
+@pytest.mark.asyncio
 async def test_schema_probe_and_discovery_contracts(
     launcher_env: dict[str, str], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

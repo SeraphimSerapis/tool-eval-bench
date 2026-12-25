@@ -128,3 +128,26 @@ class ToolSimilarity:
         score = self.space.cosine(self.vector_of(a), self.vector_of(b))
         self._pair_cache[key] = score
         return score
+
+    def nearest_similarities(self, names: Sequence[str]) -> list[float]:
+        """For each distinct catalog tool in *names*, its closest similarity to another."""
+        n = len(names)
+        best = [0.0] * n
+        cache = self._pair_cache
+        vectors = self._vectors
+        cosine = self.space.cosine
+        for i in range(n):
+            name_i = names[i]
+            vec_i = vectors[name_i]
+            for j in range(i + 1, n):
+                name_j = names[j]
+                key = (name_i, name_j) if name_i <= name_j else (name_j, name_i)
+                score = cache.get(key)
+                if score is None:
+                    score = cosine(vec_i, vectors[name_j])
+                    cache[key] = score
+                if score > best[i]:
+                    best[i] = score
+                if score > best[j]:
+                    best[j] = score
+        return best

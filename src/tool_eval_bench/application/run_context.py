@@ -7,6 +7,7 @@ with the caller.
 
 from __future__ import annotations
 
+import inspect
 import logging
 from dataclasses import dataclass
 from typing import Any
@@ -14,6 +15,7 @@ from typing import Any
 from tool_eval_bench.adapters.wire_format import resolve_wire_format
 from tool_eval_bench.domain.models import RunContext, thinking_enabled_for
 from tool_eval_bench.utils import metadata
+from tool_eval_bench.utils.engine_probe import ProbeOutcomeCache
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +36,14 @@ class BackendDetection:
     server_name: str | None = None
 
 
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 async def identify_backend(
     backend: str | None,
     *,
@@ -42,6 +52,7 @@ async def identify_backend(
     wire_format: str,
     probe: bool,
     fallback: str = "unknown",
+    probe_cache: ProbeOutcomeCache | None = None,
 ) -> BackendDetection:
     """Decide the backend label from what the caller knows and what the server says.
 
@@ -56,7 +67,12 @@ async def identify_backend(
         return BackendDetection(wire_format)
     if probe:
         try:
-            hint = await metadata.probe_backend_hint(base_url, api_key)
+            if probe_cache is not None and _accepts_kwarg(
+                metadata.probe_backend_hint, "probe_cache"
+            ):
+                hint = await metadata.probe_backend_hint(base_url, api_key, probe_cache=probe_cache)
+            else:
+                hint = await metadata.probe_backend_hint(base_url, api_key)
         except Exception as exc:
             logger.warning("Backend detection failed: %s", exc)
             hint = None
@@ -72,6 +88,7 @@ async def detect_backend(
     api_key: str | None,
     wire_format: str | None,
     probe: bool,
+    probe_cache: ProbeOutcomeCache | None = None,
 ) -> str:
     """Return the backend label the Python API records for a run.
 
@@ -85,7 +102,12 @@ async def detect_backend(
     resolved_format = resolve_wire_format(wire_format, base_url)
     preset = backend if backend and backend.lower() != "unknown" else None
     detection = await identify_backend(
-        preset, base_url=base_url, api_key=api_key, wire_format=resolved_format, probe=probe
+        preset,
+        base_url=base_url,
+        api_key=api_key,
+        wire_format=resolved_format,
+        probe=probe,
+        probe_cache=probe_cache,
     )
     if detection.server_name:
         logger.info("Detected backend: %s", detection.server_name)
@@ -111,6 +133,7 @@ async def build_run_context(
     trials: int = 1,
     context_pressure: float | None = None,
     label: str | None = None,
+    probe_cache: ProbeOutcomeCache | None = None,
 ) -> RunContext | None:
     """Collect the run context, or return None so the run proceeds without it.
 
@@ -119,6 +142,7 @@ async def build_run_context(
     is recorded the same way as ``--no-think``.
     """
     try:
+        cache_kw: dict[str, Any] = {} if probe_cache is None else {"probe_cache": probe_cache}
         return await metadata.collect_run_context(
             model=model,
             backend=backend,
@@ -138,6 +162,7 @@ async def build_run_context(
             system_prompt=system_prompt,
             label=label,
             probe_engine=probe_engine,
+            **cache_kw,
         )
     except Exception as exc:
         logger.warning("Failed to build RunContext: %s", exc)

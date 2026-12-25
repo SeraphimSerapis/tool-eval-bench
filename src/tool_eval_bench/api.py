@@ -29,7 +29,11 @@ from typing import Any
 from tool_eval_bench import __version__
 from tool_eval_bench.application.decision_audit import DecisionJudgeSet
 from tool_eval_bench.application.run_config import validate_run_inputs
-from tool_eval_bench.application.run_context import build_run_context, detect_backend
+from tool_eval_bench.application.run_context import (
+    ProbeOutcomeCache,
+    build_run_context,
+    detect_backend,
+)
 from tool_eval_bench.application.service import BenchmarkService
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS
 from tool_eval_bench.domain.review import ReviewerSettings  # noqa: F401 — public re-export
@@ -246,8 +250,18 @@ async def run_benchmark(
         extra_params=extra_params,
     )
 
+    probe_cache = (
+        ProbeOutcomeCache()
+        if probe_engine and (not backend or backend.lower() == "unknown")
+        else None
+    )
     backend = await detect_backend(
-        backend, base_url=base_url, api_key=api_key, wire_format=wire_format, probe=probe_engine
+        backend,
+        base_url=base_url,
+        api_key=api_key,
+        wire_format=wire_format,
+        probe=probe_engine,
+        probe_cache=probe_cache,
     )
     run_context = await build_run_context(
         model=model,
@@ -264,6 +278,7 @@ async def run_benchmark(
         extra_params=extra_params,
         system_prompt=system_prompt,
         probe_engine=probe_engine,
+        probe_cache=probe_cache,
     )
 
     # Build service with optional persistence.  The repository owns a SQLite

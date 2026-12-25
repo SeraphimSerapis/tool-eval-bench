@@ -450,11 +450,14 @@ def similarity_check(
 
     # Each (target, tool) pair counts once per tier, however many cells and
     # trials offered it, so a pair repeated across N does not dominate the mean.
+    # Reuse the computed nearest-neighbour score across cue x description copies
+    # that share the exact same (similarity, target, roles) tool list.
     neighbour_scores: dict[str, list[float]] = defaultdict(list)
     neighbour_seen: set[tuple[str, str, str]] = set()
     filler_scores: list[float] = []
     filler_seen: set[tuple[str, str]] = set()
     nearest: dict[tuple[str, int], list[float]] = defaultdict(list)
+    best_by_roles: dict[tuple[str, str, tuple[tuple[str, str], ...]], float] = {}
     # The "flat across N" check is about the target's neighbourhood with
     # unrelated fillers, so it reads sparse lists when there are any; crowding
     # is measured separately in filler_crowding.
@@ -463,13 +466,19 @@ def similarity_check(
         if item.similarity == CONTROL or (has_sparse and item.density != "sparse"):
             continue
         target_name = item.target.name
+        roles_key = (item.similarity, target_name, item.roles)
+        cached_best = best_by_roles.get(roles_key)
+        if cached_best is not None:
+            nearest[(item.similarity, item.count)].append(cached_best)
+            continue
         roles = dict(item.roles)
         best = 0.0
         for tool in item.tools:
             if tool.name == target_name:
                 continue
             score = sim.between_names(target_name, tool.name)
-            best = max(best, score)
+            if score > best:
+                best = score
             if roles[tool.name] == "neighbour":
                 key3 = (item.similarity, target_name, tool.name)
                 if key3 not in neighbour_seen:
@@ -478,6 +487,7 @@ def similarity_check(
             elif (target_name, tool.name) not in filler_seen:
                 filler_seen.add((target_name, tool.name))
                 filler_scores.append(score)
+        best_by_roles[roles_key] = best
         nearest[(item.similarity, item.count)].append(best)
 
     check: dict[str, Any] = {
@@ -520,6 +530,7 @@ def _filler_crowding(
         largest[item.density] = max(largest.get(item.density, 0), item.count)
     first_level = next((i.similarity for i in items if i.similarity != CONTROL), None)
     seen: set[tuple[str, int, str]] = set()
+    best_by_fillers: dict[tuple[str, ...], list[float]] = {}
     scores: dict[str, list[float]] = defaultdict(list)
     for item in items:
         key = (item.target.name, item.trial, item.density)
@@ -529,20 +540,22 @@ def _filler_crowding(
         filler_names = [name for name, role in item.roles if role == "filler"]
         if len(filler_names) < 2:
             continue
-        best = [0.0] * len(filler_names)
-        for i in range(len(filler_names)):
-            name_i = filler_names[i]
-            for j in range(i + 1, len(filler_names)):
-                name_j = filler_names[j]
-                s = (
-                    sim.between(defs[name_i], defs[name_j])
-                    if defs is not None
-                    else sim.between_names(name_i, name_j)
-                )
-                if s > best[i]:
-                    best[i] = s
-                if s > best[j]:
-                    best[j] = s
+        filler_key = tuple(sorted(filler_names))
+        best = best_by_fillers.get(filler_key)
+        if best is None:
+            if defs is None:
+                best = sim.nearest_similarities(filler_key)
+            else:
+                best = [0.0] * len(filler_key)
+                for i in range(len(filler_key)):
+                    def_i = defs[filler_key[i]]
+                    for j in range(i + 1, len(filler_key)):
+                        s = sim.between(def_i, defs[filler_key[j]])
+                        if s > best[i]:
+                            best[i] = s
+                        if s > best[j]:
+                            best[j] = s
+            best_by_fillers[filler_key] = best
         scores[item.density].extend(best)
     return {density: round(fmean(v), 3) for density, v in scores.items() if v}
 

@@ -520,6 +520,65 @@ async def test_probe_retries_once_on_reasoning_truncation_and_allows_closed_thin
     assert "exhausted token budget" in exhausted_probe.checks[0].detail
 
 
+@pytest.mark.asyncio
+async def test_probe_chat_template_fidelity_runs_cases_concurrently_in_order() -> None:
+    import asyncio
+
+    all_started = asyncio.Event()
+    release_first = asyncio.Event()
+    in_flight = 0
+    responses_by_case = {
+        "tool_replay": ChatCompletionResult(content="ALPHA-7942", finish_reason="stop"),
+        "tool_replay_twin": ChatCompletionResult(content="ALPHA-7942", finish_reason="stop"),
+        "multi_turn": ChatCompletionResult(content="COBALT-41 and AMBER-88", finish_reason="stop"),
+        "multi_turn_twin": ChatCompletionResult(
+            content="COBALT-41 and AMBER-88", finish_reason="stop"
+        ),
+    }
+
+    class _BarrierAdapter:
+        async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
+            nonlocal in_flight
+            msgs = kwargs["messages"]
+            if kwargs.get("tools"):
+                case_name = "tool_replay"
+            elif len(msgs) > 1:
+                case_name = "multi_turn"
+            elif "ALPHA-7942" in msgs[0]["content"]:
+                case_name = "tool_replay_twin"
+            else:
+                case_name = "multi_turn_twin"
+
+            in_flight += 1
+            if in_flight == 4:
+                all_started.set()
+            await asyncio.wait_for(all_started.wait(), timeout=2.0)
+
+            # Force out-of-order completion: tool_replay finishes last.
+            if case_name == "tool_replay":
+                await asyncio.wait_for(release_first.wait(), timeout=2.0)
+            elif case_name == "multi_turn_twin":
+                release_first.set()
+            return responses_by_case[case_name]
+
+        async def aclose(self) -> None:
+            return None
+
+    probe = await probe_chat_template_fidelity(
+        _BarrierAdapter(),  # type: ignore[arg-type]
+        model="m",
+        base_url="http://localhost:8000/v1",
+        api_key=None,
+    )
+    assert probe.passed is True
+    assert [check.name for check in probe.checks] == [
+        "tool_replay",
+        "tool_replay_twin",
+        "multi_turn",
+        "multi_turn_twin",
+    ]
+
+
 # ---------------------------------------------------------------------------
 # CLI probe helper: check_chat_template_fidelity
 # ---------------------------------------------------------------------------

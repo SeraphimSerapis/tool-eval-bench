@@ -38,6 +38,7 @@ from tool_eval_bench.utils import engine_probe as _engine_probe
 # what ``engine_probe`` or ``quantization`` call internally, so patch those
 # modules instead. Only ``httpx`` is shared state, being the module object.
 from tool_eval_bench.utils.engine_probe import (
+    ProbeOutcomeCache,
     _declared,
     backend_from_models,
     backend_from_response,
@@ -55,6 +56,7 @@ logger = logging.getLogger(__name__)
 _PROBE_TIMEOUT = 5  # seconds — tight timeout for engine probes
 
 __all__ = [
+    "ProbeOutcomeCache",
     "_GIT_REPOSITORY_ENV_VARS",
     "_LLAMACPP_FTYPES",
     "_PROBE_TIMEOUT",
@@ -176,12 +178,14 @@ class _ProbeSession(_engine_probe._ProbeSession):
         *,
         timeout: float | None = None,
         log: logging.Logger | None = None,
+        cache: ProbeOutcomeCache | None = None,
     ) -> None:
         super().__init__(
             client,
             purpose,
             timeout=_PROBE_TIMEOUT if timeout is None else timeout,
             log=logger if log is None else log,
+            cache=cache,
         )
 
 
@@ -241,9 +245,14 @@ async def _probe_litellm(
     )
 
 
-async def probe_backend_hint(base_url: str, api_key: str | None = None) -> tuple[str, str] | None:
+async def probe_backend_hint(
+    base_url: str,
+    api_key: str | None = None,
+    *,
+    probe_cache: ProbeOutcomeCache | None = None,
+) -> tuple[str, str] | None:
     return await _engine_probe.probe_backend_hint(
-        base_url, api_key, timeout=_PROBE_TIMEOUT, log=logger
+        base_url, api_key, timeout=_PROBE_TIMEOUT, log=logger, probe_cache=probe_cache
     )
 
 
@@ -253,9 +262,16 @@ async def _probe_engine(
     backend: str,
     *,
     model: str | None = None,
+    probe_cache: ProbeOutcomeCache | None = None,
 ) -> dict[str, Any]:
     return await _engine_probe._probe_engine(
-        base_url, api_key, backend, model=model, timeout=_PROBE_TIMEOUT, log=logger
+        base_url,
+        api_key,
+        backend,
+        model=model,
+        timeout=_PROBE_TIMEOUT,
+        log=logger,
+        probe_cache=probe_cache,
     )
 
 
@@ -281,18 +297,26 @@ async def collect_run_context(
     label: str | None = None,
     redact_url: bool = True,
     probe_engine: bool = True,
+    probe_cache: ProbeOutcomeCache | None = None,
 ) -> RunContext:
     """Build a RunContext by combining local env, CLI params, and engine probes."""
     display_url = _redact(base_url) if redact_url else base_url
 
-    engine_info: dict[str, Any] = {}
-    if probe_engine:
+    async def _run_engine_probe() -> dict[str, Any]:
+        if not probe_engine:
+            return {}
         try:
-            engine_info = await _probe_engine(base_url, api_key, backend, model=model)
+            return await _probe_engine(
+                base_url, api_key, backend, model=model, probe_cache=probe_cache
+            )
         except Exception as exc:
             logger.warning("Engine probe failed: %s", exc)
+            return {}
 
-    git_sha = await asyncio.to_thread(_git_sha)
+    engine_info, git_sha = await asyncio.gather(
+        _run_engine_probe(),
+        asyncio.to_thread(_git_sha),
+    )
 
     return RunContext(
         # Tier 1

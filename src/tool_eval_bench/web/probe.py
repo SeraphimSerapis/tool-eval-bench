@@ -202,13 +202,36 @@ async def _fetch_probe_result(config: ProbeConfig) -> dict[str, Any]:
     except ValueError as exc:
         return {"reachable": False, "error": redact_urls(str(exc)), "models": []}
 
+    from tool_eval_bench.utils import model_discovery as _model_discovery
+    from tool_eval_bench.utils.engine_probe import ProbeOutcomeCache
+
+    probe_cache: ProbeOutcomeCache | None = None
     try:
-        body = await fetch_models_json(
-            resolved_url,
-            effective_key,
-            wire_format=resolved_format,
-            timeout=6.0,
-        )
+        # Preserve the full response (including Server headers) for backend
+        # detection while keeping monkeypatches of fetch_models_json working.
+        if fetch_models_json is _model_discovery.fetch_models_json:
+            fetched = await _model_discovery.fetch_models_response(
+                resolved_url,
+                effective_key,
+                wire_format=resolved_format,
+                timeout=6.0,
+            )
+            fetched.response.raise_for_status()
+            body = fetched.response.json()
+            if resolved_format == "openai" and fetched.response.status_code == 200:
+                probe_cache = ProbeOutcomeCache()
+                probe_cache.seed_response(
+                    fetched.endpoint,
+                    fetched.response,
+                    headers={"Authorization": f"Bearer {effective_key}"} if effective_key else {},
+                )
+        else:
+            body = await fetch_models_json(
+                resolved_url,
+                effective_key,
+                wire_format=resolved_format,
+                timeout=6.0,
+            )
     except Exception as exc:  # noqa: BLE001
         return {
             "reachable": False,
@@ -234,6 +257,7 @@ async def _fetch_probe_result(config: ProbeConfig) -> dict[str, Any]:
         wire_format=resolved_format,
         probe=True,
         fallback="unknown",
+        probe_cache=probe_cache,
     )
     result: dict[str, Any] = {
         "reachable": True,

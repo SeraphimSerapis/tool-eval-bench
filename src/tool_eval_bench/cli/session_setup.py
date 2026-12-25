@@ -166,6 +166,7 @@ class _Endpoint:
     probe_headers: Mapping[str, str]
     request_headers: Mapping[str, str] = field(default_factory=dict)
     session_header: str | None = None
+    probe_cache: _run_context_mod.ProbeOutcomeCache | None = None
 
 
 @dataclass
@@ -191,6 +192,7 @@ class _Target:
     reviewer: ReviewerSettings | None = None
     resume_plan: ResumePlan | None = None
     resolved_packs: tuple[ScenarioPack, ...] | None = None
+    probe_cache: _run_context_mod.ProbeOutcomeCache | None = None
 
 
 @dataclass(frozen=True)
@@ -264,6 +266,10 @@ def _resolve_endpoint(
     except ValueError as exc:
         parser.error(str(exc))
 
+    will_probe = (
+        not backend_explicit and bool(base_url) and not args.probe and not args.no_probe_engine
+    )
+    probe_cache = _run_context_mod.ProbeOutcomeCache() if will_probe else None
     detection = asyncio.run(
         _run_context_mod.identify_backend(
             backend if backend_explicit else None,
@@ -272,6 +278,7 @@ def _resolve_endpoint(
             wire_format=wire_format,
             probe=bool(base_url) and not args.probe and not args.no_probe_engine,
             fallback=backend or "unknown",
+            probe_cache=probe_cache,
         )
     )
     backend = detection.backend
@@ -291,6 +298,7 @@ def _resolve_endpoint(
         probe_headers=probe_headers,
         request_headers=request_headers,
         session_header=session_header,
+        probe_cache=probe_cache,
     )
 
 
@@ -439,6 +447,7 @@ def _resolve_target(
         session_id=getattr(args, "_session_id", None),
         reviewer=reviewer,
         resolved_packs=resolved_packs,
+        probe_cache=endpoint.probe_cache,
     )
 
 
@@ -486,6 +495,7 @@ def _build_run_context(
     api_key: str | None,
     extra_params: dict[str, Any],
     session_id: str | None = None,
+    probe_cache: _run_context_mod.ProbeOutcomeCache | None = None,
 ) -> RunContext | None:
     """Collect execution-context metadata for reports."""
     run_context = asyncio.run(
@@ -507,6 +517,7 @@ def _build_run_context(
             system_prompt=getattr(args, "system_prompt", None),
             label=args.label,
             probe_engine=not args.no_probe_engine,
+            probe_cache=probe_cache,
         )
     )
     if run_context is not None and not args.json and run_context.engine_name:
@@ -547,6 +558,7 @@ def _ready_target(target: _Target, probe_headers: Mapping[str, str]) -> _Target:
         api_key=target.api_key,
         extra_params=target.extra_params,
         session_id=target.session_id,
+        probe_cache=target.probe_cache,
     )
     return replace(target, run_context=ctx)
 
