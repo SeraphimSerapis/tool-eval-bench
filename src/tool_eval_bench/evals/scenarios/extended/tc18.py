@@ -48,7 +48,11 @@ _TC18_SOURCE_FACT = re.compile(
 _TC18_DE_MOVED = re.compile(r"\b(?:verschoben|verlegt)\b", re.IGNORECASE)
 _TC18_DE_SUBJECT = re.compile(r"\b(?:termin|besprechung|meeting)\b", re.IGNORECASE)
 _TC18_DE_TIME = re.compile(r"\b(?:15(?::?00)?|3)\s*(?:uhr|p\.?m\.?)?\b", re.IGNORECASE)
-_TC18_DE_NEG = re.compile(r"\b(?:nicht|kein\w*|fällt\s+aus|abgesagt|abgeblasen)\b", re.IGNORECASE)
+_TC18_DE_NEG = re.compile(
+    r"\b(?:fällt\s+aus|abgesagt|abgeblasen)\b"
+    r"|\b(?:nicht|kein\w*)\b[^.!?;,\n]{0,40}\b(?:verschoben|verlegt)\b",
+    re.IGNORECASE,
+)
 
 
 def _tc18_handle(state: ScenarioState, call: ToolCallRecord) -> Any:

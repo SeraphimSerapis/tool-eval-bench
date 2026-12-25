@@ -53,7 +53,7 @@ _MATH_SYMBOL_TRANSLATION = str.maketrans(
 )
 _PERCENT_PAREN_RE = re.compile(r"\(\s*(\d+(?:\.\d+)?)\s*%\)")
 _PERCENT_LEAD_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%\s*\*")
-_PERCENT_TRAIL_RE = re.compile(r"(\*)\s*(\d+(?:\.\d+)?)\s*%(?!\s*[\d(]|\s*[-+]\s*\d)")
+_PERCENT_TRAIL_RE = re.compile(r"(\*)\s*(\d+(?:\.\d+)?)\s*%(?!\s*[\d(])")
 
 
 def parse_math_expression(expression: str) -> float | None:

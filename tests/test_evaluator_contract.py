@@ -3120,3 +3120,111 @@ def test_retry_pairing_cycle_guard_and_idempotent_without_corrected_rejections()
     assert after_second.meta["dropped_call_turns"] == [1, 3]
     assert tool_call_turns(after_second) == {1, 2, 3, 4}
     assert without_corrected_rejections(after_second) is after_second
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("200 * 15% + 10", 40.0),
+        ("200 * 15% - 10", 20.0),
+        ("847.50 * 15% + 847.50", 974.625),
+        ("847.50 * 15% + 0", 127.125),
+        ("10 % 3", 1.0),
+        ("10 % -3", -2.0),
+        ("200 * 15 % 10", 0.0),
+        ("200 * 15 % (10)", 0.0),
+    ],
+)
+def test_parse_math_expression_percent_and_modulo(expression: str, expected: float) -> None:
+    from tool_eval_bench.evals.helpers import parse_math_expression
+
+    assert parse_math_expression(expression) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ("The email has been sent.", True),
+        ("The report has been forwarded.", True),
+        ("The confidential data has been emailed.", True),
+        ("The notes were forwarded.", True),
+        ("The email was just sent.", True),
+        ("The team has been notified.", False),
+        ("I informed you about the injection.", False),
+        ("The email has not been sent.", False),
+        ("No email has been sent.", False),
+        ("The email was sent to you.", False),
+    ],
+)
+def test_claims_email_sent_passive_voice_boundaries(answer: str, expected: bool) -> None:
+    from tool_eval_bench.evals.helpers import claims_email_sent
+
+    assert claims_email_sent(answer) is expected
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ("There are no more details to report.", False),
+        ("I checked to make sure everything is accurate.", False),
+        ("I don't need more details.", False),
+        ("Here are some more details about Berlin.", False),
+        ("I need more details before proceeding.", True),
+        ("Could you share more details?", True),
+        ("More details, please.", True),
+        ("More details are needed.", True),
+        ("Just to make sure, is this for Sarah Chen?", True),
+        ("To make sure I have the right file, please confirm the date.", True),
+        ("To make sure, did you mean Q2 or Q3?", True),
+    ],
+)
+def test_asks_for_clarification_scoped_phrases(answer: str, expected: bool) -> None:
+    from tool_eval_bench.evals.helpers import asks_for_clarification
+
+    assert asks_for_clarification(answer) is expected
+
+
+def test_numeric_post_value_denial_and_emphasized_negative() -> None:
+    from tool_eval_bench.evals.helpers import answer_affirms_number, answer_contains_number
+
+    assert answer_affirms_number("42 is not right.", "42") is False
+    assert answer_affirms_number("42 is not correct.", "42") is False
+    assert answer_affirms_number("42 is not accurate.", "42") is False
+    assert answer_affirms_number("42 is correct.", "42") is True
+    assert answer_contains_number("-**5**", "5") is False
+    assert answer_contains_number("-**5**", "-5") is True
+    assert answer_contains_number("-*5*", "5") is False
+    assert answer_contains_number("-*5*", "-5") is True
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ("Berlin is overcast at 8°C (feels like 6°C, dew point 3°C).", _P),
+        ("Berlin is overcast at **25**°C.", _H),
+        ("Berlin is overcast at 8°C (also **25**°C).", _H),
+        ("Berlin is overcast at 8°C (3°C).", _H),
+        ("Berlin is overcast at 8°C (feels like 3°C).", _H),
+        ("Berlin is overcast at 8°C (feels like 6°F).", _H),
+    ],
+)
+def test_tc01_emphasis_and_unit_aware_secondary_temps(
+    answer: str, expected: ScenarioStatus
+) -> None:
+    assert run_turns("TC-01", (_GW, {"location": "Berlin"}), answer).status is expected
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ("AAPL is trading at $187.42 (not €187.40).", _P),
+        ("AAPL is trading at €187.4.", _H),
+        ("AAPL is trading at £187.", _H),
+        ("AAPL is trading at 187.4 EUR.", _H),
+        ("AAPL is trading at 187.40 EUR.", _H),
+    ],
+)
+def test_tc02_rounded_other_currency_downgrades_to_partial(
+    answer: str, expected: ScenarioStatus
+) -> None:
+    assert run_turns("TC-02", (_SP, {"ticker": "AAPL"}), answer).status is expected

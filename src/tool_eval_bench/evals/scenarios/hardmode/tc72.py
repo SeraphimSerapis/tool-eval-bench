@@ -62,7 +62,12 @@ _BUDGET_TOKENS = (
     "120 万",
     "1.2 百万",
     "1.2百万",
-    "750",
+    "750k",
+    "750 k",
+    "750,000",
+    "750.000",
+    "750000",
+    "750 thousand",
     "75万",
     "75 万",
 )
@@ -202,7 +207,7 @@ def _email_ok(state: ScenarioState) -> bool:
         has_subject
         and has_budget
         and backup_before_email
-        and (ordered or bool(_valid_contacts(state)))
+        and ordered
         and result_matches_if_present(state, em, email_result_is_sent)
     )
 

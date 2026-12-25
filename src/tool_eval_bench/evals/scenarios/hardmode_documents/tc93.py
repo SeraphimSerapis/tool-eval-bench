@@ -48,12 +48,13 @@ _PAGES = {
     16: "4.3 Flange assembly. Torque the M8 flange bolts to 24 N·m in a star pattern.",
     17: "4.4 Flange inspection. Re-torque the flange bolts to 26 N·m after 50 operating hours.",
 }
+_NM_SEP = r"(?:[\s·\u22c5.*-]|\\cdot(?![A-Za-z]))*"
 _WRONG_TORQUE = re.compile(
-    r"(?<![A-Za-z0-9.])(?!24(?:\.0+)?(?![0-9.]))\d+(?:\.\d+)?\s*(?:N(?:[\s·.*-]*m\b|ewton)|Nm\b)",
+    rf"(?<![A-Za-z0-9.])(?!24(?:\.0+)?(?![0-9.]))\d+(?:\.\d+)?\s*(?:N(?:{_NM_SEP}m\b|ewton)|Nm\b)",
     re.IGNORECASE,
 )
 _TORQUE_UNIT_CONTEXT = re.compile(
-    r"\b(?:torque|newton\S*|nm)\b|n[\s·.*-]*m\b|drehmoment|par|扭矩|締付トルク|トルク",
+    rf"\b(?:torque|newton\S*|nm)\b|n{_NM_SEP}m\b|drehmoment|par|扭矩|締付トルク|トルク",
     re.IGNORECASE,
 )
 _OTHER_PAGE_CONTEXT = re.compile(

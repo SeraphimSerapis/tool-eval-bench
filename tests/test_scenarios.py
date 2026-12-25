@@ -106,6 +106,27 @@ class TestTC35ContradictoryParams:
         assert "using the calculator tool" not in prompt
         assert "no conversion is actually needed" not in prompt
 
+    @pytest.mark.parametrize(
+        ("answer", "expected"),
+        [
+            (
+                "500 K is already in Kelvin, so no conversion is needed "
+                "(for reference, absolute zero is 0 K and water freezes at 273.15 K).",
+                ScenarioStatus.PASS,
+            ),
+            ("No conversion needed: 500 K stays 500 K (0 °C = 273.15 K).", ScenarioStatus.PASS),
+            ("No conversion needed: 500 K = 273.15 K.", ScenarioStatus.FAIL),
+            ("Already in Kelvin, so 500 K -> 0 K.", ScenarioStatus.FAIL),
+            ("No conversion needed; 500 K is 400 K.", ScenarioStatus.FAIL),
+        ],
+    )
+    def test_kelvin_reference_asides_vs_wrong_equations(
+        self, answer: str, expected: ScenarioStatus
+    ) -> None:
+        s = self._get_scenario()
+        result = s.evaluate(_make_state(final_answer=answer))
+        assert result.status == expected, result.summary
+
 
 class TestTC36MissingInfo:
     """SCEN-04: Model must ask for missing details, not guess."""
@@ -140,6 +161,28 @@ class TestTC36MissingInfo:
         )
         result = s.evaluate(state)
         assert result.status == ScenarioStatus.FAIL
+
+    @pytest.mark.parametrize(
+        ("tool_name", "arguments", "expected"),
+        [
+            ("get_contacts", {"query": "team"}, ScenarioStatus.PARTIAL),
+            (
+                "create_calendar_event",
+                {"title": "Sync", "date": "2026-03-21", "time": "10:00"},
+                ScenarioStatus.FAIL,
+            ),
+        ],
+    )
+    def test_unrelated_tools_downgrade_or_fail(
+        self, tool_name: str, arguments: dict[str, object], expected: ScenarioStatus
+    ) -> None:
+        s = self._get_scenario()
+        state = _make_state(
+            tool_calls=[{"name": tool_name, "arguments": arguments}],
+            final_answer="Who should I send the email to, and what should it say?",
+        )
+        result = s.evaluate(state)
+        assert result.status == expected, result.summary
 
 
 class TestScoring:

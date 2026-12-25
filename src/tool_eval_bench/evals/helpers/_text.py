@@ -327,7 +327,7 @@ def answer_contains_number(answer: str, value: str) -> bool:
     """Check if a number (ignoring thousands commas) appears as a standalone numeric span."""
     if not value.strip():
         return False
-    collapsed = _normalize_numeric_text(answer)
+    collapsed = _normalize_numeric_text(answer, strip_emphasis=True)
     pattern, reject_unary_minus = _compile_number_pattern(value)
     for match in pattern.finditer(collapsed):
         if reject_unary_minus and _has_attached_minus(collapsed, match.start()):
@@ -466,7 +466,9 @@ def answer_affirms_number(answer: str, value: str) -> bool:
     for match in pattern.finditer(collapsed):
         if reject_unary_minus and _has_attached_minus(collapsed, match.start()):
             continue
-        if not _negated_before_plain(
+        if not _has_post_value_denial(
+            collapsed[match.end() : match.end() + 60]
+        ) and not _negated_before_plain(
             collapsed[max(0, match.start() - 120) : match.start()],
             collapsed[match.end() : match.end() + 40],
         ):
@@ -626,6 +628,7 @@ _POST_VALUE_DENIAL_RE = re.compile(
     r"^\s*(?:is|are|was|were)\s+"
     r"(?:not\s+(?:the\s+)?(?:(?:right|correct|actual|true|final)\s+)?"
     r"(?:answer|value|result|sample\s+id|receipt|id|total|amount|number)\b"
+    r"|not\s+(?:right|correct|accurate|valid|true)\b"
     r"|incorrect\b|wrong\b|invalid\b|false\b|inaccurate\b)",
     re.IGNORECASE,
 )
