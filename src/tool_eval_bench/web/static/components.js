@@ -148,6 +148,7 @@ export function tile(status, title, opts = {}) {
       type: "button",
       class: `tile tile-${status}`,
       title,
+      dataset: opts.dataset || null,
       "aria-label": title,
       "aria-pressed": opts.pressed ? "true" : null,
       onclick: opts.onclick,
@@ -157,6 +158,7 @@ export function tile(status, title, opts = {}) {
     class: `tile tile-${status}`,
     role: "img",
     title,
+    dataset: opts.dataset || null,
     "aria-label": title,
   });
 }
@@ -171,6 +173,17 @@ export function legend() {
       ["fail", "Fail"],
       ["held", "Held out"],
     ].map(([cls, text]) => h("span", {}, h("i", { class: `tile-${cls}` }), text))
+  );
+}
+
+export function categoryLegend(items) {
+  if (!items || !items.length) return null;
+  return h(
+    "div",
+    { class: "cat-legend" },
+    items.map(({ id, label }) =>
+      h("span", {}, h("b", { text: id }), label ? ` ${label}` : null)
+    )
   );
 }
 

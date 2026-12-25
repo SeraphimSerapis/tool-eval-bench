@@ -18,7 +18,7 @@ import {
   splitModel,
   tierFor,
 } from "./dom.js";
-import { fetchJson, state } from "./state.js";
+import { fetchScenarioTrace, getCachedScenarioTrace, fetchJson, state } from "./state.js";
 import {
   bar,
   chip,
@@ -62,7 +62,7 @@ export async function selectRun(runId) {
   const pane = byId("run-inspector");
   if (!pane) return;
   try {
-    const run = await fetchJson(`/api/runs/${encodeURIComponent(runId)}`);
+    const run = await fetchJson(`/api/runs/${encodeURIComponent(runId)}?include_traces=0`);
     if (seq !== state.inspector.seq) return;
     state.inspector = {
       phase: "ready",
@@ -96,27 +96,124 @@ const SCENARIO_FILTERS = [
   ["audited", "Audited", (r) => Boolean(r.decision_audit)],
 ];
 
-function toggleScenario(sid) {
-  if (state.expandedScenarios.has(sid)) state.expandedScenarios.delete(sid);
-  else state.expandedScenarios.add(sid);
+function cssEscape(value) {
+  return typeof CSS !== "undefined" && CSS.escape ? CSS.escape(value) : String(value);
+}
+
+function inspectorTraceState(runId, r) {
+  if (r.held_out) return { text: "held out", busy: false, needsFetch: false };
+  if (typeof r.raw_log === "string") {
+    return { text: r.raw_log || "No raw trace available.", busy: false, needsFetch: false };
+  }
+  const cached = getCachedScenarioTrace(runId, r.scenario_id);
+  if (cached) {
+    return {
+      text: cached.held_out ? "held out" : cached.raw_log || "No raw trace available.",
+      busy: false,
+      needsFetch: false,
+    };
+  }
+  return { text: "Loading trace…", busy: true, needsFetch: true };
+}
+
+function patchInspectorTrace(sid, text, busy) {
   const pane = byId("run-inspector");
+  const pre = pane?.querySelector?.(`[data-trace-for="${cssEscape(sid)}"]`);
+  if (!pre) return;
+  pre.textContent = text;
+  if (busy) pre.setAttribute?.("aria-busy", "true");
+  else pre.removeAttribute?.("aria-busy");
+}
+
+function ensureInspectorTrace(runId, r) {
+  if (!runId || !r || !r.scenario_id) return;
+  const info = inspectorTraceState(runId, r);
+  if (!info.needsFetch) return;
+  const sid = r.scenario_id;
+  const seq = state.inspector.seq;
+  fetchScenarioTrace(runId, sid)
+    .then((entry) => {
+      if (state.inspector.seq !== seq || state.inspector.runId !== runId || !state.expandedScenarios.has(sid)) {
+        return;
+      }
+      patchInspectorTrace(sid, entry.held_out ? "held out" : entry.raw_log || "No raw trace available.", false);
+    })
+    .catch((err) => {
+      if (state.inspector.seq !== seq || state.inspector.runId !== runId || !state.expandedScenarios.has(sid)) {
+        return;
+      }
+      patchInspectorTrace(sid, `Could not load trace: ${err.message}`, false);
+    });
+}
+
+function toggleClassToken(el, token, present) {
+  if (!el) return;
+  if (el.classList?.toggle) {
+    el.classList.toggle(token, present);
+    return;
+  }
+  const classes = new Set(String(el.className || "").split(/\s+/).filter(Boolean));
+  if (present) classes.add(token);
+  else classes.delete(token);
+  el.className = [...classes].join(" ");
+}
+
+function toggleScenario(sid) {
+  const pane = byId("run-inspector");
+  const run = state.inspector.phase === "ready" ? state.inspector.run : null;
+  const runId = run?.run_id ?? state.inspector.runId;
+  const results = run?.scores?.scenario_results || [];
+  const result = results.find((r) => r.scenario_id === sid);
+  const opening = !state.expandedScenarios.has(sid);
+  if (opening) state.expandedScenarios.add(sid);
+  else state.expandedScenarios.delete(sid);
+
+  const escaped = cssEscape(sid);
+  const summaryRow = pane?.querySelector?.(`[data-scenario-id="${escaped}"]`);
+  const tileBtn = pane?.querySelector?.(`[data-tile-scenario="${escaped}"]`);
+  if (summaryRow && summaryRow.parentNode?.insertBefore && result) {
+    toggleClassToken(summaryRow, "row-open", opening);
+    summaryRow.querySelector?.(".disclosure")?.setAttribute?.("aria-expanded", String(opening));
+    if (tileBtn) {
+      if (opening) tileBtn.setAttribute?.("aria-pressed", "true");
+      else tileBtn.removeAttribute?.("aria-pressed");
+    }
+    if (opening) {
+      const next = summaryRow.nextSibling;
+      if (next?.dataset?.detailFor !== sid) {
+        summaryRow.parentNode.insertBefore(scenarioDetail(runId, result, 7), next || null);
+      }
+      ensureInspectorTrace(runId, result);
+    } else {
+      const next = summaryRow.nextSibling;
+      if (next?.dataset?.detailFor === sid) next.remove?.();
+    }
+    return;
+  }
+
   if (pane) preserveScroll(pane, () => renderInspector());
+  if (opening && result) ensureInspectorTrace(runId, result);
 }
 
 function revealScenario(sid) {
-  state.scenarioFilter = "all";
-  state.expandedScenarios.add(sid);
   const pane = byId("run-inspector");
   if (!pane) return;
-  preserveScroll(pane, () => renderInspector());
-  const row = pane.querySelector(`[data-scenario-id="${CSS.escape(sid)}"]`);
-  row?.scrollIntoView({ block: "center", behavior: prefersReducedMotion() ? "auto" : "smooth" });
-  row?.querySelector(".disclosure")?.focus({ preventScroll: true });
+  if (state.scenarioFilter !== "all") {
+    state.scenarioFilter = "all";
+    state.expandedScenarios.add(sid);
+    preserveScroll(pane, () => renderInspector());
+  } else if (!state.expandedScenarios.has(sid)) {
+    toggleScenario(sid);
+  }
+  const row = pane.querySelector?.(`[data-scenario-id="${cssEscape(sid)}"]`);
+  row?.scrollIntoView?.({ block: "center", behavior: prefersReducedMotion() ? "auto" : "smooth" });
+  row?.querySelector?.(".disclosure")?.focus?.({ preventScroll: true });
 }
 
-function scenarioDetail(r, colspan) {
+function scenarioDetail(runId, r, colspan) {
   const calls = r.tool_calls_made || [];
   const audit = r.decision_audit;
+  const trace = inspectorTraceState(runId, r);
   const meta = [
     ["Expected", r.expected_behavior || "—"],
     ["Tool calls", calls.length ? calls.join(", ") : "None"],
@@ -128,7 +225,7 @@ function scenarioDetail(r, colspan) {
   ].filter(Boolean);
   return h(
     "tr",
-    { class: "detail-row" },
+    { class: "detail-row", dataset: { detailFor: r.scenario_id } },
     h(
       "td",
       { colspan },
@@ -136,13 +233,20 @@ function scenarioDetail(r, colspan) {
         "div",
         { class: "detail" },
         h("dl", { class: "detail-meta" }, meta.map(([k, v]) => h("div", {}, h("dt", { text: k }), h("dd", { text: v })))),
-        h("pre", { class: "trace", tabindex: "0", "aria-label": `Trace for ${r.scenario_id}`, text: r.raw_log || "No raw trace available." })
+        h("pre", {
+          class: "trace",
+          tabindex: "0",
+          dataset: { traceFor: r.scenario_id },
+          "aria-label": `Trace for ${r.scenario_id}`,
+          "aria-busy": trace.busy ? "true" : null,
+          text: trace.text,
+        })
       )
     )
   );
 }
 
-function scenarioRows(results) {
+function scenarioRows(runId, results) {
   const rows = [];
   for (const r of results) {
     const sid = r.scenario_id;
@@ -174,7 +278,17 @@ function scenarioRows(results) {
               ]
             : null
         ),
-        h("td", {}, h("span", { class: "cat-letter", title: r.category_label || r.category, text: r.category || "?" })),
+        h(
+          "td",
+          {},
+          h("span", {
+            class: "cat-letter",
+            "aria-hidden": "true",
+            title: r.category_label || r.category,
+            text: r.category || "?",
+          }),
+          h("span", { class: "visually-hidden", text: r.category_label || r.category || "?" })
+        ),
         h(
           "td",
           { class: "nowrap" },
@@ -201,7 +315,7 @@ function scenarioRows(results) {
         h("td", { class: "cell-summary", text: r.summary || "" })
       )
     );
-    if (open) rows.push(scenarioDetail(r, 7));
+    if (open) rows.push(scenarioDetail(runId, r, 7));
   }
   return rows;
 }
@@ -495,6 +609,7 @@ export function renderInspector(opts = {}) {
           { class: "tile-grid", role: "group", "aria-label": "Scenario outcomes; select one to open its trace" },
           results.map((r) =>
             tile(r.held_out ? "held" : r.status, `${r.scenario_id} · ${r.title || ""} · ${r.status}`, {
+              dataset: { tileScenario: r.scenario_id },
               pressed: state.expandedScenarios.has(r.scenario_id),
               onclick: () => revealScenario(r.scenario_id),
             })
@@ -532,7 +647,7 @@ export function renderInspector(opts = {}) {
         ),
         renderTable(
           ["Scenario", "Title", "Cat", "Verdict", { text: "Pts", cls: "num" }, { text: "Latency", cls: "num" }, "Summary"],
-          scenarioRows(filtered),
+          scenarioRows(run.run_id, filtered),
           { emptyText: "No scenarios match this filter.", ariaLabel: "Scenario traces" }
         ),
       ]
@@ -549,4 +664,7 @@ export function renderInspector(opts = {}) {
       ...traces
     )
   );
+  for (const r of filtered) {
+    if (state.expandedScenarios.has(r.scenario_id)) ensureInspectorTrace(run.run_id, r);
+  }
 }

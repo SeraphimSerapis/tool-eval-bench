@@ -171,8 +171,16 @@ def session_entry(run: Mapping[str, Any]) -> dict[str, Any]:
         "type_label": type_label(kind),
         "status": normalize_run_status(run),
         "created_at": run.get("created_at"),
-        "final_score": scores.get("final_score") if kind == TOOL_EVAL else None,
-        "rating": scores.get("rating") if kind == TOOL_EVAL else None,
+        "final_score": (
+            (scores.get("final_score") if "final_score" in scores else run.get("final_score"))
+            if kind == TOOL_EVAL
+            else None
+        ),
+        "rating": (
+            (scores.get("rating") if "rating" in scores else run.get("rating"))
+            if kind == TOOL_EVAL
+            else None
+        ),
         "headline": headline(run),
     }
 

@@ -102,6 +102,12 @@ def get_run(run_id: str, *, include_traces: bool = True) -> dict[str, Any] | Non
         return repo.get(run_id, include_traces=include_traces)
 
 
+def get_scenario_trace(run_id: str, scenario_id: str) -> str | None:
+    """Return one scenario's externalized raw trace, or ``None`` when absent."""
+    with closing(_repository()) as repo:
+        return repo.get_scenario_trace(run_id, scenario_id)
+
+
 def get_runs(
     run_ids: Sequence[str],
     *,
@@ -210,6 +216,14 @@ def session_runs(session_id: str) -> list[dict[str, Any]]:
     """
     with closing(_repository()) as repo:
         return repo.list_session(session_id)
+
+
+def session_run_summaries(
+    session_id: str, *, exclude_run_id: str | None = None
+) -> list[dict[str, Any]]:
+    """Return lightweight session sibling rows without tool_eval blobs or config."""
+    with closing(_repository()) as repo:
+        return repo.list_session_summaries(session_id, exclude_run_id=exclude_run_id)
 
 
 def latest_session_id(

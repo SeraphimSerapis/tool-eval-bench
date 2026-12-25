@@ -1701,6 +1701,148 @@ def test_live_js_state_machine_guards_via_node() -> None:
     assert proc.returncode == 0, proc.stderr
 
 
+def test_live_js_raf_batching_incremental_counts_and_launcher_legend_via_node() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    state_url, live_url, launcher_url = (
+        (_STATIC_DIR / f).as_uri() for f in ("state.js", "live.js", "launcher.js")
+    )
+    script = f"""
+    function makeEl(tag) {{
+      return {{
+        tagName: tag.toUpperCase(), id: "", className: "", textContent: "", value: "", hidden: false, disabled: false,
+        parentNode: null, dataset: {{}}, attributes: {{}}, children: [], listeners: {{}}, validity: {{ badInput: false }},
+        style: {{ setProperty(k, v) {{ this[k] = v; }} }},
+        get firstChild() {{ return this.children[0] || null; }},
+        setAttribute(k, v) {{ this.attributes[k] = String(v); if (k === "id") this.id = String(v); if (k === "disabled") this.disabled = true; }},
+        addEventListener(t, fn) {{ (this.listeners[t] ||= []).push(fn); }},
+        appendChild(c) {{ c.parentNode = this; this.children.push(c); return c; }},
+        insertBefore(node, ref) {{
+          node.parentNode = this;
+          const idx = ref ? this.children.indexOf(ref) : -1;
+          if (idx >= 0) this.children.splice(idx, 0, node);
+          else this.children.push(node);
+          return node;
+        }},
+        remove() {{
+          if (!this.parentNode) return;
+          const idx = this.parentNode.children.indexOf(this);
+          if (idx >= 0) this.parentNode.children.splice(idx, 1);
+          this.parentNode = null;
+        }},
+        replaceChildren(...nodes) {{
+          this.children = [];
+          for (const n of nodes) if (n) this.appendChild(n);
+        }},
+        focus() {{}},
+      }};
+    }}
+    const root = makeEl("div"), ws = makeEl("div"), badge = makeEl("span");
+    ws.id = "live-workspace"; badge.id = "live-active-badge"; badge.hidden = true;
+    root.appendChild(ws); root.appendChild(badge);
+    const findById = (n, id) => n.id === id ? n : (n.children || []).reduce((a, c) => a || findById(c, id), null);
+    const findByClass = (n, cls, acc = []) => {{
+      if (String(n.className || "").split(/\\s+/).includes(cls)) acc.push(n);
+      for (const c of n.children || []) findByClass(c, cls, acc);
+      return acc;
+    }};
+    let nextRafId = 1;
+    const rafQueue = new Map();
+    const cancelledRafIds = [];
+    globalThis.requestAnimationFrame = (cb) => {{ const id = nextRafId++; rafQueue.set(id, cb); return id; }};
+    globalThis.cancelAnimationFrame = (id) => {{ cancelledRafIds.push(id); rafQueue.delete(id); }};
+    const flushRaf = () => {{
+      const batch = [...rafQueue.values()];
+      rafQueue.clear();
+      for (const cb of batch) cb();
+    }};
+    globalThis.Node = Object; globalThis.HTMLElement = Object; globalThis.CSS = {{ escape: (s) => s }};
+    globalThis.window = {{ matchMedia: () => ({{ matches: false }}) }};
+    globalThis.document = {{ createElement: makeEl, createElementNS: (_n, t) => makeEl(t), createTextNode: (t) => ({{ textContent: String(t), children: [] }}), getElementById: (id) => findById(root, id), querySelectorAll: () => [], scrollingElement: {{ scrollTop: 0 }} }};
+    class MockEventSource {{
+      static OPEN = 1; static CLOSED = 2; static instances = [];
+      constructor(url) {{ this.url = url; this.readyState = 1; this.listeners = {{}}; this.closed = false; MockEventSource.instances.push(this); }}
+      addEventListener(t, fn) {{ (this.listeners[t] ||= []).push(fn); }}
+      emit(t, p) {{ for (const fn of this.listeners[t] || []) fn({{ data: JSON.stringify(p) }}); }}
+      close() {{ this.closed = true; this.readyState = 2; }}
+    }}
+    globalThis.EventSource = MockEventSource;
+    const schemaData = {{ backends: ["vllm"], wire_formats: ["auto"], presets: [{{ id: "short", label: "Core 15" }}], categories: [{{ id: "A", label: "Tool Selection", count: 2 }}, {{ id: "B", label: "Arguments", count: 1 }}], defaults: {{ base_url: "http://localhost:8000", model: "qwen", backend: "vllm" }} }};
+    globalThis.fetch = async (u) => u === "/api/schema" ? ({{ ok: true, status: 200, json: async () => schemaData }}) : ({{ ok: true, status: 200, json: async () => ({{ run_id: "run-raf", status: "interrupted" }}) }});
+    const {{ state }} = await import({json.dumps(state_url)});
+    const live = await import({json.dumps(live_url)});
+    const launcher = await import({json.dumps(launcher_url)});
+    const navApi = {{ switchView() {{}}, openRun() {{}}, resumeRun() {{}}, refreshRuns() {{}} }};
+    live.initLive(navApi); launcher.initLauncher(navApi);
+    await launcher.openLiveRun("run-raf");
+
+    // Shared categoryLegend renders inside #custom-selection-fields.
+    const customBox = findById(root, "custom-selection-fields");
+    const legends = findByClass(customBox, "cat-legend");
+    if (legends.length !== 1 || !legends[0].children.some((s) => s.children.some((c) => String(c.textContent).includes("Tool Selection")))) {{
+      throw new Error("Expected shared categoryLegend inside #custom-selection-fields");
+    }}
+
+    // Multiple high-frequency events coalesce into 1 rAF callback and keep resultIndex + counts accurate.
+    const es = MockEventSource.instances[0];
+    es.emit("scenario_start", {{ scenario_id: "TC-01", title: "One", category: "A", total: 2 }});
+    es.emit("scenario_turn", {{ scenario_id: "TC-01", turn: 1, content: "t1" }});
+    es.emit("scenario_result", {{ scenario_id: "TC-01", result: {{ scenario_id: "TC-01", status: "pass", points: 2, summary: "ok" }} }});
+    if (rafQueue.size !== 1) throw new Error("Expected 1 coalesced rAF callback, got " + rafQueue.size);
+    if (state.live.resultIndex.get("TC-01") !== 0 || state.live.counts.pass !== 1 || state.live.counts.fail !== 0) {{
+      throw new Error("Incremental resultIndex/counts mismatch after pass insert");
+    }}
+    flushRaf();
+    const firstRow = findByClass(root, "table")[0].children[1].children[0];
+    // Updating TC-01 from pass -> fail updates counts incrementally and patches the row in place.
+    es.emit("scenario_result", {{ scenario_id: "TC-01", result: {{ scenario_id: "TC-01", status: "fail", points: 0, summary: "audited fail" }} }});
+    if (state.live.counts.pass !== 0 || state.live.counts.fail !== 1 || state.live.results.length !== 1) {{
+      throw new Error("Incremental counts mismatch after pass->fail update");
+    }}
+    flushRaf();
+    if (findByClass(root, "table")[0].children[1].children[0] !== firstRow) {{
+      throw new Error("Expected result row DOM node to be patched in place");
+    }}
+
+    // state.liveResults setter keeps resultIndex and counts synchronized.
+    state.liveResults = [
+      {{ scenario_id: "TC-02", status: "partial", points: 1 }},
+      {{ scenario_id: "TC-03", status: "pass", points: 2 }},
+    ];
+    if (state.live.resultIndex.get("TC-02") !== 0 || state.live.resultIndex.get("TC-03") !== 1 || state.live.counts.partial !== 1 || state.live.counts.pass !== 1 || state.live.counts.fail !== 0) {{
+      throw new Error("state.liveResults setter failed to sync resultIndex/counts");
+    }}
+
+    // Terminal finish() cancels any pending rAF and renders synchronously.
+    es.emit("scenario_start", {{ scenario_id: "TC-04", title: "Four", category: "B", total: 3 }});
+    if (rafQueue.size !== 1) throw new Error("Expected pending rAF before finish()");
+    const pendingId = [...rafQueue.keys()][0];
+    es.emit("run_complete", {{}});
+    if (!cancelledRafIds.includes(pendingId) || rafQueue.size !== 0 || state.liveRunStatus !== "completed") {{
+      throw new Error("finish() did not cancel pending rAF synchronously");
+    }}
+    if (!findById(root, "live-inspect-btn")) throw new Error("finish() did not render inspect button synchronously");
+
+    // stopLiveRun() also cancels any pending rAF and renders synchronously.
+    await launcher.openLiveRun("run-raf-stop");
+    const esStop = MockEventSource.instances[1];
+    esStop.emit("scenario_start", {{ scenario_id: "TC-05", title: "Five", category: "A", total: 1 }});
+    const stopRafId = [...rafQueue.keys()][0];
+    await findById(root, "live-stop-btn").listeners.click[0]();
+    if (!cancelledRafIds.includes(stopRafId) || rafQueue.size !== 0 || state.liveRunStatus !== "interrupted") {{
+      throw new Error("stopLiveRun() did not cancel pending rAF synchronously");
+    }}
+    """
+    proc = subprocess.run(  # noqa: S603
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
 def test_app_js_switch_view_and_facade_via_node() -> None:
     node = shutil.which("node")
     if node is None:

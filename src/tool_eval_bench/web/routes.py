@@ -23,14 +23,16 @@ from tool_eval_bench.application.leaderboard import (
 from tool_eval_bench.application.run_deletion import ActiveRunDeletionError, delete_runs
 from tool_eval_bench.application.run_queries import (
     get_run,
+    get_scenario_trace,
     leaderboard_freshness,
     recent_run_summaries,
     recent_runs,
     resolve_run,
     run_progress,
-    session_runs,
+    session_run_summaries,
 )
 from tool_eval_bench.application.run_summary import detail, session_entry
+from tool_eval_bench.domain.redaction import HELD_OUT, redact_urls
 from tool_eval_bench.web.launcher import (
     RunConflict,
     build_launcher_schema,
@@ -41,6 +43,7 @@ from tool_eval_bench.web.launcher import (
 from tool_eval_bench.web.live import LeaseKind, stream_run_events
 from tool_eval_bench.web.probe import probe_endpoint_models
 from tool_eval_bench.web.sanitize import (
+    is_public_scenario_id,
     sanitize_result,
     sanitize_run_for_web,
     sanitize_run_summary_for_web,
@@ -68,6 +71,34 @@ def _parse_limit(raw: str) -> int | None:
         return max(1, min(500, int(raw)))
     except ValueError:
         return None
+
+
+def _parse_include_traces(params: Mapping[str, str]) -> bool:
+    return params.get("include_traces", "1").strip().lower() not in {"0", "false", "no"}
+
+
+def _scenario_exists_in_run(run: Mapping[str, Any], scenario_id: str) -> bool:
+    scores = run.get("scores")
+    if not isinstance(scores, Mapping):
+        return False
+    results = scores.get("scenario_results")
+    if isinstance(results, list) and any(
+        isinstance(item, Mapping) and str(item.get("scenario_id") or "") == scenario_id
+        for item in results
+    ):
+        return True
+    levels = scores.get("level_results")
+    if isinstance(levels, list):
+        for level in levels:
+            if not isinstance(level, Mapping):
+                continue
+            level_results = level.get("scenario_results")
+            if isinstance(level_results, list) and any(
+                isinstance(item, Mapping) and str(item.get("scenario_id") or "") == scenario_id
+                for item in level_results
+            ):
+                return True
+    return False
 
 
 def _build_comparison_payload(
@@ -152,28 +183,68 @@ def list_runs_endpoint(request: Request) -> JSONResponse:
 
 def get_run_endpoint(request: Request) -> JSONResponse:
     run_id = request.path_params.get("run_id", "")
+    include_traces = _parse_include_traces(request.query_params)
     if run_id.lower() == "latest":
-        resolved = resolve_run("latest")
+        resolved = resolve_run("latest", include_traces=include_traces)
         run = resolved[1] if resolved is not None else None
     else:
-        run = get_run(run_id, include_traces=True)
+        run = get_run(run_id, include_traces=include_traces)
     if run is None:
         return _error(f"Run '{run_id}' not found", 404)
-    payload = sanitize_run_for_web(run, include_traces=True)
+    payload = sanitize_run_for_web(run, include_traces=include_traces)
     payload["detail"] = detail(payload)
     # The other runs one CLI invocation stored, such as the spec-decode or
     # needle rows of a scored run, so the UI can link them together.
     session_id = run.get("session_id")
+    current_id = run.get("run_id")
     payload["session"] = (
         [
-            session_entry(sanitize_run_for_web(other, include_traces=False))
-            for other in session_runs(session_id)
-            if other.get("run_id") != run.get("run_id")
+            session_entry(other)
+            for other in session_run_summaries(
+                session_id,
+                exclude_run_id=str(current_id) if current_id is not None else None,
+            )
         ]
         if session_id
         else []
     )
     return JSONResponse(payload)
+
+
+def get_scenario_trace_endpoint(request: Request) -> JSONResponse:
+    run_id = request.path_params.get("run_id", "")
+    scenario_id = request.path_params.get("scenario_id", "")
+    if run_id.lower() == "latest":
+        resolved = resolve_run("latest", include_traces=False)
+        run = resolved[1] if resolved is not None else None
+    else:
+        run = get_run(run_id, include_traces=False)
+    if run is None:
+        return _error(f"Run '{run_id}' not found", 404)
+    resolved_run_id = str(run.get("run_id") or run_id)
+    held_out = stored_held_out_ids(run)
+    if scenario_id in held_out or not is_public_scenario_id(scenario_id):
+        return JSONResponse(
+            {
+                "run_id": resolved_run_id,
+                "scenario_id": scenario_id,
+                "raw_log": HELD_OUT,
+                "held_out": True,
+            }
+        )
+    raw_log = get_scenario_trace(resolved_run_id, scenario_id)
+    if raw_log is None:
+        if not _scenario_exists_in_run(run, scenario_id):
+            return _error(f"Scenario '{scenario_id}' not found in run '{resolved_run_id}'", 404)
+        raw_log = ""
+    return JSONResponse(
+        {
+            "run_id": resolved_run_id,
+            "scenario_id": scenario_id,
+            "raw_log": redact_urls(raw_log),
+            "held_out": False,
+        }
+    )
 
 
 def _leaderboard_rows(request: Request) -> list[dict[str, Any]]:
@@ -268,7 +339,7 @@ def compare_endpoint(request: Request) -> JSONResponse:
     right = (params.get("right") or "").strip()
     if not left or not right:
         return _error("Both 'left' and 'right' run IDs are required", 400)
-    include_traces = params.get("include_traces", "1").strip().lower() not in {"0", "false", "no"}
+    include_traces = _parse_include_traces(params)
     res_a = resolve_run(left, include_traces=include_traces)
     if res_a is None:
         return _error(f"Run '{left}' not found", 404)
@@ -447,6 +518,11 @@ ROUTES = [
     Route("/api/runs", endpoint=launch_run_endpoint, methods=["POST"]),
     Route("/api/runs/delete", endpoint=delete_runs_endpoint, methods=["POST"]),
     Route("/api/runs/{run_id}", endpoint=get_run_endpoint, methods=["GET"]),
+    Route(
+        "/api/runs/{run_id}/scenarios/{scenario_id}/trace",
+        endpoint=get_scenario_trace_endpoint,
+        methods=["GET"],
+    ),
     Route("/api/runs/{run_id}/progress", endpoint=run_progress_endpoint, methods=["GET"]),
     Route("/api/runs/{run_id}/events", endpoint=run_events_endpoint, methods=["GET"]),
     Route("/api/runs/{run_id}/stop", endpoint=stop_run_endpoint, methods=["POST"]),
