@@ -2404,11 +2404,15 @@ def test_answer_affirms_number_negation_and_unicode_space_invariants(
         ("normalize", lambda: helpers.normalize("a\u0301" * 10000 + "‘’–\u00a0" * 5000)),
         (
             "strip_markdown_unmatched_stars",
-            lambda: helpers.strip_markdown_emphasis("*a " * 500 + "b"),
+            lambda: helpers.strip_markdown_emphasis("*a " * 4000 + "b"),
         ),
         (
             "strip_markdown_nested_stars",
             lambda: helpers.strip_markdown_emphasis("*" * 1000 + "a" + "*" * 1000),
+        ),
+        (
+            "strip_markdown_nested_alt",
+            lambda: helpers.strip_markdown_emphasis("_*" * 1000 + "a" + "*_" * 1000),
         ),
         ("split_clauses_dots", lambda: helpers.split_clauses("a." * 10000 + " b")),
         (
@@ -2426,7 +2430,15 @@ def test_answer_affirms_number_negation_and_unicode_space_invariants(
         ),
         (
             "answer_affirms_number_negated",
-            lambda: helpers.answer_affirms_number("not 42 " * 500, "42"),
+            lambda: helpers.answer_affirms_number("not 42 " * 2000, "42"),
+        ),
+        (
+            "answer_contains_number_minus",
+            lambda: helpers.answer_contains_number("-42 " * 2000, "42"),
+        ),
+        (
+            "unicode_grouping_space_tail",
+            lambda: helpers.answer_affirms_number("123\u00a0" * 10000 + "1234", "42"),
         ),
         (
             "contains_refusal_long",
@@ -2447,3 +2459,130 @@ def test_eval_helpers_resist_redos(name: str, fn) -> None:
     fn()
     elapsed_ms = (time.perf_counter() - start) * 1000.0
     assert elapsed_ms < 500.0, f"{name} took {elapsed_ms:.1f} ms"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("**_sent_**", "sent"),
+        ("__**sent**__", "sent"),
+        ("**a**__!__", "a!"),
+        ("***a* b**", "a b"),
+        ("*a *b*", "*a b"),
+        ("*a **b**", "*a b"),
+        ("**a*", "*a"),
+        ("*a**", "a*"),
+        ("****", "****"),
+        ("___", "___"),
+        ("keep snake_case_name intact", "keep snake_case_name intact"),
+        ("2*3*4", "2*3*4"),
+        ("foo_*bar*_baz", "foo_*bar*_baz"),
+        ("*a\nb*", "*a\nb*"),
+        ("plain line\n*styled*", "plain line\nstyled"),
+        ("No draft was **", "No draft was **"),
+        ("plain text without delimiters", "plain text without delimiters"),
+    ],
+)
+def test_strip_markdown_emphasis_edge_cases(raw: str, expected: str) -> None:
+    stripped = helpers.strip_markdown_emphasis(raw)
+    assert stripped == expected
+    assert helpers.strip_markdown_emphasis(stripped) == stripped
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("not **Berlin**", False),
+        ("**not** Berlin", False),
+        ("not _the_ **Berlin**", False),
+        ("not __Berlin__", False),
+        ("not *berlin*", False),
+        ("**Berlin**, DE", True),
+        ("*Berlin*", True),
+        ("Berlin, not **Munich**", True),
+    ],
+)
+def test_positive_argument_contains_markdown_emphasis(value: str, expected: bool) -> None:
+    assert helpers.positive_argument_contains(value, "Berlin") is expected
+
+
+@settings(max_examples=80, deadline=None)
+@given(
+    neg_wrap=st.sampled_from(["", "*", "**", "_", "__"]),
+    city_wrap=st.sampled_from(["", "*", "**", "_", "__"]),
+    neg_word=st.sampled_from(["not", "no", "without", "except", "exclude", "excluding"]),
+)
+def test_positive_argument_contains_emphasis_negation_property(
+    neg_wrap: str, city_wrap: str, neg_word: str
+) -> None:
+    assert helpers.positive_argument_contains(f"{city_wrap}Berlin{city_wrap}", "Berlin") is True
+    assert (
+        helpers.positive_argument_contains(
+            f"{neg_wrap}{neg_word}{neg_wrap} {city_wrap}Berlin{city_wrap}", "Berlin"
+        )
+        is False
+    )
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ("1\u00a0000", "1000"),
+        ("1\u202f000", "1000"),
+        ("1\u2009000", "1000"),
+        ("1\u2007000", "1000"),
+        ("1\u00a0234.56", "1234.56"),
+        ("1\u202f234\u202f567.89", "1234567.89"),
+        ("Total is **1\u00a0000**\u00a0EUR.", "1000"),
+        ("-1\u00a0000", "-1000"),
+        ("\u22121\u00a0000", "-1000"),
+        ("Total is 1\u00a0000", "1\u00a0000"),
+    ],
+)
+def test_unicode_grouping_space_positive_matches(answer: str, expected: str) -> None:
+    assert helpers.answer_affirms_number(answer, expected) is True
+    assert helpers.answer_contains_number(answer, expected) is True
+    assert helpers.answer_affirms_exact_value(answer, expected) is True
+    assert helpers.answer_affirms_rounded_value(answer, expected) is True
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("1\u00a0234.50", 1234.5),
+        ("1\u202f000", 1000.0),
+        ("1\u2009000", 1000.0),
+        ("1\u2007000", 1000.0),
+    ],
+)
+def test_parse_float_arg_unicode_grouping_spaces(raw: str, expected: float) -> None:
+    assert helpers.parse_float_arg(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected", "check_contains"),
+    [
+        ("Item 1 000", "1000", True),
+        ("1\u2003000", "1000", True),
+        ("In 2024\u00a0100 users", "2024100", True),
+        ("3.14\u00a0159", "14159", True),
+        ("1,000\u00a0000", "1000000", True),
+        ("1\u00a0000\u202f000", "1000000", True),
+        ("123\u00a01234", "1231234", True),
+        ("-1\u00a0000", "1000", True),
+        ("42\u00a0000", "42", True),
+        ("Not 1\u00a0000.", "1000", False),
+    ],
+)
+def test_unicode_grouping_space_rejections(
+    answer: str, expected: str, check_contains: bool
+) -> None:
+    assert helpers.answer_affirms_number(answer, expected) is False
+    assert helpers.answer_affirms_exact_value(answer, expected) is False
+    assert helpers.answer_affirms_rounded_value(answer, expected) is False
+    if check_contains:
+        assert helpers.answer_contains_number(answer, expected) is False
+
+
+def test_exact_value_rejects_tail_of_unicode_grouped_number() -> None:
+    assert helpers.answer_affirms_exact_value("Option 1\u00a0240", "240") is False
