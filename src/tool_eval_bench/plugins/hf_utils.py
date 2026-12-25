@@ -29,6 +29,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
 from typing import Any, Generic, TypeVar
 
@@ -244,11 +245,45 @@ def _read_rows_from_file(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def _partial_meta_path(partial_path: Path) -> Path:
+    return partial_path.with_name(f"{partial_path.stem}.meta.json")
+
+
+def _read_partial_meta(partial_path: Path) -> tuple[bool, dict[str, Any] | None]:
+    """Return ``(exists, parsed_dict_or_none)`` for the partial provenance sidecar."""
+    meta_path = _partial_meta_path(partial_path)
+    if not meta_path.exists():
+        return False, None
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True, None
+    return True, raw if isinstance(raw, dict) else None
+
+
+def _write_partial_meta(
+    partial_path: Path,
+    *,
+    dataset: str,
+    config: str,
+    split: str,
+    revision: str | None,
+) -> None:
+    meta = {
+        "dataset": dataset,
+        "config": config,
+        "split": split,
+        "revision": revision,
+    }
+    atomic_write_text(_partial_meta_path(partial_path), json.dumps(meta, indent=2) + "\n")
+
+
 def _download_rows_paginated_impl(
     dataset: str,
     config: str,
     split: str,
     *,
+    revision: str | None = None,
     page_size: int = 100,
     partial_path: Path | None = None,
     on_progress: OnDownloadProgress | None = None,
@@ -268,10 +303,46 @@ def _download_rows_paginated_impl(
         )
     logger.info("%s/%s %s split has %d items", dataset, config, split, total)
 
-    # Resume support: check for existing partial file
+    # Resume support: validate optional provenance sidecar before reusing partial rows
     offset = 0
+    has_meta = False
+    expected_provenance = (dataset, config, split, revision)
     if partial_path is not None:
         partial_path.parent.mkdir(parents=True, exist_ok=True)
+        meta_exists, meta = _read_partial_meta(partial_path)
+        if meta_exists:
+            has_expected_keys = meta is not None and (
+                {"dataset", "config", "split", "revision"} <= meta.keys()
+            )
+            matches = (
+                has_expected_keys
+                and meta is not None
+                and (
+                    (
+                        meta.get("dataset"),
+                        meta.get("config"),
+                        meta.get("split"),
+                        meta.get("revision"),
+                    )
+                    == expected_provenance
+                )
+            )
+            if matches:
+                has_meta = True
+            else:
+                logger.warning(
+                    "Discarding stale partial cache %s: provenance mismatch (found %r, expected %r)",
+                    partial_path,
+                    meta,
+                    {
+                        "dataset": dataset,
+                        "config": config,
+                        "split": split,
+                        "revision": revision,
+                    },
+                )
+                partial_path.unlink(missing_ok=True)
+                _partial_meta_path(partial_path).unlink(missing_ok=True)
         if partial_path.exists():
             _sanitize_partial_file(partial_path)
             offset = _count_lines(partial_path)
@@ -335,6 +406,15 @@ def _download_rows_paginated_impl(
         # Incremental save if partial_path is set
         if partial_path is not None:
             _append_rows_to_file(partial_path, page_rows)
+            if not has_meta:
+                _write_partial_meta(
+                    partial_path,
+                    dataset=dataset,
+                    config=config,
+                    split=split,
+                    revision=revision,
+                )
+                has_meta = True
 
         offset += len(rows)
         if on_progress:
@@ -356,6 +436,7 @@ def download_rows_paginated(
     config: str,
     split: str,
     *,
+    revision: str | None = None,
     page_size: int = 100,
     partial_path: Path | None = None,
     on_progress: OnDownloadProgress | None = None,
@@ -370,7 +451,9 @@ def download_rows_paginated(
     If ``partial_path`` is provided, rows are appended incrementally
     as each page is fetched.  On failure, the partial file persists and
     subsequent calls resume from where they left off — no re-downloading
-    already-fetched pages.
+    already-fetched pages.  When a provenance sidecar exists and disagrees
+    with ``(dataset, config, split, revision)``, the stale partial file is
+    discarded and the download restarts from offset 0.
     """
     if partial_path is not None:
         with _get_partial_lock(partial_path):
@@ -378,6 +461,7 @@ def download_rows_paginated(
                 dataset,
                 config,
                 split,
+                revision=revision,
                 page_size=page_size,
                 partial_path=partial_path,
                 on_progress=on_progress,
@@ -387,6 +471,7 @@ def download_rows_paginated(
         dataset,
         config,
         split,
+        revision=revision,
         page_size=page_size,
         partial_path=None,
         on_progress=on_progress,
@@ -394,28 +479,36 @@ def download_rows_paginated(
     )
 
 
-def load_via_datasets_lib(
+class DatasetsLoadStatus(Enum):
+    """Outcome of attempting to load a dataset via the optional ``datasets`` library."""
+
+    LOADED = "loaded"
+    UNAVAILABLE = "unavailable"
+    FAILED = "failed"
+
+
+@dataclasses.dataclass(frozen=True)
+class DatasetsLoadOutcome:
+    """Structured result from :func:`load_via_datasets_lib_outcome`."""
+
+    status: DatasetsLoadStatus
+    rows: list[dict[str, Any]] | None = None
+    error: str | None = None
+
+
+def load_via_datasets_lib_outcome(
     dataset: str,
     config: str,
     split: str,
     *,
     revision: str | None = None,
     on_progress: OnDownloadProgress | None = None,
-) -> list[dict[str, Any]] | None:
-    """Try loading a dataset via the ``datasets`` library (fast path).
-
-    Downloads directly from the HuggingFace git repo — no datasets-server
-    API, no 429 rate limits.  Returns ``None`` if the ``datasets`` library
-    is not installed, letting the caller fall back to the REST API.
-
-    *revision* pins the download to a commit of the dataset repository.
-
-    Install with: ``pip install tool-eval-bench[hf]``
-    """
+) -> DatasetsLoadOutcome:
+    """Attempt loading via ``datasets`` and distinguish import absence from runtime failure."""
     try:
         from datasets import load_dataset  # type: ignore[import-not-found]
     except ImportError:
-        return None
+        return DatasetsLoadOutcome(status=DatasetsLoadStatus.UNAVAILABLE)
 
     logger.info(
         "Using 'datasets' library for %s/%s %s (fast path, no rate limits)",
@@ -434,7 +527,7 @@ def load_via_datasets_lib(
             split,
             exc,
         )
-        return None
+        return DatasetsLoadOutcome(status=DatasetsLoadStatus.FAILED, error=str(exc))
 
     total = len(ds)
     rows: list[dict[str, Any]] = []
@@ -447,7 +540,35 @@ def load_via_datasets_lib(
     if on_progress:
         on_progress(total, total)
 
-    return rows
+    return DatasetsLoadOutcome(status=DatasetsLoadStatus.LOADED, rows=rows)
+
+
+def load_via_datasets_lib(
+    dataset: str,
+    config: str,
+    split: str,
+    *,
+    revision: str | None = None,
+    on_progress: OnDownloadProgress | None = None,
+) -> list[dict[str, Any]] | None:
+    """Try loading a dataset via the ``datasets`` library (fast path).
+
+    Downloads directly from the HuggingFace git repo — no datasets-server
+    API, no 429 rate limits.  Returns ``None`` if the ``datasets`` library
+    is not installed or fails at runtime, letting the caller fall back to
+    the REST API.
+
+    *revision* pins the download to a commit of the dataset repository.
+
+    Install with: ``pip install tool-eval-bench[hf]``
+    """
+    return load_via_datasets_lib_outcome(
+        dataset,
+        config,
+        split,
+        revision=revision,
+        on_progress=on_progress,
+    ).rows
 
 
 # ---------------------------------------------------------------------------
@@ -460,8 +581,27 @@ def load_via_datasets_lib(
 UNKNOWN_REVISION = "unknown"
 
 
+@dataclasses.dataclass(frozen=True)
+class CacheProvenance:
+    """Provenance metadata recorded beside a cached HuggingFace JSONL file."""
+
+    dataset: str
+    config: str
+    split: str
+    method: str
+    revision: str | None
+
+
 def _manifest_path(cache_path: Path) -> Path:
     return cache_path.with_name(f"{cache_path.stem}.manifest.json")
+
+
+def _read_manifest_dict(cache_path: Path) -> dict[str, Any] | None:
+    try:
+        manifest = json.loads(_manifest_path(cache_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return manifest if isinstance(manifest, dict) else None
 
 
 def write_cache_manifest(
@@ -474,23 +614,43 @@ def write_cache_manifest(
     revision: str | None,
 ) -> None:
     """Record where a freshly written cache file came from, beside the cache."""
-    manifest = {
-        "dataset": dataset,
-        "config": config,
-        "split": split,
-        "method": method,
-        "revision": revision if method == "datasets" else None,
-    }
-    atomic_write_text(_manifest_path(cache_path), json.dumps(manifest, indent=2) + "\n")
+    provenance = CacheProvenance(
+        dataset=dataset,
+        config=config,
+        split=split,
+        method=method,
+        revision=revision if method == "datasets" else None,
+    )
+    atomic_write_text(
+        _manifest_path(cache_path), json.dumps(dataclasses.asdict(provenance), indent=2) + "\n"
+    )
+
+
+def read_cache_provenance(cache_path: Path) -> CacheProvenance | None:
+    """Return structured provenance from *cache_path*'s manifest, or ``None``."""
+    manifest = _read_manifest_dict(cache_path)
+    if manifest is None:
+        return None
+    dataset = manifest.get("dataset")
+    config = manifest.get("config")
+    split = manifest.get("split")
+    if not (isinstance(dataset, str) and isinstance(config, str) and isinstance(split, str)):
+        return None
+    method = manifest.get("method")
+    revision = manifest.get("revision")
+    return CacheProvenance(
+        dataset=dataset,
+        config=config,
+        split=split,
+        method=method if isinstance(method, str) else "unknown",
+        revision=revision if isinstance(revision, str) and revision else None,
+    )
 
 
 def read_cache_revision(cache_path: Path) -> str:
     """Return the pinned revision behind *cache_path*, or ``UNKNOWN_REVISION``."""
-    try:
-        manifest = json.loads(_manifest_path(cache_path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return UNKNOWN_REVISION
-    revision = manifest.get("revision") if isinstance(manifest, dict) else None
+    manifest = _read_manifest_dict(cache_path)
+    revision = manifest.get("revision") if manifest is not None else None
     return revision if isinstance(revision, str) and revision else UNKNOWN_REVISION
 
 
@@ -563,6 +723,25 @@ def load_jsonl_items(
     return items
 
 
+def _validate_cache_manifest(
+    cache_path: Path,
+    *,
+    dataset: str,
+    config: str,
+    split: str,
+) -> None:
+    provenance = read_cache_provenance(cache_path)
+    if provenance is None:
+        return
+    if (provenance.dataset, provenance.config, provenance.split) != (dataset, config, split):
+        raise ValueError(
+            f"Cache provenance mismatch for {cache_path}: expected "
+            f"({dataset!r}, {config!r}, {split!r}), found "
+            f"({provenance.dataset!r}, {provenance.config!r}, {provenance.split!r}). "
+            "Delete the cache file or re-run with force_download=True."
+        )
+
+
 def download_hf_dataset(
     spec: HFDatasetSpec[ItemT],
     *,
@@ -588,6 +767,7 @@ def download_hf_dataset(
         spec.dataset,
         spec.config,
         target_split,
+        revision=spec.revision,
         page_size=spec.page_size,
         partial_path=partial_path,
         on_progress=on_progress,
@@ -608,9 +788,22 @@ def load_hf_dataset(
     save_fn: Callable[[Path, list[ItemT]], None] | None = None,
 ) -> list[ItemT]:
     """Load items from JSONL cache, or download, persist cache + manifest, and return."""
-    if cache_path.exists() and not force_download:
-        logger.info("Loading %s from cache: %s", spec.label, cache_path)
-        return load_fn(cache_path) if load_fn else load_jsonl_items(cache_path, spec.row_to_item)
+    target_split = split or spec.default_split
+    if not force_download:
+        with _get_partial_lock(cache_path):
+            if cache_path.exists():
+                _validate_cache_manifest(
+                    cache_path,
+                    dataset=spec.dataset,
+                    config=spec.config,
+                    split=target_split,
+                )
+                logger.info("Loading %s from cache: %s", spec.label, cache_path)
+                return (
+                    load_fn(cache_path)
+                    if load_fn
+                    else load_jsonl_items(cache_path, spec.row_to_item)
+                )
 
     logger.info("Downloading %s from HuggingFace...", spec.label)
     if download_fn is not None:
@@ -618,24 +811,30 @@ def load_hf_dataset(
     else:
         items, method = download_hf_dataset(
             spec,
-            split=split,
+            split=target_split,
             partial_path=partial_path,
             on_progress=on_progress,
         )
     logger.info("Downloaded %d items via %s", len(items), method)
 
-    if save_fn is not None:
-        save_fn(cache_path, items)
-    else:
-        save_jsonl_items(cache_path, items, spec.item_to_row)
-    write_cache_manifest(
-        cache_path,
-        dataset=spec.dataset,
-        config=spec.config,
-        split=split or spec.default_split,
-        method=method,
-        revision=spec.revision,
-    )
-    partial_path.unlink(missing_ok=True)
+    with _get_partial_lock(cache_path):
+        if save_fn is not None:
+            save_fn(cache_path, items)
+        else:
+            save_jsonl_items(cache_path, items, spec.item_to_row)
+        try:
+            write_cache_manifest(
+                cache_path,
+                dataset=spec.dataset,
+                config=spec.config,
+                split=target_split,
+                method=method,
+                revision=spec.revision,
+            )
+        except BaseException:
+            cache_path.unlink(missing_ok=True)
+            raise
+        partial_path.unlink(missing_ok=True)
+        _partial_meta_path(partial_path).unlink(missing_ok=True)
     logger.info("Cached %d %s items to %s", len(items), spec.label, cache_path)
     return items

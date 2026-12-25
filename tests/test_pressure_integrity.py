@@ -935,3 +935,84 @@ def test_all_unscored_pressure_sweep_is_persisted_with_failed_status(
 
     assert len(persisted) == 1
     assert persisted[0]["status"] == "failed"
+
+
+def _outcome(
+    kind: Any,
+    *,
+    score_pct: float | None = None,
+    pass_count: int = 0,
+    error: str | None = None,
+    estimated: bool = False,
+) -> Any:
+    from tool_eval_bench.cli.pressure import _PressureLevelOutcome
+
+    return _PressureLevelOutcome(
+        ratio=0.5,
+        level_kind=kind,
+        results={"TC-01": "pass" if pass_count else "fail"},
+        scenario_results=[],
+        score_pct=score_pct,
+        pass_count=pass_count,
+        fill_tokens=1024,
+        excluded_count=0 if score_pct is not None else 1,
+        excluded_scenarios=[] if score_pct is not None else ["TC-01"],
+        error=error,
+        fill_tokens_estimated=estimated,
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind_name", "score_pct", "error"),
+    [
+        ("SCORED", None, None),
+        ("UNSCORED", 50.0, None),
+        ("ERROR", 0.0, "boom"),
+        ("ERROR", None, None),
+        ("SCORED", 100.0, "boom"),
+        ("UNSCORED", None, "boom"),
+    ],
+)
+def test_pressure_level_outcome_rejects_contradictory_fields(
+    kind_name: str, score_pct: float | None, error: str | None
+) -> None:
+    from tool_eval_bench.cli.pressure import _PressureLevelKind
+
+    with pytest.raises(ValueError):
+        _outcome(getattr(_PressureLevelKind, kind_name), score_pct=score_pct, error=error)
+
+
+def test_pressure_level_outcome_dict_and_stop_tracker() -> None:
+    from tool_eval_bench.cli.pressure import _PressureLevelKind, _SweepStopTracker
+
+    scored_pass = _outcome(_PressureLevelKind.SCORED, score_pct=100.0, pass_count=1)
+    scored_fail = _outcome(_PressureLevelKind.SCORED, score_pct=0.0, pass_count=0)
+    unscored = _outcome(_PressureLevelKind.UNSCORED)
+    errored = _outcome(_PressureLevelKind.ERROR, error="upstream reset", estimated=True)
+
+    assert scored_pass.level_kind is _PressureLevelKind.SCORED
+    assert "error" not in scored_pass.to_dict()
+    assert "level_kind" not in scored_pass.to_dict()
+    assert "fill_tokens_estimated" not in scored_pass.to_dict()
+    assert unscored.level_kind is _PressureLevelKind.UNSCORED
+    errored_dict = errored.to_dict()
+    assert (
+        errored.level_kind is _PressureLevelKind.ERROR
+        and errored_dict["error"] == "upstream reset"
+        and errored_dict["fill_tokens_estimated"] is True
+    )
+
+    # An errored or unscored level between two all-fail levels preserves consecutive_all_fail.
+    tracker = _SweepStopTracker()
+    assert tracker.record(scored_fail) is None
+    assert tracker.record(errored) is None
+    assert (tracker.consecutive_all_fail, tracker.consecutive_unscored) == (1, 1)
+    assert tracker.record(scored_fail) == "2 consecutive all-fail levels"
+
+    # A scored pass resets both counters.
+    tracker2 = _SweepStopTracker()
+    assert tracker2.record(unscored) is None
+    assert tracker2.record(scored_pass) is None
+    assert (tracker2.consecutive_all_fail, tracker2.consecutive_unscored) == (0, 0)
+    assert tracker2.record(unscored) is None
+    assert tracker2.record(errored) == "2 consecutive levels with nothing scored"

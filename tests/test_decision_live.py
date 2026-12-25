@@ -196,6 +196,9 @@ def test_live_stats_aggregation_window_histogram_and_reset() -> None:
     assert len(s_bound.accuracy_trend) == len(s_bound.ece_trend) == 60
     s_bound.record_error("TimeoutError: slow")
     assert s_bound.errors == 1 and s_bound.last_error == "TimeoutError: slow"
+    s_bound.record(_probe())
+    assert s_bound.errors == 1 and s_bound.last_error is None
+    s_bound.record_error("ConnectError: dropped")
     s_bound.reset()
     assert (
         s_bound.total,
@@ -204,7 +207,8 @@ def test_live_stats_aggregation_window_histogram_and_reset() -> None:
         s_bound.confident_mistakes,
         s_bound.input_tokens,
     ) == (0, 0, 0, 0, 0)
-    assert (s_bound.last_probe, s_bound.last_miss, s_bound.window) == (
+    assert (s_bound.last_probe, s_bound.last_miss, s_bound.last_error, s_bound.window) == (
+        None,
         None,
         None,
         7,
@@ -685,3 +689,67 @@ def test_decision_live_cli_and_damaged_exit(
     assert exit_info.value.code == 1
     out = capsys.readouterr().out
     assert "Decision monitor error:" in out and "sha256 abc" in out and "Traceback" not in out
+
+
+@pytest.mark.asyncio
+async def test_flash_banner_and_ctrl_r_resets_tick_and_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tool_eval_bench.cli._live_tty import _FlashBanner
+
+    with pytest.raises(ValueError, match="positive"):
+        _FlashBanner("bad", 0)
+    b = _FlashBanner("hi", 2)
+    b1 = b.tick()
+    assert b1 == _FlashBanner("hi", 1)
+    assert b1.tick() is None
+
+    cases = load_cases()
+    expected_first = next(canary_cases(cases)).id
+    seen_ids: list[str] = []
+    handlers: dict[signal.Signals, Callable[[], None]] = {}
+    ticks_seen: list[int] = []
+
+    class _TrackingBackend(FakeTypedBackend):
+        async def decide(self, **kwargs: Any) -> DecisionResult:
+            state = kwargs["state"]
+            case = next(c for c in cases if c.state == state)
+            seen_ids.append(case.id)
+            return await super().decide(**kwargs)
+
+    real_build = display.build_dashboard
+
+    def _capture_build(*args: Any, **kwargs: Any) -> Any:
+        ticks_seen.append(kwargs["tick"])
+        return real_build(*args, **kwargs)
+
+    waits = 0
+
+    async def fake_wait(stop: asyncio.Event, timeout: float) -> bool:
+        nonlocal waits
+        waits += 1
+        if waits == 2:
+            return True  # Ctrl+R after tick == 2
+        if waits >= 3:
+            handlers[signal.SIGINT]()
+        return False
+
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(
+        loop, "add_signal_handler", lambda sig, fn, *a: handlers.__setitem__(sig, fn)
+    )
+    monkeypatch.setattr(loop, "remove_signal_handler", lambda sig: True)
+    monkeypatch.setattr(display, "Console", lambda *a, **k: Console(file=StringIO(), width=120))
+    monkeypatch.setattr(display, "Live", _CapturingLive)
+    monkeypatch.setattr(display, "build_dashboard", _capture_build)
+    monkeypatch.setattr(display, "build_decision_adapter", lambda **_kw: _TrackingBackend(cases))
+    monkeypatch.setattr(display, "_wait", fake_wait)
+    monkeypatch.setattr(display, "scrape_server_load", lambda *a, **k: asyncio.sleep(0))
+
+    await asyncio.wait_for(
+        display.run_decision_live("http://h:1", model="laya", interval=0.0), timeout=5.0
+    )
+    # Initial frame (tick 0), poll 1 (tick 1), poll 2 (tick 2), Ctrl+R frame (tick 0), poll 3 (tick 1)
+    assert ticks_seen == [0, 1, 2, 0, 1]
+    assert seen_ids[0] == expected_first
+    assert seen_ids[-1] == expected_first

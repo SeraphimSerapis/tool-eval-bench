@@ -22,9 +22,11 @@ def resolve_packs(args: argparse.Namespace) -> list[ScenarioPack]:
     run's attestation and its scenarios to disagree if the pack changes on disk
     mid-run.
     """
-    cached: list[ScenarioPack] | None = getattr(args, _PACK_CACHE_ATTR, None)
+    cached: list[ScenarioPack] | tuple[ScenarioPack, ...] | None = getattr(
+        args, _PACK_CACHE_ATTR, None
+    )
     if cached is not None:
-        return cached
+        return cached if isinstance(cached, list) else list(cached)
     packs = load_scenario_packs(getattr(args, "scenario_pack", None))
     setattr(args, _PACK_CACHE_ATTR, packs)
     return packs

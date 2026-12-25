@@ -8,6 +8,7 @@ import json
 import sys
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any, NoReturn, TypeVar
 
 from rich.console import Console
@@ -69,14 +70,73 @@ def _strip_output_token_ceilings(extra_params: Mapping[str, Any] | None) -> dict
     return cleaned or None
 
 
-@dataclass(frozen=True, slots=True)
+class PreflightOutcome(StrEnum):
+    """Canonical outcome of a per-cell matrix pre-flight probe."""
+
+    OK = "ok"
+    REJECTED = "rejected"
+    ERROR = "error"
+
+
+@dataclass(frozen=True, slots=True, init=False)
 class CellPreflightResult:
     """Non-exiting result of a 1-token per-cell matrix pre-flight check."""
 
     ok: bool
-    rejected: bool = False
-    status_code: int | None = None
-    error: str | None = None
+    rejected: bool
+    status_code: int | None
+    error: str | None
+    outcome: PreflightOutcome
+
+    def __init__(
+        self,
+        ok: bool | None = None,
+        rejected: bool | None = None,
+        status_code: int | None = None,
+        error: str | None = None,
+        *,
+        outcome: PreflightOutcome | None = None,
+    ) -> None:
+        if outcome is not None:
+            if not isinstance(outcome, PreflightOutcome):
+                raise ValueError(f"invalid preflight outcome: {outcome!r}")
+            expected_ok = outcome is PreflightOutcome.OK
+            expected_rejected = outcome is PreflightOutcome.REJECTED
+            if ok is not None and bool(ok) is not expected_ok:
+                raise ValueError(f"ok={ok!r} contradicts outcome={outcome.value!r}")
+            if rejected is not None and bool(rejected) is not expected_rejected:
+                raise ValueError(f"rejected={rejected!r} contradicts outcome={outcome.value!r}")
+            resolved_ok = expected_ok
+            resolved_rejected = expected_rejected
+            resolved_outcome = outcome
+        else:
+            if ok is None:
+                raise ValueError("CellPreflightResult requires either ok or outcome")
+            resolved_ok = bool(ok)
+            resolved_rejected = bool(rejected)
+            resolved_outcome = (
+                PreflightOutcome.OK
+                if resolved_ok
+                else (PreflightOutcome.REJECTED if resolved_rejected else PreflightOutcome.ERROR)
+            )
+        object.__setattr__(self, "ok", resolved_ok)
+        object.__setattr__(self, "rejected", resolved_rejected)
+        object.__setattr__(self, "status_code", status_code)
+        object.__setattr__(self, "error", error)
+        object.__setattr__(self, "outcome", resolved_outcome)
+        self.__post_init__()
+
+    def __post_init__(self) -> None:
+        if self.ok and self.rejected:
+            raise ValueError("CellPreflightResult cannot be both ok and rejected")
+        if self.ok and self.error is not None:
+            raise ValueError("CellPreflightResult with ok=True cannot set error")
+        if self.ok is not (self.outcome is PreflightOutcome.OK):
+            raise ValueError(f"ok={self.ok!r} contradicts outcome={self.outcome.value!r}")
+        if self.rejected is not (self.outcome is PreflightOutcome.REJECTED):
+            raise ValueError(
+                f"rejected={self.rejected!r} contradicts outcome={self.outcome.value!r}"
+            )
 
 
 def _emit_probe_event(event: dict[str, Any]) -> None:
@@ -278,7 +338,7 @@ def check_cell_preflight(
         response = asyncio.run(check())
     except Exception as exc:
         detail = str(exc).strip() or type(exc).__name__
-        return CellPreflightResult(ok=False, rejected=False, error=redact_urls(detail))
+        return CellPreflightResult(outcome=PreflightOutcome.ERROR, error=redact_urls(detail))
 
     if response.status_code >= 400 and not output_token_limit_reached(
         response.status_code, response.text
@@ -286,22 +346,24 @@ def check_cell_preflight(
         body = response.text[:300].strip()
         detail = f"HTTP {response.status_code}: {body}" if body else f"HTTP {response.status_code}"
         return CellPreflightResult(
-            ok=False,
-            rejected=400 <= response.status_code < 500,
+            outcome=(
+                PreflightOutcome.REJECTED
+                if 400 <= response.status_code < 500
+                else PreflightOutcome.ERROR
+            ),
             status_code=response.status_code,
             error=redact_urls(detail),
         )
     if response.status_code < 400 and not _is_json_object(response):
         content_type = response.headers.get("Content-Type", "unknown")
         return CellPreflightResult(
-            ok=False,
-            rejected=False,
+            outcome=PreflightOutcome.ERROR,
             status_code=response.status_code,
             error=redact_urls(
                 f"Non-JSON response (HTTP {response.status_code}, Content-Type: {content_type})"
             ),
         )
-    return CellPreflightResult(ok=True, rejected=False, status_code=response.status_code)
+    return CellPreflightResult(outcome=PreflightOutcome.OK, status_code=response.status_code)
 
 
 def warmup_server(

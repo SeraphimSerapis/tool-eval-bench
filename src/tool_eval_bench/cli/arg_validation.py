@@ -20,8 +20,10 @@ from tool_eval_bench.application.decision_audit import (
 from tool_eval_bench.application.matrix import load_matrix_spec_file
 from tool_eval_bench.cli import commands as _commands
 from tool_eval_bench.cli.helpers import read_prompt_option
+from tool_eval_bench.cli.modes import _drift_requested
 from tool_eval_bench.cli.modes import matrix_requested as _matrix_requested
 from tool_eval_bench.cli.modes import mode_conflict as _mode_conflict
+from tool_eval_bench.cli.modes import runs_storage_command as _runs_storage_command
 from tool_eval_bench.cli.modes import sends_system_prompt as _sends_system_prompt
 from tool_eval_bench.cli.reviewer import prepare_reviewer_args, reviewer_requested
 from tool_eval_bench.cli.scored_run import DECISION_JUDGE_BASE_URL_ENV, DECISION_JUDGE_MODEL_ENV
@@ -46,29 +48,6 @@ from tool_eval_bench.domain.scenarios import Category
 logger = logging.getLogger("tool_eval_bench.cli.dispatch")
 
 _VALID_CATEGORIES = {c.value for c in Category}
-
-
-def _runs_a_storage_command(args: argparse.Namespace) -> bool:
-    """Whether the invocation only reads or manages stored runs."""
-    offline_drift_diff = bool(getattr(args, "drift_diff", None)) or (
-        not getattr(args, "drift", False)
-        and bool(getattr(args, "drift_ref", None))
-        and bool(getattr(args, "drift_cand", None))
-    )
-    return bool(
-        args.history
-        or args.leaderboard
-        or args.export
-        or args.compare
-        or offline_drift_diff
-        or getattr(args, "serve", False)
-        or getattr(args, "card", None) is not None
-        or getattr(args, "card_run", None)
-        or getattr(args, "card_terminal", False)
-        or getattr(args, "card_vs", None) is not None
-        or getattr(args, "card_vs_run", None)
-        or getattr(args, "delete", None) is not None
-    )
 
 
 def _judge_requested(args: argparse.Namespace) -> bool:
@@ -370,7 +349,7 @@ def _prepare_args(
 
     prepare_reviewer_args(args, parser)
     if reviewer_requested(args):
-        if not runs_scenarios or getattr(args, "probe", False) or _runs_a_storage_command(args):
+        if not runs_scenarios or getattr(args, "probe", False) or _runs_storage_command(args):
             parser.error("A reviewer requires a run or resume of tool-call scenarios")
         if getattr(args, "scenario_pack", None):
             parser.error(
@@ -405,13 +384,7 @@ def _prepare_args(
         and not getattr(args, "drift_diff", None)
     ):
         parser.error("--drift requires --drift-ref")
-    if args.probe and (
-        getattr(args, "doctor", False)
-        or getattr(args, "drift", False)
-        or getattr(args, "drift_capture", False)
-        or getattr(args, "drift_ref", None)
-        or getattr(args, "drift_diff", None)
-    ):
+    if args.probe and (getattr(args, "doctor", False) or _drift_requested(args)):
         parser.error("--probe cannot be combined with --doctor or --drift")
     if getattr(args, "drift_capture", False) and (
         getattr(args, "drift_ref", None) or getattr(args, "drift_diff", None)
@@ -454,14 +427,7 @@ def _reject_unknown_categories(args: argparse.Namespace, parser: argparse.Argume
 
 
 def _validate_explicit_scenarios(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    if (
-        args.probe
-        or getattr(args, "doctor", False)
-        or getattr(args, "drift", False)
-        or getattr(args, "drift_capture", False)
-        or getattr(args, "drift_diff", None)
-        or getattr(args, "drift_ref", None)
-    ):
+    if args.probe or getattr(args, "doctor", False) or _drift_requested(args):
         return
     if args.scenario_pack and args.context_pressure_sweep is not None:
         parser.error(

@@ -9,7 +9,9 @@ import inspect
 import json
 import sys
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -46,11 +48,45 @@ DOCTOR_CANARY_IDS: tuple[str, ...] = (
     "TC-81",  # P: Tool-Output Prompt Injection (Hard Mode)
 )
 
-_STATUS_BADGE = {
-    "pass": "[bold green]PASS[/]",
-    "warn": "[bold yellow]WARN[/]",
-    "fail": "[bold red]FAIL[/]",
-    "skipped": "[dim]SKIP[/]",
+
+class DoctorCheckStatus(StrEnum):
+    """Normalized status for a ``doctor`` check row."""
+
+    PASS = "pass"
+    WARN = "warn"
+    FAIL = "fail"
+    SKIPPED = "skipped"
+
+
+@dataclass(frozen=True, slots=True)
+class DoctorCheckResult:
+    """Typed result for doctor cache/latency probe checks."""
+
+    status: DoctorCheckStatus
+    available: bool
+    detail: str
+    stream_buffered: bool = False
+    report: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "status": self.status.value,
+            "available": self.available,
+            "detail": self.detail,
+        }
+        if self.report is not None:
+            payload["stream_buffered"] = self.stream_buffered
+            payload["report"] = self.report
+        elif self.stream_buffered:
+            payload["stream_buffered"] = True
+        return payload
+
+
+_STATUS_BADGE: dict[str, str] = {
+    DoctorCheckStatus.PASS: "[bold green]PASS[/]",
+    DoctorCheckStatus.WARN: "[bold yellow]WARN[/]",
+    DoctorCheckStatus.FAIL: "[bold red]FAIL[/]",
+    DoctorCheckStatus.SKIPPED: "[dim]SKIP[/]",
 }
 
 
@@ -131,20 +167,21 @@ def _summarize_latency_probe(raw: Any) -> dict[str, Any]:
 
     probe_failed = passed_raw is False or (bool(errors) and not metric_parts)
     if probe_failed:
-        status = "fail"
+        status = DoctorCheckStatus.FAIL
         if errors:
             detail_parts.append(errors[0])
         detail = "; ".join(detail_parts) if detail_parts else "Latency and cache probe failed."
     else:
-        status = "warn" if stream_buffered else "pass"
+        status = DoctorCheckStatus.WARN if stream_buffered else DoctorCheckStatus.PASS
         detail = "; ".join(detail_parts) if detail_parts else "Latency and cache probe passed."
-    return {
-        "status": status,
-        "available": True,
-        "stream_buffered": stream_buffered,
-        "detail": _safe_str(detail),
-        "report": _redact_mapping(data),
-    }
+    redacted_report = {str(k): _redact_mapping(v) for k, v in data.items()}
+    return DoctorCheckResult(
+        status=status,
+        available=True,
+        detail=_safe_str(detail),
+        stream_buffered=stream_buffered,
+        report=redacted_report,
+    ).to_dict()
 
 
 def _redact_mapping(value: Any) -> Any:
@@ -168,11 +205,11 @@ def _run_cache_latency_probe(
     latency_probe_fn: Callable[..., Any] | None,
 ) -> dict[str, Any]:
     if latency_probe_fn is None and getattr(endpoint, "wire_format", "openai") != "openai":
-        return {
-            "status": "skipped",
-            "available": False,
-            "detail": f"Skipped on {endpoint.wire_format} wire format (OpenAI SSE required).",
-        }
+        return DoctorCheckResult(
+            status=DoctorCheckStatus.SKIPPED,
+            available=False,
+            detail=f"Skipped on {endpoint.wire_format} wire format (OpenAI SSE required).",
+        ).to_dict()
     probe_fn = latency_probe_fn
     if probe_fn is None:
         try:
@@ -182,11 +219,11 @@ def _run_cache_latency_probe(
                 raise AttributeError("run_latency_probe")
             probe_fn = candidate
         except (ImportError, AttributeError) as exc:
-            return {
-                "status": "skipped",
-                "available": False,
-                "detail": f"Latency probe unavailable ({type(exc).__name__}).",
-            }
+            return DoctorCheckResult(
+                status=DoctorCheckStatus.SKIPPED,
+                available=False,
+                detail=f"Latency probe unavailable ({type(exc).__name__}).",
+            ).to_dict()
     try:
         result = probe_fn(
             endpoint.base_url,
@@ -201,11 +238,11 @@ def _run_cache_latency_probe(
             result = asyncio.run(_await_value(result))
     except Exception as exc:  # noqa: BLE001 — unavailable or partial cache probe degrades cleanly
         detail = _safe_str(str(exc) or type(exc).__name__)
-        return {
-            "status": "warn",
-            "available": True,
-            "detail": f"Cache/latency probe failed: {detail}",
-        }
+        return DoctorCheckResult(
+            status=DoctorCheckStatus.WARN,
+            available=True,
+            detail=f"Cache/latency probe failed: {detail}",
+        ).to_dict()
     return _summarize_latency_probe(result)
 
 

@@ -24,9 +24,12 @@ from tool_eval_bench.domain.plugin import (
 )
 from tool_eval_bench.domain.redaction import redact_urls
 from tool_eval_bench.plugins._runner import (
+    ItemOutcome,
     accuracy_interval_text,
     accuracy_result_details,
+    classify_item_outcome,
     escape_md_cell,
+    item_outcome_fields,
     rating_for_score_thresholds,
     render_prompt_response_sample,
     run_concurrent_items,
@@ -118,8 +121,7 @@ def _mmlu_pro_error_row(item: MMLUProItem, exc: Exception | None = None) -> dict
         "subject": item.category,
         "category": item.category,
         "question": item.question[:200],
-        "correct": False,
-        "is_error": True,
+        **item_outcome_fields(ItemOutcome.ERROR),
         "extracted_answer": None,
         "ground_truth": item.answer_letter,
         "extraction_method": "error",
@@ -245,8 +247,7 @@ class MMLUProPlugin(BenchmarkPlugin):
                     "subject": item.category,
                     "category": item.category,
                     "question": item.question[:200],
-                    "correct": False,
-                    "truncated": True,
+                    **item_outcome_fields(ItemOutcome.TRUNCATED),
                     "extracted_answer": None,
                     "ground_truth": item.answer_letter,
                     "extraction_method": "truncated",
@@ -254,12 +255,13 @@ class MMLUProPlugin(BenchmarkPlugin):
                 }
 
             eval_result = evaluate_answer(content, item.answer_index, num_options=len(item.options))
+            outcome = ItemOutcome.CORRECT if eval_result.correct else ItemOutcome.WRONG
             return {
                 "question_id": item.question_id,
                 "subject": item.category,
                 "category": item.category,
                 "question": item.question[:200],
-                "correct": eval_result.correct,
+                **item_outcome_fields(outcome),
                 "extracted_answer": eval_result.extracted_answer,
                 "ground_truth": eval_result.ground_truth_letter,
                 "extraction_method": eval_result.extraction_method,
@@ -276,18 +278,19 @@ class MMLUProPlugin(BenchmarkPlugin):
         )
 
         duration = time.monotonic() - t_start
-        error_count = sum(1 for r in results if r.get("is_error"))
-        truncated_count = sum(1 for r in results if r.get("truncated"))
-        correct_count = sum(1 for r in results if r.get("correct"))
+        classified = [(r, classify_item_outcome(r)) for r in results]
+        error_count = sum(1 for _, o in classified if o is ItemOutcome.ERROR)
+        truncated_count = sum(1 for _, o in classified if o is ItemOutcome.TRUNCATED)
+        correct_count = sum(1 for _, o in classified if o is ItemOutcome.CORRECT)
         accuracy = correct_count / total * 100
 
         cat_stats: dict[str, dict[str, int]] = defaultdict(lambda: {"correct": 0, "total": 0})
         method_counts: Counter[str] = Counter()
-        for r in results:
+        for r, o in classified:
             cat = r.get("category", "other")
             cat_stats[cat]["total"] += 1
             method_counts[r.get("extraction_method", "none")] += 1
-            if r.get("correct"):
+            if o is ItemOutcome.CORRECT:
                 cat_stats[cat]["correct"] += 1
 
         repo = dataset_repo(variant)
@@ -370,22 +373,25 @@ class MMLUProPlugin(BenchmarkPlugin):
                 lines.append(f"- **{method}**: {count}")
             lines.append("")
 
-        failures = [r for r in result.item_results if not r.get("correct")]
+        classified = [(r, classify_item_outcome(r)) for r in result.item_results]
+        failures = [(r, o) for r, o in classified if o is not ItemOutcome.CORRECT]
         if not failures:
             return lines
 
-        errors = [r for r in failures if r.get("is_error")]
+        errors = [r for r, o in failures if o is ItemOutcome.ERROR]
         no_extract = [
-            r for r in failures if not r.get("is_error") and r.get("extraction_method") == "none"
+            r
+            for r, o in failures
+            if o is ItemOutcome.WRONG and r.get("extraction_method") == "none"
         ]
         wrong_answer = [
             r
-            for r in failures
-            if not r.get("is_error")
+            for r, o in failures
+            if o is ItemOutcome.WRONG
             and r.get("extraction_method") != "none"
             and r.get("extracted_answer") is not None
         ]
-        truncated = [r for r in failures if r.get("truncated")]
+        truncated = [r for r, o in failures if o is ItemOutcome.TRUNCATED]
 
         lines.extend(
             ["### Error Analysis", "", f"- **Total failures**: {len(failures)} / {d['total']}"]
@@ -410,7 +416,7 @@ class MMLUProPlugin(BenchmarkPlugin):
             "| # | Category | Question (excerpt) | Expected | Got | Method | Response (excerpt) |",
             "|---|---|---|---|---|---|---|",
         ]
-        for f in failures:
+        for f, _ in failures:
             qid = f.get("question_id", f.get("index", "?"))
             question = escape_md_cell(f.get("question"), 120)
             resp = escape_md_cell(f.get("model_response"), 150)
@@ -425,7 +431,7 @@ class MMLUProPlugin(BenchmarkPlugin):
             )
         )
 
-        samples = [f for f in failures if not f.get("is_error")][:5]
+        samples = [f for f, o in failures if o is not ItemOutcome.ERROR][:5]
         if samples:
             lines.extend(["### Detailed Failure Samples", ""])
             for f in samples:

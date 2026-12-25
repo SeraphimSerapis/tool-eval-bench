@@ -129,14 +129,20 @@ def _save_to_cache(path: Path, items: list[GSM8KItem]) -> None:
     save_jsonl_items(path, items, _item_to_row)
 
 
+def _partial_path(cache_path: Path) -> Path:
+    return cache_path.with_name(f"{cache_path.stem}.partial.jsonl")
+
+
 def _download_dataset(
     *,
+    cache_path: Path | None = None,
     on_progress: OnDownloadProgress | None = None,
 ) -> tuple[list[GSM8KItem], str]:
     """Download from HuggingFace via ``datasets`` lib first, REST API fallback."""
+    resolved_cache = cache_path if cache_path is not None else _find_cache_file()
     return download_hf_dataset(
         _SPEC,
-        partial_path=_CACHE_DIR / "test.partial.jsonl",
+        partial_path=_partial_path(resolved_cache),
         on_progress=on_progress,
         rows_converter=_rows_to_items,
     )
@@ -148,13 +154,16 @@ def load_dataset(
     on_progress: OnDownloadProgress | None = None,
 ) -> list[GSM8KItem]:
     """Load GSM8K test split, downloading from HuggingFace if not cached."""
+    cache_path = _find_cache_file()
     return load_hf_dataset(
         _SPEC,
-        cache_path=_find_cache_file(),
-        partial_path=_CACHE_DIR / "test.partial.jsonl",
+        cache_path=cache_path,
+        partial_path=_partial_path(cache_path),
         force_download=force_download,
         on_progress=on_progress,
-        download_fn=_download_dataset,
+        download_fn=lambda on_progress=None: _download_dataset(
+            cache_path=cache_path, on_progress=on_progress
+        ),
         load_fn=_load_from_cache,
         save_fn=_save_to_cache,
     )

@@ -157,9 +157,25 @@ class LiveStats:
 
     def reset(self) -> None:
         """Forget the session, as Ctrl+R does in the speculative-decoding monitor."""
-        self.__init__(window=self.window)  # type: ignore[misc]
+        self.events = deque(maxlen=self.window)
+        self.latencies.clear()
+        self.probes = 0
+        self.total = 0
+        self.correct = 0
+        self.errors = 0
+        self.confident_mistakes = 0
+        self.input_tokens = 0
+        self.question_types.clear()
+        self.accuracy_trend.clear()
+        self.ece_trend.clear()
+        self.latency_trend.clear()
+        self.last_probe = None
+        self.last_miss = None
+        self.last_error = None
+        self.started = time.time()
 
     def record(self, probe: CaseProbe) -> None:
+        self.last_error = None
         self.last_probe = probe
         self.probes += 1
         self.input_tokens += probe.input_tokens

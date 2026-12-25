@@ -19,9 +19,12 @@ from tool_eval_bench.domain.plugin import (
 )
 from tool_eval_bench.domain.redaction import redact_urls
 from tool_eval_bench.plugins._runner import (
+    ItemOutcome,
     accuracy_interval_text,
     accuracy_result_details,
+    classify_item_outcome,
     escape_md_cell,
+    item_outcome_fields,
     rating_for_score_thresholds,
     render_prompt_response_sample,
     run_concurrent_items,
@@ -46,8 +49,7 @@ def _gsm8k_error_row(item: GSM8KItem, exc: Exception) -> dict[str, Any]:
     return {
         "index": item.index,
         "question": item.question[:200],
-        "correct": False,
-        "is_error": True,
+        **item_outcome_fields(ItemOutcome.ERROR),
         "ground_truth": item.ground_truth,
         "extracted_answer": None,
         "extraction_method": "error",
@@ -150,9 +152,10 @@ class GSM8KPlugin(BenchmarkPlugin):
         )
 
         elapsed = time.monotonic() - t0
-        error_count = sum(1 for r in item_results if r.get("is_error"))
-        correct_count = sum(1 for r in item_results if not r.get("is_error") and r["correct"])
-        truncated_count = sum(1 for r in item_results if r.get("truncated"))
+        outcomes = [classify_item_outcome(r) for r in item_results]
+        error_count = sum(1 for o in outcomes if o is ItemOutcome.ERROR)
+        correct_count = sum(1 for o in outcomes if o is ItemOutcome.CORRECT)
+        truncated_count = sum(1 for o in outcomes if o is ItemOutcome.TRUNCATED)
         total_tokens = sum(r.get("tokens", 0) for r in item_results)
         accuracy = correct_count / total * 100
 
@@ -225,8 +228,7 @@ class GSM8KPlugin(BenchmarkPlugin):
             return {
                 "index": item.index,
                 "question": item.question[:200],
-                "correct": False,
-                "truncated": True,
+                **item_outcome_fields(ItemOutcome.TRUNCATED),
                 "ground_truth": item.ground_truth,
                 "extracted_answer": None,
                 "extraction_method": "truncated",
@@ -235,10 +237,11 @@ class GSM8KPlugin(BenchmarkPlugin):
             }
 
         eval_result = evaluate_answer(response_text, item.ground_truth)
+        outcome = ItemOutcome.CORRECT if eval_result.correct else ItemOutcome.WRONG
         return {
             "index": item.index,
             "question": item.question[:200],
-            "correct": eval_result.correct,
+            **item_outcome_fields(outcome),
             "ground_truth": eval_result.ground_truth,
             "extracted_answer": eval_result.extracted_answer,
             "extraction_method": eval_result.extraction_method,
@@ -275,22 +278,25 @@ class GSM8KPlugin(BenchmarkPlugin):
                 md.append(f"| {method} | {count} |")
             md.append("")
 
-        failures = [r for r in result.item_results if not r["correct"]]
+        classified = [(r, classify_item_outcome(r)) for r in result.item_results]
+        failures = [(r, o) for r, o in classified if o is not ItemOutcome.CORRECT]
         if not failures:
             return md
 
-        errors = [r for r in failures if r.get("is_error")]
+        errors = [r for r, o in failures if o is ItemOutcome.ERROR]
         no_extract = [
-            r for r in failures if not r.get("is_error") and r.get("extraction_method") == "none"
+            r
+            for r, o in failures
+            if o is ItemOutcome.WRONG and r.get("extraction_method") == "none"
         ]
         wrong_answer = [
             r
-            for r in failures
-            if not r.get("is_error")
+            for r, o in failures
+            if o is ItemOutcome.WRONG
             and r.get("extraction_method") != "none"
             and r.get("extracted_answer") is not None
         ]
-        truncated = [r for r in failures if r.get("truncated")]
+        truncated = [r for r, o in failures if o is ItemOutcome.TRUNCATED]
 
         md.extend(
             [
@@ -323,7 +329,7 @@ class GSM8KPlugin(BenchmarkPlugin):
             "| # | Question (excerpt) | Ground Truth | Extracted | Method | Response (excerpt) |",
             "|---:|---|---:|---:|---|---|",
         ]
-        for f in failures:
+        for f, _ in failures:
             ext = f.get("extracted_answer")
             ext_str = f"{ext}" if ext is not None else "—"
             method = f.get("extraction_method", "?")
@@ -338,7 +344,7 @@ class GSM8KPlugin(BenchmarkPlugin):
             )
         )
 
-        samples = [f for f in failures if not f.get("is_error")][:5]
+        samples = [f for f, o in failures if o is not ItemOutcome.ERROR][:5]
         if samples:
             md.extend(["### Detailed Failure Samples", ""])
             for f in samples:

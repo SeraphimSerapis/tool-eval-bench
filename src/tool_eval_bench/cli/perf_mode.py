@@ -19,7 +19,7 @@ from tool_eval_bench.cli.headless import HeadlessConsole, report_run_failed, rep
 from tool_eval_bench.cli.helpers import parse_int_list as _parse_int_list
 from tool_eval_bench.cli.helpers import redact_url as _redact_url
 from tool_eval_bench.cli.perf import PerfPassFailed
-from tool_eval_bench.cli.session_setup import _PerfSweep, _Target
+from tool_eval_bench.cli.session_setup import SweepOutcome, _PerfSweep, _Target
 from tool_eval_bench.runner.perf_presets import (
     DEFAULT_PERF_PRESET,
     PerfPass,
@@ -192,7 +192,7 @@ def _run_perf_plan(target: _Target, plan: PerfPlan) -> _PerfSweep:
                     console,
                     "  [yellow]Skipping the depth pass: the first pass has no successful cell.[/]",
                 )
-                return _PerfSweep(samples, plan.first_passes(index), incomplete=True)
+                return _PerfSweep(samples, plan.first_passes(index), outcome=SweepOutcome.DEGRADED)
             _print_pass_estimate(console, plan, perf_pass, samples)
         try:
             samples.extend(
@@ -218,13 +218,7 @@ def _run_perf_plan(target: _Target, plan: PerfPlan) -> _PerfSweep:
                 )
             )
         except PerfPassFailed as failure:
-            has_downstream = not args.perf_only and (
-                _modes.scored_run_follows(args)
-                or args.spec_bench
-                or args.context_pressure_sweep is not None
-                or _modes.any_plugin_selected(args)
-            )
-            if index == 0 and (failure.interrupted or not has_downstream):
+            if index == 0 and (failure.interrupted or not _modes.has_downstream_after_perf(args)):
                 report_run_failed(console, failure.markup)
                 sys.exit(1)
             unfinished = _unfinished_pass_samples(plan, perf_pass)
@@ -239,10 +233,9 @@ def _run_perf_plan(target: _Target, plan: PerfPlan) -> _PerfSweep:
             return _PerfSweep(
                 samples,
                 plan.first_passes(index + 1),
-                incomplete=True,
-                interrupted=failure.interrupted,
+                outcome=SweepOutcome.INTERRUPTED if failure.interrupted else SweepOutcome.DEGRADED,
             )
-    return _PerfSweep(samples, plan)
+    return _PerfSweep(samples, plan, outcome=SweepOutcome.COMPLETE)
 
 
 def _save_throughput(target: _Target, throughput_samples: list[ThroughputSample]) -> int:

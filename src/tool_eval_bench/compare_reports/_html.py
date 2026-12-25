@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +52,14 @@ HTML_HEAD = """<!DOCTYPE html>
 HTML_FOOTER = "</body>\n</html>"
 
 
+class ComparisonOutcome(StrEnum):
+    """Canonical verdict state for a pair of compared benchmark reports."""
+
+    WINNER = "winner"
+    TIE = "tie"
+    BOTH_WITHHELD = "both_withheld"
+
+
 @dataclass(frozen=True)
 class ComparisonPair:
     w: dict[str, Any]
@@ -65,8 +74,15 @@ class ComparisonPair:
     rdn: str
     date_str: str
     ver: str
-    tie: bool
-    withheld_both: bool
+    outcome: ComparisonOutcome
+
+    @property
+    def tie(self) -> bool:
+        return self.outcome is not ComparisonOutcome.WINNER
+
+    @property
+    def withheld_both(self) -> bool:
+        return self.outcome is ComparisonOutcome.BOTH_WITHHELD
 
 
 def prepare_comparison_pair(
@@ -93,6 +109,12 @@ def prepare_comparison_pair(
     rl_raw += reviewer_suffix(r, short=True)
     date_str, ver = date_range_and_version(da, db, version_key)
     ws, rs = w.get(score_key), r.get(score_key)
+    if ws is None and rs is None:
+        outcome = ComparisonOutcome.BOTH_WITHHELD
+    elif ws == rs:
+        outcome = ComparisonOutcome.TIE
+    else:
+        outcome = ComparisonOutcome.WINNER
     return ComparisonPair(
         w=w,
         r=r,
@@ -106,8 +128,7 @@ def prepare_comparison_pair(
         rdn=dname(r),
         date_str=date_str,
         ver=ver,
-        tie=ws == rs,
-        withheld_both=ws is None and rs is None,
+        outcome=outcome,
     )
 
 

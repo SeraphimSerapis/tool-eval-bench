@@ -1483,3 +1483,126 @@ def test_matrix_json_keeps_interrupted_distinct_from_errored_and_filters_flaky_r
     flake_section = body.split("## Flake Breakdown", 1)[1].split("## Rejected", 1)[0]
     assert "`C01`" in flake_section
     assert all(cid not in flake_section for cid in ("`C02`", "`C03`", "`C04`"))
+
+
+def test_preflight_outcome_variants_and_active_cell_interrupt_handling(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    scenarios = [_dummy_scenario("TC-01")]
+    monkeypatch.setattr("tool_eval_bench.cli.commands.resolve_scenarios", lambda _a: scenarios)
+
+    preflight_map = {
+        "low": _probe_mod.CellPreflightResult(
+            outcome=_probe_mod.PreflightOutcome.OK, status_code=200
+        ),
+        "medium": _probe_mod.CellPreflightResult(
+            outcome=_probe_mod.PreflightOutcome.REJECTED,
+            status_code=422,
+            error="HTTP 422: bad effort",
+        ),
+        "high": _probe_mod.CellPreflightResult(
+            outcome=_probe_mod.PreflightOutcome.ERROR,
+            status_code=503,
+            error="HTTP 503: unavailable",
+        ),
+    }
+    monkeypatch.setattr(
+        _probe_mod,
+        "check_cell_preflight",
+        lambda _url, _model, _key, **kw: preflight_map[kw["extra_params"]["reasoning_effort"]],
+    )
+
+    def fake_run_cell(
+        service: Any, console: Console, **kwargs: Any
+    ) -> _scored_runners.CellTrialRun:
+        summary = _make_summary(score=95)
+        rpath = tmp_path / "runs" / "2026" / "12" / "preflight-ok.md"
+        trial = _stored_trial_dict("preflight-ok", rpath, summary)
+        kwargs["collected_results"].append(trial)
+        return _scored_runners.CellTrialRun(scenarios, [trial], [summary], {}, None)
+
+    monkeypatch.setattr(_scored_runners, "run_scored_trials_for_cell", fake_run_cell)
+    target = _make_target(
+        ["matrix", "--efforts", "low,medium,high", "--scenarios", "TC-01"],
+        tmp_path=tmp_path,
+    )
+    with pytest.raises(SystemExit) as ex:
+        run_matrix_sweep(target)
+    assert ex.value.code == 1
+    out = target.console.file.getvalue()  # type: ignore[attr-defined]
+    assert "✗ rejected: HTTP 422: bad effort" in out
+    assert "✗ pre-flight error: HTTP 503: unavailable" in out
+    stored = run_queries.get_run(run_queries.recent_runs(limit=1, run_type="matrix")[0]["run_id"])
+    assert stored is not None
+    assert [c["status"] for c in stored["scores"]["cells"]] == ["completed", "rejected", "error"]
+
+
+@pytest.mark.parametrize(
+    ("interrupt_at", "expected_statuses"),
+    [
+        ("after_complete_print", ["completed"]),
+        ("next_cell_preflight", ["completed"]),
+        ("mid_cell_partial", ["completed", "interrupted"]),
+    ],
+)
+def test_active_cell_cleared_on_exit_prevents_stale_resummarization(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    interrupt_at: str,
+    expected_statuses: list[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    scenarios = [_dummy_scenario("TC-01")]
+    monkeypatch.setattr("tool_eval_bench.cli.commands.resolve_scenarios", lambda _a: scenarios)
+
+    preflight_calls = {"n": 0}
+
+    def fake_preflight(*_a: Any, **_k: Any) -> _probe_mod.CellPreflightResult:
+        preflight_calls["n"] += 1
+        if interrupt_at == "next_cell_preflight" and preflight_calls["n"] == 2:
+            raise KeyboardInterrupt()
+        return _probe_mod.CellPreflightResult(
+            outcome=_probe_mod.PreflightOutcome.OK, status_code=200
+        )
+
+    cell_calls = {"n": 0}
+
+    def fake_run_cell(
+        service: Any, console: Console, **kwargs: Any
+    ) -> _scored_runners.CellTrialRun:
+        cell_calls["n"] += 1
+        summary = _make_summary(score=90 if cell_calls["n"] == 1 else 70)
+        rid = f"active-cell-{cell_calls['n']}"
+        rpath = tmp_path / "runs" / "2026" / "12" / f"{rid}.md"
+        trial = _stored_trial_dict(rid, rpath, summary)
+        kwargs["collected_results"].append(trial)
+        if interrupt_at == "mid_cell_partial" and cell_calls["n"] == 2:
+            raise KeyboardInterrupt()
+        return _scored_runners.CellTrialRun(scenarios, [trial], [summary], {}, None)
+
+    monkeypatch.setattr(_probe_mod, "check_cell_preflight", fake_preflight)
+    monkeypatch.setattr(_scored_runners, "run_scored_trials_for_cell", fake_run_cell)
+
+    target = _make_target(
+        ["matrix", "--temperatures", "0.0,0.5", "--scenarios", "TC-01"],
+        tmp_path=tmp_path,
+    )
+    if interrupt_at == "after_complete_print":
+        orig_print = target.console.print
+
+        def interrupt_on_checkmark(*args: Any, **kwargs: Any) -> None:
+            if args and "C01:" in str(args[0]):
+                raise KeyboardInterrupt()
+            orig_print(*args, **kwargs)
+
+        monkeypatch.setattr(target.console, "print", interrupt_on_checkmark)
+
+    with pytest.raises(SystemExit) as ex:
+        run_matrix_sweep(target)
+    assert ex.value.code == 1
+    stored = run_queries.get_run(run_queries.recent_runs(limit=1, run_type="matrix")[0]["run_id"])
+    assert stored is not None
+    assert [c["status"] for c in stored["scores"]["cells"]] == expected_statuses
+    assert stored["scores"]["completed_cells"] == 1
+    assert stored["scores"]["interrupted_cells"] == (1 if "interrupted" in expected_statuses else 0)

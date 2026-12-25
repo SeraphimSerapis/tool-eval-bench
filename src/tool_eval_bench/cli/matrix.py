@@ -8,7 +8,7 @@ import json
 import sys
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +34,7 @@ from tool_eval_bench.cli import run_io as _run_io
 from tool_eval_bench.cli import scored_runners as _scored_runners
 from tool_eval_bench.cli.headless import emit_run_failed, exit_invalid_arguments
 from tool_eval_bench.cli.held_out import held_out_ids as _held_out_ids
+from tool_eval_bench.cli.probe import PreflightOutcome
 from tool_eval_bench.cli.session_setup import _Target
 from tool_eval_bench.domain.matrix import (
     CellStatus,
@@ -46,6 +47,16 @@ from tool_eval_bench.domain.models import default_max_tokens, thinking_enabled_f
 from tool_eval_bench.domain.redaction import redact_urls
 from tool_eval_bench.domain.scenarios import ScenarioDefinition, scenario_report_metadata
 from tool_eval_bench.storage import reports as _reports_mod
+
+
+@dataclass
+class _ActiveCell:
+    """In-flight execution state for the currently running matrix cell."""
+
+    cell: MatrixCellSpec
+    collected: list[dict[str, Any]]
+    started: float
+    cell_args: argparse.Namespace | None = None
 
 
 def _emit_event(event: dict[str, Any]) -> None:
@@ -441,19 +452,14 @@ def run_matrix_sweep(
     service: Any = None
     outcomes: list[MatrixCellOutcome] = []
     interrupted = False
-    active_cell: MatrixCellSpec | None = None
-    active_collected: list[dict[str, Any]] = []
-    active_cell_args: argparse.Namespace | None = None
-    active_started = 0.0
+    active: _ActiveCell | None = None
 
     try:
         service = _service_mod.BenchmarkService(
             reporter=_reports_mod.MarkdownReporter(root=pristine_args.output_dir)
         )
         for idx, (cell, cell_extra) in enumerate(resolved_cells, start=1):
-            active_cell = cell
-            active_collected = []
-            active_started = time.monotonic()
+            active = _ActiveCell(cell=cell, collected=[], started=time.monotonic())
             if args.json:
                 _emit_event(
                     {
@@ -482,38 +488,45 @@ def run_matrix_sweep(
                     wire_format=target.wire_format,
                     headers=probe_headers,
                 )
-                if not preflight.ok:
-                    elapsed = time.monotonic() - active_started
-                    status: CellStatus = "rejected" if preflight.rejected else "error"
-                    outcome = MatrixCellOutcome(
-                        cell=cell,
-                        status=status,
-                        planned_trials=trials,
-                        trials_completed=0,
-                        error=preflight.error,
-                        http_status=preflight.status_code,
-                        duration_seconds=elapsed,
-                    )
-                    outcomes.append(outcome)
-                    if args.json:
-                        _emit_event(
-                            {
-                                "event": f"matrix_cell_{status}",
-                                "cell_id": cell.cell_id,
-                                "label": cell.label,
-                                "http_status": preflight.status_code,
-                                "error": preflight.error,
-                            }
+                match preflight.outcome:
+                    case PreflightOutcome.OK:
+                        pass
+                    case PreflightOutcome.REJECTED | PreflightOutcome.ERROR:
+                        elapsed = time.monotonic() - active.started
+                        if preflight.outcome is PreflightOutcome.REJECTED:
+                            status: CellStatus = "rejected"
+                            tag = "rejected"
+                        else:
+                            status = "error"
+                            tag = "pre-flight error"
+                        outcome = MatrixCellOutcome(
+                            cell=cell,
+                            status=status,
+                            planned_trials=trials,
+                            trials_completed=0,
+                            error=preflight.error,
+                            http_status=preflight.status_code,
+                            duration_seconds=elapsed,
                         )
-                    else:
-                        tag = "rejected" if preflight.rejected else "pre-flight error"
-                        console.print(
-                            f"  [yellow]✗ {tag}: {escape(preflight.error or 'unknown error')}[/]\n"
-                        )
-                    active_cell = None
-                    if fail_fast:
-                        break
-                    continue
+                        outcomes.append(outcome)
+                        active = None
+                        if args.json:
+                            _emit_event(
+                                {
+                                    "event": f"matrix_cell_{status}",
+                                    "cell_id": cell.cell_id,
+                                    "label": cell.label,
+                                    "http_status": preflight.status_code,
+                                    "error": preflight.error,
+                                }
+                            )
+                        else:
+                            console.print(
+                                f"  [yellow]✗ {tag}: {escape(preflight.error or 'unknown error')}[/]\n"
+                            )
+                        if fail_fast:
+                            break
+                        continue
 
             # N7: fresh deep copy of pristine args per cell.
             cell_args = copy.deepcopy(pristine_args)
@@ -523,7 +536,7 @@ def run_matrix_sweep(
             cell_args.label = (
                 f"{pristine_args.label} | {cell.label}" if pristine_args.label else cell.label
             )
-            active_cell_args = cell_args
+            active.cell_args = cell_args
 
             cell_run_context = (
                 replace(
@@ -555,10 +568,10 @@ def run_matrix_sweep(
                     args=cell_args,
                     extra_params=cell_extra or None,
                     run_context=cell_run_context,
-                    collected_results=active_collected,
+                    collected_results=active.collected,
                 )
             except (Exception, SystemExit) as exc:
-                elapsed = time.monotonic() - active_started
+                elapsed = time.monotonic() - active.started
                 raw_msg = (
                     f"SystemExit({exc.code})"
                     if isinstance(exc, SystemExit)
@@ -566,7 +579,7 @@ def run_matrix_sweep(
                 )
                 redacted_err = redact_urls(raw_msg)
                 outcome = _summarize_partial_results(
-                    active_collected,
+                    active.collected,
                     cell=cell,
                     status="error",
                     planned_trials=trials,
@@ -577,6 +590,7 @@ def run_matrix_sweep(
                     duration_seconds=elapsed,
                 )
                 outcomes.append(outcome)
+                active = None
                 if args.json:
                     _emit_event(
                         {
@@ -590,12 +604,11 @@ def run_matrix_sweep(
                 else:
                     shown = redacted_err if pristine_args.redact_url else raw_msg
                     console.print(f"  [bold red]✗ Cell failed:[/] {escape(shown)}\n")
-                active_cell = None
                 if fail_fast:
                     break
                 continue
 
-            elapsed = time.monotonic() - active_started
+            elapsed = time.monotonic() - active.started
             metrics = summarize_cell_trials(
                 cell_run.summaries,
                 planned_trials=trials,
@@ -616,7 +629,7 @@ def run_matrix_sweep(
                 duration_seconds=elapsed,
             )
             outcomes.append(outcome)
-            active_cell = None
+            active = None
             if args.json:
                 _emit_event(
                     {
@@ -645,18 +658,18 @@ def run_matrix_sweep(
                 )
     except KeyboardInterrupt:
         interrupted = True
-        if active_cell is not None and active_collected and active_cell_args is not None:
+        if active is not None and active.collected and active.cell_args is not None:
             outcomes.append(
                 _summarize_partial_results(
-                    active_collected,
-                    cell=active_cell,
+                    active.collected,
+                    cell=active.cell,
                     status="interrupted",
                     planned_trials=trials,
-                    args=active_cell_args,
+                    args=active.cell_args,
                     scenarios=scenarios,
                     held_out=held_out,
                     error="interrupted",
-                    duration_seconds=time.monotonic() - active_started,
+                    duration_seconds=time.monotonic() - active.started,
                 )
             )
         if not args.json:

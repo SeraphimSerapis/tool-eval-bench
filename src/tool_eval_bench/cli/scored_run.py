@@ -13,9 +13,9 @@ from __future__ import annotations
 
 import argparse
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Protocol
 
 from tool_eval_bench.application.decision_audit import decision_judge_config, with_selected_checks
 from tool_eval_bench.application.reviewer import resolve_reviewer, reviewer_config
@@ -27,6 +27,40 @@ from tool_eval_bench.domain.scenarios import ScenarioDefinition
 DECISION_JUDGE_API_KEY_ENV = "TOOL_EVAL_DECISION_JUDGE_API_KEY"
 DECISION_JUDGE_BASE_URL_ENV = "TOOL_EVAL_DECISION_JUDGE_BASE_URL"
 DECISION_JUDGE_MODEL_ENV = "TOOL_EVAL_DECISION_JUDGE_MODEL"
+
+
+class _UnsetType:
+    """Sentinel type distinguishing omitted optional kwargs from explicit ``None``."""
+
+
+_UNSET = _UnsetType()
+
+
+class _PerfPlanLike(Protocol):
+    @property
+    def passes(self) -> Sequence[Any]: ...
+
+    @property
+    def stored_preset(self) -> str | None: ...
+
+
+class _PerfSweepLike(Protocol):
+    @property
+    def plan(self) -> _PerfPlanLike: ...
+
+    @property
+    def incomplete(self) -> bool: ...
+
+
+@dataclass(frozen=True)
+class ResumePlan:
+    """Resolved checkpoint recovery plan for one invocation."""
+
+    run_id: str | None = None
+    prior_results: list[dict[str, Any]] | None = None
+    scenarios: list[ScenarioDefinition] | None = None
+    remaining_scenarios: list[ScenarioDefinition] | None = None
+    allow_running_claim: bool = False
 
 
 @dataclass(frozen=True)
@@ -123,22 +157,54 @@ class ScoredRun:
         context_pressure_config: dict[str, Any] | None = None,
         run_context: RunContext | None = None,
         resume_scenarios: list[ScenarioDefinition] | None = None,
+        extra_headers: Mapping[str, str] | None | _UnsetType = _UNSET,
+        session_header: str | None | _UnsetType = _UNSET,
+        reviewer: ReviewerSettings | None | _UnsetType = _UNSET,
+        resume_plan: ResumePlan | None | _UnsetType = _UNSET,
+        perf_sweep: _PerfSweepLike | None | _UnsetType = _UNSET,
     ) -> ScoredRun:
         """Read the run from ``args`` at the moment of the call.
 
         Call it where the run starts, not earlier: ``dispatch`` scales
         ``args.timeout`` for context pressure and rewrites the resume
-        attributes before the run, and both must be seen. A non-None
-        ``resume_scenarios`` replaces ``args._resume_scenarios``.
+        attributes before the run, and both must be seen. Explicit typed
+        kwargs take precedence over ``args._*`` compatibility attributes; a
+        non-None ``resume_scenarios`` replaces the planned resume protocol.
         """
+        resolved_headers = (
+            getattr(args, "_request_headers", None)
+            if isinstance(extra_headers, _UnsetType)
+            else extra_headers
+        )
+        resolved_session_header = (
+            getattr(args, "_session_header", None)
+            if isinstance(session_header, _UnsetType)
+            else session_header
+        )
+        resolved_reviewer = (
+            getattr(args, "_reviewer", None) if isinstance(reviewer, _UnsetType) else reviewer
+        )
+        if isinstance(resume_plan, _UnsetType):
+            resume_run_id = getattr(args, "_resume_run_id", None)
+            resume_prior_results = getattr(args, "_resume_prior_results", None)
+            planned_scenarios = getattr(args, "_resume_scenarios", None)
+        elif resume_plan is None:
+            resume_run_id = None
+            resume_prior_results = None
+            planned_scenarios = None
+        else:
+            resume_run_id = resume_plan.run_id
+            resume_prior_results = resume_plan.prior_results
+            planned_scenarios = resume_plan.scenarios
+
         return cls(
             model=model,
             backend=backend,
             base_url=base_url,
             api_key=api_key,
             wire_format=wire_format,
-            extra_headers=getattr(args, "_request_headers", None),
-            session_header=getattr(args, "_session_header", None),
+            extra_headers=resolved_headers,
+            session_header=resolved_session_header,
             scenarios=scenarios,
             temperature=args.temperature,
             timeout_seconds=args.timeout,
@@ -157,17 +223,15 @@ class ScoredRun:
             context_pressure_config=context_pressure_config,
             run_context=run_context,
             scenario_packs=scenario_packs,
-            resume_run_id=getattr(args, "_resume_run_id", None),
-            resume_prior_results=getattr(args, "_resume_prior_results", None),
+            resume_run_id=resume_run_id,
+            resume_prior_results=resume_prior_results,
             resume_scenarios=(
-                resume_scenarios
-                if resume_scenarios is not None
-                else getattr(args, "_resume_scenarios", None)
+                resume_scenarios if resume_scenarios is not None else planned_scenarios
             ),
             judge=JudgeConnection.from_args(args),
             probe_engine=not getattr(args, "no_probe_engine", False),
-            reviewer=getattr(args, "_reviewer", None),
-            **_perf_fields(args),
+            reviewer=resolved_reviewer,
+            **_perf_fields(args, perf_sweep=perf_sweep),
         )
 
     @property
@@ -301,17 +365,37 @@ class ScoredRun:
         )
 
 
-def _perf_fields(args: argparse.Namespace) -> dict[str, Any]:
+def _perf_fields(
+    args: argparse.Namespace, *, perf_sweep: _PerfSweepLike | None | _UnsetType = _UNSET
+) -> dict[str, Any]:
     """The throughput plan fields of a ``--perf`` run, or none without ``--perf``.
 
-    ``dispatch`` stashes the plan that actually ran as ``args._perf_*``, so a
-    run whose overrides changed the grid records ``custom`` rather than the
-    flag. Before the throughput mode runs, ``--perf-preset`` stands in.
+    ``dispatch`` stashes the plan that actually ran as ``args._perf_*`` and on
+    ``target.perf_sweep``, so a run whose overrides changed the grid records
+    ``custom`` rather than the flag. Before the throughput mode runs,
+    ``--perf-preset`` stands in.
     """
     if not getattr(args, "perf", False):
         return {}
+    if isinstance(perf_sweep, _UnsetType):
+        return {
+            "perf_preset": getattr(args, "_perf_preset", getattr(args, "perf_preset", None)),
+            "perf_passes": getattr(args, "_perf_passes", None),
+            "perf_incomplete": bool(getattr(args, "_perf_incomplete", False)),
+        }
+    if perf_sweep is None:
+        return {
+            "perf_preset": getattr(args, "perf_preset", None),
+            "perf_passes": None,
+            "perf_incomplete": False,
+        }
+    passes = (
+        [p.to_config() for p in perf_sweep.plan.passes]
+        if len(perf_sweep.plan.passes) >= 2
+        else None
+    )
     return {
-        "perf_preset": getattr(args, "_perf_preset", getattr(args, "perf_preset", None)),
-        "perf_passes": getattr(args, "_perf_passes", None),
-        "perf_incomplete": bool(getattr(args, "_perf_incomplete", False)),
+        "perf_preset": perf_sweep.plan.stored_preset,
+        "perf_passes": passes,
+        "perf_incomplete": perf_sweep.incomplete,
     }

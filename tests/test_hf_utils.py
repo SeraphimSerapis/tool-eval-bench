@@ -777,3 +777,187 @@ def test_retry_after_handles_floats_clamping_http_dates_and_bad_headers(retry_ur
     assert slept[1] == hf_utils._MAX_BACKOFF_S
     assert slept[2] == 8.0
     assert 5.0 <= slept[3] <= 15.0
+
+
+# -- Datasets load status, partial sidecar provenance, and atomic cache commit --
+
+
+def test_load_via_datasets_lib_outcome_distinguishes_unavailable_and_failed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from tool_eval_bench.plugins.hf_utils import DatasetsLoadStatus, load_via_datasets_lib_outcome
+
+    with caplog.at_level(logging.WARNING, logger="tool_eval_bench.plugins.hf_utils"):
+        unavailable = load_via_datasets_lib_outcome("openai/gsm8k", "main", "test")
+    assert unavailable.status is DatasetsLoadStatus.UNAVAILABLE
+    assert unavailable.rows is None and unavailable.error is None
+    assert caplog.records == []
+
+    mock_load = MagicMock(side_effect=RuntimeError("boom"))
+    with (
+        caplog.at_level(logging.WARNING, logger="tool_eval_bench.plugins.hf_utils"),
+        patch.dict("sys.modules", {"datasets": MagicMock(load_dataset=mock_load)}),
+    ):
+        failed = load_via_datasets_lib_outcome("openai/gsm8k", "main", "test")
+    assert failed.status is DatasetsLoadStatus.FAILED
+    assert failed.rows is None and failed.error == "boom"
+    assert any("boom" in rec.message for rec in caplog.records)
+
+    mock_ds = MagicMock()
+    mock_ds.__len__ = MagicMock(return_value=1)
+    mock_ds.__iter__ = MagicMock(return_value=iter([{"q": "ok"}]))
+    with patch.dict(
+        "sys.modules", {"datasets": MagicMock(load_dataset=MagicMock(return_value=mock_ds))}
+    ):
+        loaded = load_via_datasets_lib_outcome("openai/gsm8k", "main", "test")
+    assert loaded.status is DatasetsLoadStatus.LOADED and loaded.rows == [{"q": "ok"}]
+
+
+@pytest.mark.parametrize(
+    "stale_meta",
+    [
+        json.dumps({"dataset": "other/ds", "config": "cfg", "split": "test", "revision": "rev1"}),
+        json.dumps({"dataset": "ds", "config": "cfg", "split": "test", "revision": "old"}),
+        "{corrupt",
+    ],
+    ids=["wrong-dataset", "wrong-revision", "corrupt-sidecar"],
+)
+def test_partial_sidecar_mismatch_discards_stale_partial_and_restarts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale_meta: str
+) -> None:
+    from tool_eval_bench.plugins import hf_utils
+
+    monkeypatch.setattr(hf_utils.time, "sleep", lambda _s: None)
+    partial = tmp_path / "test.partial.jsonl"
+    meta_path = hf_utils._partial_meta_path(partial)
+    partial.write_text('{"q": "stale"}\n', encoding="utf-8")
+    meta_path.write_text(stale_meta, encoding="utf-8")
+
+    monkeypatch.setattr(
+        hf_utils,
+        "get_dataset_info",
+        lambda ds, cfg: {"dataset_info": {"splits": {"test": {"num_examples": 2}}}},
+    )
+    seen_urls: list[str] = []
+
+    def fake_fetch(url: str, *, on_retry: object = None) -> dict[str, object]:
+        seen_urls.append(url)
+        return {"rows": [{"row_idx": 0, "row": {"q": "f0"}}, {"row_idx": 1, "row": {"q": "f1"}}]}
+
+    monkeypatch.setattr(hf_utils, "_fetch_with_retry", fake_fetch)
+    rows = hf_utils.download_rows_paginated(
+        "ds", "cfg", "test", revision="rev1", page_size=2, partial_path=partial
+    )
+    assert rows == [{"q": "f0"}, {"q": "f1"}]
+    assert len(seen_urls) == 1 and "offset=0&length=2" in seen_urls[0]
+    assert json.loads(meta_path.read_text(encoding="utf-8")) == {
+        "dataset": "ds",
+        "config": "cfg",
+        "split": "test",
+        "revision": "rev1",
+    }
+
+
+def test_legacy_partial_without_sidecar_resumes_and_writes_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tool_eval_bench.plugins import hf_utils
+
+    monkeypatch.setattr(hf_utils.time, "sleep", lambda _s: None)
+    partial = tmp_path / "legacy.partial.jsonl"
+    meta_path = hf_utils._partial_meta_path(partial)
+    partial.write_text('{"q": "r0"}\n', encoding="utf-8")
+    assert not meta_path.exists()
+
+    monkeypatch.setattr(
+        hf_utils,
+        "get_dataset_info",
+        lambda ds, cfg: {"dataset_info": {"splits": {"test": {"num_examples": 2}}}},
+    )
+    seen_urls: list[str] = []
+
+    def fake_fetch(url: str, *, on_retry: object = None) -> dict[str, object]:
+        seen_urls.append(url)
+        return {"rows": [{"row_idx": 1, "row": {"q": "r1"}}]}
+
+    monkeypatch.setattr(hf_utils, "_fetch_with_retry", fake_fetch)
+    rows = hf_utils.download_rows_paginated(
+        "ds", "cfg", "test", revision="rev2", page_size=1, partial_path=partial
+    )
+    assert rows == [{"q": "r0"}, {"q": "r1"}]
+    assert len(seen_urls) == 1 and "offset=1&length=1" in seen_urls[0]
+    assert json.loads(meta_path.read_text(encoding="utf-8"))["revision"] == "rev2"
+
+
+def test_load_hf_dataset_rolls_back_cache_on_manifest_error_and_validates_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import dataclass
+
+    from tool_eval_bench.plugins import hf_utils
+
+    @dataclass
+    class _Row:
+        val: int
+
+    spec = hf_utils.HFDatasetSpec(
+        label="Sample",
+        dataset="org/sample",
+        config="default",
+        revision="rev1",
+        default_split="test",
+        item_to_row=lambda it: {"val": it.val},
+        row_to_item=lambda row: _Row(val=row["val"]),
+        rows_to_items=lambda rows: [_Row(val=int(r["val"])) for r in rows],
+    )
+    cache_path = tmp_path / "sample.jsonl"
+    partial_path = tmp_path / "sample.partial.jsonl"
+    partial_meta = hf_utils._partial_meta_path(partial_path)
+    partial_path.write_text('{"val": 1}\n', encoding="utf-8")
+    partial_meta.write_text("{}", encoding="utf-8")
+
+    # Manifest write failure must roll back the newly written cache file.
+    def boom_manifest(*_a: object, **_k: object) -> None:
+        raise OSError("manifest write failed")
+
+    monkeypatch.setattr(hf_utils, "write_cache_manifest", boom_manifest)
+    with pytest.raises(OSError, match="manifest write failed"):
+        hf_utils.load_hf_dataset(
+            spec,
+            cache_path=cache_path,
+            partial_path=partial_path,
+            download_fn=lambda on_progress=None: ([_Row(val=9)], "datasets"),
+        )
+    assert not cache_path.exists()
+    assert partial_path.exists() and partial_meta.exists()
+
+    # Successful commit cleans up both partial_path and its metadata sidecar.
+    monkeypatch.undo()
+    loaded = hf_utils.load_hf_dataset(
+        spec,
+        cache_path=cache_path,
+        partial_path=partial_path,
+        download_fn=lambda on_progress=None: ([_Row(val=9)], "datasets"),
+    )
+    assert loaded == [_Row(val=9)]
+    assert not partial_path.exists() and not partial_meta.exists()
+    assert hf_utils.read_cache_provenance(cache_path) == hf_utils.CacheProvenance(
+        dataset="org/sample",
+        config="default",
+        split="test",
+        method="datasets",
+        revision="rev1",
+    )
+
+    # Mismatched manifest provenance is rejected on cache read.
+    wrong_spec = hf_utils.HFDatasetSpec(**{**spec.__dict__, "dataset": "other/sample"})
+    with pytest.raises(ValueError, match="Cache provenance mismatch"):
+        hf_utils.load_hf_dataset(wrong_spec, cache_path=cache_path, partial_path=partial_path)
+
+    # Legacy unmanifested cache files still load normally.
+    hf_utils._manifest_path(cache_path).unlink()
+    assert hf_utils.load_hf_dataset(
+        wrong_spec, cache_path=cache_path, partial_path=partial_path
+    ) == [_Row(val=9)]

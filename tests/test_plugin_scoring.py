@@ -1713,3 +1713,61 @@ def test_mmlu_and_mmlu_pro_avoid_backtracking_and_fuzz_scorers() -> None:
         assert mp_method in {"exact", "answer_pattern", "first_letter", "last_letter", "none"}
 
     check()
+
+
+@pytest.mark.parametrize(
+    ("row", "pass_key", "expected"),
+    [
+        ({"outcome": "correct", "is_error": True, "truncated": True}, "correct", "correct"),
+        ({"outcome": "error", "correct": True, "truncated": True}, "correct", "error"),
+        ({"outcome": "truncated", "correct": True}, "correct", "truncated"),
+        ({"outcome": "wrong_neighbour", "correct": True}, "correct", "wrong"),
+        ({"is_error": True, "truncated": True, "correct": True}, "correct", "error"),
+        ({"truncated": True, "correct": True}, "correct", "truncated"),
+        ({"prompt_pass": True}, "prompt_pass", "correct"),
+        ({"found": True}, "found", "correct"),
+        ({}, "correct", "wrong"),
+    ],
+)
+def test_classify_item_outcome_prefers_canonical_outcome_and_legacy_priority(
+    row: dict[str, Any], pass_key: str, expected: str
+) -> None:
+    from tool_eval_bench.plugins._runner import (
+        ItemOutcome,
+        classify_item_outcome,
+        item_outcome_fields,
+    )
+
+    assert classify_item_outcome(row, pass_key=pass_key) is ItemOutcome(expected)
+    fields = item_outcome_fields(ItemOutcome(expected), pass_key=pass_key)
+    assert fields["outcome"] == expected
+    assert sum((fields[pass_key], fields["is_error"], fields["truncated"])) == (
+        0 if expected == "wrong" else 1
+    )
+
+
+def test_gsm8k_report_partitions_contradictory_outcome_without_double_counting() -> None:
+    contradictory = {
+        "index": 0,
+        "question": "q",
+        "outcome": "truncated",
+        "correct": True,
+        "is_error": True,
+        "truncated": True,
+        "ground_truth": 4.0,
+        "extracted_answer": 5.0,
+        "extraction_method": "marker",
+        "model_response": "cut off",
+    }
+    res = BenchmarkResult(
+        plugin_name="gsm8k",
+        score=0.0,
+        score_label="0.0% (0/1)",
+        rating="★ Poor",
+        details={"correct": 0, "total": 1, "errors": 0, "truncated": 1},
+        item_results=[contradictory],
+    )
+    report = "\n".join(GSM8KPlugin().render_report_section(res))
+    assert "**Truncated**: 1" in report
+    assert "**Wrong answer**" not in report
+    assert "**Server errors**" not in report

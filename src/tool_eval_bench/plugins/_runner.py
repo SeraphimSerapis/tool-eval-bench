@@ -6,6 +6,7 @@ import asyncio
 import logging
 import math
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from enum import StrEnum
 from typing import Any, TypeVar
 
 from tool_eval_bench.domain.plugin import OnPluginProgress
@@ -15,6 +16,60 @@ logger = logging.getLogger(__name__)
 
 ItemT = TypeVar("ItemT")
 RowT = TypeVar("RowT")
+
+
+class ItemOutcome(StrEnum):
+    """Mutually exclusive terminal outcome for a scored plugin item."""
+
+    CORRECT = "correct"
+    WRONG = "wrong"
+    TRUNCATED = "truncated"
+    ERROR = "error"
+
+
+# Toolscale splits wrong picks into finer-grained labels; keep them classified
+# as WRONG when summarizing through the shared outcome contract.
+_WRONG_OUTCOME_ALIASES = frozenset({"wrong_neighbour", "wrong_filler", "hallucinated", "no_call"})
+
+
+def item_outcome_fields(
+    outcome: ItemOutcome,
+    *,
+    pass_key: str = "correct",  # noqa: S107
+) -> dict[str, Any]:
+    """Emit canonical ``outcome`` alongside mutually exclusive legacy booleans."""
+    return {
+        "outcome": outcome.value,
+        pass_key: outcome is ItemOutcome.CORRECT,
+        "is_error": outcome is ItemOutcome.ERROR,
+        "truncated": outcome is ItemOutcome.TRUNCATED,
+    }
+
+
+def classify_item_outcome(
+    row: Mapping[str, Any],
+    *,
+    pass_key: str = "correct",  # noqa: S107
+) -> ItemOutcome:
+    """Classify a plugin item row into a single :class:`ItemOutcome`."""
+    raw = row.get("outcome")
+    if isinstance(raw, ItemOutcome):
+        return raw
+    if isinstance(raw, str):
+        if raw in _WRONG_OUTCOME_ALIASES:
+            return ItemOutcome.WRONG
+        try:
+            return ItemOutcome(raw)
+        except ValueError:
+            pass
+    if row.get("is_error"):
+        return ItemOutcome.ERROR
+    if row.get("truncated"):
+        return ItemOutcome.TRUNCATED
+    if row.get(pass_key):
+        return ItemOutcome.CORRECT
+    return ItemOutcome.WRONG
+
 
 _RATING_LABELS = (
     "★★★★★ Excellent",

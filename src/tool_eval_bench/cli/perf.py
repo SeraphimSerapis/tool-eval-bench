@@ -47,6 +47,20 @@ def _measurement_run_key(event: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def _parse_request_id(raw: Any) -> int | None:
+    """Parse a llama-benchy ``request_id`` to ``int``, rejecting bools and invalid values."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return int(raw.strip())
+        except ValueError:
+            return None
+    return None
+
+
 class _BenchyProgressTracker:
     """Map per-request llama-benchy events onto measurement-run progress.
 
@@ -58,10 +72,15 @@ class _BenchyProgressTracker:
 
     def __init__(self) -> None:
         self.current_test = ""
-        self.completed_runs = 0
         self._req_to_run: dict[int, tuple[Any, ...]] = {}
         self._ends_remaining: dict[tuple[Any, ...], int] = {}
         self._completed_keys: set[tuple[Any, ...]] = set()
+        self._uncorrelated_completed = 0
+
+    @property
+    def completed_runs(self) -> int:
+        """Monotonic count combining correlated and uncorrelated completions."""
+        return len(self._completed_keys) + self._uncorrelated_completed
 
     def handle(self, event: dict[str, Any]) -> None:
         event_type = event.get("type", "")
@@ -72,35 +91,34 @@ class _BenchyProgressTracker:
             conc = event.get("concurrency", 1)
             run_idx = event.get("run_index", 0)
             self.current_test = f"pp{pp} tg{tg} @ d{depth} c{conc} run {run_idx}"
-            request_id = event.get("request_id")
-            if request_id is not None:
+            rid = _parse_request_id(event.get("request_id"))
+            if rid is not None:
                 run_key = _measurement_run_key(event)
-                self._req_to_run[int(request_id)] = run_key
-                expected = int(conc) if isinstance(conc, int) and conc > 0 else 1
+                self._req_to_run[rid] = run_key
+                expected = (
+                    conc if isinstance(conc, int) and not isinstance(conc, bool) and conc > 0 else 1
+                )
                 self._ends_remaining.setdefault(run_key, expected)
             return
 
         if event_type != "request_end":
             return
 
-        request_id = event.get("request_id")
+        rid = _parse_request_id(event.get("request_id"))
         matched_run: tuple[Any, ...] | None = None
-        if request_id is not None:
-            rid = int(request_id)
-            if rid in self._req_to_run:
-                matched_run = self._req_to_run.pop(rid)
+        if rid is not None and rid in self._req_to_run:
+            matched_run = self._req_to_run.pop(rid)
 
         if matched_run is None:
             # Synthetic / legacy events without request correlation: one end
             # still means one completed measurement run.
-            self.completed_runs += 1
+            self._uncorrelated_completed += 1
             return
 
         remaining = self._ends_remaining.get(matched_run, 1) - 1
         self._ends_remaining[matched_run] = remaining
-        if remaining <= 0 and matched_run not in self._completed_keys:
+        if remaining <= 0:
             self._completed_keys.add(matched_run)
-            self.completed_runs = len(self._completed_keys)
 
 
 def _probe_llamacpp_model_path(base_url: str) -> str | None:

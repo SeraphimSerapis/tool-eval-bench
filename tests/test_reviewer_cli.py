@@ -709,3 +709,53 @@ def test_reviewer_backend_kwargs_rejects_deeply_nested_json() -> None:
             argparse.Namespace(reviewer_backend_kwargs="[" * 10000 + "]" * 10000), parser
         )
     assert exc.value.code == 2
+
+
+def test_reviewer_connection_credential_sum_type_and_mapping_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tool_eval_bench.cli.reviewer import (
+        BoundApiKey,
+        ReviewerConnection,
+        UnboundEnvApiKey,
+        connection_api_key,
+    )
+
+    monkeypatch.setenv("TOOL_EVAL_REVIEWER_API_KEY", "env-unbound")
+    _, env_args = _parse("--reviewer-model", "critic")
+    env_conn = env_args._reviewer_connection
+    assert isinstance(env_conn, ReviewerConnection)
+    assert env_conn.credential == UnboundEnvApiKey("env-unbound")
+    assert (env_conn.api_key, env_conn.unbound_api_key) == (None, "env-unbound")
+    assert (env_conn["api_key"], env_conn.get("unbound_api_key")) == (None, "env-unbound")
+    assert set(env_conn) == {
+        "base_url",
+        "model",
+        "api_key",
+        "unbound_api_key",
+        "headers",
+        "session_header",
+    }
+    assert len(env_conn) == 6
+    assert connection_api_key(env_conn, MAIN_URL, "main-key") == "env-unbound"
+
+    # Explicit --reviewer-api-key overrides the unbound env key with BoundApiKey.
+    _, explicit_args = _parse("--reviewer-model", "critic", "--reviewer-api-key", "flag-key")
+    explicit_conn = explicit_args._reviewer_connection
+    assert explicit_conn.credential == BoundApiKey("flag-key")
+    assert (explicit_conn.api_key, explicit_conn.unbound_api_key) == ("flag-key", None)
+
+    dual = {"base_url": MAIN_URL, "api_key": "bound", "unbound_api_key": "unbound"}
+    with pytest.raises(ValueError, match="cannot supply both"):
+        connection_api_key(dual, MAIN_URL, "main-key")
+    with pytest.raises(ValueError, match="cannot supply both"):
+        build_reviewer_settings(
+            explicit_args,
+            model="critic",
+            main_base_url=MAIN_URL,
+            main_api_key="main-key",
+            main_headers=None,
+            main_session_header=None,
+            main_extra_params=None,
+            connection=dual,
+        )

@@ -1169,3 +1169,55 @@ def test_comparison_to_dict_rejects_nan_kl_scalar() -> None:
     )
     with pytest.raises(ValueError, match="Expected finite KL float"):
         comparison_to_dict(comp)
+
+
+def test_drift_flag_with_ref_and_cand_routes_offline_without_server_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sys
+
+    from tool_eval_bench.cli import dispatch, helpers, server, session_setup
+
+    out_p = tmp_path / "pack.kl.json.gz"
+    t_cap = _make_deterministic_transport(use_native_llamacpp=False)
+    run_drift_cli(
+        argparse.Namespace(
+            model="m-cap",
+            base_url="http://localhost:8000",
+            backend="vllm",
+            drift_out=str(out_p),
+            drift_k=6,
+            drift_strata="prose",
+            drift_styles="plain",
+            drift_depths=(0,),
+            json=True,
+            no_probe_engine=True,
+        ),
+        HeadlessConsole(),
+        transport=t_cap,
+    )
+    capsys.readouterr()
+
+    def _no_endpoint(*_a: object, **_kw: object) -> Any:
+        raise AssertionError("Offline drift diff must not resolve or discover a server")
+
+    monkeypatch.setattr(helpers, "load_dotenv_file", lambda: None)
+    monkeypatch.setattr(server, "discover_server", _no_endpoint)
+    monkeypatch.setattr(session_setup, "_resolve_endpoint", _no_endpoint)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "tool-eval-bench",
+            "--drift",
+            "--drift-ref",
+            str(out_p),
+            "--drift-cand",
+            str(out_p),
+            "--json",
+        ],
+    )
+    dispatch.main()
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["event"] == "drift_diff"
+    assert payload["overall_weighted"]["max_kl_lb_nats"] == 0.0

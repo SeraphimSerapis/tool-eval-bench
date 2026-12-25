@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 import time
+from enum import Enum
 from types import TracebackType
 from typing import Any
 
@@ -106,6 +107,15 @@ RATING_COLORS = {
 # ---------------------------------------------------------------------------
 
 
+class DisplayPhase(Enum):
+    """Lifecycle phase of a :class:`BenchmarkDisplay` live session."""
+
+    IDLE = "idle"
+    RUNNING = "running"
+    STOPPED = "stopped"
+    FINISHED = "finished"
+
+
 AUDIT_SECTION_TITLE = "Decision audits"
 AUDIT_SECTION_NOTE = "judge vs. deterministic check · official scores unchanged"
 
@@ -122,9 +132,13 @@ AUDIT_BAR_WIDTH = 20
 
 
 def _audit_verdict(audit: dict[str, Any]) -> str:
-    if audit.get("status") in ("unavailable", "abstained"):
-        return str(audit["status"])
-    return "disagrees" if audit.get("disagreement") is True else "agrees"
+    status = audit.get("status")
+    if status in ("unavailable", "abstained"):
+        return str(status)
+    disagreement = audit.get("disagreement")
+    if status == "completed" and isinstance(disagreement, bool):
+        return "disagrees" if disagreement else "agrees"
+    return "unavailable"
 
 
 def decision_audit_line(
@@ -210,14 +224,27 @@ class BenchmarkDisplay:
         # State
         self.results: dict[str, ScenarioResult] = {}
         self.active_scenarios: dict[str, ScenarioDefinition | None] = {}
-        self.active_audit: str | None = None
+        self.active_audits: dict[str, str] = {}
         self._audit_heading_printed = False
         self._warned_unparsed_tool_call: bool = False
         self.started_at = time.time()
         self.rate_limit: RateLimitStatus | None = None
+        self._phase = DisplayPhase.IDLE
 
         # Live footer (lazy init)
         self._live: Live | None = None
+
+    @property
+    def active_audit(self) -> str | None:
+        if not self.active_audits:
+            return None
+        return next(iter(self.active_audits.values()))
+
+    @active_audit.setter
+    def active_audit(self, value: str | None) -> None:
+        self.active_audits.clear()
+        if value is not None:
+            self.active_audits[value] = value
 
     @property
     def active_scenario(self) -> str | None:
@@ -245,6 +272,12 @@ class BenchmarkDisplay:
 
     def start(self) -> None:
         """Print static header, then start the tiny live progress footer."""
+        self.active_scenarios.clear()
+        self.active_audits.clear()
+        self._audit_heading_printed = False
+        self._warned_unparsed_tool_call = False
+        self.rate_limit = None
+        self._phase = DisplayPhase.RUNNING
         try:
             from tool_eval_bench import __version__
 
@@ -267,11 +300,13 @@ class BenchmarkDisplay:
         self._live.start()
 
     def stop(self) -> None:
-        self.active_audit = None
+        self.active_audits.clear()
         self.active_scenarios.clear()
         if self._live:
             self._live.stop()
             self._live = None
+        if self._phase is not DisplayPhase.FINISHED:
+            self._phase = DisplayPhase.STOPPED
 
     async def on_scenario_start(self, scenario: ScenarioDefinition, idx: int, total: int) -> None:
         self.active_scenarios[scenario.id] = scenario
@@ -303,13 +338,13 @@ class BenchmarkDisplay:
         self, scenario: ScenarioDefinition, result: ScenarioResult, phase: AuditPhase
     ) -> None:
         if phase != "started":
-            self.active_audit = None
+            self.active_audits.pop(scenario.id, None)
         if (line := decision_audit_line(scenario.id, result, phase, score_note=False)) is None:
             if phase != "started":
                 self._refresh_footer()
             return
         if phase == "started":
-            self.active_audit = " ".join(line.plain.split()[1:])
+            self.active_audits[scenario.id] = " ".join(line.plain.split()[1:])
             self._refresh_footer()
             return
         if not self._audit_heading_printed:
@@ -328,6 +363,7 @@ class BenchmarkDisplay:
         self, summary: ModelScoreSummary, *, throughput_samples: list | None = None
     ) -> None:
         """Stop the live footer and print the static summary."""
+        self._phase = DisplayPhase.FINISHED
         self.stop()
         if self.rate_limit and self.rate_limit.retries:
             self.console.print(
@@ -392,8 +428,13 @@ class BenchmarkDisplay:
         done, total, elapsed = len(self.results), len(self.scenarios), time.time() - self.started_at
         filled = int((done / max(total, 1)) * 30)
         bar = f"[green]{'█' * filled}[/][dim]{'░' * (30 - filled)}[/]"
-        if self.active_audit:
-            status = f"[bold cyan]⟳[/] [cyan]{escape(self.active_audit)}[/]"
+        if self.active_audits:
+            if len(self.active_audits) == 1:
+                audit_label = next(iter(self.active_audits.values()))
+                status = f"[bold cyan]⟳[/] [cyan]{escape(audit_label)}[/]"
+            else:
+                ids = ", ".join(escape(sid) for sid in self.active_audits)
+                status = f"[bold cyan]⟳[/] [cyan]{len(self.active_audits)} audits active: {ids}[/]"
         elif self.active_scenarios:
             if len(self.active_scenarios) == 1:
                 sid, sc = next(iter(self.active_scenarios.items()))
@@ -403,7 +444,8 @@ class BenchmarkDisplay:
                 ids = ", ".join(escape(sid) for sid in self.active_scenarios)
                 status = f"[bold cyan]⟳[/] [bold]{len(self.active_scenarios)} active: {ids}[/]"
         else:
-            status = "[bold green]✓ Complete[/]" if done >= total else "[dim]Waiting…[/]"
+            is_complete = self._phase is DisplayPhase.FINISHED or (total > 0 and done >= total)
+            status = "[bold green]✓ Complete[/]" if is_complete else "[dim]Waiting…[/]"
         throttle = ""
         if self.rate_limit and self.rate_limit.retries:
             detail = (

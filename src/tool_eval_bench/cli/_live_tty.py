@@ -8,8 +8,72 @@ import logging
 import signal
 import sys
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from enum import Enum
 
 logger = logging.getLogger(__name__)
+
+
+class _ShutdownPhase(Enum):
+    """Lifecycle of graceful vs. forced termination for live terminal monitors."""
+
+    RUNNING = "running"
+    STOPPING = "stopping"
+    FORCE_EXIT = "force_exit"
+
+
+class _ReaderState(Enum):
+    """Registration lifecycle of the asyncio stdin reader file descriptor."""
+
+    DETACHED = "detached"
+    ATTACHED = "attached"
+    EOF = "eof"
+
+
+@dataclass(frozen=True)
+class _FlashBanner:
+    """Transient banner message paired with its remaining display ticks."""
+
+    message: str
+    ticks_left: int
+
+    def __post_init__(self) -> None:
+        if self.ticks_left <= 0:
+            raise ValueError(f"ticks_left must be positive, got {self.ticks_left}")
+
+    def tick(self) -> _FlashBanner | None:
+        """Advance one tick, returning None once the banner expires."""
+        remaining = self.ticks_left - 1
+        return _FlashBanner(self.message, remaining) if remaining > 0 else None
+
+
+@dataclass
+class LiveShutdownState:
+    """Signal, terminal-restore, and stop state shared by live terminal monitors."""
+
+    stop_event: asyncio.Event = field(default_factory=asyncio.Event)
+    phase: _ShutdownPhase = _ShutdownPhase.RUNNING
+    received_hup: bool = False
+    tty_restore: Callable[[], None] | None = None
+
+    def set_tty_restore(self, fn: Callable[[], None] | None) -> None:
+        self.tty_restore = fn
+
+    def restore_tty(self) -> None:
+        if self.tty_restore is not None:
+            with contextlib.suppress(OSError, ValueError):
+                self.tty_restore()
+
+    def request_stop(self, sig: signal.Signals) -> _ShutdownPhase:
+        """Advance shutdown state for *sig* and return the resulting phase."""
+        if hasattr(signal, "SIGHUP") and sig == signal.SIGHUP:
+            self.received_hup = True
+        if self.phase is _ShutdownPhase.RUNNING:
+            self.phase = _ShutdownPhase.STOPPING
+            self.stop_event.set()
+        else:
+            self.phase = _ShutdownPhase.FORCE_EXIT
+        return self.phase
 
 
 def leave_alt_screen() -> None:
@@ -93,29 +157,39 @@ async def wait_for_poll_or_reset(
 
     reset = asyncio.Event()
     loop = asyncio.get_running_loop()
-    reader_added = False
+    reader_state = _ReaderState.DETACHED
+
+    def _detach_reader(target_state: _ReaderState) -> None:
+        nonlocal reader_state
+        if reader_state is _ReaderState.ATTACHED:
+            reader_state = target_state
+            try:
+                loop.remove_reader(fd)
+            except (OSError, ValueError):
+                logger.debug("Failed to remove stdin reader")
+
     try:
         tty.setcbreak(fd)
         if set_tty_restore is not None:
             set_tty_restore(_restore_tty)
 
         def _on_key() -> None:
-            nonlocal reader_added
             try:
                 ch = sys.stdin.read(1)
             except (OSError, ValueError):
                 ch = ""
             if ch == "":
-                if reader_added:
-                    reader_added = False
-                    with contextlib.suppress(OSError, ValueError):
-                        loop.remove_reader(fd)
+                _detach_reader(_ReaderState.EOF)
                 return
             if ch == "\x12":
                 reset.set()
 
-        loop.add_reader(fd, _on_key)
-        reader_added = True
+        reader_state = _ReaderState.ATTACHED
+        try:
+            loop.add_reader(fd, _on_key)
+        except BaseException:
+            reader_state = _ReaderState.DETACHED
+            raise
         stop_task = asyncio.create_task(stop.wait())
         reset_task = asyncio.create_task(reset.wait())
         try:
@@ -129,11 +203,7 @@ async def wait_for_poll_or_reset(
             reset_task.cancel()
             await asyncio.gather(stop_task, reset_task, return_exceptions=True)
     finally:
-        if reader_added:
-            try:
-                loop.remove_reader(fd)
-            except (OSError, ValueError):
-                logger.debug("Failed to remove stdin reader")
+        _detach_reader(_ReaderState.DETACHED)
         _restore_tty()
         if set_tty_restore is not None:
             set_tty_restore(None)

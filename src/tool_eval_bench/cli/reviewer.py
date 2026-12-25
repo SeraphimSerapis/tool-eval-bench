@@ -23,7 +23,8 @@ import json
 import logging
 import math
 import os
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from tool_eval_bench.adapters.wire_format import resolve_wire_format
@@ -48,6 +49,92 @@ logger = logging.getLogger(__name__)
 REVIEWER_BASE_URL_ENV = "TOOL_EVAL_REVIEWER_BASE_URL"
 REVIEWER_MODEL_ENV = "TOOL_EVAL_REVIEWER_MODEL"
 REVIEWER_API_KEY_ENV = "TOOL_EVAL_REVIEWER_API_KEY"
+
+_CONNECTION_KEYS = ("base_url", "model", "api_key", "unbound_api_key", "headers", "session_header")
+
+
+@dataclass(frozen=True)
+class BoundApiKey:
+    """API key explicitly provided or bound to the reviewer's own origin."""
+
+    value: str
+
+
+@dataclass(frozen=True)
+class UnboundEnvApiKey:
+    """Environment API key without its own URL (applies only to the benchmarked server)."""
+
+    value: str
+
+
+ReviewerCredential = BoundApiKey | UnboundEnvApiKey | None
+
+
+@dataclass(frozen=True)
+class ReviewerConnection(Mapping[str, Any]):
+    """Reviewer endpoint, model, headers, and mutually exclusive credential."""
+
+    base_url: str | None = None
+    model: str | None = None
+    credential: ReviewerCredential = None
+    headers: Mapping[str, str] | None = None
+    session_header: str | None = None
+
+    @property
+    def api_key(self) -> str | None:
+        return self.credential.value if isinstance(self.credential, BoundApiKey) else None
+
+    @property
+    def unbound_api_key(self) -> str | None:
+        return self.credential.value if isinstance(self.credential, UnboundEnvApiKey) else None
+
+    def __getitem__(self, key: str) -> Any:
+        if key == "base_url":
+            return self.base_url
+        if key == "model":
+            return self.model
+        if key == "api_key":
+            return self.api_key
+        if key == "unbound_api_key":
+            return self.unbound_api_key
+        if key == "headers":
+            return self.headers
+        if key == "session_header":
+            return self.session_header
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(_CONNECTION_KEYS)
+
+    def __len__(self) -> int:
+        return len(_CONNECTION_KEYS)
+
+
+def _normalize_connection(
+    connection: ReviewerConnection | Mapping[str, Any],
+) -> ReviewerConnection:
+    """Validate and coerce a plain mapping into a :class:`ReviewerConnection`."""
+    if isinstance(connection, ReviewerConnection):
+        return connection
+    raw_api = connection.get("api_key")
+    raw_unbound = connection.get("unbound_api_key")
+    if raw_api and raw_unbound:
+        raise ValueError("Reviewer connection cannot supply both 'api_key' and 'unbound_api_key'")
+    credential: ReviewerCredential
+    if raw_api:
+        credential = BoundApiKey(str(raw_api))
+    elif raw_unbound:
+        credential = UnboundEnvApiKey(str(raw_unbound))
+    else:
+        credential = None
+    return ReviewerConnection(
+        base_url=connection.get("base_url"),
+        model=connection.get("model"),
+        credential=credential,
+        headers=connection.get("headers"),
+        session_header=connection.get("session_header"),
+    )
+
 
 #: Every ``--reviewer*`` destination; any of them set enables the reviewer.
 REVIEWER_DESTS = (
@@ -110,14 +197,14 @@ def prepare_reviewer_args(args: argparse.Namespace, parser: argparse.ArgumentPar
         parser.error(f"--reviewer-provider: {exc}")
     connection = _connection(args, provider, parser)
     args._reviewer_connection = connection
-    if connection["base_url"] is None and connection["model"] is None:
+    if connection.base_url is None and connection.model is None:
         parser.error(
             "A reviewer needs --reviewer-model (to review with another model on the same "
             f"server) or --reviewer-base-url, or {REVIEWER_MODEL_ENV} / {REVIEWER_BASE_URL_ENV}"
         )
-    if connection["base_url"] is not None:
+    if connection.base_url is not None:
         try:
-            validate_http_url(connection["base_url"], what="--reviewer-base-url")
+            validate_http_url(connection.base_url, what="--reviewer-base-url")
         except ValueError as exc:
             parser.error(str(exc))
     _validate_ranges(args, parser)
@@ -133,7 +220,7 @@ def prepare_reviewer_args(args: argparse.Namespace, parser: argparse.ArgumentPar
 
 def _connection(
     args: argparse.Namespace, provider: ProviderSettings | None, parser: argparse.ArgumentParser
-) -> dict[str, Any]:
+) -> ReviewerConnection:
     """The reviewer's own URL, model, key, and headers, before any inheritance.
 
     A provider's or the environment's key and headers belong to the URL they
@@ -164,36 +251,43 @@ def _connection(
         unbound_key, default_key = default_key, None
     model = args.reviewer_model or default_model
     api_key = args.reviewer_api_key or default_key
-    env_headers = default_headers
+    credential: ReviewerCredential
+    if api_key:
+        credential = BoundApiKey(api_key)
+    elif unbound_key:
+        credential = UnboundEnvApiKey(unbound_key)
+    else:
+        credential = None
     session_header = args.reviewer_session_header or default_session
     try:
-        headers = merge_headers(env_headers, parse_header_pairs(args.reviewer_header))
+        headers = merge_headers(default_headers, parse_header_pairs(args.reviewer_header))
     except ValueError as exc:
         parser.error(f"--reviewer-header: {exc}")
-    return {
-        "base_url": base_url,
-        "model": model,
-        "api_key": api_key,
-        "unbound_api_key": unbound_key,
-        "headers": headers or None,
-        "session_header": session_header,
-    }
+    return ReviewerConnection(
+        base_url=base_url,
+        model=model,
+        credential=credential,
+        headers=headers or None,
+        session_header=session_header,
+    )
 
 
 def connection_api_key(
-    connection: Mapping[str, Any], main_base_url: str, main_api_key: str | None
+    connection: ReviewerConnection | Mapping[str, Any], main_base_url: str, main_api_key: str | None
 ) -> str | None:
     """The key the reviewer authenticates with, never one bound to another origin.
 
     An explicit or origin-bound key wins. The environment key without its own
     URL, and the run's key, only go to the benchmarked server.
     """
-    if connection.get("api_key"):
-        return str(connection["api_key"])
-    if not same_server(connection.get("base_url"), main_base_url):
+    conn = _normalize_connection(connection)
+    if isinstance(conn.credential, BoundApiKey):
+        return conn.credential.value
+    if not same_server(conn.base_url, main_base_url):
         return None
-    unbound = connection.get("unbound_api_key")
-    return str(unbound) if unbound else main_api_key
+    if isinstance(conn.credential, UnboundEnvApiKey):
+        return conn.credential.value
+    return main_api_key
 
 
 def _validate_ranges(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
@@ -365,22 +459,28 @@ def build_reviewer_settings(
     main_headers: Mapping[str, str] | None,
     main_session_header: str | None,
     main_extra_params: Mapping[str, Any] | None,
+    connection: ReviewerConnection | Mapping[str, Any] | None = None,
 ) -> ReviewerSettings:
     """The reviewer the service receives. Temperature, timeout, and seed stay
     None when not given, so the service inherits the run's final values (the
     CLI scales ``--timeout`` for context pressure after this point)."""
-    connection: dict[str, Any] = getattr(args, "_reviewer_connection", None) or {}
-    base_url = connection.get("base_url")
+    raw_connection: ReviewerConnection | Mapping[str, Any] = (
+        connection
+        if connection is not None
+        else (getattr(args, "_reviewer_connection", None) or ReviewerConnection())
+    )
+    conn = _normalize_connection(raw_connection)
+    base_url = conn.base_url
     shared = same_server(base_url, main_base_url)
-    api_key = connection_api_key(connection, main_base_url, main_api_key)
-    headers = connection.get("headers")
+    api_key = connection_api_key(conn, main_base_url, main_api_key)
+    headers = dict(conn.headers) if conn.headers is not None else None
     if headers is None and shared and main_headers:
         # A reviewer with a key of its own keeps the run's other headers but
         # not its Authorization, which the adapter would apply over the key.
         headers = (
             dict(main_headers) if api_key == main_api_key else without_auth_headers(main_headers)
         )
-    session_header = connection.get("session_header") or (main_session_header if shared else None)
+    session_header = conn.session_header or (main_session_header if shared else None)
     wire_format = getattr(args, "reviewer_format", None)
     effective_url = base_url or main_base_url
     effective_format_arg = (

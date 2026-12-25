@@ -13,7 +13,12 @@ from tool_eval_bench.cli import commands as _commands
 from tool_eval_bench.cli import history as _history
 from tool_eval_bench.cli import leaderboard as _leaderboard
 from tool_eval_bench.cli.headless import exit_invalid_arguments
-from tool_eval_bench.cli.modes import matrix_requested, sends_system_prompt
+from tool_eval_bench.cli.modes import (
+    InvocationKind,
+    LocalCommandKind,
+    resolve_execution_plan,
+    sends_system_prompt,
+)
 from tool_eval_bench.domain.scenarios import CATEGORY_LABELS, Category
 
 
@@ -116,36 +121,35 @@ def handle_local_command(
     **_: Any,
 ) -> bool:
     """Handle a command that does not need inference-server discovery."""
-    if args.history:
+    plan = resolve_execution_plan(args)
+    if plan.kind is not InvocationKind.LOCAL_COMMAND or plan.local_command is None:
+        return False
+    cmd = plan.local_command
+    if cmd is LocalCommandKind.HISTORY:
         _reject_json(args, "--history")
         _history.print_history(console)
-    elif args.leaderboard:
+    elif cmd is LocalCommandKind.LEADERBOARD:
         _reject_json(args, "--leaderboard")
         _leaderboard.print_leaderboard(console)
-    elif args.export:
+    elif cmd is LocalCommandKind.EXPORT:
         if args.export != "json":
             _reject_json(args, f"--export {args.export}")
         _leaderboard.export_runs(console, fmt=args.export, output=args.export_output)
-    elif args.compare:
-        if getattr(args, "retest_diffs", False):
-            _reject_json(args, "--retest-diffs")
-            from tool_eval_bench.cli.retest_diffs import run_retest_diffs_command
+    elif cmd is LocalCommandKind.RETEST_DIFFS:
+        _reject_json(args, "--retest-diffs")
+        from tool_eval_bench.cli.retest_diffs import run_retest_diffs_command
 
-            run_retest_diffs_command(args, console)
-        else:
-            _reject_json(args, "--compare")
-            _history.compare_runs(console, args.compare[0], args.compare[1])
-    elif getattr(args, "drift_diff", None) or (
-        not getattr(args, "drift", False)
-        and getattr(args, "drift_ref", None)
-        and getattr(args, "drift_cand", None)
-    ):
+        run_retest_diffs_command(args, console)
+    elif cmd is LocalCommandKind.COMPARE:
+        _reject_json(args, "--compare")
+        _history.compare_runs(console, args.compare[0], args.compare[1])
+    elif cmd is LocalCommandKind.DRIFT_DIFF:
         from tool_eval_bench.cli.drift import run_drift_diff_command
         from tool_eval_bench.cli.headless import HeadlessConsole
 
         diff_console: Console = HeadlessConsole() if getattr(args, "json", False) else console
         run_drift_diff_command(args, diff_console)
-    elif getattr(args, "serve", False):
+    elif cmd is LocalCommandKind.SERVE:
         _reject_json(args, "--serve")
         from tool_eval_bench.web import run_web_server
 
@@ -156,32 +160,25 @@ def handle_local_command(
             output_dir=getattr(args, "output_dir", None),
             redact_url=bool(getattr(args, "redact_url", False)),
         )
-    elif (
-        getattr(args, "card", None) is not None
-        or getattr(args, "card_run", None)
-        or getattr(args, "card_terminal", False)
-        or getattr(args, "card_vs", None) is not None
-        or getattr(args, "card_vs_run", None)
-    ):
+    elif cmd is LocalCommandKind.CARD:
         _reject_json(args, "--card")
         from tool_eval_bench.cli.card import run_card_command
 
         run_card_command(args, console)
-    elif getattr(args, "delete", None) is not None:
-        # Ahead of --dry-run, which a delete reads as "list, do not delete".
+    elif cmd is LocalCommandKind.DELETE:
         _reject_json(args, "--delete")
         from tool_eval_bench.cli.delete import run_delete_command
 
         run_delete_command(args, console)
-    elif args.dry_run:
-        if matrix_requested(args):
+    elif cmd is LocalCommandKind.DRY_RUN:
+        if plan.dry_run_plan is not None and plan.dry_run_plan.kind is InvocationKind.MATRIX:
             from tool_eval_bench.cli.matrix import render_matrix_dry_run
 
             render_matrix_dry_run(args, console)
         else:
             _render_dry_run(args, console)
-    else:
-        return False
+    else:  # pragma: no cover - exhaustive over LocalCommandKind
+        raise AssertionError(f"Unhandled LocalCommandKind: {cmd!r}")
     return True
 
 
