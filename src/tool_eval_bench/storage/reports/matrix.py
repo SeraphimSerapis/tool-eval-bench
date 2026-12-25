@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping, Sequence
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,31 @@ from tool_eval_bench.storage.reports._common import (
     held_out_ids,
 )
 from tool_eval_bench.storage.reports.mode import ModeReport, write_mode_report
+
+
+class MatrixWarningCode(str, Enum):
+    """Structured codes for well-known matrix highlight warnings."""
+
+    PARTIAL_COVERAGE_FALLBACK = "partial_coverage_fallback"
+
+
+PARTIAL_COVERAGE_FALLBACK_WARNING = (
+    "No completed cell achieved 100% scenario coverage (0 excluded scenarios, "
+    "0 withheld trials). Highlights fall back to coverage-weighted effective score "
+    "(score * completion_rate / 100) and are marked partial-coverage."
+)
+
+_STRUCTURED_WARNING_CODES: Mapping[str, MatrixWarningCode] = {
+    PARTIAL_COVERAGE_FALLBACK_WARNING: MatrixWarningCode.PARTIAL_COVERAGE_FALLBACK,
+}
+
+
+def _matrix_warning_key(note: str) -> tuple[str, str]:
+    """Return a structured deduplication key for a matrix warning or advisory."""
+    code = _STRUCTURED_WARNING_CODES.get(note)
+    if code is not None:
+        return ("code", code.value)
+    return ("text", note)
 
 
 def _relative_path(target_path: str, folder: Path | None) -> str:
@@ -273,14 +299,19 @@ def matrix_sweep_report(
             ]
         )
 
+    seen_keys: set[tuple[str, str]] = set()
+    if highlights.partial_coverage_fallback:
+        seen_keys.add(("code", MatrixWarningCode.PARTIAL_COVERAGE_FALLBACK.value))
+
     all_notes = [*highlights.warnings, *advisories]
     # Avoid duplicating the partial-coverage fallback notice already rendered above.
     deduped_notes: list[str] = []
     for note in all_notes:
-        if "coverage-weighted effective score" in note and highlights.partial_coverage_fallback:
+        key = _matrix_warning_key(note)
+        if key in seen_keys:
             continue
-        if note not in deduped_notes:
-            deduped_notes.append(note)
+        seen_keys.add(key)
+        deduped_notes.append(note)
     if deduped_notes:
         body.extend(["> [!NOTE]"])
         for note in deduped_notes:
@@ -415,7 +446,9 @@ def matrix_sweep_report(
 
     # Flake Breakdown (scenario IDs only, safe for held-out packs)
     flaky_rows = [
-        (o, o.metrics) for o in outcomes if o.metrics is not None and o.metrics.flaky_scenario_ids
+        (o, o.metrics)
+        for o in outcomes
+        if o.status == "completed" and o.metrics is not None and o.metrics.flaky_scenario_ids
     ]
     if multi_trial and flaky_rows:
         body.extend(

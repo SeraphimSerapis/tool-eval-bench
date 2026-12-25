@@ -221,7 +221,10 @@ def _stored_plan_run(**overrides: Any) -> dict[str, Any]:
         "weight_by_difficulty": False,
     }
     values.update(overrides)
-    return {"config": build_run_config(RunSettings(**values), scenarios=scenarios, metadata={})}
+    return {
+        "status": "interrupted",
+        "config": build_run_config(RunSettings(**values), scenarios=scenarios, metadata={}),
+    }
 
 
 def _stored_plan_result(sid: str, **overrides: Any) -> dict[str, Any]:
@@ -282,7 +285,7 @@ def test_plan_accepts_another_spelling_of_the_same_endpoint() -> None:
 
 def test_plan_rejects_runs_without_a_scenario_list() -> None:
     with pytest.raises(ResumeRejected, match="scenario list"):
-        plan_stored_resume({"config": {"model": "m"}}, [], base_url=_URL)
+        plan_stored_resume({"status": "interrupted", "config": {"model": "m"}}, [], base_url=_URL)
 
 
 def test_plan_rejects_held_out_pack_scenarios() -> None:
@@ -336,21 +339,49 @@ def test_result_requires_rerun_for_corrupt_checkpoints() -> None:
     from tool_eval_bench.application.resume import result_requires_rerun
 
     assert result_requires_rerun({}) is True
+    assert result_requires_rerun(_stored_plan_result("  ")) is True
+    assert result_requires_rerun({**_stored_plan_result("TC-01"), "scenario_id": 123}) is True
     assert result_requires_rerun(_stored_plan_result("TC-01", raw_log=" ")) is True
     assert result_requires_rerun(_stored_plan_result("TC-01", status="weird")) is True
     assert result_requires_rerun(_stored_plan_result("TC-01", status="pass", points=True)) is True
+    assert (
+        result_requires_rerun(
+            _stored_plan_result("TC-01", status="partial", points=1, failure_kind="timeout")
+        )
+        is False
+    )
+    assert result_requires_rerun(_stored_plan_result("TC-01", failure_kind="timeout")) is True
     assert result_requires_rerun(_stored_plan_result("TC-01")) is False
 
 
-def test_stored_resume_guards_completed_runs_and_corrupt_numbers() -> None:
-    completed = _stored_plan_run()
-    completed["status"] = "completed"
-    with pytest.raises(ResumeRejected, match="already completed"):
-        plan_stored_resume(completed, [], base_url=_URL)
+@pytest.mark.parametrize(
+    ("status", "expected_error"),
+    [
+        ("interrupted", None),
+        ("running", None),
+        ("completed", "already completed"),
+        ("failed", "cannot be resumed"),
+        ("", "cannot be resumed"),
+        (None, "cannot be resumed"),
+        ("bogus", "cannot be resumed"),
+    ],
+)
+def test_plan_requires_explicit_resumable_status(
+    status: str | None, expected_error: str | None
+) -> None:
+    run = _stored_plan_run()
+    run["status"] = status
+    if expected_error is None:
+        plan = plan_stored_resume(run, [], base_url=_URL)
+        assert [s.id for s in plan.remaining] == ["TC-01", "TC-02", "TC-03"]
+    else:
+        with pytest.raises(ResumeRejected, match=expected_error):
+            plan_stored_resume(run, [], base_url=_URL)
 
+
+def test_stored_resume_guards_corrupt_numbers() -> None:
     for key, value in (("temperature", float("nan")), ("max_turns", None)):
         bad = _stored_plan_run()
-        bad["status"] = "interrupted"
         bad["config"] = {**bad["config"], key: value}
         with pytest.raises(ResumeRejected, match=key):
             plan_stored_resume(bad, [], base_url=_URL)
@@ -418,8 +449,19 @@ def _fixed_fill(fill: int, context_size: int = _PRESSURE_CONTEXT, ratio: float =
             _pressure_dict(0.5, context_size=65_536),
             "context_pressure fill",
         ),
+        (
+            {**_pressure_dict(0.5), "fill_tokens_requested": None},
+            {**_pressure_dict(0.8), "fill_tokens_requested": None},
+            "context_pressure ratio (was 0.5, now 0.8)",
+        ),
     ],
-    ids=["ratio-differs", "added", "removed", "context-size-changes-fill"],
+    ids=[
+        "ratio-differs",
+        "added",
+        "removed",
+        "context-size-changes-fill",
+        "null-fill-tokens-ratio-differs",
+    ],
 )
 def test_resume_refuses_a_pressure_change(
     previous: dict[str, Any], current: dict[str, Any] | None, expected: str

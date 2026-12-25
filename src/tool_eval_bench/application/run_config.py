@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from operator import attrgetter
-from typing import Any
+from typing import Any, Literal
 
 from tool_eval_bench.adapters.wire_format import detect_wire_format, resolve_wire_format
 from tool_eval_bench.application.decision_audit import DecisionJudgeSet, decision_judge_config
@@ -165,6 +165,13 @@ class ConfigField:
     fingerprint_view: Callable[[Any], Any] | None = None
 
 
+def _pressure_mode(cfg: dict[str, Any] | None) -> Literal["off", "fixed_tokens", "ratio"]:
+    """Classify a context-pressure config dict into its active mode."""
+    if not cfg:
+        return "off"
+    return "fixed_tokens" if cfg.get("fill_tokens_requested") is not None else "ratio"
+
+
 def _pressure_mismatch(previous: Any, current: dict[str, Any] | None) -> str | None:
     """Name a context-pressure difference that would merge two fill levels into one run.
 
@@ -181,38 +188,55 @@ def _pressure_mismatch(previous: Any, current: dict[str, Any] | None) -> str | N
     """
     if not previous and not current:
         return None
-    if not previous or not current:
-        return (
-            f"context_pressure (was {_pressure_setting(previous)}, "
-            f"now {_pressure_setting(current)})"
+    if not isinstance(previous, dict) or not previous or not current:
+        prev_label = (
+            _pressure_setting(previous)
+            if previous is None or isinstance(previous, dict)
+            else repr(previous)
         )
+        return f"context_pressure (was {prev_label}, now {_pressure_setting(current)})"
+    prev_mode = _pressure_mode(previous)
+    curr_mode = _pressure_mode(current)
     # A --context-fill-tokens run is identified by its token count; its
     # ratio is derived from the window and drifts with it.
-    if previous.get("fill_tokens_requested") != current.get("fill_tokens_requested"):
+    if prev_mode != curr_mode:
         return (
             f"context_pressure fill (was {_pressure_setting(previous)}, "
             f"now {_pressure_setting(current)})"
         )
-    if "fill_tokens_requested" in current:
+    if curr_mode == "fixed_tokens":
+        if previous.get("fill_tokens_requested") != current.get("fill_tokens_requested"):
+            return (
+                f"context_pressure fill (was {_pressure_setting(previous)}, "
+                f"now {_pressure_setting(current)})"
+            )
         return None
-    if previous.get("ratio") != current["ratio"]:
-        return f"context_pressure ratio (was {previous.get('ratio')}, now {current['ratio']})"
+    if previous.get("ratio") != current.get("ratio"):
+        return f"context_pressure ratio (was {previous.get('ratio')}, now {current.get('ratio')})"
     # Runs from before tokenizer calibration recorded no target.
     old_target = previous.get("fill_tokens_target")
-    if old_target is not None and old_target != current["fill_tokens_target"]:
+    new_target = current.get("fill_tokens_target")
+    if old_target is not None and old_target != new_target:
+        new_label = (
+            f"{new_target:,}"
+            if isinstance(new_target, int) and not isinstance(new_target, bool)
+            else str(new_target)
+        )
         return (
             f"context_pressure fill (was {old_target:,} tokens, "
-            f"now {current['fill_tokens_target']:,}; the context size changed)"
+            f"now {new_label}; the context size changed)"
         )
     return None
 
 
 def _pressure_setting(value: dict[str, Any] | None) -> str:
     """The pressure a run asked for: a ratio, a token count, or off."""
-    if not value:
+    mode = _pressure_mode(value)
+    if mode == "off" or not value:
         return "off"
-    requested = value.get("fill_tokens_requested")
-    return f"{requested:,} tokens" if requested is not None else str(value["ratio"])
+    if mode == "fixed_tokens":
+        return f"{value['fill_tokens_requested']:,} tokens"
+    return str(value.get("ratio"))
 
 
 def _pressure_fingerprint(value: dict[str, Any]) -> dict[str, Any]:
@@ -224,7 +248,7 @@ def _pressure_fingerprint(value: dict[str, Any]) -> dict[str, Any]:
     pressure runs in separate cohorts.
     """
     dropped = {"fill_tokens"}
-    if "fill_tokens_requested" in value:
+    if _pressure_mode(value) == "fixed_tokens":
         # A fixed fill sends the same filler whatever the window; the window
         # and the ratio derived from it do not change what the model sees.
         dropped |= {"ratio", "context_size"}

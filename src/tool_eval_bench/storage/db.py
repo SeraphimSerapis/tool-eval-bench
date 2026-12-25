@@ -14,13 +14,45 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, List, NamedTuple
 
+from tool_eval_bench.domain.models import (
+    RUN_STATUS_COMPLETED,
+    RUN_STATUS_INTERRUPTED,
+    RUN_STATUS_RUNNING,
+)
 from tool_eval_bench.storage._migrations import SCHEMA_VERSION, add_column, init_db
 
 _SCHEMA_VERSION = SCHEMA_VERSION
 _add_column = add_column
+
+
+class RunStatus(StrEnum):
+    """Persisted lifecycle statuses allowed in ``scenario_runs.status``."""
+
+    RUNNING = RUN_STATUS_RUNNING
+    COMPLETED = RUN_STATUS_COMPLETED
+    INTERRUPTED = RUN_STATUS_INTERRUPTED
+    FAILED = "failed"
+
+
+VALID_RUN_STATUSES: frozenset[str] = frozenset(status.value for status in RunStatus)
+
+
+def _validate_run_status(status: object, *, allow_completed: bool = True) -> str:
+    """Validate *status* against ``VALID_RUN_STATUSES`` and return a plain ``str``."""
+    value = status.value if isinstance(status, RunStatus) else status
+    if not isinstance(value, str) or value not in VALID_RUN_STATUSES:
+        allowed = ", ".join(sorted(VALID_RUN_STATUSES))
+        raise ValueError(f"Invalid run status {status!r}; expected one of: {allowed}.")
+    if not allow_completed and value == RUN_STATUS_COMPLETED:
+        raise ValueError(
+            "Cannot mark a run completed via mark_run_status; use upsert_scenario_run()."
+        )
+    return value
+
 
 # Wait rather than fail when another process holds the write lock (concurrent
 # runs against different endpoints share one database file).
@@ -341,13 +373,12 @@ class RunRepository:
 
     def _prepare_run_row(
         self, run_data: dict[str, Any], *, status_override: str | None = None
-    ) -> tuple[tuple[Any, ...], dict[str, str], bool, bool]:
-        """Build the column tuple and externalized traces for a run write."""
+    ) -> tuple[tuple[Any, ...], dict[str, str], object]:
+        """Build the column tuple, externalized traces, and raw status for a run write."""
         raw_config = run_data.get("config")
         config_dict = raw_config if isinstance(raw_config, dict) else {}
         raw_scores = run_data.get("scores")
         scores_is_null = "scores" in run_data and raw_scores is None
-        has_scenario_results = isinstance(raw_scores, dict) and "scenario_results" in raw_scores
         scores, traces = (
             ({}, {})
             if scores_is_null
@@ -360,9 +391,12 @@ class RunRepository:
         scores_json = None if scores_is_null else _json_dumps(scores)
         metadata_json = _json_dumps(raw_metadata if raw_metadata is not None else {})
         now = datetime.now(timezone.utc).isoformat()
-        status = (
-            status_override if status_override is not None else run_data.get("status", "completed")
+        raw_status: object = (
+            status_override
+            if status_override is not None
+            else run_data.get("status", RUN_STATUS_COMPLETED)
         )
+        status_value = raw_status.value if isinstance(raw_status, RunStatus) else raw_status
         raw_report_path = run_data.get("report_path")
         report_path = (
             _utf8_safe(raw_report_path) if isinstance(raw_report_path, str) else raw_report_path
@@ -370,7 +404,7 @@ class RunRepository:
         row = (
             _utf8_safe(str(run_data["run_id"])),
             now,
-            _utf8_safe(str(status)),
+            _utf8_safe(str(status_value)),
             _utf8_safe(str(model_name)),
             _json_dumps(config_dict),
             scores_json,
@@ -379,30 +413,34 @@ class RunRepository:
             report_path,
             _utf8_safe(session_id) if session_id is not None else None,
         )
-        return row, traces, scores_is_null, has_scenario_results
+        return row, traces, status_value
 
     def upsert_scenario_run(self, run_data: dict[str, Any], *, force: bool = False) -> None:
         """Persist a scenario-based benchmark run.
 
         Guards an already-``completed`` row from being downgraded to a non-completed
         status unless ``force=True``. Explicit ``completed -> completed`` updates
-        remain allowed.
+        remain allowed. Always validates status against ``VALID_RUN_STATUSES``
+        (after the ``already completed`` downgrade guard) and synchronizes
+        ``scenario_traces`` even when ``scores`` is ``None`` or lacks
+        ``scenario_results``.
         """
-        row_values, traces, scores_is_null, has_scenario_results = self._prepare_run_row(run_data)
+        row_values, traces, raw_status = self._prepare_run_row(run_data)
         run_id = row_values[0]
-        status = row_values[2]
         with self._write_lock:
             with self._require_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                if status != "completed" and not force:
+                if raw_status != RUN_STATUS_COMPLETED and not force:
                     existing = conn.execute(
                         "SELECT status FROM scenario_runs WHERE run_id=?",
                         (run_id,),
                     ).fetchone()
-                    if existing is not None and existing[0] == "completed":
+                    if existing is not None and existing[0] == RUN_STATUS_COMPLETED:
                         raise ValueError(
-                            f"Run {run_id} is already completed and its results cannot be downgraded to {status!r}."
+                            f"Run {run_id} is already completed and its results cannot be downgraded to {raw_status!r}."
                         )
+                status = _validate_run_status(raw_status)
+                row_values = (*row_values[:2], status, *row_values[3:])
                 conn.execute(
                     """
                     INSERT INTO scenario_runs(
@@ -423,8 +461,7 @@ class RunRepository:
                     """,
                     row_values,
                 )
-                if not scores_is_null and has_scenario_results:
-                    conn.execute("DELETE FROM scenario_traces WHERE run_id=?", (run_id,))
+                conn.execute("DELETE FROM scenario_traces WHERE run_id=?", (run_id,))
                 if traces:
                     conn.executemany(
                         """
@@ -434,27 +471,39 @@ class RunRepository:
                         """,
                         [(run_id, scenario_id, raw_log) for scenario_id, raw_log in traces.items()],
                     )
-                if status == "completed":
+                if status == RUN_STATUS_COMPLETED:
                     conn.execute("DELETE FROM run_checkpoints WHERE run_id=?", (run_id,))
 
     def claim_run(self, run_data: dict[str, Any], *, allow_running: bool = False) -> None:
-        """Atomically claim *run_id* in ``running`` state for execution or resume."""
-        row_values, _, _, _ = self._prepare_run_row(run_data, status_override="running")
+        """Atomically claim *run_id* in ``running`` state for execution or resume.
+
+        When an existing non-completed row already carries persisted
+        ``scores_json`` or ``report_path``, keep the entire existing artifact
+        snapshot (``model``, ``config_json``, ``scores_json``,
+        ``metadata_json``, ``run_type``, ``report_path``) together rather than
+        producing a hybrid row pairing stale scores/report with new config or
+        metadata.
+        """
+        row_values, _, raw_status = self._prepare_run_row(
+            run_data, status_override=RunStatus.RUNNING
+        )
+        status = _validate_run_status(raw_status, allow_completed=False)
+        row_values = (*row_values[:2], status, *row_values[3:])
         run_id = row_values[0]
         with self._write_lock:
             with self._require_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 existing = conn.execute(
-                    "SELECT status, scores_json, report_path FROM scenario_runs WHERE run_id=?",
+                    "SELECT status FROM scenario_runs WHERE run_id=?",
                     (run_id,),
                 ).fetchone()
                 if existing is not None:
                     existing_status = existing[0]
-                    if existing_status == "completed":
+                    if existing_status == RUN_STATUS_COMPLETED:
                         raise ValueError(
                             f"Run {run_id} is already completed and its results are immutable."
                         )
-                    if existing_status == "running" and not allow_running:
+                    if existing_status == RUN_STATUS_RUNNING and not allow_running:
                         raise ValueError(f"Run {run_id} is already running in another process.")
                 conn.execute(
                     """
@@ -466,31 +515,96 @@ class RunRepository:
                     ON CONFLICT(run_id) DO UPDATE SET
                       created_at=excluded.created_at,
                       status='running',
-                      model=excluded.model,
-                      config_json=excluded.config_json,
+                      model=CASE
+                        WHEN (
+                          (scenario_runs.scores_json IS NOT NULL
+                            AND scenario_runs.scores_json != ''
+                            AND scenario_runs.scores_json != '{}')
+                          OR scenario_runs.report_path IS NOT NULL
+                        )
+                        THEN scenario_runs.model
+                        ELSE excluded.model
+                      END,
+                      config_json=CASE
+                        WHEN (
+                          (scenario_runs.scores_json IS NOT NULL
+                            AND scenario_runs.scores_json != ''
+                            AND scenario_runs.scores_json != '{}')
+                          OR scenario_runs.report_path IS NOT NULL
+                        )
+                        THEN scenario_runs.config_json
+                        ELSE excluded.config_json
+                      END,
                       scores_json=CASE
-                        WHEN scenario_runs.scores_json IS NOT NULL
-                          AND scenario_runs.scores_json != ''
-                          AND scenario_runs.scores_json != '{}'
+                        WHEN (
+                          (scenario_runs.scores_json IS NOT NULL
+                            AND scenario_runs.scores_json != ''
+                            AND scenario_runs.scores_json != '{}')
+                          OR scenario_runs.report_path IS NOT NULL
+                        )
                         THEN scenario_runs.scores_json
                         ELSE excluded.scores_json
                       END,
-                      metadata_json=excluded.metadata_json,
-                      run_type=excluded.run_type,
-                      report_path=COALESCE(scenario_runs.report_path, excluded.report_path),
+                      metadata_json=CASE
+                        WHEN (
+                          (scenario_runs.scores_json IS NOT NULL
+                            AND scenario_runs.scores_json != ''
+                            AND scenario_runs.scores_json != '{}')
+                          OR scenario_runs.report_path IS NOT NULL
+                        )
+                        THEN scenario_runs.metadata_json
+                        ELSE excluded.metadata_json
+                      END,
+                      run_type=CASE
+                        WHEN (
+                          (scenario_runs.scores_json IS NOT NULL
+                            AND scenario_runs.scores_json != ''
+                            AND scenario_runs.scores_json != '{}')
+                          OR scenario_runs.report_path IS NOT NULL
+                        )
+                        THEN scenario_runs.run_type
+                        ELSE excluded.run_type
+                      END,
+                      report_path=CASE
+                        WHEN (
+                          (scenario_runs.scores_json IS NOT NULL
+                            AND scenario_runs.scores_json != ''
+                            AND scenario_runs.scores_json != '{}')
+                          OR scenario_runs.report_path IS NOT NULL
+                        )
+                        THEN scenario_runs.report_path
+                        ELSE excluded.report_path
+                      END,
                       session_id=COALESCE(excluded.session_id, scenario_runs.session_id)
                     """,
                     row_values,
                 )
 
-    def mark_run_status(self, run_id: str, status: str) -> None:
-        """Update status of a non-completed run row; completed rows stay immutable."""
+    def mark_run_status(self, run_id: str, status: str) -> bool:
+        """Update status of a non-completed run row; completed rows stay immutable.
+
+        Returns ``True`` when a row is updated and ``False`` when the run does
+        not exist or is already ``completed`` (immutable no-op). For missing or
+        non-completed rows, *status* must be one of ``running``, ``interrupted``,
+        or ``failed``; ``completed`` must go through ``upsert_scenario_run``.
+        """
         with self._write_lock:
             with self._require_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                existing = conn.execute(
+                    "SELECT status FROM scenario_runs WHERE run_id=?",
+                    (run_id,),
+                ).fetchone()
+                if existing is not None and existing[0] == RUN_STATUS_COMPLETED:
+                    return False
+                validated = _validate_run_status(status, allow_completed=False)
+                if existing is None:
+                    return False
                 conn.execute(
-                    "UPDATE scenario_runs SET status=? WHERE run_id=? AND status != 'completed'",
-                    (status, run_id),
+                    "UPDATE scenario_runs SET status=? WHERE run_id=? AND status != ?",
+                    (validated, run_id, RUN_STATUS_COMPLETED),
                 )
+                return True
 
     def checkpoint_scenario_result(self, run_id: str, result: dict[str, Any]) -> None:
         """Durably record one finished scenario mid-run."""

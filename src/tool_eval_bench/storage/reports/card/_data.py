@@ -111,8 +111,9 @@ def window_capped(data: CardData) -> bool:
     """A long preset that finished but stopped short of 128K because the window capped it.
 
     A failed cell can also leave the sweep short, so any failed cell rules the
-    claim out. When the window is known, the 128K request must also not fit it,
-    by the same test the planner uses to drop depths.
+    claim out. When the context window is unknown, capping cannot be claimed.
+    Otherwise, the 128K request must not fit the window, by the same test the
+    planner uses to drop depths.
     """
     if not (
         data.perf_preset == "long"
@@ -123,7 +124,7 @@ def window_capped(data: CardData) -> bool:
     ):
         return False
     if data.max_context is None:
-        return True
+        return False
     request = LONG_PRESET_DEPTH + (data.perf_pp or 0) + (data.perf_tg or 0)
     return request + CHAT_TEMPLATE_HEADROOM > data.max_context
 

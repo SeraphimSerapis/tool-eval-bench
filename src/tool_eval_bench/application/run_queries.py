@@ -12,6 +12,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from tool_eval_bench.domain.models import RUN_STATUS_COMPLETED
 from tool_eval_bench.storage import db
 
 # The CLI scopes one invocation's session with these; it may not import storage.
@@ -150,15 +151,37 @@ def scenario_results(run_id: str, *, include_traces: bool = False) -> list[dict[
         return repo.get_scenario_results(run_id, include_traces=include_traces)
 
 
+def _get_run_with_checkpoints(
+    repo: Any, run_id: str, *, include_traces: bool = True
+) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+    """Read a run and its checkpoints from one snapshot when supported.
+
+    Omits ``include_traces`` when ``True`` (matching ``resolve_run``) so legacy
+    doubles whose ``get`` or ``get_with_checkpoints`` accepts only ``run_id``
+    remain compatible. Falls back to separate ``get`` and ``get_checkpoints``
+    calls only when ``get_with_checkpoints`` is absent; because those two reads
+    are not atomic, if the first read saw a non-completed row and checkpoints
+    are already empty, re-read the run row once so a concurrent finalization
+    does not surface a stale status alongside cleared checkpoints.
+    """
+    kwargs: dict[str, bool] = {} if include_traces else {"include_traces": False}
+    if "get_with_checkpoints" in dir(repo):
+        return repo.get_with_checkpoints(run_id, **kwargs)
+    run = repo.get(run_id, **kwargs)
+    if run is None:
+        return None
+    checkpoints = repo.get_checkpoints(run_id)
+    if not checkpoints and run.get("status") != RUN_STATUS_COMPLETED:
+        refreshed = repo.get(run_id, **kwargs)
+        if refreshed is not None and refreshed.get("status") == RUN_STATUS_COMPLETED:
+            return refreshed, []
+    return run, checkpoints
+
+
 def resume_state(run_id: str) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
     """Return a run and its checkpoints, for deciding whether it can resume."""
     with closing(_repository()) as repo:
-        if "get_with_checkpoints" in dir(repo):
-            return repo.get_with_checkpoints(run_id)
-        run = repo.get(run_id)
-        if run is None:
-            return None
-        return run, repo.get_checkpoints(run_id)
+        return _get_run_with_checkpoints(repo, run_id, include_traces=True)
 
 
 def run_progress(
@@ -170,12 +193,7 @@ def run_progress(
     needs only statuses and points.
     """
     with closing(_repository()) as repo:
-        if "get_with_checkpoints" in dir(repo):
-            return repo.get_with_checkpoints(run_id, include_traces=include_traces)
-        run = repo.get(run_id, include_traces=include_traces)
-        if run is None:
-            return None
-        return run, repo.get_checkpoints(run_id)
+        return _get_run_with_checkpoints(repo, run_id, include_traces=include_traces)
 
 
 def persist_run(run_data: dict[str, Any]) -> None:

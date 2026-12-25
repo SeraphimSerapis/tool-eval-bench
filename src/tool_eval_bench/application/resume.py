@@ -21,9 +21,15 @@ from tool_eval_bench.application.run_config import (
     build_run_config,
     resume_mismatches,
 )
-from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS
+from tool_eval_bench.domain.models import (
+    DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    RUN_STATUS_COMPLETED,
+    RUN_STATUS_INTERRUPTED,
+    RUN_STATUS_RUNNING,
+)
 from tool_eval_bench.domain.review import ReviewerSettings
 from tool_eval_bench.domain.scenarios import (
+    INFRASTRUCTURE_FAILURE_KINDS,
     ModelScoreSummary,
     ScenarioDefinition,
     ScenarioResult,
@@ -35,8 +41,8 @@ from tool_eval_bench.runner.orchestrator import score_results
 
 logger = logging.getLogger(__name__)
 
-#: Failure kinds that say nothing about the model, so their scenarios rerun.
-_INFRASTRUCTURE_FAILURES = frozenset({"timeout", "connection_error", "server_error"})
+_VALID_SCENARIO_STATUSES = frozenset(status.value for status in ScenarioStatus)
+_RESUMABLE_RUN_STATUSES = frozenset({RUN_STATUS_INTERRUPTED, RUN_STATUS_RUNNING})
 
 #: The CLI's ``--max-turns`` and ``--alpha`` defaults.
 DEFAULT_MAX_TURNS = 8
@@ -74,9 +80,11 @@ def result_requires_rerun(result: dict[str, Any]) -> bool:
     A model outcome is evidence, including ordinary failures and partials.  It
     must not be silently retried into a better score under the same run ID.
     """
-    if not result.get("scenario_id"):
+    scenario_id = result.get("scenario_id")
+    if not isinstance(scenario_id, str) or not scenario_id.strip():
         return True
-    if result.get("status") not in {status.value for status in ScenarioStatus}:
+    status = result.get("status")
+    if status not in _VALID_SCENARIO_STATUSES:
         return True
     points = result.get("points")
     if (
@@ -88,8 +96,8 @@ def result_requires_rerun(result: dict[str, Any]) -> bool:
     if not isinstance(result.get("raw_log"), str) or not result["raw_log"].strip():
         return True
     return (
-        result.get("status") == ScenarioStatus.FAIL.value
-        and result.get("failure_kind") in _INFRASTRUCTURE_FAILURES
+        status == ScenarioStatus.FAIL.value
+        and result.get("failure_kind") in INFRASTRUCTURE_FAILURE_KINDS
     )
 
 
@@ -161,10 +169,14 @@ def plan_stored_resume(
 
     Raises :class:`ResumeRejected` with a message naming what differs.
     """
-    from tool_eval_bench.evals.scenarios import ALL_SCENARIOS_WITH_HARDMODE
-
-    if prev_run.get("status") == "completed":
+    status = prev_run.get("status")
+    if status == RUN_STATUS_COMPLETED:
         raise ResumeRejected("Run is already completed and its results are immutable.")
+    if status not in _RESUMABLE_RUN_STATUSES:
+        raise ResumeRejected(
+            f"Run status {status!r} cannot be resumed; expected one of "
+            f"{', '.join(sorted(_RESUMABLE_RUN_STATUSES))}."
+        )
     if prev_run.get("run_type", "tool_eval") != "tool_eval":
         raise ResumeRejected("Only tool_eval runs can be resumed.")
 
@@ -186,8 +198,9 @@ def plan_stored_resume(
     unknown = [sid for sid in deduped_ids if sid not in by_id]
     if unknown:
         raise ResumeRejected(
-            f"{len(unknown)} scenario(s) in this run are not in the public registry, which "
-            "means a held-out pack. Resume it from the CLI with the same --scenario-pack."
+            f"{len(unknown)} scenario(s) in this run are not in the public registry "
+            "(held-out pack or removed/unknown scenario ID). If this run used a "
+            "held-out pack, resume it from the CLI with the same --scenario-pack."
         )
     scenarios = [by_id[sid] for sid in deduped_ids]
 

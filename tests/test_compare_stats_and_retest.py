@@ -204,16 +204,24 @@ class TestMcNemarAndPairedComparison:
             "direction",
         }
         assert (stats["discordant_pairs"], stats["a_only_pass"], stats["b_only_pass"]) == (1, 0, 1)
-        for kind, expected in (
-            ("timeout", True),
-            ("connection_error", True),
-            ("server_error", True),
-            ("wrong_tool", False),
-            ("empty_turn", False),
-            (None, False),
+        for kind, status, expected in (
+            ("timeout", "fail", True),
+            ("connection_error", "fail", True),
+            ("server_error", "fail", True),
+            ("timeout", "partial", False),
+            ("wrong_tool", "fail", False),
+            ("empty_turn", "fail", False),
+            (None, "fail", False),
         ):
             assert (
-                is_infrastructure_failure_dict(_row("TC-01", points=0, failure_kind=kind))
+                is_infrastructure_failure_dict(
+                    _row(
+                        "TC-01",
+                        points=1 if status == "partial" else 0,
+                        status=status,
+                        failure_kind=kind,
+                    )
+                )
                 is expected
             )
 
@@ -1073,10 +1081,43 @@ class TestWebCompareAndComparisonExports:
             cmp_data["summary"]["regressed"],
             cmp_data["summary"]["unchanged"],
             cmp_data["summary"]["excluded"],
-        ) == (1, 0, 1, 1)
+            cmp_data["summary"]["total_points_a"],
+            cmp_data["summary"]["total_points_b"],
+            cmp_data["summary"]["total_delta"],
+        ) == (1, 0, 1, 1, 1, 3, 2)
         by_id = {d["scenario_id"]: d for d in cmp_data["deltas"]}
         assert by_id["TC-02"]["outcome"] == "excluded" and by_id["TC-02"]["points_delta"] is None
         assert any("Eval rubric version mismatch" in w for w in cmp_data["comparability_warnings"])
+
+        from tool_eval_bench.application.comparison import DeltaOutcome
+
+        ra_ext = _stored_run(
+            "ra_ext",
+            [
+                _row("TC-01", points=2, status="pass"),
+                _row("TC-02", points=2, status="pass"),
+                _row("TC-03", points=True, status="pass"),  # type: ignore[arg-type]
+            ],
+        )
+        rb_ext = _stored_run(
+            "rb_ext",
+            [
+                _row("TC-01", points=0, status="fail"),
+                _row("TC-03", points=0, status="fail"),
+                _row("TC-04", points=2, status="pass"),
+            ],
+        )
+        ext = build_run_comparison(ra_ext, rb_ext, bootstrap_samples=0)
+        ext_by_id = {d["scenario_id"]: d for d in ext["deltas"]}
+        assert ext_by_id["TC-01"]["outcome"] == DeltaOutcome.REGRESSED
+        assert ext_by_id["TC-02"]["outcome"] == DeltaOutcome.REMOVED
+        assert ext_by_id["TC-03"]["outcome"] == DeltaOutcome.UNCHANGED
+        assert ext_by_id["TC-04"]["outcome"] == DeltaOutcome.ADDED
+        assert (
+            ext["summary"]["total_points_a"],
+            ext["summary"]["total_points_b"],
+            ext["summary"]["total_delta"],
+        ) == (2, 0, -2)
 
         rows = [
             {

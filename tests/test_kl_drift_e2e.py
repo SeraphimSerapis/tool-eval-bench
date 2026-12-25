@@ -1119,3 +1119,53 @@ async def test_tokenize_mode_downgrade_stops_sending_ref_prefix_ids_and_warns() 
     assert disabled_client.tokenize_calls == 0
     assert disabled_client.received_prefix_ids == [None for _ in probes]
     assert disabled_pack.capability.warnings == ()
+
+
+def test_comparison_to_dict_rejects_nan_kl_scalar() -> None:
+    from tool_eval_bench.application.kl_drift import comparison_to_dict
+    from tool_eval_bench.domain.kl_drift import (
+        DRIFT_METRIC_VERSION,
+        DRIFT_PACK_FORMAT_VERSION,
+        DriftComparison,
+        StratumDriftSummary,
+    )
+
+    bad_stratum = StratumDriftSummary(
+        stratum="prose",
+        count=1,
+        mean_kl_lb_nats=math.nan,
+        p50_kl_lb_nats=0.0,
+        p95_kl_lb_nats=0.0,
+        p99_kl_lb_nats=0.0,
+        max_kl_lb_nats=0.0,
+        mean_jsd_lb_bits=0.0,
+        p50_jsd_lb_bits=0.0,
+        p95_jsd_lb_bits=0.0,
+        max_jsd_lb_bits=0.0,
+        top1_agreement_rate=1.0,
+        near_tie_rate=0.0,
+        ref_winner_in_cand_topk_rate=1.0,
+        high_tail_uncertainty_rate=0.0,
+        mean_ref_tail_mass=0.0,
+        mean_cand_tail_mass=0.0,
+        numerically_uncertain_count=0,
+        infinite_kl_count=0,
+    )
+    dep = DriftDeploymentInfo(model="m", backend="vllm", base_url="http://***:8000")
+    comp = DriftComparison(
+        metric_version=DRIFT_METRIC_VERSION,
+        format_version=DRIFT_PACK_FORMAT_VERSION,
+        probe_manifest_sha256="0" * 64,
+        comparison_scope="same_engine_drift",
+        ref_deployment=dep,
+        cand_deployment=dep,
+        common_k=1,
+        identity_mode="token_id",
+        total_positions=1,
+        overall_weighted=bad_stratum,
+        overall_macro=bad_stratum,
+        strata=(bad_stratum,),
+        positions=(),
+    )
+    with pytest.raises(ValueError, match="Expected finite KL float"):
+        comparison_to_dict(comp)

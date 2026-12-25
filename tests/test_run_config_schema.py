@@ -243,3 +243,52 @@ def test_cohort_config_sorts_scenario_ids_to_match_config_fingerprint() -> None:
         cohort_config(b), {}
     )
     assert cohort_config(a) == cohort_config(b)
+
+
+def test_pressure_mode_treats_none_fill_tokens_requested_as_ratio() -> None:
+    from tool_eval_bench.application.run_config import (
+        _pressure_fingerprint,
+        _pressure_mismatch,
+        _pressure_mode,
+        _pressure_setting,
+    )
+
+    assert _pressure_mode(None) == "off"
+    assert _pressure_mode({}) == "off"
+    assert _pressure_mode({"fill_tokens_requested": 10_000, "ratio": 0.5}) == "fixed_tokens"
+    null_req = {
+        "fill_tokens_requested": None,
+        "ratio": 0.8,
+        "fill_tokens_target": 24_000,
+        "context_size": 32_768,
+        "fill_tokens": 24_010,
+    }
+    assert _pressure_mode(null_req) == "ratio"
+    assert _pressure_setting(null_req) == "0.8"
+
+    fp = _pressure_fingerprint(null_req)
+    assert "fill_tokens" not in fp
+    assert fp["ratio"] == 0.8
+    assert fp["context_size"] == 32_768
+
+    fixed_fp = _pressure_fingerprint(
+        {
+            "fill_tokens_requested": 10_000,
+            "ratio": 0.5,
+            "context_size": 32_768,
+            "fill_tokens": 10_005,
+        }
+    )
+    assert "ratio" not in fixed_fp
+    assert "context_size" not in fixed_fp
+
+    other_ratio = {**null_req, "ratio": 0.5, "fill_tokens_target": 15_000}
+    assert _pressure_mismatch(other_ratio, null_req) == "context_pressure ratio (was 0.5, now 0.8)"
+    assert _pressure_mismatch("bad", null_req) == "context_pressure (was 'bad', now 0.8)"
+    assert (
+        _pressure_mismatch(
+            {"ratio": 0.5, "fill_tokens_target": 15_000},
+            {"ratio": 0.5, "fill_tokens_target": None},
+        )
+        == "context_pressure fill (was 15,000 tokens, now None; the context size changed)"
+    )

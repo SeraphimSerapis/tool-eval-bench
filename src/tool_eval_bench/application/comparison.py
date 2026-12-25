@@ -13,10 +13,28 @@ from __future__ import annotations
 import math
 import random
 from collections.abc import Mapping, Sequence
+from enum import StrEnum
 from typing import Any
 
-from tool_eval_bench.application.leaderboard import comparability_warnings, compute_mcnemar_stats
-from tool_eval_bench.domain.scenarios import INFRASTRUCTURE_FAILURE_KINDS
+from tool_eval_bench.application.leaderboard import (
+    comparability_warnings,
+    compute_mcnemar_stats,
+)
+from tool_eval_bench.application.leaderboard import (
+    is_infrastructure_failure_dict as is_infrastructure_failure_dict,
+)
+
+
+class DeltaOutcome(StrEnum):
+    """Per-scenario comparison outcome between two benchmark runs."""
+
+    REMOVED = "removed"
+    ADDED = "added"
+    EXCLUDED = "excluded"
+    IMPROVED = "improved"
+    REGRESSED = "regressed"
+    UNCHANGED = "unchanged"
+
 
 _RUBRIC_VERSION_FIELDS: tuple[tuple[str, str], ...] = (
     ("eval_rubric_version", "Eval rubric version"),
@@ -87,9 +105,11 @@ def _effective_run_for_warnings(
     return run
 
 
-def is_infrastructure_failure_dict(result: Mapping[str, Any]) -> bool:
-    """Whether a stored scenario result dict recorded an infrastructure failure."""
-    return result.get("failure_kind") in INFRASTRUCTURE_FAILURE_KINDS
+def _result_points(result: Mapping[str, Any]) -> int:
+    raw = result.get("points")
+    if isinstance(raw, bool) or raw is None:
+        return 0
+    return int(raw)
 
 
 def extract_result_maps(
@@ -172,15 +192,15 @@ def compute_paired_comparison(
     for sc_id in unique_ids:
         ra = map_a.get(sc_id)
         rb = map_b.get(sc_id)
-        if not ra or not rb:
+        if ra is None or rb is None:
             continue
         if is_infrastructure_failure_dict(ra) or is_infrastructure_failure_dict(rb):
             infra_excluded_ids.append(sc_id)
             continue
 
         non_infra_ids.append(sc_id)
-        pts_a = int(ra.get("points") or 0)
-        pts_b = int(rb.get("points") or 0)
+        pts_a = _result_points(ra)
+        pts_b = _result_points(rb)
         st_a = str(ra.get("status") or "fail")
         st_b = str(rb.get("status") or "fail")
 
@@ -284,21 +304,22 @@ def build_run_comparison(
             config_diffs.append("config fingerprints differ")
 
     improved = regressed = unchanged = excluded = 0
+    total_a = total_b = 0
     deltas: list[dict[str, Any]] = []
     for sc_id in all_ids:
         ra = map_a.get(sc_id)
         rb = map_b.get(sc_id)
-        ref = rb or ra or {}
+        ref = rb if rb is not None else (ra if ra is not None else {})
         title = ref.get("title", sc_id)
         category = ref.get("category", "?")
 
-        if ra and not rb:
+        if ra is not None and rb is None:
             deltas.append(
                 {
                     "scenario_id": sc_id,
                     "title": title,
                     "category": category,
-                    "outcome": "removed",
+                    "outcome": DeltaOutcome.REMOVED.value,
                     "points_delta": None,
                     "duration_delta": None,
                     "a": ra,
@@ -306,13 +327,13 @@ def build_run_comparison(
                 }
             )
             continue
-        if rb and not ra:
+        if rb is not None and ra is None:
             deltas.append(
                 {
                     "scenario_id": sc_id,
                     "title": title,
                     "category": category,
-                    "outcome": "added",
+                    "outcome": DeltaOutcome.ADDED.value,
                     "points_delta": None,
                     "duration_delta": None,
                     "a": None,
@@ -329,7 +350,7 @@ def build_run_comparison(
                     "scenario_id": sc_id,
                     "title": title,
                     "category": category,
-                    "outcome": "excluded",
+                    "outcome": DeltaOutcome.EXCLUDED.value,
                     "points_delta": None,
                     "duration_delta": None,
                     "a": ra,
@@ -338,36 +359,35 @@ def build_run_comparison(
             )
             continue
 
-        pts_a = int(ra.get("points") or 0)
-        pts_b = int(rb.get("points") or 0)
+        pts_a = _result_points(ra)
+        pts_b = _result_points(rb)
+        total_a += pts_a
+        total_b += pts_b
         dur_a = float(ra.get("duration_seconds", 0.0) or 0.0)
         dur_b = float(rb.get("duration_seconds", 0.0) or 0.0)
         p_delta = pts_b - pts_a
         if p_delta > 0:
             improved += 1
-            outcome = "improved"
+            outcome = DeltaOutcome.IMPROVED
         elif p_delta < 0:
             regressed += 1
-            outcome = "regressed"
+            outcome = DeltaOutcome.REGRESSED
         else:
             unchanged += 1
-            outcome = "unchanged"
+            outcome = DeltaOutcome.UNCHANGED
 
         deltas.append(
             {
                 "scenario_id": sc_id,
                 "title": title,
                 "category": category,
-                "outcome": outcome,
+                "outcome": outcome.value,
                 "points_delta": p_delta,
                 "duration_delta": round(dur_b - dur_a, 2),
                 "a": ra,
                 "b": rb,
             }
         )
-
-    total_a = sum(int(r.get("points") or 0) for r in results_a if isinstance(r, Mapping))
-    total_b = sum(int(r.get("points") or 0) for r in results_b if isinstance(r, Mapping))
     score_a = _extract_run_score(run_a)
     score_b = _extract_run_score(run_b)
     score_delta = (

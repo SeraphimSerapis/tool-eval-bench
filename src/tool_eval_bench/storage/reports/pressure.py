@@ -5,6 +5,7 @@ One section per pressure level, with the full trace for every scenario run at it
 
 from __future__ import annotations
 
+from enum import Enum
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -17,6 +18,46 @@ from tool_eval_bench.storage.reports._common import (
     held_out_ids,
 )
 from tool_eval_bench.storage.reports.mode import ModeReport, write_mode_report
+
+
+class _BreakingPointDisplay(Enum):
+    """Display states for the pressure-sweep breaking point header line."""
+
+    INTERRUPTED = "interrupted"
+    LOWER_BOUND = "lower_bound"
+    EXACT = "exact"
+    UNSCORED = "unscored"
+    NONE = "none"
+
+
+def _resolve_breaking_point(
+    level_results: list[dict[str, Any]],
+    *,
+    breaking_point: float | None,
+    breaking_point_lower_bound: bool,
+    interrupted: bool,
+    planned_levels: int | None,
+) -> tuple[_BreakingPointDisplay, str]:
+    if interrupted:
+        planned = planned_levels if planned_levels is not None else "?"
+        lb_note = "; lower bound only" if breaking_point_lower_bound else ""
+        return (
+            _BreakingPointDisplay.INTERRUPTED,
+            f"- **Breaking Point**: withheld (interrupted after {len(level_results)} "
+            f"of {planned} levels{lb_note})",
+        )
+    if breaking_point is not None:
+        if breaking_point_lower_bound:
+            return (
+                _BreakingPointDisplay.LOWER_BOUND,
+                f"- **Breaking Point**: at least {breaking_point:.0%} (no higher level was scored)",
+            )
+        return (_BreakingPointDisplay.EXACT, f"- **Breaking Point**: {breaking_point:.0%}")
+    if breaking_point_lower_bound:
+        raise ValueError("breaking_point_lower_bound requires a non-None breaking_point")
+    if not level_results or all(level["score_pct"] is None for level in level_results):
+        return (_BreakingPointDisplay.UNSCORED, "- **Breaking Point**: n/a (no level was scored)")
+    return (_BreakingPointDisplay.NONE, "- **Breaking Point**: none")
 
 
 def write_pressure_sweep_report(
@@ -85,22 +126,13 @@ def pressure_sweep_report(
     *breaking_point_lower_bound* marks a breaking point with no scored level
     above it, so a higher level might still pass.
     """
-    if interrupted:
-        planned = planned_levels if planned_levels is not None else "?"
-        breaking_line = (
-            f"- **Breaking Point**: withheld (interrupted after {len(level_results)} "
-            f"of {planned} levels)"
-        )
-    elif breaking_point is not None and breaking_point_lower_bound:
-        breaking_line = (
-            f"- **Breaking Point**: at least {breaking_point:.0%} (no higher level was scored)"
-        )
-    elif breaking_point is not None:
-        breaking_line = f"- **Breaking Point**: {breaking_point:.0%}"
-    elif level_results and all(level["score_pct"] is None for level in level_results):
-        breaking_line = "- **Breaking Point**: n/a (no level was scored)"
-    else:
-        breaking_line = "- **Breaking Point**: none"
+    _, breaking_line = _resolve_breaking_point(
+        level_results,
+        breaking_point=breaking_point,
+        breaking_point_lower_bound=breaking_point_lower_bound,
+        interrupted=interrupted,
+        planned_levels=planned_levels,
+    )
     header = [
         f"- **Backend**: {backend}",
         f"- **Server**: {redact_url(server)}",

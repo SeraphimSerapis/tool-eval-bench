@@ -11,10 +11,12 @@ import io
 import json
 import math
 from collections.abc import Mapping, Sequence
+from enum import Enum
 from typing import Any
 
 from tool_eval_bench.application.run_config import CONFIG_FINGERPRINT_KEY, cohort_config
-from tool_eval_bench.domain.scenarios import INFRASTRUCTURE_FAILURE_KINDS
+from tool_eval_bench.domain.models import RUN_STATUS_COMPLETED
+from tool_eval_bench.domain.scenarios import INFRASTRUCTURE_FAILURE_KINDS, ScenarioStatus
 from tool_eval_bench.utils.ids import build_config_fingerprint
 
 
@@ -129,6 +131,52 @@ def _has_response_format_fallback(scenario_results: Any) -> bool:
     return False
 
 
+class _RunScoreState(Enum):
+    """Normalized state of a run's persisted quality score."""
+
+    SCORED = "scored"
+    WITHHELD = "withheld"
+    UNSCORED = "unscored"
+
+
+def _run_score_state(
+    run: Mapping[str, Any],
+    scores: Mapping[str, Any],
+    *,
+    check_top_level: bool = False,
+) -> _RunScoreState:
+    """Classify a stored run's score as scored, withheld, or unscored."""
+    if scores.get("rating") == "Withheld":
+        return _RunScoreState.WITHHELD
+    if "final_score" in scores:
+        raw_score = scores["final_score"]
+        if raw_score is None:
+            return _RunScoreState.WITHHELD
+        if not isinstance(raw_score, bool) and isinstance(raw_score, (int, float)):
+            return _RunScoreState.SCORED
+        return _RunScoreState.UNSCORED
+    if check_top_level and "final_score" in run:
+        raw_top = run["final_score"]
+        if raw_top is None:
+            return _RunScoreState.WITHHELD
+        if not isinstance(raw_top, bool) and isinstance(raw_top, (int, float)):
+            return _RunScoreState.SCORED
+    return _RunScoreState.UNSCORED
+
+
+def is_legacy_run(run: Mapping[str, Any]) -> bool:
+    """Return whether *run* predates explicit persisted run status."""
+    return run.get("status") is None
+
+
+def is_infrastructure_failure_dict(result: Mapping[str, Any]) -> bool:
+    """Whether a stored scenario result dict recorded an infrastructure failure."""
+    return (
+        result.get("status") == ScenarioStatus.FAIL.value
+        and result.get("failure_kind") in INFRASTRUCTURE_FAILURE_KINDS
+    )
+
+
 def comparability_warnings(
     run: Mapping[str, Any],
     config: Mapping[str, Any] | None = None,
@@ -151,12 +199,7 @@ def comparability_warnings(
 
     warnings: list[str] = []
 
-    score_withheld = (
-        ("final_score" in sc and sc["final_score"] is None)
-        or (scores is None and "final_score" in run and run["final_score"] is None)
-        or sc.get("rating") == "Withheld"
-    )
-    if score_withheld:
+    if _run_score_state(run, sc, check_top_level=(scores is None)) is _RunScoreState.WITHHELD:
         warnings.append("Score withheld (no gradable scenarios)")
 
     completion_rate = sc.get("completion_rate")
@@ -226,20 +269,23 @@ def is_rank_eligible(run: dict[str, Any], config: dict[str, Any], scores: dict[s
     """Reject explicit partial, interrupted, and incomplete persisted runs."""
     # Records written before run status existed remain exportable.  New records
     # must explicitly be completed and contain every configured scenario.
-    status = run.get("status")
-    if status is None:
+    if is_legacy_run(run):
         return True
-    if status != "completed":
+    if run.get("status") != RUN_STATUS_COMPLETED:
         return False
-    if scores.get("final_score") is None:
+    if _run_score_state(run, scores) is not _RunScoreState.SCORED:
         return False
     if scores.get("excluded_scenarios"):
         return False
-    completion_rate = scores.get("completion_rate")
-    if isinstance(completion_rate, (int, float)) and (
-        not math.isfinite(completion_rate) or completion_rate < 100
-    ):
-        return False
+    if "completion_rate" in scores:
+        completion_rate = scores["completion_rate"]
+        if (
+            isinstance(completion_rate, bool)
+            or not isinstance(completion_rate, (int, float))
+            or not math.isfinite(completion_rate)
+            or completion_rate < 100
+        ):
+            return False
     expected = config.get("scenario_count")
     results = scores.get("scenario_results")
     if (
@@ -303,15 +349,17 @@ def extract_leaderboard_rows(
         # A retry must not silently become a best-of score.  Persisted modern
         # runs select the latest declared execution.  The score-max fallback is
         # retained only for status-less legacy imports that cannot distinguish
-        # trials from historical duplicates.
-        if all(run.get("status") is None for run in group_runs):
+        # trials from historical duplicates, and a legacy row must never beat
+        # modern eligible runs solely via a newer created_at timestamp.
+        modern_runs = [run for run in group_runs if not is_legacy_run(run)]
+        if not modern_runs:
             best = max(
                 group_runs,
                 key=lambda r: _finite_number((r.get("scores") or {}).get("final_score"), 0),
             )
         else:
             best = max(
-                group_runs,
+                modern_runs,
                 key=lambda r: (str(r.get("created_at") or ""), str(r.get("run_id") or "")),
             )
         scores = best.get("scores") or {}
@@ -424,12 +472,9 @@ def compute_mcnemar_stats(
     for sc_id in dict.fromkeys(all_ids):
         ra = map_a.get(sc_id)
         rb = map_b.get(sc_id)
-        if not ra or not rb:
+        if ra is None or rb is None:
             continue  # skip scenarios not in both runs
-        if (
-            ra.get("failure_kind") in INFRASTRUCTURE_FAILURE_KINDS
-            or rb.get("failure_kind") in INFRASTRUCTURE_FAILURE_KINDS
-        ):
+        if is_infrastructure_failure_dict(ra) or is_infrastructure_failure_dict(rb):
             continue
 
         a_pass = ra.get("status") == "pass"

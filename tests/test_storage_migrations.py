@@ -310,3 +310,41 @@ def test_v5_database_migrates_to_v6_and_query_plans_use_indexes(tmp_path: Path) 
     assert db._prefix_upper_bound("abc\U0010ffff") == "abd"  # noqa: SLF001
     assert db._prefix_upper_bound("\U0010ffff" * 6) is None  # noqa: SLF001
     assert db._prefix_upper_bound("abc\ud7ff") == "abc\ue000"  # noqa: SLF001
+
+
+def test_new_db_enforces_status_check_constraint_while_legacy_migration_stays_lossless(
+    tmp_path: Path,
+) -> None:
+    fresh_path = tmp_path / "fresh.sqlite"
+    with open_repository(db_path=str(fresh_path)):
+        pass
+    with closing(sqlite3.connect(fresh_path)) as conn, conn:
+        for valid_status in ("running", "completed", "interrupted", "failed"):
+            conn.execute(
+                "INSERT INTO scenario_runs(run_id, created_at, status, model, config_json) "
+                "VALUES(?, '2026-01-01T00:00:00+00:00', ?, 'm', '{}')",
+                (f"ok-{valid_status}", valid_status),
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO scenario_runs(run_id, created_at, status, model, config_json) "
+                "VALUES('bad', '2026-01-01T00:00:00+00:00', 'cancelled', 'm', '{}')"
+            )
+
+    legacy_path = tmp_path / "legacy_status.sqlite"
+    with closing(sqlite3.connect(legacy_path)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE scenario_runs (run_id TEXT PRIMARY KEY, created_at TEXT NOT NULL, "
+            "status TEXT NOT NULL, model TEXT NOT NULL, config_json TEXT NOT NULL, "
+            "scores_json TEXT, metadata_json TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO scenario_runs(run_id, created_at, status, model, config_json) "
+            "VALUES('legacy-row', '2026-01-01T00:00:00+00:00', 'cancelled', 'm', '{}')"
+        )
+        conn.execute("PRAGMA user_version = 0")
+
+    with open_repository(db_path=str(legacy_path)) as repo:
+        migrated = repo.get("legacy-row")
+        assert migrated is not None
+        assert migrated["status"] == "cancelled"

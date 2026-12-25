@@ -808,3 +808,68 @@ def test_reports_tolerate_lone_surrogates_and_non_int_max_model_len(tmp_path) ->
         ctx,
     )
     assert "body ?" in mode_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("audit", "expected_outcome", "expected_detail_status", "expected_prob"),
+    [
+        (
+            {"status": "completed", "disagreement": "yes", "choice": "payment_claim"},
+            "unavailable",
+            "unavailable",
+            "",
+        ),
+        (
+            {"status": "abstained", "disagreement": True, "choice": "unclear"},
+            "abstained",
+            "abstained",
+            "",
+        ),
+        (
+            {"status": "unavailable", "disagreement": True, "error_type": "TimeoutError"},
+            "unavailable",
+            "unavailable",
+            "",
+        ),
+        (
+            {"status": "pending", "disagreement": True},
+            "pending",
+            "pending",
+            "",
+        ),
+        (
+            {"status": "bogus", "choice": "x", "probabilities": {"x": True}},
+            "unavailable",
+            "unavailable",
+            "",
+        ),
+    ],
+)
+def test_decision_audit_section_aligns_status_and_disagreement_note(
+    tmp_path, audit, expected_outcome, expected_detail_status, expected_prob
+) -> None:
+    result = ScenarioResult(
+        "TC-14",
+        ScenarioStatus.PASS,
+        2,
+        "baseline",
+        decision_audit={"check_id": "tc14-check", **audit},
+    )
+    report = write_scenario_report(
+        tmp_path,
+        "run",
+        "model",
+        ModelScoreSummary(
+            scenario_results=[result],
+            category_scores=[],
+            final_score=100,
+            total_points=2,
+            max_points=2,
+            rating="",
+        ),
+    ).read_text(encoding="utf-8")
+    table_section, detail_section = report.split("## Decision-model audits", 1)[1].split("###", 1)
+    row = next(ln for ln in table_section.splitlines() if ln.startswith("| TC-14 |"))
+    assert row.endswith(f"| {expected_prob} | {expected_outcome} |")
+    assert f"Audit: {expected_detail_status};" in detail_section
+    assert "Semantic disagreement" not in detail_section

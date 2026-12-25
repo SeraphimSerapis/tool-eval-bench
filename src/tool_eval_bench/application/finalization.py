@@ -100,6 +100,59 @@ def build_scenario_report_writer(
     return write_scenario_report
 
 
+class PendingArtifacts:
+    """Track written report artifacts until the matching persistence commit succeeds.
+
+    Paths registered via :meth:`register` are unlinked in reverse order on
+    :meth:`rollback` or when exiting the context manager uncommitted. Once
+    :meth:`commit` is called, rollback becomes a no-op so committed artifacts
+    are never unlinked.
+    """
+
+    def __init__(self) -> None:
+        self._paths: list[Path] = []
+        self._committed = False
+
+    def register(self, path: Path | str) -> Path:
+        """Register a written artifact path for rollback if persistence fails."""
+        artifact = Path(path)
+        if artifact not in self._paths:
+            self._paths.append(artifact)
+        return artifact
+
+    @property
+    def paths(self) -> tuple[Path, ...]:
+        """Return registered artifact paths in registration order."""
+        return tuple(self._paths)
+
+    @property
+    def committed(self) -> bool:
+        """Whether the transaction has been committed."""
+        return self._committed
+
+    def commit(self) -> None:
+        """Mark persisted state as committed so registered files are retained."""
+        self._committed = True
+
+    def rollback(self) -> None:
+        """Unlink uncommitted artifacts in reverse registration order."""
+        if self._committed:
+            return
+        for artifact in reversed(self._paths):
+            try:
+                artifact.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._paths.clear()
+
+    def __enter__(self) -> PendingArtifacts:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        if not self._committed:
+            self.rollback()
+
+
 def finalize_completed_run(
     run_data: dict[str, Any],
     *,
@@ -108,29 +161,26 @@ def finalize_completed_run(
 ) -> dict[str, Any]:
     """Write a report and persist the run in that order.
 
-    The input mapping is updated with ``report_path`` when a report writer
-    returns a path, then passed to the persistence callback.
+    The input mapping is updated with ``report_path`` only after persistence
+    succeeds (or immediately when ``persist`` is ``None``). If persistence
+    raises before commit, registered artifacts are unlinked and ``run_data`` is
+    left unmutated.
     """
-    written_path: Path | None = None
-    had_report_path = "report_path" in run_data
-    prior_report_path = run_data.get("report_path")
-    if write_report is not None:
-        report_path = write_report()
-        if report_path is not None:
-            written_path = Path(report_path)
-            run_data["report_path"] = str(report_path)
-    if persist is not None:
-        try:
-            persist(run_data)
-        except BaseException:
-            if written_path is not None:
-                try:
-                    written_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                if had_report_path:
-                    run_data["report_path"] = prior_report_path
-                else:
-                    run_data.pop("report_path", None)
-            raise
+    with PendingArtifacts() as artifacts:
+        report_path_str: str | None = None
+        if write_report is not None:
+            report_path = write_report()
+            if report_path is not None:
+                artifacts.register(report_path)
+                report_path_str = str(report_path)
+        if persist is not None:
+            payload = (
+                {**run_data, "report_path": report_path_str}
+                if report_path_str is not None
+                else run_data
+            )
+            persist(payload)
+        artifacts.commit()
+        if report_path_str is not None:
+            run_data["report_path"] = report_path_str
     return run_data

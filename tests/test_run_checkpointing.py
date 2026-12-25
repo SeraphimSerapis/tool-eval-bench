@@ -752,3 +752,185 @@ async def test_resume_preserves_parallel_on_merged_summary(
     assert data["scores"]["median_turn_ms"] == 2500.0
     report_text = Path(data["report_path"]).read_text(encoding="utf-8")
     assert "(median turn: 2.5s, --parallel 4 load)" in report_text
+
+
+@pytest.mark.parametrize("bad_status", ["cancelled", "unknown", "", None, 123])
+def test_run_status_validation_across_mark_and_upsert(
+    repo: RunRepository, bad_status: object
+) -> None:
+    repo.upsert_scenario_run(
+        {"run_id": "active-1", "status": RUN_STATUS_RUNNING, "config": {"model": "m"}, "scores": {}}
+    )
+    with pytest.raises(ValueError, match="Invalid run status"):
+        repo.mark_run_status("active-1", bad_status)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Invalid run status"):
+        repo.mark_run_status("missing-1", bad_status)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Invalid run status"):
+        repo.upsert_scenario_run(
+            {"run_id": "new-bad", "status": bad_status, "config": {"model": "m"}, "scores": {}}
+        )
+    with pytest.raises(ValueError, match="Invalid run status"):
+        repo.upsert_scenario_run(
+            {"run_id": "active-1", "status": bad_status, "config": {"model": "m"}, "scores": {}},
+            force=True,
+        )
+
+
+def test_mark_run_status_forbids_completed_and_reports_update_bool(repo: RunRepository) -> None:
+    assert repo.mark_run_status("missing", RUN_STATUS_INTERRUPTED) is False
+    repo.upsert_scenario_run(
+        {"run_id": "run-1", "status": RUN_STATUS_RUNNING, "config": {"model": "m"}, "scores": {}}
+    )
+    with pytest.raises(ValueError, match="upsert_scenario_run"):
+        repo.mark_run_status("run-1", RUN_STATUS_COMPLETED)
+    with pytest.raises(ValueError, match="upsert_scenario_run"):
+        repo.mark_run_status("missing", RUN_STATUS_COMPLETED)
+    assert repo.mark_run_status("run-1", RUN_STATUS_INTERRUPTED) is True
+    assert repo.mark_run_status("run-1", "failed") is True
+    assert repo.get("run-1")["status"] == "failed"  # type: ignore[index]
+
+    repo.upsert_scenario_run(
+        {"run_id": "done-1", "status": RUN_STATUS_COMPLETED, "config": {"model": "m"}, "scores": {}}
+    )
+    assert repo.mark_run_status("done-1", RUN_STATUS_INTERRUPTED) is False
+    assert repo.mark_run_status("done-1", "cancelled") is False
+
+
+@pytest.mark.parametrize(
+    "replacement_scores",
+    [None, {"final_score": 50}, {}],
+    ids=["none", "no-scenario-results", "empty"],
+)
+def test_upsert_clears_stale_traces_when_scores_lack_scenario_results(
+    repo: RunRepository, replacement_scores: dict | None
+) -> None:
+    repo.upsert_scenario_run(_trace_run(run_id="trace-sync"))
+    assert repo.get_traces("trace-sync")["TC-01"] == _TRACE_A
+
+    repo.upsert_scenario_run(
+        {
+            "run_id": "trace-sync",
+            "status": RUN_STATUS_COMPLETED,
+            "config": {"model": "m"},
+            "scores": replacement_scores,
+        }
+    )
+    assert repo.get_traces("trace-sync") == {}
+
+
+@pytest.mark.parametrize(
+    ("prior_scores", "prior_report"),
+    [
+        ({"scenario_results": [{"scenario_id": "TC-01", "status": "pass"}]}, None),
+        ({}, "runs/2026/10/old.md"),
+        ({"final_score": 40}, "runs/2026/10/old.md"),
+    ],
+    ids=["scores-only", "report-only", "both"],
+)
+def test_claim_run_avoids_hybrid_rows_when_prior_artifacts_exist(
+    repo: RunRepository, prior_scores: dict, prior_report: str | None
+) -> None:
+    repo.upsert_scenario_run(
+        {
+            "run_id": "hybrid-check",
+            "status": RUN_STATUS_INTERRUPTED,
+            "model": "old-model",
+            "config": {"model": "old-model", "scenario_ids": ["TC-01"]},
+            "scores": prior_scores,
+            "metadata": {"git_sha": "old-sha"},
+            "run_type": "tool_eval",
+            "report_path": prior_report,
+        }
+    )
+    repo.claim_run(
+        {
+            "run_id": "hybrid-check",
+            "model": "new-model",
+            "config": {"model": "new-model", "scenario_ids": ["TC-02"]},
+            "scores": {},
+            "metadata": {"git_sha": "new-sha"},
+            "run_type": "perf",
+            "report_path": "runs/2026/12/new.md",
+        }
+    )
+    claimed = repo.get("hybrid-check", include_traces=False)
+    assert claimed is not None
+    assert claimed["status"] == RUN_STATUS_RUNNING
+    assert (
+        claimed["model"],
+        claimed["config"],
+        claimed["scores"],
+        claimed["metadata"],
+        claimed["run_type"],
+        claimed["report_path"],
+    ) == (
+        "old-model",
+        {"model": "old-model", "scenario_ids": ["TC-01"]},
+        prior_scores,
+        {"git_sha": "old-sha"},
+        "tool_eval",
+        prior_report,
+    )
+
+
+def test_claim_run_replaces_empty_non_completed_row_coherently(repo: RunRepository) -> None:
+    repo.upsert_scenario_run(
+        {
+            "run_id": "empty-reclaim",
+            "status": RUN_STATUS_INTERRUPTED,
+            "config": {"model": "old-model"},
+            "scores": {},
+            "metadata": {"git_sha": "old-sha"},
+            "run_type": "tool_eval",
+        }
+    )
+    repo.claim_run(
+        {
+            "run_id": "empty-reclaim",
+            "config": {"model": "new-model"},
+            "scores": {},
+            "metadata": {"git_sha": "new-sha"},
+            "run_type": "perf",
+        }
+    )
+    claimed = repo.get("empty-reclaim", include_traces=False)
+    assert claimed is not None
+    assert (claimed["status"], claimed["model"], claimed["metadata"], claimed["run_type"]) == (
+        RUN_STATUS_RUNNING,
+        "new-model",
+        {"git_sha": "new-sha"},
+        "perf",
+    )
+
+
+def test_run_queries_fallback_refreshes_when_completed_race_clears_checkpoints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _LegacyRepo:
+        def __init__(self, rows: list[dict | None], checkpoints: list[dict]) -> None:
+            self._rows = list(rows)
+            self._checkpoints = checkpoints
+
+        def get(self, _run_id: str, *, include_traces: bool = True) -> dict | None:
+            return self._rows.pop(0)
+
+        def get_checkpoints(self, _run_id: str) -> list[dict]:
+            return self._checkpoints
+
+        def close(self) -> None:
+            return None
+
+    raced = _LegacyRepo(
+        rows=[
+            {"run_id": "r-race", "status": RUN_STATUS_RUNNING},
+            {"run_id": "r-race", "status": RUN_STATUS_COMPLETED},
+        ],
+        checkpoints=[],
+    )
+    monkeypatch.setattr(run_queries, "_repository", lambda: raced)
+    result = run_queries.run_progress("r-race")
+    assert result == ({"run_id": "r-race", "status": RUN_STATUS_COMPLETED}, [])
+
+    missing = _LegacyRepo(rows=[None], checkpoints=[])
+    monkeypatch.setattr(run_queries, "_repository", lambda: missing)
+    assert run_queries.resume_state("r-missing") is None

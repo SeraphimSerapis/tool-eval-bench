@@ -487,3 +487,259 @@ async def test_run_benchmark_resolves_hardmode_scenario_ids(
     )
     assert run_mock.call_args.kwargs["scenarios"] == [tc70]
     assert run_data["config"]["scenario_ids"] == ["TC-70"]
+
+
+@pytest.mark.asyncio
+async def test_failed_claim_on_resume_skips_checkpoints_and_never_marks_interrupted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tool_eval_bench.application import service as service_module
+    from tool_eval_bench.application.service import RunPhase
+    from tool_eval_bench.runner.orchestrator import score_results
+
+    scenario = _dummy_scenario("CUSTOM-UNCLAIMED")
+    result = ScenarioResult(
+        scenario_id=scenario.id, status=ScenarioStatus.PASS, points=2, summary="ok"
+    )
+    summary = score_results([result], [scenario])
+
+    repo = MagicMock()
+    repo.claim_run.side_effect = RuntimeError("sqlite busy")
+    repo.get.return_value = None
+    repo.acheckpoint_scenario_result = AsyncMock()
+
+    async def fail_after_callback(_adapter: Any, **kwargs: Any) -> Any:
+        await kwargs["on_scenario_result"](scenario, result, 1, 1)
+        raise RuntimeError("orchestrator failed")
+
+    monkeypatch.setattr(service_module, "run_all_scenarios", fail_after_callback)
+    service = BenchmarkService(repo=repo, reporter=None)
+    monkeypatch.setattr(service, "_adapter_for", lambda *_a, **_k: _TrackingAdapter())
+
+    with pytest.raises(RuntimeError, match="orchestrator failed"):
+        await service.run_benchmark(
+            model="test-model",
+            backend="vllm",
+            base_url="http://localhost:8000",
+            scenarios=[scenario],
+            resume_run_id="other-process-run",
+            probe_engine=False,
+        )
+
+    assert RunPhase.UNTRACKED.value == "untracked"
+    repo.acheckpoint_scenario_result.assert_not_awaited()
+    repo.mark_run_status.assert_not_called()
+
+    # Completed untracked run succeeds when no conflicting row exists.
+    monkeypatch.setattr(service_module, "run_all_scenarios", AsyncMock(return_value=summary))
+    completed = await service.run_benchmark(
+        model="test-model",
+        backend="vllm",
+        base_url="http://localhost:8000",
+        scenarios=[scenario],
+        resume_run_id="free-run",
+        probe_engine=False,
+    )
+    assert completed["status"] == "completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing_status", ["running", "completed"])
+async def test_untracked_run_refuses_to_overwrite_existing_active_or_completed_row(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, existing_status: str
+) -> None:
+    from tool_eval_bench.application import service as service_module
+    from tool_eval_bench.runner.orchestrator import score_results
+
+    scenario = _dummy_scenario("CUSTOM-GUARD")
+    result = ScenarioResult(
+        scenario_id=scenario.id, status=ScenarioStatus.PASS, points=2, summary="ok"
+    )
+    summary = score_results([result], [scenario])
+    monkeypatch.setattr(service_module, "run_all_scenarios", AsyncMock(return_value=summary))
+
+    report_path = tmp_path / "untracked.md"
+    reporter = MagicMock()
+
+    def _write_report(*_a: Any, **_k: Any) -> Any:
+        report_path.write_text("# report\n", encoding="utf-8")
+        return report_path
+
+    reporter.write_scenario_report.side_effect = _write_report
+
+    repo = MagicMock()
+    repo.claim_run.side_effect = RuntimeError("transient lock")
+    repo.get.return_value = {"run_id": "guarded-run", "status": existing_status}
+    service = BenchmarkService(repo=repo, reporter=reporter)
+    monkeypatch.setattr(service, "_adapter_for", lambda *_a, **_k: _TrackingAdapter())
+
+    with pytest.raises(ValueError, match="already running|already completed"):
+        await service.run_benchmark(
+            model="test-model",
+            backend="vllm",
+            base_url="http://localhost:8000",
+            scenarios=[scenario],
+            resume_run_id="guarded-run",
+            probe_engine=False,
+        )
+
+    assert not report_path.exists()
+    repo.upsert_scenario_run.assert_not_called()
+    repo.mark_run_status.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_claim_cancel_marks_interrupted_off_event_loop_and_skips_failed_claim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import threading
+
+    scenario = _dummy_scenario("CUSTOM-THREAD")
+    loop_thread_id = threading.get_ident()
+    mark_thread_ids: list[int] = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    repo = MagicMock()
+
+    def slow_claim(_payload: dict[str, Any], *, allow_running: bool = False) -> None:
+        entered.set()
+        release.wait(timeout=2.0)
+
+    def record_mark(_run_id: str, _status: str) -> bool:
+        mark_thread_ids.append(threading.get_ident())
+        return True
+
+    repo.claim_run.side_effect = slow_claim
+    repo.mark_run_status.side_effect = record_mark
+    service = BenchmarkService(repo=repo, reporter=None)
+    monkeypatch.setattr(service, "_adapter_for", lambda *_a, **_k: _TrackingAdapter())
+
+    task = asyncio.create_task(
+        service.run_benchmark(
+            model="test-model",
+            backend="vllm",
+            base_url="http://localhost:8000",
+            scenarios=[scenario],
+            resume_run_id="shield-cancel-run",
+            probe_engine=False,
+        )
+    )
+    await asyncio.to_thread(entered.wait, 2.0)
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert len(mark_thread_ids) == 1
+    assert mark_thread_ids[0] != loop_thread_id
+
+    # If claim failed during cancellation, do not mark the unowned row interrupted.
+    entered.clear()
+    release.clear()
+    mark_thread_ids.clear()
+
+    def failing_claim(_payload: dict[str, Any], *, allow_running: bool = False) -> None:
+        entered.set()
+        release.wait(timeout=2.0)
+        raise RuntimeError("lock timeout")
+
+    repo.claim_run.side_effect = failing_claim
+    task_fail = asyncio.create_task(
+        service.run_benchmark(
+            model="test-model",
+            backend="vllm",
+            base_url="http://localhost:8000",
+            scenarios=[scenario],
+            resume_run_id="unowned-cancel-run",
+            probe_engine=False,
+        )
+    )
+    await asyncio.to_thread(entered.wait, 2.0)
+    task_fail.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task_fail
+
+    assert mark_thread_ids == []
+
+
+def test_claim_run_fallback_repository_enforces_completed_and_running_guards() -> None:
+    class _FallbackRepo:
+        def __init__(self, existing: dict[str, Any] | None) -> None:
+            self._existing = existing
+            self.upserted: list[dict[str, Any]] = []
+
+        def get(self, _run_id: str, *, include_traces: bool = True) -> dict[str, Any] | None:
+            return self._existing
+
+        def upsert_scenario_run(self, payload: dict[str, Any]) -> None:
+            self.upserted.append(payload)
+
+    with pytest.raises(ValueError, match="already completed"):
+        BenchmarkService(repo=_FallbackRepo({"status": "completed"}), reporter=None)._claim_run(  # type: ignore[arg-type]
+            "r1", "m", {}, {}
+        )
+    with pytest.raises(ValueError, match="already running"):
+        BenchmarkService(repo=_FallbackRepo({"status": "running"}), reporter=None)._claim_run(  # type: ignore[arg-type]
+            "r1", "m", {}, {}
+        )
+    ok_repo = _FallbackRepo({"status": "running"})
+    BenchmarkService(repo=ok_repo, reporter=None)._claim_run(  # type: ignore[arg-type]
+        "r1", "m", {}, {}, allow_running=True
+    )
+    assert len(ok_repo.upserted) == 1
+
+
+def test_pending_artifacts_and_finalize_completed_run_transaction_semantics(tmp_path) -> None:
+    from tool_eval_bench.application.finalization import PendingArtifacts, finalize_completed_run
+
+    a = tmp_path / "a.md"
+    b = tmp_path / "b.md"
+    a.write_text("a", encoding="utf-8")
+    b.write_text("b", encoding="utf-8")
+
+    # Rollback unlinks registered files (deduplicated) when uncommitted.
+    with pytest.raises(RuntimeError, match="boom"):
+        with PendingArtifacts() as pending:
+            pending.register(a)
+            pending.register(a)
+            pending.register(b)
+            assert pending.paths == (a, b)
+            raise RuntimeError("boom")
+    assert not a.exists() and not b.exists()
+
+    # After commit(), rollback and context-manager exit keep every artifact intact.
+    c = tmp_path / "c.md"
+    c.write_text("c", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="post-commit"):
+        with PendingArtifacts() as committed:
+            committed.register(c)
+            committed.commit()
+            assert committed.committed is True
+            committed.rollback()
+            raise RuntimeError("post-commit")
+    assert c.exists()
+
+    # Prior report_path is untouched when persist() raises, and updated only after commit.
+    new_report = tmp_path / "new.md"
+    run_data = {"run_id": "r-fin", "status": "completed", "report_path": "prior.md"}
+
+    def _write() -> Any:
+        new_report.write_text("new", encoding="utf-8")
+        return new_report
+
+    def _fail_persist(payload: dict[str, Any]) -> None:
+        assert payload["report_path"] == str(new_report)
+        assert run_data["report_path"] == "prior.md"
+        raise RuntimeError("persist failed")
+
+    with pytest.raises(RuntimeError, match="persist failed"):
+        finalize_completed_run(run_data, write_report=_write, persist=_fail_persist)
+    assert run_data["report_path"] == "prior.md"
+    assert not new_report.exists()
+
+    finalize_completed_run(run_data, write_report=_write, persist=None)
+    assert run_data["report_path"] == str(new_report)
+    assert new_report.exists()

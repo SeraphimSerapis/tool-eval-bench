@@ -451,3 +451,112 @@ def test_leaderboard_and_export_filter_non_tool_eval_runs_in_sql(
     capsys.readouterr()
     export_runs(Console(file=StringIO(), width=240, no_color=True), fmt="json")
     assert [e["model"] for e in json.loads(capsys.readouterr().out)] == ["older-tool-model"]
+
+
+@pytest.mark.parametrize(
+    ("run", "expected"),
+    [
+        ({}, True),
+        ({"status": None}, True),
+        ({"status": ""}, False),
+        ({"status": "completed"}, False),
+    ],
+)
+def test_is_legacy_run_distinguishes_none_from_empty_status(run: dict, expected: bool) -> None:
+    from tool_eval_bench.application.leaderboard import is_legacy_run
+
+    assert is_legacy_run(run) is expected
+
+
+@pytest.mark.parametrize(
+    ("status", "scores"),
+    [
+        ("", {"final_score": 80, "scenario_results": [{"scenario_id": "TC-01"}]}),
+        (
+            "completed",
+            {
+                "final_score": 80,
+                "completion_rate": True,
+                "scenario_results": [{"scenario_id": "TC-01"}],
+            },
+        ),
+        (
+            "completed",
+            {
+                "final_score": 80,
+                "completion_rate": False,
+                "scenario_results": [{"scenario_id": "TC-01"}],
+            },
+        ),
+        (
+            "completed",
+            {
+                "final_score": 80,
+                "completion_rate": None,
+                "scenario_results": [{"scenario_id": "TC-01"}],
+            },
+        ),
+        (
+            "completed",
+            {
+                "final_score": 80,
+                "completion_rate": "100",
+                "scenario_results": [{"scenario_id": "TC-01"}],
+            },
+        ),
+        (
+            "completed",
+            {"final_score": True, "scenario_results": [{"scenario_id": "TC-01"}]},
+        ),
+        (
+            "completed",
+            {
+                "final_score": 80,
+                "rating": "Withheld",
+                "scenario_results": [{"scenario_id": "TC-01"}],
+            },
+        ),
+    ],
+)
+def test_is_rank_eligible_rejects_empty_status_bool_metrics_and_withheld_rating(
+    status: str, scores: dict
+) -> None:
+    from tool_eval_bench.application.leaderboard import is_rank_eligible
+
+    assert is_rank_eligible({"status": status}, {"scenario_count": 1}, scores) is False
+
+
+def test_extract_leaderboard_rows_mixed_legacy_and_all_legacy_selection() -> None:
+    modern = _make_run(model="m", final_score=70, scenario_count=3)
+    modern.update(
+        {"run_id": "modern-1", "status": "completed", "created_at": "2026-01-01T00:00:00"}
+    )
+    modern["config"]["config_fingerprint"] = "shared-fp"
+
+    legacy_newer = _make_run(model="m", final_score=99, scenario_count=3)
+    legacy_newer.update({"run_id": "legacy-2", "created_at": "2026-05-01T00:00:00"})
+    legacy_newer["config"]["config_fingerprint"] = "shared-fp"
+
+    mixed_rows = _extract_leaderboard_rows([legacy_newer, modern])
+    assert len(mixed_rows) == 1
+    assert (mixed_rows[0]["run_id"], mixed_rows[0]["final_score"]) == ("modern-1", 70)
+
+    legacy_lower = _make_run(model="m", final_score=60, scenario_count=3)
+    legacy_lower.update({"run_id": "legacy-3", "created_at": "2026-06-01T00:00:00"})
+    legacy_lower["config"]["config_fingerprint"] = "shared-fp"
+
+    all_legacy_rows = _extract_leaderboard_rows([legacy_lower, legacy_newer])
+    assert len(all_legacy_rows) == 1
+    assert (all_legacy_rows[0]["run_id"], all_legacy_rows[0]["final_score"]) == ("legacy-2", 99)
+
+
+def test_compute_mcnemar_keeps_partial_result_with_timeout_failure_kind() -> None:
+    from tool_eval_bench.application.leaderboard import compute_mcnemar_stats
+
+    stats = compute_mcnemar_stats(
+        {"TC-01": {"scenario_id": "TC-01", "status": "partial", "failure_kind": "timeout"}},
+        {"TC-01": {"scenario_id": "TC-01", "status": "pass"}},
+        ["TC-01"],
+    )
+    assert stats["discordant_pairs"] == 1
+    assert stats["b_only_pass"] == 1

@@ -16,7 +16,13 @@ from collections.abc import Mapping, Sequence
 from statistics import fmean
 from typing import Any
 
-from tool_eval_bench.application.card_data import accuracy_result, needle_summary, perf_points
+from tool_eval_bench.application.card_data import (
+    accuracy_result,
+    needle_summary,
+    normalize_run_status,
+    perf_points,
+)
+from tool_eval_bench.storage.kl_pack import parse_kl_scalar
 
 TOOL_EVAL = "tool_eval"
 
@@ -93,6 +99,8 @@ def headline(run: Mapping[str, Any]) -> dict[str, Any] | None:
         return None
     if kind == "needle":
         summary = needle_summary(run)
+        if math.isnan(summary.accuracy):
+            return None
         context = summary.effective_context
         return _figure(
             "retrieval",
@@ -161,7 +169,7 @@ def session_entry(run: Mapping[str, Any]) -> dict[str, Any]:
         "run_id": run.get("run_id"),
         "run_type": kind,
         "type_label": type_label(kind),
-        "status": run.get("status") or "completed",
+        "status": normalize_run_status(run),
         "created_at": run.get("created_at"),
         "final_score": scores.get("final_score") if kind == TOOL_EVAL else None,
         "rating": scores.get("rating") if kind == TOOL_EVAL else None,
@@ -280,8 +288,9 @@ def _pressure_detail(scores: Mapping[str, Any]) -> dict[str, Any]:
 
 def _needle_detail(run: Mapping[str, Any]) -> dict[str, Any]:
     summary = needle_summary(run)
+    accuracy = None if math.isnan(summary.accuracy) else summary.accuracy * 100
     stats = [
-        _stat("Retrieval", summary.accuracy * 100, "%"),
+        _stat("Retrieval", accuracy, "%"),
         _stat("Effective context", summary.effective_context, "tokens"),
         _stat("Errored cells", summary.errors, ""),
     ]
@@ -301,28 +310,37 @@ def _needle_detail(run: Mapping[str, Any]) -> dict[str, Any]:
     return {"stats": _present(stats), "table": _table(columns, rows)}
 
 
+def _kl_display(raw_val: Any, is_inf: Any, *, rounded: bool = True) -> float | str | None:
+    parsed = parse_kl_scalar(raw_val, is_inf)
+    if parsed is None:
+        return None
+    if math.isinf(parsed):
+        return "inf"
+    return round(parsed, 4) if rounded else parsed
+
+
 def _kl_drift_headline(scores: Mapping[str, Any]) -> dict[str, Any] | None:
     overall = scores.get("overall_weighted")
     if not isinstance(overall, Mapping):
         return None
     top1 = _number(overall.get("top1_agreement_rate"))
     detail = f"top1 {top1 * 100:.1f}%" if top1 is not None else None
-    mean_kl = _number(overall.get("mean_kl_lb_nats"))
-    if mean_kl is not None:
-        return {"label": "mean KL", "value": round(mean_kl, 4), "unit": "nats", "detail": detail}
-    p95_kl = _number(overall.get("p95_kl_lb_nats"))
-    if p95_kl is not None:
-        return {"label": "p95 KL", "value": round(p95_kl, 4), "unit": "nats", "detail": detail}
-    if overall.get("mean_kl_lb_is_infinite") or overall.get("p95_kl_lb_is_infinite"):
-        return {"label": "mean KL", "value": "inf", "unit": "nats", "detail": detail}
+    mean_val = _kl_display(overall.get("mean_kl_lb_nats"), overall.get("mean_kl_lb_is_infinite"))
+    if mean_val is not None:
+        return {"label": "mean KL", "value": mean_val, "unit": "nats", "detail": detail}
+    p95_val = _kl_display(overall.get("p95_kl_lb_nats"), overall.get("p95_kl_lb_is_infinite"))
+    if p95_val is not None:
+        return {"label": "p95 KL", "value": p95_val, "unit": "nats", "detail": detail}
     return None
 
 
 def _kl_drift_detail(scores: Mapping[str, Any]) -> dict[str, Any]:
     overall = scores.get("overall_weighted")
     ov: Mapping[str, Any] = overall if isinstance(overall, Mapping) else {}
-    mean_kl: Any = "inf" if ov.get("mean_kl_lb_is_infinite") else _number(ov.get("mean_kl_lb_nats"))
-    p95_kl: Any = "inf" if ov.get("p95_kl_lb_is_infinite") else _number(ov.get("p95_kl_lb_nats"))
+    mean_kl = _kl_display(
+        ov.get("mean_kl_lb_nats"), ov.get("mean_kl_lb_is_infinite"), rounded=False
+    )
+    p95_kl = _kl_display(ov.get("p95_kl_lb_nats"), ov.get("p95_kl_lb_is_infinite"), rounded=False)
     stats = [
         _stat("Mean KL LB", mean_kl, "nats", digits=4),
         _stat("p95 KL LB", p95_kl, "nats", digits=4),
@@ -337,12 +355,8 @@ def _kl_drift_detail(scores: Mapping[str, Any]) -> dict[str, Any]:
             {
                 "stratum": st.get("stratum"),
                 "count": _number(st.get("count")),
-                "mean_kl": "inf"
-                if st.get("mean_kl_lb_is_infinite")
-                else _round(_number(st.get("mean_kl_lb_nats")), 4),
-                "p95_kl": "inf"
-                if st.get("p95_kl_lb_is_infinite")
-                else _round(_number(st.get("p95_kl_lb_nats")), 4),
+                "mean_kl": _kl_display(st.get("mean_kl_lb_nats"), st.get("mean_kl_lb_is_infinite")),
+                "p95_kl": _kl_display(st.get("p95_kl_lb_nats"), st.get("p95_kl_lb_is_infinite")),
                 "top1_pct": _round(_scaled(st.get("top1_agreement_rate"), 100), 1),
             }
         )

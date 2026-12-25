@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from enum import Enum
 from typing import Any, cast
 
 import httpx
@@ -46,6 +47,7 @@ from tool_eval_bench.domain.adapters import BackendAdapter
 from tool_eval_bench.domain.engines import ACCEPTED_BACKEND_LABELS, BACKEND_LABELS
 from tool_eval_bench.domain.models import (
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    RUN_STATUS_COMPLETED,
     RUN_STATUS_INTERRUPTED,
     RUN_STATUS_RUNNING,
     ChatMessage,
@@ -74,8 +76,29 @@ logger = logging.getLogger(__name__)
 
 _SUPPORTED_BACKENDS = ACCEPTED_BACKEND_LABELS
 
+
+class RunPhase(Enum):
+    """Explicit lifecycle phase for one ``BenchmarkService.run_benchmark`` execution."""
+
+    UNCLAIMED = "unclaimed"
+    RUNNING = "running"
+    FINALIZING = "finalizing"
+    COMPLETED = "completed"
+    INTERRUPTED = "interrupted"
+    UNTRACKED = "untracked"
+
+
+class _ClaimOutcome(Enum):
+    """Result of attempting to claim a run row before execution."""
+
+    CLAIMED = "claimed"
+    NO_REPO = "no_repo"
+    FAILED = "failed"
+
+
 __all__ = [
     "BenchmarkService",
+    "RunPhase",
     "await_shielded_task",
     "open_benchmark_service",
     "validate_run_parameters",
@@ -357,17 +380,17 @@ class BenchmarkService:
             if claim_cancelled:
                 raise asyncio.CancelledError from claim_exc
             raise claim_exc
-        claimed = claim_task.result()
+        claim_outcome: _ClaimOutcome = claim_task.result()
         if claim_cancelled:
             try:
-                if claimed is not False or resume_run_id is not None:
-                    self._mark_interrupted(run_id)
+                if claim_outcome is _ClaimOutcome.CLAIMED:
+                    await _run_shielded_thread(self._mark_interrupted, run_id)
             finally:
                 await _cleanup_run_adapters(adapter, turn_reviewer, unmask_logs)
             raise asyncio.CancelledError
 
-        can_checkpoint = claimed is not False or resume_run_id is not None
-        finalized_completed = False
+        phase = RunPhase.RUNNING if claim_outcome is _ClaimOutcome.CLAIMED else RunPhase.UNTRACKED
+        can_checkpoint = phase is RunPhase.RUNNING
         try:
             checkpointing_result_cb = self._checkpointing_callback(
                 run_id, on_scenario_result, skip_write=not can_checkpoint
@@ -476,18 +499,42 @@ class BenchmarkService:
                 scenario_packs=scenario_packs,
                 stored_reviewer=stored_reviewer,
             )
-            persist_fn = self.repo.upsert_scenario_run if self.repo is not None else None
+
+            repo = self.repo
+            persist_fn: Callable[[dict[str, Any]], None] | None = None
+            if repo is not None:
+                active_repo = repo
+
+                def _persist_run(data: dict[str, Any]) -> None:
+                    if claim_outcome is _ClaimOutcome.FAILED:
+                        existing = active_repo.get(run_id, include_traces=False)
+                        if isinstance(existing, dict):
+                            existing_status = existing.get("status")
+                            if existing_status == RUN_STATUS_COMPLETED:
+                                raise ValueError(
+                                    f"Run {run_id} is already completed and its results are immutable."
+                                )
+                            if existing_status == RUN_STATUS_RUNNING and not allow_running_claim:
+                                raise ValueError(
+                                    f"Run {run_id} is already running in another process; "
+                                    "refusing untracked persist."
+                                )
+                    active_repo.upsert_scenario_run(data)
+
+                persist_fn = _persist_run
+            if phase is RunPhase.RUNNING:
+                phase = RunPhase.FINALIZING
             _, finalize_cancelled = await _run_shielded_thread(
                 finalize_completed_run,
                 run_data,
                 write_report=report_writer,
                 persist=persist_fn,
             )
-            finalized_completed = True
+            phase = RunPhase.COMPLETED
             if finalize_cancelled:
                 raise asyncio.CancelledError
         except BaseException:
-            if not finalized_completed and can_checkpoint:
+            if phase in (RunPhase.RUNNING, RunPhase.FINALIZING):
                 await _run_shielded_thread(self._mark_interrupted, run_id)
             raise
 
@@ -508,10 +555,10 @@ class BenchmarkService:
         metadata: dict[str, Any],
         *,
         allow_running: bool = False,
-    ) -> bool:
+    ) -> _ClaimOutcome:
         """Insert a ``running`` row so an interrupted run is discoverable."""
         if self.repo is None:
-            return True
+            return _ClaimOutcome.NO_REPO
         payload = {
             "run_id": run_id,
             "status": RUN_STATUS_RUNNING,
@@ -522,22 +569,22 @@ class BenchmarkService:
         try:
             if "claim_run" in dir(self.repo):
                 self.repo.claim_run(payload, allow_running=allow_running)
-                return True
+                return _ClaimOutcome.CLAIMED
             existing = self.repo.get(run_id, include_traces=False)
             if isinstance(existing, dict):
-                if existing.get("status") == "completed":
+                if existing.get("status") == RUN_STATUS_COMPLETED:
                     raise ValueError(
                         f"Run {run_id} is already completed and its results are immutable."
                     )
-                if existing.get("status") == "running" and not allow_running:
+                if existing.get("status") == RUN_STATUS_RUNNING and not allow_running:
                     raise ValueError(f"Run {run_id} is already running in another process.")
             self.repo.upsert_scenario_run(payload)
-            return True
+            return _ClaimOutcome.CLAIMED
         except ValueError:
             raise
         except Exception as exc:  # noqa: BLE001 — never block a run on bookkeeping
             logger.warning("Could not claim run row %s: %s", run_id, exc)
-            return False
+            return _ClaimOutcome.FAILED
 
     def _mark_interrupted(self, run_id: str) -> None:
         if self.repo is None:

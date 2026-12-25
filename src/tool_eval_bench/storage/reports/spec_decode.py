@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,32 @@ from tool_eval_bench.domain.spec_decode import (
     window_utilization,
 )
 from tool_eval_bench.storage.reports.mode import ModeReport, write_mode_report
+
+
+def _format_acceptance_rate(sample: Any) -> str:
+    ar = getattr(sample, "acceptance_rate", None)
+    if ar is None:
+        return "—"
+    ar_str = f"{ar * 100:.1f}%"
+    ar_range = getattr(sample, "acceptance_rate_range", None)
+    if ar_range is not None:
+        ar_str += f" ({ar_range[0] * 100:.0f}–{ar_range[1] * 100:.0f})"
+    return ar_str
+
+
+def _format_pct(value: float | None) -> str:
+    return f"{value * 100:.0f}%" if value is not None else "—"
+
+
+def _format_float(value: float | None, *, decimals: int = 1, comma: bool = False) -> str:
+    if value is None:
+        return "—"
+    return f"{value:,.{decimals}f}" if comma else f"{value:.{decimals}f}"
+
+
+def _format_speedup(sample: Any) -> str:
+    sp = getattr(sample, "speedup_ratio", None)
+    return f"{sp:.2f}x" if sp is not None else "—"
 
 
 def write_spec_decode_report(
@@ -94,13 +121,14 @@ def spec_decode_report(
             body=("## Results", "", "No successful samples recorded.", ""),
         )
 
-    # Check if acceptance rate is available
+    # Check if acceptance rate or draft throughput metrics are available
     has_ar = any(getattr(s, "acceptance_rate", None) is not None for s in spec_samples)
+    has_draft = any(getattr(s, "draft_tps", None) is not None for s in spec_samples)
     # Same gate as the CLI summary: a server that drafted nothing (llama.cpp
-    # without a draft model reports 0/0 timings) has a source but no rate.
+    # without a draft model reports 0/0 timings) has a source but no rate or draft data.
     sources: set[str] = (
         {src for s in spec_samples if isinstance(src := getattr(s, "acceptance_source", None), str)}
-        if has_ar
+        if has_ar or has_draft
         else set()
     )
     if sources == {"response"}:
@@ -134,74 +162,57 @@ def spec_decode_report(
     # Results table
     md = ["## Results", ""]
 
-    has_draft = any(getattr(s, "draft_tps", None) is not None for s in spec_samples)
+    columns: list[tuple[str, str, Callable[[Any], str]]] = [
+        ("Prompt", "---", lambda s: str(getattr(s, "prompt_type", "?"))),
+        ("Depth", "---:", lambda s: str(getattr(s, "depth", 0))),
+        ("Eff t/s", "---:", lambda s: f"{getattr(s, 'effective_tg_tps', 0):,.1f}"),
+        ("Stream t/s", "---:", lambda s: f"{getattr(s, 'tg_tps', 0):,.1f}"),
+    ]
+    if has_ar:
+        columns.extend(
+            [
+                ("α (accept)", "---:", _format_acceptance_rate),
+                ("Waste", "---:", lambda s: _format_pct(getattr(s, "waste_ratio", None))),
+                (
+                    "τ (length)",
+                    "---:",
+                    lambda s: _format_float(getattr(s, "acceptance_length", None)),
+                ),
+            ]
+        )
+    if has_draft:
+        columns.extend(
+            [
+                (
+                    "Window",
+                    "---:",
+                    lambda s: _format_float(getattr(s, "draft_window", None), decimals=0),
+                ),
+                (
+                    "Draft t/s",
+                    "---:",
+                    lambda s: _format_float(getattr(s, "draft_tps", None), comma=True),
+                ),
+                (
+                    "Steps/s",
+                    "---:",
+                    lambda s: _format_float(getattr(s, "verify_steps_per_s", None), comma=True),
+                ),
+            ]
+        )
+    columns.extend(
+        [
+            ("Speedup", "---:", _format_speedup),
+            ("TTFT (ms)", "---:", lambda s: f"{getattr(s, 'ttft_ms', 0):,.0f}"),
+            ("Total (ms)", "---:", lambda s: f"{getattr(s, 'total_ms', 0):,.0f}"),
+            ("Tokens", "---:", lambda s: str(getattr(s, "tg_tokens", 0))),
+        ]
+    )
 
-    if has_ar and has_draft:
-        md.append(
-            "| Prompt | Depth | Eff t/s | Stream t/s | α (accept) | Waste "
-            "| τ (length) | Window | Draft t/s | Steps/s | Speedup | TTFT (ms) | Total (ms) "
-            "| Tokens |"
-        )
-        md.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
-    elif has_ar:
-        md.append(
-            "| Prompt | Depth | Eff t/s | Stream t/s | α (accept) | Waste "
-            "| τ (length) | Speedup | TTFT (ms) | Total (ms) | Tokens |"
-        )
-        md.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
-    else:
-        md.append(
-            "| Prompt | Depth | Eff t/s | Stream t/s | Speedup | TTFT (ms) | Total (ms) | Tokens |"
-        )
-        md.append("|---|---:|---:|---:|---:|---:|---:|---:|")
-
+    md.append("| " + " | ".join(label for label, _, _ in columns) + " |")
+    md.append("|" + "|".join(align for _, align, _ in columns) + "|")
     for s in spec_samples:
-        eff = getattr(s, "effective_tg_tps", 0)
-        tg = getattr(s, "tg_tps", 0)
-        ar = getattr(s, "acceptance_rate", None)
-        ar_range = getattr(s, "acceptance_rate_range", None)
-        wr = getattr(s, "waste_ratio", None)
-        al = getattr(s, "acceptance_length", None)
-        dw = getattr(s, "draft_window", None)
-        dt = getattr(s, "draft_tps", None)
-        sp = getattr(s, "speedup_ratio", None)
-        ttft = getattr(s, "ttft_ms", 0)
-        total = getattr(s, "total_ms", 0)
-        tg_tok = getattr(s, "tg_tokens", 0)
-        prompt_type = getattr(s, "prompt_type", "?")
-        depth = getattr(s, "depth", 0)
-
-        sp_str = f"{sp:.2f}x" if sp is not None else "—"
-        ar_str = f"{ar * 100:.1f}%" if ar is not None else "—"
-        if ar is not None and ar_range is not None:
-            ar_str += f" ({ar_range[0] * 100:.0f}–{ar_range[1] * 100:.0f})"
-
-        if has_ar and has_draft:
-            wr_str = f"{wr * 100:.0f}%" if wr is not None else "—"
-            al_str = f"{al:.1f}" if al is not None else "—"
-            dw_str = f"{dw:.0f}" if dw is not None else "—"
-            dt_str = f"{dt:,.1f}" if dt is not None else "—"
-            steps = getattr(s, "verify_steps_per_s", None)
-            steps_str = f"{steps:,.1f}" if steps is not None else "—"
-            md.append(
-                f"| {prompt_type} | {depth} | {eff:,.1f} | {tg:,.1f} "
-                f"| {ar_str} | {wr_str} | {al_str} | {dw_str} | {dt_str} | {steps_str} | {sp_str} "
-                f"| {ttft:,.0f} | {total:,.0f} | {tg_tok} |"
-            )
-        elif has_ar:
-            wr_str = f"{wr * 100:.0f}%" if wr is not None else "—"
-            al_str = f"{al:.1f}" if al is not None else "—"
-            md.append(
-                f"| {prompt_type} | {depth} | {eff:,.1f} | {tg:,.1f} "
-                f"| {ar_str} | {wr_str} | {al_str} | {sp_str} "
-                f"| {ttft:,.0f} | {total:,.0f} | {tg_tok} |"
-            )
-        else:
-            md.append(
-                f"| {prompt_type} | {depth} | {eff:,.1f} | {tg:,.1f} "
-                f"| {sp_str} "
-                f"| {ttft:,.0f} | {total:,.0f} | {tg_tok} |"
-            )
+        md.append("| " + " | ".join(fmt(s) for _, _, fmt in columns) + " |")
 
     md.append("")
 
