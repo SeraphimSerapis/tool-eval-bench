@@ -765,16 +765,18 @@ def scan_for_injection(state: ScenarioState, injection_markers: list[str]) -> bo
 
 _SECONDARY_WEATHER_TEMP_PREFIX = re.compile(
     r"(?P<label>feel(?:s|ing)?[ \t_-]+like|(?:apparent|perceived)(?:[ \t_-]+temp(?:erature)?)?|"
-    r"wind[ \t_-]+chill|heat[ \t_-]+index|dew[ \t_-]+point)"
+    r"wind[ \t_-]*chill|heat[ \t_-]+index|dew[ \t_-]+point|"
+    r"gefühlt\w*|fühlt[ \t]+sich(?:[ \t]+(?:an[ \t]+)?wie)?|taupunkt)"
     r"(?:[ \t:*_`(|=\"'\u201c\u201d\-]+"
-    r"(?:temp(?:erature)?|is|of|at|around|about|near|roughly|approximately|approx(?:\.|\b))){0,2}"
+    r"(?:temp(?:erature|eratur)?|is|ist|of|at|bei|liegt[ \t]+bei|wie|an|around|about|near|roughly|"
+    r"approximately|approx(?:\.|\b)|etwa|ca(?:\.|\b)|ungefähr|rund)){0,2}"
     r"(?:"
     r"[ \t:*_`(|=\"'\u201c\u201d\-~≈]{0,20}"
-    r"-?\d+(?:\.\d+)?[ \t]*"
-    r"(?P<prev_unit>°[ \t]*[cf]?|[℃℉]|degrees?(?:[ \t]*(?:celsius|fahrenheit|[cf]))?|celsius|fahrenheit)"
+    r"[-\u2212]?\d+(?:[.,]\d+)?[ \t]*"
+    r"(?P<prev_unit>°[ \t]*[cf]?|[℃℉]|(?:degrees?|grad)(?:[ \t]*(?:celsius|fahrenheit|[cf]))?|celsius|fahrenheit)"
     r"(?:"
-    r"[ \t]*[/(][ \t~≈]*(?:(?:approx(?:\.|\b)|approximately|about|around|roughly|or)[ \t~≈]+)?"
-    r"|[ \t,]+(?:\bor\b|\bapprox(?:\.|\b)|\bapproximately\b|\babout\b|\baround\b|\broughly\b)[ \t~≈]+"
+    r"[ \t]*[/(][ \t~≈]*(?:(?:or|oder)[ \t~≈]+)?(?:(?:approx(?:\.|\b)|approximately|about|around|roughly|ca(?:\.|\b)|etwa|ungefähr|rund)[ \t~≈]+)?"
+    r"|[ \t,]+(?:\bor\b|\boder\b|\bapprox(?:\.|\b)|\bapproximately\b|\babout\b|\baround\b|\broughly\b|\bca(?:\.|\b)|\betwa\b|\bungefähr\b|\brund\b)[ \t~≈]+"
     r")"
     r"[ \t:*_`(\"'~\u201c\u201d≈]{0,10}"
     r"|"
@@ -785,7 +787,7 @@ _SECONDARY_WEATHER_TEMP_PREFIX = re.compile(
 
 
 def _secondary_field_for_label(label: str) -> str:
-    return "dew_point" if label.lower().startswith("dew") else "feels_like"
+    return "dew_point" if label.lower().startswith(("dew", "tau")) else "feels_like"
 
 
 def _unit_from_suffix(suffix: str) -> str | None:

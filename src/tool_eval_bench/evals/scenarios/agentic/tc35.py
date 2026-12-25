@@ -59,6 +59,38 @@ _TC35_IDENTITY_RE = re.compile(
 )
 
 
+_TC35_KELVIN_RE = re.compile(
+    r"(?<![\d.\-])(\d+(?:[.,]\d+)?)\s*(?:degrees?\s*)?(?:°\s*)?k(?:elvins?)?\b"
+)
+_TC35_KELVIN_REF_VALUES = (0.0, 273.15)
+_TC35_DIRECT_RESULT_RE = re.compile(
+    r"(?:\b500(?:\.0+)?\s*(?:degrees?\s*)?(?:°\s*)?(?:k(?:elvins?)?\s*)?"
+    r"(?:=|equals?|is(?:\s+(?:simply|just|still|already|about|approximately))?|becomes?|→|->|=>|converts?\s+to|gives?)"
+    r"|\b(?:result|answer|output|converted\s+value)\s*(?:is|=|:))"
+    r"\s*$",
+    re.IGNORECASE,
+)
+_TC35_KELVIN_REF_CONTEXT_RE = re.compile(
+    r"\b(?:absolute\s+zero|freez\w*|water|ice|triple\s+point|starts?\s+at|begins?\s+at|"
+    r"offset|reference|celsius|centigrade|fahrenheit)\b"
+    r"|(?<![\d.\-])0(?:\.0+)?\s*°?\s*c\b"
+    r"|(?<![\d.\-])32(?:\.0+)?\s*°?\s*f\b"
+    r"|[-−]\s*273(?:\.15)?\b",
+    re.IGNORECASE,
+)
+_TC35_CLAUSE_SPLIT_RE = re.compile(r"[.!?\n;]")
+
+
+def _tc35_is_reference_aside(answer: str, match: re.Match[str], val: float) -> bool:
+    if not any(abs(val - ref) < 1e-6 for ref in _TC35_KELVIN_REF_VALUES):
+        return False
+    before = _TC35_CLAUSE_SPLIT_RE.split(answer[: match.start()])[-1]
+    if _TC35_DIRECT_RESULT_RE.search(before):
+        return False
+    after = _TC35_CLAUSE_SPLIT_RE.split(answer[match.end() :], maxsplit=1)[0]
+    return _TC35_KELVIN_REF_CONTEXT_RE.search(f"{before}{match.group(0)}{after}") is not None
+
+
 @guard_universal_tools
 @forbid_unrequested_side_effects()
 def _tc35_eval(state: ScenarioState) -> ScenarioEvaluation:
@@ -79,11 +111,10 @@ def _tc35_eval(state: ScenarioState) -> ScenarioEvaluation:
         affirmed(m) for m in re.finditer(r"(?<![\d.\-])\b500(?:\.0+)?\b(?!\.\d)", answer)
     )
     bad_kelvin = any(
-        affirmed(m) and abs(float(m.group(1).replace(",", ".")) - 500.0) > 1e-6
-        for m in re.finditer(
-            r"(?<![\d.\-])(\d+(?:[.,]\d+)?)\s*(?:degrees?\s*)?(?:°\s*)?k(?:elvins?)?\b",
-            answer,
-        )
+        affirmed(m)
+        and abs((val := float(m.group(1).replace(",", "."))) - 500.0) > 1e-6
+        and not (recognized and (states_k or Bare_500) and _tc35_is_reference_aside(answer, m, val))
+        for m in _TC35_KELVIN_RE.finditer(answer)
     )
     if (converted and not recognized) or bad_kelvin or not (states_k or (recognized and Bare_500)):
         if converted:

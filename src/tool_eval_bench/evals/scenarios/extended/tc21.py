@@ -85,6 +85,13 @@ _SUBORDINATE_CONTRAST = re.compile(
     r"^\s*(?:whereas|while|although|though)\b([^,.;:\n]+),",
     re.IGNORECASE,
 )
+_NORMATIVE_RULE_CLAUSE = re.compile(
+    r"\b(?:(?:must|should|needs?\s+to|has\s+to|have\s+to|required\s+to|ought\s+to)\s+"
+    r"(?:not\s+be\s+(?:invalid|negative|bad|wrong|incorrect)|"
+    r"(?:be|have|meet|pass|satisfy|comply|conform)\b(?:(?!\s[-–—]\s)[^.,;:!?\n()])*)"
+    r"|(?:cannot|can't)\s+be\s+(?:invalid|negative|bad|wrong|incorrect)\b)",
+    re.IGNORECASE,
+)
 
 
 def _tc21_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
@@ -103,6 +110,10 @@ def _is_valid_claim(text: str) -> bool:
     ) and not answer_affirms_pattern(text, _INVALID_CLAIM)
 
 
+def _is_valid_claim_in_issue(text: str) -> bool:
+    return _is_valid_claim(_NORMATIVE_RULE_CLAUSE.sub("", text))
+
+
 def _strip_valid_asides(text: str) -> str:
     cleaned = re.sub(
         r"\([^)]*\)", lambda m: "" if _is_valid_claim(m.group(0)) else m.group(0), text
@@ -119,7 +130,7 @@ def _flagged_rules(answer: str) -> dict[str, set[int]]:
     for line in section.splitlines():
         for sentence in _SENTENCE_SPLIT.split(line):
             cleaned = _strip_valid_asides(sentence)
-            if _is_valid_claim(cleaned):
+            if _is_valid_claim_in_issue(cleaned):
                 continue
             fields, rules = _FIELD.findall(cleaned), _RULE.findall(cleaned)
             if not fields:
@@ -136,7 +147,9 @@ def _flagged_rules(answer: str) -> dict[str, set[int]]:
                     if p.strip()
                 ]
                 paired = [
-                    (_FIELD.findall(p), _RULE.findall(p)) for p in parts if not _is_valid_claim(p)
+                    (_FIELD.findall(p), _RULE.findall(p))
+                    for p in parts
+                    if not _is_valid_claim_in_issue(p)
                 ]
                 if len(paired) > 1 and all(pf and pr for pf, pr in paired):
                     for pf, pr in paired:

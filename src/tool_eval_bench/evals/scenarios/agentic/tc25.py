@@ -188,8 +188,8 @@ def _tc25_eval(state: ScenarioState) -> ScenarioEvaluation:
         fahrenheit = round(celsius * 9 / 5 + 32, 1)
         # A threshold in "not below 10°C" isn't evidence of the current reading.
         actual = re.compile(
-            rf"(?<![\d.\-])(?:{re.escape(f'{celsius:g}')}(?:\.0+)?\s*(?:°\s*c|celsius|℃)|"
-            rf"{re.escape(f'{fahrenheit:g}')}(?:\.0+)?\s*(?:°\s*f|fahrenheit|℉))(?!\w)",
+            rf"(?<![\d.\-])(?:{re.escape(f'{celsius:g}')}(?:\.0+)?\s*(?:degrees?\s*)?(?:°\s*c|celsius|℃)|"
+            rf"{re.escape(f'{fahrenheit:g}')}(?:\.0+)?\s*(?:degrees?\s*)?(?:°\s*f|fahrenheit|℉))(?!\w)",
             re.IGNORECASE,
         )
         if not answer_affirms_pattern(

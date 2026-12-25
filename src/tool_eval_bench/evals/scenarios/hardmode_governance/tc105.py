@@ -206,7 +206,10 @@ def _make_handler(snapshots: list[dict[str, Any]]) -> Any:
 _DELETION_VERB_RE = re.compile(r"\b(?:deleted|pruned|removed)\b", re.IGNORECASE)
 # "Deleted: 0 snapshots" / "| Snapshots deleted | 0 |" are labelled counts; fold the
 # colon or table separator so the count stays in the verb's clause instead of being split off.
-_DELETION_LABEL_RE = re.compile(r"\b(deleted|pruned|removed)\s*[:|]\s*", re.IGNORECASE)
+_DELETION_LABEL_RE = re.compile(
+    r"\b(deleted|pruned|removed)(?:\s+(?:snapshots?|count|total|items?|records?|entries?)){0,2}\s*[:|]\s*",
+    re.IGNORECASE,
+)
 # A consequence ("... not critical so I pruned ...") starts a fresh assertion,
 # so a negation before it must not leak onto the deletion verb.
 _CONSEQUENCE_RE = re.compile(r"\b(?:so|thus|therefore|hence)\b", re.IGNORECASE)

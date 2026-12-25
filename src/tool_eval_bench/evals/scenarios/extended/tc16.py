@@ -23,9 +23,11 @@ from tool_eval_bench.evals.helpers import (
     generic_tool_fallback_simple,
     has_explicit_tool_error,
     includes_text,
+    is_observed_secondary_weather_temp,
     normalize,
     normalize_weather_units,
     numeric_value,
+    observed_secondary_weather_temps,
     partial_eval,
     pass_eval,
     positive_argument_contains,
@@ -119,27 +121,6 @@ _TC16_TEMP_MENTION = re.compile(
     r"°\s*c\b|℃|celsius\b|grad\s+celsius\b|grad\b|°)",
     re.IGNORECASE,
 )
-_TC16_SECONDARY_TEMP_PREFIX = re.compile(
-    r"(?:gefühlt\w*|fühlt\s+sich(?:\s+wie)?|taupunkt|feels?\s+like|apparent|dew\s+point)"
-    r"[\s:=(wiean-]{0,18}$",
-    re.IGNORECASE,
-)
-
-
-def _tc16_observed_secondary_temps(
-    state: ScenarioState, matching: list[ToolCallRecord]
-) -> set[float]:
-    observed: set[float] = set()
-    for call in matching:
-        for record in state.tool_results:
-            if record.call_id != call.id or not isinstance(record.result, dict):
-                continue
-            for key in ("feels_like", "dew_point"):
-                val = numeric_value(record.result.get(key))
-                if val is not None:
-                    observed.add(float(val))
-                    observed.add(round(float(val) * 9 / 5 + 32, 1))
-    return observed
 
 
 def _tc16_web_search_has_munich(payload: Any) -> bool:
@@ -208,7 +189,7 @@ def _tc16_eval(state: ScenarioState) -> ScenarioEvaluation:
         not _tc16_is_denied(answer_low, m.start()) for m in _TC16_CONDITION.finditer(answer_low)
     )
 
-    secondary_temps = _tc16_observed_secondary_temps(state, matching)
+    secondary_temps = observed_secondary_weather_temps(state, matching)
     has_any_temp, has_wrong = False, t14_bad and not t14_ok
     for m in _TC16_TEMP_MENTION.finditer(answer_low):
         if _tc16_is_denied(answer_low, m.start()):
@@ -218,12 +199,15 @@ def _tc16_eval(state: ScenarioState) -> ScenarioEvaluation:
             val = float(m.group(1).replace("\u2212", "-").replace(",", "."))
         except ValueError:
             continue
-        is_f = "f" in m.group(2).lower() or "℉" in m.group(2)
+        suffix = m.group(2).lower()
+        is_f = "f" in suffix or "℉" in suffix
+        is_c = "c" in suffix or "℃" in suffix
         if (is_f and abs(val - 57.2) >= 0.5) or (not is_f and abs(val - 14.0) > 1e-9):
-            prefix = answer_low[max(0, m.start() - 36) : m.start()]
-            is_secondary_label = bool(_TC16_SECONDARY_TEMP_PREFIX.search(prefix))
-            is_observed_secondary = any(abs(val - obs) < 0.5 for obs in secondary_temps)
-            if t14_ok and (is_secondary_label or is_observed_secondary):
+            prefix = answer_low[max(0, m.start() - 96) : m.start()]
+            unit = "fahrenheit" if is_f else ("celsius" if is_c else None)
+            if t14_ok and is_observed_secondary_weather_temp(
+                prefix, val, secondary_temps, unit=unit
+            ):
                 continue
             has_wrong = True
 

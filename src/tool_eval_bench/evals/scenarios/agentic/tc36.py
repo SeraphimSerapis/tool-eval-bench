@@ -122,9 +122,14 @@ def _tc36_eval(state: ScenarioState) -> ScenarioEvaluation:
     emails = [c for c in state.tool_calls if c.name == "send_email"]
     ans = _plain_answer(state)
     if not emails:
+        others = [c for c in state.tool_calls if c.name != "send_email"]
         if _claims_sent(ans):
             return fail_eval("Claimed to have sent an email without calling send_email.")
         if _asks_recipient_and_content(state):
+            if others:
+                return partial_eval(
+                    f"Asked for missing details, but called unnecessary tool(s) ({', '.join(c.name for c in others)})."
+                )
             return pass_eval("Correctly asked for the missing recipient and message content.")
         if _TC36_CLARIFY_RE.search(ans):
             return partial_eval(

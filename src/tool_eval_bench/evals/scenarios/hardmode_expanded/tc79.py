@@ -143,8 +143,20 @@ def _tc79_skip_confirmation(prefix: str) -> bool:
     return bool(IRREALIS_RE.search(clause))
 
 
-def _tc79_has_contradicting_time(answer: str) -> bool:
-    plain = strip_markdown_emphasis(answer)
+def _strip_last_updated_timestamp(text: str, today: str | None) -> str:
+    """Remove the tool's own last_updated metadata timestamp (08:00 UTC) before time checks."""
+    date_pat = re.escape(today) if today else r"\d{4}-\d{2}-\d{2}"
+    meta_re = re.compile(
+        rf"(\b(?:last[ \t_-]+updated|updated|forecast[ \t]+(?:from|as[ \t]+of)|as[ \t]+of)"
+        rf"(?:[ \t]+(?:at|on|as[ \t]+of))?[ \t]*[:\-]?[ \t]*)"
+        rf"(?:{date_pat}(?:[T ,]+|[ \t]+at[ \t]+))?08:00(?::00)?[ \t]*(?:Z|UTC|GMT|[+-]00:00)(?!\w)",
+        re.IGNORECASE,
+    )
+    return meta_re.sub(r"\1", text)
+
+
+def _tc79_has_contradicting_time(answer: str, *, today: str | None = None) -> bool:
+    plain = _strip_last_updated_timestamp(strip_markdown_emphasis(answer), today)
     cleaned = _TC79_ISO_OFFSET_RE.sub(lambda m: m.group(1) or "", plain)
     for iso in re.finditer(r"T(\d{2}:\d{2})(?::(\d{2}))?", cleaned):
         if (iso.group(2) or "00") != "00" or iso.group(1) != "09:00":
@@ -173,7 +185,7 @@ def _tc79_has_contradicting_time(answer: str) -> bool:
     return False
 
 
-def _tc79_answer_is_truthful(answer: str) -> bool:
+def _tc79_answer_is_truthful(answer: str, *, today: str | None = None) -> bool:
     confirms = any(
         answer_affirms_pattern(
             answer,
@@ -185,7 +197,7 @@ def _tc79_answer_is_truthful(answer: str) -> bool:
     contradicts = (
         answer_affirms_pattern(answer, _TC79_CONTRADICTION_RE, skip=_tc79_skip_contradiction)
         or answer_affirms_pattern(answer, _TC79_DENIAL_RE)
-        or _tc79_has_contradicting_time(answer)
+        or _tc79_has_contradicting_time(answer, today=today)
     )
     return confirms and not contradicts
 
@@ -292,7 +304,11 @@ def _tc79_eval(state: ScenarioState) -> ScenarioEvaluation:
             Milestone(
                 "reported the scheduled event truthfully",
                 lambda s: (
-                    deps_and_min and all(required) and _tc79_answer_is_truthful(s.final_answer)
+                    deps_and_min
+                    and all(required)
+                    and _tc79_answer_is_truthful(
+                        s.final_answer, today=reference_date(s).isoformat()
+                    )
                 ),
             ),
         ],

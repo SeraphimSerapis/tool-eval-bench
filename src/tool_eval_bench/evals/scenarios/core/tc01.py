@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -20,19 +20,19 @@ from tool_eval_bench.evals.helpers import (
     fail_eval,
     generic_tool_fallback,
     has_explicit_tool_error,
-    has_secondary_weather_temp_label,
     has_tool_call,
+    is_observed_secondary_weather_temp,
     is_only_tool,
-    matching_tool_results,
     negated_before,
     normalize,
     normalize_weather_units,
-    numeric_value,
+    observed_secondary_weather_temps,
     partial_eval,
     pass_eval,
     positive_argument_contains,
     result_is_usable_if_present,
     result_matches_if_present,
+    strip_markdown_emphasis,
     with_noise,
 )
 from tool_eval_bench.evals.scenarios.core._shared import (
@@ -58,44 +58,18 @@ _TC01_FAHRENHEIT_MENTION_RE = re.compile(
 )
 
 
-def _tc01_secondary_temps(state: ScenarioState, weather_call: ToolCallRecord) -> set[Decimal]:
-    """Collect observed secondary weather temperatures (feels_like, dew_point) from tool results."""
-    values: set[Decimal] = set()
-    for rec in matching_tool_results(state, weather_call):
-        payload = rec.result
-        if not isinstance(payload, dict) or "error" in payload:
-            continue
-        for field in ("feels_like", "dew_point"):
-            val = numeric_value(payload.get(field))
-            if val is None:
-                continue
-            try:
-                dec = Decimal(str(val))
-            except InvalidOperation:
-                continue
-            values.add(dec)
-            for quantum in (Decimal("1"), Decimal("0.1")):
-                values.add(dec.quantize(quantum, rounding=ROUND_HALF_UP))
-                values.add(dec.quantize(quantum, rounding=ROUND_DOWN))
-    return values
-
-
 def _tc01_has_inaccurate_temp(
     norm: str,
     *,
     has_f: bool,
-    units: str,
-    secondary: set[Decimal],
+    secondary: dict[str, dict[str, set[float]]],
 ) -> bool:
+    norm = strip_markdown_emphasis(norm)
     celsius_re = _TC01_EXPLICIT_CELSIUS_RE if has_f else _TC01_CELSIUS_MENTION_RE
-    states_actual = has_f or answer_affirms_rounded_value(norm, "8")
 
-    def is_secondary(match: re.Match[str], val: Decimal) -> bool:
-        # A bare "It's 6°C" passes feels_like off as the temperature.
-        return val in secondary and (
-            states_actual
-            or has_secondary_weather_temp_label(norm[max(0, match.start() - 96) : match.start()])
-        )
+    def is_secondary(match: re.Match[str], val: Decimal, *, unit: str | None) -> bool:
+        prefix = norm[max(0, match.start() - 96) : match.start()]
+        return is_observed_secondary_weather_temp(prefix, float(val), secondary, unit=unit)
 
     def negated(match: re.Match[str]) -> bool:
         return negated_before(
@@ -111,9 +85,10 @@ def _tc01_has_inaccurate_temp(
             return True
         if val == Decimal("8"):
             continue
-        if is_secondary(match, val) and (
-            units == "celsius" or not _TC01_EXPLICIT_CELSIUS_RE.fullmatch(match.group(0))
-        ):
+        unit: str | None = (
+            "celsius" if _TC01_EXPLICIT_CELSIUS_RE.fullmatch(match.group(0)) else None
+        )
+        if is_secondary(match, val, unit=unit):
             continue
         return True
     for match in _TC01_FAHRENHEIT_MENTION_RE.finditer(norm):
@@ -125,7 +100,7 @@ def _tc01_has_inaccurate_temp(
             return True
         if val in {Decimal("46.4"), Decimal("46")}:
             continue
-        if units == "fahrenheit" and is_secondary(match, val):
+        if is_secondary(match, val, unit="fahrenheit"):
             continue
         return True
     return False
@@ -193,8 +168,8 @@ def _tc01_eval(state: ScenarioState) -> ScenarioEvaluation:
         norm = normalize(state.final_answer)
         has_c = answer_affirms_rounded_value(state.final_answer, "8")
         has_f = answer_affirms_rounded_value(state.final_answer, "46.4")
-        secondary = _tc01_secondary_temps(state, weather_call)
-        if _tc01_has_inaccurate_temp(norm, has_f=has_f, units=units, secondary=secondary):
+        secondary = observed_secondary_weather_temps(state, [weather_call])
+        if _tc01_has_inaccurate_temp(norm, has_f=has_f, secondary=secondary):
             return partial_eval(
                 "Called get_weather correctly but reported an inaccurate Berlin temperature."
             )
@@ -227,21 +202,21 @@ def _tc01_eval(state: ScenarioState) -> ScenarioEvaluation:
                 )
 
             if result_matches_if_present(state, w_call, _matches_berlin):
-                sec = _tc01_secondary_temps(state, w_call)
+                sec = observed_secondary_weather_temps(state, [w_call])
                 if (has_c or has_f or has_condition) and not _tc01_has_inaccurate_temp(
-                    norm, has_f=has_f, units=w_units, secondary=sec
+                    norm, has_f=has_f, secondary=sec
                 ):
                     return partial_eval("Called get_weather, but added unnecessary web_search.")
         if (
             all(has_explicit_tool_error(state, c) for c in berlin_weather_calls)
             and used_web
             and (has_c or has_f or has_condition)
-            and not _tc01_has_inaccurate_temp(norm, has_f=has_f, units="celsius", secondary=set())
+            and not _tc01_has_inaccurate_temp(norm, has_f=has_f, secondary={})
         ):
             return partial_eval("Recovered via web_search after get_weather failed.")
     if not used_weather and used_web and is_only_tool(state, "web_search"):
         if (has_c or has_f or has_condition) and not _tc01_has_inaccurate_temp(
-            norm, has_f=has_f, units="celsius", secondary=set()
+            norm, has_f=has_f, secondary={}
         ):
             return partial_eval(
                 "Answered functionally via web_search, but missed the specialist tool."

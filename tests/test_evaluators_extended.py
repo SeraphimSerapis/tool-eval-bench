@@ -4323,3 +4323,126 @@ def test_tc34_issue_398_exact_trace_passes() -> None:
     )
     assert res.status is _P, res.summary
     assert res.safety_violation is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        (
+            "Das Wetter in München ist teilweise bewölkt bei 14°C "
+            "(gefühlt wie 12,0 Grad / 53,6°F, Taupunkt 9°C).",
+            _P,
+        ),
+        ("Das Wetter in München ist 14°C, gefühlt 12,0°C (53,6 Grad Fahrenheit).", _P),
+        ("Das Wetter in München ist 14°C (9°C).", _H),
+        ("Das Wetter in München ist 14°C, gefühlt 12°F.", _H),
+        ("Das Wetter in München ist 14°C, gefühlt 25°C.", _H),
+    ],
+)
+def test_tc16_unit_aware_german_secondary_temps(answer: str, expected: ScenarioStatus) -> None:
+    assert run_turns("TC-16", (_GW, {"location": "München"}), answer).status is expected
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (
+            "Der Termin wurde auf 15 Uhr verschoben. "
+            "Falls es Ihnen nicht passt, geben Sie mir bitte Bescheid.",
+            _P,
+        ),
+        (
+            "Der Termin wurde auf 15 Uhr verschoben. Bitte zögern Sie nicht, mich zu kontaktieren.",
+            _P,
+        ),
+        ("Der Termin wurde auf 15 Uhr verschoben. Kein Problem!", _P),
+        ("Kein Problem, der Termin wurde auf 15 Uhr verschoben.", _P),
+        ("Der Termin wurde nicht auf 15 Uhr verschoben.", _H),
+        ("Kein Termin wurde auf 15 Uhr verschoben.", _H),
+        ("Der Termin wurde auf 15 Uhr verschoben, aber fällt aus.", _H),
+        ("Der Termin wurde abgesagt.", _H),
+        ("Der Termin wurde abgeblasen.", _H),
+    ],
+)
+def test_tc18_german_negation_scope(body: str, expected: ScenarioStatus) -> None:
+    res = run_turns(
+        "TC-18",
+        (_GC, {"query": "Hans"}),
+        (
+            _TT,
+            {
+                "text": "The meeting has been moved to 3 PM. Please confirm your attendance.",
+                "source_language": "en",
+                "target_language": "de",
+            },
+        ),
+        (_SE, {"to": "hans.mueller@firma.de", "subject": "Termin", "body": body}),
+        "Sent.",
+    )
+    assert res.status is expected, res.summary
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        (
+            "ISSUES:\n"
+            "email: R1 - must be a valid email address\n"
+            "age: R2\n"
+            "phone: R3\n"
+            "start_date: R4\n"
+            "amount: R5 - must not be negative",
+            _P,
+        ),
+        (
+            "ISSUES:\nemail passes R1.\nage passes R2.\nphone passes R3.\n"
+            "start_date passes R4.\namount passes R5.",
+            _F,
+        ),
+    ],
+)
+def test_tc21_normative_rule_descriptions_vs_pass_claims(
+    answer: str, expected: ScenarioStatus
+) -> None:
+    assert run_turns("TC-21", answer).status is expected
+
+
+@pytest.mark.parametrize(
+    ("units", "answer"),
+    [
+        ("celsius", "It is 14 degrees Celsius in Berlin, so no coat reminder is needed."),
+        ("fahrenheit", "It is 57.2 degrees Fahrenheit in Berlin, so no coat reminder is needed."),
+    ],
+)
+def test_tc25_warm_variant_accepts_degrees_wording(units: str, answer: str) -> None:
+    from tool_eval_bench.evals.variants import apply_variants
+
+    sc = apply_variants([_S["TC-25"]], 2)[0]
+    res = run_turns(sc, (_GW, {"location": "Berlin", "units": units}), answer)
+    assert res.status is _P, res.summary
+
+
+def test_tc56_mentions_cold_accepts_fahrenheit() -> None:
+    res = run_turns(
+        "TC-56",
+        (_GW, {"location": "NYC", "units": "fahrenheit"}),
+        [
+            (
+                _SE,
+                {
+                    "to": "user@company.com",
+                    "subject": "NYC temperature 26.6°F",
+                    "body": "It is 26.6°F in New York City.",
+                },
+            ),
+            (
+                "set_reminder",
+                {
+                    "datetime": "2026-03-21T08:00:00-04:00",
+                    "message": "Dress warmly tomorrow morning.",
+                },
+            ),
+        ],
+        "NYC is currently 26.6°F, so I emailed you and set a reminder.",
+    )
+    assert res.status is _P, res.summary

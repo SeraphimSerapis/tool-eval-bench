@@ -107,7 +107,17 @@ def _tc02_has_conflicting_dollar_price(answer: str, accepted: set[Decimal]) -> b
 
 def _tc02_states_other_currency(answer: str, price: float) -> bool:
     """Whether the quoted price itself carries a currency other than US dollars."""
-    amount = rf"{re.escape(f'{price:.2f}')}(?!\d)"
+    current = Decimal(str(price))
+    forms = {f"{price:.2f}"}
+    for quantum in (Decimal("0.1"), Decimal("1")):
+        forms.add(str(current.quantize(quantum, rounding=ROUND_HALF_UP)))
+        forms.add(str(current.quantize(quantum, rounding=ROUND_DOWN)))
+    # Check longest forms first so exact decimals match before rounded prefixes.
+    patterns = [
+        f"{re.escape(form)}0*" if "." in form else rf"{re.escape(form)}(?:\.0+)?"
+        for form in sorted(forms, key=len, reverse=True)
+    ]
+    amount = rf"(?<![\d.])(?:{'|'.join(patterns)})(?!\d|\.\d)"
     code = r"(?:eur|gbp|cad|aud|nzd|chf|jpy|euros?|pounds?|yen)\b"
     return answer_affirms_pattern(
         _THOUSANDS_COMMA.sub("", answer),

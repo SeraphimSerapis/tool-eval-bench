@@ -152,8 +152,10 @@ def _tc56_eval(state: ScenarioState) -> ScenarioEvaluation:
             for c in email_attempts
         )
     )
-    mentions_cold = answer_affirms_number(state.final_answer, "-3") or answer_affirms_pattern(
-        state.final_answer, _TC56_COLD_RE
+    mentions_cold = (
+        answer_affirms_number(state.final_answer, "-3")
+        or answer_affirms_number(state.final_answer, "26.6")
+        or answer_affirms_pattern(state.final_answer, _TC56_COLD_RE)
     )
     return grade(
         state,
