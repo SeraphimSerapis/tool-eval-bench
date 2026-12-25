@@ -14,7 +14,7 @@ from rich.console import Console
 from rich.markup import escape
 
 from tool_eval_bench.cli.headless import report_run_failed
-from tool_eval_bench.storage.reports._common import (
+from tool_eval_bench.storage.reports import (
     PP_ESTIMATED_NOTE,
     benchy_row_label,
     benchy_tokens_label,

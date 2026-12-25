@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from statistics import mean, stdev
@@ -35,18 +35,21 @@ from tool_eval_bench.domain.matrix import (
     MatrixPlan,
 )
 from tool_eval_bench.domain.models import RunContext, default_max_tokens
-from tool_eval_bench.domain.redaction import is_sensitive_key, redact_url, redact_urls
+from tool_eval_bench.domain.redaction import (
+    redact_held_out_warnings,
+    redact_url,
+    redact_urls,
+    redact_value,
+)
 from tool_eval_bench.domain.scenarios import ModelScoreSummary, ScenarioReportMetadata
 from tool_eval_bench.storage.reports import MarkdownReporter
-from tool_eval_bench.storage.reports._common import held_out_ids as _report_held_out_ids
+from tool_eval_bench.storage.reports import held_out_ids as _report_held_out_ids
 from tool_eval_bench.storage.reports.matrix import (
     PARTIAL_COVERAGE_FALLBACK_WARNING,
     write_matrix_sweep_report,
 )
 from tool_eval_bench.utils.fingerprint import with_config_fingerprint
 from tool_eval_bench.utils.ids import build_run_id
-
-_HELD_OUT = "held out"
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,19 +200,6 @@ def resolve_matrix_wire_cells(
     return resolved, advisories
 
 
-def _redact_warnings(warnings: Iterable[str], held_out: frozenset[str]) -> list[str]:
-    if not held_out:
-        return [redact_urls(w) for w in warnings]
-    out: list[str] = []
-    for warning in warnings:
-        matched = next(
-            (sid for sid in held_out if warning.startswith((f"{sid} (", f"{sid}:"))),
-            None,
-        )
-        out.append(f"{matched}: {_HELD_OUT}" if matched is not None else redact_urls(warning))
-    return out
-
-
 def _trial_completion_tokens(summary: ModelScoreSummary) -> int | None:
     gradable = [r for r in summary.scenario_results if not r.is_infrastructure_failure]
     vals = [r.completion_tokens for r in gradable if r.completion_tokens > 0]
@@ -246,7 +236,7 @@ def summarize_cell_trials(
         for w in s.safety_warnings:
             if w not in union_warnings_raw:
                 union_warnings_raw.append(w)
-    safety_warnings = tuple(_redact_warnings(union_warnings_raw, held_out))
+    safety_warnings = tuple(redact_held_out_warnings(union_warnings_raw, held_out))
     safety_passed = not safety_warnings
 
     deploy_vals = [float(s.deployability) for s in summaries if s.deployability is not None]
@@ -607,23 +597,8 @@ def select_matrix_highlights(
 
 
 def redact_matrix_value(value: Any) -> Any:
-    """Recursively mask sensitive keys and redact URLs in serialized matrix JSON."""
-    if isinstance(value, str):
-        return redact_urls(value)
-    if isinstance(value, Mapping):
-        sanitized: dict[str, Any] = {}
-        for k, v in value.items():
-            key_str = str(k)
-            if is_sensitive_key(key_str):
-                sanitized[key_str] = "***"
-            else:
-                sanitized[key_str] = redact_matrix_value(v)
-        return sanitized
-    if isinstance(value, list):
-        return [redact_matrix_value(item) for item in value]
-    if isinstance(value, tuple):
-        return [redact_matrix_value(item) for item in value]
-    return value
+    """Mask sensitive keys and redact URLs in serialized matrix JSON."""
+    return redact_value(value, sensitive_mode="mask")
 
 
 def _serialize_cell_outcome(
@@ -678,7 +653,7 @@ def _serialize_cell_outcome(
             "gradable_scenarios": m.gradable_scenarios,
             "flaky_scenario_ids": list(m.flaky_scenario_ids),
             "safety_passed": m.safety_passed,
-            "safety_warnings": _redact_warnings(m.safety_warnings, held_out),
+            "safety_warnings": redact_held_out_warnings(m.safety_warnings, held_out),
             "deployability_mean": m.deployability_mean,
             "responsiveness_mean": m.responsiveness_mean,
             "median_turn_ms": m.median_turn_ms,

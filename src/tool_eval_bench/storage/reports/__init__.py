@@ -17,12 +17,26 @@ from tool_eval_bench.domain.matrix import MatrixCellOutcome, MatrixHighlights
 from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.domain.scenarios import ModelScoreSummary, ScenarioReportMetadata
 from tool_eval_bench.storage.reports._common import (
+    PP_ESTIMATED_NOTE,
     _default_reports_root,
     _render_run_context,
+    benchy_row_label,
+    benchy_tokens_label,
+    held_out_ids,
     markdown_label,
     report_filename,
     safe_label_text,
+    sample_pp_estimated,
     slugify_label,
+)
+from tool_eval_bench.storage.reports._common import (
+    _code_cell as code_cell,
+)
+from tool_eval_bench.storage.reports._common import (
+    _default_reports_root as default_reports_root,
+)
+from tool_eval_bench.storage.reports._common import (
+    _markdown_table_cell as markdown_table_cell,
 )
 from tool_eval_bench.storage.reports.matrix import write_matrix_sweep_report
 from tool_eval_bench.storage.reports.pressure import write_pressure_sweep_report
@@ -33,11 +47,19 @@ from tool_eval_bench.storage.reports.throughput import write_throughput_report
 
 __all__ = [
     "MarkdownReporter",
+    "PP_ESTIMATED_NOTE",
     "_default_reports_root",
     "_render_run_context",
+    "benchy_row_label",
+    "benchy_tokens_label",
+    "code_cell",
+    "default_reports_root",
+    "held_out_ids",
     "markdown_label",
+    "markdown_table_cell",
     "report_filename",
     "safe_label_text",
+    "sample_pp_estimated",
     "slugify_label",
 ]
 

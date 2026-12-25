@@ -28,6 +28,7 @@ from tool_eval_bench.cli import arg_validation as _arg_validation
 from tool_eval_bench.cli import model_probe as _model_probe
 from tool_eval_bench.cli import probe as _probe_mod
 from tool_eval_bench.cli.legacy_parser import _make_parser
+from tool_eval_bench.domain.redaction import redact_value
 from tool_eval_bench.storage.reports.card import render_terminal_card
 from tool_eval_bench.utils.urls import redact_url, redact_urls
 
@@ -174,7 +175,7 @@ def _summarize_latency_probe(raw: Any) -> dict[str, Any]:
     else:
         status = DoctorCheckStatus.WARN if stream_buffered else DoctorCheckStatus.PASS
         detail = "; ".join(detail_parts) if detail_parts else "Latency and cache probe passed."
-    redacted_report = {str(k): _redact_mapping(v) for k, v in data.items()}
+    redacted_report = redact_value(data, sensitive_mode="drop")
     return DoctorCheckResult(
         status=status,
         available=True,
@@ -182,16 +183,6 @@ def _summarize_latency_probe(raw: Any) -> dict[str, Any]:
         stream_buffered=stream_buffered,
         report=redacted_report,
     ).to_dict()
-
-
-def _redact_mapping(value: Any) -> Any:
-    if isinstance(value, str):
-        return redact_urls(value)
-    if isinstance(value, Mapping):
-        return {str(k): _redact_mapping(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_redact_mapping(item) for item in value]
-    return value
 
 
 async def _await_value(value: Any) -> Any:

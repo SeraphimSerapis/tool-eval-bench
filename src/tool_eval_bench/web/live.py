@@ -12,8 +12,7 @@ from enum import StrEnum
 from typing import Any
 
 from tool_eval_bench.application.run_queries import run_progress
-from tool_eval_bench.cli.held_out import HELD_OUT
-from tool_eval_bench.domain.redaction import redact_urls
+from tool_eval_bench.domain.redaction import HELD_OUT, redact_urls
 from tool_eval_bench.domain.scenarios import AuditPhase, ScenarioDefinition, ScenarioResult
 from tool_eval_bench.web.sanitize import (
     is_public_scenario_id,

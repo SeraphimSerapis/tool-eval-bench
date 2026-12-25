@@ -14,28 +14,22 @@ from typing import Any
 
 import httpx
 
-from tool_eval_bench.utils.metadata import backend_from_response
+from tool_eval_bench.utils.server_discovery import (
+    DISCOVERY_PORTS as DISCOVERY_PORTS,
+)
+from tool_eval_bench.utils.server_discovery import (
+    _is_model_listing as _is_model_listing,
+)
+from tool_eval_bench.utils.server_discovery import (
+    _probe_port as _probe_port,
+)
+from tool_eval_bench.utils.server_discovery import (
+    detect_backend_from_response as detect_backend_from_response,
+)
+from tool_eval_bench.utils.server_discovery import (
+    discover_local_server,
+)
 from tool_eval_bench.utils.urls import redact_url
-
-# Ports to scan on localhost.  Order matters — first match wins.
-# A listening port is not engine identity. Unknown servers keep a neutral label.
-DISCOVERY_PORTS: list[tuple[int, str, str]] = [
-    # (port, backend_hint, human_label)
-    (8000, "unknown", "inference server"),
-    (8080, "unknown", "inference server"),  # vLLM, llama.cpp, or custom
-    (8081, "unknown", "inference server"),  # common alt port
-    (8082, "unknown", "inference server"),  # common alt port
-    (30000, "unknown", "inference server"),
-    (4000, "unknown", "inference server"),
-    (3000, "unknown", "inference server"),
-    (11434, "unknown", "inference server"),
-    (5000, "unknown", "inference server"),
-]
-
-
-def detect_backend_from_response(resp: Any, port: int) -> tuple[str, str]:
-    """Identify model ownership or headers; never infer an engine from its port."""
-    return backend_from_response(resp) or ("unknown", "inference server")
 
 
 def _headless_error(error_code: str, message: str, *, exit_code: int = 1) -> None:
@@ -50,61 +44,12 @@ def _headless_error(error_code: str, message: str, *, exit_code: int = 1) -> Non
     emit_headless_error(error_code, message, exit_code=exit_code)
 
 
-def _is_model_listing(resp: httpx.Response) -> bool:
-    """Whether a 200 body is a model list: a JSON object listing under ``data`` or ``models``.
-
-    A dev server, dashboard, or proxy on a scanned port often answers any path
-    with HTML or some other 200, and that is not an inference server.
-    """
-    try:
-        body = resp.json()
-    except ValueError:
-        return False
-    return isinstance(body, dict) and any(
-        isinstance(body.get(key), list) for key in ("data", "models")
-    )
-
-
-async def _probe_port(client: httpx.AsyncClient, port: int) -> tuple[str, str, str, int] | None:
-    """Probe one localhost port for an OpenAI-compatible model listing."""
-    url = f"http://localhost:{port}"
-    try:
-        resp = await client.get(f"{url}/v1/models")
-        if resp.status_code == 404:
-            resp = await client.get(f"{url}/models")
-        if resp.status_code == 200 and _is_model_listing(resp):
-            backend, server_name = detect_backend_from_response(resp, port)
-            return url, backend, server_name, port
-    except httpx.HTTPError:
-        # Refused, timed out, or not speaking HTTP at all: not a server.
-        return None
-    return None
-
-
 async def _discover_async() -> tuple[str, str, str, int] | None:
     """Async probe loop for discover_server, preserving DISCOVERY_PORTS priority."""
-    async with httpx.AsyncClient(timeout=3.0) as client:
-        tasks = [
-            asyncio.create_task(_probe_port(client, port))
-            for port, _hint, _label in DISCOVERY_PORTS
-        ]
-        try:
-            for idx, task in enumerate(tasks):
-                result = await task
-                if result is not None:
-                    rest = tasks[idx + 1 :]
-                    for remaining in rest:
-                        remaining.cancel()
-                    if rest:
-                        await asyncio.gather(*rest, return_exceptions=True)
-                    return result
-        finally:
-            pending_tasks = [t for t in tasks if not t.done()]
-            for task in pending_tasks:
-                task.cancel()
-            if pending_tasks:
-                await asyncio.gather(*pending_tasks, return_exceptions=True)
-    return None
+    return await discover_local_server(
+        ports=DISCOVERY_PORTS,
+        client_factory=httpx.AsyncClient,
+    )
 
 
 def discover_server(

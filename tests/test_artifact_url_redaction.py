@@ -717,3 +717,100 @@ def test_metrics_credential_scoping_and_url_origin_guards() -> None:
     with pytest.raises(ValueError) as excinfo:
         validate_http_url("ftp://secret.internal/x", what="--metrics-url")
     assert "secret.internal" not in str(excinfo.value)
+
+
+def test_redact_value_traverses_tuples_handles_cycles_and_enforces_mode() -> None:
+    from tool_eval_bench.domain.redaction import redact_value
+
+    payload = {
+        "base_url": "user:pw@internal.host:8000/v1?api_key=sk-query",
+        "server": "10.0.0.9:8080",
+        "api_key": "sk-drop-or-mask",
+        "nested": (
+            {"client_secret": "shh", "max_tokens": 512},
+            f"failed at {SECRET_URL}",
+        ),
+    }
+
+    dropped = redact_value(payload, sensitive_mode="drop")
+    assert dropped == {
+        "base_url": "***:8000/v1",
+        "server": "***:8080",
+        "nested": [{"max_tokens": 512}, f"failed at {REDACTED}"],
+    }
+
+    masked = redact_value(payload, sensitive_mode="mask")
+    assert masked == {
+        "base_url": "***:8000/v1",
+        "server": "***:8080",
+        "api_key": "***",
+        "nested": [{"client_secret": "***", "max_tokens": 512}, f"failed at {REDACTED}"],
+    }
+
+    # Tuple <-> list cycle terminates without RecursionError.
+    cyclic_list: list[Any] = []
+    cyclic_tuple = (cyclic_list, "http://u:p@host.internal:9000/v1")
+    cyclic_list.append(cyclic_tuple)
+    assert redact_value(cyclic_tuple, sensitive_mode="drop") == [[], "http://***:9000/v1"]
+
+    # Deep nesting avoids recursion limits.
+    deep: dict[str, Any] = {}
+    cursor = deep
+    for _ in range(1500):
+        nxt: dict[str, Any] = {}
+        cursor["child"] = nxt
+        cursor = nxt
+    cursor["token"] = "sk-deep"
+    assert isinstance(redact_value(deep, sensitive_mode="drop"), dict)
+
+    with pytest.raises(ValueError, match="sensitive_mode"):
+        redact_value({}, sensitive_mode="invalid")  # type: ignore[arg-type]
+
+
+def test_redact_held_out_warnings_redacts_held_out_and_urls() -> None:
+    from tool_eval_bench.cli.held_out import redact_warnings
+    from tool_eval_bench.domain.redaction import HELD_OUT, redact_held_out_warnings
+
+    warnings = [
+        f"HO-01 (Secret Title): leaked {SECRET_URL}",
+        f"HO-02: detail {SECRET_URL}",
+        f"TC-01: timeout calling {SECRET_URL}",
+    ]
+    expected = [
+        f"HO-01: {HELD_OUT}",
+        f"HO-02: {HELD_OUT}",
+        f"TC-01: timeout calling {REDACTED}",
+    ]
+    assert redact_held_out_warnings(warnings, frozenset({"HO-01", "HO-02"})) == expected
+    assert redact_warnings(warnings, frozenset({"HO-01", "HO-02"})) == expected
+    assert redact_held_out_warnings([f"TC-01: {SECRET_URL}"], frozenset()) == [f"TC-01: {REDACTED}"]
+
+
+def test_doctor_latency_probe_report_drops_credential_keys_and_redacts_urls() -> None:
+    from tool_eval_bench.cli.doctor import _summarize_latency_probe
+
+    nested_cycle: dict[str, Any] = {"ok": True}
+    nested_cycle["self"] = nested_cycle
+    raw = {
+        "passed": True,
+        "api_key": "sk-top-level",
+        "base_url": "user:pw@private-box:8000/v1",
+        "headers": {"Authorization": "Bearer sk-hdr", "X-Trace": "ok"},
+        "details": ({"client_secret": "shh"}, f"probe hit {SECRET_URL}"),
+        "nested": nested_cycle,
+    }
+
+    summary = _summarize_latency_probe(raw)
+    serialized = json.dumps(summary)
+    assert "sk-top-level" not in serialized
+    assert "sk-hdr" not in serialized
+    assert "shh" not in serialized
+    assert "private-box" not in serialized
+    _assert_redacted(serialized)
+    assert summary["report"] == {
+        "passed": True,
+        "base_url": "***:8000/v1",
+        "headers": {"X-Trace": "ok"},
+        "details": [{}, f"probe hit {REDACTED}"],
+        "nested": {"ok": True},
+    }

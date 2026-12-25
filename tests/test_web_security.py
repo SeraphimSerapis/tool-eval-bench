@@ -482,6 +482,25 @@ def test_sanitize_mapping_handles_shared_dag_and_breaks_cycles() -> None:
     }
 
 
+def test_sanitize_mapping_redacts_tuples_and_schemeless_url_keys() -> None:
+    dirty = {
+        "base_url": "user:pw@private.internal:8000/v1",
+        "server": "10.0.0.5:8080",
+        "nested": (
+            {"api_key": "sk-tuple", "max_tokens": 128},
+            "error calling http://u:p@private.internal:9000/v1?token=leak",
+        ),
+    }
+    assert sanitize_mapping(dirty) == {
+        "base_url": "***:8000/v1",
+        "server": "***:8080",
+        "nested": [
+            {"max_tokens": 128},
+            "error calling http://***:9000/v1",
+        ],
+    }
+
+
 def test_held_out_detection_skips_malformed_rows_and_unknown_rows_get_neutral_defaults() -> None:
     from tool_eval_bench.web.sanitize import enrich_scenario_result, stored_held_out_ids
 
