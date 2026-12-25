@@ -57,22 +57,27 @@ _OTHER_OPTION_LINE_RE = re.compile(
     re.MULTILINE,
 )
 # A first line that holds only the label ("C", "C.", "**(C)**"), with the
-# explanation below it.  Another label-only line means the reply lists labels.
+# explanation below it.  Another label-only line naming a different valid
+# option means the reply lists labels.
 _LABEL_LINE_RE = re.compile(
-    rf"^{_EMPH}(?:\({_EMPH}([A-J]){_EMPH}\)|([A-J])){_EMPH}[.)]?{_EMPH}[ \t]*+\n"
+    rf"^{_EMPH}(?:\({_EMPH}([A-J]){_EMPH}\){_EMPH}\.?|([A-J]){_EMPH}[.)]?){_EMPH}[ \t]*+\r?\n"
 )
 _OTHER_LABEL_LINE_RE = re.compile(
-    rf"^[ \t]*+{_EMPH}(?:\({_EMPH}[A-J]{_EMPH}\)|[A-J]){_EMPH}[.)]?{_EMPH}[ \t]*+$",
+    rf"^[ \t]*+(?:[-*•+][ \t]++)?{_EMPH}"
+    rf"(?:\({_EMPH}([A-J]){_EMPH}\){_EMPH}\.?|([A-J]){_EMPH}[.)]?){_EMPH}[ \t]*+\r?$",
     re.MULTILINE,
 )
-# Roman-numeral outline continuation ("I. First...\nII. Next...") so step I is not
-# mistaken for option I.
-_ROMAN_II_RE = re.compile(rf"^[ \t]*+(?:[-*•+][ \t]++)?{_EMPH}II{_EMPH}[.)][ \t]++\S", re.MULTILINE)
+# Roman-numeral outline continuation ("I. First...\nII. Next..." or
+# "I.\nFirst...\nII.\nNext...") so step I is not mistaken for option I.
+_ROMAN_II_RE = re.compile(
+    rf"^[ \t]*+(?:[-*•+][ \t]++)?{_EMPH}II{_EMPH}(?:[.)][ \t]++\S|[.)]?{_EMPH}[ \t]*+\r?$)",
+    re.MULTILINE,
+)
 _INLINE_OPTION_LIST_RE = re.compile(rf"[,;/|][ \t]++{_EMPH}[A-J]{_EMPH}[.)][ \t]++\S")
 _CONCLUSION_CUE_RE = re.compile(
     rf"(?i:\b(?:therefore|thus|hence|so|clearly|only|leaving)\b[,:]?[ \t]++)"
     rf"{_EMPH}(?:\({_EMPH}([A-J]){_EMPH}\)"
-    rf"|([A-J])(?={_EMPH}(?:[.!?]?[ \t]*+(?:\n|$)|(?i:[ \t]++(?:is[ \t]++(?:correct|right|true)|fits\b)))))"
+    rf"|([A-J])(?={_EMPH}(?:[.!?]?[ \t]*+(?:\r?\n|$)|(?i:[ \t]++(?:is[ \t]++(?:correct|right|true)|fits\b)))))"
 )
 _INITIAL_PAIR_RE = re.compile(rf"^{_EMPH}[A-J]\.[ \t]++[A-Z]\.(?:[ \t]|$)")
 
@@ -106,7 +111,12 @@ def _opening_option_letter(text: str, valid_letters: str, valid_set: set[str]) -
         return None
     first_line, _, rest = text.partition("\n")
     if rest:
-        if _OTHER_OPTION_LINE_RE.search(rest) or _OTHER_LABEL_LINE_RE.search(rest):
+        if _OTHER_OPTION_LINE_RE.search(rest):
+            return None
+        if any(
+            (other := _cue_letter(m)) in valid_set and other != letter
+            for m in _OTHER_LABEL_LINE_RE.finditer(rest)
+        ):
             return None
         if letter == "I" and _ROMAN_II_RE.search(rest):
             return None
