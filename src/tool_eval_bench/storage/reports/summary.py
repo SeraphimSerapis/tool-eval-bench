@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,37 @@ from tool_eval_bench.storage.reports._common import (
     report_output_path,
     tool_version_line,
 )
+
+
+class _ScenarioOutcome(Enum):
+    """Exhaustive cross-trial outcome buckets using len(summaries) as denominator."""
+
+    ALL_PASS = "all_pass"
+    FLAKY = "flaky"
+    NEVER_PASS = "never_pass"
+    CONSISTENT_PARTIAL = "consistent_partial"
+    PARTIAL_AND_FAIL = "partial_and_fail"
+    INCOMPLETE = "incomplete"
+
+
+def _classify_scenario_outcomes(
+    statuses: list[ScenarioStatus | None],
+    total_trials: int,
+) -> _ScenarioOutcome:
+    if any(st is None for st in statuses):
+        return _ScenarioOutcome.INCOMPLETE
+    pass_count = sum(1 for st in statuses if st == ScenarioStatus.PASS)
+    fail_count = sum(1 for st in statuses if st == ScenarioStatus.FAIL)
+    partial_count = sum(1 for st in statuses if st == ScenarioStatus.PARTIAL)
+    if pass_count == total_trials:
+        return _ScenarioOutcome.ALL_PASS
+    if pass_count > 0:
+        return _ScenarioOutcome.FLAKY
+    if fail_count == total_trials:
+        return _ScenarioOutcome.NEVER_PASS
+    if partial_count == total_trials:
+        return _ScenarioOutcome.CONSISTENT_PARTIAL
+    return _ScenarioOutcome.PARTIAL_AND_FAIL
 
 
 def _relative_report_path(report_path: str, folder: Path) -> str:
@@ -175,7 +207,8 @@ def write_summary_report(
         )
 
     # ── Per-scenario cross-trial table ──
-    scenario_ids = [r.scenario_id for r in summaries[0].scenario_results] if summaries else []
+    scenario_ids = list(dict.fromkeys(r.scenario_id for s in summaries for r in s.scenario_results))
+    total_trials = len(summaries)
     per_scenario = agg.get("per_scenario", {})
 
     md.extend(
@@ -187,21 +220,24 @@ def write_summary_report(
         ]
     )
 
-    never_pass = []
-    flaky = []
-    consistent_partial = []
+    never_pass: list[tuple[str, str]] = []
+    flaky: list[tuple[str, list[str]]] = []
+    consistent_partial: list[tuple[str, str]] = []
+    partial_and_fail: list[tuple[str, list[str]]] = []
+    incomplete: list[tuple[str, list[str]]] = []
 
     for sid in scenario_ids:
-        row_cells = []
-        statuses = []
+        row_cells: list[str] = []
+        observed_statuses: list[ScenarioStatus | None] = []
         for s in summaries:
             r = next((r for r in s.scenario_results if r.scenario_id == sid), None)
             if r:
                 emoji = status_emoji.get(r.status, "?")
                 row_cells.append(emoji)
-                statuses.append(r.status)
+                observed_statuses.append(r.status)
             else:
                 row_cells.append("—")
+                observed_statuses.append(None)
 
         stats = per_scenario.get(sid, {})
         pass_k = "✓" if stats.get("pass_at_k") else "✗"
@@ -213,21 +249,42 @@ def write_summary_report(
             + f" | {pass_k} | {pass_hat_k} |"
         )
 
-        # Classify scenarios
-        if all(st == ScenarioStatus.FAIL for st in statuses):
+        # Classify scenarios exhaustively over all len(summaries) trials.
+        outcome = _classify_scenario_outcomes(observed_statuses, total_trials)
+        if outcome is _ScenarioOutcome.NEVER_PASS:
             summary_t1 = next(
                 (r.summary for r in summaries[0].scenario_results if r.scenario_id == sid), ""
             )
             never_pass.append((sid, summary_t1))
-        elif any(st == ScenarioStatus.FAIL for st in statuses) and any(
-            st != ScenarioStatus.FAIL for st in statuses
-        ):
-            flaky.append((sid, [status_short.get(st, "?") for st in statuses]))
-        elif all(st == ScenarioStatus.PARTIAL for st in statuses):
+        elif outcome is _ScenarioOutcome.FLAKY:
+            flaky.append(
+                (
+                    sid,
+                    [status_short.get(st, "?") for st in observed_statuses if st is not None],
+                )
+            )
+        elif outcome is _ScenarioOutcome.CONSISTENT_PARTIAL:
             summary_t1 = next(
                 (r.summary for r in summaries[0].scenario_results if r.scenario_id == sid), ""
             )
             consistent_partial.append((sid, summary_t1))
+        elif outcome is _ScenarioOutcome.PARTIAL_AND_FAIL:
+            partial_and_fail.append(
+                (
+                    sid,
+                    [status_short.get(st, "?") for st in observed_statuses if st is not None],
+                )
+            )
+        elif outcome is _ScenarioOutcome.INCOMPLETE:
+            incomplete.append(
+                (
+                    sid,
+                    [
+                        status_short.get(st, "?") if st is not None else "missing"
+                        for st in observed_statuses
+                    ],
+                )
+            )
 
     md.append("")
 
@@ -268,13 +325,13 @@ def write_summary_report(
         md.append("")
 
     # ── Failure analysis ──
-    if never_pass or flaky or consistent_partial:
+    if never_pass or flaky or consistent_partial or partial_and_fail or incomplete:
         md.extend(["## Failure Analysis", ""])
 
     if never_pass:
         md.extend(
             [
-                "### ❌ Never Passes (0/N trials)",
+                f"### ❌ Never Passes (0/{total_trials} trials)",
                 "",
                 "| Scenario | Issue |",
                 "|---|---|",
@@ -289,7 +346,7 @@ def write_summary_report(
     if flaky:
         md.extend(
             [
-                "### 🔀 Flaky (passes in some trials, fails in others)",
+                "### 🔀 Flaky (passes in some trials, not all)",
                 "",
                 "| Scenario | Results |",
                 "|---|---|",
@@ -311,6 +368,34 @@ def write_summary_report(
         )
         for sid, summary in consistent_partial:
             md.append(f"| {_markdown_table_cell(sid)} | {_issue_cell(sid, summary, held_out)} |")
+        md.append("")
+
+    if partial_and_fail:
+        md.extend(
+            [
+                f"### ⚠️ Mixed Partial & Fail (0/{total_trials} passes)",
+                "",
+                "| Scenario | Results |",
+                "|---|---|",
+            ]
+        )
+        for sid, statuses_list in partial_and_fail:
+            results_str = ", ".join(statuses_list)
+            md.append(f"| **{_markdown_table_cell(sid)}** | {results_str} |")
+        md.append("")
+
+    if incomplete:
+        md.extend(
+            [
+                f"### ➖ Incomplete (missing from some of {total_trials} trials)",
+                "",
+                "| Scenario | Results |",
+                "|---|---|",
+            ]
+        )
+        for sid, statuses_list in incomplete:
+            results_str = ", ".join(statuses_list)
+            md.append(f"| **{_markdown_table_cell(sid)}** | {results_str} |")
         md.append("")
 
     shown_held_out = sorted(held_out & set(scenario_ids))

@@ -16,6 +16,7 @@ import math
 import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from enum import Enum
 from statistics import fmean
 from typing import Any, NamedTuple
 
@@ -32,6 +33,7 @@ from tool_eval_bench.domain.card import (
 )
 from tool_eval_bench.domain.scenarios import CATEGORY_LABELS, Category, rating_for_score
 from tool_eval_bench.storage.db import SESSION_PREFIX_MIN_LENGTH
+from tool_eval_bench.storage.kl_pack import parse_kl_scalar
 
 _FINGERPRINT_CHARS = 10
 
@@ -68,6 +70,9 @@ def build_card_data(runs: Sequence[Mapping[str, Any]], *, hardware: str | None =
     perf_run = next((run for run in newest_first if _perf_rows(run)), None)
     needle_run = _latest(newest_first, "needle")
     drift_run = _latest(newest_first, "kl-drift")
+    drift = _drift_summary(runs) if drift_run is not None else None
+    if drift is None:
+        drift_run = None
     accuracy_runs = [
         (name, run) for kind, name in _ACCURACY_KINDS if (run := _latest(newest_first, kind))
     ]
@@ -128,7 +133,7 @@ def build_card_data(runs: Sequence[Mapping[str, Any]], *, hardware: str | None =
         fingerprint=str(fingerprint)[:_FINGERPRINT_CHARS] if fingerprint else None,
         perf_failed_cells=failed_cells,
         perf_incomplete=incomplete,
-        drift=_drift_summary(runs),
+        drift=drift,
     )
 
 
@@ -253,6 +258,17 @@ def _resolve_session(prefix: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def normalize_run_status(run: Mapping[str, Any]) -> str:
+    """Normalize stored run status: missing/``None`` defaults to ``"completed"``, blank to ``"unknown"``."""
+    raw = run.get("status")
+    if raw is None:
+        return "completed"
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        return cleaned if cleaned else "unknown"
+    return str(raw)
+
+
 def _usable(run: Mapping[str, Any]) -> bool:
     """Whether a run belongs on a card at all.
 
@@ -265,7 +281,7 @@ def _usable(run: Mapping[str, Any]) -> bool:
         run.get("scores"), Mapping
     ):
         return False
-    status = run.get("status") or "completed"
+    status = normalize_run_status(run)
     return status == "completed" or (kind == "perf" and status == "failed")
 
 
@@ -436,24 +452,42 @@ def _perf_scores(run: Mapping[str, Any]) -> Mapping[str, Any]:
     return throughput if isinstance(throughput, Mapping) else {}
 
 
+class PerfCompletionState(Enum):
+    """Explicit completion state of a stored throughput sweep."""
+
+    COMPLETE = "complete"
+    PARTIAL_CELLS = "partial_cells"
+    INTERRUPTED = "interrupted"
+    LEGACY_NO_CELLS = "legacy_no_cells"
+
+
+def _perf_completion_state(run: Mapping[str, Any]) -> tuple[int, PerfCompletionState]:
+    scores = _perf_scores(run)
+    if _predates_perf_cells(run):
+        return 0, PerfCompletionState.LEGACY_NO_CELLS
+    failed = max(_int_or_none(scores.get("failed")) or 0, 0)
+    is_perf_failed = (run.get("run_type") or "tool_eval") == "perf" and normalize_run_status(
+        run
+    ) == "failed"
+    if scores.get("incomplete") is True or (is_perf_failed and failed == 0):
+        return failed, PerfCompletionState.INTERRUPTED
+    if failed > 0:
+        return failed, PerfCompletionState.PARTIAL_CELLS
+    return 0, PerfCompletionState.COMPLETE
+
+
 def _perf_state(run: Mapping[str, Any]) -> tuple[int, bool]:
     """Grid cells without a usable sample, and whether the sweep stopped early.
 
     ``failed`` counts cells; ``incomplete`` marks a planned pass that was
     interrupted or failed. A perf run is stored as ``failed`` when any cell
-    failed, even if every pass finished, so a failed status means incomplete
-    only when no failed cell count explains it. Rows that lack all three read
-    as zero and complete.
+    failed, even if every pass finished (``cli/perf_mode.py`` omits
+    ``incomplete`` in that case), so a failed status means incomplete only
+    when no failed cell count explains it. Rows that lack all three read as
+    zero and complete.
     """
-    scores = _perf_scores(run)
-    failed = max(_int_or_none(scores.get("failed")) or 0, 0)
-    unexplained_failure = (
-        (run.get("run_type") or "tool_eval") == "perf"
-        and run.get("status") == "failed"
-        and failed == 0
-    )
-    incomplete = scores.get("incomplete") is True or unexplained_failure
-    return failed, incomplete
+    failed, state = _perf_completion_state(run)
+    return failed, state is PerfCompletionState.INTERRUPTED
 
 
 def _predates_perf_cells(run: Mapping[str, Any]) -> bool:
@@ -632,20 +666,39 @@ def _trial_summary(run: Mapping[str, Any]) -> ToolEvalSummary:
         ),
         # ``rating_for_score`` marks a capped rating; the cap has no field of its own.
         safety_capped="safety-capped" in rating,
-        hardmode=suite.hardmode,
+        hardmode=suite.kind.hardmode,
         suite_size=suite.size,
         excluded=excluded,
-        hardmode_only=suite.hardmode_only,
-        scenario_pack=suite.pack,
+        hardmode_only=suite.kind.hardmode_only,
+        scenario_pack=suite.kind.pack,
         reviewer=_reviewer_model(run),
     )
 
 
+class SuiteKind(Enum):
+    """Mutually exclusive suite classification for a tool-eval run."""
+
+    PUBLIC = "public"
+    MIXED_HARDMODE = "mixed_hardmode"
+    HARDMODE_ONLY = "hardmode_only"
+    PACK = "pack"
+
+    @property
+    def hardmode(self) -> bool:
+        return self in {SuiteKind.MIXED_HARDMODE, SuiteKind.HARDMODE_ONLY}
+
+    @property
+    def hardmode_only(self) -> bool:
+        return self is SuiteKind.HARDMODE_ONLY
+
+    @property
+    def pack(self) -> bool:
+        return self is SuiteKind.PACK
+
+
 class _Suite(NamedTuple):
     size: int | None
-    hardmode: bool
-    hardmode_only: bool
-    pack: bool
+    kind: SuiteKind
 
 
 def _suite(run: Mapping[str, Any], *, has_category_p: bool) -> _Suite:
@@ -667,19 +720,31 @@ def _suite(run: Mapping[str, Any], *, has_category_p: bool) -> _Suite:
     ids = {item for item in stored if isinstance(item, str)} if isinstance(stored, list) else set()
     public = {scenario.id for scenario in ALL_SCENARIOS}
     hard = {scenario.id for scenario in HARDMODE_SCENARIOS}
-    hardmode = bool(ids & hard) or has_category_p
-    hardmode_only = bool(ids) and ids <= hard
-    if pack or not ids or ids - public - hard:
-        return _Suite(None, hardmode, hardmode_only, pack)
-    size = len(hard) if hardmode_only else len(public | hard) if hardmode else len(public)
+    if pack:
+        return _Suite(None, SuiteKind.PACK)
+    if ids and ids <= hard:
+        kind = SuiteKind.HARDMODE_ONLY
+    elif (ids & hard) or has_category_p:
+        kind = SuiteKind.MIXED_HARDMODE
+    else:
+        kind = SuiteKind.PUBLIC
+    if not ids or ids - public - hard:
+        return _Suite(None, kind)
+    size = (
+        len(hard)
+        if kind is SuiteKind.HARDMODE_ONLY
+        else len(public | hard)
+        if kind is SuiteKind.MIXED_HARDMODE
+        else len(public)
+    )
     selector = _str_or_none(_section(run, "metadata").get("scenario_selector")) or ""
     full_suite_then = selector.startswith("all (")
     # Without a selector the run's intent is unknown; a Hard Mode selection of
     # another size most likely came from an older, smaller Hard Mode suite.
-    unknown_hardmode = not selector and hardmode and len(ids) != size
+    unknown_hardmode = not selector and kind.hardmode and len(ids) != size
     if (full_suite_then and len(ids) != size) or unknown_hardmode:
-        return _Suite(None, hardmode, hardmode_only, pack)
-    return _Suite(size, hardmode, hardmode_only, pack)
+        return _Suite(None, kind)
+    return _Suite(size, kind)
 
 
 def _largest_remainder(means: Sequence[float], total: int) -> list[int]:
@@ -740,6 +805,15 @@ def _tool_eval_summary(trials: Sequence[Mapping[str, Any]]) -> ToolEvalSummary:
     else:
         score = math.nan
         rating = "Withheld"
+    suite_kind = (
+        SuiteKind.PACK
+        if newest.scenario_pack
+        else SuiteKind.HARDMODE_ONLY
+        if newest.hardmode_only
+        else SuiteKind.MIXED_HARDMODE
+        if any(summary.hardmode for summary in summaries)
+        else SuiteKind.PUBLIC
+    )
     return ToolEvalSummary(
         score=score,
         rating=rating,
@@ -752,12 +826,12 @@ def _tool_eval_summary(trials: Sequence[Mapping[str, Any]]) -> ToolEvalSummary:
             for code, name in names.items()
         ),
         safety_capped=capped,
-        hardmode=any(summary.hardmode for summary in summaries),
+        hardmode=suite_kind.hardmode,
         trials=len(summaries),
         suite_size=newest.suite_size,
         excluded=round(mean(lambda summary: summary.excluded)),
-        hardmode_only=newest.hardmode_only,
-        scenario_pack=newest.scenario_pack,
+        hardmode_only=suite_kind.hardmode_only,
+        scenario_pack=suite_kind.pack,
         reviewer=newest.reviewer,
     )
 
@@ -789,7 +863,13 @@ def needle_summary(run: Mapping[str, Any]) -> NeedleSummary:
     found = sum(cell.found for cell in cells) if cells else _int_or_none(scores.get("retrieved"))
     if total is not None and found is not None:
         answered = total - errors
-        accuracy = found / answered if answered > 0 else 0.0
+        if answered > 0:
+            accuracy = found / answered
+        else:
+            # Preserve 0.0 when cells carry explicit error flags; for count-only
+            # legacy runs use NaN so renderers can distinguish 0 answered from
+            # 0% retrieved across answered cells.
+            accuracy = 0.0 if cells else math.nan
     else:
         stored = scores.get("accuracy")
         accuracy = (
@@ -828,8 +908,8 @@ def accuracy_result(name: str, run: Mapping[str, Any]) -> AccuracyResult | None:
     if correct is not None and total is not None:
         answered = total - errors
         accuracy = correct / answered if answered > 0 else math.nan
-    elif isinstance(stored, (int, float)) and not isinstance(stored, bool):
-        accuracy = float(stored) / 100
+    elif (stored_num := _float_or_none(stored)) is not None:
+        accuracy = stored_num / 100
     else:
         return None
 
@@ -864,7 +944,7 @@ def _drift_summary(runs: Sequence[Mapping[str, Any]]) -> DriftCardSummary | None
         run
         for run in runs
         if (run.get("run_type") or "") == "kl-drift"
-        and (run.get("status") or "completed") == "completed"
+        and normalize_run_status(run) == "completed"
         and isinstance(run.get("scores"), Mapping)
     ]
     if not drift_runs:
@@ -874,10 +954,8 @@ def _drift_summary(runs: Sequence[Mapping[str, Any]]) -> DriftCardSummary | None
     overall = scores.get("overall_weighted")
     if not isinstance(overall, Mapping):
         return None
-    mean_inf = bool(overall.get("mean_kl_lb_is_infinite"))
-    p95_inf = bool(overall.get("p95_kl_lb_is_infinite"))
-    mean_kl = math.inf if mean_inf else _float_or_none(overall.get("mean_kl_lb_nats"))
-    p95_kl = math.inf if p95_inf else _float_or_none(overall.get("p95_kl_lb_nats"))
+    mean_kl = parse_kl_scalar(overall.get("mean_kl_lb_nats"), overall.get("mean_kl_lb_is_infinite"))
+    p95_kl = parse_kl_scalar(overall.get("p95_kl_lb_nats"), overall.get("p95_kl_lb_is_infinite"))
     jsd_bits = _float_or_none(overall.get("mean_jsd_lb_bits"))
     top1 = _float_or_none(overall.get("top1_agreement_rate"))
     if mean_kl is None and jsd_bits is None:
@@ -887,7 +965,12 @@ def _drift_summary(runs: Sequence[Mapping[str, Any]]) -> DriftCardSummary | None
         for stratum in (scores.get("strata") or ())
         if isinstance(stratum, Mapping)
         and str(stratum.get("stratum") or "").startswith("tool")
-        and (val := _float_or_none(stratum.get("mean_kl_lb_nats"))) is not None
+        and (
+            val := parse_kl_scalar(
+                stratum.get("mean_kl_lb_nats"), stratum.get("mean_kl_lb_is_infinite")
+            )
+        )
+        is not None
     ]
     ref_dep = scores.get("ref_deployment")
     raw_ref = _str_or_none(ref_dep.get("model")) if isinstance(ref_dep, Mapping) else None
@@ -896,7 +979,7 @@ def _drift_summary(runs: Sequence[Mapping[str, Any]]) -> DriftCardSummary | None
         if raw_ref is not None and _is_local_path(raw_ref)
         else raw_ref
     )
-    if mean_inf or (mean_kl is not None and mean_kl >= 0.05):
+    if mean_kl is not None and mean_kl >= 0.05:
         verdict: str | None = "high drift"
     elif mean_kl is not None and mean_kl >= 0.01:
         verdict = "moderate drift"

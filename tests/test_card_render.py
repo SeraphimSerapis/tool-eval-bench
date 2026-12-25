@@ -1132,3 +1132,30 @@ def test_comparison_svg_and_terminal_cards(layout: CardLayout) -> None:
     assert "p95 inf" in term_low
     assert "top1 0.9%" in term_low
     assert "92.6%" not in term_low
+
+
+def test_window_capped_unknown_context_and_count_only_needle_all_errored() -> None:
+    # Unknown max_context must never claim a long sweep was window-capped.
+    unknown_ctx = replace(window_capped_long(), max_context=None)
+    assert not window_capped(plottable(unknown_ctx))
+    assert "capped at" not in _all_text(render_card_svg(unknown_ctx))
+
+    # Count-only needle with 0% accuracy across answered cells (errors < total) is NOT all-errored.
+    answered_zero = replace(
+        tool_eval_only(),
+        needle=NeedleSummary(cells=(), accuracy=0.0, effective_context=None, errors=1),
+    )
+    txt_zero = _all_text(render_card_svg(answered_zero))
+    assert "0%" in txt_zero and "1 errored" in txt_zero and "All 1 cells errored" not in txt_zero
+
+    # Count-only needle with NaN accuracy (zero answered cells) IS all-errored.
+    zero_answered = replace(
+        tool_eval_only(),
+        needle=NeedleSummary(cells=(), accuracy=math.nan, effective_context=None, errors=9),
+    )
+    txt_err = _all_text(render_card_svg(zero_answered))
+    assert (
+        "All 9 cells errored" in txt_err
+        and "No needle was answered" in txt_err
+        and "effective context" not in txt_err
+    )

@@ -77,7 +77,7 @@ def needle_errors(needle: NeedleSummary) -> int:
 def _all_errored(needle: NeedleSummary) -> bool:
     if needle.cells:
         return all(c.error for c in needle.cells)
-    return needle.errors > 0 and needle.accuracy <= 0
+    return needle.errors > 0 and math.isnan(needle.accuracy)
 
 
 def _needle_callout(needle: NeedleSummary) -> tuple[str, str] | None:

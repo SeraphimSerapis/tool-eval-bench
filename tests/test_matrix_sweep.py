@@ -456,7 +456,11 @@ def test_cell_interval_comes_from_the_trial_statistics_and_is_absent_without_spr
     one_graded = [_make_summary(score=90), _make_summary(score=None)]
     for agg in (aggregate_trials(one_graded), None):
         metrics = summarize_cell_trials(one_graded, planned_trials=2, agg=agg)
-        assert (metrics.final_score_mean, metrics.final_score_ci95) == (90.0, None)
+        assert (metrics.final_score_mean, metrics.final_score_stddev, metrics.final_score_ci95) == (
+            90.0,
+            None,
+            None,
+        )
 
 
 def test_b1_coverage_gated_highlights_fallback_and_s1_tie_suppression() -> None:
@@ -1343,3 +1347,139 @@ def test_load_matrix_spec_file_rejects_excessive_nesting(
     spec_file.write_text(content, encoding="utf-8")
     with pytest.raises(ValueError, match="Invalid syntax"):
         load_matrix_spec_file(spec_file)
+
+
+def test_finalize_matrix_run_rolls_back_md_and_partial_json_when_json_write_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    persisted: list[dict[str, Any]] = []
+    monkeypatch.setattr(run_queries, "persist_run", persisted.append)
+
+    orig_write_text = Path.write_text
+
+    def fail_on_json(
+        self: Path,
+        data: str,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> int:
+        if self.suffix == ".json":
+            orig_write_text(self, '{"partial":', encoding="utf-8")
+            raise OSError("json write failed")
+        return orig_write_text(self, data, encoding=encoding, errors=errors, newline=newline)
+
+    monkeypatch.setattr(Path, "write_text", fail_on_json)
+    outcome = MatrixCellOutcome(
+        cell=MatrixCellSpec("C01", "t=0", temperature=0.0),
+        status="completed",
+        planned_trials=1,
+        trials_completed=1,
+        metrics=summarize_cell_trials([_make_summary(score=90)], planned_trials=1),
+    )
+    hl = select_matrix_highlights([outcome], planned_trials=1)
+    with pytest.raises(OSError, match="json write failed"):
+        finalize_matrix_run(
+            model="m",
+            display_name="m",
+            backend="vllm",
+            base_url="http://localhost:8000/v1",
+            wire_format="openai",
+            effort_target="auto",
+            scenario_selector="TC-01",
+            scenario_ids=["TC-01"],
+            planned_cells=1,
+            trials=1,
+            outcomes=[outcome],
+            highlights=hl,
+            output_dir=str(tmp_path / "runs"),
+        )
+    assert persisted == []
+    assert list((tmp_path / "runs").rglob("*.md")) == []
+    assert list((tmp_path / "runs").rglob("*.json")) == []
+
+
+def test_matrix_json_keeps_interrupted_distinct_from_errored_and_filters_flaky_rows() -> None:
+    from tool_eval_bench.application.matrix import build_matrix_json_payload
+    from tool_eval_bench.storage.reports.matrix import (
+        PARTIAL_COVERAGE_FALLBACK_WARNING,
+        matrix_sweep_report,
+    )
+
+    flaky_t1 = _make_summary(score=100, points_by_sid={"TC-01": 2, "TC-02": 2}, excluded=["TC-02"])
+    flaky_t2 = _make_summary(score=50, points_by_sid={"TC-01": 0, "TC-02": 2}, excluded=["TC-02"])
+    flaky_metrics = summarize_cell_trials([flaky_t1, flaky_t2], planned_trials=2)
+    completed = MatrixCellOutcome(
+        cell=MatrixCellSpec("C01", "t=0", temperature=0.0),
+        status="completed",
+        planned_trials=2,
+        trials_completed=2,
+        metrics=flaky_metrics,
+    )
+    rejected = MatrixCellOutcome(
+        cell=MatrixCellSpec("C02", "t=0.3", temperature=0.3),
+        status="rejected",
+        planned_trials=2,
+        trials_completed=0,
+        metrics=flaky_metrics,
+    )
+    errored = MatrixCellOutcome(
+        cell=MatrixCellSpec("C03", "t=0.7", temperature=0.7),
+        status="error",
+        planned_trials=2,
+        trials_completed=1,
+        metrics=flaky_metrics,
+        error="boom",
+    )
+    interrupted = MatrixCellOutcome(
+        cell=MatrixCellSpec("C04", "t=1", temperature=1.0),
+        status="interrupted",
+        planned_trials=2,
+        trials_completed=1,
+        metrics=flaky_metrics,
+    )
+    outcomes = [completed, rejected, errored, interrupted]
+    custom_note = "Custom advisory mentioning coverage-weighted effective score calibration."
+    hl = select_matrix_highlights(outcomes, planned_trials=2, extra_warnings=[custom_note])
+    assert hl.partial_coverage_fallback is True
+    assert PARTIAL_COVERAGE_FALLBACK_WARNING in hl.warnings
+
+    payload = build_matrix_json_payload(
+        run_id="r-matrix",
+        model="m",
+        backend="vllm",
+        server="http://localhost:8000/v1",
+        wire_format="openai",
+        effort_target="auto",
+        scenario_selector="TC-01, TC-02",
+        planned_cells=4,
+        trials=2,
+        outcomes=outcomes,
+        highlights=hl,
+        interrupted=True,
+    )
+    assert payload["completed_cells"] == 1
+    assert payload["rejected_cells"] == 1
+    assert payload["errored_cells"] == 1
+    assert payload["interrupted_cells"] == 1
+
+    report = matrix_sweep_report(
+        model="m",
+        backend="vllm",
+        server="http://localhost:8000/v1",
+        wire_format="openai",
+        effort_target="auto",
+        scenario_selector="TC-01, TC-02",
+        planned_cells=4,
+        trials=2,
+        outcomes=outcomes,
+        highlights=hl,
+        advisories=[PARTIAL_COVERAGE_FALLBACK_WARNING],
+        interrupted=True,
+    )
+    body = "\n".join(report.body)
+    assert PARTIAL_COVERAGE_FALLBACK_WARNING not in body
+    assert custom_note in body
+    flake_section = body.split("## Flake Breakdown", 1)[1].split("## Rejected", 1)[0]
+    assert "`C01`" in flake_section
+    assert all(cid not in flake_section for cid in ("`C02`", "`C03`", "`C04`"))

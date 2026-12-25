@@ -37,7 +37,7 @@ from tool_eval_bench.runner.kl_drift import (
     run_drift_comparison,
 )
 from tool_eval_bench.runner.kl_drift_fixtures import build_kl_drift_probes
-from tool_eval_bench.storage.kl_pack import load_drift_pack, save_drift_pack
+from tool_eval_bench.storage.kl_pack import encode_kl_scalar, load_drift_pack, save_drift_pack
 from tool_eval_bench.storage.reports._common import _code_cell, _markdown_table_cell
 from tool_eval_bench.storage.reports.mode import ModeReport
 from tool_eval_bench.utils.metadata import collect_run_context
@@ -64,14 +64,6 @@ class DriftLiveResult:
     cand_pack_path: Path | None = None
 
 
-def _json_safe_float(value: float | None) -> tuple[float | None, bool]:
-    if value is None:
-        return None, False
-    if math.isinf(value):
-        return None, True
-    return value, False
-
-
 def _deployment_to_dict(dep: DriftDeploymentInfo) -> dict[str, Any]:
     return {
         "model": dep.model,
@@ -90,11 +82,11 @@ def _deployment_to_dict(dep: DriftDeploymentInfo) -> dict[str, Any]:
 
 
 def _stratum_to_dict(summary: StratumDriftSummary) -> dict[str, Any]:
-    mean_kl, mean_inf = _json_safe_float(summary.mean_kl_lb_nats)
-    p50_kl, p50_inf = _json_safe_float(summary.p50_kl_lb_nats)
-    p95_kl, p95_inf = _json_safe_float(summary.p95_kl_lb_nats)
-    p99_kl, p99_inf = _json_safe_float(summary.p99_kl_lb_nats)
-    max_kl, max_inf = _json_safe_float(summary.max_kl_lb_nats)
+    mean_kl, mean_inf = encode_kl_scalar(summary.mean_kl_lb_nats)
+    p50_kl, p50_inf = encode_kl_scalar(summary.p50_kl_lb_nats)
+    p95_kl, p95_inf = encode_kl_scalar(summary.p95_kl_lb_nats)
+    p99_kl, p99_inf = encode_kl_scalar(summary.p99_kl_lb_nats)
+    max_kl, max_inf = encode_kl_scalar(summary.max_kl_lb_nats)
     return {
         "stratum": summary.stratum,
         "count": summary.count,
@@ -124,7 +116,7 @@ def _stratum_to_dict(summary: StratumDriftSummary) -> dict[str, Any]:
 
 
 def _position_to_dict(pos: PositionDrift) -> dict[str, Any]:
-    kl_val, kl_inf = _json_safe_float(pos.kl_lb_nats)
+    kl_val, kl_inf = encode_kl_scalar(pos.kl_lb_nats)
     return {
         "probe_id": pos.probe_id,
         "stratum": pos.stratum,
@@ -159,8 +151,8 @@ def _position_to_dict(pos: PositionDrift) -> dict[str, Any]:
 
 def comparison_to_dict(comparison: DriftComparison) -> dict[str, Any]:
     """Convert a ``DriftComparison`` into a strict-JSON, URL-redacted dictionary."""
-    ref_rep, ref_rep_inf = _json_safe_float(comparison.ref_self_repeat_kl_mean)
-    cand_rep, cand_rep_inf = _json_safe_float(comparison.cand_self_repeat_kl_mean)
+    ref_rep, ref_rep_inf = encode_kl_scalar(comparison.ref_self_repeat_kl_mean)
+    cand_rep, cand_rep_inf = encode_kl_scalar(comparison.cand_self_repeat_kl_mean)
     return {
         "metric_version": comparison.metric_version,
         "format_version": comparison.format_version,

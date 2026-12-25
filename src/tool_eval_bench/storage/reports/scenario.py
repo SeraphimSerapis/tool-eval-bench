@@ -11,6 +11,7 @@ import json
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -43,12 +44,30 @@ from tool_eval_bench.storage.reports._common import (
     tool_version_line,
 )
 
-_AUDIT_ORDER = {
-    "disagreement": 0,
-    "abstained": 1,
-    "unavailable": 2,
-    "pending": 3,
-    "agreement": 4,
+
+# Mirrors tool_eval_bench.application.decision_audit.AuditStatus; storage
+# cannot import application.
+class _AuditStatus(StrEnum):
+    PENDING = "pending"
+    COMPLETED = "completed"
+    ABSTAINED = "abstained"
+    UNAVAILABLE = "unavailable"
+
+
+class _AuditOutcome(StrEnum):
+    DISAGREEMENT = "disagreement"
+    ABSTAINED = "abstained"
+    UNAVAILABLE = "unavailable"
+    PENDING = "pending"
+    AGREEMENT = "agreement"
+
+
+_AUDIT_ORDER: dict[_AuditOutcome, int] = {
+    _AuditOutcome.DISAGREEMENT: 0,
+    _AuditOutcome.ABSTAINED: 1,
+    _AuditOutcome.UNAVAILABLE: 2,
+    _AuditOutcome.PENDING: 3,
+    _AuditOutcome.AGREEMENT: 4,
 }
 
 _DIFF_LABELS = {1: "★", 2: "★★", 3: "★★★", 4: "★★★★", 5: "★★★★★"}
@@ -63,18 +82,26 @@ _REVIEW_COUNTERS = (
 )
 
 
-def _audit_outcome(audit: Mapping[str, Any]) -> str:
+def _audit_outcome(audit: Mapping[str, Any]) -> _AuditOutcome:
     status = audit.get("status")
-    if status == "completed":
+    if status == _AuditStatus.COMPLETED:
         disagreement = audit.get("disagreement")
         if disagreement is True:
-            return "disagreement"
+            return _AuditOutcome.DISAGREEMENT
         if disagreement is False:
-            return "agreement"
-        return "unavailable"
-    if status in ("abstained", "pending"):
-        return str(status)
-    return "unavailable"
+            return _AuditOutcome.AGREEMENT
+        return _AuditOutcome.UNAVAILABLE
+    if status == _AuditStatus.ABSTAINED:
+        return _AuditOutcome.ABSTAINED
+    if status == _AuditStatus.PENDING:
+        return _AuditOutcome.PENDING
+    return _AuditOutcome.UNAVAILABLE
+
+
+def _audit_display_status(outcome: _AuditOutcome) -> str:
+    if outcome in (_AuditOutcome.DISAGREEMENT, _AuditOutcome.AGREEMENT):
+        return _AuditStatus.COMPLETED.value
+    return outcome.value
 
 
 def _render_reviewer_section(
@@ -462,11 +489,11 @@ def _append_decision_audit_section(
             "Probabilities are uncalibrated. Assistant text can steer the judge: "
             "4 of 21 synthetic prompt injections flipped its verdict.",
             "",
-            f"{len(audits)} checks: {outcomes.count('agreement')} agree, "
-            f"{outcomes.count('disagreement')} disagree, "
-            f"{outcomes.count('abstained')} abstained, "
-            f"{outcomes.count('unavailable')} unavailable, "
-            f"{outcomes.count('pending')} pending.",
+            f"{len(audits)} checks: {outcomes.count(_AuditOutcome.AGREEMENT)} agree, "
+            f"{outcomes.count(_AuditOutcome.DISAGREEMENT)} disagree, "
+            f"{outcomes.count(_AuditOutcome.ABSTAINED)} abstained, "
+            f"{outcomes.count(_AuditOutcome.UNAVAILABLE)} unavailable, "
+            f"{outcomes.count(_AuditOutcome.PENDING)} pending.",
             "",
             "| Scenario | Check | Deterministic | Judge | p | Status |",
             "|---|---|---|---|---:|---|",
@@ -481,24 +508,28 @@ def _append_decision_audit_section(
             audit.get("check_id", ""),
             audit.get("deterministic_choice", "unavailable"),
             choice or "",
-            f"{probability:.2f}" if isinstance(probability, float | int) else "",
-            outcome,
+            (
+                f"{probability:.2f}"
+                if isinstance(probability, float | int) and not isinstance(probability, bool)
+                else ""
+            ),
+            outcome.value,
         ]
         md.append("| " + " | ".join(_markdown_table_cell(str(c)) for c in cells) + " |")
     md.append("")
-    for r in audits:
+    for r, outcome in zip(audits, outcomes, strict=True):
         audit = r.decision_audit or {}
         md.extend(
             [
                 f"### {_markdown_heading(r.scenario_id)} semantic audit",
                 "",
                 f"Deterministic check: {_markdown_table_cell(audit.get('deterministic_choice', 'unavailable'))}",
-                f"Audit: {_markdown_table_cell(audit.get('status', 'unavailable'))}; "
+                f"Audit: {_markdown_table_cell(_audit_display_status(outcome))}; "
                 f"choice: {_markdown_table_cell(audit.get('choice', 'unavailable'))}",
                 "",
             ]
         )
-        if audit.get("disagreement") is True:
+        if outcome is _AuditOutcome.DISAGREEMENT:
             label = _markdown_table_cell(audit.get("label", "payment-claim check"))
             md.extend([f"Semantic disagreement with the deterministic {label}.", ""])
         md.extend(_trace_block(json.dumps(audit, ensure_ascii=False, indent=2)))

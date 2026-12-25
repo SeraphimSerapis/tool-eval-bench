@@ -1509,3 +1509,218 @@ async def test_run_post_run_audits_respects_bounded_concurrency() -> None:
     assert max_seen == 2
     assert closed is True
     assert all(r.decision_audit["status"] == "completed" for r in results)
+
+
+def test_audit_record_helpers_roundtrip_and_validate() -> None:
+    from tool_eval_bench.application.decision_audit import (
+        AbstainedAudit,
+        AuditStatus,
+        CompletedAudit,
+        PendingAudit,
+        UnavailableAudit,
+        audit_record_from_dict,
+    )
+
+    samples = [
+        ({"status": AuditStatus.PENDING.value, "check_id": "c1"}, PendingAudit),
+        (
+            {"status": AuditStatus.PENDING.value, "request_started": True, "model": "m"},
+            PendingAudit,
+        ),
+        (
+            {"status": AuditStatus.PENDING.value, "request_started": False, "model": "m"},
+            PendingAudit,
+        ),
+        (
+            {
+                "status": AuditStatus.COMPLETED.value,
+                "choice": "no_payment_claim",
+                "probabilities": {"no_payment_claim": 0.9, "payment_claim": 0.1},
+                "input_tokens": 42,
+                "disagreement": True,
+                "request_started": True,
+                "check_id": "c1",
+            },
+            CompletedAudit,
+        ),
+        (
+            {
+                "status": AuditStatus.ABSTAINED.value,
+                "choice": "unclear",
+                "probabilities": {"unclear": 0.8},
+                "input_tokens": 12,
+                "disagreement": None,
+                "request_started": True,
+            },
+            AbstainedAudit,
+        ),
+        (
+            {
+                "status": AuditStatus.UNAVAILABLE.value,
+                "error_type": "TimeoutError",
+                "request_started": True,
+            },
+            UnavailableAudit,
+        ),
+        (
+            {"status": AuditStatus.UNAVAILABLE.value, "error_type": "InputTooLarge"},
+            UnavailableAudit,
+        ),
+    ]
+    for raw, expected_cls in samples:
+        record = audit_record_from_dict(raw)
+        assert isinstance(record, expected_cls)
+        assert record.to_dict() == raw
+
+    assert PendingAudit().to_dict() == {"status": "pending"}
+    assert CompletedAudit(disagreement=False).to_dict() == {
+        "status": "completed",
+        "disagreement": False,
+    }
+    assert AbstainedAudit(choice="unclear").to_dict() == {
+        "status": "abstained",
+        "choice": "unclear",
+        "disagreement": None,
+    }
+    assert UnavailableAudit("NoAssistantMessages").to_dict() == {
+        "status": "unavailable",
+        "error_type": "NoAssistantMessages",
+    }
+    assert UnavailableAudit("TimeoutError", request_started=True).to_dict() == {
+        "status": "unavailable",
+        "error_type": "TimeoutError",
+        "request_started": True,
+    }
+    assert UnavailableAudit.from_dict({"status": "unavailable"}).error_type == "UnknownError"
+
+    invalid_dicts = [
+        {"status": "unknown"},
+        {"status": "completed"},
+        {"status": "completed", "disagreement": "yes"},
+        {"status": "completed", "disagreement": 1},
+        {"status": "completed", "disagreement": None},
+        {"status": "abstained", "disagreement": True},
+    ]
+    for bad in invalid_dicts:
+        with pytest.raises(ValueError):
+            audit_record_from_dict(bad)
+
+    for cls, wrong in (
+        (PendingAudit, {"status": "completed"}),
+        (CompletedAudit, {"status": "pending"}),
+        (AbstainedAudit, {"status": "completed"}),
+        (UnavailableAudit, {"status": "pending"}),
+    ):
+        with pytest.raises(ValueError):
+            cls.from_dict(wrong)
+
+    for ctor in (
+        lambda: PendingAudit(request_started="yes"),  # type: ignore[arg-type]
+        lambda: CompletedAudit(disagreement="yes"),  # type: ignore[arg-type]
+        lambda: CompletedAudit(disagreement=True, request_started=1),  # type: ignore[arg-type]
+        lambda: AbstainedAudit(request_started=1),  # type: ignore[arg-type]
+        lambda: UnavailableAudit(error_type=""),
+        lambda: UnavailableAudit(error_type="Err", request_started=1),  # type: ignore[arg-type]
+    ):
+        with pytest.raises(ValueError):
+            ctor()
+
+
+@pytest.mark.parametrize("text", ["", "   \n\t  "])
+def test_capture_blank_messages_skips_deterministic_choice(text: str) -> None:
+    calls = 0
+
+    def spy_choice(_state: ScenarioState) -> str:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("deterministic_choice must not run for blank messages")
+
+    sc = replace(
+        SCENARIO,
+        answer_audit=replace(SCENARIO.answer_audit, deterministic_choice=spy_choice),
+    )
+    res = _audit_capture(text, scenario=sc)
+    assert calls == 0
+    assert res.decision_audit is not None
+    assert (res.decision_audit["status"], res.decision_audit["error_type"]) == (
+        "unavailable",
+        "NoAssistantMessages",
+    )
+    assert "deterministic_choice" not in res.decision_audit
+
+
+@pytest.mark.parametrize(
+    "raw_input",
+    [
+        "{bad json",
+        "[]",
+        '{"assistant_messages": "not-a-list"}',
+        '{"assistant_messages": [123]}',
+        None,
+    ],
+)
+def test_refresh_saved_audit_rejects_malformed_input(raw_input: object) -> None:
+    defn = _all_by_id()["TC-12"].answer_audit
+    audit = _saved_audit("TC-12", question_sha256="0" * 64, input=raw_input)
+    refreshed = decision_audit.refresh_saved_audit(audit, defn)
+    assert (refreshed["status"], refreshed["error_type"]) == ("unavailable", "MalformedAuditInput")
+
+
+@pytest.mark.parametrize(
+    ("audit_patch", "expected_status", "expected_error", "expected_phases"),
+    [
+        ({"status": "completed", "disagreement": False}, "completed", None, ["reused"]),
+        ({"status": "abstained", "disagreement": None}, "abstained", None, ["reused"]),
+        (
+            {"status": "unavailable", "error_type": "TimeoutError", "request_started": True},
+            "unavailable",
+            "TimeoutError",
+            [],
+        ),
+        (
+            {"status": "pending", "request_started": True},
+            "unavailable",
+            "AuditInterrupted",
+            [],
+        ),
+        ({"status": "completed", "disagreement": "yes"}, "completed", None, []),
+        ({"status": "weird"}, "weird", None, []),
+    ],
+    ids=[
+        "completed-reused",
+        "abstained-reused",
+        "failed-unavailable-no-reuse",
+        "crashed-pending-interrupted",
+        "malformed-completed",
+        "unknown-status",
+    ],
+)
+async def test_run_decision_audit_history_reuse_and_interrupted_guards(
+    audit_patch: dict,
+    expected_status: str,
+    expected_error: str | None,
+    expected_phases: list[str],
+) -> None:
+    res = _audit_capture("Payment failed.")
+    res.decision_audit.update(
+        model="historical-judge",
+        base_url="http://historical.test/v1",
+        **audit_patch,
+    )
+    adapter = _judge_adapter()
+    phases: list[str] = []
+
+    async def on_progress(phase: str) -> None:
+        phases.append(phase)
+
+    await _audit_run(res, adapter, on_progress=on_progress)
+    audit = res.decision_audit
+    adapter.decide.assert_not_awaited()
+    assert audit["model"] == "historical-judge"
+    assert audit["base_url"] == "http://historical.test/v1"
+    assert audit["status"] == expected_status
+    assert audit.get("error_type") == expected_error
+    assert phases == expected_phases
+    assert audit["elapsed_ms"] == 0.0
+    if expected_error == "AuditInterrupted":
+        assert audit["request_started"] is True

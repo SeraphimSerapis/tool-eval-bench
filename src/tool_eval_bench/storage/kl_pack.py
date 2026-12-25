@@ -155,8 +155,7 @@ def _capability_to_dict(cap: DriftCapability) -> dict[str, Any]:
 
 def pack_to_payload(pack: DriftPack) -> dict[str, Any]:
     """Serialize *pack* to a JSON-safe, URL-redacted dictionary with fresh checksum."""
-    repeat_is_inf = pack.self_repeat_kl_mean is not None and math.isinf(pack.self_repeat_kl_mean)
-    repeat_val = None if repeat_is_inf else pack.self_repeat_kl_mean
+    repeat_val, repeat_is_inf = encode_kl_scalar(pack.self_repeat_kl_mean)
     payload: dict[str, Any] = {
         "format_version": pack.format_version,
         "metric_version": pack.metric_version,
@@ -232,6 +231,54 @@ def _require_finite_float(value: object, what: str) -> float:
     return fval
 
 
+def encode_kl_scalar(value: float | None) -> tuple[float | None, bool]:
+    """Encode an optional KL scalar as a strict-JSON ``(value, is_infinite)`` pair."""
+    if value is None:
+        return None, False
+    if value == math.inf:
+        return None, True
+    if not math.isfinite(value):
+        raise ValueError(f"Expected finite KL float or +inf, got {value!r}")
+    return value, False
+
+
+def parse_kl_scalar(
+    raw_val: object,
+    is_inf: object,
+    *,
+    strict: bool = False,
+    value_name: str = "kl",
+    flag_name: str = "kl_is_infinite",
+) -> float | None:
+    """Parse a JSON ``(value, is_infinite)`` KL pair with consistent flag precedence.
+
+    In strict mode (pack loading), requires ``is_inf`` to be a ``bool`` and
+    rejects contradictory ``(non-None, is_inf=True)`` pairs with
+    :class:`DriftPackError`. In non-strict mode (card/summary readers),
+    ``is_inf is True`` always takes precedence over ``raw_val``, and non-finite
+    or non-numeric values return ``None``.
+    """
+    if strict:
+        inf_flag = _require_bool(is_inf, flag_name)
+        if inf_flag:
+            if raw_val is not None:
+                raise DriftPackError(
+                    f"Contradictory {value_name}: expected null when {flag_name} is true, "
+                    f"got {raw_val!r}"
+                )
+            return math.inf
+        if raw_val is None:
+            return None
+        return _require_finite_float(raw_val, value_name)
+
+    if is_inf is True:
+        return math.inf
+    if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+        return None
+    fval = float(raw_val)
+    return fval if math.isfinite(fval) else None
+
+
 def _parse_distribution(raw: object, what: str) -> TokenDistribution:
     data = _require_dict(raw, what)
     raw_alts = _require_list(data.get("alternatives"), f"{what}.alternatives")
@@ -253,6 +300,11 @@ def _parse_distribution(raw: object, what: str) -> TokenDistribution:
     )
     if stored_repair_mag < 0.0:
         raise DriftPackError(f"Negative repair_magnitude in {what}: {stored_repair_mag}")
+    if not stored_repaired and stored_repair_mag > 0.0:
+        raise DriftPackError(
+            f"Contradictory repair metadata in {what}: repaired is false "
+            f"but repair_magnitude is {stored_repair_mag}"
+        )
 
     entries: list[dict[str, Any]] = []
     for idx, raw_alt in enumerate(raw_alts):
@@ -305,7 +357,7 @@ def _parse_distribution(raw: object, what: str) -> TokenDistribution:
 
     total_censored = dist.censored_count + stored_censored
     eff_repaired = dist.repaired or stored_repaired
-    eff_repair_mag = max(dist.repair_magnitude, stored_repair_mag) if eff_repaired else 0.0
+    eff_repair_mag = max(dist.repair_magnitude, stored_repair_mag)
     eff_cert = dist.certified_top_k and stored_cert and total_censored == 0
     if (
         total_censored == dist.censored_count
@@ -602,16 +654,13 @@ def load_drift_pack(path: str | Path) -> DriftPack:
         missing = sorted(set(probe_by_id) - seen_obs_ids)
         raise DriftPackError(f"Drift pack is missing observations for probe(s): {missing}")
 
-    repeat_is_inf = _require_bool(
-        payload.get("self_repeat_kl_is_infinite", False), "self_repeat_kl_is_infinite"
+    repeat_mean = parse_kl_scalar(
+        payload.get("self_repeat_kl_mean"),
+        payload.get("self_repeat_kl_is_infinite", False),
+        strict=True,
+        value_name="self_repeat_kl_mean",
+        flag_name="self_repeat_kl_is_infinite",
     )
-    raw_repeat_mean = payload.get("self_repeat_kl_mean")
-    if repeat_is_inf:
-        repeat_mean: float | None = math.inf
-    elif raw_repeat_mean is None:
-        repeat_mean = None
-    else:
-        repeat_mean = _require_finite_float(raw_repeat_mean, "self_repeat_kl_mean")
 
     repeat_pair_count = _require_int(
         payload.get("self_repeat_pair_count", 0), "self_repeat_pair_count"

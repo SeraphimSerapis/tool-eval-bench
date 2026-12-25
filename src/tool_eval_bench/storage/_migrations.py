@@ -34,7 +34,7 @@ def init_db(conn: sqlite3.Connection) -> None:
             CREATE TABLE IF NOT EXISTS scenario_runs (
               run_id TEXT PRIMARY KEY,
               created_at TEXT NOT NULL,
-              status TEXT NOT NULL,
+              status TEXT NOT NULL CHECK(status IN ('running', 'completed', 'interrupted', 'failed')),
               model TEXT NOT NULL,
               config_json TEXT NOT NULL,
               scores_json TEXT,

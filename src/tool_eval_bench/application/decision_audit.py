@@ -7,7 +7,9 @@ import json
 import logging
 import math
 import time
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from enum import StrEnum
 from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
@@ -36,6 +38,188 @@ AUDIT_TIMEOUT_SECONDS = 10.0
 # ponytail: conservative byte cap for an 8k context; use tokenizer-aware sizing
 # if longer inputs are needed. Server context rejections remain unavailable audits.
 MAX_AUDIT_REQUEST_BYTES = 6000
+
+
+class AuditStatus(StrEnum):
+    """Persisted lifecycle states for an optional decision-model audit."""
+
+    PENDING = "pending"
+    COMPLETED = "completed"
+    ABSTAINED = "abstained"
+    UNAVAILABLE = "unavailable"
+
+
+@dataclass(frozen=True, slots=True)
+class PendingAudit:
+    """Audit evidence awaiting a judge call, or interrupted after dispatch."""
+
+    request_started: bool = False
+    _extra: tuple[tuple[str, Any], ...] = field(default=(), repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.request_started, bool):
+            raise ValueError("PendingAudit.request_started must be a bool")
+
+    def to_dict(self) -> dict[str, Any]:
+        out = dict(self._extra)
+        out["status"] = AuditStatus.PENDING.value
+        if self.request_started:
+            out["request_started"] = True
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PendingAudit:
+        if data.get("status") != AuditStatus.PENDING:
+            raise ValueError(f"Expected status 'pending', got {data.get('status')!r}")
+        return cls(
+            request_started=bool(data.get("request_started", False)),
+            _extra=tuple(data.items()),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CompletedAudit:
+    """Completed judge audit carrying a strict boolean disagreement verdict."""
+
+    disagreement: bool
+    choice: str | None = None
+    probabilities: Mapping[str, float] | None = None
+    input_tokens: int | None = None
+    request_started: bool = False
+    _extra: tuple[tuple[str, Any], ...] = field(default=(), repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.disagreement, bool):
+            raise ValueError("CompletedAudit.disagreement must be a bool")
+        if not isinstance(self.request_started, bool):
+            raise ValueError("CompletedAudit.request_started must be a bool")
+
+    def to_dict(self) -> dict[str, Any]:
+        out = dict(self._extra)
+        out["status"] = AuditStatus.COMPLETED.value
+        if self.choice is not None:
+            out["choice"] = self.choice
+        if self.probabilities is not None:
+            out["probabilities"] = dict(self.probabilities)
+        if self.input_tokens is not None:
+            out["input_tokens"] = self.input_tokens
+        out["disagreement"] = self.disagreement
+        if self.request_started:
+            out["request_started"] = True
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CompletedAudit:
+        if data.get("status") != AuditStatus.COMPLETED:
+            raise ValueError(f"Expected status 'completed', got {data.get('status')!r}")
+        disagreement = data.get("disagreement")
+        if not isinstance(disagreement, bool):
+            raise ValueError("Completed audit requires a boolean 'disagreement'")
+        probs = data.get("probabilities")
+        return cls(
+            disagreement=disagreement,
+            choice=data.get("choice"),
+            probabilities=dict(probs) if isinstance(probs, Mapping) else None,
+            input_tokens=data.get("input_tokens"),
+            request_started=bool(data.get("request_started", False)),
+            _extra=tuple(data.items()),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class AbstainedAudit:
+    """Completed judge audit that abstained (unclear or tied top probability)."""
+
+    choice: str | None = None
+    probabilities: Mapping[str, float] | None = None
+    input_tokens: int | None = None
+    request_started: bool = False
+    _extra: tuple[tuple[str, Any], ...] = field(default=(), repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.request_started, bool):
+            raise ValueError("AbstainedAudit.request_started must be a bool")
+
+    def to_dict(self) -> dict[str, Any]:
+        out = dict(self._extra)
+        out["status"] = AuditStatus.ABSTAINED.value
+        if self.choice is not None:
+            out["choice"] = self.choice
+        if self.probabilities is not None:
+            out["probabilities"] = dict(self.probabilities)
+        if self.input_tokens is not None:
+            out["input_tokens"] = self.input_tokens
+        out["disagreement"] = None
+        if self.request_started:
+            out["request_started"] = True
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> AbstainedAudit:
+        if data.get("status") != AuditStatus.ABSTAINED:
+            raise ValueError(f"Expected status 'abstained', got {data.get('status')!r}")
+        if data.get("disagreement") is not None:
+            raise ValueError("Abstained audit must have disagreement=None")
+        probs = data.get("probabilities")
+        return cls(
+            choice=data.get("choice"),
+            probabilities=dict(probs) if isinstance(probs, Mapping) else None,
+            input_tokens=data.get("input_tokens"),
+            request_started=bool(data.get("request_started", False)),
+            _extra=tuple(data.items()),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class UnavailableAudit:
+    """Audit that could not produce a verdict, with reason and dispatch flag."""
+
+    error_type: str
+    request_started: bool = False
+    _extra: tuple[tuple[str, Any], ...] = field(default=(), repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.error_type, str) or not self.error_type:
+            raise ValueError("UnavailableAudit.error_type must be a non-empty string")
+        if not isinstance(self.request_started, bool):
+            raise ValueError("UnavailableAudit.request_started must be a bool")
+
+    def to_dict(self) -> dict[str, Any]:
+        out = dict(self._extra)
+        out["status"] = AuditStatus.UNAVAILABLE.value
+        out["error_type"] = self.error_type
+        if self.request_started:
+            out["request_started"] = True
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> UnavailableAudit:
+        if data.get("status") != AuditStatus.UNAVAILABLE:
+            raise ValueError(f"Expected status 'unavailable', got {data.get('status')!r}")
+        raw_error = data.get("error_type")
+        error_type = raw_error if isinstance(raw_error, str) and raw_error else "UnknownError"
+        return cls(
+            error_type=error_type,
+            request_started=bool(data.get("request_started", False)),
+            _extra=tuple(data.items()),
+        )
+
+
+AuditRecord = PendingAudit | CompletedAudit | AbstainedAudit | UnavailableAudit
+
+
+def audit_record_from_dict(data: Mapping[str, Any]) -> AuditRecord:
+    """Parse a persisted audit dict into its typed record helper."""
+    status = data.get("status")
+    if status == AuditStatus.PENDING:
+        return PendingAudit.from_dict(data)
+    if status == AuditStatus.COMPLETED:
+        return CompletedAudit.from_dict(data)
+    if status == AuditStatus.ABSTAINED:
+        return AbstainedAudit.from_dict(data)
+    if status == AuditStatus.UNAVAILABLE:
+        return UnavailableAudit.from_dict(data)
+    raise ValueError(f"Unknown audit status: {status!r}")
 
 
 def decision_judge_config(
@@ -137,6 +321,24 @@ def _has_text(messages: Iterable[str]) -> bool:
     return any(message.strip() for message in messages)
 
 
+def _validate_saved_input_text(raw_input: Any) -> str | None:
+    """Return an ``error_type`` when saved JSON ``input`` is malformed or blank."""
+    if not isinstance(raw_input, str):
+        return "MalformedAuditInput"
+    try:
+        parsed = json.loads(raw_input)
+    except (json.JSONDecodeError, ValueError):
+        return "MalformedAuditInput"
+    if not isinstance(parsed, dict):
+        return "MalformedAuditInput"
+    messages = parsed.get("assistant_messages", [])
+    if not isinstance(messages, list) or not all(isinstance(msg, str) for msg in messages):
+        return "MalformedAuditInput"
+    if not _has_text(messages):
+        return "NoAssistantMessages"
+    return None
+
+
 def capture_decision_audit(
     scenario: ScenarioDefinition,
     state: ScenarioState,
@@ -154,18 +356,25 @@ def capture_decision_audit(
         messages = list(state.assistant_messages)
         if state.final_answer and (not messages or messages[-1] != state.final_answer):
             messages.append(state.final_answer)
-    audit: dict[str, Any] = {
-        "status": "pending",
+    base: dict[str, Any] = {
         **audit_metadata(definition),
         "input": json.dumps({"assistant_messages": messages}, ensure_ascii=False),
     }
-    result.decision_audit = audit
+    if not _has_text(messages):
+        result.decision_audit = {
+            **UnavailableAudit(error_type="NoAssistantMessages").to_dict(),
+            **base,
+        }
+        return
     try:
-        audit["deterministic_choice"] = definition.deterministic_choice(state)
-        if not _has_text(messages):
-            audit.update(status="unavailable", error_type="NoAssistantMessages")
+        base["deterministic_choice"] = definition.deterministic_choice(state)
     except Exception as exc:  # noqa: BLE001 — an audit cannot fail the benchmark
-        audit.update(status="unavailable", error_type=type(exc).__name__)
+        result.decision_audit = {
+            **UnavailableAudit(error_type=type(exc).__name__).to_dict(),
+            **base,
+        }
+        return
+    result.decision_audit = {**PendingAudit().to_dict(), **base}
 
 
 def refresh_saved_audit(audit: dict[str, Any], definition: AnswerAuditDefinition) -> dict[str, Any]:
@@ -184,23 +393,26 @@ def refresh_saved_audit(audit: dict[str, Any], definition: AnswerAuditDefinition
         definition.question_sha256,
     ):
         return audit
-    refreshed: dict[str, Any] = {"status": "pending", **audit_metadata(definition)}
-    refreshed.update({key: audit[key] for key in ("input", "deterministic_choice") if key in audit})
+    base: dict[str, Any] = {
+        **audit_metadata(definition),
+        **{key: audit[key] for key in ("input", "deterministic_choice") if key in audit},
+    }
     if "input" not in audit:
-        refreshed.update(status="unavailable", error_type="NoEvaluationEvidence")
-    elif "deterministic_choice" not in audit:
-        # The deterministic check raised at capture; keep what it raised.
-        refreshed.update(
-            status="unavailable", error_type=audit.get("error_type", "StaleAuditEvidence")
-        )
-    elif (
+        return {**UnavailableAudit(error_type="NoEvaluationEvidence").to_dict(), **base}
+    if "deterministic_choice" not in audit:
+        # No deterministic choice was recorded at capture; keep the error.
+        raw_error = audit.get("error_type")
+        error_type = raw_error if isinstance(raw_error, str) and raw_error else "StaleAuditEvidence"
+        return {**UnavailableAudit(error_type=error_type).to_dict(), **base}
+    if (
         audit.get("evidence", "messages") != definition.evidence
         or audit["deterministic_choice"] not in definition.question.options
     ):
-        refreshed.update(status="unavailable", error_type="StaleAuditEvidence")
-    elif not _has_text(json.loads(audit["input"]).get("assistant_messages", [])):
-        refreshed.update(status="unavailable", error_type="NoAssistantMessages")
-    return refreshed
+        return {**UnavailableAudit(error_type="StaleAuditEvidence").to_dict(), **base}
+    input_error = _validate_saved_input_text(audit["input"])
+    if input_error is not None:
+        return {**UnavailableAudit(error_type=input_error).to_dict(), **base}
+    return {**PendingAudit().to_dict(), **base}
 
 
 async def run_decision_audit(
@@ -225,12 +437,24 @@ async def run_decision_audit(
             except Exception as exc:  # noqa: BLE001 — progress cannot fail an audit
                 logger.warning("Decision audit progress callback failed: %s", type(exc).__name__)
 
-    audit.update(model=config["model"], base_url=config["base_url"])
     audit.setdefault("elapsed_ms", 0.0)
-    if audit["status"] != "pending":
-        if audit.get("request_started") or audit["status"] in {"completed", "abstained"}:
+    try:
+        record = audit_record_from_dict(audit)
+    except ValueError:
+        return
+    if not isinstance(record, PendingAudit):
+        if isinstance(record, (CompletedAudit, AbstainedAudit)):
             await notify("reused")
         return
+    if record.request_started:
+        audit.update(
+            UnavailableAudit(
+                error_type="AuditInterrupted",
+                request_started=True,
+            ).to_dict()
+        )
+        return
+    audit.update(model=config["model"], base_url=config["base_url"])
     request_started = False
     started = time.perf_counter()
     try:
@@ -244,10 +468,12 @@ async def run_decision_audit(
         request_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         audit["request_bytes"] = request_bytes
         if request_bytes > MAX_AUDIT_REQUEST_BYTES:
-            audit.update(status="unavailable", error_type="InputTooLarge")
+            audit.update(
+                UnavailableAudit(error_type="InputTooLarge", request_started=False).to_dict()
+            )
             return
         request_started = True
-        audit["request_started"] = True
+        audit.update(PendingAudit(request_started=True).to_dict())
         await notify("started")
         decision = await asyncio.wait_for(
             adapter.decide(
@@ -277,19 +503,34 @@ async def run_decision_audit(
         top = max(probabilities.values())
         tied = sum(math.isclose(p, top, abs_tol=1e-9) for p in probabilities.values()) > 1
         abstained = answer.choice == "unclear" or tied
-        audit.update(
-            status="abstained" if abstained else "completed",
-            choice=answer.choice,
-            probabilities=probabilities,
-            input_tokens=decision.input_tokens,
-            disagreement=None if abstained else answer.choice != audit["deterministic_choice"],
+        outcome: AuditRecord = (
+            AbstainedAudit(
+                choice=answer.choice,
+                probabilities=probabilities,
+                input_tokens=decision.input_tokens,
+                request_started=True,
+            )
+            if abstained
+            else CompletedAudit(
+                disagreement=bool(answer.choice != audit["deterministic_choice"]),
+                choice=answer.choice,
+                probabilities=probabilities,
+                input_tokens=decision.input_tokens,
+                request_started=True,
+            )
         )
+        audit.update(outcome.to_dict())
     except Exception as exc:  # noqa: BLE001 — unavailable is not a model failure
         # Exception text may contain credentials or server-echoed input.
-        audit.update(status="unavailable", error_type=type(exc).__name__)
+        audit.update(
+            UnavailableAudit(
+                error_type=type(exc).__name__,
+                request_started=request_started,
+            ).to_dict()
+        )
     finally:
         audit["elapsed_ms"] = (time.perf_counter() - started) * 1000
-        if request_started and audit["status"] != "pending":
+        if request_started and audit["status"] != AuditStatus.PENDING:
             await notify("completed")
 
 
@@ -330,9 +571,8 @@ async def run_post_run_audits(
         ) -> None:
             if result.decision_audit is None:
                 result.decision_audit = {
-                    "status": "unavailable",
+                    **UnavailableAudit(error_type="NoEvaluationEvidence").to_dict(),
                     **audit_metadata(definition),
-                    "error_type": "NoEvaluationEvidence",
                 }
             else:
                 result.decision_audit = refresh_saved_audit(result.decision_audit, definition)

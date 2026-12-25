@@ -805,3 +805,53 @@ class TestDomainEdgeCases:
             )
             res = compare_distributions(pd, qd)
             assert res.kl_lb_nats <= tkl + 1e-9
+
+
+def test_kl_scalar_helpers_and_contradictory_pack_rejections(tmp_path: Path) -> None:
+    from tool_eval_bench.storage.kl_pack import encode_kl_scalar, parse_kl_scalar
+
+    assert encode_kl_scalar(None) == (None, False)
+    assert encode_kl_scalar(math.inf) == (None, True)
+    assert encode_kl_scalar(0.25) == (0.25, False)
+    for bad in (math.nan, -math.inf):
+        with pytest.raises(ValueError, match="Expected finite KL float"):
+            encode_kl_scalar(bad)
+
+    assert parse_kl_scalar(0.25, True) == math.inf
+    assert parse_kl_scalar(0.25, "false") == 0.25
+    assert parse_kl_scalar(math.nan, False) is None
+    assert parse_kl_scalar(True, False) is None
+    assert parse_kl_scalar(None, False) is None
+    assert parse_kl_scalar(None, True, strict=True) == math.inf
+    assert parse_kl_scalar(None, False, strict=True) is None
+    assert parse_kl_scalar(0.125, False, strict=True) == 0.125
+    with pytest.raises(DriftPackError, match="Contradictory"):
+        parse_kl_scalar(0.25, True, strict=True)
+    with pytest.raises(DriftPackError, match="Expected bool"):
+        parse_kl_scalar(0.25, "false", strict=True)
+
+    payload = pack_to_payload(TestDriftPackStorage._sample_pack())
+    contradictory_cases = [
+        (
+            lambda p: (
+                p.__setitem__("self_repeat_kl_mean", 0.5),
+                p.__setitem__("self_repeat_kl_is_infinite", True),
+            ),
+            "Contradictory self_repeat_kl_mean",
+        ),
+        (
+            lambda p: (
+                p["observations"][0]["distribution"].__setitem__("repaired", False),
+                p["observations"][0]["distribution"].__setitem__("repair_magnitude", 0.01),
+            ),
+            "Contradictory repair metadata",
+        ),
+    ]
+    for idx, (mutator, match) in enumerate(contradictory_cases):
+        mutated = json.loads(json.dumps(payload))
+        mutator(mutated)
+        mutated["content_sha256"] = compute_pack_sha256(mutated)
+        bad_path = tmp_path / f"contradictory_{idx}.kl.json.gz"
+        bad_path.write_bytes(gzip.compress(json.dumps(mutated).encode("utf-8"), mtime=0))
+        with pytest.raises(DriftPackError, match=match):
+            load_drift_pack(bad_path)

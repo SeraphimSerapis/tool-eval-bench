@@ -1197,3 +1197,193 @@ def test_stream_buffered_and_drift_summary_mapping() -> None:
     det = run_summary.detail(drift_local_path)
     assert det is not None and det["table"] is not None
     assert det["table"]["rows"][0]["stratum"] == "tool_decision"
+
+
+def test_perf_completion_suite_kind_empty_drift_and_status_regressions() -> None:
+    from tool_eval_bench.application import run_summary
+    from tool_eval_bench.application.card_data import (
+        PerfCompletionState,
+        SuiteKind,
+        _perf_completion_state,
+        normalize_run_status,
+    )
+
+    # PerfCompletionState covers legacy-no-cells, complete, partial-cells, and interrupted.
+    assert _perf_completion_state({**_perf_run(), "scores": {"samples": 9}}) == (
+        0,
+        PerfCompletionState.LEGACY_NO_CELLS,
+    )
+    assert _perf_completion_state(_perf_run()) == (0, PerfCompletionState.COMPLETE)
+    partial_failed = _perf_run()
+    partial_failed["status"] = "failed"
+    partial_failed["scores"]["failed"] = 2
+    assert _perf_completion_state(partial_failed) == (2, PerfCompletionState.PARTIAL_CELLS)
+    aborted_no_count = _perf_run()
+    aborted_no_count["status"] = "failed"
+    assert _perf_completion_state(aborted_no_count) == (0, PerfCompletionState.INTERRUPTED)
+
+    # Empty / unusable kl-drift runs must raise CardDataUnavailable instead of blank cards.
+    for bad_scores in (
+        {"overall_weighted": {}},
+        {"overall_weighted": {"mean_kl_lb_nats": math.nan, "mean_jsd_lb_bits": None}},
+        {"ref_deployment": {"model": "fp16"}},
+    ):
+        empty_drift = {
+            "run_id": "d-empty",
+            "created_at": "2026-10-12T00:00:00+00:00",
+            "status": "completed",
+            "model": "qwen",
+            "run_type": "kl-drift",
+            "config": {"model": "qwen"},
+            "scores": bad_scores,
+            "metadata": _metadata(),
+        }
+        with pytest.raises(CardDataUnavailable, match="has a section a card can show"):
+            build_card_data([empty_drift])
+        paired = build_card_data([_tool_eval_run(), empty_drift])
+        assert paired.drift is None and paired.created_at == "2026-10-10T12:05:00+00:00"
+
+    # Non-finite accuracy fallback values are dropped (matching needle_summary).
+    for bad_val in (math.nan, math.inf, -math.inf):
+        r_bad = _plugin_run("gsm8k", 50.0, "2026-10-10T00:00:00+00:00")
+        r_bad["scores"]["accuracy"] = bad_val
+        assert build_card_data([r_bad, _needle_run()]).accuracy == ()
+
+    # SuiteKind prevents contradictory pack/hardmode/hardmode_only flags.
+    hard_ids = [s.id for s in HARDMODE_SCENARIOS]
+    pack_with_hard = _tool_eval_run()
+    pack_with_hard["config"].update(scenario_ids=hard_ids, scenario_packs=[{"name": "held-out"}])
+    sp_te = build_card_data([pack_with_hard]).tool_eval
+    assert sp_te is not None and (sp_te.scenario_pack, sp_te.hardmode, sp_te.hardmode_only) == (
+        True,
+        False,
+        False,
+    )
+    t_old = _trial(80, 1, trials=2)
+    t_old["scores"]["category_scores"].append(
+        {"category": "P", "label": "Hard Mode", "percent": 50.0, "pass_count": 1}
+    )
+    t_new = _trial(90, 2, trials=2)
+    multi_hm = build_card_data([t_new, t_old]).tool_eval
+    assert multi_hm is not None and (
+        multi_hm.hardmode,
+        multi_hm.hardmode_only,
+        multi_hm.scenario_pack,
+    ) == (True, False, False)
+    assert SuiteKind.HARDMODE_ONLY.hardmode is True
+
+    # Status normalization distinguishes None (legacy completed) from blank strings (unknown).
+    assert normalize_run_status({"run_id": "legacy"}) == "completed"
+    assert normalize_run_status({"run_id": "blank", "status": "   "}) == "unknown"
+    assert normalize_run_status({"run_id": "num", "status": 7}) == "7"
+    blank_status = {**_needle_run(), "status": ""}
+    with pytest.raises(CardDataUnavailable):
+        build_card_data([blank_status])
+    assert run_summary.session_entry(blank_status)["status"] == "unknown"
+
+    # Count-only needle runs: 0 answered -> NaN (omitted from headline/detail), 9 answered 0 hits -> 0.0.
+    zero_answered = _needle_run(cells=False)
+    zero_answered["scores"].update(total=9, retrieved=0, errors=9, effective_context=None)
+    za_sum = card_data.needle_summary(zero_answered)
+    assert math.isnan(za_sum.accuracy) and za_sum.errors == 9
+    assert run_summary.headline(zero_answered) is None
+    assert [s["label"] for s in run_summary.detail(zero_answered)["stats"]] == ["Errored cells"]  # type: ignore[index]
+
+    all_missed = _needle_run(cells=False)
+    all_missed["scores"].update(total=10, retrieved=0, errors=1, effective_context=None)
+    assert card_data.needle_summary(all_missed).accuracy == 0.0
+    assert run_summary.headline(all_missed) == {
+        "label": "retrieval",
+        "value": 0.0,
+        "unit": "%",
+        "detail": None,
+    }
+
+
+def test_kl_scalar_precedence_across_card_and_run_summary() -> None:
+    from tool_eval_bench.application import run_summary
+
+    def _drift(overall: dict[str, object], strata: list[dict[str, object]] | None = None) -> dict:
+        return {
+            "run_id": "d-prec",
+            "created_at": "2026-10-10T12:08:00+00:00",
+            "status": "completed",
+            "model": "qwen",
+            "run_type": "kl-drift",
+            "config": {"model": "qwen"},
+            "scores": {
+                "overall_weighted": overall,
+                "strata": strata or [],
+            },
+            "metadata": _metadata(),
+        }
+
+    # mean_kl_lb_is_infinite=True wins over finite mean and finite p95 everywhere.
+    contradictory = _drift(
+        {
+            "mean_kl_lb_nats": 0.01,
+            "mean_kl_lb_is_infinite": True,
+            "p95_kl_lb_nats": 0.5,
+            "top1_agreement_rate": 0.8,
+        },
+        strata=[
+            {
+                "stratum": "tool_select",
+                "count": 4,
+                "mean_kl_lb_nats": None,
+                "mean_kl_lb_is_infinite": True,
+                "p95_kl_lb_nats": 0.2,
+                "p95_kl_lb_is_infinite": False,
+                "top1_agreement_rate": 0.5,
+            }
+        ],
+    )
+    assert run_summary.headline(contradictory) == {
+        "label": "mean KL",
+        "value": "inf",
+        "unit": "nats",
+        "detail": "top1 80.0%",
+    }
+    det = run_summary.detail(contradictory)
+    assert det is not None and det["stats"][0]["value"] == "inf"
+    assert det["table"]["rows"][0]["mean_kl"] == "inf"
+    c_card = build_card_data([contradictory])
+    assert c_card.drift is not None and (
+        c_card.drift.mean_kl_nats,
+        c_card.drift.tool_kl_nats,
+        c_card.drift.verdict,
+    ) == (math.inf, math.inf, "high drift")
+
+    # Infinite flag on mean with null mean must not fall through to finite p95.
+    inf_mean_only = _drift(
+        {"mean_kl_lb_nats": None, "mean_kl_lb_is_infinite": True, "p95_kl_lb_nats": 0.5}
+    )
+    assert run_summary.headline(inf_mean_only) == {
+        "label": "mean KL",
+        "value": "inf",
+        "unit": "nats",
+        "detail": None,
+    }
+
+    # Infinite p95 without mean reports "p95 KL", not "mean KL".
+    p95_inf = _drift({"mean_kl_lb_nats": None, "p95_kl_lb_is_infinite": True})
+    assert run_summary.headline(p95_inf) == {
+        "label": "p95 KL",
+        "value": "inf",
+        "unit": "nats",
+        "detail": None,
+    }
+
+    # Truthy non-bool string flag ("false") must not be treated as infinite.
+    str_flag = _drift({"mean_kl_lb_nats": 0.02, "mean_kl_lb_is_infinite": "false"})
+    assert run_summary.headline(str_flag) == {
+        "label": "mean KL",
+        "value": 0.02,
+        "unit": "nats",
+        "detail": None,
+    }
+    assert build_card_data([str_flag]).drift.mean_kl_nats == 0.02  # type: ignore[union-attr]
+
+    # Empty overall_weighted yields None headline.
+    assert run_summary.headline(_drift({})) is None
+    assert run_summary.headline({"run_type": "kl-drift", "scores": {}}) is None

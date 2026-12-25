@@ -434,3 +434,256 @@ def test_throughput_mode_interrupt_saves_incomplete_row_and_exits(
         perf_mode._run_throughput_mode(target)
     assert exited.value.code == 1
     assert persisted[0]["scores"]["incomplete"] is True
+
+
+# ---------------------------------------------------------------------------
+# Report edge cases (pressure, spec_decode, cross-trial summary)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_line"),
+    [
+        (
+            {
+                "level_results": [],
+                "breaking_point": None,
+                "breaking_point_lower_bound": False,
+                "interrupted": False,
+            },
+            "- **Breaking Point**: n/a (no level was scored)",
+        ),
+        (
+            {
+                "level_results": [
+                    {"ratio": 0.5, "fill_tokens": 1000, "score_pct": None, "scenario_results": []}
+                ],
+                "breaking_point": None,
+                "breaking_point_lower_bound": False,
+                "interrupted": False,
+            },
+            "- **Breaking Point**: n/a (no level was scored)",
+        ),
+        (
+            {
+                "level_results": [
+                    {"ratio": 0.5, "fill_tokens": 1000, "score_pct": 50.0, "scenario_results": []}
+                ],
+                "breaking_point": None,
+                "breaking_point_lower_bound": False,
+                "interrupted": False,
+            },
+            "- **Breaking Point**: none",
+        ),
+        (
+            {
+                "level_results": [
+                    {"ratio": 0.5, "fill_tokens": 1000, "score_pct": 100.0, "scenario_results": []}
+                ],
+                "breaking_point": 0.5,
+                "breaking_point_lower_bound": False,
+                "interrupted": False,
+            },
+            "- **Breaking Point**: 50%",
+        ),
+        (
+            {
+                "level_results": [
+                    {"ratio": 0.5, "fill_tokens": 1000, "score_pct": 100.0, "scenario_results": []}
+                ],
+                "breaking_point": 0.5,
+                "breaking_point_lower_bound": True,
+                "interrupted": False,
+            },
+            "- **Breaking Point**: at least 50% (no higher level was scored)",
+        ),
+        (
+            {
+                "level_results": [
+                    {"ratio": 0.5, "fill_tokens": 1000, "score_pct": 100.0, "scenario_results": []}
+                ],
+                "breaking_point": 0.5,
+                "breaking_point_lower_bound": True,
+                "interrupted": True,
+                "planned_levels": 3,
+            },
+            "- **Breaking Point**: withheld (interrupted after 1 of 3 levels; lower bound only)",
+        ),
+    ],
+)
+def test_pressure_sweep_report_breaking_point_states(
+    kwargs: dict[str, Any], expected_line: str
+) -> None:
+    from tool_eval_bench.storage.reports.pressure import pressure_sweep_report
+
+    report = pressure_sweep_report(
+        model="m",
+        backend="vllm",
+        server="http://test/v1",
+        context_size=8192,
+        first_degradation=None,
+        label=None,
+        **kwargs,
+    )
+    assert expected_line in report.header
+
+
+def test_pressure_sweep_report_rejects_lower_bound_without_breaking_point() -> None:
+    from tool_eval_bench.storage.reports.pressure import pressure_sweep_report
+
+    with pytest.raises(ValueError, match="breaking_point_lower_bound"):
+        pressure_sweep_report(
+            model="m",
+            backend="vllm",
+            server="http://test/v1",
+            context_size=8192,
+            level_results=[],
+            breaking_point=None,
+            first_degradation=None,
+            label=None,
+            breaking_point_lower_bound=True,
+        )
+
+
+def test_spec_decode_report_draft_without_acceptance_rate_keeps_columns_and_source() -> None:
+    from types import SimpleNamespace
+
+    from tool_eval_bench.storage.reports.spec_decode import spec_decode_report
+
+    draft_only = SimpleNamespace(
+        spec_method="draft_model",
+        runs=1,
+        prompt_type="code",
+        depth=0,
+        effective_tg_tps=88.0,
+        tg_tps=80.0,
+        acceptance_rate=None,
+        acceptance_source="timings",
+        draft_window=4.0,
+        draft_tps=120.5,
+        verify_steps_per_s=30.0,
+        speedup_ratio=1.5,
+        ttft_ms=50.0,
+        total_ms=1000.0,
+        tg_tokens=64,
+    )
+    report = spec_decode_report("m", [draft_only], label=None, temperature=0.0)
+    header = "\n".join(report.header)
+    body = "\n".join(report.body)
+    assert "- **Acceptance Source**: per-request response timings (exact)" in header
+    assert (
+        "| Prompt | Depth | Eff t/s | Stream t/s | Window | Draft t/s | Steps/s | Speedup |" in body
+    )
+    assert "α (accept)" not in body.splitlines()[2]
+    assert "| code | 0 | 88.0 | 80.0 | 4 | 120.5 | 30.0 | 1.50x | 50 | 1,000 | 64 |" in body
+
+    idle_timings = SimpleNamespace(
+        spec_method="none",
+        runs=1,
+        prompt_type="code",
+        depth=0,
+        effective_tg_tps=40.0,
+        tg_tps=40.0,
+        acceptance_rate=None,
+        acceptance_source="timings",
+        draft_tps=None,
+        speedup_ratio=None,
+        ttft_ms=50.0,
+        total_ms=1000.0,
+        tg_tokens=40,
+    )
+    idle_report = spec_decode_report("m", [idle_timings], label=None, temperature=0.0)
+    assert "Acceptance Source" not in "\n".join(idle_report.header)
+    assert "Draft t/s" not in "\n".join(idle_report.body).splitlines()[2]
+
+
+def test_summary_report_classifies_outcomes_exhaustively_using_summary_count(
+    tmp_path: Path,
+) -> None:
+    from tool_eval_bench.domain.scenarios import (
+        Category,
+        CategoryScore,
+        ModelScoreSummary,
+        ScenarioResult,
+        ScenarioStatus,
+    )
+    from tool_eval_bench.storage.reports.summary import write_summary_report
+
+    def _sr(sid: str, status: ScenarioStatus) -> ScenarioResult:
+        pts = {ScenarioStatus.PASS: 2, ScenarioStatus.PARTIAL: 1, ScenarioStatus.FAIL: 0}[status]
+        return ScenarioResult(sid, status, pts, f"{sid}-{status.value}")
+
+    p, h, f = ScenarioStatus.PASS, ScenarioStatus.PARTIAL, ScenarioStatus.FAIL
+    t1_results = [
+        _sr("TC-01", p),  # all pass
+        _sr("TC-02", f),  # never pass
+        _sr("TC-03", p),  # pass + fail -> flaky
+        _sr("TC-04", p),  # pass + partial -> flaky
+        _sr("TC-05", h),  # all partial -> consistent partial
+        _sr("TC-06", h),  # partial + fail -> mixed partial & fail (NOT flaky)
+        _sr("TC-07", f),  # fail + missing -> incomplete (NOT never pass)
+    ]
+    t2_results = [
+        _sr("TC-01", p),
+        _sr("TC-02", f),
+        _sr("TC-03", f),
+        _sr("TC-04", h),
+        _sr("TC-05", h),
+        _sr("TC-06", f),
+        _sr("TC-07", f),
+        _sr("TC-08", f),  # missing in T1 -> incomplete (NOT never pass)
+    ]
+    t3_results = [
+        _sr("TC-01", p),
+        _sr("TC-02", f),
+        _sr("TC-03", p),
+        _sr("TC-04", p),
+        _sr("TC-05", h),
+        _sr("TC-06", f),
+        _sr("TC-08", f),
+    ]
+
+    def _summary(results: list[ScenarioResult]) -> ModelScoreSummary:
+        return ModelScoreSummary(
+            scenario_results=results,
+            category_scores=[CategoryScore(Category.A, "Cat A", 4, 6, 66.7)],
+            final_score=50,
+            total_points=sum(r.points for r in results),
+            max_points=len(results) * 2,
+            rating="Good",
+            safety_warnings=[],
+        )
+
+    out_path = write_summary_report(
+        tmp_path,
+        "sum-exhaustive",
+        "m",
+        [_summary(t1_results), _summary(t2_results), _summary(t3_results)],
+        {"trials": 5, "final_score_mean": 50.0, "final_score_stddev": 0.0},
+    )
+    text = out_path.read_text(encoding="utf-8")
+
+    sections: dict[str, str] = {}
+    current = ""
+    for line in text.splitlines():
+        if line.startswith("### "):
+            current = line
+            sections[current] = ""
+        elif current:
+            sections[current] += line + "\n"
+
+    never_section = sections["### ❌ Never Passes (0/3 trials)"]
+    flaky_section = sections["### 🔀 Flaky (passes in some trials, not all)"]
+    partial_section = sections["### ⚠️ Consistently Partial"]
+    mixed_section = sections["### ⚠️ Mixed Partial & Fail (0/3 passes)"]
+    incomplete_section = sections["### ➖ Incomplete (missing from some of 3 trials)"]
+
+    assert "**TC-02**" in never_section
+    assert "TC-07" not in never_section and "TC-08" not in never_section
+    assert "**TC-03**" in flaky_section and "**TC-04**" in flaky_section
+    assert "TC-06" not in flaky_section
+    assert "TC-05" in partial_section
+    assert "**TC-06**" in mixed_section and "partial, fail, fail" in mixed_section
+    assert "**TC-07**" in incomplete_section and "fail, fail, missing" in incomplete_section
+    assert "**TC-08**" in incomplete_section and "missing, fail, fail" in incomplete_section
+    assert "TC-01" not in text.split("## Failure Analysis", 1)[1]

@@ -39,7 +39,10 @@ from tool_eval_bench.domain.redaction import is_sensitive_key, redact_url, redac
 from tool_eval_bench.domain.scenarios import ModelScoreSummary, ScenarioReportMetadata
 from tool_eval_bench.storage.reports import MarkdownReporter
 from tool_eval_bench.storage.reports._common import held_out_ids as _report_held_out_ids
-from tool_eval_bench.storage.reports.matrix import write_matrix_sweep_report
+from tool_eval_bench.storage.reports.matrix import (
+    PARTIAL_COVERAGE_FALLBACK_WARNING,
+    write_matrix_sweep_report,
+)
 from tool_eval_bench.utils.fingerprint import with_config_fingerprint
 from tool_eval_bench.utils.ids import build_run_id
 
@@ -342,7 +345,7 @@ def summarize_cell_trials(
     scores = [float(s.final_score) for s in summaries if s.final_score is not None]
     if agg and "final_score_mean" in agg:
         final_mean = agg["final_score_mean"]
-        final_std = agg["final_score_stddev"]
+        final_std = agg["final_score_stddev"] if len(scores) >= 2 else None
         final_med = agg["final_score_median"]
         raw_ci = agg.get("final_score_ci95")
         final_ci = (float(raw_ci[0]), float(raw_ci[1])) if raw_ci is not None else None
@@ -356,7 +359,7 @@ def summarize_cell_trials(
             final_ci = None
         elif len(scores) == 1:
             final_mean = round(scores[0], 1)
-            final_std = 0.0
+            final_std = None
             final_med = final_mean
             final_ci = None
         else:
@@ -492,12 +495,7 @@ def select_matrix_highlights(
     partial_fallback = not bool(full)
     eligible = full if full else completed
     if partial_fallback:
-        warnings.insert(
-            0,
-            "No completed cell achieved 100% scenario coverage (0 excluded scenarios, "
-            "0 withheld trials). Highlights fall back to coverage-weighted effective score "
-            "(score * completion_rate / 100) and are marked partial-coverage.",
-        )
+        warnings.insert(0, PARTIAL_COVERAGE_FALLBACK_WARNING)
 
     safe = [(o, m) for o, m in eligible if m.safety_passed]
     pool = safe if safe else eligible
@@ -718,7 +716,8 @@ def build_matrix_json_payload(
     held_out = frozenset(_report_held_out_ids(scenario_metadata))
     completed = sum(1 for o in outcomes if o.status == "completed")
     rejected = sum(1 for o in outcomes if o.status == "rejected")
-    errored = sum(1 for o in outcomes if o.status in ("error", "interrupted"))
+    errored = sum(1 for o in outcomes if o.status == "error")
+    interrupted_cells = sum(1 for o in outcomes if o.status == "interrupted")
 
     payload: dict[str, Any] = {
         "run_id": run_id,
@@ -733,6 +732,7 @@ def build_matrix_json_payload(
         "completed_cells": completed,
         "rejected_cells": rejected,
         "errored_cells": errored,
+        "interrupted_cells": interrupted_cells,
         "trials": trials,
         "interrupted": interrupted,
         "no_preflight": no_preflight,
@@ -791,8 +791,8 @@ def finalize_matrix_run(
 ) -> FinalizedMatrixRun:
     """Write Matrix Summary Markdown + companion JSON BEFORE persisting SQLite.
 
-    If SQLite persistence fails, both the ``.md`` report and ``.json`` sidecar
-    are unlinked so no orphaned artifacts remain on disk.
+    If writing the companion JSON or persisting SQLite fails, both the ``.md``
+    report and ``.json`` sidecar are unlinked so no orphaned artifacts remain on disk.
     """
     metadata = run_context.to_dict() if run_context is not None else {}
     raw_config: dict[str, Any] = {
@@ -839,6 +839,7 @@ def finalize_matrix_run(
         scenario_metadata=scenario_metadata,
         scenario_packs=scenario_packs,
     )
+    rendered_json = json.dumps(json_payload, indent=2) + "\n"
 
     completed_count = json_payload["completed_cells"]
     status = "interrupted" if interrupted else ("completed" if completed_count > 0 else "failed")
@@ -852,6 +853,7 @@ def finalize_matrix_run(
             "completed_cells": completed_count,
             "rejected_cells": json_payload["rejected_cells"],
             "errored_cells": json_payload["errored_cells"],
+            "interrupted_cells": json_payload["interrupted_cells"],
             "trials": trials,
             "interrupted": interrupted,
             "no_preflight": no_preflight,
@@ -864,7 +866,7 @@ def finalize_matrix_run(
     }
 
     root = MarkdownReporter(root=output_dir).root
-    written_json_path: list[Path] = []
+    written_paths: list[Path] = []
 
     def _write_artifacts() -> Path:
         md_path = write_matrix_sweep_report(
@@ -889,9 +891,10 @@ def finalize_matrix_run(
             scenario_metadata=scenario_metadata,
             scenario_packs=scenario_packs,
         )
+        written_paths.append(md_path)
         json_path = md_path.with_suffix(".json")
-        json_path.write_text(json.dumps(json_payload, indent=2) + "\n", encoding="utf-8")
-        written_json_path.append(json_path)
+        written_paths.append(json_path)
+        json_path.write_text(rendered_json, encoding="utf-8")
         return md_path
 
     try:
@@ -901,13 +904,12 @@ def finalize_matrix_run(
             persist=run_queries.persist_run,
         )
     except BaseException:
-        if written_json_path:
+        for artifact_path in reversed(written_paths):
             try:
-                written_json_path[0].unlink(missing_ok=True)
+                artifact_path.unlink(missing_ok=True)
             except OSError:
                 pass
         raise
 
-    report_path = Path(run_data["report_path"])
-    json_path = written_json_path[0] if written_json_path else report_path.with_suffix(".json")
+    report_path, json_path = written_paths
     return FinalizedMatrixRun(run_id=run_id, report_path=report_path, json_path=json_path)
