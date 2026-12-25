@@ -116,7 +116,8 @@ def _make_legacy_parser() -> argparse.ArgumentParser:
 def _run_spec_bench_mode(target: _Target) -> bool:
     """Run the speculative-decoding benchmark. Returns True when the CLI is done."""
     args, console = target.args, target.console
-    if args.spec_bench:
+    plan = _lazy("_modes").resolve_execution_plan(args)
+    if plan.run_spec_bench:
         # Spec-bench reads --pp, --tg, and --depth but ignores --perf-preset:
         # unset values keep the short grid it has always used.
         workload = _lazy("plan_perf")(
@@ -153,9 +154,7 @@ def _run_spec_bench_mode(target: _Target) -> bool:
         )
         # Done unless accuracy plugins or the scored run still follow;
         # --skip-tool-eval drops only the scored run.
-        if not _lazy("_modes").any_plugin_selected(args) and (
-            args.skip_tool_eval or (not args.perf and not args.perf_only)
-        ):
+        if not plan.run_plugins and (plan.skip_tool_eval or not plan.run_perf):
             # The failed row and its run_failed message are already out; as with
             # --perf-only, only the last mode turns a failed cell into exit 1.
             if any(sample.error for sample in spec_samples):
@@ -167,7 +166,7 @@ def _run_spec_bench_mode(target: _Target) -> bool:
 def _run_pressure_sweep_mode(target: _Target) -> bool:
     """Run the context-pressure sweep. Returns True when the CLI is done."""
     args, console = target.args, target.console
-    if args.context_pressure_sweep is not None:
+    if _lazy("_modes").resolve_execution_plan(args).run_pressure_sweep:
         _lazy("_pressure_mod").run_pressure_sweep(
             console,
             target.model,
@@ -263,14 +262,23 @@ def _run_plugins_mode(target: _Target) -> bool:
 def _skip_tool_eval_mode(target: _Target) -> bool:
     """``--skip-tool-eval``: stop before the scenarios. Returns True when the CLI is done."""
     args = target.args
-    if not args.skip_tool_eval:
+    modes = _lazy("_modes")
+    plan = modes.resolve_execution_plan(args)
+    if not plan.skip_tool_eval:
         return False
     any_benchmark = (
-        args.perf
-        or args.perf_only
-        or args.spec_bench
-        or args.spec_live
-        or _lazy("_modes").any_plugin_selected(args)
+        plan.run_perf
+        or plan.perf_only
+        or plan.run_spec_bench
+        or plan.run_pressure_sweep
+        or plan.run_plugins
+        or plan.kind
+        in {
+            modes.InvocationKind.SPEC_LIVE,
+            modes.InvocationKind.DECISION_LIVE,
+            modes.InvocationKind.DRIFT_LIVE,
+            modes.InvocationKind.MATRIX,
+        }
     )
     if not any_benchmark:
         message = (
@@ -349,29 +357,32 @@ def _run_session(
     args: argparse.Namespace, parser: argparse.ArgumentParser, console: Console
 ) -> None:
     """Run the benchmark modes of one invocation; ``_run_cli`` sets up its session."""
+    modes = _lazy("_modes")
+    plan = modes.resolve_execution_plan(args)
+    kind = plan.kind
+    if kind is modes.InvocationKind.LOCAL_COMMAND:
+        raise AssertionError(
+            f"Local command {plan.local_command!r} must be handled before _run_session"
+        )
     session_setup = _lazy("_session_setup")
     endpoint = session_setup._resolve_endpoint(args, parser, console)
-    if args.probe:
+    if kind is modes.InvocationKind.PROBE:
         _lazy("_probe_mod").run_probe_mode(args, console, endpoint, parser=parser)
         return
-    if getattr(args, "doctor", False):
+    if kind is modes.InvocationKind.DOCTOR:
         from tool_eval_bench.cli.doctor import run_doctor_command
 
         run_doctor_command(args, console, endpoint, parser=parser)
         return
 
     target = session_setup._resolve_target(args, parser, console, endpoint)
-    if args.spec_live:
+    if kind is modes.InvocationKind.SPEC_LIVE:
         _run_spec_live_mode(target)
         return
-    if args.decision_live:
+    if kind is modes.InvocationKind.DECISION_LIVE:
         _run_decision_live_mode(target)
         return
-    if (
-        getattr(args, "drift", False)
-        or getattr(args, "drift_capture", False)
-        or getattr(args, "drift_ref", None)
-    ):
+    if kind is modes.InvocationKind.DRIFT_LIVE:
         from tool_eval_bench.cli.drift import run_drift_cli
 
         raw_route = getattr(args, "drift_route", None)
@@ -390,8 +401,7 @@ def _run_session(
         )
         return
 
-    modes = _lazy("_modes")
-    if modes.matrix_requested(args):
+    if kind is modes.InvocationKind.MATRIX:
         from tool_eval_bench.cli.matrix import prepare_matrix_wire_cells, run_matrix_sweep
 
         prepare_matrix_wire_cells(target)
@@ -401,12 +411,11 @@ def _run_session(
 
     target = session_setup._ready_target(target, endpoint.probe_headers)
     pressure: _PressureFill | None = None
-    if args.resume and modes.scored_run_follows(args):
+    if args.resume and plan.run_scored:
         # Validate resume config before running --perf so a mismatch does not
         # discard completed throughput samples.
         pressure = session_setup._prepare_context_pressure(target)
         _lazy("_resume_mode")._plan_resume(target, pressure)
-        args._resume_planned = True
     perf_mode = _lazy("_perf_mode")
     throughput_samples, finished = perf_mode._run_throughput_mode(target)
     if finished:
@@ -416,7 +425,7 @@ def _run_session(
     # process with sys.exit. A failed cell still exits 1, but only after that
     # mode has had its turn.
     perf_failed_count = 0
-    if throughput_samples and not modes.scored_run_follows(args):
+    if throughput_samples and not plan.run_scored:
         perf_failed_count = perf_mode._save_throughput(target, throughput_samples)
         throughput_samples = []
     if _run_spec_bench_mode(target) or _run_pressure_sweep_mode(target):
@@ -425,7 +434,7 @@ def _run_session(
 
     if pressure is None:
         pressure = session_setup._prepare_context_pressure(target)
-    if modes.scored_run_follows(args):
+    if plan.run_scored:
         # Combined plugin flags (--gsm8k, --mmlu, --mmlu-pro, --ifeval, --needle,
         # --toolscale, --decision-bench) run after the tool-call scenarios, as
         # the CLI help states. Defer a --fail-on-safety exit (2) until any
@@ -434,7 +443,7 @@ def _run_session(
         try:
             _lazy("_scored_runners")._run_scored_mode(target, throughput_samples, pressure)
         except SystemExit as exc:
-            if exc.code != 2 or not modes.any_plugin_selected(args):
+            if exc.code != 2 or not plan.run_plugins:
                 raise
             safety_exit = exc
         _run_plugins_mode(target)

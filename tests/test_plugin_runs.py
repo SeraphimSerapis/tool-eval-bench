@@ -945,3 +945,55 @@ def test_wilson_interval_properties(successes: float, total: float, z: float) ->
     else:
         clamped = min(total, max(0.0, successes))
         assert (lo, hi) == wilson_interval(clamped, total, z)
+
+
+def test_display_lifecycle_guards_and_mark_aborted() -> None:
+    from io import StringIO
+
+    from rich.console import Console
+
+    from tool_eval_bench.cli.plugin_progress import (
+        DisplayLifecycle,
+        PluginProgressDisplay,
+        ProgressTally,
+        status_icon,
+    )
+
+    console = Console(file=StringIO(), width=120, no_color=True)
+    display = PluginProgressDisplay(console, total=2)
+    assert display.phase is DisplayLifecycle.IDLE
+    with pytest.raises(RuntimeError, match="idle"):
+        display.advance(1, 2, stats="s")
+    with pytest.raises(RuntimeError, match="idle"):
+        display.finish(completed=2, stats="s")
+
+    with display:
+        assert display.phase is DisplayLifecycle.ACTIVE
+        with pytest.raises(RuntimeError, match="active"):
+            display.__enter__()
+        display.advance(1, 2, stats="s")
+        display.finish(completed=2, stats="done")
+        assert display.phase is DisplayLifecycle.FINISHED
+        display.mark_aborted()
+        assert display.phase is DisplayLifecycle.FINISHED and display._live.transient is False
+        with pytest.raises(RuntimeError, match="finished"):
+            display.advance(2, 2, stats="late")
+
+    aborted = PluginProgressDisplay(console, total=1)
+    with aborted:
+        aborted.mark_aborted()
+        assert aborted.phase is DisplayLifecycle.ABORTED
+        assert aborted._live.transient is True
+        with pytest.raises(RuntimeError, match="aborted"):
+            aborted.finish(completed=1, stats="done")
+
+    tally = ProgressTally()
+    tally.record({"outcome": "error", "correct": True})
+    tally.record({"outcome": "truncated", "correct": True})
+    tally.record({"outcome": "correct", "is_error": True})
+    assert (tally.correct, tally.wrong, tally.errors) == (1, 1, 1)
+    assert status_icon({"outcome": "error", "correct": True}) == "[yellow]⚠[/]"
+    assert (
+        status_icon({"outcome": "truncated", "prompt_pass": True}, key="prompt_pass") == "[red]✗[/]"
+    )
+    assert status_icon({"outcome": "correct", "found": False}, key="found") == "[green]✓[/]"

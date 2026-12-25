@@ -182,15 +182,22 @@ def _load_from_cache(path: Path) -> list[MMLUItem]:
     return load_jsonl_items(path, _row_to_item)
 
 
+def _partial_path(cache_path: Path) -> Path:
+    return cache_path.with_name(f"{cache_path.stem}.partial.jsonl")
+
+
 def _download_dataset(
     split: str = "test",
     on_progress: OnDownloadProgress | None = None,
+    *,
+    cache_path: Path | None = None,
 ) -> tuple[list[MMLUItem], str]:
     """Download from HuggingFace via ``datasets`` lib first, REST API fallback."""
+    resolved_cache = cache_path if cache_path is not None else _find_cache_file(split)
     return download_hf_dataset(
         _SPEC,
         split=split,
-        partial_path=_CACHE_DIR / f"{split}.partial.jsonl",
+        partial_path=_partial_path(resolved_cache),
         on_progress=on_progress,
         rows_converter=_rows_to_items,
     )
@@ -203,15 +210,16 @@ def load_dataset(
     on_progress: OnDownloadProgress | None = None,
 ) -> list[MMLUItem]:
     """Load MMLU items, downloading and caching if needed."""
+    cache_path = _find_cache_file(split)
     return load_hf_dataset(
         _SPEC,
-        cache_path=_find_cache_file(split),
-        partial_path=_CACHE_DIR / f"{split}.partial.jsonl",
+        cache_path=cache_path,
+        partial_path=_partial_path(cache_path),
         split=split,
         force_download=force_download,
         on_progress=on_progress,
         download_fn=lambda on_progress=None: _download_dataset(
-            split=split, on_progress=on_progress
+            split=split, on_progress=on_progress, cache_path=cache_path
         ),
         load_fn=_load_from_cache,
         save_fn=_save_to_cache,

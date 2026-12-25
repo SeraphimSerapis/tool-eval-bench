@@ -5,7 +5,8 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Mapping
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 from rich.console import Console
 from rich.markup import escape
@@ -18,9 +19,23 @@ from tool_eval_bench.application.resume import (
 from tool_eval_bench.application.run_config import build_run_config, resume_mismatches
 from tool_eval_bench.cli import commands as _commands
 from tool_eval_bench.cli.headless import report_run_failed
-from tool_eval_bench.cli.scored_run import ScoredRun
-from tool_eval_bench.cli.session_setup import _PressureFill, _Target
+from tool_eval_bench.cli.scored_run import _UNSET, ScoredRun, _UnsetType
+from tool_eval_bench.cli.session_setup import _PerfSweep, _PressureFill, _Target
 from tool_eval_bench.domain.scenarios import ScenarioDefinition
+
+if TYPE_CHECKING:
+    from tool_eval_bench.domain.review import ReviewerSettings
+
+
+@dataclass(frozen=True)
+class ResumePlan:
+    """Resolved checkpoint recovery plan for one invocation."""
+
+    run_id: str | None = None
+    prior_results: list[dict[str, Any]] | None = None
+    scenarios: list[ScenarioDefinition] | None = None
+    remaining_scenarios: list[ScenarioDefinition] | None = None
+    allow_running_claim: bool = False
 
 
 def _resume_config_mismatches(
@@ -35,6 +50,10 @@ def _resume_config_mismatches(
     scenario_packs: list[dict[str, Any]] | None,
     context_pressure: dict[str, Any] | None,
     wire_format: str | None = None,
+    extra_headers: Mapping[str, str] | None | _UnsetType = _UNSET,
+    session_header: str | None | _UnsetType = _UNSET,
+    reviewer: ReviewerSettings | None | _UnsetType = _UNSET,
+    perf_sweep: _PerfSweep | None | _UnsetType = _UNSET,
 ) -> list[str]:
     """Compare every user-controlled scoring condition persisted in a run.
 
@@ -59,6 +78,10 @@ def _resume_config_mismatches(
         # The caller's scenarios are the protocol being compared, whatever an
         # earlier resume left on args.
         resume_scenarios=scenarios,
+        extra_headers=extra_headers,
+        session_header=session_header,
+        reviewer=reviewer,
+        perf_sweep=perf_sweep,
     )
     # Metadata only feeds the fingerprint, which resume does not compare.
     current = build_run_config(
@@ -76,8 +99,14 @@ def _resume_config_mismatches(
     )
 
 
-def _execution_scenarios(args: argparse.Namespace) -> list[ScenarioDefinition]:
+def _execution_scenarios(
+    args: argparse.Namespace, resume_plan: ResumePlan | None = None
+) -> list[ScenarioDefinition]:
     """Return the explicit resume subset, including an intentionally empty one."""
+    if resume_plan is not None:
+        if resume_plan.remaining_scenarios is not None:
+            return resume_plan.remaining_scenarios
+        return _commands.resolve_scenarios(args)
     subset = getattr(args, "_resume_remaining_scenarios", None)
     if subset is not None:
         return subset
@@ -137,19 +166,22 @@ def _resumed_session_id(prev_run: Mapping[str, Any]) -> str | None:
     return session_id if isinstance(session_id, str) and session_id else None
 
 
-def _plan_resume(target: _Target, pressure: _PressureFill | None) -> None:
+def _plan_resume(target: _Target, pressure: _PressureFill | None) -> ResumePlan:
     """Preserve completed model outcomes under the original run ID.
 
-    Leaves the plan on ``args._resume_*`` (and narrows ``args.scenarios`` to
-    the rerun subset), where ``ScoredRun.from_args`` reads it; exits 1 when the
-    run cannot be resumed.
+    Attaches the resolved :class:`ResumePlan` to ``target.resume_plan`` and
+    mirrors it onto ``args._resume_*`` (and narrows ``args.scenarios`` to the
+    rerun subset) for compatibility; exits 1 when the run cannot be resumed.
     """
     args, console = target.args, target.console
-    resume_prior_results: list[dict] | None = None
+    resume_run_id: str | None = None
+    resume_prior_results: list[dict[str, Any]] | None = None
     resume_scenarios: list[ScenarioDefinition] | None = None
+    remaining_scenarios: list[ScenarioDefinition] | None = None
+    allow_running_claim = False
     if args.resume:
         prev_run, prev_checkpoints = _load_resumable(args, console)
-        args._resume_allow_running_claim = prev_run.get("status") == "running"
+        allow_running_claim = prev_run.get("status") == "running"
 
         # Resolve before changing args.scenarios.  These definitions are needed
         # to rescore checkpointed Hard Mode and held-out-pack results.
@@ -157,6 +189,24 @@ def _plan_resume(target: _Target, pressure: _PressureFill | None) -> None:
 
         # Validate every persisted benchmark condition, not merely model/backend.
         prev_config = prev_run.get("config") or {}
+        extra_headers: Mapping[str, str] | None | _UnsetType = (
+            target.request_headers
+            if target.request_headers or not hasattr(args, "_request_headers")
+            else _UNSET
+        )
+        session_header: str | None | _UnsetType = (
+            target.session_header
+            if target.session_header is not None or not hasattr(args, "_session_header")
+            else _UNSET
+        )
+        reviewer: ReviewerSettings | None | _UnsetType = (
+            target.reviewer
+            if target.reviewer is not None or not hasattr(args, "_reviewer")
+            else _UNSET
+        )
+        perf_sweep: _PerfSweep | None | _UnsetType = (
+            target.perf_sweep if target.perf_sweep is not None else _UNSET
+        )
         mismatches = _resume_config_mismatches(
             prev_config,
             model=target.model,
@@ -168,6 +218,10 @@ def _plan_resume(target: _Target, pressure: _PressureFill | None) -> None:
             scenario_packs=_commands.pack_attestations(args),
             context_pressure=pressure.config if pressure is not None else None,
             wire_format=target.wire_format,
+            extra_headers=extra_headers,
+            session_header=session_header,
+            reviewer=reviewer,
+            perf_sweep=perf_sweep,
         )
         if mismatches:
             report_run_failed(
@@ -218,26 +272,33 @@ def _plan_resume(target: _Target, pressure: _PressureFill | None) -> None:
                         " — running all.[/]"
                     )
             else:
-                remaining = [s for s in resume_scenarios if s.id in rerun_ids]
+                remaining_scenarios = [s for s in resume_scenarios if s.id in rerun_ids]
                 if not args.json:
                     console.print(
                         f"  [bold cyan]↻ Resume:[/] preserving {len(prior_by_id)} completed outcomes "
                         f"in [dim]{escaped_resume}[/], "
-                        f"running {len(remaining)} remaining"
+                        f"running {len(remaining_scenarios)} remaining"
                     )
                 # An empty subset is intentional: service finalizes the fully
                 # checkpointed interrupted run without changing any outcome.
-                args.scenarios = [s.id for s in remaining]
-                args._resume_remaining_scenarios = remaining
+                args.scenarios = [s.id for s in remaining_scenarios]
+                args._resume_remaining_scenarios = remaining_scenarios
                 resume_prior_results = list(prior_by_id.values())
-        # Store resume_run_id on args so the run_benchmark helpers can pass it
-        args._resume_run_id = args.resume
-    else:
-        args._resume_run_id = None
-        args._resume_allow_running_claim = False
-    # Store prior results on args for service merge
-    args._resume_prior_results = resume_prior_results
-    args._resume_scenarios = resume_scenarios
+        resume_run_id = args.resume
+
+    plan = ResumePlan(
+        run_id=resume_run_id,
+        prior_results=resume_prior_results,
+        scenarios=resume_scenarios,
+        remaining_scenarios=remaining_scenarios,
+        allow_running_claim=allow_running_claim,
+    )
+    target.resume_plan = plan
+    args._resume_run_id = plan.run_id
+    args._resume_allow_running_claim = plan.allow_running_claim
+    args._resume_prior_results = plan.prior_results
+    args._resume_scenarios = plan.scenarios
     if not hasattr(args, "_resume_remaining_scenarios"):
         args._resume_remaining_scenarios = None
     args._resume_planned = True
+    return plan

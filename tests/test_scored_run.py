@@ -888,3 +888,109 @@ def test_scored_runners_propagate_parallel_to_live_and_stored_summaries(
         args,  # type: ignore[arg-type]
     )
     assert len(finished) == 1 and finished[0].parallel == 4
+
+
+def test_perf_sweep_outcome_state_machine_and_validation() -> None:
+    from tool_eval_bench.cli.session_setup import SweepOutcome, _PerfSweep
+    from tool_eval_bench.runner.perf_presets import plan_perf
+
+    plan = plan_perf("short")
+    complete = _PerfSweep([], plan)
+    degraded = _PerfSweep([], plan, incomplete=True, interrupted=False)
+    interrupted = _PerfSweep([], plan, interrupted=True)
+    explicit = _PerfSweep([], plan, SweepOutcome.DEGRADED)
+
+    assert (complete.outcome, complete.incomplete, complete.interrupted) == (
+        SweepOutcome.COMPLETE,
+        False,
+        False,
+    )
+    assert (degraded.outcome, degraded.incomplete, degraded.interrupted) == (
+        SweepOutcome.DEGRADED,
+        True,
+        False,
+    )
+    assert (interrupted.outcome, interrupted.incomplete, interrupted.interrupted) == (
+        SweepOutcome.INTERRUPTED,
+        True,
+        True,
+    )
+    assert explicit.outcome is SweepOutcome.DEGRADED
+
+    with pytest.raises(ValueError, match="interrupted=True and incomplete=False"):
+        _PerfSweep([], plan, incomplete=False, interrupted=True)
+    with pytest.raises(ValueError, match="Contradictory outcome"):
+        _PerfSweep([], plan, SweepOutcome.COMPLETE, incomplete=True)
+
+
+def test_scored_run_from_args_prefers_explicit_typed_kwargs_over_hidden_attrs() -> None:
+    from tool_eval_bench.cli.resume_mode import ResumePlan
+    from tool_eval_bench.cli.session_setup import SweepOutcome, _PerfSweep
+    from tool_eval_bench.domain.review import ReviewerSettings
+    from tool_eval_bench.runner.perf_presets import plan_perf
+
+    full = resolve_scenarios(make_parser().parse_args([]))
+    args = make_parser().parse_args(["--perf", "--scenarios", "TC-01"])
+    args._request_headers = {"X-Stale": "1"}
+    args._session_header = "X-Stale-Session"
+    args._reviewer = ReviewerSettings(model="stale-critic")
+    args._resume_run_id = "stale-run"
+    args._resume_prior_results = [{"scenario_id": "TC-01"}]
+    args._resume_scenarios = full[:1]
+    args._perf_preset = "short"
+    args._perf_passes = [{"fake": True}]
+    args._perf_incomplete = False
+
+    typed_reviewer = ReviewerSettings(model="typed-critic")
+    typed_resume = ResumePlan(run_id="typed-run", prior_results=[], scenarios=full[:2])
+    typed_sweep = _PerfSweep([], plan_perf("short", pp=512), SweepOutcome.DEGRADED)
+
+    req = ScoredRun.from_args(
+        args,
+        model="m",
+        backend="vllm",
+        base_url="http://bench.test/v1",
+        api_key=None,
+        wire_format="openai",
+        scenarios=full[:1],
+        extra_params=None,
+        scenario_packs=None,
+        extra_headers={"X-Typed": "2"},
+        session_header="X-Typed-Session",
+        reviewer=typed_reviewer,
+        resume_plan=typed_resume,
+        perf_sweep=typed_sweep,
+    )
+    assert req.extra_headers == {"X-Typed": "2"}
+    assert req.session_header == "X-Typed-Session"
+    assert req.reviewer is typed_reviewer
+    assert (req.resume_run_id, req.resume_prior_results, req.resume_scenarios) == (
+        "typed-run",
+        [],
+        full[:2],
+    )
+    assert (req.perf_preset, req.perf_passes, req.perf_incomplete) == ("custom", None, True)
+
+    cleared = ScoredRun.from_args(
+        args,
+        model="m",
+        backend="vllm",
+        base_url="http://bench.test/v1",
+        api_key=None,
+        wire_format="openai",
+        scenarios=full[:1],
+        extra_params=None,
+        scenario_packs=None,
+        extra_headers=None,
+        session_header=None,
+        reviewer=None,
+        resume_plan=None,
+        perf_sweep=None,
+    )
+    assert (
+        cleared.extra_headers,
+        cleared.session_header,
+        cleared.reviewer,
+        cleared.resume_run_id,
+        cleared.perf_incomplete,
+    ) == (None, None, None, None, False)

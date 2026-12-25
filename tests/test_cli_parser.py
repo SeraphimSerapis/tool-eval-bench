@@ -1294,3 +1294,196 @@ def test_dispatch_lazy_reexports_and_console_patch_seam() -> None:
         env=env,
         check=True,
     )
+
+
+@pytest.mark.parametrize(
+    (
+        "argv",
+        "kind",
+        "local_cmd",
+        "drift_action",
+        "sends_prompt",
+        "scored",
+        "downstream",
+        "storage",
+    ),
+    [
+        (["--history"], "local_command", "history", None, False, False, False, True),
+        (
+            ["--drift", "--drift-ref", "a.kl", "--drift-cand", "b.kl"],
+            "local_command",
+            "drift_diff",
+            None,
+            False,
+            False,
+            False,
+            True,
+        ),
+        (
+            ["--drift-diff", "a.kl", "b.kl"],
+            "local_command",
+            "drift_diff",
+            None,
+            False,
+            False,
+            False,
+            True,
+        ),
+        (
+            ["--dry-run", "--scenarios", "TC-01"],
+            "local_command",
+            "dry_run",
+            None,
+            True,
+            True,
+            False,
+            False,
+        ),
+        (
+            ["--dry-run", "--perf-only"],
+            "local_command",
+            "dry_run",
+            None,
+            False,
+            False,
+            False,
+            False,
+        ),
+        (
+            ["--delete", "r-1", "--dry-run"],
+            "local_command",
+            "delete",
+            None,
+            False,
+            False,
+            False,
+            True,
+        ),
+        # --probe accepts run-control flags silently per test_system_prompt.py.
+        (["--probe"], "probe", None, None, True, False, False, False),
+        (["--doctor"], "doctor", None, None, False, False, False, False),
+        (["--spec-live"], "spec_live", None, None, False, False, False, False),
+        (["--decision-live"], "decision_live", None, None, False, False, False, False),
+        (
+            ["--drift-capture", "--drift-out", "ref.kl"],
+            "drift_live",
+            None,
+            "capture",
+            False,
+            False,
+            False,
+            False,
+        ),
+        (
+            ["--drift", "--drift-ref", "ref.kl"],
+            "drift_live",
+            None,
+            "compare",
+            False,
+            False,
+            False,
+            False,
+        ),
+        (["--matrix-temperatures", "0,0.5"], "matrix", None, None, True, False, False, False),
+        (["--perf-only"], "benchmark_pipeline", None, None, False, False, False, False),
+        (
+            ["--perf", "--skip-tool-eval"],
+            "benchmark_pipeline",
+            None,
+            None,
+            False,
+            False,
+            False,
+            False,
+        ),
+        (
+            ["--perf", "--spec-bench", "--skip-tool-eval"],
+            "benchmark_pipeline",
+            None,
+            None,
+            False,
+            False,
+            True,
+            False,
+        ),
+        (
+            ["--perf", "--context-pressure-sweep", "0.5-1.0"],
+            "benchmark_pipeline",
+            None,
+            None,
+            True,
+            False,
+            True,
+            False,
+        ),
+        (["--perf", "--gsm8k-only"], "benchmark_pipeline", None, None, False, False, True, False),
+        (
+            ["--perf", "--scenarios", "TC-01"],
+            "benchmark_pipeline",
+            None,
+            None,
+            True,
+            True,
+            True,
+            False,
+        ),
+    ],
+)
+def test_execution_plan_and_derived_helpers(
+    argv: list[str],
+    kind: str,
+    local_cmd: str | None,
+    drift_action: str | None,
+    sends_prompt: bool,
+    scored: bool,
+    downstream: bool,
+    storage: bool,
+) -> None:
+    from tool_eval_bench.cli.modes import (
+        has_downstream_after_perf,
+        resolve_execution_plan,
+        runs_storage_command,
+        scored_run_follows,
+        sends_system_prompt,
+    )
+
+    _, args = parse_cli_args(_make_parser, argv)
+    plan = resolve_execution_plan(args)
+    assert plan.kind.value == kind
+    assert (plan.local_command.value if plan.local_command else None) == local_cmd
+    assert (plan.drift_action.value if plan.drift_action else None) == drift_action
+    assert sends_system_prompt(args) is sends_prompt
+    assert scored_run_follows(args) is scored
+    assert has_downstream_after_perf(args) is downstream
+    assert runs_storage_command(args) is storage
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--skip-tool-eval", "--decision-live"],
+        ["--skip-tool-eval", "--context-pressure-sweep", "0.5-1.0"],
+    ],
+)
+def test_skip_tool_eval_recognizes_decision_live_and_pressure_sweep(argv: list[str]) -> None:
+    from tool_eval_bench.cli import dispatch
+    from tool_eval_bench.cli.session_setup import _Target
+
+    parser, args = parse_cli_args(_make_parser, argv)
+    buf = StringIO()
+    target = _Target(
+        args=args,
+        parser=parser,
+        console=Console(file=buf, no_color=True),
+        model="m",
+        display_name="m",
+        backend="vllm",
+        base_url="http://localhost:8000",
+        display_url="http://localhost:8000",
+        api_key=None,
+        wire_format="openai",
+        extra_params={},
+        run_context=None,
+    )
+    assert dispatch._skip_tool_eval_mode(target) is True
+    assert "has no effect" not in buf.getvalue()

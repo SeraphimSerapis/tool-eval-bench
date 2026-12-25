@@ -9,7 +9,8 @@ import logging
 import os
 import sys
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 from rich.console import Console
@@ -49,6 +50,8 @@ from tool_eval_bench.cli.modes import any_plugin_selected as _any_plugin_selecte
 from tool_eval_bench.cli.modes import matrix_requested as _matrix_requested
 from tool_eval_bench.cli.provider_env import resolve_provider as _resolve_provider
 from tool_eval_bench.cli.reviewer import (
+    ReviewerConnection,
+    _normalize_connection,
     build_reviewer_settings,
     connection_api_key,
     reviewer_requested,
@@ -75,19 +78,73 @@ from tool_eval_bench.utils.headers import (
 )
 
 if TYPE_CHECKING:
+    from tool_eval_bench.cli.resume_mode import ResumePlan
+    from tool_eval_bench.evals.packs import ScenarioPack
     from tool_eval_bench.runner.throughput import ThroughputSample
 
 logger = logging.getLogger("tool_eval_bench.cli.dispatch")
 
 
-@dataclass(frozen=True)
+class SweepOutcome(Enum):
+    """Completion state of a throughput sweep."""
+
+    COMPLETE = "complete"
+    DEGRADED = "degraded"
+    INTERRUPTED = "interrupted"
+
+
+@dataclass(frozen=True, init=False)
 class _PerfSweep:
     """Throughput passes measured by :func:`cli.perf_mode._run_perf_plan`."""
 
     samples: list[ThroughputSample]
     plan: PerfPlan
-    incomplete: bool = False
-    interrupted: bool = False
+    outcome: SweepOutcome
+
+    def __init__(
+        self,
+        samples: list[ThroughputSample],
+        plan: PerfPlan,
+        outcome: SweepOutcome | None = None,
+        *,
+        incomplete: bool | None = None,
+        interrupted: bool | None = None,
+    ) -> None:
+        if outcome is not None:
+            if not isinstance(outcome, SweepOutcome):
+                raise ValueError(f"Invalid SweepOutcome: {outcome!r}")
+            expected_incomplete = outcome is not SweepOutcome.COMPLETE
+            expected_interrupted = outcome is SweepOutcome.INTERRUPTED
+            if (incomplete is not None and incomplete != expected_incomplete) or (
+                interrupted is not None and interrupted != expected_interrupted
+            ):
+                raise ValueError(
+                    f"Contradictory outcome={outcome!r} with incomplete={incomplete!r}, "
+                    f"interrupted={interrupted!r}"
+                )
+            resolved = outcome
+        else:
+            if interrupted is True and incomplete is False:
+                raise ValueError(
+                    "Cannot construct _PerfSweep with interrupted=True and incomplete=False"
+                )
+            if interrupted:
+                resolved = SweepOutcome.INTERRUPTED
+            elif incomplete:
+                resolved = SweepOutcome.DEGRADED
+            else:
+                resolved = SweepOutcome.COMPLETE
+        object.__setattr__(self, "samples", samples)
+        object.__setattr__(self, "plan", plan)
+        object.__setattr__(self, "outcome", resolved)
+
+    @property
+    def incomplete(self) -> bool:
+        return self.outcome is not SweepOutcome.COMPLETE
+
+    @property
+    def interrupted(self) -> bool:
+        return self.outcome is SweepOutcome.INTERRUPTED
 
     @property
     def failed_cells(self) -> int:
@@ -104,6 +161,8 @@ class _Endpoint:
     wire_format: str
     model: str | None
     probe_headers: Mapping[str, str]
+    request_headers: Mapping[str, str] = field(default_factory=dict)
+    session_header: str | None = None
 
 
 @dataclass
@@ -123,6 +182,12 @@ class _Target:
     extra_params: dict[str, Any]
     run_context: RunContext | None
     perf_sweep: _PerfSweep | None = None
+    request_headers: Mapping[str, str] = field(default_factory=dict)
+    session_header: str | None = None
+    session_id: str | None = None
+    reviewer: ReviewerSettings | None = None
+    resume_plan: ResumePlan | None = None
+    resolved_packs: tuple[ScenarioPack, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -221,6 +286,8 @@ def _resolve_endpoint(
         wire_format=wire_format,
         model=model,
         probe_headers=probe_headers,
+        request_headers=request_headers,
+        session_header=session_header,
     )
 
 
@@ -246,31 +313,36 @@ def _detect_decision_judge_model(args: argparse.Namespace, console: Console) -> 
 
 def _resolve_reviewer(
     args: argparse.Namespace, console: Console, endpoint: _Endpoint, extra_params: dict[str, Any]
-) -> None:
+) -> ReviewerSettings | None:
     """Attach the configured reviewer settings to ``args._reviewer``, probing if needed."""
     args._reviewer = None
     if not reviewer_requested(args):
-        return
-    conn: dict[str, Any] = args._reviewer_connection
-    reviewer_url, model = conn["base_url"], conn["model"]
+        return None
+    conn: ReviewerConnection = _normalize_connection(args._reviewer_connection)
+    reviewer_url, model = conn.base_url, conn.model
     display_url = reviewer_origin(reviewer_url) if reviewer_url else "(benchmarked server)"
+    main_headers = endpoint.request_headers or getattr(args, "_request_headers", None)
+    main_session_header = (
+        endpoint.session_header
+        if endpoint.session_header is not None
+        else getattr(args, "_session_header", None)
+    )
     if model is None and reviewer_url is not None:
         shared = same_server(reviewer_url, endpoint.base_url)
         key = connection_api_key(conn, endpoint.base_url, endpoint.api_key)
-        headers = conn["headers"]
+        headers = conn.headers
         if headers is None and shared:
-            inherited = getattr(args, "_request_headers", None)
-            headers = inherited if key == endpoint.api_key else without_auth_headers(inherited)
-        if session_header := conn["session_header"] or (
-            getattr(args, "_session_header", None) if shared else None
-        ):
+            headers = (
+                main_headers if key == endpoint.api_key else without_auth_headers(main_headers)
+            )
+        if session_header := conn.session_header or (main_session_header if shared else None):
             headers = _attach_session_id(headers or {}, session_header)
         unmask = mask_credentials_in_adapter_logs(
             ReviewerSettings(
                 model="(discovery)", base_url=reviewer_url, api_key=key, extra_headers=headers
             ),
             api_key=endpoint.api_key,
-            headers=getattr(args, "_request_headers", None),
+            headers=main_headers,
         )
         try:
             model, _ = _model_probe._detect_model(
@@ -289,22 +361,25 @@ def _resolve_reviewer(
         finally:
             unmask()
     if model is None:
-        return
-    args._reviewer = build_reviewer_settings(
+        return None
+    reviewer = build_reviewer_settings(
         args,
         model=model,
         main_base_url=endpoint.base_url,
         main_api_key=endpoint.api_key,
-        main_headers=getattr(args, "_request_headers", None),
-        main_session_header=getattr(args, "_session_header", None),
+        main_headers=main_headers,
+        main_session_header=main_session_header,
         main_extra_params=extra_params,
+        connection=conn,
     )
+    args._reviewer = reviewer
     if not args.json:
         console.print(f"[dim]  Reviewer: {escape(model)} @ {escape(display_url)}[/]")
         if _any_plugin_selected(args):
             console.print(
                 "[dim]  The reviewer applies to the tool-call scenarios; plugin benchmarks run without it.[/]"
             )
+    return reviewer
 
 
 def _resolve_target(
@@ -339,8 +414,9 @@ def _resolve_target(
         base_url=base_url,
         model=model,
     )
-    _resolve_reviewer(args, console, endpoint, extra_params)
+    reviewer = _resolve_reviewer(args, console, endpoint, extra_params)
     _validate_scenario_selection(args, parser, console)
+    resolved_packs = tuple(_commands.resolve_packs(args))
 
     return _Target(
         args=args,
@@ -355,6 +431,11 @@ def _resolve_target(
         wire_format=wire_format,
         extra_params=extra_params,
         run_context=None,
+        request_headers=endpoint.request_headers,
+        session_header=endpoint.session_header,
+        session_id=getattr(args, "_session_id", None),
+        reviewer=reviewer,
+        resolved_packs=resolved_packs,
     )
 
 
@@ -401,6 +482,7 @@ def _build_run_context(
     base_url: str,
     api_key: str | None,
     extra_params: dict[str, Any],
+    session_id: str | None = None,
 ) -> RunContext | None:
     """Collect execution-context metadata for reports."""
     run_context = asyncio.run(
@@ -427,7 +509,8 @@ def _build_run_context(
     if run_context is not None and not args.json and run_context.engine_name:
         ver = f" {run_context.engine_version}" if run_context.engine_version else ""
         console.print(f"  [dim]🔍 Engine: {escape(run_context.engine_name + ver)}[/]")
-    if run_context is not None and (sid := getattr(args, "_session_id", None)):
+    sid = session_id if session_id is not None else getattr(args, "_session_id", None)
+    if run_context is not None and sid:
         run_context = replace(run_context, session_id=sid)
     return run_context
 
@@ -460,6 +543,7 @@ def _ready_target(target: _Target, probe_headers: Mapping[str, str]) -> _Target:
         base_url=target.base_url,
         api_key=target.api_key,
         extra_params=target.extra_params,
+        session_id=target.session_id,
     )
     return replace(target, run_context=ctx)
 

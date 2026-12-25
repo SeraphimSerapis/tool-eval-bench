@@ -469,3 +469,39 @@ def test_doctor_buffered_stream_does_not_mask_error_without_metrics(
     probe = envelope["probes"]["cache_latency"]
     assert probe["status"] == expected_status
     assert probe["detail"] == expected_detail
+
+
+def test_doctor_check_result_serialization() -> None:
+    skipped = doctor_cli.DoctorCheckResult(
+        status=doctor_cli.DoctorCheckStatus.SKIPPED,
+        available=False,
+        detail="skipped",
+    ).to_dict()
+    assert skipped == {"status": "skipped", "available": False, "detail": "skipped"}
+
+    buffered = doctor_cli.DoctorCheckResult(
+        status=doctor_cli.DoctorCheckStatus.WARN,
+        available=True,
+        detail="buffered",
+        stream_buffered=True,
+    ).to_dict()
+    assert buffered == {
+        "status": "warn",
+        "available": True,
+        "detail": "buffered",
+        "stream_buffered": True,
+    }
+
+    with_empty_report = doctor_cli.DoctorCheckResult(
+        status=doctor_cli.DoctorCheckStatus.PASS,
+        available=True,
+        detail="ok",
+        report={},
+    ).to_dict()
+    assert with_empty_report == {
+        "status": "pass",
+        "available": True,
+        "detail": "ok",
+        "stream_buffered": False,
+        "report": {},
+    }

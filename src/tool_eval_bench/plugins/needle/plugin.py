@@ -17,8 +17,11 @@ from tool_eval_bench.domain.plugin import (
     raise_for_transport_error,
 )
 from tool_eval_bench.plugins._runner import (
+    ItemOutcome,
     accuracy_result_details,
+    classify_item_outcome,
     escape_md_cell,
+    item_outcome_fields,
     rating_for_score_thresholds,
     run_concurrent_items,
 )
@@ -33,6 +36,7 @@ logger = logging.getLogger(__name__)
 _MAX_ANSWER_TOKENS = 256
 _RETRY_ANSWER_TOKENS = 2048
 _NEEDLE_THRESHOLDS = (98.0, 90.0, 75.0, 50.0)
+_PASS_KEY = "found"
 
 
 def _rating_for_accuracy(accuracy: float) -> str:
@@ -46,9 +50,7 @@ def _needle_error_row(case: NeedleCase) -> dict[str, Any]:
         "depth_percent": case.depth_percent,
         "question": case.question,
         "expected": case.answer,
-        "found": False,
-        "is_error": True,
-        "truncated": False,
+        **item_outcome_fields(ItemOutcome.ERROR, pass_key=_PASS_KEY),
         "model_response": "",
     }
 
@@ -155,16 +157,19 @@ class NeedlePlugin(BenchmarkPlugin):
                 logger.debug("Error on needle cell %s: %s", case.cell_id, exc)
                 return _needle_error_row(case)
 
-            found = False if truncated else grade_response(case, content)
+            if truncated:
+                outcome = ItemOutcome.TRUNCATED
+            else:
+                outcome = (
+                    ItemOutcome.CORRECT if grade_response(case, content) else ItemOutcome.WRONG
+                )
             return {
                 "cell_id": case.cell_id,
                 "context_tokens": case.context_tokens,
                 "depth_percent": case.depth_percent,
                 "question": case.question,
                 "expected": case.answer,
-                "found": found,
-                "is_error": False,
-                "truncated": truncated,
+                **item_outcome_fields(outcome, pass_key=_PASS_KEY),
                 "model_response": content[:500],
             }
 
@@ -178,9 +183,10 @@ class NeedlePlugin(BenchmarkPlugin):
         )
 
         duration = time.monotonic() - t_start
-        retrieved = sum(1 for r in results if r.get("found"))
-        error_count = sum(1 for r in results if r.get("is_error"))
-        truncated_count = sum(1 for r in results if r.get("truncated"))
+        classified = [(r, classify_item_outcome(r, pass_key=_PASS_KEY)) for r in results]
+        retrieved = sum(1 for _, o in classified if o is ItemOutcome.CORRECT)
+        error_count = sum(1 for _, o in classified if o is ItemOutcome.ERROR)
+        truncated_count = sum(1 for _, o in classified if o is ItemOutcome.TRUNCATED)
         accuracy = retrieved / total * 100
 
         lengths = sorted({c.context_tokens for c in cases})
@@ -216,11 +222,11 @@ class NeedlePlugin(BenchmarkPlugin):
                         {
                             "context_tokens": r["context_tokens"],
                             "depth_percent": r["depth_percent"],
-                            "found": r["found"],
-                            **({"error": True} if r.get("is_error") else {}),
-                            **({"truncated": True} if r.get("truncated") else {}),
+                            "found": o is ItemOutcome.CORRECT,
+                            **({"error": True} if o is ItemOutcome.ERROR else {}),
+                            **({"truncated": True} if o is ItemOutcome.TRUNCATED else {}),
                         }
-                        for r in results
+                        for r, o in classified
                     ],
                 },
             ),
@@ -255,9 +261,13 @@ class NeedlePlugin(BenchmarkPlugin):
             "",
         ]
 
+        classified = [
+            (r, classify_item_outcome(r, pass_key=_PASS_KEY)) for r in result.item_results
+        ]
         if lengths and depths:
             found = {
-                (r["context_tokens"], r["depth_percent"]): r["found"] for r in result.item_results
+                (r["context_tokens"], r["depth_percent"]): o is ItemOutcome.CORRECT
+                for r, o in classified
             }
             lines.extend(
                 [
@@ -290,9 +300,9 @@ class NeedlePlugin(BenchmarkPlugin):
                 lines.append(f"| ~{length:,} | {by_length.get(str(length), 0):.1f}% |")
             lines.append("")
 
-        failures = [r for r in result.item_results if not r.get("found")]
+        failures = [(r, o) for r, o in classified if o is not ItemOutcome.CORRECT]
         if failures:
-            truncated = [r for r in failures if r.get("truncated")]
+            truncated = [r for r, o in failures if o is ItemOutcome.TRUNCATED]
             lines.extend([f"### Missed Needles ({len(failures)} total)", ""])
             if truncated:
                 lines.extend(
@@ -303,10 +313,10 @@ class NeedlePlugin(BenchmarkPlugin):
                     ]
                 )
             lines.extend(["| Cell | Expected | Model response |", "|---|---|---|"])
-            for f in failures:
-                if f.get("is_error"):
+            for f, o in failures:
+                if o is ItemOutcome.ERROR:
                     response = "*(request failed)*"
-                elif f.get("truncated"):
+                elif o is ItemOutcome.TRUNCATED:
                     response = "*(truncated)*"
                 else:
                     response = escape_md_cell(f.get("model_response"), 120) or "*(empty)*"
@@ -333,7 +343,10 @@ def _accuracy_of(rows: Any) -> float:
     rows = list(rows)
     if not rows:
         return 0.0
-    return round(sum(1 for r in rows if r["found"]) / len(rows) * 100, 1)
+    hits = sum(
+        1 for r in rows if classify_item_outcome(r, pass_key=_PASS_KEY) is ItemOutcome.CORRECT
+    )
+    return round(hits / len(rows) * 100, 1)
 
 
 def _effective_context(lengths: list[int], by_length: dict[str, float]) -> int | None:

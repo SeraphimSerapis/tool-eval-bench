@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from enum import Enum
 from types import TracebackType
 from typing import Any
 
@@ -29,6 +30,17 @@ from rich.progress import (
     TimeRemainingColumn,
 )
 
+from tool_eval_bench.plugins._runner import ItemOutcome, classify_item_outcome
+
+
+class DisplayLifecycle(Enum):
+    """Lifecycle phase of a :class:`PluginProgressDisplay`."""
+
+    IDLE = "idle"
+    ACTIVE = "active"
+    FINISHED = "finished"
+    ABORTED = "aborted"
+
 
 @dataclass
 class ProgressTally:
@@ -40,9 +52,10 @@ class ProgressTally:
 
     def record(self, item_info: dict[str, Any]) -> None:
         """Count one finished item, classified the way every plugin does."""
-        if item_info.get("is_error"):
+        outcome = classify_item_outcome(item_info)
+        if outcome is ItemOutcome.ERROR:
             self.errors += 1
-        elif item_info.get("correct"):
+        elif outcome is ItemOutcome.CORRECT:
             self.correct += 1
         else:
             self.wrong += 1
@@ -64,9 +77,10 @@ def status_icon(item_info: dict[str, Any], *, key: str = "correct") -> str:
     *key* names the field carrying the pass/fail verdict; IFEval scores whole
     prompts under ``prompt_pass`` rather than ``correct``.
     """
-    if item_info.get("is_error"):
+    outcome = classify_item_outcome(item_info, pass_key=key)
+    if outcome is ItemOutcome.ERROR:
         return "[yellow]⚠[/]"
-    if item_info.get(key, False):
+    if outcome is ItemOutcome.CORRECT:
         return "[green]✓[/]"
     return "[red]✗[/]"
 
@@ -135,12 +149,27 @@ class PluginProgressDisplay:
         self._group = Group(self.progress, self._stats_progress, self._detail_progress)
         self._live = Live(self._group, console=console, auto_refresh=False)
         self._task: Any = None
+        self._phase = DisplayLifecycle.IDLE
+
+    @property
+    def phase(self) -> DisplayLifecycle:
+        """Current lifecycle phase of the progress display."""
+        return self._phase
+
+    def _require_active(self, action: str) -> None:
+        if self._task is None or self._phase is not DisplayLifecycle.ACTIVE:
+            raise RuntimeError(
+                f"Cannot call {action}() when PluginProgressDisplay is {self._phase.value}"
+            )
 
     def __enter__(self) -> PluginProgressDisplay:
+        if self._phase is not DisplayLifecycle.IDLE:
+            raise RuntimeError(f"Cannot enter PluginProgressDisplay from phase {self._phase.value}")
         self._stats_progress.add_task("", total=None)
         self._detail_progress.add_task("", total=None)
         self._live.__enter__()
         self._task = self.progress.add_task(self._description, total=self._total)
+        self._phase = DisplayLifecycle.ACTIVE
         return self
 
     def __exit__(
@@ -149,6 +178,8 @@ class PluginProgressDisplay:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
+        if exc_type is not None and self._phase is DisplayLifecycle.ACTIVE:
+            self._phase = DisplayLifecycle.ABORTED
         self._live.__exit__(exc_type, exc, tb)
 
     @property
@@ -161,8 +192,16 @@ class PluginProgressDisplay:
         elapsed = self.elapsed
         return current / elapsed * 60 if elapsed > 0 else 0.0
 
+    def mark_aborted(self) -> None:
+        """Mark the display aborted and make its live render transient on exit."""
+        if self._phase is DisplayLifecycle.FINISHED:
+            return
+        self._live.transient = True
+        self._phase = DisplayLifecycle.ABORTED
+
     def advance(self, current: int, total: int, *, stats: str, detail: str = "") -> None:
         """Move the bar and replace both status lines."""
+        self._require_active("advance")
         self._stats_text.text_format = stats
         self._detail_text.text_format = detail
         self.progress.update(self._task, completed=current, total=total)
@@ -170,9 +209,11 @@ class PluginProgressDisplay:
 
     def finish(self, *, completed: int, stats: str, description: str = "[green]✓ Complete") -> None:
         """Show the final counts and mark the bar complete."""
+        self._require_active("finish")
         self.progress.update(self._task, completed=completed, description=description)
         self._stats_text.text_format = stats
         self._detail_text.text_format = ""
+        self._phase = DisplayLifecycle.FINISHED
         self._live.refresh()
 
 

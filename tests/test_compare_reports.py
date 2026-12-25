@@ -939,3 +939,38 @@ def test_compare_reports_tolerate_malformed_numbers_non_finite_and_unicode_digit
     out_sum = tmp_path / "bad_sum.html"
     generate_summary_html(parsed_sum, parsed_sum, str(out_sum))
     assert out_sum.is_file()
+
+
+@pytest.mark.parametrize(
+    ("score_a", "score_b", "expected_outcome", "expected_tie", "expected_withheld"),
+    [
+        (90, 70, "winner", False, False),
+        (80, 80, "tie", True, False),
+        (None, None, "both_withheld", True, True),
+        (0, None, "winner", False, False),
+    ],
+)
+def test_comparison_pair_outcome_and_derived_flags(
+    score_a: int | None,
+    score_b: int | None,
+    expected_outcome: str,
+    expected_tie: bool,
+    expected_withheld: bool,
+) -> None:
+    from tool_eval_bench.compare_reports._html import (
+        ComparisonOutcome,
+        ComparisonPair,
+        prepare_comparison_pair,
+    )
+
+    pair = prepare_comparison_pair(
+        _te_run(model_name="a", model_api="a", final_score=score_a),
+        _te_run(model_name="b", model_api="b", final_score=score_b),
+        score_key="final_score",
+        version_key="tool_eval_version",
+    )
+    assert pair.outcome is ComparisonOutcome(expected_outcome)
+    assert pair.tie is expected_tie
+    assert pair.withheld_both is expected_withheld
+    assert "tie" not in ComparisonPair.__dataclass_fields__
+    assert "withheld_both" not in ComparisonPair.__dataclass_fields__

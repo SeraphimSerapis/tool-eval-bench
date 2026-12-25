@@ -31,11 +31,11 @@ def execute_plugin(
     console: Console,
     benchmark_name: str,
     run: Callable[[], Any],
-    result_holder: list[Any],
+    result_holder: list[Any] | None = None,
 ) -> Any | None:
     """Execute a plugin coroutine with consistent failure handling."""
     try:
-        asyncio.run(run())
+        returned = asyncio.run(run())
     except KeyboardInterrupt:
         report_run_failed(console, "\n[bold red]Interrupted.[/]")
         sys.exit(1)
@@ -46,10 +46,15 @@ def execute_plugin(
         )
         sys.exit(1)
 
-    if not result_holder:
+    if result_holder is not None:
+        if not result_holder:
+            console.print(f"[bold red]No {escape(benchmark_name)} results.[/]")
+            return None
+        return result_holder[0]
+    if returned is None:
         console.print(f"[bold red]No {escape(benchmark_name)} results.[/]")
         return None
-    return result_holder[0]
+    return returned
 
 
 def run_plugin_session(
@@ -64,13 +69,11 @@ def run_plugin_session(
     record_item: Callable[[PluginProgressDisplay, dict[str, Any]], None] | None = None,
 ) -> Any | None:
     """Run one plugin with live progress display, adapter cleanup, and error handling."""
-    result_holder: list[Any] = []
 
-    async def run() -> None:
+    async def run() -> Any:
         try:
             resolved_total = total() if callable(total) else total
             with PluginProgressDisplay(console, total=resolved_total) as display:
-                completed_ok = False
 
                 async def on_progress(
                     current: int, prog_total: int, item_info: dict[str, Any]
@@ -84,18 +87,17 @@ def run_plugin_session(
 
                 try:
                     result = await run_plugin(on_progress)
-                    result_holder.append(result)
                     completed, final_stats = format_finish(result)
                     display.finish(completed=completed, stats=final_stats)
-                    completed_ok = True
-                finally:
-                    if not completed_ok:
-                        display._live.transient = True
+                    return result
+                except BaseException:
+                    display.mark_aborted()
+                    raise
         finally:
             if hasattr(adapter, "aclose"):
                 await adapter.aclose()
 
-    return execute_plugin(console, benchmark_name, run, result_holder)
+    return execute_plugin(console, benchmark_name, run)
 
 
 def print_plugin_banner(

@@ -853,3 +853,41 @@ def test_load_jsonl_items_reports_path_line_and_recovery_hint(
     assert snippet in msg
     assert "force_download=True" in msg
     assert "Delete the cache file" in msg
+
+
+@pytest.mark.parametrize("kind", ["gsm8k", "mmlu", "ifeval"])
+def test_dataset_loaders_place_partial_next_to_resolved_cache_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: str
+) -> None:
+    from tool_eval_bench.plugins.gsm8k import dataset as gsm8k_ds
+    from tool_eval_bench.plugins.ifeval import dataset as ifeval_ds
+    from tool_eval_bench.plugins.mmlu import dataset as mmlu_ds
+
+    stale_dir = tmp_path / "wrong_dir"
+    resolved_dir = tmp_path / "resolved_dir"
+    seen_partials: list[Path] = []
+
+    def fake_download_hf(spec: Any, *, partial_path: Path, **kwargs: Any) -> tuple[list[Any], str]:
+        seen_partials.append(partial_path)
+        return [], "rest_api"
+
+    if kind == "gsm8k":
+        cache = resolved_dir / "test.jsonl"
+        monkeypatch.setattr(gsm8k_ds, "download_hf_dataset", fake_download_hf)
+        monkeypatch.setattr(gsm8k_ds, "_CACHE_DIR", stale_dir)
+        monkeypatch.setattr(gsm8k_ds, "_find_cache_file", lambda: cache)
+        gsm8k_ds.load_dataset(force_download=True)
+    elif kind == "mmlu":
+        cache = resolved_dir / "test.jsonl"
+        monkeypatch.setattr(mmlu_ds, "download_hf_dataset", fake_download_hf)
+        monkeypatch.setattr(mmlu_ds, "_CACHE_DIR", stale_dir)
+        monkeypatch.setattr(mmlu_ds, "_find_cache_file", lambda split="test": cache)
+        mmlu_ds.load_dataset("test", force_download=True)
+    else:
+        cache = resolved_dir / "prompts.jsonl"
+        monkeypatch.setattr(ifeval_ds, "download_hf_dataset", fake_download_hf)
+        monkeypatch.setattr(ifeval_ds, "_CACHE_DIR", stale_dir)
+        monkeypatch.setattr(ifeval_ds, "_find_cache_file", lambda: cache)
+        ifeval_ds.load_dataset(force_download=True)
+
+    assert seen_partials == [cache.with_name(f"{cache.stem}.partial.jsonl")]

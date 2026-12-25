@@ -102,6 +102,7 @@ def run_decision_benchmark(
 
     try:
         info = dataset_info()
+        cases = load_cases()
     except DatasetIntegrityError as exc:
         report_run_failed(console, f"\n[bold red]Decision error:[/] {escape(str(exc))}")
         sys.exit(1)
@@ -121,12 +122,6 @@ def run_decision_benchmark(
 
     plugin = DecisionPlugin()
     adapter = build_decision_adapter(max_concurrency=parallel, **adapter_options(args))
-    cases_holder: list[Any] = []
-
-    def _prepare_cases() -> int:
-        cases = load_cases()
-        cases_holder.append(cases)
-        return sum(len(c.questions) for c in cases)
 
     def _format_progress(
         display: PluginProgressDisplay, current: int, item_info: dict[str, Any]
@@ -166,7 +161,7 @@ def run_decision_benchmark(
             api_key=api_key,
             timeout_seconds=args.timeout,
             on_progress=on_progress,
-            cases=cases_holder[0],
+            cases=cases,
             concurrency=parallel,
         )
 
@@ -174,7 +169,7 @@ def run_decision_benchmark(
         console,
         benchmark_name="Decision",
         adapter=adapter,
-        total=_prepare_cases,
+        total=sum(len(c.questions) for c in cases),
         run_plugin=_run_plugin,
         format_progress=_format_progress,
         format_finish=_format_finish,

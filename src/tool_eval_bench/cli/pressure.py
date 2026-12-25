@@ -7,6 +7,8 @@ import asyncio
 import functools
 import logging
 import sys
+from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 
 from rich.console import Console
@@ -35,6 +37,100 @@ logger = logging.getLogger(__name__)
 
 _STATUS_EMOJI = {"pass": "✅", "partial": "⚠️ ", "fail": "❌"}
 _EXCLUDED_EMOJI = "➖"
+
+
+class _PressureLevelKind(StrEnum):
+    """Execution classification for one context-pressure sweep level."""
+
+    SCORED = "scored"
+    UNSCORED = "unscored"
+    ERROR = "error"
+
+
+@dataclass(frozen=True, slots=True)
+class _PressureLevelOutcome:
+    """Typed outcome of executing one context-pressure sweep level."""
+
+    ratio: float
+    level_kind: _PressureLevelKind
+    results: dict[str, str]
+    scenario_results: list[dict[str, Any]]
+    score_pct: float | None
+    pass_count: int
+    fill_tokens: int
+    excluded_count: int
+    excluded_scenarios: list[str]
+    error: str | None = None
+    fill_tokens_estimated: bool = False
+
+    def __post_init__(self) -> None:
+        if self.level_kind is _PressureLevelKind.SCORED and self.score_pct is None:
+            raise ValueError("scored pressure level requires a numeric score_pct")
+        if self.level_kind is not _PressureLevelKind.SCORED and self.score_pct is not None:
+            raise ValueError("unscored or errored pressure level must have score_pct=None")
+        if self.level_kind is _PressureLevelKind.ERROR and self.error is None:
+            raise ValueError("errored pressure level requires an error message")
+        if self.level_kind is not _PressureLevelKind.ERROR and self.error is not None:
+            raise ValueError("only errored pressure levels may set error")
+
+    @property
+    def is_scored(self) -> bool:
+        return self.level_kind is _PressureLevelKind.SCORED
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "ratio": self.ratio,
+            "results": self.results,
+            "scenario_results": self.scenario_results,
+            "score_pct": self.score_pct,
+            "pass_count": self.pass_count,
+            "fill_tokens": self.fill_tokens,
+            "excluded_count": self.excluded_count,
+            "excluded_scenarios": self.excluded_scenarios,
+        }
+        if self.error is not None:
+            data["error"] = self.error
+        if self.fill_tokens_estimated:
+            data["fill_tokens_estimated"] = True
+        return data
+
+
+@dataclass
+class _SweepStopTracker:
+    """Early-stop counter for context-pressure sweeps.
+
+    By design (see ``docs/context-pressure.md``), unscored and errored levels
+    advance ``consecutive_unscored`` without resetting ``consecutive_all_fail``:
+    an infrastructure outage between two all-fail scored levels must not erase
+    the all-fail streak.
+    """
+
+    consecutive_all_fail: int = 0
+    consecutive_unscored: int = 0
+
+    def record(self, level: _PressureLevelOutcome) -> str | None:
+        if level.is_scored:
+            self.consecutive_unscored = 0
+            self.consecutive_all_fail = (
+                self.consecutive_all_fail + 1 if level.pass_count == 0 else 0
+            )
+        else:
+            # Intentionally preserve consecutive_all_fail across unscored/errored levels.
+            self.consecutive_unscored += 1
+        if self.consecutive_all_fail >= 2:
+            return "2 consecutive all-fail levels"
+        if self.consecutive_unscored >= 2:
+            return "2 consecutive levels with nothing scored"
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class _BreakingPointResult:
+    """Summary metrics derived from executed context-pressure sweep levels."""
+
+    breaking_point: float | None
+    first_degradation: float | None
+    lower_bound: bool
 
 
 def _emoji_row(scenario_ids: list[str], excluded: set[str], results_map: dict[str, str]) -> str:
@@ -69,7 +165,7 @@ def _execute_pressure_level(
     scenario_ids: list[str],
     args: argparse.Namespace,
     extra_params: dict[str, Any] | None,
-) -> dict[str, Any]:
+) -> _PressureLevelOutcome:
     from tool_eval_bench.runner.context_pressure import (
         ContextPressureConfig,
         build_pressure_messages,
@@ -143,29 +239,36 @@ def _execute_pressure_level(
         pass_count = sum(1 for st in results_map.values() if st == "pass")
         scored_total = len(scenarios) - len(excluded)
         score_pct: float | None = pass_count / scored_total * 100 if scored_total > 0 else None
-        level: dict[str, Any] = {
-            "ratio": ratio,
-            "results": results_map,
-            "scenario_results": [r.to_dict() for r in summary.scenario_results],
-            "score_pct": score_pct,
-            "pass_count": pass_count,
-            "fill_tokens": fill_tokens,
-            "excluded_count": len(excluded),
-            "excluded_scenarios": [sid for sid in scenario_ids if sid in excluded],
-        }
+        level_kind = _PressureLevelKind.SCORED if scored_total > 0 else _PressureLevelKind.UNSCORED
         score_text = f"{score_pct:.0f}%" if score_pct is not None else "n/a"
         excl_text = f"  [dim]({len(excluded)} excluded)[/]" if excluded else ""
         console.print(
             f"{_emoji_row(scenario_ids, excluded, results_map)}  [bold]{score_text}[/]{excl_text}"
         )
+        return _PressureLevelOutcome(
+            ratio=ratio,
+            level_kind=level_kind,
+            results=results_map,
+            scenario_results=[r.to_dict() for r in summary.scenario_results],
+            score_pct=score_pct,
+            pass_count=pass_count,
+            fill_tokens=fill_tokens,
+            excluded_count=len(excluded),
+            excluded_scenarios=[sid for sid in scenario_ids if sid in excluded],
+            fill_tokens_estimated=bool(estimated),
+        )
     except Exception as exc:
         if not progress_printed:
             console.print(prefix, end="")
         error = redact_urls(str(exc))
-        level = {
-            "ratio": ratio,
-            "results": {sid: "fail" for sid in scenario_ids},
-            "scenario_results": [
+        console.print(
+            f"[red]error: {escape(error if getattr(args, 'redact_url', False) else str(exc))}[/]"
+        )
+        return _PressureLevelOutcome(
+            ratio=ratio,
+            level_kind=_PressureLevelKind.ERROR,
+            results={sid: "fail" for sid in scenario_ids},
+            scenario_results=[
                 {
                     "scenario_id": sid,
                     "status": "fail",
@@ -180,30 +283,25 @@ def _execute_pressure_level(
                 }
                 for sid in scenario_ids
             ],
-            "score_pct": None,
-            "pass_count": 0,
-            "fill_tokens": fill_tokens,
-            "excluded_count": len(scenario_ids),
-            "excluded_scenarios": list(scenario_ids),
-            "error": error,
-        }
-        console.print(
-            f"[red]error: {escape(error if getattr(args, 'redact_url', False) else str(exc))}[/]"
+            score_pct=None,
+            pass_count=0,
+            fill_tokens=fill_tokens,
+            excluded_count=len(scenario_ids),
+            excluded_scenarios=list(scenario_ids),
+            error=error,
+            fill_tokens_estimated=bool(estimated),
         )
-    if estimated:
-        level["fill_tokens_estimated"] = True
-    return level
 
 
 def _summarize_and_render_sweep(
     console: Console,
     *,
     scenario_ids: list[str],
-    level_results: list[dict[str, Any]],
+    level_results: list[_PressureLevelOutcome],
     planned_count: int,
     interrupted: bool,
     stop_reason: str | None,
-) -> tuple[float | None, float | None, bool]:
+) -> _BreakingPointResult:
     """Compute breaking point / degradation metrics and render the Rich summary panel."""
     console.print()
     lines: list[str] = []
@@ -212,9 +310,9 @@ def _summarize_and_render_sweep(
     breaking_index = -1
 
     for index, lr in enumerate(level_results):
-        ratio, score = lr["ratio"], lr["score_pct"]
-        excluded = set(lr["excluded_scenarios"])
-        emoji_str = _emoji_row(scenario_ids, excluded, lr["results"])
+        ratio, score = lr.ratio, lr.score_pct
+        excluded = set(lr.excluded_scenarios)
+        emoji_str = _emoji_row(scenario_ids, excluded, lr.results)
         if score is None:
             lines.append(f"  [bold]{ratio:>4.0%}[/]  {emoji_str}   n/a  {'░' * 20}")
             continue
@@ -223,7 +321,7 @@ def _summarize_and_render_sweep(
         lines.append(
             f"  [bold]{ratio:>4.0%}[/]  {emoji_str}   {score:>3.0f}%  [{bar_color}]{'█' * bar_len}[/]{'░' * (20 - bar_len)}"
         )
-        all_pass = all(v == "pass" for sid, v in lr["results"].items() if sid not in excluded)
+        all_pass = all(v == "pass" for sid, v in lr.results.items() if sid not in excluded)
         if all_pass:
             breaking_point, breaking_index = ratio, index
         elif first_degradation is None:
@@ -234,7 +332,7 @@ def _summarize_and_render_sweep(
     higher = level_results[breaking_index + 1 :]
     lower_bound = (
         breaking_point is not None
-        and all(lr["score_pct"] is None for lr in higher)
+        and all(not lr.is_scored for lr in higher)
         and (bool(higher) or len(level_results) < planned_count)
     )
     lines.append("")
@@ -248,7 +346,7 @@ def _summarize_and_render_sweep(
         )
     elif breaking_point is not None:
         lines.append(f"  [bold green]Breaking point:[/] {breaking_point:.0%} (all scenarios pass)")
-    elif all(lr["score_pct"] is None for lr in level_results):
+    elif all(not lr.is_scored for lr in level_results):
         lines.append("  [bold red]Breaking point:[/] n/a (no level was scored)")
     else:
         lines.append("  [bold red]Breaking point:[/] none (no level had all scenarios pass)")
@@ -258,7 +356,7 @@ def _summarize_and_render_sweep(
         )
     if stop_reason is not None:
         lines.append(f"  [dim]Stopped early: {stop_reason}[/]")
-    if any(lr["excluded_scenarios"] for lr in level_results):
+    if any(lr.excluded_scenarios for lr in level_results):
         lines.append(
             f"  [dim]{_EXCLUDED_EMOJI} excluded from scoring (timeout, server or connection error, or not hostable on this endpoint)[/]"
         )
@@ -273,7 +371,11 @@ def _summarize_and_render_sweep(
         )
     )
     console.print()
-    return breaking_point, first_degradation, lower_bound
+    return _BreakingPointResult(
+        breaking_point=breaking_point,
+        first_degradation=first_degradation,
+        lower_bound=lower_bound,
+    )
 
 
 def run_pressure_sweep(
@@ -348,8 +450,8 @@ def run_pressure_sweep(
         )
         sys.exit(1)
 
-    level_results: list[dict[str, Any]] = []
-    consecutive_all_fail = consecutive_unscored = 0
+    level_results: list[_PressureLevelOutcome] = []
+    stop_tracker = _SweepStopTracker()
     interrupted = False
     stop_reason: str | None = None
     try:
@@ -369,15 +471,7 @@ def run_pressure_sweep(
                 extra_params=extra_params,
             )
             level_results.append(level)
-            if len(scenarios) - level["excluded_count"] == 0:
-                consecutive_unscored += 1
-            else:
-                consecutive_unscored = 0
-                consecutive_all_fail = consecutive_all_fail + 1 if level["pass_count"] == 0 else 0
-            if consecutive_all_fail >= 2:
-                stop_reason = "2 consecutive all-fail levels"
-            elif consecutive_unscored >= 2:
-                stop_reason = "2 consecutive levels with nothing scored"
+            stop_reason = stop_tracker.record(level)
             if stop_reason is not None:
                 console.print(f"  [dim]··· stopped ({stop_reason})[/]")
                 break
@@ -393,7 +487,7 @@ def run_pressure_sweep(
         )
         sys.exit(1)
 
-    breaking_point, first_degradation, lower_bound = _summarize_and_render_sweep(
+    summary = _summarize_and_render_sweep(
         console,
         scenario_ids=scenario_ids,
         level_results=level_results,
@@ -401,6 +495,7 @@ def run_pressure_sweep(
         interrupted=interrupted,
         stop_reason=stop_reason,
     )
+    level_dicts = [lr.to_dict() for lr in level_results]
     sweep_cfg: dict[str, Any] = {
         "model": model,
         "base_url": base_url,
@@ -425,14 +520,12 @@ def run_pressure_sweep(
             "planned_levels": len(levels),
             "interrupted": interrupted,
             "stop_reason": stop_reason,
-            "breaking_point": breaking_point,
-            "breaking_point_lower_bound": lower_bound,
-            "first_degradation": first_degradation,
-            "level_results": level_results,
+            "breaking_point": summary.breaking_point,
+            "breaking_point_lower_bound": summary.lower_bound,
+            "first_degradation": summary.first_degradation,
+            "level_results": level_dicts,
         },
-        status="completed"
-        if any(lr["score_pct"] is not None for lr in level_results)
-        else "failed",
+        status="completed" if any(lr.is_scored for lr in level_results) else "failed",
     )
     finalized = finalize_mode_run(
         run,
@@ -441,14 +534,14 @@ def run_pressure_sweep(
             backend=backend,
             server=redact_url(base_url),
             context_size=context_size,
-            level_results=level_results,
-            breaking_point=breaking_point,
-            first_degradation=first_degradation,
+            level_results=level_dicts,
+            breaking_point=summary.breaking_point,
+            first_degradation=summary.first_degradation,
             label=label,
             planned_levels=len(levels),
             interrupted=interrupted,
             stop_reason=stop_reason,
-            breaking_point_lower_bound=lower_bound,
+            breaking_point_lower_bound=summary.lower_bound,
             scenario_metadata=scenario_report_metadata(scenarios),
             scenario_packs=packs,
         ),

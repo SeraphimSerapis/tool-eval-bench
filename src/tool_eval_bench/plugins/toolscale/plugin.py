@@ -22,6 +22,7 @@ from tool_eval_bench.plugins.toolscale.catalog import Catalog
 from tool_eval_bench.plugins.toolscale.grid import (
     CORRECT,
     ERROR,
+    TRUNCATED,
     ToolscaleItem,
     build_messages,
     grade,
@@ -75,6 +76,7 @@ def _toolscale_row(
         "picked": picked,
         "correct": outcome == CORRECT,
         "is_error": outcome == ERROR,
+        "truncated": outcome == TRUNCATED,
         **extra_fields,
     }
 

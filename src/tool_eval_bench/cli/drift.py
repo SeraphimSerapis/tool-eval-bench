@@ -32,6 +32,7 @@ from tool_eval_bench.cli.headless import (
     report_run_failed,
     report_run_saved,
 )
+from tool_eval_bench.cli.modes import offline_drift_diff
 from tool_eval_bench.domain.kl_drift import DriftComparison
 from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.domain.redaction import redact_url, redact_urls
@@ -304,9 +305,7 @@ def run_drift_cli(
     json_mode = bool(getattr(args, "json", False))
     json_file = getattr(args, "json_file", None)
 
-    if getattr(args, "drift_diff", None) or (
-        getattr(args, "drift_ref", None) and getattr(args, "drift_cand", None)
-    ):
+    if offline_drift_diff(args):
         return run_drift_diff_command(args, console)
 
     eff_base_url = base_url or getattr(args, "base_url", None)

@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import os
 import signal
 import time
 from collections import deque
-from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from enum import Enum
 
 import httpx
 from rich.console import Console, RenderableType
@@ -19,6 +18,9 @@ from rich.panel import Panel
 from rich.text import Text
 
 from tool_eval_bench.cli._live_tty import (
+    LiveShutdownState,
+    _FlashBanner,
+    _ShutdownPhase,
     attach_signal_handlers,
     enter_alt_screen,
     leave_alt_screen,
@@ -48,6 +50,108 @@ from tool_eval_bench.utils.urls import metrics_request_target, redact_url
 
 logger = logging.getLogger(__name__)
 _STICKY_GAUGE_MAX_AGE_S = 10.0
+_RESTART_COUNTER_ATTRS = (
+    "accepted_tokens",
+    "draft_tokens",
+    "num_drafts",
+    "generation_tokens_total",
+    "prompt_tokens_total",
+    "llamacpp_predicted_tokens_total",
+    "llamacpp_prompt_tokens_total",
+)
+
+
+class SpecLivePhase(Enum):
+    """Lifecycle phase of a ``--spec-live`` polling session."""
+
+    CONNECTING = "connecting"
+    PRIMING = "priming"
+    ACTIVE = "active"
+    STALE = "stale"
+
+
+@dataclass
+class CounterBaseline:
+    """Anchored baseline counters and cumulative restart offsets for a session."""
+
+    base: MetricsSnapshot
+    accepted_offset: float = 0.0
+    drafted_offset: float = 0.0
+    drafts_offset: float = 0.0
+    pos_accepted_offsets: dict[int, float] = field(default_factory=dict)
+    pos_drafted_offsets: dict[int, float] = field(default_factory=dict)
+    rebaselined: bool = False
+
+    def rebase(self, prev: MetricsSnapshot, snap: MetricsSnapshot) -> bool:
+        """Fold prior progress into offsets and re-anchor at zero if any counter dropped.
+
+        Zeroes counter fields on ``self.base`` so callers that diff
+        ``delta.total_accepted`` against ``baseline_snap.accepted_tokens``
+        (such as ``spec_live_dashboard._build_engine_panel``) keep rendering
+        accurate session totals after a server restart.
+        """
+        if not any(getattr(snap, attr) < getattr(prev, attr) for attr in _RESTART_COUNTER_ATTRS):
+            return False
+        self.accepted_offset += counter_delta(self.base.accepted_tokens, prev.accepted_tokens)
+        self.drafted_offset += counter_delta(self.base.draft_tokens, prev.draft_tokens)
+        self.drafts_offset += counter_delta(self.base.num_drafts, prev.num_drafts)
+        for offsets, prev_map, base_map in (
+            (
+                self.pos_accepted_offsets,
+                prev.per_position_counters,
+                self.base.per_position_counters,
+            ),
+            (
+                self.pos_drafted_offsets,
+                prev.per_position_drafted_counters,
+                self.base.per_position_drafted_counters,
+            ),
+        ):
+            for pos, count in prev_map.items():
+                offsets[pos] = offsets.get(pos, 0.0) + counter_delta(base_map.get(pos, 0.0), count)
+        self.base = replace(
+            snap,
+            accepted_tokens=0.0,
+            draft_tokens=0.0,
+            num_drafts=0.0,
+            llamacpp_accepted_tokens=0.0,
+            llamacpp_draft_tokens=0.0,
+            llamacpp_num_drafts=0.0,
+            per_position_counters={},
+            per_position_drafted_counters={},
+        )
+        self.rebaselined = True
+        return True
+
+    def session_totals(self, snap: MetricsSnapshot) -> tuple[float, float, float]:
+        """Return ``(accepted, drafted, drafts)`` accumulated across any restarts."""
+        return (
+            self.accepted_offset + counter_delta(self.base.accepted_tokens, snap.accepted_tokens),
+            self.drafted_offset + counter_delta(self.base.draft_tokens, snap.draft_tokens),
+            self.drafts_offset + counter_delta(self.base.num_drafts, snap.num_drafts),
+        )
+
+    def per_position_totals(
+        self, snap: MetricsSnapshot
+    ) -> tuple[dict[int, float], dict[int, float]]:
+        """Return accumulated per-position accepted and drafted token counts."""
+        acc = {
+            p: self.pos_accepted_offsets.get(p, 0.0)
+            + counter_delta(
+                self.base.per_position_counters.get(p, 0.0),
+                snap.per_position_counters.get(p, 0.0),
+            )
+            for p in set(self.pos_accepted_offsets) | set(snap.per_position_counters)
+        }
+        drf = {
+            p: self.pos_drafted_offsets.get(p, 0.0)
+            + counter_delta(
+                self.base.per_position_drafted_counters.get(p, 0.0),
+                snap.per_position_drafted_counters.get(p, 0.0),
+            )
+            for p in set(self.pos_drafted_offsets) | set(snap.per_position_drafted_counters)
+        }
+        return acc, drf
 
 
 @dataclass
@@ -71,12 +175,13 @@ class _SpecLiveSession:
     """Mutable state tracked across ``--spec-live`` polls and resets."""
 
     history: deque[SpecLiveDelta] = field(default_factory=lambda: deque(maxlen=_HISTORY_LEN))
+    phase: SpecLivePhase = SpecLivePhase.CONNECTING
     prev_snap: MetricsSnapshot | None = None
-    baseline_snap: MetricsSnapshot | None = None
+    baseline: CounterBaseline | None = None
     start_time: float = field(default_factory=time.time)
     poll_count: int = 0
     last_delta: SpecLiveDelta | None = None
-    reset_flash_remaining: int = 0
+    reset_flash: _FlashBanner | None = None
     failed_polls: int = 0
     last_scrape_ok: float | None = None
     gen_tps_sum: float = 0.0
@@ -85,12 +190,43 @@ class _SpecLiveSession:
     sticky_gen_tps: _StickyGauge = field(default_factory=_StickyGauge)
     sticky_prompt_tps: _StickyGauge = field(default_factory=_StickyGauge)
     sticky_prefix_cache_pct: _StickyGauge = field(default_factory=_StickyGauge)
-    session_offset_accepted: float = 0.0
-    session_offset_drafted: float = 0.0
-    session_offset_drafts: float = 0.0
-    session_offset_pos_acc: dict[int, float] = field(default_factory=dict)
-    session_offset_pos_draft: dict[int, float] = field(default_factory=dict)
-    rebaselined: bool = False
+
+    @property
+    def baseline_snap(self) -> MetricsSnapshot | None:
+        return self.baseline.base if self.baseline is not None else None
+
+    @property
+    def rebaselined(self) -> bool:
+        return self.baseline.rebaselined if self.baseline is not None else False
+
+    @property
+    def session_offset_accepted(self) -> float:
+        return self.baseline.accepted_offset if self.baseline is not None else 0.0
+
+    @property
+    def session_offset_drafted(self) -> float:
+        return self.baseline.drafted_offset if self.baseline is not None else 0.0
+
+    @property
+    def session_offset_drafts(self) -> float:
+        return self.baseline.drafts_offset if self.baseline is not None else 0.0
+
+    @property
+    def session_offset_pos_acc(self) -> dict[int, float]:
+        return self.baseline.pos_accepted_offsets if self.baseline is not None else {}
+
+    @property
+    def session_offset_pos_draft(self) -> dict[int, float]:
+        return self.baseline.pos_drafted_offsets if self.baseline is not None else {}
+
+    def session_totals(
+        self, snap: MetricsSnapshot | None = None
+    ) -> tuple[float, float, float] | None:
+        """Return accumulated ``(accepted, drafted, drafts)`` for the session."""
+        target = snap if snap is not None else self.prev_snap
+        if self.baseline is None or target is None:
+            return None
+        return self.baseline.session_totals(target)
 
     def reset_sticky(self) -> None:
         self.sticky_gen_tps, self.sticky_prompt_tps, self.sticky_prefix_cache_pct = (
@@ -101,79 +237,21 @@ class _SpecLiveSession:
 
     def reset(self) -> None:
         self.history.clear()
-        self.prev_snap = self.baseline_snap = self.last_delta = self.last_scrape_ok = None
-        self.session_offset_accepted = self.session_offset_drafted = self.session_offset_drafts = (
-            0.0
-        )
-        self.session_offset_pos_acc.clear()
-        self.session_offset_pos_draft.clear()
-        self.rebaselined = False
+        self.phase = SpecLivePhase.CONNECTING
+        self.prev_snap = self.baseline = self.last_delta = self.last_scrape_ok = None
         self.start_time = time.time()
         self.poll_count = self.failed_polls = self.gen_tps_count = 0
         self.gen_tps_sum = self.gen_tps_peak = 0.0
         self.reset_sticky()
-        self.reset_flash_remaining = 3
-
-    def _rebase_on_restart(self, snap: MetricsSnapshot) -> None:
-        if (prev := self.prev_snap) is None:
-            return
-        attrs = (
-            "accepted_tokens",
-            "draft_tokens",
-            "num_drafts",
-            "generation_tokens_total",
-            "prompt_tokens_total",
-            "llamacpp_predicted_tokens_total",
-            "llamacpp_prompt_tokens_total",
-        )
-        if not any(getattr(snap, a) < getattr(prev, a) for a in attrs):
-            return
-        if (base := self.baseline_snap) is not None:
-            self.session_offset_accepted += counter_delta(
-                base.accepted_tokens, prev.accepted_tokens
-            )
-            self.session_offset_drafted += counter_delta(base.draft_tokens, prev.draft_tokens)
-            self.session_offset_drafts += counter_delta(base.num_drafts, prev.num_drafts)
-            for offsets, prev_map, base_map in (
-                (
-                    self.session_offset_pos_acc,
-                    prev.per_position_counters,
-                    base.per_position_counters,
-                ),
-                (
-                    self.session_offset_pos_draft,
-                    prev.per_position_drafted_counters,
-                    base.per_position_drafted_counters,
-                ),
-            ):
-                for pos, count in prev_map.items():
-                    offsets[pos] = offsets.get(pos, 0.0) + counter_delta(
-                        base_map.get(pos, 0.0), count
-                    )
-        self.baseline_snap = replace(
-            snap,
-            accepted_tokens=0.0,
-            draft_tokens=0.0,
-            num_drafts=0.0,
-            llamacpp_accepted_tokens=0.0,
-            llamacpp_draft_tokens=0.0,
-            llamacpp_num_drafts=0.0,
-            per_position_counters={},
-            per_position_drafted_counters={},
-        )
-        self.rebaselined = True
-        self.reset_sticky()
+        self.reset_flash = _FlashBanner("Session reset", 3)
 
     def _apply_session_counters(self, snap: MetricsSnapshot, delta: SpecLiveDelta) -> None:
-        base = self.baseline_snap
-        if base is None or not (delta.counter_metrics_available and snap.has_counter_spec_decode):
+        if self.baseline is None or not (
+            delta.counter_metrics_available and snap.has_counter_spec_decode
+        ):
             return
-        s_acc = self.session_offset_accepted + counter_delta(
-            base.accepted_tokens, snap.accepted_tokens
-        )
-        s_drf = self.session_offset_drafted + counter_delta(base.draft_tokens, snap.draft_tokens)
-        s_cnt = self.session_offset_drafts + counter_delta(base.num_drafts, snap.num_drafts)
-        if self.rebaselined:
+        s_acc, s_drf, s_cnt = self.baseline.session_totals(snap)
+        if self.baseline.rebaselined:
             delta.total_accepted, delta.total_drafted, delta.total_drafts = (
                 int(s_acc),
                 int(s_drf),
@@ -189,23 +267,8 @@ class _SpecLiveSession:
                 delta.num_spec_tokens
             ) = None
 
-        if snap.per_position_counters or self.session_offset_pos_acc:
-            sess_acc_pos = {
-                p: self.session_offset_pos_acc.get(p, 0.0)
-                + counter_delta(
-                    base.per_position_counters.get(p, 0.0), snap.per_position_counters.get(p, 0.0)
-                )
-                for p in set(self.session_offset_pos_acc) | set(snap.per_position_counters)
-            }
-            sess_drf_pos = {
-                p: self.session_offset_pos_draft.get(p, 0.0)
-                + counter_delta(
-                    base.per_position_drafted_counters.get(p, 0.0),
-                    snap.per_position_drafted_counters.get(p, 0.0),
-                )
-                for p in set(self.session_offset_pos_draft)
-                | set(snap.per_position_drafted_counters)
-            }
+        if snap.per_position_counters or self.baseline.pos_accepted_offsets:
+            sess_acc_pos, sess_drf_pos = self.baseline.per_position_totals(snap)
             delta.per_position_rates = (
                 per_position_rates_from_counters(sess_acc_pos, sess_drf_pos, s_cnt)
                 if s_cnt > 0 or any(v > 0 for v in sess_drf_pos.values())
@@ -230,15 +293,21 @@ class _SpecLiveSession:
             self.last_scrape_ok = time.time()
 
         if snap is not None and (snap.has_spec_decode or snap.has_llamacpp_metrics):
-            self._rebase_on_restart(snap)
+            if (
+                self.baseline is not None
+                and self.prev_snap is not None
+                and self.baseline.rebase(self.prev_snap, snap)
+            ):
+                self.reset_sticky()
             if (
                 had_outage
                 and self.prev_snap is not None
                 and (snap.timestamp - self.prev_snap.timestamp) > _ROLLING_WINDOW_S
             ):
                 self.prev_snap = None
-            if self.baseline_snap is None:
-                self.baseline_snap = snap
+                self.reset_sticky()
+            if self.baseline is None:
+                self.baseline = CounterBaseline(base=snap)
             if self.prev_snap is not None:
                 delta = compute_delta(self.prev_snap, snap)
                 self._apply_session_counters(snap, delta)
@@ -265,13 +334,25 @@ class _SpecLiveSession:
                         delta.prefix_cache_hit_pct, now, may_hold=True
                     ),
                 )
+                self.phase = SpecLivePhase.ACTIVE
+            else:
+                self.phase = SpecLivePhase.PRIMING
             self.prev_snap = snap
         elif snap is not None:
-            self.baseline_snap = self.baseline_snap or snap
+            # Anchor at zero when Poll 1 lacks spec metrics (R4.6) so Poll 2's
+            # first real counters are counted as session progress, not baseline.
+            if self.baseline is None:
+                self.baseline = CounterBaseline(base=snap)
             self.prev_snap = self.prev_snap or snap
+            if self.last_delta is None:
+                self.phase = SpecLivePhase.PRIMING
+        elif self.prev_snap is not None:
+            self.phase = SpecLivePhase.STALE
+        else:
+            self.phase = SpecLivePhase.CONNECTING
 
-        if self.reset_flash_remaining > 0:
-            self.reset_flash_remaining -= 1
+        if self.reset_flash is not None:
+            self.reset_flash = self.reset_flash.tick()
 
     def render(
         self,
@@ -293,7 +374,7 @@ class _SpecLiveSession:
             self.baseline_snap,
             term_width=term_width,
             server_spec_info=server_spec_info,
-            reset_flash=force_flash or self.reset_flash_remaining > 0,
+            reset_flash=force_flash or self.reset_flash is not None,
             poll_interval=poll_interval,
             failed_polls=self.failed_polls,
             last_scrape_age_s=(time.time() - self.last_scrape_ok if self.last_scrape_ok else None),
@@ -314,11 +395,8 @@ def _print_session_summary(session: _SpecLiveSession) -> None:
         avg_gen = session.gen_tps_sum / session.gen_tps_count if session.gen_tps_count else 0.0
         if not last.counter_metrics_available:
             s_acc = s_drf = "—"
-        elif session.baseline_snap:
-            s_acc = f"{int(counter_delta(session.baseline_snap.accepted_tokens, last.total_accepted)):,}"
-            s_drf = (
-                f"{int(counter_delta(session.baseline_snap.draft_tokens, last.total_drafted)):,}"
-            )
+        elif (totals := session.session_totals()) is not None:
+            s_acc, s_drf = f"{int(totals[0]):,}", f"{int(totals[1]):,}"
         else:
             s_acc, s_drf = f"{last.total_accepted:,}", f"{last.total_drafted:,}"
         alpha_line: list[tuple[str, str]] = [
@@ -386,28 +464,15 @@ async def run_spec_live(
     except Exception:
         logger.debug("Server spec info probe failed — using Prometheus heuristics")
 
-    session, stop_event = _SpecLiveSession(), asyncio.Event()
-    signal_count, received_hup = 0, False
+    session, shutdown = _SpecLiveSession(), LiveShutdownState()
     poll_task: asyncio.Task[MetricsSnapshot | None] | None = None
-    tty_restore: Callable[[], None] | None = None
-
-    def _set_tty_restore(fn: Callable[[], None] | None) -> None:
-        nonlocal tty_restore
-        tty_restore = fn
 
     def _handle_signal(sig: signal.Signals) -> None:
-        nonlocal received_hup, signal_count
-        if hasattr(signal, "SIGHUP") and sig == signal.SIGHUP:
-            received_hup = True
-        signal_count += 1
-        if signal_count >= 2:
-            if tty_restore is not None:
-                with contextlib.suppress(OSError, ValueError):
-                    tty_restore()
+        if shutdown.request_stop(sig) is _ShutdownPhase.FORCE_EXIT:
+            shutdown.restore_tty()
             leave_alt_screen()
             logger.warning("Second termination signal received — forcing exit")
             os._exit(130)
-        stop_event.set()
         if poll_task is not None:
             poll_task.cancel()
 
@@ -432,12 +497,12 @@ async def run_spec_live(
                 transient=False,
                 screen=False,
             ) as live:
-                while not stop_event.is_set():
+                while not shutdown.stop_event.is_set():
                     poll_task = asyncio.create_task(scrape_snapshot(client, url, metrics_headers))
                     try:
                         snap = await poll_task
                     except asyncio.CancelledError:
-                        if stop_event.is_set():
+                        if shutdown.stop_event.is_set():
                             break
                         raise
                     finally:
@@ -455,9 +520,11 @@ async def run_spec_live(
                         )
                     )
                     reset_pressed = await wait_for_poll_or_reset(
-                        stop_event, poll_interval, set_tty_restore=_set_tty_restore
+                        shutdown.stop_event,
+                        poll_interval,
+                        set_tty_restore=shutdown.set_tty_restore,
                     )
-                    if stop_event.is_set():
+                    if shutdown.stop_event.is_set():
                         break
                     if reset_pressed:
                         session.reset()
@@ -472,13 +539,13 @@ async def run_spec_live(
                             )
                         )
     except OSError:
-        if not received_hup:
+        if not shutdown.received_hup:
             raise
     finally:
         leave_alt_screen()
         remove_signal_handlers(loop, attached)
 
-    if not received_hup:
+    if not shutdown.received_hup:
         _print_session_summary(session)
 
 

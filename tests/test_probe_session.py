@@ -1359,3 +1359,84 @@ def test_check_cache_and_latency_and_run_probe_mode(
     gem_cap = capsys.readouterr()
     gem_sum = json.loads(gem_cap.out.strip())
     assert gem_sum["checks"]["cache"]["status"] == "skipped"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"ok": True, "rejected": True},
+        {"ok": True, "error": "boom"},
+        {"ok": True, "error": ""},
+        {},
+        {"outcome": "ok"},
+        {"outcome": "invalid"},
+        {"outcome": "OK"},
+    ],
+)
+def test_cell_preflight_result_rejects_invalid_and_empty_args(kwargs: dict[str, object]) -> None:
+    from tool_eval_bench.cli.probe import CellPreflightResult
+
+    with pytest.raises(ValueError):
+        CellPreflightResult(**kwargs)  # type: ignore[arg-type]
+
+
+def test_cell_preflight_result_invariants_and_check_outcomes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tool_eval_bench.cli import probe
+    from tool_eval_bench.cli.probe import CellPreflightResult, PreflightOutcome
+
+    ok_legacy = CellPreflightResult(ok=True, status_code=200)
+    assert (ok_legacy.outcome, ok_legacy.rejected) == (PreflightOutcome.OK, False)
+    rej_legacy = CellPreflightResult(ok=False, rejected=True, status_code=422, error="bad")
+    assert rej_legacy.outcome is PreflightOutcome.REJECTED
+    err_legacy = CellPreflightResult(ok=False, error="down")
+    assert (err_legacy.outcome, err_legacy.rejected) == (PreflightOutcome.ERROR, False)
+
+    for outcome, exp_ok, exp_rej, exp_err in (
+        (PreflightOutcome.OK, True, False, None),
+        (PreflightOutcome.REJECTED, False, True, "bad"),
+        (PreflightOutcome.ERROR, False, False, "down"),
+    ):
+        res = CellPreflightResult(outcome=outcome, error=exp_err)
+        assert (res.ok, res.rejected, res.outcome) == (exp_ok, exp_rej, outcome)
+
+    for bad_combo in (
+        {"outcome": PreflightOutcome.OK, "ok": False},
+        {"outcome": PreflightOutcome.OK, "rejected": True},
+        {"outcome": PreflightOutcome.OK, "error": "boom"},
+        {"outcome": PreflightOutcome.REJECTED, "ok": True},
+        {"outcome": PreflightOutcome.REJECTED, "rejected": False},
+        {"outcome": PreflightOutcome.ERROR, "ok": True},
+        {"outcome": PreflightOutcome.ERROR, "rejected": True},
+    ):
+        with pytest.raises(ValueError):
+            CellPreflightResult(**bad_combo)  # type: ignore[arg-type]
+
+    responses: list[httpx.Response | Exception] = [
+        httpx.Response(200, json={"choices": [{}]}),
+        httpx.Response(422, text="unsupported"),
+        httpx.Response(503, text="overloaded"),
+        httpx.Response(200, text="<html>err</html>", headers={"Content-Type": "text/html"}),
+        httpx.ConnectError("refused"),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        item = responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kw: _REAL_CLIENT(transport=httpx.MockTransport(handler), **kw),
+    )
+    outcomes = [probe.check_cell_preflight("http://test/v1", "m", None).outcome for _ in range(5)]
+    assert outcomes == [
+        PreflightOutcome.OK,
+        PreflightOutcome.REJECTED,
+        PreflightOutcome.ERROR,
+        PreflightOutcome.ERROR,
+        PreflightOutcome.ERROR,
+    ]

@@ -18,9 +18,12 @@ from tool_eval_bench.domain.plugin import (
     raise_for_transport_error,
 )
 from tool_eval_bench.plugins._runner import (
+    ItemOutcome,
     accuracy_interval_text,
     accuracy_result_details,
+    classify_item_outcome,
     escape_md_cell,
+    item_outcome_fields,
     rating_for_score_thresholds,
     render_prompt_response_sample,
     run_concurrent_items,
@@ -33,6 +36,7 @@ from tool_eval_bench.plugins.ifeval.evaluator import evaluate_prompt
 logger = logging.getLogger(__name__)
 
 _IFEVAL_THRESHOLDS = (85.0, 70.0, 55.0, 40.0)
+_PASS_KEY = "prompt_pass"
 
 
 def _rating_for_accuracy(accuracy: float) -> str:
@@ -43,8 +47,7 @@ def _ifeval_error_row(item: IFEvalItem, *, reason: str = "error") -> dict[str, A
     return {
         "key": item.key,
         "prompt": item.prompt[:200],
-        "prompt_pass": False,
-        "is_error": True,
+        **item_outcome_fields(ItemOutcome.ERROR, pass_key=_PASS_KEY),
         "instructions_passed": 0,
         "instructions_total": len(item.instruction_id_list),
         "instruction_details": [
@@ -138,8 +141,7 @@ class IFEvalPlugin(BenchmarkPlugin):
                 return {
                     "key": item.key,
                     "prompt": item.prompt[:200],
-                    "prompt_pass": False,
-                    "truncated": True,
+                    **item_outcome_fields(ItemOutcome.TRUNCATED, pass_key=_PASS_KEY),
                     "instructions_passed": 0,
                     "instructions_total": len(item.instruction_id_list),
                     "instruction_details": [
@@ -155,10 +157,11 @@ class IFEvalPlugin(BenchmarkPlugin):
                 item.kwargs,
                 prompt=item.prompt,
             )
+            outcome = ItemOutcome.CORRECT if eval_result.prompt_pass else ItemOutcome.WRONG
             return {
                 "key": item.key,
                 "prompt": item.prompt[:200],
-                "prompt_pass": eval_result.prompt_pass,
+                **item_outcome_fields(outcome, pass_key=_PASS_KEY),
                 "instructions_passed": eval_result.instructions_passed,
                 "instructions_total": eval_result.instructions_total,
                 "instruction_details": [
@@ -182,9 +185,10 @@ class IFEvalPlugin(BenchmarkPlugin):
         )
 
         duration = time.monotonic() - t_start
-        prompts_passed = sum(1 for r in results if r.get("prompt_pass"))
-        error_count = sum(1 for r in results if r.get("is_error"))
-        truncated_count = sum(1 for r in results if r.get("truncated"))
+        outcomes = [classify_item_outcome(r, pass_key=_PASS_KEY) for r in results]
+        prompts_passed = sum(1 for o in outcomes if o is ItemOutcome.CORRECT)
+        error_count = sum(1 for o in outcomes if o is ItemOutcome.ERROR)
+        truncated_count = sum(1 for o in outcomes if o is ItemOutcome.TRUNCATED)
         instructions_passed = sum(r.get("instructions_passed", 0) for r in results)
         instructions_total = sum(r.get("instructions_total", 0) for r in results)
 
@@ -277,13 +281,16 @@ class IFEvalPlugin(BenchmarkPlugin):
                 )
             lines.append("")
 
-        failures = [r for r in result.item_results if not r.get("prompt_pass")]
+        classified = [
+            (r, classify_item_outcome(r, pass_key=_PASS_KEY)) for r in result.item_results
+        ]
+        failures = [(r, o) for r, o in classified if o is not ItemOutcome.CORRECT]
         if not failures:
             return lines
 
-        errors = [r for r in failures if r.get("is_error")]
-        non_errors = [r for r in failures if not r.get("is_error") and not r.get("truncated")]
-        truncated = [r for r in failures if r.get("truncated")]
+        errors = [r for r, o in failures if o is ItemOutcome.ERROR]
+        non_errors = [r for r, o in failures if o is ItemOutcome.WRONG]
+        truncated = [r for r, o in failures if o is ItemOutcome.TRUNCATED]
 
         lines.extend(
             [
@@ -310,7 +317,7 @@ class IFEvalPlugin(BenchmarkPlugin):
             "| Key | Prompt (excerpt) | Instructions | Passed | Failed Constraints |",
             "|---|---|---:|---:|---|",
         ]
-        for f in failures:
+        for f, _ in failures:
             prompt = escape_md_cell(f.get("prompt"), 120)
             total_instr = f.get("instructions_total", 0)
             passed_instr = f.get("instructions_passed", 0)
@@ -327,7 +334,7 @@ class IFEvalPlugin(BenchmarkPlugin):
             )
         )
 
-        samples = [f for f in failures if not f.get("is_error")][:5]
+        samples = [f for f, o in failures if o is not ItemOutcome.ERROR][:5]
         if samples:
             lines.extend(["### Detailed Failure Samples", ""])
             for f in samples:

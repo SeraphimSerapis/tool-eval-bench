@@ -1005,3 +1005,116 @@ async def test_stdin_eof_removes_reader_and_ignores_non_ctrl_r(
     )
     assert scrapes == 2
     assert 0 in removed_readers
+
+
+def test_spec_live_phase_outage_sticky_reset_and_session_totals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = display._SpecLiveSession()
+    assert session.phase is display.SpecLivePhase.CONNECTING
+    assert session.baseline_snap is None and session.rebaselined is False
+    assert (
+        session.session_offset_accepted,
+        session.session_offset_drafted,
+        session.session_offset_drafts,
+    ) == (0.0, 0.0, 0.0)
+    assert session.session_offset_pos_acc == {} and session.session_offset_pos_draft == {}
+    assert session.session_totals() is None
+
+    # Failed poll while connecting stays CONNECTING.
+    session.record_snapshot(None, spec_method=None, server_spec_info=None)
+    assert session.phase is display.SpecLivePhase.CONNECTING
+
+    # Non-spec poll primes the baseline at zero (R4.6), then spec poll goes ACTIVE.
+    session.record_snapshot(
+        MetricsSnapshot(timestamp=1000.0), spec_method=None, server_spec_info=None
+    )
+    assert session.phase is display.SpecLivePhase.PRIMING
+    session.record_snapshot(
+        _vllm(1001.0, accepted=40, drafted=80, gen_tps=55.0),
+        spec_method=None,
+        server_spec_info=None,
+    )
+    assert session.phase is display.SpecLivePhase.ACTIVE
+    assert session.sticky_gen_tps.value == pytest.approx(55.0)
+
+    # Failed poll moves to STALE; long outage resets prev_snap and clears sticky gauges.
+    session.record_snapshot(None, spec_method=None, server_spec_info=None)
+    assert session.phase is display.SpecLivePhase.STALE
+    session.record_snapshot(
+        _vllm(1050.0, accepted=80, drafted=160, gen_tps=0.0),
+        spec_method=None,
+        server_spec_info=None,
+    )
+    assert session.phase is display.SpecLivePhase.PRIMING
+    assert session.sticky_gen_tps.value == 0.0 and session.sticky_gen_tps.seen_at is None
+
+    # Reset restores CONNECTING and arms a 3-tick flash banner.
+    session.reset()
+    assert session.phase is display.SpecLivePhase.CONNECTING and session.reset_flash is not None
+    assert session.reset_flash.ticks_left == 3
+    for remaining in (2, 1):
+        session.record_snapshot(None, spec_method=None, server_spec_info=None)
+        assert session.reset_flash is not None and session.reset_flash.ticks_left == remaining
+    session.record_snapshot(None, spec_method=None, server_spec_info=None)
+    assert session.reset_flash is None
+
+    # _print_session_summary reads session.session_totals() even when base counters are non-zero.
+    custom = display._SpecLiveSession()
+    base_snap = _vllm(2000.0, accepted=100, drafted=200, gen_tps=40.0)
+    curr_snap = _vllm(2002.0, accepted=130, drafted=250, gen_tps=50.0)
+    custom.baseline = display.CounterBaseline(
+        base=base_snap,
+        accepted_offset=10.0,
+        drafted_offset=20.0,
+        drafts_offset=5.0,
+        rebaselined=True,
+    )
+    custom.prev_snap = curr_snap
+    custom.last_delta = SpecLiveDelta(
+        cumulative_acceptance_rate=0.5,
+        cumulative_acceptance_length=2.0,
+        total_accepted=9999,
+        total_drafted=9999,
+    )
+    buf = StringIO()
+    monkeypatch.setattr(display, "Console", lambda *a, **k: Console(file=buf, width=120))
+    display._print_session_summary(custom)
+    assert "40 accepted  / 70 drafted" in buf.getvalue()
+
+
+@requires_termios
+@pytest.mark.asyncio
+async def test_live_shutdown_state_and_reader_add_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import termios
+    import tty
+
+    from tool_eval_bench.cli._live_tty import (
+        LiveShutdownState,
+        _ShutdownPhase,
+        wait_for_poll_or_reset,
+    )
+
+    state = LiveShutdownState()
+    assert state.phase is _ShutdownPhase.RUNNING and not state.stop_event.is_set()
+    assert state.request_stop(signal.SIGINT) is _ShutdownPhase.STOPPING
+    assert state.stop_event.is_set()
+    assert state.request_stop(signal.SIGTERM) is _ShutdownPhase.FORCE_EXIT
+    if hasattr(signal, "SIGHUP"):
+        assert state.request_stop(signal.SIGHUP) is _ShutdownPhase.FORCE_EXIT
+        assert state.received_hup is True
+
+    monkeypatch.setattr(sys, "stdin", _FakeStdin())
+    monkeypatch.setattr(termios, "tcgetattr", lambda fd: [])
+    monkeypatch.setattr(termios, "tcsetattr", lambda fd, when, old: None)
+    monkeypatch.setattr(tty, "setcbreak", lambda fd: None)
+    loop = asyncio.get_running_loop()
+    removed: list[int] = []
+    monkeypatch.setattr(
+        loop, "add_reader", lambda fd, fn, *a: (_ for _ in ()).throw(OSError("bad fd"))
+    )
+    monkeypatch.setattr(loop, "remove_reader", lambda fd: removed.append(fd))
+    with pytest.raises(OSError, match="bad fd"):
+        await wait_for_poll_or_reset(asyncio.Event(), 0.01)
+    assert removed == []

@@ -1101,3 +1101,133 @@ def test_llama_benchy_cli_progress_never_exceeds_total_runs(
         and max(completed_values) <= total_runs
         and completed_values[-1] == total_runs
     )
+
+
+def test_benchy_progress_tracker_mixed_uncorrelated_and_bad_request_ids() -> None:
+    tracker = _BenchyProgressTracker()
+    tracker.handle({"type": "request_end"})
+    assert tracker.completed_runs == 1
+
+    # A correlated completion must add to (not overwrite) prior uncorrelated completions.
+    tracker.handle(
+        {
+            "type": "request_start",
+            "request_id": 7,
+            "prompt_size": 512,
+            "response_size": 64,
+            "context_size": 0,
+            "concurrency": 1,
+            "run_index": 0,
+        }
+    )
+    tracker.handle({"type": "request_end", "request_id": 7})
+    assert tracker.completed_runs == 2
+
+    # Numeric string request IDs correlate cleanly.
+    tracker.handle(
+        {
+            "type": "request_start",
+            "request_id": " 9 ",
+            "prompt_size": 512,
+            "response_size": 64,
+            "context_size": 0,
+            "concurrency": 1,
+            "run_index": 1,
+        }
+    )
+    tracker.handle({"type": "request_end", "request_id": 9})
+    assert tracker.completed_runs == 3
+
+    # Booleans, floats, and non-numeric strings are ignored cleanly on start
+    # and treated as uncorrelated on end without crashing.
+    for bad_id in (True, False, "not-an-int", 1.5):
+        tracker.handle(
+            {
+                "type": "request_start",
+                "request_id": bad_id,
+                "prompt_size": 512,
+                "response_size": 64,
+                "context_size": 0,
+                "concurrency": True,
+                "run_index": 2,
+            }
+        )
+    before_bad_ends = tracker.completed_runs
+    tracker.handle({"type": "request_end", "request_id": True})
+    tracker.handle({"type": "request_end", "request_id": "bad"})
+    assert tracker.completed_runs == before_bad_ends + 2
+
+    # Non-intable request_id on end does not collide with previously tracked int IDs.
+    tracker.handle(
+        {
+            "type": "request_start",
+            "request_id": 1,
+            "prompt_size": 512,
+            "response_size": 64,
+            "context_size": 0,
+            "concurrency": 1,
+            "run_index": 3,
+        }
+    )
+    tracker.handle({"type": "request_end", "request_id": True})
+    assert tracker.completed_runs == before_bad_ends + 3
+    tracker.handle({"type": "request_end", "request_id": 1})
+    assert tracker.completed_runs == before_bad_ends + 4
+
+
+@pytest.mark.parametrize(
+    ("benchy_kwargs", "expected_outcome", "expected_incomplete", "expected_interrupted"),
+    [
+        ({}, session_setup.SweepOutcome.COMPLETE, False, False),
+        ({"fail_first_pass": True}, session_setup.SweepOutcome.DEGRADED, True, False),
+        ({"raise_on_call": 2}, session_setup.SweepOutcome.DEGRADED, True, False),
+        (
+            {"raise_on_call": 2, "interrupted": True},
+            session_setup.SweepOutcome.INTERRUPTED,
+            True,
+            True,
+        ),
+    ],
+)
+def test_run_perf_plan_returns_explicit_sweep_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    benchy_kwargs: dict[str, Any],
+    expected_outcome: session_setup.SweepOutcome,
+    expected_incomplete: bool,
+    expected_interrupted: bool,
+) -> None:
+    monkeypatch.setattr(perf, "run_llama_benchy", _Benchy(**benchy_kwargs))
+    target = _target(["--perf", "--perf-preset", "long", "--depth", "16384"], tmp_path)
+    sweep = perf_mode._run_perf_plan(target, perf_mode._perf_plan(target))
+    assert sweep.outcome is expected_outcome
+    assert sweep.incomplete is expected_incomplete
+    assert sweep.interrupted is expected_interrupted
+
+
+@pytest.mark.parametrize(
+    ("flags", "should_degrade"),
+    [
+        (["--perf-only"], False),
+        (["--perf", "--skip-tool-eval"], False),
+        (["--perf", "--skip-tool-eval", "--spec-bench"], True),
+        (["--perf", "--skip-tool-eval", "--context-pressure-sweep", "0.5"], True),
+        (["--perf", "--skip-tool-eval", "--gsm8k"], True),
+    ],
+)
+def test_run_perf_plan_first_pass_failure_uses_has_downstream_after_perf(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    flags: list[str],
+    should_degrade: bool,
+) -> None:
+    monkeypatch.setattr(perf, "run_llama_benchy", _Benchy(raise_on_call=1))
+    target = _target([*flags, "--perf-preset", "long", "--depth", "16384"], tmp_path)
+    if should_degrade:
+        sweep = perf_mode._run_perf_plan(target, perf_mode._perf_plan(target))
+        assert sweep.outcome is session_setup.SweepOutcome.DEGRADED
+        assert all(s.error for s in sweep.samples)
+    else:
+        with pytest.raises(SystemExit) as ex:
+            perf_mode._run_perf_plan(target, perf_mode._perf_plan(target))
+        assert ex.value.code == 1

@@ -19,6 +19,8 @@ from rich.text import Text
 
 from tool_eval_bench.adapters.factory import build_decision_adapter
 from tool_eval_bench.cli._live_tty import (
+    LiveShutdownState,
+    _FlashBanner,
     attach_signal_handlers,
     remove_signal_handlers,
     wait_for_poll_or_reset,
@@ -350,13 +352,16 @@ async def run_decision_live(
         consecutive_failures += 1
         stats.record_error(f"{type(exc).__name__}: {exc}")
 
-    stop = asyncio.Event()
+    shutdown = LiveShutdownState()
     loop = asyncio.get_running_loop()
-    attached = attach_signal_handlers(
-        loop, (signal.SIGINT, signal.SIGTERM), lambda _sig: stop.set()
-    )
+
+    def _handle_signal(sig: signal.Signals) -> None:
+        shutdown.request_stop(sig)
+
+    attached = attach_signal_handlers(loop, (signal.SIGINT, signal.SIGTERM), _handle_signal)
     shown_url = display_url or redact_url(base_url)
-    tick, flash, flash_left = 0, None, 0
+    tick = 0
+    banner: _FlashBanner | None = None
 
     def _frame(*, is_unreachable: bool) -> RenderableType:
         return build_dashboard(
@@ -365,7 +370,7 @@ async def run_decision_live(
             model_name=model,
             url=shown_url,
             tick=tick,
-            flash=flash,
+            flash=banner.message if banner is not None else None,
             unreachable=is_unreachable,
             attribution=attribution,
         )
@@ -378,7 +383,7 @@ async def run_decision_live(
                 refresh_per_second=4,
                 screen=True,
             ) as live:
-                while not stop.is_set():
+                while not shutdown.stop_event.is_set():
                     try:
                         ok, outcome = await _await_or_stop(
                             probe_once(
@@ -389,7 +394,7 @@ async def run_decision_live(
                                 api_key=api_key,
                                 timeout_seconds=timeout_seconds,
                             ),
-                            stop,
+                            shutdown.stop_event,
                         )
                     except DecisionUnsupportedError:
                         raise
@@ -403,28 +408,31 @@ async def run_decision_live(
                         stats.record(outcome)
                         if mistakes := [d for d in outcome.decisions if d.confident_mistake]:
                             w = max(mistakes, key=lambda d: d.confidence)
-                            flash = f"⚠ CONFIDENT MISTAKE  {w.decision_id}: predicted {w.predicted} at {w.confidence:.2f}, gold {w.gold}"
-                            flash_left = _FLASH_TICKS
+                            banner = _FlashBanner(
+                                f"⚠ CONFIDENT MISTAKE  {w.decision_id}: predicted {w.predicted} at {w.confidence:.2f}, gold {w.gold}",
+                                _FLASH_TICKS,
+                            )
 
                     ok_load, load = await _await_or_stop(
-                        scrape_server_load(client, scrape_url, scrape_headers), stop
+                        scrape_server_load(client, scrape_url, scrape_headers),
+                        shutdown.stop_event,
                     )
                     if not ok_load:
                         break
                     if load is not None:
                         trend.update(load)
                     tick += 1
-                    if flash_left > 0:
-                        flash_left -= 1
-                        if flash_left == 0:
-                            flash = None
+                    if banner is not None:
+                        banner = banner.tick()
                     live.update(_frame(is_unreachable=consecutive_failures >= _UNREACHABLE_AFTER))
 
-                    if await _wait(stop, interval):
+                    if await _wait(shutdown.stop_event, interval):
                         stats.reset()
                         trend = LoadTrend()
                         consecutive_failures = 0
-                        flash, flash_left = "↺ session reset", _FLASH_TICKS
+                        tick = 0
+                        cases = canary_cases()
+                        banner = _FlashBanner("↺ session reset", _FLASH_TICKS)
                         live.update(_frame(is_unreachable=False))
     finally:
         remove_signal_handlers(loop, attached)

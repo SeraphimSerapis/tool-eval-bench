@@ -8,9 +8,63 @@ validation and ``--dry-run`` can reason about it without importing dispatch.
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
+from enum import StrEnum
 
 from tool_eval_bench.cli.command_registry import PLUGIN_FLAG_STEMS
 from tool_eval_bench.cli.reviewer import reviewer_requested
+
+
+class InvocationKind(StrEnum):
+    """Top-level mode routed for a CLI invocation."""
+
+    LOCAL_COMMAND = "local_command"
+    PROBE = "probe"
+    DOCTOR = "doctor"
+    SPEC_LIVE = "spec_live"
+    DECISION_LIVE = "decision_live"
+    DRIFT_LIVE = "drift_live"
+    MATRIX = "matrix"
+    BENCHMARK_PIPELINE = "benchmark_pipeline"
+
+
+class LocalCommandKind(StrEnum):
+    """Server-independent command handled without inference-server discovery."""
+
+    HISTORY = "history"
+    LEADERBOARD = "leaderboard"
+    EXPORT = "export"
+    COMPARE = "compare"
+    RETEST_DIFFS = "retest_diffs"
+    DRIFT_DIFF = "drift_diff"
+    SERVE = "serve"
+    CARD = "card"
+    DELETE = "delete"
+    DRY_RUN = "dry_run"
+
+
+class DriftLiveAction(StrEnum):
+    """Live KL drift action once offline pack diffs are excluded."""
+
+    CAPTURE = "capture"
+    COMPARE = "compare"
+
+
+@dataclass(frozen=True)
+class ExecutionPlan:
+    """Resolved execution plan derived once from parsed CLI flags."""
+
+    kind: InvocationKind
+    local_command: LocalCommandKind | None = None
+    drift_action: DriftLiveAction | None = None
+    run_perf: bool = False
+    perf_only: bool = False
+    run_spec_bench: bool = False
+    run_pressure_sweep: bool = False
+    run_scored: bool = False
+    run_plugins: bool = False
+    skip_tool_eval: bool = False
+    dry_run_plan: ExecutionPlan | None = None
 
 
 def matrix_requested(args: argparse.Namespace) -> bool:
@@ -23,6 +77,13 @@ def matrix_requested(args: argparse.Namespace) -> bool:
     )
 
 
+def offline_drift_diff(args: argparse.Namespace) -> bool:
+    """Whether the invocation diffs two KL drift packs offline (no server needed)."""
+    return bool(getattr(args, "drift_diff", None)) or (
+        bool(getattr(args, "drift_ref", None)) and bool(getattr(args, "drift_cand", None))
+    )
+
+
 def _drift_requested(args: argparse.Namespace) -> bool:
     return bool(
         getattr(args, "drift", False)
@@ -32,11 +93,149 @@ def _drift_requested(args: argparse.Namespace) -> bool:
     )
 
 
+def _card_requested(args: argparse.Namespace) -> bool:
+    return bool(
+        getattr(args, "card", None) is not None
+        or getattr(args, "card_run", None)
+        or getattr(args, "card_terminal", False)
+        or getattr(args, "card_vs", None) is not None
+        or getattr(args, "card_vs_run", None)
+    )
+
+
 def any_plugin_selected(args: argparse.Namespace) -> bool:
     """Whether any accuracy plugin runs, through ``--<plugin>`` or ``--<plugin>-only``."""
     return any(
-        getattr(args, stem) or getattr(args, f"{stem}_only") for stem in PLUGIN_FLAG_STEMS.values()
+        getattr(args, stem, False) or getattr(args, f"{stem}_only", False)
+        for stem in PLUGIN_FLAG_STEMS.values()
     )
+
+
+def _any_plugin_only_selected(args: argparse.Namespace) -> bool:
+    return any(getattr(args, f"{stem}_only", False) for stem in PLUGIN_FLAG_STEMS.values())
+
+
+def _resolve_local_command(args: argparse.Namespace) -> LocalCommandKind | None:
+    if getattr(args, "history", False):
+        return LocalCommandKind.HISTORY
+    if getattr(args, "leaderboard", False):
+        return LocalCommandKind.LEADERBOARD
+    if getattr(args, "export", None):
+        return LocalCommandKind.EXPORT
+    if getattr(args, "compare", None):
+        return (
+            LocalCommandKind.RETEST_DIFFS
+            if getattr(args, "retest_diffs", False)
+            else LocalCommandKind.COMPARE
+        )
+    if offline_drift_diff(args):
+        return LocalCommandKind.DRIFT_DIFF
+    if getattr(args, "serve", False):
+        return LocalCommandKind.SERVE
+    if _card_requested(args):
+        return LocalCommandKind.CARD
+    if getattr(args, "delete", None) is not None:
+        # Ahead of --dry-run, which a delete reads as "list, do not delete".
+        return LocalCommandKind.DELETE
+    if getattr(args, "dry_run", False):
+        return LocalCommandKind.DRY_RUN
+    return None
+
+
+def _resolve_non_local_plan(args: argparse.Namespace) -> ExecutionPlan:
+    skip_tool_eval = bool(getattr(args, "skip_tool_eval", False))
+    if getattr(args, "probe", False):
+        return ExecutionPlan(kind=InvocationKind.PROBE, skip_tool_eval=skip_tool_eval)
+    if getattr(args, "doctor", False):
+        return ExecutionPlan(kind=InvocationKind.DOCTOR, skip_tool_eval=skip_tool_eval)
+    if getattr(args, "spec_live", False):
+        return ExecutionPlan(kind=InvocationKind.SPEC_LIVE, skip_tool_eval=skip_tool_eval)
+    if getattr(args, "decision_live", False):
+        return ExecutionPlan(kind=InvocationKind.DECISION_LIVE, skip_tool_eval=skip_tool_eval)
+    if (
+        getattr(args, "drift", False)
+        or getattr(args, "drift_capture", False)
+        or getattr(args, "drift_ref", None)
+    ):
+        action = (
+            DriftLiveAction.COMPARE if getattr(args, "drift_ref", None) else DriftLiveAction.CAPTURE
+        )
+        return ExecutionPlan(
+            kind=InvocationKind.DRIFT_LIVE,
+            drift_action=action,
+            skip_tool_eval=skip_tool_eval,
+        )
+    if matrix_requested(args):
+        return ExecutionPlan(kind=InvocationKind.MATRIX, skip_tool_eval=skip_tool_eval)
+
+    perf_only = bool(getattr(args, "perf_only", False))
+    run_perf = bool(getattr(args, "perf", False) or perf_only)
+    spec_bench = bool(getattr(args, "spec_bench", False))
+    pressure_sweep = getattr(args, "context_pressure_sweep", None) is not None
+    plugins_selected = any_plugin_selected(args)
+    plugin_only = _any_plugin_only_selected(args)
+
+    if perf_only:
+        return ExecutionPlan(
+            kind=InvocationKind.BENCHMARK_PIPELINE,
+            run_perf=True,
+            perf_only=True,
+            skip_tool_eval=skip_tool_eval,
+        )
+    if spec_bench and not plugins_selected and (skip_tool_eval or not run_perf):
+        return ExecutionPlan(
+            kind=InvocationKind.BENCHMARK_PIPELINE,
+            run_perf=run_perf,
+            run_spec_bench=True,
+            skip_tool_eval=skip_tool_eval,
+        )
+    if pressure_sweep:
+        return ExecutionPlan(
+            kind=InvocationKind.BENCHMARK_PIPELINE,
+            run_perf=run_perf,
+            run_spec_bench=spec_bench,
+            run_pressure_sweep=True,
+            skip_tool_eval=skip_tool_eval,
+        )
+    return ExecutionPlan(
+        kind=InvocationKind.BENCHMARK_PIPELINE,
+        run_perf=run_perf,
+        run_spec_bench=spec_bench,
+        run_scored=not skip_tool_eval and not plugin_only,
+        run_plugins=plugins_selected,
+        skip_tool_eval=skip_tool_eval,
+    )
+
+
+def resolve_execution_plan(args: argparse.Namespace) -> ExecutionPlan:
+    """Resolve the single authoritative :class:`ExecutionPlan` for *args*."""
+    local_command = _resolve_local_command(args)
+    if local_command is not None:
+        dry_run_plan = (
+            _resolve_non_local_plan(args) if local_command is LocalCommandKind.DRY_RUN else None
+        )
+        return ExecutionPlan(
+            kind=InvocationKind.LOCAL_COMMAND,
+            local_command=local_command,
+            dry_run_plan=dry_run_plan,
+        )
+    return _resolve_non_local_plan(args)
+
+
+def runs_storage_command(args: argparse.Namespace) -> bool:
+    """Whether the invocation only reads, serves, deletes, or diffs stored artifacts."""
+    plan = resolve_execution_plan(args)
+    return (
+        plan.kind is InvocationKind.LOCAL_COMMAND
+        and plan.local_command is not LocalCommandKind.DRY_RUN
+    )
+
+
+def _effective_plan(args: argparse.Namespace) -> ExecutionPlan:
+    plan = resolve_execution_plan(args)
+    if plan.local_command is LocalCommandKind.DRY_RUN and plan.dry_run_plan is not None:
+        return plan.dry_run_plan
+    return plan
 
 
 def sends_system_prompt(args: argparse.Namespace) -> bool:
@@ -45,31 +244,14 @@ def sends_system_prompt(args: argparse.Namespace) -> bool:
     Also gates the checks that only matter when scenarios run, such as rejecting
     an empty scenario selection.
 
-    Mirrors the routing in ``main()``: ``--perf-only``, ``--spec-live``, a lone
-    ``--spec-bench``, any ``--<plugin>-only`` run, and ``--skip-tool-eval`` all
-    stop before the scenarios; a context-pressure sweep is a scenario run.
-
-    Probe and the storage commands are not considered here: they record
-    nothing, so an unused flag is inert, and they already accept the rest of
-    the run-control group in silence.
+    Derived from :func:`resolve_execution_plan` (unwrapping ``--dry-run`` to the
+    invocation it previews).
     """
-    if (
-        args.spec_live
-        or args.decision_live
-        or args.perf_only
-        or getattr(args, "serve", False)
-        or getattr(args, "doctor", False)
-        or _drift_requested(args)
-    ):
-        return False
-    other_benchmarks = args.perf or any_plugin_selected(args)
-    if args.spec_bench and (args.skip_tool_eval or not other_benchmarks):
-        return False
-    if args.context_pressure_sweep is not None or matrix_requested(args):
-        return True
-    if args.skip_tool_eval:
-        return False
-    return not any(getattr(args, f"{stem}_only") for stem in PLUGIN_FLAG_STEMS.values())
+    plan = _effective_plan(args)
+    return plan.kind in {InvocationKind.MATRIX, InvocationKind.PROBE} or (
+        plan.kind is InvocationKind.BENCHMARK_PIPELINE
+        and (plan.run_scored or plan.run_pressure_sweep)
+    )
 
 
 def scored_run_follows(args: argparse.Namespace) -> bool:
@@ -78,11 +260,16 @@ def scored_run_follows(args: argparse.Namespace) -> bool:
     A context-pressure sweep or matrix sweep runs scenarios but stores its own
     runs, so it does not carry ``--perf`` samples.
     """
-    return (
-        sends_system_prompt(args)
-        and args.context_pressure_sweep is None
-        and not matrix_requested(args)
-    )
+    plan = _effective_plan(args)
+    return plan.kind is InvocationKind.BENCHMARK_PIPELINE and plan.run_scored
+
+
+def has_downstream_after_perf(args: argparse.Namespace) -> bool:
+    """Whether any benchmark stage runs after throughput measurement."""
+    plan = resolve_execution_plan(args)
+    if plan.kind is not InvocationKind.BENCHMARK_PIPELINE or plan.perf_only:
+        return False
+    return plan.run_scored or plan.run_spec_bench or plan.run_pressure_sweep or plan.run_plugins
 
 
 def _selected_plugin_flags(args: argparse.Namespace) -> list[str]:

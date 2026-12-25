@@ -878,3 +878,105 @@ def test_final_panel_annotates_parallel_load() -> None:
 
     par_out = _render_cli(_print_final_panel, "test-model", replace(solo, parallel=4), elapsed=12.0)
     assert "(median turn: 2.5s, --parallel 4 load)" in par_out
+
+
+@pytest.mark.asyncio
+async def test_display_phase_concurrent_audits_and_footer_guards() -> None:
+    from tool_eval_bench.cli.display import DisplayPhase
+
+    display = BenchmarkDisplay(
+        model="m",
+        backend="vllm",
+        base_url="http://localhost:8000",
+        scenarios=[],
+    )
+    display.console = Console(file=StringIO(), width=120, no_color=True)
+    assert display._phase is DisplayPhase.IDLE
+    assert "Complete" not in display._build_footer().plain
+
+    # Dirty transient state is cleared on start().
+    display.active_scenarios["STALE"] = None
+    display.active_audits["STALE"] = "STALE Audit · judge"
+    display._audit_heading_printed = True
+    display._warned_unparsed_tool_call = True
+    display.rate_limit = MagicMock(retries=3, pacing_seconds=1.0, total_wait_seconds=4.0)
+
+    display.scenarios = SCENARIOS[:2]
+    with display:
+        assert display._phase is DisplayPhase.RUNNING
+        assert display.active_scenarios == {} and display.active_audits == {}
+        assert display._audit_heading_printed is False
+        assert display._warned_unparsed_tool_call is False
+        assert display.rate_limit is None
+
+        audit_res_1 = ScenarioResult(
+            SCENARIOS[0].id,
+            ScenarioStatus.PASS,
+            2,
+            "ok",
+            decision_audit={"model": "judge", "status": "pending", "request_started": True},
+        )
+        audit_res_2 = ScenarioResult(
+            SCENARIOS[1].id,
+            ScenarioStatus.PASS,
+            2,
+            "ok",
+            decision_audit={"model": "judge", "status": "pending", "request_started": True},
+        )
+        await display.on_scenario_audit(SCENARIOS[0], audit_res_1, "started")
+        await display.on_scenario_audit(SCENARIOS[1], audit_res_2, "started")
+        assert set(display.active_audits) == {SCENARIOS[0].id, SCENARIOS[1].id}
+        assert (
+            f"2 audits active: {SCENARIOS[0].id}, {SCENARIOS[1].id}"
+            in display._build_footer().plain
+        )
+        assert "Complete" not in display._build_footer().plain
+
+        audit_res_1.decision_audit = {
+            "model": "judge",
+            "status": "completed",
+            "request_started": True,
+            "choice": "ok",
+            "probabilities": {"ok": 0.9},
+            "disagreement": False,
+        }
+        await display.on_scenario_audit(SCENARIOS[0], audit_res_1, "completed")
+        assert list(display.active_audits) == [SCENARIOS[1].id]
+        assert SCENARIOS[1].id in display._build_footer().plain
+
+        # Even if results match total, live audit prevents Complete footer.
+        display.results = {SCENARIOS[0].id: audit_res_1, SCENARIOS[1].id: audit_res_2}
+        assert "Complete" not in display._build_footer().plain
+
+        display.set_finished(_make_summary(num_results=2))
+        assert display._phase is DisplayPhase.FINISHED
+
+    # __exit__ calling stop() must preserve FINISHED; plain stop() transitions RUNNING -> STOPPED.
+    assert display._phase is DisplayPhase.FINISHED
+    display.start()
+    assert display._phase is DisplayPhase.RUNNING
+    display.stop()
+    assert display._phase is DisplayPhase.STOPPED
+
+
+@pytest.mark.parametrize(
+    ("audit", "expected"),
+    [
+        ({"status": "completed", "disagreement": False}, "agrees"),
+        ({"status": "completed", "disagreement": True}, "disagrees"),
+        ({"status": "abstained"}, "abstained"),
+        ({"status": "unavailable"}, "unavailable"),
+        ({"status": "completed"}, "unavailable"),
+        ({"status": "completed", "disagreement": None}, "unavailable"),
+        ({"status": "completed", "disagreement": "true"}, "unavailable"),
+        ({"status": "completed", "disagreement": 1}, "unavailable"),
+        ({"status": "pending", "disagreement": False}, "unavailable"),
+        ({"disagreement": False}, "unavailable"),
+    ],
+)
+def test_audit_verdict_requires_completed_bool_disagreement(
+    audit: dict[str, object], expected: str
+) -> None:
+    from tool_eval_bench.cli.display import _audit_verdict
+
+    assert _audit_verdict(audit) == expected

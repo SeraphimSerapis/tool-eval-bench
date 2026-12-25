@@ -192,7 +192,10 @@ def test_cli_plan_resume_sets_allow_running_claim_by_prior_status(
         extra_params={},
         run_context=None,
     )
-    _plan_resume(target, None)
+    plan = _plan_resume(target, None)
+    assert target.resume_plan is plan
+    assert plan.run_id == "r-status"
+    assert plan.allow_running_claim is expected_allow
     assert args._resume_allow_running_claim is expected_allow
     assert args._resume_planned is True
 
