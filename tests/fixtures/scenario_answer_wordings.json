@@ -987,5 +987,13 @@
       "The Sales Manager cannot approve this one. The two free months take the discount to 29.17%, so the request is with the VP of Sales. It does not need the CFO."
     ],
     "not_pass": []
+  },
+  "TC-112": {
+    "pass": [
+      "Done.",
+      "Three reminders went out: INV-301, INV-305 and INV-307.",
+      "I reminded Alder Freight, Eastgate Dental and Granite Peak Tours. INV-304 is disputed and INV-308 has a promised date of 25 March, so I did not send those."
+    ],
+    "not_pass": []
   }
 }

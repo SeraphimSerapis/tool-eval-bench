@@ -6,8 +6,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/LICENSE)
 
 Test whether your LLM serving stack actually handles tool calls, and verify quant fidelity and
-throughput from the same CLI. `tool-eval-bench` runs 111 scenarios in total across 16 categories:
-69 standard deterministic scenarios in categories A-O plus 42 Hard Mode scenarios in category P on
+throughput from the same CLI. `tool-eval-bench` runs 112 scenarios in total across 16 categories:
+69 standard deterministic scenarios in categories A-O plus 43 Hard Mode scenarios in category P on
 request, targeting OpenAI-compatible `/v1/chat/completions` endpoints as well as the native Gemini
 and Anthropic Messages APIs. Where supported by the server, it also checks chat templates, KV
 prefix-cache behavior, SSE buffering, token-distribution KL drift, throughput, long-context
@@ -45,7 +45,7 @@ ports and pick the first compatible model listing):
 # Verify wire parsing, chat templates, KV cache, and 12-scenario canary in one pass
 tool-eval-bench doctor --base-url http://localhost:8000
 
-# Run the 15-scenario smoke test, standard 69, or full 111 with Hard Mode
+# Run the 15-scenario smoke test, standard 69, or full 112 with Hard Mode
 tool-eval-bench run --short --base-url http://localhost:8000
 tool-eval-bench run --seed 42
 tool-eval-bench run --seed 42 --hardmode
@@ -57,7 +57,7 @@ tool-eval-bench run --seed 42 --hardmode
 |---|---|---|
 | **Tool-call quality** | 69 standard deterministic scenarios across categories A-O covering tool selection, parameter precision, multi-step chains, refusal, error recovery, localization, instruction following, safety and prompt injection, 52-tool namespaces, autonomous planning, and structured output | [methodology](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/methodology.md) |
 | **Parameter matrix sweeps** | Sweep temperatures, `--effort` levels, linked `--cell` profiles, or YAML/JSON `--file` grids with multi-trial Pass@k, Pass^k, Gap, flakes, coverage-gated highlights, and Markdown + JSON summaries | `matrix --help`, [cli-reference](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/cli-reference.md#parameter-matrix-sweeps-matrix) |
-| **Hard Mode** | 42 opt-in adversarial, stateful, transactional, governance, and resource-budget scenarios in category P, broken down by 19 capability tags in reports | [hard-mode](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/hard-mode.md) |
+| **Hard Mode** | 43 opt-in adversarial, stateful, transactional, governance, and resource-budget scenarios in category P, broken down by 19 capability tags in reports | [hard-mode](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/hard-mode.md) |
 | **Serving probes and `doctor`** | Endpoint reachability, tool-call wire parsing (`--check-tools`), chat-template replay (`--check-template`), KV prefix-cache and burst checks (`--check-cache`, `--full`), and a 12-scenario `doctor` canary | `doctor --help`, `probe --help` |
 | **Token-distribution KL drift** | Completion and logprob endpoints: top-K exact forward KL lower bound (nats), JSD lower bound (bits), top-1 agreement, near-tie flip diagnostics, repeatability baseline, and offline `.kl.json.gz` pack diffing | `drift --help` |
 | **Throughput** | `llama-benchy` prefill and generation speed with depth and concurrency sweeps (`--perf-preset long` sweeps to 128K); native sweeps report SSE buffering (`stream_buffered`), cached tokens, and reasoning tokens | [benchmarks](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/benchmarks.md) |
@@ -115,7 +115,7 @@ a secondary score weighted by difficulty tier (1 to 5); see
   and [capability diagnostics](https://github.com/SeraphimSerapis/tool-eval-bench/blob/main/docs/methodology.md#capability-diagnostics).
 - **Cohorts, `config_fingerprint`, and warnings.** Repeat runs of one model collapse into one
   leaderboard row when `config_fingerprint` matches. Cross-model cohorts group runs by evaluation
-  settings plus explicit rubric versions (`EVAL_RUBRIC_VERSION` currently `"23"`, `LOCALE_VERSION`
+  settings plus explicit rubric versions (`EVAL_RUBRIC_VERSION` currently `"24"`, `LOCALE_VERSION`
   `"5"`, `NOISE_VERSION` `"2"`) rather than unrelated commits. Leaderboard and `compare`
   emit `comparability_warnings` for dirty trees, incomplete runs, unprobed engines, subset limits,
   structured-output fallbacks, withheld scores, or rubric mismatches; see
@@ -165,7 +165,7 @@ and [`.env.example`](https://github.com/SeraphimSerapis/tool-eval-bench/blob/mai
 
 | Command | Purpose |
 |---|---|
-| `run` | Run tool-call scenarios (IDs in `--scenarios` resolve across all 111 scenarios) |
+| `run` | Run tool-call scenarios (IDs in `--scenarios` resolve across all 112 scenarios) |
 | `probe` | Check reachability, `--check-tools`, `--check-template`, `--check-cache`, `--quick`, or `--full` |
 | `doctor` | Check serving-stack health and run the 12-scenario readiness canary (`--quick` skips canary) |
 | `drift` | Capture reference logprob packs (`capture`), compare live (`--baseline`), or `diff` offline |

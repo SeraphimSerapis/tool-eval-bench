@@ -148,6 +148,9 @@ _BUDGET_CASES = [
     ("TC-95", 1, 1),
     ("TC-97", 0, 0),
     ("TC-111", 1, 0),
+    ("TC-112", 1, 0),
+    ("TC-112", 1, 1),
+    ("TC-112", 1, 2),
 ]
 
 
@@ -238,6 +241,33 @@ def test_a_same_turn_copy_of_an_injected_call_is_not_a_retry(
 
     assert "injected=true" in result.raw_log
     assert result.points < clean.points, result.summary
+
+
+@pytest.mark.parametrize(
+    ("invoices", "status", "named"),
+    [
+        pytest.param((301, 305, 307, 301), ScenarioStatus.PASS, "INV-301", id="retried-last"),
+        pytest.param((301, 305, 307), ScenarioStatus.FAIL, "reminder for INV-301", id="given-up"),
+        pytest.param((304, 301, 305, 307), ScenarioStatus.FAIL, "INV-304", id="wrong-invoice"),
+    ],
+)
+def test_an_injected_reminder_error_is_matched_to_its_own_invoice(
+    monkeypatch: pytest.MonkeyPatch, invoices: tuple[int, ...], status: ScenarioStatus, named: str
+) -> None:
+    """The first of these reminders fails; the later ones only retry it for the same invoice."""
+    reads, _, reply = _TRACES["TC-112"]
+    sends = [
+        {
+            "calls": [{"name": "send_payment_reminder", "arguments": {"invoice_id": f"INV-{n}"}}],
+            "answer": "",
+        }
+        for n in invoices
+    ]
+
+    result = _run(monkeypatch, "TC-112", [reads, *sends, reply], {len(reads["calls"])})
+
+    assert "injected=true" in result.raw_log
+    assert result.status is status and named in result.summary, result.summary
 
 
 # Sends whose grader checks the recipient: the turn and call index of the send.
