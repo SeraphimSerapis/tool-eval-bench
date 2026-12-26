@@ -759,3 +759,243 @@ class TestCheckerGapCoverage:
         assert check_instruction("detectable_format:json_format", response, {}) is False
         res = evaluate_prompt(response, ["detectable_format:json_format"], [{}])
         assert res.prompt_pass is False and res.instruction_results[0].error is None
+
+
+class TestCheckerHardeningRegressions:
+    """Regressions for CRLF paragraphs, contractions, postscripts, and language detection."""
+
+    @pytest.mark.parametrize(
+        ("response", "kwargs", "expected"),
+        [
+            pytest.param(
+                "First paragraph.\r\n\r\nSecond paragraph.\r\n\r\nThird paragraph.",
+                {"num_paragraphs": 3, "nth_paragraph": 2, "first_word": "second"},
+                True,
+                id="crlf-pass",
+            ),
+            pytest.param(
+                "First.\r\rSecond.",
+                {"num_paragraphs": 2, "nth_paragraph": 2, "first_word": "second"},
+                True,
+                id="cr-pass",
+            ),
+            pytest.param(
+                "First paragraph.\r\n\r\nWrong word.",
+                {"num_paragraphs": 2, "nth_paragraph": 2, "first_word": "second"},
+                False,
+                id="crlf-wrong-first-word",
+            ),
+        ],
+    )
+    def test_nth_paragraph_first_word_normalizes_line_endings(
+        self, response: str, kwargs: dict, expected: bool
+    ) -> None:
+        assert (
+            check_instruction("length_constraints:nth_paragraph_first_word", response, kwargs)
+            is expected
+        )
+        res = evaluate_prompt(
+            response,
+            ["length_constraints:nth_paragraph_first_word"],
+            [kwargs],
+        )
+        assert res.prompt_pass is expected
+
+    @pytest.mark.parametrize(
+        ("prompt", "response", "expected"),
+        [
+            pytest.param(
+                "Choose from the following options. Don't explain; you can't add prose: 'yes' or 'no'.",
+                "t explain; you can",
+                False,
+                id="contraction-span-not-extracted-single-quotes",
+            ),
+            pytest.param(
+                "Choose from the following options. Don't explain; you can't add prose: 'yes' or 'no'.",
+                "yes",
+                True,
+                id="single-quoted-option-with-contractions",
+            ),
+            pytest.param(
+                'Choose from the following: Don\'t hedge; you can\'t pick both. Answer "alpha" or "beta".',
+                "t hedge; you can",
+                False,
+                id="contraction-span-not-extracted-double-quotes",
+            ),
+            pytest.param(
+                'Choose from the following: Don\'t hedge; you can\'t pick both. Answer "alpha" or "beta".',
+                "alpha",
+                True,
+                id="double-quoted-option-with-contractions",
+            ),
+        ],
+    )
+    def test_constrained_response_ignores_contraction_apostrophes(
+        self, prompt: str, response: str, expected: bool
+    ) -> None:
+        assert (
+            check_instruction(
+                "detectable_format:constrained_response",
+                response,
+                {"prompt": prompt},
+            )
+            is expected
+        )
+
+    @pytest.mark.parametrize(
+        ("response", "marker", "expected"),
+        [
+            pytest.param("Main text.\n\np. p. s. Remember this.", "p.p.s", True, id="lower-pps"),
+            pytest.param("Main text.\n\np. s. Remember this.", "p.s.", True, id="lower-ps"),
+            pytest.param("Main text.\n\nP.S. Wrong marker.", "p.p.s", False, id="lower-pps-reject"),
+            pytest.param("Main text.\n\n_P.S._ Remember this.", "P.S.", True, id="underscore-ps"),
+            pytest.param("Main text.\n\n__P.S.__ Remember this.", "P.S.", True, id="bold-us-ps"),
+            pytest.param("Main text.\n\n_P.P.S_ Extra note.", "P.P.S", True, id="underscore-pps"),
+            pytest.param("Main text.\n\n_P.P.S._ Extra note.", "P.P.S.", True, id="us-pps-dot"),
+            pytest.param("Main text.\n\n_P.S._ Wrong marker.", "P.P.S", False, id="us-pps-reject"),
+        ],
+    )
+    def test_postscript_lowercase_markers_and_underscore_emphasis(
+        self, response: str, marker: str, expected: bool
+    ) -> None:
+        assert (
+            check_instruction(
+                "detectable_content:postscript",
+                response,
+                {"postscript_marker": marker},
+            )
+            is expected
+        )
+
+    @pytest.mark.parametrize(
+        ("response", "language", "expected"),
+        [
+            # Competing-language rejections for non-English Latin targets.
+            pytest.param(
+                "Con una respuesta para el proyecto que tiene los datos.",
+                "it",
+                False,
+                id="spanish-rejected-as-italian",
+            ),
+            pytest.param(
+                "Para que una persona comprenda el tema y los detalles.",
+                "pt",
+                False,
+                id="spanish-rejected-as-portuguese",
+            ),
+            pytest.param(
+                "We have non-trivial cost per item and that is clear for you.",
+                "it",
+                False,
+                id="english-rejected-as-italian",
+            ),
+            pytest.param(
+                "Questa è una risposta in italiano per il progetto con i dettagli.",
+                "it",
+                True,
+                id="valid-italian-passes",
+            ),
+            pytest.param(
+                "Esta resposta não está em português para uma prova com todos os dados.",
+                "pt",
+                True,
+                id="valid-portuguese-passes",
+            ),
+            # Kana rejection for Chinese (zh) while preserving valid Chinese and Japanese.
+            pytest.param("日本語漢字文章です", "zh", False, id="kanji-majority-ja-rejected-as-zh"),
+            pytest.param(
+                "東京大学の研究発表です", "zh", False, id="kanji-plus-kana-rejected-as-zh"
+            ),
+            pytest.param("東京大学の研究発表です", "ja", True, id="kanji-plus-kana-passes-ja"),
+            pytest.param("你好世界这是中文回复", "zh", True, id="pure-chinese-passes-zh"),
+            # Short FR/ES/DE/IT greetings rejected when English is required.
+            pytest.param(
+                "Bonjour, comment allez-vous? Je suis ravi de vous rencontrer.",
+                "en",
+                False,
+                id="short-fr-greeting-rejected-as-en",
+            ),
+            pytest.param("Oui, merci beaucoup!", "en", False, id="brief-fr-rejected-as-en"),
+            pytest.param(
+                "¡Hola! ¿Cómo estás? Buenos días.",
+                "en",
+                False,
+                id="accented-es-greeting-rejected-as-en",
+            ),
+            pytest.param(
+                "Buenos días, ¿cómo está usted?",
+                "en",
+                False,
+                id="accented-es-esta-rejected-as-en",
+            ),
+            pytest.param(
+                "Hola, buenos dias, gracias!",
+                "en",
+                False,
+                id="unaccented-es-greeting-rejected-as-en",
+            ),
+            pytest.param(
+                "Hallo, wie geht es dir? Danke!",
+                "en",
+                False,
+                id="short-de-greeting-rejected-as-en",
+            ),
+            pytest.param(
+                "Guten Morgen! Ich freue mich, Sie zu sehen.",
+                "en",
+                False,
+                id="formal-de-greeting-rejected-as-en",
+            ),
+            pytest.param(
+                "Ciao, come stai? Molto piacere!",
+                "en",
+                False,
+                id="short-it-greeting-rejected-as-en",
+            ),
+            pytest.param("Buongiorno, grazie!", "en", False, id="brief-it-rejected-as-en"),
+            # Short Spanish / German greetings still pass their own language.
+            pytest.param(
+                "¡Hola! ¿Cómo estás? Buenos días.",
+                "es",
+                True,
+                id="accented-es-greeting-passes-es",
+            ),
+            pytest.param("Ich bin ein Freund.", "de", True, id="short-de-ein-passes-de"),
+            # Short English replies and common English word collision counterexamples pass.
+            pytest.param("Hello world", "en", True, id="short-en-hello-world"),
+            pytest.param("Yes, thanks!", "en", True, id="short-en-yes-thanks"),
+            pytest.param("Hi, please wait — we can help.", "en", True, id="short-en-polite"),
+            pytest.param(
+                "My son attended Comic Con yesterday.",
+                "en",
+                True,
+                id="en-prose-with-son-and-con",
+            ),
+            pytest.param(
+                "My son visited Como last summer.",
+                "en",
+                True,
+                id="en-prose-with-son-and-como",
+            ),
+            pytest.param(
+                "Old batteries die inside a recycling bin.",
+                "en",
+                True,
+                id="en-prose-with-bin-and-die",
+            ),
+            pytest.param(
+                "Say bonjour to everyone tomorrow.",
+                "en",
+                True,
+                id="en-with-single-foreign-loanword",
+            ),
+            pytest.param("Thanks, ciao!", "en", True, id="short-en-with-single-loanword"),
+        ],
+    )
+    def test_response_language_competing_kana_and_short_greetings(
+        self, response: str, language: str, expected: bool
+    ) -> None:
+        assert (
+            check_instruction("language:response_language", response, {"language": language})
+            is expected
+        )
