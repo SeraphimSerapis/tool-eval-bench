@@ -2934,7 +2934,13 @@ async def test_stream_non_sse_fallback_degrades_on_invalid_bytes_and_deep_json(
 
 
 def test_sse_and_adapter_helpers_survive_deep_json_and_bad_ipv6_url() -> None:
-    from tool_eval_bench.adapters.anthropic import _apply_streamed_input_json, _parse_arguments
+    from tool_eval_bench.adapters.anthropic import (
+        _parse_arguments,
+        _parse_streamed_input_json,
+        _RawArgs,
+        _resolve_tool_args,
+        _StreamingArgs,
+    )
     from tool_eval_bench.adapters.gemini import _to_gemini_contents, _tool_result_response
     from tool_eval_bench.adapters.openai_compat import _has_complete_object_json
     from tool_eval_bench.adapters.wire_format import detect_wire_format
@@ -2955,9 +2961,8 @@ def test_sse_and_adapter_helpers_survive_deep_json_and_bad_ipv6_url() -> None:
     assert _has_complete_object_json("42") is False
     assert _has_complete_object_json('{"ok": true}') is True
     assert _parse_arguments(deep) == {}
-    block: dict[str, Any] = {"type": "tool_use", "input": {}}
-    _apply_streamed_input_json(block, [deep])
-    assert block["input"] == {} and block["_raw_arguments"] == deep
+    assert _parse_streamed_input_json(deep) == _RawArgs(raw=deep)
+    assert _resolve_tool_args(_StreamingArgs(fragments=[deep])) == _RawArgs(raw=deep)
     assert _tool_result_response(deep, "fn") == {"result": deep}
     contents, _ = _to_gemini_contents(
         [

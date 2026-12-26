@@ -337,59 +337,6 @@ def _build_command_parts(
     return head, tail
 
 
-def _build_command(
-    base_url: str,
-    model: str,
-    *,
-    api_key: str | None = None,
-    tokenizer: str | None = None,
-    pp: list[int] | None = None,
-    tg: list[int] | None = None,
-    depths: list[int] | None = None,
-    concurrency_levels: list[int] | None = None,
-    runs: int = 3,
-    latency_mode: str = "generation",
-    no_cache: bool = True,
-    skip_coherence: bool = False,
-    skip_warmup: bool = False,
-    backend: str | None = None,
-    output_file: str | None = None,
-    extra_args: list[str] | None = None,
-    enable_prefix_caching: bool = False,
-) -> list[str]:
-    """Build the llama-benchy command line.
-
-    ``enable_prefix_caching`` turns on llama-benchy's ``--enable-prefix-caching``
-    mode; see :func:`_parse_benchmark_entry` for the two rows it produces.
-    Returns the full argument list suitable for ``asyncio.create_subprocess_exec``.
-    """
-    head, tail = _build_command_parts(
-        base_url,
-        model,
-        tokenizer=tokenizer,
-        pp=pp,
-        tg=tg,
-        depths=depths,
-        concurrency_levels=concurrency_levels,
-        runs=runs,
-        latency_mode=latency_mode,
-        no_cache=no_cache,
-        skip_coherence=skip_coherence,
-        skip_warmup=skip_warmup,
-        backend=backend,
-        output_file=output_file,
-        extra_args=extra_args,
-        enable_prefix_caching=enable_prefix_caching,
-    )
-
-    # llama-benchy 0.4.x only reads endpoint credentials from --api-key.
-    # Respect an explicit pass-through value so existing --benchy-args
-    # workarounds do not produce duplicate options.
-    if api_key and not _has_flag(extra_args, "--api-key"):
-        return [*head, "--api-key", api_key, *tail]
-    return [*head, *tail]
-
-
 # ---------------------------------------------------------------------------
 # Parse JSON output → ThroughputSample
 # ---------------------------------------------------------------------------
@@ -463,7 +410,7 @@ def _labeled_prefill_tokens(
     Match llama-benchy's numerator for each phase: depth for context load,
     prompt for its prefix-cached follow-up, and depth plus prompt for a
     standard run. ``--enable-prefix-caching`` is accepted through
-    ``--benchy-args``; :func:`_build_command` then re-enables ``cache_prompt``
+    ``--benchy-args``; :func:`_build_command_parts` then re-enables ``cache_prompt``
     so the follow-up really reuses the prefix despite ``--no-cache``.
     """
     if is_ctx_prefill:

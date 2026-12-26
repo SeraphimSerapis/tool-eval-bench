@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from tool_eval_bench.adapters.wire_format import resolve_wire_format
+from tool_eval_bench.cli.command_registry import REVIEWER
 from tool_eval_bench.cli.helpers import parse_json_object_arg, read_prompt_option
 from tool_eval_bench.cli.provider_env import ProviderSettings, resolve_provider
 from tool_eval_bench.domain.effort import effort_extra_params
@@ -136,29 +137,7 @@ def _normalize_connection(
 
 
 #: Every ``--reviewer*`` destination; any of them set enables the reviewer.
-REVIEWER_DESTS = (
-    "reviewer",
-    "reviewer_base_url",
-    "reviewer_model",
-    "reviewer_api_key",
-    "reviewer_provider",
-    "reviewer_format",
-    "reviewer_header",
-    "reviewer_session_header",
-    "reviewer_scope",
-    "reviewer_max_rounds",
-    "reviewer_temperature",
-    "reviewer_top_p",
-    "reviewer_top_k",
-    "reviewer_min_p",
-    "reviewer_repeat_penalty",
-    "reviewer_think",
-    "reviewer_seed",
-    "reviewer_timeout",
-    "reviewer_backend_kwargs",
-    "reviewer_system_prompt",
-    "reviewer_system_prompt_file",
-)
+REVIEWER_DESTS = REVIEWER
 
 #: ``--reviewer-*`` sampling flag -> the extra-params key the main flag sets.
 _SAMPLING_KEYS = (

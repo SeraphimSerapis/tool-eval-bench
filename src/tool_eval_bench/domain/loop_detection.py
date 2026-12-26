@@ -182,34 +182,3 @@ def detect_degenerate_loop(text: str | None) -> LoopDetectionResult:
         return char_hit
 
     return NoLoop()
-
-
-def detect_script_collapse(
-    text: str,
-    *,
-    min_alpha: int = 16,
-    threshold: float = 0.05,
-) -> tuple[bool, float]:
-    """Detect script collapse when non-ASCII alphabetic characters exceed *threshold*.
-
-    Non-alphabetic characters (punctuation, smart quotes, emojis, digits) are
-    excluded from both counts so typographic symbols do not trigger false alarms.
-    Returns ``(collapsed, non_ascii_alpha_ratio)``.
-    """
-    if not text:
-        return False, 0.0
-
-    alpha_count = 0
-    non_ascii_alpha = 0
-    for ch in text:
-        if ch.isalpha():
-            alpha_count += 1
-            if not ch.isascii():
-                non_ascii_alpha += 1
-
-    if alpha_count == 0:
-        return False, 0.0
-
-    ratio = non_ascii_alpha / alpha_count
-    collapsed = alpha_count >= min_alpha and ratio >= threshold
-    return collapsed, ratio

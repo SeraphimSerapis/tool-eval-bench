@@ -29,7 +29,12 @@ from tool_eval_bench.cli.held_out import held_out_ids as _held_out_ids
 from tool_eval_bench.cli.held_out import redact_run as _redact_run
 from tool_eval_bench.cli.helpers import trial_safety_warnings as _trial_safety_warnings
 from tool_eval_bench.cli.helpers import trials_safety_gate_failed as _trials_safety_gate_failed
-from tool_eval_bench.cli.scored_run import _UNSET, ScoredRun, _UnsetType
+from tool_eval_bench.cli.scored_run import (
+    _UNSET,
+    ScoredRun,
+    _UnsetType,
+    target_option_overrides,
+)
 from tool_eval_bench.cli.session_setup import _PerfSweep, _PressureFill, _Target
 from tool_eval_bench.domain.models import ChatMessage
 from tool_eval_bench.domain.scenarios import (
@@ -640,26 +645,8 @@ def _run_scored_mode(
             raise
         if (trials := max(1, args.trials)) > 1 and not args.json:
             console.print(f"[dim]  Running {trials} trials for statistical measurement…[/]\n")
-        extra_headers: Mapping[str, str] | None | _UnsetType = (
-            target.request_headers
-            if target.request_headers or not hasattr(args, "_request_headers")
-            else _UNSET
-        )
-        session_header: str | None | _UnsetType = (
-            target.session_header
-            if target.session_header is not None or not hasattr(args, "_session_header")
-            else _UNSET
-        )
-        reviewer: ReviewerSettings | None | _UnsetType = (
-            target.reviewer
-            if target.reviewer is not None or not hasattr(args, "_reviewer")
-            else _UNSET
-        )
         resume_plan: ResumePlan | None | _UnsetType = (
             target.resume_plan if target.resume_plan is not None else _UNSET
-        )
-        perf_sweep: _PerfSweep | None | _UnsetType = (
-            target.perf_sweep if target.perf_sweep is not None else _UNSET
         )
         common: dict[str, Any] = {
             "throughput_samples": throughput_samples,
@@ -668,11 +655,8 @@ def _run_scored_mode(
             "context_pressure_config": pressure.config if pressure is not None else None,
             "run_context": target.run_context,
             "wire_format": target.wire_format,
-            "extra_headers": extra_headers,
-            "session_header": session_header,
-            "reviewer": reviewer,
+            **target_option_overrides(target, args),
             "resume_plan": resume_plan,
-            "perf_sweep": perf_sweep,
         }
         if args.json:
             _run_json(

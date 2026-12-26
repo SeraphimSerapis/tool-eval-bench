@@ -51,7 +51,7 @@ RUN_CONTROL = (
     "system_prompt_file",
 )
 DECISION_JUDGE = ("decision_judge", "decision_judge_base_url", "decision_judge_model")
-# Kept in step with cli.reviewer.REVIEWER_DESTS (tests/test_reviewer_cli.py).
+# Re-exported as cli.reviewer.REVIEWER_DESTS (tests/test_reviewer_cli.py).
 REVIEWER = (
     "reviewer",
     "reviewer_base_url",

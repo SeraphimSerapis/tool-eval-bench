@@ -15,7 +15,7 @@ import argparse
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
 from tool_eval_bench.application.decision_audit import decision_judge_config, with_selected_checks
 from tool_eval_bench.application.reviewer import resolve_reviewer, reviewer_config
@@ -50,6 +50,55 @@ class _PerfSweepLike(Protocol):
 
     @property
     def incomplete(self) -> bool: ...
+
+
+if TYPE_CHECKING:
+
+    class _TargetOptionsLike(Protocol):
+        @property
+        def request_headers(self) -> Mapping[str, str]: ...
+
+        @property
+        def session_header(self) -> str | None: ...
+
+        @property
+        def reviewer(self) -> ReviewerSettings | None: ...
+
+        @property
+        def perf_sweep(self) -> _PerfSweepLike | None: ...
+
+
+class TargetOptionOverrides(TypedDict):
+    """Resolved optional kwargs shared by resume checks and scored runners."""
+
+    extra_headers: Mapping[str, str] | None | _UnsetType
+    session_header: str | None | _UnsetType
+    reviewer: ReviewerSettings | None | _UnsetType
+    perf_sweep: _PerfSweepLike | None | _UnsetType
+
+
+def target_option_overrides(
+    target: _TargetOptionsLike, args: argparse.Namespace
+) -> TargetOptionOverrides:
+    """Map ``_Target`` fields to explicit overrides or ``_UNSET`` legacy fallbacks."""
+    return {
+        "extra_headers": (
+            target.request_headers
+            if target.request_headers or not hasattr(args, "_request_headers")
+            else _UNSET
+        ),
+        "session_header": (
+            target.session_header
+            if target.session_header is not None or not hasattr(args, "_session_header")
+            else _UNSET
+        ),
+        "reviewer": (
+            target.reviewer
+            if target.reviewer is not None or not hasattr(args, "_reviewer")
+            else _UNSET
+        ),
+        "perf_sweep": target.perf_sweep if target.perf_sweep is not None else _UNSET,
+    }
 
 
 @dataclass(frozen=True)

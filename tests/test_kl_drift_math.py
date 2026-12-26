@@ -950,3 +950,40 @@ def test_distribution_integrity_capability_and_pack_state_invariants() -> None:
     assert unsealed.is_sealed is False and unsealed.effective_content_sha256 is None
     sealed = replace(unsealed, content_sha256="abc123")
     assert sealed.is_sealed is True and sealed.effective_content_sha256 == "abc123"
+
+
+def test_deployment_to_dict_redacts_url_and_matches_pack_payload() -> None:
+    dep = DriftDeploymentInfo(
+        model="m-test",
+        backend="vllm",
+        base_url="https://user:secret@host.example:8000/v1?token=leak",
+        engine_name="vllm",
+        engine_version="0.8.0",
+        quantization="fp8",
+        server_model_id="org/m-test",
+        server_model_root="/models/m-test",
+        endpoint_identity="vllm@host.example",
+        vocabulary_sha256="a" * 64,
+        tokenizer_id="org/m-test",
+        route_used="openai_completions",
+    )
+    serialized = dep.to_dict()
+    assert serialized == {
+        "model": "m-test",
+        "backend": "vllm",
+        "base_url": "https://***:8000/v1",
+        "engine_name": "vllm",
+        "engine_version": "0.8.0",
+        "quantization": "fp8",
+        "server_model_id": "org/m-test",
+        "server_model_root": "/models/m-test",
+        "endpoint_identity": "vllm@host.example",
+        "vocabulary_sha256": "a" * 64,
+        "tokenizer_id": "org/m-test",
+        "route_used": "openai_completions",
+    }
+    pack = replace(TestDriftPackStorage._sample_pack(), deployment=dep)
+    assert pack_to_payload(pack)["deployment"] == serialized
+
+    empty_url_dep = DriftDeploymentInfo(model="m-empty", backend="vllm", base_url="")
+    assert empty_url_dep.to_dict()["base_url"] == ""

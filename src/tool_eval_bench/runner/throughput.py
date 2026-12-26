@@ -21,6 +21,7 @@ from typing import Any
 
 from tool_eval_bench.domain.adapters import extract_openai_usage_tokens
 from tool_eval_bench.domain.measurement import MeasurementClient, MeasurementClientFactory
+from tool_eval_bench.domain.stats import percentile as percentile
 from tool_eval_bench.runner.throughput_prompt import (
     _DEFAULT_CHARS_PER_TOKEN,
     _FILLER_PARAGRAPH,
@@ -332,16 +333,6 @@ def _tool_delta_text(tool_delta: Any) -> str:
         if isinstance(args, str) and args:
             parts.append(args)
     return "".join(parts)
-
-
-def percentile(values: Sequence[float], q: float) -> float:
-    """Linear-interpolated percentile, ``q`` in [0, 100]; 0.0 for empty input."""
-    if not values:
-        return 0.0
-    ordered = sorted(values)
-    rank = (len(ordered) - 1) * q / 100.0
-    lo, hi = math.floor(rank), math.ceil(rank)
-    return ordered[lo] + (ordered[hi] - ordered[lo]) * (rank - lo)
 
 
 @dataclass(frozen=True)

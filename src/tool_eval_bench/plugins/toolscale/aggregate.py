@@ -301,13 +301,6 @@ def _paired_effect_from_acc(a: dict[int, float], b: dict[int, float]) -> dict[st
     }
 
 
-def _paired_effect(
-    a_rows: list[dict[str, Any]], b_rows: list[dict[str, Any]]
-) -> dict[str, Any] | None:
-    """Mean of per-target ``acc(a) - acc(b)`` with a bootstrap interval over targets."""
-    return _paired_effect_from_acc(_per_target_accuracy(a_rows), _per_target_accuracy(b_rows))
-
-
 def _cell_key(count: int, similarity: str, **axes: str) -> tuple[Any, ...]:
     return (count, similarity, *(axes[axis] for axis, _ in AXES))
 
