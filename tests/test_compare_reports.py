@@ -1246,3 +1246,91 @@ def test_summary_conclusion_skips_reliability_when_only_one_report_sets_pass_k(t
     text = _conclusion(out)
     assert "It has a higher mean score. The runner model scored lower overall." in text
     assert "reliability" not in text
+
+
+def _labels(path):
+    """The two model labels in the header of the metrics table."""
+    page = path.read_text(encoding="utf-8")
+    winner = re.search(r">([^<>]+) \(Winner\)</th>\s*<th[^>]*>([^<>]+)</th>", page)
+    assert winner is not None
+    return winner.groups()
+
+
+@pytest.mark.parametrize("report", ["tool_eval", "summary"])
+@pytest.mark.parametrize(
+    ("winner", "runner", "labels"),
+    [
+        ("org/m-Q8_0.gguf", "org/m-Q4_K_M.gguf", ("GGUF Q8_0", "GGUF Q4_K_M")),
+        ("org/m-GGUF:UD-Q4_K_XL", "org/m-GGUF:IQ4_XS", ("GGUF Q4_K_XL", "GGUF IQ4_XS")),
+        ("org/m-GGUF:Q6_K", "org/m-NVFP4", ("GGUF Q6_K", "NVFP4")),
+        # Without "gguf" in the name, the name is the label, as Ollama tags show.
+        ("llama3.1:8b-q4_K_M", "qwen2.5:7b-q8_0", ("llama3.1:8b-q4_K_M", "qwen2.5:7b-q8_0")),
+        # Equal labels do not say which model is which.
+        (
+            "org/a-GGUF:Q8_0",
+            "org/b-GGUF:Q8_0",
+            ("GGUF Q8_0 (a-GGUF:Q8_0)", "GGUF Q8_0 (b-GGUF:Q8_0)"),
+        ),
+        ("org/a-NVFP4", "org/b-NVFP4", ("NVFP4 (a-NVFP4)", "NVFP4 (b-NVFP4)")),
+        (
+            "one/m-GGUF:Q8_0",
+            "two/m-GGUF:Q8_0",
+            ("GGUF Q8_0 (one/m-GGUF:Q8_0)", "GGUF Q8_0 (two/m-GGUF:Q8_0)"),
+        ),
+        ("org/m-GGUF:Q8_0", "org/m-GGUF:Q8_0", ("GGUF Q8_0", "GGUF Q8_0")),
+        # These names do not give a GGUF type.
+        ("org/a-GGUF", "org/faq80-b", ("a-GGUF", "faq80-b")),
+        ("org/a-GGUF-Q4_K_XL2", "org/b-GGUF-Q3_5", ("a-GGUF-Q4_K_XL2", "b-GGUF-Q3_5")),
+        ("org/a-AWQ-q8", "org/b-q3_2025", ("a-AWQ-q8", "b-q3_2025")),
+    ],
+)
+def test_model_labels_name_the_quantization_of_each_model(tmp_path, report, winner, runner, labels):
+    out = tmp_path / "report.html"
+    make, generate, score = (
+        (_te_run, generate_tool_eval_html, "final_score")
+        if report == "tool_eval"
+        else (_sum_run, generate_summary_html, "mean_score")
+    )
+    generate(
+        make(model_name=winner, model_api=winner, **{score: 90}),
+        make(model_name=runner, model_api=runner, **{score: 60}),
+        str(out),
+    )
+    assert _labels(out) == labels
+
+
+def test_model_labels_use_the_recorded_quantization_when_the_name_has_none(tmp_path):
+    report = (
+        "# Tool-Call Benchmark — m.gguf\n**Final Score**: **{score}**\n\n"
+        "## Run Context\n\n| Setting | Value |\n| --- | --- |\n"
+        "| Model (API) | `m.gguf` |\n| Quantization | {quantization} |\n"
+    )
+    runs = []
+    for score, quantization in ((90, "Q5_K_M"), (60, "GGUF")):
+        source = tmp_path / f"{score}.md"
+        source.write_text(report.format(score=score, quantization=quantization), encoding="utf-8")
+        runs.append(parse_md(str(source)))
+    out = tmp_path / "report.html"
+    generate_tool_eval_html(*runs, str(out))
+    # The generic "GGUF" that a name such as m.gguf gives is not a type.
+    assert _labels(out) == ("GGUF Q5_K_M", "m")
+
+
+@pytest.mark.parametrize(
+    ("winner", "runner", "labels"),
+    [
+        # One alias served two builds of a model.
+        ({"quantization": "Q8_0"}, {"quantization": "Q4_K_M"}, ("local (Q8_0)", "local (Q4_K_M)")),
+        ({"model_root": "org/Foo"}, {"model_root": "org/Bar"}, ("local (Foo)", "local (Bar)")),
+        ({"model_root": "a/Foo"}, {"model_root": "b/Foo"}, ("local (a/Foo)", "local (b/Foo)")),
+        ({"quantization": "Q8_0", "model_root": "org/Foo"}, {}, ("local", "local")),
+    ],
+)
+def test_model_labels_tell_two_models_with_one_api_name_apart(tmp_path, winner, runner, labels):
+    out = tmp_path / "report.html"
+    generate_tool_eval_html(
+        _te_run(**{"model_name": "local", "model_api": "local", "final_score": 90, **winner}),
+        _te_run(**{"model_name": "local", "model_api": "local", "final_score": 60, **runner}),
+        str(out),
+    )
+    assert _labels(out) == labels

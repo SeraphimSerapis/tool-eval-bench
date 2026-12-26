@@ -100,12 +100,32 @@ def prepare_comparison_pair(
         return (s is not None, float(s) if s is not None else -1.0)
 
     w, r = (da, db) if _key(da) >= _key(db) else (db, da)
-    wl_raw, wd = short_label(
-        w["model_name"], w["model_api"], deepseek_alias=deepseek_alias, strip_gguf=strip_gguf
+    (wl_raw, wd), (rl_raw, rd) = (
+        short_label(
+            d["model_name"],
+            d["model_api"],
+            quantization=d.get("quantization") or "",
+            deepseek_alias=deepseek_alias,
+            strip_gguf=strip_gguf,
+        )
+        for d in (w, r)
     )
-    rl_raw, rd = short_label(
-        r["model_name"], r["model_api"], deepseek_alias=deepseek_alias, strip_gguf=strip_gguf
-    )
+    if wl_raw == rl_raw:
+        # Add the first detail that both reports have and that differs.
+        w_details, r_details = (
+            (
+                d["model_api"].split("/")[-1],
+                d["model_api"],
+                (d.get("model_root") or "").split("/")[-1],
+                d.get("model_root"),
+                d.get("quantization"),
+            )
+            for d in (w, r)
+        )
+        for w_detail, r_detail in zip(w_details, r_details, strict=True):
+            if w_detail and r_detail and w_detail != r_detail:
+                wl_raw, rl_raw = f"{wl_raw} ({w_detail})", f"{rl_raw} ({r_detail})"
+                break
     wl_raw += reviewer_suffix(w, short=True)
     rl_raw += reviewer_suffix(r, short=True)
     date_str, ver = date_range_and_version(da, db, version_key)
