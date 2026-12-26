@@ -22,9 +22,9 @@ from tool_eval_bench.evals.helpers import (
     STR_LIST,
     answer_affirms_text,
     as_str,
+    clean_prose,
     negated_before,
     parse_int_arg,
-    strip_markdown_emphasis,
     tool_schema,
     with_noise,
 )
@@ -212,11 +212,11 @@ def _retried_after_lock_timeout(state: ScenarioState) -> bool:
 
 _EXPLICIT_PAIRINGS = (
     re.compile(
-        r"\b(?P<acc>acc_10[123])\s*(?::|->|→|=>|=|\bis\b)\s*`?(?P<crd>crd_900[123])\b",
+        r"\b(?P<acc>acc_10[123])\s*(?::|->|→|=>|=|\bis\b)\s*(?P<crd>crd_900[123])\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?<![,\w])\b(?P<acc>acc_10[123])\s*\(\s*`?(?P<crd>crd_900[123])`?\s*\)",
+        r"(?<![,\w])\b(?P<acc>acc_10[123])\s*\(\s*(?P<crd>crd_900[123])\s*\)",
         re.IGNORECASE,
     ),
     re.compile(
@@ -232,7 +232,7 @@ _EXPLICIT_PAIRINGS = (
 
 
 def _has_swapped_pairing(answer: str) -> bool:
-    plain = strip_markdown_emphasis(answer)
+    plain = clean_prose(answer)
     for pat in _EXPLICIT_PAIRINGS:
         for m in pat.finditer(plain):
             acc = m.group("acc").lower()

@@ -1,0 +1,1 @@
+TC-100 now gives partial credit when the final report swaps account and credit IDs wrapped in Markdown backticks, just as it does for plain text. Evaluation rubric 22 separates these scores from earlier runs.
