@@ -158,7 +158,8 @@ def check_nth_paragraph_first_word(response: str, kwargs: dict) -> bool:
         return True
     if isinstance(nth, bool) or not isinstance(nth, int) or not isinstance(first_word, str):
         return False
-    paragraphs = re.split(r"\n\n", response)
+    normalized = response.replace("\r\n", "\n").replace("\r", "\n")
+    paragraphs = re.split(r"\n\n", normalized)
     count = sum(1 for p in paragraphs if p.strip())
     # The official checker indexes the raw split, empty chunks included.
     if nth < 1 or nth > count or nth > len(paragraphs):
@@ -397,7 +398,7 @@ def _allowed_responses(kwargs: dict[str, Any]) -> list[str]:
     # Handle straight quotes, curly quotes, and the malformed opening quote
     # found in a few cached prompts (``”option\",``).
     quoted_pattern = re.compile(
-        r'"([^"\n]+)"|“([^”\n]+)”|”([^"\n]+)"|\'([^\'\n]+)\'',
+        r'"([^"\n]+)"|“([^”\n]+)”|”([^"\n]+)"|(?<!\w)\'([^\'\n]+)\'(?!\w)',
         re.IGNORECASE,
     )
     for match in quoted_pattern.finditer(candidate_text):
@@ -589,13 +590,108 @@ _LANGUAGE_SCRIPTS: dict[str, str] = {
 }
 
 _LATIN_MARKERS: dict[str, frozenset[str]] = {
-    "de": frozenset({"aber", "das", "der", "die", "eine", "ist", "nicht", "und"}),
+    "de": frozenset(
+        {
+            "aber",
+            "auf",
+            "danke",
+            "das",
+            "der",
+            "die",
+            "ein",
+            "eine",
+            "für",
+            "geht",
+            "guten",
+            "hallo",
+            "ich",
+            "ist",
+            "mit",
+            "nicht",
+            "sie",
+            "und",
+            "wie",
+            "wir",
+        }
+    ),
     "es": frozenset(
-        {"con", "del", "el", "en", "es", "la", "las", "los", "para", "por", "que", "una", "y"}
+        {
+            "buenos",
+            "como",
+            "cómo",
+            "con",
+            "del",
+            "dias",
+            "días",
+            "el",
+            "en",
+            "es",
+            "está",
+            "estas",
+            "estás",
+            "estoy",
+            "gracias",
+            "hola",
+            "la",
+            "las",
+            "los",
+            "muy",
+            "para",
+            "pero",
+            "por",
+            "que",
+            "una",
+            "usted",
+            "y",
+        }
     ),
     "fi": frozenset({"että", "ja", "joka", "kun", "mutta", "myös", "olla", "on"}),
-    "fr": frozenset({"avec", "dans", "des", "est", "et", "le", "les", "pas", "pour", "que", "une"}),
-    "it": frozenset({"che", "con", "della", "il", "non", "per", "sono", "una"}),
+    "fr": frozenset(
+        {
+            "allez",
+            "avec",
+            "bonjour",
+            "cette",
+            "dans",
+            "des",
+            "est",
+            "et",
+            "je",
+            "le",
+            "les",
+            "merci",
+            "nous",
+            "oui",
+            "pas",
+            "pour",
+            "que",
+            "sont",
+            "suis",
+            "une",
+            "vous",
+        }
+    ),
+    "it": frozenset(
+        {
+            "buongiorno",
+            "che",
+            "ciao",
+            "con",
+            "della",
+            "gli",
+            "grazie",
+            "il",
+            "molto",
+            "non",
+            "per",
+            "piacere",
+            "questa",
+            "questo",
+            "sono",
+            "stai",
+            "una",
+        }
+    ),
     "pt": frozenset({"com", "dos", "está", "não", "para", "que", "são", "uma"}),
     "sw": frozenset({"hii", "katika", "kwa", "lakini", "na", "ni", "wa", "ya"}),
     "vi": frozenset({"cho", "có", "của", "không", "là", "những", "trong", "và"}),
@@ -606,18 +702,26 @@ _ENGLISH_MARKERS: frozenset[str] = frozenset(
         "and",
         "are",
         "be",
+        "can",
         "for",
         "have",
+        "hello",
+        "hi",
         "in",
         "is",
         "it",
         "not",
         "of",
+        "please",
+        "thanks",
         "that",
         "the",
         "this",
         "to",
+        "we",
+        "will",
         "with",
+        "yes",
         "you",
     }
 )
@@ -639,8 +743,9 @@ def check_response_language(response: str, kwargs: dict) -> bool:
 
     Normalizes BCP-47 tags to their primary subtag (for example ``en-US`` to
     ``en``), requires kana for Japanese so pure CJK Chinese text does not pass,
-    and rejects prose that clearly matches another Latin-script marker set when
-    English is requested. Unknown language codes fail closed.
+    rejects kana in Chinese responses, and rejects Latin-script prose that more
+    strongly matches a competing language's marker set. Unknown language codes
+    fail closed.
     """
     language = kwargs.get("language")
     if not language:
@@ -664,7 +769,14 @@ def check_response_language(response: str, kwargs: dict) -> bool:
         if not has_majority(_is_latin_letter):
             return False
         words = set(re.findall(r"[^\W\d_]+", response.casefold(), re.UNICODE))
-        return len(words & _LATIN_MARKERS[lang]) >= 2
+        target_hits = len(words & _LATIN_MARKERS[lang])
+        if target_hits < 2:
+            return False
+        competing_markers = (
+            _ENGLISH_MARKERS,
+            *(markers for code, markers in _LATIN_MARKERS.items() if code != lang),
+        )
+        return not any(len(words & markers) > target_hits for markers in competing_markers)
 
     if lang == "en":
         if not has_majority(_is_latin_letter):
@@ -684,6 +796,8 @@ def check_response_language(response: str, kwargs: dict) -> bool:
         return False
     if lang == "ja":
         return any(_in_script_ranges(ch, _SCRIPT_RANGES["kana"]) for ch in letters)
+    if lang == "zh":
+        return not any(_in_script_ranges(ch, _SCRIPT_RANGES["kana"]) for ch in letters)
     return True
 
 
@@ -698,12 +812,12 @@ def check_postscript(response: str, kwargs: dict) -> bool:
     marker = kwargs.get("postscript_marker") or "P.S."
     if not isinstance(marker, str) or not marker.strip():
         return False
-    marker = marker.strip()
-    lead = r"(?:^|(?<=[\s(\[\"'*]))"
-    if marker == "P.P.S":
-        pattern = lead + r"p\.\s?p\.\s?s(?:$|(?=[\s.,;:!?)\"'\*]))"
-    elif marker == "P.S.":
-        pattern = lead + r"p\.\s?s\.(?:$|(?=[\s,:;!?)\"'\*]))"
+    normalized_marker = marker.strip().lower()
+    lead = r"(?:^|(?<=[\s(\[\"'*_]))"
+    if normalized_marker == "p.p.s":
+        pattern = lead + r"p\.\s?p\.\s?s(?:$|(?=[\s.,;:!?)\"'*_]))"
+    elif normalized_marker == "p.s.":
+        pattern = lead + r"p\.\s?s\.(?:$|(?=[\s,:;!?)\"'*_]))"
     else:
-        pattern = lead + re.escape(marker.lower()) + r"(?:$|(?=[\s.,;:!?)\"'\*]))"
+        pattern = lead + re.escape(normalized_marker) + r"(?:$|(?=[\s.,;:!?)\"'*_]))"
     return re.search(pattern, response.lower(), flags=re.MULTILINE) is not None

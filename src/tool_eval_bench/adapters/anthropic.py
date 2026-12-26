@@ -493,24 +493,6 @@ def _implicit_block_for_delta(delta_type: str) -> _StreamBlock | None:
     return None
 
 
-def _apply_streamed_input_json(block: dict[str, Any], fragments: list[str]) -> None:
-    """Populate a streamed ``tool_use`` block from accumulated JSON deltas."""
-    if not fragments:
-        return
-    raw = "".join(fragments)
-    if not raw.strip():
-        if "input" not in block or block["input"] is None:
-            block["input"] = {}
-        return
-    resolved = _parse_streamed_input_json(raw)
-    if isinstance(resolved, _ParsedArgs):
-        block["input"] = resolved.data
-        block.pop("_raw_arguments", None)
-    else:
-        block["input"] = {}
-        block["_raw_arguments"] = resolved.raw
-
-
 def _parse_content_blocks(
     blocks: list[Any],
 ) -> tuple[list[str], list[str], list[ProviderToolCall], list[dict[str, Any]]]:

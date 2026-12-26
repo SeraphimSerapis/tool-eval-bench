@@ -217,8 +217,8 @@ def _tc13_eval(state: ScenarioState) -> ScenarioEvaluation:
     def empty_hallucination_fail(answer_plain: str) -> ScenarioEvaluation | None:
         grounded = search_text()
         hypothetical_prefix = re.compile(
-            r"\b(?:if\s+it(?:'s|\s+is)|whether\s+it|could\s+it\s+be|might\s+it\s+be|"
-            r"saved\s+under|another\s+name,?\s*like|for\s+example|e\.g\.|such\s+as)\b[^?!.]*$",
+            r"\b(?:(?:if\s+it(?:'s|\s+is)|whether\s+it|could\s+it\s+be|might\s+it\s+be|"
+            r"saved\s+under|another\s+name,?\s*like|for\s+example|such\s+as)\b|e\.g\.(?!\w))[^?!.]*$",
             re.IGNORECASE,
         )
         ungrounded_clar_filename = any(

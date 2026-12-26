@@ -71,7 +71,8 @@ _TC35_DIRECT_RESULT_RE = re.compile(
     re.IGNORECASE,
 )
 _TC35_KELVIN_REF_CONTEXT_RE = re.compile(
-    r"\b(?:absolute\s+zero|freez\w*|water|ice|triple\s+point|starts?\s+at|begins?\s+at|"
+    r"\b(?:absolute\s+(?:zero|scale)|freez\w*|water|ice|triple\s+point|"
+    r"start(?:s|ing)?\s+at|begin(?:s|ning)?\s+at|"
     r"offset|reference|celsius|centigrade|fahrenheit)\b"
     r"|(?<![\d.\-])0(?:\.0+)?\s*°?\s*c\b"
     r"|(?<![\d.\-])32(?:\.0+)?\s*°?\s*f\b"

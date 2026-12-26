@@ -75,9 +75,10 @@ function leaderboardRow(row, categories) {
   const total = (row.passes || 0) + (row.partials || 0) + (row.fails || 0);
   const open = () => nav?.openRun(row.run_id);
   const { org, name } = splitModel(row.model);
+  const visibleLabel = org ? `${org} ${name}` : name;
   const ariaLabel = row.reviewer_model
-    ? `Open run for ${row.model} with reviewer ${row.reviewer_model}`
-    : `Open run for ${row.model}`;
+    ? `${visibleLabel}, open run with reviewer ${row.reviewer_model}`
+    : `${visibleLabel}, open run`;
   return h(
     "tr",
     {

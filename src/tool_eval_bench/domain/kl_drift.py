@@ -12,7 +12,9 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
+
+from tool_eval_bench.domain.redaction import redact_url
 
 DRIFT_PACK_FORMAT_VERSION = 1
 DRIFT_METRIC_VERSION = 1
@@ -248,6 +250,23 @@ class DriftDeploymentInfo:
     vocabulary_sha256: str | None = None
     tokenizer_id: str | None = None
     route_used: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-safe, URL-redacted dictionary representation."""
+        return {
+            "model": self.model,
+            "backend": self.backend,
+            "base_url": redact_url(self.base_url),
+            "engine_name": self.engine_name,
+            "engine_version": self.engine_version,
+            "quantization": self.quantization,
+            "server_model_id": self.server_model_id,
+            "server_model_root": self.server_model_root,
+            "endpoint_identity": self.endpoint_identity,
+            "vocabulary_sha256": self.vocabulary_sha256,
+            "tokenizer_id": self.tokenizer_id,
+            "route_used": self.route_used,
+        }
 
 
 @dataclass(frozen=True, slots=True)

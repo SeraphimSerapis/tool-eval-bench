@@ -1159,3 +1159,304 @@ def test_window_capped_unknown_context_and_count_only_needle_all_errored() -> No
         and "No needle was answered" in txt_err
         and "effective context" not in txt_err
     )
+
+
+def _svg_text_fills(svg: str) -> dict[str, list[str]]:
+    """Map stripped SVG <text> content to its list of fill colors."""
+    fills: dict[str, list[str]] = {}
+    for el in _parse(svg).iter():
+        if el.tag == f"{SVG_NS}text":
+            txt = "".join(el.itertext()).strip()
+            fills.setdefault(txt, []).append(el.get("fill") or "")
+    return fills
+
+
+def _cmp_card(
+    model: str,
+    *,
+    score: float | None = None,
+    categories: tuple[CategoryScore, ...] = (),
+    perf: tuple[PerfPoint, ...] = (),
+    needle: NeedleSummary | None = None,
+    accuracy: tuple[AccuracyResult, ...] = (),
+) -> CardData:
+    te = (
+        ToolEvalSummary(
+            score=score,
+            rating="Good",
+            passed=8,
+            partial=1,
+            failed=1,
+            total=10,
+            categories=categories,
+        )
+        if score is not None
+        else None
+    )
+    return CardData(
+        model=model,
+        tool_version="0.21.0",
+        created_at="2026-04-01T00:00:00Z",
+        tool_eval=te,
+        perf=perf,
+        needle=needle,
+        accuracy=accuracy,
+    )
+
+
+def test_comparison_deadbands_and_polarity_parity() -> None:
+    from tool_eval_bench.storage.reports.card._terminal import (
+        _C_FAIL,
+        _C_MUTED,
+        _C_PASS,
+        _C_TEXT2,
+    )
+    from tool_eval_bench.storage.reports.card._theme import FAIL, MUTED, PASS, TEXT_2
+
+    # Sub-deadband deltas must render neutral/muted in both SVG and terminal cards.
+    left_sub = _cmp_card(
+        "model-a",
+        score=80.0,
+        categories=(
+            CategoryScore("A", "Alpha", 80.0),
+            CategoryScore("B", "Beta", 80.0),
+            CategoryScore("C", "Gamma", 80.0),
+        ),
+        perf=(
+            PerfPoint(
+                depth=0,
+                concurrency=1,
+                pp_tps=1024.0,
+                tg_tps=128.0,
+                tg_tps_total=128.0,
+                ttft_ms=1024.0,
+            ),
+        ),
+        needle=NeedleSummary(cells=(), accuracy=0.8000, effective_context=8192),
+        accuracy=(AccuracyResult("GSM8K", 0.7000),),
+    )
+    right_sub = _cmp_card(
+        "model-b",
+        score=80.04,  # < 0.05 pts deadband -> 0.0 pts (neutral)
+        categories=(
+            CategoryScore("A", "Alpha", 80.4),  # < 0.5 deadband -> 0 (muted)
+            CategoryScore("B", "Beta", 80.5),  # == 0.5 boundary -> +1 (better, never muted)
+            CategoryScore("C", "Gamma", 79.5),  # == -0.5 boundary -> −1 (worse)
+        ),
+        perf=(
+            PerfPoint(
+                depth=0,
+                concurrency=1,
+                pp_tps=1028.0,  # +0.390625% (< 0.5% deadband) -> +0.4%
+                tg_tps=128.5,  # +0.390625% (< 0.5% deadband) -> +0.4%
+                tg_tps_total=128.5,
+                ttft_ms=1020.0,  # -0.390625% (< 0.5% deadband) -> −0.4%
+            ),
+        ),
+        needle=NeedleSummary(cells=(), accuracy=0.8004, effective_context=8192),  # 0.04 pp < 0.05
+        accuracy=(AccuracyResult("GSM8K", 0.7004),),  # 0.04 pp < 0.05
+    )
+
+    svg = render_comparison_card_svg(left_sub, right_sub, layout="landscape")
+    fills = _svg_text_fills(svg)
+    assert TEXT_2 in fills["0.0 pts"]
+    assert TEXT_2 in fills["+0.4%"]
+    assert TEXT_2 in fills[f"{fmt.MINUS}0.4%"]
+    assert MUTED in fills["0"]
+    assert PASS in fills["+1"] and MUTED not in fills["+1"]
+    assert FAIL in fills[f"{fmt.MINUS}1"]
+    assert MUTED in fills["0 pp"] and PASS not in fills["0 pp"]
+
+    term_ansi = render_comparison_terminal_card(left_sub, right_sub, width=96, ansi=True)
+    by_label = {re.sub(r"\x1b\[[0-9;]*m", "", ln): ln for ln in term_ansi.splitlines()}
+    tc_line = next(raw for plain, raw in by_label.items() if "Tool Calling" in plain)
+    dec_line = next(raw for plain, raw in by_label.items() if "Decode" in plain)
+    pre_line = next(raw for plain, raw in by_label.items() if "Prefill" in plain)
+    ttft_line = next(raw for plain, raw in by_label.items() if "TTFT" in plain)
+    ndl_line = next(raw for plain, raw in by_label.items() if "Needle" in plain)
+    gsm_line = next(raw for plain, raw in by_label.items() if "GSM8K" in plain)
+    cat_a_line = next(raw for plain, raw in by_label.items() if "Alpha" in plain)
+    cat_b_line = next(raw for plain, raw in by_label.items() if "Beta" in plain)
+    cat_c_line = next(raw for plain, raw in by_label.items() if "Gamma" in plain)
+
+    assert "0.0 pts" in tc_line and f"{_C_TEXT2}0.0 pts" in tc_line
+    assert f"{_C_TEXT2}+0.4%" in dec_line
+    assert f"{_C_TEXT2}+0.4%" in pre_line
+    assert f"{_C_TEXT2}{fmt.MINUS}0.4%" in ttft_line
+    assert f"{_C_MUTED}0 pp" in ndl_line
+    assert f"{_C_MUTED}    0 pp" in gsm_line
+    assert f"{_C_MUTED}   0" in cat_a_line
+    assert f"{_C_PASS}  +1" in cat_b_line and _C_MUTED not in cat_b_line.split("→")[1]
+    assert f"{_C_FAIL}  {fmt.MINUS}1" in cat_c_line
+
+    # Above-deadband regressions and improvements (including TTFT where lower is better)
+    right_big = _cmp_card(
+        "model-b",
+        score=75.0,
+        perf=(
+            PerfPoint(
+                depth=0,
+                concurrency=1,
+                pp_tps=921.6,  # -10%
+                tg_tps=153.6,  # +20%
+                tg_tps_total=153.6,
+                ttft_ms=1228.8,  # +20% (higher TTFT = worse)
+            ),
+        ),
+        needle=NeedleSummary(cells=(), accuracy=0.70, effective_context=4096),
+        accuracy=(AccuracyResult("GSM8K", 0.80),),
+    )
+    svg_big = render_comparison_card_svg(left_sub, right_big, layout="landscape")
+    fills_big = _svg_text_fills(svg_big)
+    assert FAIL in fills_big[f"{fmt.MINUS}5.0 pts"]
+    assert PASS in fills_big["+20%"]
+    assert FAIL in fills_big[f"{fmt.MINUS}10%"]
+    assert FAIL in fills_big["+20%"]  # TTFT higher = worse
+    assert FAIL in fills_big[f"{fmt.MINUS}10.0 pp"]
+    assert PASS in fills_big["+10.0 pp"]
+
+    term_big = render_comparison_terminal_card(
+        left_sub,
+        right_big,
+        comparison={"paired_stats": {"shared_count": 5, "sign_p_value": True}},
+        width=96,
+        ansi=True,
+    )
+    assert f"{_C_FAIL}{fmt.MINUS}5.0 pts" in term_big
+    assert "p=" not in term_big
+    assert f"{_C_PASS}+20%" in term_big
+    assert f"{_C_FAIL}{fmt.MINUS}10%" in term_big
+    assert f"{_C_FAIL}+20%" in term_big
+    assert f"{_C_FAIL}{fmt.MINUS}10.0 pp" in term_big
+    assert f"{_C_PASS}+10.0 pp" in term_big
+
+
+@pytest.mark.parametrize("only_side", ["A", "B"])
+def test_comparison_single_sided_labels_parity(only_side: str) -> None:
+    populated = _cmp_card(
+        "populated",
+        score=88.0,
+        categories=(CategoryScore("A", "Alpha", 88.0),),
+        perf=(
+            PerfPoint(
+                depth=0,
+                concurrency=1,
+                pp_tps=1200.0,
+                tg_tps=100.0,
+                tg_tps_total=100.0,
+                ttft_ms=250.0,
+            ),
+        ),
+        needle=NeedleSummary(cells=(), accuracy=0.95, effective_context=32768),
+        accuracy=(AccuracyResult("MMLU", 0.72),),
+    )
+    empty = _cmp_card("empty")
+    left, right = (populated, empty) if only_side == "A" else (empty, populated)
+    expected = f"{only_side} only"
+
+    svg = render_comparison_card_svg(left, right, layout="landscape")
+    fills = _svg_text_fills(svg)
+    # Tool Calling, Decode, Prefill, TTFT all carry the single-sided label in SVG
+    assert len(fills.get(expected, [])) == 4
+
+    term = render_comparison_terminal_card(left, right, width=96, ansi=False)
+    for prefix in ("Tool Calling", "Decode", "Prefill", "TTFT", "Needle"):
+        row_line = next(ln for ln in term.splitlines() if prefix in ln)
+        assert expected in row_line, (prefix, row_line)
+    # Category and accuracy tables keep dash glyph when single-sided
+    cat_line = next(ln for ln in term.splitlines() if "Alpha" in ln)
+    acc_line = next(ln for ln in term.splitlines() if "MMLU" in ln)
+    assert cat_line.rstrip("│ ").endswith("—")
+    assert acc_line.rstrip("│ ").endswith("—")
+
+
+def test_comparison_non_finite_empty_names_and_category_order_parity() -> None:
+    from tool_eval_bench.storage.reports.card._compare_data import (
+        category_delta,
+        points_delta,
+        pp_delta,
+        relative_delta,
+    )
+
+    # Non-finite values and non-positive baselines on BOTH sides must render "—", never "nan" or "A only".
+    left = _cmp_card(
+        "base",
+        score=math.nan,
+        categories=(
+            CategoryScore("D", "DeltaCat", 50.0),  # A-only -> sorted after shared
+            CategoryScore("C", "CatSmall", 80.0),  # swing 5
+            CategoryScore("B", "CatTieB", 70.0),  # swing 20, code B < Z
+            CategoryScore("Z", "CatTieZ", 70.0),  # swing 20
+            CategoryScore("N", "CatMissing", math.nan),  # non-finite -> swing 0
+        ),
+        perf=(
+            PerfPoint(
+                depth=0, concurrency=1, pp_tps=0.0, tg_tps=50.0, tg_tps_total=50.0, ttft_ms=0.0
+            ),
+        ),
+        needle=NeedleSummary(cells=(), accuracy=math.nan, effective_context=None, errors=4),
+        accuracy=(
+            AccuracyResult("   ", 0.9),
+            AccuracyResult("\x00\x1b", 0.8),
+            AccuracyResult("GSM8K", math.nan),
+        ),
+    )
+    right = _cmp_card(
+        "cand",
+        score=82.0,
+        categories=(
+            CategoryScore("C", "CatSmall", 85.0),
+            CategoryScore("B", "CatTieB", 90.0),
+            CategoryScore("Z", "CatTieZ", 50.0),
+            CategoryScore("N", "CatMissing", 60.0),
+            CategoryScore("E", "EchoCat", 40.0),  # B-only -> sorted after D
+        ),
+        perf=(
+            PerfPoint(
+                depth=0, concurrency=1, pp_tps=500.0, tg_tps=75.0, tg_tps_total=75.0, ttft_ms=120.0
+            ),
+        ),
+        needle=NeedleSummary(cells=(), accuracy=0.90, effective_context=16384),
+        accuracy=(
+            AccuracyResult("   ", 0.5),
+            AccuracyResult("GSM8K", 0.75),
+        ),
+    )
+
+    svg = render_comparison_card_svg(left, right, layout="landscape")
+    svg_txt = _all_text(svg)
+    assert "nan" not in svg_txt.lower()
+    assert "A only" not in svg_txt and "B only" not in svg_txt
+    assert _overlaps(svg) == []
+
+    term = render_comparison_terminal_card(left, right, width=96, ansi=False)
+    assert "nan" not in term.lower()
+    assert "A only" not in term and "B only" not in term
+    # Non-finite needle renders "— → 90%" with "—" delta, not "n/a" or "nan pp"
+    ndl_line = next(ln for ln in term.splitlines() if "Needle" in ln)
+    assert "— → 90%" in ndl_line and ndl_line.rstrip("│ ").endswith("—")
+    # Empty cleaned accuracy names are filtered out; only GSM8K appears under ACCURACY DELTAS
+    acc_section = term.split("ACCURACY DELTAS")[1].split("tool-eval-bench")[0]
+    acc_rows = [ln for ln in acc_section.splitlines() if "→" in ln]
+    assert len(acc_rows) == 1 and "GSM8K" in acc_rows[0]
+
+    # Category ordering must match identically in SVG and terminal: B, Z (swing 20), C (5), N (0/NaN), D, E (single-sided)
+    expected_order = ["CatTieB", "CatTieZ", "CatSmall", "CatMissing", "DeltaCat", "EchoCat"]
+    svg_positions = [svg_txt.index(name) for name in expected_order]
+    term_positions = [term.index(name) for name in expected_order]
+    assert svg_positions == sorted(svg_positions)
+    assert term_positions == sorted(term_positions)
+
+    # Empty-only accuracy cards suppress ACCURACY DELTAS and DELTA SUMMARY when no metrics exist
+    empty_acc_a = _cmp_card("a", accuracy=(AccuracyResult("   ", 0.9),))
+    empty_acc_b = _cmp_card("b", accuracy=(AccuracyResult("\x00", 0.8),))
+    assert "ACCURACY DELTAS" not in _all_text(render_comparison_card_svg(empty_acc_a, empty_acc_b))
+    empty_term = render_comparison_terminal_card(empty_acc_a, empty_acc_b, ansi=False)
+    assert "ACCURACY DELTAS" not in empty_term and "DELTA SUMMARY" not in empty_term
+
+    # Direct helper guards for both-None and non-finite/negative inputs
+    assert points_delta(None, None) == ("—", "muted")
+    assert relative_delta(math.inf, 10.0) == ("—", "muted")
+    assert relative_delta(10.0, -1.0) == ("—", "muted")
+    assert pp_delta(math.nan, 0.5) == ("—", "muted")
+    assert category_delta(math.nan, 50.0) == ("—", "muted")

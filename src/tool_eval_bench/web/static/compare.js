@@ -1,7 +1,19 @@
 // Head-to-head run comparison view with paired 3-tier statistics and McNemar's test.
 
-import { announce, byId, h, icon, preserveFocus, relTime, setChildren, splitModel } from "./dom.js";
-import { fetchJson, fetchScenarioTrace, getCachedScenarioTrace, state } from "./state.js";
+import {
+  announce,
+  byId,
+  cssEscape,
+  h,
+  icon,
+  patchTraceElement,
+  preserveFocus,
+  relTime,
+  setChildren,
+  splitModel,
+  toggleClassToken,
+} from "./dom.js";
+import { ensureScenarioTrace, fetchJson, resolveScenarioTraceState, state } from "./state.js";
 import { chip, disclosureCell, emptyState, renderTable, ring, segmented, spacedBanner, stat } from "./components.js";
 
 let activePairKey = "";
@@ -143,46 +155,13 @@ function vsCard(side, run, selectId, selectedId, toolRuns, onPick) {
   );
 }
 
-function cssEscape(value) {
-  return typeof CSS !== "undefined" && CSS.escape ? CSS.escape(value) : String(value);
-}
-
-function toggleClassToken(el, token, present) {
-  if (!el) return;
-  if (el.classList?.toggle) {
-    el.classList.toggle(token, present);
-    return;
-  }
-  const classes = new Set(String(el.className || "").split(/\s+/).filter(Boolean));
-  if (present) classes.add(token);
-  else classes.delete(token);
-  el.className = [...classes].join(" ");
-}
-
-function compareTraceState(runObj, sid, entry, sideLabel) {
-  if (!entry) return { text: `Not present in run ${sideLabel}`, busy: false, needsFetch: false };
-  if (entry.held_out) return { text: "held out", busy: false, needsFetch: false };
-  if (typeof entry.raw_log === "string") {
-    return { text: entry.raw_log || "No raw trace available.", busy: false, needsFetch: false };
-  }
-  const cached = getCachedScenarioTrace(runObj?.run_id, sid);
-  if (cached) {
-    return {
-      text: cached.held_out ? "held out" : cached.raw_log || "No raw trace available.",
-      busy: false,
-      needsFetch: false,
-    };
-  }
-  return { text: "Loading trace…", busy: true, needsFetch: true };
-}
-
 function patchCompareTrace(sid, side, text, busy) {
   const ws = byId("compare-workspace");
-  const pre = ws?.querySelector?.(`[data-detail-for="${cssEscape(sid)}"] [data-trace-side="${side}"]`);
-  if (!pre) return;
-  pre.textContent = text;
-  if (busy) pre.setAttribute?.("aria-busy", "true");
-  else pre.removeAttribute?.("aria-busy");
+  patchTraceElement(
+    ws?.querySelector?.(`[data-detail-for="${cssEscape(sid)}"] [data-trace-side="${side}"]`),
+    text,
+    busy
+  );
 }
 
 function ensureCompareTraces(cmp, d) {
@@ -193,24 +172,25 @@ function ensureCompareTraces(cmp, d) {
     ["a", "A", cmp.run_a, d.a],
     ["b", "B", cmp.run_b, d.b],
   ]) {
-    const info = compareTraceState(runObj, sid, entry, label);
-    if (!info.needsFetch || !runObj?.run_id) continue;
-    fetchScenarioTrace(runObj.run_id, sid)
-      .then((res) => {
-        if (state.compare.seq !== seq || !state.expandedCompareScenarios.has(sid)) return;
-        patchCompareTrace(sid, side, res.held_out ? "held out" : res.raw_log || "No raw trace available.", false);
-      })
-      .catch((err) => {
-        if (state.compare.seq !== seq || !state.expandedCompareScenarios.has(sid)) return;
-        patchCompareTrace(sid, side, `Could not load trace: ${err.message}`, false);
-      });
+    ensureScenarioTrace({
+      runId: runObj?.run_id,
+      scenarioId: sid,
+      entry,
+      missingText: `Not present in run ${label}`,
+      isCurrent: () => state.compare.seq === seq && state.expandedCompareScenarios.has(sid),
+      onPatch: (text, busy) => patchCompareTrace(sid, side, text, busy),
+    });
   }
 }
 
 function compareDetailRow(d, cmp) {
   const sid = d.scenario_id;
-  const traceA = compareTraceState(cmp.run_a, sid, d.a, "A");
-  const traceB = compareTraceState(cmp.run_b, sid, d.b, "B");
+  const traceA = resolveScenarioTraceState(cmp.run_a?.run_id, sid, d.a, {
+    missingText: "Not present in run A",
+  });
+  const traceB = resolveScenarioTraceState(cmp.run_b?.run_id, sid, d.b, {
+    missingText: "Not present in run B",
+  });
   return h(
     "tr",
     { class: "detail-row", dataset: { detailFor: sid } },
@@ -228,6 +208,7 @@ function compareDetailRow(d, cmp) {
             class: "trace",
             tabindex: "0",
             dataset: { traceSide: "a" },
+            "aria-label": `Baseline A trace for ${sid}`,
             "aria-busy": traceA.busy ? "true" : null,
             text: traceA.text,
           })
@@ -240,6 +221,7 @@ function compareDetailRow(d, cmp) {
             class: "trace",
             tabindex: "0",
             dataset: { traceSide: "b" },
+            "aria-label": `Candidate B trace for ${sid}`,
             "aria-busy": traceB.busy ? "true" : null,
             text: traceB.text,
           })

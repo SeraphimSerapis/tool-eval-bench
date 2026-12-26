@@ -2934,7 +2934,13 @@ async def test_stream_non_sse_fallback_degrades_on_invalid_bytes_and_deep_json(
 
 
 def test_sse_and_adapter_helpers_survive_deep_json_and_bad_ipv6_url() -> None:
-    from tool_eval_bench.adapters.anthropic import _apply_streamed_input_json, _parse_arguments
+    from tool_eval_bench.adapters.anthropic import (
+        _parse_arguments,
+        _parse_streamed_input_json,
+        _RawArgs,
+        _resolve_tool_args,
+        _StreamingArgs,
+    )
     from tool_eval_bench.adapters.gemini import _to_gemini_contents, _tool_result_response
     from tool_eval_bench.adapters.openai_compat import _has_complete_object_json
     from tool_eval_bench.adapters.wire_format import detect_wire_format
@@ -2955,9 +2961,8 @@ def test_sse_and_adapter_helpers_survive_deep_json_and_bad_ipv6_url() -> None:
     assert _has_complete_object_json("42") is False
     assert _has_complete_object_json('{"ok": true}') is True
     assert _parse_arguments(deep) == {}
-    block: dict[str, Any] = {"type": "tool_use", "input": {}}
-    _apply_streamed_input_json(block, [deep])
-    assert block["input"] == {} and block["_raw_arguments"] == deep
+    assert _parse_streamed_input_json(deep) == _RawArgs(raw=deep)
+    assert _resolve_tool_args(_StreamingArgs(fragments=[deep])) == _RawArgs(raw=deep)
     assert _tool_result_response(deep, "fn") == {"result": deep}
     contents, _ = _to_gemini_contents(
         [
@@ -3388,3 +3393,295 @@ def test_openai_structured_parts_and_extended_json_repair() -> None:
         assert json.loads(repair_json_object(raw, fallback="{}")) == expected, raw
     # Non-truncated malformed objects stay rejected.
     assert repair_json_object('{"a": 1,}', fallback="{}") == "{}"
+
+
+@pytest.mark.asyncio
+async def test_openai_stream_empty_preamble_and_unindexed_call_separation() -> None:
+    from tool_eval_bench.adapters.openai_compat import _IdOrigin, _OpenAIStreamAccumulator
+
+    # 1. Empty synthetic preamble at an explicit index promotes in place without phantom unknown_tool.
+    indexed_preamble = await _stream(
+        _sse_lines(
+            json.dumps(
+                {"choices": [{"delta": {"tool_calls": [{"index": 0, "type": "function"}]}}]}
+            ),
+            _tool_call_chunk(
+                index=0, call_id="call_1", name="get_weather", arguments='{"city": "Berlin"}'
+            ),
+            _finish_chunk("tool_calls"),
+        )
+    )
+    assert [(c.id, c.name, c.arguments) for c in indexed_preamble.tool_calls] == [
+        ("call_1", "get_weather", {"city": "Berlin"})
+    ]
+
+    # 2. Unindexed empty synthetic preamble also promotes in place when explicit id+name arrive.
+    unindexed_preamble = _OpenAIStreamAccumulator()
+    unindexed_preamble.consume(
+        {"choices": [{"delta": {"tool_calls": [{"type": "function"}]}}]}, 0.0
+    )
+    unindexed_preamble.consume(
+        _tc_event(index=None, call_id="call_u1", name="get_weather", arguments='{"city": "Rome"}'),
+        0.0,
+    )
+    assert unindexed_preamble.tool_calls_map[0].id_origin is _IdOrigin.EXPLICIT
+    assert unindexed_preamble.tool_call_indices_by_id == {"call_u1": 0}
+    res_unindexed_preamble = unindexed_preamble.finalize(1.0, saw_done=True)
+    assert [(c.id, c.name, c.arguments) for c in res_unindexed_preamble.tool_calls] == [
+        ("call_u1", "get_weather", {"city": "Rome"})
+    ]
+
+    # 3. Unindexed empty ID-bearing preamble reuses its slot for the subsequent named chunk and
+    #    never spawns a phantom call on an empty trailing delta.
+    id_preamble = _OpenAIStreamAccumulator()
+    id_preamble.consume(_tc_event(index=None, call_id="call_pre", name="", arguments=""), 0.0)
+    id_preamble.consume(
+        _tc_event(index=None, call_id="call_pre", name="lookup", arguments='{"q": '), 0.0
+    )
+    id_preamble.consume(_tc_event(index=None, call_id="call_pre", arguments='"cats"}'), 0.0)
+    id_preamble.consume(_tc_event(index=None, call_id="call_pre", name="", arguments=""), 0.0)
+    res_id_preamble = id_preamble.finalize(1.0, saw_done=True)
+    assert [(c.id, c.name, c.arguments) for c in res_id_preamble.tool_calls] == [
+        ("call_pre", "lookup", {"q": "cats"})
+    ]
+
+    # 4. Unindexed duplicate call_id across separate SSE chunks splits calls while preserving
+    #    primary setdefault ID mapping and supporting fragmented continuations.
+    dup_acc = _OpenAIStreamAccumulator()
+    dup_acc.consume(_tc_event(index=None, call_id="dup", name="first", arguments='{"a": 1}'), 0.0)
+    dup_acc.consume(
+        _tc_event(index=None, call_id="other", name="middle", arguments='{"x": 0}'), 0.0
+    )
+    dup_acc.consume(_tc_event(index=None, call_id="dup", name="second", arguments='{"b": '), 0.0)
+    dup_acc.consume(_tc_event(index=None, call_id="dup", arguments="2}"), 0.0)
+    assert dup_acc.tool_call_indices_by_id == {"dup": 0, "other": 1}
+    res_dup = dup_acc.finalize(1.0, saw_done=True)
+    assert [(c.id, c.name, c.arguments) for c in res_dup.tool_calls] == [
+        ("dup", "first", {"a": 1}),
+        ("other", "middle", {"x": 0}),
+        ("dup", "second", {"b": 2}),
+    ]
+
+    # Unindexed duplicate call_id splits unnamed arguments after a complete JSON object,
+    # while non-object JSON stays open for unnamed continuations.
+    dup_unnamed = _OpenAIStreamAccumulator()
+    dup_unnamed.consume(_tc_event(index=None, call_id="dup", name="f1", arguments='{"a": 1}'), 0.0)
+    dup_unnamed.consume(_tc_event(index=None, call_id="dup", arguments='{"b": 2}'), 0.0)
+    assert [
+        (c.id, c.name, c.arguments) for c in dup_unnamed.finalize(1.0, saw_done=True).tool_calls
+    ] == [
+        ("dup", "f1", {"a": 1}),
+        ("dup", "unknown_tool", {"b": 2}),
+    ]
+
+    dup_non_obj = _OpenAIStreamAccumulator()
+    dup_non_obj.consume(_tc_event(index=None, call_id="c1", name="fn", arguments="[1, 2]"), 0.0)
+    dup_non_obj.consume(_tc_event(index=None, call_id="c1", arguments="tail"), 0.0)
+    assert list(dup_non_obj.tool_calls_map) == [0]
+    assert dup_non_obj.tool_calls_map[0].arguments == "[1, 2]tail"
+
+    # 5. Unindexed sequential no-id calls across separate SSE chunks stay separate instead of
+    #    overwriting slot.name or merging '{"a":1}{"b":2}'; populated synthetic slot followed by
+    #    explicit id+name also allocates a fresh slot.
+    seq_stream = await _stream(
+        _sse_lines(
+            json.dumps({"choices": [{"delta": {"tool_calls": [{"type": "function"}]}}]}),
+            json.dumps(
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {"function": {"name": "get_weather", "arguments": '{"a": 1}'}}
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ),
+            json.dumps(
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {"function": {"name": "get_stock", "arguments": '{"b": '}}
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ),
+            json.dumps(
+                {"choices": [{"delta": {"tool_calls": [{"function": {"arguments": "2}"}}]}}]}
+            ),
+            json.dumps(
+                {"choices": [{"delta": {"tool_calls": [{"function": {"arguments": '{"c": 3}'}}]}}]}
+            ),
+            json.dumps(
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "id": "call_explicit",
+                                        "function": {"name": "final_fn", "arguments": '{"d": 4}'},
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ),
+            _finish_chunk("tool_calls"),
+        )
+    )
+    assert [(c.id, c.name, c.arguments) for c in seq_stream.tool_calls] == [
+        ("tool_call_1", "get_weather", {"a": 1}),
+        ("tool_call_2", "get_stock", {"b": 2}),
+        ("tool_call_3", "unknown_tool", {"c": 3}),
+        ("call_explicit", "final_fn", {"d": 4}),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("payload", "expected_content", "expected_finish", "expected_reasoning"),
+    [
+        pytest.param(
+            {
+                "candidates": [{"content": {"parts": []}, "finishReason": "STOP"}],
+                "promptFeedback": {"blockReason": "SAFETY"},
+            },
+            "[no content: SAFETY]",
+            "safety",
+            None,
+            id="stop-with-safety-block",
+        ),
+        pytest.param(
+            {"candidates": [], "promptFeedback": {"blockReason": "SAFETY"}},
+            "[no content: SAFETY]",
+            "safety",
+            None,
+            id="empty-candidates-with-safety-block",
+        ),
+        pytest.param(
+            {"candidates": [{"content": {"parts": []}, "finishReason": "stop"}]},
+            "",
+            "stop",
+            None,
+            id="lowercase-stop",
+        ),
+        pytest.param(
+            {
+                "candidates": [{"content": {"parts": []}, "finishReason": "stop"}],
+                "promptFeedback": {"blockReason": "SAFETY"},
+            },
+            "[no content: SAFETY]",
+            "safety",
+            None,
+            id="lowercase-stop-with-safety-block",
+        ),
+        pytest.param(
+            {
+                "candidates": [
+                    {
+                        "content": {"parts": [{"text": "thinking", "thought": True}]},
+                        "finishReason": "STOP",
+                    }
+                ],
+                "promptFeedback": {"blockReason": "SAFETY"},
+            },
+            "",
+            "stop",
+            "thinking",
+            id="thought-only-with-stop-and-safety-block",
+        ),
+        pytest.param(
+            {
+                "candidates": [{"content": {"parts": []}, "finishReason": "MAX_TOKENS"}],
+                "promptFeedback": {"blockReason": "SAFETY"},
+            },
+            "[no content: MAX_TOKENS]",
+            "length",
+            None,
+            id="max-tokens-with-safety-block",
+        ),
+        pytest.param(
+            {
+                "candidates": [
+                    {"content": {"parts": [{"text": "allowed"}]}, "finishReason": "STOP"}
+                ],
+                "promptFeedback": {"blockReason": "SAFETY"},
+            },
+            "allowed",
+            "stop",
+            None,
+            id="text-present-ignores-block",
+        ),
+        pytest.param(
+            {
+                "candidates": [
+                    {
+                        "content": {"parts": [{"functionCall": {"name": "lookup", "args": {}}}]},
+                        "finishReason": "STOP",
+                    }
+                ],
+                "promptFeedback": {"blockReason": "SAFETY"},
+            },
+            "",
+            "stop",
+            None,
+            id="tool-call-present-ignores-block",
+        ),
+        pytest.param(
+            {"candidates": [], "promptFeedback": {"blockReason": 7}},
+            "[no content: 7]",
+            "7",
+            None,
+            id="non-string-block-reason",
+        ),
+        pytest.param(
+            {"candidates": [{"content": {"parts": []}, "finishReason": 42}]},
+            "[no content: 42]",
+            "42",
+            None,
+            id="non-string-finish-reason",
+        ),
+        pytest.param(
+            {"candidates": []},
+            "",
+            None,
+            None,
+            id="empty-candidates-no-feedback",
+        ),
+    ],
+)
+async def test_gemini_stream_and_non_stream_block_reason_parity(
+    payload: dict[str, Any],
+    expected_content: str,
+    expected_finish: str | None,
+    expected_reasoning: str | None,
+) -> None:
+    non_stream = await _raw_chat(
+        GeminiAdapter,
+        "https://generativelanguage.googleapis.com",
+        json_body=payload,
+        stream=False,
+    )
+    streamed = await _raw_chat(
+        GeminiAdapter,
+        "https://generativelanguage.googleapis.com",
+        text=f"data: {json.dumps(payload)}\n\ndata: [DONE]\n\n",
+        headers={"content-type": "text/event-stream"},
+        stream=True,
+    )
+    fallback = GeminiAdapter()._parse_unstreamed(payload, 1.0)  # noqa: SLF001
+    assert fallback is not None
+
+    expected = (expected_content, expected_finish, expected_reasoning)
+    assert (non_stream.content, non_stream.finish_reason, non_stream.reasoning) == expected
+    assert (streamed.content, streamed.finish_reason, streamed.reasoning) == expected
+    assert (fallback.content, fallback.finish_reason, fallback.reasoning) == expected
+    assert non_stream.raw_response == payload

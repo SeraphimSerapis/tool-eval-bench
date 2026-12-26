@@ -90,8 +90,16 @@ def recent_run_summaries(
         return repo.list_web_summaries(limit=limit, **filters)
 
 
-def leaderboard_freshness(limit: int = 500) -> tuple[int, str | None, int, int | None]:
-    """Return a cheap cache-validation fingerprint for completed tool_eval runs."""
+def recent_leaderboard_runs(limit: int = 500) -> list[dict[str, Any]]:
+    """Return completed tool_eval runs with compact leaderboard score summaries."""
+    with closing(_repository()) as repo:
+        return repo.list_leaderboard_summaries(limit=limit)
+
+
+def leaderboard_freshness(
+    limit: int = 500,
+) -> tuple[int, str | None, str | None, int, int | None]:
+    """Return a covering-index cache-validation fingerprint for completed tool_eval runs."""
     with closing(_repository()) as repo:
         return repo.leaderboard_freshness(limit=limit)
 

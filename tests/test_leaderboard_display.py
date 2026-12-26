@@ -62,6 +62,7 @@ def _make_run(
 def _repo_patch(runs: list[dict]):
     repo = MagicMock()
     repo.list.return_value = runs
+    repo.list_leaderboard_summaries.return_value = runs
     return patch("tool_eval_bench.storage.db.RunRepository", return_value=repo)
 
 
@@ -178,7 +179,7 @@ def test_print_leaderboard_rendering_variants(monkeypatch) -> None:
 
     # Markup strings render literally
     monkeypatch.setattr(
-        "tool_eval_bench.application.run_queries.recent_runs",
+        "tool_eval_bench.application.run_queries.recent_leaderboard_runs",
         lambda limit=500, **_kw: [
             _make_run(model="mistral[/INST]-gguf"),
             _make_run(model="org/model[q4_k_m]"),
@@ -317,7 +318,7 @@ def test_export_runs_csv_json_files_and_errors(tmp_path, monkeypatch, capsys) ->
 
     # Cohort ranks & metadata preservation
     monkeypatch.setattr(
-        "tool_eval_bench.application.run_queries.recent_runs",
+        "tool_eval_bench.application.run_queries.recent_leaderboard_runs",
         lambda limit=500, **_kw: _two_cohorts(),
     )
     capsys.readouterr()
@@ -350,7 +351,7 @@ def test_export_runs_csv_json_files_and_errors(tmp_path, monkeypatch, capsys) ->
     zero_t["config"]["temperature"] = 0.0
     zero_t["metadata"] = {"temperature": 0.0}
     monkeypatch.setattr(
-        "tool_eval_bench.application.run_queries.recent_runs",
+        "tool_eval_bench.application.run_queries.recent_leaderboard_runs",
         lambda limit=500, **_kw: [zero_t, miss_t],
     )
     capsys.readouterr()
@@ -560,3 +561,68 @@ def test_compute_mcnemar_keeps_partial_result_with_timeout_failure_kind() -> Non
     )
     assert stats["discordant_pairs"] == 1
     assert stats["b_only_pass"] == 1
+
+
+def test_compact_summary_parity_across_eligibility_warnings_and_legacy_runs() -> None:
+    from tool_eval_bench.application.leaderboard import (
+        comparability_warnings,
+        is_rank_eligible,
+    )
+    from tool_eval_bench.storage._migrations import build_leaderboard_summary
+
+    modern = _make_run(model="modern", final_score=88.0, scenario_count=3)
+    modern["status"] = "completed"
+    modern["scores"]["safety_warnings"] = ["w1", "w2"]
+    modern["scores"]["scenario_results"][0]["diagnostics"] = {"response_format_fallback": True}
+
+    legacy_no_count = _make_run(model="legacy-no-count", final_score=77.0)
+    del legacy_no_count["config"]["scenario_count"]
+
+    full_runs = [modern, legacy_no_count]
+    summary_runs = [{**r, "scores": build_leaderboard_summary(r["scores"])} for r in full_runs]
+
+    assert _extract_leaderboard_rows(summary_runs) == _extract_leaderboard_rows(full_runs)
+    assert comparability_warnings(summary_runs[0]) == comparability_warnings(full_runs[0])
+    assert "Structured output fell back from json_schema" in comparability_warnings(summary_runs[0])
+
+    # Non-list / bool / missing completion_count and invalid scenario_count edge cases.
+    assert (
+        is_rank_eligible(
+            {"status": "completed"},
+            {"scenario_count": 0},
+            {"final_score": 80, "completion_count": 0},
+        )
+        is False
+    )
+    assert (
+        is_rank_eligible(
+            {"status": "completed"},
+            {"scenario_count": 1},
+            {"final_score": 80, "scenario_results": "bad"},
+        )
+        is False
+    )
+    assert (
+        is_rank_eligible(
+            {"status": "completed"},
+            {"scenario_count": 1},
+            {"final_score": 80, "completion_count": None},
+        )
+        is False
+    )
+    assert (
+        is_rank_eligible(
+            {"status": "completed"},
+            {"scenario_count": 1},
+            {"final_score": 80, "completion_count": True},
+        )
+        is False
+    )
+    assert (
+        is_rank_eligible(
+            {"status": "completed"},
+            {"scenario_count": 1},
+            {"final_score": 80, "completion_count": 1},
+        )
+        is True
+    )

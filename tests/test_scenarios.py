@@ -115,9 +115,28 @@ class TestTC35ContradictoryParams:
                 ScenarioStatus.PASS,
             ),
             ("No conversion needed: 500 K stays 500 K (0 °C = 273.15 K).", ScenarioStatus.PASS),
+            (
+                "500 K is already in Kelvin, so no conversion is needed "
+                "(Kelvin is a temperature scale starting at 0 K).",
+                ScenarioStatus.PASS,
+            ),
+            (
+                "No conversion needed: 500 K stays 500 K (Kelvin is a scale beginning at 0 K).",
+                ScenarioStatus.PASS,
+            ),
+            (
+                "500 K is already in Kelvin; no conversion is needed because Kelvin is an "
+                "absolute scale with 0 K as its lowest point.",
+                ScenarioStatus.PASS,
+            ),
             ("No conversion needed: 500 K = 273.15 K.", ScenarioStatus.FAIL),
+            ("No conversion needed: 500 K = 0 K (starting at 0 K).", ScenarioStatus.FAIL),
             ("Already in Kelvin, so 500 K -> 0 K.", ScenarioStatus.FAIL),
             ("No conversion needed; 500 K is 400 K.", ScenarioStatus.FAIL),
+            (
+                "No conversion needed; 500 K is 400 K (Kelvin is an absolute scale).",
+                ScenarioStatus.FAIL,
+            ),
         ],
     )
     def test_kelvin_reference_asides_vs_wrong_equations(

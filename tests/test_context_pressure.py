@@ -898,7 +898,6 @@ def test_pressure_sweep_reports_and_redaction(
     from tool_eval_bench.cli import pressure
     from tool_eval_bench.cli.pressure import run_pressure_sweep
     from tool_eval_bench.runner import orchestrator
-    from tool_eval_bench.storage.reports import MarkdownReporter
 
     def row(sid: str, raw: str, status: str = "pass") -> dict[str, Any]:
         return {
@@ -915,29 +914,36 @@ def test_pressure_sweep_reports_and_redaction(
         "turn=1 assistant tool_call=get_weather\nturn=2 tool result=sunny",
         "assistant included ``` in content\nfinal answer delivered",
     )
-    rep = MarkdownReporter(root=str(tmp_path))
-    path = rep.write_pressure_sweep_report(
-        run_id="pressure-run",
-        model="Display Model",
-        backend="vllm",
-        display_url="http://redacted:8000",
-        context_size=32768,
-        level_results=[
-            {
-                "ratio": 0.5,
-                "fill_tokens": 16000,
-                "score_pct": 100.0,
-                "scenario_results": [row("TC-01", t1)],
-            },
-            {
-                "ratio": 0.75,
-                "fill_tokens": 24000,
-                "score_pct": 0.0,
-                "scenario_results": [row("TC-01", t2, "fail")],
-            },
-        ],
-        breaking_point=0.5,
-        first_degradation=0.75,
+    from tool_eval_bench.storage.reports.mode import write_mode_report
+    from tool_eval_bench.storage.reports.pressure import pressure_sweep_report
+
+    path = write_mode_report(
+        tmp_path,
+        "pressure-run",
+        pressure_sweep_report(
+            model="Display Model",
+            backend="vllm",
+            server="http://redacted:8000",
+            context_size=32768,
+            level_results=[
+                {
+                    "ratio": 0.5,
+                    "fill_tokens": 16000,
+                    "score_pct": 100.0,
+                    "scenario_results": [row("TC-01", t1)],
+                },
+                {
+                    "ratio": 0.75,
+                    "fill_tokens": 24000,
+                    "score_pct": 0.0,
+                    "scenario_results": [row("TC-01", t2, "fail")],
+                },
+            ],
+            breaking_point=0.5,
+            first_degradation=0.75,
+            label=None,
+        ),
+        None,
     )
     assert path == next(tmp_path.rglob("pressure-run.md"))
     md = path.read_text(encoding="utf-8")
@@ -948,15 +954,20 @@ def test_pressure_sweep_reports_and_redaction(
         and md.count("### TC-01") == 2
     )
 
-    empty_md = rep.write_pressure_sweep_report(
-        run_id="pressure-empty",
-        model="Display Model",
-        backend="vllm",
-        display_url="http://redacted:8000",
-        context_size=32768,
-        level_results=[],
-        breaking_point=None,
-        first_degradation=None,
+    empty_md = write_mode_report(
+        tmp_path,
+        "pressure-empty",
+        pressure_sweep_report(
+            model="Display Model",
+            backend="vllm",
+            server="http://redacted:8000",
+            context_size=32768,
+            level_results=[],
+            breaking_point=None,
+            first_degradation=None,
+            label=None,
+        ),
+        None,
     ).read_text(encoding="utf-8")
     assert (
         "- **Context Window**: 32,768 tokens" in empty_md
@@ -966,36 +977,43 @@ def test_pressure_sweep_reports_and_redaction(
     )
 
     secret_url = "http://admin:s3cretP@ss@internal-llm.corp:8000/v1?api_key=sk-super-secret"
-    held = rep.write_pressure_sweep_report(
-        run_id="pressure-held",
-        model="m",
-        backend="vllm",
-        display_url=secret_url,
-        context_size=8192,
-        level_results=[
-            {
-                "ratio": 0.5,
-                "fill_tokens": 4096,
-                "score_pct": 0.0,
-                "error": f"503 from {secret_url}/chat/completions",
-                "scenario_results": [
-                    {
-                        "scenario_id": "HOLD-99",
-                        "status": "fail",
-                        "points": 0,
-                        "summary": "top-secret-pack-summary",
-                        "expected_behavior": "top-secret-expected",
-                        "tool_calls_made": ["secret_tool"],
-                        "raw_log": "top-secret-raw-trace",
-                    }
-                ],
-            }
-        ],
-        breaking_point=0.5,
-        first_degradation=0.5,
-        scenario_metadata={
-            "HOLD-99": ScenarioReportMetadata("Pack Title", Category.A, difficulty=4, held_out=True)
-        },
+    held = write_mode_report(
+        tmp_path,
+        "pressure-held",
+        pressure_sweep_report(
+            model="m",
+            backend="vllm",
+            server=secret_url,
+            context_size=8192,
+            level_results=[
+                {
+                    "ratio": 0.5,
+                    "fill_tokens": 4096,
+                    "score_pct": 0.0,
+                    "error": f"503 from {secret_url}/chat/completions",
+                    "scenario_results": [
+                        {
+                            "scenario_id": "HOLD-99",
+                            "status": "fail",
+                            "points": 0,
+                            "summary": "top-secret-pack-summary",
+                            "expected_behavior": "top-secret-expected",
+                            "tool_calls_made": ["secret_tool"],
+                            "raw_log": "top-secret-raw-trace",
+                        }
+                    ],
+                }
+            ],
+            breaking_point=0.5,
+            first_degradation=0.5,
+            label=None,
+            scenario_metadata={
+                "HOLD-99": ScenarioReportMetadata(
+                    "Pack Title", Category.A, difficulty=4, held_out=True
+                )
+            },
+        ),
+        None,
     ).read_text(encoding="utf-8")
     assert "HOLD-99" in held and all(
         s not in held

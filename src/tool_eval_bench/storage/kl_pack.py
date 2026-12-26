@@ -118,23 +118,6 @@ def _obs_to_dict(obs: DriftObservation) -> dict[str, Any]:
     return out
 
 
-def _deployment_to_dict(dep: DriftDeploymentInfo) -> dict[str, Any]:
-    return {
-        "model": dep.model,
-        "backend": dep.backend,
-        "base_url": redact_url(dep.base_url),
-        "engine_name": dep.engine_name,
-        "engine_version": dep.engine_version,
-        "quantization": dep.quantization,
-        "server_model_id": dep.server_model_id,
-        "server_model_root": dep.server_model_root,
-        "endpoint_identity": dep.endpoint_identity,
-        "vocabulary_sha256": dep.vocabulary_sha256,
-        "tokenizer_id": dep.tokenizer_id,
-        "route_used": dep.route_used,
-    }
-
-
 def _capability_to_dict(cap: DriftCapability) -> dict[str, Any]:
     return {
         "supported": cap.supported,
@@ -165,7 +148,7 @@ def pack_to_payload(pack: DriftPack) -> dict[str, Any]:
         "requested_k": pack.requested_k,
         "identity_mode": pack.identity_mode,
         "certified_top_k": pack.certified_top_k,
-        "deployment": _deployment_to_dict(pack.deployment),
+        "deployment": pack.deployment.to_dict(),
         "capability": _capability_to_dict(pack.capability),
         "probes": [_probe_to_dict(p) for p in pack.probes],
         "observations": [_obs_to_dict(o) for o in pack.observations],

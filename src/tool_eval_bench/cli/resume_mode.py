@@ -18,11 +18,18 @@ from tool_eval_bench.application.resume import (
 from tool_eval_bench.application.run_config import build_run_config, resume_mismatches
 from tool_eval_bench.cli import commands as _commands
 from tool_eval_bench.cli.headless import report_run_failed
-from tool_eval_bench.cli.scored_run import _UNSET, ResumePlan, ScoredRun, _UnsetType
+from tool_eval_bench.cli.scored_run import (
+    _UNSET,
+    ResumePlan,
+    ScoredRun,
+    _PerfSweepLike,
+    _UnsetType,
+    target_option_overrides,
+)
 from tool_eval_bench.domain.scenarios import ScenarioDefinition
 
 if TYPE_CHECKING:
-    from tool_eval_bench.cli.session_setup import _PerfSweep, _PressureFill, _Target
+    from tool_eval_bench.cli.session_setup import _PressureFill, _Target
     from tool_eval_bench.domain.review import ReviewerSettings
 
 
@@ -44,7 +51,7 @@ def _resume_config_mismatches(
     extra_headers: Mapping[str, str] | None | _UnsetType = _UNSET,
     session_header: str | None | _UnsetType = _UNSET,
     reviewer: ReviewerSettings | None | _UnsetType = _UNSET,
-    perf_sweep: _PerfSweep | None | _UnsetType = _UNSET,
+    perf_sweep: _PerfSweepLike | None | _UnsetType = _UNSET,
 ) -> list[str]:
     """Compare every user-controlled scoring condition persisted in a run.
 
@@ -180,24 +187,6 @@ def _plan_resume(target: _Target, pressure: _PressureFill | None) -> ResumePlan:
 
         # Validate every persisted benchmark condition, not merely model/backend.
         prev_config = prev_run.get("config") or {}
-        extra_headers: Mapping[str, str] | None | _UnsetType = (
-            target.request_headers
-            if target.request_headers or not hasattr(args, "_request_headers")
-            else _UNSET
-        )
-        session_header: str | None | _UnsetType = (
-            target.session_header
-            if target.session_header is not None or not hasattr(args, "_session_header")
-            else _UNSET
-        )
-        reviewer: ReviewerSettings | None | _UnsetType = (
-            target.reviewer
-            if target.reviewer is not None or not hasattr(args, "_reviewer")
-            else _UNSET
-        )
-        perf_sweep: _PerfSweep | None | _UnsetType = (
-            target.perf_sweep if target.perf_sweep is not None else _UNSET
-        )
         mismatches = _resume_config_mismatches(
             prev_config,
             model=target.model,
@@ -209,10 +198,7 @@ def _plan_resume(target: _Target, pressure: _PressureFill | None) -> ResumePlan:
             scenario_packs=_commands.pack_attestations(args),
             context_pressure=pressure.config if pressure is not None else None,
             wire_format=target.wire_format,
-            extra_headers=extra_headers,
-            session_header=session_header,
-            reviewer=reviewer,
-            perf_sweep=perf_sweep,
+            **target_option_overrides(target, args),
         )
         if mismatches:
             report_run_failed(

@@ -357,6 +357,11 @@ async def test_scored_perf_stores_throughput_and_readers_ignore_it(
         )
         monkeypatch.setattr(
             run_queries,
+            "recent_leaderboard_runs",
+            lambda limit=500, **_f: copy.deepcopy(runs[:limit]),
+        )
+        monkeypatch.setattr(
+            run_queries,
             "resolve_run",
             lambda run_id: (run_id, copy.deepcopy(by_id[run_id])) if run_id in by_id else None,
         )
@@ -994,3 +999,155 @@ def test_scored_run_from_args_prefers_explicit_typed_kwargs_over_hidden_attrs() 
         cleared.resume_run_id,
         cleared.perf_incomplete,
     ) == (None, None, None, None, False)
+
+
+@pytest.mark.parametrize(
+    ("target_fields", "legacy_attrs", "expected"),
+    [
+        pytest.param(
+            {
+                "request_headers": {"X-Target": "1"},
+                "session_header": "X-Target-Session",
+                "reviewer": "typed",
+                "perf_sweep": "typed",
+            },
+            {
+                "_request_headers": {"X-Legacy": "0"},
+                "_session_header": "X-Legacy-Session",
+                "_reviewer": "legacy",
+            },
+            {
+                "extra_headers": {"X-Target": "1"},
+                "session_header": "X-Target-Session",
+                "reviewer": "typed",
+                "perf_sweep": "typed",
+            },
+            id="target-fields-win-over-legacy-attrs",
+        ),
+        pytest.param(
+            {"request_headers": {}, "session_header": None, "reviewer": None, "perf_sweep": None},
+            {
+                "_request_headers": {"X-Legacy": "1"},
+                "_session_header": "X-Legacy-Session",
+                "_reviewer": "legacy",
+            },
+            {
+                "extra_headers": "UNSET",
+                "session_header": "UNSET",
+                "reviewer": "UNSET",
+                "perf_sweep": "UNSET",
+            },
+            id="empty-headers-and-none-fall-back-when-legacy-attrs-present",
+        ),
+        pytest.param(
+            {"request_headers": {}, "session_header": None, "reviewer": None, "perf_sweep": None},
+            {},
+            {
+                "extra_headers": {},
+                "session_header": None,
+                "reviewer": None,
+                "perf_sweep": "UNSET",
+            },
+            id="explicit-empty-and-none-without-legacy-attrs",
+        ),
+    ],
+)
+def test_plan_resume_and_run_scored_mode_forward_identical_target_options(
+    target_fields: dict[str, Any],
+    legacy_attrs: dict[str, Any],
+    expected: dict[str, Any],
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rich.console import Console
+
+    from tool_eval_bench.cli import resume_mode, scored_runners
+    from tool_eval_bench.cli.scored_run import _UNSET, ResumePlan, target_option_overrides
+    from tool_eval_bench.cli.session_setup import _PerfSweep, _Target
+    from tool_eval_bench.domain.review import ReviewerSettings
+    from tool_eval_bench.runner.perf_presets import plan_perf
+
+    typed_reviewer = ReviewerSettings(model="typed-critic")
+    legacy_reviewer = ReviewerSettings(model="legacy-critic")
+    typed_sweep = _PerfSweep([], plan_perf("short"))
+
+    def _materialize(value: Any) -> Any:
+        if value == "typed":
+            return typed_reviewer
+        if value == "legacy":
+            return legacy_reviewer
+        if value == "UNSET":
+            return _UNSET
+        return value
+
+    parser = make_parser()
+    args = parser.parse_args(
+        ["--resume", "run-prev", "--no-live", "--output-dir", str(tmp_path / "runs")]
+    )
+    for attr, val in legacy_attrs.items():
+        setattr(args, attr, _materialize(val))
+
+    target = _Target(
+        args=args,
+        parser=parser,
+        console=Console(quiet=True),
+        model="m",
+        display_name="m",
+        backend="vllm",
+        base_url="http://bench.test/v1",
+        display_url="http://bench.test/v1",
+        api_key=None,
+        wire_format="openai",
+        extra_params={},
+        run_context=None,
+        request_headers=target_fields["request_headers"],
+        session_header=target_fields["session_header"],
+        reviewer=_materialize(target_fields["reviewer"]),
+        perf_sweep=typed_sweep if target_fields["perf_sweep"] == "typed" else None,
+    )
+
+    expected_resolved = {
+        "extra_headers": _materialize(expected["extra_headers"]),
+        "session_header": _materialize(expected["session_header"]),
+        "reviewer": _materialize(expected["reviewer"]),
+        "perf_sweep": typed_sweep if expected["perf_sweep"] == "typed" else _UNSET,
+    }
+    assert target_option_overrides(target, args) == expected_resolved
+
+    resume_captured: dict[str, Any] = {}
+    runner_captured: dict[str, Any] = {}
+
+    monkeypatch.setattr(
+        resume_mode,
+        "_load_resumable",
+        lambda *_a, **_kw: ({"config": {}, "status": "interrupted"}, []),
+    )
+    monkeypatch.setattr(resume_mode._commands, "resolve_scenarios", lambda _args: [])
+    monkeypatch.setattr(resume_mode._commands, "pack_attestations", lambda _args: None)
+    monkeypatch.setattr(resume_mode, "prior_results_for_resume", lambda *_a, **_kw: [])
+
+    def _capture_resume(*_a: Any, **kw: Any) -> list[str]:
+        resume_captured.update(
+            {k: kw[k] for k in ("extra_headers", "session_header", "reviewer", "perf_sweep")}
+        )
+        return []
+
+    def _capture_runner(*_a: Any, **kw: Any) -> None:
+        runner_captured.update(
+            {k: kw[k] for k in ("extra_headers", "session_header", "reviewer", "perf_sweep")}
+        )
+
+    monkeypatch.setattr(resume_mode, "_resume_config_mismatches", _capture_resume)
+    monkeypatch.setattr(scored_runners, "_resolve_diff_target", lambda _args: None)
+    monkeypatch.setattr(scored_runners, "_run_plain", _capture_runner)
+
+    resume_mode._plan_resume(target, None)
+    target.resume_plan = ResumePlan()
+    scored_runners._run_scored_mode(target, [], None)
+
+    assert resume_captured == expected_resolved
+    assert runner_captured == expected_resolved
+    for key in ("extra_headers", "session_header", "reviewer", "perf_sweep"):
+        if expected_resolved[key] is _UNSET:
+            assert resume_captured[key] is _UNSET
+            assert runner_captured[key] is _UNSET

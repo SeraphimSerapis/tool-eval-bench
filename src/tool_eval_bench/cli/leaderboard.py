@@ -71,9 +71,9 @@ def _rating_short(rating: str) -> str:
 
 def print_leaderboard(console: Console, limit: int = 50) -> None:
     """Print a screenshottable leaderboard table."""
-    from tool_eval_bench.application.run_queries import recent_runs
+    from tool_eval_bench.application.run_queries import recent_leaderboard_runs
 
-    if not (runs := recent_runs(limit=500, run_type="tool_eval", status="completed")):
+    if not (runs := recent_leaderboard_runs(limit=500)):
         console.print("\n  [dim]No benchmark runs found. Run some benchmarks first![/]\n")
         return
     if not (rows := extract_leaderboard_rows(runs)[:limit]):
@@ -173,9 +173,9 @@ def export_runs(
     console: Console, fmt: str = "csv", output: str | None = None, limit: int = 500
 ) -> None:
     """Export all stored runs in CSV or JSON format."""
-    from tool_eval_bench.application.run_queries import recent_runs
+    from tool_eval_bench.application.run_queries import recent_leaderboard_runs
 
-    if not (runs := recent_runs(limit=limit, run_type="tool_eval", status="completed")):
+    if not (runs := recent_leaderboard_runs(limit=limit)):
         if fmt == "json" and not output:
             print("[]")
             return

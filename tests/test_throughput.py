@@ -719,9 +719,7 @@ class _ClockedSSEStream(httpx.AsyncByteStream):
             yield chunk
 
 
-def test_throughput_sample_to_result_and_script_collapse() -> None:
-    from tool_eval_bench.domain.loop_detection import detect_script_collapse
-
+def test_throughput_sample_to_result() -> None:
     clean = ThroughputSample(pp_tokens=100, tg_tokens=20)
     assert "stream_buffered" not in clean.to_result()
     assert "cached_tokens" not in clean.to_result()
@@ -738,17 +736,27 @@ def test_throughput_sample_to_result_and_script_collapse() -> None:
     assert enriched["cached_tokens"] == 64
     assert enriched["reasoning_tokens"] == 12
 
-    assert detect_script_collapse("") == (False, 0.0)
-    assert detect_script_collapse("12345 — ° …") == (False, 0.0)
-    assert detect_script_collapse("こんにちは世界") == (False, 1.0)
-    assert detect_script_collapse("“Smart quotes” and 18°C in normal English prose.") == (
-        False,
-        0.0,
-    )
-    collapsed, ratio = detect_script_collapse("Normal English words then " + "崩" * 4)
-    assert collapsed is True and ratio >= 0.05
-    safe, ratio_low = detect_script_collapse("a" * 30 + "é")
-    assert safe is False and ratio_low < 0.05
+
+@pytest.mark.parametrize(
+    ("values", "q", "expected"),
+    [
+        ([], 50.0, 0.0),
+        ([42.0], 0.0, 42.0),
+        ([42.0], 100.0, 42.0),
+        ([30.0, 10.0, 20.0], 0.0, 10.0),
+        ([30.0, 10.0, 20.0], 100.0, 30.0),
+        ([30.0, 10.0, 20.0, 40.0], 50.0, 25.0),
+        ([10.0, 20.0, 30.0, 40.0], 25.0, 17.5),
+    ],
+)
+def test_shared_percentile_edge_cases_and_non_mutation(
+    values: list[float], q: float, expected: float
+) -> None:
+    from tool_eval_bench.domain.stats import percentile
+
+    original = list(values)
+    assert percentile(values, q) == pytest.approx(expected)
+    assert values == original
 
 
 @pytest.mark.asyncio

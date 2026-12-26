@@ -1434,24 +1434,35 @@ def test_live_js_state_machine_guards_via_node() -> None:
     )
     script = f"""
     function makeEl(tag) {{
-      return {{
+      const el = {{
         tagName: tag.toUpperCase(), id: "", className: "", textContent: "", value: "", hidden: false, disabled: false,
         dataset: {{}}, attributes: {{}}, children: [], listeners: {{}}, validity: {{ badInput: false }},
         style: {{ setProperty(k, v) {{ this[k] = v; }} }},
         setAttribute(k, v) {{ this.attributes[k] = String(v); if (k === "id") this.id = String(v); if (k === "disabled") this.disabled = true; }},
+        removeAttribute(k) {{ Reflect.deleteProperty(this.attributes, k); if (k === "disabled") this.disabled = false; }},
         addEventListener(t, fn) {{ (this.listeners[t] ||= []).push(fn); }},
         appendChild(c) {{ this.children.push(c); return c; }},
         replaceChildren(...nodes) {{ this.children = nodes.filter(Boolean); }},
-        focus() {{}},
+        contains(target) {{
+          if (target === this) return true;
+          return this.children.some((c) => c?.contains?.(target));
+        }},
+        focus() {{ globalThis.document.activeElement = this; }},
       }};
+      return el;
     }}
     const root = makeEl("div"), ws = makeEl("div"), badge = makeEl("span");
     ws.id = "live-workspace"; badge.id = "live-active-badge"; badge.hidden = true;
     root.appendChild(ws); root.appendChild(badge);
     const findById = (n, id) => n.id === id ? n : (n.children || []).reduce((a, c) => a || findById(c, id), null);
+    const findByClass = (n, cls, acc = []) => {{
+      if (String(n.className || "").split(/\\s+/).includes(cls)) acc.push(n);
+      for (const c of n.children || []) findByClass(c, cls, acc);
+      return acc;
+    }};
     globalThis.Node = Object; globalThis.HTMLElement = Object; globalThis.CSS = {{ escape: (s) => s }};
     globalThis.window = {{ matchMedia: () => ({{ matches: false }}) }}; globalThis.requestAnimationFrame = () => {{}};
-    globalThis.document = {{ createElement: makeEl, createElementNS: (_n, t) => makeEl(t), createTextNode: (t) => ({{ textContent: String(t), children: [] }}), getElementById: (id) => findById(root, id), querySelectorAll: () => [], scrollingElement: {{ scrollTop: 0 }} }};
+    globalThis.document = {{ createElement: makeEl, createElementNS: (_n, t) => makeEl(t), createTextNode: (t) => ({{ textContent: String(t), children: [] }}), getElementById: (id) => findById(root, id), querySelectorAll: () => [], activeElement: null, scrollingElement: {{ scrollTop: 0 }} }};
     class MockEventSource {{
       static OPEN = 1; static CLOSED = 2; static instances = [];
       constructor(url) {{ this.url = url; this.readyState = 1; this.listeners = {{}}; this.closed = false; MockEventSource.instances.push(this); }}
@@ -1491,8 +1502,20 @@ def test_live_js_state_machine_guards_via_node() -> None:
     const stopBtn = findById(root, "live-stop-btn");
     es1.emit("scenario_turn", {{ scenario_id: "TC-02", turn: 2, content: "t2-2" }});
     if (findById(root, "live-stop-btn") !== stopBtn) throw new Error("live-stop-btn recreated on turn update");
+    stopBtn.focus();
     stopBtn.listeners.click[0]();
-    if (!stopBtn.disabled) throw new Error("W4.5 failed: not disabled");
+    if (
+      stopBtn.attributes["aria-disabled"] !== "true" ||
+      stopBtn.attributes["aria-busy"] !== "true" ||
+      stopBtn.disabled
+    ) {{
+      throw new Error("W4.5 failed: expected aria-disabled/aria-busy without native disabled");
+    }}
+    // Duplicate click while aria-disabled="true" must not send a second /stop request.
+    stopBtn.listeners.click[0]();
+    if (deferred.filter((d) => d.url === "/api/runs/run-1/stop").length !== 1) {{
+      throw new Error("Duplicate stop click bypassed re-entry guard");
+    }}
     if (!findById(root, "launch-model").attributes["aria-label"]) throw new Error("launch-model missing aria-label");
     if (!findById(root, "launch-api-key").attributes["aria-describedby"]) throw new Error("field hint missing aria-describedby");
     await launcher.openLiveRun("run-2");
@@ -1730,6 +1753,89 @@ def test_live_js_state_machine_guards_via_node() -> None:
     if (state.live.runId !== "run-open-new" || state.liveViewInit.phase !== "ready") {{
       throw new Error("Stale openLiveRun hijacked live observer or left liveViewInit unready");
     }}
+
+    // Live observer hero focus retention across action transitions (WCAG 2.2 SC 2.4.3).
+    fetchImpl = async (u, o) => u === "/api/schema" ? ({{ ok: true, status: 200, json: async () => schemaData }}) : new Promise((resolve) => deferred.push({{ url: u, opts: o, resolve }}));
+    await launcher.openLiveRun("run-focus-1");
+    const focusStop1 = findById(root, "live-stop-btn");
+    const focusHeading1 = findByClass(findById(root, "live-observer-pane"), "hero-name")[0];
+    if (focusHeading1?.attributes?.tabindex !== "-1") {{
+      throw new Error("Expected h2.hero-name to carry tabindex=-1 for fallback focus");
+    }}
+    focusStop1.focus();
+    const focusStopP1 = focusStop1.listeners.click[0]();
+    if (document.activeElement !== focusStop1 || focusStop1.attributes["aria-disabled"] !== "true") {{
+      throw new Error("Stop button lost focus or aria-disabled while in flight");
+    }}
+    deferred.filter((d) => d.url === "/api/runs/run-focus-1/stop").at(-1).resolve({{ ok: true, status: 200, json: async () => ({{ run_id: "run-focus-1", status: "interrupted" }}) }});
+    await focusStopP1;
+    const focusResume1 = findById(root, "live-resume-btn");
+    if (!focusResume1 || document.activeElement !== focusResume1) {{
+      throw new Error("Focus did not transfer to #live-resume-btn after stop");
+    }}
+
+    // Clicking focused #live-resume-btn keeps aria-disabled, suppresses duplicate clicks, and moves focus to #live-stop-btn.
+    const resumeBeforeCount = deferred.filter((d) => d.url === "/api/runs/run-focus-1/resume").length;
+    const focusResP1 = focusResume1.listeners.click[0]();
+    if (
+      document.activeElement !== focusResume1 ||
+      focusResume1.attributes["aria-disabled"] !== "true" ||
+      focusResume1.attributes["aria-busy"] !== "true" ||
+      focusResume1.disabled
+    ) {{
+      throw new Error("Resume button lost focus or aria-disabled/aria-busy while in flight");
+    }}
+    focusResume1.listeners.click[0]();
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    const resumeReqs = deferred.filter((d) => d.url === "/api/runs/run-focus-1/resume");
+    if (resumeReqs.length !== resumeBeforeCount + 1) {{
+      throw new Error("Duplicate resume click bypassed re-entry guard");
+    }}
+    // Also test shell rebuild focus transfer when resumed run returns a different run_id.
+    resumeReqs.at(-1).resolve({{ ok: true, status: 202, json: async () => ({{ run_id: "run-focus-1b", model: "qwen", total_scenarios: 1 }}) }});
+    await focusResP1;
+    const focusStopAfterResume = findById(root, "live-stop-btn");
+    if (!focusStopAfterResume || document.activeElement !== focusStopAfterResume) {{
+      throw new Error("Focus did not transfer to #live-stop-btn after resume");
+    }}
+
+    // run_complete moves focus off #live-stop-btn onto #live-inspect-btn.
+    MockEventSource.instances.at(-1).emit("run_complete", {{}});
+    const focusInspect = findById(root, "live-inspect-btn");
+    if (!focusInspect || document.activeElement !== focusInspect) {{
+      throw new Error("Focus did not transfer to #live-inspect-btn on run_complete");
+    }}
+
+    // stream_error falls back to h2.hero-name when no hero actions remain.
+    await launcher.openLiveRun("run-focus-err");
+    findById(root, "live-stop-btn").focus();
+    MockEventSource.instances.at(-1).emit("stream_error", {{ error: "stream broke" }});
+    const errHeading = findByClass(findById(root, "live-observer-pane"), "hero-name")[0];
+    if (!errHeading || document.activeElement !== errHeading) {{
+      throw new Error("Focus did not fall back to h2.hero-name on stream_error");
+    }}
+
+    // Non-persisted run_interrupted falls back to h2.hero-name.
+    await launcher.openLiveRun("run-focus-unpersisted");
+    findById(root, "live-stop-btn").focus();
+    MockEventSource.instances.at(-1).emit("run_interrupted", {{ reason: "failed", persisted: false }});
+    const unpersistedHeading = findByClass(findById(root, "live-observer-pane"), "hero-name")[0];
+    if (!unpersistedHeading || document.activeElement !== unpersistedHeading) {{
+      throw new Error("Focus did not fall back to h2.hero-name on non-persisted run_interrupted");
+    }}
+
+    // Non-stealing: if user moves focus elsewhere before /stop finishes, leave focus where user placed it.
+    await launcher.openLiveRun("run-focus-nosteal");
+    const noStealStop = findById(root, "live-stop-btn");
+    noStealStop.focus();
+    const noStealP = noStealStop.listeners.click[0]();
+    const otherInput = findById(root, "launch-base-url");
+    otherInput.focus();
+    deferred.filter((d) => d.url === "/api/runs/run-focus-nosteal/stop").at(-1).resolve({{ ok: true, status: 200, json: async () => ({{ run_id: "run-focus-nosteal", status: "interrupted" }}) }});
+    await noStealP;
+    if (document.activeElement !== otherInput) {{
+      throw new Error("Hero action transition stole focus after user moved focus elsewhere");
+    }}
     """
     proc = subprocess.run(  # noqa: S603
         [node, "--input-type=module", "-e", script],
@@ -1807,7 +1913,7 @@ def test_live_js_raf_batching_incremental_counts_and_launcher_legend_via_node() 
       close() {{ this.closed = true; this.readyState = 2; }}
     }}
     globalThis.EventSource = MockEventSource;
-    const schemaData = {{ backends: ["vllm"], wire_formats: ["auto"], presets: [{{ id: "short", label: "Core 15" }}], categories: [{{ id: "A", label: "Tool Selection", count: 2 }}, {{ id: "B", label: "Arguments", count: 1 }}], defaults: {{ base_url: "http://localhost:8000", model: "qwen", backend: "vllm" }} }};
+    const schemaData = {{ backends: ["vllm"], wire_formats: ["auto"], presets: [{{ id: "short", label: "Core 15" }}], categories: [{{ id: "A", label: "Tool Selection", count: 2 }}, {{ id: "B", label: "Arguments", count: 1 }}, {{ id: "C", label: "", count: 3 }}, {{ id: "D", label: "Extra", count: null }}], defaults: {{ base_url: "http://localhost:8000", model: "qwen", backend: "vllm" }} }};
     globalThis.fetch = async (u) => u === "/api/schema" ? ({{ ok: true, status: 200, json: async () => schemaData }}) : ({{ ok: true, status: 200, json: async () => ({{ run_id: "run-raf", status: "interrupted" }}) }});
     const {{ state }} = await import({json.dumps(state_url)});
     const live = await import({json.dumps(live_url)});
@@ -1821,6 +1927,29 @@ def test_live_js_raf_batching_incremental_counts_and_launcher_legend_via_node() 
     const legends = findByClass(customBox, "cat-legend");
     if (legends.length !== 1 || !legends[0].children.some((s) => s.children.some((c) => String(c.textContent).includes("Tool Selection")))) {{
       throw new Error("Expected shared categoryLegend inside #custom-selection-fields");
+    }}
+
+    // WCAG 2.5.3 Label in Name: every category checkbox aria-label starts with its visible chip text.
+    const checkChips = findByClass(customBox, "check-chip");
+    const expectedLabels = [
+      ["A 2", "A 2 scenarios, Tool Selection"],
+      ["B 1", "B 1 scenario, Arguments"],
+      ["C 3", "C 3 scenarios"],
+      ["D", "D, Extra"],
+    ];
+    if (checkChips.length !== expectedLabels.length) {{
+      throw new Error("Expected " + expectedLabels.length + " category chips, got " + checkChips.length);
+    }}
+    for (let i = 0; i < checkChips.length; i += 1) {{
+      const chipEl = checkChips[i];
+      const cb = findByClass(chipEl, "launch-cat-cb")[0];
+      const span = chipEl.children.find((c) => c.tagName === "SPAN");
+      const visible = span.children.map((c) => c.textContent).filter(Boolean).join(" ");
+      const aria = cb?.attributes?.["aria-label"] || "";
+      const [expVisible, expAria] = expectedLabels[i];
+      if (visible !== expVisible || !aria.startsWith(visible) || aria !== expAria) {{
+        throw new Error(`Category chip ${{i}} mismatch: visible="${{visible}}", aria-label="${{aria}}"`);
+      }}
     }}
 
     // Multiple high-frequency events coalesce into 1 rAF callback and keep resultIndex + counts accurate.

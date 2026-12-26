@@ -179,83 +179,92 @@ async def run_concurrent_items(
 ) -> list[RowT]:
     """Evaluate *items* bounded by *concurrency*, preserving order and cancellation semantics.
 
-    ``evaluate_item`` runs inside the semaphore so lazy prompt construction does
-    not pre-allocate every item before slots are available. ``CancelledError``,
-    any non-``Exception`` ``BaseException``, and any exception in
-    ``abort_exceptions`` (or any exception when ``on_crash is None``) cancel all
-    pending tasks immediately and re-raise.
+    A fixed pool of ``min(max(1, concurrency), len(items))`` worker tasks pulls
+    items lazily from an iterator so prompt construction and live tasks stay
+    bounded by *concurrency*. ``CancelledError``, any non-``Exception``
+    ``BaseException``, and any exception in ``abort_exceptions`` (or any
+    exception when ``on_crash is None``) cancel all sibling workers immediately
+    and re-raise.
     """
     total = len(items)
+    if total == 0:
+        return []
     effective_progress_total = total if progress_total is None else progress_total
-    sem = asyncio.Semaphore(concurrency)
     ordered: list[RowT | None] = [None] * total
     progress_counter = 0
     progress_lock = asyncio.Lock()
+    work_iter = iter(enumerate(items))
+    worker_count = min(max(1, concurrency), total)
+    workers: list[asyncio.Task[None]] = []
+    first_abort: BaseException | None = None
 
-    async def _run_one(idx: int, item: ItemT) -> None:
+    def _cancel_workers(exclude: asyncio.Task[None] | None = None) -> None:
+        for worker in workers:
+            if worker is not exclude and not worker.done() and not worker.cancelling():
+                worker.cancel()
+
+    def _abort(exc: BaseException) -> None:
+        nonlocal first_abort
+        if first_abort is not None:
+            return
+        # Record the triggering failure before cancelling sibling workers so a
+        # sibling's resulting CancelledError never masks it.
+        first_abort = exc
+        _cancel_workers(exclude=asyncio.current_task())
+
+    async def _worker() -> None:
         nonlocal progress_counter
-        async with sem:
-            row = await evaluate_item(idx, item)
-        ordered[idx] = row
-        if on_progress is not None:
-            events = progress_items(row) if progress_items is not None else (row,)
-            async with progress_lock:
-                for event in events:
-                    progress_counter += 1
-                    try:
-                        await on_progress(progress_counter, effective_progress_total, event)  # type: ignore[arg-type]
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        logger.warning(
-                            "%s progress callback failed: %s",
-                            plugin_name,
-                            redact_urls(str(exc)),
-                        )
-
-    tasks = [asyncio.create_task(_run_one(idx, item)) for idx, item in enumerate(items)]
-    task_to_idx = {task: idx for idx, task in enumerate(tasks)}
-    pending: set[asyncio.Task[None]] = set(tasks)
-
-    async def _cancel_pending() -> None:
-        for other in pending:
-            other.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-        pending.clear()
-
-    try:
-        while pending:
-            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-            first_abort: BaseException | None = None
-            first_cancel_task: asyncio.Task[None] | None = None
-            for task in done:
-                if task.cancelled():
-                    first_cancel_task = first_cancel_task or task
-                    continue
-                exc = task.exception()
-                if exc is None:
-                    continue
+        for idx, item in work_iter:
+            if first_abort is not None:
+                return
+            try:
+                row = await evaluate_item(idx, item)
+                ordered[idx] = row
+                if on_progress is not None:
+                    events = progress_items(row) if progress_items is not None else (row,)
+                    async with progress_lock:
+                        for event in events:
+                            progress_counter += 1
+                            try:
+                                await on_progress(
+                                    progress_counter,
+                                    effective_progress_total,
+                                    event,  # type: ignore[arg-type]
+                                )
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as exc:
+                                logger.warning(
+                                    "%s progress callback failed: %s",
+                                    plugin_name,
+                                    redact_urls(str(exc)),
+                                )
+            except BaseException as exc:
                 if (
                     on_crash is None
                     or not isinstance(exc, Exception)
                     or isinstance(exc, abort_exceptions)
                 ):
-                    first_abort = first_abort or exc
-                else:
-                    idx = task_to_idx[task]
-                    logger.error("%s item %d crashed: %s", plugin_name, idx, exc)
-                    if ordered[idx] is None:
-                        ordered[idx] = on_crash(items[idx], exc)
-            if first_abort is not None or first_cancel_task is not None:
-                await _cancel_pending()
-                if first_abort is not None:
-                    raise first_abort
-                if first_cancel_task is not None:
-                    first_cancel_task.result()
+                    _abort(exc)
+                    raise
+                logger.error("%s item %d crashed: %s", plugin_name, idx, exc)
+                if ordered[idx] is None:
+                    try:
+                        ordered[idx] = on_crash(item, exc)
+                    except BaseException as crash_exc:
+                        _abort(crash_exc)
+                        raise
+
+    workers = [asyncio.create_task(_worker()) for _ in range(worker_count)]
+    try:
+        await asyncio.gather(*workers, return_exceptions=True)
     except BaseException:
-        await _cancel_pending()
+        _cancel_workers()
+        await asyncio.gather(*workers, return_exceptions=True)
         raise
+
+    if first_abort is not None:
+        raise first_abort
 
     return [row for row in ordered if row is not None]
 

@@ -402,6 +402,71 @@ async def test_mmlu_plugin_run() -> None:
 
 
 @pytest.mark.asyncio
+async def test_mmlu_error_row_redaction_and_extra_category_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MMLU records redacted exception strings on errors/crashes and renders unknown categories."""
+    from tool_eval_bench.plugins.mmlu import plugin as mmlu_plugin
+
+    items = [
+        MMLUItem(0, "Q0", "abstract_algebra", ["a", "b", "c", "d"], 0),
+        MMLUItem(1, "Q1", "philosophy", ["a", "b", "c", "d"], 1),
+    ]
+
+    class _ErrorAndCrashAdapter:
+        calls = 0
+
+        async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("connect failed: https://user:secret@host.example/v1/chat")
+            return ChatCompletionResult(content="B", finish_reason="stop")
+
+    orig_eval = mmlu_plugin.evaluate_answer
+
+    def crash_on_second(content: str, answer: int) -> Any:
+        if answer == 1:
+            raise RuntimeError("eval boom at https://tok:pw@internal.example/api")
+        return orig_eval(content, answer)
+
+    monkeypatch.setattr(mmlu_plugin, "evaluate_answer", crash_on_second)
+    result = await MMLUPlugin().run(
+        _ErrorAndCrashAdapter(),
+        model="m",
+        base_url="http://localhost:8000",
+        _preloaded_items={"test": items, "dev": []},
+        concurrency=1,
+        n_shots=0,
+    )
+
+    assert result.details["errors"] == 2
+    assert len(result.item_results) == 2
+    for row in result.item_results:
+        assert row["is_error"] is True
+        assert "error" in row and row["error"]
+        assert "secret" not in row["error"]
+        assert "pw" not in row["error"]
+        assert "***" in row["error"]
+
+    result.details["categories"] = {
+        "Zeta Custom": {"correct": 1, "total": 2, "accuracy": 50.0},
+        "STEM": {"correct": 2, "total": 2, "accuracy": 100.0},
+        "Alpha Custom": {"correct": 1, "total": 1, "accuracy": 100.0},
+    }
+    report_lines = MMLUPlugin().render_report_section(result)
+    cat_rows = [
+        line
+        for line in report_lines
+        if line.startswith("| ") and any(c in line for c in ("STEM", "Alpha Custom", "Zeta Custom"))
+    ]
+    assert cat_rows == [
+        "| STEM | 2 | 2 | 100.0% |",
+        "| Alpha Custom | 1 | 1 | 100.0% |",
+        "| Zeta Custom | 1 | 2 | 50.0% |",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_mmlu_pro_plugin_run_and_empty_preloaded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1007,3 +1072,264 @@ def test_stratified_sample_balances_groups_deterministically() -> None:
     assert stratified_sample(items, lambda it: it[0], 10) == items
     # Quotas for limit=4 on {a:2, b:3, c:1}: base {a:1, b:2, c:0}, remainders a=2, c=4, b=0 -> +c.
     assert stratified_sample(items, lambda it: it[0], 4) == [("b", 0), ("a", 1), ("b", 2), ("c", 4)]
+
+
+@pytest.mark.asyncio
+async def test_run_concurrent_items_bounded_pool_order_and_clamping() -> None:
+    import asyncio
+
+    from tool_eval_bench.plugins._runner import run_concurrent_items
+
+    # Empty input returns immediately without invoking evaluate_item.
+    called = False
+
+    async def fail_if_called(idx: int, item: int) -> int:
+        nonlocal called
+        called = True
+        return item
+
+    assert (
+        await run_concurrent_items(
+            [], concurrency=4, plugin_name="test", evaluate_item=fail_if_called
+        )
+        == []
+    )
+    assert not called
+
+    # Non-positive concurrency clamps to 1 worker instead of deadlocking.
+    for bad_concurrency in (0, -3):
+        in_flight = 0
+        max_in_flight = 0
+
+        async def eval_clamped(idx: int, item: int) -> int:
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            await asyncio.sleep(0)
+            in_flight -= 1
+            return item * 2
+
+        out = await run_concurrent_items(
+            [1, 2, 3],
+            concurrency=bad_concurrency,
+            plugin_name="test",
+            evaluate_item=eval_clamped,
+        )
+        assert out == [2, 4, 6]
+        assert max_in_flight == 1
+
+    # Large sweep bounds live asyncio tasks to concurrency rather than N, while preserving order.
+    baseline_tasks = len(asyncio.all_tasks())
+    peak_tasks = baseline_tasks
+    in_flight = 0
+    max_in_flight = 0
+    progress_events: list[tuple[int, int, dict[str, int]]] = []
+
+    async def eval_large(idx: int, item: int) -> list[dict[str, int]]:
+        nonlocal in_flight, max_in_flight, peak_tasks
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        peak_tasks = max(peak_tasks, len(asyncio.all_tasks()))
+        # Yield selectively so items finish out of order.
+        if item % 2 == 0:
+            await asyncio.sleep(0)
+        in_flight -= 1
+        return [{"idx": idx, "val": item}]
+
+    async def record_progress(done: int, total: int, info: dict[str, Any]) -> None:
+        progress_events.append((done, total, info))
+
+    results = await run_concurrent_items(
+        list(range(500)),
+        concurrency=4,
+        plugin_name="test",
+        evaluate_item=eval_large,
+        on_progress=record_progress,
+        progress_total=500,
+        progress_items=lambda row: row,
+    )
+    assert [row[0]["val"] for row in results] == list(range(500))
+    assert max_in_flight <= 4
+    assert peak_tasks - baseline_tasks <= 4
+    assert [done for done, _, _ in progress_events] == list(range(1, 501))
+    assert all(total == 500 for _, total, _ in progress_events)
+
+
+@pytest.mark.asyncio
+async def test_run_concurrent_items_crash_fallback_abort_and_cancellation() -> None:
+    import asyncio
+
+    from tool_eval_bench.plugins._runner import run_concurrent_items
+
+    # 1. Recoverable item crash uses on_crash fallback and skips on_progress for that item.
+    progress_seen: list[int] = []
+
+    async def eval_with_crash(idx: int, item: int) -> dict[str, Any]:
+        if item == 1:
+            raise ValueError("item boom")
+        return {"item": item, "ok": True}
+
+    async def on_prog(done: int, total: int, info: dict[str, Any]) -> None:
+        progress_seen.append(info["item"])
+
+    rows = await run_concurrent_items(
+        [0, 1, 2],
+        concurrency=2,
+        plugin_name="test",
+        evaluate_item=eval_with_crash,
+        on_crash=lambda item, exc: {"item": item, "ok": False, "error": str(exc)},
+        on_progress=on_prog,
+    )
+    assert rows == [
+        {"item": 0, "ok": True},
+        {"item": 1, "ok": False, "error": "item boom"},
+        {"item": 2, "ok": True},
+    ]
+    assert sorted(progress_seen) == [0, 2]
+
+    # 2. If progress_items raises after ordered[idx] is set, keep the evaluated row.
+    fallback_called = False
+
+    def unused_fallback(item: int, exc: Exception) -> dict[str, Any]:
+        nonlocal fallback_called
+        fallback_called = True
+        return {"item": item, "ok": False}
+
+    def broken_progress_items(row: dict[str, Any]) -> list[dict[str, Any]]:
+        raise RuntimeError("bad progress_items")
+
+    kept = await run_concurrent_items(
+        [0],
+        concurrency=1,
+        plugin_name="test",
+        evaluate_item=eval_with_crash,
+        on_crash=unused_fallback,
+        on_progress=on_prog,
+        progress_items=broken_progress_items,
+    )
+    assert kept == [{"item": 0, "ok": True}]
+    assert not fallback_called
+
+    # 3. Exception raised inside on_crash itself aborts and cancels sibling workers.
+    sibling_cancelled = asyncio.Event()
+    sibling_started = asyncio.Event()
+
+    async def eval_crash_and_block(idx: int, item: int) -> int:
+        if idx == 0:
+            await sibling_started.wait()
+            raise ValueError("trigger on_crash")
+        sibling_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            sibling_cancelled.set()
+            raise
+        return item
+
+    def exploding_on_crash(item: int, exc: Exception) -> int:
+        raise RuntimeError("on_crash exploded")
+
+    with pytest.raises(RuntimeError, match="on_crash exploded"):
+        await run_concurrent_items(
+            [0, 1, 2],
+            concurrency=2,
+            plugin_name="test",
+            evaluate_item=eval_crash_and_block,
+            on_crash=exploding_on_crash,
+        )
+    assert sibling_cancelled.is_set()
+
+    # 4. abort_exceptions records first_abort before cancelling sibling workers so sibling
+    # CancelledError never masks it, and a sibling that swallows CancelledError exits early.
+    class _CustomAbort(Exception):
+        pass
+
+    started = 0
+    swallow_started = asyncio.Event()
+
+    async def eval_abort_with_swallowing_sibling(idx: int, item: int) -> int:
+        nonlocal started
+        started += 1
+        if idx == 0:
+            await swallow_started.wait()
+            raise _CustomAbort("primary abort")
+        swallow_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # Deliberately swallow cancellation once to verify the worker loop checks
+            # first_abort before pulling another item from work_iter.
+            return -1
+        return item
+
+    with pytest.raises(_CustomAbort, match="primary abort"):
+        await run_concurrent_items(
+            list(range(10)),
+            concurrency=2,
+            plugin_name="test",
+            evaluate_item=eval_abort_with_swallowing_sibling,
+            on_crash=lambda item, exc: -2,
+            abort_exceptions=(_CustomAbort,),
+        )
+    assert started == 2
+
+    # 5. Non-Exception BaseException aborts and cancels siblings even when on_crash is set.
+    class _FatalSignal(BaseException):
+        pass
+
+    fatal_sibling_cancelled = asyncio.Event()
+    fatal_sibling_started = asyncio.Event()
+
+    async def eval_fatal(idx: int, item: int) -> int:
+        if idx == 0:
+            await fatal_sibling_started.wait()
+            raise _FatalSignal("fatal")
+        fatal_sibling_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            fatal_sibling_cancelled.set()
+            raise
+        return item
+
+    with pytest.raises(_FatalSignal, match="fatal"):
+        await run_concurrent_items(
+            [0, 1, 2],
+            concurrency=2,
+            plugin_name="test",
+            evaluate_item=eval_fatal,
+            on_crash=lambda item, exc: -1,
+        )
+    assert fatal_sibling_cancelled.is_set()
+
+    # 6. External cancellation of run_concurrent_items cancels and drains active workers.
+    workers_entered = asyncio.Event()
+    entered_count = 0
+    cleaned_up = 0
+
+    async def eval_wait_forever(idx: int, item: int) -> int:
+        nonlocal entered_count, cleaned_up
+        entered_count += 1
+        if entered_count == 2:
+            workers_entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await asyncio.sleep(0)
+            cleaned_up += 1
+            raise
+        return item
+
+    outer = asyncio.create_task(
+        run_concurrent_items(
+            [0, 1, 2, 3],
+            concurrency=2,
+            plugin_name="test",
+            evaluate_item=eval_wait_forever,
+        )
+    )
+    await workers_entered.wait()
+    outer.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await outer
+    assert cleaned_up == 2

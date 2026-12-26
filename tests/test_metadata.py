@@ -558,7 +558,6 @@ async def test_collect_run_context_and_legacy_metadata() -> None:
 
 def test_prometheus_single_pass_parser_and_helpers() -> None:
     from tool_eval_bench.utils.prometheus import (
-        first_metric_value,
         metric_series,
         parse_labels,
         parse_prometheus_metrics,
@@ -577,9 +576,8 @@ def test_prometheus_single_pass_parser_and_helpers() -> None:
         "engine": "0",
         "note": "a{b}",
     }
-    assert first_metric_value(parsed, "vllm:kv_cache_usage_perc") == pytest.approx(0.25)
-    assert first_metric_value(text, "vllm:kv_cache_usage_perc") == pytest.approx(0.25)
-    assert first_metric_value(parsed, "missing") is None
+    assert metric_series(text, "vllm:kv_cache_usage_perc")[0][1] == pytest.approx(0.25)
+    assert metric_series(parsed, "missing") == []
     assert sum_metric_values(parsed, ("vllm:kv_cache_usage_perc",)) == pytest.approx(0.75)
     assert sum_metric_values(parsed, ("missing",)) is None
     assert parse_labels(None) == {} and parse_labels(r'a="x\"y", b="c\\d"') == {
