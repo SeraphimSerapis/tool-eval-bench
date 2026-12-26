@@ -3,20 +3,21 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
 
 from tool_eval_bench.plugins._mcq import (
+    MCQEvalResult,
     build_cue_patterns,
     build_opening_patterns,
     build_standalone_letter_re,
-    extract_cue_answer,
-    normalize_mcq_text,
-    opening_option_letter,
+    evaluate_mcq_answer,
+    extract_mcq_answer,
 )
 from tool_eval_bench.plugins.mmlu_pro.dataset import ANSWER_LETTERS
 
 _CUE_PATTERNS = build_cue_patterns("A-J", ANSWER_LETTERS)
 _OPENING_PATTERNS = build_opening_patterns("A-J")
+
+MMLUProEvalResult = MCQEvalResult
 
 
 def _validate_num_options(num_options: int) -> str:
@@ -25,15 +26,30 @@ def _validate_num_options(num_options: int) -> str:
     return ANSWER_LETTERS[:num_options]
 
 
-@dataclass(slots=True)
-class MMLUProEvalResult:
-    """Result of evaluating a single MMLU-Pro question."""
+def _fallback_answer(text: str, valid_letters: str) -> tuple[str | None, str]:
+    # Fallback restricted to valid letters: check parenthesized (A)-(J) on the
+    # final non-empty line first, then standalone uppercase tokens on that line,
+    # and fall back to whole-text parenthesized mentions only when the final
+    # line has no valid option letter.
+    paren_re = re.compile(rf"\(([{valid_letters}])\)")
+    all_paren_matches = list(paren_re.finditer(text))
+    last_line = text.splitlines()[-1].strip()
 
-    correct: bool
-    extracted_answer: str | None
-    ground_truth_letter: str
-    ground_truth_index: int
-    extraction_method: str
+    last_line_parens = list(paren_re.finditer(last_line))
+    if last_line_parens:
+        method = "first_letter" if len(all_paren_matches) == 1 else "last_letter"
+        return last_line_parens[-1].group(1), method
+
+    candidates = list(build_standalone_letter_re(valid_letters).finditer(last_line))
+    if candidates:
+        method = "first_letter" if len(candidates) == 1 else "last_letter"
+        return candidates[-1].group(0), method
+
+    if all_paren_matches:
+        method = "first_letter" if len(all_paren_matches) == 1 else "last_letter"
+        return all_paren_matches[-1].group(1), method
+
+    return None, "none"
 
 
 def extract_answer(response: str, *, num_options: int = 10) -> tuple[str | None, str]:
@@ -43,50 +59,14 @@ def extract_answer(response: str, *, num_options: int = 10) -> tuple[str | None,
     or ``None``.
     """
     valid_letters = _validate_num_options(num_options)
-    valid_set = set(valid_letters)
-
-    text = normalize_mcq_text(response)
-    if not text:
-        return None, "none"
-
-    # 1. Exact single letter (with optional punctuation, parens, or emphasis).
-    cleaned = text.strip(".*_`()")
-    if len(cleaned) == 1 and cleaned.upper() in valid_set:
-        return cleaned.upper(), "exact"
-
-    # 2. High-confidence answer cues (explicit final-answer cues beat Option: mentions,
-    # and the final cue wins when multiple high-confidence cues appear).
-    cue = extract_cue_answer(text, patterns=_CUE_PATTERNS, valid_set=valid_set)
-    if cue is not None:
-        return cue, "answer_pattern"
-
-    # 3. The response opens with one option, letter and text. The text can hold
-    # letters of its own ("C. Vitamin D", "D. Both A and B"), so the label wins.
-    option = opening_option_letter(
-        text,
-        patterns=_OPENING_PATTERNS,
+    return extract_mcq_answer(
+        response,
+        cue_patterns=_CUE_PATTERNS,
+        opening_patterns=_OPENING_PATTERNS,
         valid_letters=valid_letters,
-        valid_set=valid_set,
         check_roman_ii=True,
+        fallback=_fallback_answer,
     )
-    if option is not None:
-        return option, "first_letter"
-
-    # 4. Fallback restricted to valid letters: check parenthesized (A)-(J)
-    # first, then standalone uppercase tokens on the final non-empty line.
-    paren_matches = list(re.finditer(rf"\(([{valid_letters}])\)", text))
-    if paren_matches:
-        method = "first_letter" if len(paren_matches) == 1 else "last_letter"
-        return paren_matches[-1].group(1), method
-
-    last_line = next((line.strip() for line in reversed(text.splitlines()) if line.strip()), "")
-    if last_line:
-        candidates = list(build_standalone_letter_re(valid_letters).finditer(last_line))
-        if candidates:
-            method = "first_letter" if len(candidates) == 1 else "last_letter"
-            return candidates[-1].group(0), method
-
-    return None, "none"
 
 
 def evaluate_answer(
@@ -97,15 +77,9 @@ def evaluate_answer(
 ) -> MMLUProEvalResult:
     """Evaluate a model response against a 0-based ground-truth option index."""
     valid_letters = _validate_num_options(num_options)
-    if isinstance(ground_truth, bool) or not (0 <= ground_truth < num_options):
-        raise ValueError(f"ground_truth must be 0..{num_options - 1}, got {ground_truth!r}")
-
-    gt_letter = valid_letters[ground_truth]
-    extracted, method = extract_answer(response, num_options=num_options)
-    return MMLUProEvalResult(
-        correct=extracted == gt_letter,
-        extracted_answer=extracted,
-        ground_truth_letter=gt_letter,
-        ground_truth_index=ground_truth,
-        extraction_method=method,
+    return evaluate_mcq_answer(
+        response,
+        ground_truth,
+        valid_letters=valid_letters,
+        extract_fn=lambda resp: extract_answer(resp, num_options=num_options),
     )

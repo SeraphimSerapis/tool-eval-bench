@@ -1142,9 +1142,9 @@ async def test_ifeval_error_and_crash_populate_instruction_details(monkeypatch):
         (r"The answer is -\$18.", -18.0, "answer_pattern"),
         (r"\boxed{18 \text{ dollars}} over 7 days", 18.0, "boxed"),
         (r"\boxed{18\,\text{cm}} for each of the 7 shelves", 18.0, "boxed"),
+        (r"\boxed{\textbf{18}}", 18.0, "boxed"),
         # Boxes that only the last-number fallback can read.
         (r"\boxed{x = 18}", 18.0, "last_number"),
-        (r"\boxed{\textbf{18}}", 18.0, "last_number"),
         (r"\boxed{3 + 4 = 7}", 7.0, "last_number"),
         # A fraction is its value.
         (r"\boxed{\frac{1}{2}}", 0.5, "boxed"),
@@ -1463,6 +1463,10 @@ def test_mmlu_extract_letter_evaluate_subjects_and_prompts():
         ("I.\nFirst step.\nII.\nSecond step gives (C).", ("C", "first_letter")),
         ("I\nFirst step.\nII\nSecond step gives (C).", ("C", "first_letter")),
         ("C.\n\nReasoning: (B) is too small, so C works.\n\nC.", ("C", "first_letter")),
+        ("Equation (A) gives x=5.\nTherefore, B", ("B", "first_letter")),
+        ("Equation (A) gives x=5.\nTherefore, B or C", ("C", "last_letter")),
+        ("Consider (A) first.\nNo letter on the final line.", ("A", "first_letter")),
+        ("Consider (A) then (B).\nNo letter on the final line.", ("B", "last_letter")),
         ("", (None, "none")),
     ],
 )
@@ -1647,7 +1651,7 @@ async def test_mmlu_pro_evaluate_resolve_select_prompts_and_run(monkeypatch, tmp
         ("Answer\uff1a\r1.\u00a0Step\r2.\u00a018", (18.0, "last_number")),
         ("Range: 10\u201318", (18.0, "last_number")),
         ("Total\u201418", (18.0, "last_number")),
-        (r"\boxed{\textbf{18}}", (18.0, "last_number")),
+        (r"\boxed{\textbf{18}}", (18.0, "boxed")),
     ],
 )
 def test_gsm8k_unicode_and_crlf_normalization(text: str, expected: tuple[float, str]) -> None:
@@ -1682,21 +1686,26 @@ def test_mmlu_and_mmlu_pro_avoid_backtracking_and_fuzz_scorers() -> None:
     from tool_eval_bench.plugins.mmlu_pro.dataset import ANSWER_LETTERS
 
     hostile = "The answer is " + "*" * 5000 + "!"
+    hostile_colon = "The answer is: " + "*" * 5000 + "!"
     hostile_option = "A. X\n" + " " * 2000 + "*" * 2000 + "!\n" + ", " * 1000
     hostile_roman = "I.\n" + "II.\n" * 1000 + " " * 2000 + "*" * 2000
     hostile_gsm_calc = "The answer is: " + "1 + " * 1500 + "!"
     hostile_gsm_boxed = r"\boxed{" + "{}" * 1500 + "a"
     hostile_gsm_digits = "#### " + "9" * 4000
+    hostile_gsm_spaced = "1 " + "000 " * 2000 + "0000"
 
     t0 = time.perf_counter()
     assert mmlu_extract(hostile) == (None, "none")
+    assert mmlu_extract(hostile_colon) == (None, "none")
     assert mmlu_pro_extract(hostile) == (None, "none")
+    assert mmlu_pro_extract(hostile_colon) == (None, "none")
     assert mmlu_extract(hostile_option) == ("A", "first_letter")
     assert mmlu_pro_extract(hostile_option) == ("A", "first_letter")
     assert mmlu_pro_extract(hostile_roman) == (None, "none")
     assert gsm8k_extract(hostile_gsm_calc) == (1.0, "answer_pattern")
     assert gsm8k_extract(hostile_gsm_boxed) == (None, "none")
     assert gsm8k_extract(hostile_gsm_digits) == (None, "none")
+    assert gsm8k_extract(hostile_gsm_spaced) == (0.0, "last_number")
     assert time.perf_counter() - t0 < 0.5
 
     @settings(max_examples=80, deadline=None)
@@ -1805,16 +1814,37 @@ def test_orphan_closing_think_handling() -> None:
         ("#### 18 + 2 = 20", (20.0, "last_number")),
         ("#### 18 - 2 = 16", (16.0, "last_number")),
         ("#### 18 * 2 = 36", (36.0, "last_number")),
+        ("#### 18 × 2 = 36", (36.0, "last_number")),
+        ("#### 18 ÷ 2 = 9", (9.0, "last_number")),
+        ("#### 2 ^ 3 = 8", (8.0, "last_number")),
+        ("#### 2^3 = 8", (8.0, "last_number")),
+        (r"#### \frac{3}{2} × 12 = 18", (18.0, "last_number")),
+        (r"#### \frac{3}{2} ÷ 3 = 0.5", (0.5, "last_number")),
+        (r"#### \frac{1}{2}^2 = 0.25", (0.25, "last_number")),
         ("#### 18/2 = 9", (9.0, "last_number")),
         ("#### 18/day", (18.0, "marker")),
         ("#### 18 **dollars**", (18.0, "marker")),
+        ("#### 1. Find the cost\n3 * 6 = 18\n#### 18", (18.0, "marker")),
+        ("#### 1) Compute subtotal\nThe answer is 18.", (18.0, "answer_pattern")),
+        ("#### **1.** Step one\nFinal total is 42.", (42.0, "last_number")),
+        ("#### 1.5", (1.5, "marker")),
+        ("#### 18.", (18.0, "marker")),
+        (r"\boxed{\textbf{42}} over 3 days", (42.0, "boxed")),
         ("1/2", (0.5, "last_number")),
         ("The fraction is 1/2", (0.5, "last_number")),
         ("Total is 5 1/2", (5.5, "last_number")),
+        ("Total is 5 100/200", (5.5, "last_number")),
+        ("#### 5 100/200 cups of the 9", (5.5, "marker")),
         ("Date: 12/25/2020", (None, "none")),
         ("#### 10 20", (10.0, "marker")),
         (r"\boxed{10 20}", (20.0, "last_number")),
+        ("Total is 10 2000", (2000.0, "last_number")),
+        ("Total is 1234 567", (567.0, "last_number")),
         ("#### 70 000", (70000.0, "marker")),
+        ("#### 18 000 dollars for 2 weeks", (18000.0, "marker")),
+        ("The answer is 18 000.", (18000.0, "answer_pattern")),
+        ("Total is 18 000.", (18000.0, "last_number")),
+        ("Total is 1 234 567.5", (1234567.5, "last_number")),
         (r"\boxed{1 234 567.5}", (1234567.5, "boxed")),
     ],
 )
@@ -1827,9 +1857,18 @@ def test_gsm8k_batch1a_regressions(text: str, expected: tuple[float | None, str]
     [
         ("Final answer: A prime number.", (None, "none")),
         ("The answer is A cat.", (None, "none")),
+        ("The answer is **A ball rolls down.**", (None, "none")),
         ("Option: A better choice.", (None, "none")),
         ("A ball rolls down.", (None, "none")),
         ("I choose A over B.", ("A", "answer_pattern")),
+        ("The answer is **A** because x=1.", ("A", "answer_pattern")),
+        ("The answer is **A** matches the formula.", ("A", "answer_pattern")),
+        ("The answer is A because x=1.", ("A", "answer_pattern")),
+        ("The answer is A since x=1.", ("A", "answer_pattern")),
+        ("Answer: A is correct.", ("A", "answer_pattern")),
+        (r"Hence \boxed{A.}", ("A", "answer_pattern")),
+        (r"Hence \boxed{\text{A.}}", ("A", "answer_pattern")),
+        (r"Hence \boxed{(A).}", ("A", "answer_pattern")),
         (r"Hence \boxed{\textbf{C}}.", ("C", "answer_pattern")),
         ("Option: (A) is wrong. The answer is B.", ("B", "answer_pattern")),
         ("Option: (A) is wrong. Answer: C.", ("C", "answer_pattern")),
@@ -1842,6 +1881,25 @@ def test_gsm8k_batch1a_regressions(text: str, expected: tuple[float | None, str]
 def test_mcq_batch1a_regressions(response: str, expected: tuple[str | None, str]) -> None:
     assert mmlu_extract(response) == expected
     assert mmlu_pro_extract(response, num_options=4) == expected
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        ("The answer is **I** because x=1.", ("I", "answer_pattern")),
+        ("The answer is **I** matches the rule.", ("I", "answer_pattern")),
+        ("The answer is I because x=1.", ("I", "answer_pattern")),
+        ("The answer is I since x=1.", ("I", "answer_pattern")),
+        ("I choose I over B.", ("I", "answer_pattern")),
+        (r"Hence \boxed{I.}", ("I", "answer_pattern")),
+        (r"Hence \boxed{\text{I.}}", ("I", "answer_pattern")),
+        ("The answer is **I cannot solve this.**", (None, "none")),
+    ],
+)
+def test_mmlu_pro_i_cue_and_boxed_period_regressions(
+    response: str, expected: tuple[str | None, str]
+) -> None:
+    assert mmlu_pro_extract(response) == expected
 
 
 def test_ifeval_and_needle_batch1a_regressions() -> None:

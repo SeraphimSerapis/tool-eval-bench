@@ -1,11 +1,42 @@
-"""Shared multiple-choice text normalization and opening-option detection."""
+"""Shared multiple-choice extraction, execution, and report helpers."""
 
 from __future__ import annotations
 
+import logging
 import re
+import time
+from collections import Counter, defaultdict
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any, TypeVar
 
-from tool_eval_bench.domain.plugin import strip_thinking
+from tool_eval_bench.domain.adapters import BackendAdapter
+from tool_eval_bench.domain.models import ChatMessage
+from tool_eval_bench.domain.plugin import (
+    BenchmarkResult,
+    OnPluginProgress,
+    final_answer_text,
+    raise_for_transport_error,
+    strip_thinking,
+)
+from tool_eval_bench.domain.redaction import redact_urls
+from tool_eval_bench.plugins._runner import (
+    ItemOutcome,
+    accuracy_interval_text,
+    accuracy_result_details,
+    classify_item_outcome,
+    escape_md_cell,
+    item_outcome_fields,
+    render_error_analysis,
+    render_failure_samples,
+    render_failure_table,
+    run_concurrent_items,
+)
+from tool_eval_bench.plugins.hf_utils import items_sha256
+
+logger = logging.getLogger(__name__)
+
+ItemT = TypeVar("ItemT")
 
 EMPH = r"[*_`]*+"
 
@@ -46,41 +77,54 @@ class MCQCuePatterns:
 def _bare_letter_pattern(letter_class: str, valid_letters: str) -> str:
     """Build a cue-target pattern guarding bare ``A`` and ``I`` against prose continuation.
 
-    Allows explicit option comparisons such as ``I choose A over B.`` while
-    rejecting indefinite-article and pronoun prose such as ``Answer: A ball
-    rolls down`` or ``Answer: I cannot solve this``.
+    Allows parenthesized options such as ``(A)``, symmetrically emphasized
+    uppercase options such as ``**A**`` or ``**I**``, explicit comparisons
+    such as ``I choose A over B.`` / ``I choose I over B.``, and explanatory
+    continuations (``because``, ``since``, ``is``), while rejecting
+    indefinite-article and pronoun prose such as ``Answer: A ball rolls down``
+    or ``Answer: I cannot solve this``.
     """
     lc = letter_class.lower()
+    ai_letters = "".join(ch for ch in ("A", "I") if ch in valid_letters)
     other_letters = "".join(ch for ch in valid_letters if ch not in ("A", "I"))
-    parts = [rf"\({EMPH}([{letter_class}{lc}]){EMPH}\)"]
-    if "A" in valid_letters:
-        parts.append(
-            rf"(A)\b(?![\'’][A-Za-z]|{EMPH}[ \t]+"
-            rf"(?!(?i:over)[ \t]+{EMPH}\(?[{letter_class}]\)?(?![A-Za-z]))[A-Za-z])"
-        )
-    if "I" in valid_letters:
-        parts.append(rf"(I)\b(?![\'’][A-Za-z]|{EMPH}[ \t]+[A-Za-z])")
-    if other_letters:
-        parts.append(rf"([{other_letters}])\b(?![\'’][A-Za-z])")
-    parts.append(rf"([{lc}])(?={EMPH}\s*+[.)]?\s*+$)")
-    return rf"{EMPH}(?:{'|'.join(parts)})"
+    emph_letter = (
+        rf"(?:\*\*\*([{letter_class}])\*\*\*"
+        rf"|\*\*([{letter_class}])\*\*"
+        rf"|\*([{letter_class}])\*"
+        rf"|__([{letter_class}])__"
+        rf"|_([{letter_class}])_"
+        rf"|`([{letter_class}])`)"
+        r"(?!['’][A-Za-z])"
+    )
+    ai_allowed = rf"(?i:over)[ \t]+{EMPH}\(?[{letter_class}]\)?(?![A-Za-z])|(?i:because|since|is)\b"
+    parts = [
+        rf"\({EMPH}([{letter_class}{lc}]){EMPH}\)",
+        rf"([{ai_letters}])\b(?!['’][A-Za-z]|{EMPH}[ \t]+(?!{ai_allowed})[A-Za-z])",
+        rf"([{other_letters}])\b(?!['’][A-Za-z])",
+        rf"([{lc}])(?={EMPH}\s*+[.)]?\s*+$)",
+    ]
+    return rf"(?:{emph_letter}|{EMPH}(?:{'|'.join(parts)}))"
 
 
 def build_cue_patterns(letter_class: str, valid_letters: str) -> MCQCuePatterns:
     """Compile shared MCQ answer-cue regexes for a range like ``'A-D'`` or ``'A-J'``."""
     lc = letter_class.lower()
     letter = _bare_letter_pattern(letter_class, valid_letters)
+    after_sep = rf"(?:{EMPH}\s++|\s*+)"
     return MCQCuePatterns(
         boxed_re=re.compile(
-            rf"\\boxed\{{\s*(?:\\(?:text|mathrm|mathbf|textbf)\{{\s*)?\(?([{letter_class}{lc}])\)?\s*\}}?\s*\}}"
+            rf"\\boxed\{{\s*(?:\\(?:text|mathrm|mathbf|textbf)\{{\s*"
+            rf"\(?([{letter_class}{lc}])\)?\.?\s*\}}\.?|\(?([{letter_class}{lc}])\)?\.?)\s*\}}"
         ),
         final_answer_re=re.compile(
-            rf"(?i:final\s+answer|i\s+(?:choose|select|pick)){EMPH}\s*+(?i:is|:)?{EMPH}\s*+{letter}"
+            rf"(?i:final\s+answer|i\s+(?:choose|select|pick)){EMPH}\s*+"
+            rf"(?:(?i:is|:){after_sep})?{letter}"
         ),
-        answer_is_re=re.compile(rf"(?i:(?:the\s+)?answer\s+is){EMPH}\s*+:?{EMPH}\s*+{letter}"),
-        answer_colon_re=re.compile(rf"(?i:answer){EMPH}\s*+:{EMPH}\s*+{letter}"),
+        answer_is_re=re.compile(rf"(?i:(?:the\s+)?answer\s+is){EMPH}\s*+(?::{after_sep})?{letter}"),
+        answer_colon_re=re.compile(rf"(?i:answer){EMPH}\s*+:{after_sep}{letter}"),
         selection_re=re.compile(
-            rf"(?i:(?:choose|select|pick)\s+|(?:option|choice|letter){EMPH}\s*+(?:is{EMPH}\s*+:?|:){EMPH}\s*+){letter}"
+            rf"(?i:(?:choose|select|pick)\s++|"
+            rf"(?:option|choice|letter){EMPH}\s*+(?:is{EMPH}\s*+:?|:){after_sep}){letter}"
         ),
     )
 
@@ -252,3 +296,403 @@ def opening_option_letter(
     ):
         return None
     return letter
+
+
+@dataclass(slots=True)
+class MCQEvalResult:
+    """Result of evaluating a single multiple-choice question."""
+
+    correct: bool
+    extracted_answer: str | None
+    ground_truth_letter: str
+    ground_truth_index: int
+    extraction_method: str
+
+
+def extract_mcq_answer(
+    response: str,
+    *,
+    cue_patterns: MCQCuePatterns,
+    opening_patterns: OpeningOptionPatterns,
+    valid_letters: str,
+    check_roman_ii: bool = False,
+    fallback: Callable[[str, str], tuple[str | None, str]],
+) -> tuple[str | None, str]:
+    """Extract an MCQ option letter using shared stages 1-3 and a benchmark fallback."""
+    valid_set = set(valid_letters)
+    text = normalize_mcq_text(response)
+    if not text:
+        return None, "none"
+
+    # 1. Exact single letter (with optional punctuation, parens, or emphasis).
+    cleaned = text.strip(".*_`()")
+    if len(cleaned) == 1 and cleaned.upper() in valid_set:
+        return cleaned.upper(), "exact"
+
+    # 2. High-confidence answer cues (\boxed{...}, explicit final-answer, selection).
+    cue = extract_cue_answer(text, patterns=cue_patterns, valid_set=valid_set)
+    if cue is not None:
+        return cue, "answer_pattern"
+
+    # 3. The response opens with one repeated option, letter and text.
+    option = opening_option_letter(
+        text,
+        patterns=opening_patterns,
+        valid_letters=valid_letters,
+        valid_set=valid_set,
+        check_roman_ii=check_roman_ii,
+    )
+    if option is not None:
+        return option, "first_letter"
+
+    # 4. Benchmark-specific fallback when no explicit cue or opening option matched.
+    return fallback(text, valid_letters)
+
+
+def evaluate_mcq_answer(
+    response: str,
+    ground_truth: int,
+    *,
+    valid_letters: str,
+    extract_fn: Callable[[str], tuple[str | None, str]],
+) -> MCQEvalResult:
+    """Evaluate a response against a 0-based ground-truth option index."""
+    num_options = len(valid_letters)
+    if isinstance(ground_truth, bool) or not (0 <= ground_truth < num_options):
+        raise ValueError(f"ground_truth must be 0..{num_options - 1}, got {ground_truth!r}")
+    gt_letter = valid_letters[ground_truth]
+    extracted, method = extract_fn(response)
+    return MCQEvalResult(
+        correct=extracted == gt_letter,
+        extracted_answer=extracted,
+        ground_truth_letter=gt_letter,
+        ground_truth_index=ground_truth,
+        extraction_method=method,
+    )
+
+
+def validate_mcq_run_params(
+    *,
+    concurrency: int,
+    limit: int,
+    n_shots: int,
+    max_shots: int | None = None,
+) -> None:
+    """Validate common MCQ plugin run parameters."""
+    if concurrency < 1:
+        raise ValueError("concurrency must be at least 1")
+    if limit < 0:
+        raise ValueError("limit must be >= 0")
+    if max_shots is not None:
+        if isinstance(n_shots, bool) or not (0 <= n_shots <= max_shots):
+            raise ValueError(f"n_shots must be between 0 and {max_shots}")
+    elif isinstance(n_shots, bool) or n_shots < 0:
+        raise ValueError("n_shots must be >= 0")
+
+
+def _mcq_error_row(
+    *,
+    id_key: str,
+    item_id: int,
+    subject: str,
+    category: str,
+    question: str,
+    answer_letter: str,
+    exc: Exception,
+) -> dict[str, Any]:
+    return {
+        id_key: item_id,
+        "subject": subject,
+        "category": category,
+        "question": question[:200],
+        **item_outcome_fields(ItemOutcome.ERROR),
+        "extracted_answer": None,
+        "ground_truth": answer_letter,
+        "extraction_method": "error",
+        "model_response": "",
+        "error": redact_urls(str(exc)),
+    }
+
+
+async def run_mcq_benchmark(
+    adapter: BackendAdapter,
+    *,
+    plugin_name: str,
+    selected_items: Sequence[ItemT],
+    exemplar_pool: Sequence[ItemT],
+    model: str,
+    base_url: str,
+    api_key: str | None,
+    temperature: float,
+    timeout_seconds: float,
+    seed: int | None,
+    extra_params: dict[str, Any] | None,
+    max_tokens: int | Callable[[dict[str, Any]], int],
+    n_shots: int,
+    concurrency: int,
+    on_progress: OnPluginProgress | None,
+    id_key: str,
+    get_id: Callable[[ItemT], int],
+    get_group: Callable[[ItemT], str],
+    get_category: Callable[[ItemT], str],
+    get_question: Callable[[ItemT], str],
+    get_answer_letter: Callable[[ItemT], str],
+    build_messages: Callable[[ItemT, list[ItemT], int], list[ChatMessage]],
+    evaluate_item: Callable[[str, ItemT], MCQEvalResult],
+    rating_for_accuracy: Callable[[float], str],
+    extra_details: Mapping[str, Any],
+    metadata: dict[str, Any],
+) -> BenchmarkResult:
+    """Execute an MCQ benchmark over *selected_items* and aggregate a ``BenchmarkResult``."""
+    total = len(selected_items)
+    exemplars_by_group: dict[str, list[ItemT]] = defaultdict(list)
+    for item in exemplar_pool:
+        exemplars_by_group[get_group(item)].append(item)
+    exemplars = [
+        shot
+        for group in sorted({get_group(it) for it in selected_items})
+        for shot in exemplars_by_group.get(group, [])[:n_shots]
+    ]
+
+    total_tokens = 0
+    t_start = time.monotonic()
+
+    extra: dict[str, Any] = {}
+    if seed is not None:
+        extra["seed"] = seed
+    if extra_params:
+        extra.update(extra_params)
+    resolved_max_tokens = max_tokens(extra) if callable(max_tokens) else max_tokens
+
+    def make_error_row(item: ItemT, exc: Exception) -> dict[str, Any]:
+        return _mcq_error_row(
+            id_key=id_key,
+            item_id=get_id(item),
+            subject=get_group(item),
+            category=get_category(item),
+            question=get_question(item),
+            answer_letter=get_answer_letter(item),
+            exc=exc,
+        )
+
+    async def eval_one(idx: int, item: ItemT) -> dict[str, Any]:
+        nonlocal total_tokens
+        try:
+            few_shots = exemplars_by_group.get(get_group(item), [])
+            messages = build_messages(item, few_shots, n_shots)
+            response = await adapter.chat_completion(
+                model=model,
+                messages=messages,
+                tools=None,
+                temperature=temperature,
+                max_tokens=resolved_max_tokens,
+                timeout_seconds=timeout_seconds,
+                api_key=api_key,
+                base_url=base_url,
+                extra_params=extra or None,
+            )
+            raise_for_transport_error(response)
+            content = final_answer_text(response)
+            total_tokens += (response.prompt_tokens or 0) + (response.completion_tokens or 0)
+        except Exception as exc:
+            logger.debug("Error on question %d: %s", get_id(item), exc)
+            return make_error_row(item, exc)
+
+        base_row: dict[str, Any] = {
+            id_key: get_id(item),
+            "subject": get_group(item),
+            "category": get_category(item),
+            "question": get_question(item)[:200],
+        }
+        if content is None:
+            return {
+                **base_row,
+                **item_outcome_fields(ItemOutcome.TRUNCATED),
+                "extracted_answer": None,
+                "ground_truth": get_answer_letter(item),
+                "extraction_method": "truncated",
+                "model_response": (response.reasoning or response.content or "")[:1000],
+            }
+
+        eval_result = evaluate_item(content, item)
+        outcome = ItemOutcome.CORRECT if eval_result.correct else ItemOutcome.WRONG
+        return {
+            **base_row,
+            **item_outcome_fields(outcome),
+            "extracted_answer": eval_result.extracted_answer,
+            "ground_truth": eval_result.ground_truth_letter,
+            "extraction_method": eval_result.extraction_method,
+            "model_response": content[:1000],
+        }
+
+    results = await run_concurrent_items(
+        selected_items,
+        concurrency=concurrency,
+        plugin_name=plugin_name,
+        evaluate_item=eval_one,
+        on_crash=make_error_row,
+        on_progress=on_progress,
+    )
+
+    duration = time.monotonic() - t_start
+    classified = [(r, classify_item_outcome(r)) for r in results]
+    error_count = sum(1 for _, o in classified if o is ItemOutcome.ERROR)
+    truncated_count = sum(1 for _, o in classified if o is ItemOutcome.TRUNCATED)
+    correct_count = sum(1 for _, o in classified if o is ItemOutcome.CORRECT)
+    accuracy = correct_count / total * 100
+
+    cat_stats: dict[str, dict[str, int]] = defaultdict(lambda: {"correct": 0, "total": 0})
+    method_counts: Counter[str] = Counter()
+    for r, o in classified:
+        cat = r.get("category", "Other")
+        cat_stats[cat]["total"] += 1
+        method_counts[r.get("extraction_method", "none")] += 1
+        if o is ItemOutcome.CORRECT:
+            cat_stats[cat]["correct"] += 1
+
+    return BenchmarkResult(
+        plugin_name=plugin_name,
+        score=round(accuracy, 2),
+        score_label=f"{accuracy:.1f}% ({correct_count}/{total})",
+        rating=rating_for_accuracy(accuracy),
+        details=accuracy_result_details(
+            correct=correct_count,
+            total=total,
+            errors=error_count,
+            truncated=truncated_count,
+            interval=True,
+            extra={
+                "n_shots": n_shots,
+                **extra_details,
+                "items_sha256": items_sha256([*selected_items, *exemplars]),
+                "categories": {
+                    cat: {
+                        "correct": s["correct"],
+                        "total": s["total"],
+                        "accuracy": round(s["correct"] / s["total"] * 100, 1),
+                    }
+                    for cat, s in sorted(cat_stats.items())
+                },
+                "extraction_methods": dict(method_counts),
+            },
+        ),
+        item_results=results,
+        metadata=metadata,
+        duration_seconds=round(duration, 2),
+        total_tokens=total_tokens,
+    )
+
+
+def render_mcq_report_section(
+    result: BenchmarkResult,
+    *,
+    heading: str,
+    canonical_categories: Sequence[str],
+    dataset_line: str | None = None,
+    no_extract_detail: str,
+    wrong_detail: str,
+    error_detail: str,
+    group_column_header: str,
+    group_key: str,
+    id_key: str = "index",
+    missing_marker: str = "—",
+) -> list[str]:
+    """Render the Markdown report section for an MCQ benchmark plugin."""
+    d = result.details
+    interval = accuracy_interval_text(d)
+    lines = [
+        heading,
+        "",
+        f"**Accuracy:** {result.score:.1f}% ({d['correct']}/{d['total']})",
+        *([f"**95% Interval:** {interval}"] if interval else []),
+        f"**Rating:** {result.rating}",
+        *([dataset_line] if dataset_line else []),
+        f"**Duration:** {result.duration_seconds:.1f}s",
+        f"**Tokens:** {result.total_tokens:,}",
+        f"**Prompting:** {d.get('n_shots', 5)}-shot",
+        "",
+    ]
+
+    cats = d.get("categories", {})
+    if cats:
+        lines.extend(
+            [
+                "### Per-Category Accuracy",
+                "",
+                "| Category | Correct | Total | Accuracy |",
+                "|---|---|---|---|",
+            ]
+        )
+        ordered = [cat for cat in canonical_categories if cat in cats]
+        ordered.extend(cat for cat in sorted(cats) if cat not in ordered)
+        for cat in ordered:
+            c = cats[cat]
+            lines.append(f"| {cat} | {c['correct']} | {c['total']} | {c['accuracy']:.1f}% |")
+        lines.append("")
+
+    methods = d.get("extraction_methods", {})
+    if methods:
+        lines.extend(["### Extraction Methods", ""])
+        for method, count in sorted(methods.items(), key=lambda x: -x[1]):
+            lines.append(f"- **{method}**: {count}")
+        lines.append("")
+
+    classified = [(r, classify_item_outcome(r)) for r in result.item_results]
+    failures = [(r, o) for r, o in classified if o is not ItemOutcome.CORRECT]
+    if not failures:
+        return lines
+
+    lines.extend(
+        render_error_analysis(
+            failures,
+            d["total"],
+            no_extract_detail=no_extract_detail,
+            wrong_detail=wrong_detail,
+            truncated_detail=(
+                ". The token budget ran out while the model was still reasoning, before any answer."
+            ),
+            error_detail=error_detail,
+        )
+    )
+    lines.extend(
+        render_failure_table(
+            failures,
+            heading_noun="Questions",
+            headers=(
+                "#",
+                group_column_header,
+                "Question (excerpt)",
+                "Expected",
+                "Got",
+                "Method",
+                "Response (excerpt)",
+            ),
+            alignments=("---",) * 7,
+            row_builder=lambda f: (
+                f"{f.get(id_key, f.get('index', '?'))}",
+                f"{f.get(group_key, missing_marker)}",
+                escape_md_cell(f.get("question"), 120),
+                f"{f['ground_truth']}",
+                f"{f.get('extracted_answer') or missing_marker}",
+                f"{f.get('extraction_method', missing_marker)}",
+                escape_md_cell(f.get("model_response"), 150),
+            ),
+        )
+    )
+    lines.extend(
+        render_failure_samples(
+            failures,
+            heading_builder=lambda f: (
+                f"#### Question #{f.get(id_key, f.get('index', '?'))} ({f.get(group_key, '?')})"
+            ),
+            meta_builder=lambda f: (
+                f"**Expected:** {f['ground_truth']} · "
+                f"**Got:** {f.get('extracted_answer') or '(none)'} · "
+                f"**Method:** {f.get('extraction_method', '?')}"
+            ),
+            prompt_label="Question",
+            prompt_key="question",
+        )
+    )
+
+    return lines

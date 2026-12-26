@@ -402,6 +402,71 @@ async def test_mmlu_plugin_run() -> None:
 
 
 @pytest.mark.asyncio
+async def test_mmlu_error_row_redaction_and_extra_category_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MMLU records redacted exception strings on errors/crashes and renders unknown categories."""
+    from tool_eval_bench.plugins.mmlu import plugin as mmlu_plugin
+
+    items = [
+        MMLUItem(0, "Q0", "abstract_algebra", ["a", "b", "c", "d"], 0),
+        MMLUItem(1, "Q1", "philosophy", ["a", "b", "c", "d"], 1),
+    ]
+
+    class _ErrorAndCrashAdapter:
+        calls = 0
+
+        async def chat_completion(self, **kwargs: Any) -> ChatCompletionResult:
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("connect failed: https://user:secret@host.example/v1/chat")
+            return ChatCompletionResult(content="B", finish_reason="stop")
+
+    orig_eval = mmlu_plugin.evaluate_answer
+
+    def crash_on_second(content: str, answer: int) -> Any:
+        if answer == 1:
+            raise RuntimeError("eval boom at https://tok:pw@internal.example/api")
+        return orig_eval(content, answer)
+
+    monkeypatch.setattr(mmlu_plugin, "evaluate_answer", crash_on_second)
+    result = await MMLUPlugin().run(
+        _ErrorAndCrashAdapter(),
+        model="m",
+        base_url="http://localhost:8000",
+        _preloaded_items={"test": items, "dev": []},
+        concurrency=1,
+        n_shots=0,
+    )
+
+    assert result.details["errors"] == 2
+    assert len(result.item_results) == 2
+    for row in result.item_results:
+        assert row["is_error"] is True
+        assert "error" in row and row["error"]
+        assert "secret" not in row["error"]
+        assert "pw" not in row["error"]
+        assert "***" in row["error"]
+
+    result.details["categories"] = {
+        "Zeta Custom": {"correct": 1, "total": 2, "accuracy": 50.0},
+        "STEM": {"correct": 2, "total": 2, "accuracy": 100.0},
+        "Alpha Custom": {"correct": 1, "total": 1, "accuracy": 100.0},
+    }
+    report_lines = MMLUPlugin().render_report_section(result)
+    cat_rows = [
+        line
+        for line in report_lines
+        if line.startswith("| ") and any(c in line for c in ("STEM", "Alpha Custom", "Zeta Custom"))
+    ]
+    assert cat_rows == [
+        "| STEM | 2 | 2 | 100.0% |",
+        "| Alpha Custom | 1 | 1 | 100.0% |",
+        "| Zeta Custom | 1 | 2 | 50.0% |",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_mmlu_pro_plugin_run_and_empty_preloaded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
