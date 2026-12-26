@@ -16,6 +16,7 @@ from tool_eval_bench.domain.scenarios import (
     ScenarioStatus,
     ToolCallRecord,
     ToolResultRecord,
+    TracePolicy,
 )
 from tool_eval_bench.evals import yaml_scenarios as yaml_scenarios_pkg
 from tool_eval_bench.evals.scenarios import ALL_SCENARIOS_WITH_HARDMODE
@@ -187,6 +188,35 @@ def test_required_fields_and_syntax_errors(tmp_path: Path, content: str, pattern
     if pattern and "non-empty" in pattern:
         with pytest.raises(ValueError, match=re.escape(str(path))):
             _load_yaml_file(path)
+
+
+@pytest.mark.parametrize(
+    "response", ["", "      response: {result: ok}\n"], ids=["implicit", "explicit"]
+)
+@pytest.mark.parametrize(
+    ("location", "status"), [("Berlin", ScenarioStatus.PASS), ("Rome", ScenarioStatus.FAIL)]
+)
+def test_generic_success_must_come_from_a_matching_rule(
+    tmp_path: Path, response: str, location: str, status: ScenarioStatus
+) -> None:
+    # The recorded response is identical for a rule returning generic success
+    # and the handler's fallback. Only Berlin matches, using the default units.
+    path = _pack_file(
+        tmp_path,
+        "expected_tool_calls:\n  - tool: get_weather\n"
+        "tool_responses:\n  get_weather:\n"
+        "    - match: {location: Berlin, units: celsius}\n"
+        f"{response}",
+    )
+    call = _record("get_weather", {"location": location})
+    result = ToolResultRecord(call.id, call.name, {"result": "ok"})
+    state = ScenarioState(
+        tool_calls=[call], tool_results=[result], trace_policy=TracePolicy.COMPLETE
+    )
+    verdict = _load_yaml_file(path).evaluate(state)
+    assert verdict.status is status
+    if status is ScenarioStatus.FAIL:
+        assert "did not match any configured response rule" in verdict.summary
 
 
 def test_answer_contains_grading_and_validation(tmp_path: Path) -> None:
