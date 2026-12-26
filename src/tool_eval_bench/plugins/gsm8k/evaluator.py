@@ -23,7 +23,11 @@ from tool_eval_bench.domain.plugin import strip_thinking
 _CURRENCY = r"[$€£¥]"
 _SIGN_CURRENCY = rf"(?:-?{_CURRENCY}?|{_CURRENCY}-)"
 _NONEMPTY_PREFIX_RE = re.compile(rf"^(?:-{_CURRENCY}?|{_CURRENCY}-?)\s+")
-_NUMBER = rf"{_SIGN_CURRENCY}\d[\d,]*(?:\.\d+)?(?![\d.,]*\d|[ \t]*\\[dt]?frac\{{)"
+_NUMBER = (
+    rf"{_SIGN_CURRENCY}"
+    r"(?:\d{1,3}(?:[ \t]++\d{3}(?!\d|/\d))++|\d[\d,]*+)"
+    r"(?:\.\d+)?(?![\d.,]*\d|[ \t]*\\[dt]?frac\{)"
+)
 
 # "1/2" or the mixed "5 1/2".  A zero denominator is not a fraction, and neither
 # is a date such as 12/25/2020.
@@ -35,7 +39,7 @@ _FRACTION = (
 )
 _LATEX_FRACTION = rf"\\[dt]?frac\{{\s*-?{_UNSIGNED}\s*\}}\{{\s*-?{_UNSIGNED}\s*\}}"
 _LATEX_QUANTITY = rf"{_SIGN_CURRENCY}(?:{_WHOLE}[ \t]*)?{_LATEX_FRACTION}"
-_LATEX_LEAD = rf"{_LATEX_QUANTITY}(?!\s*(?:\\(?:times|cdot|div)\b|[+\-*/=]))"
+_LATEX_LEAD = rf"{_LATEX_QUANTITY}(?!\s*(?:\\(?:times|cdot|div)\b|[+\-*/×÷^=]))"
 
 # Digit groups in LaTeX: "70{,}000", "70\,000" and "70,\!000" are all 70,000.
 _LATEX_GROUPS_RE = re.compile(r"(?<![\d.])\d{1,3}(?:(?:\{,\}|\\,|,\\!)\d{3})+(?!\d)")
@@ -45,11 +49,11 @@ _UNIT_RE = re.compile(r"(?<=\d)(?:\s|~|\\[,;: ])*(?:[A-Za-z][A-Za-z\s.]*)?$")
 
 _MARKER_RE = re.compile(r"####\s*([^\n]+)")
 _ARITH_OP_TAIL = (
-    r"(?![ \t]*(?:\\(?:times|cdot|div)\b|[+\-=]|\*(?!\*))|[ \t]+/|/(?![A-Za-z])[^=\n]*=)"
+    r"(?![ \t]*(?:\\(?:times|cdot|div)\b|[+\-×÷^=]|\*(?!\*))|[ \t]+/|/(?![A-Za-z])[^=\n]*=)"
 )
 _MARKER_LEAD_RE = re.compile(rf"^\s*\$?({_LATEX_LEAD}|(?:{_FRACTION}|{_NUMBER}){_ARITH_OP_TAIL})")
 _BOXED_RE = re.compile(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}")
-_LATEX_TEXT_RE = re.compile(r"\\(?:text|mathrm|mathbf)\{([^{}]*)\}")
+_LATEX_TEXT_RE = re.compile(r"\\(?:text|mathrm|mathbf|textbf)\{([^{}]*)\}")
 # "The final answer is: 18", "Correct answer is 18", and "**Answer:** 18".
 # A same-line calculation ("9 * 2 = 18") or a newline-introduced numbered list
 # ("**Answer:**\n1. ...") is skipped so its first number is not read as the answer.
@@ -97,6 +101,8 @@ def _parse_marker(raw: str) -> float | None:
         return num
     lead = _MARKER_LEAD_RE.match(cleaned)
     if lead is not None:
+        if _LIST_ITEM_TAIL_RE.match(cleaned[lead.end() :]):
+            return None
         return _parse_quantity(lead.group(1))
     return None
 
