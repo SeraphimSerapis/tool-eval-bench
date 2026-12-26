@@ -157,18 +157,39 @@ def _starts_new_call(
 ) -> bool:
     """Whether a delta with an unseen id at an occupied index is a separate call.
 
-    Splits when the occupied slot holds only a synthetic id and the delta
-    carries an explicit id and function name, or when the slot holds an explicit
-    id, the delta carries a name or arguments, and either the delta names a
-    function or the slot's arguments are already a complete JSON object.  A
-    server that sends a fresh id on every fragment of one call therefore still
-    merges its fragments, and an id-only delta never opens an empty call.
+    Splits when the occupied slot holds a populated synthetic entry and the
+    delta carries an explicit id and function name, or when the slot holds an
+    explicit id, the delta carries a name or arguments, and either the delta
+    names a function or the slot's arguments are already a complete JSON object.
+    An empty synthetic preamble promotes in place instead of emitting a phantom
+    ``unknown_tool``, a server that sends a fresh id on every fragment of one
+    call still merges its fragments, and an id-only delta never opens an empty
+    call.
     """
     if slot.id_origin is _IdOrigin.SYNTHETIC:
-        return bool(incoming_id and func.get("name"))
+        return bool((slot.name or slot.arguments) and incoming_id and func.get("name"))
     if not func.get("name") and not func.get("arguments"):
         return False
     if func.get("name"):
+        return True
+    return _has_complete_object_json(slot.arguments)
+
+
+def _starts_new_unindexed_call(slot: _ToolCallSlot, func: dict[str, Any]) -> bool:
+    """Whether an unindexed delta targeting *slot* should open a new slot.
+
+    Keeps empty preambles and id-only deltas attached to *slot*, and appends
+    unnamed argument fragments while *slot.arguments* is not yet a complete JSON
+    object.  Allocates a new slot when a populated slot receives a function name
+    or when a completed JSON object receives additional arguments.
+    """
+    has_name = bool(func.get("name"))
+    has_args = bool(func.get("arguments"))
+    if not has_name and not has_args:
+        return False
+    if not (slot.name or slot.arguments):
+        return False
+    if has_name:
         return True
     return _has_complete_object_json(slot.arguments)
 
@@ -226,7 +247,6 @@ class _OpenAIStreamAccumulator:
         explicit_idx: Any,
         call_id: str | None,
         func: dict[str, Any],
-        filled_in_delta: set[int],
     ) -> int:
         raw_idx = optional_stream_index(explicit_idx)
         if raw_idx is not None:
@@ -252,7 +272,7 @@ class _OpenAIStreamAccumulator:
                 # Parallel streamed calls at distinct indices can share one call_id;
                 # allocate a new slot unless this is an id-bearing continuation over
                 # incomplete object arguments without a function name.
-                if func.get("name") or _has_complete_object_json(prior_slot.arguments):
+                if _starts_new_unindexed_call(prior_slot, func):
                     idx = raw_idx if raw_idx not in self.tool_calls_map else self._alloc_slot()
                 else:
                     idx = prior_idx
@@ -272,14 +292,28 @@ class _OpenAIStreamAccumulator:
             return idx
 
         if call_id and call_id in self.tool_call_indices_by_id:
-            return self.tool_call_indices_by_id[call_id]
+            prior_idx = self.tool_call_indices_by_id[call_id]
+            for candidate_idx, candidate_slot in self.tool_calls_map.items():
+                if candidate_slot.id_origin is _IdOrigin.EXPLICIT and candidate_slot.id == call_id:
+                    prior_idx = candidate_idx
+            prior_slot = self.tool_calls_map[prior_idx]
+            if _starts_new_unindexed_call(prior_slot, func):
+                return self._alloc_slot()
+            return prior_idx
         if call_id:
+            if self.tool_calls_map:
+                last_idx = next(reversed(self.tool_calls_map))
+                last_slot = self.tool_calls_map[last_idx]
+                if last_slot.id_origin is _IdOrigin.SYNTHETIC and not (
+                    last_slot.name or last_slot.arguments
+                ):
+                    return last_idx
             return self._alloc_slot()
-        if len(self.tool_calls_map) == 1:
-            only_idx = next(iter(self.tool_calls_map))
-            # A second named entry in the same delta is a parallel call, not a fragment.
-            if not (func.get("name") and only_idx in filled_in_delta):
-                return only_idx
+        if self.tool_calls_map:
+            last_idx = next(reversed(self.tool_calls_map))
+            last_slot = self.tool_calls_map[last_idx]
+            if not _starts_new_unindexed_call(last_slot, func):
+                return last_idx
         return self._alloc_slot()
 
     def consume(self, chunk: dict[str, Any], started: float) -> ChatCompletionResult | None:
@@ -331,7 +365,6 @@ class _OpenAIStreamAccumulator:
             self.reasoning_parts.append(reasoning_text)
 
         raw_tc_deltas = delta.get("tool_calls")
-        filled_in_delta: set[int] = set()
         for tc_delta in raw_tc_deltas if isinstance(raw_tc_deltas, list) else []:
             if not isinstance(tc_delta, dict):
                 continue
@@ -341,8 +374,7 @@ class _OpenAIStreamAccumulator:
             )
             raw_func = tc_delta.get("function")
             func = raw_func if isinstance(raw_func, dict) else {}
-            idx = self._resolve_slot_index(tc_delta.get("index"), call_id, func, filled_in_delta)
-            filled_in_delta.add(idx)
+            idx = self._resolve_slot_index(tc_delta.get("index"), call_id, func)
 
             slot = self.tool_calls_map.get(idx)
             if slot is None:

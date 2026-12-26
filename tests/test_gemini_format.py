@@ -410,7 +410,15 @@ def test_generation_config_and_minimal_request() -> None:
         ),
         (
             {"candidates": [], "promptFeedback": {"blockReason": "SAFETY"}},
-            dict(content="[no content: SAFETY]"),
+            dict(content="[no content: SAFETY]", finish_reason="safety"),
+        ),
+        (
+            _cand(finish="STOP", promptFeedback={"blockReason": "SAFETY"}),
+            dict(content="[no content: SAFETY]", finish_reason="safety"),
+        ),
+        (
+            _cand(finish="stop"),
+            dict(content="", finish_reason="stop"),
         ),
         (
             _cand(finish="MAX_TOKENS"),
