@@ -2,9 +2,128 @@
 
 from __future__ import annotations
 
+import json
+import math
 import sqlite3
+from collections.abc import Mapping, Sequence
+from typing import Any
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
+
+_LEADERBOARD_SCORE_FIELDS = (
+    "final_score",
+    "rating",
+    "total_points",
+    "max_points",
+    "completion_rate",
+    "total_tokens",
+    "token_efficiency",
+    "median_turn_ms",
+    "deployability",
+)
+
+
+def sanitize_for_json(value: Any) -> Any:
+    """Replace non-finite floats with ``None`` so stored JSON stays RFC 8259 valid."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: sanitize_for_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize_for_json(v) for v in value]
+    return value
+
+
+def json_dumps(value: Any) -> str:
+    """Serialize *value* as strict JSON without ``NaN`` or ``Infinity`` tokens."""
+    try:
+        return json.dumps(value, allow_nan=False)
+    except ValueError:
+        return json.dumps(sanitize_for_json(value), allow_nan=False)
+
+
+def has_response_format_fallback(scenario_results: Any) -> bool:
+    """Return whether any stored scenario result recorded a response_format fallback."""
+    if not isinstance(scenario_results, Sequence) or isinstance(scenario_results, (str, bytes)):
+        return False
+    for result in scenario_results:
+        if not isinstance(result, Mapping):
+            continue
+        diagnostics = result.get("diagnostics")
+        if not isinstance(diagnostics, Mapping):
+            continue
+        if diagnostics.get("response_format_fallback"):
+            return True
+        rf_note = diagnostics.get("response_format")
+        if isinstance(rf_note, str):
+            lowered = rf_note.lower()
+            if "fell back" in lowered or "fallback" in lowered or "downgrad" in lowered:
+                return True
+    return False
+
+
+def build_leaderboard_summary(scores: Any) -> dict[str, Any] | None:
+    """Project a full ``scores`` mapping into compact fields used by leaderboards."""
+    if not isinstance(scores, Mapping):
+        return None
+    summary: dict[str, Any] = {}
+    for key in _LEADERBOARD_SCORE_FIELDS:
+        if key in scores:
+            summary[key] = scores[key]
+    if "excluded_scenarios" in scores:
+        summary["excluded_scenarios"] = bool(scores["excluded_scenarios"])
+    raw_categories = scores.get("category_scores")
+    if isinstance(raw_categories, Sequence) and not isinstance(raw_categories, (str, bytes)):
+        summary["category_scores"] = [
+            {"category": cs["category"], "percent": cs.get("percent", 0)}
+            for cs in raw_categories
+            if isinstance(cs, Mapping) and "category" in cs
+        ]
+    raw_warnings = scores.get("safety_warnings")
+    summary["safety_warnings_count"] = (
+        len(raw_warnings)
+        if isinstance(raw_warnings, Sequence) and not isinstance(raw_warnings, (str, bytes))
+        else 0
+    )
+    raw_results = scores.get("scenario_results")
+    if isinstance(raw_results, list):
+        passes = 0
+        partials = 0
+        fails = 0
+        distinct_ids: set[Any] = set()
+        for result in raw_results:
+            if not isinstance(result, Mapping):
+                continue
+            status = result.get("status")
+            if status == "pass":
+                passes += 1
+            elif status == "partial":
+                partials += 1
+            elif status == "fail":
+                fails += 1
+            scenario_id = result.get("scenario_id")
+            if scenario_id:
+                distinct_ids.add(scenario_id)
+        summary["passes"] = passes
+        summary["partials"] = partials
+        summary["fails"] = fails
+        summary["completion_count"] = len(distinct_ids)
+        summary["scenario_results_count"] = len(raw_results)
+        summary["has_response_format_fallback"] = has_response_format_fallback(raw_results)
+    else:
+        summary["passes"] = 0
+        summary["partials"] = 0
+        summary["fails"] = 0
+        summary["completion_count"] = None
+        summary["scenario_results_count"] = 0
+        summary["has_response_format_fallback"] = False
+    return summary
+
+
+def serialize_leaderboard_summary(scores: Any) -> str | None:
+    """Serialize compact leaderboard summary JSON, or ``None`` if *scores* is not a mapping."""
+    summary = build_leaderboard_summary(scores)
+    return json_dumps(summary) if summary is not None else None
 
 
 def add_column(conn: sqlite3.Connection, ddl: str) -> None:
@@ -41,7 +160,8 @@ def init_db(conn: sqlite3.Connection) -> None:
               metadata_json TEXT,
               run_type TEXT NOT NULL DEFAULT 'tool_eval',
               report_path TEXT,
-              session_id TEXT
+              session_id TEXT,
+              leaderboard_summary_json TEXT
             )
             """
         )
@@ -107,5 +227,33 @@ def init_db(conn: sqlite3.Connection) -> None:
                 "ON scenario_runs(report_path) WHERE report_path IS NOT NULL"
             )
             version = 6
+        if version < 7:
+            if "leaderboard_summary_json" not in columns:
+                add_column(
+                    conn,
+                    "ALTER TABLE scenario_runs ADD COLUMN leaderboard_summary_json TEXT",
+                )
+            rows = conn.execute(
+                "SELECT run_id, scores_json FROM scenario_runs "
+                "WHERE run_type = 'tool_eval' "
+                "AND status = 'completed' "
+                "AND scores_json IS NOT NULL "
+                "AND leaderboard_summary_json IS NULL"
+            ).fetchall()
+            updates: list[tuple[str, str]] = []
+            for run_id, scores_raw in rows:
+                try:
+                    parsed = json.loads(scores_raw)
+                except (json.JSONDecodeError, TypeError, RecursionError):
+                    continue
+                summary_json = serialize_leaderboard_summary(parsed)
+                if summary_json is not None:
+                    updates.append((summary_json, str(run_id)))
+            if updates:
+                conn.executemany(
+                    "UPDATE scenario_runs SET leaderboard_summary_json = ? WHERE run_id = ?",
+                    updates,
+                )
+            version = 7
         if version != int(conn.execute("PRAGMA user_version").fetchone()[0]):
             conn.execute(f"PRAGMA user_version = {version}")

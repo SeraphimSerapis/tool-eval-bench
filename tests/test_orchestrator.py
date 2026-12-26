@@ -2327,7 +2327,10 @@ async def test_consumers_handle_withheld_scores_and_diagnostics(
         "cohort_fingerprint": "fp1",
     }
     with (
-        patch("tool_eval_bench.application.run_queries.recent_runs", return_value=[{"id": 1}]),
+        patch(
+            "tool_eval_bench.application.run_queries.recent_leaderboard_runs",
+            return_value=[{"id": 1}],
+        ),
         patch("tool_eval_bench.cli.leaderboard.extract_leaderboard_rows", return_value=[row]),
     ):
         cl, lb = _cons()

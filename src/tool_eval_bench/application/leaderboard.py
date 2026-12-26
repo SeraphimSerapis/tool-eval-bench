@@ -17,6 +17,9 @@ from typing import Any
 from tool_eval_bench.application.run_config import CONFIG_FINGERPRINT_KEY, cohort_config
 from tool_eval_bench.domain.models import RUN_STATUS_COMPLETED
 from tool_eval_bench.domain.scenarios import INFRASTRUCTURE_FAILURE_KINDS, ScenarioStatus
+from tool_eval_bench.storage._migrations import (
+    has_response_format_fallback as _has_response_format_fallback,
+)
 from tool_eval_bench.utils.ids import build_config_fingerprint
 
 
@@ -109,26 +112,6 @@ def cohort_fingerprint(config: Mapping[str, Any], metadata: Mapping[str, Any]) -
             "git_sha": metadata.get("git_sha"),
         }
     )
-
-
-def _has_response_format_fallback(scenario_results: Any) -> bool:
-    """Return whether any stored scenario result recorded a response_format fallback."""
-    if not isinstance(scenario_results, Sequence) or isinstance(scenario_results, (str, bytes)):
-        return False
-    for result in scenario_results:
-        if not isinstance(result, Mapping):
-            continue
-        diagnostics = result.get("diagnostics")
-        if not isinstance(diagnostics, Mapping):
-            continue
-        if diagnostics.get("response_format_fallback"):
-            return True
-        rf_note = diagnostics.get("response_format")
-        if isinstance(rf_note, str):
-            lowered = rf_note.lower()
-            if "fell back" in lowered or "fallback" in lowered or "downgrad" in lowered:
-                return True
-    return False
 
 
 class _RunScoreState(Enum):
@@ -230,7 +213,12 @@ def comparability_warnings(
     ):
         warnings.append("Serving engine was not probed")
 
-    if _has_response_format_fallback(sc.get("scenario_results")):
+    has_rf_fallback = (
+        bool(sc["has_response_format_fallback"])
+        if "has_response_format_fallback" in sc
+        else _has_response_format_fallback(sc.get("scenario_results"))
+    )
+    if has_rf_fallback:
         warnings.append("Structured output fell back from json_schema")
 
     return warnings
@@ -287,23 +275,27 @@ def is_rank_eligible(run: dict[str, Any], config: dict[str, Any], scores: dict[s
         ):
             return False
     expected = config.get("scenario_count")
-    results = scores.get("scenario_results")
-    if (
-        isinstance(expected, bool)
-        or not isinstance(expected, int)
-        or expected <= 0
-        or not isinstance(results, list)
-    ):
+    if isinstance(expected, bool) or not isinstance(expected, int) or expected <= 0:
         return False
-    return (
-        len(
-            {
-                result.get("scenario_id")
-                for result in results
-                if isinstance(result, dict) and result.get("scenario_id")
-            }
+    if "scenario_results" in scores:
+        results = scores.get("scenario_results")
+        if not isinstance(results, list):
+            return False
+        return (
+            len(
+                {
+                    result.get("scenario_id")
+                    for result in results
+                    if isinstance(result, dict) and result.get("scenario_id")
+                }
+            )
+            == expected
         )
-        == expected
+    completion_count = scores.get("completion_count")
+    return (
+        not isinstance(completion_count, bool)
+        and isinstance(completion_count, int)
+        and completion_count == expected
     )
 
 
@@ -364,7 +356,6 @@ def extract_leaderboard_rows(
             )
         scores = best.get("scores") or {}
         config = best.get("config") or {}
-        scenario_count = config.get("scenario_count", len(scores.get("scenario_results", [])))
         backend = config.get("backend", "?")
 
         # Extract per-category percentages
@@ -372,16 +363,31 @@ def extract_leaderboard_rows(
         for cs in scores.get("category_scores", []):
             cat_scores[cs["category"]] = cs.get("percent", 0)
 
-        # Count scenarios by status
-        results = scores.get("scenario_results", [])
-        passes = sum(1 for r in results if r.get("status") == "pass")
-        partials = sum(1 for r in results if r.get("status") == "partial")
-        fails = sum(1 for r in results if r.get("status") == "fail")
+        # Count scenarios by status (supports both full scenario_results and compact summaries)
+        if "scenario_results" in scores:
+            results = scores.get("scenario_results", [])
+            passes = sum(1 for r in results if r.get("status") == "pass")
+            partials = sum(1 for r in results if r.get("status") == "partial")
+            fails = sum(1 for r in results if r.get("status") == "fail")
+            completion_count = len({r.get("scenario_id") for r in results if r.get("scenario_id")})
+            default_scenario_count = len(results)
+        else:
+            passes = int(scores.get("passes") or 0)
+            partials = int(scores.get("partials") or 0)
+            fails = int(scores.get("fails") or 0)
+            completion_count = int(scores.get("completion_count") or 0)
+            default_scenario_count = int(scores.get("scenario_results_count") or 0)
+        scenario_count = config.get("scenario_count", default_scenario_count)
 
         # Extract metadata (issue #6)
         metadata = best.get("metadata") or {}
         row_cohort = cohort_fingerprint(config, metadata)
         final_score = _finite_number(scores.get("final_score", 0), 0)
+        safety_warnings = (
+            int(scores["safety_warnings_count"] or 0)
+            if "safety_warnings_count" in scores
+            else len(scores.get("safety_warnings", []))
+        )
 
         reviewer = config.get("reviewer")
         rows.append(
@@ -398,9 +404,7 @@ def extract_leaderboard_rows(
                 "passes": passes,
                 "partials": partials,
                 "fails": fails,
-                "completion_count": len(
-                    {r.get("scenario_id") for r in results if r.get("scenario_id")}
-                ),
+                "completion_count": completion_count,
                 "cat_scores": cat_scores,
                 "scenario_count": scenario_count,
                 "backend": backend,
@@ -411,7 +415,7 @@ def extract_leaderboard_rows(
                 "token_efficiency": scores.get("token_efficiency"),
                 "median_turn_ms": scores.get("median_turn_ms"),
                 "deployability": scores.get("deployability"),
-                "safety_warnings": len(scores.get("safety_warnings", [])),
+                "safety_warnings": safety_warnings,
                 "comparability_warnings": comparability_warnings(best, config, scores, metadata),
                 "num_runs": len(group_runs),
                 # Issue #6 metadata fields
