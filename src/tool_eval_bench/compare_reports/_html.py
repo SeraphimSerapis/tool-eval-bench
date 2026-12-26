@@ -15,6 +15,7 @@ from tool_eval_bench.compare_reports._common import (
     date_range_and_version,
     dname,
     esc,
+    join_phrases,
     pct_cls,
     reviewer_suffix,
     short_label,
@@ -475,6 +476,28 @@ def render_strengths_weaknesses_from_cats(
             "    </div>",
         ]
     )
+
+
+def describe_differences(
+    pair: ComparisonPair, metrics: Sequence[tuple[int, str, str, str]], *, runner_withheld: bool
+) -> tuple[str, str]:
+    """Say what the winner does better and worse, and where the runner-up was behind.
+
+    Each metric is ``(direction, better, worse, area)``, with the direction from
+    :func:`compare`. A metric that is equal or unknown is left out of the text. An
+    empty area leaves the metric out of the sentence about the runner-up. A withheld
+    score means that the runner-up's metrics are placeholders, so none is compared.
+    """
+    if runner_withheld:
+        return "", f"The {pair.rl_raw} model had its score withheld."
+    better = [phrase for direction, phrase, _, _ in metrics if direction > 0]
+    worse = [phrase for direction, _, phrase, _ in metrics if direction < 0]
+    areas = [area for direction, _, _, area in metrics if direction > 0 and area]
+    winner = f" It has {join_phrases(better)}." if better else ""
+    if worse:
+        winner += f"{' However, it' if better else ' It'} has {join_phrases(worse)}."
+    runner = f"was outmatched in {join_phrases(areas)} testing" if areas else "scored lower overall"
+    return winner, f"The {pair.rl_raw} model {runner}."
 
 
 def render_conclusion(

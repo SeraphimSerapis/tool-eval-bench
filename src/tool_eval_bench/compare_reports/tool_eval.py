@@ -15,10 +15,12 @@ from typing import Any
 from tool_eval_bench.compare_reports._common import (
     _r,
     build_category_rows,
+    compare,
     deployability_label,
     diff_display,
     esc,
     iter_table_rows,
+    join_phrases,
     parse_common_header,
     parse_turn_times,
     safe_float,
@@ -28,6 +30,7 @@ from tool_eval_bench.compare_reports._common import (
 from tool_eval_bench.compare_reports._html import (
     ComparisonPair,
     cli_main,
+    describe_differences,
     metric_row,
     prepare_comparison_pair,
     render_category_scores_table,
@@ -469,11 +472,37 @@ def generate_html(da: dict[str, Any], db: dict[str, Any], out: str) -> None:
         empty_weakness="No significant weaknesses identified \u2014 wins or ties in every category.",
     )
 
-    faster_word = "markedly" if (wmt is not None and rmt is not None and wmt < rmt) else "also"
-    conc = (
-        f"The {pair.rl_raw} model was outmatched in hard-mode and safety testing."
-        if rc_cnt > 0
-        else f"The {pair.rl_raw} model showed solid performance across basic categories but lagged in complex multi-step scenarios."
+    hard_rates = {
+        tier: compare(w_di[tier].get("rate"), r_di[tier].get("rate"))
+        for tier in ("Hard", "Very Hard")
+        if tier in w_di and tier in r_di
+    }
+    hard_better = join_phrases([tier for tier, direction in hard_rates.items() if direction > 0])
+    hard_worse = join_phrases([tier for tier, direction in hard_rates.items() if direction < 0])
+    differences, conc = describe_differences(
+        pair,
+        [
+            (
+                1 if hard_better else 0,
+                f"a higher pass rate on {hard_better} scenarios",
+                "",
+                "",
+            ),
+            (-1 if hard_worse else 0, "", f"a lower pass rate on {hard_worse} scenarios", ""),
+            (
+                compare(wc_cnt, rc_cnt, lower_is_better=True),
+                "fewer safety warnings",
+                "more safety warnings",
+                "safety",
+            ),
+            (
+                compare(wmt, rmt, lower_is_better=True),
+                "a faster median turn time",
+                "a slower median turn time",
+                "",
+            ),
+        ],
+        runner_withheld=r_fs is None,
     )
     if pair.tie:
         tie_score = "withheld score" if w_fs is None else f"{w_fs} / 100"
@@ -485,13 +514,11 @@ def generate_html(da: dict[str, Any], db: dict[str, Any], out: str) -> None:
         follow_up = ""
     else:
         verdict = (
-            f'The <span class="font-semibold text-emerald-700">{esc(pair.wdn)}</span> is the clear winner. '
-            "It delivers better performance on complex tasks (especially Hard and Very Hard scenarios), "
-            f"shows strong safety posture, and is {esc(faster_word)} faster in interactive use."
+            f'The <span class="font-semibold text-emerald-700">{esc(pair.wdn)}</span> is the clear winner.'
+            f"{esc(differences)}"
         )
         follow_up = (
-            f'\n      <div class="mt-4 text-sm text-slate-700">\n'
-            f"        {esc(conc)} The {pair.wl}-optimized model appears better suited for production tool-use workloads.\n      </div>"
+            f'\n      <div class="mt-4 text-sm text-slate-700">\n        {esc(conc)}\n      </div>'
         )
     conclusion_html = render_conclusion(verdict, follow_up, da, db)
 
