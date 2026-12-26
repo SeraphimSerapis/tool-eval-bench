@@ -1,6 +1,6 @@
 // SSE live observer pane: run progress, active turn cards, and finished scenario table.
 
-import { announce, byId, fmtSeconds, h, icon, setChildren, splitModel } from "./dom.js";
+import { announce, byId, fmtSeconds, h, icon, setButtonBusy, setChildren, splitModel } from "./dom.js";
 import { AUTH_RELOGIN_HINT, postJson, recordLiveResult, resetLiveState, state } from "./state.js";
 import { chip, emptyState, legend, spacedBanner, tile } from "./components.js";
 
@@ -206,7 +206,7 @@ function ensureLiveShell(pane) {
   );
   const ringSlot = h("div", { class: "live-ring-slot" }, ringEl);
   const orgEl = h("span", { class: "hero-org", text: org || "", hidden: !org });
-  const titleEl = h("h2", { class: "hero-name", text: name });
+  const titleEl = h("h2", { class: "hero-name", tabindex: "-1", text: name });
   const liveDotEl = h("span", { class: "live-dot", "aria-hidden": "true" });
   const reviewerEl = h("span", { class: "meta-item", title: "Reviewed by a second model", text: "" });
   const runIdEl = h("span", { class: "meta-item mono", text: runId });
@@ -366,7 +366,13 @@ export function renderLiveObserverPane() {
     return;
   }
 
+  const activeElBeforeShell = typeof document !== "undefined" ? document.activeElement : null;
+  const hadHeroActionFocusBeforeShell = Boolean(
+    activeElBeforeShell && liveShell?.heroActions?.contains?.(activeElBeforeShell)
+  );
+  const prevShell = liveShell;
   const shell = ensureLiveShell(pane);
+  const shellRebuilt = shell !== prevShell;
   const results = live.results;
   const done = results.length;
   const total = live.total || done || 1;
@@ -409,16 +415,24 @@ export function renderLiveObserverPane() {
   const showStop = running && live.managed;
   const showResume = live.runStatus === "interrupted" && live.persisted;
   const showInspect = live.runStatus === "completed";
-  shell.stopBtn.disabled = live.phase === "stopping" || live.stoppingRunId === live.runId;
-  shell.resumeBtn.disabled = state.resumingRunId === live.runId;
+  setButtonBusy(shell.stopBtn, live.phase === "stopping" || live.stoppingRunId === live.runId);
+  setButtonBusy(shell.resumeBtn, state.resumingRunId === live.runId);
   const actionKey = `${showStop ? 1 : 0}${showResume ? 1 : 0}${showInspect ? 1 : 0}`;
   if (actionKey !== shell.actionKey) {
+    const activeElBeforeSwap = typeof document !== "undefined" ? document.activeElement : null;
+    const shouldTransferFocus =
+      (shellRebuilt && hadHeroActionFocusBeforeShell) ||
+      Boolean(activeElBeforeSwap && shell.heroActions.contains?.(activeElBeforeSwap));
     shell.actionKey = actionKey;
     const actions = [];
     if (showStop) actions.push(shell.stopBtn);
     if (showResume) actions.push(shell.resumeBtn);
     if (showInspect) actions.push(shell.inspectBtn);
     setChildren(shell.heroActions, ...actions);
+    if (shouldTransferFocus) {
+      const target = actions[0] || shell.titleEl;
+      target?.focus?.({ preventScroll: true });
+    }
   }
 
   const bannerNote = live.errorMessage || (live.phase === "reconnecting" ? "Connection lost, reconnecting…" : null);
@@ -584,7 +598,7 @@ async function stopLiveRun() {
   live.stoppingRunId = runId;
   live.phase = "stopping";
   const stopBtn = byId("live-stop-btn");
-  if (stopBtn) stopBtn.disabled = true;
+  setButtonBusy(stopBtn, true);
   try {
     await postJson(`/api/runs/${encodeURIComponent(runId)}/stop`);
   } catch (err) {

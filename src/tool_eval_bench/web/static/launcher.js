@@ -1,6 +1,6 @@
 // Run launcher form, server/reviewer probing, and resume/open entry points.
 
-import { byId, h, icon, setChildren } from "./dom.js";
+import { byId, h, icon, setButtonBusy, setChildren } from "./dom.js";
 import { ensureSchema, MODEL_CUSTOM, postJson, state } from "./state.js";
 import { categoryLegend, emptyState } from "./components.js";
 import { connectLiveStream, renderLiveObserverPane } from "./live.js";
@@ -465,19 +465,28 @@ function renderLiveWorkspace() {
       h(
         "div",
         { class: "checks", role: "group", "aria-label": "Categories" },
-        (schema.categories || []).map((cat) =>
-          h(
+        (schema.categories || []).map((cat) => {
+          const hasCount = cat.count !== null && cat.count !== undefined;
+          const unit = cat.count === 1 ? "scenario" : "scenarios";
+          const prefix = hasCount ? `${cat.id} ${cat.count} ${unit}` : String(cat.id);
+          const ariaLabel = cat.label ? `${prefix}, ${cat.label}` : prefix;
+          return h(
             "label",
             { class: "check-chip", title: cat.label },
             h("input", {
               type: "checkbox",
               class: "launch-cat-cb",
               value: cat.id,
-              "aria-label": `${cat.id}: ${cat.label} (${cat.count} scenarios)`,
+              "aria-label": ariaLabel,
             }),
-            h("span", {}, h("b", { class: "mono", text: cat.id }), h("span", { class: "count", text: cat.count }))
-          )
-        )
+            h(
+              "span",
+              {},
+              h("b", { class: "mono", text: cat.id }),
+              hasCount ? h("span", { class: "count", text: cat.count }) : null
+            )
+          );
+        })
       ),
       field("Scenario IDs", input("launch-scenarios", { class: "input mono", placeholder: "TC-01, TC-12, TC-46" }), "Optional; overrides the categories."),
       categoryLegend((schema.categories || []).map((cat) => ({ id: cat.id, label: cat.label })))
@@ -700,7 +709,7 @@ export async function resumeInterruptedRun(runId) {
   const inspectBtn = byId("inspect-resume-btn");
   const liveBtn = byId("live-resume-btn");
   if (inspectBtn) inspectBtn.disabled = true;
-  if (liveBtn) liveBtn.disabled = true;
+  setButtonBusy(liveBtn, true);
   try {
     nav?.switchView("live");
     // loadLiveView renders the form only once, so values typed earlier are
@@ -747,7 +756,7 @@ export async function resumeInterruptedRun(runId) {
     const curInspect = byId("inspect-resume-btn");
     const curLive = byId("live-resume-btn");
     if (curInspect) curInspect.disabled = false;
-    if (curLive) curLive.disabled = false;
+    setButtonBusy(curLive, false);
   }
 }
 

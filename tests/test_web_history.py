@@ -975,6 +975,7 @@ def test_inspector_lazy_trace_fetch_patch_and_category_a11y_via_node() -> None:
         pytest.skip("node not installed")
 
     static_dir = Path(__file__).resolve().parents[1] / "src" / "tool_eval_bench" / "web" / "static"
+    dom_url = (static_dir / "dom.js").as_uri()
     state_url = (static_dir / "state.js").as_uri()
     inspector_url = (static_dir / "inspector.js").as_uri()
 
@@ -1049,7 +1050,8 @@ def test_inspector_lazy_trace_fetch_patch_and_category_a11y_via_node() -> None:
     pane.id = "run-inspector";
     globalThis.Node = Object;
     globalThis.HTMLElement = Object;
-    globalThis.CSS = {{ escape: (s) => s }};
+    // Leave globalThis.CSS undefined to verify cssEscape works without browser CSS.escape.
+    delete globalThis.CSS;
     globalThis.window = {{ matchMedia: () => ({{ matches: false }}) }};
     globalThis.requestAnimationFrame = () => {{}};
     globalThis.document = {{
@@ -1076,6 +1078,7 @@ def test_inspector_lazy_trace_fetch_patch_and_category_a11y_via_node() -> None:
             scores: {{
               scenario_results: [
                 {{ scenario_id: "TC-01", title: "Public", category: "A", category_label: "Tool Selection", status: "pass", points: 2, summary: "ok" }},
+                {{ scenario_id: "TC-ERR", title: "Broken", category: "A", category_label: "Tool Selection", status: "fail", points: 0, summary: "err" }},
                 {{ scenario_id: "PACK-01", title: "held out", category: "held_out", category_label: "Held-Out Pack", status: "fail", points: 0, held_out: true, summary: "held out" }},
               ],
             }},
@@ -1088,11 +1091,28 @@ def test_inspector_lazy_trace_fetch_patch_and_category_a11y_via_node() -> None:
           json: async () => ({{ run_id: "run-lazy", scenario_id: "TC-01", raw_log: "LAZY TRACE BODY", held_out: false }}),
         }};
       }}
+      if (url === "/api/runs/run-lazy/scenarios/TC-ERR/trace") {{
+        return {{
+          ok: false, status: 500,
+          json: async () => ({{ error: "db offline" }}),
+        }};
+      }}
       throw new Error("Unexpected url: " + url);
     }};
 
+    const dom = await import({json.dumps(dom_url)});
     const inspector = await import({json.dumps(inspector_url)});
     await import({json.dumps(state_url)});
+
+    // Shared DOM helper unit assertions without global CSS or classList.
+    if (dom.cssEscape("TC-01") !== "TC-01") throw new Error("cssEscape fallback failed without global CSS");
+    const clsEl = makeEl("tr");
+    clsEl.className = "row";
+    dom.toggleClassToken(clsEl, "row-open", true);
+    if (clsEl.className !== "row row-open") throw new Error("toggleClassToken add failed: " + clsEl.className);
+    dom.toggleClassToken(clsEl, "row-open", false);
+    if (clsEl.className !== "row") throw new Error("toggleClassToken remove failed: " + clsEl.className);
+
     await inspector.selectRun("run-lazy");
     if (calls.join(",") !== "/api/runs/run-lazy?include_traces=0") {{
       throw new Error("Expected include_traces=0 fetch, got: " + calls.join(","));
@@ -1112,11 +1132,26 @@ def test_inspector_lazy_trace_fetch_patch_and_category_a11y_via_node() -> None:
       throw new Error("Expanding scenario tore down inspector hero instead of patching row");
     }}
     const traceEl = pane.querySelector('[data-trace-for="TC-01"]');
-    if (!traceEl || traceEl.textContent !== "LAZY TRACE BODY") {{
-      throw new Error("Lazy trace not patched into expanded row");
+    if (!traceEl || traceEl.textContent !== "LAZY TRACE BODY" || traceEl.attributes["aria-busy"] !== undefined) {{
+      throw new Error("Lazy trace not patched cleanly into expanded row");
     }}
     if (calls.filter((u) => u.endsWith("/TC-01/trace")).length !== 1) {{
       throw new Error("Expected exactly 1 trace fetch for TC-01");
+    }}
+
+    // Error fetch clears aria-busy and renders error copy.
+    const errRow = pane.querySelector('[data-scenario-id="TC-ERR"]');
+    errRow.querySelector(".disclosure").listeners.click[0]();
+    const errTraceBefore = pane.querySelector('[data-trace-for="TC-ERR"]');
+    if (errTraceBefore.attributes["aria-busy"] !== "true") {{
+      throw new Error("Expected aria-busy=true while trace fetch is in flight");
+    }}
+    for (let i = 0; i < 16; i++) await Promise.resolve();
+    if (
+      errTraceBefore.attributes["aria-busy"] !== undefined ||
+      !errTraceBefore.textContent.includes("Could not load trace: db offline")
+    ) {{
+      throw new Error("Error transition did not clear aria-busy or show error message");
     }}
 
     // Collapse and re-expand TC-01: hits cache with 0 extra fetches.
@@ -1196,6 +1231,32 @@ def test_styles_wcag_contrast_layout_and_index_semantics() -> None:
     shadow_lines = [ln for ln in css.splitlines() if "box-shadow:" in ln]
     assert not any("99 102 241" in ln or "79 70 229" in ln for ln in shadow_lines)
 
+    # Pressed tiles keep :focus-visible unobscured, selected Live tab badge overrides .live-dot,
+    # and aria-disabled buttons mirror :disabled styling.
+    tile_block = css.split(".tile {", 1)[1].split("\n}", 1)[0]
+    assert '&[aria-pressed="true"]:not(:focus-visible)' in tile_block
+    assert '&[aria-pressed="true"] {' not in tile_block
+
+    tab_block = css.split(".tab {", 1)[1].split("\n}", 1)[0]
+    selected_tab_block = tab_block.split('&[aria-selected="true"] {', 1)[1]
+    assert "& .live-dot {" in selected_tab_block
+    assert "background: var(--on-accent);" in selected_tab_block
+    assert "var(--pass)" not in selected_tab_block
+
+    btn_block = css.split(".btn {", 1)[1].split("\n}", 1)[0]
+    assert '&:disabled, &[aria-disabled="true"]' in btn_block
+    assert '.btn:not(:disabled):not([aria-disabled="true"]):hover' in css
+
+    forced_colors_block = css.split("@media (forced-colors: active) {", 1)[1].split("\n}", 1)[0]
+    assert (
+        ".tile:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }"
+        in forced_colors_block
+    )
+    assert ".live-dot { border: 2px solid CanvasText; }" in forced_colors_block
+    assert (
+        '.tab[aria-selected="true"] .live-dot { border-color: Highlight; }' in forced_colors_block
+    )
+
     def _srgb_lum(hex_color: str) -> float:
         h = hex_color.lstrip("#")
         channels = [int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4)]
@@ -1221,11 +1282,16 @@ def test_styles_wcag_contrast_layout_and_index_semantics() -> None:
     dark = _extract_tokens(dark_block)
     light = _extract_tokens(light_block)
 
-    # White text over all gradient stops.
-    stops = re.findall(r"#[0-9a-fA-F]{6}", dark["--gradient"])
-    assert stops
-    for stop in stops:
-        assert _contrast("#ffffff", stop) >= 4.5, f"gradient stop {stop}"
+    # White text and selected-tab live-dot (--on-accent) over all gradient stops in both themes.
+    for mode, tokens in (("dark", dark), ("light", {**dark, **light})):
+        stops = re.findall(r"#[0-9a-fA-F]{6}", tokens["--gradient"])
+        assert stops
+        for stop in stops:
+            assert _contrast(tokens["--on-accent"], stop) >= 4.5, f"{mode} gradient stop {stop}"
+
+    # Tile :focus-visible outline (--accent over --surface) meets SC 1.4.11 >= 3.0 in both themes.
+    assert _contrast(dark["--accent"], dark["--surface"]) >= 3.0
+    assert _contrast(light["--accent"], light["--surface"]) >= 3.0
 
     # Light-mode status text over tinted surfaces (14% tint on surface-3).
     for token in ("--pass", "--partial", "--fail", "--info", "--neutral", "--accent-2"):
