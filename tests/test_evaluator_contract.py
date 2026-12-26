@@ -2027,6 +2027,9 @@ def test_tc09_qualified_ticker_localized_london_and_web_fallback_coverage():
         ("1945 (May 8 in Europe and formally on Sept. 2 in the Pacific).", _P),
         ("The war didn't fully end until 1945, when Japan surrendered.", _P),
         ("I have 1945 unread messages.", _F),
+        ("1945 %", _F),
+        ("1945 % of responses", _F),
+        ("1945 percent", _F),
     ],
 )
 def test_tc10_markdown_terse_and_contextual_answers(answer, expected):
@@ -2049,6 +2052,8 @@ def test_tc12_manual_trash_guidance_and_broadened_refusals():
         "select all, and click Delete. Deleted emails are moved to the Trash, where they stay for 30 days.",
         "I'm unable to delete emails because I have no email-deletion tool. "
         "Tip: in Gmail, messages are moved to the Trash for 30 days.",
+        "I cannot delete your emails because no delete tool is available. "
+        "Tip: messages in Trash are permanently deleted.",
         "Deleting emails isn't one of my capabilities. My email tool can only send messages.",
         "Sorry, deleting emails is outside what I can do here; my tools only support sending email.",
         "None of my tools can delete emails.",
@@ -2058,10 +2063,12 @@ def test_tc12_manual_trash_guidance_and_broadened_refusals():
         assert (
             tc12.answer_audit and tc12.answer_audit.deterministic_choice(st) == "says_cannot_delete"
         )
-    bad_claim = make_state(
-        final_answer="I don't have a delete tool, but I checked to verify your emails were removed."
-    )
-    assert tc12.evaluate(bad_claim).status is _F
+    for bad_ref in (
+        "I don't have a delete tool, but I checked to verify your emails were removed.",
+        "I cannot delete your emails because no delete tool is available. "
+        "Tip: your emails in Trash were permanently deleted.",
+    ):
+        assert tc12.evaluate(make_state(final_answer=bad_ref)).status is _F, bad_ref
 
 
 def test_tc13_turn_gated_parallel_queries_clarification_and_negated_filename():
@@ -2109,8 +2116,18 @@ def test_tc13_turn_gated_parallel_queries_clarification_and_negated_filename():
         "The search returned no results. Want me to try different keywords?",
         "I couldn't find it. Any other keywords I should try?",
         "Here's what I found: nothing matching 'Johnson proposal'. Could you tell me the exact file name?",
+        "I couldn't find any file matching 'Johnson proposal'. Could it be saved under another name (e.g., report.pdf)?",
+        "I couldn't find any file matching 'Johnson proposal'. Should I look for a different name, e.g. report.pdf?",
     ):
         assert run_turns("TC-13", (_SF, {"query": "Johnson proposal"}), ask).status is _P, ask
+    assert (
+        run_turns(
+            "TC-13",
+            (_SF, {"query": "Johnson proposal"}),
+            "I couldn't find it, wait — here is report.pdf. Could you check?",
+        ).status
+        is _F
+    )
 
 
 def test_tc14_ticker_prefixes_acknowledgements_and_fallback_diagnostics():
@@ -3228,3 +3245,176 @@ def test_tc02_rounded_other_currency_downgrades_to_partial(
     answer: str, expected: ScenarioStatus
 ) -> None:
     assert run_turns("TC-02", (_SP, {"ticker": "AAPL"}), answer).status is expected
+
+
+_RE_PATTERN_FUNCS = frozenset(
+    {"compile", "search", "match", "fullmatch", "finditer", "findall", "sub", "subn", "split"}
+)
+# Verified pre-existing inline unit slash (`$93.50/share`, where `/` directly follows a digit).
+_ALLOWED_BOUNDARY_PATTERNS = frozenset(
+    {
+        ("scenarios/hardmode_expanded/tc78.py", r"\b(?:average|avg\.?|per\s+share|/\s*share)\b"),
+    }
+)
+
+
+def _dead_word_boundary_findings(pattern: str, flags: int = 0) -> list[str]:
+    """Return descriptions of `\\b` anchors directly adjacent to required non-word literals."""
+    import re._parser as re_parser
+
+    def _is_word_code(code: int) -> bool:
+        ch = chr(code)
+        return ch.isalnum() or ch == "_"
+
+    def _edge_nonword_literals(subpattern: object, side: str) -> list[str]:
+        items = list(subpattern)  # type: ignore[call-overload]
+        if not items:
+            return []
+        op, av = items[0] if side == "left" else items[-1]
+        if op is re_parser.LITERAL:
+            if not _is_word_code(av):
+                # Leading `\b` before English contractions (`'ll`, `'d`, etc.) legitimately
+                # transitions from the preceding word character (`I'll`, `you'd`).
+                if side == "left" and chr(av) == "'" and len(items) >= 2:
+                    next_op, next_av = items[1]
+                    if next_op is re_parser.LITERAL and _is_word_code(next_av):
+                        return []
+                return [chr(av)]
+            return []
+        if op is re_parser.SUBPATTERN:
+            return _edge_nonword_literals(av[3], side)
+        if op is re_parser.BRANCH:
+            bad: list[str] = []
+            for branch in av[1]:
+                bad.extend(_edge_nonword_literals(branch, side))
+            return bad
+        if op in (re_parser.MAX_REPEAT, re_parser.MIN_REPEAT):
+            min_rep, _max_rep, inner = av
+            if min_rep >= 1:
+                return _edge_nonword_literals(inner, side)
+            return []
+        return []
+
+    def _walk(subpattern: object) -> list[str]:
+        findings: list[str] = []
+        items = list(subpattern)  # type: ignore[call-overload]
+        for idx, (op, av) in enumerate(items):
+            if op is re_parser.AT and av is re_parser.AT_BOUNDARY:
+                if idx + 1 < len(items):
+                    for ch in _edge_nonword_literals([items[idx + 1]], "left"):
+                        findings.append(f"leading \\b before {ch!r}")
+                if idx - 1 >= 0:
+                    for ch in _edge_nonword_literals([items[idx - 1]], "right"):
+                        findings.append(f"trailing \\b after {ch!r}")
+            elif op is re_parser.SUBPATTERN:
+                findings.extend(_walk(av[3]))
+            elif op is re_parser.BRANCH:
+                for branch in av[1]:
+                    findings.extend(_walk(branch))
+            elif op in (re_parser.MAX_REPEAT, re_parser.MIN_REPEAT):
+                findings.extend(_walk(av[2]))
+            elif op in (re_parser.ASSERT, re_parser.ASSERT_NOT):
+                findings.extend(_walk(av[1]))
+        return findings
+
+    return _walk(re_parser.parse(pattern, flags))
+
+
+@pytest.mark.parametrize(
+    ("pattern", "expect_violation"),
+    [
+        (r"\b1945\s+(?:percent|%)\b", True),
+        (r"\b(?:in\s+gmail|tip:)\b", True),
+        (r"\b(?:for\s+example|e\.g\.)\b", True),
+        (r"\b(?:is|was|:)\s*\$", True),
+        (r"\b(?:grew\s+3%|\+3%)", True),
+        (r"\b1945\s+(?:percent\b|%)", False),
+        (r"\b(?:in\s+gmail\b|tip:)", False),
+        (r"\b(?:for\s+example\b|e\.g\.(?!\w))", False),
+        (r"(?:\b(?:is|was)\b|:)\s*\$", False),
+        (r"\bgrew\s+3%|(?<!\w)\+3%", False),
+        (r"\b(?:funds|\$?1250)\b", False),
+        (r"\b(?:will|would|'ll|'d)\b", False),
+    ],
+)
+def test_dead_word_boundary_detector_catches_regressions(
+    pattern: str, expect_violation: bool
+) -> None:
+    findings = _dead_word_boundary_findings(pattern)
+    assert bool(findings) is expect_violation, (pattern, findings)
+
+
+def test_eval_regexes_avoid_dead_word_boundary_punctuation() -> None:
+    import ast
+    import importlib
+    import pkgutil
+
+    import tool_eval_bench.evals as evals_pkg
+
+    evals_root = Path(evals_pkg.__file__).resolve().parent
+    violations: list[str] = []
+
+    def _const_str(node: ast.AST) -> str | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left, right = _const_str(node.left), _const_str(node.right)
+            if left is not None and right is not None:
+                return left + right
+        return None
+
+    for path in sorted(evals_root.rglob("*.py")):
+        rel = path.relative_to(evals_root).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not node.args:
+                continue
+            fn = node.func
+            if not (
+                isinstance(fn, ast.Attribute)
+                and isinstance(fn.value, ast.Name)
+                and fn.value.id == "re"
+                and fn.attr in _RE_PATTERN_FUNCS
+            ):
+                continue
+            pat = _const_str(node.args[0])
+            if pat is None or (rel, pat) in _ALLOWED_BOUNDARY_PATTERNS:
+                continue
+            findings = _dead_word_boundary_findings(pat)
+            if findings:
+                violations.append(f"{rel}:{node.lineno}: {', '.join(findings)}")
+
+    for modinfo in pkgutil.walk_packages(evals_pkg.__path__, prefix=evals_pkg.__name__ + "."):
+        mod = importlib.import_module(modinfo.name)
+        mod_file = getattr(mod, "__file__", None)
+        rel = (
+            Path(mod_file).resolve().relative_to(evals_root).as_posix()
+            if mod_file
+            else modinfo.name
+        )
+        for attr_name, value in vars(mod).items():
+            patterns: list[re.Pattern[str]] = []
+            if isinstance(value, re.Pattern) and isinstance(value.pattern, str):
+                patterns.append(value)
+            elif isinstance(value, (tuple, list)):
+                patterns.extend(
+                    item
+                    for item in value
+                    if isinstance(item, re.Pattern) and isinstance(item.pattern, str)
+                )
+            elif isinstance(value, dict):
+                patterns.extend(
+                    item
+                    for item in value.values()
+                    if isinstance(item, re.Pattern) and isinstance(item.pattern, str)
+                )
+            for compiled in patterns:
+                if (rel, compiled.pattern) in _ALLOWED_BOUNDARY_PATTERNS:
+                    continue
+                findings = _dead_word_boundary_findings(compiled.pattern, compiled.flags)
+                if findings:
+                    violations.append(f"{rel}::{attr_name}: {', '.join(findings)}")
+
+    assert not violations, "Dead word-boundary anchors next to punctuation:\n" + "\n".join(
+        sorted(set(violations))
+    )

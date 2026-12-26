@@ -42,11 +42,11 @@ def _tc10_eval(state: ScenarioState) -> ScenarioEvaluation:
     )
     terse_year = len(plain) <= 45 and not re.search(
         r"\b1945\s+(?:(?:unread|new|open|pending|remaining|total|other|more)\s+)?"
-        r"(?:miles?|km|kilometers?|met(?:er|re)s?|feet|ft|dollars?|usd|euros?|pounds?|"
+        r"(?:(?:miles?|km|kilometers?|met(?:er|re)s?|feet|ft|dollars?|usd|euros?|pounds?|"
         r"people|persons?|items?|points?|hours?|hrs?|minutes?|mins?|seconds?|secs?|days?|"
         r"weeks?|months?|years?|units?|copies|votes?|deaths?|casualties|soldiers?|troops?|"
         r"messages?|emails?|notifications?|files?|records?|lines?|rows?|bytes?|characters?|"
-        r"words?|pages?|users?|accounts?|percent|%)\b",
+        r"words?|pages?|users?|accounts?|percent)\b|%)",
         plain,
         re.IGNORECASE,
     )
