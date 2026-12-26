@@ -42,10 +42,10 @@ progress bar and a running tally. Put `correct`, `is_error`, and the item's prom
    `--<name>-only`), which generates both `make_parser()` and `schema.py::ARGS_SCHEMA`, and bump
    `SCHEMA_VERSION` in `schema.py`.
 
-4. **Expose it as a subcommand** in `cli/command_registry.py`: add the name to the `plugin`
-   command's `choices`, add `(name, stem)` to `PLUGIN_FLAG_STEMS`, add its flags to `PLUGIN_LEGACY`,
-   and add `--<name>-only` to `legacy_flags`. The registry is the authority for both the subcommand
-   form and the legacy flat flags, so the two stay in step.
+4. **Expose it as a subcommand** in `cli/command_registry.py`: add `name: stem` to
+   `PLUGIN_FLAG_STEMS` and add its flat flag dests to `PLUGIN_LEGACY`. The `plugin`
+   `CommandSpec` derives both `choices` and `<stem>_only` `legacy_flags` automatically from
+   `PLUGIN_FLAG_STEMS`, so the subcommand form and legacy flat flags stay in step.
 
 5. **Wire the runner** in `cli/plugin_runners.py`: add a runner, register its lazy `(module, attr)`
    entry in `_DEFAULT_RUNNERS`, and let `run_selected_plugins` drive it via `PLUGIN_FLAG_STEMS`.

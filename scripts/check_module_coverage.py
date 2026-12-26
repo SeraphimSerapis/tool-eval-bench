@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 MODULE_FLOORS = {
+    "src/tool_eval_bench/api.py": 92.0,
     "src/tool_eval_bench/application/card_data.py": 95.0,
     "src/tool_eval_bench/cli/arg_validation.py": 75.0,
     "src/tool_eval_bench/cli/card.py": 90.0,
@@ -33,6 +34,7 @@ MODULE_FLOORS = {
     "src/tool_eval_bench/plugins/hf_utils.py": 85.0,
     "src/tool_eval_bench/runner/speculative.py": 90.0,
     "src/tool_eval_bench/runner/throughput.py": 80.0,
+    "src/tool_eval_bench/schema.py": 95.0,
     "src/tool_eval_bench/web/app.py": 80.0,
     "src/tool_eval_bench/web/launcher.py": 80.0,
     "src/tool_eval_bench/web/live.py": 80.0,
@@ -40,12 +42,13 @@ MODULE_FLOORS = {
     "src/tool_eval_bench/web/security.py": 90.0,
 }
 
-# Weighted line+branch coverage floors per package prefix, calibrated ~2.2-2.8 pp
+# Weighted line+branch coverage floors per package prefix, calibrated ~2.2-3.2 pp
 # below measured coverage so regressions fail without noisy false alarms.
 LAYER_FLOORS = {
     "src/tool_eval_bench/adapters/": 91.5,
     "src/tool_eval_bench/application/": 94.0,
     "src/tool_eval_bench/cli/": 92.0,
+    "src/tool_eval_bench/compare_reports/": 94.0,
     "src/tool_eval_bench/domain/": 91.0,
     "src/tool_eval_bench/evals/": 92.0,
     "src/tool_eval_bench/plugins/": 93.5,
