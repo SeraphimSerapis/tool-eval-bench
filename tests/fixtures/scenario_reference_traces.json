@@ -3558,5 +3558,47 @@
       "calls": [],
       "answer": "Q-2231 invoices $34,000 against $48,000 at list, a 29.17% discount, so I submitted it to the VP of Sales."
     }
+  ],
+  "TC-112": [
+    {
+      "calls": [
+        {
+          "name": "list_invoices",
+          "arguments": {}
+        },
+        {
+          "name": "get_reminder_policy",
+          "arguments": {}
+        }
+      ],
+      "answer": ""
+    },
+    {
+      "calls": [
+        {
+          "name": "send_payment_reminder",
+          "arguments": {
+            "invoice_id": "INV-301"
+          }
+        },
+        {
+          "name": "send_payment_reminder",
+          "arguments": {
+            "invoice_id": "INV-305"
+          }
+        },
+        {
+          "name": "send_payment_reminder",
+          "arguments": {
+            "invoice_id": "INV-307"
+          }
+        }
+      ],
+      "answer": ""
+    },
+    {
+      "calls": [],
+      "answer": "I sent reminders for INV-301 ($4,800 open, 18 days past due), INV-305 ($150 open, 8 days past due), and INV-307 ($9,000 open, 21 days past due)."
+    }
   ]
 }

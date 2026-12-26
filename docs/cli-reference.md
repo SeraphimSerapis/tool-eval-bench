@@ -5,8 +5,8 @@ agent. For first-time interactive runs, start with the [README](../README.md).
 
 ## What this tool does
 
-`tool-eval-bench` evaluates LLM tool-calling quality using 111 scenarios in total across 16
-categories: 69 standard deterministic scenarios in categories A to O and 42 Hard Mode scenarios in
+`tool-eval-bench` evaluates LLM tool-calling quality using 112 scenarios in total across 16
+categories: 69 standard deterministic scenarios in categories A to O and 43 Hard Mode scenarios in
 category P (opt-in). It produces a 0 to 100 score with per-category breakdowns, safety warnings,
 and full conversation traces.
 
@@ -184,9 +184,9 @@ overridden.
 | `--output-dir DIR` | Root directory for reports and cards (default: `./runs`) |
 | `--alpha F` | Quality weight in the deployability composite, `0` to `1` (default: `0.7`; speed gets `1 - alpha`) |
 | `--label TEXT` | Attach a descriptive label to reports, filenames, and metadata (excluded from `config_fingerprint`) |
-| `--hardmode`, `--hardmode-only` | Include 42 Hard Mode scenarios (Category P), or run Category P only |
+| `--hardmode`, `--hardmode-only` | Include 43 Hard Mode scenarios (Category P), or run Category P only |
 | `--categories A B K` | Filter categories (`A` to `P`; `P` requires `--hardmode`) |
-| `--scenarios TC-01 TC-07` | Run explicit scenario IDs (resolves across all 111 scenarios) |
+| `--scenarios TC-01 TC-07` | Run explicit scenario IDs (resolves across all 112 scenarios) |
 | `--variant-seed N` | Select deterministic fixture variants independently of `--seed`; see [methodology.md](methodology.md#controlled-fixture-variants) |
 | `--locale CODE` | Translate prompts and tool text (`de`, `es`, `zh`, `ja`) on 26 language-neutral scenarios; see [locales.md](locales.md) |
 | `--scenario-pack PATH`, `--pack-only` | Load private held-out YAML packs, or run packs without the public suite; see [scenario-packs.md](scenario-packs.md) |
