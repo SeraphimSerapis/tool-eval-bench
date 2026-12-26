@@ -20,7 +20,8 @@ from tool_eval_bench.runner.speculative import (
     parse_per_request_spec_metrics,
 )
 from tool_eval_bench.runner.throughput import ThroughputSample, _stream_one
-from tool_eval_bench.storage.reports.spec_decode import write_spec_decode_report
+from tool_eval_bench.storage.reports.mode import write_mode_report
+from tool_eval_bench.storage.reports.spec_decode import spec_decode_report
 
 DETAILED = {
     "mean_acceptance_length": 6.583333333333333,
@@ -528,8 +529,16 @@ def test_cli_and_markdown_report_acceptance_sources(
     cli_tim = _cli_output(monkeypatch, tmp_path, [tim])
     assert "per-request response timings" in cli_tim and "Prometheus counter deltas" not in cli_tim
 
-    rep_resp = write_spec_decode_report(
-        tmp_path, "run", "m", [_response_sample("code"), _response_sample("filler")]
+    rep_resp = write_mode_report(
+        tmp_path,
+        "run",
+        spec_decode_report(
+            "m",
+            [_response_sample("code"), _response_sample("filler")],
+            label=None,
+            temperature=None,
+        ),
+        None,
     ).read_text(encoding="utf-8")
     assert all(
         s in rep_resp
@@ -543,23 +552,36 @@ def test_cli_and_markdown_report_acceptance_sources(
     )
     assert "Prometheus" not in rep_resp.split("## Interpretation Guide")[0]
 
-    rep_prom = write_spec_decode_report(tmp_path, "run", "m", [prom]).read_text(encoding="utf-8")
+    rep_prom = write_mode_report(
+        tmp_path,
+        "run",
+        spec_decode_report("m", [prom], label=None, temperature=None),
+        None,
+    ).read_text(encoding="utf-8")
     assert (
         "- **Acceptance Source**: prometheus" in rep_prom
         and "--per-request-spec-decode-metrics" in rep_prom
         and "## Per-Position Acceptance" not in rep_prom
     )
 
-    rep_tim = write_spec_decode_report(tmp_path, "run", "m", [tim]).read_text(encoding="utf-8")
+    rep_tim = write_mode_report(
+        tmp_path,
+        "run",
+        spec_decode_report("m", [tim], label=None, temperature=None),
+        None,
+    ).read_text(encoding="utf-8")
     assert (
         "- **Acceptance Source**: per-request response timings (exact)" in rep_tim
         and "server-wide Prometheus deltas" not in rep_tim
     )
 
     for empty_sample in (SpecDecodeSample(tg_tokens=80, total_ms=1100, prompt_type="code"), zero):
-        rep_none = write_spec_decode_report(tmp_path, "run", "m", [empty_sample]).read_text(
-            encoding="utf-8"
-        )
+        rep_none = write_mode_report(
+            tmp_path,
+            "run",
+            spec_decode_report("m", [empty_sample], label=None, temperature=None),
+            None,
+        ).read_text(encoding="utf-8")
         assert (
             "Acceptance Source" not in rep_none
             and "Acceptance rate metrics were not available" in rep_none

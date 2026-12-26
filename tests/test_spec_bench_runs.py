@@ -17,7 +17,8 @@ from tool_eval_bench.runner.speculative import (
     pool_spec_samples,
 )
 from tool_eval_bench.runner.throughput import ThroughputSample
-from tool_eval_bench.storage.reports.spec_decode import write_spec_decode_report
+from tool_eval_bench.storage.reports.mode import write_mode_report
+from tool_eval_bench.storage.reports.spec_decode import spec_decode_report
 
 # ---------------------------------------------------------------------------
 # pool_spec_samples
@@ -350,28 +351,40 @@ def test_cli_omits_ceiling_when_a_baseline_was_given(
 
 
 def test_report_lists_runs_temperature_range_and_steps(tmp_path: Path) -> None:
-    text = write_spec_decode_report(tmp_path, "run", "m", [_pooled()], temperature=0.0).read_text(
-        encoding="utf-8"
-    )
+    text = write_mode_report(
+        tmp_path,
+        "run",
+        spec_decode_report("m", [_pooled()], label=None, temperature=0.0),
+        None,
+    ).read_text(encoding="utf-8")
     assert "- **Runs per cell**: 2" in text
     assert "- **Temperature**: 0 (greedy: a ceiling for sampled workloads)" in text
     assert "| 70.0% (60–80) |" in text
     assert "| Steps/s |" in text and "| 25.0 |" in text
     assert "- **Steps/s**" in text
 
-    sampled = write_spec_decode_report(
+    sampled = write_mode_report(
         tmp_path,
         "run2",
-        "m",
-        [_run(tg=1, total_ms=1, drafted=1, accepted=1, steps=1)],
-        temperature=0.7,
+        spec_decode_report(
+            "m",
+            [_run(tg=1, total_ms=1, drafted=1, accepted=1, steps=1)],
+            label=None,
+            temperature=0.7,
+        ),
+        None,
     ).read_text(encoding="utf-8")
     assert "- **Temperature**: 0.7\n" in sampled
     assert "Runs per cell" not in sampled
 
 
 def _report(tmp_path: Path, sample: SpecDecodeSample) -> str:
-    path = write_spec_decode_report(tmp_path, "util", "m", [sample], temperature=0.0)
+    path = write_mode_report(
+        tmp_path,
+        "util",
+        spec_decode_report("m", [sample], label=None, temperature=0.0),
+        None,
+    )
     return path.read_text(encoding="utf-8")
 
 

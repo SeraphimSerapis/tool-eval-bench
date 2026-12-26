@@ -4,16 +4,14 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 
-from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.domain.spec_decode import (
     per_position_acceptance,
     suggested_draft_window,
     window_utilization,
 )
-from tool_eval_bench.storage.reports.mode import ModeReport, write_mode_report
+from tool_eval_bench.storage.reports.mode import ModeReport
 
 
 def _format_acceptance_rate(sample: Any) -> str:
@@ -40,20 +38,6 @@ def _format_float(value: float | None, *, decimals: int = 1, comma: bool = False
 def _format_speedup(sample: Any) -> str:
     sp = getattr(sample, "speedup_ratio", None)
     return f"{sp:.2f}x" if sp is not None else "—"
-
-
-def write_spec_decode_report(
-    root: Path,
-    run_id: str,
-    model: str,
-    spec_samples: list[Any],
-    label: str | None = None,
-    temperature: float | None = None,
-    run_context: RunContext | None = None,
-) -> Path:
-    """Write a Markdown report for speculative decoding benchmark results."""
-    report = spec_decode_report(model, spec_samples, label=label, temperature=temperature)
-    return write_mode_report(root, run_id, report, run_context)
 
 
 def spec_decode_report(
