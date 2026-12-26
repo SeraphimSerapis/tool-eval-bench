@@ -5,21 +5,29 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from tool_eval_bench.runner.llama_benchy import (
-    _build_command,
+    _build_command_parts,
     _failure_hint,
     _invalid_sample_error,
     _parse_benchmark_entry,
     _redact_command,
     _stat_mean,
     parse_json_output,
+    run_llama_benchy,
 )
 from tool_eval_bench.storage.reports._common import append_benchy_throughput_rows
 
 pytestmark = pytest.mark.integration
+
+
+def _command(base_url: str, model: str, **kwargs: Any) -> list[str]:
+    head, tail = _build_command_parts(base_url, model, **kwargs)
+    return [*head, *tail]
+
 
 # ---------------------------------------------------------------------------
 # Fixtures — minimal llama-benchy JSON output
@@ -179,7 +187,7 @@ class TestBuildCommand:
             "tool_eval_bench.runner.llama_benchy.shutil.which",
             lambda name: "/usr/bin/llama-benchy" if name == "llama-benchy" else None,
         )
-        cmd = _build_command(
+        cmd = _command(
             "http://localhost:8888/v1",
             "test-model",
         )
@@ -199,35 +207,55 @@ class TestBuildCommand:
         assert "--emit-progress" in cmd
         assert cmd[cmd.index("--emit-progress") + 1] == "-"
 
-    def test_api_key_is_forwarded(self, monkeypatch):
-        """API key is passed through llama-benchy's supported CLI option."""
+    @pytest.mark.parametrize(
+        ("extra_args", "expected_flag", "expected_value"),
+        [
+            (None, "--api-key", "sk-wrapper-key"),
+            (["--api-key", "sk-explicit-key"], "--api-key", "sk-explicit-key"),
+            (["--api-key=sk-user"], "--api-key=sk-user", None),
+        ],
+    )
+    async def test_api_key_forwarding_and_extra_args_precedence(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        extra_args: list[str] | None,
+        expected_flag: str,
+        expected_value: str | None,
+    ) -> None:
+        """run_llama_benchy forwards --api-key and respects explicit extra_args overrides."""
         monkeypatch.setattr(
             "tool_eval_bench.runner.llama_benchy.shutil.which",
             lambda name: "/usr/bin/llama-benchy" if name == "llama-benchy" else None,
         )
-        cmd = _build_command(
-            "http://localhost:8888/v1",
-            "test-model",
-            api_key="sk-test-secret",
-        )
-        key_index = cmd.index("--api-key")
-        assert cmd[key_index + 1] == "sk-test-secret"
+        output_file_ref = _capture_output_file(monkeypatch)
+        captured_cmd: list[str] = []
 
-    def test_explicit_extra_args_api_key_takes_precedence(self, monkeypatch):
-        """An explicit llama-benchy key is not duplicated by the wrapper."""
+        async def mock_create(*args: object, **_kwargs: object) -> _MockProcess:
+            captured_cmd.extend(str(a) for a in args)
+            return _MockProcess(
+                output_file=output_file_ref[0],
+                write_json=SAMPLE_JSON_OUTPUT,
+            )
+
         monkeypatch.setattr(
-            "tool_eval_bench.runner.llama_benchy.shutil.which",
-            lambda name: "/usr/bin/llama-benchy" if name == "llama-benchy" else None,
+            "tool_eval_bench.runner.llama_benchy.asyncio.create_subprocess_exec",
+            mock_create,
         )
-        cmd = _build_command(
+
+        await run_llama_benchy(
             "http://localhost:8888/v1",
             "test-model",
             api_key="sk-wrapper-key",
-            extra_args=["--api-key", "sk-explicit-key"],
+            extra_args=extra_args,
         )
-        assert cmd.count("--api-key") == 1
-        key_index = cmd.index("--api-key")
-        assert cmd[key_index + 1] == "sk-explicit-key"
+
+        if expected_value is None:
+            assert "--api-key" not in captured_cmd
+            assert expected_flag in captured_cmd
+        else:
+            assert captured_cmd.count("--api-key") == 1
+            key_index = captured_cmd.index("--api-key")
+            assert captured_cmd[key_index + 1] == expected_value
 
     def test_redacts_api_key_from_logged_command(self):
         command = [
@@ -246,7 +274,7 @@ class TestBuildCommand:
             "tool_eval_bench.runner.llama_benchy.shutil.which",
             lambda name: "/usr/bin/llama-benchy" if name == "llama-benchy" else None,
         )
-        cmd = _build_command(
+        cmd = _command(
             "http://localhost:8888/v1",
             "test-model",
             pp=[1024, 2048],
@@ -284,7 +312,7 @@ class TestBuildCommand:
             lambda name: "/usr/bin/llama-benchy" if name == "llama-benchy" else None,
         )
         # URL without /v1 should get /v1 appended
-        cmd = _build_command("http://localhost:8888", "test-model")
+        cmd = _command("http://localhost:8888", "test-model")
         url_idx = cmd.index("--base-url") + 1
         assert cmd[url_idx] == "http://localhost:8888/v1"
 
@@ -298,7 +326,7 @@ class TestBuildCommand:
             "tool_eval_bench.runner.llama_benchy.shutil.which",
             mock_which,
         )
-        cmd = _build_command("http://localhost:8888/v1", "test-model")
+        cmd = _command("http://localhost:8888/v1", "test-model")
         assert cmd[0] == "uvx"
         assert cmd[1] == "llama-benchy"
 
@@ -308,14 +336,14 @@ class TestBuildCommand:
             lambda name: None,
         )
         with pytest.raises(RuntimeError, match="llama-benchy is not available"):
-            _build_command("http://localhost:8888/v1", "test-model")
+            _command("http://localhost:8888/v1", "test-model")
 
     def test_extra_args(self, monkeypatch):
         monkeypatch.setattr(
             "tool_eval_bench.runner.llama_benchy.shutil.which",
             lambda name: "/usr/bin/llama-benchy" if name == "llama-benchy" else None,
         )
-        cmd = _build_command(
+        cmd = _command(
             "http://localhost:8888/v1",
             "test-model",
             extra_args=["--no-warmup"],
@@ -328,7 +356,7 @@ class TestBuildCommand:
             "tool_eval_bench.runner.llama_benchy.shutil.which",
             lambda name: "/usr/bin/llama-benchy" if name == "llama-benchy" else None,
         )
-        cmd = _build_command(
+        cmd = _command(
             "http://localhost:8888/v1",
             "test-model",
             extra_args=["--emit-progress", "/tmp/progress.jsonl"],
@@ -341,7 +369,7 @@ class TestBuildCommand:
             "tool_eval_bench.runner.llama_benchy.shutil.which",
             lambda name: "/usr/bin/llama-benchy" if name == "llama-benchy" else None,
         )
-        cmd = _build_command("http://localhost:8888/v1/", "test-model")
+        cmd = _command("http://localhost:8888/v1/", "test-model")
         url_idx = cmd.index("--base-url") + 1
         # Trailing slash should be stripped, /v1 kept
         assert cmd[url_idx] == "http://localhost:8888/v1"
@@ -351,7 +379,7 @@ class TestBuildCommand:
             "tool_eval_bench.runner.llama_benchy.shutil.which",
             lambda name: "/usr/bin/llama-benchy" if name == "llama-benchy" else None,
         )
-        cmd = _build_command(
+        cmd = _command(
             "http://localhost:8888/v1",
             "test-model",
             no_cache=False,
@@ -364,7 +392,7 @@ class TestBuildCommand:
             "tool_eval_bench.runner.llama_benchy.shutil.which",
             lambda name: "/usr/bin/llama-benchy" if name == "llama-benchy" else None,
         )
-        cmd = _build_command(
+        cmd = _command(
             "http://localhost:8888/v1",
             "test-model",
             skip_coherence=True,
@@ -377,7 +405,7 @@ class TestBuildCommand:
             "tool_eval_bench.runner.llama_benchy.shutil.which",
             lambda name: "/usr/bin/llama-benchy" if name == "llama-benchy" else None,
         )
-        cmd = _build_command(
+        cmd = _command(
             "http://localhost:8888/v1",
             "test-model",
         )
@@ -388,7 +416,7 @@ class TestBuildCommand:
             "tool_eval_bench.runner.llama_benchy.shutil.which",
             lambda name: "/usr/bin/llama-benchy" if name == "llama-benchy" else None,
         )
-        cmd = _build_command(
+        cmd = _command(
             "http://localhost:8888/v1",
             "test-model",
             output_file="/tmp/results.json",
@@ -403,7 +431,7 @@ class TestBuildCommand:
             "tool_eval_bench.runner.llama_benchy.shutil.which",
             lambda name: "/usr/bin/llama-benchy" if name == "llama-benchy" else None,
         )
-        cmd = _build_command(
+        cmd = _command(
             "http://localhost:8888/v1",
             "Qwen3.6-35B",
             tokenizer="Qwen/Qwen3.6-35B-A3B-FP8",
@@ -418,7 +446,7 @@ class TestBuildCommand:
             "tool_eval_bench.runner.llama_benchy.shutil.which",
             lambda name: "/usr/bin/llama-benchy" if name == "llama-benchy" else None,
         )
-        cmd = _build_command(
+        cmd = _command(
             "http://localhost:8888/v1",
             "Qwen/Qwen3.6-35B-A3B-FP8",
             tokenizer="Qwen/Qwen3.6-35B-A3B-FP8",
@@ -431,7 +459,7 @@ class TestBuildCommand:
             "tool_eval_bench.runner.llama_benchy.shutil.which",
             lambda name: "/usr/bin/llama-benchy" if name == "llama-benchy" else None,
         )
-        cmd = _build_command(
+        cmd = _command(
             "http://localhost:8888/v1",
             "test-model",
             tokenizer=None,
@@ -1522,20 +1550,20 @@ class TestSglangReturnTokenIds:
         )
 
     def test_sglang_disables_return_token_ids(self):
-        cmd = _build_command("http://localhost:8888/v1", "test-model", backend="sglang")
+        cmd = _command("http://localhost:8888/v1", "test-model", backend="sglang")
         assert cmd[cmd.index("--extra-body") + 1] == "return_token_ids=false"
 
     def test_backend_label_case_is_ignored(self):
-        cmd = _build_command("http://localhost:8888/v1", "test-model", backend="SGLang")
+        cmd = _command("http://localhost:8888/v1", "test-model", backend="SGLang")
         assert "--extra-body" in cmd
 
     def test_other_backends_keep_token_ids(self):
         for backend in ("vllm", "llamacpp", None):
-            cmd = _build_command("http://localhost:8888/v1", "test-model", backend=backend)
+            cmd = _command("http://localhost:8888/v1", "test-model", backend=backend)
             assert "--extra-body" not in cmd, backend
 
     def test_explicit_pass_through_wins(self):
-        cmd = _build_command(
+        cmd = _command(
             "http://localhost:8888/v1",
             "test-model",
             backend="sglang",
@@ -2120,16 +2148,16 @@ class TestPrefixCachingCachePrompt:
         return [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--extra-body"]
 
     def test_prefix_caching_turns_cache_prompt_back_on(self) -> None:
-        cmd = _build_command("http://h/v1", "m", extra_args=["--enable-prefix-caching"])
+        cmd = _command("http://h/v1", "m", extra_args=["--enable-prefix-caching"])
 
         assert "--no-cache" in cmd, "the per-request prompt suffix stays"
         assert self._extra_bodies(cmd) == ["cache_prompt=true"]
 
     def test_without_prefix_caching_nothing_is_added(self) -> None:
-        assert self._extra_bodies(_build_command("http://h/v1", "m")) == []
+        assert self._extra_bodies(_command("http://h/v1", "m")) == []
 
     def test_a_user_cache_prompt_value_wins(self) -> None:
-        cmd = _build_command(
+        cmd = _command(
             "http://h/v1",
             "m",
             extra_args=["--enable-prefix-caching", "--extra-body", "cache_prompt=false"],
@@ -2138,9 +2166,7 @@ class TestPrefixCachingCachePrompt:
         assert self._extra_bodies(cmd) == ["cache_prompt=false"]
 
     def test_not_needed_when_no_cache_is_off(self) -> None:
-        cmd = _build_command(
-            "http://h/v1", "m", no_cache=False, extra_args=["--enable-prefix-caching"]
-        )
+        cmd = _command("http://h/v1", "m", no_cache=False, extra_args=["--enable-prefix-caching"])
 
         assert self._extra_bodies(cmd) == []
 
@@ -2211,25 +2237,20 @@ class TestLongOutputLines:
 class TestBenchyRegressions:
     def test_flag_prefixes_and_skip_warmup(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("tool_eval_bench.runner.llama_benchy._find_llama_benchy", lambda: "lb")
-        cmd = _build_command(
+        cmd = _command(
             "http://h/v1",
             "m",
-            api_key="sk-1",
             skip_warmup=True,
             enable_prefix_caching=True,
             extra_args=[
-                "--api-key=sk-user",
                 "--enable-prefix-caching=true",
                 "--emit-progress=false",
             ],
         )
         assert "--no-warmup" in cmd
-        assert "--api-key" not in cmd
         assert "--enable-prefix-caching" not in cmd
         assert "--emit-progress" not in cmd
-        assert "--enable-prefix-caching" in _build_command(
-            "http://h/v1", "m", enable_prefix_caching=True
-        )
+        assert "--enable-prefix-caching" in _command("http://h/v1", "m", enable_prefix_caching=True)
 
     async def test_stdout_error_survives_stderr_burst_and_orphan_request_end(
         self, monkeypatch: pytest.MonkeyPatch

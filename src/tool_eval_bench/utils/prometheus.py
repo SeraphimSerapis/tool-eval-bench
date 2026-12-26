@@ -109,12 +109,6 @@ def metric_series(metrics: PrometheusMetrics | str, metric_name: str) -> list[Pr
     return parsed.get(metric_name, [])
 
 
-def first_metric_value(metrics: PrometheusMetrics | str, metric_name: str) -> float | None:
-    """Return the first finite sample value for *metric_name*, or None."""
-    series = metric_series(metrics, metric_name)
-    return series[0][1] if series else None
-
-
 def sum_metric_values(metrics: PrometheusMetrics | str, names: Iterable[str]) -> float | None:
     """Sum all finite sample values matching any name in *names*, or None when absent."""
     parsed = parse_prometheus_metrics(metrics) if isinstance(metrics, str) else metrics

@@ -1221,3 +1221,95 @@ def test_drift_flag_with_ref_and_cand_routes_offline_without_server_discovery(
     payload = json.loads(capsys.readouterr().out)
     assert payload["event"] == "drift_diff"
     assert payload["overall_weighted"]["max_kl_lb_nats"] == 0.0
+
+
+def test_comparison_and_pack_share_redacted_deployment_serialization() -> None:
+    from tool_eval_bench.application.kl_drift import comparison_to_dict
+    from tool_eval_bench.domain.kl_drift import (
+        DRIFT_METRIC_VERSION,
+        DRIFT_PACK_FORMAT_VERSION,
+        DRIFT_PROBE_MANIFEST_VERSION,
+        DriftComparison,
+        DriftDeploymentInfo,
+        DriftPack,
+        StratumDriftSummary,
+    )
+    from tool_eval_bench.storage.kl_pack import pack_to_payload
+
+    ref_dep = DriftDeploymentInfo(
+        model="ref-m",
+        backend="vllm",
+        base_url="http://admin:pw@ref.local:8000/v1?key=1",
+        engine_name="vllm",
+        route_used="openai_completions",
+    )
+    cand_dep = DriftDeploymentInfo(
+        model="cand-m",
+        backend="sglang",
+        base_url="http://tok@cand.local:9000/v1?secret=2",
+        quantization="fp8",
+    )
+    stratum = StratumDriftSummary(
+        stratum="overall",
+        count=0,
+        mean_kl_lb_nats=0.0,
+        p50_kl_lb_nats=0.0,
+        p95_kl_lb_nats=0.0,
+        p99_kl_lb_nats=0.0,
+        max_kl_lb_nats=0.0,
+        mean_jsd_lb_bits=0.0,
+        p50_jsd_lb_bits=0.0,
+        p95_jsd_lb_bits=0.0,
+        max_jsd_lb_bits=0.0,
+        top1_agreement_rate=1.0,
+        near_tie_rate=0.0,
+        ref_winner_in_cand_topk_rate=1.0,
+        high_tail_uncertainty_rate=0.0,
+        mean_ref_tail_mass=0.0,
+        mean_cand_tail_mass=0.0,
+        numerically_uncertain_count=0,
+        infinite_kl_count=0,
+    )
+    comparison = DriftComparison(
+        metric_version=DRIFT_METRIC_VERSION,
+        format_version=DRIFT_PACK_FORMAT_VERSION,
+        probe_manifest_sha256="0" * 64,
+        comparison_scope="cross_deployment_drift",
+        ref_deployment=ref_dep,
+        cand_deployment=cand_dep,
+        common_k=5,
+        identity_mode="token_id",
+        total_positions=0,
+        overall_weighted=stratum,
+        overall_macro=stratum,
+        strata=(stratum,),
+        positions=(),
+    )
+    pack = DriftPack(
+        format_version=DRIFT_PACK_FORMAT_VERSION,
+        metric_version=DRIFT_METRIC_VERSION,
+        probe_manifest_version=DRIFT_PROBE_MANIFEST_VERSION,
+        probe_manifest_sha256="0" * 64,
+        created_at="2026-01-01T00:00:00Z",
+        requested_k=5,
+        identity_mode="token_id",
+        certified_top_k=True,
+        deployment=ref_dep,
+        capability=DriftCapability(
+            supported=True,
+            route="openai_completions",
+            identity_mode="token_id",
+            certified_top_k=True,
+            supports_completions=True,
+        ),
+        probes=(),
+        observations=(),
+    )
+
+    comp_dict = comparison_to_dict(comparison)
+    pack_dict = pack_to_payload(pack)
+    assert comp_dict["ref_deployment"] == ref_dep.to_dict()
+    assert comp_dict["ref_deployment"] == pack_dict["deployment"]
+    assert comp_dict["cand_deployment"] == cand_dep.to_dict()
+    assert comp_dict["ref_deployment"]["base_url"] == "http://***:8000/v1"
+    assert comp_dict["cand_deployment"]["base_url"] == "http://***:9000/v1"

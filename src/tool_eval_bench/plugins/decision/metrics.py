@@ -6,6 +6,8 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from tool_eval_bench.domain.stats import percentile as percentile
+
 HIGH_CONFIDENCE = 0.9
 
 
@@ -106,13 +108,3 @@ def brier_score(gold: Mapping[str, float], predicted: Mapping[str, float]) -> fl
 def argmax(distribution: Mapping[str, float]) -> str:
     """The most likely answer.  A tie goes to the answer listed first."""
     return max(distribution, key=lambda k: distribution[k])
-
-
-def percentile(values: Sequence[float], q: float) -> float:
-    """Linear-interpolated percentile, ``q`` in [0, 100]; 0 for no values."""
-    if not values:
-        return 0.0
-    ordered = sorted(values)
-    rank = (len(ordered) - 1) * q / 100
-    lo, hi = math.floor(rank), math.ceil(rank)
-    return ordered[lo] + (ordered[hi] - ordered[lo]) * (rank - lo)

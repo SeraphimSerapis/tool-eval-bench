@@ -14,7 +14,6 @@ from tool_eval_bench.adapters.anthropic import (
     AnthropicAdapter,
     _AnthropicStreamAccumulator,
     _apply_extra_params,
-    _apply_streamed_input_json,
     _BlockState,
     _ParsedArgs,
     _RawArgs,
@@ -1307,10 +1306,6 @@ def test_stream_strips_server_and_stale_raw_arguments() -> None:
     )
     assert [(c.id, c.arguments_str) for c in res.tool_calls] == [("t0", '{"a": 1}')]
 
-    block: dict[str, Any] = {"type": "tool_use", "input": {}, "_raw_arguments": "stale"}
-    _apply_streamed_input_json(block, ['{"ok": 2}'])
-    assert block == {"type": "tool_use", "input": {"ok": 2}}
-
 
 def test_stream_ignores_mismatched_and_non_string_delta_types() -> None:
     acc = _AnthropicStreamAccumulator(url="http://x")
@@ -1474,20 +1469,6 @@ def test_stream_block_adt_transitions_args_and_replayable_fields() -> None:
         }
     }
     assert all(b.state is _BlockState.STOPPED for b in acc.blocks.values())
-
-    # Legacy dict helper shares _parse_streamed_input_json cleanly across all paths.
-    empty_blk: dict[str, Any] = {"type": "tool_use", "input": {"keep": 1}}
-    _apply_streamed_input_json(empty_blk, [])
-    assert empty_blk == {"type": "tool_use", "input": {"keep": 1}}
-    ws_keep: dict[str, Any] = {"type": "tool_use", "input": {"keep": 1}}
-    _apply_streamed_input_json(ws_keep, ["  "])
-    assert ws_keep == {"type": "tool_use", "input": {"keep": 1}}
-    ws_null: dict[str, Any] = {"type": "tool_use", "input": None}
-    _apply_streamed_input_json(ws_null, ["\n"])
-    assert ws_null == {"type": "tool_use", "input": {}}
-    bad_blk: dict[str, Any] = {"type": "tool_use", "input": {"old": 1}}
-    _apply_streamed_input_json(bad_blk, ["[1, 2]"])
-    assert bad_blk == {"type": "tool_use", "input": {}, "_raw_arguments": "[1, 2]"}
 
 
 @pytest.mark.asyncio

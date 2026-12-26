@@ -155,7 +155,8 @@ def _sample(**fields: Any) -> ThroughputSample:
 
 
 def _command(**kwargs: Any) -> list[str]:
-    return llama_benchy._build_command("http://host:8000", "m", **kwargs)
+    head, tail = llama_benchy._build_command_parts("http://host:8000", "m", **kwargs)
+    return [*head, *tail]
 
 
 @pytest.fixture

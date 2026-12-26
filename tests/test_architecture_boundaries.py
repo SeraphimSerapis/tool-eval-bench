@@ -219,6 +219,15 @@ def test_spec_detection_compatibility_exports_preserve_identity(name: str) -> No
     assert getattr(speculative, name) is getattr(spec_detection, name)
 
 
+def test_shared_percentile_reexports_preserve_identity() -> None:
+    from tool_eval_bench.domain.stats import percentile as domain_percentile
+    from tool_eval_bench.plugins.decision.metrics import percentile as decision_percentile
+    from tool_eval_bench.runner.throughput import percentile as throughput_percentile
+
+    assert throughput_percentile is domain_percentile
+    assert decision_percentile is domain_percentile
+
+
 def test_first_party_dispatch_uses_application_service_directly() -> None:
     imports = _internal_imports(PACKAGE_ROOT / "cli" / "dispatch.py")
 

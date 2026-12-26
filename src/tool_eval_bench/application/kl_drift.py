@@ -64,23 +64,6 @@ class DriftLiveResult:
     cand_pack_path: Path | None = None
 
 
-def _deployment_to_dict(dep: DriftDeploymentInfo) -> dict[str, Any]:
-    return {
-        "model": dep.model,
-        "backend": dep.backend,
-        "base_url": redact_url(dep.base_url),
-        "engine_name": dep.engine_name,
-        "engine_version": dep.engine_version,
-        "quantization": dep.quantization,
-        "server_model_id": dep.server_model_id,
-        "server_model_root": dep.server_model_root,
-        "endpoint_identity": dep.endpoint_identity,
-        "vocabulary_sha256": dep.vocabulary_sha256,
-        "tokenizer_id": dep.tokenizer_id,
-        "route_used": dep.route_used,
-    }
-
-
 def _stratum_to_dict(summary: StratumDriftSummary) -> dict[str, Any]:
     mean_kl, mean_inf = encode_kl_scalar(summary.mean_kl_lb_nats)
     p50_kl, p50_inf = encode_kl_scalar(summary.p50_kl_lb_nats)
@@ -158,8 +141,8 @@ def comparison_to_dict(comparison: DriftComparison) -> dict[str, Any]:
         "format_version": comparison.format_version,
         "probe_manifest_sha256": comparison.probe_manifest_sha256,
         "comparison_scope": comparison.comparison_scope,
-        "ref_deployment": _deployment_to_dict(comparison.ref_deployment),
-        "cand_deployment": _deployment_to_dict(comparison.cand_deployment),
+        "ref_deployment": comparison.ref_deployment.to_dict(),
+        "cand_deployment": comparison.cand_deployment.to_dict(),
         "common_k": comparison.common_k,
         "identity_mode": comparison.identity_mode,
         "total_positions": comparison.total_positions,
