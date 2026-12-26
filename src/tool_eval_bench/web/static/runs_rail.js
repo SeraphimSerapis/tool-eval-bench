@@ -1,6 +1,6 @@
 // Stored runs rail and multi-select deletion.
 
-import { absTime, announce, byId, h, icon, preserveFocus, relTime, setChildren, splitModel } from "./dom.js";
+import { absTime, announce, byId, cssEscape, h, icon, preserveFocus, relTime, setChildren, splitModel } from "./dom.js";
 import { fetchJson, postJson, resetLiveState, state } from "./state.js";
 import { chip, emptyState, isToolEval, metric, modelBlock, ring, typeChip } from "./components.js";
 import { renderInspector, selectRun } from "./inspector.js";
@@ -162,7 +162,7 @@ function toggleDeleteSelection(runId) {
   renderRunsList();
   updateSelectBar();
   // Re-rendering replaced the button; keep keyboard focus on the same run.
-  byId("runs-list-container")?.querySelector(`[data-run-id="${CSS.escape(runId)}"]`)?.focus();
+  byId("runs-list-container")?.querySelector(`[data-run-id="${cssEscape(runId)}"]`)?.focus();
 }
 
 function updateSelectBar() {

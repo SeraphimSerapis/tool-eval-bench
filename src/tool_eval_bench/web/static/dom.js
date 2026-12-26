@@ -139,6 +139,42 @@ export function announce(message, { assertive = false } = {}) {
   el.textContent = String(message || "");
 }
 
+export function cssEscape(value) {
+  return typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(value)
+    : String(value);
+}
+
+export function toggleClassToken(el, token, present) {
+  if (!el) return;
+  if (el.classList?.toggle) {
+    el.classList.toggle(token, present);
+    return;
+  }
+  const classes = new Set(String(el.className || "").split(/\s+/).filter(Boolean));
+  if (present) classes.add(token);
+  else classes.delete(token);
+  el.className = [...classes].join(" ");
+}
+
+export function patchTraceElement(el, text, busy) {
+  if (!el) return;
+  el.textContent = text;
+  if (busy) el.setAttribute?.("aria-busy", "true");
+  else el.removeAttribute?.("aria-busy");
+}
+
+export function setButtonBusy(el, busy) {
+  if (!el) return;
+  if (busy) {
+    el.setAttribute?.("aria-disabled", "true");
+    el.setAttribute?.("aria-busy", "true");
+  } else {
+    el.removeAttribute?.("aria-disabled");
+    el.removeAttribute?.("aria-busy");
+  }
+}
+
 function captureFocusKey(container) {
   const active = document.activeElement;
   if (!active || !container || !container.contains?.(active)) return null;
@@ -165,14 +201,13 @@ function captureFocusKey(container) {
 
 function restoreFocusKey(container, key) {
   if (!key || !container) return;
-  const escape = typeof CSS !== "undefined" && CSS.escape ? CSS.escape : (s) => s;
   let target = null;
   if (key.kind === "id") target = byId(key.value);
-  else if (key.kind === "focusKey") target = container.querySelector?.(`[data-focus-key="${escape(key.value)}"]`);
+  else if (key.kind === "focusKey") target = container.querySelector?.(`[data-focus-key="${cssEscape(key.value)}"]`);
   else if (key.kind === "scenarioDisclosure") {
-    target = container.querySelector?.(`[data-scenario-id="${escape(key.value)}"] .disclosure`);
+    target = container.querySelector?.(`[data-scenario-id="${cssEscape(key.value)}"] .disclosure`);
   } else if (key.kind === "runId") {
-    target = container.querySelector?.(`[data-run-id="${escape(key.value)}"]`);
+    target = container.querySelector?.(`[data-run-id="${cssEscape(key.value)}"]`);
   } else if (key.kind === "segmented") {
     const groups = container.querySelectorAll?.(".segmented") || [];
     for (const g of groups) {

@@ -1261,6 +1261,7 @@ def test_leaderboard_a11y_button_and_compare_lazy_trace_via_node() -> None:
             paired_stats: {{ verdict: "inconclusive_noise", shared_count: 1, mean_pct_delta: 100, ci95_low_pct: 100, ci95_high_pct: 100, sign_p_value: 1 }},
             deltas: [
               {{ scenario_id: "TC-01", title: "One", outcome: "improved", points_delta: 2, duration_delta: 0.1, a: {{ status: "fail", points: 0 }}, b: {{ status: "pass", points: 2 }} }},
+              {{ scenario_id: "TC-ONLY-B", title: "Only B", outcome: "unchanged", points_delta: null, duration_delta: null, a: null, b: {{ status: "fail", points: 0 }} }},
               {{ scenario_id: "PACK-01", title: "held out", outcome: "unchanged", points_delta: 0, duration_delta: 0, a: {{ status: "pass", points: 2, held_out: true }}, b: {{ status: "pass", points: 2, held_out: true }} }},
             ],
           }}),
@@ -1271,6 +1272,9 @@ def test_leaderboard_a11y_button_and_compare_lazy_trace_via_node() -> None:
       }}
       if (url === "/api/runs/run-b/scenarios/TC-01/trace") {{
         return {{ ok: true, status: 200, json: async () => ({{ run_id: "run-b", scenario_id: "TC-01", raw_log: "TRACE-B", held_out: false }}) }};
+      }}
+      if (url === "/api/runs/run-b/scenarios/TC-ONLY-B/trace") {{
+        return {{ ok: false, status: 502, json: async () => ({{ error: "trace boom" }}) }};
       }}
       throw new Error("Unexpected url " + url);
     }};
@@ -1285,14 +1289,15 @@ def test_leaderboard_a11y_button_and_compare_lazy_trace_via_node() -> None:
       rows: [
         {{ run_id: "r1", model: "Qwen/Qwen3-8B", reviewer_model: "critic-7b", cohort_rank: 1, cohort_fingerprint: "c1", cohort_label: "Cohort 1", passes: 1, partials: 0, fails: 0, cat_scores: {{ A: 90 }} }},
         {{ run_id: "r2", model: "Llama-3", cohort_rank: 2, cohort_fingerprint: "c1", cohort_label: "Cohort 1", passes: 0, partials: 1, fails: 0, cat_scores: {{ A: 50 }} }},
+        {{ run_id: "r3", model: "hf/meta/Llama-3.1", cohort_rank: 3, cohort_fingerprint: "c1", cohort_label: "Cohort 1", passes: 0, partials: 0, fails: 1, cat_scores: {{ A: 0 }} }},
       ],
-      cohorts: [{{ cohort_fingerprint: "c1", cohort_label: "Cohort 1", count: 2 }}],
+      cohorts: [{{ cohort_fingerprint: "c1", cohort_label: "Cohort 1", count: 3 }}],
       categories: ["A"],
     }};
     const schema = {{ categories: [{{ id: "A", label: "Tool Selection" }}] }};
     lb.renderLeaderboardView(lbData, schema);
     const lbRows = queryAll(findById(root, "lb-results"), ".lb-row");
-    if (lbRows.length !== 2) throw new Error("Expected 2 lb rows");
+    if (lbRows.length !== 3) throw new Error("Expected 3 lb rows");
     if (lbRows[0].attributes.tabindex !== undefined || lbRows[0].listeners.keydown) {{
       throw new Error("lb-row must not carry tabindex or keydown");
     }}
@@ -1301,14 +1306,24 @@ def test_leaderboard_a11y_button_and_compare_lazy_trace_via_node() -> None:
     }}
     const btn1 = lbRows[0].querySelector(".lb-model-btn");
     const btn2 = lbRows[1].querySelector(".lb-model-btn");
+    const btn3 = lbRows[2].querySelector(".lb-model-btn");
     if (!btn1 || btn1.attributes.type !== "button" || btn1.dataset.runId !== "r1") {{
       throw new Error("Expected accessible button with dataset.runId=r1");
     }}
-    if (!btn1.attributes["aria-label"].includes("Qwen/Qwen3-8B") || !btn1.attributes["aria-label"].includes("critic-7b")) {{
-      throw new Error("Reviewer missing from aria-label: " + btn1.attributes["aria-label"]);
-    }}
-    if (!btn2.attributes["aria-label"].includes("Llama-3") || btn2.attributes["aria-label"].includes("reviewer")) {{
-      throw new Error("Unexpected aria-label for solo row: " + btn2.attributes["aria-label"]);
+    // WCAG 2.5.3 Label in Name: accessible name starts with space-separated visible .org and .name text.
+    for (const [btn, expected] of [
+      [btn1, "Qwen Qwen3-8B, open run with reviewer critic-7b"],
+      [btn2, "Llama-3, open run"],
+      [btn3, "meta Llama-3.1, open run"],
+    ]) {{
+      const visible = btn.children.map((c) => c.textContent).filter(Boolean).join(" ");
+      const aria = btn.attributes["aria-label"] || "";
+      if (!aria.startsWith(visible)) {{
+        throw new Error(`Label in Name mismatch: visible="${{visible}}", aria-label="${{aria}}"`);
+      }}
+      if (aria !== expected) {{
+        throw new Error(`Unexpected aria-label: got "${{aria}}", expected "${{expected}}"`);
+      }}
     }}
     // Clicking inside button ignores tr.onclick; clicking non-button cell opens run.
     lbRows[0].listeners.click[0]({{ target: {{ closest: (s) => (s === "button" ? btn1 : null) }} }});
@@ -1346,11 +1361,19 @@ def test_leaderboard_a11y_button_and_compare_lazy_trace_via_node() -> None:
     if (cmpWs.querySelector(".page-head") !== headBefore) {{
       throw new Error("Expanding compare row rebuilt workspace instead of patching row");
     }}
-    if (cmpWs.querySelector('[data-detail-for="TC-01"] [data-trace-side="a"]').textContent !== "TRACE-A") {{
-      throw new Error("Compare side A trace not patched");
+    const preA = cmpWs.querySelector('[data-detail-for="TC-01"] [data-trace-side="a"]');
+    const preB = cmpWs.querySelector('[data-detail-for="TC-01"] [data-trace-side="b"]');
+    if (preA.textContent !== "TRACE-A" || preA.attributes["aria-busy"] !== undefined) {{
+      throw new Error("Compare side A trace not patched cleanly");
     }}
-    if (cmpWs.querySelector('[data-detail-for="TC-01"] [data-trace-side="b"]').textContent !== "TRACE-B") {{
-      throw new Error("Compare side B trace not patched");
+    if (preB.textContent !== "TRACE-B" || preB.attributes["aria-busy"] !== undefined) {{
+      throw new Error("Compare side B trace not patched cleanly");
+    }}
+    if (
+      preA.attributes["aria-label"] !== "Baseline A trace for TC-01" ||
+      preB.attributes["aria-label"] !== "Candidate B trace for TC-01"
+    ) {{
+      throw new Error("Compare trace <pre> elements missing descriptive aria-label attributes");
     }}
     const traceFetches = calls.filter((u) => u.endsWith("/trace")).length;
     cmpRow.querySelector(".disclosure").listeners.click[0]();
@@ -1358,6 +1381,29 @@ def test_leaderboard_a11y_button_and_compare_lazy_trace_via_node() -> None:
     if (calls.filter((u) => u.endsWith("/trace")).length !== traceFetches || traceFetches !== 2) {{
       throw new Error("Compare re-expand should hit trace cache");
     }}
+
+    // Missing side A preserves fallback text without fetching, and side B error clears aria-busy.
+    const onlyBRow = cmpWs.querySelector('[data-scenario-id="TC-ONLY-B"]');
+    onlyBRow.querySelector(".disclosure").listeners.click[0]();
+    const onlyBPreA = cmpWs.querySelector('[data-detail-for="TC-ONLY-B"] [data-trace-side="a"]');
+    const onlyBPreB = cmpWs.querySelector('[data-detail-for="TC-ONLY-B"] [data-trace-side="b"]');
+    if (onlyBPreA.textContent !== "Not present in run A" || onlyBPreA.attributes["aria-busy"] !== undefined) {{
+      throw new Error("Compare missing side A fallback broken");
+    }}
+    if (onlyBPreB.attributes["aria-busy"] !== "true") {{
+      throw new Error("Compare side B should set aria-busy while fetching");
+    }}
+    for (let i = 0; i < 16; i++) await Promise.resolve();
+    if (
+      onlyBPreB.attributes["aria-busy"] !== undefined ||
+      !onlyBPreB.textContent.includes("Could not load trace: trace boom")
+    ) {{
+      throw new Error("Compare error transition failed to clear aria-busy or render error copy");
+    }}
+    if (calls.some((u) => u.includes("run-a/scenarios/TC-ONLY-B"))) {{
+      throw new Error("Compare must not fetch trace for missing run A entry");
+    }}
+
     const packRow = cmpWs.querySelector('[data-scenario-id="PACK-01"]');
     packRow.querySelector(".disclosure").listeners.click[0]();
     if (cmpWs.querySelector('[data-detail-for="PACK-01"] [data-trace-side="a"]').textContent !== "held out") {{

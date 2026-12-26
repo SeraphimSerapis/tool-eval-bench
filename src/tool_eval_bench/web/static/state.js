@@ -582,3 +582,40 @@ export function fetchScenarioTrace(runId, scenarioId) {
   scenarioTraceInFlight.set(key, promise);
   return promise;
 }
+
+export function formatScenarioTrace(entry) {
+  return entry?.held_out ? "held out" : entry?.raw_log || "No raw trace available.";
+}
+
+export function resolveScenarioTraceState(
+  runId,
+  scenarioId,
+  entry,
+  { missingText = "No raw trace available." } = {}
+) {
+  if (!entry) return { text: missingText, busy: false, needsFetch: false };
+  if (entry.held_out) return { text: "held out", busy: false, needsFetch: false };
+  if (typeof entry.raw_log === "string") {
+    return { text: entry.raw_log || "No raw trace available.", busy: false, needsFetch: false };
+  }
+  const cached = getCachedScenarioTrace(runId, scenarioId);
+  if (cached) {
+    return { text: formatScenarioTrace(cached), busy: false, needsFetch: false };
+  }
+  return { text: "Loading trace…", busy: true, needsFetch: true };
+}
+
+export function ensureScenarioTrace({ runId, scenarioId, entry, missingText, isCurrent, onPatch }) {
+  if (!runId || !scenarioId) return;
+  const info = resolveScenarioTraceState(runId, scenarioId, entry, { missingText });
+  if (!info.needsFetch) return;
+  fetchScenarioTrace(runId, scenarioId)
+    .then((res) => {
+      if (isCurrent && !isCurrent()) return;
+      onPatch(formatScenarioTrace(res), false);
+    })
+    .catch((err) => {
+      if (isCurrent && !isCurrent()) return;
+      onPatch(`Could not load trace: ${err.message}`, false);
+    });
+}

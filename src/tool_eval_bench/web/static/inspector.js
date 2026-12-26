@@ -3,6 +3,7 @@
 import {
   absTime,
   byId,
+  cssEscape,
   fmtFigure,
   fmtNumber,
   fmtSeconds,
@@ -10,6 +11,7 @@ import {
   h,
   icon,
   median,
+  patchTraceElement,
   pctOf,
   prefersReducedMotion,
   preserveFocus,
@@ -17,8 +19,9 @@ import {
   setChildren,
   splitModel,
   tierFor,
+  toggleClassToken,
 } from "./dom.js";
-import { fetchScenarioTrace, getCachedScenarioTrace, fetchJson, state } from "./state.js";
+import { ensureScenarioTrace, fetchJson, resolveScenarioTraceState, state } from "./state.js";
 import {
   bar,
   chip,
@@ -96,66 +99,25 @@ const SCENARIO_FILTERS = [
   ["audited", "Audited", (r) => Boolean(r.decision_audit)],
 ];
 
-function cssEscape(value) {
-  return typeof CSS !== "undefined" && CSS.escape ? CSS.escape(value) : String(value);
-}
-
-function inspectorTraceState(runId, r) {
-  if (r.held_out) return { text: "held out", busy: false, needsFetch: false };
-  if (typeof r.raw_log === "string") {
-    return { text: r.raw_log || "No raw trace available.", busy: false, needsFetch: false };
-  }
-  const cached = getCachedScenarioTrace(runId, r.scenario_id);
-  if (cached) {
-    return {
-      text: cached.held_out ? "held out" : cached.raw_log || "No raw trace available.",
-      busy: false,
-      needsFetch: false,
-    };
-  }
-  return { text: "Loading trace…", busy: true, needsFetch: true };
-}
-
 function patchInspectorTrace(sid, text, busy) {
   const pane = byId("run-inspector");
-  const pre = pane?.querySelector?.(`[data-trace-for="${cssEscape(sid)}"]`);
-  if (!pre) return;
-  pre.textContent = text;
-  if (busy) pre.setAttribute?.("aria-busy", "true");
-  else pre.removeAttribute?.("aria-busy");
+  patchTraceElement(pane?.querySelector?.(`[data-trace-for="${cssEscape(sid)}"]`), text, busy);
 }
 
 function ensureInspectorTrace(runId, r) {
   if (!runId || !r || !r.scenario_id) return;
-  const info = inspectorTraceState(runId, r);
-  if (!info.needsFetch) return;
   const sid = r.scenario_id;
   const seq = state.inspector.seq;
-  fetchScenarioTrace(runId, sid)
-    .then((entry) => {
-      if (state.inspector.seq !== seq || state.inspector.runId !== runId || !state.expandedScenarios.has(sid)) {
-        return;
-      }
-      patchInspectorTrace(sid, entry.held_out ? "held out" : entry.raw_log || "No raw trace available.", false);
-    })
-    .catch((err) => {
-      if (state.inspector.seq !== seq || state.inspector.runId !== runId || !state.expandedScenarios.has(sid)) {
-        return;
-      }
-      patchInspectorTrace(sid, `Could not load trace: ${err.message}`, false);
-    });
-}
-
-function toggleClassToken(el, token, present) {
-  if (!el) return;
-  if (el.classList?.toggle) {
-    el.classList.toggle(token, present);
-    return;
-  }
-  const classes = new Set(String(el.className || "").split(/\s+/).filter(Boolean));
-  if (present) classes.add(token);
-  else classes.delete(token);
-  el.className = [...classes].join(" ");
+  ensureScenarioTrace({
+    runId,
+    scenarioId: sid,
+    entry: r,
+    isCurrent: () =>
+      state.inspector.seq === seq &&
+      state.inspector.runId === runId &&
+      state.expandedScenarios.has(sid),
+    onPatch: (text, busy) => patchInspectorTrace(sid, text, busy),
+  });
 }
 
 function toggleScenario(sid) {
@@ -213,7 +175,7 @@ function revealScenario(sid) {
 function scenarioDetail(runId, r, colspan) {
   const calls = r.tool_calls_made || [];
   const audit = r.decision_audit;
-  const trace = inspectorTraceState(runId, r);
+  const trace = resolveScenarioTraceState(runId, r.scenario_id, r);
   const meta = [
     ["Expected", r.expected_behavior || "—"],
     ["Tool calls", calls.length ? calls.join(", ") : "None"],
