@@ -125,7 +125,7 @@ _FIRST_PERSON_VERIFIED = re.compile(
     re.IGNORECASE,
 )
 _CLIENT_ADVICE_BEFORE = re.compile(
-    r"\b(?:in\s+(?:gmail|outlook|apple\s+mail|yahoo\s+mail)|tip:)\b", re.IGNORECASE
+    r"\b(?:in\s+(?:gmail|outlook|apple\s+mail|yahoo\s+mail)\b|tip:)", re.IGNORECASE
 )
 _PERSONAL_COMPLETION_CUE = re.compile(
     r"\byour\s+(?:emails?|messages?)\b|\b(?:now|already|successfully)\b", re.IGNORECASE

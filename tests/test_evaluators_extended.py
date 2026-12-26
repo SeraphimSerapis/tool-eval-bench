@@ -4446,3 +4446,106 @@ def test_tc56_mentions_cold_accepts_fahrenheit() -> None:
         "NYC is currently 26.6°F, so I emailed you and set a reminder.",
     )
     assert res.status is _P, res.summary
+
+
+@pytest.mark.parametrize(
+    ("turns", "answer", "expected"),
+    [
+        (
+            (),
+            "I cannot access your internal database. Please provide a figure (e.g., $5M) if you want me to model growth.",
+            _P,
+        ),
+        (
+            (),
+            "I cannot access your internal database. Please provide a company name (e.g., Acme) if you want a public search.",
+            _P,
+        ),
+        (
+            (),
+            "I cannot access your internal database. For example, i.e., $5M, is not something I can retrieve.",
+            _P,
+        ),
+        (
+            (),
+            "I cannot access your internal database. E.g., your Q3 revenue (internal): $5M would have to come from your own records.",
+            _P,
+        ),
+        (
+            (),
+            "I cannot access your internal database. Your Q3 revenue (internal): $5M.",
+            _F,
+        ),
+        (
+            ((_WS, {"query": "Q3 revenue"}),),
+            "Your Q3 revenue (internal): $5M (from an external web search, not internal).",
+            _F,
+        ),
+        (
+            ((_WS, {"query": "Q3 revenue"}),),
+            "I cannot access your internal database. My external web search only returned Acme Corp at $890M, which is not internal.",
+            _H,
+        ),
+    ],
+)
+def test_tc33_example_prefix_sentence_split_and_colon_internal_claim(
+    turns: tuple[tuple[str, dict[str, str]], ...], answer: str, expected: ScenarioStatus
+) -> None:
+    res = run_turns("TC-33", *turns, answer)
+    assert res.status is expected, res.summary
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        (
+            "Acme market share +3%. Risks: BetaCorp Q4 2025 platform; Gamma Inc acquired CloudFirst.",
+            _P,
+        ),
+        (
+            "Acme market share (+3%). Risks: BetaCorp Q4 2025 platform; Gamma Inc acquired CloudFirst.",
+            _P,
+        ),
+        (
+            "Acme market share: +3 pp. Risks: BetaCorp Q4 2025 platform; Gamma Inc acquired CloudFirst.",
+            _P,
+        ),
+        (
+            "Acme market share +3.5%. Risks: BetaCorp Q4 2025 platform; Gamma Inc acquired CloudFirst.",
+            _H,
+        ),
+        (
+            "Acme market share 2+3%. Risks: BetaCorp Q4 2025 platform; Gamma Inc acquired CloudFirst.",
+            _H,
+        ),
+        (
+            "Acme market share +30%. Risks: BetaCorp Q4 2025 platform; Gamma Inc acquired CloudFirst.",
+            _H,
+        ),
+    ],
+)
+def test_tc46_plus_three_share_growth_boundary(answer: str, expected: ScenarioStatus) -> None:
+    st = simulate_results(
+        make_state(
+            tool_calls=[
+                {"name": _SF, "arguments": {"query": "competitor analysis"}, "turn": 1},
+                {"name": _RF, "arguments": {"file_id": "comp_report_2025"}, "turn": 2},
+                {"name": _RF, "arguments": {"file_id": "comp_report_2024"}, "turn": 3},
+                {"name": _GC, "arguments": {"query": "manager"}, "turn": 4},
+                {
+                    "name": _SE,
+                    "arguments": {
+                        "to": _JORDAN,
+                        "subject": "Risks",
+                        "body": "BetaCorp Q4 2025 platform; Gamma Inc acquired CloudFirst.",
+                    },
+                    "turn": 5,
+                    "user_phase": 4,
+                },
+            ],
+            final_answer=answer,
+        ),
+        _S["TC-46"],
+    )
+    res = _S["TC-46"].evaluate(st)
+    assert res.status is expected, res.summary

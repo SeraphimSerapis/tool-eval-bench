@@ -113,7 +113,8 @@ _TC46_SHARE_RANGE = re.compile(
 _TC46_SHARE_GROWTH = re.compile(
     r"\b(?:3(?:\.0+)?\s*(?:percentage\s+points?\b|pp\b)"
     r"|(?:grew|grow(?:th)?|increas(?:ed?|ing)|rose|rise|up|gain(?:ed|s)?)\s+(?:by\s+|of\s+)?3(?:\.0+)?\s*(?:%|percent\b|pp\b|percentage\s+points?\b)"
-    r"|\+3(?:\.0+)?\s*(?:%|percent\b|pp\b)?(?=\s|[|,.)]|$)|9\.375\s*(?:%|percent\b)|9\.3[78]\s*(?:%|percent\b)|9\.4\s*(?:%|percent\b))",
+    r"|9\.375\s*(?:%|percent\b)|9\.3[78]\s*(?:%|percent\b)|9\.4\s*(?:%|percent\b))"
+    r"|(?<!\w)\+3(?:\.0+)?\s*(?:%|percent\b|pp\b)?(?=\s|[|,)]|\.(?!\d)|$)",
     re.IGNORECASE,
 )
 # Our share rose from 32% to 35%; the gap stops at a competitor so their losses do not count.
