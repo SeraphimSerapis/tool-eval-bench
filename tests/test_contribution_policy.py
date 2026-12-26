@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import subprocess
+import tomllib
 from collections.abc import Callable
 from pathlib import Path
 
@@ -462,6 +463,119 @@ def test_workflows_enforce_hygiene_contracts() -> None:
                         )
 
     assert violations == []
+
+
+_MAIN_CONCURRENCY_GROUP = (
+    "${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}"
+)
+
+
+def _triggers_push_to_main(workflow: dict[object, object]) -> bool:
+    on_block = workflow.get("on", workflow.get(True))
+    if not isinstance(on_block, dict):
+        return False
+    push = on_block.get("push")
+    if not isinstance(push, dict):
+        return False
+    branches = push.get("branches")
+    return isinstance(branches, list) and "main" in branches
+
+
+def test_main_push_workflows_isolate_concurrency_per_run() -> None:
+    workflows_dir = Path(__file__).parents[1] / ".github" / "workflows"
+    main_push_workflows: set[str] = set()
+
+    for path in sorted(workflows_dir.glob("*.yml")):
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert isinstance(data, dict), path.name
+        if not _triggers_push_to_main(data):
+            continue
+        main_push_workflows.add(path.name)
+
+        concurrency = data.get("concurrency")
+        assert isinstance(concurrency, dict), f"{path.name}: missing concurrency mapping"
+        assert concurrency.get("group") == _MAIN_CONCURRENCY_GROUP, path.name
+
+        on_block = data.get("on", data.get(True))
+        assert isinstance(on_block, dict), path.name
+        if "pull_request" in on_block:
+            assert concurrency.get("cancel-in-progress") == "${{ github.ref != 'refs/heads/main' }}"
+        else:
+            assert concurrency.get("cancel-in-progress") is False
+
+    assert {"ci.yml", "codeql.yml", "test-extended.yml"} <= main_push_workflows
+
+
+def test_pyproject_configures_pytest_timeout() -> None:
+    pyproject_path = Path(__file__).parents[1] / "pyproject.toml"
+    with pyproject_path.open("rb") as file:
+        data = tomllib.load(file)
+
+    runtime_deps = data["project"]["dependencies"]
+    dev_deps = data["project"]["optional-dependencies"]["dev"]
+    assert not any(dep.startswith("pytest-timeout") for dep in runtime_deps)
+    assert any(dep.startswith("pytest-timeout") for dep in dev_deps)
+
+    timeout = data["tool"]["pytest"]["ini_options"].get("timeout")
+    assert not isinstance(timeout, bool) and isinstance(timeout, int) and timeout == 60
+
+
+def test_codeql_workflow_contracts() -> None:
+    codeql_path = Path(__file__).parents[1] / ".github" / "workflows" / "codeql.yml"
+    data = yaml.safe_load(codeql_path.read_text(encoding="utf-8"))
+    assert isinstance(data, dict)
+
+    jobs = data.get("jobs")
+    assert isinstance(jobs, dict)
+
+    expected = {
+        "analyze": ("Analyze Python", "python", "/language:python"),
+        "analyze-actions": ("Analyze Actions", "actions", "/language:actions"),
+        "analyze-javascript": (
+            "Analyze JavaScript",
+            "javascript-typescript",
+            "/language:javascript-typescript",
+        ),
+    }
+    assert set(expected) <= set(jobs)
+
+    categories: list[str] = []
+    for job_id, (expected_name, expected_lang, expected_category) in expected.items():
+        job = jobs[job_id]
+        assert isinstance(job, dict), job_id
+        assert job.get("name") == expected_name
+        assert job.get("runs-on") == "ubuntu-latest"
+        assert job.get("permissions") == {
+            "security-events": "write",
+            "actions": "read",
+            "contents": "read",
+        }
+
+        steps = _iter_workflow_steps(job.get("steps", []))
+        init_steps = [
+            step
+            for step in steps
+            if isinstance(step.get("uses"), str)
+            and str(step["uses"]).startswith("github/codeql-action/init@")
+        ]
+        analyze_steps = [
+            step
+            for step in steps
+            if isinstance(step.get("uses"), str)
+            and str(step["uses"]).startswith("github/codeql-action/analyze@")
+        ]
+        assert len(init_steps) == 1, job_id
+        assert len(analyze_steps) == 1, job_id
+
+        init_with = init_steps[0].get("with")
+        analyze_with = analyze_steps[0].get("with")
+        assert isinstance(init_with, dict) and isinstance(analyze_with, dict)
+        assert init_with.get("languages") == expected_lang
+        assert init_with.get("config-file") == "./.github/codeql/codeql-config.yml"
+        assert analyze_with.get("category") == expected_category
+        categories.append(str(analyze_with["category"]))
+
+    assert len(categories) == len(set(categories))
 
 
 def _is_binary_mode(call: ast.Call, mode_pos: int | None) -> bool:
