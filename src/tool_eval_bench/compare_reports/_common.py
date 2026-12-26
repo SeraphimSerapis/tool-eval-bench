@@ -253,7 +253,7 @@ def signed_float(v: float) -> str:
 
 def compare(w: float | None, r: float | None, *, lower_is_better: bool = False) -> int:
     """Return 1 if the winner did better, -1 if it did worse, 0 if equal or unknown."""
-    if w is None or r is None or w == r:
+    if w is None or r is None or not math.isfinite(w) or not math.isfinite(r) or w == r:
         return 0
     return 1 if (w < r) == lower_is_better else -1
 

@@ -495,7 +495,7 @@ def describe_differences(
     areas = [area for direction, _, _, area in metrics if direction > 0 and area]
     winner = f" It has {join_phrases(better)}." if better else ""
     if worse:
-        winner += f"{' However, it' if better else ' It'} has {join_phrases(worse)}."
+        winner += f" However, it has {join_phrases(worse)}."
     runner = f"was outmatched in {join_phrases(areas)} testing" if areas else "scored lower overall"
     return winner, f"The {pair.rl_raw} model {runner}."
 

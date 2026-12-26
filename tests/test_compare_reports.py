@@ -1185,3 +1185,64 @@ def test_summary_conclusion_calls_only_a_winner_without_warnings_better_at_safet
     text = _conclusion(out)
     assert "fewer safety warnings in its worst trial" in text
     assert "outmatched in safety" not in text
+
+
+@pytest.mark.parametrize(
+    ("w", "r", "lower_is_better"),
+    [
+        (float("nan"), 1.0, False),
+        (1.0, float("nan"), True),
+        (float("inf"), 1.0, False),
+        (1.0, float("-inf"), True),
+    ],
+)
+def test_compare_treats_non_finite_values_as_unknown(w, r, lower_is_better):
+    from tool_eval_bench.compare_reports._common import compare
+
+    assert compare(w, r, lower_is_better=lower_is_better) == 0
+
+
+def test_tool_eval_conclusion_uses_however_when_winner_only_has_worse_metrics(tmp_path):
+    out = tmp_path / "report.html"
+    generate_tool_eval_html(
+        _te_run(
+            model_name="winner",
+            model_api="winner",
+            final_score=80,
+            median_turn_time="9.0",
+            difficulties=_tiers(50, 50),
+        ),
+        _te_run(
+            model_name="runner",
+            model_api="runner",
+            final_score=70,
+            median_turn_time="1.0",
+            difficulties=_tiers(50, 50),
+        ),
+        str(out),
+    )
+    text = _conclusion(out)
+    assert "winner is the clear winner. However, it has a slower median turn time." in text
+
+
+def test_summary_conclusion_skips_reliability_when_only_one_report_sets_pass_k(tmp_path):
+    out = tmp_path / "report.html"
+    generate_summary_html(
+        _sum_run(
+            model_name="winner",
+            model_api="winner",
+            trials=8,
+            mean_score=91.0,
+            **{"pass_hat_k": "70", "pass_k": 8},
+        ),
+        _sum_run(
+            model_name="runner",
+            model_api="runner",
+            trials=2,
+            **{"pass_hat_k": "75", "pass_k": None},
+        ),
+        str(out),
+    )
+    text = _conclusion(out)
+    assert "It has a higher mean score. The runner model scored lower overall." in text
+    assert "reliability" not in text

@@ -547,7 +547,10 @@ def generate_html(da: dict[str, Any], db: dict[str, Any], out: str) -> None:
             ),
             (
                 # Pass^k falls as k grows, so only equal trial counts compare.
-                compare(w_pass8, r_pass8) if len(ks) < 2 else 0,
+                compare(w_pass8, r_pass8)
+                if str(w.get("pass_k") or w.get("trials") or "")
+                == str(r.get("pass_k") or r.get("trials") or "")
+                else 0,
                 "higher reliability",
                 "lower reliability",
                 "reliability",
