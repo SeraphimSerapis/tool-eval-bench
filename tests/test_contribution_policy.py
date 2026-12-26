@@ -773,3 +773,30 @@ def test_layer_coverage_gate(tmp_path: Path) -> None:
     failures = check_layer_coverage(bad_path)
     assert f"{missing_prefix}: absent from coverage report" in failures
     assert any(failure.startswith(f"{weighted_prefix}:") for failure in failures)
+
+
+def test_all_runtime_modules_are_guarded_by_coverage_floors() -> None:
+    """Every non-excluded runtime module under src/tool_eval_bench/ has a module or layer floor."""
+    from scripts.check_module_coverage import LAYER_FLOORS, MODULE_FLOORS
+
+    repo_root = Path(__file__).parents[1]
+    with (repo_root / "pyproject.toml").open("rb") as file:
+        pyproject = tomllib.load(file)
+    omitted = {
+        entry.replace("\\", "/") for entry in pyproject["tool"]["coverage"]["run"].get("omit", [])
+    }
+    excluded_files = omitted | {"src/tool_eval_bench/_version.py"}
+    excluded_names = {"__init__.py", "__main__.py"}
+
+    unguarded: list[str] = []
+    for path in sorted((repo_root / "src" / "tool_eval_bench").rglob("*.py")):
+        if path.name in excluded_names:
+            continue
+        rel = path.relative_to(repo_root).as_posix()
+        if rel in excluded_files:
+            continue
+        if rel in MODULE_FLOORS or any(rel.startswith(prefix) for prefix in LAYER_FLOORS):
+            continue
+        unguarded.append(rel)
+
+    assert unguarded == [], f"Runtime modules without coverage floors: {unguarded}"

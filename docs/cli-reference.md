@@ -136,9 +136,12 @@ tool-eval-bench --provider openai --json --short
 
 A provider scopes its own `_API_KEY`, `_MODEL`, `_HEADERS`, and `_SESSION_HEADER` (without falling
 back to generic `TOOL_EVAL_*` or auto-discovery). `gemini`, `openai`, and `anthropic` also set the
-backend label and skip engine probing. `--header` adds to the active set (winning case-insensitively)
-and `--session-header` overrides. Every request sends `User-Agent: tool-eval-bench/<version>` unless
-overridden.
+backend label and skip engine probing. Without `--provider`, generic `TOOL_EVAL_MODEL`,
+`TOOL_EVAL_API_KEY`, `TOOL_EVAL_HEADERS`, and `TOOL_EVAL_SESSION_HEADER` supply defaults for
+`--model`, `--api-key`, `--header`, and `--session-header`; `TOOL_EVAL_BACKEND` sets the default
+`--backend` label (and overrides a provider's default backend label when `--backend` is omitted).
+`--header` adds to the active set (winning case-insensitively) and `--session-header` overrides.
+Every request sends `User-Agent: tool-eval-bench/<version>` unless overridden.
 
 ## Key CLI flags
 
@@ -161,8 +164,8 @@ overridden.
 | `--base-url URL`, `--api-key KEY` | Server endpoint and optional key (`TOOL_EVAL_API_KEY`) |
 | `--format FORMAT` | Wire format: `auto` (default), `openai`, `gemini`, or `anthropic` |
 | `--redact-url` | Mask server URL in console output (reports, DB, and `--json` errors are always redacted) |
-| `--model NAME` | Model name (auto-detected if omitted) |
-| `--backend NAME` | Report label: `vllm`, `litellm`, `llamacpp`, `sglang`, `gemini`, `openai`, `anthropic`, `ninfer`, `tensorfold`, `halogen`, `strata`, `tabbyapi`, `tandemllm`, `flare`, `splash`, `rapid-mlx`, `unknown` |
+| `--model NAME` | Model name (env: `TOOL_EVAL_MODEL`; auto-detected if omitted) |
+| `--backend NAME` | Report label (env: `TOOL_EVAL_BACKEND`): `vllm`, `litellm`, `llamacpp`, `sglang`, `gemini`, `openai`, `anthropic`, `ninfer`, `tensorfold`, `halogen`, `strata`, `tabbyapi`, `tandemllm`, `flare`, `splash`, `rapid-mlx`, `unknown` |
 | `--provider NAME` | Read endpoint config from `TOOL_EVAL_<NAME>_*` env vars |
 | `--header NAME=VALUE` | Extra request header, repeatable (env: `TOOL_EVAL_HEADERS`, `;`-separated) |
 | `--session-header NAME` | Per-conversation ID header (env: `TOOL_EVAL_SESSION_HEADER`) |

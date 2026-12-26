@@ -13,13 +13,13 @@ plugins (`decision`, `gsm8k`, `ifeval`, `mmlu`, `mmlu-pro`, `needle`, `toolscale
 
 | Layer | Allowed internal imports | Verified modules and notes |
 |---|---|---|
-| `domain` | `domain` | Core types, `domain/engines.py`, `domain/rubric.py`, `domain/redaction.py`, `domain/wire_hygiene.py`, `domain/loop_detection.py`. |
+| `domain` | `domain` | Core types, `domain/engines.py`, `domain/rubric.py`, `domain/redaction.py`, `domain/wire_hygiene.py`, `domain/loop_detection.py`, `domain/stats.py`. |
 | `evals` | `domain`, `evals` | `evals/helpers/{_text,_intent,_state,_dates,_mocks,_schemas,_claims}.py`, `evals/milestones.py`, `evals/scenarios/`. |
-| `plugins` | `domain`, `plugins` | `plugins/_runner.py`, `plugins/hf_utils.py`, `plugins/toolscale/{plugin,aggregate,report}.py`. |
+| `plugins` | `domain`, `plugins` | `plugins/_runner.py`, `plugins/_mcq.py`, `plugins/hf_utils.py`, `plugins/toolscale/{plugin,aggregate,report}.py`. |
 | `storage` | `domain`, `storage` | `storage/_migrations.py`, `storage/db.py`, `storage/reports/{_common,mode,scenario,summary}.py`, `storage/reports/card/`. |
 | `utils` | `domain`, `utils` | `utils/{sse,json_repair,prometheus,model_discovery,engine_probe,quantization,fingerprint,metadata,urls,tokenizers}.py`. |
 | `adapters` | `domain`, `utils`, `adapters` | `adapters/{openai_compat,gemini,anthropic,systemone,factory,wire_format,http_retry,measurement,requests}.py`. |
-| `runner` | `domain`, `evals`, `utils`, `runner` | `runner/orchestrator/{scenario_runner,turn_handlers,batch,probes,review_hook,scoring,wire}.py`, `runner/{throughput,throughput_prompt,spec_live,spec_metrics,spec_detection,speculative}.py`; `spec_detection.py` imports no other `runner` module; `throughput.py` stays decoupled from `speculative.py`; `runner/service.py` is the sole allowlisted compatibility re-export of `application.service`. |
+| `runner` | `domain`, `evals`, `utils`, `runner` | `runner/orchestrator/{scenario_runner,loop,turn_handlers,batch,probes,review_hook,scoring,wire}.py`, `runner/{throughput,throughput_prompt,spec_live,spec_metrics,spec_detection,speculative}.py`; `spec_detection.py` imports no other `runner` module; `throughput.py` stays decoupled from `speculative.py`; `runner/service.py` is the sole allowlisted compatibility re-export of `application.service`. |
 | `application` | `adapters`, `application`, `domain`, `evals`, `runner`, `storage`, `utils` | `application/{service,finalization,mode_runs,comparison,decision_audit,run_queries,run_deletion,leaderboard,card_data,run_config,run_context}.py`. |
 | `cli`, `web` | Delivery layers (`FORBIDDEN_MODULES` bars `storage.db`; `web` allows `schema`) | `cli/{dispatch,legacy_parser,parser,scored_runners,_live_tty}.py`, `web/{app,routes,launcher,probe,live,sanitize,security}.py`, `web/static/`, `compare_reports/_html.py`. DB reads and deletes go through `application/run_queries.py` and `application/run_deletion.py`; `storage.reports` rendering is allowed. |
 
@@ -90,8 +90,8 @@ comparability boundaries.
 - **Minimal, non-redundant cases.** Cover pass, partial, fail/false-positive, and exact regression
   inputs using `@pytest.mark.parametrize` for variants. Omit tautological constant/dataclass/stdlib
   assertions and mock-echo tests.
-- **Coverage floors.** CI enforces 80% total branch coverage (`pyproject.toml`), 30 per-module
-  floors (70% to 95%) and 11 package `LAYER_FLOORS` in `scripts/check_module_coverage.py`, and 95%
+- **Coverage floors.** CI enforces 80% total branch coverage (`pyproject.toml`), 32 per-module
+  floors (70% to 95%) and 12 package `LAYER_FLOORS` in `scripts/check_module_coverage.py`, and 95%
   on `runner/llama_benchy.py` (`.coveragerc.perf`). Close gaps by testing real failure modes and edge
   cases through public entry points or deleting unreachable dead code.
 - **Deterministic and cross-platform.** Use `threading.Event` or mocked clocks instead of sleeps,

@@ -121,3 +121,59 @@ def test_docs_backticked_src_paths_exist() -> None:
             if not (ROOT / raw).exists():
                 missing.append(f"{path.name}: {raw}")
     assert not missing, f"Stale src/ paths in docs: {missing}"
+
+
+@pytest.mark.parametrize(
+    "doc_rel",
+    [
+        "README.md",
+        "docs/architecture.md",
+    ],
+)
+def test_documented_rubric_versions_match_source(doc_rel: str) -> None:
+    """Quoted rubric versions in README.md and docs/architecture.md match domain/rubric.py."""
+    from tool_eval_bench.domain.rubric import (
+        EVAL_RUBRIC_VERSION,
+        LOCALE_VERSION,
+        NOISE_VERSION,
+    )
+
+    text = (ROOT / doc_rel).read_text(encoding="utf-8")
+    expected = {
+        "EVAL_RUBRIC_VERSION": EVAL_RUBRIC_VERSION,
+        "LOCALE_VERSION": LOCALE_VERSION,
+        "NOISE_VERSION": NOISE_VERSION,
+    }
+    for name, value in expected.items():
+        matches = re.findall(rf"`{name}`\s+(?:currently\s+|\()?`\"(\d+)\"`", text)
+        assert matches, f"{doc_rel} does not quote {name}"
+        assert all(quoted == value for quoted in matches), (
+            f"{doc_rel} quotes {name}={matches!r}; domain/rubric.py has {value!r}"
+        )
+
+
+def test_core_env_vars_are_documented() -> None:
+    """Core TOOL_EVAL_* endpoint env vars appear in docs/cli-reference.md and .env.example."""
+    cli_ref = (ROOT / "docs" / "cli-reference.md").read_text(encoding="utf-8")
+    env_example = (ROOT / ".env.example").read_text(encoding="utf-8")
+
+    core_connection_vars = (
+        "TOOL_EVAL_PROVIDER",
+        "TOOL_EVAL_BASE_URL",
+        "TOOL_EVAL_HOST",
+        "TOOL_EVAL_PORT",
+        "TOOL_EVAL_BACKEND",
+        "TOOL_EVAL_MODEL",
+        "TOOL_EVAL_API_KEY",
+    )
+    cli_only_vars = (
+        "TOOL_EVAL_HEADERS",
+        "TOOL_EVAL_SESSION_HEADER",
+        "TOOL_EVAL_ENV_FILE",
+    )
+
+    missing_cli = [var for var in (*core_connection_vars, *cli_only_vars) if var not in cli_ref]
+    assert not missing_cli, f"Env vars missing from docs/cli-reference.md: {missing_cli}"
+
+    missing_env = [var for var in core_connection_vars if var not in env_example]
+    assert not missing_env, f"Env vars missing from .env.example: {missing_env}"

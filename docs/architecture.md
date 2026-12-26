@@ -75,7 +75,7 @@ Prometheus `/metrics` directly.
 - `adapters.py`, `measurement.py`, `decision.py`, `plugin.py`: Ports and contract dataclasses (`BackendAdapter`, `MeasurementClient`, `DecisionBackend`, `BenchmarkPlugin`, inline `<think>` helpers).
 - `scenarios.py`, `models.py`, `errors.py`: `ScenarioDefinition`, `ScenarioResult`, `ModelScoreSummary`, `Category` (A to P), `CAPABILITY_LABELS` (19 tags including `resource-budget`), `FailureKind`, `BenchmarkConfig`, headless error codes.
 - `engines.py`, `rubric.py`, `redaction.py`, `wire_hygiene.py`, `loop_detection.py`: Engine identity/probe profiles (`EngineProfile`), `EVAL_RUBRIC_VERSION` (`"23"`), `LOCALE_VERSION` (`"5"`), `NOISE_VERSION` (`"2"`), `RUBRIC_AST_FINGERPRINT`, URL redaction, unparsed tool/special-token leak detection, and deterministic repetition-loop detection.
-- `review.py`, `card.py`, `effort.py`, `kl_drift.py`, `matrix.py`, `spec_decode.py`, `filler.py`, `tools.py`, `tools_large.py`: Reviewer settings/scopes, `CardData` contract, effort-level mapping, KL-drift types, matrix-sweep planning, spec-decode arithmetic, shared filler corpus, and 12 universal / 52 Category L tool schemas.
+- `review.py`, `card.py`, `effort.py`, `kl_drift.py`, `matrix.py`, `spec_decode.py`, `stats.py`, `filler.py`, `tools.py`, `tools_large.py`: Reviewer settings/scopes, `CardData` contract, effort-level mapping, KL-drift types, matrix-sweep planning, spec-decode arithmetic, shared percentile helpers, shared filler corpus, and 12 universal / 52 Category L tool schemas.
 
 ### `evals/` (scenarios and evaluators)
 
@@ -126,8 +126,9 @@ matching and `answer_contains` for [held-out packs](scenario-packs.md).
 
 ### `plugins/` (pluggable benchmarks)
 
-Shared execution, concurrency, ratings, and Markdown helpers live in `_runner.py`, HuggingFace
-loading (`load_hf_dataset` + REST fallback) in `hf_utils.py`, and registry lookup in `registry.py`:
+Shared execution, concurrency, ratings, and Markdown helpers live in `_runner.py`, shared
+multiple-choice execution and answer extraction in `_mcq.py`, HuggingFace loading
+(`load_hf_dataset` + REST fallback) in `hf_utils.py`, and registry lookup in `registry.py`:
 
 - `gsm8k/` (`openai/gsm8k`), `mmlu_pro/` (`TIGER-Lab/MMLU-Pro` and `adamallcock/mmlu-pro-clean`), `ifeval/` (`google/IFEval`), `mmlu/` (legacy `cais/mmlu`)
 - `needle/` (`domain/filler.py` long-context retrieval grid)
@@ -142,9 +143,9 @@ loading (`load_hf_dataset` + REST fallback) in `hf_utils.py`, and registry looku
 
 ### `storage/` & `compare_reports/`
 
-- `storage/db.py`, `storage/_migrations.py`, `storage/kl_pack.py`: WAL-mode SQLite persistence (schema v6, externalized `scenario_traces`, indexed lookups), forward-only schema migrations, and `.kl.json.gz` pack I/O.
-- `storage/reports/`: `MarkdownReporter` facade over `_common.py`, `mode.py` (`ModeReport`), `scenario.py`, `summary.py`, `matrix.py`, `spec_decode.py`, `pressure.py`, `throughput.py`.
-- `storage/reports/card/`: SVG/PNG/terminal card renderer split across `_panels.py`, `_primitives.py`, `_score_panels.py`, `_perf_panels.py`, `_needle_panel.py`, `_compare.py`, `_terminal.py`, `_allocator.py`, `_header.py`, `_layout.py`, `_svg.py`, `_theme.py`, `_data.py`, `_format.py`, `_fonts.py` (`[card]` extra / `resvg-py`).
+- `storage/db.py`, `storage/_migrations.py`, `storage/kl_pack.py`: WAL-mode SQLite persistence (schema v7, externalized `scenario_traces`, persisted leaderboard summaries, indexed lookups), forward-only schema migrations, and `.kl.json.gz` pack I/O.
+- `storage/reports/`: `MarkdownReporter` facade over `scenario.py` and `summary.py`; single-purpose mode runs write via `mode.py` (`ModeReport`) with section renderers in `spec_decode.py`, `pressure.py`, and `throughput.py`; parameter matrix sweeps write via `matrix.py`; shared formatting lives in `_common.py`.
+- `storage/reports/card/`: SVG/PNG/terminal card renderer split across `_panels.py`, `_primitives.py`, `_score_panels.py`, `_perf_panels.py`, `_needle_panel.py`, `_compare.py`, `_compare_data.py`, `_terminal.py`, `_allocator.py`, `_header.py`, `_layout.py`, `_svg.py`, `_theme.py`, `_data.py`, `_format.py`, `_fonts.py` (`[card]` extra / `resvg-py`).
 - `compare_reports/`: `_common.py`, `_html.py`, `summary.py`, `tool_eval.py` for HTML comparison reports.
 
 ### `cli/`, `web/`, and `utils/`
@@ -203,5 +204,5 @@ CLI / Python API
 | Architectural & doc invariants | `test_architecture_boundaries.py`, `test_scenario_registry.py`, `test_rubric_cohorts.py`, `test_run_config_schema.py`, `test_documented_counts.py`, `test_documentation_examples.py` | Import rules, registry, rubric AST gate, run config, docs |
 
 Authoritative test counts and branch-coverage numbers come from CI runs (`pyproject.toml` 80% total
-floor, 30 per-module floors and 11 package `LAYER_FLOORS` in `scripts/check_module_coverage.py`, and 95% on
+floor, 32 per-module floors and 12 package `LAYER_FLOORS` in `scripts/check_module_coverage.py`, and 95% on
 `runner/llama_benchy.py`).
