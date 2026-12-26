@@ -222,7 +222,7 @@ def test_v5_database_migrates_to_v6_and_query_plans_use_indexes(tmp_path: Path) 
     with closing(sqlite3.connect(db_path)) as conn:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         indexes = {row[1] for row in conn.execute("PRAGMA index_list(scenario_runs)")}
-        assert version == _SCHEMA_VERSION == 6
+        assert version == _SCHEMA_VERSION == 7
         assert {
             "idx_scenario_runs_session_id",
             "idx_scenario_runs_type_status_created",
@@ -346,3 +346,427 @@ def test_new_db_enforces_status_check_constraint_while_legacy_migration_stays_lo
         migrated = repo.get("legacy-row")
         assert migrated is not None
         assert migrated["status"] == "cancelled"
+
+
+def _make_v6_database(path: Path) -> None:
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            """
+            CREATE TABLE scenario_runs (
+              run_id TEXT PRIMARY KEY,
+              created_at TEXT NOT NULL,
+              status TEXT NOT NULL CHECK(status IN ('running', 'completed', 'interrupted', 'failed')),
+              model TEXT NOT NULL,
+              config_json TEXT NOT NULL,
+              scores_json TEXT,
+              metadata_json TEXT,
+              run_type TEXT NOT NULL DEFAULT 'tool_eval',
+              report_path TEXT,
+              session_id TEXT
+            )
+            """
+        )
+        conn.execute(
+            "CREATE TABLE run_checkpoints (run_id TEXT NOT NULL, scenario_id TEXT NOT NULL, "
+            "created_at TEXT NOT NULL, result_json TEXT NOT NULL, PRIMARY KEY (run_id, scenario_id))"
+        )
+        conn.execute(
+            "CREATE TABLE scenario_traces (run_id TEXT NOT NULL, scenario_id TEXT NOT NULL, "
+            "raw_log TEXT NOT NULL, PRIMARY KEY (run_id, scenario_id))"
+        )
+        conn.execute("CREATE INDEX idx_scenario_runs_session_id ON scenario_runs(session_id)")
+        conn.execute(
+            "CREATE INDEX idx_scenario_runs_type_status_created "
+            "ON scenario_runs(run_type, status, created_at DESC)"
+        )
+        conn.execute("CREATE INDEX idx_scenario_runs_created_at ON scenario_runs(created_at DESC)")
+        conn.execute(
+            "CREATE INDEX idx_scenario_runs_report_path "
+            "ON scenario_runs(report_path) WHERE report_path IS NOT NULL"
+        )
+        conn.execute("PRAGMA user_version = 6")
+
+
+def test_v6_database_migrates_to_v7_backfills_idempotently_and_freshness_uses_covering_index(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    db_path = tmp_path / "v6.sqlite"
+    _make_v6_database(db_path)
+    rich_scores = {
+        "final_score": 84.5,
+        "rating": "★★★★ Good",
+        "total_points": 5,
+        "max_points": 6,
+        "completion_rate": 100.0,
+        "excluded_scenarios": [],
+        "category_scores": [
+            {"category": "A", "label": "Selection", "percent": 100.0},
+            {"category": "B", "percent": 50.0},
+            "ignored-non-dict",
+        ],
+        "safety_warnings": ["warn-1"],
+        "total_tokens": 12000,
+        "token_efficiency": 1.25,
+        "median_turn_ms": 140.0,
+        "deployability": 88,
+        "scenario_results": [
+            "non-dict-entry",
+            {"scenario_id": "TC-01", "status": "pass", "diagnostics": {"response_format": "ok"}},
+            {
+                "scenario_id": "TC-02",
+                "status": "partial",
+                "diagnostics": {"response_format": "Downgraded from json_schema"},
+            },
+            {"scenario_id": "TC-03", "status": "fail", "diagnostics": "not-a-dict"},
+            {"scenario_id": "", "status": "other"},
+        ],
+    }
+    no_results_scores = {"final_score": 70.0, "rating": "Adequate"}
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO scenario_runs(run_id, created_at, status, model, config_json, scores_json, metadata_json, run_type) "
+            "VALUES(?, ?, 'completed', 'org/m1', ?, ?, ?, 'tool_eval')",
+            (
+                "r-rich",
+                "2026-06-01T10:00:00+00:00",
+                json.dumps({"backend": "vllm", "scenario_count": 3}),
+                json.dumps(rich_scores),
+                json.dumps({"engine_name": "vllm"}),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO scenario_runs(run_id, created_at, status, model, config_json, scores_json, metadata_json, run_type) "
+            "VALUES(?, ?, 'completed', 'org/m2', ?, ?, '{}', 'tool_eval')",
+            (
+                "r-no-results",
+                "2026-06-01T11:00:00+00:00",
+                json.dumps({"backend": "vllm", "scenario_count": 1}),
+                json.dumps(no_results_scores),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO scenario_runs(run_id, created_at, status, model, config_json, scores_json, metadata_json, run_type) "
+            "VALUES('r-corrupt', '2026-06-01T12:00:00+00:00', 'completed', 'm', '{}', '{bad', '{}', 'tool_eval')"
+        )
+        conn.execute(
+            "INSERT INTO scenario_runs(run_id, created_at, status, model, config_json, scores_json, metadata_json, run_type) "
+            "VALUES('r-list-json', '2026-06-01T12:30:00+00:00', 'completed', 'm', '{}', '[]', '{}', 'tool_eval')"
+        )
+        conn.execute(
+            "INSERT INTO scenario_runs(run_id, created_at, status, model, config_json, scores_json, metadata_json, run_type) "
+            "VALUES('r-plugin', '2026-06-01T13:00:00+00:00', 'completed', 'm', '{}', '{\"final_score\": 90}', '{}', 'mmlu')"
+        )
+        conn.execute(
+            "INSERT INTO scenario_runs(run_id, created_at, status, model, config_json, scores_json, metadata_json, run_type) "
+            "VALUES('r-interrupted', '2026-06-01T14:00:00+00:00', 'interrupted', 'm', '{}', '{\"final_score\": 90}', '{}', 'tool_eval')"
+        )
+
+    repo = open_repository(db_path=str(db_path))
+    with closing(sqlite3.connect(db_path)) as conn:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(scenario_runs)")}
+        assert version == _SCHEMA_VERSION == 7
+        assert "leaderboard_summary_json" in columns
+        by_id = dict(
+            conn.execute("SELECT run_id, leaderboard_summary_json FROM scenario_runs").fetchall()
+        )
+        rich_summary = json.loads(by_id["r-rich"])
+        assert rich_summary == {
+            "final_score": 84.5,
+            "rating": "★★★★ Good",
+            "total_points": 5,
+            "max_points": 6,
+            "completion_rate": 100.0,
+            "excluded_scenarios": False,
+            "category_scores": [
+                {"category": "A", "percent": 100.0},
+                {"category": "B", "percent": 50.0},
+            ],
+            "safety_warnings_count": 1,
+            "total_tokens": 12000,
+            "token_efficiency": 1.25,
+            "median_turn_ms": 140.0,
+            "deployability": 88,
+            "passes": 1,
+            "partials": 1,
+            "fails": 1,
+            "completion_count": 3,
+            "scenario_results_count": 5,
+            "has_response_format_fallback": True,
+        }
+        assert "scenario_results" not in rich_summary
+        assert json.loads(by_id["r-no-results"])["completion_count"] is None
+        assert by_id["r-corrupt"] is None
+        assert by_id["r-list-json"] is None
+        assert by_id["r-plugin"] is None
+        assert by_id["r-interrupted"] is None
+
+        # Verify leaderboard_freshness() uses COVERING INDEX with zero table lookups.
+        plan_rows = conn.execute(
+            """
+            EXPLAIN QUERY PLAN
+            SELECT
+                COUNT(*),
+                MAX(created_at),
+                MIN(created_at),
+                COALESCE(SUM(rowid), 0),
+                MAX(rowid)
+            FROM (
+                SELECT created_at, rowid
+                FROM scenario_runs
+                WHERE run_type = 'tool_eval' AND status = 'completed'
+                ORDER BY created_at DESC
+                LIMIT ?
+            )
+            """,
+            (500,),
+        ).fetchall()
+        plan_text = " | ".join(str(row[-1]) for row in plan_rows)
+        assert "COVERING INDEX idx_scenario_runs_type_status_created" in plan_text
+        assert "TABLE scenario_runs" not in plan_text
+
+        # Re-running migration v7 (simulated by dropping user_version back to 6) is idempotent.
+        with conn:
+            conn.execute(
+                "INSERT INTO scenario_runs(run_id, created_at, status, model, config_json, scores_json, metadata_json, run_type, leaderboard_summary_json) "
+                "VALUES('r-late', '2026-06-01T15:00:00+00:00', 'completed', 'm', '{}', '{\"final_score\": 91, \"scenario_results\": []}', '{}', 'tool_eval', NULL)"
+            )
+            conn.execute("PRAGMA user_version = 6")
+
+    repo.close()
+    repo2 = open_repository(db_path=str(db_path))
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+        late_summary = conn.execute(
+            "SELECT leaderboard_summary_json FROM scenario_runs WHERE run_id = 'r-late'"
+        ).fetchone()[0]
+        assert json.loads(late_summary)["final_score"] == 91
+    repo2.close()
+
+
+def test_leaderboard_freshness_invalidates_on_mid_window_delete_and_force_downgrade(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "freshness.sqlite"
+    repo = open_repository(db_path=str(db_path))
+    assert repo.leaderboard_freshness(limit=5) == (0, None, None, 0, None)
+
+    for idx in range(8):
+        repo.upsert_scenario_run(
+            {
+                "run_id": f"r-{idx:02d}",
+                "status": "completed",
+                "config": {"model": f"m-{idx}", "scenario_count": 1},
+                "scores": {
+                    "final_score": 50 + idx,
+                    "scenario_results": [{"scenario_id": "TC-01", "status": "pass"}],
+                },
+                "metadata": {},
+            }
+        )
+    # Assign strictly increasing timestamps so the top-5 window is deterministic: r-07..r-03.
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        for idx in range(8):
+            conn.execute(
+                "UPDATE scenario_runs SET created_at = ? WHERE run_id = ?",
+                (f"2026-06-01T00:00:{idx:02d}+00:00", f"r-{idx:02d}"),
+            )
+
+    f0 = repo.leaderboard_freshness(limit=5)
+    assert f0[0] == 5
+    assert f0[1] == "2026-06-01T00:00:07+00:00"
+    assert f0[2] == "2026-06-01T00:00:03+00:00"
+
+    # Deleting a mid-window row (r-05) keeps COUNT=5, MAX(created_at), and MAX(rowid)
+    # identical, yet MIN(created_at) and SUM(rowid) must change.
+    repo.delete_runs(["r-05"])
+    f1 = repo.leaderboard_freshness(limit=5)
+    assert f1[0] == f0[0] == 5
+    assert f1[1] == f0[1]
+    assert f1[4] == f0[4]
+    assert f1[2] == "2026-06-01T00:00:02+00:00"
+    assert f1[3] != f0[3]
+    assert f1 != f0
+
+    # Force-downgrading another mid-window row (r-04) also keeps COUNT, MAX(created_at),
+    # and MAX(rowid) identical while shifting MIN(created_at) and SUM(rowid).
+    r4 = repo.get("r-04", include_traces=False)
+    assert r4 is not None
+    repo.upsert_scenario_run({**r4, "status": "failed"}, force=True)
+    f2 = repo.leaderboard_freshness(limit=5)
+    assert f2[0] == f1[0] == 5
+    assert f2[1] == f1[1]
+    assert f2[4] == f1[4]
+    assert f2[2] == "2026-06-01T00:00:01+00:00"
+    assert f2[3] != f1[3]
+    assert f2 != f1
+    repo.close()
+
+
+def test_list_leaderboard_summaries_parity_lazy_fallback_and_claim_run_coherence(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from tool_eval_bench.application.leaderboard import (
+        extract_leaderboard_rows,
+        format_leaderboard_export,
+    )
+
+    db_path = tmp_path / "parity.sqlite"
+    repo = open_repository(db_path=str(db_path))
+
+    runs_to_store = [
+        {
+            "run_id": "run-modern",
+            "status": "completed",
+            "config": {"model": "org/a", "backend": "vllm", "scenario_count": 2},
+            "scores": {
+                "final_score": 92.5,
+                "rating": "★★★★★ Excellent",
+                "total_points": 4,
+                "max_points": 4,
+                "completion_rate": 100.0,
+                "excluded_scenarios": [],
+                "category_scores": [{"category": "A", "percent": 100.0}],
+                "safety_warnings": ["cap"],
+                "total_tokens": 5000,
+                "token_efficiency": float("nan"),
+                "median_turn_ms": 110.0,
+                "deployability": 90,
+                "scenario_results": [
+                    {
+                        "scenario_id": "TC-01",
+                        "status": "pass",
+                        "diagnostics": {"response_format_fallback": True},
+                    },
+                    {"scenario_id": "TC-02", "status": "partial"},
+                ],
+            },
+            "metadata": {"engine_name": "vllm", "tool_version": "1.0.0"},
+        },
+        {
+            "run_id": "run-withheld",
+            "status": "completed",
+            "config": {"model": "org/b", "backend": "vllm", "scenario_count": 1},
+            "scores": {
+                "final_score": None,
+                "rating": "Withheld",
+                "scenario_results": [{"scenario_id": "TC-01", "status": "fail"}],
+            },
+            "metadata": {},
+        },
+        {
+            "run_id": "run-incomplete",
+            "status": "completed",
+            "config": {"model": "org/c", "backend": "vllm", "scenario_count": 2},
+            "scores": {
+                "final_score": 50.0,
+                "completion_rate": 50.0,
+                "excluded_scenarios": ["TC-02"],
+                "scenario_results": [{"scenario_id": "TC-01", "status": "pass"}],
+            },
+            "metadata": {},
+        },
+    ]
+    for run in runs_to_store:
+        repo.upsert_scenario_run(run)
+
+    # Insert two rows directly via SQL with leaderboard_summary_json = NULL to cover
+    # lazy fallback (with scores_json and with NULL scores_json).
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO scenario_runs(run_id, created_at, status, model, config_json, scores_json, metadata_json, run_type, leaderboard_summary_json) "
+            "VALUES('run-lazy', '2026-06-02T00:00:00+00:00', 'completed', 'org/lazy', ?, ?, '{}', 'tool_eval', NULL)",
+            (
+                json.dumps({"model": "org/lazy", "backend": "sglang", "scenario_count": 2}),
+                json.dumps(
+                    {
+                        "final_score": 81.0,
+                        "rating": "★★★★ Good",
+                        "total_points": 3,
+                        "max_points": 4,
+                        "category_scores": [{"category": "A", "percent": 80.0}],
+                        "safety_warnings": [],
+                        "scenario_results": [
+                            {"scenario_id": "TC-01", "status": "pass"},
+                            {"scenario_id": "TC-02", "status": "fail"},
+                        ],
+                    }
+                ),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO scenario_runs(run_id, created_at, status, model, config_json, scores_json, metadata_json, run_type, leaderboard_summary_json) "
+            "VALUES('run-null-scores', '2026-06-02T00:01:00+00:00', 'completed', 'org/null', ?, NULL, '{}', 'tool_eval', NULL)",
+            (json.dumps({"model": "org/null", "backend": "vllm", "scenario_count": 1}),),
+        )
+
+    summary_runs = repo.list_leaderboard_summaries(limit=500)
+    full_runs = repo.list(limit=500, run_type="tool_eval", status="completed")
+    assert all("scenario_results" not in (r.get("scores") or {}) for r in summary_runs)
+
+    summary_rows = extract_leaderboard_rows(summary_runs)
+    full_rows = extract_leaderboard_rows(full_runs)
+    assert summary_rows == full_rows
+    for fmt in ("csv", "json"):
+        assert format_leaderboard_export(summary_rows, fmt) == format_leaderboard_export(
+            full_rows, fmt
+        )
+
+    # Verify claim_run preserves leaderboard_summary_json alongside existing artifacts
+    # and replaces it coherently for empty non-completed rows.
+    repo.upsert_scenario_run(
+        {
+            "run_id": "run-partial-artifact",
+            "status": "interrupted",
+            "config": {"model": "org/old", "scenario_count": 2},
+            "scores": {
+                "final_score": 55.0,
+                "scenario_results": [{"scenario_id": "TC-01", "status": "pass"}],
+            },
+            "metadata": {},
+        }
+    )
+    repo.claim_run(
+        {
+            "run_id": "run-partial-artifact",
+            "config": {"model": "org/new", "scenario_count": 2},
+            "scores": {},
+            "metadata": {},
+        }
+    )
+    repo.upsert_scenario_run(
+        {
+            "run_id": "run-empty-interrupted",
+            "status": "interrupted",
+            "config": {"model": "org/old"},
+            "scores": {},
+            "metadata": {},
+        }
+    )
+    repo.claim_run(
+        {
+            "run_id": "run-empty-interrupted",
+            "config": {"model": "org/new"},
+            "scores": {"final_score": 12.0},
+            "metadata": {},
+        }
+    )
+    with closing(sqlite3.connect(db_path)) as conn:
+        preserved = json.loads(
+            conn.execute(
+                "SELECT leaderboard_summary_json FROM scenario_runs WHERE run_id = 'run-partial-artifact'"
+            ).fetchone()[0]
+        )
+        replaced = json.loads(
+            conn.execute(
+                "SELECT leaderboard_summary_json FROM scenario_runs WHERE run_id = 'run-empty-interrupted'"
+            ).fetchone()[0]
+        )
+    assert preserved["final_score"] == 55.0
+    assert preserved["passes"] == 1
+    assert replaced["final_score"] == 12.0
+    repo.close()

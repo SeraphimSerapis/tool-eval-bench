@@ -357,6 +357,11 @@ async def test_scored_perf_stores_throughput_and_readers_ignore_it(
         )
         monkeypatch.setattr(
             run_queries,
+            "recent_leaderboard_runs",
+            lambda limit=500, **_f: copy.deepcopy(runs[:limit]),
+        )
+        monkeypatch.setattr(
+            run_queries,
             "resolve_run",
             lambda run_id: (run_id, copy.deepcopy(by_id[run_id])) if run_id in by_id else None,
         )

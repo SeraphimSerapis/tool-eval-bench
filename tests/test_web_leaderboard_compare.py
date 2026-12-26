@@ -1428,18 +1428,22 @@ async def test_leaderboard_cache_hits_and_invalidates_on_write(
 ) -> None:
     from tool_eval_bench.application import run_queries
 
-    calls: list[int] = []
-    orig_recent = run_queries.recent_runs
+    calls: list[list[dict[str, Any]]] = []
+    orig_recent = run_queries.recent_leaderboard_runs
 
     def _counting_recent(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
-        calls.append(1)
-        return orig_recent(*args, **kwargs)
+        result = orig_recent(*args, **kwargs)
+        calls.append(result)
+        return result
 
-    monkeypatch.setattr("tool_eval_bench.web.routes.recent_runs", _counting_recent)
+    monkeypatch.setattr("tool_eval_bench.web.routes.recent_leaderboard_runs", _counting_recent)
     app = create_app(token=TEST_TOKEN)
     async with web_client(app) as client:
         assert (await client.get("/api/leaderboard")).status_code == 200
         assert len(calls) == 1
+        assert calls[0] and all(
+            "scenario_results" not in (run.get("scores") or {}) for run in calls[0]
+        )
         assert (await client.get("/api/leaderboard", params={"q": "Qwen"})).status_code == 200
         assert (await client.get("/api/export", params={"format": "csv"})).status_code == 200
         assert len(calls) == 1
@@ -1457,3 +1461,47 @@ async def test_leaderboard_cache_hits_and_invalidates_on_write(
         assert refreshed.status_code == 200
         assert len(calls) == 2
         assert len(refreshed.json()["rows"]) == 4
+
+        # With total completed runs (5) > leaderboard_window (3), deleting or
+        # force-downgrading a mid-window row must still invalidate the cache.
+        app.state.leaderboard_window = 3
+        with RunRepository(db_path=leaderboard_db) as repo:
+            repo.upsert_scenario_run(
+                _make_completed_run(
+                    "20261014T140000Z_newest",
+                    model="meta/Llama-4-8B",
+                    final_score=88,
+                    fingerprint="fp-newest",
+                )
+            )
+        windowed = await client.get("/api/leaderboard")
+        assert windowed.status_code == 200
+        assert len(calls) == 3
+        assert (await client.get("/api/leaderboard")).status_code == 200
+        assert len(calls) == 3
+
+        # Delete the mid-window run (2nd newest: 20261014T130000Z_new).
+        with RunRepository(db_path=leaderboard_db) as repo:
+            repo.delete_runs(["20261014T130000Z_new"])
+        after_delete = await client.get("/api/leaderboard")
+        assert after_delete.status_code == 200
+        assert len(calls) == 4
+        assert all(r["run_id"] != "20261014T130000Z_new" for r in after_delete.json()["rows"])
+
+        # Force-downgrade a mid-window run (20261014T120000Z_b) to failed.
+        mid_id = after_delete.json()["rows"][1]["run_id"]
+        with RunRepository(db_path=leaderboard_db) as repo:
+            mid_run = repo.get(mid_id, include_traces=False)
+            assert mid_run is not None
+            repo.upsert_scenario_run({**mid_run, "status": "failed"}, force=True)
+        after_downgrade = await client.get("/api/leaderboard")
+        assert after_downgrade.status_code == 200
+        assert len(calls) == 5
+        assert all(r["run_id"] != mid_id for r in after_downgrade.json()["rows"])
+
+        # Uncached path (leaderboard_cache disabled) still uses recent_leaderboard_runs.
+        app.state.leaderboard_cache = None
+        uncached = await client.get("/api/leaderboard")
+        assert uncached.status_code == 200
+        assert len(calls) == 6
+        assert len(uncached.json()["rows"]) == len(after_downgrade.json()["rows"])

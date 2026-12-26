@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import math
 import sqlite3
 import threading
 import time
@@ -23,10 +22,20 @@ from tool_eval_bench.domain.models import (
     RUN_STATUS_INTERRUPTED,
     RUN_STATUS_RUNNING,
 )
-from tool_eval_bench.storage._migrations import SCHEMA_VERSION, add_column, init_db
+from tool_eval_bench.storage._migrations import (
+    SCHEMA_VERSION,
+    add_column,
+    build_leaderboard_summary,
+    init_db,
+    json_dumps,
+    sanitize_for_json,
+    serialize_leaderboard_summary,
+)
 
 _SCHEMA_VERSION = SCHEMA_VERSION
 _add_column = add_column
+_sanitize_for_json = sanitize_for_json
+_json_dumps = json_dumps
 
 
 class RunStatus(StrEnum):
@@ -105,25 +114,6 @@ def normalize_session_id(value: object) -> str | None:
         return None
     value = value.strip()
     return value or None
-
-
-def _sanitize_for_json(value: Any) -> Any:
-    """Replace non-finite floats with ``None`` so stored JSON stays RFC 8259 valid."""
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, dict):
-        return {k: _sanitize_for_json(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_sanitize_for_json(v) for v in value]
-    return value
-
-
-def _json_dumps(value: Any) -> str:
-    """Serialize *value* as strict JSON without ``NaN`` or ``Infinity`` tokens."""
-    try:
-        return json.dumps(value, allow_nan=False)
-    except ValueError:
-        return json.dumps(_sanitize_for_json(value), allow_nan=False)
 
 
 def _utf8_safe(text: str) -> str:
@@ -401,6 +391,12 @@ class RunRepository:
         report_path = (
             _utf8_safe(raw_report_path) if isinstance(raw_report_path, str) else raw_report_path
         )
+        run_type = _utf8_safe(str(run_data.get("run_type", "tool_eval")))
+        leaderboard_summary_json = (
+            serialize_leaderboard_summary(scores)
+            if not scores_is_null and run_type == "tool_eval"
+            else None
+        )
         row = (
             _utf8_safe(str(run_data["run_id"])),
             now,
@@ -409,9 +405,10 @@ class RunRepository:
             _json_dumps(config_dict),
             scores_json,
             metadata_json,
-            _utf8_safe(str(run_data.get("run_type", "tool_eval"))),
+            run_type,
             report_path,
             _utf8_safe(session_id) if session_id is not None else None,
+            leaderboard_summary_json,
         )
         return row, traces, status_value
 
@@ -445,9 +442,10 @@ class RunRepository:
                     """
                     INSERT INTO scenario_runs(
                         run_id, created_at, status, model, config_json,
-                        scores_json, metadata_json, run_type, report_path, session_id
+                        scores_json, metadata_json, run_type, report_path, session_id,
+                        leaderboard_summary_json
                     )
-                    VALUES(?,?,?,?,?,?,?,?,?,?)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(run_id) DO UPDATE SET
                       created_at=excluded.created_at,
                       status=excluded.status,
@@ -457,7 +455,8 @@ class RunRepository:
                       metadata_json=excluded.metadata_json,
                       run_type=excluded.run_type,
                       report_path=excluded.report_path,
-                      session_id=COALESCE(excluded.session_id, scenario_runs.session_id)
+                      session_id=COALESCE(excluded.session_id, scenario_runs.session_id),
+                      leaderboard_summary_json=excluded.leaderboard_summary_json
                     """,
                     row_values,
                 )
@@ -480,9 +479,9 @@ class RunRepository:
         When an existing non-completed row already carries persisted
         ``scores_json`` or ``report_path``, keep the entire existing artifact
         snapshot (``model``, ``config_json``, ``scores_json``,
-        ``metadata_json``, ``run_type``, ``report_path``) together rather than
-        producing a hybrid row pairing stale scores/report with new config or
-        metadata.
+        ``metadata_json``, ``run_type``, ``report_path``,
+        ``leaderboard_summary_json``) together rather than producing a hybrid
+        row pairing stale scores/report with new config or metadata.
         """
         row_values, _, raw_status = self._prepare_run_row(
             run_data, status_override=RunStatus.RUNNING
@@ -509,9 +508,10 @@ class RunRepository:
                     """
                     INSERT INTO scenario_runs(
                         run_id, created_at, status, model, config_json,
-                        scores_json, metadata_json, run_type, report_path, session_id
+                        scores_json, metadata_json, run_type, report_path, session_id,
+                        leaderboard_summary_json
                     )
-                    VALUES(?,?,?,?,?,?,?,?,?,?)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(run_id) DO UPDATE SET
                       created_at=excluded.created_at,
                       status='running',
@@ -575,7 +575,17 @@ class RunRepository:
                         THEN scenario_runs.report_path
                         ELSE excluded.report_path
                       END,
-                      session_id=COALESCE(excluded.session_id, scenario_runs.session_id)
+                      session_id=COALESCE(excluded.session_id, scenario_runs.session_id),
+                      leaderboard_summary_json=CASE
+                        WHEN (
+                          (scenario_runs.scores_json IS NOT NULL
+                            AND scenario_runs.scores_json != ''
+                            AND scenario_runs.scores_json != '{}')
+                          OR scenario_runs.report_path IS NOT NULL
+                        )
+                        THEN scenario_runs.leaderboard_summary_json
+                        ELSE excluded.leaderboard_summary_json
+                      END
                     """,
                     row_values,
                 )
@@ -910,22 +920,61 @@ class RunRepository:
             )
         return summaries
 
-    def leaderboard_freshness(self, limit: int = 500) -> tuple[int, str | None, int, int | None]:
-        """Lightweight fingerprint over the completed tool_eval window for cache validation."""
+    def list_leaderboard_summaries(self, limit: int = 500) -> List[dict[str, Any]]:
+        """Return completed tool_eval rows with compact persisted leaderboard summaries.
+
+        Reads ``leaderboard_summary_json`` instead of deserializing full
+        ``scenario_results`` blobs, falling back lazily to ``scores_json`` if a
+        row has a ``NULL`` summary.
+        """
+        query = (
+            "SELECT run_id, created_at, status, model, config_json, metadata_json, "
+            "run_type, leaderboard_summary_json, "
+            "CASE WHEN leaderboard_summary_json IS NULL THEN scores_json ELSE NULL END "
+            "FROM scenario_runs "
+            "WHERE run_type = 'tool_eval' AND status = 'completed' "
+            "ORDER BY created_at DESC LIMIT ?"
+        )
+        with self._read_snapshot() as conn:
+            rows = conn.execute(query, (limit,)).fetchall()
+        summaries: list[dict[str, Any]] = []
+        for r in rows:
+            summary_raw = r[7]
+            if summary_raw is not None:
+                scores: dict[str, Any] | None = json.loads(summary_raw)
+            elif r[8]:
+                scores = build_leaderboard_summary(json.loads(r[8]))
+            else:
+                scores = None
+            summaries.append(
+                {
+                    "run_id": r[0],
+                    "created_at": r[1],
+                    "status": r[2],
+                    "model": r[3],
+                    "config": json.loads(r[4]),
+                    "scores": scores,
+                    "metadata": json.loads(r[5]) if r[5] else {},
+                    "run_type": r[6],
+                }
+            )
+        return summaries
+
+    def leaderboard_freshness(
+        self, limit: int = 500
+    ) -> tuple[int, str | None, str | None, int, int | None]:
+        """Covering-index fingerprint over the completed tool_eval window for cache validation."""
         with self._read_snapshot() as conn:
             row = conn.execute(
                 """
                 SELECT
                     COUNT(*),
                     MAX(created_at),
-                    COALESCE(SUM(
-                        COALESCE(length(scores_json), 0)
-                        + COALESCE(length(config_json), 0)
-                        + COALESCE(length(metadata_json), 0)
-                    ), 0),
+                    MIN(created_at),
+                    COALESCE(SUM(rowid), 0),
                     MAX(rowid)
                 FROM (
-                    SELECT created_at, scores_json, config_json, metadata_json, rowid
+                    SELECT created_at, rowid
                     FROM scenario_runs
                     WHERE run_type = 'tool_eval' AND status = 'completed'
                     ORDER BY created_at DESC
@@ -934,9 +983,7 @@ class RunRepository:
                 """,
                 (limit,),
             ).fetchone()
-        if row is None:
-            return (0, None, 0, None)
-        return (int(row[0] or 0), row[1], int(row[2] or 0), row[3])
+        return (int(row[0] or 0), row[1], row[2], int(row[3] or 0), row[4])
 
     def get_latest(
         self,

@@ -25,6 +25,7 @@ from tool_eval_bench.application.run_queries import (
     get_run,
     get_scenario_trace,
     leaderboard_freshness,
+    recent_leaderboard_runs,
     recent_run_summaries,
     recent_runs,
     resolve_run,
@@ -251,9 +252,7 @@ def _leaderboard_rows(request: Request) -> list[dict[str, Any]]:
     window = getattr(request.app.state, "leaderboard_window", _LEADERBOARD_WINDOW)
     cache = getattr(request.app.state, "leaderboard_cache", None)
     if cache is None:
-        rows = extract_leaderboard_rows(
-            recent_runs(limit=window, run_type="tool_eval", status="completed")
-        )
+        rows = extract_leaderboard_rows(recent_leaderboard_runs(limit=window))
         for row in rows:
             row["display_model"] = shorten_model_name(str(row["model"]))
         return rows
@@ -261,9 +260,7 @@ def _leaderboard_rows(request: Request) -> list[dict[str, Any]]:
     with cache["lock"]:
         if cache["key"] == freshness_key and cache["rows"] is not None:
             return [dict(row) for row in cache["rows"]]
-        rows = extract_leaderboard_rows(
-            recent_runs(limit=window, run_type="tool_eval", status="completed")
-        )
+        rows = extract_leaderboard_rows(recent_leaderboard_runs(limit=window))
         for row in rows:
             row["display_model"] = shorten_model_name(str(row["model"]))
         cache["key"] = freshness_key
