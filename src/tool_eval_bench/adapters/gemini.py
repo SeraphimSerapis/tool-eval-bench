@@ -58,6 +58,40 @@ def _finish_reason(value: Any) -> str | None:
     return reason.lower()
 
 
+def _coerce_reason(value: Any) -> str | None:
+    """Coerce a truthy Gemini finishReason or blockReason value to ``str``."""
+    return str(value) if value else None
+
+
+def _resolve_empty_turn(
+    *,
+    content: str,
+    tool_calls: list[ProviderToolCall],
+    reasoning: str | None,
+    raw_finish_reason: str | None,
+    block_reason: str | None,
+    finish_reason: str | None,
+) -> tuple[str, str | None]:
+    """Resolve marker content and finish_reason when a Gemini turn has no output.
+
+    A blocked prompt can arrive with ``finishReason="STOP"`` (any case) or no
+    candidates at all.  When there is no visible text, tool call, or reasoning,
+    promote ``block_reason`` over empty or ``STOP`` finish reasons so the block
+    is never masked as a normal empty stop.
+    """
+    if content or tool_calls:
+        return content, finish_reason
+    is_stop_or_empty = not raw_finish_reason or raw_finish_reason.upper() == "STOP"
+    if not reasoning and block_reason and is_stop_or_empty:
+        reason: str | None = block_reason
+        finish_reason = _finish_reason(reason)
+    else:
+        reason = raw_finish_reason or block_reason
+    if reason and reason.upper() != "STOP":
+        content = f"[no content: {reason}]"
+    return content, finish_reason
+
+
 # Keys of the OpenAPI-derived ``Schema`` the API accepts in a function
 # declaration.  Anything else (``additionalProperties``, ``$schema``,
 # ``default``, ``exclusiveMinimum``, …) is a 400, so it is dropped.
@@ -479,22 +513,15 @@ class _Chunks:
         return self.result(elapsed_ms, self.ttft_ms)
 
     def result(self, elapsed_ms: float, ttft_ms: float | None = None) -> ChatCompletionResult:
-        content = "".join(self.texts)
         reasoning = "".join(self.thoughts) or None
-        finish_reason = self.finish_reason
-        if not content and not self.tool_calls:
-            # A blocked prompt can arrive with finishReason="STOP" and no output;
-            # surface the block reason so it is not masked as a normal stop.
-            is_stop_or_empty = (
-                not self.raw_finish_reason or self.raw_finish_reason.upper() == "STOP"
-            )
-            if not reasoning and self.block_reason and is_stop_or_empty:
-                reason: str | None = self.block_reason
-                finish_reason = _finish_reason(reason)
-            else:
-                reason = self.raw_finish_reason or self.block_reason
-            if reason and reason.upper() != "STOP":
-                content = f"[no content: {reason}]"
+        content, finish_reason = _resolve_empty_turn(
+            content="".join(self.texts),
+            tool_calls=self.tool_calls,
+            reasoning=reasoning,
+            raw_finish_reason=self.raw_finish_reason,
+            block_reason=self.block_reason,
+            finish_reason=self.finish_reason,
+        )
         return ChatCompletionResult(
             content=content,
             tool_calls=_assign_call_ids(self.tool_calls),
@@ -707,16 +734,20 @@ class GeminiAdapter(RetryingHTTPAdapter, BackendAdapter):
             parts = raw_parts if isinstance(raw_parts, list) else []
         texts, thoughts, tool_calls, part_sig = _parse_parts(parts)
 
-        content = "".join(texts)
-        if not content and not tool_calls:
-            # A blocked prompt or a candidate cut short returns no parts at all;
-            # surface the reason instead of an empty, unexplained turn.
-            prompt_feedback = data.get("promptFeedback")
-            reason = first_candidate.get("finishReason") or (
-                prompt_feedback.get("blockReason") if isinstance(prompt_feedback, dict) else None
-            )
-            if reason and reason != "STOP":
-                content = f"[no content: {reason}]"
+        prompt_feedback = data.get("promptFeedback")
+        block_reason = _coerce_reason(
+            prompt_feedback.get("blockReason") if isinstance(prompt_feedback, dict) else None
+        )
+        raw_finish_reason = _coerce_reason(first_candidate.get("finishReason"))
+        reasoning = "".join(thoughts) or None
+        content, finish_reason = _resolve_empty_turn(
+            content="".join(texts),
+            tool_calls=tool_calls,
+            reasoning=reasoning,
+            raw_finish_reason=raw_finish_reason,
+            block_reason=block_reason,
+            finish_reason=_finish_reason(raw_finish_reason),
+        )
 
         raw_usage = data.get("usageMetadata")
         usage = raw_usage if isinstance(raw_usage, dict) else {}
@@ -725,13 +756,11 @@ class GeminiAdapter(RetryingHTTPAdapter, BackendAdapter):
             tool_calls=_assign_call_ids(tool_calls),
             raw_response=data,
             elapsed_ms=elapsed_ms,
-            reasoning="".join(thoughts) or None,
+            reasoning=reasoning,
             message_extra_content={"thoughtSignature": part_sig} if part_sig else None,
             prompt_tokens=optional_token_count(usage.get("promptTokenCount")),
             completion_tokens=_completion_tokens(usage),
-            finish_reason=_finish_reason(first_candidate.get("finishReason"))
-            if first_candidate
-            else None,
+            finish_reason=finish_reason,
             cached_tokens=optional_token_count(usage.get("cachedContentTokenCount")),
             reasoning_tokens=optional_token_count(usage.get("thoughtsTokenCount")),
         )
