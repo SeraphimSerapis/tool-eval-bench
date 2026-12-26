@@ -108,15 +108,28 @@ def parse_common_header(txt: str, *, heading_pattern: str, version_key: str) -> 
         "backend": _tv("Backend", txt),
         "model_api": _tv("Model (API)", txt, strip_bt=True),
         "model_root": _tv("Model (Root)", txt, strip_bt=True),
+        "quantization": _tv("Quantization", txt),
         "temperature": _tv("Temperature", txt),
         "thinking": _tv("Thinking", txt),
     }
+
+
+# A GGUF type such as Q4_K_M, Q4_0_4_8, IQ4_XS or TQ1_0, in lower case. An unknown
+# suffix, as in Q4_K_XL2, is no match, rather than a match of the part before it.
+_GGUF_TYPE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"t?q\d_[01](?:_\d_\d)?(?!_\d)"
+    r"|q\d_k(?:_(?:xl|[sml])|(?!_[a-z]))"
+    r"|iq\d_(?:xxs|xs|nl|[sm])(?!_\d)"
+    r")(?![a-z0-9])"
+)
 
 
 def short_label(
     name: str,
     api: str,
     *,
+    quantization: str = "",
     deepseek_alias: bool = False,
     strip_gguf: bool = False,
 ) -> tuple[str, str]:
@@ -124,17 +137,20 @@ def short_label(
     combined = f"{name} {api}".lower()
     if "nvfp4" in combined or ("nvidia" in combined and "fp4" in combined):
         return "NVFP4", "NVIDIA FP4 optimized (vLLM)"
-    if "gguf" in combined or "q8" in combined:
-        return "GGUF Q8", "Q8_K_XL GGUF quantization"
+    if "gguf" in combined:
+        gguf_type = _GGUF_TYPE.search(combined)
+        quant = gguf_type.group().upper() if gguf_type else quantization
+        # Reports also record formats, such as plain "GGUF", which have no digit.
+        if re.search(r"\d", quant):
+            return f"GGUF {quant}", f"{quant} GGUF quantization"
     if deepseek_alias and "deepseek" in combined:
         return name.replace("deepseek-ai/", "").replace(
             "deepseek-v4-flash-dspark", "DeepSeek V4"
         ), name
     short = api.split("/")[-1] if api else name
     if strip_gguf:
-        for suf in ("-UD-Q8_K_XL.gguf", "-Q8_K_XL.gguf", ".gguf"):
-            if short.endswith(suf):
-                return short[: -len(suf)], "GGUF quantized"
+        if short.endswith(".gguf"):
+            return short.removesuffix(".gguf"), "GGUF quantized"
         return short, short
     return short, name
 
