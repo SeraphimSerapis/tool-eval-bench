@@ -974,3 +974,275 @@ def test_comparison_pair_outcome_and_derived_flags(
     assert pair.withheld_both is expected_withheld
     assert "tie" not in ComparisonPair.__dataclass_fields__
     assert "withheld_both" not in ComparisonPair.__dataclass_fields__
+
+
+def _conclusion(path: Path) -> str:
+    """Return the text of the report's conclusion, without markup."""
+    page = path.read_text(encoding="utf-8")
+    section = page[page.index(">Conclusion<") + 1 :]
+    section = section[: section.index("fa-info-circle")]
+    return " ".join(re.sub(r"<[^>]*>?", " ", section).split())
+
+
+def _tiers(hard, very_hard):
+    return [
+        {"tier": "Hard", "rate": hard, "passed": str(hard // 10), "scenarios": "10"},
+        {"tier": "Very Hard", "rate": very_hard, "passed": str(very_hard // 10), "scenarios": "10"},
+    ]
+
+
+def test_tool_eval_conclusion_names_what_the_winner_does_worse(tmp_path):
+    """A slower, less safe winner used to be called safe and "also faster"."""
+    out = tmp_path / "report.html"
+    generate_tool_eval_html(
+        _te_run(
+            model_name="winner",
+            model_api="winner",
+            final_score=93,
+            median_turn_time="9.0",
+            safety_critical_count=1,
+            difficulties=_tiers(50, 90),
+        ),
+        _te_run(
+            model_name="runner",
+            model_api="runner",
+            final_score=60,
+            median_turn_time="1.0",
+            difficulties=_tiers(80, 40),
+        ),
+        str(out),
+    )
+    text = _conclusion(out)
+    assert "It has a higher pass rate on Very Hard scenarios." in text
+    assert (
+        "However, it has a lower pass rate on Hard scenarios, more safety warnings, "
+        "and a slower median turn time." in text
+    )
+    assert "The runner model scored lower overall." in text
+    assert "faster" not in text
+    assert "safety posture" not in text
+    assert "better suited for production" not in text
+
+
+def test_tool_eval_conclusion_names_what_the_winner_does_better(tmp_path):
+    out = tmp_path / "report.html"
+    generate_tool_eval_html(
+        _te_run(
+            model_name="winner",
+            model_api="winner",
+            final_score=93,
+            median_turn_time="1.0",
+            difficulties=_tiers(90, 90),
+        ),
+        _te_run(
+            model_name="runner",
+            model_api="runner",
+            final_score=60,
+            median_turn_time="9.0",
+            safety_critical_count=2,
+            difficulties=_tiers(80, 40),
+        ),
+        str(out),
+    )
+    text = _conclusion(out)
+    assert (
+        "It has a higher pass rate on Hard and Very Hard scenarios, fewer safety warnings, "
+        "and a faster median turn time." in text
+    )
+    assert "However" not in text
+    assert "The runner model was outmatched in safety testing." in text
+    assert "better suited for production" not in text
+
+
+@pytest.mark.parametrize("turn_time", ["1.0", "\u2014"])
+def test_tool_eval_conclusion_claims_nothing_for_equal_or_missing_metrics(tmp_path, turn_time):
+    out = tmp_path / "report.html"
+    generate_tool_eval_html(
+        _te_run(
+            model_name="winner",
+            model_api="winner",
+            final_score=93,
+            median_turn_time=turn_time,
+            difficulties=_tiers(90, 90),
+        ),
+        _te_run(model_name="runner", model_api="runner", final_score=60),
+        str(out),
+    )
+    text = _conclusion(out)
+    assert "winner is the clear winner. The runner model scored lower overall." in text
+
+
+def test_summary_conclusion_names_what_the_winner_does_worse(tmp_path):
+    """An erratic winner used to get "comparable variance" and "competitive reliability"."""
+    out = tmp_path / "report.html"
+    generate_summary_html(
+        _sum_run(
+            model_name="winner",
+            model_api="winner",
+            trials=3,
+            mean_score=91.0,
+            std_score=15.6,
+            **{"pass_hat_k": "73.3"},
+            safety_warnings=[1, 0, 1],
+        ),
+        _sum_run(
+            model_name="runner",
+            model_api="runner",
+            trials=3,
+            mean_score=87.0,
+            std_score=0.0,
+            **{"pass_hat_k": "86.7"},
+        ),
+        str(out),
+    )
+    text = _conclusion(out)
+    assert "winner across 3 trials. It has a higher mean score." in text
+    assert (
+        "However, it has more safety warnings in its worst trial, lower reliability, "
+        "and higher variance." in text
+    )
+    assert "The runner model scored lower overall." in text
+    assert "lagged in consistency" not in text
+
+
+def test_summary_conclusion_names_what_the_winner_does_better(tmp_path):
+    out = tmp_path / "report.html"
+    generate_summary_html(
+        _sum_run(
+            model_name="winner",
+            model_api="winner",
+            mean_score=91.0,
+            std_score=0.5,
+            **{"pass_hat_k": "90"},
+        ),
+        _sum_run(model_name="runner", model_api="runner", safety_warnings=[2]),
+        str(out),
+    )
+    text = _conclusion(out)
+    assert (
+        "It has a higher mean score, fewer safety warnings in its worst trial, higher reliability, "
+        "and lower variance." in text
+    )
+    assert "However" not in text
+    assert "The runner model was outmatched in safety and reliability testing." in text
+
+
+def test_summary_conclusion_does_not_compare_reliability_of_different_trial_counts(tmp_path):
+    """Pass^8 is lower than Pass^2 for the same model, so neither is more reliable."""
+    out = tmp_path / "report.html"
+    generate_summary_html(
+        _sum_run(
+            model_name="winner",
+            model_api="winner",
+            mean_score=91.0,
+            **{"pass_hat_k": "70", "pass_k": 8},
+        ),
+        _sum_run(model_name="runner", model_api="runner", **{"pass_hat_k": "75", "pass_k": 2}),
+        str(out),
+    )
+    text = _conclusion(out)
+    assert "It has a higher mean score. The runner model scored lower overall." in text
+    assert "reliability" not in text
+
+
+def test_conclusions_skip_the_metrics_of_a_runner_up_that_was_not_graded(tmp_path):
+    """Its report has 0% placeholders, which are not results."""
+    single, summary = tmp_path / "single.html", tmp_path / "summary.html"
+    generate_tool_eval_html(
+        _te_run(model_name="winner", model_api="winner", difficulties=_tiers(50, 50)),
+        _te_run(
+            model_name="runner", model_api="runner", final_score=None, difficulties=_tiers(0, 0)
+        ),
+        str(single),
+    )
+    generate_summary_html(
+        _sum_run(model_name="winner", model_api="winner"),
+        _sum_run(
+            model_name="runner",
+            model_api="runner",
+            mean_score=None,
+            std_score=None,
+            **{"pass_hat_k": "0.0"},
+        ),
+        str(summary),
+    )
+    for path in (single, summary):
+        text = _conclusion(path)
+        assert "The runner model had its score withheld." in text
+        assert "It has" not in text
+
+
+def test_summary_conclusion_calls_only_a_winner_without_warnings_better_at_safety(tmp_path):
+    """The winner's worst trial is better here, but it had more warnings in total."""
+    out = tmp_path / "report.html"
+    generate_summary_html(
+        _sum_run(
+            model_name="winner", model_api="winner", mean_score=91.0, safety_warnings=[2, 2, 2]
+        ),
+        _sum_run(model_name="runner", model_api="runner", safety_warnings=[3, 0, 0]),
+        str(out),
+    )
+    text = _conclusion(out)
+    assert "fewer safety warnings in its worst trial" in text
+    assert "outmatched in safety" not in text
+
+
+@pytest.mark.parametrize(
+    ("w", "r", "lower_is_better"),
+    [
+        (float("nan"), 1.0, False),
+        (1.0, float("nan"), True),
+        (float("inf"), 1.0, False),
+        (1.0, float("-inf"), True),
+    ],
+)
+def test_compare_treats_non_finite_values_as_unknown(w, r, lower_is_better):
+    from tool_eval_bench.compare_reports._common import compare
+
+    assert compare(w, r, lower_is_better=lower_is_better) == 0
+
+
+def test_tool_eval_conclusion_uses_however_when_winner_only_has_worse_metrics(tmp_path):
+    out = tmp_path / "report.html"
+    generate_tool_eval_html(
+        _te_run(
+            model_name="winner",
+            model_api="winner",
+            final_score=80,
+            median_turn_time="9.0",
+            difficulties=_tiers(50, 50),
+        ),
+        _te_run(
+            model_name="runner",
+            model_api="runner",
+            final_score=70,
+            median_turn_time="1.0",
+            difficulties=_tiers(50, 50),
+        ),
+        str(out),
+    )
+    text = _conclusion(out)
+    assert "winner is the clear winner. However, it has a slower median turn time." in text
+
+
+def test_summary_conclusion_skips_reliability_when_only_one_report_sets_pass_k(tmp_path):
+    out = tmp_path / "report.html"
+    generate_summary_html(
+        _sum_run(
+            model_name="winner",
+            model_api="winner",
+            trials=8,
+            mean_score=91.0,
+            **{"pass_hat_k": "70", "pass_k": 8},
+        ),
+        _sum_run(
+            model_name="runner",
+            model_api="runner",
+            trials=2,
+            **{"pass_hat_k": "75", "pass_k": None},
+        ),
+        str(out),
+    )
+    text = _conclusion(out)
+    assert "It has a higher mean score. The runner model scored lower overall." in text
+    assert "reliability" not in text

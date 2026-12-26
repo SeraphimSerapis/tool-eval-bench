@@ -10,6 +10,7 @@ from __future__ import annotations
 import html
 import math
 import re
+from collections.abc import Sequence
 from typing import Any
 
 
@@ -248,6 +249,20 @@ def sign(v: int) -> str:
 def signed_float(v: float) -> str:
     """Format a 1-decimal signed float without ``+-`` or ``-0.0``."""
     return f"{0.0 if v == 0 else v:+.1f}"
+
+
+def compare(w: float | None, r: float | None, *, lower_is_better: bool = False) -> int:
+    """Return 1 if the winner did better, -1 if it did worse, 0 if equal or unknown."""
+    if w is None or r is None or not math.isfinite(w) or not math.isfinite(r) or w == r:
+        return 0
+    return 1 if (w < r) == lower_is_better else -1
+
+
+def join_phrases(phrases: Sequence[str]) -> str:
+    """Join phrases as prose: ``a``, ``a and b``, ``a, b, and c``."""
+    if len(phrases) < 3:
+        return " and ".join(phrases)
+    return f"{', '.join(phrases[:-1])}, and {phrases[-1]}"
 
 
 def pct_cls(w: float, r: float) -> str:

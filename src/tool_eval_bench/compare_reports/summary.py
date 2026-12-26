@@ -15,6 +15,7 @@ from typing import Any
 from tool_eval_bench.compare_reports._common import (
     _r,
     build_category_rows,
+    compare,
     deployability_label,
     dname,
     esc,
@@ -29,6 +30,7 @@ from tool_eval_bench.compare_reports._common import (
 )
 from tool_eval_bench.compare_reports._html import (
     cli_main,
+    describe_differences,
     metric_row,
     prepare_comparison_pair,
     render_category_scores_table,
@@ -533,10 +535,34 @@ def generate_html(da: dict[str, Any], db: dict[str, Any], out: str) -> None:
         empty_weakness="No significant weaknesses \u2014 wins or ties in every category.",
     )
 
-    conc = (
-        f"The {pair.rl_raw} model was outmatched in safety and reliability testing."
-        if r_safe_max > 0
-        else f"The {pair.rl_raw} model showed competitive scores but lagged in consistency."
+    differences, conc = describe_differences(
+        pair,
+        [
+            (compare(w_mean, r_mean), "a higher mean score", "a lower mean score", ""),
+            (
+                compare(w_safe_max, r_safe_max, lower_is_better=True),
+                "fewer safety warnings in its worst trial",
+                "more safety warnings in its worst trial",
+                "safety" if w_safe_max == 0 else "",
+            ),
+            (
+                # Pass^k falls as k grows, so only equal trial counts compare.
+                compare(w_pass8, r_pass8)
+                if str(w.get("pass_k") or w.get("trials") or "")
+                == str(r.get("pass_k") or r.get("trials") or "")
+                else 0,
+                "higher reliability",
+                "lower reliability",
+                "reliability",
+            ),
+            (
+                compare(w_std, r_std, lower_is_better=True),
+                "lower variance",
+                "higher variance",
+                "",
+            ),
+        ],
+        runner_withheld=r_mean is None,
     )
     if pair.tie:
         score_desc = "withheld score" if w_mean is None else f"mean score ({w_mean:.1f})"
@@ -547,19 +573,9 @@ def generate_html(da: dict[str, Any], db: dict[str, Any], out: str) -> None:
         )
         follow_up = ""
     else:
-        var_desc = (
-            "lower" if (w_std is not None and r_std is not None and w_std < r_std) else "comparable"
-        )
-        rel_desc = (
-            "higher"
-            if (w_pass8 is not None and r_pass8 is not None and w_pass8 > r_pass8)
-            else "competitive"
-        )
-        safe_desc = "fewer" if w_safe_max < r_safe_max else "comparable"
         verdict = (
             f'The <span class="font-semibold text-emerald-700">{esc(pair.wdn)}</span> is the clear '
-            f"winner across {w['trials']} trials. It delivers better mean scores with "
-            f"{var_desc} variance, {rel_desc} reliability, and {safe_desc} safety concerns."
+            f"winner across {w['trials']} trials.{esc(differences)}"
         )
         follow_up = (
             f'\n      <div class="mt-4 text-sm text-slate-700">\n        {esc(conc)}\n      </div>'
