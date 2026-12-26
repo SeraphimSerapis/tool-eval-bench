@@ -8,13 +8,20 @@ from dataclasses import dataclass
 from typing import Any
 
 from tool_eval_bench.domain.card import (
-    AccuracyResult,
     CardData,
     CardLayout,
-    CategoryScore,
 )
 from tool_eval_bench.storage.reports.card import _format as fmt
 from tool_eval_bench.storage.reports.card._allocator import Slot, row, stack
+from tool_eval_bench.storage.reports.card._compare_data import (
+    AccuracyDeltaRow,
+    CategoryDeltaRow,
+    DeltaPolarity,
+    build_accuracy_deltas,
+    build_category_deltas,
+    build_hero_deltas,
+    relative_delta,
+)
 from tool_eval_bench.storage.reports.card._data import (
     base_point,
     concurrency_series,
@@ -72,7 +79,12 @@ from tool_eval_bench.storage.reports.card._theme import (
     defs,
 )
 
-MINUS = fmt.MINUS
+_POLARITY_COLORS: dict[DeltaPolarity, str] = {
+    "better": PASS,
+    "worse": FAIL,
+    "neutral": TEXT_2,
+    "muted": MUTED,
+}
 
 
 @dataclass(frozen=True)
@@ -327,94 +339,50 @@ def _build_delta_heroes(
     comparison: Mapping[str, Any] | None,
 ) -> list[_DeltaHero]:
     heroes: list[_DeltaHero] = []
-    la, rb = left.tool_eval, right.tool_eval
-    if la is not None or rb is not None:
-        sa = fmt.score(la.score) if la and math.isfinite(la.score) else "—"
-        sb = fmt.score(rb.score) if rb and math.isfinite(rb.score) else "—"
-        if la and rb and math.isfinite(la.score) and math.isfinite(rb.score):
-            pts = rb.score - la.score
-            if abs(pts) < 0.05:
-                d_txt, d_col = "0.0 pts", TEXT_2
-            elif pts > 0:
-                d_txt, d_col = f"+{pts:.1f} pts", PASS
-            else:
-                d_txt, d_col = f"{MINUS}{abs(pts):.1f} pts", FAIL
-        else:
-            d_txt = "B only" if la is None else "A only"
-            d_col = MUTED
-        sub = _stat_sublines(comparison)
-        if not sub and la and rb:
-            sub = (f"{la.passed}/{la.total} \u2192 {rb.passed}/{rb.total} passed",)
-        heroes.append(
-            _DeltaHero("TOOL CALLING", TOOL, f"{sa} \u2192 {sb}", "/100", d_txt, d_col, sub)
-        )
-
     lb, rb_p = base_point(left), base_point(right)
-    if lb is not None or rb_p is not None:
-        da = fmt.rate(lb.tg_tps) if lb else "—"
-        db = fmt.rate(rb_p.tg_tps) if rb_p else "—"
-        if lb and rb_p and lb.tg_tps > 0:
-            chg = rb_p.tg_tps / lb.tg_tps - 1.0
-            d_txt = fmt.signed_percent(chg)
-            d_col = PASS if chg > 0.005 else (FAIL if chg < -0.005 else TEXT_2)
-        else:
-            d_txt = "B only" if lb is None else "A only"
-            d_col = MUTED
-        c_a, c_b = stream_concurrency(left), stream_concurrency(right)
-        sub_d = (
-            ("single stream",)
-            if lb and rb_p and c_a == 1 and c_b == 1
-            else (f"c={c_a} vs c={c_b}",)
-            if lb and rb_p
-            else ()
-        )
-        heroes.append(
-            _DeltaHero("DECODE", DECODE, f"{da} \u2192 {db}", "tok/s", d_txt, d_col, sub_d)
-        )
-
-        pa = fmt.rate(lb.pp_tps) if lb else "—"
-        pb = fmt.rate(rb_p.pp_tps) if rb_p else "—"
-        if lb and rb_p and lb.pp_tps > 0:
-            pchg = rb_p.pp_tps / lb.pp_tps - 1.0
-            p_txt = fmt.signed_percent(pchg)
-            p_col = PASS if pchg > 0.005 else (FAIL if pchg < -0.005 else TEXT_2)
-        else:
-            p_txt = "B only" if lb is None else "A only"
-            p_col = MUTED
-        sub_p = (
-            (f"depth {fmt.tokens(lb.depth)}",)
-            if lb and rb_p and lb.depth == rb_p.depth
-            else (
-                f"depth {fmt.tokens(lb.depth) if lb else '?'} vs {fmt.tokens(rb_p.depth) if rb_p else '?'}",
-            )
-        )
-        heroes.append(
-            _DeltaHero("PREFILL", PREFILL, f"{pa} \u2192 {pb}", "tok/s", p_txt, p_col, sub_p)
-        )
-
     ld, rd = deepest_point(left), deepest_point(right)
-    if ld is not None or rd is not None:
-        ta = fmt.duration_text(ld.ttft_ms) if ld else "—"
-        tb = fmt.duration_text(rd.ttft_ms) if rd else "—"
-        if ld and rd and ld.ttft_ms > 0:
-            tchg = rd.ttft_ms / ld.ttft_ms - 1.0
-            t_txt = fmt.signed_percent(tchg)
-            # Lower TTFT is better
-            t_col = PASS if tchg < -0.005 else (FAIL if tchg > 0.005 else TEXT_2)
+    for item in build_hero_deltas(left, right, include_needle=False):
+        val = f"{item.left_text} \u2192 {item.right_text}"
+        d_col = _POLARITY_COLORS[item.polarity]
+        if item.key == "tool_eval":
+            sub = _stat_sublines(comparison)
+            if not sub and left.tool_eval and right.tool_eval:
+                sub = (
+                    f"{left.tool_eval.passed}/{left.tool_eval.total}"
+                    f" \u2192 {right.tool_eval.passed}/{right.tool_eval.total} passed",
+                )
+            heroes.append(_DeltaHero("TOOL CALLING", TOOL, val, item.unit, item.delta, d_col, sub))
+        elif item.key == "decode":
+            c_a, c_b = stream_concurrency(left), stream_concurrency(right)
+            sub_d = (
+                ("single stream",)
+                if lb and rb_p and c_a == 1 and c_b == 1
+                else (f"c={c_a} vs c={c_b}",)
+                if lb and rb_p
+                else ()
+            )
+            heroes.append(_DeltaHero("DECODE", DECODE, val, item.unit, item.delta, d_col, sub_d))
+        elif item.key == "prefill":
+            sub_p = (
+                (f"depth {fmt.tokens(lb.depth)}",)
+                if lb and rb_p and lb.depth == rb_p.depth
+                else (
+                    f"depth {fmt.tokens(lb.depth) if lb else '?'} vs"
+                    f" {fmt.tokens(rb_p.depth) if rb_p else '?'}",
+                )
+            )
+            heroes.append(_DeltaHero("PREFILL", PREFILL, val, item.unit, item.delta, d_col, sub_p))
         else:
-            t_txt = "B only" if ld is None else "A only"
-            t_col = MUTED
-        sub_t: tuple[str, ...]
-        if ld and rd and ld.depth == rd.depth and ld.depth:
-            lbl = f"TTFT @ {fmt.tokens(ld.depth)}"
-            sub_t = ("cold prefill",)
-        elif ld and rd:
-            lbl = "TTFT"
-            sub_t = (f"@{fmt.tokens(ld.depth)} vs @{fmt.tokens(rd.depth)}",)
-        else:
-            lbl = "TTFT"
-            sub_t = ()
-        heroes.append(_DeltaHero(lbl, TTFT, f"{ta} \u2192 {tb}", "", t_txt, t_col, sub_t))
+            if ld and rd and ld.depth == rd.depth and ld.depth:
+                lbl = f"TTFT @ {fmt.tokens(ld.depth)}"
+                sub_t: tuple[str, ...] = ("cold prefill",)
+            elif ld and rd:
+                lbl = "TTFT"
+                sub_t = (f"@{fmt.tokens(ld.depth)} vs @{fmt.tokens(rd.depth)}",)
+            else:
+                lbl = "TTFT"
+                sub_t = ()
+            heroes.append(_DeltaHero(lbl, TTFT, val, item.unit, item.delta, d_col, sub_t))
 
     return heroes
 
@@ -499,23 +467,9 @@ def _delta_hero_row(boxes: list[Box], heroes: list[_DeltaHero]) -> str:
 def _category_delta_slot(
     left: CardData, right: CardData, comparison: Mapping[str, Any] | None
 ) -> Slot | None:
-    cats_a = {c.code: c for c in (left.tool_eval.categories if left.tool_eval else ())}
-    cats_b = {c.code: c for c in (right.tool_eval.categories if right.tool_eval else ())}
-    codes = list(dict.fromkeys([*cats_a.keys(), *cats_b.keys()]))
-    if not codes:
+    cat_rows = build_category_deltas(left, right)
+    if not cat_rows:
         return None
-
-    def _sort_key(code: str) -> tuple[int, float, str]:
-        ca, cb = cats_a.get(code), cats_b.get(code)
-        both = 0 if (ca and cb) else 1
-        diff = (
-            abs(cb.percent - ca.percent)
-            if ca and cb and math.isfinite(ca.percent) and math.isfinite(cb.percent)
-            else 0.0
-        )
-        return (both, -diff, code)
-
-    ordered = sorted(codes, key=_sort_key)
     subtitle_opts = ["ordered by largest swing"]
     if comparison and isinstance(summary := comparison.get("summary"), Mapping):
         imp = int(summary.get("improved") or 0)
@@ -524,9 +478,9 @@ def _category_delta_slot(
         subtitle_opts.insert(0, f"{imp} improved{MID}{reg} regressed{MID}{unc} unchanged")
 
     def draw(box: Box) -> str:
-        return _draw_category_deltas(box, ordered, cats_a, cats_b, subtitle_opts)
+        return _draw_category_deltas(box, cat_rows, subtitle_opts)
 
-    count = min(len(ordered), 16)
+    count = min(len(cat_rows), 16)
     min_h = PAD + HEADER_H + 16 + min(count, 6) * 26.0 + PAD
     max_h = PAD + HEADER_H + 16 + count * 34.0 + PAD
     return Slot(draw, min_h, max(min_h, max_h), sink=True, floor=180.0)
@@ -534,9 +488,7 @@ def _category_delta_slot(
 
 def _draw_category_deltas(
     box: Box,
-    ordered: list[str],
-    cats_a: dict[str, CategoryScore],
-    cats_b: dict[str, CategoryScore],
+    cat_rows: list[CategoryDeltaRow],
     subtitle_opts: list[str],
 ) -> str:
     out = [
@@ -545,29 +497,26 @@ def _draw_category_deltas(
     ]
     body = content_box(box)
     max_rows = max(int(body.h // 24.0), 1)
-    two_col = body.w >= 820 and len(ordered) > max_rows
+    two_col = body.w >= 820 and len(cat_rows) > max_rows
     cols = 2 if two_col else 1
-    shown = ordered[: max_rows * cols]
+    shown = cat_rows[: max_rows * cols]
     rows = math.ceil(len(shown) / cols)
     col_gap = 40.0
     col_w = (body.w - col_gap * (cols - 1)) / cols
     row_h = min(34.0, body.h / max(rows, 1))
     font_sz = max(12.0, min(14.0, row_h * 0.44))
 
-    for i, code in enumerate(shown):
+    for i, item in enumerate(shown):
         col, r = divmod(i, rows)
         x = body.x + col * (col_w + col_gap)
         cy = body.y + r * row_h + row_h / 2
-        ca, cb = cats_a.get(code), cats_b.get(code)
-        ref = cb or ca
-        cat_name = clean(ref.name if ref is not None else code)
         chip = max(min(font_sz + 8, row_h - 4), 14.0)
         out.append(rect(x, cy - chip / 2, chip, chip, fill=STROKE, rx=4, opacity=0.07))
         out.append(
             text(
                 x + chip / 2,
                 cy + font_sz * 0.35,
-                clean(code)[:2],
+                clean(item.code)[:2],
                 size=max(12.0, font_sz - 1),
                 fill=TEXT,
                 font="mono",
@@ -576,19 +525,8 @@ def _draw_category_deltas(
             )
         )
         # Right columns: "100→100" + "+12"
-        pa = ca.percent if ca and math.isfinite(ca.percent) else None
-        pb = cb.percent if cb and math.isfinite(cb.percent) else None
-        pair_txt = f"{fmt.score(pa) if pa is not None else '—'}\u2192{fmt.score(pb) if pb is not None else '—'}"
-        if pa is not None and pb is not None:
-            diff = pb - pa
-            if abs(diff) < 0.5:
-                d_txt, d_col = "0", MUTED
-            elif diff > 0:
-                d_txt, d_col = f"+{diff:.0f}", PASS
-            else:
-                d_txt, d_col = f"{MINUS}{abs(diff):.0f}", FAIL
-        else:
-            d_txt, d_col = "—", MUTED
+        pair_txt = f"{item.left_text}\u2192{item.right_text}"
+        d_col = _POLARITY_COLORS[item.polarity]
 
         delta_col_w = 42.0
         pair_col_w = 68.0
@@ -599,15 +537,15 @@ def _draw_category_deltas(
             text(
                 name_x,
                 cy + font_sz * 0.35,
-                fit(cat_name, name_room, font_sz),
+                fit(item.name, name_room, font_sz),
                 size=font_sz,
                 fill=TEXT_2,
             )
         )
         bar_x = x + col_w - delta_col_w - pair_col_w - bar_w - 12
         # Paired slim bars: A on top (BRAND_A), B on bottom (bar_color)
-        pct_a = max(0.0, min(pa, 100.0)) if pa is not None else 0.0
-        pct_b = max(0.0, min(pb, 100.0)) if pb is not None else 0.0
+        pct_a = max(0.0, min(item.left_percent, 100.0)) if item.left_percent is not None else 0.0
+        pct_b = max(0.0, min(item.right_percent, 100.0)) if item.right_percent is not None else 0.0
         out.append(rect(bar_x, cy - 5, bar_w, 4, fill=FAINT, rx=2))
         if pct_a > 0:
             out.append(
@@ -642,7 +580,7 @@ def _draw_category_deltas(
             text(
                 x + col_w,
                 cy + font_sz * 0.35,
-                d_txt,
+                item.delta,
                 size=13,
                 fill=d_col,
                 font="mono",
@@ -654,95 +592,61 @@ def _draw_category_deltas(
 
 
 def _accuracy_needle_slot(left: CardData, right: CardData) -> Slot | None:
-    acc_a = {clean(r.name): r for r in left.accuracy if clean(r.name)}
-    acc_b = {clean(r.name): r for r in right.accuracy if clean(r.name)}
-    names = list(dict.fromkeys([*acc_a.keys(), *acc_b.keys()]))
-    has_needle = left.needle is not None or right.needle is not None
-    if not names and not has_needle:
+    acc_rows = build_accuracy_deltas(left, right, include_needle=True)
+    if not acc_rows:
         return None
-    count = len(names) + (1 if has_needle else 0)
+    has_needle = left.needle is not None or right.needle is not None
+    has_acc = len(acc_rows) > (1 if has_needle else 0)
+    count = len(acc_rows)
     min_h = PAD + HEADER_H + 16 + count * 44.0 + PAD
     max_h = PAD + HEADER_H + 16 + count * 76.0 + PAD
 
     def draw(box: Box) -> str:
-        return _draw_accuracy_needle_deltas(box, left, right, names, acc_a, acc_b, has_needle)
+        return _draw_accuracy_needle_deltas(box, acc_rows, has_needle=has_needle, has_acc=has_acc)
 
     return Slot(draw, min_h, max(min_h, max_h), sink=False, floor=130.0)
 
 
 def _draw_accuracy_needle_deltas(
     box: Box,
-    left: CardData,
-    right: CardData,
-    names: list[str],
-    acc_a: dict[str, AccuracyResult],
-    acc_b: dict[str, AccuracyResult],
+    acc_rows: list[AccuracyDeltaRow],
+    *,
     has_needle: bool,
+    has_acc: bool,
 ) -> str:
     title = (
         "ACCURACY & RETRIEVAL"
-        if names and has_needle
+        if has_acc and has_needle
         else ("RETRIEVAL DELTA" if has_needle else "ACCURACY DELTAS")
     )
     out = [frame(box), panel_header(box, title, PREFILL)]
     body = content_box(box)
 
-    items: list[tuple[str, float | None, float | None, str | None]] = []
-    if has_needle:
-        na = left.needle.accuracy if left.needle and math.isfinite(left.needle.accuracy) else None
-        nb = (
-            right.needle.accuracy if right.needle and math.isfinite(right.needle.accuracy) else None
-        )
-        eff_a = (
-            f"~{fmt.tokens(left.needle.effective_context)}"
-            if left.needle and left.needle.effective_context
-            else "—"
-        )
-        eff_b = (
-            f"~{fmt.tokens(right.needle.effective_context)}"
-            if right.needle and right.needle.effective_context
-            else "—"
-        )
-        sub = f"eff ctx {eff_a}\u2192{eff_b}" if (eff_a != "—" or eff_b != "—") else None
-        items.append(("Needle Retrieval", na, nb, sub))
-    for name in names:
-        ra, rb = acc_a.get(name), acc_b.get(name)
-        va = ra.accuracy if ra and math.isfinite(ra.accuracy) else None
-        vb = rb.accuracy if rb and math.isfinite(rb.accuracy) else None
-        items.append((name, va, vb, None))
-
     max_rows = max(int(body.h // 40.0), 1)
-    shown = items[:max_rows]
+    shown = acc_rows[:max_rows]
     row_h = min(body.h / max(len(shown), 1), 76.0)
     top = body.y + max((body.h - row_h * len(shown)) / 2, 0.0)
 
-    for i, (label, va, vb, sub) in enumerate(shown):
+    for i, item in enumerate(shown):
         ry = top + i * row_h
         base = ry + row_h * 0.42
-        va_s = fmt.percent(va) if va is not None else "—"
-        vb_s = fmt.percent(vb) if vb is not None else "—"
-        if va is not None and vb is not None:
-            pp = (vb - va) * 100.0
-            if abs(pp) < 0.05:
-                d_s, d_col = "0 pp", MUTED
-            elif pp > 0:
-                d_s, d_col = f"+{pp:.1f} pp", PASS
-            else:
-                d_s, d_col = f"{MINUS}{abs(pp):.1f} pp", FAIL
-        else:
-            d_s, d_col = "—", MUTED
-
-        right_txt = f"{va_s} \u2192 {vb_s}"
+        d_s = item.delta
+        d_col = _POLARITY_COLORS[item.polarity]
+        right_txt = f"{item.left_text} \u2192 {item.right_text}"
         delta_w = text_width(d_s, 13, font="mono", weight=600) + 12
         right_w = text_width(right_txt, 14, font="mono", weight=500)
         left_room = max(body.w - delta_w - right_w - 20, 48.0)
-        lbl_runs = [Run(fit(label, left_room, 14, weight=600), 14, TEXT_2, "sans", 600)]
-        if sub:
+        lbl_runs = [Run(fit(item.label, left_room, 14, weight=600), 14, TEXT_2, "sans", 600)]
+        if item.sub:
             lbl_w = runs_width(lbl_runs)
             if left_room - lbl_w >= 80:
                 lbl_runs.append(
                     Run(
-                        fit(sub, left_room - lbl_w - 10, 12, font="mono"), 12, MUTED, "mono", gap=10
+                        fit(item.sub, left_room - lbl_w - 10, 12, font="mono"),
+                        12,
+                        MUTED,
+                        "mono",
+                        gap=10,
                     )
                 )
         out.append(runs_text(body.x, base, lbl_runs))
@@ -763,8 +667,8 @@ def _draw_accuracy_needle_deltas(
         )
         bar_y = base + 10
         if bar_y + 12 <= ry + row_h:
-            pct_a = max(0.0, min((va or 0.0) * 100.0, 100.0))
-            pct_b = max(0.0, min((vb or 0.0) * 100.0, 100.0))
+            pct_a = max(0.0, min((item.left_accuracy or 0.0) * 100.0, 100.0))
+            pct_b = max(0.0, min((item.right_accuracy or 0.0) * 100.0, 100.0))
             out.append(rect(body.x, bar_y, body.w, 4, fill=FAINT, rx=2))
             if pct_a > 0:
                 out.append(
@@ -813,12 +717,12 @@ def _perf_delta_slot(left: CardData, right: CardData) -> Slot | None:
             pa, pb = la_by_d.get(d), rb_by_d.get(d)
             va = f"{fmt.rate(pa.tg_tps)} tok/s" if pa else "—"
             vb = f"{fmt.rate(pb.tg_tps)} tok/s" if pb else "—"
-            if pa and pb and pa.tg_tps > 0:
-                chg = pb.tg_tps / pa.tg_tps - 1.0
-                d_s = fmt.signed_percent(chg)
-                d_col = PASS if chg > 0.005 else (FAIL if chg < -0.005 else TEXT_2)
-            else:
-                d_s, d_col = "—", MUTED
+            d_s, polarity = relative_delta(
+                pa.tg_tps if pa is not None else None,
+                pb.tg_tps if pb is not None else None,
+                higher_is_better=True,
+                single_sided_labels=False,
+            )
             items.append(
                 (
                     f"Depth {fmt.tokens(d)} decode",
@@ -826,7 +730,7 @@ def _perf_delta_slot(left: CardData, right: CardData) -> Slot | None:
                     pb.tg_tps if pb else None,
                     f"{va} \u2192 {vb}",
                     d_s,
-                    d_col,
+                    _POLARITY_COLORS[polarity],
                 )
             )
         if len(ca_s) >= 2 or len(cb_s) >= 2:
@@ -834,12 +738,12 @@ def _perf_delta_slot(left: CardData, right: CardData) -> Slot | None:
             pb_pk = max(cb_s, key=lambda p: p.tg_tps_total) if cb_s else None
             va = f"{fmt.rate(pa_pk.tg_tps_total)} (c={pa_pk.concurrency})" if pa_pk else "—"
             vb = f"{fmt.rate(pb_pk.tg_tps_total)} (c={pb_pk.concurrency})" if pb_pk else "—"
-            if pa_pk and pb_pk and pa_pk.tg_tps_total > 0:
-                chg = pb_pk.tg_tps_total / pa_pk.tg_tps_total - 1.0
-                d_s = fmt.signed_percent(chg)
-                d_col = PASS if chg > 0.005 else (FAIL if chg < -0.005 else TEXT_2)
-            else:
-                d_s, d_col = "—", MUTED
+            d_s, polarity = relative_delta(
+                pa_pk.tg_tps_total if pa_pk is not None else None,
+                pb_pk.tg_tps_total if pb_pk is not None else None,
+                higher_is_better=True,
+                single_sided_labels=False,
+            )
             items.append(
                 (
                     "Peak aggregate",
@@ -847,7 +751,7 @@ def _perf_delta_slot(left: CardData, right: CardData) -> Slot | None:
                     pb_pk.tg_tps_total if pb_pk else None,
                     f"{va} \u2192 {vb}",
                     d_s,
-                    d_col,
+                    _POLARITY_COLORS[polarity],
                 )
             )
 

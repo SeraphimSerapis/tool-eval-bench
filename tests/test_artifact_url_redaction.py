@@ -274,18 +274,24 @@ async def test_non_stream_completion_status_errors_do_not_quote_the_request_url(
 
 
 def test_report_writers_redact_the_server_url_they_are_given(tmp_path: Path) -> None:
-    from tool_eval_bench.storage.reports import MarkdownReporter
+    from tool_eval_bench.storage.reports.mode import write_mode_report
+    from tool_eval_bench.storage.reports.pressure import pressure_sweep_report
     from tool_eval_bench.storage.reports.throughput import throughput_report
 
-    path = MarkdownReporter(root=str(tmp_path)).write_pressure_sweep_report(
-        run_id="r",
-        model="m",
-        backend="vllm",
-        display_url=SECRET_URL,
-        context_size=1024,
-        level_results=[],
-        breaking_point=None,
-        first_degradation=None,
+    path = write_mode_report(
+        tmp_path,
+        "r",
+        pressure_sweep_report(
+            model="m",
+            backend="vllm",
+            server=SECRET_URL,
+            context_size=1024,
+            level_results=[],
+            breaking_point=None,
+            first_degradation=None,
+            label=None,
+        ),
+        None,
     )
     report = throughput_report(
         "m", [], label=None, backend="vllm", server=SECRET_URL, served_model="m", model_root=None

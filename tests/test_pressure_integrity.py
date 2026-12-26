@@ -815,8 +815,9 @@ def test_excluded_scenarios_are_recorded_and_marked(
     assert "### TC-02\n\n- **Status**: fail\n" in level_one
 
 
-def test_reporter_facade_forwards_interruption_and_stop_reason(tmp_path: Path) -> None:
-    from tool_eval_bench.storage.reports import MarkdownReporter
+def test_pressure_report_renders_interruption_stop_reason_and_lower_bound(tmp_path: Path) -> None:
+    from tool_eval_bench.storage.reports.mode import write_mode_report
+    from tool_eval_bench.storage.reports.pressure import pressure_sweep_report
 
     level = {
         "ratio": 0.5,
@@ -828,21 +829,33 @@ def test_reporter_facade_forwards_interruption_and_stop_reason(tmp_path: Path) -
     common: dict[str, Any] = {
         "model": "m",
         "backend": "vllm",
-        "display_url": "http://test/v1",
+        "server": "http://test/v1",
         "context_size": 65536,
         "level_results": [level],
         "breaking_point": None,
         "first_degradation": None,
+        "label": None,
     }
-    reporter = MarkdownReporter(str(tmp_path))
-    interrupted = reporter.write_pressure_sweep_report(
-        run_id="r1", planned_levels=4, interrupted=True, **common
+    interrupted = write_mode_report(
+        tmp_path,
+        "r1",
+        pressure_sweep_report(planned_levels=4, interrupted=True, **common),
+        None,
     ).read_text(encoding="utf-8")
-    stopped = reporter.write_pressure_sweep_report(
-        run_id="r2", stop_reason="2 consecutive all-fail levels", **common
+    stopped = write_mode_report(
+        tmp_path,
+        "r2",
+        pressure_sweep_report(stop_reason="2 consecutive all-fail levels", **common),
+        None,
     ).read_text(encoding="utf-8")
-    lower_bound = reporter.write_pressure_sweep_report(
-        run_id="r3", **{**common, "breaking_point": 0.5}, breaking_point_lower_bound=True
+    lower_bound = write_mode_report(
+        tmp_path,
+        "r3",
+        pressure_sweep_report(
+            **{**common, "breaking_point": 0.5},
+            breaking_point_lower_bound=True,
+        ),
+        None,
     ).read_text(encoding="utf-8")
 
     assert "- **Breaking Point**: withheld (interrupted after 1 of 4 levels)" in interrupted

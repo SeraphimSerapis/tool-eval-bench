@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from pathlib import Path
 from statistics import mean, stdev
 from types import SimpleNamespace
 
@@ -27,12 +28,16 @@ from tool_eval_bench.runner.speculative import SpecDecodeSample
 from tool_eval_bench.storage.db import _default_db_path
 from tool_eval_bench.storage.reports import (
     MarkdownReporter,
-    _default_reports_root,
     _render_run_context,
+    default_reports_root,
     slugify_label,
 )
 from tool_eval_bench.storage.reports._common import PP_ESTIMATED_NOTE
+from tool_eval_bench.storage.reports.mode import write_mode_report
+from tool_eval_bench.storage.reports.pressure import pressure_sweep_report
 from tool_eval_bench.storage.reports.scenario import write_scenario_report
+from tool_eval_bench.storage.reports.spec_decode import spec_decode_report
+from tool_eval_bench.storage.reports.throughput import throughput_report
 
 _P, _H, _F = ScenarioStatus.PASS, ScenarioStatus.PARTIAL, ScenarioStatus.FAIL
 
@@ -198,10 +203,19 @@ def test_scenario_report_structure_escaping_diagnostics_and_titles(tmp_path) -> 
 
 
 def test_throughput_reports(tmp_path) -> None:
-    rep = MarkdownReporter(root=str(tmp_path))
-    p1 = rep.write_throughput_report(
-        "tp_001", "tp-model", [_TpSample(), _TpSample(concurrency=2, tg_tps=95.0)]
-    )
+    def _write_tp(run_id: str, model: str, samples: list[_TpSample]) -> Path:
+        report = throughput_report(
+            model,
+            samples,
+            label=None,
+            backend=None,
+            server=None,
+            served_model=None,
+            model_root=None,
+        )
+        return write_mode_report(tmp_path, run_id, report, None)
+
+    p1 = _write_tp("tp_001", "tp-model", [_TpSample(), _TpSample(concurrency=2, tg_tps=95.0)])
     t1 = p1.read_text(encoding="utf-8")
     assert (
         p1.exists()
@@ -211,7 +225,7 @@ def test_throughput_reports(tmp_path) -> None:
         and "role-only first SSE chunk" not in t1
     )
 
-    est = rep.write_throughput_report(
+    est = _write_tp(
         "tp_est",
         "tf-model",
         [_TpSample(pp_tps=754.0, tg_tps=65.4, ttft_ms=2717.0, total_ms=3357.0, pp_estimated=True)],
@@ -232,12 +246,12 @@ def test_throughput_reports(tmp_path) -> None:
 
     assert all(
         x
-        in rep.write_throughput_report(
+        in _write_tp(
             "tp_002", "err-model", [_TpSample(0, 0, 0, 0, 0, 0, 0, 0, 1, "Connection refused")]
         ).read_text(encoding="utf-8")
         for x in ("## Errors", "Connection refused")
     )
-    assert "No successful measurements recorded" in rep.write_throughput_report(
+    assert "No successful measurements recorded" in _write_tp(
         "tp_003",
         "fail-model",
         [
@@ -357,10 +371,13 @@ def test_summary_report_sections_warnings_and_links(tmp_path) -> None:
 
 
 def test_default_paths_use_cwd(monkeypatch, tmp_path) -> None:
+    import tool_eval_bench.storage.reports as reports_pkg
+
     monkeypatch.chdir(tmp_path)
     assert (
-        _default_reports_root() == str(tmp_path / "runs") and ".venv" not in _default_reports_root()
+        default_reports_root() == str(tmp_path / "runs") and ".venv" not in default_reports_root()
     )
+    assert "_default_reports_root" not in reports_pkg.__all__
     assert _default_db_path() == str(tmp_path / "data" / "benchmarks.sqlite")
     custom = tmp_path / "custom_reports"
     assert MarkdownReporter(root=str(custom)).root == custom
@@ -412,7 +429,20 @@ def test_labels_run_context_and_injection_safety(tmp_path) -> None:
         and f"| **Label** | <code>{label}</code> |" in p_sm.read_text(encoding="utf-8")
     )
 
-    p_tp = rep.write_throughput_report("tp_1", "model", [_TpSample()], run_context=ctx)
+    p_tp = write_mode_report(
+        tmp_path,
+        "tp_1",
+        throughput_report(
+            "model",
+            [_TpSample()],
+            label=ctx.label,
+            backend=ctx.backend,
+            server=ctx.base_url,
+            served_model=ctx.model,
+            model_root=ctx.server_model_root,
+        ),
+        ctx,
+    )
     assert (
         p_tp.name == f"tp_1--{slug}.md"
         and f"- **Label**: <code>{label}</code>" in p_tp.read_text(encoding="utf-8")
@@ -427,22 +457,31 @@ def test_labels_run_context_and_injection_safety(tmp_path) -> None:
         total_ms=2000.0,
         tg_tokens=128,
     )
-    p_sp = rep.write_spec_decode_report("spec_1", "model", [sp], label=label)
+    p_sp = write_mode_report(
+        tmp_path,
+        "spec_1",
+        spec_decode_report("model", [sp], label=label, temperature=None),
+        None,
+    )
     assert (
         p_sp.name == f"spec_1--{slug}.md"
         and f"- **Label**: <code>{label}</code>" in p_sp.read_text(encoding="utf-8")
     )
 
-    p_ps = rep.write_pressure_sweep_report(
-        run_id="ps_1",
-        model="model",
-        backend="vllm",
-        display_url="http://***:8000",
-        context_size=8192,
-        level_results=[],
-        breaking_point=None,
-        first_degradation=None,
-        label=label,
+    p_ps = write_mode_report(
+        tmp_path,
+        "ps_1",
+        pressure_sweep_report(
+            model="model",
+            backend="vllm",
+            server="http://***:8000",
+            context_size=8192,
+            level_results=[],
+            breaking_point=None,
+            first_degradation=None,
+            label=label,
+        ),
+        None,
     )
     assert (
         p_ps.name == f"ps_1--{slug}.md"
@@ -473,8 +512,11 @@ def test_labels_run_context_and_injection_safety(tmp_path) -> None:
         engine_version="0.11.0",
         spec_decoding="mtp (k=3)",
     )
-    spec_txt = rep.write_spec_decode_report(
-        "spec_ctx", "model", [sp], temperature=0.0, run_context=ctx_sp
+    spec_txt = write_mode_report(
+        tmp_path,
+        "spec_ctx",
+        spec_decode_report("model", [sp], label=None, temperature=0.0),
+        ctx_sp,
     ).read_text(encoding="utf-8")
     assert (
         all(
@@ -565,11 +607,12 @@ def test_labels_run_context_and_injection_safety(tmp_path) -> None:
     ],
 )
 def test_spec_decode_report_variants(tmp_path, samples, expected, absent) -> None:
-    content = (
-        MarkdownReporter(root=str(tmp_path))
-        .write_spec_decode_report("spec", "test-model", samples)
-        .read_text(encoding="utf-8")
-    )
+    content = write_mode_report(
+        tmp_path,
+        "spec",
+        spec_decode_report("test-model", samples, label=None, temperature=None),
+        None,
+    ).read_text(encoding="utf-8")
     assert all(s in content for s in expected) and all(s not in content for s in absent)
 
 

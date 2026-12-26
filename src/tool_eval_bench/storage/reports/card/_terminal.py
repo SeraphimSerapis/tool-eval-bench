@@ -17,6 +17,12 @@ from tool_eval_bench.domain.card import (
     ToolEvalSummary,
 )
 from tool_eval_bench.storage.reports.card import _format as fmt
+from tool_eval_bench.storage.reports.card._compare_data import (
+    DeltaPolarity,
+    build_accuracy_deltas,
+    build_category_deltas,
+    build_hero_deltas,
+)
 from tool_eval_bench.storage.reports.card._data import (
     accuracy_is_thin,
     accuracy_note,
@@ -66,6 +72,21 @@ _C_PASS = "\x1b[38;2;52;211;153m"
 _C_GOOD = "\x1b[38;2;163;230;53m"
 _C_WARN = "\x1b[38;2;251;191;36m"
 _C_FAIL = "\x1b[38;2;248;113;113m"
+
+_POLARITY_ANSI: dict[DeltaPolarity, str] = {
+    "better": _C_PASS,
+    "worse": _C_FAIL,
+    "neutral": _C_TEXT2,
+    "muted": _C_MUTED,
+}
+
+_HERO_STYLES: dict[str, tuple[str, str]] = {
+    "tool_eval": ("Tool Calling", _C_TOOL),
+    "decode": ("Decode      ", _C_DECODE),
+    "prefill": ("Prefill     ", _C_PREFILL),
+    "ttft": ("TTFT        ", _C_TTFT),
+    "needle": ("Needle      ", _C_PASS),
+}
 
 
 def _char_cells(ch: str) -> int:
@@ -860,13 +881,6 @@ def render_terminal_card(data: CardData, *, width: int = 96, ansi: bool = True) 
     return "\n".join(_frame_lines(inner, lines, s))
 
 
-def _pct_delta_str(a: float, b: float) -> tuple[str, float | None]:
-    if not (math.isfinite(a) and math.isfinite(b)) or a <= 0 or b < 0:
-        return "n/a", None
-    delta = b / a - 1.0
-    return fmt.signed_percent(delta), delta
-
-
 def render_comparison_terminal_card(
     left: CardData,
     right: CardData,
@@ -907,93 +921,29 @@ def render_comparison_terminal_card(
 
     # Hero delta table (only metrics measured on >=1 side)
     delta_rows: list[str] = []
-    la_te, rb_te = left.tool_eval, right.tool_eval
-    if la_te is not None or rb_te is not None:
-        sa = fmt.score(la_te.score) if la_te and math.isfinite(la_te.score) else "—"
-        sb = fmt.score(rb_te.score) if rb_te and math.isfinite(rb_te.score) else "—"
-        if la_te and rb_te and math.isfinite(la_te.score) and math.isfinite(rb_te.score):
-            pts = rb_te.score - la_te.score
-            sign = "+" if pts > 0 else ""
-            d_txt = f"{sign}{pts:.1f} pts"
-            d_col = _C_PASS if pts > 0 else (_C_FAIL if pts < 0 else _C_TEXT2)
+    for hero in build_hero_deltas(left, right, include_needle=True):
+        label, accent = _HERO_STYLES[hero.key]
+        if hero.unit == "tok/s":
+            lhs = f"{hero.left_text} tok/s" if hero.left_text != "—" else "—"
+            rhs = f"{hero.right_text} tok/s" if hero.right_text != "—" else "—"
         else:
-            d_txt = "B only" if la_te is None else "A only"
-            d_col = _C_MUTED
+            lhs, rhs = hero.left_text, hero.right_text
         stat_suffix = ""
-        if comparison:
+        if hero.key == "tool_eval" and comparison:
             ps = comparison.get("paired_stats") or {}
             verdict = str(ps.get("verdict") or "")
             p_val = ps.get("sign_p_value")
             if (
                 isinstance(p_val, (int, float))
+                and not isinstance(p_val, bool)
                 and math.isfinite(p_val)
                 and ps.get("shared_count", 0) > 0
             ):
                 stat_suffix = f" ({verdict or 'sign'} p={p_val:.4f})"
         delta_rows.append(
             _lr_line(
-                s.c("Tool Calling", _BOLD, _C_TOOL) + "  " + s.c(f"{sa} → {sb}", _C_TEXT),
-                s.c(d_txt + stat_suffix, _BOLD, d_col),
-                inner,
-            )
-        )
-
-    lb, rb = base_point(left), base_point(right)
-    if lb is not None or rb is not None:
-        da = f"{fmt.rate(lb.tg_tps)} tok/s" if lb else "—"
-        db = f"{fmt.rate(rb.tg_tps)} tok/s" if rb else "—"
-        chg_s, chg = _pct_delta_str(lb.tg_tps if lb else math.nan, rb.tg_tps if rb else math.nan)
-        col = _C_PASS if (chg or 0) > 0 else (_C_FAIL if (chg or 0) < 0 else _C_TEXT2)
-        delta_rows.append(
-            _lr_line(
-                s.c("Decode      ", _BOLD, _C_DECODE) + "  " + s.c(f"{da} → {db}", _C_TEXT),
-                s.c(chg_s if chg is not None else "—", _BOLD, col),
-                inner,
-            )
-        )
-        pa = f"{fmt.rate(lb.pp_tps)} tok/s" if lb else "—"
-        pb = f"{fmt.rate(rb.pp_tps)} tok/s" if rb else "—"
-        pchg_s, pchg = _pct_delta_str(lb.pp_tps if lb else math.nan, rb.pp_tps if rb else math.nan)
-        pcol = _C_PASS if (pchg or 0) > 0 else (_C_FAIL if (pchg or 0) < 0 else _C_TEXT2)
-        delta_rows.append(
-            _lr_line(
-                s.c("Prefill     ", _BOLD, _C_PREFILL) + "  " + s.c(f"{pa} → {pb}", _C_TEXT),
-                s.c(pchg_s if pchg is not None else "—", _BOLD, pcol),
-                inner,
-            )
-        )
-
-    ld, rd = deepest_point(left), deepest_point(right)
-    if ld is not None or rd is not None:
-        ta = fmt.duration_text(ld.ttft_ms) if ld else "—"
-        tb = fmt.duration_text(rd.ttft_ms) if rd else "—"
-        tchg_s, tchg = _pct_delta_str(
-            ld.ttft_ms if ld else math.nan, rd.ttft_ms if rd else math.nan
-        )
-        # Lower TTFT is better
-        tcol = _C_PASS if (tchg or 0) < 0 else (_C_FAIL if (tchg or 0) > 0 else _C_TEXT2)
-        delta_rows.append(
-            _lr_line(
-                s.c("TTFT        ", _BOLD, _C_TTFT) + "  " + s.c(f"{ta} → {tb}", _C_TEXT),
-                s.c(tchg_s if tchg is not None else "—", _BOLD, tcol),
-                inner,
-            )
-        )
-
-    if left.needle is not None or right.needle is not None:
-        na = fmt.percent(left.needle.accuracy) if left.needle else "—"
-        nb = fmt.percent(right.needle.accuracy) if right.needle else "—"
-        if left.needle and right.needle:
-            nd = (right.needle.accuracy - left.needle.accuracy) * 100.0
-            nd_s = f"{'+' if nd > 0 else ''}{nd:.1f} pp"
-            ncol = _C_PASS if nd > 0 else (_C_FAIL if nd < 0 else _C_TEXT2)
-        else:
-            nd_s = "—"
-            ncol = _C_MUTED
-        delta_rows.append(
-            _lr_line(
-                s.c("Needle      ", _BOLD, _C_PASS) + "  " + s.c(f"{na} → {nb}", _C_TEXT),
-                s.c(nd_s, _BOLD, ncol),
+                s.c(label, _BOLD, accent) + "  " + s.c(f"{lhs} → {rhs}", _C_TEXT),
+                s.c(hero.delta + stat_suffix, _BOLD, _POLARITY_ANSI[hero.polarity]),
                 inner,
             )
         )
@@ -1003,68 +953,33 @@ def render_comparison_terminal_card(
         lines.extend(delta_rows)
 
     # Category deltas ordered by absolute swing
-    if la_te is not None or rb_te is not None:
-        cats_a = {c.code: c for c in (la_te.categories if la_te else ())}
-        cats_b = {c.code: c for c in (rb_te.categories if rb_te else ())}
-        all_codes = list(dict.fromkeys([*cats_a.keys(), *cats_b.keys()]))
-        if all_codes:
-
-            def _swing(code: str) -> tuple[int, float, str]:
-                ca, cb = cats_a.get(code), cats_b.get(code)
-                both = 0 if (ca and cb) else 1
-                diff = (
-                    abs(cb.percent - ca.percent)
-                    if ca and cb and math.isfinite(ca.percent) and math.isfinite(cb.percent)
-                    else 0.0
-                )
-                return (both, -diff, code)
-
-            ordered = sorted(all_codes, key=_swing)
-            lines.append(_rule(inner, s, "CATEGORY DELTAS", _C_TOOL))
-            for code in ordered[:16]:
-                ca, cb = cats_a.get(code), cats_b.get(code)
-                ref = cb or ca
-                name = clean(ref.name if ref is not None else code)
-                pa_s = fmt.score(ca.percent) if ca and math.isfinite(ca.percent) else "—"
-                pb_s = fmt.score(cb.percent) if cb and math.isfinite(cb.percent) else "—"
-                if ca and cb and math.isfinite(ca.percent) and math.isfinite(cb.percent):
-                    diff = cb.percent - ca.percent
-                    d_s = f"{'+' if diff > 0 else ''}{diff:.0f}" if abs(diff) >= 0.5 else "0"
-                    d_col = _C_PASS if diff > 0.5 else (_C_FAIL if diff < -0.5 else _C_MUTED)
-                else:
-                    d_s = "—"
-                    d_col = _C_MUTED
-                left_c = (
-                    s.c(clean(code)[:2].ljust(2), _BOLD, _C_TEXT)
-                    + " "
-                    + s.c(_fit_cols(name, max(inner - 24, 12)), _C_TEXT2)
-                )
-                right_c = (
-                    s.c(f"{pa_s:>3} → {pb_s:<3}", _C_TEXT) + " " + s.c(d_s.rjust(4), _BOLD, d_col)
-                )
-                lines.append(_lr_line(left_c, right_c, inner))
+    cat_rows = build_category_deltas(left, right)
+    if cat_rows:
+        lines.append(_rule(inner, s, "CATEGORY DELTAS", _C_TOOL))
+        for cat in cat_rows[:16]:
+            left_c = (
+                s.c(clean(cat.code)[:2].ljust(2), _BOLD, _C_TEXT)
+                + " "
+                + s.c(_fit_cols(cat.name, max(inner - 24, 12)), _C_TEXT2)
+            )
+            right_c = (
+                s.c(f"{cat.left_text:>3} → {cat.right_text:<3}", _C_TEXT)
+                + " "
+                + s.c(cat.delta.rjust(4), _BOLD, _POLARITY_ANSI[cat.polarity])
+            )
+            lines.append(_lr_line(left_c, right_c, inner))
 
     # Accuracy deltas
-    acc_a = {clean(r.name): r for r in left.accuracy}
-    acc_b = {clean(r.name): r for r in right.accuracy}
-    acc_names = list(dict.fromkeys([*acc_a.keys(), *acc_b.keys()]))
-    if acc_names:
+    acc_rows = build_accuracy_deltas(left, right, include_needle=False)
+    if acc_rows:
         lines.append(_rule(inner, s, "ACCURACY DELTAS", _C_PREFILL))
-        for name in acc_names:
-            ra, rb_acc = acc_a.get(name), acc_b.get(name)
-            va = fmt.percent(ra.accuracy) if ra else "—"
-            vb = fmt.percent(rb_acc.accuracy) if rb_acc else "—"
-            if ra and rb_acc and math.isfinite(ra.accuracy) and math.isfinite(rb_acc.accuracy):
-                diff_pp = (rb_acc.accuracy - ra.accuracy) * 100.0
-                d_s = f"{'+' if diff_pp > 0 else ''}{diff_pp:.1f} pp"
-                d_col = _C_PASS if diff_pp > 0 else (_C_FAIL if diff_pp < 0 else _C_TEXT2)
-            else:
-                d_s = "—"
-                d_col = _C_MUTED
+        for acc in acc_rows:
             lines.append(
                 _lr_line(
-                    s.c(_fit_cols(name, max(inner - 26, 12)), _C_TEXT2),
-                    s.c(f"{va} → {vb}", _C_TEXT) + " " + s.c(d_s.rjust(8), _BOLD, d_col),
+                    s.c(_fit_cols(acc.label, max(inner - 26, 12)), _C_TEXT2),
+                    s.c(f"{acc.left_text} → {acc.right_text}", _C_TEXT)
+                    + " "
+                    + s.c(acc.delta.rjust(8), _BOLD, _POLARITY_ANSI[acc.polarity]),
                     inner,
                 )
             )

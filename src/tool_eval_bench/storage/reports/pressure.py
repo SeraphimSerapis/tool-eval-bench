@@ -6,10 +6,8 @@ One section per pressure level, with the full trace for every scenario run at it
 from __future__ import annotations
 
 from enum import Enum
-from pathlib import Path
 from typing import Any, Mapping
 
-from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.domain.redaction import redact_url, redact_urls
 from tool_eval_bench.domain.scenarios import ScenarioReportMetadata
 from tool_eval_bench.storage.reports._common import (
@@ -17,7 +15,7 @@ from tool_eval_bench.storage.reports._common import (
     _trace_block,
     held_out_ids,
 )
-from tool_eval_bench.storage.reports.mode import ModeReport, write_mode_report
+from tool_eval_bench.storage.reports.mode import ModeReport
 
 
 class _BreakingPointDisplay(Enum):
@@ -58,49 +56,6 @@ def _resolve_breaking_point(
     if not level_results or all(level["score_pct"] is None for level in level_results):
         return (_BreakingPointDisplay.UNSCORED, "- **Breaking Point**: n/a (no level was scored)")
     return (_BreakingPointDisplay.NONE, "- **Breaking Point**: none")
-
-
-def write_pressure_sweep_report(
-    root: Path,
-    *,
-    run_id: str,
-    model: str,
-    backend: str,
-    display_url: str,
-    context_size: int,
-    level_results: list[dict[str, Any]],
-    breaking_point: float | None,
-    first_degradation: float | None,
-    label: str | None = None,
-    run_context: RunContext | None = None,
-    planned_levels: int | None = None,
-    interrupted: bool = False,
-    stop_reason: str | None = None,
-    breaking_point_lower_bound: bool = False,
-    scenario_metadata: Mapping[str, ScenarioReportMetadata] | None = None,
-    scenario_packs: list[dict[str, Any]] | None = None,
-) -> Path:
-    """Write a trace-complete artifact for a context-pressure sweep.
-
-    *display_url* is redacted before it is written, whatever the caller passes.
-    """
-    report = pressure_sweep_report(
-        model=model,
-        backend=backend,
-        server=display_url,
-        context_size=context_size,
-        level_results=level_results,
-        breaking_point=breaking_point,
-        first_degradation=first_degradation,
-        label=label,
-        planned_levels=planned_levels,
-        interrupted=interrupted,
-        stop_reason=stop_reason,
-        breaking_point_lower_bound=breaking_point_lower_bound,
-        scenario_metadata=scenario_metadata,
-        scenario_packs=scenario_packs,
-    )
-    return write_mode_report(root, run_id, report, run_context)
 
 
 def pressure_sweep_report(

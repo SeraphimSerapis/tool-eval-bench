@@ -2,38 +2,11 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
-from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.domain.redaction import redact_url, redact_urls
 from tool_eval_bench.storage.reports._common import _code_cell, append_benchy_throughput_rows
-from tool_eval_bench.storage.reports.mode import ModeReport, write_mode_report
-
-
-def write_throughput_report(
-    root: Path,
-    run_id: str,
-    model: str,
-    throughput_samples: list[Any],
-    *,
-    run_context: RunContext | None = None,
-) -> Path:
-    """Write a standalone Markdown report for throughput-only runs.
-
-    Without a dispatch target, the header facts come from ``run_context``.
-    """
-    ctx = run_context
-    report = throughput_report(
-        model,
-        throughput_samples,
-        label=ctx.label if ctx is not None else None,
-        backend=ctx.backend if ctx is not None else None,
-        server=ctx.base_url if ctx is not None else None,
-        served_model=ctx.model if ctx is not None else None,
-        model_root=ctx.server_model_root if ctx is not None else None,
-    )
-    return write_mode_report(root, run_id, report, run_context)
+from tool_eval_bench.storage.reports.mode import ModeReport
 
 
 def throughput_report(
