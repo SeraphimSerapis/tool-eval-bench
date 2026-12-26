@@ -11,28 +11,32 @@ import random
 import sys
 from collections.abc import Callable, Sequence
 from functools import lru_cache
+from itertools import repeat
 from operator import itemgetter
 from statistics import fmean, stdev
 
 _BOOTSTRAP_SEED = 104729
-_MAX_CACHED_PLANS = 32
-_MAX_CACHED_PLAN_WORK = 100_000
+_MAX_CACHED_PLANS = 8
+_MAX_CACHED_PLAN_WORK = 1_000_000
 
 
-def _build_resample_weights(n: int, resamples: int) -> tuple[tuple[int, ...], ...]:
+def _build_resample_weights(n: int, resamples: int) -> tuple[tuple[float, ...], ...]:
     rng = random.Random(_BOOTSTRAP_SEED)
     population = range(n)
-    plan: list[tuple[int, ...]] = []
+    # Reuse a small float pool across weight tuples so cached plans hold
+    # pointers instead of allocating n * resamples distinct float objects.
+    float_pool = [float(i) for i in range(n + 1)]
+    plan: list[tuple[float, ...]] = []
     for _ in range(resamples):
         counts = [0] * n
         for idx in rng.choices(population, k=n):
             counts[idx] += 1
-        plan.append(tuple(counts))
+        plan.append(tuple(float_pool[c] for c in counts))
     return tuple(plan)
 
 
 @lru_cache(maxsize=_MAX_CACHED_PLANS)
-def _cached_resample_weights(n: int, resamples: int) -> tuple[tuple[int, ...], ...]:
+def _cached_resample_weights(n: int, resamples: int) -> tuple[tuple[float, ...], ...]:
     return _build_resample_weights(n, resamples)
 
 
@@ -75,18 +79,19 @@ def bootstrap_mean_interval(
     if len(values) == 1 or all(v == first for v in values[1:]):
         return (first, first)
     n = len(values)
+    alpha = 1.0 - ci
+    low_idx = min(resamples - 1, max(0, int(alpha / 2 * resamples)))
+    high_idx = min(resamples - 1, max(low_idx, int((1.0 - alpha / 2) * resamples) - 1))
     if n * resamples > _MAX_CACHED_PLAN_WORK:
         rng = random.Random(_BOOTSTRAP_SEED)
         means = sorted(fmean(rng.choices(values, k=n)) for _ in range(resamples))
     elif sys.version_info >= (3, 12):
-        sumprod = math.sumprod
+        vals = [float(v) for v in values]
         plan = _cached_resample_weights(n, resamples)
-        means = sorted(sumprod(values, weights) / n for weights in plan)
+        sums = sorted(map(math.sumprod, repeat(vals), plan))
+        return (sums[low_idx] / n, sums[high_idx] / n)
     else:
         means = _resample_means_getters(values, resamples)
-    alpha = 1.0 - ci
-    low_idx = min(resamples - 1, max(0, int(alpha / 2 * resamples)))
-    high_idx = min(resamples - 1, max(low_idx, int((1.0 - alpha / 2) * resamples) - 1))
     return (means[low_idx], means[high_idx])
 
 

@@ -1460,13 +1460,17 @@ def test_bootstrap_mean_interval_properties(values: list[float], resamples: int,
         assert lo == hi
 
 
-def test_bootstrap_constant_fast_path_fallback_and_bounded_cache() -> None:
+def test_bootstrap_constant_fast_path_fallback_and_bounded_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import random
     from statistics import fmean
 
     from tool_eval_bench.plugins.toolscale import stats as stats_mod
 
     assert bootstrap_mean_interval([7.5, 7.5, 7.5, 7.5]) == (7.5, 7.5)
+    assert stats_mod._MAX_CACHED_PLAN_WORK >= 68 * 2000
+    assert stats_mod._MAX_CACHED_PLANS <= 16
 
     values = [0.0, 100.0, 50.0, 100.0, 0.0, 100.0, 25.0]
     n = len(values)
@@ -1481,7 +1485,23 @@ def test_bootstrap_constant_fast_path_fallback_and_bounded_cache() -> None:
     assert stats_mod._cached_resample_weights.cache_info().maxsize == stats_mod._MAX_CACHED_PLANS
     assert stats_mod._cached_resample_getters.cache_info().maxsize == stats_mod._MAX_CACHED_PLANS
 
+    # The builtin 68-family x 2000-resample workload hits the cached float-weight plan
+    # and matches the uncached Random(104729) reference bit-for-bit.
+    stats_mod._cached_resample_weights.cache_clear()
+    catalog_values = [float((i * 17) % 101) - 50.0 for i in range(68)]
+    ref_rng = random.Random(104729)
+    ref_68 = sorted(fmean(ref_rng.choices(catalog_values, k=68)) for _ in range(2000))
+    expected_68 = (ref_68[int(0.025 * 2000)], ref_68[int(0.975 * 2000) - 1])
+    assert bootstrap_mean_interval(catalog_values, resamples=2000) == expected_68
+    assert bootstrap_mean_interval(catalog_values, resamples=2000) == expected_68
+    info = stats_mod._cached_resample_weights.cache_info()
+    assert info.currsize == 1 and info.hits >= 1
+    plan = stats_mod._cached_resample_weights(68, 2000)
+    assert isinstance(plan[0][0], float)
+    assert len({id(weight) for row in plan for weight in row}) <= 69
+
     # Inputs above the cache work threshold still match without growing the LRU cache.
+    monkeypatch.setattr(stats_mod, "_MAX_CACHED_PLAN_WORK", 5_000)
     stats_mod._cached_resample_weights.cache_clear()
     large_values = [float(i) for i in range(60)]
     large_resamples = (stats_mod._MAX_CACHED_PLAN_WORK // len(large_values)) + 1
