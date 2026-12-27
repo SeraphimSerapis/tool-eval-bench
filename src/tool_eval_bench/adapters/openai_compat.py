@@ -146,8 +146,19 @@ class _ToolCallSlot:
     id: str
     id_origin: _IdOrigin
     name: str = ""
-    arguments: str = ""
+    _arg_parts: list[str] = field(default_factory=list)
     extra_content: dict[str, Any] | None = None
+
+    def append_arguments(self, fragment: str) -> None:
+        self._arg_parts.append(fragment)
+
+    @property
+    def has_arguments(self) -> bool:
+        return bool(self._arg_parts)
+
+    @property
+    def arguments(self) -> str:
+        return "".join(self._arg_parts)
 
 
 def _starts_new_call(
@@ -167,7 +178,7 @@ def _starts_new_call(
     call.
     """
     if slot.id_origin is _IdOrigin.SYNTHETIC:
-        return bool((slot.name or slot.arguments) and incoming_id and func.get("name"))
+        return bool((slot.name or slot.has_arguments) and incoming_id and func.get("name"))
     if not func.get("name") and not func.get("arguments"):
         return False
     if func.get("name"):
@@ -187,7 +198,7 @@ def _starts_new_unindexed_call(slot: _ToolCallSlot, func: dict[str, Any]) -> boo
     has_args = bool(func.get("arguments"))
     if not has_name and not has_args:
         return False
-    if not (slot.name or slot.arguments):
+    if not (slot.name or slot.has_arguments):
         return False
     if has_name:
         return True
@@ -305,7 +316,7 @@ class _OpenAIStreamAccumulator:
                 last_idx = next(reversed(self.tool_calls_map))
                 last_slot = self.tool_calls_map[last_idx]
                 if last_slot.id_origin is _IdOrigin.SYNTHETIC and not (
-                    last_slot.name or last_slot.arguments
+                    last_slot.name or last_slot.has_arguments
                 ):
                     return last_idx
             return self._alloc_slot()
@@ -386,7 +397,7 @@ class _OpenAIStreamAccumulator:
                 slot.name = str(func["name"])
             arg_fragment = func.get("arguments")
             if arg_fragment:
-                slot.arguments += (
+                slot.append_arguments(
                     arg_fragment if isinstance(arg_fragment, str) else json.dumps(arg_fragment)
                 )
             if isinstance(tc_delta.get("extra_content"), dict):

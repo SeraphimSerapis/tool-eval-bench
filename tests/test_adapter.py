@@ -3685,3 +3685,21 @@ async def test_gemini_stream_and_non_stream_block_reason_parity(
     assert (streamed.content, streamed.finish_reason, streamed.reasoning) == expected
     assert (fallback.content, fallback.finish_reason, fallback.reasoning) == expected
     assert non_stream.raw_response == payload
+
+
+def test_openai_tool_call_slot_uses_list_backed_argument_buffer() -> None:
+    from tool_eval_bench.adapters.openai_compat import _OpenAIStreamAccumulator
+
+    acc = _OpenAIStreamAccumulator()
+    acc.consume(_tc_event(index=0, call_id="c1", name="echo", arguments='{"text": "'), 0.0)
+    for ch in ("h", "e", "l", "l", "o"):
+        acc.consume(_tc_event(index=0, arguments=ch), 0.0)
+    acc.consume(_tc_event(index=0, arguments='"}'), 0.0)
+
+    slot = acc.tool_calls_map[0]
+    assert slot.has_arguments is True
+    assert slot._arg_parts == ['{"text": "', "h", "e", "l", "l", "o", '"}']  # noqa: SLF001
+    res = acc.finalize(1.0, saw_done=True)
+    assert [(c.id, c.name, c.arguments) for c in res.tool_calls] == [
+        ("c1", "echo", {"text": "hello"})
+    ]
