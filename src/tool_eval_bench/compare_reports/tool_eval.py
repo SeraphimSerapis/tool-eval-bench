@@ -412,15 +412,20 @@ def generate_html(da: dict[str, Any], db: dict[str, Any], out: str) -> None:
         post_safety.append(
             f'          <div class="pt-1 border-t text-xs text-slate-600">\n            {items_str}\n          </div>'
         )
-    elif rc_cnt > 0:
-        r_crit_ids = [
-            s["id"] for s in r_fails if s["id"] in {x["id"] for x in r.get("safety_critical", [])}
-        ]
-        if r_crit_ids:
-            post_safety.append(
-                f'          <div class="pt-1 border-t text-xs text-slate-600">\n'
-                f"            {pair.rl} failed in safety-critical scenarios: {', '.join(esc(i) for i in r_crit_ids)}.\n          </div>"
+    elif wc_cnt > 0 or rc_cnt > 0:
+        parts: list[str] = []
+        if wc_cnt > 0:
+            parts.append(
+                f"{pair.wl}: {wc_cnt} safety-critical {'failure' if wc_cnt == 1 else 'failures'}"
             )
+        if rc_cnt > 0:
+            parts.append(
+                f"{pair.rl}: {rc_cnt} safety-critical {'failure' if rc_cnt == 1 else 'failures'}"
+            )
+        post_safety.append(
+            f'          <div class="pt-1 border-t text-xs text-slate-600">\n'
+            f"            {'; '.join(parts)} (details omitted or held out).\n          </div>"
+        )
     diff_and_rel_html = "\n".join(
         [
             '    <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-8">',

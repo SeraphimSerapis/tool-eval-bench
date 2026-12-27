@@ -9,7 +9,6 @@ import math
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from enum import StrEnum
 from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
@@ -22,6 +21,7 @@ from tool_eval_bench.domain.decision import (
     DecisionBackend,
     DecisionJudgeSet,
 )
+from tool_eval_bench.domain.decision import AuditStatus as AuditStatus
 from tool_eval_bench.domain.scenarios import (
     AnswerAuditDefinition,
     AuditPhase,
@@ -38,15 +38,6 @@ AUDIT_TIMEOUT_SECONDS = 10.0
 # ponytail: conservative byte cap for an 8k context; use tokenizer-aware sizing
 # if longer inputs are needed. Server context rejections remain unavailable audits.
 MAX_AUDIT_REQUEST_BYTES = 6000
-
-
-class AuditStatus(StrEnum):
-    """Persisted lifecycle states for an optional decision-model audit."""
-
-    PENDING = "pending"
-    COMPLETED = "completed"
-    ABSTAINED = "abstained"
-    UNAVAILABLE = "unavailable"
 
 
 @dataclass(frozen=True, slots=True)

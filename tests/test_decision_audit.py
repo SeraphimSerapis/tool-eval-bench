@@ -1724,3 +1724,32 @@ async def test_run_decision_audit_history_reuse_and_interrupted_guards(
     assert audit["elapsed_ms"] == 0.0
     if expected_error == "AuditInterrupted":
         assert audit["request_started"] is True
+
+
+@pytest.mark.parametrize(
+    ("audit", "expected"),
+    [
+        ({"status": "completed", "disagreement": True}, "disagreement"),
+        ({"status": "completed", "disagreement": False}, "agreement"),
+        ({"status": "completed", "disagreement": "yes"}, "unavailable"),
+        ({"status": "completed", "disagreement": 1}, "unavailable"),
+        ({"status": "completed"}, "unavailable"),
+        ({"status": "abstained"}, "abstained"),
+        ({"status": "pending"}, "pending"),
+        ({"status": "unavailable"}, "unavailable"),
+        ({"status": "other"}, "unavailable"),
+        ({}, "unavailable"),
+    ],
+)
+def test_classify_audit_outcome_normalizes_all_statuses(
+    audit: dict[str, object], expected: str
+) -> None:
+    from tool_eval_bench.application.decision_audit import AuditStatus as AppAuditStatus
+    from tool_eval_bench.domain.decision import (
+        AuditOutcome,
+        AuditStatus,
+        classify_audit_outcome,
+    )
+
+    assert AppAuditStatus is AuditStatus
+    assert classify_audit_outcome(audit) is AuditOutcome(expected)

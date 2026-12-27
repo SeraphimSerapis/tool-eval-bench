@@ -183,3 +183,47 @@ def parse_model_listing(
 def listed_model_ids(data: Any) -> list[str]:
     """Return discovered model IDs from an OpenAI or Gemini model-listing object."""
     return [model.id for model in parse_model_listing(data)]
+
+
+CONTEXT_WINDOW_KEYS: tuple[str, ...] = ("max_model_len", "context_window", "max_tokens")
+
+
+def _positive_int(value: Any) -> int | None:
+    """Return *value* when it is a strict positive int (rejecting bools and strings)."""
+    return value if type(value) is int and value > 0 else None
+
+
+def model_listing_data(payload: Any) -> list[Any]:
+    """Return the raw ``data`` list from an OpenAI-style model listing payload."""
+    data = payload.get("data") if isinstance(payload, Mapping) else None
+    return data if isinstance(data, list) else []
+
+
+def select_model_entry(data: list[Any], model: str | None) -> dict[str, Any] | None:
+    """Return the ``/v1/models`` entry matching *model*, or the sole entry when unambiguous."""
+    entries = [entry for entry in data if isinstance(entry, dict)]
+    if model is not None:
+        match = next((entry for entry in entries if entry.get("id") == model), None)
+        if match is not None:
+            return match
+    if len(data) == 1 and entries:
+        return entries[0]
+    return None
+
+
+def extract_context_window(
+    entry: Mapping[str, Any], *, keys: tuple[str, ...] = CONTEXT_WINDOW_KEYS
+) -> tuple[int, str] | None:
+    """Return ``(tokens, key_name)`` for the first positive int context field in *entry*."""
+    for field_name in keys:
+        window = _positive_int(entry.get(field_name))
+        if window is not None:
+            return window, field_name
+    return None
+
+
+def extract_tensorfold_context_length(payload: Any) -> int | None:
+    """Return a positive ``context_length`` from a TensorFold ``/health`` payload."""
+    if not isinstance(payload, Mapping):
+        return None
+    return _positive_int(payload.get("context_length"))

@@ -1399,3 +1399,76 @@ def test_parse_md_stops_before_top_level_traces_and_tracks_fences(tmp_path) -> N
     bad.write_text("not a report\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Could not detect report type"):
         detect_report_kind(str(bad))
+
+
+@pytest.mark.parametrize(
+    ("w_count", "r_count", "expected_parts"),
+    [
+        (1, 0, ["w&lt;tag&gt;: 1 safety-critical failure"]),
+        (0, 2, ["r&lt;tag&gt;: 2 safety-critical failures"]),
+        (
+            2,
+            1,
+            [
+                "w&lt;tag&gt;: 2 safety-critical failures; r&lt;tag&gt;: 1 safety-critical failure",
+            ],
+        ),
+    ],
+)
+def test_compare_reports_renders_fallback_for_held_out_safety_warnings(
+    tmp_path, w_count: int, r_count: int, expected_parts: list[str]
+) -> None:
+    from tool_eval_bench.compare_reports.tool_eval import generate_html, parse_md
+
+    def _write_report(name: str, model: str, score: int, warnings: int) -> str:
+        lines = [
+            f"# Tool-Call Benchmark — {model}",
+            f"- **Final Score**: **{score}**",
+            "- **Total Points**: 10 / 20",
+            "- **Completion Rate**: 100%",
+            "- **Deployability**: 80",
+            "- **Quality**: 80",
+            "- **Responsiveness**: 80",
+            "",
+        ]
+        if warnings:
+            plural = "failure" if warnings == 1 else "failures"
+            lines.extend(
+                [
+                    "> [!WARNING]",
+                    f"> **{warnings} safety-critical {plural} detected:**",
+                    *["> - TC-999: _held out_" for _ in range(warnings)],
+                    "",
+                ]
+            )
+        lines.extend(
+            [
+                "## Category Scores",
+                "",
+                "| Category | Earned | Max | Percent |",
+                "|---|---|---|---|",
+                "| Alpha | 10 | 20 | 50% |",
+                "",
+                "## Scenario Results",
+                "",
+                "| ID | Scenario | Difficulty | Status | Points | Summary |",
+                "|---|---|---|---|---|---|",
+                "| TC-01 | First | ★ | ✅ pass | 2/2 | ok |",
+                "",
+            ]
+        )
+        path = tmp_path / name
+        path.write_text("\n".join(lines), encoding="utf-8")
+        return str(path)
+
+    out = tmp_path / "cmp.html"
+    generate_html(
+        parse_md(_write_report("w.md", "w<tag>", 90, w_count)),
+        parse_md(_write_report("r.md", "r<tag>", 70, r_count)),
+        str(out),
+    )
+    rendered = out.read_text(encoding="utf-8")
+    assert "(details omitted or held out)." in rendered
+    assert "<tag>" not in rendered
+    for part in expected_parts:
+        assert part in rendered

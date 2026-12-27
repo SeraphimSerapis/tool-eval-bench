@@ -8,7 +8,10 @@ import sqlite3
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from tool_eval_bench.domain.models import RunStatus
+
 SCHEMA_VERSION = 7
+_STATUS_CHECK_SQL = ", ".join(f"'{status.value}'" for status in RunStatus)
 
 _LEADERBOARD_SCORE_FIELDS = (
     "final_score",
@@ -149,11 +152,11 @@ def init_db(conn: sqlite3.Connection) -> None:
         # run the same ALTER TABLE. The context manager commits.
         conn.execute("BEGIN IMMEDIATE")
         conn.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS scenario_runs (
               run_id TEXT PRIMARY KEY,
               created_at TEXT NOT NULL,
-              status TEXT NOT NULL CHECK(status IN ('running', 'completed', 'interrupted', 'failed')),
+              status TEXT NOT NULL CHECK(status IN ({_STATUS_CHECK_SQL})),
               model TEXT NOT NULL,
               config_json TEXT NOT NULL,
               scores_json TEXT,

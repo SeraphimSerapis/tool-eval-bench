@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
+from enum import StrEnum
 from typing import Any, TypedDict
 
 # Single source of truth for the per-request timeout default.  60s was too tight
@@ -112,6 +113,21 @@ def default_max_tokens(extra_params: Mapping[str, Any] | None) -> int:
 RUN_STATUS_RUNNING = "running"
 RUN_STATUS_INTERRUPTED = "interrupted"
 RUN_STATUS_COMPLETED = "completed"
+RUN_STATUS_FAILED = "failed"
+
+
+class RunStatus(StrEnum):
+    """Persisted lifecycle statuses allowed in ``scenario_runs.status``."""
+
+    RUNNING = RUN_STATUS_RUNNING
+    COMPLETED = RUN_STATUS_COMPLETED
+    INTERRUPTED = RUN_STATUS_INTERRUPTED
+    FAILED = RUN_STATUS_FAILED
+
+
+VALID_RUN_STATUSES: frozenset[str] = frozenset(status.value for status in RunStatus)
+# Alphabetical order matches the persisted CLI schema snapshot and web UI filter.
+RUN_STATUSES: tuple[str, ...] = tuple(sorted(VALID_RUN_STATUSES))
 
 
 @dataclass(slots=True)

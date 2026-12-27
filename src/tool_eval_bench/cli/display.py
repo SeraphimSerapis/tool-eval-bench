@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Mapping
 from enum import Enum
 from types import TracebackType
 from typing import Any
@@ -27,6 +28,7 @@ from rich.text import Text
 from tool_eval_bench.adapters.http_retry import RateLimitStatus
 from tool_eval_bench.cli.held_out import HELD_OUT
 from tool_eval_bench.cli.timeout_advice import infrastructure_note, timeout_advice
+from tool_eval_bench.domain.decision import AuditOutcome, classify_audit_outcome
 from tool_eval_bench.domain.scenarios import (
     AuditPhase,
     Category,
@@ -127,13 +129,14 @@ AUDIT_BADGE_WIDTH = max(len(badge) for badge, _ in AUDIT_VERDICTS.values())
 AUDIT_BAR_WIDTH = 20
 
 
-def _audit_verdict(audit: dict[str, Any]) -> str:
-    status = audit.get("status")
-    if status in ("unavailable", "abstained"):
-        return str(status)
-    disagreement = audit.get("disagreement")
-    if status == "completed" and isinstance(disagreement, bool):
-        return "disagrees" if disagreement else "agrees"
+def _audit_verdict(audit: Mapping[str, Any]) -> str:
+    outcome = classify_audit_outcome(audit)
+    if outcome is AuditOutcome.DISAGREEMENT:
+        return "disagrees"
+    if outcome is AuditOutcome.AGREEMENT:
+        return "agrees"
+    if outcome is AuditOutcome.ABSTAINED:
+        return "abstained"
     return "unavailable"
 
 

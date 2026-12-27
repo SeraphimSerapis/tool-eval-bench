@@ -32,6 +32,12 @@ from tool_eval_bench.domain.engines import (
     engine_profile,
     engine_profile_by_declared_name,
 )
+from tool_eval_bench.utils.model_discovery import (
+    extract_context_window,
+    extract_tensorfold_context_length,
+    model_listing_data,
+    select_model_entry,
+)
 from tool_eval_bench.utils.prometheus import metric_series
 from tool_eval_bench.utils.quantization import guess_quantization, llamacpp_quantization
 from tool_eval_bench.utils.urls import metrics_request_target
@@ -278,18 +284,6 @@ def _auth_headers(api_key: str | None) -> dict[str, str]:
     return {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
 
-def _listing_entry(data: list[Any], model: str | None) -> dict[str, Any] | None:
-    """Return the ``/v1/models`` entry that describes *model*, or None."""
-    entries = [entry for entry in data if isinstance(entry, dict)]
-    if model is not None:
-        match = next((entry for entry in entries if entry.get("id") == model), None)
-        if match is not None:
-            return match
-    if len(data) == 1 and entries:
-        return entries[0]
-    return None
-
-
 def _props_capacity(props: dict[str, Any]) -> dict[str, Any]:
     """Read the context window and slot count from a llama-server-shaped /props."""
     result: dict[str, Any] = {}
@@ -425,8 +419,8 @@ def _extract_vllm_version(body: dict[str, Any]) -> dict[str, Any]:
 
 def _extract_tensorfold_health(body: dict[str, Any]) -> dict[str, Any]:
     extracted: dict[str, Any] = {}
-    window = _positive_int(body.get("context_length"))
-    if window:
+    window = extract_tensorfold_context_length(body)
+    if window is not None:
         extracted["max_model_len"] = window
     streams = body.get("streams")
     slots = _positive_int(streams.get("max")) if isinstance(streams, dict) else None
@@ -551,7 +545,7 @@ async def _probe_models(
     timeout: float | None = None,
     log: logging.Logger | None = None,
 ) -> dict[str, Any]:
-    """Probe /v1/models for the metadata of *model*; see ``_listing_entry``."""
+    """Probe /v1/models for the metadata of *model*; see ``select_model_entry``."""
     probe: dict[str, Any] = {}
     async with _probe_session(session, timeout=timeout, log=log) as active:
         resp = await _probe_get(
@@ -567,10 +561,10 @@ async def _probe_models(
     identity = backend_from_response(resp)
     if identity:
         probe["engine_name"] = identity[1]
-    data = body.get("data") if isinstance(body, dict) else None
-    if isinstance(data, list) and data:
+    data = model_listing_data(body)
+    if data:
         first = data[0] if isinstance(data[0], dict) else {}
-        entry = _listing_entry(data, model)
+        entry = select_model_entry(data, model)
         first_owner = first.get("owned_by")
         entry_owner = entry.get("owned_by") if entry is not None else None
         if isinstance(first_owner, str) and first_owner.strip():
@@ -584,8 +578,8 @@ async def _probe_models(
             raw_root = entry.get("root")
             probe["server_model_id"] = raw_id if isinstance(raw_id, str) else None
             probe["server_model_root"] = raw_root if isinstance(raw_root, str) else None
-            if (window := _positive_int(entry.get("max_model_len"))) is not None:
-                probe["max_model_len"] = window
+            if (detected := extract_context_window(entry)) is not None:
+                probe["max_model_len"] = detected[0]
     return probe
 
 
@@ -706,8 +700,7 @@ async def _probe_flare(
         headers=_auth_headers(api_key),
         what="Flare /v1/models",
     )
-    data = body.get("data") if body else None
-    entry = _listing_entry(data, model) if isinstance(data, list) else None
+    entry = select_model_entry(model_listing_data(body), model)
     flare = entry.get("flare") if entry is not None else None
     slots = _positive_int(flare.get("max_concurrency")) if isinstance(flare, dict) else None
     if slots:
