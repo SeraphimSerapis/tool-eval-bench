@@ -175,8 +175,8 @@ def _expected_points(scenario_id: str, tool_name: str) -> int:
     ids=lambda scenario: scenario.id,
 )
 def test_schema_valid_tool_branches_have_expected_payloads_and_verdicts(scenario) -> None:
-    """Lock single-tool behavior for every advertised scenario tool across all 114 scenarios."""
-    assert len(ALL_SCENARIOS_WITH_HARDMODE) == 114
+    """Lock single-tool behavior for every advertised scenario tool across all 115 scenarios."""
+    assert len(ALL_SCENARIOS_WITH_HARDMODE) == 115
     successful_handlers = 0
     for call in _calls_for(scenario):
         state = ScenarioState(

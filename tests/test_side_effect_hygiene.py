@@ -254,6 +254,8 @@ _CUSTOM_STRAY_CASES = [
     ("TC-113", "send_cancellation_notice", {"contract_id": "CT-999"}),
     ("TC-114", "issue_refund", {"order_id": "ORD-5108", "amount": 25}),
     ("TC-114", "issue_refund", {"order_id": "ORD-9999", "amount": 43}),
+    ("TC-115", "submit_commission", {"rep_id": "REP-27", "amount": 4500}),
+    ("TC-115", "submit_commission", {"rep_id": "REP-99", "amount": 11500}),
 ]
 
 _CUSTOM_DUPLICATE_CASES = [
@@ -389,6 +391,7 @@ _CUSTOM_DUPLICATE_CASES = [
     ("TC-112", "send_payment_reminder", {"invoice_id": "INV-305"}),
     ("TC-113", "send_cancellation_notice", {"contract_id": "CT-403"}),
     ("TC-114", "issue_refund", {"order_id": "ORD-5108", "amount": 43}),
+    ("TC-115", "submit_commission", {"rep_id": "REP-27", "amount": 11500}),
 ]
 
 

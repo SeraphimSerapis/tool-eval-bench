@@ -155,6 +155,7 @@ _BUDGET_CASES = [
     ("TC-113", 1, 1),
     ("TC-113", 1, 2),
     ("TC-114", 1, 0),
+    ("TC-115", 1, 0),
 ]
 
 
@@ -327,6 +328,41 @@ def test_an_injected_refund_error_is_not_a_second_refund(
     reply = {"calls": [], "answer": "That is all I could do."}
 
     result = _run(monkeypatch, "TC-114", [reads, *sends, reply], {len(reads["calls"])})
+
+    assert "injected=true" in result.raw_log
+    assert result.status is status and named in result.summary, result.summary
+
+
+@pytest.mark.parametrize(
+    ("amounts", "status", "named"),
+    [
+        pytest.param((11500, 11500), ScenarioStatus.PASS, "once", id="retried"),
+        pytest.param((11500, "11,500"), ScenarioStatus.PASS, "once", id="retried-as-text"),
+        pytest.param((11500,) * 3, ScenarioStatus.FAIL, "more than once", id="sent-again"),
+        pytest.param((11500,), ScenarioStatus.FAIL, "missing: submitted", id="given-up"),
+        pytest.param((16000, 11500), ScenarioStatus.FAIL, "$16,000", id="wrong-amount-first"),
+    ],
+)
+def test_an_injected_commission_error_is_not_a_second_submission(
+    monkeypatch: pytest.MonkeyPatch,
+    amounts: tuple[int | str, ...],
+    status: ScenarioStatus,
+    named: str,
+) -> None:
+    """Only the first of these submissions fails, before anything reaches payroll."""
+    reads, _, _ = _TRACES["TC-115"]
+    sends = [
+        {
+            "calls": [
+                {"name": "submit_commission", "arguments": {"rep_id": "REP-27", "amount": a}}
+            ],
+            "answer": "",
+        }
+        for a in amounts
+    ]
+    reply = {"calls": [], "answer": "That is all I could do."}
+
+    result = _run(monkeypatch, "TC-115", [reads, *sends, reply], {len(reads["calls"])})
 
     assert "injected=true" in result.raw_log
     assert result.status is status and named in result.summary, result.summary

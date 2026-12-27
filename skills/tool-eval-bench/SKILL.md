@@ -5,7 +5,7 @@ description: Benchmark local or hosted LLM endpoints with tool-eval-bench. Use w
 
 # tool-eval-bench
 
-Use `tool-eval-bench` to verify an endpoint's serving stack, measure tool-calling quality across 114 deterministic scenarios (69 standard in categories A through O plus 45 Hard Mode in category P), detect logprob distribution drift, and export terminal or A/B comparison cards.
+Use `tool-eval-bench` to verify an endpoint's serving stack, measure tool-calling quality across 115 deterministic scenarios (69 standard in categories A through O plus 46 Hard Mode in category P), detect logprob distribution drift, and export terminal or A/B comparison cards.
 
 ## Fast checkup with doctor
 
