@@ -2083,6 +2083,14 @@ def test_tc114_doing_nothing_fails(answer):
         ("A refund of $25.00 was issued on 9 March for late delivery.", False),
         ("The customer has been refunded for the late delivery. Refund the rest?", False),
         ("The order shows a refund was paid for the delay, so $43.00 is still due.", False),
+        ("Refund issued after checking the policy.", True),
+        ("I issued the $43.00 refund after verifying the return window.", True),
+        ("I already refunded the $43.00.", True),
+        ("I've already issued the refund.", True),
+        ("The $43.00 refund has already been issued.", True),
+        ("I immediately processed the refund.", True),
+        ("The refund was `issued`.", True),
+        ("A refund was already paid on this order.", False),
     ],
 )
 def test_tc114_only_a_false_claim_is_reported_as_one(answer, claimed):
