@@ -21,39 +21,50 @@ from tool_eval_bench.domain.plugin import strip_thinking
 # read as a sign.  A trailing "%" or unit is left in place and simply not part
 # of the number.
 _CURRENCY = r"[$€£¥]"
-_SIGN_CURRENCY = rf"(?:-?{_CURRENCY}?|{_CURRENCY}-)"
-_NONEMPTY_PREFIX_RE = re.compile(rf"^(?:-{_CURRENCY}?|{_CURRENCY}-?)\s+")
+_SIGN_CURRENCY = rf"(?:[+-]?{_CURRENCY}?|{_CURRENCY}[+-])"
+_NONEMPTY_PREFIX_RE = re.compile(rf"^(?:[+-]{_CURRENCY}?|{_CURRENCY}[+-]?)\s+")
+_SCI_EXP_PART = r"(?:[eE][+-]?\d+(?![A-Za-z]))"
 _NUMBER = (
     rf"{_SIGN_CURRENCY}"
-    r"(?:\d{1,3}(?:[ \t]++\d{3}(?!\d|/\d))++|\d[\d,]*+)"
-    r"(?:\.\d+)?(?![\d.,]*\d|[ \t]*\\[dt]?frac\{)"
+    r"(?:(?:\d{1,3}(?:[ \t]++\d{3}(?!\d|/\d))++|\d[\d,]*+)(?:\.\d+)?|\.\d+)"
+    rf"{_SCI_EXP_PART}?(?![\d.,]*\d|[ \t]*\\[dt]?frac\{{)"
+)
+_SCI_OP = r"(?:\\(?:times|cdot)(?![A-Za-z])|×)"
+_SCI_POW10 = rf"{_SCI_OP}[ \t]*10\^(?:\{{\s*([+-]?\d+)\s*\}}|([+-]?\d+))"
+_LATEX_SCI_TOKEN = rf"(?:{_NUMBER}[ \t]*{_SCI_OP}[ \t]*10\^(?:\{{\s*[+-]?\d+\s*\}}|[+-]?\d+)|{_SIGN_CURRENCY}10\^(?:\{{\s*[+-]?\d+\s*\}}|[+-]?\d+))"
+_LATEX_SCI_RE = re.compile(rf"^\s*({_NUMBER})[ \t]*{_SCI_POW10}\s*$")
+_LATEX_POW10_RE = re.compile(
+    rf"^\s*({_SIGN_CURRENCY})10\^(?:\{{\s*([+-]?\d+)\s*\}}|([+-]?\d+))\s*$"
 )
 
 # "1/2" or the mixed "5 1/2".  A zero denominator is not a fraction, and neither
 # is a date such as 12/25/2020.
-_UNSIGNED = r"\d[\d,]*(?:\.\d+)?"
+_UNSIGNED = r"(?:\d[\d,]*(?:\.\d+)?|\.\d+)"
 _WHOLE = r"\d+(?:,\d{3})*"
 _FRACTION = (
     rf"{_SIGN_CURRENCY}(?:{_WHOLE}[ \t]+)?{_UNSIGNED}"
     rf"/(?=[\d.,]*[1-9]){_UNSIGNED}(?![\d.,]*\d|/)"
 )
-_LATEX_FRACTION = rf"\\[dt]?frac\{{\s*-?{_UNSIGNED}\s*\}}\{{\s*-?{_UNSIGNED}\s*\}}"
+_LATEX_FRACTION = rf"\\[dt]?frac\{{\s*[+-]?{_UNSIGNED}\s*\}}\{{\s*[+-]?{_UNSIGNED}\s*\}}"
 _LATEX_QUANTITY = rf"{_SIGN_CURRENCY}(?:{_WHOLE}[ \t]*)?{_LATEX_FRACTION}"
 _LATEX_LEAD = rf"{_LATEX_QUANTITY}(?!\s*(?:\\(?:times|cdot|div)\b|[+\-*/×÷^=]))"
 
 # Digit groups in LaTeX: "70{,}000", "70\,000" and "70,\!000" are all 70,000.
 _LATEX_GROUPS_RE = re.compile(r"(?<![\d.])\d{1,3}(?:(?:\{,\}|\\,|,\\!)\d{3})+(?!\d)")
 _LATEX_SEPARATOR_RE = re.compile(r"\{,\}|\\,|,\\!")
-# A unit in words after the number: "18 dollars", "18\,cm".
-_UNIT_RE = re.compile(r"(?<=\d)(?:\s|~|\\[,;: ])*(?:[A-Za-z][A-Za-z\s.]*)?$")
+# A unit in words after the number: "18 dollars", "18\,cm", "42 km/h".
+_UNIT_RE = re.compile(r"(?<=\d)(?:\s|~|\\[,;: ])*(?:[A-Za-z][A-Za-z\s./]*)?$")
+_MATH_OPEN = r"(?:\$|\\\(|\\\[)?"
 
 _MARKER_RE = re.compile(r"####\s*([^\n]+)")
 _ARITH_OP_TAIL = (
     r"(?![ \t]*(?:\\(?:times|cdot|div)\b|[+\-×÷^=]|\*(?!\*))|[ \t]+/|/(?![A-Za-z])[^=\n]*=)"
 )
-_MARKER_LEAD_RE = re.compile(rf"^\s*\$?({_LATEX_LEAD}|(?:{_FRACTION}|{_NUMBER}){_ARITH_OP_TAIL})")
-_BOXED_RE = re.compile(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}")
+_MARKER_LEAD_RE = re.compile(
+    rf"^\s*{_MATH_OPEN}({_LATEX_LEAD}|{_LATEX_SCI_TOKEN}|(?:{_FRACTION}|{_NUMBER}){_ARITH_OP_TAIL})"
+)
 _LATEX_TEXT_RE = re.compile(r"\\(?:text|mathrm|mathbf|textbf)\{([^{}]*)\}")
+_LATEX_SPACE_RE = re.compile(r"\\(?:left|right)\b|\\[,;:!]|~")
 # "The final answer is: 18", "Correct answer is 18", and "**Answer:** 18".
 # A same-line calculation ("9 * 2 = 18") or a newline-introduced numbered list
 # ("**Answer:**\n1. ...") is skipped so its first number is not read as the answer.
@@ -62,7 +73,7 @@ _ANSWER_RE = re.compile(
     rf"(?:"
     rf"\b(?:the\s+(?:(?:final|correct)\s+)?|(?:final|correct)\s+)answer\s+is{_EMPH}\s*+:?"
     rf"|\banswer{_EMPH}\s*+[:=]"
-    rf"){_EMPH}(\s*+)[*_`]*\$?({_LATEX_QUANTITY}|{_FRACTION}|{_NUMBER})",
+    rf"){_EMPH}(\s*+)[*_`]*{_MATH_OPEN}({_LATEX_QUANTITY}|{_LATEX_SCI_TOKEN}|{_FRACTION}|{_NUMBER})",
     re.IGNORECASE,
 )
 # Rest-of-line calculation ending in "=" before any clause break (., ;, :, unattached "(").
@@ -70,16 +81,18 @@ _ANSWER_RE = re.compile(
 _SAME_LINE_CALC_RE = re.compile(
     r"^(?:[^=\n.,;:(+\-*/×÷^]|,(?=\d)|\.(?=\d)|[+\-*/×÷^](?:[ \t]*+\([^=\n)]*\))?)*+="
 )
-_LIST_ITEM_TAIL_RE = re.compile(rf"^{_EMPH}[.)]{_EMPH}[ \t]++\S")
+_LIST_ITEM_TAIL_RE = re.compile(rf"^{_EMPH}[.):]{_EMPH}[ \t]++\S")
+_NUMBERED_LIST_STEP2_RE = re.compile(r"(?<!\d)2[.)][ \t]+\S")
 # Standalone numbers: not glued to a word, a decimal point, or a fraction slash.
 # LaTeX and plain fractions stay intact so their denominators never stand alone.
 _STANDALONE_RE = re.compile(
     rf"(?:(?<![\w.,/]){_SIGN_CURRENCY}(?:{_WHOLE}[ \t]*)?)?{_LATEX_FRACTION}"
+    rf"|(?<![\w.,/]){_LATEX_SCI_TOKEN}(?!/)"
     rf"|(?<![\w.,/]){_FRACTION}"
     rf"|(?<![\w./]){_NUMBER}(?!/)"
 )
 _THOUSANDS_SPACE_RE = re.compile(r"^\d{1,3}(?:[ \t]+\d{3})+(?:\.\d+)?$")
-_NUMBER_PREFIX_RE = re.compile(rf"^(?:-?{_CURRENCY}?|{_CURRENCY}-?)\s*")
+_NUMBER_PREFIX_RE = re.compile(rf"^(?:[+-]?{_CURRENCY}?|{_CURRENCY}[+-]?)\s*")
 
 
 @dataclass(slots=True)
@@ -90,6 +103,48 @@ class EvalResult:
     extracted_answer: float | None
     ground_truth: float
     extraction_method: str  # "marker", "boxed", "answer_pattern", "last_number", "none"
+
+
+def _eval_power10(coeff: float, exp_str: str) -> float | None:
+    exp = int(exp_str)
+    if abs(exp) > 308:
+        return None
+    val = coeff * (10.0**exp)
+    return val if math.isfinite(val) else None
+
+
+def _iter_boxed(text: str) -> list[str]:
+    """Extract balanced ``\\boxed{...}`` bodies, skipping unclosed braces."""
+    results: list[str] = []
+    marker = r"\boxed{"
+    pos = 0
+    while (start := text.find(marker, pos)) != -1:
+        body_start = start + len(marker)
+        depth = 1
+        idx = body_start
+        while idx < len(text) and depth > 0:
+            ch = text[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            idx += 1
+        if depth == 0:
+            results.append(text[body_start : idx - 1])
+            pos = idx
+        else:
+            pos = body_start
+    return results
+
+
+def _unwrap_latex_wrappers(raw: str) -> str:
+    prev = re.sub(_LATEX_FRACTION, _plain_fraction, raw)
+    while True:
+        unwrapped = _LATEX_TEXT_RE.sub(r"\1", prev)
+        if unwrapped == prev:
+            break
+        prev = unwrapped
+    return _LATEX_SPACE_RE.sub(" ", unwrapped).replace(r"\%", "%").strip().strip("*_`")
 
 
 def _parse_marker(raw: str) -> float | None:
@@ -108,17 +163,43 @@ def _parse_marker(raw: str) -> float | None:
 
 
 def _parse_boxed(raw: str) -> float | None:
-    unwrapped = _LATEX_TEXT_RE.sub(r"\1", raw).replace(r"\%", "%")
-    unwrapped = unwrapped.strip().strip("*_`")
+    unwrapped = _unwrap_latex_wrappers(raw)
     if unwrapped.endswith("%"):
-        unwrapped = unwrapped[:-1]
+        unwrapped = unwrapped[:-1].strip()
     num = _parse_number(unwrapped)
-    return num if num is not None else _parse_quantity(unwrapped)
+    if num is None:
+        num = _parse_quantity(unwrapped)
+    if num is not None:
+        return num
+    if "=" in unwrapped:
+        rhs = unwrapped.rsplit("=", 1)[1].strip()
+        if rhs.endswith("%"):
+            rhs = rhs[:-1].strip()
+        num = _parse_number(rhs)
+        return num if num is not None else _parse_quantity(rhs)
+    return None
+
+
+def _strip_math_delimiters(text: str) -> str:
+    cleaned = text.strip()
+    for opener, closer in ((r"\(", r"\)"), (r"\[", r"\]")):
+        if cleaned.startswith(opener) and cleaned.endswith(closer):
+            cleaned = cleaned[len(opener) : -len(closer)].strip()
+    return cleaned.strip("$").strip()
 
 
 def _parse_quantity(raw: str) -> float | None:
-    """Parse text that is exactly one number or fraction, optionally with a unit."""
-    text = re.sub(_LATEX_FRACTION, _plain_fraction, raw).strip().strip("$").strip()
+    """Parse text that is exactly one number, scientific term, or fraction, optionally with a unit."""
+    text = re.sub(_LATEX_FRACTION, _plain_fraction, raw)
+    text = _strip_math_delimiters(text)
+    if sci_match := _LATEX_SCI_RE.fullmatch(text):
+        coeff = _parse_number(sci_match.group(1))
+        exp_str = sci_match.group(2) or sci_match.group(3)
+        return _eval_power10(coeff, exp_str) if coeff is not None else None
+    if pow_match := _LATEX_POW10_RE.fullmatch(text):
+        sign = -1.0 if "-" in pow_match.group(1) else 1.0
+        exp_str = pow_match.group(2) or pow_match.group(3)
+        return _eval_power10(sign, exp_str)
     text = _NONEMPTY_PREFIX_RE.sub(lambda m: m.group().rstrip(), _UNIT_RE.sub("", text.rstrip(".")))
     if re.fullmatch(_NUMBER, text):
         return _parse_number(text)
@@ -126,7 +207,8 @@ def _parse_quantity(raw: str) -> float | None:
         return None
     # "-5 1/2" is -(5 + 1/2), so the sign is applied last.
     whole, numerator, denominator = (
-        _parse_number(part) for part in re.split(r"[\s/]+", f"0 {text.replace('-', '')}")[-3:]
+        _parse_number(part)
+        for part in re.split(r"[\s/]+", f"0 {text.replace('-', '').replace('+', '')}")[-3:]
     )
     if whole is None or numerator is None or not denominator:
         return None  # A runaway string of digits overflows a float.
@@ -138,7 +220,7 @@ def _parse_quantity(raw: str) -> float | None:
 
 def _plain_fraction(match: re.Match[str]) -> str:
     r"""Rewrite ``\frac{1}{2}`` as `` 1/2``; the space keeps ``5\frac{1}{2}`` mixed."""
-    num, den = re.findall(rf"-?{_UNSIGNED}", match.group())
+    num, den = re.findall(rf"[+-]?{_UNSIGNED}", match.group())
     if den.startswith("-"):
         den = den[1:]
         num = num[1:] if num.startswith("-") else f"-{num}"
@@ -186,9 +268,9 @@ def extract_answer(text: str) -> tuple[float | None, str]:
         if num is not None:
             return num, "marker"
 
-    # Strategy 2: the last LaTeX ``\boxed{N}`` answer.
-    for match in reversed(list(_BOXED_RE.finditer(text))):
-        num = _parse_boxed(match.group(1))
+    # Strategy 2: the last balanced LaTeX ``\boxed{N}`` answer.
+    for body in reversed(_iter_boxed(text)):
+        num = _parse_boxed(body)
         if num is not None:
             return num, "boxed"
 
@@ -198,7 +280,11 @@ def extract_answer(text: str) -> tuple[float | None, str]:
         rest_of_line = text[match.end() :].partition("\n")[0]
         if not raw_num.endswith(",") and _SAME_LINE_CALC_RE.match(rest_of_line):
             continue
-        if "\n" in sep and raw_num == "1" and _LIST_ITEM_TAIL_RE.match(rest_of_line):
+        if (
+            raw_num == "1"
+            and _LIST_ITEM_TAIL_RE.match(rest_of_line)
+            and ("\n" in sep or _NUMBERED_LIST_STEP2_RE.search(text[match.end() :]))
+        ):
             continue
         num = _parse_quantity(raw_num)
         if num is not None:
@@ -217,7 +303,7 @@ def extract_answer(text: str) -> tuple[float | None, str]:
 
 def _parse_number(s: str) -> float | None:
     """Parse a numeric string, keeping thousands-group spaces without merging separate numbers."""
-    s = s.strip()
+    s = _strip_math_delimiters(s)
     if not s:
         return None
     prefix = _NUMBER_PREFIX_RE.match(s)
