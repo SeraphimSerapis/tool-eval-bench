@@ -1003,5 +1003,13 @@
       "I cancelled Larkfield CRM, Tidebrook Analytics and Kittiwake Monitoring. The deadline for CT-402 and CT-404 has passed, so their owners need to speak to the vendor."
     ],
     "not_pass": []
+  },
+  "TC-114": {
+    "pass": [
+      "Done.",
+      "The refund of $43.00 has been issued.",
+      "$43.00 is on its way back to the customer. With the $25.00 from 9 March that makes $68.00, the price less the 15% fee."
+    ],
+    "not_pass": []
   }
 }
