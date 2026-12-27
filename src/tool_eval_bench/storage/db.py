@@ -88,6 +88,23 @@ def _json_field(column: str, key: str) -> str:
     return f"json_extract(CASE WHEN json_valid({column}) THEN {column} END, '$.{key}')"
 
 
+def _json_array_len(column: str, key: str) -> str:
+    """SQL counting elements of a top-level JSON array, 0 when invalid or not an array."""
+    guarded = f"CASE WHEN json_valid({column}) THEN {column} END"
+    return f"CASE WHEN json_type({guarded}, '$.{key}') = 'array' THEN json_array_length({guarded}, '$.{key}') ELSE 0 END"
+
+
+def _safe_json_loads(raw: Any) -> dict[str, Any] | None:
+    """Decode *raw* into a dict, returning None on malformed or non-object JSON."""
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError, RecursionError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 _invocation_session: ContextVar[str | None] = ContextVar(
     "tool_eval_bench_invocation_session", default=None
 )
@@ -875,19 +892,17 @@ class RunRepository:
         )
         query = (
             "SELECT run_id, created_at, status, model, run_type, "
-            "json_extract(config_json, '$.model'), "
-            "json_extract(config_json, '$.reviewer.model'), "
-            "json_extract(config_json, '$.label'), "
-            "json_extract(config_json, '$.backend'), "
-            "json_extract(config_json, '$.scenario_count'), "
-            "json_extract(metadata_json, '$.label'), "
-            "json_extract(metadata_json, '$.backend'), "
-            "json_extract(scores_json, '$.final_score'), "
-            "json_extract(scores_json, '$.rating'), "
-            "CASE WHEN json_type(scores_json, '$.safety_warnings') = 'array' "
-            "THEN json_array_length(scores_json, '$.safety_warnings') ELSE 0 END, "
-            "CASE WHEN json_type(scores_json, '$.scenario_results') = 'array' "
-            "THEN json_array_length(scores_json, '$.scenario_results') ELSE 0 END, "
+            f"{_json_field('config_json', 'model')}, "
+            f"{_json_field('config_json', 'reviewer.model')}, "
+            f"{_json_field('config_json', 'label')}, "
+            f"{_json_field('config_json', 'backend')}, "
+            f"{_json_field('config_json', 'scenario_count')}, "
+            f"{_json_field('metadata_json', 'label')}, "
+            f"{_json_field('metadata_json', 'backend')}, "
+            f"{_json_field('scores_json', 'final_score')}, "
+            f"{_json_field('scores_json', 'rating')}, "
+            f"{_json_array_len('scores_json', 'safety_warnings')}, "
+            f"{_json_array_len('scores_json', 'scenario_results')}, "
             "CASE WHEN COALESCE(run_type, 'tool_eval') != 'tool_eval' THEN scores_json ELSE NULL END, "
             "CASE WHEN COALESCE(run_type, 'tool_eval') != 'tool_eval' THEN config_json ELSE NULL END "
             "FROM scenario_runs"
@@ -898,8 +913,6 @@ class RunRepository:
             rows = conn.execute(query, params).fetchall()
         summaries: list[dict[str, Any]] = []
         for r in rows:
-            scores_raw = r[16]
-            config_raw = r[17]
             summaries.append(
                 {
                     "run_id": r[0],
@@ -914,8 +927,8 @@ class RunRepository:
                     "final_score": r[12],
                     "rating": r[13],
                     "safety_warnings_count": int(r[14] or 0),
-                    "scores": json.loads(scores_raw) if scores_raw else None,
-                    "config": json.loads(config_raw) if config_raw else None,
+                    "scores": _safe_json_loads(r[16]),
+                    "config": _safe_json_loads(r[17]),
                 }
             )
         return summaries
