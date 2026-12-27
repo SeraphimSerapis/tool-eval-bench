@@ -40,7 +40,7 @@ from tool_eval_bench.domain.filler import (
     FILLER_PARAGRAPHS,
     build_filler_text,
 )
-from tool_eval_bench.domain.measurement import MeasurementClientFactory
+from tool_eval_bench.domain.measurement import MeasurementClientFactory, parse_tokenize_count
 from tool_eval_bench.domain.models import ChatMessage, RunContext
 from tool_eval_bench.utils.prometheus import metric_series
 
@@ -389,10 +389,7 @@ async def count_tokens(
         async with client_factory(base_url=base_url, api_key=api_key, timeout=10.0) as client:
             resp = await client.tokenize(model=model, text=text)
             resp.raise_for_status()
-            data = resp.json()
-            count = data.get("count")
-            if isinstance(count, int) and count >= 0:
-                return count
+            return parse_tokenize_count(resp.json())
     except Exception as exc:
         logger.debug("Token counting via /tokenize failed: %s", exc)
     return None

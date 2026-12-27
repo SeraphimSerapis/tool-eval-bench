@@ -114,3 +114,21 @@ class MeasurementClientFactory(Protocol):
         credentials or connection limits; the adapter layer supplies both.
         """
         ...
+
+
+def parse_tokenize_count(data: Any) -> int | None:
+    """Parse a ``/tokenize`` JSON response into a non-negative token count, or None.
+
+    Accepts ``{"count": <non-negative int>}`` (excluding ``bool``) or
+    ``{"tokens": <list>}``. Rejects malformed bodies, booleans, negative
+    counts, and string ``tokens`` values.
+    """
+    if not isinstance(data, Mapping):
+        return None
+    count = data.get("count")
+    if type(count) is int and count >= 0:
+        return count
+    tokens = data.get("tokens")
+    if isinstance(tokens, list):
+        return len(tokens)
+    return None

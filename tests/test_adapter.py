@@ -3793,3 +3793,33 @@ def test_openai_stream_reused_index_splits_new_calls_and_merges_same_name_contin
         ("f0", {"a": 1}),
         ("f1", {"b": 2}),
     ]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ('{"s":"\\uD83D', {"s": ""}),
+        ('{"s":"\\uD83D\\', {"s": ""}),
+        ('{"s":"\\uD83D\\u', {"s": ""}),
+        ('{"s":"\\uD83D\\uDE', {"s": ""}),
+        ('{"s":"\\\\\\uD83D', {"s": "\\"}),
+        ('{"s":"\\\\uD83D', {"s": "\\uD83D"}),
+        ('{"s":"\\uD800', {"s": ""}),
+        ('{"s":"\\uDBFF', {"s": ""}),
+        ('{"s":"\\uD7FF', {"s": "\ud7ff"}),
+        ('{"s":"\\uE000', {"s": "\ue000"}),
+        ('{"s":"\\uD83D\\uDE00', {"s": "\U0001f600"}),
+        ('{"s":"\\uD83D\\uDE00\\uD83D', {"s": "\U0001f600"}),
+        ('{"s":"\\uD83D\\uD83D', {"s": ""}),
+    ],
+)
+def test_repair_json_object_strips_trailing_unpaired_high_surrogates(
+    raw: str, expected: dict[str, str]
+) -> None:
+    from tool_eval_bench.utils.json_repair import repair_json_object
+
+    repaired = repair_json_object(raw)
+    parsed = json.loads(repaired)
+    assert parsed == expected
+    # Must round-trip cleanly through strict UTF-8 / ensure_ascii=False sinks.
+    json.dumps(parsed, ensure_ascii=False).encode("utf-8")

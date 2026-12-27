@@ -1501,3 +1501,34 @@ async def test_calibrate_pressure_result_non_mutating_and_skips_redundant_recoun
     assert ext_msgs[0]["content"] == orig_ext
     assert ext_est.source == "estimated" and ext_est.token_count == 2000
     assert len(ext_est.messages[0]["content"]) > len(orig_ext)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ({"count": 7}, 7),
+        ({"count": 0}, 0),
+        ({"tokens": [1, 2, 3]}, 3),
+        ({"count": True}, None),
+        ({"count": False}, None),
+        ({"count": -1}, None),
+        ({"tokens": "abc"}, None),
+        ([1, 2, 3], None),
+        (42, None),
+    ],
+)
+async def test_count_tokens_parses_tokenize_responses_strictly(
+    body: object, expected: int | None
+) -> None:
+    from tests.conftest import MeasurementTestClient
+    from tool_eval_bench.runner.context_pressure import count_tokens
+
+    transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=body))
+    result = await count_tokens(
+        "hello",
+        "http://localhost:8000",
+        "m",
+        client_factory=lambda **_kw: MeasurementTestClient(transport=transport),
+    )
+    assert result == expected

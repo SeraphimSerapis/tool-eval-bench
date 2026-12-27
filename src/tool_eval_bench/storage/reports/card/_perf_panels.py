@@ -9,6 +9,7 @@ from tool_eval_bench.storage.reports.card import _format as fmt
 from tool_eval_bench.storage.reports.card._data import (
     cap_note,
     concurrency_series,
+    decode_callout,
     has_long_context,
     single_stream,
     stream_concurrency,
@@ -262,20 +263,8 @@ def _depth_axis(plot: Box, depths: list[int]) -> tuple[list[float], str]:
 
 
 def _decode_callout(series: list[PerfPoint]) -> tuple[str, str]:
-    """The decode change from the shallowest to the deepest depth.
-
-    A near-zero base makes a percentage meaningless (+29,900%), so the deepest
-    speed is shown instead.
-    """
-    base, last = series[0], series[-1]
-    peak = max(p.tg_tps for p in series)
-    at = f"at {fmt.tokens(last.depth)}"
-    if base.tg_tps <= 0 or base.tg_tps < peak * 0.01:
-        return fmt.rate(last.tg_tps), f"tok/s {at}"
-    change = last.tg_tps / base.tg_tps - 1
-    if abs(change) > 9.99:
-        return fmt.rate(last.tg_tps), f"tok/s {at}"
-    return fmt.signed_percent(change), at
+    """The decode change from the shallowest to the deepest depth."""
+    return decode_callout(series)
 
 
 def _decode_chart(box: Box, series: list[PerfPoint]) -> str:

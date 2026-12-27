@@ -16,7 +16,7 @@ from tool_eval_bench.application.mode_runs import ModeRun, finalize_mode_run
 from tool_eval_bench.cli.headless import report_run_failed, report_run_saved
 from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.domain.redaction import redact_urls
-from tool_eval_bench.domain.spec_decode import suggested_draft_window, window_utilization
+from tool_eval_bench.domain.spec_decode import summarize_spec_samples
 from tool_eval_bench.runner.spec_detection import canonical_spec_method_hint
 from tool_eval_bench.storage.reports.spec_decode import spec_decode_report
 
@@ -160,16 +160,16 @@ def _render_spec_results(
         table.add_row(*row)
     console.print(table)
 
-    if not any(s.acceptance_rate is not None for s in ok_samples):
+    summary = summarize_spec_samples(ok_samples)
+    if not summary.has_acceptance_rate:
         console.print(
             "\n  [dim]ℹ Acceptance rate: not available (optional).[/]\n"
             "  [dim]  Effective t/s (shown above) is the primary metric and already captures MTP/spec-decode speedup.[/]\n"
             "  [dim]  For acceptance rate breakdown, ensure your server exposes /metrics with spec_decode counters[/]\n"
             "  [dim]  (vLLM: enabled by default at http://<host>:<port>/metrics; llama.cpp: start with --metrics flag).[/]"
         )
-        return
 
-    sources = {s.acceptance_source for s in ok_samples if s.acceptance_source}
+    sources = summary.acceptance_sources
     if sources in ({"response"}, {"timings"}):
         kind = "response metrics" if sources == {"response"} else "response timings"
         console.print(
@@ -181,54 +181,41 @@ def _render_spec_results(
             "  [dim]  vLLM can report exact per-request values: start the server with --per-request-spec-decode-metrics summary|detailed[/]"
         )
 
-    step_arrays = [
-        (s.per_step_accepted, s.per_step_drafted)
-        for s in ok_samples
-        if s.per_step_accepted is not None and s.per_step_drafted is not None
-    ]
-    if step_arrays and (per_pos := per_position_acceptance(step_arrays)):
+    if summary.per_position_rates:
         cells = [
             f"[dim]{pos}:[/][{_rate_color(r * 100)}]{r * 100:.0f}%[/{_rate_color(r * 100)}]"
-            for pos, r in enumerate(per_pos)
+            for pos, r in enumerate(summary.per_position_rates)
         ]
         console.print(f"  [dim]Per-position acceptance:[/] {'  '.join(cells)}")
 
-    best = max(ok_samples, key=lambda s: s.acceptance_rate or 0)
-    worst = min(
-        ok_samples,
-        key=lambda s: s.acceptance_rate if s.acceptance_rate is not None else float("inf"),
-    )
-    if best.acceptance_rate is not None and worst.acceptance_rate is not None:
+    if summary.highest_acceptance is not None and summary.lowest_acceptance is not None:
+        best_pt, best_ar = summary.highest_acceptance
+        worst_pt, worst_ar = summary.lowest_acceptance
         console.print(
-            f"\n  [dim]Highest acceptance:[/] [bold]{escape(best.prompt_type)}[/] ({best.acceptance_rate * 100:.1f}%)  "
-            f"[dim]Lowest:[/] [bold]{escape(worst.prompt_type)}[/] ({worst.acceptance_rate * 100:.1f}%)"
+            f"\n  [dim]Highest acceptance:[/] [bold]{escape(best_pt)}[/] ({best_ar * 100:.1f}%)  "
+            f"[dim]Lowest:[/] [bold]{escape(worst_pt)}[/] ({worst_ar * 100:.1f}%)"
         )
 
-    if with_win := [
-        s for s in ok_samples if s.draft_window is not None and s.acceptance_length is not None
-    ]:
-        avg_win = sum(s.draft_window for s in with_win) / len(with_win)
-        avg_tau = sum(s.acceptance_length for s in with_win) / len(with_win)
-        util = (window_utilization(avg_tau, avg_win) or 0.0) * 100
-        avg_waste = (
-            sum(s.waste_ratio for s in with_win if s.waste_ratio is not None) / len(with_win) * 100
+    if (dw := summary.draft_window) is not None:
+        u_style = (
+            "green"
+            if dw.utilization_pct >= 50
+            else ("yellow" if dw.utilization_pct >= 25 else "red")
         )
-        u_style = "green" if util >= 50 else ("yellow" if util >= 25 else "red")
+        avg_waste_str = f"{dw.avg_waste_pct:.0f}%" if dw.avg_waste_pct is not None else "—"
         console.print(
-            f"  [dim]Draft window:[/] [{u_style}]{avg_tau - 1:.1f}/{avg_win:.0f} drafted positions accepted "
-            f"({util:.0f}% utilization)[/{u_style}]  [dim]Avg waste: {avg_waste:.0f}%[/]"
+            f"  [dim]Draft window:[/] [{u_style}]{dw.avg_tau - 1:.1f}/{dw.avg_window:.0f} drafted positions accepted "
+            f"({dw.utilization_pct:.0f}% utilization)[/{u_style}]  [dim]Avg waste: {avg_waste_str}[/]"
         )
-        if util < 50 and (optimal := suggested_draft_window(avg_tau, avg_win)) is not None:
+        if dw.utilization_pct < 50 and dw.suggested_window is not None:
             console.print(
-                f"  [yellow]💡 Consider reducing num_speculative_tokens to ~{optimal} (currently ~{avg_win:.0f})[/]"
+                f"  [yellow]💡 Consider reducing num_speculative_tokens to ~{dw.suggested_window} (currently ~{dw.avg_window:.0f})[/]"
             )
 
-    if not has_speedup and (with_steps := [s for s in ok_samples if s.verify_steps_per_s]):
-        ceilings = [
-            s.effective_tg_tps / s.verify_steps_per_s for s in with_steps if s.verify_steps_per_s
-        ]
+    if not has_speedup and summary.speedup_ceiling_range is not None:
+        lo_ceiling, hi_ceiling = summary.speedup_ceiling_range
         console.print(
-            f"  [dim]Speedup ceiling:[/] [bold]{min(ceilings):.1f}–{max(ceilings):.1f}x[/] "
+            f"  [dim]Speedup ceiling:[/] [bold]{lo_ceiling:.1f}–{hi_ceiling:.1f}x[/] "
             "[dim](eff t/s ÷ verify steps/s; the real figure needs --baseline-tgs from a run without speculation)[/]"
         )
 

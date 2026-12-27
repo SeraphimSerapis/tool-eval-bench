@@ -964,6 +964,63 @@ def test_list_session_summaries_projects_without_tool_eval_blobs(tmp_path) -> No
         }
 
 
+@pytest.mark.asyncio
+async def test_list_web_summaries_guards_malformed_json_and_serves_api(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    db_path = str(data_dir / "benchmarks.sqlite")
+    monkeypatch.chdir(tmp_path)
+    with RunRepository(db_path=db_path) as repo:
+        repo.upsert_scenario_run(_sample_run("valid-tool", final_score=88))
+        with closing(sqlite3.connect(db_path)) as conn, conn:
+            conn.executemany(
+                "INSERT INTO scenario_runs(run_id, created_at, status, model, config_json, scores_json, metadata_json, run_type) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        "bad-tool",
+                        "2099-10-14T14:00:00Z",
+                        "completed",
+                        "Qwen/Qwen3-8B",
+                        "{bad-cfg",
+                        "{bad-scores",
+                        "{bad-meta",
+                        "tool_eval",
+                    ),
+                    (
+                        "bad-perf",
+                        "2099-10-14T15:00:00Z",
+                        "completed",
+                        "Qwen/Qwen3-8B",
+                        "[1,2,3]",
+                        "{bad-scores",
+                        "{bad-meta",
+                        "perf",
+                    ),
+                ],
+            )
+
+        rows = {r["run_id"]: r for r in repo.list_web_summaries(limit=10)}
+        assert rows["valid-tool"]["final_score"] == 88
+        assert rows["bad-tool"]["final_score"] is None
+        assert rows["bad-tool"]["safety_warnings_count"] == 0
+        assert rows["bad-tool"]["scenario_count"] == 0
+        assert rows["bad-perf"]["scores"] is None
+        assert rows["bad-perf"]["config"] is None
+
+    app = create_app(token=TEST_TOKEN)
+    async with web_client(app) as client:
+        resp = await client.get("/api/runs")
+        assert resp.status_code == 200
+        by_id = {r["run_id"]: r for r in resp.json()["runs"]}
+        assert {"valid-tool", "bad-tool", "bad-perf"} <= set(by_id)
+
+
 def test_inspector_lazy_trace_fetch_patch_and_category_a11y_via_node() -> None:
     import json
     import shutil

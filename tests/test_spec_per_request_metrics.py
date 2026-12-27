@@ -732,3 +732,80 @@ async def test_zero_draft_response_preserves_prometheus_while_inactive(
 
 async def _next_async(it):
     return next(it)
+
+
+def test_spec_summary_cli_and_report_parity_for_waste_and_draft_only() -> None:
+    import io
+    from types import SimpleNamespace
+
+    from tool_eval_bench.cli.spec_bench import _render_spec_results
+
+    def _render_cli(samples: list[object]) -> str:
+        buf = io.StringIO()
+        con = Console(file=buf, width=140, force_terminal=False, no_color=True)
+        _render_spec_results(con, samples, per_position_acceptance=None)
+        return buf.getvalue()
+
+    mixed = [
+        SimpleNamespace(
+            prompt_type="code",
+            depth=0,
+            effective_tg_tps=120.0,
+            tg_tps=100.0,
+            acceptance_rate=0.4,
+            acceptance_rate_range=None,
+            waste_ratio=0.6,
+            acceptance_length=2.2,
+            draft_window=4,
+            draft_tps=150.0,
+            verify_steps_per_s=50.0,
+            speedup_ratio=None,
+            ttft_ms=10.0,
+            total_ms=100.0,
+            tg_tokens=50,
+            acceptance_source="response",
+            per_step_accepted=None,
+            per_step_drafted=None,
+        ),
+        SimpleNamespace(
+            prompt_type="filler",
+            depth=0,
+            effective_tg_tps=110.0,
+            tg_tps=95.0,
+            acceptance_rate=0.5,
+            acceptance_rate_range=None,
+            waste_ratio=None,
+            acceptance_length=2.2,
+            draft_window=4,
+            draft_tps=140.0,
+            verify_steps_per_s=50.0,
+            speedup_ratio=None,
+            ttft_ms=12.0,
+            total_ms=110.0,
+            tg_tokens=50,
+            acceptance_source="response",
+            per_step_accepted=None,
+            per_step_drafted=None,
+        ),
+    ]
+
+    def _render_md(samples: list[object]) -> str:
+        report = spec_decode_report("m", samples, label=None, temperature=0.0)
+        return "\n".join((*report.header, *report.body))
+
+    cli_mixed = _render_cli(mixed)
+    md_mixed = _render_md(mixed)
+    assert "Avg waste: 60%" in cli_mixed
+    assert "| Avg Waste | 60% |" in md_mixed
+
+    all_none = [
+        SimpleNamespace(**{**vars(s), "waste_ratio": None, "acceptance_rate": None}) for s in mixed
+    ]
+    cli_draft_only = _render_cli(all_none)
+    md_draft_only = _render_md(all_none)
+    assert "Acceptance source:" in cli_draft_only
+    assert "Draft window:" in cli_draft_only
+    assert "Avg waste: —" in cli_draft_only
+    assert "Speedup ceiling:" in cli_draft_only
+    assert "- **Acceptance Source**: per-request response metrics (exact)" in md_draft_only
+    assert "| Avg Waste | — |" in md_draft_only

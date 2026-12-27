@@ -13,6 +13,7 @@ from tool_eval_bench.storage.reports.card._data import (
     pp_tg_label,
     preset_label,
     single_stream,
+    split_model_org,
     version_label,
     window_capped,
 )
@@ -110,7 +111,7 @@ def _model_lines(
 def _model_name(x: float, y: float, data: CardData, size: int, lines: list[str]) -> str:
     """Model name with the organisation prefix (``org/``) dimmed."""
     model = clean(data.model)
-    org = model[: model.rfind("/") + 1] if "/" in model else ""
+    org, _ = split_model_org(model)
     out = []
     for i, line_text in enumerate(lines):
         baseline = y + i * size * 1.08

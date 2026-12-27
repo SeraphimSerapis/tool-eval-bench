@@ -1253,3 +1253,27 @@ def test_stream_accumulator_phases_guards_and_engine_fallback(
         acc2.consume_chunk({"choices": [{"delta": {"content": "ignored"}}]}, s_eng) is None
         and acc2.visible_chunks == 2
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ({"count": 7}, 7),
+        ({"count": 0}, None),
+        ({"tokens": [1, 2, 3]}, 3),
+        ({"count": True}, None),
+        ({"count": False}, None),
+        ({"count": -1}, None),
+        ({"tokens": "abc"}, None),
+        ([1, 2, 3], None),
+        (42, None),
+    ],
+)
+async def test_tokenize_text_parses_responses_strictly(body: object, expected: int | None) -> None:
+    from tests.conftest import MeasurementTestClient
+    from tool_eval_bench.runner.throughput import _tokenize_text
+
+    transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=body))
+    async with MeasurementTestClient(transport=transport) as client:
+        assert await _tokenize_text(client, "http://localhost:8000", "m", "hello", None) == expected

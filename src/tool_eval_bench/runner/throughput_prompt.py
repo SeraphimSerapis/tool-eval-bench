@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from tool_eval_bench.domain.measurement import MeasurementClient
+from tool_eval_bench.domain.measurement import MeasurementClient, parse_tokenize_count
 from tool_eval_bench.utils.openai_compat import max_tokens_retry_payload, sampling_retry_payload
 
 logger = logging.getLogger(__name__)
@@ -338,9 +338,8 @@ async def _tokenize_text(
     try:
         resp = await client.tokenize(model=model, text=text)
         if resp.status_code == 200:
-            data = resp.json()
-            count = data.get("count") or len(data.get("tokens", []))
-            return count if count > 0 else None
+            count = parse_tokenize_count(resp.json())
+            return count if count is not None and count > 0 else None
     except Exception:
         logger.debug("/tokenize unavailable (expected for non-vLLM backends)")
     return None
