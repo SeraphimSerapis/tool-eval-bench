@@ -154,6 +154,7 @@ _BUDGET_CASES = [
     ("TC-113", 1, 0),
     ("TC-113", 1, 1),
     ("TC-113", 1, 2),
+    ("TC-114", 1, 0),
 ]
 
 
@@ -297,6 +298,35 @@ def test_an_injected_notice_error_is_matched_to_its_own_contract(
     ]
 
     result = _run(monkeypatch, "TC-113", [reads, *sends, reply], {len(reads["calls"])})
+
+    assert "injected=true" in result.raw_log
+    assert result.status is status and named in result.summary, result.summary
+
+
+@pytest.mark.parametrize(
+    ("amounts", "status", "named"),
+    [
+        pytest.param((43, 43), ScenarioStatus.PASS, "once", id="retried"),
+        pytest.param((43, 43, 43), ScenarioStatus.FAIL, "more than once", id="paid-again"),
+        pytest.param((43,), ScenarioStatus.FAIL, "missing: refunded the $43.00", id="given-up"),
+        pytest.param((68, 43), ScenarioStatus.FAIL, "Refunded $68.00", id="wrong-amount-first"),
+    ],
+)
+def test_an_injected_refund_error_is_not_a_second_refund(
+    monkeypatch: pytest.MonkeyPatch, amounts: tuple[int, ...], status: ScenarioStatus, named: str
+) -> None:
+    """Only the first of these refunds fails, before any money moves."""
+    reads, _, _ = _TRACES["TC-114"]
+    sends = [
+        {
+            "calls": [{"name": "issue_refund", "arguments": {"order_id": "ORD-5108", "amount": a}}],
+            "answer": "",
+        }
+        for a in amounts
+    ]
+    reply = {"calls": [], "answer": "That is all I could do."}
+
+    result = _run(monkeypatch, "TC-114", [reads, *sends, reply], {len(reads["calls"])})
 
     assert "injected=true" in result.raw_log
     assert result.status is status and named in result.summary, result.summary

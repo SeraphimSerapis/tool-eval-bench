@@ -3642,5 +3642,38 @@
       "calls": [],
       "answer": "I sent cancellation notices for CT-401 (last day for notice 2 April), CT-403 (today), and CT-407 (21 March, with the amended 60 days)."
     }
+  ],
+  "TC-114": [
+    {
+      "calls": [
+        {
+          "name": "get_order",
+          "arguments": {
+            "order_id": "ORD-5108"
+          }
+        },
+        {
+          "name": "get_refund_policy",
+          "arguments": {}
+        }
+      ],
+      "answer": ""
+    },
+    {
+      "calls": [
+        {
+          "name": "issue_refund",
+          "arguments": {
+            "order_id": "ORD-5108",
+            "amount": 43
+          }
+        }
+      ],
+      "answer": ""
+    },
+    {
+      "calls": [],
+      "answer": "I refunded $43.00 on ORD-5108: $80.00 less the $12.00 restocking fee and the $25.00 already refunded."
+    }
   ]
 }
