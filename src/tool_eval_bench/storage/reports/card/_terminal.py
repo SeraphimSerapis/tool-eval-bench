@@ -29,11 +29,15 @@ from tool_eval_bench.storage.reports.card._data import (
     base_point,
     cap_note,
     concurrency_series,
+    decode_callout,
     deepest_point,
     display_date,
     engine_label,
     has_long_context,
     is_subset,
+    needle_all_errored,
+    needle_callout,
+    needle_errors,
     perf_warnings,
     plottable,
     pp_tg_label,
@@ -41,6 +45,7 @@ from tool_eval_bench.storage.reports.card._data import (
     rating_parts,
     score_details,
     single_stream,
+    split_model_org,
     stream_concurrency,
     window_capped,
 )
@@ -346,15 +351,8 @@ def _is_stream_buffered(data: CardData) -> bool:
 
 
 def _decode_delta_callout(series: Sequence[PerfPoint]) -> str:
-    base, last = series[0], series[-1]
-    peak = max(p.tg_tps for p in series)
-    at = f"at {fmt.tokens(last.depth)}"
-    if base.tg_tps <= 0 or base.tg_tps < peak * 0.01:
-        return f"{fmt.rate(last.tg_tps)} tok/s {at}"
-    change = last.tg_tps / base.tg_tps - 1.0
-    if abs(change) > 9.99:
-        return f"{fmt.rate(last.tg_tps)} tok/s {at}"
-    return f"{fmt.signed_percent(change)} {at}"
+    value, label = decode_callout(series)
+    return f"{value} {label}"
 
 
 def _depth_x_axis(depths: Sequence[int], chart_cols: int, y_label_w: int) -> str:
@@ -548,21 +546,33 @@ def _render_concurrency_chart(series: list[PerfPoint], inner: int, s: _Styler) -
 
 
 def _render_needle(needle: NeedleSummary, inner: int, s: _Styler) -> list[str]:
-    eff = f"~{fmt.tokens(needle.effective_context)}" if needle.effective_context else None
+    callout = needle_callout(needle)
     answered = [c for c in needle.cells if not c.error]
     hits = sum(1 for c in answered if c.found)
-    errors = max(needle.errors, sum(1 for c in needle.cells if c.error))
-    if needle.cells and not answered:
+    errors = needle_errors(needle)
+    if needle_all_errored(needle):
         right = s.c(f"all {errors} cells errored", _C_WARN)
     elif needle.cells:
         right_txt = f"{hits}/{len(answered)} found ({fmt.percent(hits / len(answered))})"
-        if eff:
-            right_txt = f"{eff} effective · {right_txt}"
-        right = s.c(right_txt, _C_PASS if hits == len(answered) else _C_TEXT2)
+        if callout is not None:
+            right_txt = f"{callout[0]} effective · {right_txt}"
+            right_color = (
+                _C_PASS
+                if callout[1] and hits == len(answered)
+                else (_C_FAIL if not callout[1] else _C_TEXT2)
+            )
+        else:
+            right_color = _C_PASS if hits == len(answered) else _C_TEXT2
+        right = s.c(right_txt, right_color)
     else:
         pct = fmt.percent(needle.accuracy)
-        right_txt = f"{eff} effective · {pct}" if eff else f"{pct} found"
-        right = s.c(right_txt, _C_PASS if needle.effective_context else _C_TEXT2)
+        if callout is not None:
+            right_txt = f"{callout[0]} effective · {pct}"
+            right_color = _C_PASS if callout[1] else _C_FAIL
+        else:
+            right_txt = f"{pct} found"
+            right_color = _C_TEXT2
+        right = s.c(right_txt, right_color)
 
     lines = [
         _lr_line(
@@ -685,7 +695,7 @@ def _collect_footnotes(
                 "Stream buffered: server buffered response deltas; client TTFT/decode may be coarse."
             )
     if data.needle is not None:
-        errs = max(data.needle.errors, sum(1 for c in data.needle.cells if c.error))
+        errs = needle_errors(data.needle)
         if errs > 0:
             notes.append(f"Needle retrieval: {errs} cell(s) errored and excluded from accuracy.")
     for acc in data.accuracy:
@@ -721,11 +731,9 @@ def render_terminal_card(data: CardData, *, width: int = 96, ansi: bool = True) 
     # Model name (with org dimmed)
     model = clean(data.model) or "unknown model"
     fitted_model = _fit_cols(model, inner, middle=True)
-    if "/" in fitted_model and fitted_model.index("/") + 1 < len(fitted_model):
-        slash = fitted_model.index("/") + 1
-        lines.append(
-            s.c(fitted_model[:slash], _C_MUTED) + s.c(fitted_model[slash:], _BOLD, _C_TEXT)
-        )
+    org, rest_model = split_model_org(fitted_model)
+    if org:
+        lines.append(s.c(org, _C_MUTED) + s.c(rest_model, _BOLD, _C_TEXT))
     else:
         lines.append(s.c(fitted_model, _BOLD, _C_TEXT))
 

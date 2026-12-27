@@ -1460,3 +1460,47 @@ def test_comparison_non_finite_empty_names_and_category_order_parity() -> None:
     assert relative_delta(10.0, -1.0) == ("—", "muted")
     assert pp_delta(math.nan, 0.5) == ("—", "muted")
     assert category_delta(math.nan, 50.0) == ("—", "muted")
+
+
+def test_terminal_single_card_shared_helper_parity() -> None:
+    from tool_eval_bench.domain.card import CardData, NeedleCell, NeedleSummary
+    from tool_eval_bench.storage.reports.card._data import split_model_org
+    from tool_eval_bench.storage.reports.card._terminal import render_terminal_card
+
+    # Multi-slash model dims the entire prefix up to the last slash.
+    assert split_model_org("hf.co/Qwen/Qwen3-32B-GGUF") == ("hf.co/Qwen/", "Qwen3-32B-GGUF")
+    card_ansi = render_terminal_card(
+        CardData(
+            model="hf.co/Qwen/Qwen3-32B-GGUF",
+            created_at="2026-03-20T00:00:00Z",
+            tool_version="0.1.0",
+            needle=NeedleSummary(accuracy=math.nan, errors=4, effective_context=None, cells=()),
+        ),
+        width=96,
+        ansi=True,
+    )
+    assert "hf.co/Qwen/\x1b[0m" in card_ansi
+    assert "all 4 cells errored" in card_ansi
+    assert "n/a found" not in card_ansi
+
+    # Answered-but-failed needle grid reports <4K effective context callout in terminal card.
+    failed_grid = render_terminal_card(
+        CardData(
+            model="org/model",
+            created_at="2026-03-20T00:00:00Z",
+            tool_version="0.1.0",
+            needle=NeedleSummary(
+                accuracy=0.0,
+                errors=0,
+                effective_context=None,
+                cells=(
+                    NeedleCell(context_tokens=4096, depth_percent=0.0, found=False, error=False),
+                    NeedleCell(context_tokens=8192, depth_percent=0.5, found=False, error=False),
+                ),
+            ),
+        ),
+        width=96,
+        ansi=False,
+    )
+    assert "<4K effective" in failed_grid
+    assert "0/2 found (0%)" in failed_grid

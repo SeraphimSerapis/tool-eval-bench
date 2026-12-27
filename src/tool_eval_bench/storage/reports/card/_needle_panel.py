@@ -6,6 +6,15 @@ import math
 
 from tool_eval_bench.domain.card import CardData, NeedleSummary
 from tool_eval_bench.storage.reports.card import _format as fmt
+from tool_eval_bench.storage.reports.card._data import (
+    needle_all_errored as _all_errored,
+)
+from tool_eval_bench.storage.reports.card._data import (
+    needle_callout as _shared_needle_callout,
+)
+from tool_eval_bench.storage.reports.card._data import (
+    needle_errors as needle_errors,
+)
 from tool_eval_bench.storage.reports.card._primitives import (
     LABEL,
     MID,
@@ -70,30 +79,17 @@ def needle_panel(box: Box, data: CardData) -> str:
     return "".join(out)
 
 
-def needle_errors(needle: NeedleSummary) -> int:
-    return max(needle.errors, sum(c.error for c in needle.cells))
-
-
-def _all_errored(needle: NeedleSummary) -> bool:
-    if needle.cells:
-        return all(c.error for c in needle.cells)
-    return needle.errors > 0 and math.isnan(needle.accuracy)
-
-
 def _needle_callout(needle: NeedleSummary) -> tuple[str, str] | None:
     """The effective context, marked "~" because haystack sizes are token estimates.
 
     When no length passed at every depth the callout says retrieval failed below
     the smallest length tried; when nothing was answered there is no callout.
     """
-    if _all_errored(needle):
+    result = _shared_needle_callout(needle)
+    if result is None:
         return None
-    if needle.effective_context:
-        return f"~{fmt.tokens(needle.effective_context)}", PASS
-    answered = [c.context_tokens for c in needle.cells if not c.error]
-    if answered:
-        return f"<{fmt.tokens(min(answered))}", FAIL
-    return None
+    label, ok = result
+    return label, PASS if ok else FAIL
 
 
 def _needle_summary(body: Box, needle: NeedleSummary) -> str:

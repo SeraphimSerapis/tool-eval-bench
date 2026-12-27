@@ -30,6 +30,7 @@ from tool_eval_bench.storage.reports.card._data import (
     plottable,
     public_version,
     single_stream,
+    split_model_org,
     stream_concurrency,
     version_label,
 )
@@ -281,7 +282,7 @@ def _side_card(
         if second_y > max_second:
             first_y -= second_y - max_second
     model_txt = clean(data.model)
-    org = model_txt[: model_txt.rfind("/") + 1] if "/" in model_txt else ""
+    org, _ = split_model_org(model_txt)
     for i, line_txt in enumerate(lines):
         baseline = first_y + i * size * 1.08
         if org and i == 0 and line_txt.startswith(org):

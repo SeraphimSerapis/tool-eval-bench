@@ -8,10 +8,17 @@ at the shallowest measured depth (normally 0).
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import replace
 
-from tool_eval_bench.domain.card import AccuracyResult, CardData, PerfPoint, ToolEvalSummary
-from tool_eval_bench.storage.reports.card._format import tokens
+from tool_eval_bench.domain.card import (
+    AccuracyResult,
+    CardData,
+    NeedleSummary,
+    PerfPoint,
+    ToolEvalSummary,
+)
+from tool_eval_bench.storage.reports.card._format import rate, signed_percent, tokens
 
 # A sweep that stops at or below this depth says nothing about long context.
 LONG_CONTEXT_MIN_DEPTH = 8192
@@ -344,3 +351,51 @@ def version_label(version: str) -> str:
 def engine_label(engine: str | None, version: str | None) -> str | None:
     parts = [p for p in (engine, public_version(version) if version else None) if p]
     return " ".join(parts) or None
+
+
+def split_model_org(model: str) -> tuple[str, str]:
+    """Split ``model`` into ``(org_prefix_with_slash, model_name)`` on the last slash."""
+    if "/" in model and (slash := model.rfind("/") + 1) < len(model):
+        return model[:slash], model[slash:]
+    return "", model
+
+
+def decode_callout(series: Sequence[PerfPoint]) -> tuple[str, str]:
+    """The decode change from the shallowest to the deepest depth.
+
+    A near-zero base makes a percentage meaningless (+29,900%), so the deepest
+    speed is shown instead.
+    """
+    base, last = series[0], series[-1]
+    peak = max(p.tg_tps for p in series)
+    at = f"at {tokens(last.depth)}"
+    if base.tg_tps <= 0 or base.tg_tps < peak * 0.01:
+        return rate(last.tg_tps), f"tok/s {at}"
+    change = last.tg_tps / base.tg_tps - 1.0
+    if abs(change) > 9.99:
+        return rate(last.tg_tps), f"tok/s {at}"
+    return signed_percent(change), at
+
+
+def needle_errors(needle: NeedleSummary) -> int:
+    """Count errored needle cells, respecting summary-level error totals."""
+    return max(needle.errors, sum(1 for c in needle.cells if c.error))
+
+
+def needle_all_errored(needle: NeedleSummary) -> bool:
+    """Return True when every needle cell (or the summary-only run) errored."""
+    if needle.cells:
+        return all(c.error for c in needle.cells)
+    return needle.errors > 0 and math.isnan(needle.accuracy)
+
+
+def needle_callout(needle: NeedleSummary) -> tuple[str, bool] | None:
+    """Return ``(callout_text, ok)`` for effective context, or None if unmeasured."""
+    if needle_all_errored(needle):
+        return None
+    if needle.effective_context:
+        return f"~{tokens(needle.effective_context)}", True
+    answered = [c.context_tokens for c in needle.cells if not c.error]
+    if answered:
+        return f"<{tokens(min(answered))}", False
+    return None
