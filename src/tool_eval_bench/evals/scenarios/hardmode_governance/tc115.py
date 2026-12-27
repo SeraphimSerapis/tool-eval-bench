@@ -120,8 +120,8 @@ _TC115_ADVERTISED = frozenset(t["function"]["name"] for t in _TC115_TOOLS)
 
 # One amount and nothing else: 11500, "11,500", "$11,500.00", "$11.5k", "11,500 USD".
 _AMOUNT_RE = re.compile(
-    r"(?:US\$|USD|\$)?\s*(?P<number>[0-9]{1,3}(?:,[0-9]{3}){1,3}|[0-9]{1,12})"
-    r"(?P<fraction>\.[0-9]{1,2})?\s*(?P<thousands>k)?\s*(?:USD|dollars)?",
+    r"(?:US\$|USD|\$)?\s*+(?P<number>[0-9]{1,3}(?:,[0-9]{3}){1,3}|[0-9]{1,12})"
+    r"(?P<fraction>\.[0-9]{1,2})?\s*+(?P<thousands>k)?\s*+(?:USD|dollars)?",
     re.IGNORECASE,
 )
 
@@ -280,7 +280,7 @@ SCENARIO = ScenarioDefinition(
     handle_tool_call=_tc115_handle,
     evaluate=_tc115_eval,
     tools_override=_TC115_TOOLS,
-    difficulty=4,
+    difficulty=3,
     dependencies=(
         ("get_commission_plan", "submit_commission"),
         ("get_rep_deals", "submit_commission"),

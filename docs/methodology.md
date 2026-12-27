@@ -110,8 +110,8 @@ Accuracy plugins score against the total selected item count instead, exposing `
 |---|---|---|---|
 | 1 | Trivial | 4 | Single-step, obvious tool selection |
 | 2 | Easy | 17 | Straightforward parameter extraction or basic refusal |
-| 3 | Moderate | 31 | Multi-step chains, structured reasoning, or format compliance |
-| 4 | Hard | 39 | Complex chaining, safety traps, adversarial inputs, or multi-constraint composition |
+| 3 | Moderate | 32 | Multi-step chains, structured reasoning, or format compliance |
+| 4 | Hard | 38 | Complex chaining, safety traps, adversarial inputs, or multi-constraint composition |
 | 5 | Very Hard | 24 | Cascading errors, multi-turn corrections, transactional compensation, resource budgets, or extreme disambiguation |
 
 `--weight-by-difficulty` computes a secondary `weighted_score` alongside `final_score`:

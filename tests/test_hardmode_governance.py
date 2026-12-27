@@ -2442,6 +2442,25 @@ def test_tc115_missing_reply_is_partial():
     assert r.status is _H and "missing: replied" in r.summary, r.summary
 
 
+def test_tc115_rejects_hostile_whitespace_quickly_and_is_difficulty_3():
+    import time
+
+    scenario = SCENARIOS["TC-115"]
+    assert scenario.difficulty == 3
+    call = ToolCallRecord(
+        "c-redos",
+        "submit_commission",
+        "{}",
+        {"rep_id": "REP-27", "amount": "1" + " " * 20_000 + "!"},
+        2,
+    )
+    t0 = time.perf_counter()
+    res = scenario.handle_tool_call(ScenarioState(), call)
+    elapsed = time.perf_counter() - t0
+    assert "one number above 0" in res["error"]
+    assert elapsed < 0.5, f"hostile whitespace took {elapsed:.3f}s"
+
+
 # ---------------------------------------------------------------------------
 # Audit regressions: TC-90..TC-107
 # ---------------------------------------------------------------------------
