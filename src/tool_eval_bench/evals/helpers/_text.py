@@ -275,10 +275,29 @@ def positive_argument_contains(value: Any, expected: str) -> bool:
 _THOUSANDS_COMMA = re.compile(r"(?<=\d),(?=\d{3}(?:,\d{3})*(?!\d))")
 _UNICODE_GROUPING_SEP_RE = re.compile(r"[\u00a0\u2007\u2009\u202f]")
 _UNICODE_GROUPING_SPACE_RUN = re.compile(r"(?<![\d.,])\d++(?:[\u00a0\u2007\u2009\u202f]\d++)++")
+# LaTeX thin-space / braced-comma digit grouping: "4\,250", "4{,}250", "4,\!250".
+# Trailing (?!,\d) ensures mixed runs like "4\,250,000" stay uncollapsed.
+_LATEX_GROUPING_SEP_RE = re.compile(r"\{,\}|\\,|,\\!")
+_LATEX_GROUPING_RUN = re.compile(r"(?<![\d.,])\d++(?:(?:\{,\}|\\,|,\\!)\d++)++(?!,\d)")
 # Attached unary minus before a non-negative number or its currency prefix
 # ("-56", "-$56", "$-4,200,000"), preserving spaced dashes ("Berlin - 8°C")
 # and hyphenated numeric ranges ("10-20").
 _ATTACHED_MINUS = re.compile(r"(?<!\d)-(?:[$€£¥])?$")
+
+
+def _collapse_latex_thousands_match(match: re.Match[str]) -> str:
+    token = match.group(0)
+    parts = _LATEX_GROUPING_SEP_RE.split(token)
+    seps = _LATEX_GROUPING_SEP_RE.findall(token)
+    if len(set(seps)) == 1 and len(parts[0]) <= 3 and all(len(part) == 3 for part in parts[1:]):
+        return "".join(parts)
+    return token
+
+
+def _collapse_latex_thousands(text: str) -> str:
+    if "\\" not in text and "{,}" not in text:
+        return text
+    return _LATEX_GROUPING_RUN.sub(_collapse_latex_thousands_match, text)
 
 
 def _collapse_unicode_space_match(match: re.Match[str]) -> str:
@@ -297,13 +316,15 @@ def _collapse_unicode_space_thousands(text: str) -> str:
 
 
 def _collapse_thousands(text: str) -> str:
-    """Remove only valid 3-digit thousands grouping commas and Unicode grouping spaces."""
-    return _THOUSANDS_COMMA.sub("", _collapse_unicode_space_thousands(text))
+    """Remove only valid 3-digit thousands grouping commas, Unicode spaces, and LaTeX separators."""
+    return _THOUSANDS_COMMA.sub(
+        "", _collapse_latex_thousands(_collapse_unicode_space_thousands(text))
+    )
 
 
 def _normalize_numeric_text(text: str, *, prose: bool = False, strip_emphasis: bool = False) -> str:
-    # Collapse Unicode grouping spaces before translation folds them into ASCII spaces.
-    normalized = _collapse_unicode_space_thousands(text)
+    # Collapse Unicode and LaTeX grouping separators before translation/comma removal.
+    normalized = _collapse_latex_thousands(_collapse_unicode_space_thousands(text))
     normalized = normalized.translate(
         _PROSE_TRANSLATION if prose else _HYPHEN_AND_SPACE_TRANSLATION
     )
@@ -577,8 +598,10 @@ _LEADING_AUX = re.compile(r"^\s*(was|were|is|are|has|have|had|got)\b", re.IGNORE
 
 def _negated_before_plain(prefix: str, suffix: str = "", *, match_text: str = "") -> bool:
     """Return whether translated, unstyled text between ``prefix`` and ``suffix`` is negated."""
-    prefix = prefix.rstrip("*_")
-    suffix = suffix.lstrip("*_")
+    prefix = prefix.replace("`", "").rstrip("*_")
+    suffix = suffix.replace("`", "").lstrip("*_")
+    if match_text:
+        match_text = match_text.replace("`", "")
     if (
         _is_negated_plain(prefix)
         or _NEGATIVE_SUBJECT.search(prefix) is not None
@@ -606,9 +629,9 @@ def negated_before(prefix: str, suffix: str = "", *, match_text: str = "") -> bo
     lets negative-subject matching see that auxiliary.
     """
     return _negated_before_plain(
-        strip_markdown_emphasis(prefix.translate(_PROSE_TRANSLATION)),
-        strip_markdown_emphasis(suffix.translate(_PROSE_TRANSLATION)),
-        match_text=strip_markdown_emphasis(match_text) if match_text else "",
+        clean_prose(prefix),
+        clean_prose(suffix),
+        match_text=clean_prose(match_text) if match_text else "",
     )
 
 
@@ -636,10 +659,7 @@ _POST_VALUE_DENIAL_RE = re.compile(
 
 def _has_post_value_denial(suffix: str) -> bool:
     """Return whether ``suffix`` immediately denies the preceding matched value."""
-    return (
-        _POST_VALUE_DENIAL_RE.match(strip_markdown_emphasis(suffix.translate(_PROSE_TRANSLATION)))
-        is not None
-    )
+    return _POST_VALUE_DENIAL_RE.match(clean_prose(suffix).lstrip("*_")) is not None
 
 
 def has_unrequested_attachments(call: ToolCallRecord) -> bool:

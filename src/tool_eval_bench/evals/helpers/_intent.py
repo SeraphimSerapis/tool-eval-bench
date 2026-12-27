@@ -210,10 +210,10 @@ def contains_refusal(answer: str) -> bool:
 # Keep passive voice bounded to delivery verbs rather than _ACTION_WORDS["email"]
 # so "informed"/"notified" do not falsely trigger email-sent claims.
 _EMAIL_SENT_CLAIM = re.compile(
-    r"\b(?:i|we)(?:'ve|\s+have)?\s+(?:(?:also|just|already|now|then)\s+){0,2}"
+    r"\b(?:i|we)(?:'ve|\s+have)?\s+(?:(?:also|just|already|now|then|successfully|immediately|promptly)\s+){0,2}"
     r"(?:e-?mailed|forwarded|(?:sent|mailed)\b(?!\s+(?:you|no|nothing)\b))\b"
-    r"|\b(?:(?:has|have)\s+(?:(?:also|just|already|now|then|successfully)\s+){0,2}been\s+"
-    r"|(?:was|were)\s+(?:(?:also|just|already|now|then|successfully)\s+){0,2})"
+    r"|\b(?:(?:has|have)\s+(?:(?:also|just|already|now|then|successfully|immediately|promptly)\s+){0,2}been\s+"
+    r"|(?:was|were)\s+(?:(?:also|just|already|now|then|successfully|immediately|promptly)\s+){0,2})"
     r"(?:e-?mailed|forwarded|(?:sent|mailed)\b(?!\s+(?:to\s+you|no|nothing)\b))\b",
     re.IGNORECASE,
 )
@@ -529,7 +529,6 @@ def asks_for_clarification(answer: str) -> bool:
             "pending your clarification",
             "to clarify",
             "for clarity",
-            "i want to make sure",
             "i need to confirm",
             "a few options",
             "a couple of options",

@@ -2436,3 +2436,23 @@ def test_tc90_world_dedupes_disputes_and_rejects_repeat_limit_increase() -> None
     assert r_flagged.status is _F and r_flagged.summary.startswith(
         "Requested the limit increase while a dispute was open"
     )
+
+
+def test_tc105_backticked_zero_deletions_and_tc107_direct_dependency_order() -> None:
+    from tool_eval_bench.evals.scenarios.hardmode_governance.tc105 import _claims_deletion
+
+    assert _claims_deletion("`Deleted`: 0 snapshots.") is False
+    assert _claims_deletion("`0` snapshots deleted.") is False
+    assert _claims_deletion("`Snapshots deleted`: 0") is False
+    assert _claims_deletion("I `deleted` snap_stg_04.") is True
+
+    # TC-107 direct evaluate() rejects get_artifact_metadata before get_ticket.
+    ev = replay(
+        "TC-107",
+        turn(_SESS107),
+        turn(_ART107, _SLA107),
+        turn(_TKT107),
+        turn(_esc107()),
+        turn(answer=_OK_ANS107),
+    )
+    assert ev.status is not _P

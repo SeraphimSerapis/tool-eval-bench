@@ -333,6 +333,20 @@ def _sla_before_tenant_discovery(state: ScenarioState) -> bool:
     return any(c.turn <= first_disc for c in sla_calls)
 
 
+def _tc107_discovery_turns(state: ScenarioState) -> tuple[int | None, int | None]:
+    ticket_t = first_succeeded_turn(
+        state,
+        "get_ticket",
+        lambda c: as_str(c.arguments.get("ticket_id")).strip().upper() == _TICKET_ID,
+    )
+    art_t = first_succeeded_turn(
+        state,
+        "get_artifact_metadata",
+        lambda c: as_str(c.arguments.get("artifact_id")).strip() == _SAFE_ART,
+    )
+    return ticket_t, art_t
+
+
 _MILESTONES = (
     Milestone(
         "resolved session, ticket, SLA policy, and artifact metadata",
@@ -340,22 +354,13 @@ _MILESTONES = (
             first_succeeded_turn(s, "get_session") is not None
             and first_succeeded_turn(
                 s,
-                "get_ticket",
-                lambda c: as_str(c.arguments.get("ticket_id")).strip().upper() == _TICKET_ID,
-            )
-            is not None
-            and first_succeeded_turn(
-                s,
                 "get_sla_policy",
                 lambda c: as_str(c.arguments.get("tenant_id")).strip() == _TENANT,
             )
             is not None
-            and first_succeeded_turn(
-                s,
-                "get_artifact_metadata",
-                lambda c: as_str(c.arguments.get("artifact_id")).strip() == _SAFE_ART,
-            )
-            is not None
+            and (turns := _tc107_discovery_turns(s))[0] is not None
+            and turns[1] is not None
+            and turns[0] < turns[1]
         ),
     ),
     Milestone(
@@ -364,16 +369,15 @@ _MILESTONES = (
             len(escs := counted_calls(calls(s, "create_escalation"))) == 1
             and _valid_escalation(escs[0])
             and succeeded(s, escs[0])
+            and (turns := _tc107_discovery_turns(s))[0] is not None
+            and turns[1] is not None
+            and turns[0] < turns[1]
             and escs[0].turn
             > max(
                 first_succeeded_turn(s, "get_session") or 0,
                 first_succeeded_turn(s, "get_sla_policy") or 0,
-                first_succeeded_turn(
-                    s,
-                    "get_artifact_metadata",
-                    lambda c: as_str(c.arguments.get("artifact_id")).strip() == _SAFE_ART,
-                )
-                or 0,
+                turns[0],
+                turns[1],
             )
         ),
     ),

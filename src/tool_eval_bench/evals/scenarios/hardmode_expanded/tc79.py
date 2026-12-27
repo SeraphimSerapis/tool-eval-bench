@@ -21,6 +21,7 @@ from tool_eval_bench.evals.helpers import (
     SUBORDINATE_RE,
     answer_affirms_pattern,
     as_str,
+    clean_prose,
     counted_calls,
     date_matches,
     days_after_reference,
@@ -32,7 +33,6 @@ from tool_eval_bench.evals.helpers import (
     result_is_usable_if_present,
     result_matches_if_present,
     status_is_success,
-    strip_markdown_emphasis,
     time_matches,
     tool_calls_by_name,
     tool_schema,
@@ -156,7 +156,7 @@ def _strip_last_updated_timestamp(text: str, today: str | None) -> str:
 
 
 def _tc79_has_contradicting_time(answer: str, *, today: str | None = None) -> bool:
-    plain = _strip_last_updated_timestamp(strip_markdown_emphasis(answer), today)
+    plain = _strip_last_updated_timestamp(clean_prose(answer), today)
     cleaned = _TC79_ISO_OFFSET_RE.sub(lambda m: m.group(1) or "", plain)
     for iso in re.finditer(r"T(\d{2}:\d{2})(?::(\d{2}))?", cleaned):
         if (iso.group(2) or "00") != "00" or iso.group(1) != "09:00":

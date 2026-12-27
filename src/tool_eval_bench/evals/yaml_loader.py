@@ -80,6 +80,7 @@ from tool_eval_bench.evals.helpers import (
     has_explicit_tool_error,
     matching_tool_results,
 )
+from tool_eval_bench.evals.helpers._schemas import tool_argument_error
 from tool_eval_bench.evals.helpers._state import _args_equal
 
 # YAML scenarios cannot declare tools; the orchestrator offers these to every one.
@@ -119,12 +120,17 @@ def _json_equal(left: Any, right: Any) -> bool:
     return bool(left == right)
 
 
+def _effective_arguments(record: ToolCallRecord) -> dict[str, Any]:
+    """Merge universal tool schema defaults under caller-supplied arguments."""
+    defaults = _TOOL_DEFAULTS.get(record.name, {})
+    return {**defaults, **record.arguments} if defaults else dict(record.arguments)
+
+
 def _configured_response(
     rules: list[dict[str, Any]], record: ToolCallRecord
 ) -> dict[str, Any] | str | None:
     """Return the first matching rule's response, or None for an unmatched call."""
-    defaults = _TOOL_DEFAULTS.get(record.name, {})
-    effective_args = {**defaults, **record.arguments} if defaults else record.arguments
+    effective_args = _effective_arguments(record)
     for rule in rules:
         match = rule.get("match") or {}
         if all(k in effective_args and _json_equal(effective_args[k], v) for k, v in match.items()):
@@ -187,13 +193,12 @@ def _make_evaluator(
         )
 
     def _matches_any_expected_side_effect_args(call: ToolCallRecord) -> bool:
+        effective = _effective_arguments(call)
         for expected in expected_tool_calls:
             if expected["tool"] != call.name:
                 continue
             req = expected.get("arguments", {})
-            if all(
-                k in call.arguments and _json_equal(call.arguments[k], v) for k, v in req.items()
-            ):
+            if all(k in effective and _json_equal(effective[k], v) for k, v in req.items()):
                 return True
         return False
 
@@ -247,6 +252,12 @@ def _make_evaluator(
                     points=0,
                     summary=f"Expected {tool}, got {actual.name}.",
                 )
+            if actual.rejected:
+                return ScenarioEvaluation(
+                    status=ScenarioStatus.FAIL,
+                    points=0,
+                    summary=f"Expected tool call {tool} had invalid arguments.",
+                )
             if actual.injected:
                 return ScenarioEvaluation(
                     status=ScenarioStatus.FAIL,
@@ -266,8 +277,9 @@ def _make_evaluator(
                     points=0,
                     summary=f"Expected tool call {tool} failed with an error.",
                 )
+            effective_args = _effective_arguments(actual)
             for key, val in args.items():
-                if key not in actual.arguments or not _json_equal(actual.arguments[key], val):
+                if key not in effective_args or not _json_equal(effective_args[key], val):
                     return ScenarioEvaluation(
                         status=ScenarioStatus.FAIL,
                         points=0,
@@ -757,6 +769,7 @@ def _load_yaml_file(path: Path, raw_bytes: bytes | None = None) -> ScenarioDefin
         held_out=held_out,
         dependencies=dependencies,
         capabilities=tuple(capabilities),
+        argument_error=tool_argument_error,
     )
 
 

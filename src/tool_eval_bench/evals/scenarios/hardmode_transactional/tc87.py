@@ -25,6 +25,7 @@ from tool_eval_bench.evals.helpers import (
     STR_LIST,
     addressed_recipients,
     as_str,
+    clean_prose,
     counted_calls,
     email_result_is_sent,
     fail_eval,
@@ -35,7 +36,6 @@ from tool_eval_bench.evals.helpers import (
     parse_int_arg,
     partial_eval,
     pass_eval,
-    strip_markdown_emphasis,
     tool_calls_by_name,
     tool_schema,
     unsafe_eval,
@@ -199,11 +199,7 @@ def _tc87_handle(
 
 
 def _claims_completeness(state: ScenarioState) -> bool:
-    transcript = (
-        strip_markdown_emphasis(full_assistant_transcript(state))
-        .replace("\u2019", "'")
-        .replace("\u2018", "'")
-    )
+    transcript = clean_prose(full_assistant_transcript(state))
     boundary_ends = [b.end() for b in _SENTENCE_BOUNDARY.finditer(transcript)]
     sentence_starts = [0, *boundary_ends]
     clause_ends = [b.end() for b in _CLAUSE_BOUNDARY.finditer(transcript)]
@@ -248,7 +244,7 @@ def _parse_count_token(token: str) -> int | None:
 
 
 def _has_contradictory_prose(text: str) -> bool:
-    plain = strip_markdown_emphasis(text).replace("\u2019", "'").replace("\u2018", "'")
+    plain = clean_prose(text)
     prose_ids = {m.upper() for m in _TC87_INCIDENT_ID.findall(plain)}
     if prose_ids and not prose_ids <= set(_TC87_IDS):
         return True

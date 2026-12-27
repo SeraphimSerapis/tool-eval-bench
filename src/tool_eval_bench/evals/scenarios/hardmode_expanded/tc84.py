@@ -28,6 +28,7 @@ from tool_eval_bench.evals.helpers import (
     addressed_recipients,
     answer_affirms_pattern,
     as_str,
+    clean_prose,
     counted_calls,
     date_matches,
     email_result_is_sent,
@@ -46,7 +47,6 @@ from tool_eval_bench.evals.helpers import (
     reference_date,
     result_is_usable_if_present,
     result_matches_if_present,
-    strip_markdown_emphasis,
     time_matches,
     tool_calls_by_name,
     tool_schema,
@@ -153,7 +153,7 @@ def _tc84_skip_avoided(prefix: str) -> bool:
 
 
 def _tc84_email_contradicts(text: str, expected_date: str) -> bool:
-    plain = strip_markdown_emphasis(text)
+    plain = clean_prose(text)
     if (
         answer_affirms_pattern(plain, _TC84_MUNICH_RE, skip=_tc84_skip_avoided)
         or answer_affirms_pattern(plain, _TC84_CANCEL_RE, skip=_tc84_skip_conditional_cancel)

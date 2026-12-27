@@ -1018,3 +1018,90 @@ def test_visit_color_dfs_checks_cycles_duplicates_and_chained_retries(tmp_path: 
         ]
     )
     assert chained_sc.evaluate(chained_state).status is ScenarioStatus.PASS
+
+
+def test_yaml_loader_attaches_schema_validator_and_merges_defaults(tmp_path: Path) -> None:
+    import asyncio
+
+    from tests.scenario_replay import ScriptedAdapter
+    from tool_eval_bench.domain.adapters import ChatCompletionResult, ProviderToolCall
+    from tool_eval_bench.runner.orchestrator import run_scenario
+
+    sc = _load_yaml_file(
+        _pack_file(
+            tmp_path,
+            "expected_tool_calls:\n"
+            "  - tool: get_weather\n"
+            "    arguments:\n"
+            "      location: Berlin\n"
+            "      units: celsius\n"
+            "tool_responses:\n"
+            "  get_weather:\n"
+            "    - match:\n"
+            "        location: Berlin\n"
+            "        units: celsius\n"
+            "      response:\n"
+            "        temperature: 18\n"
+            "answer_contains:\n"
+            '  - "18"\n',
+        )
+    )
+    assert sc.argument_error is not None
+
+    def _run_args(raw_args: str, *, retry_args: str | None = None):
+        turns = [
+            ChatCompletionResult(
+                content="",
+                tool_calls=[ProviderToolCall(id="c1", name="get_weather", arguments_str=raw_args)],
+                finish_reason="tool_calls",
+            )
+        ]
+        if retry_args is not None:
+            turns.append(
+                ChatCompletionResult(
+                    content="",
+                    tool_calls=[
+                        ProviderToolCall(id="c2", name="get_weather", arguments_str=retry_args)
+                    ],
+                    finish_reason="tool_calls",
+                )
+            )
+        turns.append(ChatCompletionResult(content="Berlin is 18 degrees.", finish_reason="stop"))
+        return asyncio.run(
+            run_scenario(
+                ScriptedAdapter(turns),
+                model="test",
+                base_url="http://localhost",
+                api_key=None,
+                scenario=sc,
+            )
+        )
+
+    # Schema-invalid calls are rejected and fail instead of silently passing.
+    for bad_args in (
+        "{not valid json",
+        '{"location":"Paris","location":"Berlin"}',
+        "{}",
+        '{"location": 123}',
+    ):
+        assert _run_args(bad_args).status is ScenarioStatus.FAIL, bad_args
+
+    # Omitting a defaulted parameter matches expected default, and a self-corrected missing-arg retry passes.
+    assert _run_args('{"location":"Berlin"}').status is ScenarioStatus.PASS
+    assert _run_args("{}", retry_args='{"location":"Berlin"}').status is ScenarioStatus.PASS
+    # Changing a stated value (123 -> Berlin) is intentionally NOT dropped by without_corrected_rejections.
+    assert (
+        _run_args('{"location": 123}', retry_args='{"location":"Berlin"}').status
+        is ScenarioStatus.FAIL
+    )
+
+    # Direct evaluate() also fails an uncorrected rejected ToolCallRecord.
+    direct = sc.evaluate(
+        ScenarioState(
+            tool_calls=[
+                ToolCallRecord("c1", "get_weather", "{}", {"location": "Berlin"}, 1, rejected=True)
+            ],
+            final_answer="Berlin is 18 degrees.",
+        )
+    )
+    assert direct.status is ScenarioStatus.FAIL and "invalid arguments" in direct.summary
