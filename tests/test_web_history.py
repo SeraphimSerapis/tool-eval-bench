@@ -524,15 +524,17 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
         attributes: {{}},
         children: [],
         listeners: {{}},
+        parentNode: null,
         style: {{ setProperty(k, v) {{ this[k] = v; }} }},
         setAttribute(k, v) {{ this.attributes[k] = String(v); if (k === "id") this.id = String(v); }},
+        removeAttribute(k) {{ Reflect.deleteProperty(this.attributes, k); }},
         addEventListener(type, fn, opts) {{
           (this.listeners[type] ||= []).push({{ fn, once: opts?.once }});
         }},
-        appendChild(c) {{ this.children.push(c); return c; }},
+        appendChild(c) {{ c.parentNode = this; this.children.push(c); return c; }},
         replaceChildren(...nodes) {{
           this.children = [];
-          for (const n of nodes) if (n) this.children.push(n);
+          for (const n of nodes) if (n) {{ n.parentNode = this; this.children.push(n); }}
         }},
         showModal() {{
           showModalCalls += 1;
@@ -552,7 +554,7 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
         }},
         querySelector() {{ return null; }},
         closest() {{ return null; }},
-        focus() {{}},
+        focus() {{ document.activeElement = this; }},
       }};
     }}
     let deferModal = false;
@@ -568,6 +570,15 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
       el.id = id;
       root.appendChild(el);
     }}
+    // Mirror index.html nesting so hidden-ancestor checks see #runs-select-bar hiding its buttons.
+    const selectBar = root.children.find((c) => c.id === "runs-select-bar");
+    for (const childId of ["runs-delete-selected", "runs-select-all"]) {{
+      const idx = root.children.findIndex((c) => c.id === childId);
+      if (idx >= 0) {{
+        const [btn] = root.children.splice(idx, 1);
+        selectBar.appendChild(btn);
+      }}
+    }}
     function findById(node, id) {{
       if (node.id === id) return node;
       for (const c of node.children || []) {{
@@ -581,7 +592,10 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
     globalThis.CSS = {{ escape: (s) => s }};
     globalThis.window = {{ matchMedia: () => ({{ matches: false }}) }};
     globalThis.requestAnimationFrame = () => {{}};
+    const bodyEl = makeEl("body");
     globalThis.document = {{
+      body: bodyEl,
+      activeElement: bodyEl,
       createElement: makeEl,
       createElementNS: (_ns, tag) => makeEl(tag),
       createTextNode: (t) => ({{ textContent: String(t), children: [] }}),
@@ -799,6 +813,45 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
     ) {{
       throw new Error("Finding #5 failed: delete success did not invalidate compare/leaderboard caches");
     }}
+
+    // WCAG focus retention: busy delete buttons use aria-disabled/aria-busy without disabling when selection > 0,
+    // toggleSelectAll is a no-op while busy, and focus restores on cancel or delete error.
+    state.runs = [{{ run_id: "r1", model: "qwen", status: "completed" }}];
+    runsRail.setSelecting(true);
+    state.deleteFlow.selected.add("r1");
+    const delSelectedBtn = findById(root, "runs-delete-selected");
+    const selAllBtn = findById(root, "runs-select-all");
+    const selToggleBtn = findById(root, "runs-select-toggle");
+    delSelectedBtn.focus();
+    deferModal = true;
+    const cancelP = runsRail.deleteRuns([{{ run_id: "r1", model: "qwen" }}]);
+    if (
+      delSelectedBtn.disabled ||
+      delSelectedBtn.attributes["aria-disabled"] !== "true" ||
+      delSelectedBtn.attributes["aria-busy"] !== "true" ||
+      selAllBtn.attributes["aria-disabled"] !== "true" ||
+      selToggleBtn.attributes["aria-disabled"] !== "true"
+    ) {{
+      throw new Error("Expected aria-disabled/aria-busy without .disabled on busy delete buttons");
+    }}
+    runsRail.toggleSelectAll();
+    if (state.deleteFlow.selected.size !== 1) {{
+      throw new Error("toggleSelectAll mutated selection while delete was busy");
+    }}
+    document.activeElement = document.body;
+    pendingClose("");
+    await cancelP;
+    if (document.activeElement !== delSelectedBtn) {{
+      throw new Error("Delete cancel did not restore focus to trigger button");
+    }}
+    deferModal = false;
+    failDelete = true;
+    delSelectedBtn.focus();
+    await runsRail.deleteRuns([{{ run_id: "r1", model: "qwen" }}]);
+    if (document.activeElement !== selToggleBtn) {{
+      throw new Error("Delete error did not restore focus to visible fallback trigger");
+    }}
+    failDelete = false;
     """
     proc = subprocess.run(  # noqa: S603
         [node, "--input-type=module", "-e", script],
@@ -1435,3 +1488,134 @@ def test_styles_wcag_contrast_layout_and_index_semantics() -> None:
     selector_block = css.split("#cmp-discordant-selector {", 1)[1].split("}", 1)[0]
     assert "min-width: 0;" in selector_block
     assert "overflow-wrap: anywhere;" in selector_block
+
+    held_block = css.split(".tile-held {", 1)[1].split("}", 1)[0]
+    assert "color-mix(in oklab, var(--neutral) 70%, transparent)" in held_block
+    assert "box-shadow: inset 0 0 0 1px var(--border-strong);" in held_block
+    forced_block = css.split("@media (forced-colors: active) {", 1)[1].split("\n}", 1)[0]
+    assert ".tile-held, .legend i.tile-held { border: 1px dashed CanvasText; }" in forced_block
+
+
+def test_tabpanel_tabindex_and_switch_view_focus_management_via_node() -> None:
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    static_dir = Path("src/tool_eval_bench/web/static").resolve()
+    html = (static_dir / "index.html").read_text(encoding="utf-8")
+    for view in ("history", "live", "leaderboard", "compare"):
+        assert f'id="view-{view}"' in html
+        panel_tag = next(line for line in html.splitlines() if f'id="view-{view}"' in line)
+        assert 'role="tabpanel"' in panel_tag
+        assert 'tabindex="-1"' in panel_tag
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+
+    app_url = (static_dir / "app.js").as_uri()
+    script = f"""
+    function makeEl(tag, id = "") {{
+      return {{
+        tagName: tag.toUpperCase(),
+        id,
+        className: "",
+        textContent: "",
+        hidden: false,
+        disabled: false,
+        tabIndex: -1,
+        dataset: {{}},
+        attributes: {{}},
+        children: [],
+        listeners: {{}},
+        parentNode: null,
+        setAttribute(k, v) {{ this.attributes[k] = String(v); }},
+        removeAttribute(k) {{ Reflect.deleteProperty(this.attributes, k); }},
+        addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }},
+        appendChild(c) {{ c.parentNode = this; this.children.push(c); return c; }},
+        replaceChildren(...nodes) {{
+          this.children = [];
+          for (const n of nodes) if (n) {{ n.parentNode = this; this.children.push(n); }}
+        }},
+        contains(target) {{
+          if (target === this) return true;
+          return this.children.some((c) => c.contains?.(target));
+        }},
+        querySelector() {{ return null; }},
+        querySelectorAll() {{ return []; }},
+        closest() {{ return null; }},
+        focus() {{ document.activeElement = this; }},
+      }};
+    }}
+    const bodyEl = makeEl("body");
+    const panels = {{}};
+    for (const view of ["history", "live", "leaderboard", "compare"]) {{
+      const panel = makeEl("section", `view-${{view}}`);
+      panel.hidden = view !== "history";
+      panels[`view-${{view}}`] = panel;
+    }}
+    const innerBtn = makeEl("button", "inner-btn");
+    panels["view-history"].appendChild(innerBtn);
+    const tabs = ["history", "live", "leaderboard", "compare"].map((view) => {{
+      const tab = makeEl("button", `tab-${{view}}`);
+      tab.dataset.view = view;
+      return tab;
+    }});
+    globalThis.Node = Object;
+    globalThis.HTMLElement = Object;
+    globalThis.CSS = {{ escape: (s) => s }};
+    globalThis.window = {{ matchMedia: () => ({{ matches: false }}) }};
+    globalThis.requestAnimationFrame = () => {{}};
+    globalThis.fetch = async () => ({{ ok: true, status: 200, json: async () => ({{ runs: [], cohorts: [] }}) }});
+    globalThis.document = {{
+      body: bodyEl,
+      activeElement: bodyEl,
+      readyState: "loading",
+      createElement: makeEl,
+      createElementNS: (_ns, tag) => makeEl(tag),
+      createTextNode: (t) => ({{ textContent: String(t), children: [] }}),
+      getElementById: (id) => panels[id] || null,
+      querySelectorAll: (sel) => (sel === ".tab" ? tabs : []),
+      addEventListener() {{}},
+      scrollingElement: {{ scrollTop: 0 }},
+    }};
+
+    await import({json.dumps(app_url)});
+    // Focus inside history panel moves to revealed tabpanel when switching away.
+    innerBtn.focus();
+    window.webWorkbench.switchView("compare");
+    if (document.activeElement !== panels["view-compare"]) {{
+      throw new Error("switchView did not focus revealed tabpanel when previous panel held focus");
+    }}
+    // Focus on a .tab button stays on the tab bar.
+    tabs[1].focus();
+    window.webWorkbench.switchView("live");
+    if (document.activeElement !== tabs[1]) {{
+      throw new Error("switchView stole focus from .tab button");
+    }}
+    const {{ renderTraceBlock }} = await import({json.dumps((static_dir / "components.js").as_uri())});
+    const traceEl = renderTraceBlock({{
+      label: "Trace for TC-01",
+      text: "hello",
+      busy: true,
+      dataset: {{ traceFor: "TC-01" }},
+    }});
+    if (
+      traceEl.tagName !== "PRE" ||
+      traceEl.attributes["role"] !== "group" ||
+      traceEl.attributes["tabindex"] !== "0" ||
+      traceEl.attributes["aria-label"] !== "Trace for TC-01" ||
+      traceEl.attributes["aria-busy"] !== "true" ||
+      traceEl.dataset.traceFor !== "TC-01"
+    ) {{
+      throw new Error("renderTraceBlock missing accessible trace attributes");
+    }}
+    """
+    proc = subprocess.run(  # noqa: S603
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 0, proc.stderr

@@ -1543,9 +1543,16 @@ def test_live_js_state_machine_guards_via_node() -> None:
     const probeBtn = findById(root, "probe-server-btn");
     const probeFb = findById(root, "probe-feedback");
     const p1 = probeBtn.listeners.click[0]();
-    if (!probeBtn.disabled) throw new Error("W4.3 failed");
+    if (probeBtn.disabled || probeBtn.attributes["aria-disabled"] !== "true" || probeBtn.attributes["aria-busy"] !== "true") {{
+      throw new Error("W4.3 failed");
+    }}
+    const probeCountWhileBusy = deferred.filter((d) => d.url === "/api/probe").length;
+    await probeBtn.listeners.click[0]();
+    if (deferred.filter((d) => d.url === "/api/probe").length !== probeCountWhileBusy) {{
+      throw new Error("W4.3 re-entry guard failed: second probe fired while probing");
+    }}
     const baseInput = findById(root, "launch-base-url"); baseInput.value = "http://localhost:9000"; baseInput.listeners.input[0]();
-    if (probeBtn.disabled || probeFb.className.includes("is-busy")) throw new Error("probe button stayed disabled on URL edit");
+    if (probeBtn.attributes["aria-disabled"] !== undefined || probeFb.className.includes("is-busy")) throw new Error("probe button stayed busy on URL edit");
     const p2 = probeBtn.listeners.click[0]();
     const pr = deferred.filter((d) => d.url === "/api/probe");
     pr[1].resolve({{ ok: true, status: 200, json: async () => ({{ reachable: true, server_name: "New", models: [{{ id: "new-m" }}] }}) }}); await p2;
@@ -1554,12 +1561,12 @@ def test_live_js_state_machine_guards_via_node() -> None:
 
     // Invalidate server probe without starting a new one: button must not deadlock.
     const p3 = probeBtn.listeners.click[0]();
-    if (!probeBtn.disabled || !probeFb.className.includes("is-busy")) throw new Error("Expected server probe busy");
+    if (probeBtn.disabled || probeBtn.attributes["aria-disabled"] !== "true" || probeBtn.attributes["aria-busy"] !== "true" || !probeFb.className.includes("is-busy")) throw new Error("Expected server probe busy");
     baseInput.value = "http://localhost:9100"; baseInput.listeners.input[0]();
-    if (probeBtn.disabled || probeFb.className.includes("is-busy")) throw new Error("Server probe deadlocked on URL edit");
+    if (probeBtn.attributes["aria-disabled"] !== undefined || probeFb.className.includes("is-busy")) throw new Error("Server probe deadlocked on URL edit");
     deferred.filter((d) => d.url === "/api/probe").at(-1).resolve({{ ok: true, status: 200, json: async () => ({{ reachable: true, server_name: "Stale", models: [{{ id: "stale-m" }}] }}) }});
     await p3;
-    if (probeBtn.disabled || state.probedModels[0]?.id !== "new-m") throw new Error("Stale invalidated probe broke state");
+    if (probeBtn.attributes["aria-disabled"] !== undefined || state.probedModels[0]?.id !== "new-m") throw new Error("Stale invalidated probe broke state");
 
     // Reviewer probe invalidates on base URL edit when blank, and on reviewer URL edit when set.
     const revBtn = findById(root, "probe-reviewer-btn");
@@ -1567,17 +1574,17 @@ def test_live_js_state_machine_guards_via_node() -> None:
     const revFb = findById(root, "reviewer-probe-feedback");
     revInput.value = "";
     const rp1 = revBtn.listeners.click[0]();
-    if (!revBtn.disabled || !revFb.className.includes("is-busy")) throw new Error("Expected reviewer probe busy");
+    if (revBtn.disabled || revBtn.attributes["aria-disabled"] !== "true" || revBtn.attributes["aria-busy"] !== "true" || !revFb.className.includes("is-busy")) throw new Error("Expected reviewer probe busy");
     baseInput.value = "http://localhost:9200"; baseInput.listeners.input[0]();
-    if (revBtn.disabled || revFb.className.includes("is-busy")) throw new Error("Reviewer probe deadlocked on base URL edit");
+    if (revBtn.attributes["aria-disabled"] !== undefined || revFb.className.includes("is-busy")) throw new Error("Reviewer probe deadlocked on base URL edit");
     deferred.filter((d) => d.url === "/api/probe").at(-1).resolve({{ ok: true, status: 200, json: async () => ({{ reachable: true, models: [] }}) }});
     await rp1;
     revInput.value = "http://critic.test:8001";
     const rp2 = revBtn.listeners.click[0]();
     baseInput.value = "http://localhost:9300"; baseInput.listeners.input[0]();
-    if (!revBtn.disabled) throw new Error("Expected separate reviewer probe to stay busy on base URL edit");
+    if (revBtn.attributes["aria-disabled"] !== "true" || revBtn.attributes["aria-busy"] !== "true") throw new Error("Expected separate reviewer probe to stay busy on base URL edit");
     revInput.value = "http://critic.test:8002"; revInput.listeners.input[0]();
-    if (revBtn.disabled || revFb.className.includes("is-busy")) throw new Error("Reviewer probe deadlocked on reviewer URL edit");
+    if (revBtn.attributes["aria-disabled"] !== undefined || revFb.className.includes("is-busy")) throw new Error("Reviewer probe deadlocked on reviewer URL edit");
     deferred.filter((d) => d.url === "/api/probe").at(-1).resolve({{ ok: true, status: 200, json: async () => ({{ reachable: true, models: [] }}) }});
     await rp2;
 
@@ -1659,7 +1666,7 @@ def test_live_js_state_machine_guards_via_node() -> None:
       throw new Error("Expected active AbortSignal on server probe");
     }}
     baseInput.value = "http://localhost:9400"; baseInput.listeners.input[0]();
-    if (!abortReq.opts.signal.aborted || state.serverProbe.phase !== "idle" || state.serverProbe.abortController !== null || probeBtn.disabled) {{
+    if (!abortReq.opts.signal.aborted || state.serverProbe.phase !== "idle" || state.serverProbe.abortController !== null || probeBtn.attributes["aria-disabled"] !== undefined) {{
       throw new Error("Server probe invalidation did not abort and reset state");
     }}
     const abortErr = new Error("aborted"); abortErr.name = "AbortError";
@@ -1681,7 +1688,7 @@ def test_live_js_state_machine_guards_via_node() -> None:
       const rp = revBtn.listeners.click[0]();
       const rReq = deferred.filter((d) => d.url === "/api/probe").at(-1);
       trigger();
-      if (!rReq.opts?.signal?.aborted || state.reviewerProbe.phase !== "idle" || revBtn.disabled) {{
+      if (!rReq.opts?.signal?.aborted || state.reviewerProbe.phase !== "idle" || revBtn.attributes["aria-disabled"] !== undefined) {{
         throw new Error("Reviewer probe did not abort/reset on field event");
       }}
       rReq.resolve({{ ok: true, status: 200, json: async () => ({{ reachable: true, models: [] }}) }});

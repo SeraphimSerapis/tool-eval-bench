@@ -1,6 +1,6 @@
 // tool-eval-bench web UI entry point: tab routing, view wiring, and boot.
 
-import { byId } from "./dom.js";
+import { byId, restoreFocus } from "./dom.js";
 import { fetchJson, state } from "./state.js";
 import {
   deleteRuns,
@@ -22,16 +22,25 @@ const VIEW_SET = new Set(VIEWS);
 
 function switchView(viewName) {
   if (!VIEW_SET.has(viewName)) return false;
+  const active = typeof document !== "undefined" ? document.activeElement : null;
+  const nextPanel = byId(`view-${viewName}`);
+  const prevPanel = VIEWS.map((view) => byId(`view-${view}`)).find(
+    (section) => section && !section.hidden
+  );
+  const lostFocus = Boolean(
+    active && prevPanel && prevPanel !== nextPanel && prevPanel.contains?.(active)
+  );
   state.activeView = viewName;
   for (const tab of document.querySelectorAll(".tab")) {
-    const active = tab.dataset.view === viewName;
-    tab.setAttribute("aria-selected", String(active));
-    tab.tabIndex = active ? 0 : -1;
+    const isActive = tab.dataset.view === viewName;
+    tab.setAttribute("aria-selected", String(isActive));
+    tab.tabIndex = isActive ? 0 : -1;
   }
   for (const view of VIEWS) {
     const section = byId(`view-${view}`);
     if (section) section.hidden = view !== viewName;
   }
+  if (lostFocus) restoreFocus(nextPanel);
   if (viewName === "leaderboard") loadLeaderboardView();
   else if (viewName === "compare") loadCompareView();
   else if (viewName === "live") loadLiveView();

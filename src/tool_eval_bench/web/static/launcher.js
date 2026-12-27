@@ -138,7 +138,7 @@ function invalidateProbe({ probe, btnId, feedbackId, idleText = "" }) {
   probe.seq += 1;
   probe.phase = "idle";
   const btn = byId(btnId);
-  if (btn) btn.disabled = false;
+  setButtonBusy(btn, false);
   const feedback = byId(feedbackId);
   if (feedback && /\bis-busy\b/.test(feedback.className || "")) {
     setFeedback(feedbackId, "", idleText);
@@ -167,6 +167,7 @@ function invalidateServerAndMaybeReviewerProbe() {
 }
 
 async function runProbe({ probe, btnId, feedbackId, busyText, payload, onReachable, onUnreachable }) {
+  if (probe.phase === "probing") return;
   if (probe.abortController) {
     const prev = probe.abortController;
     probe.abortController = null;
@@ -177,7 +178,7 @@ async function runProbe({ probe, btnId, feedbackId, busyText, payload, onReachab
   const seq = ++probe.seq;
   probe.phase = "probing";
   const btn = byId(btnId);
-  if (btn) btn.disabled = true;
+  setButtonBusy(btn, true);
   setFeedback(feedbackId, "busy", busyText);
   try {
     const options = controller ? { signal: controller.signal } : undefined;
@@ -199,7 +200,7 @@ async function runProbe({ probe, btnId, feedbackId, busyText, payload, onReachab
   } finally {
     if (seq === probe.seq) {
       probe.abortController = null;
-      if (btn) btn.disabled = false;
+      setButtonBusy(btn, false);
     }
   }
 }
@@ -687,7 +688,7 @@ async function submitLaunch(ev) {
   const navSeq = ++state.liveNavSeq;
   state.launching = true;
   const button = byId("launch-submit-btn");
-  if (button) button.disabled = true;
+  setButtonBusy(button, true);
   try {
     const started = await postJson("/api/runs", payload);
     if (state.liveNavSeq !== navSeq) return;
@@ -698,7 +699,7 @@ async function submitLaunch(ev) {
     showLaunchError(err.message);
   } finally {
     state.launching = false;
-    if (button) button.disabled = false;
+    setButtonBusy(button, false);
   }
 }
 
@@ -708,7 +709,7 @@ export async function resumeInterruptedRun(runId) {
   state.resumingRunId = runId;
   const inspectBtn = byId("inspect-resume-btn");
   const liveBtn = byId("live-resume-btn");
-  if (inspectBtn) inspectBtn.disabled = true;
+  setButtonBusy(inspectBtn, true);
   setButtonBusy(liveBtn, true);
   try {
     nav?.switchView("live");
@@ -755,7 +756,7 @@ export async function resumeInterruptedRun(runId) {
     if (state.resumingRunId === runId) state.resumingRunId = null;
     const curInspect = byId("inspect-resume-btn");
     const curLive = byId("live-resume-btn");
-    if (curInspect) curInspect.disabled = false;
+    setButtonBusy(curInspect, false);
     setButtonBusy(curLive, false);
   }
 }
