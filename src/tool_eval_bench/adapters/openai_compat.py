@@ -205,6 +205,25 @@ def _starts_new_unindexed_call(slot: _ToolCallSlot, func: dict[str, Any]) -> boo
     return _has_complete_object_json(slot.arguments)
 
 
+def _starts_new_reused_index_call(slot: _ToolCallSlot, func: dict[str, Any]) -> bool:
+    """Whether a delta reusing *slot*'s explicit index begins a separate call.
+
+    Preserves empty preambles and merges gateways that repeat the same
+    ``function.name`` on continuation chunks over incomplete arguments. Splits
+    when the incoming name differs from *slot.name* or when *slot.arguments* is
+    already a complete JSON object.
+    """
+    incoming_name = str(func["name"]) if func.get("name") else ""
+    has_args = bool(func.get("arguments"))
+    if not incoming_name and not has_args:
+        return False
+    if not (slot.name or slot.has_arguments):
+        return False
+    if incoming_name and slot.name and incoming_name != slot.name:
+        return True
+    return _has_complete_object_json(slot.arguments)
+
+
 @dataclass
 class _OpenAIStreamAccumulator:
     """Assemble OpenAI SSE chunks into a single :class:`ChatCompletionResult`."""
@@ -228,6 +247,13 @@ class _OpenAIStreamAccumulator:
         idx = self.next_tool_call_index
         self.next_tool_call_index += 1
         return idx
+
+    def _latest_explicit_slot_for_id(self, call_id: str) -> int:
+        prior_idx = self.tool_call_indices_by_id[call_id]
+        for candidate_idx, candidate_slot in self.tool_calls_map.items():
+            if candidate_slot.id_origin is _IdOrigin.EXPLICIT and candidate_slot.id == call_id:
+                prior_idx = candidate_idx
+        return prior_idx
 
     def _set_slot_explicit_id(self, idx: int, slot: _ToolCallSlot, call_id: str) -> None:
         """Assign an explicit *call_id* to *slot* while keeping explicit-ID lookup accurate."""
@@ -270,11 +296,20 @@ class _OpenAIStreamAccumulator:
                     and (slot.id_origin is _IdOrigin.SYNTHETIC or slot.id != call_id)
                 ):
                     if call_id in self.tool_call_indices_by_id:
-                        idx = self.tool_call_indices_by_id[call_id]
+                        prior_idx = self._latest_explicit_slot_for_id(call_id)
+                        prior_slot = self.tool_calls_map[prior_idx]
+                        idx = (
+                            self._alloc_slot()
+                            if _starts_new_reused_index_call(prior_slot, func)
+                            else prior_idx
+                        )
                         self.slot_for_index[raw_idx] = idx
                     elif _starts_new_call(slot, func, call_id):
                         idx = self._alloc_slot()
                         self.slot_for_index[raw_idx] = idx
+                elif slot is not None and _starts_new_reused_index_call(slot, func):
+                    idx = self._alloc_slot()
+                    self.slot_for_index[raw_idx] = idx
                 return idx
 
             if call_id and call_id in self.tool_call_indices_by_id:
@@ -292,21 +327,18 @@ class _OpenAIStreamAccumulator:
 
             idx = raw_idx
             slot = self.tool_calls_map.get(idx)
-            if (
-                call_id
-                and slot is not None
-                and (slot.id_origin is _IdOrigin.SYNTHETIC or slot.id != call_id)
-                and _starts_new_call(slot, func, call_id)
-            ):
-                idx = self._alloc_slot()
+            if slot is not None:
+                if (
+                    call_id
+                    and (slot.id_origin is _IdOrigin.SYNTHETIC or slot.id != call_id)
+                    and _starts_new_call(slot, func, call_id)
+                ) or _starts_new_reused_index_call(slot, func):
+                    idx = self._alloc_slot()
             self.slot_for_index[raw_idx] = idx
             return idx
 
         if call_id and call_id in self.tool_call_indices_by_id:
-            prior_idx = self.tool_call_indices_by_id[call_id]
-            for candidate_idx, candidate_slot in self.tool_calls_map.items():
-                if candidate_slot.id_origin is _IdOrigin.EXPLICIT and candidate_slot.id == call_id:
-                    prior_idx = candidate_idx
+            prior_idx = self._latest_explicit_slot_for_id(call_id)
             prior_slot = self.tool_calls_map[prior_idx]
             if _starts_new_unindexed_call(prior_slot, func):
                 return self._alloc_slot()

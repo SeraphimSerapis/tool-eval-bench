@@ -1,0 +1,3 @@
+- Fixed Anthropic structured-output schema filtering deleting user property names that match unsupported JSON Schema constraint keywords (such as `pattern`, `minimum`, `maximum`, `maxItems`, `minLength`, or `uniqueItems`), and preserved literal data keys (`enum`, `const`, `default`, `examples`) and `dependencies` lists.
+- Switched Anthropic text/thinking/signature stream blocks and OpenAI streamed tool-call argument slots to list-backed fragment buffers joined once at finalization.
+- Fixed OpenAI streaming tool-call assembly to split calls that reuse an explicit index with a new tool name or after a complete JSON object while continuing to merge gateways that repeat the same function name across incomplete argument chunks.
