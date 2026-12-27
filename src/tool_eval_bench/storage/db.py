@@ -13,14 +13,18 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from enum import StrEnum
 from pathlib import Path
 from typing import Any, List, NamedTuple
 
 from tool_eval_bench.domain.models import (
     RUN_STATUS_COMPLETED,
-    RUN_STATUS_INTERRUPTED,
     RUN_STATUS_RUNNING,
+)
+from tool_eval_bench.domain.models import (
+    VALID_RUN_STATUSES as VALID_RUN_STATUSES,
+)
+from tool_eval_bench.domain.models import (
+    RunStatus as RunStatus,
 )
 from tool_eval_bench.storage._migrations import (
     SCHEMA_VERSION,
@@ -36,18 +40,6 @@ _SCHEMA_VERSION = SCHEMA_VERSION
 _add_column = add_column
 _sanitize_for_json = sanitize_for_json
 _json_dumps = json_dumps
-
-
-class RunStatus(StrEnum):
-    """Persisted lifecycle statuses allowed in ``scenario_runs.status``."""
-
-    RUNNING = RUN_STATUS_RUNNING
-    COMPLETED = RUN_STATUS_COMPLETED
-    INTERRUPTED = RUN_STATUS_INTERRUPTED
-    FAILED = "failed"
-
-
-VALID_RUN_STATUSES: frozenset[str] = frozenset(status.value for status in RunStatus)
 
 
 def _validate_run_status(status: object, *, allow_completed: bool = True) -> str:

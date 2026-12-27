@@ -12,6 +12,7 @@ from enum import StrEnum
 from typing import Any
 
 from tool_eval_bench.application.run_queries import run_progress
+from tool_eval_bench.domain.models import VALID_RUN_STATUSES
 from tool_eval_bench.domain.redaction import HELD_OUT, redact_urls
 from tool_eval_bench.domain.scenarios import AuditPhase, ScenarioDefinition, ScenarioResult
 from tool_eval_bench.web.sanitize import (
@@ -22,7 +23,7 @@ from tool_eval_bench.web.sanitize import (
 )
 
 TERMINAL_EVENTS = frozenset({"run_complete", "run_interrupted", "stream_error", "stream_idle"})
-_KNOWN_STORED_STATUSES = frozenset({"running", "completed", "interrupted", "failed"})
+_KNOWN_STORED_STATUSES = VALID_RUN_STATUSES
 
 #: Finished sessions kept for late subscribers; older ones are dropped.
 MAX_FINISHED_SESSIONS = 20

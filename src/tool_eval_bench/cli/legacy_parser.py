@@ -15,6 +15,7 @@ from tool_eval_bench.domain.effort import EFFORT_CHOICES, EFFORT_TARGETS
 from tool_eval_bench.domain.engines import BACKEND_LABELS
 from tool_eval_bench.domain.matrix import DEFAULT_MAX_MATRIX_CELLS
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS
+from tool_eval_bench.domain.models import RUN_STATUSES as RUN_STATUSES
 from tool_eval_bench.domain.review import REVIEW_SCOPES
 from tool_eval_bench.runner.perf_presets import PERF_PRESETS
 
@@ -40,10 +41,6 @@ def _positive_int(value: str) -> int:
 def _tcp_port(value: str) -> int:
     """Parse a TCP port for --serve-port; 0 asks the OS for any free port."""
     return _parse_int_pos(value, allow_zero=True)
-
-
-# Every status a stored run can carry, as the web UI's status filter lists them.
-RUN_STATUSES = ("completed", "failed", "interrupted", "running")
 
 
 class _ExtendOptionalAction(argparse.Action):

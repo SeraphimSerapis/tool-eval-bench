@@ -934,3 +934,39 @@ def test_run_queries_fallback_refreshes_when_completed_race_clears_checkpoints(
     missing = _LegacyRepo(rows=[None], checkpoints=[])
     monkeypatch.setattr(run_queries, "_repository", lambda: missing)
     assert run_queries.resume_state("r-missing") is None
+
+
+def test_run_status_vocabulary_is_unified_across_layers(tmp_path: Path) -> None:
+    import sqlite3
+
+    from tool_eval_bench.cli.legacy_parser import RUN_STATUSES as CLI_RUN_STATUSES
+    from tool_eval_bench.domain.models import (
+        RUN_STATUSES,
+        VALID_RUN_STATUSES,
+        RunStatus,
+    )
+    from tool_eval_bench.storage._migrations import init_db
+    from tool_eval_bench.storage.db import VALID_RUN_STATUSES as DB_VALID_RUN_STATUSES
+    from tool_eval_bench.storage.db import RunStatus as DbRunStatus
+
+    assert DbRunStatus is RunStatus
+    assert DB_VALID_RUN_STATUSES is VALID_RUN_STATUSES
+    assert CLI_RUN_STATUSES == ("completed", "failed", "interrupted", "running")
+    assert set(RUN_STATUSES) == VALID_RUN_STATUSES == {s.value for s in RunStatus}
+
+    conn = sqlite3.connect(tmp_path / "status_check.db")
+    try:
+        init_db(conn)
+        for status in VALID_RUN_STATUSES:
+            conn.execute(
+                "INSERT INTO scenario_runs (run_id, created_at, status, model, config_json) "
+                "VALUES (?, '2026-01-01T00:00:00Z', ?, 'm', '{}')",
+                (f"r-{status}", status),
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO scenario_runs (run_id, created_at, status, model, config_json) "
+                "VALUES ('r-bad', '2026-01-01T00:00:00Z', 'bogus', 'm', '{}')"
+            )
+    finally:
+        conn.close()
