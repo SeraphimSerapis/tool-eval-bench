@@ -93,7 +93,9 @@ def _bare_letter_pattern(letter_class: str, valid_letters: str) -> str:
         rf"|\*([{letter_class}])\*"
         rf"|__([{letter_class}])__"
         rf"|_([{letter_class}])_"
-        rf"|`([{letter_class}])`)"
+        rf"|`([{letter_class}])`"
+        rf"|\$[ \t]*\(?([{letter_class}])\)?[ \t]*\$"
+        rf"|\\\([ \t]*\(?([{letter_class}])\)?[ \t]*\\\))"
         r"(?!['’][A-Za-z])"
     )
     ai_allowed = rf"(?i:over)[ \t]+{EMPH}\(?[{letter_class}]\)?(?![A-Za-z])|(?i:because|since|is)\b"
@@ -111,19 +113,27 @@ def build_cue_patterns(letter_class: str, valid_letters: str) -> MCQCuePatterns:
     lc = letter_class.lower()
     letter = _bare_letter_pattern(letter_class, valid_letters)
     after_sep = rf"(?:{EMPH}\s++|\s*+)"
+    qualifier = rf"(?:(?i:option|choice|letter){EMPH}[ \t]++(?:#[ \t]*+)?)?"
+    boxed_inner = (
+        rf"(?:(?i:option|choice|letter)[ \t]++)?\(?([{letter_class}{lc}])\)?\.?"
+        rf"|\(([{letter_class}])\)(?:[ \t]*+[.:-][ \t]*+|[ \t]++)\S[^}}]*+"
+        rf"|([{letter_class}])[.):][ \t]++\S[^}}]*+"
+    )
     return MCQCuePatterns(
         boxed_re=re.compile(
-            rf"\\boxed\{{\s*(?:\\(?:text|mathrm|mathbf|textbf)\{{\s*"
-            rf"\(?([{letter_class}{lc}])\)?\.?\s*\}}\.?|\(?([{letter_class}{lc}])\)?\.?)\s*\}}"
+            rf"\\boxed\{{\s*(?:\\(?:text|mathrm|mathbf|textbf)\{{\s*(?:{boxed_inner})\s*\}}\.?|"
+            rf"(?:{boxed_inner}))\s*\}}"
         ),
         final_answer_re=re.compile(
             rf"(?i:final\s+answer|i\s+(?:choose|select|pick)){EMPH}\s*+"
-            rf"(?:(?i:is|:){after_sep})?{letter}"
+            rf"(?:(?i:is|:){after_sep})?{qualifier}{letter}"
         ),
-        answer_is_re=re.compile(rf"(?i:(?:the\s+)?answer\s+is){EMPH}\s*+(?::{after_sep})?{letter}"),
-        answer_colon_re=re.compile(rf"(?i:answer){EMPH}\s*+:{after_sep}{letter}"),
+        answer_is_re=re.compile(
+            rf"(?i:(?:the\s+)?answer\s+is){EMPH}\s*+(?::{after_sep})?{qualifier}{letter}"
+        ),
+        answer_colon_re=re.compile(rf"(?i:answer){EMPH}\s*+:{after_sep}{qualifier}{letter}"),
         selection_re=re.compile(
-            rf"(?i:(?:choose|select|pick)\s++|"
+            rf"(?i:(?:choose|select|pick)\s++{qualifier}|"
             rf"(?:option|choice|letter){EMPH}\s*+(?:is{EMPH}\s*+:?|:){after_sep}){letter}"
         ),
     )
@@ -135,9 +145,9 @@ def build_standalone_letter_re(valid_letters: str) -> re.Pattern[str]:
     other_letters = "".join(ch for ch in valid_letters if ch not in ("A", "I"))
     parts: list[str] = []
     if ai_letters:
-        parts.append(rf"[{ai_letters}]\b(?![\'’][A-Za-z]|{EMPH}[ \t]+[A-Za-z])")
+        parts.append(rf"[{ai_letters}]\b(?![\'’][A-Za-z]|{EMPH}[ \t]+[A-Za-z]|[ \t]*=)")
     if other_letters:
-        parts.append(rf"[{other_letters}]\b")
+        parts.append(rf"[{other_letters}]\b(?![ \t]*=)")
     return re.compile(rf"\b(?:{'|'.join(parts)})")
 
 

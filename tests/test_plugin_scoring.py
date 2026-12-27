@@ -2038,3 +2038,37 @@ def test_gsm8k_scientific_decimal_latex_and_guard_regressions(
         assert actual_val is None
     else:
         assert actual_val is not None and math.isclose(actual_val, exp_val, rel_tol=1e-9)
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        ("The answer is option B.", ("B", "answer_pattern")),
+        ("Final answer: choice C.", ("C", "answer_pattern")),
+        ("Answer: letter **D**", ("D", "answer_pattern")),
+        ("I choose option B.", ("B", "answer_pattern")),
+        ("Answer: option #C", ("C", "answer_pattern")),
+        ("The answer is $B$.", ("B", "answer_pattern")),
+        ("Final answer: $(B)$", ("B", "answer_pattern")),
+        (r"The answer is \(B\).", ("B", "answer_pattern")),
+        (r"Answer: \((C)\)", ("C", "answer_pattern")),
+        (r"\boxed{(B) Paris}", ("B", "answer_pattern")),
+        (r"\boxed{(B): Paris}", ("B", "answer_pattern")),
+        (r"\boxed{B. Paris}", ("B", "answer_pattern")),
+        (r"\boxed{C) Oxygen}", ("C", "answer_pattern")),
+        (r"\boxed{Option C}", ("C", "answer_pattern")),
+        (r"\boxed{\text{Option C}}", ("C", "answer_pattern")),
+        (r"\boxed{\text{(B) Paris}}", ("B", "answer_pattern")),
+        # Negative guards
+        (r"\boxed{A ball rolls down}", (None, "none")),
+        (r"\boxed{Item 2}", (None, "none")),
+        (r"\boxed{C = 2}", (None, "none")),
+        ("The answer is $C = 2$.", (None, "none")),
+        ("Answer: option A ball rolls down", (None, "none")),
+    ],
+)
+def test_mcq_qualifiers_latex_and_boxed_option_text_regressions(
+    response: str, expected: tuple[str | None, str]
+) -> None:
+    assert mmlu_extract(response) == expected
+    assert mmlu_pro_extract(response, num_options=4) == expected
