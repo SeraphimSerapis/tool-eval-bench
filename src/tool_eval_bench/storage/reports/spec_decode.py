@@ -6,11 +6,7 @@ import math
 from collections.abc import Callable
 from typing import Any
 
-from tool_eval_bench.domain.spec_decode import (
-    per_position_acceptance,
-    suggested_draft_window,
-    window_utilization,
-)
+from tool_eval_bench.domain.spec_decode import summarize_spec_samples
 from tool_eval_bench.storage.reports.mode import ModeReport
 
 
@@ -106,15 +102,10 @@ def spec_decode_report(
         )
 
     # Check if acceptance rate or draft throughput metrics are available
-    has_ar = any(getattr(s, "acceptance_rate", None) is not None for s in spec_samples)
-    has_draft = any(getattr(s, "draft_tps", None) is not None for s in spec_samples)
-    # Same gate as the CLI summary: a server that drafted nothing (llama.cpp
-    # without a draft model reports 0/0 timings) has a source but no rate or draft data.
-    sources: set[str] = (
-        {src for s in spec_samples if isinstance(src := getattr(s, "acceptance_source", None), str)}
-        if has_ar or has_draft
-        else set()
-    )
+    summary = summarize_spec_samples(spec_samples)
+    has_ar = summary.has_acceptance_rate
+    has_draft = summary.has_draft_metrics
+    sources = summary.acceptance_sources
     if sources == {"response"}:
         header.append("- **Acceptance Source**: per-request response metrics (exact)")
     elif sources == {"timings"}:
@@ -253,18 +244,8 @@ def spec_decode_report(
         md.append("")
 
     # Draft efficiency section (when window data is available)
-    with_window = [
-        s
-        for s in spec_samples
-        if getattr(s, "draft_window", None) is not None
-        and getattr(s, "acceptance_length", None) is not None
-    ]
-    if with_window:
-        avg_window = sum(s.draft_window for s in with_window) / len(with_window)
-        avg_tau = sum(s.acceptance_length for s in with_window) / len(with_window)
-        utilization = (window_utilization(avg_tau, avg_window) or 0.0) * 100
-        wrs = [s.waste_ratio for s in with_window if getattr(s, "waste_ratio", None) is not None]
-        avg_waste_str = f"{sum(wrs) / len(wrs) * 100:.0f}%" if wrs else "—"
+    if (dw := summary.draft_window) is not None:
+        avg_waste_str = f"{dw.avg_waste_pct:.0f}%" if dw.avg_waste_pct is not None else "—"
 
         md.extend(
             [
@@ -272,35 +253,27 @@ def spec_decode_report(
                 "",
                 "| Metric | Value |",
                 "|---|---|",
-                f"| Avg Draft Window | {avg_window:.0f} tokens/step |",
-                f"| Avg Acceptance Length (τ) | {avg_tau:.1f} tokens/step |",
-                f"| Window Utilization | {utilization:.0f}% |",
+                f"| Avg Draft Window | {dw.avg_window:.0f} tokens/step |",
+                f"| Avg Acceptance Length (τ) | {dw.avg_tau:.1f} tokens/step |",
+                f"| Window Utilization | {dw.utilization_pct:.0f}% |",
                 f"| Avg Waste | {avg_waste_str} |",
             ]
         )
-        optimal = suggested_draft_window(avg_tau, avg_window)
-        if utilization < 50 and optimal is not None:
+        if dw.utilization_pct < 50 and dw.suggested_window is not None:
             md.extend(
                 [
                     "",
                     "> [!WARNING]",
-                    f"> Window utilization is low ({utilization:.0f}%). "
-                    f"Only {avg_tau - 1:.1f} of {avg_window:.0f} drafted positions are accepted "
+                    f"> Window utilization is low ({dw.utilization_pct:.0f}%). "
+                    f"Only {dw.avg_tau - 1:.1f} of {dw.avg_window:.0f} drafted positions are accepted "
                     "on average.",
-                    f"> Consider reducing `num_speculative_tokens` to ~{optimal} for better GPU efficiency.",
+                    f"> Consider reducing `num_speculative_tokens` to ~{dw.suggested_window} for better GPU efficiency.",
                 ]
             )
         md.append("")
 
     # Per-position acceptance (vLLM detailed per-request metrics only)
-    step_arrays = [
-        (s.per_step_accepted, s.per_step_drafted)
-        for s in spec_samples
-        if getattr(s, "per_step_accepted", None) is not None
-        and getattr(s, "per_step_drafted", None) is not None
-    ]
-    per_pos = per_position_acceptance(step_arrays) if step_arrays else []
-    if per_pos:
+    if summary.per_position_rates:
         md.extend(
             [
                 "## Per-Position Acceptance",
@@ -313,7 +286,9 @@ def spec_decode_report(
                 "|---:|---:|",
             ]
         )
-        md.extend(f"| {pos} | {rate * 100:.1f}% |" for pos, rate in enumerate(per_pos))
+        md.extend(
+            f"| {pos} | {rate * 100:.1f}% |" for pos, rate in enumerate(summary.per_position_rates)
+        )
         md.append("")
 
     # Interpretation guide
