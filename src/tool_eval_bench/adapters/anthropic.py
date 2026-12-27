@@ -270,17 +270,36 @@ def _to_anthropic_messages(
     return converted, "\n\n".join(system_texts) or None
 
 
+_SCHEMA_MAP_KEYS: frozenset[str] = frozenset(
+    {"properties", "$defs", "definitions", "patternProperties", "dependentSchemas"}
+)
+_DATA_VALUE_KEYS: frozenset[str] = frozenset({"enum", "const", "default", "examples"})
+
+
 def _strip_unsupported_format_keys(schema: Any) -> Any:
     """Drop the JSON Schema constraints ``output_config.format`` rejects."""
     if isinstance(schema, list):
         return [_strip_unsupported_format_keys(item) for item in schema]
     if not isinstance(schema, dict):
         return schema
-    return {
-        key: _strip_unsupported_format_keys(value)
-        for key, value in schema.items()
-        if key not in _UNSUPPORTED_FORMAT_KEYS
-    }
+    cleaned: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key in _UNSUPPORTED_FORMAT_KEYS:
+            continue
+        if key in _DATA_VALUE_KEYS:
+            cleaned[key] = value
+        elif key in _SCHEMA_MAP_KEYS and isinstance(value, dict):
+            cleaned[key] = {
+                prop: _strip_unsupported_format_keys(sub) for prop, sub in value.items()
+            }
+        elif key == "dependencies" and isinstance(value, dict):
+            cleaned[key] = {
+                prop: _strip_unsupported_format_keys(sub) if isinstance(sub, dict) else sub
+                for prop, sub in value.items()
+            }
+        else:
+            cleaned[key] = _strip_unsupported_format_keys(value)
+    return cleaned
 
 
 def _to_output_format(response_format: dict[str, Any] | None) -> dict[str, Any] | None:

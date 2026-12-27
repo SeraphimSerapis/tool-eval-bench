@@ -1632,3 +1632,68 @@ def test_openai_endpoint_suffix_normalization() -> None:
     assert legacy_endpoint_identity("http://h/v1") != endpoint_identity(
         "http://h/v1/v1/chat/completions", wire_format="openai"
     )
+
+
+@pytest.mark.parametrize(
+    "prop_name",
+    ["pattern", "minimum", "maximum", "maxItems", "minLength", "uniqueItems"],
+)
+def test_strip_unsupported_format_keys_preserves_user_property_names(prop_name: str) -> None:
+    from tool_eval_bench.adapters.anthropic import _strip_unsupported_format_keys
+
+    schema = {
+        "type": "object",
+        "required": [prop_name],
+        "properties": {
+            prop_name: {"type": "string", "minLength": 1, "pattern": "^[a-z]+$"},
+        },
+    }
+    assert _strip_unsupported_format_keys(schema) == {
+        "type": "object",
+        "required": [prop_name],
+        "properties": {prop_name: {"type": "string"}},
+    }
+
+
+def test_strip_unsupported_format_keys_handles_schema_maps_dependencies_and_data_keys() -> None:
+    from tool_eval_bench.adapters.anthropic import _strip_unsupported_format_keys
+
+    schema = {
+        "type": "object",
+        "minimum": 0,
+        "$defs": {"minimum": {"type": "number", "maximum": 10}},
+        "definitions": {"pattern": {"type": "string", "maxLength": 5}},
+        "patternProperties": {"uniqueItems": {"type": "array", "minItems": 1}},
+        "dependentSchemas": {
+            "maxItems": {"properties": {"count": {"type": "integer", "multipleOf": 2}}}
+        },
+        "dependencies": {
+            "pattern": ["minimum"],
+            "maximum": {"type": "object", "required": ["pattern"], "exclusiveMinimum": 0},
+        },
+        "properties": {
+            "mode": {"enum": [{"pattern": "raw", "minimum": 1}]},
+            "tag": {"const": {"maximum": 5}},
+            "fallback": {"default": {"minLength": 3}},
+            "samples": {"examples": [{"uniqueItems": True}]},
+        },
+        "anyOf": [{"type": "object", "maxItems": 4}, {"type": "null"}],
+    }
+    assert _strip_unsupported_format_keys(schema) == {
+        "type": "object",
+        "$defs": {"minimum": {"type": "number"}},
+        "definitions": {"pattern": {"type": "string"}},
+        "patternProperties": {"uniqueItems": {"type": "array"}},
+        "dependentSchemas": {"maxItems": {"properties": {"count": {"type": "integer"}}}},
+        "dependencies": {
+            "pattern": ["minimum"],
+            "maximum": {"type": "object", "required": ["pattern"]},
+        },
+        "properties": {
+            "mode": {"enum": [{"pattern": "raw", "minimum": 1}]},
+            "tag": {"const": {"maximum": 5}},
+            "fallback": {"default": {"minLength": 3}},
+            "samples": {"examples": [{"uniqueItems": True}]},
+        },
+        "anyOf": [{"type": "object"}, {"type": "null"}],
+    }
