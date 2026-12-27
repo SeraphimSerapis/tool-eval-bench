@@ -1,0 +1,4 @@
+- Consolidated ``AuditStatus``, ``AuditOutcome``, and ``classify_audit_outcome`` in ``domain.decision``, re-exporting ``AuditStatus`` from ``application.decision_audit`` and reusing them in ``domain.scenarios``, ``storage.reports.scenario``, and ``cli.display``.
+- Unified model-listing selection, context-window extraction, and TensorFold health parsing in ``utils.model_discovery`` and delegated from ``utils.engine_probe`` and ``runner.context_pressure``.
+- Centralized ``RunStatus``, ``VALID_RUN_STATUSES``, and alphabetical ``RUN_STATUSES`` in ``domain.models``, deriving the SQLite ``CHECK`` constraint in ``storage._migrations`` and re-exporting from ``storage.db``, ``cli.legacy_parser``, and ``web.live``.
+- Replaced the unreachable held-out safety warning branch in ``compare_reports.tool_eval`` with a fallback summary for winner and/or runner-up counts when warning details are omitted or held out.
