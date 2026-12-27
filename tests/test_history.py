@@ -183,11 +183,13 @@ def test_print_diff_latest_missing_deltas_markup_and_redaction() -> None:
             lambda: _repo_mock([_sc_run("r1", [("TC-01", "pass", 2)])]),
             "r1",
             [_sr("TC-01"), _sr("TC-99", _P, 2, "new scenario")],
-            ("new scenario",),
+            ("new scenario", "Points: 2 → 2 (0)"),
         ),
     ]:
         co, bo = _con()
         repo = setup_fn()
+        if stored := repo.list.return_value:
+            repo.get_scenario_results.return_value = stored[0]["scores"]["scenario_results"]
         if run_id == "nonexistent_id":
             repo.get_scenario_results.return_value = None
         with patch("tool_eval_bench.storage.db.RunRepository", return_value=repo):

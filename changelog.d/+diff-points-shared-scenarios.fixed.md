@@ -1,0 +1,1 @@
+**`--diff` point totals** — scenarios that are new since the compared run are no longer added to the current total only, so running a larger set than before no longer reads as a gain. Both totals now cover the scenarios the two runs share; new ones are still listed and counted as new.

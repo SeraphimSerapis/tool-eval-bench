@@ -268,7 +268,7 @@ def print_diff(
     console.print(table)
 
     cur_ids = {cr.scenario_id for cr in current_results}
-    cur_total = sum(r.points for r in current_results)
+    cur_total = sum(r.points for r in current_results if r.scenario_id in prev_map)
     prev_total = sum(int(r.get("points") or 0) for r in prev_results if r["scenario_id"] in cur_ids)
     total_delta = cur_total - prev_total
     delta_color = "green" if total_delta > 0 else ("red" if total_delta < 0 else "dim")
