@@ -45,12 +45,6 @@ from tool_eval_bench.domain.review import (
     ReviewerSettings,
 )
 from tool_eval_bench.domain.scenarios import CATEGORY_LABELS, Category, ScenarioDefinition
-from tool_eval_bench.evals.scenarios import (
-    ALL_SCENARIOS,
-    ALL_SCENARIOS_WITH_HARDMODE,
-    HARDMODE_SCENARIOS,
-    SCENARIOS,
-)
 from tool_eval_bench.schema import ARGS_SCHEMA, get_schema
 from tool_eval_bench.utils.ids import build_run_id
 from tool_eval_bench.utils.system_prompt import normalize_system_prompt
@@ -85,6 +79,13 @@ class RunConflict(Exception):
 
 def build_launcher_schema(redact_url: bool = False) -> dict[str, Any]:
     """Return presets, categories, scenarios, backends, and CLI argument schema."""
+    from tool_eval_bench.evals.scenarios import (
+        ALL_SCENARIOS,
+        ALL_SCENARIOS_WITH_HARDMODE,
+        HARDMODE_SCENARIOS,
+        SCENARIOS,
+    )
+
     cat_counts: dict[str, int] = {}
     for sc in ALL_SCENARIOS_WITH_HARDMODE:
         cat_counts[sc.category.value] = cat_counts.get(sc.category.value, 0) + 1

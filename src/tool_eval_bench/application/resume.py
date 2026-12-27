@@ -35,7 +35,6 @@ from tool_eval_bench.domain.scenarios import (
     ScenarioResult,
     ScenarioStatus,
 )
-from tool_eval_bench.evals.scenarios import ALL_SCENARIOS_WITH_HARDMODE
 from tool_eval_bench.evals.variants import prepare_scenarios
 from tool_eval_bench.runner.orchestrator import score_results
 
@@ -193,6 +192,8 @@ def plan_stored_resume(
         raise ResumeRejected(
             "The run did not record its scenario list, so only the CLI can resume it."
         )
+    from tool_eval_bench.evals.scenarios import ALL_SCENARIOS_WITH_HARDMODE
+
     deduped_ids = list(dict.fromkeys(scenario_ids))
     by_id = {scenario.id: scenario for scenario in ALL_SCENARIOS_WITH_HARDMODE}
     unknown = [sid for sid in deduped_ids if sid not in by_id]
@@ -327,6 +328,8 @@ def merge_resumed_results(
     # The registry is only a fallback for callers that omit resume_scenarios.
     # It ranks below the run's own definitions and gets the run's variants, or
     # preserved outcomes would be recorded as unvarianted and move the fingerprint.
+    from tool_eval_bench.evals.scenarios import ALL_SCENARIOS_WITH_HARDMODE
+
     registry = prepare_scenarios(
         ALL_SCENARIOS_WITH_HARDMODE, variant_seed=variant_seed, locale=locale
     )

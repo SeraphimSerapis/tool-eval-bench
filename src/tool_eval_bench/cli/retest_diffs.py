@@ -32,7 +32,6 @@ from tool_eval_bench.cli.run_io import write_json_output
 from tool_eval_bench.domain.engines import ACCEPTED_BACKEND_LABELS, BACKEND_LABELS
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS
 from tool_eval_bench.domain.scenarios import ScenarioDefinition
-from tool_eval_bench.evals.scenarios import ALL_SCENARIOS_WITH_HARDMODE
 from tool_eval_bench.utils.urls import redact_url, redact_urls, validate_http_url
 
 DEFAULT_RETEST_TRIALS = 5
@@ -72,6 +71,8 @@ def _resolve_discordant_definitions(
     discordant_ids: Sequence[str], args: argparse.Namespace
 ) -> tuple[list[ScenarioDefinition], list[dict[str, Any]] | None]:
     """Resolve ScenarioDefinitions for discordant IDs from public + pack registries."""
+    from tool_eval_bench.evals.scenarios import ALL_SCENARIOS_WITH_HARDMODE
+
     packs = resolve_packs(args)
     by_id = {s.id: s for s in ALL_SCENARIOS_WITH_HARDMODE}
     for pack in packs:

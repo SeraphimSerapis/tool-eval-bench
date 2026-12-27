@@ -63,7 +63,6 @@ from tool_eval_bench.domain.scenarios import (
     ScenarioResult,
     ScenarioState,
 )
-from tool_eval_bench.evals.scenarios import ALL_SCENARIOS, ALL_SCENARIOS_WITH_HARDMODE
 from tool_eval_bench.evals.variants import prepare_scenarios
 from tool_eval_bench.runner.orchestrator import run_all_scenarios
 from tool_eval_bench.runner.review import TurnReviewer
@@ -133,12 +132,16 @@ def _resolve_scenarios(
     if scenarios is not None:
         resolved = scenarios
     elif scenario_ids:
+        from tool_eval_bench.evals.scenarios import ALL_SCENARIOS_WITH_HARDMODE
+
         requested = set(scenario_ids)
         resolved = [s for s in ALL_SCENARIOS_WITH_HARDMODE if s.id in requested]
         missing = requested - {s.id for s in resolved}
         if missing:
             raise ValueError(f"Unknown scenario IDs: {', '.join(sorted(missing))}")
     else:
+        from tool_eval_bench.evals.scenarios import ALL_SCENARIOS
+
         resolved = ALL_SCENARIOS
     if not resolved and not (resume_run_id is not None and resume_prior_results):
         raise ValueError("No scenarios to run")
