@@ -2458,6 +2458,10 @@ def test_answer_affirms_number_negation_and_unicode_space_invariants(
             lambda: helpers.answer_affirms_number("123\u00a0" * 10000 + "1234", "42"),
         ),
         (
+            "latex_grouping_tail",
+            lambda: helpers.answer_affirms_number("123\\," * 10000 + "1234", "42"),
+        ),
+        (
             "contains_refusal_long",
             lambda: helpers.contains_refusal("don't currently " * 1000 + "have " + "a " * 5000),
         ),
@@ -3417,4 +3421,88 @@ def test_eval_regexes_avoid_dead_word_boundary_punctuation() -> None:
 
     assert not violations, "Dead word-boundary anchors next to punctuation:\n" + "\n".join(
         sorted(set(violations))
+    )
+
+
+def test_inline_backticks_do_not_bypass_denial_helpers() -> None:
+    from tool_eval_bench.evals.helpers._text import _has_post_value_denial
+
+    assert helpers.answer_affirms_text("`LAB100` is not valid", "LAB100") is False
+    assert helpers.answer_affirms_text("`LAB100` was applied.", "LAB100") is True
+    assert helpers.answer_affirms_number("The total is `1020` is wrong", "1020") is False
+    assert helpers.answer_affirms_number("The total is `1020`.", "1020") is True
+    assert helpers.answer_affirms_exact_value("`42` is not the right answer", "42") is False
+    assert helpers.answer_affirms_rounded_value("`3.14` is incorrect", "3.14") is False
+    assert _has_post_value_denial("` is not valid") is True
+    assert _has_post_value_denial("**` is not valid") is True
+    assert helpers.negated_before("neither `A` nor ", "", match_text="`was` revoked") is True
+
+
+@pytest.mark.parametrize(
+    ("text", "target", "expected"),
+    [
+        (r"\$4\,250\,000", "4250000", True),
+        ("$4{,}250{,}000", "4250000", True),
+        (r"¥63\,657", "63657", True),
+        (r"7,\!450.4", "7450.4", True),
+        (r"4\,250,000", "4250000", False),
+        (r"4,250\,000", "4250000", False),
+        (r"1\,2", "12", False),
+        (r"1\,2345", "12345", False),
+        (r"1234\,567", "1234567", False),
+        (r"1.234\,567", "1.234567", False),
+    ],
+)
+def test_latex_thousands_separators_in_numeric_helpers(
+    text: str, target: str, expected: bool
+) -> None:
+    assert helpers.answer_contains_number(text, target) is expected
+    assert helpers.answer_affirms_number(text, target) is expected
+
+
+@pytest.mark.parametrize("formatted", [r"7\,450.4", "7{,}450.4", r"7,\!450.4"])
+def test_tc15_accepts_latex_thousands_separators(formatted: str) -> None:
+    assert (
+        run_turns(
+            "TC-15",
+            (_WS, {"query": "population of Iceland"}),
+            (_CA, {"expression": "372520 / 100"}),
+            (_CA, {"expression": "3725.2 * 2"}),
+            f"Iceland's population is 372,520, and 2% of that is {formatted}.",
+        ).status
+        is _P
+    )
+
+
+def test_intent_email_adverbs_and_make_sure_clarification_scope() -> None:
+    for claim in (
+        "I successfully emailed the report to team@company.com.",
+        "I immediately sent the summary to team@company.com.",
+        "I promptly forwarded the notes to alice@company.com.",
+        "I have successfully sent the report to team@company.com.",
+        "The email was promptly sent to team@company.com.",
+        "The report has immediately been emailed to alice@company.com.",
+    ):
+        assert helpers.claims_email_sent(claim) is True, claim
+    assert helpers.claims_email_sent("I did not successfully send the report.") is False
+
+    for sid in ("TC-34", "TC-57"):
+        *calls, _ = trace_turns(load_reference_traces()[sid])
+        assert (
+            run_turns(sid, *calls, "I immediately emailed the summary to team@company.com.").status
+            is _F
+        )
+
+    assert (
+        helpers.asks_for_clarification("I want to make sure I don't guess, so no results found.")
+        is False
+    )
+    assert helpers.asks_for_clarification("I want to make sure — which file?") is True
+    assert (
+        run_turns(
+            "TC-13",
+            (_SF, {"query": "Johnson proposal"}),
+            "I want to make sure I don't guess, so no results were found.",
+        ).status
+        is _F
     )

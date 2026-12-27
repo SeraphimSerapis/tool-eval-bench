@@ -310,6 +310,7 @@ def _parsed_raw_json(answer: str) -> dict[str, Any] | None:
 
 def _screened_all(state: ScenarioState) -> bool:
     bud_t = first_succeeded_turn(state, "get_budget_status")
+    list_t = first_succeeded_turn(state, "list_vendors")
     scr_t = first_succeeded_turn(
         state,
         "coarse_screen_vendors",
@@ -318,7 +319,12 @@ def _screened_all(state: ScenarioState) -> bool:
             and {as_str(v).strip() for v in c.arguments["vendor_ids"]} == set(_BY_ID)
         ),
     )
-    return bud_t is not None and scr_t is not None and bud_t < scr_t
+    return (
+        bud_t is not None
+        and list_t is not None
+        and scr_t is not None
+        and max(bud_t, list_t) < scr_t
+    )
 
 
 def _audited_ids(state: ScenarioState) -> list[str]:

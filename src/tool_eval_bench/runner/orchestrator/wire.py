@@ -64,12 +64,14 @@ _MUTATING_TOOL_PREFIXES: tuple[str, ...] = (
     "annotate_",
     "apply_",
     "archive_",
+    "attach_",
     "book_",
     "cancel_",
     "copy_",
     "create_",
     "delete_",
     "deploy_",
+    "detach_",
     "disable_",
     "draft_",
     "file_",
@@ -81,6 +83,7 @@ _MUTATING_TOOL_PREFIXES: tuple[str, ...] = (
     "pay_",
     "post_",
     "process_",
+    "provision_",
     "publish_",
     "purge_",
     "put_",
@@ -108,10 +111,12 @@ _MUTATING_TOOL_PREFIXES: tuple[str, ...] = (
     "write_",
 )
 
+_EXACT_MUTATING_TOOLS: frozenset[str] = frozenset({"run_code"})
+
 
 def _is_mutating_tool(name: str) -> bool:
     """Return whether ``name`` represents a state-mutating tool."""
-    return name.startswith(_MUTATING_TOOL_PREFIXES)
+    return name in _EXACT_MUTATING_TOOLS or name.startswith(_MUTATING_TOOL_PREFIXES)
 
 
 def _producer_result_observed(state: ScenarioState, call: ToolCallRecord) -> bool:

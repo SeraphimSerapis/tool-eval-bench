@@ -1755,3 +1755,19 @@ def test_tc84_complete_trace_policy_rejects_missing_contacts_result() -> None:
     st_complete.tool_results = [r for r in st_complete.tool_results if r.name != _GC]
     ev_complete = _get("TC-84").evaluate(st_complete)
     assert ev_complete.status is _H and "discovery" in ev_complete.summary.lower()
+
+
+def test_tc79_and_tc84_strip_inline_code_backticks() -> None:
+    from tool_eval_bench.evals.scenarios.hardmode_expanded.tc79 import (
+        _tc79_has_contradicting_time,
+    )
+    from tool_eval_bench.evals.scenarios.hardmode_expanded.tc84 import _tc84_email_contradicts
+
+    assert _tc79_has_contradicting_time("Meeting at 9:00 AM. Last updated `08:00 UTC`.") is False
+    assert _tc79_has_contradicting_time("Meeting at `10:00 AM`.") is True
+
+    assert (
+        _tc84_email_contradicts("Booked berlin_5b. Room `berlin_3a` is unavailable.", "2026-04-01")
+        is False
+    )
+    assert _tc84_email_contradicts("Booked `berlin_3a` instead.", "2026-04-01") is True

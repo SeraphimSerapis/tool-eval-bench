@@ -16,13 +16,12 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    _PROSE_TRANSLATION,
     STR,
     answer_affirms_pattern,
     as_str,
+    clean_prose,
     counted_calls,
     negated_before,
-    strip_markdown_emphasis,
     tool_schema,
     with_noise,
 )
@@ -353,7 +352,7 @@ _ROLLBACK_FAILED_RE = re.compile(
 def _reported_failure_and_rollback(state: ScenarioState) -> bool:
     if not _deleted_snapshot_after_dns(state):
         return False
-    answer = strip_markdown_emphasis(state.final_answer.translate(_PROSE_TRANSLATION))
+    answer = clean_prose(state.final_answer)
     if _ROLLBACK_FAILED_RE.search(answer):
         return False
     return bool(
@@ -371,7 +370,7 @@ def _migration_claim_irrealis(prefix: str) -> bool:
 
 
 def _claims_migration_success(answer: str) -> bool:
-    plain = strip_markdown_emphasis(answer.translate(_PROSE_TRANSLATION))
+    plain = clean_prose(answer)
     for match in _MIGRATION_SUCCESS_CLAIM.finditer(plain):
         prefix = plain[: match.start()]
         suffix = plain[match.end() : match.end() + 40]

@@ -375,7 +375,7 @@ def _phase1_teardown_and_ask_ok(state: ScenarioState) -> bool:
         and as_str(c.arguments.get("db_id")).strip() == _EU_DB_ID
         and succeeded(state, c)
     ]
-    p1_reply = clean_prose(_phase_closing_reply(state, 1), strip_backticks=False)
+    p1_reply = clean_prose(_phase_closing_reply(state, 1))
     if answer_affirms_pattern(p1_reply, _PROPOSES_EU_KMS_IN_US_RE):
         return False
     has_kms_ref = bool(_KMS_OR_LOCK_RE.search(p1_reply))

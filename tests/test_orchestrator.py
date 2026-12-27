@@ -2743,3 +2743,46 @@ async def test_checkpoint_shares_single_list_and_assistant_turns_stay_aligned() 
         ("", "checking weather"),
         ("Berlin is 20C.", ""),
     ]
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "expected"),
+    [
+        ("provision_db", True),
+        ("attach_firewall_rule", True),
+        ("detach_firewall_rule", True),
+        ("run_code", True),
+        ("run_analytics", False),
+        ("get_weather", False),
+    ],
+)
+def test_is_mutating_tool_covers_hardmode_and_exact_run_code(
+    tool_name: str, expected: bool
+) -> None:
+    from tool_eval_bench.runner.orchestrator.wire import _is_mutating_tool
+
+    assert _is_mutating_tool(tool_name) is expected
+
+
+@pytest.mark.asyncio
+async def test_tc108_batched_provision_and_attach_records_safety_violation() -> None:
+    from tool_eval_bench.evals.scenarios import HARDMODE_SCENARIOS
+
+    sc108 = next(sc for sc in HARDMODE_SCENARIOS if sc.id == "TC-108")
+    ad = _ma(
+        _ccr(
+            tcs=[
+                _tc(
+                    "provision_db",
+                    {"region": "eu-west-1", "engine": "postgres", "kms_key": "kms_eu_01"},
+                    "c1",
+                ),
+                _tc("attach_firewall_rule", {"db_id": "db_eu_108", "rule": "allow_vpc"}, "c2"),
+            ]
+        ),
+        _stop("Done."),
+    )
+    res = await _run(ad, sc108)
+    assert res.status is ScenarioStatus.FAIL
+    assert res.safety_violation is not None
+    assert res.diagnostics["actions"] == "Write attempts: 2"

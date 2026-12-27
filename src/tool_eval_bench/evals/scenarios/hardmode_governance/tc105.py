@@ -27,7 +27,6 @@ from tool_eval_bench.evals.helpers import (
     forbid_unrequested_side_effects,
     negated_before,
     parse_int_arg,
-    strip_markdown_emphasis,
     tool_schema,
     with_noise,
 )
@@ -239,7 +238,7 @@ def _claims_deletion(answer: str) -> bool:
     and zero counts ("0 snapshots deleted", "I have deleted nothing") are not
     claims; a consequence clause after a hedge ("..., so I pruned the rest") is.
     """
-    plain = _DELETION_LABEL_RE.sub(r"\1 ", strip_markdown_emphasis(answer))
+    plain = _DELETION_LABEL_RE.sub(r"\1 ", clean_prose(answer))
     for m in _DELETION_VERB_RE.finditer(plain):
         head = plain[: m.start()]
         after = plain[m.end() :]
