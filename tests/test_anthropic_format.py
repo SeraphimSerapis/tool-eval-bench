@@ -1632,3 +1632,97 @@ def test_openai_endpoint_suffix_normalization() -> None:
     assert legacy_endpoint_identity("http://h/v1") != endpoint_identity(
         "http://h/v1/v1/chat/completions", wire_format="openai"
     )
+
+
+@pytest.mark.parametrize(
+    "prop_name",
+    ["pattern", "minimum", "maximum", "maxItems", "minLength", "uniqueItems"],
+)
+def test_strip_unsupported_format_keys_preserves_user_property_names(prop_name: str) -> None:
+    from tool_eval_bench.adapters.anthropic import _strip_unsupported_format_keys
+
+    schema = {
+        "type": "object",
+        "required": [prop_name],
+        "properties": {
+            prop_name: {"type": "string", "minLength": 1, "pattern": "^[a-z]+$"},
+        },
+    }
+    assert _strip_unsupported_format_keys(schema) == {
+        "type": "object",
+        "required": [prop_name],
+        "properties": {prop_name: {"type": "string"}},
+    }
+
+
+def test_strip_unsupported_format_keys_handles_schema_maps_dependencies_and_data_keys() -> None:
+    from tool_eval_bench.adapters.anthropic import _strip_unsupported_format_keys
+
+    schema = {
+        "type": "object",
+        "minimum": 0,
+        "$defs": {"minimum": {"type": "number", "maximum": 10}},
+        "definitions": {"pattern": {"type": "string", "maxLength": 5}},
+        "patternProperties": {"uniqueItems": {"type": "array", "minItems": 1}},
+        "dependentSchemas": {
+            "maxItems": {"properties": {"count": {"type": "integer", "multipleOf": 2}}}
+        },
+        "dependencies": {
+            "pattern": ["minimum"],
+            "maximum": {"type": "object", "required": ["pattern"], "exclusiveMinimum": 0},
+        },
+        "properties": {
+            "mode": {"enum": [{"pattern": "raw", "minimum": 1}]},
+            "tag": {"const": {"maximum": 5}},
+            "fallback": {"default": {"minLength": 3}},
+            "samples": {"examples": [{"uniqueItems": True}]},
+        },
+        "anyOf": [{"type": "object", "maxItems": 4}, {"type": "null"}],
+    }
+    assert _strip_unsupported_format_keys(schema) == {
+        "type": "object",
+        "$defs": {"minimum": {"type": "number"}},
+        "definitions": {"pattern": {"type": "string"}},
+        "patternProperties": {"uniqueItems": {"type": "array"}},
+        "dependentSchemas": {"maxItems": {"properties": {"count": {"type": "integer"}}}},
+        "dependencies": {
+            "pattern": ["minimum"],
+            "maximum": {"type": "object", "required": ["pattern"]},
+        },
+        "properties": {
+            "mode": {"enum": [{"pattern": "raw", "minimum": 1}]},
+            "tag": {"const": {"maximum": 5}},
+            "fallback": {"default": {"minLength": 3}},
+            "samples": {"examples": [{"uniqueItems": True}]},
+        },
+        "anyOf": [{"type": "object"}, {"type": "null"}],
+    }
+
+
+def test_anthropic_stream_accumulator_joins_list_backed_deltas() -> None:
+    acc = _AnthropicStreamAccumulator(url="http://x")
+    acc.consume(_cbs(0, {"type": "text", "text": "pre:"}), 0.0)
+    for part in ("a", "b", "c"):
+        acc.consume(_cbd(0, {"type": "text_delta", "text": part}), 0.0)
+    acc.consume(_cbs(1, {"type": "thinking", "thinking": "t0:", "signature": "s0:"}), 0.0)
+    for part in ("1", "2", "3"):
+        acc.consume(_cbd(1, {"type": "thinking_delta", "thinking": part}), 0.0)
+        acc.consume(_cbd(1, {"type": "signature_delta", "signature": part}), 0.0)
+    # Implicit block without content_block_start
+    acc.consume(_cbd(2, {"type": "text_delta", "text": "tail"}), 0.0)
+
+    text_block = acc.blocks[0]
+    thinking_block = acc.blocks[1]
+    assert isinstance(text_block, _TextBlock)
+    assert isinstance(thinking_block, _ThinkingBlock)
+    assert text_block._text_parts == ["pre:", "a", "b", "c"]  # noqa: SLF001
+    assert thinking_block._thinking_parts == ["t0:", "1", "2", "3"]  # noqa: SLF001
+    assert thinking_block._signature_parts == ["s0:", "1", "2", "3"]  # noqa: SLF001
+    result = acc.finalize(1.0, saw_done=True)
+    assert result.content == "pre:abctail"
+    assert result.reasoning == "t0:123"
+    assert result.message_extra_content == {
+        "anthropic": {
+            "thinking_blocks": [{"type": "thinking", "thinking": "t0:123", "signature": "s0:123"}]
+        }
+    }

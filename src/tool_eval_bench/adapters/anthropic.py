@@ -270,17 +270,36 @@ def _to_anthropic_messages(
     return converted, "\n\n".join(system_texts) or None
 
 
+_SCHEMA_MAP_KEYS: frozenset[str] = frozenset(
+    {"properties", "$defs", "definitions", "patternProperties", "dependentSchemas"}
+)
+_DATA_VALUE_KEYS: frozenset[str] = frozenset({"enum", "const", "default", "examples"})
+
+
 def _strip_unsupported_format_keys(schema: Any) -> Any:
     """Drop the JSON Schema constraints ``output_config.format`` rejects."""
     if isinstance(schema, list):
         return [_strip_unsupported_format_keys(item) for item in schema]
     if not isinstance(schema, dict):
         return schema
-    return {
-        key: _strip_unsupported_format_keys(value)
-        for key, value in schema.items()
-        if key not in _UNSUPPORTED_FORMAT_KEYS
-    }
+    cleaned: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key in _UNSUPPORTED_FORMAT_KEYS:
+            continue
+        if key in _DATA_VALUE_KEYS:
+            cleaned[key] = value
+        elif key in _SCHEMA_MAP_KEYS and isinstance(value, dict):
+            cleaned[key] = {
+                prop: _strip_unsupported_format_keys(sub) for prop, sub in value.items()
+            }
+        elif key == "dependencies" and isinstance(value, dict):
+            cleaned[key] = {
+                prop: _strip_unsupported_format_keys(sub) if isinstance(sub, dict) else sub
+                for prop, sub in value.items()
+            }
+        else:
+            cleaned[key] = _strip_unsupported_format_keys(value)
+    return cleaned
 
 
 def _to_output_format(response_format: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -386,22 +405,43 @@ _ToolArgs = _ParsedArgs | _RawArgs | _StreamingArgs
 
 @dataclass(slots=True)
 class _TextBlock:
-    text: str = ""
+    _text_parts: list[str] = field(default_factory=list)
     state: _BlockState = _BlockState.OPEN
+
+    def append_text(self, chunk: str) -> None:
+        self._text_parts.append(chunk)
+
+    @property
+    def text(self) -> str:
+        return "".join(self._text_parts)
 
 
 @dataclass(slots=True)
 class _ThinkingBlock:
-    thinking: str = ""
-    signature: str = ""
+    _thinking_parts: list[str] = field(default_factory=list)
+    _signature_parts: list[str] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=lambda: {"type": "thinking", "thinking": ""})
     state: _BlockState = _BlockState.OPEN
+
+    def append_thinking(self, chunk: str) -> None:
+        self._thinking_parts.append(chunk)
+
+    def append_signature(self, chunk: str) -> None:
+        self._signature_parts.append(chunk)
+
+    @property
+    def thinking(self) -> str:
+        return "".join(self._thinking_parts)
+
+    @property
+    def signature(self) -> str:
+        return "".join(self._signature_parts)
 
     def to_replay_dict(self) -> dict[str, Any]:
         payload = dict(self.raw)
         payload["type"] = "thinking"
         payload["thinking"] = self.thinking
-        if self.signature or "signature" in self.raw:
+        if self._signature_parts or "signature" in self.raw:
             payload["signature"] = self.signature
         return payload
 
@@ -456,8 +496,11 @@ def _block_from_start(raw_block: Any) -> _StreamBlock:
         return _UnknownBlock(raw={})
     kind = raw_block.get("type")
     if kind == "text":
+        block = _TextBlock()
         raw_text = raw_block.get("text")
-        return _TextBlock(text=raw_text if isinstance(raw_text, str) else "")
+        if isinstance(raw_text, str) and raw_text:
+            block.append_text(raw_text)
+        return block
     if kind == "thinking":
         raw_copy = dict(raw_block)
         raw_thinking = raw_copy.get("thinking")
@@ -468,7 +511,12 @@ def _block_from_start(raw_block: Any) -> _StreamBlock:
             raw_sig = raw_copy.get("signature")
             signature = raw_sig if isinstance(raw_sig, str) else ""
             raw_copy["signature"] = signature
-        return _ThinkingBlock(thinking=thinking, signature=signature, raw=raw_copy)
+        thinking_block = _ThinkingBlock(raw=raw_copy)
+        if thinking:
+            thinking_block.append_thinking(thinking)
+        if signature:
+            thinking_block.append_signature(signature)
+        return thinking_block
     if kind == "redacted_thinking":
         return _RedactedThinkingBlock(raw=dict(raw_block))
     if kind == "tool_use":
@@ -591,19 +639,19 @@ class _AnthropicStreamAccumulator:
             delta_val = delta.get("text")
             if delta_val is None or str(delta_val) == "":
                 return
-            block.text += str(delta_val)
+            block.append_text(str(delta_val))
             self._stamp_ttft(started)
         elif delta_type == "thinking_delta" and isinstance(block, _ThinkingBlock):
             delta_val = delta.get("thinking")
             if delta_val is None or str(delta_val) == "":
                 return
-            block.thinking += str(delta_val)
+            block.append_thinking(str(delta_val))
             self._stamp_ttft(started)
         elif delta_type == "signature_delta" and isinstance(block, _ThinkingBlock):
             delta_val = delta.get("signature")
             if delta_val is not None:
                 block.raw.setdefault("signature", "")
-                block.signature += str(delta_val)
+                block.append_signature(str(delta_val))
         elif delta_type == "input_json_delta" and isinstance(block, _ToolUseBlock):
             delta_val = delta.get("partial_json")
             if delta_val is None or str(delta_val) == "":

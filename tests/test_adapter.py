@@ -3685,3 +3685,111 @@ async def test_gemini_stream_and_non_stream_block_reason_parity(
     assert (streamed.content, streamed.finish_reason, streamed.reasoning) == expected
     assert (fallback.content, fallback.finish_reason, fallback.reasoning) == expected
     assert non_stream.raw_response == payload
+
+
+def test_openai_tool_call_slot_uses_list_backed_argument_buffer() -> None:
+    from tool_eval_bench.adapters.openai_compat import _OpenAIStreamAccumulator
+
+    acc = _OpenAIStreamAccumulator()
+    acc.consume(_tc_event(index=0, call_id="c1", name="echo", arguments='{"text": "'), 0.0)
+    for ch in ("h", "e", "l", "l", "o"):
+        acc.consume(_tc_event(index=0, arguments=ch), 0.0)
+    acc.consume(_tc_event(index=0, arguments='"}'), 0.0)
+
+    slot = acc.tool_calls_map[0]
+    assert slot.has_arguments is True
+    assert slot._arg_parts == ['{"text": "', "h", "e", "l", "l", "o", '"}']  # noqa: SLF001
+    res = acc.finalize(1.0, saw_done=True)
+    assert [(c.id, c.name, c.arguments) for c in res.tool_calls] == [
+        ("c1", "echo", {"text": "hello"})
+    ]
+
+
+def test_openai_stream_reused_index_splits_new_calls_and_merges_same_name_continuations() -> None:
+    from tool_eval_bench.adapters.openai_compat import _OpenAIStreamAccumulator
+
+    # 1. Reused index with same id and different tool names splits into two calls.
+    diff_name = _OpenAIStreamAccumulator()
+    diff_name.consume(_tc_event(index=0, call_id="c1", name="first", arguments='{"a": 1}'), 0.0)
+    diff_name.consume(_tc_event(index=0, call_id="c1", name="second", arguments='{"b": 2}'), 0.0)
+    assert [
+        (c.id, c.name, c.arguments) for c in diff_name.finalize(1.0, saw_done=True).tool_calls
+    ] == [
+        ("c1", "first", {"a": 1}),
+        ("c1", "second", {"b": 2}),
+    ]
+
+    # 2. Reused index with omitted id and different tool names splits into two calls.
+    no_id = _OpenAIStreamAccumulator()
+    no_id.consume(_tc_event(index=0, call_id=None, name="first", arguments='{"a": 1}'), 0.0)
+    no_id.consume(_tc_event(index=0, call_id=None, name="second", arguments='{"b": 2}'), 0.0)
+    assert [(c.name, c.arguments) for c in no_id.finalize(1.0, saw_done=True).tool_calls] == [
+        ("first", {"a": 1}),
+        ("second", {"b": 2}),
+    ]
+
+    # 3. Reused index with same tool name after complete JSON object (incl. {}) splits.
+    same_name_complete = _OpenAIStreamAccumulator()
+    same_name_complete.consume(_tc_event(index=0, call_id="c1", name="ping", arguments="{}"), 0.0)
+    same_name_complete.consume(_tc_event(index=0, call_id="c1", name="ping", arguments="{}"), 0.0)
+    assert [
+        (c.id, c.name, c.arguments)
+        for c in same_name_complete.finalize(1.0, saw_done=True).tool_calls
+    ] == [
+        ("c1", "ping", {}),
+        ("c1", "ping", {}),
+    ]
+
+    # 4. Case E: repeated same tool name over incomplete JSON merges into one call.
+    same_name_cont = _OpenAIStreamAccumulator()
+    same_name_cont.consume(
+        _tc_event(index=0, call_id="c1", name="get_weather", arguments='{"city": '), 0.0
+    )
+    same_name_cont.consume(
+        _tc_event(index=0, call_id="c1", name="get_weather", arguments='"Berlin"}'), 0.0
+    )
+    assert [
+        (c.id, c.name, c.arguments) for c in same_name_cont.finalize(1.0, saw_done=True).tool_calls
+    ] == [("c1", "get_weather", {"city": "Berlin"})]
+
+    # 5. Empty preamble promotes in place; empty delta is ignored.
+    preamble = _OpenAIStreamAccumulator()
+    preamble.consume(_tc_event(index=0, call_id="c1", name="", arguments=""), 0.0)
+    preamble.consume(_tc_event(index=0, call_id="c1", name="get_weather", arguments="{}"), 0.0)
+    preamble.consume(_tc_event(index=0, call_id="c1", name="", arguments=""), 0.0)
+    assert [
+        (c.id, c.name, c.arguments) for c in preamble.finalize(1.0, saw_done=True).tool_calls
+    ] == [("c1", "get_weather", {})]
+
+    # 6. Unnamed second call after complete JSON object splits cleanly.
+    unnamed = _OpenAIStreamAccumulator()
+    unnamed.consume(_tc_event(index=0, call_id="c1", name="f1", arguments='{"a": 1}'), 0.0)
+    unnamed.consume(_tc_event(index=0, call_id="c1", arguments='{"b": 2}'), 0.0)
+    assert [
+        (c.id, c.name, c.arguments) for c in unnamed.finalize(1.0, saw_done=True).tool_calls
+    ] == [
+        ("c1", "f1", {"a": 1}),
+        ("c1", "unknown_tool", {"b": 2}),
+    ]
+
+    # 7. Case G: revisiting an already-complete call_id from another index allocates a new slot.
+    revisit = _OpenAIStreamAccumulator()
+    revisit.consume(_tc_event(index=0, call_id="c1", name="f0", arguments='{"a": 1}'), 0.0)
+    revisit.consume(_tc_event(index=1, call_id="c2", name="f1", arguments='{"b": 2}'), 0.0)
+    revisit.consume(_tc_event(index=1, call_id="c1", name="f2", arguments='{"c": 3}'), 0.0)
+    assert [
+        (c.id, c.name, c.arguments) for c in revisit.finalize(1.0, saw_done=True).tool_calls
+    ] == [
+        ("c1", "f0", {"a": 1}),
+        ("c2", "f1", {"b": 2}),
+        ("c1", "f2", {"c": 3}),
+    ]
+
+    # 8. Unseen explicit index colliding with an already-occupied slot splits on name/completion.
+    collide = _OpenAIStreamAccumulator()
+    collide.consume(_tc_event(index=None, call_id="u1", name="f0", arguments='{"a": 1}'), 0.0)
+    collide.consume(_tc_event(index=0, call_id=None, name="f1", arguments='{"b": 2}'), 0.0)
+    assert [(c.name, c.arguments) for c in collide.finalize(1.0, saw_done=True).tool_calls] == [
+        ("f0", {"a": 1}),
+        ("f1", {"b": 2}),
+    ]
