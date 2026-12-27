@@ -237,3 +237,15 @@ export function preserveScroll(container, render) {
   render();
   container.scrollTop = top;
 }
+
+export function renderTraceBlock({ label, text, busy = false, dataset = null }) {
+  return h("pre", {
+    class: "trace",
+    role: "group",
+    tabindex: "0",
+    "aria-label": label,
+    "aria-busy": busy ? "true" : null,
+    ...(dataset ? { dataset } : {}),
+    text,
+  });
+}

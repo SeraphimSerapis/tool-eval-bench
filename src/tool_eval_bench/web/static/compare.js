@@ -14,7 +14,7 @@ import {
   toggleClassToken,
 } from "./dom.js";
 import { ensureScenarioTrace, fetchJson, resolveScenarioTraceState, state } from "./state.js";
-import { chip, disclosureCell, emptyState, renderTable, ring, segmented, spacedBanner, stat } from "./components.js";
+import { chip, disclosureCell, emptyState, renderTable, renderTraceBlock, ring, segmented, spacedBanner, stat } from "./components.js";
 
 let activePairKey = "";
 
@@ -204,26 +204,22 @@ function compareDetailRow(d, cmp) {
           "div",
           {},
           h("div", { class: "eyebrow", text: `A · ${splitModel(cmp.run_a.model).name}` }),
-          h("pre", {
-            class: "trace",
-            tabindex: "0",
-            dataset: { traceSide: "a" },
-            "aria-label": `Baseline A trace for ${sid}`,
-            "aria-busy": traceA.busy ? "true" : null,
+          renderTraceBlock({
+            label: `Baseline A trace for ${sid}`,
             text: traceA.text,
+            busy: traceA.busy,
+            dataset: { traceSide: "a" },
           })
         ),
         h(
           "div",
           {},
           h("div", { class: "eyebrow", text: `B · ${splitModel(cmp.run_b.model).name}` }),
-          h("pre", {
-            class: "trace",
-            tabindex: "0",
-            dataset: { traceSide: "b" },
-            "aria-label": `Candidate B trace for ${sid}`,
-            "aria-busy": traceB.busy ? "true" : null,
+          renderTraceBlock({
+            label: `Candidate B trace for ${sid}`,
             text: traceB.text,
+            busy: traceB.busy,
+            dataset: { traceSide: "b" },
           })
         )
       )

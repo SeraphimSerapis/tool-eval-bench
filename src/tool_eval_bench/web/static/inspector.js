@@ -34,6 +34,7 @@ import {
   ppfBar,
   preserveScroll,
   renderTable,
+  renderTraceBlock,
   ring,
   segmented,
   spacedBanner,
@@ -195,13 +196,11 @@ function scenarioDetail(runId, r, colspan) {
         "div",
         { class: "detail" },
         h("dl", { class: "detail-meta" }, meta.map(([k, v]) => h("div", {}, h("dt", { text: k }), h("dd", { text: v })))),
-        h("pre", {
-          class: "trace",
-          tabindex: "0",
-          dataset: { traceFor: r.scenario_id },
-          "aria-label": `Trace for ${r.scenario_id}`,
-          "aria-busy": trace.busy ? "true" : null,
+        renderTraceBlock({
+          label: `Trace for ${r.scenario_id}`,
           text: trace.text,
+          busy: trace.busy,
+          dataset: { traceFor: r.scenario_id },
         })
       )
     )

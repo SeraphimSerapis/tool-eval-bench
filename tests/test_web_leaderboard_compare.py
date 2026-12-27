@@ -1370,10 +1370,14 @@ def test_leaderboard_a11y_button_and_compare_lazy_trace_via_node() -> None:
       throw new Error("Compare side B trace not patched cleanly");
     }}
     if (
+      preA.attributes["role"] !== "group" ||
+      preA.attributes["tabindex"] !== "0" ||
       preA.attributes["aria-label"] !== "Baseline A trace for TC-01" ||
+      preB.attributes["role"] !== "group" ||
+      preB.attributes["tabindex"] !== "0" ||
       preB.attributes["aria-label"] !== "Candidate B trace for TC-01"
     ) {{
-      throw new Error("Compare trace <pre> elements missing descriptive aria-label attributes");
+      throw new Error("Compare trace <pre> elements missing role=group, tabindex=0, or aria-label");
     }}
     const traceFetches = calls.filter((u) => u.endsWith("/trace")).length;
     cmpRow.querySelector(".disclosure").listeners.click[0]();

@@ -1588,6 +1588,23 @@ def test_tabpanel_tabindex_and_switch_view_focus_management_via_node() -> None:
     if (document.activeElement !== tabs[1]) {{
       throw new Error("switchView stole focus from .tab button");
     }}
+    const {{ renderTraceBlock }} = await import({json.dumps((static_dir / "components.js").as_uri())});
+    const traceEl = renderTraceBlock({{
+      label: "Trace for TC-01",
+      text: "hello",
+      busy: true,
+      dataset: {{ traceFor: "TC-01" }},
+    }});
+    if (
+      traceEl.tagName !== "PRE" ||
+      traceEl.attributes["role"] !== "group" ||
+      traceEl.attributes["tabindex"] !== "0" ||
+      traceEl.attributes["aria-label"] !== "Trace for TC-01" ||
+      traceEl.attributes["aria-busy"] !== "true" ||
+      traceEl.dataset.traceFor !== "TC-01"
+    ) {{
+      throw new Error("renderTraceBlock missing accessible trace attributes");
+    }}
     """
     proc = subprocess.run(  # noqa: S603
         [node, "--input-type=module", "-e", script],
