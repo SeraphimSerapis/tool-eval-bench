@@ -7,6 +7,7 @@ import functools
 import json
 import logging
 import math
+import sys
 from itertools import combinations_with_replacement
 
 import pytest
@@ -1485,29 +1486,49 @@ def test_bootstrap_constant_fast_path_fallback_and_bounded_cache(
     assert stats_mod._cached_resample_weights.cache_info().maxsize == stats_mod._MAX_CACHED_PLANS
     assert stats_mod._cached_resample_getters.cache_info().maxsize == stats_mod._MAX_CACHED_PLANS
 
-    # The builtin 68-family x 2000-resample workload hits the cached float-weight plan
+    # The builtin 68-family x 2000-resample workload hits the active version's cached plan
     # and matches the uncached Random(104729) reference bit-for-bit.
     stats_mod._cached_resample_weights.cache_clear()
+    stats_mod._cached_resample_getters.cache_clear()
+    active_cache, inactive_cache = (
+        (stats_mod._cached_resample_weights, stats_mod._cached_resample_getters)
+        if sys.version_info >= (3, 12)
+        else (stats_mod._cached_resample_getters, stats_mod._cached_resample_weights)
+    )
     catalog_values = [float((i * 17) % 101) - 50.0 for i in range(68)]
     ref_rng = random.Random(104729)
     ref_68 = sorted(fmean(ref_rng.choices(catalog_values, k=68)) for _ in range(2000))
     expected_68 = (ref_68[int(0.025 * 2000)], ref_68[int(0.975 * 2000) - 1])
     assert bootstrap_mean_interval(catalog_values, resamples=2000) == expected_68
     assert bootstrap_mean_interval(catalog_values, resamples=2000) == expected_68
-    info = stats_mod._cached_resample_weights.cache_info()
+    info = active_cache.cache_info()
     assert info.currsize == 1 and info.hits >= 1
+    assert inactive_cache.cache_info().currsize == 0
     plan = stats_mod._cached_resample_weights(68, 2000)
     assert isinstance(plan[0][0], float)
     assert len({id(weight) for row in plan for weight in row}) <= 69
 
-    # Inputs above the cache work threshold still match without growing the LRU cache.
+    # Exercise the Python 3.11 getter-cache dispatch branch on any runtime.
+    stats_mod._cached_resample_weights.cache_clear()
+    stats_mod._cached_resample_getters.cache_clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "version_info", (3, 11, 9, "final", 0))
+        assert bootstrap_mean_interval(values, resamples=resamples) == expected
+        assert bootstrap_mean_interval(values, resamples=resamples) == expected
+    py311_info = stats_mod._cached_resample_getters.cache_info()
+    assert py311_info.currsize == 1 and py311_info.hits >= 1
+    assert stats_mod._cached_resample_weights.cache_info().currsize == 0
+
+    # Inputs above the cache work threshold still match without growing either LRU cache.
     monkeypatch.setattr(stats_mod, "_MAX_CACHED_PLAN_WORK", 5_000)
     stats_mod._cached_resample_weights.cache_clear()
+    stats_mod._cached_resample_getters.cache_clear()
     large_values = [float(i) for i in range(60)]
     large_resamples = (stats_mod._MAX_CACHED_PLAN_WORK // len(large_values)) + 1
     lo, hi = bootstrap_mean_interval(large_values, resamples=large_resamples)
     assert lo < fmean(large_values) < hi
     assert stats_mod._cached_resample_weights.cache_info().currsize == 0
+    assert stats_mod._cached_resample_getters.cache_info().currsize == 0
 
 
 def test_similarity_check_and_filler_crowding_deduplicate_variants(
