@@ -22,6 +22,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any, Literal, TypeGuard
 
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS
@@ -31,6 +32,42 @@ from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS
 DecisionJudgeSet = Literal["recommended", "all"]
 DECISION_JUDGE_SETS: tuple[DecisionJudgeSet, ...] = ("recommended", "all")
 DEFAULT_DECISION_JUDGE_SET: DecisionJudgeSet = "recommended"
+
+
+class AuditStatus(StrEnum):
+    """Persisted lifecycle states for an optional decision-model audit."""
+
+    PENDING = "pending"
+    COMPLETED = "completed"
+    ABSTAINED = "abstained"
+    UNAVAILABLE = "unavailable"
+
+
+class AuditOutcome(StrEnum):
+    """Normalized display/reporting outcome for a persisted decision audit."""
+
+    DISAGREEMENT = "disagreement"
+    ABSTAINED = "abstained"
+    UNAVAILABLE = "unavailable"
+    PENDING = "pending"
+    AGREEMENT = "agreement"
+
+
+def classify_audit_outcome(audit: Mapping[str, Any]) -> AuditOutcome:
+    """Classify a persisted audit mapping into its normalized outcome."""
+    status = audit.get("status")
+    if status == AuditStatus.COMPLETED:
+        disagreement = audit.get("disagreement")
+        if disagreement is True:
+            return AuditOutcome.DISAGREEMENT
+        if disagreement is False:
+            return AuditOutcome.AGREEMENT
+        return AuditOutcome.UNAVAILABLE
+    if status == AuditStatus.ABSTAINED:
+        return AuditOutcome.ABSTAINED
+    if status == AuditStatus.PENDING:
+        return AuditOutcome.PENDING
+    return AuditOutcome.UNAVAILABLE
 
 
 class DecisionUnsupportedError(RuntimeError):

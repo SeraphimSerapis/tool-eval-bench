@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from typing import Any, Literal
 
-from tool_eval_bench.domain.decision import ChoiceQuestion
+from tool_eval_bench.domain.decision import AuditStatus, ChoiceQuestion
 
 # ---------------------------------------------------------------------------
 # Enums
@@ -696,17 +696,13 @@ class ScenarioResult:
 
     @property
     def was_decision_audited(self) -> bool:
-        """A request was attempted, or a saved completed/abstained audit exists.
-
-        Checks literal ``status`` values matching
-        ``application.decision_audit.AuditStatus`` to keep ``domain`` free of
-        application-layer imports.
-        """
+        """A request was attempted, or a saved completed/abstained audit exists."""
         return bool(
             self.decision_audit
             and (
                 self.decision_audit.get("request_started")
-                or self.decision_audit.get("status") in {"completed", "abstained"}
+                or self.decision_audit.get("status")
+                in {AuditStatus.COMPLETED, AuditStatus.ABSTAINED}
             )
         )
 
