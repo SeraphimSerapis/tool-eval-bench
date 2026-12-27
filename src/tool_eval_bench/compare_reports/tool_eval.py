@@ -48,9 +48,36 @@ from tool_eval_bench.compare_reports._html import (
     write_comparison_document,
 )
 
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
+
+
+def _read_before_traces(fp: str) -> str:
+    """Read lines from *fp* until a top-level (non-fenced) ``## Traces`` heading."""
+    lines: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    with Path(fp).open(encoding="utf-8") as fh:
+        for line in fh:
+            stripped = line.rstrip("\r\n")
+            if fence_char is None:
+                if stripped == "## Traces" or stripped.startswith("## Traces "):
+                    break
+                if match := _FENCE_OPEN_RE.match(stripped):
+                    marker, info = match.group(1), match.group(2)
+                    if marker[0] != "`" or "`" not in info:
+                        fence_char, fence_len = marker[0], len(marker)
+            elif match := _FENCE_CLOSE_RE.match(stripped):
+                marker = match.group(1)
+                if marker[0] == fence_char and len(marker) >= fence_len:
+                    fence_char = None
+                    fence_len = 0
+            lines.append(line)
+    return "".join(lines)
+
 
 def parse_md(fp: str) -> dict[str, Any]:
-    txt = Path(fp).read_text(encoding="utf-8")
+    txt = _read_before_traces(fp)
     d = parse_common_header(
         txt, heading_pattern=r"^# Tool-Call Benchmark — (.+)$", version_key="tool_eval_version"
     )
