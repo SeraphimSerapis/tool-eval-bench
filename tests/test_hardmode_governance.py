@@ -2224,7 +2224,8 @@ def test_tc115_tools_never_state_a_total_or_a_commission():
 
 def test_tc115_submission_result_does_not_reveal_the_right_amount():
     results = [_hc("TC-115", *_submit115(a)) for a in (11_500, 11_000, 16_000, 500)]
-    assert [r.pop("amount") for r in results] == [11_500, 11_000, 16_000, 500]
+    amounts = [r.pop("amount") for r in results]
+    assert amounts == [11_500, 11_000, 16_000, 500]
     assert all(r == results[0] for r in results) and results[0]["status"] == "submitted"
     assert _hc("TC-115", *_submit115(11_500, "REP-1"))["error"] == "Sales rep not found."
 
