@@ -788,6 +788,7 @@ def test_spec_summary_cli_and_report_parity_for_waste_and_draft_only() -> None:
             per_step_drafted=None,
         ),
     ]
+
     def _render_md(samples: list[object]) -> str:
         report = spec_decode_report("m", samples, label=None, temperature=0.0)
         return "\n".join((*report.header, *report.body))
