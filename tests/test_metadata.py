@@ -808,3 +808,43 @@ def test_quantization_and_model_listing_hypothesis_invariants() -> None:
 
     check_quantization()
     check_listing()
+
+
+def test_model_discovery_listing_and_context_window_helpers() -> None:
+    from tool_eval_bench.utils.model_discovery import (
+        extract_context_window,
+        extract_tensorfold_context_length,
+        model_listing_data,
+        select_model_entry,
+    )
+
+    assert model_listing_data({"data": [{"id": "a"}]}) == [{"id": "a"}]
+    assert model_listing_data({"data": "bad"}) == []
+    assert model_listing_data(["not-a-dict"]) == []
+
+    entries = [{"id": "m1"}, "junk", {"id": "m2", "context_window": 4096}]
+    assert select_model_entry(entries, "m2") == entries[2]
+    assert select_model_entry(entries, "missing") is None
+    assert select_model_entry([{"id": "only"}], "other") == {"id": "only"}
+    assert select_model_entry(["junk"], "other") is None
+
+    assert extract_context_window(
+        {"max_model_len": 8192, "context_window": 4096, "max_tokens": 2048}
+    ) == (8192, "max_model_len")
+    assert extract_context_window({"max_model_len": True, "context_window": 4096}) == (
+        4096,
+        "context_window",
+    )
+    assert extract_context_window({"context_window": 0, "max_tokens": 2048}) == (
+        2048,
+        "max_tokens",
+    )
+    assert (
+        extract_context_window({"max_model_len": -1, "context_window": "8192", "max_tokens": False})
+        is None
+    )
+
+    assert extract_tensorfold_context_length({"context_length": 16384}) == 16384
+    assert extract_tensorfold_context_length({"context_length": True}) is None
+    assert extract_tensorfold_context_length({"context_length": 0}) is None
+    assert extract_tensorfold_context_length("bad") is None

@@ -42,6 +42,12 @@ from tool_eval_bench.domain.filler import (
 )
 from tool_eval_bench.domain.measurement import MeasurementClientFactory, parse_tokenize_count
 from tool_eval_bench.domain.models import ChatMessage, RunContext
+from tool_eval_bench.utils.model_discovery import (
+    extract_context_window,
+    extract_tensorfold_context_length,
+    model_listing_data,
+    select_model_entry,
+)
 from tool_eval_bench.utils.prometheus import metric_series
 
 logger = logging.getLogger(__name__)
@@ -332,30 +338,28 @@ async def _detect_from_model_listing(
             resp = await client.models()
             resp.raise_for_status()
             data = resp.json()
-            model_list = data.get("data", [])
+            model_list = model_listing_data(data)
             if not model_list:
                 return None
             # Exact id match, or the only entry (llama.cpp lists a file path).
             # With several models and no match, sizing the fill from another
             # model's window is worse than not knowing it.
-            target = next((m for m in model_list if m.get("id") == model), None)
-            if target is None and len(model_list) == 1:
-                target = model_list[0]
+            target = select_model_entry(model_list, model)
             if target is None:
                 logger.debug("No /v1/models entry matches %r", model)
                 return None
-            for field_name in ("max_model_len", "context_window", "max_tokens"):
-                val = target.get(field_name)
-                if type(val) is int and val > 0:
-                    logger.info("Detected context size: %d tokens (via %s)", val, field_name)
-                    return val
+            detected = extract_context_window(target)
+            if detected is not None:
+                val, field_name = detected
+                logger.info("Detected context size: %d tokens (via %s)", val, field_name)
+                return val
             # TensorFold CUDA declares its effective window in health instead
             # of the model listing. MLX currently needs --context-size.
             if str(target.get("owned_by", "")).lower() == TENSORFOLD.declared_name("owned_by"):
                 health = await client.health()
                 health.raise_for_status()
-                window = health.json().get("context_length")
-                if type(window) is int and window > 0:
+                window = extract_tensorfold_context_length(health.json())
+                if window is not None:
                     return window
     except Exception as exc:
         logger.debug("Context size detection failed: %s", exc)
