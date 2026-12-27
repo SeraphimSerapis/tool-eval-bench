@@ -890,23 +890,29 @@ class RunRepository:
         where, params = self._build_list_where(
             model, run_type=run_type, status=status, search=search
         )
-        query = (
-            "SELECT run_id, created_at, status, model, run_type, "
-            f"{_json_field('config_json', 'model')}, "
-            f"{_json_field('config_json', 'reviewer.model')}, "
-            f"{_json_field('config_json', 'label')}, "
-            f"{_json_field('config_json', 'backend')}, "
-            f"{_json_field('config_json', 'scenario_count')}, "
-            f"{_json_field('metadata_json', 'label')}, "
-            f"{_json_field('metadata_json', 'backend')}, "
-            f"{_json_field('scores_json', 'final_score')}, "
-            f"{_json_field('scores_json', 'rating')}, "
-            f"{_json_array_len('scores_json', 'safety_warnings')}, "
-            f"{_json_array_len('scores_json', 'scenario_results')}, "
-            "CASE WHEN COALESCE(run_type, 'tool_eval') != 'tool_eval' THEN scores_json ELSE NULL END, "
-            "CASE WHEN COALESCE(run_type, 'tool_eval') != 'tool_eval' THEN config_json ELSE NULL END "
-            "FROM scenario_runs"
+        columns = ", ".join(
+            (
+                "run_id",
+                "created_at",
+                "status",
+                "model",
+                "run_type",
+                _json_field("config_json", "model"),
+                _json_field("config_json", "reviewer.model"),
+                _json_field("config_json", "label"),
+                _json_field("config_json", "backend"),
+                _json_field("config_json", "scenario_count"),
+                _json_field("metadata_json", "label"),
+                _json_field("metadata_json", "backend"),
+                _json_field("scores_json", "final_score"),
+                _json_field("scores_json", "rating"),
+                _json_array_len("scores_json", "safety_warnings"),
+                _json_array_len("scores_json", "scenario_results"),
+                "CASE WHEN COALESCE(run_type, 'tool_eval') != 'tool_eval' THEN scores_json ELSE NULL END",
+                "CASE WHEN COALESCE(run_type, 'tool_eval') != 'tool_eval' THEN config_json ELSE NULL END",
+            )
         )
+        query = "SELECT " + columns + " FROM scenario_runs"  # noqa: S608 — static column expressions
         query += where + " ORDER BY created_at DESC LIMIT ?"
         params.append(limit)
         with self._read_snapshot() as conn:

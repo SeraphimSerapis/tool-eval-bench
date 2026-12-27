@@ -20,6 +20,20 @@ _TRUNCATED_LITERAL_RE = re.compile(
     r"|-?(?:0|[1-9]\d*)(?:\.|(?:\.\d+)?[eE][+-]?)"
     r")$"
 )
+_HIGH_SURROGATE_TAIL_RE = re.compile(r"\\u[dD][89abAB][0-9a-fA-F]{2}$")
+
+
+def _strip_trailing_high_surrogates(text: str) -> str:
+    """Drop trailing unescaped UTF-16 high-surrogate escapes (``\\uD800``–``\\uDBFF``)."""
+    while (match := _HIGH_SURROGATE_TAIL_RE.search(text)) is not None:
+        idx = match.start()
+        backslashes = 0
+        while idx - 1 - backslashes >= 0 and text[idx - 1 - backslashes] == "\\":
+            backslashes += 1
+        if backslashes % 2 != 0:
+            break
+        text = text[:idx]
+    return text
 
 
 class ScanState(Enum):
@@ -150,14 +164,16 @@ def repair_json_object(
                 return fail_return
             stack.pop()
 
-    # Drop an incomplete trailing \uXXXX escape, or close an unfinished escape
-    # before closing the string so a trailing backslash does not escape the quote.
+    # Drop an incomplete trailing \uXXXX escape or unpaired high surrogate, or
+    # close an unfinished escape before closing the string so a trailing
+    # backslash does not escape the quote.
     if state is ScanState.ESCAPED:
-        repaired += '\\"'
+        stripped = _strip_trailing_high_surrogates(repaired[:-1])
+        repaired = stripped + '"' if stripped != repaired[:-1] else repaired + '\\"'
     elif state is ScanState.IN_STRING:
         if unicode_escape_idx is not None:
             repaired = repaired[:unicode_escape_idx]
-        repaired += '"'
+        repaired = _strip_trailing_high_surrogates(repaired) + '"'
 
     closing = "".join(reversed(stack))
     candidate = repaired + closing

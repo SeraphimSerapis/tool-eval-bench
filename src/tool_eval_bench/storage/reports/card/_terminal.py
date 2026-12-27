@@ -552,27 +552,17 @@ def _render_needle(needle: NeedleSummary, inner: int, s: _Styler) -> list[str]:
     errors = needle_errors(needle)
     if needle_all_errored(needle):
         right = s.c(f"all {errors} cells errored", _C_WARN)
-    elif needle.cells:
-        right_txt = f"{hits}/{len(answered)} found ({fmt.percent(hits / len(answered))})"
-        if callout is not None:
-            right_txt = f"{callout[0]} effective · {right_txt}"
-            right_color = (
-                _C_PASS
-                if callout[1] and hits == len(answered)
-                else (_C_FAIL if not callout[1] else _C_TEXT2)
-            )
-        else:
-            right_color = _C_PASS if hits == len(answered) else _C_TEXT2
-        right = s.c(right_txt, right_color)
+    elif needle.cells and callout is not None:
+        label, ok = callout
+        right_txt = f"{label} effective · {hits}/{len(answered)} found ({fmt.percent(hits / len(answered))})"
+        right = s.c(
+            right_txt,
+            _C_PASS if ok and hits == len(answered) else (_C_FAIL if not ok else _C_TEXT2),
+        )
     else:
         pct = fmt.percent(needle.accuracy)
-        if callout is not None:
-            right_txt = f"{callout[0]} effective · {pct}"
-            right_color = _C_PASS if callout[1] else _C_FAIL
-        else:
-            right_txt = f"{pct} found"
-            right_color = _C_TEXT2
-        right = s.c(right_txt, right_color)
+        right_txt = f"{callout[0]} effective · {pct}" if callout else f"{pct} found"
+        right = s.c(right_txt, _C_PASS if callout else _C_TEXT2)
 
     lines = [
         _lr_line(
