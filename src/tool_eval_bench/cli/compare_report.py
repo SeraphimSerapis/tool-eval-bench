@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from pathlib import Path
 
 from rich.console import Console
@@ -9,7 +10,8 @@ from rich.console import Console
 
 def detect_report_kind(path: str) -> str:
     """Return ``summary`` or ``tool-eval`` based on the report heading."""
-    first_lines = Path(path).read_text(encoding="utf-8").splitlines()[:10]
+    with Path(path).open(encoding="utf-8") as fh:
+        first_lines = list(itertools.islice(fh, 10))
     for line in first_lines:
         if line.startswith("# Cross-Trial Summary"):
             return "summary"

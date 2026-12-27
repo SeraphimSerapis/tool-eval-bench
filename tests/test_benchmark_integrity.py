@@ -142,7 +142,7 @@ async def test_resume_rescores_and_reports_merged_results(monkeypatch: pytest.Mo
     rerun_summary = score_results([rerun_result], [rerun])
     # The saved definition can come from a held-out pack, so it need not be in
     # the public scenario registry available during resume.
-    monkeypatch.setattr(service_module, "ALL_SCENARIOS", [rerun])
+    monkeypatch.setattr("tool_eval_bench.evals.scenarios.ALL_SCENARIOS_WITH_HARDMODE", [rerun])
     monkeypatch.setattr(service_module, "run_all_scenarios", AsyncMock(return_value=rerun_summary))
 
     reporter = MagicMock()
@@ -214,7 +214,7 @@ async def test_fully_checkpointed_interruption_finalizes_without_rerunning_outco
     prior = _scenario("PRIOR-A", Category.A)
     empty_summary = score_results([], [])
     run_all = AsyncMock(return_value=empty_summary)
-    monkeypatch.setattr(service_module, "ALL_SCENARIOS", [])
+    monkeypatch.setattr("tool_eval_bench.evals.scenarios.ALL_SCENARIOS_WITH_HARDMODE", [])
     monkeypatch.setattr(service_module, "run_all_scenarios", run_all)
 
     reporter = MagicMock()
@@ -408,7 +408,9 @@ async def test_resume_prefers_run_definitions_over_registry(
 
     registry_prior = _scenario("PRIOR-A", Category.A)
     run_prior = replace(registry_prior, title="run definition")
-    monkeypatch.setattr(service_module, "ALL_SCENARIOS", [registry_prior])
+    monkeypatch.setattr(
+        "tool_eval_bench.evals.scenarios.ALL_SCENARIOS_WITH_HARDMODE", [registry_prior]
+    )
     monkeypatch.setattr(
         service_module, "run_all_scenarios", AsyncMock(return_value=score_results([], []))
     )

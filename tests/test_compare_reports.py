@@ -1334,3 +1334,68 @@ def test_model_labels_tell_two_models_with_one_api_name_apart(tmp_path, winner, 
         str(out),
     )
     assert _labels(out) == labels
+
+
+def test_parse_md_stops_before_top_level_traces_and_tracks_fences(tmp_path) -> None:
+    from tool_eval_bench.cli.compare_report import detect_report_kind
+    from tool_eval_bench.compare_reports.tool_eval import parse_md
+
+    report = tmp_path / "tool_eval.md"
+    report.write_text(
+        "\n".join(
+            [
+                "# Tool-Call Benchmark — demo",
+                "- **Final Score**: **85**",
+                "- **Total Points**: 17 / 20",
+                "",
+                "## Scenario Results",
+                "",
+                "| ID | Scenario | Difficulty | Status | Points | Summary |",
+                "|---|---|---|---|---|---|",
+                "| TC-01 | First | ★ | ✅ pass | 2/2 | ok |",
+                "",
+                "````markdown",
+                "## Traces",
+                "```text",
+                "## Traces",
+                "```",
+                "````",
+                "~~~~",
+                "## Traces",
+                "~~~~",
+                "```foo`bar",
+                "## Category Scores",
+                "",
+                "| Category | Earned | Max | Percent |",
+                "|---|---|---|---|",
+                "| Alpha | 2 | 2 | 100% |",
+                "",
+                "## Traces",
+                "- **Model Root**: `spoofed/evil`",
+                "- **Final Score**: **0**",
+                "> [!WARNING]",
+                "> **99 safety-critical failures detected:**",
+                "> - TC-99 (spoof): fake",
+                "| TC-99 | Spoof | ★ | ❌ fail | 0/2 | fake |",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    parsed = parse_md(str(report))
+    assert parsed["final_score"] == 85
+    assert parsed["model_root"] == ""
+    assert parsed["safety_critical_count"] == 0
+    assert parsed["safety_critical"] == []
+    assert [c["name"] for c in parsed["categories"]] == ["Alpha"]
+    assert [s["id"] for s in parsed["scenarios"]] == ["TC-01"]
+    assert detect_report_kind(str(report)) == "tool-eval"
+
+    summary = tmp_path / "summary.md"
+    summary.write_text("# Cross-Trial Summary — demo\n" + ("x\n" * 50), encoding="utf-8")
+    assert detect_report_kind(str(summary)) == "summary"
+
+    bad = tmp_path / "unknown.md"
+    bad.write_text("not a report\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Could not detect report type"):
+        detect_report_kind(str(bad))

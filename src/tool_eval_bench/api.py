@@ -43,7 +43,6 @@ from tool_eval_bench.domain.scenarios import (
     OnScenarioStart,
     ScenarioDefinition,
 )
-from tool_eval_bench.evals.scenarios import ALL_SCENARIOS, SCENARIOS
 from tool_eval_bench.schema import ARGS_SCHEMA  # noqa: F401 — public re-export
 from tool_eval_bench.storage.db import RunRepository
 from tool_eval_bench.storage.reports import MarkdownReporter
@@ -217,9 +216,13 @@ async def run_benchmark(
         resolved = scenarios
         selector = ", ".join(s.id for s in scenarios)
     elif short:
+        from tool_eval_bench.evals.scenarios import SCENARIOS
+
         resolved = list(SCENARIOS)
         selector = f"short ({len(resolved)})"
     else:
+        from tool_eval_bench.evals.scenarios import ALL_SCENARIOS
+
         resolved = list(ALL_SCENARIOS)
         selector = f"all ({len(resolved)})"
 

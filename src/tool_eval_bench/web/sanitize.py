@@ -6,6 +6,7 @@ not undo either. Everything the API or the live stream emits goes through here.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Mapping
 from typing import Any
 
@@ -18,10 +19,14 @@ from tool_eval_bench.domain.redaction import (
     redact_value,
 )
 from tool_eval_bench.domain.redaction import is_sensitive_key as is_sensitive_key
-from tool_eval_bench.domain.scenarios import CATEGORY_LABELS
-from tool_eval_bench.evals.scenarios import ALL_SCENARIOS_WITH_HARDMODE
+from tool_eval_bench.domain.scenarios import CATEGORY_LABELS, ScenarioDefinition
 
-_PUBLIC_SCENARIO_MAP = {scenario.id: scenario for scenario in ALL_SCENARIOS_WITH_HARDMODE}
+
+@functools.lru_cache(maxsize=1)
+def _public_scenario_map() -> dict[str, ScenarioDefinition]:
+    from tool_eval_bench.evals.scenarios import ALL_SCENARIOS_WITH_HARDMODE
+
+    return {scenario.id: scenario for scenario in ALL_SCENARIOS_WITH_HARDMODE}
 
 
 def sanitize_mapping(data: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -34,7 +39,7 @@ def sanitize_mapping(data: Mapping[str, Any] | None) -> dict[str, Any]:
 
 def is_public_scenario_id(scenario_id: str) -> bool:
     """Whether *scenario_id* belongs to the public benchmark registry."""
-    return scenario_id in _PUBLIC_SCENARIO_MAP
+    return scenario_id in _public_scenario_map()
 
 
 def stored_held_out_ids(run: Mapping[str, Any]) -> frozenset[str]:
@@ -43,6 +48,7 @@ def stored_held_out_ids(run: Mapping[str, Any]) -> frozenset[str]:
     Anything outside the public registry counts as held out, so a pack whose
     attestation is missing still stays hidden.
     """
+    public_map = _public_scenario_map()
     held_out: set[str] = set()
     config = run.get("config")
     if isinstance(config, Mapping):
@@ -57,7 +63,7 @@ def stored_held_out_ids(run: Mapping[str, Any]) -> frozenset[str]:
             cfg_ids = config.get(key)
             if isinstance(cfg_ids, list):
                 for raw_id in cfg_ids:
-                    if isinstance(raw_id, str) and raw_id and raw_id not in _PUBLIC_SCENARIO_MAP:
+                    if isinstance(raw_id, str) and raw_id and raw_id not in public_map:
                         held_out.add(raw_id)
     scores = run.get("scores")
     result_lists: list[Any] = []
@@ -72,7 +78,7 @@ def stored_held_out_ids(run: Mapping[str, Any]) -> frozenset[str]:
                 level_statuses = level.get("results")
                 if isinstance(level_statuses, Mapping):
                     for sid in level_statuses:
-                        if isinstance(sid, str) and sid and sid not in _PUBLIC_SCENARIO_MAP:
+                        if isinstance(sid, str) and sid and sid not in public_map:
                             held_out.add(sid)
     result_lists.append(run.get("checkpoints"))
     for results in result_lists:
@@ -84,16 +90,17 @@ def stored_held_out_ids(run: Mapping[str, Any]) -> frozenset[str]:
             sid = result.get("scenario_id")
             if not isinstance(sid, str) or not sid:
                 continue
-            if result.get("held_out") is True or sid not in _PUBLIC_SCENARIO_MAP:
+            if result.get("held_out") is True or sid not in public_map:
                 held_out.add(sid)
     return frozenset(held_out)
 
 
 def enrich_scenario_result(result: dict[str, Any], held_out: frozenset[str]) -> dict[str, Any]:
     """Attach scenario title, category, difficulty, and safety metadata for the UI."""
+    public_map = _public_scenario_map()
     sid = str(result.get("scenario_id", ""))
     enriched = dict(result)
-    if sid in held_out or (bool(sid) and sid not in _PUBLIC_SCENARIO_MAP):
+    if sid in held_out or (bool(sid) and sid not in public_map):
         enriched["title"] = HELD_OUT
         enriched["category"] = "held_out"
         enriched["category_label"] = "Held-Out Pack"
@@ -102,7 +109,7 @@ def enrich_scenario_result(result: dict[str, Any], held_out: frozenset[str]) -> 
         enriched["held_out"] = True
         return enriched
 
-    scenario = _PUBLIC_SCENARIO_MAP.get(sid)
+    scenario = public_map.get(sid)
     if scenario is not None:
         enriched["title"] = scenario.title
         enriched["category"] = scenario.category.value
@@ -133,9 +140,10 @@ def sanitize_result(
     Traces are dropped by default: live views show verdicts, and keeping every
     raw log in the in-memory event history would grow without bound.
     """
+    public_map = _public_scenario_map()
     raw = dict(result)
     sid = str(raw.get("scenario_id", ""))
-    is_non_public = bool(sid) and sid not in _PUBLIC_SCENARIO_MAP
+    is_non_public = bool(sid) and sid not in public_map
     if sid in held_out or raw.get("held_out") is True or is_non_public:
         enriched = enrich_scenario_result(
             redact_result(raw), held_out | ({sid} if sid else frozenset())

@@ -879,3 +879,32 @@ def test_schema_v4_and_legacy_cli_compatibility_snapshots() -> None:
     assert legacy_cli_contract() == json.loads(
         (snapshot_dir / "legacy_cli.json").read_text(encoding="utf-8")
     )
+
+
+@pytest.mark.parametrize(
+    "module_name",
+    [
+        "tool_eval_bench.api",
+        "tool_eval_bench.cli.retest_diffs",
+        "tool_eval_bench.web.sanitize",
+        "tool_eval_bench.web.launcher",
+        "tool_eval_bench.application.resume",
+        "tool_eval_bench.application.service",
+    ],
+)
+def test_caller_modules_defer_evals_scenarios_import(module_name: str) -> None:
+    import subprocess
+    import sys
+
+    proc = subprocess.run(  # noqa: S603 — static module names
+        [
+            sys.executable,
+            "-c",
+            f"import {module_name}, sys; assert 'tool_eval_bench.evals.scenarios' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, f"{module_name} eagerly imported evals.scenarios: {proc.stderr}"
