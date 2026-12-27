@@ -175,6 +175,29 @@ export function setButtonBusy(el, busy) {
   }
 }
 
+function hasHiddenAncestor(node) {
+  let cur = node;
+  while (cur) {
+    if (cur.hidden) return true;
+    cur = cur.parentNode || cur.parentElement || null;
+  }
+  return false;
+}
+
+export function restoreFocus(el, fallback = null) {
+  const isFocusable = (node) =>
+    Boolean(
+      node &&
+        typeof node.focus === "function" &&
+        node.isConnected !== false &&
+        !hasHiddenAncestor(node) &&
+        !node.disabled
+    );
+  const target = isFocusable(el) ? el : isFocusable(fallback) ? fallback : null;
+  if (target) target.focus({ preventScroll: true });
+  return target;
+}
+
 function captureFocusKey(container) {
   const active = document.activeElement;
   if (!active || !container || !container.contains?.(active)) return null;

@@ -1,6 +1,6 @@
 // Stored runs rail and multi-select deletion.
 
-import { absTime, announce, byId, cssEscape, h, icon, preserveFocus, relTime, setChildren, splitModel } from "./dom.js";
+import { absTime, announce, byId, cssEscape, h, icon, preserveFocus, relTime, restoreFocus, setButtonBusy, setChildren, splitModel } from "./dom.js";
 import { fetchJson, postJson, resetLiveState, state } from "./state.js";
 import { chip, emptyState, isToolEval, metric, modelBlock, ring, typeChip } from "./components.js";
 import { renderInspector, selectRun } from "./inspector.js";
@@ -144,7 +144,8 @@ function syncSelectModeUi(on) {
 function syncInspectDeleteButton() {
   const btn = byId("inspect-delete-btn");
   if (!btn) return;
-  btn.disabled = isDeleteBusy() || state.inspector.phase !== "ready" || !state.inspector.run;
+  btn.disabled = state.inspector.phase !== "ready" || !state.inspector.run;
+  setButtonBusy(btn, isDeleteBusy());
 }
 
 export function setSelecting(on) {
@@ -171,17 +172,22 @@ function updateSelectBar() {
   const label = byId("runs-select-count");
   if (label) label.textContent = `${count} selected`;
   const del = byId("runs-delete-selected");
-  if (del) del.disabled = busy || count === 0;
+  if (del) {
+    del.disabled = count === 0;
+    setButtonBusy(del, busy);
+  }
   const all = byId("runs-select-all");
   if (all) {
     all.textContent = count > 0 && count === state.runs.length ? "Clear" : "Select all";
-    all.disabled = busy || state.runs.length === 0;
+    all.disabled = state.runs.length === 0;
+    setButtonBusy(all, busy);
   }
   const toggle = byId("runs-select-toggle");
-  if (toggle) toggle.disabled = busy;
+  setButtonBusy(toggle, busy);
 }
 
 export function toggleSelectAll() {
+  if (isDeleteBusy()) return;
   if (state.runs.length && state.deleteFlow.selected.size === state.runs.length) {
     state.deleteFlow.selected.clear();
   } else {
@@ -255,6 +261,10 @@ function resetDeleteFlowToBrowse(wasSelecting) {
 export async function deleteRuns(runs) {
   if (isDeleteBusy() || !runs.length) return;
   const wasSelecting = state.deleteFlow.phase === "selecting";
+  const trigger = typeof document !== "undefined" ? document.activeElement : null;
+  const triggerId = trigger?.id || null;
+  const resolveTrigger = () => (triggerId ? byId(triggerId) || trigger : trigger);
+  const focusFallback = () => byId("runs-select-toggle") || byId("history-search");
   let confirmed = false;
   state.deleteFlow.phase = "confirming";
   updateSelectBar();
@@ -263,12 +273,14 @@ export async function deleteRuns(runs) {
     confirmed = await confirmDelete(runs);
   } catch (err) {
     resetDeleteFlowToBrowse(wasSelecting);
+    restoreFocus(resolveTrigger(), focusFallback());
     throw err;
   }
   if (!confirmed) {
     state.deleteFlow.phase = wasSelecting ? "selecting" : "browse";
     updateSelectBar();
     syncInspectDeleteButton();
+    restoreFocus(resolveTrigger(), focusFallback());
     return;
   }
   setRunsStatus("");
@@ -276,13 +288,16 @@ export async function deleteRuns(runs) {
   updateSelectBar();
   syncInspectDeleteButton();
   let res;
+  let deleteFailed = false;
   try {
     res = await postJson("/api/runs/delete", { run_ids: runs.map((r) => r.run_id) });
   } catch (err) {
+    deleteFailed = true;
     setRunsStatus(`Could not delete: ${err.message}`, "error");
     return;
   } finally {
     resetDeleteFlowToBrowse(wasSelecting);
+    if (deleteFailed) restoreFocus(resolveTrigger(), focusFallback());
   }
   const gone = new Set([...res.deleted, ...res.missing]);
   if (gone.has(state.inspector.runId)) {
@@ -337,11 +352,7 @@ export async function deleteRuns(runs) {
   setRunsStatus(message, res.reports_kept.length ? "warn" : "");
   await loadRunsList();
   if (typeof document !== "undefined" && (!document.activeElement || document.activeElement === document.body)) {
-    const nextTarget =
-      byId("runs-list-container")?.querySelector?.(".run-card") ||
-      byId("runs-select-toggle") ||
-      byId("history-search");
-    nextTarget?.focus?.({ preventScroll: true });
+    restoreFocus(byId("runs-list-container")?.querySelector?.(".run-card"), focusFallback());
   }
   if ((deletedLive && state.liveStreamSeq === liveSeqAfterReset) || !state.liveRunId) nav?.onRunsDeleted();
 }
