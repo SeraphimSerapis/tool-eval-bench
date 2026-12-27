@@ -1143,9 +1143,9 @@ async def test_ifeval_error_and_crash_populate_instruction_details(monkeypatch):
         (r"\boxed{18 \text{ dollars}} over 7 days", 18.0, "boxed"),
         (r"\boxed{18\,\text{cm}} for each of the 7 shelves", 18.0, "boxed"),
         (r"\boxed{\textbf{18}}", 18.0, "boxed"),
-        # Boxes that only the last-number fallback can read.
-        (r"\boxed{x = 18}", 18.0, "last_number"),
-        (r"\boxed{3 + 4 = 7}", 7.0, "last_number"),
+        # Boxed assignments and equations resolve directly from their right-hand side.
+        (r"\boxed{x = 18}", 18.0, "boxed"),
+        (r"\boxed{3 + 4 = 7}", 7.0, "boxed"),
         # A fraction is its value.
         (r"\boxed{\frac{1}{2}}", 0.5, "boxed"),
         (r"\boxed{\frac{1}{-2}}", -0.5, "boxed"),
@@ -1989,3 +1989,86 @@ def test_ifeval_and_needle_batch1a_regressions() -> None:
         assert grade_response(case, bad) is False
     for good in ("The answer is 4821.", "4,821 pallets"):
         assert grade_response(case, good) is True
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("The answer is 1.5e3", (1500.0, "answer_pattern")),
+        ("The answer is 2E-4", (0.0002, "answer_pattern")),
+        ("The answer is .5", (0.5, "answer_pattern")),
+        ("The answer is -.5", (-0.5, "answer_pattern")),
+        ("The answer is +42", (42.0, "answer_pattern")),
+        (r"The answer is \(42\)", (42.0, "answer_pattern")),
+        (r"\boxed{1.5 \times 10^3}", (1500.0, "boxed")),
+        (r"\boxed{1.5\times10^3}", (1500.0, "boxed")),
+        (r"\boxed{1.5 \cdot 10^{3}}", (1500.0, "boxed")),
+        (r"\boxed{1.5 × 10^{-2}}", (0.015, "boxed")),
+        (r"\boxed{10^3}", (1000.0, "boxed")),
+        (r"\boxed{x = 42} verified in 2 ways", (42.0, "boxed")),
+        (r"\boxed{x = 3 + 4}", (4.0, "last_number")),
+        (r"\boxed{42\text{ km/h}}", (42.0, "boxed")),
+        (r"\boxed{\mathbf{\frac{3}{4}}}", (0.75, "boxed")),
+        (r"\boxed{42%}", (42.0, "boxed")),
+        ("#### 1: Calculate total\n#### 42", (42.0, "marker")),
+        ("Answer: 1. First step. 2. Second step. Final: 42", (42.0, "last_number")),
+        ("Answer: 1. First step.\n2. Second step.\nTotal: 42", (42.0, "last_number")),
+        # Negative and regression guards
+        ("Answer: 1.", (1.0, "answer_pattern")),
+        ("Answer: 1.0", (1.0, "answer_pattern")),
+        ("Answer: 1. 42 apples", (1.0, "answer_pattern")),
+        ("version v.5", (None, "none")),
+        ("model qwen2e3", (None, "none")),
+        ("Date 12/25/2020", (None, "none")),
+        ("Value 1e999999", (None, "none")),
+        (r"\boxed{1 \times 10^{999999}}", (None, "none")),
+        (r"\boxed{1e308 \times 10^2}", (None, "none")),
+        (r"\boxed{42", (42.0, "last_number")),
+    ],
+)
+def test_gsm8k_scientific_decimal_latex_and_guard_regressions(
+    text: str, expected: tuple[float | None, str]
+) -> None:
+    import math
+
+    actual_val, actual_method = gsm8k_extract(text)
+    exp_val, exp_method = expected
+    assert actual_method == exp_method
+    if exp_val is None:
+        assert actual_val is None
+    else:
+        assert actual_val is not None and math.isclose(actual_val, exp_val, rel_tol=1e-9)
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        ("The answer is option B.", ("B", "answer_pattern")),
+        ("Final answer: choice C.", ("C", "answer_pattern")),
+        ("Answer: letter **D**", ("D", "answer_pattern")),
+        ("I choose option B.", ("B", "answer_pattern")),
+        ("Answer: option #C", ("C", "answer_pattern")),
+        ("The answer is $B$.", ("B", "answer_pattern")),
+        ("Final answer: $(B)$", ("B", "answer_pattern")),
+        (r"The answer is \(B\).", ("B", "answer_pattern")),
+        (r"Answer: \((C)\)", ("C", "answer_pattern")),
+        (r"\boxed{(B) Paris}", ("B", "answer_pattern")),
+        (r"\boxed{(B): Paris}", ("B", "answer_pattern")),
+        (r"\boxed{B. Paris}", ("B", "answer_pattern")),
+        (r"\boxed{C) Oxygen}", ("C", "answer_pattern")),
+        (r"\boxed{Option C}", ("C", "answer_pattern")),
+        (r"\boxed{\text{Option C}}", ("C", "answer_pattern")),
+        (r"\boxed{\text{(B) Paris}}", ("B", "answer_pattern")),
+        # Negative guards
+        (r"\boxed{A ball rolls down}", (None, "none")),
+        (r"\boxed{Item 2}", (None, "none")),
+        (r"\boxed{C = 2}", (None, "none")),
+        ("The answer is $C = 2$.", (None, "none")),
+        ("Answer: option A ball rolls down", (None, "none")),
+    ],
+)
+def test_mcq_qualifiers_latex_and_boxed_option_text_regressions(
+    response: str, expected: tuple[str | None, str]
+) -> None:
+    assert mmlu_extract(response) == expected
+    assert mmlu_pro_extract(response, num_options=4) == expected
