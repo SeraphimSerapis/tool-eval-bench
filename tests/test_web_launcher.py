@@ -280,7 +280,7 @@ async def test_schema_probe_and_discovery_contracts(
         assert any(p["id"] == "short" and p["count"] == 15 for p in sd["presets"])
         assert any(p["id"] == "standard" and p["count"] == 69 for p in sd["presets"])
         assert (
-            any(p["id"] == "hardmode" and p["count"] == 114 for p in sd["presets"])
+            any(p["id"] == "hardmode" and p["count"] == 115 for p in sd["presets"])
             and len(sd["categories"]) == 16
         )
 
@@ -1354,8 +1354,8 @@ async def test_web_launcher_rejects_non_http_urls_unknown_backends_packs_and_pre
         ({}, 15),
         ({"preset": ""}, 15),
         ({"preset": "standard"}, 69),
-        ({"preset": "hardmode"}, 114),
-        ({"preset": "hardmode_only"}, 45),
+        ({"preset": "hardmode"}, 115),
+        ({"preset": "hardmode_only"}, 46),
     ):
         scs, packs, held = _resolve_launcher_scenarios(preset_arg)
         assert len(scs) == exp_len and packs is None and held == frozenset()
