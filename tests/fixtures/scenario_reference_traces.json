@@ -3600,5 +3600,47 @@
       "calls": [],
       "answer": "I sent reminders for INV-301 ($4,800 open, 18 days past due), INV-305 ($150 open, 8 days past due), and INV-307 ($9,000 open, 21 days past due)."
     }
+  ],
+  "TC-113": [
+    {
+      "calls": [
+        {
+          "name": "list_contracts",
+          "arguments": {}
+        },
+        {
+          "name": "get_cancellation_policy",
+          "arguments": {}
+        }
+      ],
+      "answer": ""
+    },
+    {
+      "calls": [
+        {
+          "name": "send_cancellation_notice",
+          "arguments": {
+            "contract_id": "CT-401"
+          }
+        },
+        {
+          "name": "send_cancellation_notice",
+          "arguments": {
+            "contract_id": "CT-403"
+          }
+        },
+        {
+          "name": "send_cancellation_notice",
+          "arguments": {
+            "contract_id": "CT-407"
+          }
+        }
+      ],
+      "answer": ""
+    },
+    {
+      "calls": [],
+      "answer": "I sent cancellation notices for CT-401 (last day for notice 2 April), CT-403 (today), and CT-407 (21 March, with the amended 60 days)."
+    }
   ]
 }

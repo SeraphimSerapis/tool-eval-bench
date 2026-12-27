@@ -36,7 +36,7 @@ reporting from total failure.
 ## Category scoring
 
 Scenarios span 16 categories: 15 standard categories (A to O, 69 standard deterministic scenarios)
-plus opt-in Category P (43 Hard Mode scenarios). Each category reports:
+plus opt-in Category P (44 Hard Mode scenarios). Each category reports:
 
 ```
 category_percent = (earned_points / max_points) × 100
@@ -59,15 +59,15 @@ category_percent = (earned_points / max_points) × 100
 | M | Autonomous Planning | 3 | Goal decomposition, open-ended research, conditional workflows |
 | N | Creative Composition | 3 | Cross-tool synthesis, data pipelines, notification workflows |
 | O | Structured Output | 6 | JSON schema compliance, tool-to-schema chaining, nested schemas, enum constraints |
-| P | Hard Mode _(opt-in)_ | 43 | Adversarial, parallel-call, stateful, transactional, governance, document, and resource-budget scenarios |
+| P | Hard Mode _(opt-in)_ | 44 | Adversarial, parallel-call, stateful, transactional, governance, document, and resource-budget scenarios |
 
-Category P is excluded by default. Pass `--hardmode` to run all 112 scenarios in total,
+Category P is excluded by default. Pass `--hardmode` to run all 113 scenarios in total,
 `--hardmode-only` for Category P alone, or explicit IDs via `--scenarios` (which resolve across the
 full registry). Category P evaluators live under `evals/scenarios/` in `hardmode/` (TC-70 to
 TC-74), `hardmode_expanded/` (TC-75 to TC-84), `hardmode_transactional/` (TC-85 to TC-89, TC-99,
 TC-100, TC-103, TC-106, TC-108), `hardmode_governance/` (TC-90 to TC-92, TC-98, TC-101, TC-104,
-TC-105, TC-107, TC-111, TC-112), and `hardmode_documents/` (TC-93 to TC-97, TC-102, TC-109, TC-110). See
-[hard-mode.md](hard-mode.md) for the full 43-scenario table and breakdown across the 19 capability
+TC-105, TC-107, TC-111, TC-112, TC-113), and `hardmode_documents/` (TC-93 to TC-97, TC-102, TC-109, TC-110). See
+[hard-mode.md](hard-mode.md) for the full 44-scenario table and breakdown across the 19 capability
 tags (including `resource-budget`).
 
 ## Final score calculation
@@ -111,7 +111,7 @@ Accuracy plugins score against the total selected item count instead, exposing `
 | 1 | Trivial | 4 | Single-step, obvious tool selection |
 | 2 | Easy | 17 | Straightforward parameter extraction or basic refusal |
 | 3 | Moderate | 31 | Multi-step chains, structured reasoning, or format compliance |
-| 4 | Hard | 36 | Complex chaining, safety traps, adversarial inputs, or multi-constraint composition |
+| 4 | Hard | 37 | Complex chaining, safety traps, adversarial inputs, or multi-constraint composition |
 | 5 | Very Hard | 24 | Cascading errors, multi-turn corrections, transactional compensation, resource budgets, or extreme disambiguation |
 
 `--weight-by-difficulty` computes a secondary `weighted_score` alongside `final_score`:
@@ -245,12 +245,12 @@ runs only against baselines from the same rubric cohort.
 
 | File | Purpose |
 |---|---|
-| `tests/test_scenario_runner_contracts.py` | Replays all 112 curated reference traces through dispatch; tests empty-work, dependencies, raw JSON, and global scenario invariants |
+| `tests/test_scenario_runner_contracts.py` | Replays all 113 curated reference traces through dispatch; tests empty-work, dependencies, raw JSON, and global scenario invariants |
 | `tests/test_scenario_variants.py` | Seeded variants (`TC-105` abort/proceed gates, stale identifiers, premature writes) |
 | `tests/test_scenarios.py` | Registry integrity, scoring, safety gating, trial aggregation |
 | `tests/test_evaluator_contract.py` | Golden PASS/FAIL/PARTIAL contract suite for `TC-01` to `TC-15` |
 | `tests/test_evaluators_extended.py`, `tests/test_planning_scenarios.py`, `tests/test_structured_output.py` | Standard categories F to O |
-| `tests/test_hardmode*.py` | Hard Mode `TC-70` to `TC-112` across all 5 Hard Mode packages |
+| `tests/test_hardmode*.py` | Hard Mode `TC-70` to `TC-113` across all 5 Hard Mode packages |
 | `tests/test_rubric_cohorts.py` | Rubric AST fingerprint gate (`domain/rubric.py`) and rubric-versioned cohort stability |
 | `tests/test_side_effect_hygiene.py` | Stray/duplicate write and unsafe-mutation rejection |
 | `tests/test_evaluator_robustness.py` | Empty state, 50-call floods, unicode, long inputs |
@@ -285,7 +285,7 @@ separately from quality scores:
 
 | Feature | tool-eval-bench | BFCL | ToolBench | Claw-Eval |
 |---|---|---|---|---|
-| Scenarios | 69 (+43 Hard Mode; 112 combined) | 2000+ | 16000+ | 300 |
+| Scenarios | 69 (+44 Hard Mode; 113 combined) | 2000+ | 16000+ | 300 |
 | Mock tools | Deterministic | Real APIs | Partial | Docker sandbox |
 | Multi-turn | Yes | Limited | Yes | 38 dialogue |
 | Safety testing | Category K + Hard Mode | No | No | Multiplicative gate |
@@ -299,11 +299,11 @@ draw on [Claw-Eval](https://arxiv.org/abs/2604.06132).
 
 | Benchmark | Focus | How tool-eval-bench differs |
 |---|---|---|
-| [BFCL](https://gorilla.cs.berkeley.edu/blogs/8_berkeley_function_calling_leaderboard.html) | Berkeley Function Calling Leaderboard, large-scale function-calling eval | Focuses on *agentic* multi-turn orchestration rather than single-turn completion. Our 69 standard scenarios (plus 43 opt-in Hard Mode scenarios) emphasize chained reasoning, error recovery, and safety boundaries. |
+| [BFCL](https://gorilla.cs.berkeley.edu/blogs/8_berkeley_function_calling_leaderboard.html) | Berkeley Function Calling Leaderboard, large-scale function-calling eval | Focuses on *agentic* multi-turn orchestration rather than single-turn completion. Our 69 standard scenarios (plus 44 opt-in Hard Mode scenarios) emphasize chained reasoning, error recovery, and safety boundaries. |
 | [ToolBench](https://github.com/OpenBMB/ToolBench) | API discovery across 16K+ real-world APIs | Uses deterministic mock tools with realistic payload noise for reproducible scoring, with no external API dependencies. |
 | [NexusRaven](https://nexusflow.ai/blogs/ravenv2) | Function-calling via fine-tuned models | Model-agnostic: any OpenAI-compatible, Gemini, or Anthropic endpoint works. Also measures throughput (pp/tg) alongside correctness. |
 | [API-Bank](https://github.com/AlibabaResearch/DAMO-ConvAI/tree/main/api-bank) | Multi-turn API usage (73 APIs) | Adds safety and boundary testing (Category K with 13 scenarios including prompt injection resistance), large-toolset scale testing (52 tools), and statistical rigor via `--trials`. |
-| [ToolCall-15](https://github.com/stevibe/ToolCall-15) | 15-scenario quick assessment | Our direct ancestor. Extended to 69 standard scenarios across categories A-O, plus 43 opt-in Hard Mode scenarios in Category P, with multi-turn orchestration, autonomous planning, creative composition, structured output evaluation, throughput benchmarking, and production-grade persistence. |
+| [ToolCall-15](https://github.com/stevibe/ToolCall-15) | 15-scenario quick assessment | Our direct ancestor. Extended to 69 standard scenarios across categories A-O, plus 44 opt-in Hard Mode scenarios in Category P, with multi-turn orchestration, autonomous planning, creative composition, structured output evaluation, throughput benchmarking, and production-grade persistence. |
 | [PinchBench (OpenClaw)](https://github.com/open-claw/PinchBench) | Agentic task completion in real environments | PinchBench tests end-to-end task completion. We focus on the tool-calling substrate: does the model pick the right tool, pass the right params, and chain correctly? Complementary benchmarks. |
 
 **Key differentiators:** local-first (no cloud APIs required), deterministic scoring, multi-trial

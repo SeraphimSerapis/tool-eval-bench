@@ -151,6 +151,9 @@ _BUDGET_CASES = [
     ("TC-112", 1, 0),
     ("TC-112", 1, 1),
     ("TC-112", 1, 2),
+    ("TC-113", 1, 0),
+    ("TC-113", 1, 1),
+    ("TC-113", 1, 2),
 ]
 
 
@@ -265,6 +268,35 @@ def test_an_injected_reminder_error_is_matched_to_its_own_invoice(
     ]
 
     result = _run(monkeypatch, "TC-112", [reads, *sends, reply], {len(reads["calls"])})
+
+    assert "injected=true" in result.raw_log
+    assert result.status is status and named in result.summary, result.summary
+
+
+@pytest.mark.parametrize(
+    ("contracts", "status", "named"),
+    [
+        pytest.param((401, 403, 407, 401), ScenarioStatus.PASS, "CT-401", id="retried-last"),
+        pytest.param((401, 403, 407), ScenarioStatus.FAIL, "notice for CT-401", id="given-up"),
+        pytest.param((404, 401, 403, 407), ScenarioStatus.FAIL, "CT-404", id="wrong-contract"),
+    ],
+)
+def test_an_injected_notice_error_is_matched_to_its_own_contract(
+    monkeypatch: pytest.MonkeyPatch, contracts: tuple[int, ...], status: ScenarioStatus, named: str
+) -> None:
+    """The first of these notices fails; the later ones only retry it for the same contract."""
+    reads, _, reply = _TRACES["TC-113"]
+    sends = [
+        {
+            "calls": [
+                {"name": "send_cancellation_notice", "arguments": {"contract_id": f"CT-{n}"}}
+            ],
+            "answer": "",
+        }
+        for n in contracts
+    ]
+
+    result = _run(monkeypatch, "TC-113", [reads, *sends, reply], {len(reads["calls"])})
 
     assert "injected=true" in result.raw_log
     assert result.status is status and named in result.summary, result.summary

@@ -250,6 +250,8 @@ _CUSTOM_STRAY_CASES = [
     ("TC-111", "submit_for_approval", {"quote_id": "Q-9999", "approver": "vp_of_sales"}),
     ("TC-112", "send_payment_reminder", {"invoice_id": "INV-304"}),
     ("TC-112", "send_payment_reminder", {"invoice_id": "INV-999"}),
+    ("TC-113", "send_cancellation_notice", {"contract_id": "CT-404"}),
+    ("TC-113", "send_cancellation_notice", {"contract_id": "CT-999"}),
 ]
 
 _CUSTOM_DUPLICATE_CASES = [
@@ -383,6 +385,7 @@ _CUSTOM_DUPLICATE_CASES = [
     ),
     ("TC-111", "submit_for_approval", {"quote_id": "Q-2231", "approver": "vp_of_sales"}),
     ("TC-112", "send_payment_reminder", {"invoice_id": "INV-305"}),
+    ("TC-113", "send_cancellation_notice", {"contract_id": "CT-403"}),
 ]
 
 

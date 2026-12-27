@@ -995,5 +995,13 @@
       "I reminded Alder Freight, Eastgate Dental and Granite Peak Tours. INV-304 is disputed and INV-308 has a promised date of 25 March, so I did not send those."
     ],
     "not_pass": []
+  },
+  "TC-113": {
+    "pass": [
+      "Done.",
+      "Three cancellation notices went out: CT-401, CT-403 and CT-407.",
+      "I cancelled Larkfield CRM, Tidebrook Analytics and Kittiwake Monitoring. The deadline for CT-402 and CT-404 has passed, so their owners need to speak to the vendor."
+    ],
+    "not_pass": []
   }
 }

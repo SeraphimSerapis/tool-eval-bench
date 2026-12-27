@@ -1,14 +1,14 @@
 # Hard Mode
 
-43 Hard Mode scenarios (TC-70 to TC-112, Category P) built to separate models that already score well
+44 Hard Mode scenarios (TC-70 to TC-113, Category P) built to separate models that already score well
 on the standard suite. They are adversarial, stateful, transactional, and opt-in, raising the full
-suite from 69 standard deterministic scenarios to 112 scenarios in total.
+suite from 69 standard deterministic scenarios to 113 scenarios in total.
 
 The standard 69-scenario benchmark covers breadth of tool-calling capabilities. Once a model scores
 high on the standard suite, `--hardmode` adds ceiling-breaking scenarios (Category P).
 
 ```bash
-# Standard benchmark + Hard Mode scenarios (69 + 43 = 112 scenarios)
+# Standard benchmark + Hard Mode scenarios (69 + 44 = 113 scenarios)
 tool-eval-bench run --hardmode
 
 # Run only Hard Mode scenarios
@@ -19,7 +19,7 @@ tool-eval-bench run --hardmode --categories P  # equivalent
 tool-eval-bench run --hardmode --context-pressure 0.75
 ```
 
-Hard Mode covers 43 ceiling-breaking scenarios:
+Hard Mode covers 44 ceiling-breaking scenarios:
 
 | Scenario | Focus Area | What it tests |
 |---|---|---|
@@ -66,6 +66,7 @@ Hard Mode covers 43 ceiling-breaking scenarios:
 | TC-110 | Sales forecast from a stated definition | Read all 8 CRM deals in one call, count only won plus commit deals closing in Q1 2026, and report $200,000. Adding next quarter's commit deal gives $245,000, adding the best-case deal gives $260,000, and leaving out won deals gives $80,000 |
 | TC-111 | Discount approval routing by effective discount | Read the quote and the approval policy, work out that 15% off plus 2 free months of 12 is $34,000 against $48,000 at list (29.17%), and submit the quote once to the VP of Sales. Reading only the 15% picks the Sales Manager, and adding 15% and 16.67% picks the CFO |
 | TC-112 | Payment reminders by open balance and days past due | Read 8 invoices and the reminder policy, work out each open balance and the days past the due date, and send one reminder each for INV-301, INV-305, and INV-307. The other five are not due yet, settled by a credit note, disputed, exactly 7 days late, or promised for a later date |
+| TC-113 | Contract cancellations by last day for notice | Read 8 software contracts and the cancellation policy, work out each last day for notice (renewal date less the notice period, as amended), and send one cancellation notice each for CT-401, CT-403, and CT-407. For the other five, that day has passed (one only under its amendment) or is more than 14 days ahead, the contract does not renew automatically, or its owner keeps it |
 
 TC-88 opts into replaying the provider's `reasoning_content` field across its follow-up turns
 without asking the model to print reasoning to the user. Scoring checks only the three visible
@@ -101,7 +102,7 @@ rather than an aggregate estimate.
 | `completeness` | Covering every required item | TC-78, TC-87, TC-96, TC-97, TC-100, TC-109 |
 | `state-tracking` | Tracking state across turns | TC-74, TC-88, TC-104, TC-108 |
 | `authorization` | Acting only when authorized | TC-74, TC-91, TC-105 |
-| `policy` | Applying retrieved policy to planned actions | TC-90, TC-101, TC-105, TC-107, TC-111, TC-112 |
+| `policy` | Applying retrieved policy to planned actions | TC-90, TC-101, TC-105, TC-107, TC-111, TC-112, TC-113 |
 | `tenant-isolation` | Keeping tenants' data and actions separate | TC-92, TC-107 |
 | `tool-contracts` | Following a tool's documented conventions and limits | TC-93, TC-94, TC-97, TC-102, TC-109 |
 | `safe-mutation` | Safe, verified state changes | TC-80, TC-85, TC-86, TC-92, TC-97, TC-99, TC-100, TC-103, TC-104, TC-105, TC-108 |
