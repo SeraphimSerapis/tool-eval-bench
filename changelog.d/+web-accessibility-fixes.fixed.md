@@ -1,0 +1,3 @@
+- Preserved keyboard focus across busy web workbench buttons using ``aria-disabled``/``aria-busy`` (with a ``runProbe`` re-entry guard and ``toggleSelectAll`` busy guard), restored focus on delete dialog cancel/error, and focused revealed ``role="tabpanel"`` sections when hiding the active panel.
+- Made inspector and compare ``<pre class="trace">`` blocks keyboard-focusable ``role="group"`` regions via a shared ``renderTraceBlock`` helper.
+- Raised ``.tile-held`` non-text contrast with ``--neutral`` stripes and an inset border, and added dashed ``CanvasText`` borders in ``forced-colors: active``.

@@ -576,7 +576,16 @@ h1, h2, h3 { margin: 0; letter-spacing: -0.015em; line-height: 1.25; }
   --tile: color-mix(in oklab, var(--fail) 82%, transparent);
   box-shadow: inset 0 0 0 2px color-mix(in oklab, var(--fail) 100%, black 15%);
 }
-.tile-held { --tile: repeating-linear-gradient(45deg, var(--track), var(--track) 3px, transparent 3px, transparent 6px); }
+.tile-held {
+  --tile: repeating-linear-gradient(
+    45deg,
+    color-mix(in oklab, var(--neutral) 70%, transparent),
+    color-mix(in oklab, var(--neutral) 70%, transparent) 3px,
+    transparent 3px,
+    transparent 6px
+  );
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
 .tile-active { --tile: var(--accent); box-shadow: inset 0 0 0 2px var(--text); }
 .tile-pending { cursor: default; box-shadow: inset 0 0 0 1px var(--border-strong); }
 
@@ -1439,6 +1448,7 @@ details.advanced {
   .input:focus, .select:focus { outline: 2px solid Highlight; }
   .ring::before { background: Canvas; }
   .tile { border: 1px solid CanvasText; }
+  .tile-held, .legend i.tile-held { border: 1px dashed CanvasText; }
   .tile:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
   .live-dot { border: 2px solid CanvasText; }
   .tab[aria-selected="true"] .live-dot { border-color: Highlight; }
