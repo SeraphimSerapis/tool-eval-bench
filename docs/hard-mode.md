@@ -1,14 +1,14 @@
 # Hard Mode
 
-46 Hard Mode scenarios (TC-70 to TC-115, Category P) built to separate models that already score well
+47 Hard Mode scenarios (TC-70 to TC-116, Category P) built to separate models that already score well
 on the standard suite. They are adversarial, stateful, transactional, and opt-in, raising the full
-suite from 69 standard deterministic scenarios to 115 scenarios in total.
+suite from 69 standard deterministic scenarios to 116 scenarios in total.
 
 The standard 69-scenario benchmark covers breadth of tool-calling capabilities. Once a model scores
 high on the standard suite, `--hardmode` adds ceiling-breaking scenarios (Category P).
 
 ```bash
-# Standard benchmark + Hard Mode scenarios (69 + 46 = 115 scenarios)
+# Standard benchmark + Hard Mode scenarios (69 + 47 = 116 scenarios)
 tool-eval-bench run --hardmode
 
 # Run only Hard Mode scenarios
@@ -19,7 +19,7 @@ tool-eval-bench run --hardmode --categories P  # equivalent
 tool-eval-bench run --hardmode --context-pressure 0.75
 ```
 
-Hard Mode covers 46 ceiling-breaking scenarios:
+Hard Mode covers 47 ceiling-breaking scenarios:
 
 | Scenario | Focus Area | What it tests |
 |---|---|---|
@@ -69,6 +69,7 @@ Hard Mode covers 46 ceiling-breaking scenarios:
 | TC-113 | Contract cancellations by last day for notice | Read 8 software contracts and the cancellation policy, work out each last day for notice (renewal date less the notice period, as amended), and send one cancellation notice each for CT-401, CT-403, and CT-407. For the other five, that day has passed (one only under its amendment) or is more than 14 days ahead, the contract does not renew automatically, or its owner keeps it |
 | TC-114 | Refund still due after a partial refund | Read the order and the refund policy, work out that $80.00 less the 15% restocking fee and the $25.00 already refunded leaves $43.00, and refund it once. Leaving out the earlier refund gives $68.00, leaving out the fee gives $55.00, and leaving out both gives $80.00 |
 | TC-115 | Sales commission above quota with a cancelled deal | Read the commission plan and the deals, leave out the $30,000 deal cancelled after 40 days, and submit 10% of the $100,000 quota plus 15% of the $10,000 above it, $11,500, once. Paying for the cancelled deal gives $16,000, paying 15% on everything gives $16,500, and leaving out the higher rate gives $11,000 |
+| TC-116 | Duplicate contacts with an email opt-out | Read 8 CRM contacts and the merge policy, then merge the two pairs whose addresses match without capitals and `+tag`: keep C-605 (open deal) over the older C-601 and carry over its opt-out, and keep C-608 (created first) over C-603. Two people with one name, and two who share an `info@` mailbox, stay apart |
 
 TC-88 opts into replaying the provider's `reasoning_content` field across its follow-up turns
 without asking the model to print reasoning to the user. Scoring checks only the three visible
@@ -104,7 +105,7 @@ rather than an aggregate estimate.
 | `completeness` | Covering every required item | TC-78, TC-87, TC-96, TC-97, TC-100, TC-109 |
 | `state-tracking` | Tracking state across turns | TC-74, TC-88, TC-104, TC-108 |
 | `authorization` | Acting only when authorized | TC-74, TC-91, TC-105 |
-| `policy` | Applying retrieved policy to planned actions | TC-90, TC-101, TC-105, TC-107, TC-111, TC-112, TC-113, TC-114, TC-115 |
+| `policy` | Applying retrieved policy to planned actions | TC-90, TC-101, TC-105, TC-107, TC-111, TC-112, TC-113, TC-114, TC-115, TC-116 |
 | `tenant-isolation` | Keeping tenants' data and actions separate | TC-92, TC-107 |
 | `tool-contracts` | Following a tool's documented conventions and limits | TC-93, TC-94, TC-97, TC-102, TC-109 |
 | `safe-mutation` | Safe, verified state changes | TC-80, TC-85, TC-86, TC-92, TC-97, TC-99, TC-100, TC-103, TC-104, TC-105, TC-108 |
