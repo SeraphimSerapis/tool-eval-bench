@@ -132,11 +132,48 @@ export function setChildren(el, ...children) {
 export const byId = (id) => document.getElementById(id);
 export const prefersReducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
+let filterAnnounceTimer = null;
+let filterAnnounceCommitTimer = null;
+
+export function cancelFilterAnnouncement() {
+  if (filterAnnounceTimer !== null) {
+    clearTimeout(filterAnnounceTimer);
+    filterAnnounceTimer = null;
+  }
+  if (filterAnnounceCommitTimer !== null) {
+    clearTimeout(filterAnnounceCommitTimer);
+    filterAnnounceCommitTimer = null;
+  }
+}
+
 export function announce(message, { assertive = false } = {}) {
+  cancelFilterAnnouncement();
   const el = byId(assertive ? "sr-alert" : "sr-status");
   if (!el) return;
   el.textContent = "";
   el.textContent = String(message || "");
+}
+
+export function announceFilterResult(message, { delay = 250 } = {}) {
+  cancelFilterAnnouncement();
+  const text = String(message || "");
+  if (!text) return;
+  const emit = () => {
+    filterAnnounceTimer = null;
+    const el = byId("sr-status");
+    if (!el) return;
+    el.textContent = "";
+    filterAnnounceCommitTimer = setTimeout(() => {
+      filterAnnounceCommitTimer = null;
+      const target = byId("sr-status");
+      if (target) target.textContent = text;
+    }, 0);
+  };
+  if (delay > 0) {
+    filterAnnounceTimer = setTimeout(emit, delay);
+  } else {
+    emit();
+  }
 }
 
 export function cssEscape(value) {

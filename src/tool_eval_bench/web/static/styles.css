@@ -979,9 +979,17 @@ h1, h2, h3 { margin: 0; letter-spacing: -0.015em; line-height: 1.25; }
   color: var(--text-2);
 
   & .icon { color: var(--text-3); }
+  & .chip { white-space: normal; max-width: 100%; overflow-wrap: anywhere; }
 }
 
-.meta-item { display: inline-flex; align-items: center; gap: 0.35rem; }
+.meta-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
 .hero-actions { display: flex; flex-direction: column; gap: 0.5rem; align-self: start; }
 
 .stats {
@@ -1432,6 +1440,7 @@ details.advanced {
     flex-wrap: wrap;
   }
   .grid-2 { grid-template-columns: 1fr; }
+  .hero, .live-hero { grid-template-columns: 1fr; }
   .vs-card { grid-template-columns: 1fr; }
   .table .sticky-col,
   .table th.sticky-col {

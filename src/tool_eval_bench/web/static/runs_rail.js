@@ -1,6 +1,6 @@
 // Stored runs rail and multi-select deletion.
 
-import { absTime, announce, byId, cssEscape, h, icon, preserveFocus, relTime, restoreFocus, setButtonBusy, setChildren, splitModel } from "./dom.js";
+import { absTime, announce, announceFilterResult, byId, cssEscape, h, icon, preserveFocus, relTime, restoreFocus, setButtonBusy, setChildren, splitModel } from "./dom.js";
 import { fetchJson, postJson, resetLiveState, state } from "./state.js";
 import { chip, emptyState, isToolEval, metric, modelBlock, ring, typeChip } from "./components.js";
 import { renderInspector, selectRun } from "./inspector.js";
@@ -12,7 +12,7 @@ export function initRunsRail(navApi) {
   nav = navApi;
 }
 
-export async function loadRunsList() {
+export async function loadRunsList({ announceResult = false, announceDelay = 0 } = {}) {
   const search = byId("history-search")?.value || "";
   const status = byId("history-status-filter")?.value || "";
   const runType = byId("history-type-filter")?.value || "";
@@ -40,6 +40,11 @@ export async function loadRunsList() {
     const shown = new Set(state.runs.map((r) => r.run_id));
     for (const id of state.deleteFlow.selected) if (!shown.has(id)) state.deleteFlow.selected.delete(id);
     renderRunsList();
+    if (announceResult) {
+      const n = state.runs.length;
+      const msg = n === 0 ? "No matching runs" : `Showing ${n} matching run${n === 1 ? "" : "s"}`;
+      announceFilterResult(msg, { delay: announceDelay });
+    }
     updateSelectBar();
     if (state.inspector.phase === "empty" && state.runs.length > 0) {
       selectRun(state.runs[0].run_id);
@@ -54,7 +59,7 @@ export async function loadRunsList() {
 
 export function scheduleRunsListLoad() {
   clearTimeout(searchDebounce);
-  searchDebounce = setTimeout(loadRunsList, 250);
+  searchDebounce = setTimeout(() => loadRunsList({ announceResult: true, announceDelay: 0 }), 250);
 }
 
 function runCard(run) {

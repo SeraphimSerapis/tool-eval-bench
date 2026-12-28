@@ -1509,3 +1509,185 @@ async def test_leaderboard_cache_hits_and_invalidates_on_write(
         assert uncached.status_code == 200
         assert len(calls) == 6
         assert len(uncached.json()["rows"]) == len(after_downgrade.json()["rows"])
+
+
+def test_compare_and_leaderboard_filter_status_announcements_via_node() -> None:
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+
+    static_dir = Path(__file__).resolve().parents[1] / "src" / "tool_eval_bench" / "web" / "static"
+    state_url = (static_dir / "state.js").as_uri()
+    compare_url = (static_dir / "compare.js").as_uri()
+    lb_url = (static_dir / "leaderboard.js").as_uri()
+
+    script = f"""
+    const timers = [];
+    let nextTimerId = 1;
+    globalThis.setTimeout = (fn, delay = 0) => {{
+      const entry = {{ id: nextTimerId++, fn, delay, cleared: false }};
+      timers.push(entry);
+      return entry.id;
+    }};
+    globalThis.clearTimeout = (id) => {{
+      const entry = timers.find((t) => t.id === id);
+      if (entry) entry.cleared = true;
+    }};
+    function flushTimers() {{
+      while (true) {{
+        const pending = timers.filter((t) => !t.cleared);
+        if (!pending.length) break;
+        pending.sort((a, b) => a.delay - b.delay || a.id - b.id);
+        const next = pending[0];
+        next.cleared = true;
+        next.fn();
+      }}
+    }}
+    function makeEl(tag) {{
+      return {{
+        tagName: tag.toUpperCase(),
+        id: "",
+        className: "",
+        textContent: "",
+        value: "",
+        hidden: false,
+        disabled: false,
+        parentNode: null,
+        dataset: {{}},
+        attributes: {{}},
+        children: [],
+        listeners: {{}},
+        style: {{ setProperty(k, v) {{ this[k] = v; }} }},
+        setAttribute(k, v) {{ this.attributes[k] = String(v); if (k === "id") this.id = String(v); }},
+        removeAttribute(k) {{ delete this.attributes[k]; }},
+        getAttribute(k) {{ return this.attributes[k] ?? null; }},
+        addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }},
+        appendChild(c) {{ c.parentNode = this; this.children.push(c); return c; }},
+        replaceChildren(...nodes) {{ this.children = []; for (const n of nodes) if (n) this.appendChild(n); }},
+        contains(target) {{ return target === this || this.children.some((c) => c.contains?.(target)); }},
+        querySelector(sel) {{ return queryAll(this, sel)[0] || null; }},
+        querySelectorAll(sel) {{ return queryAll(this, sel); }},
+        closest() {{ return null; }},
+        focus() {{}},
+      }};
+    }}
+    function queryAll(node, sel, acc = []) {{
+      for (const c of node.children || []) {{
+        if (sel.startsWith(".") && String(c.className || "").split(/\\s+/).includes(sel.slice(1))) acc.push(c);
+        else if (c.tagName === sel.toUpperCase()) acc.push(c);
+        queryAll(c, sel, acc);
+      }}
+      return acc;
+    }}
+    const root = makeEl("div");
+    const srStatus = makeEl("div"); srStatus.id = "sr-status";
+    const srAlert = makeEl("div"); srAlert.id = "sr-alert";
+    const cmpWs = makeEl("div"); cmpWs.id = "compare-workspace";
+    const lbWs = makeEl("div"); lbWs.id = "leaderboard-workspace";
+    root.appendChild(srStatus);
+    root.appendChild(srAlert);
+    root.appendChild(cmpWs);
+    root.appendChild(lbWs);
+    const findById = (n, id) => n.id === id ? n : (n.children || []).reduce((a, c) => a || findById(c, id), null);
+    globalThis.Node = Object;
+    globalThis.HTMLElement = Object;
+    globalThis.CSS = {{ escape: (s) => s }};
+    globalThis.window = {{ matchMedia: () => ({{ matches: false }}) }};
+    globalThis.requestAnimationFrame = () => {{}};
+    globalThis.document = {{
+      activeElement: null,
+      getElementById: (id) => findById(root, id),
+      createElement: (tag) => makeEl(tag),
+      createElementNS: (_ns, tag) => makeEl(tag),
+      createTextNode: (t) => ({{ textContent: String(t) }}),
+    }};
+
+    const {{ state }} = await import({json.dumps(state_url)});
+    const {{ renderCompareView }} = await import({json.dumps(compare_url)});
+    const {{ renderLeaderboardView }} = await import({json.dumps(lb_url)});
+
+    // 1. Compare view initial render stays silent; clicking filter pills announces counts & empty state.
+    const toolRuns = [
+      {{ run_id: "r1", model: "a/m1", run_type: "tool_eval", final_score: 90, created_at: "2026-01-01T00:00:00Z" }},
+      {{ run_id: "r2", model: "b/m2", run_type: "tool_eval", final_score: 80, created_at: "2026-01-02T00:00:00Z" }},
+    ];
+    state.compare.leftId = "r1";
+    state.compare.rightId = "r2";
+    state.compare.phase = "ready";
+    state.compare.payload = {{
+      left: {{ run_id: "r1", model: "a/m1", final_score: 90, passed: 2, partial: 0, failed: 0 }},
+      right: {{ run_id: "r2", model: "b/m2", final_score: 50, passed: 1, partial: 0, failed: 1 }},
+      summary: {{ improved: 0, regressed: 1, unchanged: 1, excluded: 0 }},
+      mcnemar: {{ discordant_pairs: 1, p_value: 1.0, significant: false }},
+      deltas: [
+        {{ scenario_id: "TC-01", title: "One", outcome: "unchanged", left_status: "pass", right_status: "pass", points_delta: 0 }},
+        {{ scenario_id: "TC-02", title: "Two", outcome: "regressed", left_status: "pass", right_status: "fail", points_delta: -2 }},
+      ],
+    }};
+    renderCompareView(toolRuns);
+    flushTimers();
+    if (srStatus.textContent !== "") throw new Error("initial compare render must stay silent");
+    const cmpBtns = queryAll(cmpWs, "button");
+    const regBtn = cmpBtns.find((b) => String(b.textContent || "").includes("Regressed") || b.children.some((c) => c.textContent === "Regressed"));
+    const impBtn = cmpBtns.find((b) => String(b.textContent || "").includes("Improved") || b.children.some((c) => c.textContent === "Improved"));
+    if (!regBtn || !impBtn) throw new Error("missing compare filter pills");
+    regBtn.listeners.click[0]();
+    flushTimers();
+    if (srStatus.textContent !== "Showing 1 of 2 scenario deltas for Regressed") {{
+      throw new Error(`unexpected compare regressed status: ${{srStatus.textContent}}`);
+    }}
+    const impBtn2 = queryAll(cmpWs, "button").find((b) => b.children.some((c) => c.textContent === "Improved"));
+    impBtn2.listeners.click[0]();
+    flushTimers();
+    if (srStatus.textContent !== "No scenario deltas match Improved") {{
+      throw new Error(`unexpected compare improved status: ${{srStatus.textContent}}`);
+    }}
+
+    // 2. Leaderboard initial render stays silent; cohort select and search input announce counts & empty state.
+    srStatus.textContent = "";
+    const lbData = {{
+      rows: [
+        {{ run_id: "r1", model: "acme/alpha", display_model: "acme/alpha", cohort_fingerprint: "c1", cohort_label: "Cohort 1", cohort_rank: 1, final_score: 92, passes: 2, partials: 0, fails: 0, cat_scores: {{}}, total_tokens: 100, run_count: 1 }},
+        {{ run_id: "r2", model: "acme/beta", display_model: "acme/beta", cohort_fingerprint: "c2", cohort_label: "Cohort 2", cohort_rank: 1, final_score: 85, passes: 2, partials: 0, fails: 0, cat_scores: {{}}, total_tokens: 120, run_count: 1 }},
+      ],
+      cohorts: [
+        {{ cohort_fingerprint: "c1", cohort_label: "Cohort 1", count: 1 }},
+        {{ cohort_fingerprint: "c2", cohort_label: "Cohort 2", count: 1 }},
+      ],
+      categories: [],
+    }};
+    state.leaderboard.phase = "ready";
+    state.leaderboard.data = lbData;
+    state.leaderboard.cohorts = lbData.cohorts;
+    renderLeaderboardView(lbData, null);
+    flushTimers();
+    if (srStatus.textContent !== "") throw new Error("initial leaderboard render must stay silent");
+
+    const cohortSel = findById(lbWs, "lb-cohort-select");
+    cohortSel.value = "c1";
+    cohortSel.listeners.change[0]({{ target: cohortSel }});
+    flushTimers();
+    if (srStatus.textContent !== "Showing 1 model across 1 cohort") {{
+      throw new Error(`unexpected leaderboard cohort status: ${{srStatus.textContent}}`);
+    }}
+
+    const searchInput = findById(lbWs, "lb-search-input");
+    searchInput.value = "no-such-model";
+    searchInput.listeners.input[0]({{ target: searchInput }});
+    flushTimers();
+    if (srStatus.textContent !== "No matching models") {{
+      throw new Error(`unexpected leaderboard empty search status: ${{srStatus.textContent}}`);
+    }}
+    """
+    proc = subprocess.run(  # noqa: S603
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 0, proc.stderr
