@@ -1544,3 +1544,121 @@ def test_cell_preflight_result_invariants_and_check_outcomes(
         PreflightOutcome.ERROR,
         PreflightOutcome.ERROR,
     ]
+
+
+def test_run_functional_probes_concurrent_shared_adapter_order_and_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from io import StringIO
+    from types import SimpleNamespace
+
+    from rich.console import Console
+
+    from tool_eval_bench.cli import probe
+    from tool_eval_bench.runner.orchestrator import ToolCallWireProbe
+    from tool_eval_bench.runner.template_probe import ChatTemplateProbe, TemplateProbeCheck
+
+    built: list[object] = []
+    closed = 0
+
+    class _FakeAdapter:
+        async def aclose(self) -> None:
+            nonlocal closed
+            closed += 1
+
+    def fake_build_adapter(*args: object, **kwargs: object) -> _FakeAdapter:
+        inst = _FakeAdapter()
+        built.append(inst)
+        return inst
+
+    monkeypatch.setattr(probe, "build_adapter", fake_build_adapter)
+    monkeypatch.setattr(
+        probe, "resolve_tokenizer", lambda *a, **kw: SimpleNamespace(path=None, source="builtin")
+    )
+
+    tools_started: asyncio.Event | None = None
+    tpl_started: asyncio.Event | None = None
+    adapters_seen: list[object] = []
+
+    async def fake_tool_probe(active: object, **kwargs: object) -> ToolCallWireProbe:
+        nonlocal tools_started
+        adapters_seen.append(active)
+        assert tools_started is not None and tpl_started is not None
+        tools_started.set()
+        await asyncio.wait_for(tpl_started.wait(), timeout=2.0)
+        return ToolCallWireProbe(parsed=True, arguments_intact=True, detail="ok")
+
+    async def fake_tpl_probe(active: object, **kwargs: object) -> ChatTemplateProbe:
+        nonlocal tpl_started
+        adapters_seen.append(active)
+        assert tools_started is not None and tpl_started is not None
+        tpl_started.set()
+        await asyncio.wait_for(tools_started.wait(), timeout=2.0)
+        return ChatTemplateProbe(
+            passed=True,
+            diagnosis="ok",
+            detail="all passed",
+            checks=(TemplateProbeCheck("tool_replay", True, True, ("A",), "ok"),),
+        )
+
+    orig_with = probe._with_probe_adapter
+
+    def init_events_with(**kw: object) -> object:
+        nonlocal tools_started, tpl_started
+
+        async def _wrap(active: object) -> object:
+            nonlocal tools_started, tpl_started
+            tools_started = asyncio.Event()
+            tpl_started = asyncio.Event()
+            return await kw["run_check"](active)  # type: ignore[operator]
+
+        return orig_with(**{**kw, "run_check": _wrap})  # type: ignore[arg-type]
+
+    monkeypatch.setattr(probe, "_with_probe_adapter", init_events_with)
+    monkeypatch.setattr(probe, "probe_tool_call_parsing", fake_tool_probe)
+    monkeypatch.setattr(probe, "probe_chat_template_fidelity", fake_tpl_probe)
+
+    buf = StringIO()
+    con = Console(file=buf, width=160, no_color=True)
+    res = probe.run_functional_probes(
+        con,
+        "http://localhost:8000/v1",
+        "m",
+        None,
+        check_tools=True,
+        check_template=True,
+    )
+    assert res.tool_probe is not None and res.template_probe is not None
+    assert res.tool_error is None and res.template_error is None
+    assert len(built) == 1 and closed == 1
+    assert adapters_seen == [built[0], built[0]]
+    rendered = buf.getvalue()
+    assert rendered.index("Tool-call wire parsing verified") < rendered.index(
+        "Chat-template fidelity verified"
+    )
+
+    # Error isolation: one failing probe does not drop sibling probe when isolate_errors=True.
+    monkeypatch.setattr(probe, "_with_probe_adapter", orig_with)
+
+    async def boom_tools(active: object, **kwargs: object) -> ToolCallWireProbe:
+        raise RuntimeError("wire down")
+
+    async def ok_tpl(active: object, **kwargs: object) -> ChatTemplateProbe:
+        return ChatTemplateProbe(passed=True, diagnosis="ok", detail="fine", checks=())
+
+    monkeypatch.setattr(probe, "probe_tool_call_parsing", boom_tools)
+    monkeypatch.setattr(probe, "probe_chat_template_fidelity", ok_tpl)
+    iso = probe.run_functional_probes(
+        Console(quiet=True),
+        "http://localhost:8000/v1",
+        "m",
+        None,
+        check_tools=True,
+        check_template=True,
+        isolate_errors=True,
+    )
+    assert iso.tool_probe is None and isinstance(iso.tool_error, RuntimeError)
+    assert iso.template_probe is not None and iso.template_probe.passed is True
+    assert iso.template_error is None
+    assert len(built) == 2 and closed == 2

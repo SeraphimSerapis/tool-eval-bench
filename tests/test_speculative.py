@@ -726,3 +726,57 @@ async def test_run_spec_bench_callback_and_crosstalk_warning(
             runs=1,
         )
     assert len(out) == 2 and any("server-wide aggregates" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_run_spec_bench_reuses_exact_prompts_across_depths_prompts_and_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    tokenize_posts = 0
+    seen_completion_prompts: list[tuple[int, str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal tokenize_posts
+        if request.url.path.endswith("/tokenize"):
+            tokenize_posts += 1
+            body = json.loads(request.content)
+            text = body.get("content") or body.get("prompt") or ""
+            return httpx.Response(200, json={"count": max(1, len(text) // 4)})
+        if request.url.path.endswith("/metrics"):
+            return httpx.Response(404)
+        body = json.loads(request.content)
+        msgs = body["messages"]
+        seen_completion_prompts.append((len(msgs), msgs[0]["content"], msgs[-1]["content"]))
+        sse = (
+            'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+            'data: {"choices":[],"usage":{"prompt_tokens":64,"completion_tokens":4}}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+    monkeypatch.setattr(
+        speculative,
+        "detect_spec_decoding",
+        AsyncMock(return_value=SpecDecodeInfo(active=False, has_prometheus=False)),
+    )
+    samples = await speculative.run_spec_bench(
+        "http://localhost:8000/v1",
+        "m",
+        pp=32,
+        tg=4,
+        depths=[0, 64, 128],
+        prompt_types=["filler", "code", "structured"],
+        runs=3,
+        client_factory=lambda **kw: HTTPMeasurementClient(
+            transport=httpx.MockTransport(handler), **kw
+        ),
+    )
+    assert len(samples) == 9
+    assert all(s.error is None for s in samples)
+    # 1 calibration POST + at most 12 binary-search POSTs for each of 3 unique target sizes
+    # (pp=32, depth=64, depth=128) = <= 37 POSTs total (uncached across 27 runs would be > 100).
+    assert tokenize_posts <= 37
+    # All 3 runs of (depth=64, filler) receive identical system and user prompts.
+    assert len(seen_completion_prompts) == 27

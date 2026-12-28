@@ -505,3 +505,82 @@ def test_doctor_check_result_serialization() -> None:
         "stream_buffered": False,
         "report": {},
     }
+
+
+def test_doctor_runs_functional_probes_concurrently_on_shared_adapter(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import asyncio
+
+    from tool_eval_bench.runner.orchestrator import ToolCallWireProbe
+    from tool_eval_bench.runner.template_probe import ChatTemplateProbe
+
+    monkeypatch.setattr(
+        doctor_cli._model_probe, "probe_server_models", lambda *a, **kw: ["Qwen3-8B"]
+    )
+    monkeypatch.setattr(
+        doctor_cli._probe_mod,
+        "resolve_tokenizer",
+        lambda *a, **kw: SimpleNamespace(path=None, source="builtin"),
+    )
+
+    built: list[object] = []
+    closed = 0
+
+    class _SharedAdapter:
+        async def aclose(self) -> None:
+            nonlocal closed
+            closed += 1
+
+    def fake_build(*a: object, **kw: object) -> _SharedAdapter:
+        inst = _SharedAdapter()
+        built.append(inst)
+        return inst
+
+    monkeypatch.setattr(doctor_cli._probe_mod, "build_adapter", fake_build)
+
+    tools_started: asyncio.Event | None = None
+    tpl_started: asyncio.Event | None = None
+
+    async def fake_tools(active: object, **kw: object) -> ToolCallWireProbe:
+        assert tools_started is not None and tpl_started is not None
+        tools_started.set()
+        await asyncio.wait_for(tpl_started.wait(), timeout=2.0)
+        return ToolCallWireProbe(parsed=True, arguments_intact=True, detail="ok")
+
+    async def fake_tpl(active: object, **kw: object) -> ChatTemplateProbe:
+        assert tools_started is not None and tpl_started is not None
+        tpl_started.set()
+        await asyncio.wait_for(tools_started.wait(), timeout=2.0)
+        raise RuntimeError("template probe boom")
+
+    orig_with = doctor_cli._probe_mod._with_probe_adapter
+
+    def init_events_with(**kw: object) -> object:
+        nonlocal tools_started, tpl_started
+
+        async def _wrap(active: object) -> object:
+            nonlocal tools_started, tpl_started
+            tools_started = asyncio.Event()
+            tpl_started = asyncio.Event()
+            return await kw["run_check"](active)  # type: ignore[operator]
+
+        return orig_with(**{**kw, "run_check": _wrap})  # type: ignore[arg-type]
+
+    monkeypatch.setattr(doctor_cli._probe_mod, "_with_probe_adapter", init_events_with)
+    monkeypatch.setattr(doctor_cli._probe_mod, "probe_tool_call_parsing", fake_tools)
+    monkeypatch.setattr(doctor_cli._probe_mod, "probe_chat_template_fidelity", fake_tpl)
+
+    with pytest.raises(SystemExit) as exc_info:
+        doctor_cli.run_doctor_command(
+            _args(json=True, doctor_quick=True),
+            Console(quiet=True),
+            _endpoint(),
+            latency_probe_fn=lambda *a, **kw: {"stream_buffered": False, "idle": {"median_ms": 12}},
+        )
+    assert exc_info.value.code == 1
+    assert len(built) == 1 and closed == 1
+    envelope = json.loads(capsys.readouterr().out)
+    assert envelope["probes"]["tool_call_wire"]["status"] == "pass"
+    assert envelope["probes"]["chat_template"]["status"] == "fail"
+    assert "template probe boom" in envelope["probes"]["chat_template"]["detail"]

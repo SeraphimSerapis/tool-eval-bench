@@ -3823,3 +3823,181 @@ def test_repair_json_object_strips_trailing_unpaired_high_surrogates(
     assert parsed == expected
     # Must round-trip cleanly through strict UTF-8 / ensure_ascii=False sinks.
     json.dumps(parsed, ensure_ascii=False).encode("utf-8")
+
+
+@pytest.mark.parametrize(
+    ("chunks", "expected"),
+    [
+        (['{"a": "x{y}z"}'], True),
+        (['{"a": "b\\', '\\"}'], True),
+        (['{"a": "b\\', '"}"', "}"], True),
+        (["  \t\r\n", '{"ok": 1}', " \n"], True),
+        (["{bad}"], False),
+        (['{"a": 1,}'], False),
+        (['{"a": 1}{"b": 2}'], False),
+        (["[1, 2]"], False),
+        (["42"], False),
+        (["\x0b{}"], False),
+        (["{}\u00a0"], False),
+        (['{"a":' * 10000 + "1" + "}" * 10000], False),
+    ],
+)
+def test_tool_call_slot_incremental_object_state_edge_cases(
+    chunks: list[str], expected: bool
+) -> None:
+    from tool_eval_bench.adapters.openai_compat import _IdOrigin, _ToolCallSlot
+
+    slot = _ToolCallSlot(id="c1", id_origin=_IdOrigin.EXPLICIT, name="fn")
+    for chunk in chunks:
+        slot.append_arguments(chunk)
+    assert slot.has_complete_object_json is expected
+    # Second read stays consistent and never flips state.
+    assert slot.has_complete_object_json is expected
+
+
+def test_openai_stream_accumulator_parses_tool_arguments_once_per_completed_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tool_eval_bench.adapters.openai_compat as oai
+
+    calls = 0
+    orig = oai._has_complete_object_json
+
+    def counting(raw: str) -> bool:
+        nonlocal calls
+        calls += 1
+        return orig(raw)
+
+    monkeypatch.setattr(oai, "_has_complete_object_json", counting)
+
+    # Indexed 2000-chunk stream + reused-index split: _has_complete_object_json runs once per closed slot.
+    acc = oai._OpenAIStreamAccumulator()
+    acc.consume(
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "c1",
+                                "function": {"name": "f", "arguments": '{"txt": "'},
+                            }
+                        ]
+                    }
+                }
+            ]
+        },
+        0.0,
+    )
+    for _ in range(2000):
+        acc.consume(
+            {
+                "choices": [
+                    {"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "a"}}]}}
+                ]
+            },
+            0.0,
+        )
+    acc.consume(
+        {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": '"}'}}]}}]},
+        0.0,
+    )
+    acc.consume(
+        {
+            "choices": [
+                {"delta": {"tool_calls": [{"index": 0, "function": {"arguments": '{"b": 2}'}}]}}
+            ]
+        },
+        0.0,
+    )
+    result = acc.finalize(1.0, saw_done=True)
+    assert len(result.tool_calls) == 2
+    assert result.tool_calls[0].arguments == {"txt": "a" * 2000}
+    assert result.tool_calls[1].arguments == {"b": 2}
+    assert calls == 1
+
+    # Unindexed 500-chunk stream + split: also verifies once.
+    calls = 0
+    acc_u = oai._OpenAIStreamAccumulator()
+    acc_u.consume(
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {"id": "u1", "function": {"name": "f", "arguments": '{"k": "'}}
+                        ]
+                    }
+                }
+            ]
+        },
+        0.0,
+    )
+    for _ in range(500):
+        acc_u.consume(
+            {"choices": [{"delta": {"tool_calls": [{"function": {"arguments": "x"}}]}}]},
+            0.0,
+        )
+    acc_u.consume(
+        {"choices": [{"delta": {"tool_calls": [{"function": {"arguments": '"}'}}]}}]},
+        0.0,
+    )
+    acc_u.consume(
+        {"choices": [{"delta": {"tool_calls": [{"function": {"arguments": '{"z": 9}'}}]}}]},
+        0.0,
+    )
+    res_u = acc_u.finalize(1.0, saw_done=True)
+    assert len(res_u.tool_calls) == 2
+    assert res_u.tool_calls[0].arguments == {"k": "x" * 500}
+    assert res_u.tool_calls[1].arguments == {"z": 9}
+    assert calls == 1
+
+
+@pytest.mark.parametrize(
+    ("lines", "expected"),
+    [
+        (
+            ["{", '  "msg": "a } ] \\" b",', '  "esc": "trail\\\\",', '  "ok": 1', "}"],
+            {"msg": 'a } ] " b', "esc": "trail\\", "ok": 1},
+        ),
+        (['{"a": 1,', '  {"ok": 2}'], {"ok": 2}),
+        (['{"a": "unterminated', '  {"ok": 3}'], {"ok": 3}),
+        (["{", '  "items": [1,', '    {"c": 2}', "  ]", "}"], {"items": [1, {"c": 2}]}),
+        (["{", '  "nested":', '    {"c": 3}', "}"], {"nested": {"c": 3}}),
+    ],
+)
+def test_sse_data_buffer_incremental_structure_parity(
+    lines: list[str], expected: dict[str, object]
+) -> None:
+    from tool_eval_bench.utils.sse import SseDataBuffer
+
+    buf = SseDataBuffer()
+    emitted = [buf.push_data(line) for line in lines]
+    assert emitted[:-1] == [None] * (len(lines) - 1)
+    assert emitted[-1] == expected
+
+
+def test_sse_data_buffer_parses_multiline_frame_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tool_eval_bench.utils.sse as sse_mod
+
+    loads_calls = 0
+    orig_loads = sse_mod.json.loads
+
+    def counting_loads(s: str, *args: object, **kwargs: object) -> object:
+        nonlocal loads_calls
+        loads_calls += 1
+        return orig_loads(s, *args, **kwargs)
+
+    monkeypatch.setattr(sse_mod.json, "loads", counting_loads)
+    buf = sse_mod.SseDataBuffer()
+    assert buf.push_data("{") is None
+    assert buf.push_data('  "items": [') is None
+    for idx in range(500):
+        comma = "," if idx < 499 else ""
+        assert buf.push_data(f'    "item_{idx}"{comma}') is None
+    assert buf.push_data("  ]") is None
+    parsed = buf.push_data("}")
+    assert isinstance(parsed, dict) and len(parsed["items"]) == 500
+    # Once on the opening "{" (IDLE fast path) and once when top-level "}" closes the frame.
+    assert loads_calls == 2

@@ -520,22 +520,26 @@ def run_doctor_command(
         model=resolved_model,
     )
 
-    # 2. Tool-call wire probe
-    try:
-        tp = _probe_mod.check_tool_call_wire_parsing(
-            probe_console,
-            endpoint.base_url,
-            resolved_model,
-            endpoint.api_key,
-            backend=endpoint.backend,
-            headless=json_mode,
-            timeout_seconds=timeout,
-            extra_params=extra_params or None,
-            wire_format=endpoint.wire_format,
-            headers=endpoint.probe_headers,
-            display_url=redacted_url if json_mode else display_url,
-            exit_on_failure=False,
-        )
+    # 2 & 3. Tool-call wire and chat-template fidelity probes
+    probes = _probe_mod.run_functional_probes(
+        probe_console,
+        endpoint.base_url,
+        resolved_model,
+        endpoint.api_key,
+        check_tools=True,
+        check_template=True,
+        backend=endpoint.backend,
+        headless=json_mode,
+        timeout_seconds=timeout,
+        extra_params=extra_params or None,
+        wire_format=endpoint.wire_format,
+        headers=endpoint.probe_headers,
+        display_url=redacted_url if json_mode else display_url,
+        tokenizer=getattr(args, "tokenizer", None),
+        isolate_errors=True,
+    )
+    if probes.tool_probe is not None:
+        tp = probes.tool_probe
         tp_ok = bool(tp.parsed and tp.arguments_intact)
         tool_probe: dict[str, Any] = {
             "status": "pass" if tp_ok else "fail",
@@ -547,31 +551,21 @@ def run_doctor_command(
             tool_probe["unparsed_marker"] = tp.unparsed_marker
         if tp.parser_family is not None:
             tool_probe["parser_family"] = tp.parser_family
-    except Exception as exc:  # noqa: BLE001
+    else:
+        tool_exc = probes.tool_error
         tool_probe = {
             "status": "fail",
             "parsed": False,
             "arguments_intact": False,
-            "detail": _safe_str(str(exc) or type(exc).__name__),
+            "detail": _safe_str(
+                (str(tool_exc) or type(tool_exc).__name__)
+                if tool_exc is not None
+                else "probe_error"
+            ),
         }
 
-    # 3. Chat-template fidelity probe
-    try:
-        tpl = _probe_mod.check_chat_template_fidelity(
-            probe_console,
-            endpoint.base_url,
-            resolved_model,
-            endpoint.api_key,
-            backend=endpoint.backend,
-            headless=json_mode,
-            timeout_seconds=timeout,
-            extra_params=extra_params or None,
-            wire_format=endpoint.wire_format,
-            headers=endpoint.probe_headers,
-            display_url=redacted_url if json_mode else display_url,
-            tokenizer=getattr(args, "tokenizer", None),
-            exit_on_failure=False,
-        )
+    if probes.template_probe is not None:
+        tpl = probes.template_probe
         template_probe: dict[str, Any] = {
             "status": "pass" if tpl.passed else "fail",
             "passed": bool(tpl.passed),
@@ -580,12 +574,15 @@ def run_doctor_command(
         }
         if tpl.leaked_tokens:
             template_probe["leaked_tokens"] = list(tpl.leaked_tokens)
-    except Exception as exc:  # noqa: BLE001
+    else:
+        tpl_exc = probes.template_error
         template_probe = {
             "status": "fail",
             "passed": False,
             "diagnosis": "probe_error",
-            "detail": _safe_str(str(exc) or type(exc).__name__),
+            "detail": _safe_str(
+                (str(tpl_exc) or type(tpl_exc).__name__) if tpl_exc is not None else "probe_error"
+            ),
         }
 
     # 4. Quick cache / latency / burst probe
