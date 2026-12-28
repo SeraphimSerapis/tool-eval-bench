@@ -1676,3 +1676,63 @@ async def test_control_only_run_populates_axis_breakdowns() -> None:
     assert details["by_density"]["sparse"]["grid_items"] == len(items)
     assert details["by_descriptions"]["clean"]["grid_items"] > 0
     assert details["by_descriptions"]["terse"]["grid_items"] > 0
+
+
+def test_tool_similarity_nearest_similarities_sparse_index_parity_and_invalidation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cat = _catalog()
+    defs = {t.name: t.to_openai_tool() for t in cat.tools}
+    sim = ToolSimilarity(defs.values())
+    subset = [t.name for t in cat.tools[:24]]
+
+    # Reference O(K^2) calculation via pairwise between().
+    def ref_nearest(names: list[str]) -> list[float]:
+        out = [0.0] * len(names)
+        for i in range(len(names)):
+            for j in range(i + 1, len(names)):
+                s = sim.between(defs[names[i]], defs[names[j]])
+                if s > out[i]:
+                    out[i] = s
+                if s > out[j]:
+                    out[j] = s
+        return out
+
+    assert sim.nearest_similarities(subset) == pytest.approx(ref_nearest(subset), abs=1e-12)
+    assert sim.nearest_similarities([]) == []
+    assert sim.nearest_similarities([subset[0]]) == [0.0]
+    assert sim.nearest_similarities([subset[0], subset[0], subset[1]]) == pytest.approx(
+        ref_nearest([subset[0], subset[0], subset[1]]), abs=1e-12
+    )
+    with pytest.raises(KeyError):
+        sim.nearest_similarities(["definitely_unknown_tool"])
+
+    # Repeated queries must not call TfidfSpace.cosine at all once indexed.
+    cosine_calls = 0
+
+    def forbid_cosine(a: object, b: object) -> float:
+        nonlocal cosine_calls
+        cosine_calls += 1
+        return 0.0
+
+    monkeypatch.setattr(sim.space, "cosine", forbid_cosine)
+    assert sim.nearest_similarities(subset[:12]) == pytest.approx(
+        ref_nearest(subset[:12]), abs=1e-12
+    )
+    assert cosine_calls == 0
+
+    # Zero-token tool and dynamic addition via vector_of() invalidate and rebuild index cleanly.
+    monkeypatch.undo()
+    empty_tool = {"type": "function", "function": {"name": "a_the", "description": "of the"}}
+    extra_tool = {
+        "type": "function",
+        "function": {
+            "name": "custom_extra_tool",
+            "description": defs[subset[0]]["function"]["description"],
+        },
+    }
+    assert sim.vector_of(empty_tool) == {}
+    sim.vector_of(extra_tool)
+    assert sim.nearest_similarities(["a_the", "a_the"]) == [0.0, 0.0]
+    scores = sim.nearest_similarities([subset[0], "custom_extra_tool", "a_the"])
+    assert scores[0] > 0.0 and scores[1] == pytest.approx(scores[0], abs=1e-12) and scores[2] == 0.0

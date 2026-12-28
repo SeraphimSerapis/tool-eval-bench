@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -39,7 +40,7 @@ from tool_eval_bench.domain.adapters import (
 )
 from tool_eval_bench.domain.effort import normalize_openai_effort_payload
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS, ChatMessage
-from tool_eval_bench.utils.json_repair import repair_json_object
+from tool_eval_bench.utils.json_repair import ScanState, repair_json_object
 from tool_eval_bench.utils.openai_compat import completion_stream_error, max_tokens_retry_payload
 from tool_eval_bench.utils.urls import chat_completions_url as _chat_completions_url
 
@@ -131,6 +132,19 @@ class _IdOrigin(Enum):
     EXPLICIT = "explicit"
 
 
+_JSON_WS = " \t\r\n"
+_OBJ_TOKEN_RE = re.compile(r'["\\{}]')
+
+
+class _ArgObjectState(Enum):
+    """Incremental JSON object completeness state for one streamed tool-call slot."""
+
+    BEFORE_OBJECT = "before_object"
+    IN_OBJECT = "in_object"
+    CLOSED = "closed"
+    INVALID = "invalid"
+
+
 class _StreamPhase(Enum):
     """Lifecycle phase for one OpenAI SSE stream accumulator."""
 
@@ -148,9 +162,89 @@ class _ToolCallSlot:
     name: str = ""
     _arg_parts: list[str] = field(default_factory=list)
     extra_content: dict[str, Any] | None = None
+    _obj_state: _ArgObjectState = field(
+        default=_ArgObjectState.BEFORE_OBJECT, repr=False, compare=False
+    )
+    _brace_depth: int = field(default=0, repr=False, compare=False)
+    _scan_state: ScanState = field(default=ScanState.OUTSIDE, repr=False, compare=False)
+    _verified_complete: bool | None = field(default=None, repr=False, compare=False)
 
     def append_arguments(self, fragment: str) -> None:
         self._arg_parts.append(fragment)
+        if self._obj_state is _ArgObjectState.INVALID or not fragment:
+            return
+        pos = 0
+        n = len(fragment)
+        if self._obj_state is _ArgObjectState.BEFORE_OBJECT:
+            while pos < n and fragment[pos] in _JSON_WS:
+                pos += 1
+            if pos == n:
+                return
+            if fragment[pos] != "{":
+                self._obj_state = _ArgObjectState.INVALID
+                return
+            self._obj_state = _ArgObjectState.IN_OBJECT
+            self._brace_depth = 1
+            self._scan_state = ScanState.OUTSIDE
+            pos += 1
+        if self._obj_state is _ArgObjectState.IN_OBJECT:
+            if self._scan_state is ScanState.ESCAPED and pos < n:
+                pos += 1
+                self._scan_state = ScanState.IN_STRING
+            while pos < n:
+                match = _OBJ_TOKEN_RE.search(fragment, pos)
+                if match is None:
+                    pos = n
+                    break
+                ch = match.group(0)
+                idx = match.start()
+                if self._scan_state is ScanState.IN_STRING:
+                    if ch == '"':
+                        self._scan_state = ScanState.OUTSIDE
+                        pos = idx + 1
+                    elif ch == "\\":
+                        if idx + 1 < n:
+                            pos = idx + 2
+                        else:
+                            self._scan_state = ScanState.ESCAPED
+                            pos = n
+                    else:
+                        pos = idx + 1
+                else:
+                    pos = idx + 1
+                    if ch == '"':
+                        self._scan_state = ScanState.IN_STRING
+                    elif ch == "{":
+                        self._brace_depth += 1
+                    elif ch == "}":
+                        self._brace_depth -= 1
+                        if self._brace_depth == 0:
+                            self._obj_state = _ArgObjectState.CLOSED
+                            self._verified_complete = None
+                            break
+                    elif ch == "\\":
+                        self._obj_state = _ArgObjectState.INVALID
+                        return
+        if self._obj_state is _ArgObjectState.CLOSED:
+            while pos < n:
+                if fragment[pos] not in _JSON_WS:
+                    self._obj_state = _ArgObjectState.INVALID
+                    self._verified_complete = None
+                    return
+                pos += 1
+
+    @property
+    def has_complete_object_json(self) -> bool:
+        """Whether accumulated arguments form a complete JSON object, verified at most once."""
+        if self._obj_state is not _ArgObjectState.CLOSED:
+            return False
+        if self._verified_complete is None:
+            if _has_complete_object_json(self.arguments):
+                self._verified_complete = True
+            else:
+                self._obj_state = _ArgObjectState.INVALID
+                return False
+        return self._verified_complete
 
     @property
     def has_arguments(self) -> bool:
@@ -183,7 +277,7 @@ def _starts_new_call(
         return False
     if func.get("name"):
         return True
-    return _has_complete_object_json(slot.arguments)
+    return slot.has_complete_object_json
 
 
 def _starts_new_unindexed_call(slot: _ToolCallSlot, func: dict[str, Any]) -> bool:
@@ -202,7 +296,7 @@ def _starts_new_unindexed_call(slot: _ToolCallSlot, func: dict[str, Any]) -> boo
         return False
     if has_name:
         return True
-    return _has_complete_object_json(slot.arguments)
+    return slot.has_complete_object_json
 
 
 def _starts_new_reused_index_call(slot: _ToolCallSlot, func: dict[str, Any]) -> bool:
@@ -221,7 +315,7 @@ def _starts_new_reused_index_call(slot: _ToolCallSlot, func: dict[str, Any]) -> 
         return False
     if incoming_name and slot.name and incoming_name != slot.name:
         return True
-    return _has_complete_object_json(slot.arguments)
+    return slot.has_complete_object_json
 
 
 @dataclass

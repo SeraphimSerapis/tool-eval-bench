@@ -1278,3 +1278,58 @@ class TestReviewRegressionsClient:
             await client.__aenter__()
         with pytest.raises(RuntimeError, match="closed"):
             await client.probe_capability(k=5)
+
+    @pytest.mark.asyncio
+    async def test_tokenize_caches_winning_schema_and_recovers_on_schema_change(self) -> None:
+        # 1. After initial 422 fallback from prompt -> content, subsequent calls send 1 POST each.
+        seen_bodies: list[dict[str, object]] = []
+        accept_key = "content"
+
+        def schema_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            seen_bodies.append(body)
+            if accept_key in body:
+                return httpx.Response(200, json={"tokens": [1, 2, 3]})
+            return httpx.Response(422, text=f"require {accept_key}")
+
+        async with HTTPDriftClient(
+            base_url="http://localhost:8000",
+            model="m",
+            transport=httpx.MockTransport(schema_handler),
+        ) as client:
+            assert await client.tokenize("first") == (1, 2, 3)
+            assert len(seen_bodies) == 2  # prompt (422) -> content (200)
+            assert "prompt" in seen_bodies[0] and "content" in seen_bodies[1]
+
+            assert await client.tokenize("second") == (1, 2, 3)
+            assert await client.tokenize("third") == (1, 2, 3)
+            assert len(seen_bodies) == 4  # 1 POST per call using cached content schema
+            assert all("content" in b for b in seen_bodies[2:])
+
+            # 2. If server switches accepted schema mid-session, 400/422 falls back and refreshes cache.
+            accept_key = "prompt"
+            assert await client.tokenize("fourth") == (1, 2, 3)
+            assert len(seen_bodies) == 6  # cached content (422) -> prompt (200)
+            assert await client.tokenize("fifth") == (1, 2, 3)
+            assert len(seen_bodies) == 7  # cached prompt (200)
+            assert "prompt" in seen_bodies[-1]
+
+        # 3. Absent (404) or malformed responses still return None on the first POST without retrying.
+        for resp in (
+            httpx.Response(404, text="not found"),
+            httpx.Response(200, json={"tokens": ["bad"]}),
+        ):
+            posts = 0
+
+            def single_handler(_req: httpx.Request, r: httpx.Response = resp) -> httpx.Response:
+                nonlocal posts
+                posts += 1
+                return r
+
+            async with HTTPDriftClient(
+                base_url="http://localhost:8000",
+                model="m",
+                transport=httpx.MockTransport(single_handler),
+            ) as absent_client:
+                assert await absent_client.tokenize("hello") is None
+                assert posts == 1

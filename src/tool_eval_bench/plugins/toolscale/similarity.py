@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
@@ -95,6 +95,8 @@ class ToolSimilarity:
         self.space = TfidfSpace(tool_tokens(tool) for tool in corpus)
         self._vectors: dict[str, dict[str, float]] = {}
         self._pair_cache: dict[tuple[str, str], float] = {}
+        self._name_to_id: dict[str, int] | None = None
+        self._neighbors: list[list[tuple[float, int]]] | None = None
         for tool in corpus:
             self.vector_of(tool)
 
@@ -105,7 +107,42 @@ class ToolSimilarity:
         if vector is None:
             vector = self.space.vector(tool_tokens(tool))
             self._vectors[name] = vector
+            self._name_to_id = None
+            self._neighbors = None
         return vector
+
+    def _ensure_neighbor_index(
+        self,
+    ) -> tuple[dict[str, int], list[list[tuple[float, int]]]]:
+        """Lazily build a sparse inverted index and descending neighbor lists."""
+        if self._name_to_id is not None and self._neighbors is not None:
+            return self._name_to_id, self._neighbors
+        names = list(self._vectors.keys())
+        name_to_id = {name: idx for idx, name in enumerate(names)}
+        postings: dict[str, list[tuple[int, float]]] = defaultdict(list)
+        for idx, name in enumerate(names):
+            for token, weight in self._vectors[name].items():
+                postings[token].append((idx, weight))
+        pair_dots: dict[tuple[int, int], float] = defaultdict(float)
+        for posting in postings.values():
+            plen = len(posting)
+            if plen < 2:
+                continue
+            for a_pos in range(plen):
+                idx_a, w_a = posting[a_pos]
+                for b_pos in range(a_pos + 1, plen):
+                    idx_b, w_b = posting[b_pos]
+                    pair_dots[(idx_a, idx_b)] += w_a * w_b
+        neighbors: list[list[tuple[float, int]]] = [[] for _ in range(len(names))]
+        for (idx_a, idx_b), score in pair_dots.items():
+            if score > 0.0:
+                neighbors[idx_a].append((score, idx_b))
+                neighbors[idx_b].append((score, idx_a))
+        for nbr_list in neighbors:
+            nbr_list.sort(reverse=True)
+        self._name_to_id = name_to_id
+        self._neighbors = neighbors
+        return name_to_id, neighbors
 
     def between_names(self, name_a: str, name_b: str) -> float:
         """Cosine similarity of two cached catalog tools by name."""
@@ -131,23 +168,28 @@ class ToolSimilarity:
 
     def nearest_similarities(self, names: Sequence[str]) -> list[float]:
         """For each distinct catalog tool in *names*, its closest similarity to another."""
-        n = len(names)
-        best = [0.0] * n
-        cache = self._pair_cache
         vectors = self._vectors
-        cosine = self.space.cosine
-        for i in range(n):
-            name_i = names[i]
-            vec_i = vectors[name_i]
-            for j in range(i + 1, n):
-                name_j = names[j]
-                key = (name_i, name_j) if name_i <= name_j else (name_j, name_i)
-                score = cache.get(key)
-                if score is None:
-                    score = cosine(vec_i, vectors[name_j])
-                    cache[key] = score
-                if score > best[i]:
+        # Validate all names upfront so unknown names raise KeyError even when len(names) < 2.
+        for name in names:
+            _ = vectors[name]
+        n = len(names)
+        if n < 2:
+            return [0.0] * n
+        name_to_id, neighbors = self._ensure_neighbor_index()
+        qids = [name_to_id[name] for name in names]
+        member = set(qids)
+        has_duplicates = len(member) < n
+        counts: dict[int, int] = {}
+        if has_duplicates:
+            for qid in qids:
+                counts[qid] = counts.get(qid, 0) + 1
+        best = [0.0] * n
+        for i, qid in enumerate(qids):
+            if has_duplicates and counts[qid] > 1 and vectors[names[i]]:
+                best[i] = 1.0
+                continue
+            for score, nbr_id in neighbors[qid]:
+                if nbr_id in member:
                     best[i] = score
-                if score > best[j]:
-                    best[j] = score
+                    break
         return best

@@ -114,6 +114,9 @@ class TokenizerConfig:
     _capability_lock: asyncio.Lock | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    _exact_prompt_cache: dict[tuple[str, str, int], str] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     def __init__(
         self,
@@ -155,6 +158,7 @@ class TokenizerConfig:
             self.capability_state = CapabilityProbeState.UNPROBED
         self.mtp_warned = mtp_warned
         self._capability_lock = None
+        self._exact_prompt_cache = {}
 
     @property
     def has_tokenize_endpoint(self) -> bool:
@@ -192,6 +196,7 @@ class TokenizerConfig:
     def downgrade_to_heuristic(self) -> None:
         """Transition calibration state to heuristic so flag and confidence stay synced."""
         self.calibration_state = CalibrationState.HEURISTIC
+        self._exact_prompt_cache.clear()
 
     def capability_lock(self) -> asyncio.Lock:
         """Return the per-config lock serializing initial capability probing."""
@@ -360,6 +365,11 @@ async def _build_exact_prompt(
     if target_tokens <= 0:
         return ""
 
+    cache_key = (base_url, model, target_tokens)
+    cached = tok_cfg._exact_prompt_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
     target_chars = int(target_tokens * tok_cfg.chars_per_token)
     search_cap = max(target_chars * 2, 1)
     pool = tok_cfg.get_filler_pool(search_cap)
@@ -378,6 +388,8 @@ async def _build_exact_prompt(
             return _build_filler_heuristic(target_tokens, tok_cfg)
 
         if count == target_tokens:
+            if tok_cfg.has_tokenize_endpoint:
+                tok_cfg._exact_prompt_cache[cache_key] = candidate
             return candidate
         if count < target_tokens:
             lo = mid + 1
@@ -385,6 +397,8 @@ async def _build_exact_prompt(
         else:
             hi = mid - 1
 
+    if tok_cfg.has_tokenize_endpoint:
+        tok_cfg._exact_prompt_cache[cache_key] = best_text
     return best_text
 
 
@@ -409,6 +423,7 @@ async def calibrate(
 ) -> TokenizerConfig:
     """Calibrate prompt building via /tokenize or a fallback probe completion."""
     cfg = tok_cfg or TokenizerConfig()
+    cfg._exact_prompt_cache.clear()
 
     probe_text = _FILLER_PARAGRAPH * 3
     token_count = await _tokenize_text(client, base_url, model, probe_text, api_key)

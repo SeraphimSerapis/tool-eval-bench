@@ -670,6 +670,7 @@ class HTTPDriftClient:
         )
         self._token_id_state: _TokenIdState = _TokenIdState.ENABLED
         self._chat_preflight_state: _ChatPreflightState = _ChatNotRun()
+        self._tokenize_schema_idx: int | None = None
 
     def _build_client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -1262,30 +1263,32 @@ class HTTPDriftClient:
     async def tokenize(self, text: str) -> tuple[int, ...] | None:
         """Tokenize *text* via ``/tokenize`` if available, returning integer IDs or None."""
         url = root_endpoint_url(self._base_url, "/tokenize")
-        profile = engine_profile(self._backend)
-        state = self._probe_state
-        payloads: list[dict[str, Any]] = (
-            [
-                {"content": text, "add_special": True},
-                {"model": self._model, "prompt": text},
-            ]
-            if profile is LLAMACPP
-            or (isinstance(state, _ActiveRoute) and state.route == "llamacpp_native")
-            else [
-                {"model": self._model, "prompt": text},
-                {"content": text, "add_special": True},
-            ]
+        schemas: tuple[dict[str, Any], dict[str, Any]] = (
+            {"content": text, "add_special": True},
+            {"model": self._model, "prompt": text},
         )
-        for idx, payload in enumerate(payloads):
+        if self._tokenize_schema_idx is not None:
+            primary_idx = self._tokenize_schema_idx
+        else:
+            profile = engine_profile(self._backend)
+            state = self._probe_state
+            prefer_llamacpp = profile is LLAMACPP or (
+                isinstance(state, _ActiveRoute) and state.route == "llamacpp_native"
+            )
+            primary_idx = 0 if prefer_llamacpp else 1
+        attempt_order = (primary_idx, 1 - primary_idx)
+        for attempt_pos, schema_idx in enumerate(attempt_order):
             try:
-                resp, _ = await self._post_json(url, payload)
+                resp, _ = await self._post_json(url, schemas[schema_idx])
             except DriftClientError:
                 return None
             if _is_endpoint_absent_status(resp.status_code):
                 return None
-            if resp.status_code in (400, 422) and idx == 0:
+            if resp.status_code in (400, 422) and attempt_pos == 0:
                 continue
             if resp.status_code != 200:
+                if resp.status_code in (400, 422) and self._tokenize_schema_idx is not None:
+                    self._tokenize_schema_idx = None
                 return None
             try:
                 data = resp.json()
@@ -1295,6 +1298,7 @@ class HTTPDriftClient:
                 return None
             tokens = data.get("tokens")
             if isinstance(tokens, list) and all(type(t) is int and t >= 0 for t in tokens):
+                self._tokenize_schema_idx = schema_idx
                 return tuple(tokens)
             return None
         return None

@@ -466,39 +466,18 @@ def _tool_probe_event(probe: ToolCallWireProbe, advice: str | None) -> dict[str,
     return event
 
 
-def check_tool_call_wire_parsing(
+def _render_tool_call_probe(
     console: Console,
-    base_url: str,
-    model: str,
-    api_key: str | None,
+    probe: ToolCallWireProbe,
     *,
+    base_url: str,
+    display_url: str | None = None,
     backend: str | None = None,
     engine_name: str | None = None,
     headless: bool = False,
-    timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
-    extra_params: dict[str, Any] | None = None,
-    wire_format: str = "openai",
-    headers: Mapping[str, str] | None = None,
-    display_url: str | None = None,
-    adapter: BackendAdapter | None = None,
-    exit_on_failure: bool = False,
-) -> ToolCallWireProbe:
-    """Verify that the endpoint parses a simple tool call into structured tool_calls."""
+) -> bool:
+    """Render or emit one tool-call wire probe result and return whether it passed."""
     show_url = display_url or base_url
-    probe = _with_probe_adapter(
-        base_url=base_url,
-        wire_format=wire_format,
-        headers=headers,
-        adapter=adapter,
-        run_check=lambda active: probe_tool_call_parsing(
-            active,
-            model=model,
-            base_url=base_url,
-            api_key=api_key,
-            timeout_seconds=timeout_seconds,
-            extra_params=extra_params,
-        ),
-    )
     ok = probe.parsed and probe.arguments_intact
     advice = (
         None
@@ -526,6 +505,50 @@ def check_tool_call_wire_parsing(
             )
         if advice is not None:
             console.print(f"  [yellow]  {escape(advice)}[/]")
+    return ok
+
+
+def check_tool_call_wire_parsing(
+    console: Console,
+    base_url: str,
+    model: str,
+    api_key: str | None,
+    *,
+    backend: str | None = None,
+    engine_name: str | None = None,
+    headless: bool = False,
+    timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    extra_params: dict[str, Any] | None = None,
+    wire_format: str = "openai",
+    headers: Mapping[str, str] | None = None,
+    display_url: str | None = None,
+    adapter: BackendAdapter | None = None,
+    exit_on_failure: bool = False,
+) -> ToolCallWireProbe:
+    """Verify that the endpoint parses a simple tool call into structured tool_calls."""
+    probe = _with_probe_adapter(
+        base_url=base_url,
+        wire_format=wire_format,
+        headers=headers,
+        adapter=adapter,
+        run_check=lambda active: probe_tool_call_parsing(
+            active,
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            timeout_seconds=timeout_seconds,
+            extra_params=extra_params,
+        ),
+    )
+    ok = _render_tool_call_probe(
+        console,
+        probe,
+        base_url=base_url,
+        display_url=display_url,
+        backend=backend,
+        engine_name=engine_name,
+        headless=headless,
+    )
     if exit_on_failure and not ok:
         sys.exit(1)
     return probe
@@ -594,6 +617,50 @@ def _template_probe_event(
     return event
 
 
+def _render_template_probe(
+    console: Console,
+    probe: ChatTemplateProbe,
+    *,
+    tokenizer_source: str,
+    base_url: str,
+    display_url: str | None = None,
+    backend: str | None = None,
+    engine_name: str | None = None,
+    headless: bool = False,
+) -> None:
+    """Render or emit one chat-template fidelity probe result."""
+    show_url = display_url or base_url
+    advice = _template_probe_advice(probe, backend=backend, engine_name=engine_name)
+    redact = show_url != base_url
+    if headless:
+        _emit_probe_event(
+            _template_probe_event(probe, tokenizer_source=tokenizer_source, advice=advice)
+        )
+        return
+    if probe.passed:
+        console.print(
+            "  [bold green]✓[/] Chat-template fidelity verified: "
+            "tool replay, multi-turn history, and token hygiene passed"
+        )
+    else:
+        detail = redact_urls(probe.detail) if redact else probe.detail
+        console.print(
+            f"  [bold yellow]⚠[/] [yellow]Chat-template fidelity check failed "
+            f"({escape(probe.diagnosis)}): {escape(detail)}[/]"
+        )
+    if probe.tokenizer_tokens_checked > 0:
+        console.print(
+            f"  [dim]  Checked {probe.tokenizer_tokens_checked} tokenizer control "
+            f"token(s) ({escape(tokenizer_source)})[/]"
+        )
+    for check in probe.checks:
+        mark = "[green]✓[/]" if check.passed else "[red]✗[/]"
+        check_detail = redact_urls(check.detail) if redact else check.detail
+        console.print(f"    {mark} {escape(check.name)}: [dim]{escape(check_detail)}[/]")
+    if not probe.passed and advice is not None:
+        console.print(f"  [yellow]  {escape(advice)}[/]")
+
+
 def check_chat_template_fidelity(
     console: Console,
     base_url: str,
@@ -613,7 +680,6 @@ def check_chat_template_fidelity(
     exit_on_failure: bool = False,
 ) -> ChatTemplateProbe:
     """Verify chat-template replay fidelity and absence of leaked special tokens."""
-    show_url = display_url or base_url
     resolution = resolve_tokenizer(model, explicit=tokenizer)
     special_tokens = (
         extract_special_tokens(resolution.path) if resolution.path is not None else frozenset()
@@ -633,38 +699,216 @@ def check_chat_template_fidelity(
             special_tokens=special_tokens,
         ),
     )
-    advice = _template_probe_advice(probe, backend=backend, engine_name=engine_name)
-    redact = show_url != base_url
-    if headless:
-        _emit_probe_event(
-            _template_probe_event(probe, tokenizer_source=resolution.source, advice=advice)
-        )
-    else:
-        if probe.passed:
-            console.print(
-                "  [bold green]✓[/] Chat-template fidelity verified: "
-                "tool replay, multi-turn history, and token hygiene passed"
-            )
-        else:
-            detail = redact_urls(probe.detail) if redact else probe.detail
-            console.print(
-                f"  [bold yellow]⚠[/] [yellow]Chat-template fidelity check failed "
-                f"({escape(probe.diagnosis)}): {escape(detail)}[/]"
-            )
-        if probe.tokenizer_tokens_checked > 0:
-            console.print(
-                f"  [dim]  Checked {probe.tokenizer_tokens_checked} tokenizer control "
-                f"token(s) ({escape(resolution.source)})[/]"
-            )
-        for check in probe.checks:
-            mark = "[green]✓[/]" if check.passed else "[red]✗[/]"
-            check_detail = redact_urls(check.detail) if redact else check.detail
-            console.print(f"    {mark} {escape(check.name)}: [dim]{escape(check_detail)}[/]")
-        if not probe.passed and advice is not None:
-            console.print(f"  [yellow]  {escape(advice)}[/]")
+    _render_template_probe(
+        console,
+        probe,
+        tokenizer_source=resolution.source,
+        base_url=base_url,
+        display_url=display_url,
+        backend=backend,
+        engine_name=engine_name,
+        headless=headless,
+    )
     if exit_on_failure and not probe.passed:
         sys.exit(1)
     return probe
+
+
+_DEFAULT_CHECK_TOOL_CALL = check_tool_call_wire_parsing
+_DEFAULT_CHECK_CHAT_TEMPLATE = check_chat_template_fidelity
+
+
+@dataclass(frozen=True, slots=True)
+class FunctionalProbesResult:
+    """Combined outcome of tool-call wire and chat-template probes."""
+
+    tool_probe: ToolCallWireProbe | None = None
+    tool_error: Exception | None = None
+    template_probe: ChatTemplateProbe | None = None
+    template_error: Exception | None = None
+
+
+def run_functional_probes(
+    console: Console,
+    base_url: str,
+    model: str,
+    api_key: str | None,
+    *,
+    check_tools: bool = True,
+    check_template: bool = True,
+    backend: str | None = None,
+    engine_name: str | None = None,
+    headless: bool = False,
+    timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    extra_params: dict[str, Any] | None = None,
+    wire_format: str = "openai",
+    headers: Mapping[str, str] | None = None,
+    display_url: str | None = None,
+    tokenizer: str | None = None,
+    adapter: BackendAdapter | None = None,
+    isolate_errors: bool = False,
+) -> FunctionalProbesResult:
+    """Run requested functional probes, sharing one adapter and event loop when both run."""
+    if not check_tools and not check_template:
+        return FunctionalProbesResult()
+
+    unpatched = (
+        check_tool_call_wire_parsing is _DEFAULT_CHECK_TOOL_CALL
+        and check_chat_template_fidelity is _DEFAULT_CHECK_CHAT_TEMPLATE
+    )
+    if check_tools and check_template and unpatched:
+
+        async def _run_both(
+            active: BackendAdapter,
+        ) -> tuple[
+            ToolCallWireProbe | BaseException,
+            tuple[ChatTemplateProbe, str] | BaseException,
+        ]:
+            async def _run_tools() -> ToolCallWireProbe:
+                return await probe_tool_call_parsing(
+                    active,
+                    model=model,
+                    base_url=base_url,
+                    api_key=api_key,
+                    timeout_seconds=timeout_seconds,
+                    extra_params=extra_params,
+                )
+
+            async def _run_template() -> tuple[ChatTemplateProbe, str]:
+                resolution = resolve_tokenizer(model, explicit=tokenizer)
+                special_tokens = (
+                    extract_special_tokens(resolution.path)
+                    if resolution.path is not None
+                    else frozenset()
+                )
+                probe = await probe_chat_template_fidelity(
+                    active,
+                    model=model,
+                    base_url=base_url,
+                    api_key=api_key,
+                    timeout_seconds=timeout_seconds,
+                    extra_params=extra_params,
+                    special_tokens=special_tokens,
+                )
+                return probe, resolution.source
+
+            tool_res, tpl_res = await asyncio.gather(
+                _run_tools(), _run_template(), return_exceptions=True
+            )
+            return tool_res, tpl_res
+
+        tool_res, tpl_res = _with_probe_adapter(
+            base_url=base_url,
+            wire_format=wire_format,
+            headers=headers,
+            adapter=adapter,
+            run_check=_run_both,
+        )
+        if isinstance(tool_res, BaseException) and not isinstance(tool_res, Exception):
+            raise tool_res
+        if isinstance(tpl_res, BaseException) and not isinstance(tpl_res, Exception):
+            raise tpl_res
+
+        tool_probe: ToolCallWireProbe | None = None
+        tool_error: Exception | None = None
+        if isinstance(tool_res, Exception):
+            if not isolate_errors:
+                raise tool_res
+            tool_error = tool_res
+        else:
+            tool_probe = tool_res
+            _render_tool_call_probe(
+                console,
+                tool_probe,
+                base_url=base_url,
+                display_url=display_url,
+                backend=backend,
+                engine_name=engine_name,
+                headless=headless,
+            )
+
+        template_probe: ChatTemplateProbe | None = None
+        template_error: Exception | None = None
+        if isinstance(tpl_res, Exception):
+            if not isolate_errors:
+                raise tpl_res
+            template_error = tpl_res
+        else:
+            template_probe, tokenizer_source = tpl_res
+            _render_template_probe(
+                console,
+                template_probe,
+                tokenizer_source=tokenizer_source,
+                base_url=base_url,
+                display_url=display_url,
+                backend=backend,
+                engine_name=engine_name,
+                headless=headless,
+            )
+        return FunctionalProbesResult(
+            tool_probe=tool_probe,
+            tool_error=tool_error,
+            template_probe=template_probe,
+            template_error=template_error,
+        )
+
+    tool_probe = None
+    tool_error = None
+    if check_tools:
+        try:
+            tool_probe = check_tool_call_wire_parsing(
+                console,
+                base_url,
+                model,
+                api_key,
+                backend=backend,
+                engine_name=engine_name,
+                headless=headless,
+                timeout_seconds=timeout_seconds,
+                extra_params=extra_params,
+                wire_format=wire_format,
+                headers=headers,
+                display_url=display_url,
+                adapter=adapter,
+                exit_on_failure=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            if not isolate_errors:
+                raise
+            tool_error = exc
+
+    template_probe = None
+    template_error = None
+    if check_template:
+        try:
+            template_probe = check_chat_template_fidelity(
+                console,
+                base_url,
+                model,
+                api_key,
+                backend=backend,
+                engine_name=engine_name,
+                headless=headless,
+                timeout_seconds=timeout_seconds,
+                extra_params=extra_params,
+                wire_format=wire_format,
+                headers=headers,
+                display_url=display_url,
+                tokenizer=tokenizer,
+                adapter=adapter,
+                exit_on_failure=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            if not isolate_errors:
+                raise
+            template_error = exc
+
+    return FunctionalProbesResult(
+        tool_probe=tool_probe,
+        tool_error=tool_error,
+        template_probe=template_probe,
+        template_error=template_error,
+    )
 
 
 def _render_cache_latency_table(
@@ -918,42 +1162,39 @@ def run_probe_mode(
     }
     failed = False
     summary_checks: dict[str, Any] = {}
-    if check_tools:
-        tp = check_tool_call_wire_parsing(
+    if check_tools or check_template:
+        probes = run_functional_probes(
             console,
             endpoint.base_url,
             resolved_model,
             endpoint.api_key,
-            exit_on_failure=False,
+            check_tools=check_tools,
+            check_template=check_template,
+            tokenizer=getattr(args, "tokenizer", None),
             **common,
         )
-        tools_ok = tp.parsed and tp.arguments_intact
-        failed = failed or not tools_ok
-        tools_advice = (
-            None
-            if tools_ok
-            else format_tool_parser_advice(backend=endpoint.backend, parser_family=tp.parser_family)
-        )
-        tools_payload = _tool_probe_event(tp, tools_advice)
-        tools_payload.pop("event", None)
-        tools_payload["passed"] = tools_ok
-        summary_checks["tools"] = tools_payload
-    if check_template:
-        tokenizer = getattr(args, "tokenizer", None)
-        tpl = check_chat_template_fidelity(
-            console,
-            endpoint.base_url,
-            resolved_model,
-            endpoint.api_key,
-            tokenizer=tokenizer,
-            exit_on_failure=False,
-            **common,
-        )
-        failed = failed or not tpl.passed
-        tpl_advice = _template_probe_advice(tpl, backend=endpoint.backend)
-        tpl_payload = _template_probe_event(tpl, advice=tpl_advice)
-        tpl_payload.pop("event", None)
-        summary_checks["template"] = tpl_payload
+        if check_tools and probes.tool_probe is not None:
+            tp = probes.tool_probe
+            tools_ok = tp.parsed and tp.arguments_intact
+            failed = failed or not tools_ok
+            tools_advice = (
+                None
+                if tools_ok
+                else format_tool_parser_advice(
+                    backend=endpoint.backend, parser_family=tp.parser_family
+                )
+            )
+            tools_payload = _tool_probe_event(tp, tools_advice)
+            tools_payload.pop("event", None)
+            tools_payload["passed"] = tools_ok
+            summary_checks["tools"] = tools_payload
+        if check_template and probes.template_probe is not None:
+            tpl = probes.template_probe
+            failed = failed or not tpl.passed
+            tpl_advice = _template_probe_advice(tpl, backend=endpoint.backend)
+            tpl_payload = _template_probe_event(tpl, advice=tpl_advice)
+            tpl_payload.pop("event", None)
+            summary_checks["template"] = tpl_payload
     if check_cache:
         if getattr(endpoint, "wire_format", "openai") != "openai":
             detail = f"Skipped on {endpoint.wire_format} wire format (OpenAI SSE required)."

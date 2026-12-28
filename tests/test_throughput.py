@@ -1277,3 +1277,46 @@ async def test_tokenize_text_parses_responses_strictly(body: object, expected: i
     transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=body))
     async with MeasurementTestClient(transport=transport) as client:
         assert await _tokenize_text(client, "http://localhost:8000", "m", "hello", None) == expected
+
+
+@pytest.mark.asyncio
+async def test_exact_prompt_memoizes_by_endpoint_model_and_clears_on_invalidation() -> None:
+    tokenize_calls = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal tokenize_calls
+        tokenize_calls += 1
+        body = json.loads(req.content)
+        text = body.get("content") or body.get("prompt") or ""
+        return httpx.Response(200, json={"count": max(1, len(text) // 4)})
+
+    cfg = TokenizerConfig(has_tokenize_endpoint=True, chars_per_token=4.0)
+    async with MeasurementTestClient(transport=httpx.MockTransport(handler)) as client:
+        p1 = await _build_exact_prompt(client, "http://host-a:8000", "model-a", 32, None, cfg)
+        first_calls = tokenize_calls
+        assert first_calls >= 1
+
+        # Same (base_url, model, target_tokens) hits cache with zero /tokenize POSTs.
+        p2 = await _build_exact_prompt(client, "http://host-a:8000", "model-a", 32, None, cfg)
+        assert p2 == p1
+        assert tokenize_calls == first_calls
+
+        # Different model or base_url must not collide with cached entry.
+        await _build_exact_prompt(client, "http://host-a:8000", "model-b", 32, None, cfg)
+        assert tokenize_calls > first_calls
+        after_model_b = tokenize_calls
+        await _build_exact_prompt(client, "http://host-b:8000", "model-a", 32, None, cfg)
+        assert tokenize_calls > after_model_b
+
+        # calibrate() clears stale cached prompts on an existing TokenizerConfig.
+        await calibrate(client, "http://host-a:8000", "model-a", tok_cfg=cfg)
+        after_cal = tokenize_calls
+        await _build_exact_prompt(client, "http://host-a:8000", "model-a", 32, None, cfg)
+        assert tokenize_calls > after_cal
+
+        # downgrade_to_heuristic() clears cached prompts and switches to heuristic.
+        cfg.downgrade_to_heuristic()
+        assert cfg._exact_prompt_cache == {}  # noqa: SLF001
+        before_heur = tokenize_calls
+        heur = await _build_exact_prompt(client, "http://host-a:8000", "model-a", 32, None, cfg)
+        assert len(heur) > 0 and tokenize_calls == before_heur
