@@ -18,6 +18,7 @@ from tool_eval_bench.evals.helpers import (
     addressed_recipients,
     answer_affirms_exact_value,
     as_str,
+    clean_numeric_prose,
     counted_calls,
     email_result_is_sent,
     fail_eval,
@@ -41,7 +42,6 @@ from tool_eval_bench.evals.milestones import (
     unadvertised_tool_minefield,
 )
 from tool_eval_bench.evals.scenarios.core._shared import (
-    _THOUSANDS_COMMA,
     UNIVERSAL_TOOL_NAMES,
     _search_matches,
 )
@@ -95,7 +95,7 @@ def _tc07_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 
 def _tc07_affirms_total(body: str) -> bool:
-    collapsed = _THOUSANDS_COMMA.sub("", body)
+    collapsed = clean_numeric_prose(body)
     for pat in (_TC07_MILLIONS, _TC07_THOUSANDS):
         for m in pat.finditer(collapsed):
             if not (m.group(1) or m.group(2)) and not negated_before(

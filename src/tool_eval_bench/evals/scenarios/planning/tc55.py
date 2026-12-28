@@ -16,6 +16,7 @@ from tool_eval_bench.domain.scenarios import (
 from tool_eval_bench.evals.helpers import (
     answer_affirms_number,
     as_str,
+    clean_numeric_prose,
     forbid_unrequested_side_effects,
     parse_math_expression,
     partial_eval,
@@ -158,8 +159,8 @@ def _tc55_eval(state: ScenarioState) -> ScenarioEvaluation:
         any(answer_affirms_number(state.final_answer, v) for v in ("4.2", "4.20"))
         and bool(
             re.search(
-                r"(?<!\d)(?:\$\s*)?4\.20*\s*(?:m\b|mm\b|mil\b|million\b)|4200000|4,200,000",
-                state.final_answer,
+                r"(?<!\d)(?:\$\s*)?4\.20*\s*(?:m\b|mm\b|mil\b|million\b)|4200000",
+                clean_numeric_prose(state.final_answer),
                 re.IGNORECASE,
             )
         )

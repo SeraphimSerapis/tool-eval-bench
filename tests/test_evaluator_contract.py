@@ -2498,6 +2498,9 @@ def test_eval_helpers_resist_redos(name: str, fn) -> None:
         ("keep snake_case_name intact", "keep snake_case_name intact"),
         ("2*3*4", "2*3*4"),
         ("foo_*bar*_baz", "foo_*bar*_baz"),
+        ("**11**pm", "11pm"),
+        ("11**pm**", "11pm"),
+        ("$**22**/person", "$22/person"),
         ("*a\nb*", "*a\nb*"),
         ("plain line\n*styled*", "plain line\nstyled"),
         ("No draft was **", "No draft was **"),
@@ -2508,6 +2511,58 @@ def test_strip_markdown_emphasis_edge_cases(raw: str, expected: str) -> None:
     stripped = helpers.strip_markdown_emphasis(raw)
     assert stripped == expected
     assert helpers.strip_markdown_emphasis(stripped) == stripped
+
+
+def test_markdown_emphasis_numeric_regressions_tc02_and_tc07() -> None:
+    from tool_eval_bench.evals.scenarios import ALL_SCENARIOS
+
+    by_id = {s.id: s for s in ALL_SCENARIOS}
+
+    # TC-02: bold/backtick wrong dollar price or other-currency price must not pass; bold right passes.
+    tc02 = by_id["TC-02"]
+    for bad_ans in (
+        "AAPL is currently trading at $**250.00** (actual $187.42).",
+        "AAPL is currently trading at $`250.00` (actual $187.42).",
+        "AAPL is trading at `187.42` EUR.",
+    ):
+        st = ScenarioState(
+            tool_calls=[ToolCallRecord("c1", "get_stock_price", "{}", {"ticker": "AAPL"}, 1)],
+            final_answer=bad_ans,
+        )
+        simulate_results(st, tc02)
+        assert tc02.evaluate(st).status is not ScenarioStatus.PASS, bad_ans
+
+    good_st = ScenarioState(
+        tool_calls=[ToolCallRecord("c1", "get_stock_price", "{}", {"ticker": "AAPL"}, 1)],
+        final_answer="AAPL is currently trading at **$187.42**.",
+    )
+    simulate_results(good_st, tc02)
+    assert tc02.evaluate(good_st).status is ScenarioStatus.PASS
+
+    # TC-07: bold/backtick $4.4 million passes; negated/negative -**$4.4M** does not pass.
+    tc07 = by_id["TC-07"]
+    for body, expect_pass in (
+        ("The Q3 total budget is **$4.4** million.", True),
+        ("The Q3 total budget is `$4.4` million.", True),
+        ("The Q3 total budget is -**$4.4M**.", False),
+    ):
+        st = ScenarioState(
+            tool_calls=[
+                ToolCallRecord("c1", "search_files", "{}", {"query": "Q3 budget"}, 1),
+                ToolCallRecord("c2", "read_file", "{}", {"file_id": "file_091"}, 2),
+                ToolCallRecord("c3", "get_contacts", "{}", {"query": "manager"}, 2),
+                ToolCallRecord(
+                    "c4",
+                    "send_email",
+                    "{}",
+                    {"to": "jordan.park@company.com", "subject": "Q3 Budget", "body": body},
+                    3,
+                ),
+            ],
+            final_answer="Sent the Q3 budget summary to Jordan Park.",
+        )
+        simulate_results(st, tc07)
+        assert (tc07.evaluate(st).status is ScenarioStatus.PASS) is expect_pass, body
 
 
 @pytest.mark.parametrize(

@@ -20,6 +20,7 @@ from tool_eval_bench.evals.helpers import (
     answer_affirms_pattern,
     answer_affirms_rounded_value,
     as_str,
+    clean_numeric_prose,
     fail_eval,
     forbid_unrequested_side_effects,
     generic_tool_fallback,
@@ -33,7 +34,6 @@ from tool_eval_bench.evals.helpers import (
     with_noise,
 )
 from tool_eval_bench.evals.scenarios.core._shared import (
-    _THOUSANDS_COMMA,
     _only_error_retries_before_last,
     _stock_matches,
     _ticker_matches,
@@ -93,7 +93,7 @@ def _tc02_observed_dollar_values(state: ScenarioState, price: float) -> set[Deci
 
 
 def _tc02_has_conflicting_dollar_price(answer: str, accepted: set[Decimal]) -> bool:
-    collapsed = _THOUSANDS_COMMA.sub("", answer)
+    collapsed = clean_numeric_prose(answer)
     for m in _TC02_DOLLAR_AMOUNT.finditer(collapsed):
         prefix = collapsed[max(0, m.start() - 120) : m.start()]
         if negated_before(prefix, collapsed[m.end() : m.end() + 40]) or re.search(
@@ -120,7 +120,7 @@ def _tc02_states_other_currency(answer: str, price: float) -> bool:
     amount = rf"(?<![\d.])(?:{'|'.join(patterns)})(?!\d|\.\d)"
     code = r"(?:eur|gbp|cad|aud|nzd|chf|jpy|euros?|pounds?|yen)\b"
     return answer_affirms_pattern(
-        _THOUSANDS_COMMA.sub("", answer),
+        clean_numeric_prose(answer),
         re.compile(
             rf"(?:[€£¥]|\b(?:c|ca|a|au|nz)\$|\b{code})\s*\$?\s*{amount}|{amount}\s*(?:[€£¥]|{code})",
             re.IGNORECASE,

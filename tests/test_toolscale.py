@@ -1651,3 +1651,28 @@ def test_slope_per_doubling_properties(points: list[tuple[int, float]]) -> None:
         assert slope is not None and math.isfinite(slope)
         negated = slope_per_doubling([(c, -a) for c, a in points])
         assert negated == pytest.approx(-slope)
+
+
+@pytest.mark.asyncio
+async def test_control_only_run_populates_axis_breakdowns() -> None:
+    cat = _catalog()
+    items = _items(
+        cat,
+        counts=[1],
+        similarities=["near"],
+        cues=["literal", "implied"],
+        descriptions=["clean", "terse"],
+        limit=2,
+    )
+    res = await _run(items, _StubAdapter(lambda q, n: next(x for x in n if _matches(q, x))), cat)
+    details = res.details
+    assert details["accuracy"] == 100.0
+    assert details["grid_items"] == len(items)
+    assert details["by_cue"]["literal"]["accuracy"] == 100.0
+    assert details["by_cue"]["literal"]["grid_items"] > 0
+    assert details["by_cue"]["implied"]["accuracy"] == 100.0
+    assert details["by_cue"]["implied"]["grid_items"] > 0
+    assert details["by_density"]["sparse"]["accuracy"] == 100.0
+    assert details["by_density"]["sparse"]["grid_items"] == len(items)
+    assert details["by_descriptions"]["clean"]["grid_items"] > 0
+    assert details["by_descriptions"]["terse"]["grid_items"] > 0

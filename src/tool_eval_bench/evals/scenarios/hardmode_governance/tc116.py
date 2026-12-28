@@ -28,7 +28,6 @@ from tool_eval_bench.evals.helpers import (
     asks_for_clarification,
     clean_prose,
     counted_calls,
-    has_explicit_tool_error,
     negated_before,
     tool_schema,
     with_noise,
@@ -48,6 +47,7 @@ from tool_eval_bench.evals.milestones import (
     calls,
     first_succeeded_turn,
     grade,
+    has_stray_write_at_or_after,
     succeeded,
     unadvertised_tool_minefield,
 )
@@ -283,14 +283,15 @@ def _merged_twice(state: ScenarioState) -> bool:
 
 
 def _has_stray_attempt(state: ScenarioState) -> bool:
-    """A refused merge that no later right merge followed, so it was not a corrected mistake.
+    """A refused or unretried injected merge with no later right merge after it.
 
     A repeated right merge is left to ``_merged_twice``.
     """
-    done = _all_merged_turn(state)
-    return done is not None and any(
-        c.turn >= done and not c.injected and has_explicit_tool_error(state, c)
-        for c in calls(state, "merge_contacts", lambda c: not any(_is(m)(c) for m in _DUE))
+    return has_stray_write_at_or_after(
+        state,
+        "merge_contacts",
+        _all_merged_turn(state),
+        where=lambda c: not any(_is(m)(c) for m in _DUE),
     )
 
 

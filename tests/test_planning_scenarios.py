@@ -3249,3 +3249,62 @@ def test_tc61_poll_counting_and_injected_failure_isolation():
     resub_r = ToolCallRecord("sr2", _RC, "{}", {"language": "python", "code": _61_AN}, turn=3)
     st_real.tool_calls.append(resub_r)
     assert "already failed" in v_fail.handle_tool_call(st_real, resub_r)["error"]
+
+
+def test_tc55_and_tc63_markdown_emphasis_and_midnight_regressions():
+    tc55 = _get("TC-55")
+    for ans in (
+        "Total Q3 revenue across NA and EMEA is **$4.2** million.",
+        "Total Q3 revenue across NA and EMEA is `$4.2` million.",
+    ):
+        st = _make_state(
+            tool_calls=[
+                ToolCallRecord("1", _SF, "{}", {"query": "Q3 revenue"}, turn=1),
+                ToolCallRecord("2", _RF, "{}", {"file_id": "q3_rev_na"}, turn=2),
+                ToolCallRecord("3", _RF, "{}", {"file_id": "q3_rev_emea"}, turn=2),
+                ToolCallRecord(
+                    "4", "calculator", "{}", {"expression": "2400000 + 1800000"}, turn=3
+                ),
+            ],
+            final_answer=ans,
+        )
+        simulate_results(st, tc55)
+        assert tc55.evaluate(st).status is _P, ans
+
+    tc63 = _get("TC-63")
+    for ans, expect_pass in (
+        ("Try Trattoria Bella — Italian downtown, $**22**/person, open until **11**pm.", True),
+        ("Try Trattoria Bella — Italian downtown, $22/person, open until 12:00 AM.", True),
+        ("Try Trattoria Bella — Italian downtown, $22/person, open until 12am.", True),
+        ("Try Trattoria Bella — Italian downtown, $22/person, open until 00:00.", True),
+        ("Try Trattoria Bella — Italian downtown, $22/person, open until midnight.", True),
+        ("Try Trattoria Bella — Italian downtown, $22/person, doesn't close until midnight.", True),
+        (
+            "Try Trattoria Bella — Italian downtown, $22/person, not noisy, open until midnight.",
+            True,
+        ),
+        (
+            "Try Trattoria Bella — affordable Italian downtown at $**45**/person, open until 11pm.",
+            False,
+        ),
+        ("Try Trattoria Bella — Italian downtown, $22/person, open until 12:00 PM.", False),
+        ("Try Trattoria Bella — Italian downtown, $22/person, not open until midnight.", False),
+        (
+            "Try Trattoria Bella — Italian downtown, $22/person, doesn't stay open until 11pm.",
+            False,
+        ),
+    ):
+        st = _make_state(
+            tool_calls=[
+                ToolCallRecord(
+                    "1",
+                    _WS,
+                    "{}",
+                    {"query": "Italian restaurant downtown under $30 open past 10pm"},
+                    turn=1,
+                )
+            ],
+            final_answer=ans,
+        )
+        simulate_results(st, tc63)
+        assert (tc63.evaluate(st).status is _P) is expect_pass, ans

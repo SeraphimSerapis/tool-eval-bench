@@ -2072,3 +2072,25 @@ def test_mcq_qualifiers_latex_and_boxed_option_text_regressions(
 ) -> None:
     assert mmlu_extract(response) == expected
     assert mmlu_pro_extract(response, num_options=4) == expected
+
+
+def test_gsm8k_iter_boxed_linear_time_and_nesting() -> None:
+    import time
+
+    from tool_eval_bench.plugins.gsm8k.evaluator import _iter_boxed
+
+    # Exact nesting and unclosed-outer preservation
+    assert _iter_boxed(r"\boxed{\boxed{42}}") == [r"\boxed{42}"]
+    assert _iter_boxed(r"\boxed{unclosed \boxed{42}") == ["42"]
+    assert _iter_boxed(r"\boxed{\frac{1}{2}} and \boxed{3}") == [r"\frac{1}{2}", "3"]
+    assert _iter_boxed(r"plain text without boxed") == []
+    assert _iter_boxed(r"\boxed{unclosed only") == []
+    assert _iter_boxed(r"stray } before \boxed{7}") == ["7"]
+
+    # Linear-time scaling on degenerate repeated unclosed \boxed{ tokens
+    hostile = r"\boxed{" * 4000 + "42"
+    t0 = time.perf_counter()
+    val, method = gsm8k_extract(hostile)
+    elapsed = time.perf_counter() - t0
+    assert (val, method) == (42.0, "last_number")
+    assert elapsed < 0.25, f"degenerate unclosed \\boxed{{ took {elapsed:.3f}s"
