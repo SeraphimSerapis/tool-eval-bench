@@ -18,6 +18,7 @@ from tool_eval_bench.runner.review import (
     scrub,
     url_credential_values,
 )
+from tool_eval_bench.utils.headers import bearer_auth_headers
 from tool_eval_bench.utils.model_discovery import fetch_models_json, parse_model_listing
 from tool_eval_bench.utils.server_discovery import discover_local_server as _discover_async
 from tool_eval_bench.utils.urls import ALLOWED_URL_SCHEMES, validate_http_url
@@ -223,7 +224,7 @@ async def _fetch_probe_result(config: ProbeConfig) -> dict[str, Any]:
                 probe_cache.seed_response(
                     fetched.endpoint,
                     fetched.response,
-                    headers={"Authorization": f"Bearer {effective_key}"} if effective_key else {},
+                    headers=bearer_auth_headers(effective_key),
                 )
         else:
             body = await fetch_models_json(

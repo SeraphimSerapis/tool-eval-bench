@@ -800,3 +800,33 @@ def test_all_runtime_modules_are_guarded_by_coverage_floors() -> None:
         unguarded.append(rel)
 
     assert unguarded == [], f"Runtime modules without coverage floors: {unguarded}"
+
+
+def test_live_canary_uses_uv_lock_and_exceeds_global_timeout() -> None:
+    from tests import test_live_canary
+
+    wf_path = Path(__file__).parents[1] / ".github" / "workflows" / "live-canary.yml"
+    data = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+    steps = _iter_workflow_steps(data["jobs"]["live-canary"]["steps"])
+    uses_list = [str(step.get("uses", "")) for step in steps]
+    runs = "\n".join(str(step.get("run", "")) for step in steps)
+    assert any(
+        u.startswith("astral-sh/setup-uv@")
+        and len(u.split("@", 1)[1]) == 40
+        and all(c in "0123456789abcdef" for c in u.split("@", 1)[1])
+        for u in uses_list
+    )
+    assert "uv sync --locked" in runs
+    assert "uv run pytest" in runs
+    assert "pip install" not in runs
+
+    fn = test_live_canary.test_live_canary_covers_tool_safety_and_artifact_paths
+    marks = getattr(fn, "pytestmark", [])
+    timeout_marks = [m for m in marks if m.name == "timeout"]
+    assert timeout_marks, "live canary must declare @pytest.mark.timeout(...)"
+    timeout_val = (
+        timeout_marks[0].args[0]
+        if timeout_marks[0].args
+        else timeout_marks[0].kwargs.get("timeout")
+    )
+    assert isinstance(timeout_val, (int, float)) and timeout_val > 60

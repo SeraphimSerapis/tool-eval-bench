@@ -72,14 +72,23 @@ def _counter_names(
     return tuple(f"{prefix}{stem}{suffix}" for prefix in prefixes for suffix in suffixes)
 
 
+def _standard_spec_metric_names(
+    prefixes: tuple[str, ...],
+) -> dict[str, tuple[str, ...]]:
+    """Build standard ``spec_decode_num_*`` Prometheus counter names for *prefixes*."""
+    return {
+        "accepted_tokens": _counter_names(prefixes, "spec_decode_num_accepted_tokens"),
+        "draft_tokens": _counter_names(prefixes, "spec_decode_num_draft_tokens"),
+        "num_drafts": _counter_names(prefixes, "spec_decode_num_drafts"),
+    }
+
+
 _STANDARD_SPEC_PREFIXES = ("", "vllm:", "vllm_", "llamacpp:", "tensorfold:")
 
-_PROM_METRIC_NAMES: dict[str, tuple[str, ...]] = {
-    # vLLM metrics (both prefix variants) and current llama.cpp / TensorFold counters.
-    "accepted_tokens": _counter_names(_STANDARD_SPEC_PREFIXES, "spec_decode_num_accepted_tokens"),
-    "draft_tokens": _counter_names(_STANDARD_SPEC_PREFIXES, "spec_decode_num_draft_tokens"),
-    "num_drafts": _counter_names(_STANDARD_SPEC_PREFIXES, "spec_decode_num_drafts"),
-}
+# vLLM metrics (both prefix variants) and current llama.cpp / TensorFold counters.
+_PROM_METRIC_NAMES: dict[str, tuple[str, ...]] = _standard_spec_metric_names(
+    _STANDARD_SPEC_PREFIXES
+)
 
 # Flare exposes cumulative speculative counters under its own ``flare_``
 # namespace rather than the ``spec_decode_`` naming family.
@@ -212,11 +221,7 @@ _SUPPORTED_SPEC_METHODS = frozenset(
 _SPEC_SERIES_METHOD_LABELS = ("spec_method", "speculative_method", "method")
 _ANY_SERIES_METHOD_LABELS = ("spec_method", "speculative_method")
 _FLARE_SPEC_METRICS = frozenset(
-    {
-        "flare_accepted_draft_tokens_total",
-        "flare_verification_draft_tokens_total",
-        "flare_draft_request_rounds_total",
-    }
+    name for names in _FLARE_PROM_METRIC_NAMES.values() for name in names
 )
 
 

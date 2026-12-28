@@ -240,6 +240,19 @@ async def test_server_load_parsing_trends_and_scraping() -> None:
         labelled.decodes,
     ) == (3, 1, 2, 0, 120)
 
+    # Quoted closing braces, escaped quotes, leading whitespace, and NaN/inf before finite sample.
+    tricky = live.parse_server_load(
+        '   llamacpp:prompt_tokens_total{model="foo{bar}"} NaN\n'
+        '   llamacpp:prompt_tokens_total{model="foo\\"}\\"bar"} 512\n'
+        '   llamacpp:n_decode_total{model="a}b"} inf\n'
+        '   llamacpp:n_decode_total{model="a}b"} 42 \n'
+        '  llamacpp:requests_processing{note="x}y"} 2\n',
+        at=7.0,
+    )
+    assert tricky == ServerLoad(
+        at=7.0, prompt_tokens=512.0, decodes=42.0, processing=2.0, deferred=0.0, busy_slots=0.0
+    )
+
     trend = LoadTrend()
     trend.update(ServerLoad(10.0, 1000, 100, 0, 0, 0))
     assert not trend.requests_per_s

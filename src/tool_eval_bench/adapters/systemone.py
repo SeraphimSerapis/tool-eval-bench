@@ -7,7 +7,6 @@ comparing a decision model against a chat model on the same items.
 
 from __future__ import annotations
 
-import logging
 import time
 from collections.abc import Mapping
 from typing import Any
@@ -26,9 +25,8 @@ from tool_eval_bench.domain.decision import (
     parse_answers,
 )
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS
+from tool_eval_bench.utils.headers import bearer_auth_headers
 from tool_eval_bench.utils.urls import redact_url, systemone_url
-
-logger = logging.getLogger(__name__)
 
 # A server without the decision endpoint answers one of these.
 _UNSUPPORTED_STATUSES = frozenset({404, 405, 501})
@@ -55,9 +53,10 @@ class SystemOneAdapter(OpenAICompatibleAdapter, DecisionBackend):
             "state": state if isinstance(state, str) else dict(state),
             "questions": {name: q.to_wire() for name, q in questions.items()},
         }
-        headers: dict[str, str] = {"Content-Type": "application/json"}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            **bearer_auth_headers(api_key),
+        }
         headers = self._request_headers(headers, None)
 
         req_timeout = httpx.Timeout(timeout_seconds)

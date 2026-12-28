@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,8 +15,6 @@ from tool_eval_bench.plugins.hf_utils import (
     read_cache_revision,
     save_jsonl_items,
 )
-
-logger = logging.getLogger(__name__)
 
 _DATASET = "cais/mmlu"
 _CONFIG = "all"

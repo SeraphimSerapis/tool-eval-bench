@@ -18,12 +18,6 @@ from tool_eval_bench.utils.server_discovery import (
     DISCOVERY_PORTS as DISCOVERY_PORTS,
 )
 from tool_eval_bench.utils.server_discovery import (
-    _is_model_listing as _is_model_listing,
-)
-from tool_eval_bench.utils.server_discovery import (
-    _probe_port as _probe_port,
-)
-from tool_eval_bench.utils.server_discovery import (
     detect_backend_from_response as detect_backend_from_response,
 )
 from tool_eval_bench.utils.server_discovery import (

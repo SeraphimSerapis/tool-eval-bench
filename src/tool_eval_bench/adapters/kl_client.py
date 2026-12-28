@@ -34,7 +34,7 @@ from tool_eval_bench.domain.kl_drift import (
     compute_prompt_sha256,
     logsumexp,
 )
-from tool_eval_bench.utils.headers import USER_AGENT, merge_headers
+from tool_eval_bench.utils.headers import USER_AGENT, bearer_auth_headers, merge_headers
 from tool_eval_bench.utils.urls import (
     chat_completions_url,
     completions_url,
@@ -656,10 +656,9 @@ class HTTPDriftClient:
         self._timeout = timeout
         self._transport = transport
         self._extra_params = validate_neutral_sampling(extra_params)
-        auth = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self._headers = merge_headers(
             {"User-Agent": USER_AGENT, "Content-Type": "application/json"},
-            auth,
+            bearer_auth_headers(api_key),
             headers,
         )
         self._lifecycle = AsyncClientLifecycle(self._build_client, allow_reopen=False)

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 
 from tool_eval_bench.domain.engines import (
     FLARE,
+    LLAMACPP,
     SPLASH,
     STRATA,
     TENSORFOLD,
@@ -15,8 +16,11 @@ from tool_eval_bench.domain.engines import (
     metrics_namespace_present,
 )
 from tool_eval_bench.runner.spec_detection import (
+    _FLARE_PROM_METRIC_NAMES,
+    _SPLASH_PROM_METRIC_NAMES,
     _counter_names,
     _detect_spec_method,
+    _standard_spec_metric_names,
 )
 from tool_eval_bench.utils.prometheus import (
     PrometheusMetrics,
@@ -26,16 +30,10 @@ from tool_eval_bench.utils.prometheus import (
 
 _VLLM_PREFIXES = ("", "vllm:", "vllm_")
 _TENSORFOLD_PREFIXES = TENSORFOLD.metrics_prefixes
-_LLAMACPP_PREFIXES = ("llamacpp:",)
+_LLAMACPP_PREFIXES = LLAMACPP.metrics_prefixes
 _OPT_TOTAL = ("", "_total")
 
-_VLLM_SPEC_METRIC_NAMES: dict[str, tuple[str, ...]] = {
-    "accepted_tokens": _counter_names(
-        _VLLM_PREFIXES, "spec_decode_num_accepted_tokens", _OPT_TOTAL
-    ),
-    "draft_tokens": _counter_names(_VLLM_PREFIXES, "spec_decode_num_draft_tokens", _OPT_TOTAL),
-    "num_drafts": _counter_names(_VLLM_PREFIXES, "spec_decode_num_drafts", _OPT_TOTAL),
-}
+_VLLM_SPEC_METRIC_NAMES: dict[str, tuple[str, ...]] = _standard_spec_metric_names(_VLLM_PREFIXES)
 _VLLM_ENGINE_METRIC_NAMES: dict[str, tuple[str, ...]] = {
     "prompt_tps": _counter_names(_VLLM_PREFIXES, "avg_prompt_throughput_toks_per_s", ("",)),
     "generation_tps": _counter_names(_VLLM_PREFIXES, "avg_generation_throughput_toks_per_s", ("",)),
@@ -52,15 +50,9 @@ _VLLM_ENGINE_METRIC_NAMES: dict[str, tuple[str, ...]] = {
     "prompt_tokens_total": _counter_names(_VLLM_PREFIXES, "prompt_tokens_total", ("",)),
     "generation_tokens_total": _counter_names(_VLLM_PREFIXES, "generation_tokens_total", ("",)),
 }
-_TENSORFOLD_SPEC_METRIC_NAMES: dict[str, tuple[str, ...]] = {
-    "accepted_tokens": _counter_names(
-        _TENSORFOLD_PREFIXES, "spec_decode_num_accepted_tokens", _OPT_TOTAL
-    ),
-    "draft_tokens": _counter_names(
-        _TENSORFOLD_PREFIXES, "spec_decode_num_draft_tokens", _OPT_TOTAL
-    ),
-    "num_drafts": _counter_names(_TENSORFOLD_PREFIXES, "spec_decode_num_drafts", _OPT_TOTAL),
-}
+_TENSORFOLD_SPEC_METRIC_NAMES: dict[str, tuple[str, ...]] = _standard_spec_metric_names(
+    _TENSORFOLD_PREFIXES
+)
 _TENSORFOLD_ENGINE_METRIC_NAMES: dict[str, tuple[str, ...]] = {
     "kv_cache_usage": _counter_names(_TENSORFOLD_PREFIXES, "kv_cache_usage_perc", ("",)),
     "running_reqs": _counter_names(_TENSORFOLD_PREFIXES, "num_requests_running", ("",)),
@@ -70,13 +62,9 @@ _TENSORFOLD_ENGINE_METRIC_NAMES: dict[str, tuple[str, ...]] = {
         _TENSORFOLD_PREFIXES, "generation_tokens_total", ("",)
     ),
 }
-_LLAMACPP_SPEC_METRIC_NAMES: dict[str, tuple[str, ...]] = {
-    "accepted_tokens": _counter_names(
-        _LLAMACPP_PREFIXES, "spec_decode_num_accepted_tokens", _OPT_TOTAL
-    ),
-    "draft_tokens": _counter_names(_LLAMACPP_PREFIXES, "spec_decode_num_draft_tokens", _OPT_TOTAL),
-    "num_drafts": _counter_names(_LLAMACPP_PREFIXES, "spec_decode_num_drafts", _OPT_TOTAL),
-}
+_LLAMACPP_SPEC_METRIC_NAMES: dict[str, tuple[str, ...]] = _standard_spec_metric_names(
+    _LLAMACPP_PREFIXES
+)
 _LLAMACPP_ENGINE_METRIC_NAMES: dict[str, tuple[str, ...]] = {
     "llamacpp_prompt_tokens_total": ("llamacpp:prompt_tokens_total",),
     "llamacpp_predicted_tokens_total": ("llamacpp:tokens_predicted_total",),
@@ -115,11 +103,6 @@ _SGLANG_ENGINE_METRICS = {
     "waiting_reqs": "sglang:num_queue_reqs",
     "prefix_cache_hit": "sglang:cache_hit_rate",
 }
-_FLARE_SPEC_METRICS = {
-    "accepted_tokens": "flare_accepted_draft_tokens_total",
-    "draft_tokens": "flare_verification_draft_tokens_total",
-    "num_drafts": "flare_draft_request_rounds_total",
-}
 _FLARE_ENGINE_SUM_METRICS = {
     "prompt_tokens_total": "flare_prefill_tokens_total",
     "generation_tokens_total": "flare_generated_tokens_total",
@@ -133,10 +116,6 @@ _FLARE_ENGINE_GAUGE_METRICS = {
     "free_kv_pages": "flare_free_kv_pages",
 }
 _FLARE_PER_POSITION_METRIC_NAME = "flare_speculative_drafts_total"
-_SPLASH_SPEC_METRICS = {
-    "accepted_tokens": "splash_accepted_draft_tokens_total",
-    "draft_tokens": "splash_drafted_tokens_total",
-}
 _SPLASH_ENGINE_SUM_METRICS = {
     "prompt_tokens_total": "splash_prefill_input_tokens_total",
     "generation_tokens_total": "splash_decode_output_tokens_total",
@@ -527,7 +506,7 @@ def _parse_flare_metrics(text: str, metrics: PrometheusMetrics) -> _EngineMetric
     if not metrics_namespace_present(text, FLARE):
         return _EngineMetrics(key=FLARE.key)
 
-    spec_counters = _collect_metric_sums(metrics, _FLARE_SPEC_METRICS)
+    spec_counters = _collect_metric_families(metrics, _FLARE_PROM_METRIC_NAMES)
     per_pos_accepted: dict[int, float] = {}
     per_pos_drafted: dict[int, float] = {}
     for labels, value in metrics.get(_FLARE_PER_POSITION_METRIC_NAME, ()):
@@ -568,7 +547,7 @@ def _parse_splash_metrics(text: str, metrics: PrometheusMetrics) -> _EngineMetri
     if not metrics_namespace_present(text, SPLASH):
         return _EngineMetrics(key=SPLASH.key)
 
-    spec_counters = _collect_metric_sums(metrics, _SPLASH_SPEC_METRICS)
+    spec_counters = _collect_metric_families(metrics, _SPLASH_PROM_METRIC_NAMES)
     engine_values = _collect_metric_sums(metrics, _SPLASH_ENGINE_SUM_METRICS)
     for field_name, metric_names in _SPLASH_PHASE_GROUPS:
         counts = [

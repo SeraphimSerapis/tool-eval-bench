@@ -1266,3 +1266,81 @@ def test_apply_rolling_rates_excludes_incompatible_mode_and_backend() -> None:
     )
     spec_live.apply_rolling_rates(deque([vllm_old, sglang_mid, vllm_after]), window_s=30.0)
     assert vllm_after.rolling_acceptance_rate == pytest.approx(0.4)
+
+
+@pytest.mark.parametrize(
+    ("scrape", "exp_acc", "exp_draft", "exp_num_drafts"),
+    [
+        (
+            "vllm:spec_decode_num_accepted_tokens_total 12\n"
+            "vllm:spec_decode_num_draft_tokens_total 20\n"
+            "vllm:spec_decode_num_drafts_total 5\n",
+            12.0,
+            20.0,
+            5.0,
+        ),
+        (
+            "tensorfold:spec_decode_num_accepted_tokens_total 15\n"
+            "tensorfold:spec_decode_num_draft_tokens_total 30\n"
+            "tensorfold:spec_decode_num_drafts_total 6\n",
+            15.0,
+            30.0,
+            6.0,
+        ),
+        (
+            "llamacpp:spec_decode_num_accepted_tokens_total 9\n"
+            "llamacpp:spec_decode_num_draft_tokens_total 18\n"
+            "llamacpp:spec_decode_num_drafts_total 3\n",
+            9.0,
+            18.0,
+            3.0,
+        ),
+        (
+            "flare_accepted_draft_tokens_total 21\n"
+            "flare_verification_draft_tokens_total 42\n"
+            "flare_draft_request_rounds_total 7\n",
+            21.0,
+            42.0,
+            7.0,
+        ),
+        (
+            "splash_accepted_draft_tokens_total 14\nsplash_drafted_tokens_total 28\n",
+            14.0,
+            28.0,
+            None,
+        ),
+    ],
+)
+def test_spec_detection_and_spec_metrics_table_parity(
+    scrape: str, exp_acc: float, exp_draft: float, exp_num_drafts: float | None
+) -> None:
+    from tool_eval_bench.runner.spec_detection import (
+        _FLARE_PROM_METRIC_NAMES,
+        _FLARE_SPEC_METRICS,
+        _labelled_spec_method,
+        parse_prometheus_spec_metrics,
+    )
+
+    det = parse_prometheus_spec_metrics(scrape)
+    snap = spec_live._parse_snapshot(scrape)
+    assert (det.accepted_tokens, det.draft_tokens, det.num_drafts) == (
+        exp_acc,
+        exp_draft,
+        exp_num_drafts,
+    )
+    assert (snap.accepted_tokens, snap.draft_tokens, snap.num_drafts) == (
+        exp_acc,
+        exp_draft,
+        0.0 if exp_num_drafts is None else exp_num_drafts,
+    )
+    assert _FLARE_SPEC_METRICS == frozenset(
+        name for names in _FLARE_PROM_METRIC_NAMES.values() for name in names
+    )
+    from tool_eval_bench.domain.prometheus import parse_prometheus_metrics
+
+    assert (
+        _labelled_spec_method(
+            parse_prometheus_metrics('flare_accepted_draft_tokens_total{method="eagle"} 10\n')
+        )
+        == "eagle"
+    )

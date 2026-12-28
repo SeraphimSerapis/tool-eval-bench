@@ -251,9 +251,13 @@ jobs:
                 -t tool-eval-bench:worktree "$worktree"
               docker run --rm tool-eval-bench:worktree --version | grep -F '+g'
 
-          - name: Build and smoke-test isolated wheel
+          - name: Build and smoke-test isolated sdist and wheel
             run: |
-              uv build --wheel
+              uv build
+              built=(dist/*)
+              test "${#built[@]}" -eq 2 || { echo "::error::expected 1 wheel and 1 sdist in dist/"; ls dist; exit 1; }
+              test -f dist/tool_eval_bench-*.whl || { echo "::error::missing wheel in dist/"; ls dist; exit 1; }
+              test -f dist/tool_eval_bench-*.tar.gz || { echo "::error::missing sdist in dist/"; ls dist; exit 1; }
               uv run --no-project --with twine python -m twine check --strict dist/*
 
               uv venv --python 3.13 /tmp/tool-eval-wheel-smoke

@@ -32,6 +32,7 @@ from tool_eval_bench.domain.engines import (
     engine_profile,
     engine_profile_by_declared_name,
 )
+from tool_eval_bench.utils.headers import bearer_auth_headers
 from tool_eval_bench.utils.model_discovery import (
     extract_context_window,
     extract_tensorfold_context_length,
@@ -281,7 +282,7 @@ def _positive_int(value: Any) -> int | None:
 
 def _auth_headers(api_key: str | None) -> dict[str, str]:
     """Return probe headers, adding bearer auth only when a key is present."""
-    return {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    return bearer_auth_headers(api_key)
 
 
 def _props_capacity(props: dict[str, Any]) -> dict[str, Any]:

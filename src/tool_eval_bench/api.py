@@ -21,7 +21,6 @@ The returned dict matches the ``--json`` output schema (see OUTPUT_SCHEMA_VERSIO
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Mapping
 from contextlib import ExitStack, closing
 from typing import Any
@@ -47,8 +46,6 @@ from tool_eval_bench.schema import ARGS_SCHEMA  # noqa: F401 — public re-expor
 from tool_eval_bench.storage.db import RunRepository
 from tool_eval_bench.storage.reports import MarkdownReporter
 from tool_eval_bench.utils.system_prompt import normalize_system_prompt
-
-logger = logging.getLogger(__name__)
 
 # Versioned output schema — increment on breaking changes to the JSON shape.
 OUTPUT_SCHEMA_VERSION = "1"

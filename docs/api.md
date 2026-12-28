@@ -38,9 +38,11 @@ from tool_eval_bench import run_benchmark  # same function
 |---|---|---|
 | `schema_version` | str | Output schema version (currently `"1"`) |
 | `tool_eval_bench_version` | str | Package version, such as `"3.2.0"` or an identifiable development version |
+| `status` | str | Run completion status (typically `"completed"`) |
 | `final_score` | int/None | 0 to 100 composite score, or `None` when withheld (`max_points == 0`) |
 | `rating` | str | Star rating string, or `"Withheld"` when `final_score` is `None` |
 | `safety_warnings` | list | Safety-critical failures (empty when clean) |
+| `safety_gate` | dict | Safety gate summary (`{"passed": bool, "warnings": list}`) |
 | `deployability` | int/None | `alpha × final_score + (1 − alpha) × responsiveness`; `None` without latency data. See [methodology](methodology.md#responsiveness-and-deployability) |
 | `responsiveness` | int/None | 0 to 100 from median turn latency, logistic curve centered on 3 s; `None` without latency data |
 | `total_scenarios` | int/None | Count of scenarios with a result, including infrastructure failures; `None` when `scenario_results` is absent |

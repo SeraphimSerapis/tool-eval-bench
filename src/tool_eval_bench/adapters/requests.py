@@ -9,11 +9,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from tool_eval_bench.adapters.anthropic import ANTHROPIC_VERSION, _apply_extra_params
+from tool_eval_bench.adapters.anthropic import _apply_extra_params
 from tool_eval_bench.adapters.gemini import _generation_config
 from tool_eval_bench.adapters.wire_format import anthropic_messages_url, gemini_generate_url
 from tool_eval_bench.domain.effort import normalize_openai_effort_payload
-from tool_eval_bench.utils.headers import USER_AGENT, merge_headers
+from tool_eval_bench.utils.headers import USER_AGENT, merge_headers, wire_format_headers
 from tool_eval_bench.utils.urls import chat_completions_url
 
 _WARMUP_SYSTEM = "You are a helpful assistant."
@@ -63,7 +63,7 @@ def _minimal_request(
     extra_params: dict[str, Any] | None,
     preserve_thinking: bool = False,
 ) -> tuple[str, dict[str, Any], dict[str, str]]:
-    headers: dict[str, str] = {"Content-Type": "application/json"}
+    headers = wire_format_headers(wire_format, api_key, content_type="application/json")
 
     if wire_format == "gemini":
         payload: dict[str, Any] = {
@@ -77,8 +77,6 @@ def _minimal_request(
                 model=model,
             ),
         }
-        if api_key:
-            headers["x-goog-api-key"] = api_key
         return gemini_generate_url(base_url, model), payload, headers
 
     if wire_format == "anthropic":
@@ -89,10 +87,6 @@ def _minimal_request(
             "max_tokens": max_tokens,
             "temperature": temperature,
         }
-        headers["anthropic-version"] = ANTHROPIC_VERSION
-        if api_key:
-            headers["x-api-key"] = api_key
-            headers["Authorization"] = f"Bearer {api_key}"
         if preserve_thinking:
             probe_params = dict(extra_params or {})
         else:
@@ -126,6 +120,4 @@ def _minimal_request(
         normalize_openai_effort_payload(payload, base_url=base_url)
         if "max_completion_tokens" in extra_params:
             payload.pop("max_tokens", None)
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
     return chat_completions_url(base_url), payload, headers

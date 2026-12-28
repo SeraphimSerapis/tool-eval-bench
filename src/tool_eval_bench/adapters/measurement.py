@@ -21,6 +21,7 @@ import httpx
 
 from tool_eval_bench.adapters.http_retry import AsyncClientLifecycle
 from tool_eval_bench.domain.measurement import MeasurementResponse
+from tool_eval_bench.utils.headers import bearer_auth_headers
 from tool_eval_bench.utils.urls import (
     chat_completions_url,
     metrics_request_target,
@@ -82,10 +83,7 @@ class _ConfiguredMeasurementClient:
     @staticmethod
     def _json_headers(api_key: str | None) -> dict[str, str]:
         """Return JSON headers, adding bearer auth only when a key is present."""
-        headers = {"Content-Type": "application/json"}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-        return headers
+        return {"Content-Type": "application/json", **bearer_auth_headers(api_key)}
 
     def _get_http_client(self) -> _HTTPClient:
         """Return the client used to issue measurement requests."""

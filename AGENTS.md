@@ -13,11 +13,11 @@ plugins (`decision`, `gsm8k`, `ifeval`, `mmlu`, `mmlu-pro`, `needle`, `toolscale
 
 | Layer | Allowed internal imports | Verified modules and notes |
 |---|---|---|
-| `domain` | `domain` | Core types, `domain/engines.py`, `domain/rubric.py`, `domain/redaction.py`, `domain/wire_hygiene.py`, `domain/loop_detection.py`, `domain/stats.py`. |
+| `domain` | `domain` | Core types, `domain/engines.py`, `domain/rubric.py`, `domain/redaction.py`, `domain/wire_hygiene.py`, `domain/loop_detection.py`, `domain/stats.py`, `domain/prometheus.py`. |
 | `evals` | `domain`, `evals` | `evals/helpers/{_text,_intent,_state,_dates,_mocks,_schemas,_claims}.py`, `evals/milestones.py`, `evals/scenarios/`. |
 | `plugins` | `domain`, `plugins` | `plugins/_runner.py`, `plugins/_mcq.py`, `plugins/hf_utils.py`, `plugins/toolscale/{plugin,aggregate,report}.py`. |
 | `storage` | `domain`, `storage` | `storage/_migrations.py`, `storage/db.py`, `storage/reports/{_common,mode,scenario,summary}.py`, `storage/reports/card/`. |
-| `utils` | `domain`, `utils` | `utils/{sse,json_repair,prometheus,model_discovery,engine_probe,quantization,fingerprint,metadata,urls,tokenizers}.py`. |
+| `utils` | `domain`, `utils` | `utils/{sse,json_repair,prometheus,model_discovery,engine_probe,quantization,fingerprint,metadata,urls,tokenizers}.py` (`utils/prometheus.py` re-exports `domain/prometheus.py`). |
 | `adapters` | `domain`, `utils`, `adapters` | `adapters/{openai_compat,gemini,anthropic,systemone,factory,wire_format,http_retry,measurement,requests}.py`. |
 | `runner` | `domain`, `evals`, `utils`, `runner` | `runner/orchestrator/{scenario_runner,loop,turn_handlers,batch,probes,review_hook,scoring,wire}.py`, `runner/{throughput,throughput_prompt,spec_live,spec_metrics,spec_detection,speculative}.py`; `spec_detection.py` imports no other `runner` module; `throughput.py` stays decoupled from `speculative.py`; `runner/service.py` is the sole allowlisted compatibility re-export of `application.service`. |
 | `application` | `adapters`, `application`, `domain`, `evals`, `runner`, `storage`, `utils` | `application/{service,finalization,mode_runs,comparison,decision_audit,run_queries,run_deletion,leaderboard,card_data,run_config,run_context}.py`. |

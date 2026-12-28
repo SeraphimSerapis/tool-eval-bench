@@ -145,3 +145,43 @@ class TestVersionConsistency:
         if ".dev" not in __version__:
             pytest.skip("this is a tagged release build")
         assert "+g" in __version__, f"Dev build must identify its commit, got {__version__}"
+
+
+def test_packaging_and_release_workflows_validate_sdist_and_prereleases() -> None:
+    import yaml
+
+    wf_dir = ROOT / ".github" / "workflows"
+    ci = yaml.safe_load((wf_dir / "ci.yml").read_text(encoding="utf-8"))
+    release = yaml.safe_load((wf_dir / "release.yml").read_text(encoding="utf-8"))
+    publish = yaml.safe_load((wf_dir / "publish-pypi.yml").read_text(encoding="utf-8"))
+
+    # PR packaging job builds both sdist and wheel (not --wheel only) before twine check.
+    pkg_steps: list[dict[str, object]] = []
+    for step in ci["jobs"]["packaging"]["steps"]:
+        if isinstance(step, dict):
+            pkg_steps.append(step)
+            if isinstance(step.get("parallel"), list):
+                pkg_steps.extend(sub for sub in step["parallel"] if isinstance(sub, dict))
+    pkg_runs = "\n".join(str(step.get("run", "")) for step in pkg_steps)
+    assert "uv build --wheel" not in pkg_runs
+    assert "uv build" in pkg_runs
+    assert ".tar.gz" in pkg_runs and ".whl" in pkg_runs
+    assert "twine check --strict dist/*" in pkg_runs
+
+    # release.yml mirrors publish-pypi.yml dual-artifact checks and sets --prerelease for a/b/rc tags.
+    for wf_name, wf in (("release.yml", release), ("publish-pypi.yml", publish)):
+        build_runs = "\n".join(
+            str(step.get("run", ""))
+            for step in wf["jobs"]["build"]["steps"]
+            if isinstance(step, dict)
+        )
+        assert ".tar.gz" in build_runs and ".whl" in build_runs, wf_name
+        assert 'test "${#built[@]}" -eq 2' in build_runs, wf_name
+
+    assert "prerelease" in release["jobs"]["build"].get("outputs", {})
+    draft_runs = "\n".join(
+        str(step.get("run", ""))
+        for step in release["jobs"]["draft-release"]["steps"]
+        if isinstance(step, dict)
+    )
+    assert "--prerelease" in draft_runs

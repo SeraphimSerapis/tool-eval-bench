@@ -31,7 +31,6 @@ from tool_eval_bench.utils.sse import (
     MAX_PRE_EVENT_CHARS,
     PreEventLines,
     SseDataBuffer,
-    _sse_payload,
     parse_sse_error_field,
     sse_payload,
 )
@@ -215,7 +214,6 @@ __all__ = [
     "_daily_quota_exhaustion",
     "_rate_limit_delay",
     "_retry_after_seconds",
-    "_sse_payload",
     "parse_sse_error_field",
     "sse_payload",
     "stream_error_is_infrastructure",

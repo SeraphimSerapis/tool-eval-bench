@@ -35,14 +35,18 @@ jobs:
         with:
           python-version: '3.13'
 
+      - name: Setup uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: '0.10.8'
+          save-cache: false
+
       - name: Install
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e . pytest pytest-asyncio
+        run: uv sync --locked --extra dev --python 3.13
 
       - name: Run deployment canary
         env:
           TOOL_EVAL_CANARY_BASE_URL: ${{ inputs.base_url }}
           TOOL_EVAL_CANARY_MODEL: ${{ inputs.model }}
           TOOL_EVAL_CANARY_API_KEY: ${{ secrets.TOOL_EVAL_CANARY_API_KEY }}
-        run: pytest -q tests/test_live_canary.py -m live --tb=short
+        run: uv run pytest -q tests/test_live_canary.py -m live --tb=short
