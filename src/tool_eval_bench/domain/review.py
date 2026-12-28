@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any
 
 from tool_eval_bench.domain.redaction import is_sensitive_key
 
@@ -22,7 +22,6 @@ from tool_eval_bench.domain.redaction import is_sensitive_key
 #: ``turns``: every turn that calls a tool or answers.
 #: ``tools``: only turns that call a tool.
 #: ``final``: only replies without a tool call, the turns that end a phase.
-ReviewScope = Literal["turns", "tools", "final"]
 REVIEW_SCOPES: tuple[str, ...] = ("turns", "tools", "final")
 VALID_REVIEW_SCOPES: frozenset[str] = frozenset(REVIEW_SCOPES)
 DEFAULT_REVIEW_SCOPE = "turns"

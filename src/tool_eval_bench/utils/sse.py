@@ -66,9 +66,6 @@ def sse_payload(line: str) -> str | None:
     return payload[1:] if payload.startswith(" ") else payload
 
 
-_sse_payload = sse_payload
-
-
 def parse_sse_error_field(value: str) -> object:
     """Parse a non-standard ``error:`` SSE field as JSON when valid, else text."""
     text = value.strip()

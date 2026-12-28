@@ -86,9 +86,10 @@ last tagged release. `git_sha` resolves against the installed package's own
 checkout, is `None` for wheel installs, and gains a `-dirty` suffix when the
 working tree has uncommitted changes.
 
-SQLite storage (`data/benchmarks.sqlite`, currently schema version 6) runs in
-WAL mode, stores per-scenario traces in `scenario_traces` so listing queries do
-not deserialize megabytes of logs, and indexes `(session_id)`,
+SQLite storage (`data/benchmarks.sqlite`, currently schema version 7) runs in
+WAL mode, stores per-scenario traces in `scenario_traces` and persisted
+leaderboard summaries in `leaderboard_summary_json` so listing and leaderboard
+queries do not deserialize megabytes of logs, and indexes `(session_id)`,
 `(run_type, status, created_at DESC)`, `(created_at DESC)`, and non-null
 `(report_path)` for fast history, leaderboard, and deletion lookups.
 
@@ -152,8 +153,8 @@ Every scenario result is checkpointed to SQLite the moment it finishes, so a
 Ctrl-C or a dropped connection midway through the suite costs you only the
 scenario in flight. Interrupted scored runs appear in `tool-eval-bench history`
 marked as resumable. Throughput, context-pressure, spec-bench, and plugin
-(GSM8K, MMLU, IFEval, needle, toolscale, decision) runs cannot be resumed, so
-`history` shows their bare status.
+(GSM8K, MMLU, MMLU-Pro, IFEval, needle, toolscale, decision) runs cannot be
+resumed, so `history` shows their bare status.
 
 `tool-eval-bench resume RUN_ID` replays the finished work from the checkpoints
 and runs only the missing, corrupt, or infrastructure-failed scenarios. Pass,

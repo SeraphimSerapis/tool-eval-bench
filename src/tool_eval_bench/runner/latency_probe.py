@@ -19,6 +19,7 @@ from tool_eval_bench.runner.throughput import (
     percentile,
 )
 from tool_eval_bench.runner.throughput_prompt import _with_request_nonce
+from tool_eval_bench.utils.headers import bearer_auth_headers, merge_headers
 
 _CHARS_PER_TOKEN = 4
 _CACHE_PRIME_TARGET_TOKENS = 1792
@@ -248,14 +249,11 @@ def _completion_headers(
 ) -> dict[str, str] | None:
     if headers is None:
         return None
-    merged: dict[str, str] = {"Content-Type": "application/json"}
-    if api_key:
-        merged["Authorization"] = f"Bearer {api_key}"
-    for key, value in headers.items():
-        for existing in [k for k in merged if k.lower() == key.lower()]:
-            del merged[existing]
-        merged[key] = value
-    return merged
+    return merge_headers(
+        {"Content-Type": "application/json"},
+        bearer_auth_headers(api_key),
+        headers,
+    )
 
 
 def _invert_matrix(matrix: list[list[float]]) -> list[list[float]] | None:

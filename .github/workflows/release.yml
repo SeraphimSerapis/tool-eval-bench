@@ -28,6 +28,7 @@ jobs:
       contents: read
     outputs:
       tag: ${{ steps.version.outputs.tag }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
     env:
       RELEASE_INPUT: ${{ inputs.version || github.ref_name }}
     steps:
@@ -43,8 +44,14 @@ jobs:
             echo "::error::'${GITHUB_REF_NAME:-}' does not match '$RELEASE_TAG'"
             exit 1
           fi
+          if [[ "${RELEASE_TAG#v}" =~ (a|b|rc)[0-9]+$ ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
           echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
 
       - name: Checkout
         uses: actions/checkout@v7
@@ -71,9 +78,11 @@ jobs:
         env:
           EXPECTED_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          built=$(ls dist/*.whl | head -1 | sed -E 's/.*tool_eval_bench-([^-]+)-.*/\1/')
-          echo "tag=$EXPECTED_VERSION built=$built"
-          test "$built" = "$EXPECTED_VERSION"
+          for dist in dist/tool_eval_bench-"$EXPECTED_VERSION"-*.whl dist/tool_eval_bench-"$EXPECTED_VERSION".tar.gz; do
+            test -f "$dist" || { echo "::error::missing $dist"; ls dist; exit 1; }
+          done
+          built=(dist/*)
+          test "${#built[@]}" -eq 2 || { echo "::error::unexpected files in dist/"; ls dist; exit 1; }
 
       - name: Check the package metadata renders
         run: python -m twine check --strict dist/*
@@ -116,6 +125,7 @@ jobs:
       contents: write
     env:
       RELEASE_TAG: ${{ needs.build.outputs.tag }}
+      IS_PRERELEASE: ${{ needs.build.outputs.prerelease }}
     steps:
       - name: Download built distributions
         uses: actions/download-artifact@v8
@@ -133,8 +143,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$RELEASE_TAG" \
-            --draft \
-            --title "$RELEASE_TAG" \
-            --notes-file notes/notes.md \
-            dist/*
+          flags=(--draft --title "$RELEASE_TAG" --notes-file notes/notes.md)
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" "${flags[@]}" dist/*

@@ -42,6 +42,7 @@ from tool_eval_bench.domain.adapters import (
 )
 from tool_eval_bench.domain.effort import gemini_thinking_config_for_effort
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS, ChatMessage
+from tool_eval_bench.utils.headers import wire_format_headers
 
 logger = logging.getLogger(__name__)
 
@@ -647,9 +648,7 @@ class GeminiAdapter(RetryingHTTPAdapter, BackendAdapter):
             if extra_params and key in extra_params:
                 payload[key] = extra_params[key]
 
-        headers: dict[str, str] = {"Content-Type": "application/json"}
-        if api_key:
-            headers["x-goog-api-key"] = api_key
+        headers = wire_format_headers("gemini", api_key, content_type="application/json")
 
         return await self._execute_chat(
             url=gemini_generate_url(base_url, model, stream=stream),

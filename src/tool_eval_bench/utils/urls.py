@@ -7,6 +7,8 @@ from urllib.parse import urlparse, urlsplit, urlunsplit
 
 from tool_eval_bench.domain.redaction import redact_url as redact_url
 from tool_eval_bench.domain.redaction import redact_urls as redact_urls
+from tool_eval_bench.utils.headers import ANTHROPIC_API_VERSION as ANTHROPIC_API_VERSION
+from tool_eval_bench.utils.headers import bearer_auth_headers
 from tool_eval_bench.utils.ids import build_config_fingerprint
 
 # Only plain HTTP(S) makes sense for an inference endpoint.  Anything else
@@ -184,7 +186,7 @@ def metrics_request_target(
 
 
 def _bearer(api_key: str | None) -> dict[str, str]:
-    return {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    return bearer_auth_headers(api_key)
 
 
 def canonical_endpoint_path(path: str, *, wire_format: str = "openai") -> str:
@@ -308,9 +310,6 @@ def _endpoint_hash(url: str, canonical_path: Callable[[str], str]) -> str:
 # one gets the default appended.
 GEMINI_API_VERSIONS: tuple[str, ...] = ("v1beta", "v1alpha", "v1")
 DEFAULT_GEMINI_API_VERSION = "v1beta"
-
-# The ``anthropic-version`` header value Messages API requests send.
-ANTHROPIC_API_VERSION = "2023-06-01"
 
 
 def gemini_base_url(base_url: str) -> str:

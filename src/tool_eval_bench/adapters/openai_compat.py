@@ -22,7 +22,6 @@ from tool_eval_bench.adapters.http_retry import (
     DEFAULT_MAX_RATE_LIMIT_RETRIES,
     DEFAULT_MAX_RETRIES,
     RateLimitCoordinator,
-    RateLimitObserver,
     RateLimitStatus,
     RetryingHTTPAdapter,
     _backoff_delay,
@@ -40,6 +39,7 @@ from tool_eval_bench.domain.adapters import (
 )
 from tool_eval_bench.domain.effort import normalize_openai_effort_payload
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS, ChatMessage
+from tool_eval_bench.utils.headers import wire_format_headers
 from tool_eval_bench.utils.json_repair import ScanState, repair_json_object
 from tool_eval_bench.utils.openai_compat import completion_stream_error, max_tokens_retry_payload
 from tool_eval_bench.utils.urls import chat_completions_url as _chat_completions_url
@@ -74,7 +74,6 @@ __all__ = [
     "DEFAULT_MAX_RETRIES",
     "OpenAICompatibleAdapter",
     "RateLimitCoordinator",
-    "RateLimitObserver",
     "RateLimitStatus",
     "_backoff_delay",
     "_rate_limit_delay",
@@ -682,9 +681,7 @@ class OpenAICompatibleAdapter(RetryingHTTPAdapter, BackendAdapter):
             # mapping, including an intentional ``include_usage=False``.
             payload.setdefault("stream_options", {"include_usage": True})
 
-        headers: dict[str, str] = {"Content-Type": "application/json"}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
+        headers = wire_format_headers("openai", api_key, content_type="application/json")
 
         return await self._execute_chat(
             url=url,

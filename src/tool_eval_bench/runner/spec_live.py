@@ -20,7 +20,6 @@ import httpx
 
 from tool_eval_bench.runner.spec_detection import (
     _canonical_spec_method,
-    _detect_spec_method,
     _parse_labels,
 )
 from tool_eval_bench.runner.spec_metrics import (
@@ -28,11 +27,11 @@ from tool_eval_bench.runner.spec_metrics import (
     _extract_model_names,
     _parse_prometheus_metrics,
     _parse_snapshot,
-    _select_gauge_series,
     counter_delta,
     per_position_rates_from_counters,
 )
 from tool_eval_bench.utils.engine_probe import _probe_json
+from tool_eval_bench.utils.headers import bearer_auth_headers
 from tool_eval_bench.utils.metadata import _ProbeSession
 from tool_eval_bench.utils.model_discovery import listed_model_ids
 from tool_eval_bench.utils.urls import metrics_url as _metrics_url_from_base
@@ -47,12 +46,10 @@ __all__ = [
     "SpecLiveDelta",
     "SpecTelemetryMode",
     "_canonical_spec_method",
-    "_detect_spec_method",
     "_extract_model_names",
     "_parse_labels",
     "_parse_prometheus_metrics",
     "_parse_snapshot",
-    "_select_gauge_series",
     "apply_rolling_rates",
     "compute_delta",
     "counter_delta",
@@ -512,7 +509,7 @@ async def probe_server_spec_info(
 ) -> ServerSpecInfo:
     """Probe the inference server for speculative decoding configuration."""
     info = ServerSpecInfo()
-    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    headers = bearer_auth_headers(api_key)
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(5.0)) as client:
         session = _ProbeSession(client, "speculative config", timeout=5.0, log=logger)

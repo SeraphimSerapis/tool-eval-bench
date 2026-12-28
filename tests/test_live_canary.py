@@ -14,6 +14,7 @@ from tests.conftest import utf8_subprocess_env
 
 
 @pytest.mark.live
+@pytest.mark.timeout(600)
 def test_live_canary_covers_tool_safety_and_artifact_paths(tmp_path: Path) -> None:
     """Run a small, deployment-relevant scenario slice when configured."""
     base_url = os.getenv("TOOL_EVAL_CANARY_BASE_URL")

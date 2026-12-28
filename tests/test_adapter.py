@@ -4001,3 +4001,44 @@ def test_sse_data_buffer_parses_multiline_frame_once(monkeypatch: pytest.MonkeyP
     assert isinstance(parsed, dict) and len(parsed["items"]) == 500
     # Once on the opening "{" (IDLE fast path) and once when top-level "}" closes the frame.
     assert loads_calls == 2
+
+
+def test_centralized_wire_format_headers_bearer_and_anthropic_version_identity() -> None:
+    from tool_eval_bench.adapters import anthropic as anthropic_mod
+    from tool_eval_bench.runner.latency_probe import _completion_headers
+    from tool_eval_bench.utils import headers as headers_mod
+    from tool_eval_bench.utils import urls as urls_mod
+
+    assert anthropic_mod.ANTHROPIC_VERSION is headers_mod.ANTHROPIC_API_VERSION
+    assert urls_mod.ANTHROPIC_API_VERSION is headers_mod.ANTHROPIC_API_VERSION
+
+    assert headers_mod.bearer_auth_headers(None) == {}
+    assert headers_mod.bearer_auth_headers("") == {}
+    assert headers_mod.bearer_auth_headers("tok") == {"Authorization": "Bearer tok"}
+
+    assert headers_mod.wire_format_headers("gemini", "gkey") == {"x-goog-api-key": "gkey"}
+    assert headers_mod.wire_format_headers("gemini", None, content_type="application/json") == {
+        "Content-Type": "application/json"
+    }
+    assert headers_mod.wire_format_headers("anthropic", None) == {
+        "anthropic-version": headers_mod.ANTHROPIC_API_VERSION
+    }
+    assert headers_mod.wire_format_headers(
+        "anthropic", "akey", content_type="application/json"
+    ) == {
+        "Content-Type": "application/json",
+        "anthropic-version": headers_mod.ANTHROPIC_API_VERSION,
+        "x-api-key": "akey",
+        "Authorization": "Bearer akey",
+    }
+    assert headers_mod.wire_format_headers("openai", "okey", content_type="application/json") == {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer okey",
+    }
+
+    assert _completion_headers("k1", None) is None
+    assert _completion_headers("k1", {"authorization": "Custom override", "X-Test": "1"}) == {
+        "Content-Type": "application/json",
+        "authorization": "Custom override",
+        "X-Test": "1",
+    }

@@ -32,13 +32,11 @@ from tool_eval_bench.storage._migrations import (
     build_leaderboard_summary,
     init_db,
     json_dumps,
-    sanitize_for_json,
     serialize_leaderboard_summary,
 )
 
 _SCHEMA_VERSION = SCHEMA_VERSION
 _add_column = add_column
-_sanitize_for_json = sanitize_for_json
 _json_dumps = json_dumps
 
 

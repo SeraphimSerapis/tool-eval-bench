@@ -8,9 +8,8 @@ from typing import Any
 
 import httpx
 
-from tool_eval_bench.utils.headers import USER_AGENT, merge_headers
+from tool_eval_bench.utils.headers import USER_AGENT, merge_headers, wire_format_headers
 from tool_eval_bench.utils.urls import (
-    ANTHROPIC_API_VERSION,
     anthropic_models_url,
     gemini_models_url,
     root_endpoint_url,
@@ -45,20 +44,12 @@ def models_request(
 
     *extra_headers* are the user's and are applied last.
     """
-    headers: dict[str, str] = {}
+    headers = wire_format_headers(wire_format, api_key)
     if wire_format == "gemini":
-        if api_key:
-            headers["x-goog-api-key"] = api_key
         url = gemini_models_url(base_url)
     elif wire_format == "anthropic":
-        headers["anthropic-version"] = ANTHROPIC_API_VERSION
-        if api_key:
-            headers["x-api-key"] = api_key
-            headers["Authorization"] = f"Bearer {api_key}"
         url = anthropic_models_url(base_url)
     else:
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
         url = openai_models_url(base_url)
     return url, merge_headers({"User-Agent": USER_AGENT}, headers, extra_headers)
 

@@ -314,3 +314,45 @@ def test_critical_module_coverage_gate(tmp_path: Path) -> None:
     win = tmp_path / "win.json"
     write(win, {m.replace("/", "\\"): f for m, f in MODULE_FLOORS.items()})
     assert check_module_coverage(win) == []
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "PrometheusSample",
+        "PrometheusMetrics",
+        "parse_labels",
+        "_split_metric_line",
+        "parse_prometheus_metrics",
+        "metric_series",
+        "sum_metric_values",
+    ],
+)
+def test_prometheus_utils_reexports_preserve_domain_identity(name: str) -> None:
+    from tool_eval_bench.domain import prometheus as domain_prom
+    from tool_eval_bench.utils import prometheus as utils_prom
+
+    assert getattr(utils_prom, name) is getattr(domain_prom, name)
+
+
+def test_removed_unused_reexports_and_dead_bindings_stay_absent() -> None:
+    import importlib
+
+    absent = [
+        ("tool_eval_bench.utils.sse", "_sse_payload"),
+        ("tool_eval_bench.adapters.http_retry", "_sse_payload"),
+        ("tool_eval_bench.runner.throughput", "_DEFAULT_CHARS_PER_TOKEN"),
+        ("tool_eval_bench.runner.throughput", "_FILLER_PARAGRAPH"),
+        ("tool_eval_bench.runner.throughput", "_is_return_token_ids_rejection"),
+        ("tool_eval_bench.runner.throughput", "_sse_payload"),
+        ("tool_eval_bench.runner.spec_live", "_detect_spec_method"),
+        ("tool_eval_bench.runner.spec_live", "_select_gauge_series"),
+        ("tool_eval_bench.cli.server", "_is_model_listing"),
+        ("tool_eval_bench.cli.server", "_probe_port"),
+        ("tool_eval_bench.storage.db", "_sanitize_for_json"),
+        ("tool_eval_bench.adapters.openai_compat", "RateLimitObserver"),
+        ("tool_eval_bench.domain.review", "ReviewScope"),
+    ]
+    for module_name, attr in absent:
+        mod = importlib.import_module(module_name)
+        assert not hasattr(mod, attr), f"{module_name}.{attr} should stay removed"

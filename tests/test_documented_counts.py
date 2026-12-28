@@ -170,6 +170,7 @@ def test_core_env_vars_are_documented() -> None:
         "TOOL_EVAL_HEADERS",
         "TOOL_EVAL_SESSION_HEADER",
         "TOOL_EVAL_ENV_FILE",
+        "PYTHON_DOTENV_DISABLED",
     )
 
     missing_cli = [var for var in (*core_connection_vars, *cli_only_vars) if var not in cli_ref]
@@ -177,3 +178,21 @@ def test_core_env_vars_are_documented() -> None:
 
     missing_env = [var for var in core_connection_vars if var not in env_example]
     assert not missing_env, f"Env vars missing from .env.example: {missing_env}"
+
+
+def test_sqlite_schema_version_matches_docs() -> None:
+    """SQLite SCHEMA_VERSION stays synchronized with docs/artifacts.md and docs/architecture.md."""
+    from tool_eval_bench.storage._migrations import SCHEMA_VERSION
+
+    artifacts = (ROOT / "docs" / "artifacts.md").read_text(encoding="utf-8")
+    architecture = (ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
+
+    art_matches = re.findall(r"currently schema version (\d+)", artifacts)
+    arch_matches = re.findall(r"schema v(\d+)", architecture)
+    assert art_matches == [str(SCHEMA_VERSION)]
+    assert arch_matches == [str(SCHEMA_VERSION)]
+    assert "MMLU-Pro" in artifacts
+
+    api_doc = (ROOT / "docs" / "api.md").read_text(encoding="utf-8")
+    assert "| `status` |" in api_doc
+    assert "| `safety_gate` |" in api_doc

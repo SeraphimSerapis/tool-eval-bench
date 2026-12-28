@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import math
 import random
-import re
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterator, Mapping
@@ -21,6 +20,7 @@ from dataclasses import dataclass, field
 import httpx
 
 from tool_eval_bench.domain.decision import DecisionBackend
+from tool_eval_bench.domain.prometheus import parse_prometheus_metrics
 from tool_eval_bench.plugins.decision.evaluator import score_against_gold
 from tool_eval_bench.plugins.decision.metrics import (
     HIGH_CONFIDENCE,
@@ -272,17 +272,12 @@ class ServerLoad:
 
 def parse_server_load(text: str, *, at: float | None = None) -> ServerLoad | None:
     """Parse a Prometheus scrape, or return None when it is not llama.cpp's."""
+    parsed = parse_prometheus_metrics(text)
     values: dict[str, float] = {}
     for key, name in _LOAD_METRICS.items():
-        pattern = rf"^{re.escape(name)}(?:\{{[^}}]*\}})?[ \t]+(\S+)"
-        for match in re.finditer(pattern, text, re.MULTILINE):
-            try:
-                val = float(match.group(1))
-            except ValueError:
-                continue
-            if math.isfinite(val):
-                values[key] = val
-                break
+        samples = parsed.get(name)
+        if samples:
+            values[key] = samples[0][1]
     if "decodes" not in values:
         return None
     return ServerLoad(

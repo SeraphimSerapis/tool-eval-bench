@@ -23,8 +23,6 @@ from tool_eval_bench.domain.adapters import extract_openai_usage_tokens
 from tool_eval_bench.domain.measurement import MeasurementClient, MeasurementClientFactory
 from tool_eval_bench.domain.stats import percentile as percentile
 from tool_eval_bench.runner.throughput_prompt import (
-    _DEFAULT_CHARS_PER_TOKEN,
-    _FILLER_PARAGRAPH,
     _REJECTION_STATUS_CODES,
     CalibrationState,
     CapabilityProbeState,
@@ -35,7 +33,6 @@ from tool_eval_bench.runner.throughput_prompt import (
     _build_exact_prompt,
     _build_filler_heuristic,
     _build_messages,
-    _is_return_token_ids_rejection,
     _tokenize_text,
     _with_request_nonce,
     apply_rejection,
@@ -48,8 +45,6 @@ from tool_eval_bench.utils.openai_compat import (
 from tool_eval_bench.utils.sse import SseDataBuffer, sse_payload
 
 logger = logging.getLogger(__name__)
-
-_sse_payload = sse_payload
 
 BURST_GAP_SECONDS = 0.001
 _BUFFERED_MIN_TOKENS = 16
@@ -70,16 +65,12 @@ __all__ = [
     "TokenizerConfig",
     "WARMUP_EXTRA_PARAMS",
     "WARMUP_MAX_TOKENS",
-    "_DEFAULT_CHARS_PER_TOKEN",
-    "_FILLER_PARAGRAPH",
     "_StreamMetricsAccumulator",
     "_build_depth_system_text",
     "_build_exact_prompt",
     "_build_filler_heuristic",
     "_build_messages",
     "_count_chunk_tokens",
-    "_is_return_token_ids_rejection",
-    "_sse_payload",
     "_stream_one",
     "_tokenize_text",
     "_with_request_nonce",

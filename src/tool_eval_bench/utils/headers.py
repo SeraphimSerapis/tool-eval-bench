@@ -24,6 +24,42 @@ USER_AGENT = f"tool-eval-bench/{__version__}"
 #: hold several headers.  A semicolon is not valid inside a header value.
 ENV_PAIR_SEPARATOR = ";"
 
+#: Canonical ``anthropic-version`` header value sent on Anthropic Messages API requests.
+ANTHROPIC_API_VERSION = "2023-06-01"
+
+
+def bearer_auth_headers(api_key: str | None) -> dict[str, str]:
+    """Return a Bearer ``Authorization`` header mapping when *api_key* is truthy, else ``{}``."""
+    return {"Authorization": f"Bearer {api_key}"} if api_key else {}
+
+
+def wire_format_headers(
+    wire_format: str,
+    api_key: str | None,
+    *,
+    content_type: str | None = None,
+) -> dict[str, str]:
+    """Return provider auth and version headers for *wire_format*.
+
+    Includes ``Content-Type`` only when *content_type* is supplied.
+    """
+    headers: dict[str, str] = {}
+    if content_type is not None:
+        headers["Content-Type"] = content_type
+    if wire_format == "gemini":
+        if api_key:
+            headers["x-goog-api-key"] = api_key
+    elif wire_format == "anthropic":
+        headers["anthropic-version"] = ANTHROPIC_API_VERSION
+        if api_key:
+            # Anthropic reads x-api-key; most Messages-compatible gateways read
+            # one or the other, so send both.
+            headers["x-api-key"] = api_key
+            headers["Authorization"] = f"Bearer {api_key}"
+    elif api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
+
 
 def parse_header_pair(value: str) -> tuple[str, str]:
     """Split one ``Name=Value`` or ``Name: Value`` spelling into a pair.

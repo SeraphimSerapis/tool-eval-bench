@@ -51,13 +51,14 @@ from tool_eval_bench.domain.adapters import (
 from tool_eval_bench.domain.effort import anthropic_effort_payload
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS, ChatMessage
 from tool_eval_bench.domain.wire_hygiene import unique_json_object
+from tool_eval_bench.utils.headers import ANTHROPIC_API_VERSION, wire_format_headers
 from tool_eval_bench.utils.openai_compat import sampling_retry_payload
 from tool_eval_bench.utils.urls import redact_url as _redact_url
 
 logger = logging.getLogger(__name__)
 
 # Every request must name an API version; this is the only released one.
-ANTHROPIC_VERSION = "2023-06-01"
+ANTHROPIC_VERSION = ANTHROPIC_API_VERSION
 
 # Key under ``extra_content`` where an assistant turn's thinking blocks travel
 # between requests.
@@ -845,15 +846,7 @@ class AnthropicAdapter(RetryingHTTPAdapter, BackendAdapter):
         if output_format:
             payload["output_config"] = {"format": output_format}
 
-        headers: dict[str, str] = {
-            "Content-Type": "application/json",
-            "anthropic-version": ANTHROPIC_VERSION,
-        }
-        if api_key:
-            # Anthropic reads x-api-key; most Messages-compatible gateways read
-            # one or the other, so send both.
-            headers["x-api-key"] = api_key
-            headers["Authorization"] = f"Bearer {api_key}"
+        headers = wire_format_headers("anthropic", api_key, content_type="application/json")
 
         payload["temperature"] = temperature
         _apply_extra_params(payload, headers, extra_params)
