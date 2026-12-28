@@ -810,7 +810,12 @@ def test_live_canary_uses_uv_lock_and_exceeds_global_timeout() -> None:
     steps = _iter_workflow_steps(data["jobs"]["live-canary"]["steps"])
     uses_list = [str(step.get("uses", "")) for step in steps]
     runs = "\n".join(str(step.get("run", "")) for step in steps)
-    assert any(u.startswith("astral-sh/setup-uv@v7") for u in uses_list)
+    assert any(
+        u.startswith("astral-sh/setup-uv@")
+        and len(u.split("@", 1)[1]) == 40
+        and all(c in "0123456789abcdef" for c in u.split("@", 1)[1])
+        for u in uses_list
+    )
     assert "uv sync --locked" in runs
     assert "uv run pytest" in runs
     assert "pip install" not in runs
