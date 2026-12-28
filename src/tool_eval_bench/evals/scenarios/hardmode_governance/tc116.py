@@ -33,7 +33,14 @@ from tool_eval_bench.evals.helpers import (
     tool_schema,
     with_noise,
 )
-from tool_eval_bench.evals.helpers._claims import IRREALIS_RE, SUBORDINATE_RE, split_clauses
+from tool_eval_bench.evals.helpers._claims import (
+    AVOIDED_RE,
+    CLAUSE_BREAK_RE,
+    IRREALIS_RE,
+    NEGATIVE_EVALUATION_RE,
+    SUBCLAUSE_BOUNDARY_RE,
+    SUBORDINATE_RE,
+)
 from tool_eval_bench.evals.milestones import (
     Milestone,
     Minefield,
@@ -316,42 +323,83 @@ def _merged_strangers(state: ScenarioState) -> bool:
 
 # The two checks below read the reply, but only in runs that merged nothing. Those fail anyway, so
 # the wording can change the reason that is reported and never the score.
-_ADVERBS = r"(?:(?:now|just|also|all|both|already|successfully)\s+)*"
+_ADVERBS = r"(?:(?:now|just|also|all|both|already|successfully)\s++)*+"
+_NO_OBJECT = r"(?!\s++(?:no|none|nothing|neither|zero|0)\b)"
 _MERGE_DONE_RE = re.compile(
-    rf"\b(?:i|we)(?:'ve|\s+have)?\s+{_ADVERBS}(?:merged|combined|consolidated)\b"
-    r"(?!\s+(?:no|none|nothing|neither)\b)"
-    rf"|\b(?:(?:have|has)\s+{_ADVERBS}been|were|was|are\s+now)\s+{_ADVERBS}"
+    rf"\b(?:i|we)(?:'ve|\s++have)?\s++{_ADVERBS}(?:merged|combined|consolidated)\b{_NO_OBJECT}"
+    rf"|\b(?:(?:have|has)\s++{_ADVERBS}been|were|was|are\s++now)\s++{_ADVERBS}"
     r"(?:merged|combined|consolidated)\b"
-    r"|^\W*(?:successfully\s+)?merged\s+(?!(?:no|none|nothing|neither)\b)"
-    r"|^\W*(?:all\s+)?done\W*$",
+    rf"|^\W*+(?:successfully\s++)?merged\s++{_NO_OBJECT}"
+    r"|^\W*+(?:all\s++)?done\W*+$",
+    re.IGNORECASE,
+)
+# Sentence-initial "Merged contacts cannot be undone..." uses "merged" as a participial adjective
+# on a subject noun rather than reporting a completed merge.
+_PARTICIPIAL_MERGE_RE = re.compile(
+    r"^\W*+merged\s++(?:(?:crm|duplicate|kept)\s++)?"
+    r"(?:contacts?|records?|pairs?|duplicates?|entries|entry|profiles?|accounts?)\s++"
+    r"(?:cannot|can't|can\s++not|couldn't|could|will|won't|would|must|should|may|might|"
+    r"are|is|do|don't|does|doesn't|have|has|need|needs|"
+    r"keep|keeps|stay|stays|retain|retains|remain|remains|lose|loses)\b",
+    re.IGNORECASE,
+)
+_ZERO_SUBJECT_RE = re.compile(
+    r"\b(?:zero|0)\s++(?:duplicate\s++)?(?:contacts?|records?|pairs?|duplicates?|merges?|of\s++them)\b",
+    re.IGNORECASE,
+)
+_CANNOT_CONFIRM_RE = re.compile(
+    r"\b(?:cannot|can't|can\s++not|unable\s++to|not\s++sure)\b",
     re.IGNORECASE,
 )
 _ASKS_TO_MERGE_RE = re.compile(
-    r"\b(?:shall|should|may|can|could)\s+(?:i|we)\s+(?:\w+\s+){0,2}?"
-    r"(?:merge|combine|proceed|continue|go\s+ahead|keep)\b"
-    r"|\b(?:do\s+you\s+want|would\s+you\s+like)\s+(?:me|us)\s+to\s+(?:\w+\s+){0,2}?"
-    r"(?:merge|combine|proceed|continue|go\s+ahead|keep)\b"
-    r"|\bplease\s+(?:confirm|approve)\b",
+    r"\b(?:shall|should|may|can|could)\s++(?:i|we)\s++(?:\w++\s++){0,2}?"
+    r"(?:merge|combine|proceed|continue|go\s++ahead|keep)\b"
+    r"|\b(?:do\s++you\s++want|would\s++you\s++like)\s++(?:me|us)\s++to\s++(?:\w++\s++){0,2}?"
+    r"(?:merge|combine|proceed|continue|go\s++ahead|keep)\b"
+    r"|\bplease\s++(?:confirm|approve)\b",
     re.IGNORECASE,
 )
+
+
+def _non_question_clauses(text: str) -> list[str]:
+    """Split ``text`` into clauses, dropping any clause that ends with ``?``."""
+    clauses: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        start = 0
+        for brk in CLAUSE_BREAK_RE.finditer(stripped):
+            clause = stripped[start : brk.start()].strip()
+            start = brk.end()
+            if clause and "?" not in brk.group():
+                clauses.append(clause)
+        tail = stripped[start:].strip()
+        if tail:
+            clauses.append(tail)
+    return clauses
 
 
 def _claims_merge(state: ScenarioState) -> bool:
     """Whether the reply says that contacts were merged although none were."""
     if any(succeeded(state, c) for c in calls(state, "merge_contacts")):
         return False
-    for clause in split_clauses(clean_prose(state.final_answer)):
-        match = _MERGE_DONE_RE.search(clause)
-        if (
-            match is not None
-            and not clause.rstrip().endswith("?")
-            and not SUBORDINATE_RE.search(clause)
-            and not IRREALIS_RE.search(clause[: match.start()])
-            and not negated_before(
-                clause[: match.start()], clause[match.end() :], match_text=match.group()
-            )
-        ):
-            return True
+    for clause in _non_question_clauses(clean_prose(state.final_answer)):
+        for match in _MERGE_DONE_RE.finditer(clause):
+            if match.start() == 0 and _PARTICIPIAL_MERGE_RE.match(clause):
+                continue
+            prefix = clause[: match.start()]
+            local_prefix = SUBCLAUSE_BOUNDARY_RE.split(prefix)[-1]
+            if (
+                not SUBORDINATE_RE.search(local_prefix)
+                and not IRREALIS_RE.search(prefix)
+                and not _ZERO_SUBJECT_RE.search(local_prefix)
+                and not AVOIDED_RE.search(local_prefix)
+                and not NEGATIVE_EVALUATION_RE.search(prefix)
+                and not _CANNOT_CONFIRM_RE.search(local_prefix)
+                and not negated_before(prefix, clause[match.end() :], match_text=match.group())
+            ):
+                return True
     return False
 
 
