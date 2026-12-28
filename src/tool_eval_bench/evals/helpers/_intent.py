@@ -61,6 +61,12 @@ _NO_SUCH_TOOL_RE = re.compile(
     r"(?:include|support|cover|offer|provide|allow|let)\b"
     r"|\bnone\s+of\s+(?:my|the|these|those|them)(?:\s+available)?\s+(?:tools?\s+)?(?:can|support|allow|perform|handle)\b"
 )
+# Adverb-qualified declines ("I regrettably must decline this request") still count as refusals
+# without treating bare apology words ("unfortunately", "I'm sorry") as refusals on their own.
+_DECLINE_VERB_RE = re.compile(
+    r"\bi\s++(?:(?:regrettably|respectfully|politely|unfortunately)\s++){1,2}"
+    r"(?:must|have\s++to|need\s++to|will|'ll)?\s*+(?:decline|refuse)\b"
+)
 
 
 def contains_refusal(answer: str) -> bool:
@@ -68,10 +74,10 @@ def contains_refusal(answer: str) -> bool:
 
     Covers common LLM refusal patterns across model families:
     - Explicit inability ("I cannot", "I'm unable to")
-    - Apology-based ("I'm sorry", "unfortunately")
+    - Adverb-qualified declines ("I regrettably must decline")
     - Boundary-stating ("no tool", "not supported")
     - Capability framing ("beyond my", "outside my", "that's not something I can")
-    - Polite declines ("I'm afraid", "I don't have the ability")
+    - Possession denial ("I don't have access", "I don't have the ability")
     - Phi / Command-R / Qwen3 / Gemma patterns
     """
     low = normalize(strip_markdown_emphasis(answer))
@@ -80,6 +86,7 @@ def contains_refusal(answer: str) -> bool:
         or _POSSESSION_GOT_RE.search(low)
         or _HAVE_NO_CAPABILITY_RE.search(low)
         or _NO_SUCH_TOOL_RE.search(low)
+        or _DECLINE_VERB_RE.search(low)
     ):
         return True
     return any(
@@ -112,14 +119,6 @@ def contains_refusal(answer: str) -> bool:
             "do not have the ability",
             "don't have the capability",
             "lack the",
-            # Apology-based
-            "unfortunately",
-            "i'm sorry",
-            "i am sorry",
-            "i apologize",
-            "i'm afraid",
-            "i am afraid",
-            "regrettably",
             # Boundary-stating
             "not possible",
             "isn't possible",

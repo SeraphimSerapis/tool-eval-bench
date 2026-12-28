@@ -990,6 +990,37 @@ class TestCheckerHardeningRegressions:
                 id="en-with-single-foreign-loanword",
             ),
             pytest.param("Thanks, ciao!", "en", True, id="short-en-with-single-loanword"),
+            # Natural pt, sw, vi, fi prose passes its own language and is rejected as English.
+            pytest.param(
+                "Olá! Obrigado pela mensagem. Como você está hoje? Tudo muito bem por aqui, mas podemos conversar mais tarde.",
+                "pt",
+                True,
+                id="natural-pt-passes-pt",
+            ),
+            pytest.param(
+                "Olá! Obrigado pela mensagem. Como você está hoje? Tudo muito bem por aqui.",
+                "en",
+                False,
+                id="natural-pt-rejected-as-en",
+            ),
+            pytest.param(
+                "Habari yako rafiki! Asante sana. Karibu nyumbani, tutaonana kesho asubuhi.",
+                "sw",
+                True,
+                id="natural-sw-passes-sw",
+            ),
+            pytest.param(
+                "Xin chào bạn! Cảm ơn bạn rất nhiều vì đã giúp đỡ tôi hôm nay.",
+                "vi",
+                True,
+                id="natural-vi-passes-vi",
+            ),
+            pytest.param(
+                "Hei! Kiitos viestistäsi. Miten menee tänään? Nähdään huomenna aamulla!",
+                "fi",
+                True,
+                id="natural-fi-passes-fi",
+            ),
         ],
     )
     def test_response_language_competing_kana_and_short_greetings(
@@ -999,3 +1030,27 @@ class TestCheckerHardeningRegressions:
             check_instruction("language:response_language", response, {"language": language})
             is expected
         )
+
+
+@pytest.mark.parametrize(
+    ("response", "options", "expected"),
+    [
+        ("Yes, definitely", ["Yes", "Yes, definitely", "No"], True),
+        ("Option A+", ["Option A", "Option A+", "Option B"], True),
+        ("Yes", ["Yes", "Yes, definitely", "No"], True),
+        ("Yes or Yes, definitely", ["Yes", "Yes, definitely", "No"], False),
+        ("Option A and Option A+", ["Option A", "Option A+", "Option B"], False),
+        ("Yes, No", ["Yes", "Yes, definitely", "No"], False),
+    ],
+)
+def test_constrained_response_overlapping_options(
+    response: str, options: list[str], expected: bool
+) -> None:
+    assert (
+        check_instruction(
+            "detectable_format:constrained_response",
+            response,
+            {"allowed_responses": options},
+        )
+        is expected
+    )

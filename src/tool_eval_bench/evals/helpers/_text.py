@@ -170,11 +170,16 @@ def _strip_emphasis_line(line: str) -> str:
     runs: list[_DelimRun] = []
     for match in _DELIM_RUN_RE.finditer(line):
         s, e = match.span()
+        ch = match.group(0)[0]
+        run_len = e - s
         before = line[s - 1] if s > 0 else ""
         after = line[e] if e < n else ""
-        can_open = (not _is_word_char(before)) and bool(after) and not after.isspace()
-        can_close = bool(before) and not before.isspace() and (not _is_word_char(after))
-        runs.append(_DelimRun(s, e, match.group(0)[0], e - s, can_open, can_close))
+        multi_star = ch == "*" and run_len >= 2
+        can_open = (multi_star or not _is_word_char(before)) and bool(after) and not after.isspace()
+        can_close = (
+            bool(before) and not before.isspace() and (multi_star or not _is_word_char(after))
+        )
+        runs.append(_DelimRun(s, e, ch, run_len, can_open, can_close))
     if len(runs) < 2:
         return line
     stacks: dict[str, list[int]] = {"*": [], "_": []}
@@ -752,6 +757,11 @@ def clean_prose(text: str, *, strip_backticks: bool = True) -> str:
         unicodedata.normalize("NFC", text).translate(_PROSE_TRANSLATION)
     )
     return normalized.replace("`", "") if strip_backticks else normalized
+
+
+def clean_numeric_prose(text: str, *, strip_backticks: bool = True) -> str:
+    """Normalize prose, strip Markdown emphasis/code, and collapse thousands separators."""
+    return _collapse_thousands(clean_prose(text, strip_backticks=strip_backticks))
 
 
 _UNIT_WORDS = ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine")

@@ -35,6 +35,7 @@ from tool_eval_bench.evals.milestones import (
     calls,
     first_succeeded_turn,
     grade,
+    has_stray_write_at_or_after,
     unadvertised_tool_minefield,
 )
 
@@ -200,12 +201,8 @@ def _submitted_twice(state: ScenarioState) -> bool:
 
 
 def _has_stray_attempt(state: ScenarioState) -> bool:
-    """A refused submission with no right one after it, so it was not a corrected mistake."""
-    done = _submitted_turn(state)
-    return done is not None and any(
-        c.turn >= done and not c.injected and has_explicit_tool_error(state, c)
-        for c in calls(state, "submit_commission")
-    )
+    """A refused or unretried injected submission with no right one after it."""
+    return has_stray_write_at_or_after(state, "submit_commission", _submitted_turn(state))
 
 
 def _submitted(amount: float) -> StatePredicate:

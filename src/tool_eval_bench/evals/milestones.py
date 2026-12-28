@@ -33,6 +33,7 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
+    counted_calls,
     fail_eval,
     has_explicit_tool_error,
     matching_tool_results,
@@ -204,3 +205,24 @@ def stray_write_after_success(
         else:
             return True
     return False
+
+
+def has_stray_write_at_or_after(
+    state: ScenarioState,
+    tool_name: str,
+    done_turn: int | None,
+    *,
+    where: Callable[[ToolCallRecord], bool] | None = None,
+) -> bool:
+    """Return whether an unretried injected or errored ``tool_name`` call ran at/after ``done_turn``.
+
+    Uses ``counted_calls`` so a harness-injected failure that the model retried on a
+    later turn is ignored, while an unretried injected call or explicit tool error on or
+    after completion still fails the run.
+    """
+    if done_turn is None:
+        return False
+    return any(
+        c.turn >= done_turn and (c.injected or has_explicit_tool_error(state, c))
+        for c in counted_calls(calls(state, tool_name, where))
+    )

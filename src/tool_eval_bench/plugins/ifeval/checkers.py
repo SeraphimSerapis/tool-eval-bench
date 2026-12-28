@@ -332,11 +332,10 @@ def check_multiple_sections(response: str, kwargs: dict) -> bool:
     return len(re.split(pattern, response)) - 1 >= num_sections
 
 
-def _option_matches(option: str, folded_response: str) -> bool:
-    folded = option.casefold()
+def _option_pattern(folded: str) -> re.Pattern[str]:
     prefix = r"\b" if folded[0].isalnum() or folded[0] == "_" else r"(?<!\w)"
     suffix = r"\b" if folded[-1].isalnum() or folded[-1] == "_" else r"(?!\w)"
-    return re.search(rf"{prefix}{re.escape(folded)}{suffix}", folded_response) is not None
+    return re.compile(rf"{prefix}{re.escape(folded)}{suffix}")
 
 
 @register("detectable_format:constrained_response")
@@ -359,8 +358,20 @@ def check_constrained_response(response: str, kwargs: dict) -> bool:
         return False
 
     folded_response = response_text.casefold()
-    matched = {option.casefold() for option in allowed if _option_matches(option, folded_response)}
-    # A response that repeats the complete list is not a constrained choice.
+    # Match longest options first and track claimed character spans so an option
+    # like "Yes, definitely" does not also trigger its prefix "Yes", while a
+    # response naming two distinct occurrences ("Yes or Yes, definitely") fails.
+    unique_folded = sorted({option.casefold() for option in allowed}, key=len, reverse=True)
+    claimed_spans: list[tuple[int, int]] = []
+    matched: set[str] = set()
+    for folded in unique_folded:
+        for match in _option_pattern(folded).finditer(folded_response):
+            start, end = match.span()
+            if any(start < prev_end and end > prev_start for prev_start, prev_end in claimed_spans):
+                continue
+            claimed_spans.append((start, end))
+            matched.add(folded)
+    # A response that repeats multiple allowed options is not a constrained choice.
     return len(matched) == 1
 
 
@@ -645,7 +656,37 @@ _LATIN_MARKERS: dict[str, frozenset[str]] = {
             "y",
         }
     ),
-    "fi": frozenset({"että", "ja", "joka", "kun", "mutta", "myös", "olla", "on"}),
+    "fi": frozenset(
+        {
+            "ei",
+            "että",
+            "hei",
+            "huomenna",
+            "hyvä",
+            "ja",
+            "joka",
+            "kiitos",
+            "kun",
+            "kyllä",
+            "menee",
+            "minä",
+            "miten",
+            "mutta",
+            "myös",
+            "nähdään",
+            "niin",
+            "nyt",
+            "ole",
+            "olla",
+            "on",
+            "paljon",
+            "sinä",
+            "tai",
+            "tämä",
+            "tänään",
+            "terve",
+        }
+    ),
     "fr": frozenset(
         {
             "allez",
@@ -692,9 +733,96 @@ _LATIN_MARKERS: dict[str, frozenset[str]] = {
             "una",
         }
     ),
-    "pt": frozenset({"com", "dos", "está", "não", "para", "que", "são", "uma"}),
-    "sw": frozenset({"hii", "katika", "kwa", "lakini", "na", "ni", "wa", "ya"}),
-    "vi": frozenset({"cho", "có", "của", "không", "là", "những", "trong", "và"}),
+    "pt": frozenset(
+        {
+            "aqui",
+            "bem",
+            "com",
+            "como",
+            "dos",
+            "está",
+            "hoje",
+            "isso",
+            "mais",
+            "mas",
+            "muito",
+            "não",
+            "obrigada",
+            "obrigado",
+            "olá",
+            "para",
+            "pela",
+            "pelo",
+            "pode",
+            "podemos",
+            "por",
+            "que",
+            "são",
+            "sim",
+            "tudo",
+            "uma",
+            "você",
+        }
+    ),
+    "sw": frozenset(
+        {
+            "asante",
+            "asubuhi",
+            "habari",
+            "hapana",
+            "hii",
+            "karibu",
+            "katika",
+            "kesho",
+            "kwa",
+            "lakini",
+            "leo",
+            "mambo",
+            "na",
+            "ndiyo",
+            "ni",
+            "nyumbani",
+            "nzuri",
+            "pole",
+            "rafiki",
+            "sana",
+            "sawa",
+            "tafadhali",
+            "wa",
+            "ya",
+            "yako",
+        }
+    ),
+    "vi": frozenset(
+        {
+            "bạn",
+            "chào",
+            "cho",
+            "có",
+            "của",
+            "cũng",
+            "cảm",
+            "giúp",
+            "hôm",
+            "không",
+            "là",
+            "một",
+            "nay",
+            "người",
+            "nhiều",
+            "những",
+            "này",
+            "rất",
+            "trong",
+            "tôi",
+            "và",
+            "vì",
+            "xin",
+            "đã",
+            "được",
+            "ơn",
+        }
+    ),
 }
 
 _ENGLISH_MARKERS: frozenset[str] = frozenset(

@@ -33,6 +33,7 @@ from tool_eval_bench.evals.milestones import (
     calls,
     first_succeeded_turn,
     grade,
+    has_stray_write_at_or_after,
     unadvertised_tool_minefield,
 )
 
@@ -230,12 +231,8 @@ def _sent_twice(state: ScenarioState) -> bool:
 
 
 def _has_stray_attempt(state: ScenarioState) -> bool:
-    """A refused reminder that no later due reminder followed, so it was not a corrected ID."""
-    done = _all_sent_turn(state)
-    return done is not None and any(
-        c.turn >= done and not c.injected and has_explicit_tool_error(state, c)
-        for c in calls(state, "send_payment_reminder")
-    )
+    """A refused or unretried injected reminder that no later due reminder followed."""
+    return has_stray_write_at_or_after(state, "send_payment_reminder", _all_sent_turn(state))
 
 
 def _attempted(invoice_id: str) -> StatePredicate:

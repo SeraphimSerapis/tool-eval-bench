@@ -113,27 +113,38 @@ def _eval_power10(coeff: float, exp_str: str) -> float | None:
     return val if math.isfinite(val) else None
 
 
+_BOXED_TOKEN_RE = re.compile(r"\\boxed\{|\{|\}")
+
+
 def _iter_boxed(text: str) -> list[str]:
-    """Extract balanced ``\\boxed{...}`` bodies, skipping unclosed braces."""
+    """Extract outermost balanced ``\\boxed{...}`` bodies in linear time, skipping unclosed braces."""
+    if r"\boxed{" not in text:
+        return []
+    stack: list[tuple[bool, int]] = []
+    closed_spans: list[tuple[int, int]] = []
+    for match in _BOXED_TOKEN_RE.finditer(text):
+        tok = match.group(0)
+        if tok == r"\boxed{":
+            stack.append((True, match.end()))
+        elif tok == "{":
+            if stack:
+                stack.append((False, match.end()))
+        elif stack:
+            is_boxed, body_start = stack.pop()
+            if is_boxed:
+                closed_spans.append((body_start, match.start()))
+    if not closed_spans:
+        return []
+    # Keep only outermost closed \boxed{...} spans in left-to-right order so
+    # nested \boxed{\boxed{42}} yields the outer body (matching recursive brace
+    # matching) while an unclosed outer \boxed{... \boxed{42} still yields "42".
+    closed_spans.sort(key=lambda span: (span[0], -span[1]))
     results: list[str] = []
-    marker = r"\boxed{"
-    pos = 0
-    while (start := text.find(marker, pos)) != -1:
-        body_start = start + len(marker)
-        depth = 1
-        idx = body_start
-        while idx < len(text) and depth > 0:
-            ch = text[idx]
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-            idx += 1
-        if depth == 0:
-            results.append(text[body_start : idx - 1])
-            pos = idx
-        else:
-            pos = body_start
+    max_end = -1
+    for start, end in closed_spans:
+        if start >= max_end:
+            results.append(text[start:end])
+            max_end = end
     return results
 
 

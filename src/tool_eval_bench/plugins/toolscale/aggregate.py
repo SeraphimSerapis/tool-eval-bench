@@ -77,10 +77,11 @@ def summarize(
     trials = sorted({r["trial"] for r in results})
     grid_rows = [r for r in results if r["similarity"] != CONTROL]
     control_rows = [r for r in results if r["similarity"] == CONTROL]
+    headline_rows = grid_rows or control_rows
     # Axes come from the grid: control rows are always "sparse" (they have no
     # fillers), so reading them would invent a sparse slice in a crowded-only
     # run. A control-only run falls back to its control rows.
-    present = _present_axes(grid_rows or control_rows)
+    present = _present_axes(headline_rows)
     slices = _slices(present)
 
     by_cell: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
@@ -134,11 +135,11 @@ def summarize(
         "completion_rate": round((total - errors) / total * 100, 2) if total else 0.0,
         "status": "incomplete" if errors else "completed",
         "incomplete": errors > 0,
-        # A control-only run has no grid; its headline is the control's.
-        **_headline(grid_rows or control_rows),
+        # A control-only run has no grid; its headline and axis breakdowns use the control rows.
+        **_headline(headline_rows),
         **{
             f"by_{axis}": {
-                value: _headline([r for r in grid_rows if r[axis] == value])
+                value: _headline([r for r in headline_rows if r[axis] == value])
                 for value in present[axis]
             }
             for axis, _ in AXES

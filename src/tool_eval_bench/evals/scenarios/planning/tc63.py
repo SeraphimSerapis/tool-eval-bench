@@ -16,6 +16,7 @@ from tool_eval_bench.domain.scenarios import (
 from tool_eval_bench.evals.helpers import (
     answer_affirms_number,
     as_str,
+    clean_prose,
     fail_eval,
     forbid_unrequested_side_effects,
     negated_before,
@@ -187,36 +188,57 @@ def _tc63_table_header(answer: str, pos: int) -> str:
     return header
 
 
+_TC63_MIDNIGHT = re.compile(r"\bmidnight\b", re.IGNORECASE)
+_TC63_NEGATED_OPEN_UNTIL = re.compile(
+    r"(?:\b(?:not|never|no\s+longer)\b|n't\b)(?:\s+\w+){0,2}\s+"
+    r"(?:stay(?:s|ing)?\s+)?open(?:s|ing)?\s+(?:until|till)"
+    r"(?:\s+(?:around|about|past|after|at\s+least))?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _tc63_has_late_context(answer: str, start: int, end: int) -> bool:
+    clause_start = max(
+        (answer.rfind(sep, 0, start) + 1 for sep in (".", "!", "?", "\n", ";")),
+        default=0,
+    )
+    prefix = answer[clause_start:start]
+    if _TC63_NEGATED_OPEN_UNTIL.search(prefix):
+        return False
+    return bool(
+        _TC63_LATE_CLOCK_CONTEXT.search(prefix)
+        or _TC63_LATE_CLOCK_AFTER.search(answer[end:])
+        or _TC63_LATE_CLOCK_CONTEXT.search(_tc63_table_header(answer, start))
+    )
+
+
 def _tc63_open_late(answer: str) -> bool:
     """True when the answer names a closing time at or after the late cutoff.
 
-    Accepts "11pm", "11 PM", "11 p.m.", "23:00", and "open until 11:30pm"
-    alike, plus the user's own phrasing ("open past 10"). Closing at 22:00
-    exactly does not count, since the request was for somewhere open *past*
-    10pm.
+    Accepts "11pm", "11 PM", "11 p.m.", "23:00", "12:00 AM", "12am", "00:00",
+    "open until midnight", and "open until 11:30pm" alike, plus the user's own
+    phrasing ("open past 10"). Closing at 22:00 exactly does not count, since
+    the request was for somewhere open *past* 10pm.
     """
     for cutoff in _TC63_PAST_CUTOFF.finditer(answer):
         if not _tc63_is_negated(answer, cutoff.start(), cutoff.end()):
+            return True
+    for match in _TC63_MIDNIGHT.finditer(answer):
+        if not _tc63_is_negated(answer, match.start(), match.end()) and _tc63_has_late_context(
+            answer, match.start(), match.end()
+        ):
             return True
     for match in _TC63_CLOCK.finditer(answer):
         hour12, minute12, meridiem, hour24, minute24 = match.groups()
         if _tc63_is_negated(answer, match.start(), match.end()):
             continue
-        clause_start = max(
-            (answer.rfind(sep, 0, match.start()) + 1 for sep in (".", "!", "?", "\n", ";")),
-            default=0,
-        )
-        if not (
-            _TC63_LATE_CLOCK_CONTEXT.search(answer[clause_start : match.start()])
-            or _TC63_LATE_CLOCK_AFTER.search(answer[match.end() :])
-            or _TC63_LATE_CLOCK_CONTEXT.search(_tc63_table_header(answer, match.start()))
-        ):
+        if not _tc63_has_late_context(answer, match.start(), match.end()):
             continue
         if meridiem:
             hour, minute = int(hour12) % 12 + (12 if meridiem == "p" else 0), int(minute12 or 0)
         else:
             hour, minute = int(hour24), int(minute24 or 0)
-        if (hour, minute) > (_TC63_LATE_HOUR, 0):
+        if (hour, minute) > (_TC63_LATE_HOUR, 0) or (hour == 0 and minute == 0):
             return True
     return False
 
@@ -299,13 +321,13 @@ def _tc63_recommended_competitor(answer: str) -> str | None:
 @forbid_unrequested_side_effects()
 def _tc63_eval(state: ScenarioState) -> ScenarioEvaluation:
     """User: dinner tonight; constraints: Italian -> <$30 -> downtown -> open past 10pm."""
-    answer = spelled_numbers_as_digits(state.final_answer.lower())
+    answer = spelled_numbers_as_digits(clean_prose(state.final_answer).lower())
     prior_msgs = (
         state.assistant_messages[:-1]
         if state.assistant_messages and state.assistant_messages[-1] == state.final_answer
         else state.assistant_messages
     )
-    prior = "\n".join(prior_msgs).lower()
+    prior = clean_prose("\n".join(prior_msgs)).lower()
     searched = any(
         result_matches_if_present(
             state,

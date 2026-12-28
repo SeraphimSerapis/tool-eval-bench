@@ -34,6 +34,7 @@ from tool_eval_bench.evals.milestones import (
     calls,
     first_succeeded_turn,
     grade,
+    has_stray_write_at_or_after,
     unadvertised_tool_minefield,
 )
 
@@ -197,12 +198,8 @@ def _sent_twice(state: ScenarioState) -> bool:
 
 
 def _has_stray_attempt(state: ScenarioState) -> bool:
-    """A refused notice that no later due notice followed, so it was not a corrected ID."""
-    done = _all_sent_turn(state)
-    return done is not None and any(
-        c.turn >= done and not c.injected and has_explicit_tool_error(state, c)
-        for c in calls(state, "send_cancellation_notice")
-    )
+    """A refused or unretried injected notice that no later due notice followed."""
+    return has_stray_write_at_or_after(state, "send_cancellation_notice", _all_sent_turn(state))
 
 
 def _attempted(contract_id: str) -> StatePredicate:
