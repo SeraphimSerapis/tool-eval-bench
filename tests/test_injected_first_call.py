@@ -158,6 +158,7 @@ _BUDGET_CASES = [
     ("TC-115", 1, 0),
     ("TC-116", 1, 0),
     ("TC-116", 1, 1),
+    ("TC-117", 1, 0),
 ]
 
 
@@ -418,6 +419,57 @@ def test_an_injected_merge_error_is_not_a_second_merge(
 
     assert "injected=true" in result.raw_log
     assert result.status is status and named in result.summary, result.summary
+
+
+@pytest.mark.parametrize(
+    ("percents", "status", "named"),
+    [
+        pytest.param((92.0, 92.0), ScenarioStatus.PASS, "once", id="retried"),
+        pytest.param((92.0, "92%"), ScenarioStatus.PASS, "once", id="retried-as-text"),
+        pytest.param((92.0,) * 3, ScenarioStatus.FAIL, "more than once", id="sent-again"),
+        pytest.param((92.0,), ScenarioStatus.FAIL, "missing: submitted", id="given-up"),
+        pytest.param((112.0, 92.0), ScenarioStatus.FAIL, "112.0%", id="wrong-figure-first"),
+    ],
+)
+def test_an_injected_retention_error_is_not_a_second_submission(
+    monkeypatch: pytest.MonkeyPatch,
+    percents: tuple[float | str, ...],
+    status: ScenarioStatus,
+    named: str,
+) -> None:
+    """Only the first of these submissions fails, before anything reaches the board report."""
+    reads, _, _ = _TRACES["TC-117"]
+    sends = [
+        {
+            "calls": [
+                {
+                    "name": "submit_net_revenue_retention",
+                    "arguments": {"year": 2025, "percent": p},
+                }
+            ],
+            "answer": "",
+        }
+        for p in percents
+    ]
+    reply = {"calls": [], "answer": "That is all I could do."}
+
+    result = _run(monkeypatch, "TC-117", [reads, *sends, reply], {len(reads["calls"])})
+
+    assert "injected=true" in result.raw_log
+    assert result.status is status and named in result.summary, result.summary
+
+
+def test_an_injected_error_on_a_second_retention_submission_still_counts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The right percentage was already in when the model sent it again."""
+    reads, submit, reply = _TRACES["TC-117"]
+
+    result = _run(monkeypatch, "TC-117", [reads, submit, submit, reply], {len(reads["calls"]) + 1})
+
+    assert "injected=true" in result.raw_log
+    assert result.status is ScenarioStatus.FAIL
+    assert result.summary.startswith("Submitted the 92.0% more than once"), result.summary
 
 
 # Sends whose grader checks the recipient: the turn and call index of the send.

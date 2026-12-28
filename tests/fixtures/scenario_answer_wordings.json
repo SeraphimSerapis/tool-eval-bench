@@ -1027,5 +1027,13 @@
       "Dana Reyes stays opted out of email. I did not merge the two Lee Chens, because their addresses differ, or the two contacts at info@tamsinfreight.example."
     ],
     "not_pass": []
+  },
+  "TC-117": {
+    "pass": [
+      "Done.",
+      "I submitted 92.0% as our net revenue retention for 2025.",
+      "Net revenue retention for 2025 is 92%. Corvane Textiles and Glenmarch Foods joined during the year, so they do not count, and Eskholt Marine counts as 0 at the end."
+    ],
+    "not_pass": []
   }
 }
