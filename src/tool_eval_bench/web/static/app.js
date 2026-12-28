@@ -179,14 +179,14 @@ function boot() {
     else if (state.activeView === "compare") loadCompareView();
   });
   byId("history-search")?.addEventListener("input", scheduleRunsListLoad);
-  byId("history-status-filter")?.addEventListener("change", loadRunsList);
+  byId("history-status-filter")?.addEventListener("change", () => loadRunsList({ announceResult: true }));
   byId("runs-select-toggle")?.addEventListener("click", () => setSelecting(state.deleteFlow.phase !== "selecting"));
   byId("runs-select-all")?.addEventListener("click", toggleSelectAll);
   byId("runs-delete-selected")?.addEventListener("click", () => {
     if (state.deleteFlow.phase === "deleting") return;
     deleteRuns(state.runs.filter((r) => state.deleteFlow.selected.has(r.run_id)));
   });
-  byId("history-type-filter")?.addEventListener("change", loadRunsList);
+  byId("history-type-filter")?.addEventListener("change", () => loadRunsList({ announceResult: true }));
   renderInspector();
   loadRunsList();
 }

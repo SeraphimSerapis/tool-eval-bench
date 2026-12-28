@@ -1,6 +1,6 @@
 // Cohort leaderboard view.
 
-import { byId, fmtTokens, h, heatClass, icon, preserveFocus, setChildren, splitModel, tierFor } from "./dom.js";
+import { announceFilterResult, byId, fmtTokens, h, heatClass, icon, preserveFocus, setChildren, splitModel, tierFor } from "./dom.js";
 import { ensureSchema, fetchJson, state } from "./state.js";
 import { bar, categoryLegend, emptyState, ppfBar, renderTable } from "./components.js";
 
@@ -63,9 +63,12 @@ function filterLeaderboardData(data) {
   };
 }
 
-function rerenderFilteredLeaderboard() {
+function rerenderFilteredLeaderboard({ announceResult = false, announceDelay = 0 } = {}) {
   if (state.leaderboard.phase === "ready" && state.leaderboard.data) {
-    renderLeaderboardView(filterLeaderboardData(state.leaderboard.data), state.launcherSchema);
+    renderLeaderboardView(filterLeaderboardData(state.leaderboard.data), state.launcherSchema, {
+      announceResult,
+      announceDelay,
+    });
   } else if (state.leaderboard.phase === "idle") {
     loadLeaderboardView();
   }
@@ -162,7 +165,7 @@ function ensureLeaderboardShell(workspace, cohorts) {
       class: "select",
       onchange: (ev) => {
         state.leaderboard.cohort = ev.target.value;
-        rerenderFilteredLeaderboard();
+        rerenderFilteredLeaderboard({ announceResult: true, announceDelay: 0 });
       },
     });
 
@@ -185,7 +188,10 @@ function ensureLeaderboardShell(workspace, cohorts) {
           oninput: (ev) => {
             state.leaderboard.query = ev.target.value;
             clearTimeout(leaderboardDebounce);
-            leaderboardDebounce = setTimeout(rerenderFilteredLeaderboard, 120);
+            leaderboardDebounce = setTimeout(
+              () => rerenderFilteredLeaderboard({ announceResult: true, announceDelay: 250 }),
+              120
+            );
           },
         })
       )
@@ -214,7 +220,7 @@ function renderLeaderboardError(message) {
   setChildren(results, emptyState("alert", "Could not load the leaderboard", message));
 }
 
-export function renderLeaderboardView(data, schema) {
+export function renderLeaderboardView(data, schema, { announceResult = false, announceDelay = 0 } = {}) {
   const workspace = byId("leaderboard-workspace");
   if (!workspace) return;
   const rows = data.rows || [];
@@ -228,6 +234,9 @@ export function renderLeaderboardView(data, schema) {
       results,
       emptyState("trophy", "No ranked runs yet", "Completed tool-call runs that finished every scenario appear here.")
     );
+    if (announceResult) {
+      announceFilterResult("No matching models", { delay: announceDelay });
+    }
     return;
   }
 
@@ -271,4 +280,12 @@ export function renderLeaderboardView(data, schema) {
   const catLegend = categoryLegend(categories.map((cat) => ({ id: cat, label: labels[cat] || "" })));
 
   preserveFocus(results, () => setChildren(results, ...tables, catLegend));
+  if (announceResult) {
+    const modelCount = rows.length;
+    const cohortCount = groups.size;
+    announceFilterResult(
+      `Showing ${modelCount} model${modelCount === 1 ? "" : "s"} across ${cohortCount} cohort${cohortCount === 1 ? "" : "s"}`,
+      { delay: announceDelay }
+    );
+  }
 }

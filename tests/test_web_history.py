@@ -1495,6 +1495,19 @@ def test_styles_wcag_contrast_layout_and_index_semantics() -> None:
     forced_block = css.split("@media (forced-colors: active) {", 1)[1].split("\n}", 1)[0]
     assert ".tile-held, .legend i.tile-held { border: 1px dashed CanvasText; }" in forced_block
 
+    # Narrow viewport hero reflow (WCAG 2.2 SC 1.4.10): stack .hero/.live-hero and wrap metadata/chips.
+    narrow_block = css.split("@media (max-width: 560px) {", 1)[1].split("\n}", 1)[0]
+    assert ".hero, .live-hero { grid-template-columns: 1fr; }" in narrow_block
+    hero_meta_block = css.split(".hero-meta {", 1)[1].split("\n}", 1)[0]
+    assert (
+        "& .chip { white-space: normal; max-width: 100%; overflow-wrap: anywhere; }"
+        in hero_meta_block
+    )
+    meta_item_block = css.split(".meta-item {", 1)[1].split("}", 1)[0]
+    assert "min-width: 0;" in meta_item_block
+    assert "max-width: 100%;" in meta_item_block
+    assert "overflow-wrap: anywhere;" in meta_item_block
+
 
 def test_tabpanel_tabindex_and_switch_view_focus_management_via_node() -> None:
     import json
@@ -1610,6 +1623,216 @@ def test_tabpanel_tabindex_and_switch_view_focus_management_via_node() -> None:
       traceEl.dataset.traceFor !== "TC-01"
     ) {{
       throw new Error("renderTraceBlock missing accessible trace attributes");
+    }}
+    """
+    proc = subprocess.run(  # noqa: S603
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_filter_status_announcer_dom_runs_rail_and_inspector_via_node() -> None:
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+
+    static_dir = Path(__file__).resolve().parents[1] / "src" / "tool_eval_bench" / "web" / "static"
+    dom_url = (static_dir / "dom.js").as_uri()
+    state_url = (static_dir / "state.js").as_uri()
+    rail_url = (static_dir / "runs_rail.js").as_uri()
+    inspector_url = (static_dir / "inspector.js").as_uri()
+
+    script = f"""
+    const timers = [];
+    let nextTimerId = 1;
+    globalThis.setTimeout = (fn, delay = 0) => {{
+      const entry = {{ id: nextTimerId++, fn, delay, cleared: false }};
+      timers.push(entry);
+      return entry.id;
+    }};
+    globalThis.clearTimeout = (id) => {{
+      const entry = timers.find((t) => t.id === id);
+      if (entry) entry.cleared = true;
+    }};
+    function flushTimers() {{
+      while (true) {{
+        const pending = timers.filter((t) => !t.cleared);
+        if (!pending.length) break;
+        pending.sort((a, b) => a.delay - b.delay || a.id - b.id);
+        const next = pending[0];
+        next.cleared = true;
+        next.fn();
+      }}
+    }}
+    function makeEl(tag) {{
+      let _text = "";
+      return {{
+        tagName: tag.toUpperCase(),
+        id: "",
+        className: "",
+        value: "",
+        hidden: false,
+        disabled: false,
+        scrollTop: 0,
+        parentNode: null,
+        dataset: {{}},
+        attributes: {{}},
+        children: [],
+        listeners: {{}},
+        textWrites: [],
+        style: {{ setProperty(k, v) {{ this[k] = v; }} }},
+        get textContent() {{ return _text; }},
+        set textContent(v) {{ _text = String(v); this.textWrites.push(_text); }},
+        setAttribute(k, v) {{ this.attributes[k] = String(v); if (k === "id") this.id = String(v); }},
+        removeAttribute(k) {{ delete this.attributes[k]; }},
+        getAttribute(k) {{ return this.attributes[k] ?? null; }},
+        addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }},
+        appendChild(c) {{ c.parentNode = this; this.children.push(c); return c; }},
+        replaceChildren(...nodes) {{ this.children = []; for (const n of nodes) if (n) this.appendChild(n); }},
+        contains(target) {{ return target === this || this.children.some((c) => c.contains?.(target)); }},
+        querySelector(sel) {{ return queryAll(this, sel)[0] || null; }},
+        querySelectorAll(sel) {{ return queryAll(this, sel); }},
+        closest() {{ return null; }},
+        focus() {{}},
+      }};
+    }}
+    function queryAll(node, sel, acc = []) {{
+      for (const c of node.children || []) {{
+        if (sel.startsWith(".") && String(c.className || "").split(/\\s+/).includes(sel.slice(1))) acc.push(c);
+        else if (c.tagName === sel.toUpperCase()) acc.push(c);
+        queryAll(c, sel, acc);
+      }}
+      return acc;
+    }}
+    const root = makeEl("div");
+    const srStatus = makeEl("div"); srStatus.id = "sr-status";
+    const srAlert = makeEl("div"); srAlert.id = "sr-alert";
+    const runsContainer = makeEl("div"); runsContainer.id = "runs-list-container";
+    const runsCount = makeEl("span"); runsCount.id = "runs-count";
+    const searchEl = makeEl("input"); searchEl.id = "history-search";
+    const statusFilter = makeEl("select"); statusFilter.id = "history-status-filter";
+    const typeFilter = makeEl("select"); typeFilter.id = "history-type-filter";
+    const pane = makeEl("div"); pane.id = "run-inspector";
+    for (const el of [srStatus, srAlert, runsContainer, runsCount, searchEl, statusFilter, typeFilter, pane]) {{
+      root.appendChild(el);
+    }}
+    const findById = (n, id) => n.id === id ? n : (n.children || []).reduce((a, c) => a || findById(c, id), null);
+    globalThis.Node = Object;
+    globalThis.HTMLElement = Object;
+    globalThis.CSS = {{ escape: (s) => s }};
+    globalThis.window = {{ matchMedia: () => ({{ matches: false }}) }};
+    globalThis.requestAnimationFrame = () => {{}};
+    globalThis.document = {{
+      activeElement: null,
+      getElementById: (id) => findById(root, id),
+      createElement: (tag) => makeEl(tag),
+      createElementNS: (_ns, tag) => makeEl(tag),
+      createTextNode: (t) => ({{ textContent: String(t) }}),
+    }};
+
+    let mockRuns = [
+      {{ run_id: "r1", model: "a/m1", status: "completed", run_type: "tool_eval", final_score: 90, created_at: "2026-01-01T00:00:00Z" }},
+    ];
+    globalThis.fetch = async (url) => ({{
+      ok: true,
+      status: 200,
+      headers: {{ get: () => "application/json" }},
+      json: async () => (String(url).startsWith("/api/runs?") ? {{ runs: mockRuns }} : {{ run: null }}),
+    }});
+
+    const {{ announce, announceFilterResult }} = await import({json.dumps(dom_url)});
+    const {{ state }} = await import({json.dumps(state_url)});
+    const {{ loadRunsList }} = await import({json.dumps(rail_url)});
+    const {{ renderInspector }} = await import({json.dumps(inspector_url)});
+
+    // 1. Debounced coalescing and explicit announce() cancellation.
+    announceFilterResult("First", {{ delay: 250 }});
+    announceFilterResult("Second", {{ delay: 250 }});
+    flushTimers();
+    if (srStatus.textContent !== "Second") throw new Error(`expected coalesced 'Second', got ${{srStatus.textContent}}`);
+    // Consecutive identical announcement clears #sr-status before writing again.
+    srStatus.textWrites.length = 0;
+    announceFilterResult("Second", {{ delay: 0 }});
+    flushTimers();
+    if (srStatus.textWrites[0] !== "" || srStatus.textWrites[1] !== "Second") {{
+      throw new Error(`expected clear-then-set for repeat message, got ${{JSON.stringify(srStatus.textWrites)}}`);
+    }}
+    // Direct announce() cancels any pending filter timer.
+    announceFilterResult("Stale filter", {{ delay: 250 }});
+    announce("Deleted 1 run");
+    flushTimers();
+    if (srStatus.textContent !== "Deleted 1 run") {{
+      throw new Error(`stale filter overwrote announce(): ${{srStatus.textContent}}`);
+    }}
+
+    // 2. Runs rail: programmatic loadRunsList() is silent; user-initiated announces counts and empty state.
+    srStatus.textContent = "";
+    state.inspector.phase = "ready";
+    await loadRunsList();
+    flushTimers();
+    if (srStatus.textContent !== "") throw new Error("programmatic loadRunsList() must stay silent");
+
+    await loadRunsList({{ announceResult: true }});
+    flushTimers();
+    if (srStatus.textContent !== "Showing 1 matching run") {{
+      throw new Error(`unexpected runs rail count announcement: ${{srStatus.textContent}}`);
+    }}
+
+    mockRuns = [];
+    await loadRunsList({{ announceResult: true }});
+    flushTimers();
+    if (srStatus.textContent !== "No matching runs") {{
+      throw new Error(`unexpected runs rail empty announcement: ${{srStatus.textContent}}`);
+    }}
+
+    // 3. Inspector scenario filter pills announce visible count and zero-match empty state.
+    srStatus.textContent = "";
+    state.inspector = {{
+      phase: "ready",
+      runId: "r1",
+      run: {{
+        run_id: "r1",
+        model: "acme/m1",
+        status: "completed",
+        run_type: "tool_eval",
+        final_score: 50,
+        scores: {{
+          final_score: 50,
+          passed: 1,
+          partial: 0,
+          failed: 1,
+          scenario_results: [
+            {{ scenario_id: "TC-01", title: "One", category: "A", status: "pass", points: 2, max_points: 2, summary: "ok" }},
+            {{ scenario_id: "TC-02", title: "Two", category: "A", status: "fail", points: 0, max_points: 2, summary: "bad" }},
+          ],
+        }},
+      }},
+    }};
+    state.scenarioFilter = "all";
+    renderInspector();
+    flushTimers();
+    if (srStatus.textContent !== "") throw new Error("initial renderInspector must stay silent");
+
+    const failBtn = queryAll(pane, "button").find((b) => b.children.some((c) => c.textContent === "Fail"));
+    if (!failBtn) throw new Error("missing Inspector Fail filter pill");
+    failBtn.listeners.click[0]();
+    flushTimers();
+    if (srStatus.textContent !== "Showing 1 of 2 scenarios for Fail") {{
+      throw new Error(`unexpected Inspector Fail announcement: ${{srStatus.textContent}}`);
+    }}
+    const partialBtn = queryAll(pane, "button").find((b) => b.children.some((c) => c.textContent === "Partial"));
+    partialBtn.listeners.click[0]();
+    flushTimers();
+    if (srStatus.textContent !== "No scenarios match Partial") {{
+      throw new Error(`unexpected Inspector Partial announcement: ${{srStatus.textContent}}`);
     }}
     """
     proc = subprocess.run(  # noqa: S603

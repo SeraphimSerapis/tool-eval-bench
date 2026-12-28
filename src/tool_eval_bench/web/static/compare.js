@@ -2,6 +2,7 @@
 
 import {
   announce,
+  announceFilterResult,
   byId,
   cssEscape,
   h,
@@ -511,7 +512,15 @@ export function renderCompareView(toolRuns) {
           state.compareFilter,
           (id) => {
             state.compareFilter = id;
+            const picked = filters.find(([fid]) => fid === id) || filters[0];
+            const count = all.filter(picked[2]).length;
             renderCompareView(toolRuns);
+            announceFilterResult(
+              count === 0
+                ? `No scenario deltas match ${picked[1]}`
+                : `Showing ${count} of ${all.length} scenario delta${all.length === 1 ? "" : "s"} for ${picked[1]}`,
+              { delay: 0 }
+            );
           },
           "Filter scenario deltas"
         ),

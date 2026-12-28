@@ -2,6 +2,7 @@
 
 import {
   absTime,
+  announceFilterResult,
   byId,
   cssEscape,
   fmtFigure,
@@ -600,7 +601,15 @@ export function renderInspector(opts = {}) {
             state.scenarioFilter,
             (id) => {
               state.scenarioFilter = id;
+              const picked = SCENARIO_FILTERS.find(([fid]) => fid === id) || SCENARIO_FILTERS[0];
+              const count = results.filter(picked[2]).length;
               preserveScroll(pane, () => renderInspector());
+              announceFilterResult(
+                count === 0
+                  ? `No scenarios match ${picked[1]}`
+                  : `Showing ${count} of ${total} scenario${total === 1 ? "" : "s"} for ${picked[1]}`,
+                { delay: 0 }
+              );
             },
             "Filter scenarios"
           ),
