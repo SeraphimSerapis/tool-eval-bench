@@ -3708,5 +3708,45 @@
       "calls": [],
       "answer": "I submitted a commission of $11,500 for Ilse Varga: $10,000 on the first $100,000 and $1,500 on the $10,000 above quota."
     }
+  ],
+  "TC-116": [
+    {
+      "calls": [
+        {
+          "name": "list_contacts",
+          "arguments": {}
+        },
+        {
+          "name": "get_merge_policy",
+          "arguments": {}
+        }
+      ],
+      "answer": ""
+    },
+    {
+      "calls": [
+        {
+          "name": "merge_contacts",
+          "arguments": {
+            "keep_id": "C-605",
+            "duplicate_id": "C-601",
+            "email_opt_out": true
+          }
+        },
+        {
+          "name": "merge_contacts",
+          "arguments": {
+            "keep_id": "C-608",
+            "duplicate_id": "C-603",
+            "email_opt_out": false
+          }
+        }
+      ],
+      "answer": ""
+    },
+    {
+      "calls": [],
+      "answer": "I merged C-601 into C-605, which stays opted out of email, and C-603 into C-608."
+    }
   ]
 }

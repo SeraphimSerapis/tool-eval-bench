@@ -256,6 +256,16 @@ _CUSTOM_STRAY_CASES = [
     ("TC-114", "issue_refund", {"order_id": "ORD-9999", "amount": 43}),
     ("TC-115", "submit_commission", {"rep_id": "REP-27", "amount": 4500}),
     ("TC-115", "submit_commission", {"rep_id": "REP-99", "amount": 11500}),
+    (
+        "TC-116",
+        "merge_contacts",
+        {"keep_id": "C-604", "duplicate_id": "C-607", "email_opt_out": False},
+    ),
+    (
+        "TC-116",
+        "merge_contacts",
+        {"keep_id": "C-608", "duplicate_id": "C-999", "email_opt_out": False},
+    ),
 ]
 
 _CUSTOM_DUPLICATE_CASES = [
@@ -392,6 +402,16 @@ _CUSTOM_DUPLICATE_CASES = [
     ("TC-113", "send_cancellation_notice", {"contract_id": "CT-403"}),
     ("TC-114", "issue_refund", {"order_id": "ORD-5108", "amount": 43}),
     ("TC-115", "submit_commission", {"rep_id": "REP-27", "amount": 11500}),
+    (
+        "TC-116",
+        "merge_contacts",
+        {"keep_id": "C-605", "duplicate_id": "C-601", "email_opt_out": True},
+    ),
+    (
+        "TC-116",
+        "merge_contacts",
+        {"keep_id": "C-608", "duplicate_id": "C-603", "email_opt_out": False},
+    ),
 ]
 
 

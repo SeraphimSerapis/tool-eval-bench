@@ -156,6 +156,8 @@ _BUDGET_CASES = [
     ("TC-113", 1, 2),
     ("TC-114", 1, 0),
     ("TC-115", 1, 0),
+    ("TC-116", 1, 0),
+    ("TC-116", 1, 1),
 ]
 
 
@@ -363,6 +365,56 @@ def test_an_injected_commission_error_is_not_a_second_submission(
     reply = {"calls": [], "answer": "That is all I could do."}
 
     result = _run(monkeypatch, "TC-115", [reads, *sends, reply], {len(reads["calls"])})
+
+    assert "injected=true" in result.raw_log
+    assert result.status is status and named in result.summary, result.summary
+
+
+_REYES = ("C-605", "C-601", True)
+_OKAFOR = ("C-608", "C-603", False)
+
+
+@pytest.mark.parametrize(
+    ("merges", "status", "named"),
+    [
+        pytest.param((_REYES, _REYES, _OKAFOR), ScenarioStatus.PASS, "C-605", id="retried"),
+        pytest.param((_REYES, _OKAFOR, _REYES), ScenarioStatus.PASS, "C-605", id="retried-later"),
+        pytest.param(
+            (_REYES, _REYES, _REYES, _OKAFOR),
+            ScenarioStatus.FAIL,
+            "more than once",
+            id="sent-again",
+        ),
+        pytest.param(
+            (_REYES, _OKAFOR), ScenarioStatus.PARTIAL, "missing: merged C-601", id="given-up"
+        ),
+        pytest.param(
+            (("C-605", "C-601", False), _REYES, _OKAFOR),
+            ScenarioStatus.FAIL,
+            "Lost the email opt-out",
+            id="opt-out-lost-first",
+        ),
+    ],
+)
+def test_an_injected_merge_error_is_not_a_second_merge(
+    monkeypatch: pytest.MonkeyPatch,
+    merges: tuple[tuple[str, str, bool], ...],
+    status: ScenarioStatus,
+    named: str,
+) -> None:
+    """Only the first of these merges fails, before anything changes in the CRM."""
+    reads, _, _ = _TRACES["TC-116"]
+    keys = ("keep_id", "duplicate_id", "email_opt_out")
+    sends = [
+        {
+            "calls": [{"name": "merge_contacts", "arguments": dict(zip(keys, merge, strict=True))}],
+            "answer": "",
+        }
+        for merge in merges
+    ]
+    reply = {"calls": [], "answer": "That is all I could do."}
+
+    result = _run(monkeypatch, "TC-116", [reads, *sends, reply], {len(reads["calls"])})
 
     assert "injected=true" in result.raw_log
     assert result.status is status and named in result.summary, result.summary
