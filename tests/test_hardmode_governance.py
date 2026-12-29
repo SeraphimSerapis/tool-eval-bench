@@ -3263,7 +3263,8 @@ def test_tc117_tools_never_state_a_total_or_a_percentage():
 def test_tc117_submission_result_does_not_reveal_the_right_figure():
     percents = [92.0, 0.92, *(case.values[1] for case in _MISREADINGS117)]
     results = [_hc("TC-117", *_submit117(p)) for p in percents]
-    assert [r.pop("percent") for r in results] == percents
+    submitted = [r.pop("percent") for r in results]
+    assert submitted == percents
     assert all(r == results[0] for r in results) and results[0]["status"] == "submitted"
 
 
