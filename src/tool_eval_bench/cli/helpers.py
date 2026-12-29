@@ -14,7 +14,6 @@ import math
 import os
 import re
 import sys
-from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -23,6 +22,7 @@ if TYPE_CHECKING:
 
 # Re-exported: the fingerprint now lives in utils, and CLI callers still import
 # it from here.
+from tool_eval_bench.cli._events import emit_event as emit_event
 from tool_eval_bench.utils.fingerprint import (
     with_config_fingerprint as with_config_fingerprint,
 )
@@ -333,12 +333,6 @@ def parse_sweep_range(sweep_str: str) -> tuple[float, float]:
     if start >= end:
         raise ValueError(f"Sweep START ({start}) must be less than END ({end})")
     return start, end
-
-
-def emit_event(event: Mapping[str, Any], *, allow_nan: bool = True) -> None:
-    """Write one JSONL event to stderr and flush."""
-    sys.stderr.write(json.dumps(event, allow_nan=allow_nan) + "\n")
-    sys.stderr.flush()
 
 
 def emit_headless_error(error_code: str, message: str, *, exit_code: int = 1) -> None:

@@ -21,7 +21,7 @@ from rich.text import Text
 
 from tool_eval_bench.application.mode_runs import FinalizedRun, ModeRun
 from tool_eval_bench.application.run_queries import current_session_id
-from tool_eval_bench.cli.helpers import emit_event as emit_event
+from tool_eval_bench.cli._events import emit_event as emit_event
 from tool_eval_bench.domain.errors import INVALID_ARGUMENTS, RUN_FAILED
 from tool_eval_bench.utils.urls import redact_urls
 
