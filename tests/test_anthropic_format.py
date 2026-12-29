@@ -713,6 +713,77 @@ def test_anthropic_empty_deltas_and_non_empty_ttft(delta: dict[str, Any]) -> Non
     assert stamped.ttft_ms is not None and stamped.content == "Hi"
 
 
+@pytest.mark.parametrize(
+    ("content_block", "expected_content", "expected_reasoning", "expect_ttft"),
+    [
+        pytest.param(
+            {"type": "text", "text": "Hello world"},
+            "Hello world",
+            None,
+            True,
+            id="populated-text-start",
+        ),
+        pytest.param(
+            {"type": "thinking", "thinking": "Let me reason"},
+            "",
+            "Let me reason",
+            True,
+            id="populated-thinking-start",
+        ),
+        pytest.param(
+            {"type": "text", "text": ""},
+            "",
+            None,
+            False,
+            id="empty-text-start",
+        ),
+        pytest.param(
+            {"type": "thinking", "thinking": "", "signature": "sig=="},
+            "",
+            None,
+            False,
+            id="empty-thinking-with-signature-start",
+        ),
+    ],
+)
+def test_anthropic_populated_start_blocks_stamp_ttft(
+    content_block: dict[str, Any],
+    expected_content: str,
+    expected_reasoning: str | None,
+    expect_ttft: bool,
+) -> None:
+    res = _stream(
+        _events(
+            _cbs(0, content_block),
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+        )
+    )
+    assert (res.content, res.reasoning) == (expected_content, expected_reasoning)
+    assert (res.ttft_ms is not None) is expect_ttft
+
+
+def test_anthropic_populated_start_block_preserves_earliest_ttft_over_later_delta(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tool_eval_bench.adapters import anthropic as anthropic_mod
+
+    ticks = iter([10.0, 10.025, 10.150, 10.200])
+    monkeypatch.setattr(anthropic_mod.time, "perf_counter", lambda: next(ticks))
+    monkeypatch.setattr(http_retry.time, "perf_counter", lambda: next(ticks))
+
+    res = _stream(
+        _events(
+            _cbs(0, {"type": "text", "text": "Hello"}),
+            _cbd(0, {"type": "text_delta", "text": " world"}),
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+        )
+    )
+    assert res.content == "Hello world"
+    assert res.ttft_ms == pytest.approx(25.0)
+
+
 @pytest.mark.asyncio
 async def test_anthropic_end_to_end_request_building_retries_and_cache(
     monkeypatch: pytest.MonkeyPatch,

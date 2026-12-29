@@ -307,12 +307,13 @@ def check_json_format(response: str, kwargs: dict) -> bool:
         return False
 
 
+_TITLE_RE = re.compile(r"<<((?:[^<>\n]++|<(?!<)|>(?!>))*+)>>")
+
+
 @register("detectable_format:title")
 def check_title(response: str, kwargs: dict) -> bool:
     """Require a non-empty title wrapped in double angular brackets, e.g. ``<<poem of joy>>``."""
-    return any(
-        title.lstrip("<").rstrip(">").strip() for title in re.findall(r"<<[^\n]+>>", response)
-    )
+    return any(m.group(1).lstrip("<").rstrip(">").strip() for m in _TITLE_RE.finditer(response))
 
 
 @register("detectable_format:multiple_sections")
@@ -885,7 +886,8 @@ def check_response_language(response: str, kwargs: dict) -> bool:
         if primary:
             lang = _LANGUAGE_ALIASES.get(primary, primary)
 
-    letters = [char for char in response if char.isalpha()]
+    normalized = unicodedata.normalize("NFC", response)
+    letters = [char for char in normalized if char.isalpha()]
     if not letters:
         return False
 
@@ -896,7 +898,7 @@ def check_response_language(response: str, kwargs: dict) -> bool:
     if lang in _LATIN_MARKERS:
         if not has_majority(_is_latin_letter):
             return False
-        words = set(re.findall(r"[^\W\d_]+", response.casefold(), re.UNICODE))
+        words = set(re.findall(r"[^\W\d_]+", normalized.casefold(), re.UNICODE))
         target_hits = len(words & _LATIN_MARKERS[lang])
         if target_hits < 2:
             return False
@@ -909,7 +911,7 @@ def check_response_language(response: str, kwargs: dict) -> bool:
     if lang == "en":
         if not has_majority(_is_latin_letter):
             return False
-        words = set(re.findall(r"[^\W\d_]+", response.casefold(), re.UNICODE))
+        words = set(re.findall(r"[^\W\d_]+", normalized.casefold(), re.UNICODE))
         en_hits = len(words & _ENGLISH_MARKERS)
         return not any(
             (other_hits := len(words & markers)) >= 2 and other_hits > en_hits

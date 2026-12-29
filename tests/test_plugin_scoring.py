@@ -2214,3 +2214,122 @@ def test_plugin_runner_shared_extra_params_and_completion_summary_fields() -> No
         "incomplete": True,
     }
     assert completion_summary_fields(total=0, errors=0)["completion_rate"] == 0.0
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Boxed unit exponents (^2, ^{2}, ^3, ², ³, negative exponents, sci + unit exponent).
+        (r"\boxed{42 \text{ km}^2}", (42.0, "boxed")),
+        (r"\boxed{42 \text{ m/s}^2}", (42.0, "boxed")),
+        (r"\boxed{42 \text{ ft}^{2}}", (42.0, "boxed")),
+        (r"\boxed{42 \text{ m}^3}", (42.0, "boxed")),
+        (r"\boxed{42 \text{ cm}^{3}}", (42.0, "boxed")),
+        (r"\boxed{42 \text{ km}²}", (42.0, "boxed")),
+        (r"\boxed{42 \text{ m}³}", (42.0, "boxed")),
+        (r"\boxed{42 \text{ s}^{-1}}", (42.0, "boxed")),
+        (r"\boxed{1.5 \times 10^{3} \text{ m/s}^2}", (1500.0, "boxed")),
+        # Numeric exponent without a unit must not be stripped as a unit.
+        (r"\boxed{2^3}", (3.0, "last_number")),
+        # Double-negated, signed, and unbraced LaTeX fractions.
+        (r"\boxed{-\frac{-1}{2}}", (0.5, "boxed")),
+        (r"\boxed{-\frac{1}{-2}}", (0.5, "boxed")),
+        (r"\boxed{-\frac{-1}{-2}}", (-0.5, "boxed")),
+        (r"\boxed{+\frac{-1}{2}}", (-0.5, "boxed")),
+        (r"\boxed{-\$\frac{-1}{2}}", (0.5, "boxed")),
+        (r"\boxed{\frac12}", (0.5, "boxed")),
+        (r"\boxed{\dfrac12}", (0.5, "boxed")),
+        (r"\boxed{\tfrac34}", (0.75, "boxed")),
+        (r"\boxed{\frac 1 2}", (0.5, "boxed")),
+        (r"\boxed{\frac1{25}}", (0.04, "boxed")),
+        (r"\boxed{\frac{12}5}", (2.4, "boxed")),
+        (r"The answer is -\frac{-1}{2}.", (0.5, "answer_pattern")),
+        (r"#### -\frac{1}{-2}", (0.5, "marker")),
+        (r"The answer is \frac12.", (0.5, "answer_pattern")),
+        (r"#### \frac12", (0.5, "marker")),
+        (r"Total is 5\frac12", (5.5, "last_number")),
+        (r"Of 9 pies, \boxed{\frac10}", (None, "none")),
+        (r"\boxed{\frac123}", (None, "none")),
+        # Unpunctuated prose equations after an explicit answer cue.
+        ("The answer is 12 because 2 * 6 = 12. There are 2 baskets.", (12.0, "answer_pattern")),
+        ("The answer is 12 since 2 * 6 = 12. There are 2 baskets.", (12.0, "answer_pattern")),
+        (
+            "The answer is 12 apples because 2 * 6 = 12. There are 2 baskets.",
+            (12.0, "answer_pattern"),
+        ),
+        (
+            "The answer is **12** because 2 * 6 = 12. There are 2 baskets.",
+            (12.0, "answer_pattern"),
+        ),
+        ("The answer is 12 because x = 12. There are 2 baskets.", (12.0, "answer_pattern")),
+        ("The answer is 12 from 2 * 6 = 12. There are 2 baskets.", (12.0, "answer_pattern")),
+        ("The answer is 12 — 2 * 6 = 12. There are 2 baskets.", (12.0, "answer_pattern")),
+        # Existing parenthesized/comma prose and same-line calculations remain intact.
+        ("The final answer is 18 (since 9 * 2 = 18) for 3 days.", (18.0, "answer_pattern")),
+        ("**Answer:** 18, because 3 * 6 = 18, not 20.", (18.0, "answer_pattern")),
+        ("The answer is: 9 * 2 = 18", (18.0, "last_number")),
+        ("**Answer:** 9 eggs * $2 = $18", (18.0, "last_number")),
+        ("The answer is: 9 = 9", (9.0, "last_number")),
+        ("The answer is: **9** * 2 = 18", (18.0, "last_number")),
+    ],
+)
+def test_gsm8k_unit_exponents_fractions_and_prose_equations(
+    text: str, expected: tuple[float | None, str]
+) -> None:
+    import math
+
+    actual_val, actual_method = gsm8k_extract(text)
+    exp_val, exp_method = expected
+    assert actual_method == exp_method
+    if exp_val is None:
+        assert actual_val is None
+    else:
+        assert actual_val is not None and math.isclose(actual_val, exp_val, rel_tol=1e-9)
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        ("The answer is **Option B**, not C.", ("B", "answer_pattern")),
+        ("Final answer: **Choice B**, not D.", ("B", "answer_pattern")),
+        ("The answer is *(Option B)*, not D.", ("B", "answer_pattern")),
+        ("The answer is **Option (B)**, not D.", ("B", "answer_pattern")),
+        ("The answer is **Option A** followed by prose.", ("A", "answer_pattern")),
+        ("Answer: **Option B**, not C.", ("B", "answer_pattern")),
+        ("I choose **Option B** over C.", ("B", "answer_pattern")),
+        ("Choose **Choice B**, not D.", ("B", "answer_pattern")),
+        ("The answer is **Letter B**, not C.", ("B", "answer_pattern")),
+        ("The answer is __Option #B__, not C.", ("B", "answer_pattern")),
+        ("The answer is `Option A` followed by prose.", ("A", "answer_pattern")),
+        ("The answer is (Option A) followed by prose.", ("A", "answer_pattern")),
+        ("The answer is **Option** **A** followed by prose.", ("A", "answer_pattern")),
+        ("The answer is **Option b**.", ("B", "answer_pattern")),
+        # Negative guards: indefinite-article prose must still fail closed.
+        ("The answer is **Option A ball rolls down.**", (None, "none")),
+        ("The answer is **Option** A ball rolls down.", (None, "none")),
+        ("Answer: option A ball rolls down", (None, "none")),
+    ],
+)
+def test_mcq_emphasized_option_qualifiers(response: str, expected: tuple[str | None, str]) -> None:
+    assert mmlu_extract(response) == expected
+    assert mmlu_pro_extract(response, num_options=4) == expected
+
+
+def test_mcq_pro_emphasized_option_i_and_hostile_parens_linear_time() -> None:
+    import time
+
+    assert mmlu_pro_extract("The answer is **Option I** followed by prose.") == (
+        "I",
+        "answer_pattern",
+    )
+    assert mmlu_pro_extract("The answer is *(Option I)* followed by prose.") == (
+        "I",
+        "answer_pattern",
+    )
+    assert mmlu_pro_extract("The answer is **Option I cannot solve this.**") == (None, "none")
+    assert mmlu_pro_extract("The answer is **Option H**.", num_options=4) == (None, "none")
+
+    t0 = time.perf_counter()
+    assert mmlu_extract("The answer is (" + "*" * 5000 + "!") == (None, "none")
+    assert mmlu_pro_extract("The answer is (" + "*" * 5000 + "!") == (None, "none")
+    assert time.perf_counter() - t0 < 0.25

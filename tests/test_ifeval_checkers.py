@@ -1054,3 +1054,80 @@ def test_constrained_response_overlapping_options(
         )
         is expected
     )
+
+
+@pytest.mark.parametrize(
+    ("language", "nfc_sample"),
+    [
+        pytest.param(
+            "vi",
+            "Xin chào bạn! Cảm ơn bạn rất nhiều vì đã giúp đỡ tôi hôm nay.",
+            id="nfd-vi",
+        ),
+        pytest.param(
+            "pt",
+            "Olá! Obrigado pela mensagem. Como você está hoje? Não podemos ir.",
+            id="nfd-pt",
+        ),
+        pytest.param(
+            "fi",
+            "Hei! Miten menee tänään? Kyllä, minä myös olen hyvä. Nähdään!",
+            id="nfd-fi",
+        ),
+        pytest.param(
+            "es",
+            "¡Hola! ¿Cómo estás? Buenos días, está muy bien.",
+            id="nfd-es",
+        ),
+        pytest.param(
+            "ko",
+            "안녕하세요 세계 한국어 텍스트입니다",
+            id="nfd-ko",
+        ),
+    ],
+)
+def test_response_language_accepts_nfd_and_rejects_nfd_foreign_as_english(
+    language: str, nfc_sample: str
+) -> None:
+    import unicodedata
+
+    nfd_sample = unicodedata.normalize("NFD", nfc_sample)
+    assert nfd_sample != nfc_sample
+    assert check_instruction("language:response_language", nfc_sample, {"language": language})
+    assert check_instruction("language:response_language", nfd_sample, {"language": language})
+    assert not check_instruction("language:response_language", nfd_sample, {"language": "en"})
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        pytest.param("<<>> hello <<>>", False, id="empty-brackets-bridge"),
+        pytest.param("<< >> hello << >>", False, id="whitespace-brackets-bridge"),
+        pytest.param("<<>> bitshift x >> 2", False, id="empty-brackets-bitshift"),
+        pytest.param("<< >> bitshift x >> 2", False, id="whitespace-brackets-bitshift"),
+        pytest.param("<<<>>> hello <<<>>>", False, id="triple-empty-brackets-bridge"),
+        pytest.param("<<>> <<Real Title>>", True, id="empty-then-valid-title"),
+        pytest.param("<<A < B and C > D>>", True, id="single-angle-brackets-inside-title"),
+        pytest.param("<<<My Title>>>", True, id="triple-wrapped-valid-title"),
+    ],
+)
+def test_title_rejects_bridged_empty_brackets_and_runs_linear_time(
+    response: str, expected: bool
+) -> None:
+    assert check_instruction("detectable_format:title", response, {}) is expected
+
+
+def test_title_linear_time_on_hostile_unclosed_brackets() -> None:
+    import time
+
+    hostile_inputs = [
+        "<<" + "a" * 50_000,
+        "<< " * 25_000,
+        "<" * 50_000,
+        "<<" + "<a" * 25_000,
+        "<<>> " * 10_000,
+    ]
+    t0 = time.perf_counter()
+    for text in hostile_inputs:
+        assert check_instruction("detectable_format:title", text, {}) is False
+    assert time.perf_counter() - t0 < 0.25

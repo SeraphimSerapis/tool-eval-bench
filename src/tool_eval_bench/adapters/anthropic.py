@@ -690,7 +690,11 @@ class _AnthropicStreamAccumulator:
             self._stopped_empty_indices.discard(index)
             block = _block_from_start(event.get("content_block"))
             self.blocks[index] = block
-            if isinstance(block, _ToolUseBlock):
+            if (
+                isinstance(block, _ToolUseBlock)
+                or (isinstance(block, _TextBlock) and block.text)
+                or (isinstance(block, _ThinkingBlock) and block.thinking)
+            ):
                 self._stamp_ttft(started)
         elif kind == "content_block_delta":
             self._handle_delta(event, started)

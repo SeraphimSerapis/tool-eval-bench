@@ -109,12 +109,35 @@ def _bare_letter_pattern(letter_class: str, valid_letters: str) -> str:
     return rf"(?:{emph_letter}|{EMPH}(?:{'|'.join(parts)}))"
 
 
+def _emphasized_qualified_letter_pattern(letter_class: str) -> str:
+    """Match Markdown-emphasized or parenthesized ``Option B`` / ``(Option B)`` / ``Option (B)``."""
+    lc = letter_class.lower()
+    inner = (
+        r"(?i:option|choice|letter)[ \t]++(?:#[ \t]*+)?"
+        rf"(?:\(([{letter_class}{lc}])\)|([{letter_class}{lc}]))\.?"
+    )
+    paren_inner = rf"\({EMPH}{inner}{EMPH}\)"
+    return (
+        rf"(?:\*\*\*(?:{inner}|{paren_inner})\*\*\*"
+        rf"|\*\*(?:{inner}|{paren_inner})\*\*"
+        rf"|\*(?:{inner}|{paren_inner})\*"
+        rf"|__(?:{inner}|{paren_inner})__"
+        rf"|_(?:{inner}|{paren_inner})_"
+        rf"|`(?:{inner}|{paren_inner})`"
+        rf"|{paren_inner})"
+        r"(?!['’][A-Za-z])"
+    )
+
+
 def build_cue_patterns(letter_class: str, valid_letters: str) -> MCQCuePatterns:
     """Compile shared MCQ answer-cue regexes for a range like ``'A-D'`` or ``'A-J'``."""
     lc = letter_class.lower()
     letter = _bare_letter_pattern(letter_class, valid_letters)
     after_sep = rf"(?:{EMPH}\s++|\s*+)"
-    qualifier = rf"(?:(?i:option|choice|letter){EMPH}[ \t]++(?:#[ \t]*+)?)?"
+    qualifier = rf"(?:{EMPH}(?i:option|choice|letter){EMPH}[ \t]++(?:#[ \t]*+)?)?"
+    qualified_letter = (
+        rf"(?:{_emphasized_qualified_letter_pattern(letter_class)}|{qualifier}{letter})"
+    )
     boxed_inner = (
         rf"(?:(?i:option|choice|letter)[ \t]++)?\(?([{letter_class}{lc}])\)?\.?"
         rf"|\(([{letter_class}])\)(?:[ \t]*+[.:-][ \t]*+|[ \t]++)\S[^}}]*+"
@@ -127,15 +150,15 @@ def build_cue_patterns(letter_class: str, valid_letters: str) -> MCQCuePatterns:
         ),
         final_answer_re=re.compile(
             rf"(?i:final\s+answer|i\s+(?:choose|select|pick)){EMPH}\s*+"
-            rf"(?:(?i:is|:){after_sep})?{qualifier}{letter}"
+            rf"(?:(?i:is|:){after_sep})?{qualified_letter}"
         ),
         answer_is_re=re.compile(
-            rf"(?i:(?:the\s+)?answer\s+is){EMPH}\s*+(?::{after_sep})?{qualifier}{letter}"
+            rf"(?i:(?:the\s+)?answer\s+is){EMPH}\s*+(?::{after_sep})?{qualified_letter}"
         ),
-        answer_colon_re=re.compile(rf"(?i:answer){EMPH}\s*+:{after_sep}{qualifier}{letter}"),
+        answer_colon_re=re.compile(rf"(?i:answer){EMPH}\s*+:{after_sep}{qualified_letter}"),
         selection_re=re.compile(
-            rf"(?i:(?:choose|select|pick)\s++{qualifier}|"
-            rf"(?:option|choice|letter){EMPH}\s*+(?:is{EMPH}\s*+:?|:){after_sep}){letter}"
+            rf"(?:(?i:choose|select|pick)\s++{qualified_letter}"
+            rf"|(?i:option|choice|letter){EMPH}\s*+(?:(?i:is){EMPH}\s*+:?|:){after_sep}{letter})"
         ),
     )
 
