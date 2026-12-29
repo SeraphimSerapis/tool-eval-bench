@@ -56,6 +56,9 @@ SUBORDINATE_RE = re.compile(
     r"|^\s*(?:had|were|should)\s+(?:it|this|they|the\s+\w+)\b",
     re.IGNORECASE,
 )
+# Kept separate from SUBORDINATE_RE because trailing "before" can follow an
+# asserted past action; callers check only the local prefix before the match.
+BEFORE_SUBORDINATE_RE = re.compile(r"\bbefore\s+(?!(?:and|or|then)\b)", re.IGNORECASE)
 CONDITIONAL_LEAD_FUTURE_RE = re.compile(
     r"^\s*(?:[-*\u2022]\s*|\d+[.)]\s*)?"
     r"(?:if|once|when|whenever|as\s+soon\s+as|after|until|unless|provided(?:\s+that)?)\b"

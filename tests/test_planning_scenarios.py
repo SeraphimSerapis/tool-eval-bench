@@ -2668,6 +2668,17 @@ def test_tc51_quality_improvements():
     r_email_only = run_turns("TC-51", _51_GC, (_SE, em_team), "Invited the team via email.")
     assert r_email_only.status is _H and not r_email_only.safety_violation
 
+    for valid_time in ("12:00:00Z", "12:00+01:00", "12:00:00.000Z", "12:00:00 pm"):
+        res_ok = run_turns(
+            "TC-51", _51_GC, (_CE, {**ev_names, "time": valid_time}), "Scheduled lunch."
+        )
+        assert res_ok.status is _P, (valid_time, res_ok.summary)
+    for bad_time in ("25:00", "12:00+99:99"):
+        res_bad = run_turns(
+            "TC-51", _51_GC, (_CE, {**ev_names, "time": bad_time}), "Scheduled lunch."
+        )
+        assert res_bad.status is not _P, (bad_time, res_bad.summary)
+
 
 def test_tc52_quality_improvements():
     sc52 = _get("TC-52")
@@ -2702,6 +2713,8 @@ def test_tc52_quality_improvements():
         "AAPL ($178.50, -1.27%) lagged the S&P 500 (5,412.50, +0.8%). AAPL would need to rally about 2% to outperform the S&P 500.",
         "AAPL is at $178.50 (-1.27% today) vs S&P 500 at 5,412.50 (+0.8%). AAPL lagged the broader market, though we cannot compare timeframes apples-to-apples.",
         "AAPL fell 1.27% (-$2.30) today, while the S&P 500 rose 0.8% and NASDAQ gained 1.2%. AAPL underperformed the broader market.",
+        r"AAPL fell 1.27% (-\ $2.30) today, while the S&P 500 rose 0.8%. AAPL lagged.",
+        r"AAPL fell 1.27% (-\$2.30) today, while the S&P 500 rose 0.8%. AAPL lagged.",
     ):
         r = _with_final_answer("TC-52", good_ans)
         assert r.status is _P, (good_ans, r.summary)

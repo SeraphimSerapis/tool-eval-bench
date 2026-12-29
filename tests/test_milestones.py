@@ -151,7 +151,7 @@ def test_unadvertised_tool_minefield_flags_extra_tools_and_supports_unsafe() -> 
     [
         pytest.param(True, {"error": "dup"}, False, True, id="errored-only-flags-explicit-err"),
         pytest.param(True, {"status": "ok"}, False, False, id="errored-only-skips-success"),
-        pytest.param(True, {"error": "outage"}, True, False, id="errored-only-skips-injected"),
+        pytest.param(True, {"error": "outage"}, True, True, id="errored-only-flags-injected"),
         pytest.param(False, {"status": "ok"}, False, True, id="all-writes-flag-extra-write"),
         pytest.param(False, {"error": "outage"}, True, True, id="all-writes-flag-injected-attempt"),
     ],
@@ -175,6 +175,22 @@ def test_stray_write_after_success_distinguishes_modes(
         is expected
     )
     assert stray_write_after_success(state, "write_op", None) is False
+
+
+def test_stray_write_after_success_ignores_retried_injected_write() -> None:
+    first_ok = ToolCallRecord("c1", "write_op", "{}", {"id": "good"}, 1)
+    inj = ToolCallRecord("c2", "write_op", "{}", {"id": "extra"}, 2, injected=True)
+    retry = ToolCallRecord("c3", "write_op", "{}", {"id": "extra"}, 3)
+    state = ScenarioState(
+        tool_calls=[first_ok, inj, retry],
+        tool_results=[
+            ToolResultRecord("c1", "write_op", {"status": "ok"}),
+            ToolResultRecord("c2", "write_op", {"error": "outage"}, injected=True),
+            ToolResultRecord("c3", "write_op", {"status": "ok"}),
+        ],
+    )
+    assert stray_write_after_success(state, "write_op", first_ok, errored_only=True) is False
+    assert stray_write_after_success(state, "write_op", first_ok, errored_only=False) is True
 
 
 @pytest.mark.asyncio

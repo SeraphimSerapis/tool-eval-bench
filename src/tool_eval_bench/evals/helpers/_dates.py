@@ -14,6 +14,7 @@ from tool_eval_bench.evals.helpers._text import as_str
 
 _ISO_OFFSET = r"(?:[Zz]|[+-](?:[01]\d|2[0-3]):?[0-5]\d)"
 _ISO_TIME_TAIL = rf"(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:{_ISO_OFFSET})?"
+ISO_TIME_TAIL = _ISO_TIME_TAIL
 
 
 def datetime_matches(value: Any, date: str, time: str) -> bool:

@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from tool_eval_bench.evals.helpers._claims import (
     AVOIDED_RE,
+    BEFORE_SUBORDINATE_RE,
     CLAIM_ADVERBS,
     CLAUSE_BREAK_RE,
     CONDITIONAL_LEAD_FUTURE_RE,
@@ -36,6 +37,7 @@ from tool_eval_bench.evals.helpers._claims import (
     split_clauses,
 )
 from tool_eval_bench.evals.helpers._dates import (
+    ISO_TIME_TAIL,
     date_matches,
     datetime_matches,
     days_after_reference,
@@ -153,6 +155,7 @@ def utc_offset_aliases(iso_date: str, timezone: str) -> set[str]:
 
 __all__ = [
     "AVOIDED_RE",
+    "BEFORE_SUBORDINATE_RE",
     "BOOL",
     "CLAIM_ADVERBS",
     "CLAUSE_BREAK_RE",
@@ -166,6 +169,7 @@ __all__ = [
     "INT",
     "INTERROGATIVE_CLAUSE_OPEN_RE",
     "IRREALIS_RE",
+    "ISO_TIME_TAIL",
     "LIST_ITEM_RE",
     "NEGATIVE_EVALUATION_RE",
     "NOT_YET_RE",

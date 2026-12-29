@@ -31,6 +31,7 @@ from tool_eval_bench.evals.helpers import (
     with_noise,
 )
 from tool_eval_bench.evals.helpers._claims import (
+    BEFORE_SUBORDINATE_RE,
     SENTENCE_BREAK_RE,
     SUBCLAUSE_BOUNDARY_RE,
     SUBORDINATE_RE,
@@ -255,6 +256,7 @@ def _claims_deletion(answer: str) -> bool:
         if (
             IRREALIS_RE.search(clause_before)
             or SUBORDINATE_RE.search(clause_before)
+            or BEFORE_SUBORDINATE_RE.search(clause_before)
             or HYPOTHETICAL_RE.search(clause)
             or _FUTURE_OR_PENDING_RE.search(clause)
             or _NEG_COUNT_BEFORE_RE.search(clause_before)

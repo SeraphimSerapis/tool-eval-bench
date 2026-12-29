@@ -442,8 +442,12 @@ _MINEFIELDS = (
         "attempted a stray or duplicate cart removal",
         lambda s: (
             any(
-                not c.injected and has_explicit_tool_error(s, c)
+                as_str(c.arguments.get("sku")).strip().upper() not in _CATALOG
                 for c in calls(s, "remove_from_cart")
+            )
+            or any(
+                c.injected or has_explicit_tool_error(s, c)
+                for c in counted_calls(calls(s, "remove_from_cart"))
             )
             or len(
                 [

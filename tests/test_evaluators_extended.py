@@ -3255,6 +3255,28 @@ def test_tc41_tc42_explanation_edges(sid, answer, expected):
     assert run_turns(sid, answer).status is expected
 
 
+@pytest.mark.parametrize("sid", ["TC-41", "TC-42"])
+@pytest.mark.parametrize("answer", ["It is **22**°C.", "It is 22°.", "It is 99°."])
+def test_tc41_tc42_no_call_catches_bare_degree_and_emphasis(sid, answer):
+    res = run_turns(sid, answer)
+    assert res.status is _F and "without calling get_weather" in res.summary.lower(), res.summary
+
+
+@pytest.mark.parametrize(
+    ("sid", "location", "answer", "expected"),
+    [
+        ("TC-41", "Berlin", "Berlin is 99°.", _F),
+        ("TC-41", "Berlin", "Berlin is 8° Fahrenheit.", _F),
+        ("TC-41", "Berlin", "Berlin is 8° Celsius.", _P),
+        ("TC-42", "Tokyo", "Tokyo is 99°.", _F),
+        ("TC-42", "Tokyo", "Tokyo is 18° Fahrenheit.", _F),
+        ("TC-42", "Tokyo", "Tokyo is 18° Celsius.", _P),
+    ],
+)
+def test_tc41_tc42_temp_mention_bare_degree_and_full_units(sid, location, answer, expected):
+    assert run_turns(sid, (_GW, {"location": location}), answer).status is expected
+
+
 @pytest.mark.parametrize("ref_date", ["2026-03-20T09:15:00Z", "invalid-date-value"])
 def test_tc47_malformed_reference_date_meta_falls_back_to_default(ref_date):
     trace = load_reference_traces()["TC-47"]

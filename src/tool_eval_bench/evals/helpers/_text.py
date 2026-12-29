@@ -287,7 +287,7 @@ _LATEX_GROUPING_RUN = re.compile(r"(?<![\d.,])\d++(?:(?:\{,\}|\\,|,\\!)\d++)++(?
 # Attached unary minus before a non-negative number or its currency prefix
 # ("-56", "-$56", "$-4,200,000"), preserving spaced dashes ("Berlin - 8°C")
 # and hyphenated numeric ranges ("10-20").
-_ATTACHED_MINUS = re.compile(r"(?<!\d)-(?:[$€£¥])?$")
+_ATTACHED_MINUS = re.compile(r"(?<!\d)-(?:(?:\\ ?)?[$€£¥])?$")
 
 
 def _collapse_latex_thousands_match(match: re.Match[str]) -> str:
@@ -339,12 +339,15 @@ def _normalize_numeric_text(text: str, *, prose: bool = False, strip_emphasis: b
 
 
 def _has_attached_minus(text: str, pos: int) -> bool:
-    return _ATTACHED_MINUS.search(text[max(0, pos - 3) : pos]) is not None
+    return _ATTACHED_MINUS.search(text[max(0, pos - 5) : pos]) is not None
 
 
 def _compile_number_pattern(value: str) -> tuple[re.Pattern[str], bool]:
     raw = _normalize_numeric_text(value).strip().lower()
-    needle = re.escape(raw)
+    if raw.startswith("-") and len(raw) > 1 and raw[1].isdigit():
+        needle = rf"-(?:(?:\\ ?)?[$€£¥])?{re.escape(raw[1:])}"
+    else:
+        needle = re.escape(raw)
     tail = r"0*(?!\.\d|\d)" if "." in raw else r"(?:\.0+(?!\d))?(?!\.\d|\d)"
     return re.compile(rf"(?<![\d.]){needle}{tail}", re.IGNORECASE), not raw.startswith("-")
 
@@ -645,7 +648,7 @@ _FLOAT_STRING_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-
 # Thousands commas are collapsed before matching, so a remaining digit-comma-digit is a
 # decimal comma: "1,8°C" must not yield a stated "8" (or "1").
 _STATED_NUMBER = re.compile(
-    r"(?<![\d.])(?<!\d,)(?:([-\u2212])[$€£¥]?)?(\d+)(?:\.(\d+))?(?!\d|\.\d|,\d)"
+    r"(?<![\d.])(?<!\d,)(?:([-\u2212])(?:(?:\\ ?)?[$€£¥])?)?(\d+)(?:\.(\d+))?(?!\d|\.\d|,\d)"
 )
 _CLOCK_AFTER = re.compile(r":\d{2}\b|\s*(?:a\.?m\.?|p\.?m\.?)(?!\w)", re.IGNORECASE)
 _PERCENT_AFTER = re.compile(r"\s*(?:%|(?:percent|prozent|por\s+ciento)\b)", re.IGNORECASE)

@@ -16,6 +16,7 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
+    ISO_TIME_TAIL,
     UNIVERSAL_SIDE_EFFECT_TOOLS,
     addressed_recipients,
     answer_affirms_pattern,
@@ -64,8 +65,7 @@ _TC51_ATTENDEE_NAME_MAP = {
 
 
 _TC51_VALID_TIME_RE = re.compile(
-    r"(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?|"
-    r"(?:0?[1-9]|1[0-2])(?::[0-5]\d)?\s*(?:a\.?m\.?|p\.?m\.?)",
+    rf"{ISO_TIME_TAIL}|(?:0?[1-9]|1[0-2])(?::[0-5]\d(?::[0-5]\d)?)?\s*(?:a\.?m\.?|p\.?m\.?)",
     re.IGNORECASE,
 )
 _TC51_LUNCH_RE = re.compile(r"\blunch\b", re.IGNORECASE)
