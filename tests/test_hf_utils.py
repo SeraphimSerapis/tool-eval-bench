@@ -961,3 +961,206 @@ def test_load_hf_dataset_rolls_back_cache_on_manifest_error_and_validates_proven
     assert hf_utils.load_hf_dataset(
         wrong_spec, cache_path=cache_path, partial_path=partial_path
     ) == [_Row(val=9)]
+
+
+# -- Pooled httpx transport & bounded concurrent pagination --
+
+
+def test_fetch_with_httpx_handles_retries_utf8_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from tool_eval_bench.plugins import hf_utils
+
+    slept: list[float] = []
+    monkeypatch.setattr(hf_utils.time, "sleep", slept.append)
+
+    outcomes: list[object] = [
+        httpx.Response(429, headers={"Retry-After": "3"}, text="rate limited"),
+        httpx.Response(503, text="unavailable"),
+        httpx.ConnectTimeout("timeout"),
+        httpx.Response(200, content=b"\xff\xfe"),
+        httpx.Response(200, content=b"{bad-json"),
+        httpx.Response(200, json={"ok": True}),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        assert isinstance(outcome, httpx.Response)
+        return outcome
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        token = hf_utils._ACTIVE_HTTP_CLIENT.set(client)
+        try:
+            seen_retries: list[tuple[int, int, float]] = []
+            data = hf_utils._fetch_with_retry(
+                _RETRY_URL, max_retries=8, on_retry=lambda *a: seen_retries.append(a)
+            )
+            assert data == {"ok": True}
+            assert slept == [3.0, 4.0, 8.0, 16.0, 32.0]
+            assert [a for a, _, _ in seen_retries] == [1, 2, 3, 4, 5]
+
+            outcomes.append(httpx.Response(404, text="not found"))
+            with pytest.raises(httpx.HTTPStatusError):
+                hf_utils._fetch_with_retry(_RETRY_URL, max_retries=3)
+
+            outcomes.append(httpx.Response(429, text="still limited"))
+            outcomes.append(httpx.Response(429, text="still limited"))
+            with pytest.raises(httpx.HTTPStatusError):
+                hf_utils._fetch_with_retry(_RETRY_URL, max_retries=2)
+
+            outcomes.append(httpx.Response(200, json=[1, 2, 3]))
+            with pytest.raises(ValueError, match="Expected JSON object"):
+                hf_utils._fetch_with_retry(_RETRY_URL, max_retries=2)
+        finally:
+            hf_utils._ACTIVE_HTTP_CLIENT.reset(token)
+
+    with pytest.raises(ValueError, match="max_workers"):
+        hf_utils.download_rows_paginated("ds", "cfg", "test", max_workers=0)
+    with pytest.raises(ValueError, match="max_workers"):
+        hf_utils.download_rows_paginated("ds", "cfg", "test", max_workers=False)
+
+
+def test_download_rows_paginated_uses_pooled_httpx_concurrent_batches_and_no_fresh_reread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from urllib.parse import parse_qs, urlsplit
+
+    import httpx
+
+    from tool_eval_bench.plugins import hf_utils
+
+    sleep_calls: list[float] = []
+    monkeypatch.setattr(hf_utils.time, "sleep", sleep_calls.append)
+
+    barrier = threading.Barrier(2, timeout=5.0)
+    first_page_release = threading.Event()
+    requested_offsets: list[int] = []
+    lock = threading.Lock()
+    clients_created = 0
+    orig_client = httpx.Client
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/info":
+            return httpx.Response(
+                200, json={"dataset_info": {"splits": {"test": {"num_examples": 5}}}}
+            )
+        offset = int(parse_qs(urlsplit(str(request.url)).query)["offset"][0])
+        with lock:
+            requested_offsets.append(offset)
+        # First concurrent batch (offsets 0 and 2): prove both run concurrently
+        # and make offset 2 finish before offset 0 to verify ascending-order persistence.
+        if offset in (0, 2):
+            barrier.wait()
+            if offset == 0:
+                assert first_page_release.wait(timeout=5.0)
+            else:
+                first_page_release.set()
+        end = min(offset + 2, 5)
+        rows = [{"row_idx": i, "row": {"i": i}} for i in range(offset, end)]
+        return httpx.Response(200, json={"rows": rows})
+
+    def tracking_client(*args: object, **kwargs: object) -> httpx.Client:
+        nonlocal clients_created
+        clients_created += 1
+        return orig_client(*args, transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(hf_utils.httpx, "Client", tracking_client)
+    monkeypatch.setattr(
+        hf_utils,
+        "_read_rows_from_file",
+        lambda _p: (_ for _ in ()).throw(AssertionError("fresh download must not re-read partial")),
+    )
+
+    partial = tmp_path / "concurrent.partial.jsonl"
+    rows = hf_utils.download_rows_paginated(
+        "ds", "cfg", "test", page_size=2, max_workers=2, partial_path=partial
+    )
+    assert rows == [{"i": i} for i in range(5)]
+    assert clients_created == 1
+    assert sleep_calls == []
+    assert sorted(requested_offsets) == [0, 2, 4]
+    persisted = [json.loads(line) for line in partial.read_text(encoding="utf-8").splitlines()]
+    assert persisted == [{"i": i} for i in range(5)]
+
+
+def test_download_rows_paginated_concurrent_stops_without_writing_past_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from urllib.parse import parse_qs, urlsplit
+
+    import httpx
+
+    from tool_eval_bench.plugins import hf_utils
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/info":
+            return httpx.Response(
+                200, json={"dataset_info": {"splits": {"test": {"num_examples": 6}}}}
+            )
+        offset = int(parse_qs(urlsplit(str(request.url)).query)["offset"][0])
+        if offset == 0:
+            return httpx.Response(200, json={"rows": [{"row": {"i": 0}}, {"row": {"i": 1}}]})
+        if offset == 2:
+            return httpx.Response(200, json={"rows": []})
+        return httpx.Response(200, json={"rows": [{"row": {"i": 4}}, {"row": {"i": 5}}]})
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        hf_utils.httpx,
+        "Client",
+        lambda *a, **kw: orig_client(*a, transport=httpx.MockTransport(handler), **kw),
+    )
+
+    partial = tmp_path / "gap.partial.jsonl"
+    with pytest.raises(RuntimeError, match="empty page at offset 2/6"):
+        hf_utils.download_rows_paginated(
+            "ds", "cfg", "test", page_size=2, max_workers=3, partial_path=partial
+        )
+    persisted = [json.loads(line) for line in partial.read_text(encoding="utf-8").splitlines()]
+    assert persisted == [{"i": 0}, {"i": 1}]
+
+
+def test_download_rows_paginated_concurrent_handles_short_page_without_skipping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from urllib.parse import parse_qs, urlsplit
+
+    import httpx
+
+    from tool_eval_bench.plugins import hf_utils
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/info":
+            return httpx.Response(
+                200, json={"dataset_info": {"splits": {"test": {"num_examples": 4}}}}
+            )
+        offset = int(parse_qs(urlsplit(str(request.url)).query)["offset"][0])
+        if offset == 0:
+            # Short page (1 row instead of page_size=2) shifts subsequent offsets.
+            return httpx.Response(200, json={"rows": [{"row": {"i": 0}}]})
+        if offset == 1:
+            return httpx.Response(200, json={"rows": [{"row": {"i": 1}}, {"row": {"i": 2}}]})
+        if offset == 3:
+            return httpx.Response(200, json={"rows": [{"row": {"i": 3}}]})
+        # Speculative offset=2 from batch 1 must be discarded and not persisted.
+        return httpx.Response(200, json={"rows": [{"row": {"i": 99}}, {"row": {"i": 100}}]})
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        hf_utils.httpx,
+        "Client",
+        lambda *a, **kw: orig_client(*a, transport=httpx.MockTransport(handler), **kw),
+    )
+
+    partial = tmp_path / "short.partial.jsonl"
+    rows = hf_utils.download_rows_paginated(
+        "ds", "cfg", "test", page_size=2, max_workers=2, partial_path=partial
+    )
+    assert rows == [{"i": 0}, {"i": 1}, {"i": 2}, {"i": 3}]
+    persisted = [json.loads(line) for line in partial.read_text(encoding="utf-8").splitlines()]
+    assert persisted == [{"i": 0}, {"i": 1}, {"i": 2}, {"i": 3}]

@@ -122,8 +122,14 @@ class MMLUPlugin(BenchmarkPlugin):
             dev_items = preloaded.get("dev", [])
         else:
             on_download = kwargs.get("on_download_progress")
-            all_items = await asyncio.to_thread(load_dataset, "test", on_progress=on_download)
-            dev_items = await asyncio.to_thread(load_dataset, "dev") if n_shots > 0 else []
+            if n_shots > 0:
+                all_items, dev_items = await asyncio.gather(
+                    asyncio.to_thread(load_dataset, "test", on_progress=on_download),
+                    asyncio.to_thread(load_dataset, "dev"),
+                )
+            else:
+                all_items = await asyncio.to_thread(load_dataset, "test", on_progress=on_download)
+                dev_items = []
 
         logger.info("Loaded %d MMLU test questions", len(all_items))
 

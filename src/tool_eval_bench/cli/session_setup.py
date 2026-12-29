@@ -585,62 +585,70 @@ def _prepare_context_pressure(target: _Target) -> _PressureFill | None:
 
     ratio = max(0.0, min(1.0, args.context_pressure or 0.0))
     try:
-        cfg = asyncio.run(
-            prepare_context_pressure(
-                base_url,
-                model,
-                api_key,
-                ratio=ratio,
-                context_size_override=args.context_size,
-                metrics_url=args.metrics_url,
-                client_factory=HTTPMeasurementClient,
-                reported_context=reported_context_window(target.run_context),
-                fill_tokens=fill_requested,
-            )
-        )
-        if (ratio > 0 or (fill_requested or 0) > 0) and cfg.fill_tokens < _MIN_FILL_TOKENS:
-            if cfg.fill_tokens == 0:
-                raise ValueError(
-                    f"--context-pressure {ratio:g} gives no filler in a "
-                    f"{cfg.detected_context:,}-token context window: "
-                    f"{_RESERVED_FOR_OUTPUT + _RESERVED_FOR_SCENARIO:,} tokens are reserved for "
-                    "output and the scenario, so either the window is too small or the ratio "
-                    "too low. Check --context-size; on llama.cpp the window is per slot (-c "
-                    "divided by --parallel)."
-                )
-            raise ValueError(
-                f"Context fill of {cfg.fill_tokens:,} tokens is below the minimum "
-                f"chunk size ({_MIN_FILL_TOKENS} tokens) and would inject no filler."
-            )
-
-        if not args.json and cfg.fill_tokens >= _MIN_FILL_TOKENS:
-            with Progress(
-                TextColumn("  [bold cyan]⚡ Filling context[/]"),
-                BarColumn(bar_width=40),
-                TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
-                TextColumn("[dim]{task.completed:,}/{task.total:,} tokens[/]"),
-                console=console,
-            ) as progress:
-                task = progress.add_task("fill", total=cfg.fill_tokens)
-                msgs = build_pressure_messages(
-                    cfg, on_chunk=lambda n: progress.update(task, completed=n), seed=args.seed
-                )
-        else:
-            msgs = build_pressure_messages(cfg, seed=args.seed)
-
         estimated: list[bool] = []
-        msgs, actual_fill = asyncio.run(
-            calibrate_pressure_messages(
-                msgs,
-                cfg.fill_tokens,
-                base_url,
-                model,
-                api_key,
-                client_factory=HTTPMeasurementClient,
-                seed=args.seed,
-                on_estimated=lambda: estimated.append(True),
-            )
-        )
+
+        async def _prepare_and_calibrate() -> tuple[Any, list[Any], int]:
+            async with HTTPMeasurementClient(
+                base_url=base_url, api_key=api_key, timeout=10.0
+            ) as client:
+                cfg = await prepare_context_pressure(
+                    base_url,
+                    model,
+                    api_key,
+                    ratio=ratio,
+                    context_size_override=args.context_size,
+                    metrics_url=args.metrics_url,
+                    client_factory=HTTPMeasurementClient,
+                    reported_context=reported_context_window(target.run_context),
+                    fill_tokens=fill_requested,
+                    client=client,
+                )
+                if (ratio > 0 or (fill_requested or 0) > 0) and cfg.fill_tokens < _MIN_FILL_TOKENS:
+                    if cfg.fill_tokens == 0:
+                        raise ValueError(
+                            f"--context-pressure {ratio:g} gives no filler in a "
+                            f"{cfg.detected_context:,}-token context window: "
+                            f"{_RESERVED_FOR_OUTPUT + _RESERVED_FOR_SCENARIO:,} tokens are reserved for "
+                            "output and the scenario, so either the window is too small or the ratio "
+                            "too low. Check --context-size; on llama.cpp the window is per slot (-c "
+                            "divided by --parallel)."
+                        )
+                    raise ValueError(
+                        f"Context fill of {cfg.fill_tokens:,} tokens is below the minimum "
+                        f"chunk size ({_MIN_FILL_TOKENS} tokens) and would inject no filler."
+                    )
+
+                if not args.json and cfg.fill_tokens >= _MIN_FILL_TOKENS:
+                    with Progress(
+                        TextColumn("  [bold cyan]⚡ Filling context[/]"),
+                        BarColumn(bar_width=40),
+                        TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+                        TextColumn("[dim]{task.completed:,}/{task.total:,} tokens[/]"),
+                        console=console,
+                    ) as progress:
+                        task = progress.add_task("fill", total=cfg.fill_tokens)
+                        msgs = build_pressure_messages(
+                            cfg,
+                            on_chunk=lambda n: progress.update(task, completed=n),
+                            seed=args.seed,
+                        )
+                else:
+                    msgs = build_pressure_messages(cfg, seed=args.seed)
+
+                msgs, actual_fill = await calibrate_pressure_messages(
+                    msgs,
+                    cfg.fill_tokens,
+                    base_url,
+                    model,
+                    api_key,
+                    client_factory=HTTPMeasurementClient,
+                    seed=args.seed,
+                    on_estimated=lambda: estimated.append(True),
+                    client=client,
+                )
+                return cfg, msgs, actual_fill
+
+        cfg, msgs, actual_fill = asyncio.run(_prepare_and_calibrate())
         pressure_cfg: dict[str, Any] = {
             "ratio": cfg.ratio,
             "fill_tokens": actual_fill,

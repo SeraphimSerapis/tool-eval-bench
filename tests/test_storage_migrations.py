@@ -222,7 +222,7 @@ def test_v5_database_migrates_to_v6_and_query_plans_use_indexes(tmp_path: Path) 
     with closing(sqlite3.connect(db_path)) as conn:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         indexes = {row[1] for row in conn.execute("PRAGMA index_list(scenario_runs)")}
-        assert version == _SCHEMA_VERSION == 7
+        assert version == _SCHEMA_VERSION == 8
         assert {
             "idx_scenario_runs_session_id",
             "idx_scenario_runs_type_status_created",
@@ -467,7 +467,7 @@ def test_v6_database_migrates_to_v7_backfills_idempotently_and_freshness_uses_co
     with closing(sqlite3.connect(db_path)) as conn:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         columns = {row[1] for row in conn.execute("PRAGMA table_info(scenario_runs)")}
-        assert version == _SCHEMA_VERSION == 7
+        assert version == _SCHEMA_VERSION == 8
         assert "leaderboard_summary_json" in columns
         by_id = dict(
             conn.execute("SELECT run_id, leaderboard_summary_json FROM scenario_runs").fetchall()
@@ -538,7 +538,7 @@ def test_v6_database_migrates_to_v7_backfills_idempotently_and_freshness_uses_co
     repo.close()
     repo2 = open_repository(db_path=str(db_path))
     with closing(sqlite3.connect(db_path)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
         late_summary = conn.execute(
             "SELECT leaderboard_summary_json FROM scenario_runs WHERE run_id = 'r-late'"
         ).fetchone()[0]
@@ -769,4 +769,270 @@ def test_list_leaderboard_summaries_parity_lazy_fallback_and_claim_run_coherence
     assert preserved["final_score"] == 55.0
     assert preserved["passes"] == 1
     assert replaced["final_score"] == 12.0
+    repo.close()
+
+
+def _make_v7_database(path: Path, *, with_status_check: bool) -> None:
+    status_col = (
+        "status TEXT NOT NULL CHECK(status IN ('running', 'completed', 'interrupted', 'failed'))"
+        if with_status_check
+        else "status TEXT NOT NULL"
+    )
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            f"""
+            CREATE TABLE scenario_runs (
+              run_id TEXT PRIMARY KEY,
+              created_at TEXT NOT NULL,
+              {status_col},
+              model TEXT NOT NULL,
+              config_json TEXT NOT NULL,
+              scores_json TEXT,
+              metadata_json TEXT,
+              run_type TEXT NOT NULL DEFAULT 'tool_eval',
+              report_path TEXT,
+              session_id TEXT,
+              leaderboard_summary_json TEXT
+            )
+            """
+        )
+        conn.execute(
+            "CREATE TABLE run_checkpoints (run_id TEXT NOT NULL, scenario_id TEXT NOT NULL, "
+            "created_at TEXT NOT NULL, result_json TEXT NOT NULL, PRIMARY KEY (run_id, scenario_id))"
+        )
+        conn.execute(
+            "CREATE TABLE scenario_traces (run_id TEXT NOT NULL, scenario_id TEXT NOT NULL, "
+            "raw_log TEXT NOT NULL, PRIMARY KEY (run_id, scenario_id))"
+        )
+        conn.execute("CREATE INDEX idx_scenario_runs_session_id ON scenario_runs(session_id)")
+        conn.execute(
+            "CREATE INDEX idx_scenario_runs_type_status_created "
+            "ON scenario_runs(run_type, status, created_at DESC)"
+        )
+        conn.execute("CREATE INDEX idx_scenario_runs_created_at ON scenario_runs(created_at DESC)")
+        conn.execute(
+            "CREATE INDEX idx_scenario_runs_report_path "
+            "ON scenario_runs(report_path) WHERE report_path IS NOT NULL"
+        )
+        conn.execute("PRAGMA user_version = 7")
+
+
+@pytest.mark.parametrize("with_status_check", [True, False], ids=["with-check", "legacy-no-check"])
+def test_v7_database_migrates_to_v8_reorders_scores_last_and_preserves_rowid_and_indexes(
+    tmp_path: Path, with_status_check: bool
+) -> None:
+    import json
+
+    db_path = tmp_path / f"v7-check-{with_status_check}.sqlite"
+    _make_v7_database(db_path, with_status_check=with_status_check)
+    status_value = "completed" if with_status_check else "cancelled"
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO scenario_runs(rowid, run_id, created_at, status, model, config_json, "
+            "scores_json, metadata_json, run_type, report_path, session_id, leaderboard_summary_json) "
+            "VALUES(42, 'r-keep', '2026-07-01T00:00:00+00:00', ?, 'm', ?, ?, '{}', 'tool_eval', "
+            "'runs/2026/07/r-keep.md', 'sess-v8', ?)",
+            (
+                status_value,
+                json.dumps({"backend": "vllm"}),
+                json.dumps({"final_score": 11.0, "rating": "Old"}),
+                json.dumps(
+                    {
+                        "final_score": 88.5,
+                        "rating": "Great",
+                        "safety_warnings_count": 2,
+                        "scenario_results_count": 5,
+                    }
+                ),
+            ),
+        )
+
+    repo = open_repository(db_path=str(db_path))
+    with closing(sqlite3.connect(db_path)) as conn:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        ordered_cols = [row[1] for row in conn.execute("PRAGMA table_info(scenario_runs)")]
+        indexes = {row[1] for row in conn.execute("PRAGMA index_list(scenario_runs)")}
+        row = conn.execute(
+            "SELECT rowid, status FROM scenario_runs WHERE run_id='r-keep'"
+        ).fetchone()
+        assert version == _SCHEMA_VERSION == 8
+        assert ordered_cols[-1] == "scores_json"
+        assert ordered_cols == [
+            "run_id",
+            "created_at",
+            "status",
+            "model",
+            "config_json",
+            "metadata_json",
+            "run_type",
+            "report_path",
+            "session_id",
+            "leaderboard_summary_json",
+            "scores_json",
+        ]
+        assert {
+            "idx_scenario_runs_session_id",
+            "idx_scenario_runs_type_status_created",
+            "idx_scenario_runs_created_at",
+            "idx_scenario_runs_report_path",
+        } <= indexes
+        assert row == (42, status_value)
+
+        if with_status_check:
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO scenario_runs(run_id, created_at, status, model, config_json) "
+                    "VALUES('bad-status', '2026-07-02T00:00:00+00:00', 'cancelled', 'm', '{}')"
+                )
+        else:
+            conn.execute(
+                "INSERT INTO scenario_runs(run_id, created_at, status, model, config_json) "
+                "VALUES('legacy-cancelled', '2026-07-02T00:00:00+00:00', 'cancelled', 'm', '{}')"
+            )
+
+        # Dropping user_version back to 7 on an already-reordered table is a safe no-op.
+        with conn:
+            conn.execute("PRAGMA user_version = 7")
+    repo.close()
+
+    with open_repository(db_path=str(db_path)):
+        with closing(sqlite3.connect(db_path)) as conn:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+            assert (
+                conn.execute("SELECT rowid FROM scenario_runs WHERE run_id='r-keep'").fetchone()[0]
+                == 42
+            )
+
+
+def test_web_and_session_summaries_prefer_leaderboard_summary_without_coalescing_null(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    db_path = tmp_path / "projections.sqlite"
+    repo = open_repository(db_path=str(db_path))
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        rows = [
+            (
+                "r-summary",
+                "2026-08-01T10:00:00+00:00",
+                "completed",
+                "m1",
+                json.dumps({"backend": "vllm"}),
+                "{}",
+                "tool_eval",
+                "sess-proj",
+                json.dumps(
+                    {
+                        "final_score": 82.0,
+                        "rating": "Strong",
+                        "safety_warnings_count": 3,
+                        "scenario_results_count": 7,
+                    }
+                ),
+                "{corrupt-scores",
+            ),
+            (
+                "r-withheld",
+                "2026-08-01T11:00:00+00:00",
+                "completed",
+                "m2",
+                json.dumps({"backend": "vllm"}),
+                "{}",
+                "tool_eval",
+                "sess-proj",
+                json.dumps(
+                    {
+                        "final_score": None,
+                        "rating": "Withheld",
+                        "safety_warnings_count": 0,
+                        "scenario_results_count": 2,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "final_score": 99.0,
+                        "rating": "ShouldNotLeak",
+                        "safety_warnings": ["w1"],
+                        "scenario_results": [{}, {}, {}, {}],
+                    }
+                ),
+            ),
+            (
+                "r-legacy-null",
+                "2026-08-01T12:00:00+00:00",
+                "completed",
+                "m3",
+                json.dumps({"backend": "vllm"}),
+                "{}",
+                "tool_eval",
+                "sess-proj",
+                None,
+                json.dumps(
+                    {
+                        "final_score": 64.5,
+                        "rating": "Fair",
+                        "safety_warnings": ["w1", "w2"],
+                        "scenario_results": [{}, {}, {}],
+                    }
+                ),
+            ),
+            (
+                "r-corrupt-summary",
+                "2026-08-01T13:00:00+00:00",
+                "completed",
+                "m4",
+                json.dumps({"backend": "vllm"}),
+                "{}",
+                "tool_eval",
+                "sess-proj",
+                "{bad-summary",
+                json.dumps({"final_score": 77.0, "rating": "Ignored"}),
+            ),
+        ]
+        conn.executemany(
+            "INSERT INTO scenario_runs(run_id, created_at, status, model, config_json, "
+            "metadata_json, run_type, session_id, leaderboard_summary_json, scores_json) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+
+    web_by_id = {row["run_id"]: row for row in repo.list_web_summaries(limit=10)}
+    assert web_by_id["r-summary"]["final_score"] == 82.0
+    assert web_by_id["r-summary"]["rating"] == "Strong"
+    assert web_by_id["r-summary"]["safety_warnings_count"] == 3
+    assert web_by_id["r-summary"]["scenario_count"] == 7
+
+    assert web_by_id["r-withheld"]["final_score"] is None
+    assert web_by_id["r-withheld"]["rating"] == "Withheld"
+    assert web_by_id["r-withheld"]["safety_warnings_count"] == 0
+    assert web_by_id["r-withheld"]["scenario_count"] == 2
+
+    assert web_by_id["r-legacy-null"]["final_score"] == 64.5
+    assert web_by_id["r-legacy-null"]["rating"] == "Fair"
+    assert web_by_id["r-legacy-null"]["safety_warnings_count"] == 2
+    assert web_by_id["r-legacy-null"]["scenario_count"] == 3
+
+    assert web_by_id["r-corrupt-summary"]["final_score"] is None
+    assert web_by_id["r-corrupt-summary"]["rating"] is None
+    assert web_by_id["r-corrupt-summary"]["safety_warnings_count"] == 0
+    assert web_by_id["r-corrupt-summary"]["scenario_count"] == 0
+
+    sess_by_id = {row["run_id"]: row for row in repo.list_session_summaries("sess-proj")}
+    assert (sess_by_id["r-summary"]["final_score"], sess_by_id["r-summary"]["rating"]) == (
+        82.0,
+        "Strong",
+    )
+    assert (sess_by_id["r-withheld"]["final_score"], sess_by_id["r-withheld"]["rating"]) == (
+        None,
+        "Withheld",
+    )
+    assert (
+        sess_by_id["r-legacy-null"]["final_score"],
+        sess_by_id["r-legacy-null"]["rating"],
+    ) == (64.5, "Fair")
+    assert (
+        sess_by_id["r-corrupt-summary"]["final_score"],
+        sess_by_id["r-corrupt-summary"]["rating"],
+    ) == (None, None)
     repo.close()

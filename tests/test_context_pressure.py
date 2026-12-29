@@ -41,15 +41,6 @@ from tool_eval_bench.runner.context_pressure import (
 )
 
 
-class _ImmediateEventLoop:
-    def run_until_complete(self, coroutine: Any) -> tuple[list[dict[str, Any]], int]:
-        coroutine.close()
-        return [], 0
-
-    def close(self) -> None:
-        pass
-
-
 def _unused_client_factory(**_kw: object) -> AsyncMock:
     client = AsyncMock()
     client.__aenter__ = AsyncMock(return_value=client)
@@ -600,26 +591,30 @@ class TestPressureSweepIntegration:
         from tool_eval_bench.application import run_queries
         from tool_eval_bench.cli import pressure
         from tool_eval_bench.cli.pressure import run_pressure_sweep
-        from tool_eval_bench.runner import orchestrator
+        from tool_eval_bench.runner import context_pressure, orchestrator
 
         runner = AsyncMock(return_value=_dummy_summary("pass"))
         monkeypatch.setattr(orchestrator, "run_all_scenarios", runner)
         monkeypatch.setattr(factory, "build_adapter", lambda *a, **k: AsyncMock())
+        monkeypatch.setattr(
+            context_pressure,
+            "calibrate_pressure_messages",
+            AsyncMock(side_effect=lambda msgs, *a, **k: (msgs, 0)),
+        )
         persisted: list[dict[str, Any]] = []
-        with patch("asyncio.new_event_loop", return_value=_ImmediateEventLoop()):
-            monkeypatch.setattr(pressure, "resolve_scenarios", lambda _a: [_dummy_scenario()])
-            monkeypatch.setattr(run_queries, "persist_run", persisted.append)
-            run_pressure_sweep(
-                Console(file=io.StringIO(), force_terminal=False),
-                "test-model",
-                "test-model",
-                "vllm",
-                "http://localhost:8080",
-                None,
-                _sweep_args(tmp_path, system_prompt=system_prompt),
-                label=label,
-                run_context=run_context,
-            )
+        monkeypatch.setattr(pressure, "resolve_scenarios", lambda _a: [_dummy_scenario()])
+        monkeypatch.setattr(run_queries, "persist_run", persisted.append)
+        run_pressure_sweep(
+            Console(file=io.StringIO(), force_terminal=False),
+            "test-model",
+            "test-model",
+            "vllm",
+            "http://localhost:8080",
+            None,
+            _sweep_args(tmp_path, system_prompt=system_prompt),
+            label=label,
+            run_context=run_context,
+        )
         return runner, persisted
 
     def test_sweep_system_prompt_and_run_context(
@@ -674,50 +669,130 @@ class TestPressureSweepIntegration:
         assert await _run_pressure_level(object(), AsyncMock(return_value="summary")) == "summary"
 
     @patch("tool_eval_bench.cli.pressure.resolve_scenarios")
-    @patch("tool_eval_bench.cli.pressure.asyncio.run")
     def test_sweep_runs_all_and_early_stops(
         self,
-        mock_run: MagicMock,
         mock_resolve: MagicMock,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        import asyncio
+
+        from tool_eval_bench.adapters import factory
+        from tool_eval_bench.cli import pressure
         from tool_eval_bench.cli.bench import _redact_url
         from tool_eval_bench.cli.pressure import run_pressure_sweep
+        from tool_eval_bench.runner import context_pressure, orchestrator
 
         monkeypatch.chdir(tmp_path)
         mock_resolve.return_value = [_dummy_scenario()]
-        mock_run.side_effect = lambda coro: (coro.close(), _dummy_summary("pass"))[1]
-        con = Console(file=io.StringIO(), force_terminal=False)
-        with patch("asyncio.new_event_loop", return_value=_ImmediateEventLoop()):
-            run_pressure_sweep(
-                con,
-                "test-model",
-                "test-model",
-                "vllm",
-                "http://localhost:8080",
-                None,
-                _sweep_args(tmp_path, steps=3),
-            )
-        assert mock_run.call_count == 3
+        monkeypatch.setattr(factory, "build_adapter", lambda *a, **k: AsyncMock())
+        monkeypatch.setattr(
+            context_pressure,
+            "calibrate_pressure_messages",
+            AsyncMock(side_effect=lambda msgs, *a, **k: (msgs, 0)),
+        )
+        real_run = asyncio.run
+        run_calls = 0
 
-        mock_run.reset_mock()
-        summaries = iter([_dummy_summary("pass"), _dummy_summary("fail"), _dummy_summary("fail")])
-        mock_run.side_effect = lambda coro: (coro.close(), next(summaries))[1]
-        with patch("asyncio.new_event_loop", return_value=_ImmediateEventLoop()):
-            run_pressure_sweep(
-                con,
-                "test-model",
-                "test-model",
-                "vllm",
-                "http://localhost:8080",
-                None,
-                _sweep_args(tmp_path, steps=4),
-            )
-        assert mock_run.call_count == 3
+        def counting_run(coro: Any) -> Any:
+            nonlocal run_calls
+            run_calls += 1
+            return real_run(coro)
+
+        monkeypatch.setattr(pressure.asyncio, "run", counting_run)
+        runner = AsyncMock(return_value=_dummy_summary("pass"))
+        monkeypatch.setattr(orchestrator, "run_all_scenarios", runner)
+        con = Console(file=io.StringIO(), force_terminal=False)
+        run_pressure_sweep(
+            con,
+            "test-model",
+            "test-model",
+            "vllm",
+            "http://localhost:8080",
+            None,
+            _sweep_args(tmp_path, steps=3),
+        )
+        assert run_calls == 1
+        assert runner.await_count == 3
+
+        run_calls = 0
+        runner = AsyncMock(
+            side_effect=[_dummy_summary("pass"), _dummy_summary("fail"), _dummy_summary("fail")]
+        )
+        monkeypatch.setattr(orchestrator, "run_all_scenarios", runner)
+        run_pressure_sweep(
+            con,
+            "test-model",
+            "test-model",
+            "vllm",
+            "http://localhost:8080",
+            None,
+            _sweep_args(tmp_path, steps=4),
+        )
+        assert run_calls == 1
+        assert runner.await_count == 3
 
         redacted = _redact_url("http://192.168.10.5:8080")
         assert "192.168" not in redacted and "***" in redacted and "8080" in redacted
+
+    def test_sweep_reuses_client_adapter_and_caches_failing_tokenize(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tool_eval_bench.adapters import factory
+        from tool_eval_bench.application import run_queries
+        from tool_eval_bench.cli import pressure
+        from tool_eval_bench.runner import orchestrator
+
+        client_opens = 0
+        tokenize_calls = 0
+
+        class _FailingTokenizeClient:
+            def __init__(self, **_kwargs: Any) -> None:
+                nonlocal client_opens
+                client_opens += 1
+
+            async def __aenter__(self) -> _FailingTokenizeClient:
+                return self
+
+            async def __aexit__(self, *args: object) -> None:
+                return None
+
+            async def tokenize(self, *, model: str, text: str) -> Any:
+                nonlocal tokenize_calls
+                tokenize_calls += 1
+                raise httpx.ConnectError("no tokenize endpoint")
+
+        adapter = AsyncMock()
+        adapter_builds = 0
+
+        def build_once(*_a: Any, **_k: Any) -> AsyncMock:
+            nonlocal adapter_builds
+            adapter_builds += 1
+            return adapter
+
+        runner = AsyncMock(return_value=_dummy_summary("pass"))
+        persisted: list[dict[str, Any]] = []
+        monkeypatch.setattr(pressure, "HTTPMeasurementClient", _FailingTokenizeClient)
+        monkeypatch.setattr(factory, "build_adapter", build_once)
+        monkeypatch.setattr(orchestrator, "run_all_scenarios", runner)
+        monkeypatch.setattr(pressure, "resolve_scenarios", lambda _a: [_dummy_scenario()])
+        monkeypatch.setattr(run_queries, "persist_run", persisted.append)
+
+        pressure.run_pressure_sweep(
+            Console(file=io.StringIO(), force_terminal=False),
+            "test-model",
+            "test-model",
+            "vllm",
+            "http://localhost:8080",
+            None,
+            _sweep_args(tmp_path, steps=3),
+        )
+        assert client_opens == 1
+        assert adapter_builds == 1
+        adapter.aclose.assert_awaited_once_with()
+        assert tokenize_calls == 1
+        assert runner.await_count == 3
+        assert all(lv["fill_tokens_estimated"] for lv in persisted[0]["scores"]["level_results"])
 
 
 @pytest.mark.asyncio
@@ -1035,17 +1110,23 @@ def test_pressure_sweep_reports_and_redaction(
     monkeypatch.setattr(factory, "build_adapter", lambda *a, **k: AsyncMock())
     monkeypatch.setattr(pressure, "resolve_scenarios", lambda _a: [_dummy_scenario()])
     monkeypatch.setattr(run_queries, "persist_run", persisted.append)
-    with patch("asyncio.new_event_loop", return_value=_ImmediateEventLoop()):
-        run_pressure_sweep(
-            Console(file=io.StringIO(), force_terminal=False, width=200),
-            "served-model",
-            "served-model",
-            "vllm",
-            "http://test/v1",
-            None,
-            _sweep_args(tmp_path),
-            run_context=_run_ctx("vLLM", 32768, engine_version="0.11.0", temperature=0.7),
-        )
+    from tool_eval_bench.runner import context_pressure
+
+    monkeypatch.setattr(
+        context_pressure,
+        "calibrate_pressure_messages",
+        AsyncMock(side_effect=lambda msgs, *a, **k: (msgs, 0)),
+    )
+    run_pressure_sweep(
+        Console(file=io.StringIO(), force_terminal=False, width=200),
+        "served-model",
+        "served-model",
+        "vllm",
+        "http://test/v1",
+        None,
+        _sweep_args(tmp_path),
+        run_context=_run_ctx("vLLM", 32768, engine_version="0.11.0", temperature=0.7),
+    )
     r_md = Path(persisted[0]["report_path"]).read_text(encoding="utf-8")
     assert (
         all(
@@ -1388,21 +1469,25 @@ def test_llamacpp_reported_window_cli_and_sweep_wiring(
     monkeypatch.setattr(factory, "build_adapter", lambda *a, **k: AsyncMock())
     persisted: list[dict[str, Any]] = []
     out = io.StringIO()
-    with patch("asyncio.new_event_loop", return_value=_ImmediateEventLoop()):
-        monkeypatch.setattr(
-            "tool_eval_bench.cli.pressure.resolve_scenarios", lambda _a: [_dummy_scenario()]
-        )
-        monkeypatch.setattr("tool_eval_bench.application.run_queries.persist_run", persisted.append)
-        run_pressure_sweep(
-            Console(file=out, force_terminal=False, width=200),
-            "gemma4",
-            "gemma4",
-            "llamacpp",
-            "http://test/v1",
-            None,
-            _sweep_args(tmp_path, context_size=None),
-            run_context=_run_ctx("llama.cpp", 81920),
-        )
+    monkeypatch.setattr(
+        context_pressure,
+        "calibrate_pressure_messages",
+        AsyncMock(side_effect=lambda msgs, *a, **k: (msgs, 0)),
+    )
+    monkeypatch.setattr(
+        "tool_eval_bench.cli.pressure.resolve_scenarios", lambda _a: [_dummy_scenario()]
+    )
+    monkeypatch.setattr("tool_eval_bench.application.run_queries.persist_run", persisted.append)
+    run_pressure_sweep(
+        Console(file=out, force_terminal=False, width=200),
+        "gemma4",
+        "gemma4",
+        "llamacpp",
+        "http://test/v1",
+        None,
+        _sweep_args(tmp_path, context_size=None),
+        run_context=_run_ctx("llama.cpp", 81920),
+    )
     assert "Context window: 81,920 tokens" in out.getvalue() and [
         item["run_type"] for item in persisted
     ] == ["context-pressure"]
@@ -1532,3 +1617,183 @@ async def test_count_tokens_parses_tokenize_responses_strictly(
         client_factory=lambda **_kw: MeasurementTestClient(transport=transport),
     )
     assert result == expected
+
+
+@pytest.mark.asyncio
+async def test_prepare_context_pressure_shares_client_and_probes_concurrently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from tool_eval_bench.runner import context_pressure
+
+    ctx_started = asyncio.Event()
+    kv_started = asyncio.Event()
+    seen_clients: list[Any] = []
+    factory_calls = 0
+    shared = _unused_client_factory()
+
+    def tracking_factory(**_kw: object) -> AsyncMock:
+        nonlocal factory_calls
+        factory_calls += 1
+        return shared
+
+    async def fake_ctx(*_a: Any, client: Any = None, **_kw: Any) -> int:
+        seen_clients.append(("ctx", client))
+        ctx_started.set()
+        await asyncio.wait_for(kv_started.wait(), timeout=5.0)
+        return 65536
+
+    async def fake_kv(*_a: Any, client: Any = None, **_kw: Any) -> KvCapacityInfo:
+        seen_clients.append(("kv", client))
+        kv_started.set()
+        await asyncio.wait_for(ctx_started.wait(), timeout=5.0)
+        return KvCapacityInfo(capacity=32768, num_blocks=2048, block_size=16, is_hybrid=False)
+
+    monkeypatch.setattr(context_pressure, "detect_context_size", fake_ctx)
+    monkeypatch.setattr(context_pressure, "detect_kv_capacity", fake_kv)
+
+    cfg = await prepare_context_pressure(
+        "http://localhost:8000", "m", None, ratio=0.5, client_factory=tracking_factory
+    )
+    assert cfg.detected_context == 32768
+    assert factory_calls == 1
+    assert seen_clients == [("ctx", shared), ("kv", shared)]
+
+
+def test_detect_effective_context_size_and_session_setup_reuse_one_client_and_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from tool_eval_bench.adapters import measurement
+    from tool_eval_bench.cli import helpers, session_setup
+    from tool_eval_bench.runner import context_pressure
+
+    created_clients: list[Any] = []
+
+    class _TrackingClient:
+        def __init__(self, **_kw: Any) -> None:
+            created_clients.append(self)
+
+        async def __aenter__(self) -> _TrackingClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    monkeypatch.setattr(measurement, "HTTPMeasurementClient", _TrackingClient)
+    monkeypatch.setattr(session_setup, "HTTPMeasurementClient", _TrackingClient)
+
+    seen_detect: list[Any] = []
+
+    async def fake_ctx(*_a: Any, client: Any = None, **_kw: Any) -> int:
+        seen_detect.append(("ctx", client))
+        return 65536
+
+    async def fake_kv(*_a: Any, client: Any = None, **_kw: Any) -> KvCapacityInfo:
+        seen_detect.append(("kv", client))
+        return KvCapacityInfo(capacity=49152, num_blocks=3072, block_size=16, is_hybrid=False)
+
+    monkeypatch.setattr(context_pressure, "detect_context_size", fake_ctx)
+    monkeypatch.setattr(context_pressure, "detect_kv_capacity", fake_kv)
+
+    real_run = asyncio.run
+    run_calls = 0
+
+    def count_run(coro: Any) -> Any:
+        nonlocal run_calls
+        run_calls += 1
+        return real_run(coro)
+
+    monkeypatch.setattr(asyncio, "run", count_run)
+    args = argparse.Namespace(
+        context_size=None,
+        metrics_url=None,
+        context_pressure=0.5,
+        context_fill_tokens=None,
+        json=True,
+        seed=1,
+        timeout=60.0,
+    )
+    resolved = helpers.detect_effective_context_size(
+        Console(file=io.StringIO(), force_terminal=False),
+        "http://localhost:8000",
+        "m",
+        None,
+        args,
+        missing_error="missing",
+    )
+    assert resolved == 49152
+    assert run_calls == 1
+    assert len(created_clients) == 1
+    assert seen_detect == [("ctx", created_clients[0]), ("kv", created_clients[0])]
+
+    created_clients.clear()
+    run_calls = 0
+    seen_setup: list[Any] = []
+
+    async def fake_prepare(*_a: Any, client: Any = None, **_kw: Any) -> ContextPressureConfig:
+        seen_setup.append(("prepare", client))
+        return ContextPressureConfig(ratio=0.5, fill_tokens=4096, detected_context=65536)
+
+    async def fake_calibrate(
+        msgs: list[dict[str, Any]], _t: int, *_a: Any, client: Any = None, **_kw: Any
+    ) -> tuple[list[dict[str, Any]], int]:
+        seen_setup.append(("calibrate", client))
+        return msgs, 4096
+
+    monkeypatch.setattr(context_pressure, "prepare_context_pressure", fake_prepare)
+    monkeypatch.setattr(context_pressure, "build_pressure_messages", lambda *a, **k: [])
+    monkeypatch.setattr(context_pressure, "calibrate_pressure_messages", fake_calibrate)
+    target = session_setup._Target(  # noqa: SLF001
+        args=args,
+        parser=argparse.ArgumentParser(),
+        console=Console(file=io.StringIO(), force_terminal=False),
+        model="m",
+        display_name="m",
+        backend="vllm",
+        base_url="http://localhost:8000",
+        display_url="http://localhost:8000",
+        api_key=None,
+        wire_format="openai",
+        extra_params={},
+        session_id="sess",
+        run_context=None,
+    )
+    fill = session_setup._prepare_context_pressure(target)  # noqa: SLF001
+    assert fill is not None
+    assert run_calls == 1
+    assert len(created_clients) == 1
+    assert seen_setup == [("prepare", created_clients[0]), ("calibrate", created_clients[0])]
+
+
+@pytest.mark.asyncio
+async def test_calibrate_marks_tokenize_unavailable_after_recount_failure() -> None:
+    from tool_eval_bench.runner import context_pressure
+
+    state = [True]
+    msgs = [{"role": "user", "content": "x" * 4000}, {"role": "assistant", "content": "ok"}]
+    with patch.object(
+        context_pressure, "count_messages_tokens", AsyncMock(side_effect=[100, None])
+    ) as mock_count:
+        res1 = await calibrate_pressure_messages_result(
+            msgs,
+            2000,
+            "http://localhost:8000",
+            "m",
+            client_factory=_unused_client_factory,
+            tokenize_available=state,
+        )
+        assert res1.source == "estimated"
+        assert state == [False]
+        res2 = await calibrate_pressure_messages_result(
+            msgs,
+            2000,
+            "http://localhost:8000",
+            "m",
+            client_factory=_unused_client_factory,
+            tokenize_available=state,
+        )
+        assert res2.source == "estimated"
+        assert mock_count.await_count == 2

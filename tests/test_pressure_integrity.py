@@ -428,6 +428,12 @@ async def test_calibration_reports_when_it_falls_back_to_the_estimate(
 
     messages = [{"role": "user", "content": "x" * 4000}, {"role": "assistant", "content": "ok"}]
 
+    def client_factory(**_kw: object) -> AsyncMock:
+        client = AsyncMock()
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=False)
+        return client
+
     async def calibrate(count: int | None) -> tuple[int, list[bool]]:
         async def counter(*args: Any, **kwargs: Any) -> int | None:
             return count
@@ -439,7 +445,7 @@ async def test_calibration_reports_when_it_falls_back_to_the_estimate(
             1000,
             "http://x",
             "m",
-            client_factory=AsyncMock(),
+            client_factory=client_factory,
             on_estimated=lambda: calls.append(True),
         )
         return tokens, calls
@@ -900,7 +906,7 @@ def test_calibration_or_adapter_error_keeps_completed_levels_and_marks_status(
 
     def fake_build_adapter(*args: Any, **kwargs: Any) -> AsyncMock:
         calls["adapter"] += 1
-        if failure_stage == "build_adapter" and calls["adapter"] == 2:
+        if failure_stage == "build_adapter" and calls["adapter"] == 1:
             raise RuntimeError("adapter init failed")
         return AsyncMock()
 
@@ -934,8 +940,13 @@ def test_calibration_or_adapter_error_keeps_completed_levels_and_marks_status(
     run = persisted[0]
     assert run["status"] == "completed"
     levels = run["scores"]["level_results"]
-    assert [lv["score_pct"] for lv in levels] == [100.0, None, 100.0]
-    assert "error" in levels[1]
+    if failure_stage == "calibrate":
+        assert [lv["score_pct"] for lv in levels] == [100.0, None, 100.0]
+        assert "error" in levels[1]
+    else:
+        assert [lv["score_pct"] for lv in levels] == [None, 100.0, 100.0]
+        assert "error" in levels[0]
+        assert calls["adapter"] == 2
 
 
 def test_all_unscored_pressure_sweep_is_persisted_with_failed_status(

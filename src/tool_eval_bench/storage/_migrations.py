@@ -10,8 +10,21 @@ from typing import Any
 
 from tool_eval_bench.domain.models import RunStatus
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 _STATUS_CHECK_SQL = ", ".join(f"'{status.value}'" for status in RunStatus)
+_SCENARIO_RUNS_V8_COLUMNS = (
+    "run_id",
+    "created_at",
+    "status",
+    "model",
+    "config_json",
+    "metadata_json",
+    "run_type",
+    "report_path",
+    "session_id",
+    "leaderboard_summary_json",
+    "scores_json",
+)
 
 _LEADERBOARD_SCORE_FIELDS = (
     "final_score",
@@ -142,6 +155,48 @@ def add_column(conn: sqlite3.Connection, ddl: str) -> None:
             raise
 
 
+def _scenario_runs_table_sql(table_name: str, *, with_status_check: bool) -> str:
+    """Return DDL for ``scenario_runs`` (or its v8 rebuild staging table)."""
+    status_col = (
+        f"status TEXT NOT NULL CHECK(status IN ({_STATUS_CHECK_SQL}))"
+        if with_status_check
+        else "status TEXT NOT NULL"
+    )
+    return f"""
+        CREATE TABLE IF NOT EXISTS {table_name} (
+          run_id TEXT PRIMARY KEY,
+          created_at TEXT NOT NULL,
+          {status_col},
+          model TEXT NOT NULL,
+          config_json TEXT NOT NULL,
+          metadata_json TEXT,
+          run_type TEXT NOT NULL DEFAULT 'tool_eval',
+          report_path TEXT,
+          session_id TEXT,
+          leaderboard_summary_json TEXT,
+          scores_json TEXT
+        )
+    """
+
+
+def _ensure_scenario_runs_indexes(conn: sqlite3.Connection) -> None:
+    """Create all ``scenario_runs`` indexes idempotently."""
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_scenario_runs_session_id ON scenario_runs(session_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_scenario_runs_type_status_created "
+        "ON scenario_runs(run_type, status, created_at DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_scenario_runs_created_at ON scenario_runs(created_at DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_scenario_runs_report_path "
+        "ON scenario_runs(report_path) WHERE report_path IS NOT NULL"
+    )
+
+
 def init_db(conn: sqlite3.Connection) -> None:
     """Initialize tables and apply pending schema migrations under write lock."""
     if int(conn.execute("PRAGMA user_version").fetchone()[0]) >= SCHEMA_VERSION:
@@ -151,23 +206,7 @@ def init_db(conn: sqlite3.Connection) -> None:
         # processes opening an old database at once cannot both decide to
         # run the same ALTER TABLE. The context manager commits.
         conn.execute("BEGIN IMMEDIATE")
-        conn.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS scenario_runs (
-              run_id TEXT PRIMARY KEY,
-              created_at TEXT NOT NULL,
-              status TEXT NOT NULL CHECK(status IN ({_STATUS_CHECK_SQL})),
-              model TEXT NOT NULL,
-              config_json TEXT NOT NULL,
-              scores_json TEXT,
-              metadata_json TEXT,
-              run_type TEXT NOT NULL DEFAULT 'tool_eval',
-              report_path TEXT,
-              session_id TEXT,
-              leaderboard_summary_json TEXT
-            )
-            """
-        )
+        conn.execute(_scenario_runs_table_sql("scenario_runs", with_status_check=True))
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
         columns = {row[1] for row in conn.execute("PRAGMA table_info(scenario_runs)").fetchall()}
         if version < 1:
@@ -217,18 +256,7 @@ def init_db(conn: sqlite3.Connection) -> None:
             )
             version = 5
         if version < 6:
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_scenario_runs_type_status_created "
-                "ON scenario_runs(run_type, status, created_at DESC)"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_scenario_runs_created_at "
-                "ON scenario_runs(created_at DESC)"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_scenario_runs_report_path "
-                "ON scenario_runs(report_path) WHERE report_path IS NOT NULL"
-            )
+            _ensure_scenario_runs_indexes(conn)
             version = 6
         if version < 7:
             if "leaderboard_summary_json" not in columns:
@@ -258,5 +286,30 @@ def init_db(conn: sqlite3.Connection) -> None:
                     updates,
                 )
             version = 7
+        if version < 8:
+            # Place large scores_json blobs last so metadata and summary columns
+            # stay ahead of SQLite overflow pages on list/query scans.
+            ordered_columns = [
+                row[1] for row in conn.execute("PRAGMA table_info(scenario_runs)").fetchall()
+            ]
+            if ordered_columns and ordered_columns[-1] != "scores_json":
+                table_sql_row = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='scenario_runs'"
+                ).fetchone()
+                existing_sql = str(table_sql_row[0] or "") if table_sql_row else ""
+                has_status_check = "CHECK" in existing_sql.upper()
+                conn.execute("DROP TABLE IF EXISTS scenario_runs_v8")
+                conn.execute(
+                    _scenario_runs_table_sql("scenario_runs_v8", with_status_check=has_status_check)
+                )
+                col_list = ", ".join(_SCENARIO_RUNS_V8_COLUMNS)
+                conn.execute(
+                    f"INSERT INTO scenario_runs_v8(rowid, {col_list}) "  # noqa: S608 — static column list
+                    f"SELECT rowid, {col_list} FROM scenario_runs"
+                )
+                conn.execute("DROP TABLE scenario_runs")
+                conn.execute("ALTER TABLE scenario_runs_v8 RENAME TO scenario_runs")
+                _ensure_scenario_runs_indexes(conn)
+            version = 8
         if version != int(conn.execute("PRAGMA user_version").fetchone()[0]):
             conn.execute(f"PRAGMA user_version = {version}")

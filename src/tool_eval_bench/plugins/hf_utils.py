@@ -7,12 +7,13 @@ dataset loaders.
 Features:
 - Exponential backoff on 429 (rate limit) and 5xx errors
 - Retry-After header support
-- Inter-page throttling to avoid triggering rate limits
+- Pooled httpx connection reuse and bounded concurrent pagination
 - Resume support via partial cache files
 """
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import email.utils
 import hashlib
@@ -28,10 +29,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Generic, TypeVar
+
+import httpx
 
 ItemT = TypeVar("ItemT")
 
@@ -43,7 +47,11 @@ _HF_API_BASE = "https://datasets-server.huggingface.co/rows"
 _MAX_RETRIES = 5
 _INITIAL_BACKOFF_S = 2.0
 _MAX_BACKOFF_S = 60.0
-_INTER_PAGE_DELAY_S = 0.15  # Throttle between pages to avoid 429
+_DEFAULT_PAGE_WORKERS = 4
+_DEFAULT_URLOPEN = urllib.request.urlopen
+_ACTIVE_HTTP_CLIENT: contextvars.ContextVar[httpx.Client | None] = contextvars.ContextVar(
+    "hf_utils_active_http_client", default=None
+)
 
 OnDownloadProgress = Callable[[int, int], None]
 OnRetry = Callable[[int, int, float], None]  # (attempt, max_retries, wait_seconds)
@@ -99,6 +107,98 @@ def _parse_retry_after(header_value: str | None, fallback: float) -> float:
     return max(0.0, min(seconds, _MAX_BACKOFF_S))
 
 
+def _decode_json_object(raw: bytes, url: str) -> dict[str, Any]:
+    parsed = json.loads(raw.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected JSON object from {url}, got {type(parsed).__name__}")
+    return parsed
+
+
+def _wait_for_retry(
+    *,
+    attempt: int,
+    max_retries: int,
+    wait: float,
+    on_retry: OnRetry | None,
+    log_fmt: str,
+    log_args: tuple[Any, ...],
+) -> None:
+    if on_retry:
+        on_retry(attempt, max_retries, wait)
+    logger.warning(log_fmt, *log_args)
+    time.sleep(wait)
+
+
+def _fetch_with_httpx(
+    url: str,
+    *,
+    max_retries: int,
+    on_retry: OnRetry | None,
+) -> dict[str, Any]:
+    def _run(client: httpx.Client) -> dict[str, Any]:
+        backoff = _INITIAL_BACKOFF_S
+        for attempt in range(1, max_retries + 1):
+            try:
+                resp = client.get(url)
+                if resp.status_code == 429:
+                    wait = _parse_retry_after(resp.headers.get("Retry-After"), backoff)
+                    if attempt < max_retries:
+                        _wait_for_retry(
+                            attempt=attempt,
+                            max_retries=max_retries,
+                            wait=wait,
+                            on_retry=on_retry,
+                            log_fmt=(
+                                "HTTP 429 (rate limited) on attempt %d/%d — "
+                                "waiting %.1fs before retry"
+                            ),
+                            log_args=(attempt, max_retries, wait),
+                        )
+                        backoff = min(backoff * 2, _MAX_BACKOFF_S)
+                        continue
+                    resp.raise_for_status()
+                if resp.status_code >= 500 and attempt < max_retries:
+                    _wait_for_retry(
+                        attempt=attempt,
+                        max_retries=max_retries,
+                        wait=backoff,
+                        on_retry=on_retry,
+                        log_fmt="HTTP %d on attempt %d/%d — waiting %.1fs",
+                        log_args=(resp.status_code, attempt, max_retries, backoff),
+                    )
+                    backoff = min(backoff * 2, _MAX_BACKOFF_S)
+                    continue
+                resp.raise_for_status()
+                return _decode_json_object(resp.content, url)
+            except (
+                httpx.TransportError,
+                TimeoutError,
+                OSError,
+                http.client.IncompleteRead,
+                json.JSONDecodeError,
+                UnicodeDecodeError,
+            ) as exc:
+                if attempt < max_retries:
+                    _wait_for_retry(
+                        attempt=attempt,
+                        max_retries=max_retries,
+                        wait=backoff,
+                        on_retry=on_retry,
+                        log_fmt="Network error on attempt %d/%d (%s) — waiting %.1fs",
+                        log_args=(attempt, max_retries, exc, backoff),
+                    )
+                    backoff = min(backoff * 2, _MAX_BACKOFF_S)
+                    continue
+                raise
+        raise RuntimeError(f"Failed to fetch {url} after {max_retries} attempts")
+
+    active_client = _ACTIVE_HTTP_CLIENT.get()
+    if active_client is not None:
+        return _run(active_client)
+    with httpx.Client(timeout=30.0) as client:
+        return _run(client)
+
+
 def _fetch_with_retry(
     url: str,
     *,
@@ -109,14 +209,14 @@ def _fetch_with_retry(
 
     Returns the parsed JSON response.
     """
+    if urllib.request.urlopen is _DEFAULT_URLOPEN:
+        return _fetch_with_httpx(url, max_retries=max_retries, on_retry=on_retry)
+
     backoff = _INITIAL_BACKOFF_S
     for attempt in range(1, max_retries + 1):
         try:
             with urllib.request.urlopen(url, timeout=30) as resp:
-                parsed = json.loads(resp.read().decode("utf-8"))
-            if not isinstance(parsed, dict):
-                raise ValueError(f"Expected JSON object from {url}, got {type(parsed).__name__}")
-            return parsed
+                return _decode_json_object(resp.read(), url)
         except urllib.error.HTTPError as exc:
             if exc.code == 429:
                 # Rate limited — check Retry-After header
@@ -124,30 +224,29 @@ def _fetch_with_retry(
                 wait = _parse_retry_after(retry_after, backoff)
 
                 if attempt < max_retries:
-                    if on_retry:
-                        on_retry(attempt, max_retries, wait)
-                    logger.warning(
-                        "HTTP 429 (rate limited) on attempt %d/%d — waiting %.1fs before retry",
-                        attempt,
-                        max_retries,
-                        wait,
+                    _wait_for_retry(
+                        attempt=attempt,
+                        max_retries=max_retries,
+                        wait=wait,
+                        on_retry=on_retry,
+                        log_fmt=(
+                            "HTTP 429 (rate limited) on attempt %d/%d — waiting %.1fs before retry"
+                        ),
+                        log_args=(attempt, max_retries, wait),
                     )
-                    time.sleep(wait)
                     backoff = min(backoff * 2, _MAX_BACKOFF_S)
                     continue
                 raise
             if exc.code >= 500 and attempt < max_retries:
                 # Transient server error — retry
-                if on_retry:
-                    on_retry(attempt, max_retries, backoff)
-                logger.warning(
-                    "HTTP %d on attempt %d/%d — waiting %.1fs",
-                    exc.code,
-                    attempt,
-                    max_retries,
-                    backoff,
+                _wait_for_retry(
+                    attempt=attempt,
+                    max_retries=max_retries,
+                    wait=backoff,
+                    on_retry=on_retry,
+                    log_fmt="HTTP %d on attempt %d/%d — waiting %.1fs",
+                    log_args=(exc.code, attempt, max_retries, backoff),
                 )
-                time.sleep(backoff)
                 backoff = min(backoff * 2, _MAX_BACKOFF_S)
                 continue
             raise
@@ -159,20 +258,21 @@ def _fetch_with_retry(
             UnicodeDecodeError,
         ) as exc:
             if attempt < max_retries:
-                if on_retry:
-                    on_retry(attempt, max_retries, backoff)
-                logger.warning(
-                    "Network error on attempt %d/%d (%s) — waiting %.1fs",
-                    attempt,
-                    max_retries,
-                    exc,
-                    backoff,
+                _wait_for_retry(
+                    attempt=attempt,
+                    max_retries=max_retries,
+                    wait=backoff,
+                    on_retry=on_retry,
+                    log_fmt="Network error on attempt %d/%d (%s) — waiting %.1fs",
+                    log_args=(attempt, max_retries, exc, backoff),
                 )
-                time.sleep(backoff)
                 backoff = min(backoff * 2, _MAX_BACKOFF_S)
                 continue
             raise
     raise RuntimeError(f"Failed to fetch {url} after {max_retries} attempts")
+
+
+_DEFAULT_FETCH_WITH_RETRY = _fetch_with_retry
 
 
 def get_dataset_info(
@@ -278,19 +378,71 @@ def _write_partial_meta(
     atomic_write_text(_partial_meta_path(partial_path), json.dumps(meta, indent=2) + "\n")
 
 
-def _download_rows_paginated_impl(
+def _build_rows_page_url(
+    dataset: str, config: str, split: str, *, offset: int, page_size: int
+) -> str:
+    params = urllib.parse.urlencode(
+        {
+            "dataset": dataset,
+            "config": config,
+            "split": split,
+            "offset": offset,
+            "length": page_size,
+        },
+        safe="/",
+    )
+    return f"{_HF_API_BASE}?{params}"
+
+
+def _extract_page_rows(
+    data: Any,
+    *,
+    dataset: str,
+    config: str,
+    split: str,
+    offset: int,
+    total: int,
+) -> list[dict[str, Any]]:
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"Malformed HF rows response at offset {offset}/{total} "
+            f"for {dataset}/{config} {split}: expected JSON object, got {type(data).__name__}"
+        )
+    rows = data.get("rows")
+    if rows is None or not isinstance(rows, list):
+        raise ValueError(
+            f"Malformed HF rows response at offset {offset}/{total} "
+            f"for {dataset}/{config} {split}: expected 'rows' list, got {type(rows).__name__}"
+        )
+    if not rows:
+        raise RuntimeError(
+            f"HF datasets-server returned empty page at offset {offset}/{total} "
+            f"for {dataset}/{config} {split}"
+        )
+
+    page_rows: list[dict[str, Any]] = []
+    for idx, row_obj in enumerate(rows):
+        if not isinstance(row_obj, dict) or not isinstance(row_obj.get("row"), dict):
+            raise ValueError(
+                f"Malformed HF row entry {idx} at offset {offset}/{total} "
+                f"for {dataset}/{config} {split}: expected dict with dict 'row'"
+            )
+        page_rows.append(row_obj["row"])
+    return page_rows
+
+
+def _download_rows_paginated_body(
     dataset: str,
     config: str,
     split: str,
     *,
-    revision: str | None = None,
-    page_size: int = 100,
-    partial_path: Path | None = None,
-    on_progress: OnDownloadProgress | None = None,
-    on_retry: OnRetry | None = None,
+    revision: str | None,
+    page_size: int,
+    max_workers: int,
+    partial_path: Path | None,
+    on_progress: OnDownloadProgress | None,
+    on_retry: OnRetry | None,
 ) -> list[dict[str, Any]]:
-    if isinstance(page_size, bool) or not isinstance(page_size, int) or page_size < 1:
-        raise ValueError(f"page_size must be a positive integer, got {page_size!r}")
     info = get_dataset_info(dataset, config)
     dataset_info = info.get("dataset_info") if isinstance(info, dict) else None
     splits = dataset_info.get("splits") if isinstance(dataset_info, dict) else None
@@ -360,50 +512,12 @@ def _download_rows_paginated_impl(
                 if on_progress:
                     on_progress(offset, total)
 
+    start_offset = offset
     all_rows: list[dict[str, Any]] = []
 
-    while offset < total:
-        params = urllib.parse.urlencode(
-            {
-                "dataset": dataset,
-                "config": config,
-                "split": split,
-                "offset": offset,
-                "length": page_size,
-            },
-            safe="/",
-        )
-        url = f"{_HF_API_BASE}?{params}"
-        data = _fetch_with_retry(url, on_retry=on_retry)
-
-        if not isinstance(data, dict):
-            raise ValueError(
-                f"Malformed HF rows response at offset {offset}/{total} "
-                f"for {dataset}/{config} {split}: expected JSON object, got {type(data).__name__}"
-            )
-        rows = data.get("rows")
-        if rows is None or not isinstance(rows, list):
-            raise ValueError(
-                f"Malformed HF rows response at offset {offset}/{total} "
-                f"for {dataset}/{config} {split}: expected 'rows' list, got {type(rows).__name__}"
-            )
-        if not rows:
-            raise RuntimeError(
-                f"HF datasets-server returned empty page at offset {offset}/{total} "
-                f"for {dataset}/{config} {split}"
-            )
-
-        page_rows: list[dict[str, Any]] = []
-        for idx, row_obj in enumerate(rows):
-            if not isinstance(row_obj, dict) or not isinstance(row_obj.get("row"), dict):
-                raise ValueError(
-                    f"Malformed HF row entry {idx} at offset {offset}/{total} "
-                    f"for {dataset}/{config} {split}: expected dict with dict 'row'"
-                )
-            page_rows.append(row_obj["row"])
+    def _record_page(page_rows: list[dict[str, Any]]) -> None:
+        nonlocal has_meta, offset
         all_rows.extend(page_rows)
-
-        # Incremental save if partial_path is set
         if partial_path is not None:
             _append_rows_to_file(partial_path, page_rows)
             if not has_meta:
@@ -415,20 +529,145 @@ def _download_rows_paginated_impl(
                     revision=revision,
                 )
                 has_meta = True
-
-        offset += len(rows)
+        offset += len(page_rows)
         if on_progress:
             on_progress(offset, total)
 
-        # Throttle between pages to stay under rate limits
-        if offset < total:
-            time.sleep(_INTER_PAGE_DELAY_S)
+    use_concurrent = (
+        max_workers > 1
+        and _fetch_with_retry is _DEFAULT_FETCH_WITH_RETRY
+        and (total - offset) > page_size
+    )
+    if use_concurrent:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            while offset < total:
+                remaining = total - offset
+                num_pages = (remaining + page_size - 1) // page_size
+                batch_count = min(max_workers, num_pages)
+                if batch_count == 1:
+                    url = _build_rows_page_url(
+                        dataset, config, split, offset=offset, page_size=page_size
+                    )
+                    data = _fetch_with_retry(url, on_retry=on_retry)
+                    _record_page(
+                        _extract_page_rows(
+                            data,
+                            dataset=dataset,
+                            config=config,
+                            split=split,
+                            offset=offset,
+                            total=total,
+                        )
+                    )
+                    continue
+                batch_offsets = [offset + i * page_size for i in range(batch_count)]
+                futures = [
+                    pool.submit(
+                        contextvars.copy_context().run,
+                        _fetch_with_retry,
+                        _build_rows_page_url(
+                            dataset, config, split, offset=page_offset, page_size=page_size
+                        ),
+                        on_retry=on_retry,
+                    )
+                    for page_offset in batch_offsets
+                ]
+                for idx, (page_offset, future) in enumerate(
+                    zip(batch_offsets, futures, strict=True)
+                ):
+                    try:
+                        data = future.result()
+                        page_rows = _extract_page_rows(
+                            data,
+                            dataset=dataset,
+                            config=config,
+                            split=split,
+                            offset=page_offset,
+                            total=total,
+                        )
+                    except BaseException:
+                        for remaining_future in futures[idx + 1 :]:
+                            remaining_future.cancel()
+                        raise
+                    _record_page(page_rows)
+                    if len(page_rows) < page_size and offset < total:
+                        # Short page shifts subsequent offsets; discard speculatively
+                        # fetched pages past the gap and continue from the real offset.
+                        for remaining_future in futures[idx + 1 :]:
+                            remaining_future.cancel()
+                        break
+    else:
+        while offset < total:
+            url = _build_rows_page_url(dataset, config, split, offset=offset, page_size=page_size)
+            data = _fetch_with_retry(url, on_retry=on_retry)
+            _record_page(
+                _extract_page_rows(
+                    data,
+                    dataset=dataset,
+                    config=config,
+                    split=split,
+                    offset=offset,
+                    total=total,
+                )
+            )
 
-    # If we resumed, return all rows accumulated in the partial file
-    if partial_path is not None and partial_path.exists():
+    # Only re-read partial_path when resuming; fresh downloads already hold every row.
+    if start_offset > 0 and partial_path is not None and partial_path.exists():
         return _read_rows_from_file(partial_path)
 
     return all_rows
+
+
+def _download_rows_paginated_impl(
+    dataset: str,
+    config: str,
+    split: str,
+    *,
+    revision: str | None = None,
+    page_size: int = 100,
+    max_workers: int = _DEFAULT_PAGE_WORKERS,
+    partial_path: Path | None = None,
+    on_progress: OnDownloadProgress | None = None,
+    on_retry: OnRetry | None = None,
+) -> list[dict[str, Any]]:
+    if isinstance(page_size, bool) or not isinstance(page_size, int) or page_size < 1:
+        raise ValueError(f"page_size must be a positive integer, got {page_size!r}")
+    if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
+        raise ValueError(f"max_workers must be a positive integer, got {max_workers!r}")
+
+    if _ACTIVE_HTTP_CLIENT.get() is not None:
+        return _download_rows_paginated_body(
+            dataset,
+            config,
+            split,
+            revision=revision,
+            page_size=page_size,
+            max_workers=max_workers,
+            partial_path=partial_path,
+            on_progress=on_progress,
+            on_retry=on_retry,
+        )
+
+    limits = httpx.Limits(
+        max_connections=max_workers + 2,
+        max_keepalive_connections=max_workers + 2,
+    )
+    with httpx.Client(timeout=30.0, limits=limits) as client:
+        token = _ACTIVE_HTTP_CLIENT.set(client)
+        try:
+            return _download_rows_paginated_body(
+                dataset,
+                config,
+                split,
+                revision=revision,
+                page_size=page_size,
+                max_workers=max_workers,
+                partial_path=partial_path,
+                on_progress=on_progress,
+                on_retry=on_retry,
+            )
+        finally:
+            _ACTIVE_HTTP_CLIENT.reset(token)
 
 
 def download_rows_paginated(
@@ -438,6 +677,7 @@ def download_rows_paginated(
     *,
     revision: str | None = None,
     page_size: int = 100,
+    max_workers: int = _DEFAULT_PAGE_WORKERS,
     partial_path: Path | None = None,
     on_progress: OnDownloadProgress | None = None,
     on_retry: OnRetry | None = None,
@@ -445,15 +685,15 @@ def download_rows_paginated(
     """Download all rows from a HuggingFace dataset split with pagination.
 
     Returns a list of row dicts (each is ``data["rows"][i]["row"]``).
-    Handles rate limiting with exponential backoff and adds inter-page
-    throttling to avoid triggering 429s.
+    Uses a pooled ``httpx.Client`` across metadata and page fetches with
+    bounded concurrent pagination and exponential backoff on 429/5xx errors.
 
-    If ``partial_path`` is provided, rows are appended incrementally
-    as each page is fetched.  On failure, the partial file persists and
-    subsequent calls resume from where they left off — no re-downloading
-    already-fetched pages.  When a provenance sidecar exists and disagrees
-    with ``(dataset, config, split, revision)``, the stale partial file is
-    discarded and the download restarts from offset 0.
+    If ``partial_path`` is provided, rows are appended incrementally in
+    ascending offset order as each page is completed.  On failure, the partial
+    file persists and subsequent calls resume from where they left off — no
+    re-downloading already-fetched pages.  When a provenance sidecar exists and
+    disagrees with ``(dataset, config, split, revision)``, the stale partial
+    file is discarded and the download restarts from offset 0.
     """
     if partial_path is not None:
         with _get_partial_lock(partial_path):
@@ -463,6 +703,7 @@ def download_rows_paginated(
                 split,
                 revision=revision,
                 page_size=page_size,
+                max_workers=max_workers,
                 partial_path=partial_path,
                 on_progress=on_progress,
                 on_retry=on_retry,
@@ -473,6 +714,7 @@ def download_rows_paginated(
         split,
         revision=revision,
         page_size=page_size,
+        max_workers=max_workers,
         partial_path=None,
         on_progress=on_progress,
         on_retry=on_retry,

@@ -86,10 +86,11 @@ last tagged release. `git_sha` resolves against the installed package's own
 checkout, is `None` for wheel installs, and gains a `-dirty` suffix when the
 working tree has uncommitted changes.
 
-SQLite storage (`data/benchmarks.sqlite`, currently schema version 7) runs in
+SQLite storage (`data/benchmarks.sqlite`, currently schema version 8) runs in
 WAL mode, stores per-scenario traces in `scenario_traces` and persisted
-leaderboard summaries in `leaderboard_summary_json` so listing and leaderboard
-queries do not deserialize megabytes of logs, and indexes `(session_id)`,
+leaderboard summaries in `leaderboard_summary_json` with the large
+`scores_json` column placed last so metadata and summary columns stay ahead of
+overflow pages, and indexes `(session_id)`,
 `(run_type, status, created_at DESC)`, `(created_at DESC)`, and non-null
 `(report_path)` for fast history, leaderboard, and deletion lookups.
 

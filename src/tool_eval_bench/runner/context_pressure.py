@@ -26,10 +26,12 @@ Auto-detection strategy for context size:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import random
 import secrets
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from enum import Enum
 from typing import Literal
@@ -40,7 +42,11 @@ from tool_eval_bench.domain.filler import (
     FILLER_PARAGRAPHS,
     build_filler_text,
 )
-from tool_eval_bench.domain.measurement import MeasurementClientFactory, parse_tokenize_count
+from tool_eval_bench.domain.measurement import (
+    MeasurementClient,
+    MeasurementClientFactory,
+    parse_tokenize_count,
+)
 from tool_eval_bench.domain.models import ChatMessage, RunContext
 from tool_eval_bench.utils.model_discovery import (
     extract_context_window,
@@ -176,12 +182,42 @@ class KvCapacityInfo:
     """
 
 
+@asynccontextmanager
+async def _borrowed_or_new_client(
+    *,
+    client: MeasurementClient | None,
+    client_factory: MeasurementClientFactory,
+    base_url: str,
+    api_key: str | None,
+    timeout: float,
+) -> AsyncIterator[MeasurementClient]:
+    if client is not None:
+        yield client
+        return
+    async with client_factory(base_url=base_url, api_key=api_key, timeout=timeout) as owned:
+        yield owned
+
+
+def _tokenize_unavailable(state: list[bool] | None) -> bool:
+    return state is not None and bool(state) and not state[0]
+
+
+def _mark_tokenize_unavailable(state: list[bool] | None) -> None:
+    if state is None:
+        return
+    if state:
+        state[0] = False
+    else:
+        state.append(False)
+
+
 async def detect_kv_capacity(
     base_url: str,
     api_key: str | None = None,
     metrics_url: str | None = None,
     *,
     client_factory: MeasurementClientFactory,
+    client: MeasurementClient | None = None,
 ) -> KvCapacityInfo | None:
     """Detect KV cache info from vLLM Prometheus /metrics.
 
@@ -199,8 +235,14 @@ async def detect_kv_capacity(
     (non-vLLM servers, metrics endpoint unavailable, etc.).
     """
     try:
-        async with client_factory(base_url=base_url, api_key=api_key, timeout=10.0) as client:
-            resp = await client.metrics(metrics_url=metrics_url)
+        async with _borrowed_or_new_client(
+            client=client,
+            client_factory=client_factory,
+            base_url=base_url,
+            api_key=api_key,
+            timeout=10.0,
+        ) as active_client:
+            resp = await active_client.metrics(metrics_url=metrics_url)
             if resp.status_code != 200:
                 logger.debug("KV capacity detection: /metrics returned %d", resp.status_code)
                 return None
@@ -300,6 +342,7 @@ async def detect_context_size(
     *,
     client_factory: MeasurementClientFactory,
     reported_context: int | None = None,
+    client: MeasurementClient | None = None,
 ) -> int | None:
     """Auto-detect context window size from /v1/models.
 
@@ -315,7 +358,7 @@ async def detect_context_size(
     Returns the context size in tokens, or None if detection fails.
     """
     detected = await _detect_from_model_listing(
-        base_url, model, api_key, client_factory=client_factory
+        base_url, model, api_key, client_factory=client_factory, client=client
     )
     if detected is None and reported_context is not None and reported_context > 0:
         logger.info(
@@ -332,10 +375,17 @@ async def _detect_from_model_listing(
     api_key: str | None,
     *,
     client_factory: MeasurementClientFactory,
+    client: MeasurementClient | None = None,
 ) -> int | None:
     try:
-        async with client_factory(base_url=base_url, api_key=api_key, timeout=10.0) as client:
-            resp = await client.models()
+        async with _borrowed_or_new_client(
+            client=client,
+            client_factory=client_factory,
+            base_url=base_url,
+            api_key=api_key,
+            timeout=10.0,
+        ) as active_client:
+            resp = await active_client.models()
             resp.raise_for_status()
             data = resp.json()
             model_list = model_listing_data(data)
@@ -356,7 +406,7 @@ async def _detect_from_model_listing(
             # TensorFold CUDA declares its effective window in health instead
             # of the model listing. MLX currently needs --context-size.
             if str(target.get("owned_by", "")).lower() == TENSORFOLD.declared_name("owned_by"):
-                health = await client.health()
+                health = await active_client.health()
                 health.raise_for_status()
                 window = extract_tensorfold_context_length(health.json())
                 if window is not None:
@@ -381,6 +431,7 @@ async def count_tokens(
     api_key: str | None = None,
     *,
     client_factory: MeasurementClientFactory,
+    client: MeasurementClient | None = None,
 ) -> int | None:
     """Count tokens using the server's /tokenize endpoint.
 
@@ -390,8 +441,14 @@ async def count_tokens(
     back to character-based estimation.
     """
     try:
-        async with client_factory(base_url=base_url, api_key=api_key, timeout=10.0) as client:
-            resp = await client.tokenize(model=model, text=text)
+        async with _borrowed_or_new_client(
+            client=client,
+            client_factory=client_factory,
+            base_url=base_url,
+            api_key=api_key,
+            timeout=10.0,
+        ) as active_client:
+            resp = await active_client.tokenize(model=model, text=text)
             resp.raise_for_status()
             return parse_tokenize_count(resp.json())
     except Exception as exc:
@@ -406,6 +463,7 @@ async def count_messages_tokens(
     api_key: str | None = None,
     *,
     client_factory: MeasurementClientFactory,
+    client: MeasurementClient | None = None,
 ) -> int | None:
     """Count total tokens in a list of chat messages.
 
@@ -416,7 +474,9 @@ async def count_messages_tokens(
         return 0
     # Concatenate all content for a single tokenization call
     all_text = "\n".join(msg.get("content") or "" for msg in messages)
-    count = await count_tokens(all_text, base_url, model, api_key, client_factory=client_factory)
+    count = await count_tokens(
+        all_text, base_url, model, api_key, client_factory=client_factory, client=client
+    )
     if count is None:
         return None
     # Add ~4 tokens per message for chat template overhead (role, delimiters)
@@ -594,89 +654,164 @@ async def calibrate_pressure_messages_result(
     *,
     client_factory: MeasurementClientFactory,
     seed: int | None = None,
+    client: MeasurementClient | None = None,
+    tokenize_available: list[bool] | None = None,
 ) -> CalibrationResult:
     """Calibrate filler messages to hit the exact token target without mutating inputs.
 
     Returns a :class:`CalibrationResult` tagging whether ``token_count`` came
     from ``/tokenize`` (``"measured"``) or a fallback estimate (``"estimated"``).
+    When *tokenize_available* is supplied as a mutable single-element flag,
+    once ``/tokenize`` returns ``None`` subsequent calls skip probing it and
+    fall back directly to the character-based estimate.
     """
     if not messages or target_tokens <= 0:
         return CalibrationResult(messages=list(messages), token_count=0, source="measured")
 
-    actual = await count_messages_tokens(
-        messages, base_url, model, api_key, client_factory=client_factory
-    )
-    if actual is None:
-        # Tokenizer unavailable — return char-based estimate
+    if _tokenize_unavailable(tokenize_available):
         est = sum(len(m.get("content") or "") / CHARS_PER_TOKEN_ESTIMATE for m in messages)
         logger.debug(
-            "Tokenizer unavailable, using char estimate: ~%d tokens",
+            "Tokenizer unavailable (cached), using char estimate: ~%d tokens",
             int(est),
         )
         return CalibrationResult(messages=list(messages), token_count=int(est), source="estimated")
 
-    delta = actual - target_tokens
-    if abs(delta) <= target_tokens * 0.02:
-        # Within 2% — close enough
-        logger.info(
-            "Filler calibration: %d actual tokens vs %d target (%.1f%% off, OK)",
-            actual,
-            target_tokens,
-            abs(delta) / target_tokens * 100,
+    async with _borrowed_or_new_client(
+        client=client,
+        client_factory=client_factory,
+        base_url=base_url,
+        api_key=api_key,
+        timeout=10.0,
+    ) as active_client:
+        actual = await count_messages_tokens(
+            messages, base_url, model, api_key, client_factory=client_factory, client=active_client
         )
-        return CalibrationResult(messages=list(messages), token_count=actual, source="measured")
+        if actual is None:
+            _mark_tokenize_unavailable(tokenize_available)
+            # Tokenizer unavailable — return char-based estimate
+            est = sum(len(m.get("content") or "") / CHARS_PER_TOKEN_ESTIMATE for m in messages)
+            logger.debug(
+                "Tokenizer unavailable, using char estimate: ~%d tokens",
+                int(est),
+            )
+            return CalibrationResult(
+                messages=list(messages), token_count=int(est), source="estimated"
+            )
 
-    if delta > 0:
-        # Over target — distribute trimming proportionally across all user
-        # filler chunks while keeping every message pair intact (never removing
-        # a pair, which changes prompt structure and can re-introduce
-        # alternating pass/fail) and preserving a minimum viable length per chunk.
-        user_indices = [i for i, m in enumerate(messages) if m["role"] == "user"]
-        total_chars = sum(len(m.get("content") or "") for m in messages)
-        measured_cpt = total_chars / actual if actual > 0 else CHARS_PER_TOKEN_ESTIMATE
-        chars_to_remove = int(delta * measured_cpt * 1.05)  # slight over-trim
-        trimmable = [
-            max(0, len(messages[i].get("content") or "") - _MIN_FILLER_USER_CHARS)
-            for i in user_indices
-        ]
-        total_trimmable = sum(trimmable)
-        if total_trimmable <= 0 or chars_to_remove <= 0:
+        delta = actual - target_tokens
+        if abs(delta) <= target_tokens * 0.02:
+            # Within 2% — close enough
             logger.info(
-                "Filler calibration: %d actual tokens vs %d target (cannot trim further)",
+                "Filler calibration: %d actual tokens vs %d target (%.1f%% off, OK)",
                 actual,
                 target_tokens,
+                abs(delta) / target_tokens * 100,
             )
             return CalibrationResult(messages=list(messages), token_count=actual, source="measured")
 
-        candidate: list[ChatMessage] = [m.copy() for m in messages]
-        if chars_to_remove >= total_trimmable:
-            for i, avail in zip(user_indices, trimmable, strict=True):
-                if avail > 0:
-                    content = candidate[i].get("content") or ""
-                    candidate[i]["content"] = content[: len(content) - avail]
-        else:
-            cuts = [
-                min(avail, int(chars_to_remove * avail / total_trimmable)) for avail in trimmable
+        if delta > 0:
+            # Over target — distribute trimming proportionally across all user
+            # filler chunks while keeping every message pair intact (never removing
+            # a pair, which changes prompt structure and can re-introduce
+            # alternating pass/fail) and preserving a minimum viable length per chunk.
+            user_indices = [i for i, m in enumerate(messages) if m["role"] == "user"]
+            total_chars = sum(len(m.get("content") or "") for m in messages)
+            measured_cpt = total_chars / actual if actual > 0 else CHARS_PER_TOKEN_ESTIMATE
+            chars_to_remove = int(delta * measured_cpt * 1.05)  # slight over-trim
+            trimmable = [
+                max(0, len(messages[i].get("content") or "") - _MIN_FILLER_USER_CHARS)
+                for i in user_indices
             ]
-            remainder = chars_to_remove - sum(cuts)
-            for idx in range(len(cuts) - 1, -1, -1):
-                if remainder <= 0:
-                    break
-                spare = trimmable[idx] - cuts[idx]
-                extra_cut = min(spare, remainder)
-                cuts[idx] += extra_cut
-                remainder -= extra_cut
-            for i, cut in zip(user_indices, cuts, strict=True):
-                if cut > 0:
-                    content = candidate[i].get("content") or ""
-                    candidate[i]["content"] = content[:-cut]
+            total_trimmable = sum(trimmable)
+            if total_trimmable <= 0 or chars_to_remove <= 0:
+                logger.info(
+                    "Filler calibration: %d actual tokens vs %d target (cannot trim further)",
+                    actual,
+                    target_tokens,
+                )
+                return CalibrationResult(
+                    messages=list(messages), token_count=actual, source="measured"
+                )
 
-        # Re-measure after trim
-        recounted = await count_messages_tokens(
-            candidate, base_url, model, api_key, client_factory=client_factory
+            candidate: list[ChatMessage] = [m.copy() for m in messages]
+            if chars_to_remove >= total_trimmable:
+                for i, avail in zip(user_indices, trimmable, strict=True):
+                    if avail > 0:
+                        content = candidate[i].get("content") or ""
+                        candidate[i]["content"] = content[: len(content) - avail]
+            else:
+                cuts = [
+                    min(avail, int(chars_to_remove * avail / total_trimmable))
+                    for avail in trimmable
+                ]
+                remainder = chars_to_remove - sum(cuts)
+                for idx in range(len(cuts) - 1, -1, -1):
+                    if remainder <= 0:
+                        break
+                    spare = trimmable[idx] - cuts[idx]
+                    extra_cut = min(spare, remainder)
+                    cuts[idx] += extra_cut
+                    remainder -= extra_cut
+                for i, cut in zip(user_indices, cuts, strict=True):
+                    if cut > 0:
+                        content = candidate[i].get("content") or ""
+                        candidate[i]["content"] = content[:-cut]
+
+            # Re-measure after trim
+            recounted = await count_messages_tokens(
+                candidate,
+                base_url,
+                model,
+                api_key,
+                client_factory=client_factory,
+                client=active_client,
+            )
+            if recounted is None:
+                _mark_tokenize_unavailable(tokenize_available)
+            source: CalibrationSource = "estimated" if recounted is None else "measured"
+            final = actual - delta if recounted is None else recounted
+            logger.info(
+                "Filler calibrated: %d → %d tokens (target %d, %.1f%% accuracy)",
+                actual,
+                final,
+                target_tokens,
+                (1 - abs(final - target_tokens) / target_tokens) * 100,
+            )
+            return CalibrationResult(messages=candidate, token_count=final, source=source)
+
+        # Under target — extend the last user message with more filler
+        shortfall = -delta
+        if seed is not None:
+            cal_rng = random.Random(seed ^ hash(target_tokens) ^ 0xCA1)
+        else:
+            cal_rng = random.Random()
+        extra_text = build_filler_text(
+            shortfall,
+            chunk_idx=999,
+            rng=cal_rng,
         )
-        source: CalibrationSource = "estimated" if recounted is None else "measured"
-        final = actual - delta if recounted is None else recounted
+        candidate = [m.copy() for m in messages]
+        extended = False
+        for i in range(len(candidate) - 1, -1, -1):
+            if candidate[i]["role"] == "user":
+                candidate[i]["content"] = (candidate[i].get("content") or "") + "\n\n" + extra_text
+                extended = True
+                break
+        if not extended:
+            return CalibrationResult(messages=list(messages), token_count=actual, source="measured")
+
+        recounted = await count_messages_tokens(
+            candidate,
+            base_url,
+            model,
+            api_key,
+            client_factory=client_factory,
+            client=active_client,
+        )
+        if recounted is None:
+            _mark_tokenize_unavailable(tokenize_available)
+        source = "estimated" if recounted is None else "measured"
+        final = actual + shortfall if recounted is None else recounted
         logger.info(
             "Filler calibrated: %d → %d tokens (target %d, %.1f%% accuracy)",
             actual,
@@ -685,41 +820,6 @@ async def calibrate_pressure_messages_result(
             (1 - abs(final - target_tokens) / target_tokens) * 100,
         )
         return CalibrationResult(messages=candidate, token_count=final, source=source)
-
-    # Under target — extend the last user message with more filler
-    shortfall = -delta
-    if seed is not None:
-        cal_rng = random.Random(seed ^ hash(target_tokens) ^ 0xCA1)
-    else:
-        cal_rng = random.Random()
-    extra_text = build_filler_text(
-        shortfall,
-        chunk_idx=999,
-        rng=cal_rng,
-    )
-    candidate = [m.copy() for m in messages]
-    extended = False
-    for i in range(len(candidate) - 1, -1, -1):
-        if candidate[i]["role"] == "user":
-            candidate[i]["content"] = (candidate[i].get("content") or "") + "\n\n" + extra_text
-            extended = True
-            break
-    if not extended:
-        return CalibrationResult(messages=list(messages), token_count=actual, source="measured")
-
-    recounted = await count_messages_tokens(
-        candidate, base_url, model, api_key, client_factory=client_factory
-    )
-    source = "estimated" if recounted is None else "measured"
-    final = actual + shortfall if recounted is None else recounted
-    logger.info(
-        "Filler calibrated: %d → %d tokens (target %d, %.1f%% accuracy)",
-        actual,
-        final,
-        target_tokens,
-        (1 - abs(final - target_tokens) / target_tokens) * 100,
-    )
-    return CalibrationResult(messages=candidate, token_count=final, source=source)
 
 
 async def calibrate_pressure_messages(
@@ -732,6 +832,8 @@ async def calibrate_pressure_messages(
     client_factory: MeasurementClientFactory,
     seed: int | None = None,
     on_estimated: Callable[[], None] | None = None,
+    client: MeasurementClient | None = None,
+    tokenize_available: list[bool] | None = None,
 ) -> tuple[list[ChatMessage], int]:
     """Calibrate filler messages to hit the exact token target.
 
@@ -752,6 +854,8 @@ async def calibrate_pressure_messages(
         api_key,
         client_factory=client_factory,
         seed=seed,
+        client=client,
+        tokenize_available=tokenize_available,
     )
     if result.source == "estimated" and on_estimated is not None:
         on_estimated()
@@ -774,6 +878,7 @@ async def prepare_context_pressure(
     client_factory: MeasurementClientFactory,
     reported_context: int | None = None,
     fill_tokens: int | None = None,
+    client: MeasurementClient | None = None,
 ) -> ContextPressureConfig:
     """Detect context size and build the pressure config.
 
@@ -800,13 +905,30 @@ async def prepare_context_pressure(
         ctx_size: int = context_size_override
         logger.info("Using user-provided context size: %d", ctx_size)
     else:
-        detected_context = await detect_context_size(
-            base_url,
-            model,
-            api_key,
+        async with _borrowed_or_new_client(
+            client=client,
             client_factory=client_factory,
-            reported_context=reported_context,
-        )
+            base_url=base_url,
+            api_key=api_key,
+            timeout=10.0,
+        ) as active_client:
+            detected_context, kv_info = await asyncio.gather(
+                detect_context_size(
+                    base_url,
+                    model,
+                    api_key,
+                    client_factory=client_factory,
+                    reported_context=reported_context,
+                    client=active_client,
+                ),
+                detect_kv_capacity(
+                    base_url,
+                    api_key,
+                    metrics_url=metrics_url,
+                    client_factory=client_factory,
+                    client=active_client,
+                ),
+            )
         if detected_context is None:
             raise ValueError(
                 "Could not auto-detect context window size from /v1/models "
@@ -829,12 +951,6 @@ async def prepare_context_pressure(
         # If the server starts and advertises max_model_len=X, it has
         # validated it can serve X tokens.  Trust it.
         ctx_size = detected_context
-        kv_info = await detect_kv_capacity(
-            base_url,
-            api_key,
-            metrics_url=metrics_url,
-            client_factory=client_factory,
-        )
         if kv_info is not None and not kv_info.is_hybrid and kv_info.capacity < ctx_size:
             logger.info(
                 "Capping context size from %d (max_model_len) to %d "
