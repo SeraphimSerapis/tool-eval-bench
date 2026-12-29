@@ -1079,3 +1079,27 @@ def test_build_extra_params_precedence_and_emit_event_strict_json(
     assert json.loads(capsys.readouterr().err.strip()) == {"event": "ping", "value": 1}
     with pytest.raises(ValueError):
         emit_event({"event": "bad", "score": float("nan")}, allow_nan=False)
+
+    import argparse
+
+    from tool_eval_bench.cli.arg_validation import build_cli_extra_params
+
+    parser = argparse.ArgumentParser(prog="tool-eval-bench")
+    ok_ns = argparse.Namespace(
+        no_think=True,
+        effort="high",
+        effort_target="auto",
+        top_p=0.9,
+        top_k=None,
+        min_p=None,
+        repeat_penalty=None,
+        max_tokens=512,
+        backend_kwargs=None,
+    )
+    cli_extra = build_cli_extra_params(ok_ns, parser, base_url="http://localhost:8000/v1")
+    assert cli_extra["top_p"] == 0.9 and cli_extra["max_tokens"] == 512
+
+    bad_ns = argparse.Namespace(**{**vars(ok_ns), "effort": "invalid-level"})
+    with pytest.raises(SystemExit) as exc_info:
+        build_cli_extra_params(bad_ns, parser, base_url="http://localhost:8000/v1")
+    assert exc_info.value.code == 2
