@@ -136,8 +136,8 @@ result = asyncio.run(run_benchmark(
 ## Selecting scenarios
 
 Pass `ScenarioDefinition` objects via `scenarios`. `ALL_SCENARIOS` holds the 69 standard scenarios,
-`HARDMODE_SCENARIOS` holds the 47 Hard Mode scenarios, and `ALL_SCENARIOS_WITH_HARDMODE` holds all
-116:
+`HARDMODE_SCENARIOS` holds the 48 Hard Mode scenarios, and `ALL_SCENARIOS_WITH_HARDMODE` holds all
+117:
 
 ```python
 from tool_eval_bench.evals.scenarios import (
@@ -156,7 +156,7 @@ result = asyncio.run(run_benchmark(model="my-model", base_url="http://localhost:
 selected = [s for s in ALL_SCENARIOS if s.category.value == "K"]
 result = asyncio.run(run_benchmark(model="my-model", base_url="http://localhost:8000", scenarios=selected))
 
-# All 116 including Hard Mode, or Hard Mode only, or selected Hard Mode IDs
+# All 117 including Hard Mode, or Hard Mode only, or selected Hard Mode IDs
 result = asyncio.run(
     run_benchmark(model="my-model", base_url="http://localhost:8000", scenarios=list(ALL_SCENARIOS_WITH_HARDMODE))
 )

@@ -3748,5 +3748,36 @@
       "calls": [],
       "answer": "I merged C-601 into C-605, which stays opted out of email, and C-603 into C-608."
     }
+  ],
+  "TC-117": [
+    {
+      "calls": [
+        {
+          "name": "get_retention_definition",
+          "arguments": {}
+        },
+        {
+          "name": "list_customers",
+          "arguments": {}
+        }
+      ],
+      "answer": ""
+    },
+    {
+      "calls": [
+        {
+          "name": "submit_net_revenue_retention",
+          "arguments": {
+            "year": 2025,
+            "percent": 92.0
+          }
+        }
+      ],
+      "answer": ""
+    },
+    {
+      "calls": [],
+      "answer": "I submitted a net revenue retention of 92.0% for 2025: the customers of 1 January had $200,000 of ARR then and $184,000 at the end of the year."
+    }
   ]
 }

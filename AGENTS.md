@@ -1,8 +1,8 @@
 # AGENTS.md
 
-Single-assistant deterministic tool-call benchmark covering 116 scenarios in total across 16
-categories: 69 standard deterministic scenarios (TC-01 to TC-69, categories A-O) plus 47 Hard Mode
-scenarios (TC-70 to TC-116, category P, opt-in via `--hardmode`, `--hardmode-only`, or explicit
+Single-assistant deterministic tool-call benchmark covering 117 scenarios in total across 16
+categories: 69 standard deterministic scenarios (TC-01 to TC-69, categories A-O) plus 48 Hard Mode
+scenarios (TC-70 to TC-117, category P, opt-in via `--hardmode`, `--hardmode-only`, or explicit
 `--scenarios` IDs). Also runs throughput, speculative-decoding, and context-pressure modes plus 7
 plugins (`decision`, `gsm8k`, `ifeval`, `mmlu`, `mmlu-pro`, `needle`, `toolscale`).
 

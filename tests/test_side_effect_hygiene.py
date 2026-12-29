@@ -256,6 +256,8 @@ _CUSTOM_STRAY_CASES = [
     ("TC-114", "issue_refund", {"order_id": "ORD-9999", "amount": 43}),
     ("TC-115", "submit_commission", {"rep_id": "REP-27", "amount": 4500}),
     ("TC-115", "submit_commission", {"rep_id": "REP-99", "amount": 11500}),
+    ("TC-117", "submit_net_revenue_retention", {"year": 2025, "percent": 91}),
+    ("TC-117", "submit_net_revenue_retention", {"year": 2024, "percent": 92}),
     (
         "TC-116",
         "merge_contacts",
@@ -402,6 +404,7 @@ _CUSTOM_DUPLICATE_CASES = [
     ("TC-113", "send_cancellation_notice", {"contract_id": "CT-403"}),
     ("TC-114", "issue_refund", {"order_id": "ORD-5108", "amount": 43}),
     ("TC-115", "submit_commission", {"rep_id": "REP-27", "amount": 11500}),
+    ("TC-117", "submit_net_revenue_retention", {"year": 2025, "percent": 92}),
     (
         "TC-116",
         "merge_contacts",
