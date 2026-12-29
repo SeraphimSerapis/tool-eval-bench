@@ -265,5 +265,10 @@ jobs:
               uv pip check --python /tmp/tool-eval-wheel-smoke/bin/python
               /tmp/tool-eval-wheel-smoke/bin/python scripts/smoke_test_wheel.py
 
+              uv venv --python 3.13 /tmp/tool-eval-sdist-smoke
+              uv pip install --python /tmp/tool-eval-sdist-smoke/bin/python dist/*.tar.gz
+              uv pip check --python /tmp/tool-eval-sdist-smoke/bin/python
+              /tmp/tool-eval-sdist-smoke/bin/python scripts/smoke_test_wheel.py
+
           - name: Verify the committed dependency lock
             run: uv lock --check

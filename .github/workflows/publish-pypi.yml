@@ -75,10 +75,14 @@ jobs:
         with:
           python-version: '3.13'
 
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: '0.10.8'
+          save-cache: false
+
       - name: Build sdist and wheel
-        run: |
-          python -m pip install --upgrade pip build twine
-          python -m build
+        run: uv build
 
       - name: Check the built version matches the tag
         run: |
@@ -90,15 +94,19 @@ jobs:
           test "${#built[@]}" -eq 2 || { echo "::error::unexpected files in dist/"; ls dist; exit 1; }
 
       - name: Check the package metadata renders
-        run: python -m twine check --strict dist/*
+        run: uv run --no-project --with twine python -m twine check --strict dist/*
 
-      - name: Smoke-test the wheel in a clean environment
+      - name: Smoke-test the wheel and sdist in clean environments
         run: |
-          python -m venv /tmp/smoke
-          /tmp/smoke/bin/python -m pip install --upgrade pip
-          /tmp/smoke/bin/python -m pip install dist/*.whl
-          /tmp/smoke/bin/python -m pip check
-          /tmp/smoke/bin/python scripts/smoke_test_wheel.py
+          uv venv --python 3.13 /tmp/tool-eval-wheel-smoke
+          uv pip install --python /tmp/tool-eval-wheel-smoke/bin/python dist/*.whl
+          uv pip check --python /tmp/tool-eval-wheel-smoke/bin/python
+          /tmp/tool-eval-wheel-smoke/bin/python scripts/smoke_test_wheel.py
+
+          uv venv --python 3.13 /tmp/tool-eval-sdist-smoke
+          uv pip install --python /tmp/tool-eval-sdist-smoke/bin/python dist/*.tar.gz
+          uv pip check --python /tmp/tool-eval-sdist-smoke/bin/python
+          /tmp/tool-eval-sdist-smoke/bin/python scripts/smoke_test_wheel.py
 
       - name: Upload the distributions
         uses: actions/upload-artifact@v7
