@@ -58,9 +58,10 @@ two things the shared helpers parse with English rules:
   exactly three digits (`1,050`) is ambiguous and is left alone, which the helpers read as a
   thousands separator. A trailing dollar sign (`1.020 $`) moves to the front.
 - **Negation.** Locale negation words become `not`, so "nicht 30" or "不是30" does not count as an
-  answer of 30. Japanese puts negation after the value (`30ではありません`), where the helpers'
-  look-back does not reach, so a negated Japanese number can still read as affirmed. This is a known
-  limit.
+  answer of 30. Japanese puts negation after the value (`30ではありません`);
+  `_rewrite_ja_post_negated` in `evals/locales/__init__.py` moves Japanese post-negated values
+  behind `not` (for example, ` not 30; `) before helper look-back runs, so negated Japanese numbers,
+  ASCII tokens, and keywords are caught by the shared helpers.
 
 ## Language drift
 

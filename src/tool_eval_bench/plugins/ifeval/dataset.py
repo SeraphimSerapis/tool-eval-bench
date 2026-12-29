@@ -36,13 +36,6 @@ class IFEvalItem:
     instruction_id_list: list[str]
     kwargs: list[dict[str, Any]]
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "key": self.key,
-            "prompt": self.prompt,
-            "instruction_id_list": self.instruction_id_list,
-        }
-
 
 def _find_cache_file() -> Path:
     return _CACHE_FILE

@@ -40,13 +40,6 @@ class GSM8KItem:
     raw_answer: str
     ground_truth: float
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "index": self.index,
-            "question": self.question,
-            "ground_truth": self.ground_truth,
-        }
-
 
 def _extract_ground_truth(raw_answer: str) -> float:
     """Extract the numeric answer from the ``#### N`` pattern."""

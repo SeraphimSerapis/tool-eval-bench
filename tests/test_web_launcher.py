@@ -37,11 +37,11 @@ from tool_eval_bench.web.launcher import (
     _open_service_async,
     _resolve_launcher_scenarios,
     launch_web_run,
-    probe_endpoint_models,
     resume_web_run,
     stop_web_run,
 )
 from tool_eval_bench.web.live import LiveRunHub, _tail_stored_run
+from tool_eval_bench.web.probe import probe_endpoint_models
 
 _BASE_URL = "http://localhost:8000"
 _LAUNCH = {

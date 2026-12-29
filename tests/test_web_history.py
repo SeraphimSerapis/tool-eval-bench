@@ -318,7 +318,7 @@ async def test_search_finds_runs_older_than_the_limit(seeded_db: str) -> None:
 async def test_json_post_validation_and_bulk_delete_caps(seeded_db: str) -> None:
     import asyncio
 
-    from tool_eval_bench.web.app import _MAX_DELETE_IDS
+    from tool_eval_bench.web.routes import _MAX_DELETE_IDS
 
     app = create_app(token=TEST_TOKEN)
     json_ct = {"Content-Type": "application/json"}

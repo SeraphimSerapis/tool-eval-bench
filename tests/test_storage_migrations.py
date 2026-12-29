@@ -10,7 +10,7 @@ import pytest
 
 from tests.conftest import open_repository
 from tool_eval_bench.storage import db
-from tool_eval_bench.storage.db import _SCHEMA_VERSION
+from tool_eval_bench.storage._migrations import SCHEMA_VERSION, add_column
 
 
 def test_old_database_is_migrated_to_current_schema(tmp_path: Path) -> None:
@@ -40,7 +40,7 @@ def test_old_database_is_migrated_to_current_schema(tmp_path: Path) -> None:
         }
     assert {"run_type", "report_path"} <= columns
     assert {"run_checkpoints", "scenario_traces"} <= tables
-    assert version == _SCHEMA_VERSION
+    assert version == SCHEMA_VERSION
 
     repo.upsert_scenario_run(
         {
@@ -179,11 +179,11 @@ def test_add_column_tolerates_only_an_existing_column() -> None:
     conn = sqlite3.connect(":memory:")
     try:
         conn.execute("CREATE TABLE t (a TEXT)")
-        db._add_column(conn, "ALTER TABLE t ADD COLUMN b TEXT")
-        db._add_column(conn, "ALTER TABLE t ADD COLUMN b TEXT")
+        add_column(conn, "ALTER TABLE t ADD COLUMN b TEXT")
+        add_column(conn, "ALTER TABLE t ADD COLUMN b TEXT")
         assert [row[1] for row in conn.execute("PRAGMA table_info(t)")] == ["a", "b"]
         with pytest.raises(sqlite3.OperationalError, match="no such table"):
-            db._add_column(conn, "ALTER TABLE missing ADD COLUMN c TEXT")
+            add_column(conn, "ALTER TABLE missing ADD COLUMN c TEXT")
     finally:
         conn.close()
 
@@ -222,7 +222,7 @@ def test_v5_database_migrates_to_v6_and_query_plans_use_indexes(tmp_path: Path) 
     with closing(sqlite3.connect(db_path)) as conn:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         indexes = {row[1] for row in conn.execute("PRAGMA index_list(scenario_runs)")}
-        assert version == _SCHEMA_VERSION == 8
+        assert version == SCHEMA_VERSION == 8
         assert {
             "idx_scenario_runs_session_id",
             "idx_scenario_runs_type_status_created",
@@ -467,7 +467,7 @@ def test_v6_database_migrates_to_v7_backfills_idempotently_and_freshness_uses_co
     with closing(sqlite3.connect(db_path)) as conn:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         columns = {row[1] for row in conn.execute("PRAGMA table_info(scenario_runs)")}
-        assert version == _SCHEMA_VERSION == 8
+        assert version == SCHEMA_VERSION == 8
         assert "leaderboard_summary_json" in columns
         by_id = dict(
             conn.execute("SELECT run_id, leaderboard_summary_json FROM scenario_runs").fetchall()
@@ -855,7 +855,7 @@ def test_v7_database_migrates_to_v8_reorders_scores_last_and_preserves_rowid_and
         row = conn.execute(
             "SELECT rowid, status FROM scenario_runs WHERE run_id='r-keep'"
         ).fetchone()
-        assert version == _SCHEMA_VERSION == 8
+        assert version == SCHEMA_VERSION == 8
         assert ordered_cols[-1] == "scores_json"
         assert ordered_cols == [
             "run_id",

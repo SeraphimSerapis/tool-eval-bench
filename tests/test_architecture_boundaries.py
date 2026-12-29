@@ -364,8 +364,18 @@ def test_removed_unused_reexports_and_dead_bindings_stay_absent() -> None:
         ("tool_eval_bench.cli.server", "_is_model_listing"),
         ("tool_eval_bench.cli.server", "_probe_port"),
         ("tool_eval_bench.storage.db", "_sanitize_for_json"),
+        ("tool_eval_bench.storage.db", "_SCHEMA_VERSION"),
+        ("tool_eval_bench.storage.db", "_add_column"),
+        ("tool_eval_bench.storage.db", "_json_dumps"),
         ("tool_eval_bench.adapters.openai_compat", "RateLimitObserver"),
         ("tool_eval_bench.domain.review", "ReviewScope"),
+        ("tool_eval_bench.web.app", "_sanitize_csv_cell"),
+        ("tool_eval_bench.web.app", "_format_export_payload"),
+        ("tool_eval_bench.web.app", "_MAX_DELETE_IDS"),
+        ("tool_eval_bench.web.app", "_build_comparison_payload"),
+        ("tool_eval_bench.cli.leaderboard", "_sanitize_csv_cell"),
+        ("tool_eval_bench.web.sanitize", "is_sensitive_key"),
+        ("tool_eval_bench.web.launcher", "probe_endpoint_models"),
     ]
     for module_name, attr in absent:
         mod = importlib.import_module(module_name)

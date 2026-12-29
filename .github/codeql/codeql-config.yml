@@ -36,7 +36,7 @@ query-filters:
   # because it does not follow `from ._shared import _STRING`. It also cannot
   # see through `cli/bench.py`, which rebinds itself to `cli/dispatch` via
   # `sys.modules`, so `_HIDDEN_ARGS` reads as dead while a drift-detection test
-  # imports it, or through test-only readers like `_SCHEMA_VERSION`.
+  # imports it.
   - exclude:
       id: py/unused-global-variable
 

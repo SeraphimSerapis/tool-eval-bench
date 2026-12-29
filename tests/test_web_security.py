@@ -8,9 +8,10 @@ import httpx
 import pytest
 
 from tests.web_support import AUTH_HEADERS, BASE_URL, TEST_TOKEN, web_client
+from tool_eval_bench.domain.redaction import is_sensitive_key
 from tool_eval_bench.storage.db import RunRepository
 from tool_eval_bench.web import create_app
-from tool_eval_bench.web.sanitize import is_sensitive_key, sanitize_mapping
+from tool_eval_bench.web.sanitize import sanitize_mapping
 from tool_eval_bench.web.security import SessionGate, cookie_name
 
 

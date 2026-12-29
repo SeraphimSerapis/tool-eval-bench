@@ -108,16 +108,6 @@ class MMLUItem:
     def category(self) -> str:
         return SUBJECT_CATEGORIES.get(self.subject, "Other")
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "index": self.index,
-            "question": self.question,
-            "subject": self.subject,
-            "choices": self.choices,
-            "answer": self.answer,
-            "answer_letter": self.answer_letter,
-        }
-
 
 def _find_cache_file(split: str = "test") -> Path:
     return _CACHE_TEST if split == "test" else _CACHE_DEV

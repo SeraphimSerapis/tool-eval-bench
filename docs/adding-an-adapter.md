@@ -35,9 +35,11 @@ counts, and timing. The runner never sees provider JSON, so parsing quirks stop 
 3. **Dispatch to it** in `adapters/factory.py`, where `build_adapter` maps the resolved format to a
    class. Both the CLI's `--format` flag and auto-detection come through here.
 
-4. **Teach the pre-flight paths the format** where they build requests without an adapter:
-   `adapters/requests.py` (warm-up body), `cli/model_probe.py` (model listing and auth headers),
-   and the hosted-backend label in `application/run_context.py`.
+4. **Teach the shared pre-flight and endpoint helpers the format** where requests are built without
+   an adapter: `adapters/requests.py` (warm-up body), `utils/urls.py` (provider base and
+   model-listing URL builders), `utils/model_discovery.py` (`models_request`,
+   `fetch_models_response`), `utils/headers.py` (`wire_format_headers`), `domain/effort.py`
+   (`effort_extra_params`), and the hosted-backend label in `application/run_context.py`.
 
 Test against a mocked HTTP transport rather than a live endpoint. `tests/test_adapter.py` shows the
 shape: assert on the request body your adapter builds and on how it parses a canned response,

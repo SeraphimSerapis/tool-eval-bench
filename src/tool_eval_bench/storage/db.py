@@ -27,17 +27,11 @@ from tool_eval_bench.domain.models import (
     RunStatus as RunStatus,
 )
 from tool_eval_bench.storage._migrations import (
-    SCHEMA_VERSION,
-    add_column,
     build_leaderboard_summary,
     init_db,
     json_dumps,
     serialize_leaderboard_summary,
 )
-
-_SCHEMA_VERSION = SCHEMA_VERSION
-_add_column = add_column
-_json_dumps = json_dumps
 
 
 def _validate_run_status(status: object, *, allow_completed: bool = True) -> str:
@@ -397,8 +391,8 @@ class RunRepository:
         metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
         session_id = normalize_session_id(metadata.get("session_id")) or current_session_id()
         model_name = config_dict.get("model") or run_data.get("model") or "unknown"
-        scores_json = None if scores_is_null else _json_dumps(scores)
-        metadata_json = _json_dumps(raw_metadata if raw_metadata is not None else {})
+        scores_json = None if scores_is_null else json_dumps(scores)
+        metadata_json = json_dumps(raw_metadata if raw_metadata is not None else {})
         now = datetime.now(timezone.utc).isoformat()
         raw_status: object = (
             status_override
@@ -421,7 +415,7 @@ class RunRepository:
             now,
             _utf8_safe(str(status_value)),
             _utf8_safe(str(model_name)),
-            _json_dumps(config_dict),
+            json_dumps(config_dict),
             scores_json,
             metadata_json,
             run_type,
@@ -654,7 +648,7 @@ class RunRepository:
                         run_id,
                         scenario_id,
                         datetime.now(timezone.utc).isoformat(),
-                        _json_dumps(result),
+                        json_dumps(result),
                     ),
                 )
 

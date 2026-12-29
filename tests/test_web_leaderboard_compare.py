@@ -579,31 +579,30 @@ async def test_csv_export_neutralizes_formula_injection_in_web_and_cli_without_t
     from rich.console import Console
 
     from tests.web_support import AUTH_HEADERS
+    from tool_eval_bench.application.leaderboard import _sanitize_csv_cell
     from tool_eval_bench.cli import leaderboard
-    from tool_eval_bench.web.app import _sanitize_csv_cell as _web_sanitize_csv_cell
 
     db_path = str(tmp_path / "benchmarks.sqlite")
     out_dir_runs = str(tmp_path / "runs")
     monkeypatch.setattr("tool_eval_bench.storage.db._default_db_path", lambda: db_path)
 
     # Unit-level boundary check on helper behavior for numbers, booleans, empty, and prefixes.
-    for fn in (_web_sanitize_csv_cell, leaderboard._sanitize_csv_cell):
-        assert fn("=1+1") == "'=1+1"
-        assert fn("+SUM(A1:A2)") == "'+SUM(A1:A2)"
-        assert fn("-2+3") == "'-2+3"
-        assert fn("@IMP") == "'@IMP"
-        assert fn("\ttabbed") == "'\ttabbed"
-        assert fn("\rcr") == "'\rcr"
-        assert fn("\n=1+1") == "'\n=1+1"
-        assert fn(" =1+1") == "' =1+1"
-        assert fn("  +SUM(A1:A2)") == "'  +SUM(A1:A2)"
-        assert fn(" \t-2+3") == "' \t-2+3"
-        assert fn("\u00a0=1+1") == "'\u00a0=1+1"
-        assert fn(" safe") == " safe"
-        assert fn("safe-model") == "safe-model"
-        assert fn("") == ""
-        assert fn(-42) == -42
-        assert fn(-0.25) == -0.25
+    assert _sanitize_csv_cell("=1+1") == "'=1+1"
+    assert _sanitize_csv_cell("+SUM(A1:A2)") == "'+SUM(A1:A2)"
+    assert _sanitize_csv_cell("-2+3") == "'-2+3"
+    assert _sanitize_csv_cell("@IMP") == "'@IMP"
+    assert _sanitize_csv_cell("\ttabbed") == "'\ttabbed"
+    assert _sanitize_csv_cell("\rcr") == "'\rcr"
+    assert _sanitize_csv_cell("\n=1+1") == "'\n=1+1"
+    assert _sanitize_csv_cell(" =1+1") == "' =1+1"
+    assert _sanitize_csv_cell("  +SUM(A1:A2)") == "'  +SUM(A1:A2)"
+    assert _sanitize_csv_cell(" \t-2+3") == "' \t-2+3"
+    assert _sanitize_csv_cell("\u00a0=1+1") == "'\u00a0=1+1"
+    assert _sanitize_csv_cell(" safe") == " safe"
+    assert _sanitize_csv_cell("safe-model") == "safe-model"
+    assert _sanitize_csv_cell("") == ""
+    assert _sanitize_csv_cell(-42) == -42
+    assert _sanitize_csv_cell(-0.25) == -0.25
 
     with RunRepository(db_path=db_path) as repo:
         repo.upsert_scenario_run(

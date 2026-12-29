@@ -234,9 +234,9 @@ def test_final_panel_throughput_and_footer_states() -> None:
     )
     display.started_at = 0
     assert "Waiting" in str(display._build_footer())
-    display.active_scenario = "TC-05"
+    display.active_scenarios["TC-05"] = None
     assert "TC-05" in str(display._build_footer())
-    display.active_scenario = None
+    display.active_scenarios.clear()
     display.results = {"TC-01": MagicMock(), "TC-02": MagicMock()}
     assert "2/" in str(display._build_footer())
     display.scenarios = SCENARIOS[:1]
@@ -655,11 +655,11 @@ async def test_benchmark_display_parallel_active_and_context_cleanup() -> None:
             )
             assert SCENARIOS[1].id in display._build_footer().plain
             assert "Waiting" not in display._build_footer().plain
-            display.active_audit = "TC-02 Audit · judge"
+            display.active_audits["TC-02"] = "TC-02 Audit · judge"
             raise RuntimeError("mid-run")
 
     assert display._live is None
-    assert display.active_audit is None
+    assert display.active_audits == {}
     assert display.active_scenarios == {}
 
 
