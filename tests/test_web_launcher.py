@@ -1951,6 +1951,22 @@ def test_live_js_raf_batching_incremental_counts_and_launcher_legend_via_node() 
       const chipEl = checkChips[i];
       const cb = findByClass(chipEl, "launch-cat-cb")[0];
       const span = chipEl.children.find((c) => c.tagName === "SPAN");
+      const box = span?.children[0];
+      const boxSvg = box?.children[0];
+      if (
+        !box ||
+        box.tagName !== "SPAN" ||
+        box.className !== "check-chip-box" ||
+        box.attributes?.["aria-hidden"] !== "true" ||
+        !boxSvg ||
+        boxSvg.tagName !== "SVG" ||
+        boxSvg.attributes?.class !== "icon" ||
+        boxSvg.attributes?.["aria-hidden"] !== "true" ||
+        boxSvg.children[0]?.tagName !== "POLYLINE" ||
+        boxSvg.children[0]?.attributes?.points !== "20 6 9 17 4 12"
+      ) {{
+        throw new Error(`Category chip ${{i}} missing aria-hidden .check-chip-box check SVG`);
+      }}
       const visible = span.children.map((c) => c.textContent).filter(Boolean).join(" ");
       const aria = cb?.attributes?.["aria-label"] || "";
       const [expVisible, expAria] = expectedLabels[i];

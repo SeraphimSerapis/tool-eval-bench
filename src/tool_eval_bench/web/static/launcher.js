@@ -483,6 +483,7 @@ function renderLiveWorkspace() {
             h(
               "span",
               {},
+              h("span", { class: "check-chip-box", "aria-hidden": "true" }, icon("check")),
               h("b", { class: "mono", text: cat.id }),
               hasCount ? h("span", { class: "count", text: cat.count }) : null
             )
