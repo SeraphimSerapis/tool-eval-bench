@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from itertools import product
 from statistics import fmean
 from typing import Any
 
 from tool_eval_bench.domain.tools_large import LARGE_TOOLSET
-from tool_eval_bench.plugins._runner import wilson_interval
+from tool_eval_bench.plugins._runner import completion_summary_fields, wilson_interval
 from tool_eval_bench.plugins.toolscale.catalog import Catalog
 from tool_eval_bench.plugins.toolscale.grid import (
     AXES,
+    AXIS_BASELINES,
     CONTROL,
     CUES,
     DESCRIPTIONS,
@@ -35,6 +36,12 @@ _POSITION_BUCKETS: tuple[tuple[str, float, float], ...] = (
     ("middle third", 1 / 3, 2 / 3),
     ("last third", 2 / 3, 1.0001),
 )
+
+_AXIS_DETAILS_KEYS: dict[str, str] = {
+    "cue": "cues",
+    "density": "densities",
+    "descriptions": "descriptions",
+}
 
 
 def _accuracy(rows: Iterable[dict[str, Any]]) -> tuple[int, int]:
@@ -82,17 +89,17 @@ def summarize(
     # fillers), so reading them would invent a sparse slice in a crowded-only
     # run. A control-only run falls back to its control rows.
     present = _present_axes(headline_rows)
-    slices = _slices(present)
+    run_slices = slices(present)
 
     by_cell: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
     for r in grid_rows:
-        by_cell[(r["count"], r["similarity"], *(r[axis] for axis, _ in AXES))].append(r)
+        by_cell[cell_key(r["count"], r["similarity"], **{a: r[a] for a, _ in AXES})].append(r)
 
     cells: list[dict[str, Any]] = []
-    for slice_ in slices:
+    for slice_ in run_slices:
         for count in counts:
             for level in levels:
-                key = (count, level, *(slice_[axis] for axis, _ in AXES))
+                key = cell_key(count, level, **slice_)
                 rows = by_cell.get(key, [])
                 if rows:
                     cells.append(
@@ -101,10 +108,10 @@ def summarize(
 
     # The control has no fillers, so it varies only by cue and descriptions.
     control: dict[str, Any] = {}
-    for slice_ in _slices({**present, "density": ["sparse"]}):
+    for slice_ in slices({**present, "density": [AXIS_BASELINES["density"]]}):
         rows = [r for r in control_rows if all(r[a] == v for a, v in slice_.items())]
         if rows:
-            label = _label(slice_, present, skip=("density",))
+            label = format_slice_label(slice_, present, skip=("density",))
             control[label] = _cell_summary(rows, trials, **slice_)
 
     errors = sum(1 for r in results if r["outcome"] == ERROR)
@@ -128,13 +135,8 @@ def summarize(
     target_acc_by_cell = {key: _per_target_accuracy(rows) for key, rows in by_cell.items()}
 
     return {
-        "total": total,
+        **completion_summary_fields(total=total, errors=errors),
         "correct": sum(1 for r in results if r["correct"]),
-        "errors": errors,
-        "answered": total - errors,
-        "completion_rate": round((total - errors) / total * 100, 2) if total else 0.0,
-        "status": "incomplete" if errors else "completed",
-        "incomplete": errors > 0,
         # A control-only run has no grid; its headline and axis breakdowns use the control rows.
         **_headline(headline_rows),
         **{
@@ -152,14 +154,21 @@ def summarize(
         "trials": len(trials),
         "cells": cells,
         "control": control,
-        "similarity_effects": _similarity_effects(target_acc_by_cell, counts, levels, slices),
-        "count_effects": _count_effects(target_acc_by_cell, cells, levels, slices),
-        "cue_effects": _axis_effects(target_acc_by_cell, counts, levels, present, "cue", "literal"),
+        "similarity_effects": _similarity_effects(target_acc_by_cell, counts, levels, run_slices),
+        "count_effects": _count_effects(target_acc_by_cell, cells, levels, run_slices),
+        "cue_effects": _axis_effects(
+            target_acc_by_cell, counts, levels, present, "cue", AXIS_BASELINES["cue"]
+        ),
         "density_effects": _axis_effects(
-            target_acc_by_cell, counts, levels, present, "density", "sparse"
+            target_acc_by_cell, counts, levels, present, "density", AXIS_BASELINES["density"]
         ),
         "description_effects": _axis_effects(
-            target_acc_by_cell, counts, levels, present, "descriptions", "clean"
+            target_acc_by_cell,
+            counts,
+            levels,
+            present,
+            "descriptions",
+            AXIS_BASELINES["descriptions"],
         ),
         "by_position": _by_position(grid_rows),
         "similarity_check": similarity_check(items, catalog, sim=sim),
@@ -185,15 +194,23 @@ def _present_axes(rows: list[dict[str, Any]]) -> dict[str, list[str]]:
     }
 
 
-def _slices(present: dict[str, list[str]]) -> list[dict[str, str]]:
+def present_axes_from_details(details: Mapping[str, Any]) -> dict[str, list[str]]:
+    """Return the values of each condition axis recorded in stored run *details*."""
+    return {
+        axis: list(details.get(_AXIS_DETAILS_KEYS[axis], [AXIS_BASELINES[axis]]))
+        for axis, _ in AXES
+    }
+
+
+def slices(present: Mapping[str, Sequence[str]]) -> list[dict[str, str]]:
     """Every combination of one value per axis, in canonical order."""
     names = [axis for axis, _ in AXES]
     return [dict(zip(names, combo, strict=True)) for combo in product(*(present[n] for n in names))]
 
 
-def _label(
-    slice_: dict[str, str],
-    present: dict[str, list[str]],
+def format_slice_label(
+    slice_: Mapping[str, str],
+    present: Mapping[str, Sequence[str]],
     skip: tuple[str, ...] = (),
     fallback: str | None = None,
 ) -> str:
@@ -205,11 +222,11 @@ def _label(
     varied = [
         slice_[axis]
         for axis, _ in AXES
-        if axis not in skip and axis in slice_ and len(present.get(axis, [])) > 1
+        if axis not in skip and axis in slice_ and len(present.get(axis, ())) > 1
     ]
     if varied:
         return ", ".join(varied)
-    return fallback if fallback is not None else slice_.get("cue", "literal")
+    return fallback if fallback is not None else slice_.get("cue", AXIS_BASELINES["cue"])
 
 
 def _headline(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -302,27 +319,40 @@ def _paired_effect_from_acc(a: dict[int, float], b: dict[int, float]) -> dict[st
     }
 
 
-def _cell_key(count: int, similarity: str, **axes: str) -> tuple[Any, ...]:
-    return (count, similarity, *(axes[axis] for axis, _ in AXES))
+def cell_key(count: int, similarity: str, **axes: str) -> tuple[Any, ...]:
+    """Canonical lookup key for one grid cell."""
+    return (count, similarity, *(axes.get(axis, AXIS_BASELINES[axis]) for axis, _ in AXES))
+
+
+def build_cell_index(details: Mapping[str, Any]) -> dict[tuple[Any, ...], dict[str, Any]]:
+    """Index stored ``details['cells']`` by :func:`cell_key`."""
+    return {
+        cell_key(
+            cell["count"],
+            cell["similarity"],
+            **{axis: cell.get(axis, AXIS_BASELINES[axis]) for axis, _ in AXES},
+        ): cell
+        for cell in details.get("cells", [])
+    }
 
 
 def _similarity_effects(
     target_acc_by_cell: dict[tuple[Any, ...], dict[int, float]],
     counts: list[int],
     levels: list[str],
-    slices: list[dict[str, str]],
+    run_slices: list[dict[str, str]],
 ) -> list[dict[str, Any]]:
     """At each N and slice, distinct minus each more similar tier: the cost of similarity."""
     if "distinct" not in levels:
         return []
     effects = []
-    for slice_ in slices:
+    for slice_ in run_slices:
         for count in counts:
-            base = target_acc_by_cell.get(_cell_key(count, "distinct", **slice_), {})
+            base = target_acc_by_cell.get(cell_key(count, "distinct", **slice_), {})
             for level in levels:
                 if level == "distinct":
                     continue
-                other = target_acc_by_cell.get(_cell_key(count, level, **slice_), {})
+                other = target_acc_by_cell.get(cell_key(count, level, **slice_), {})
                 effect = _paired_effect_from_acc(base, other)
                 if effect is not None:
                     effects.append({**slice_, "count": count, "versus": level, **effect})
@@ -333,7 +363,7 @@ def _count_effects(
     target_acc_by_cell: dict[tuple[Any, ...], dict[int, float]],
     cells: list[dict[str, Any]],
     levels: list[str],
-    slices: list[dict[str, str]],
+    run_slices: list[dict[str, str]],
 ) -> list[dict[str, Any]]:
     """For each tier and slice, smallest N minus largest N, and the slope per doubling.
 
@@ -341,7 +371,7 @@ def _count_effects(
     no sparse cell, so each slice's range is the counts it was measured at.
     """
     effects = []
-    for slice_ in slices:
+    for slice_ in run_slices:
         in_slice = [c for c in cells if all(c[a] == v for a, v in slice_.items())]
         measured = sorted({c["count"] for c in in_slice})
         if len(measured) < 2:
@@ -349,8 +379,8 @@ def _count_effects(
         low_n, high_n = measured[0], measured[-1]
         for level in levels:
             effect = _paired_effect_from_acc(
-                target_acc_by_cell.get(_cell_key(low_n, level, **slice_), {}),
-                target_acc_by_cell.get(_cell_key(high_n, level, **slice_), {}),
+                target_acc_by_cell.get(cell_key(low_n, level, **slice_), {}),
+                target_acc_by_cell.get(cell_key(high_n, level, **slice_), {}),
             )
             slope = slope_per_doubling(
                 [(c["count"], c["accuracy"]) for c in in_slice if c["similarity"] == level]
@@ -385,7 +415,7 @@ def _axis_effects(
     """
     if base not in present[axis] or len(present[axis]) < 2:
         return []
-    others = _slices({**present, axis: [base]})
+    others = slices({**present, axis: [base]})
     effects = []
     for other in others:
         fixed = {a: v for a, v in other.items() if a != axis}
@@ -395,11 +425,9 @@ def _axis_effects(
             for count in counts:
                 for level in levels:
                     effect = _paired_effect_from_acc(
+                        target_acc_by_cell.get(cell_key(count, level, **fixed, **{axis: base}), {}),
                         target_acc_by_cell.get(
-                            _cell_key(count, level, **fixed, **{axis: base}), {}
-                        ),
-                        target_acc_by_cell.get(
-                            _cell_key(count, level, **fixed, **{axis: value}), {}
+                            cell_key(count, level, **fixed, **{axis: value}), {}
                         ),
                     )
                     if effect is not None:

@@ -74,25 +74,34 @@ class _AccuracyHooks:
     record_item: Callable[[PluginProgressDisplay, dict[str, Any]], None] | None = None
 
 
+def _cache_note(cache_path: Path) -> str:
+    """Format *cache_path* as a short display path for download and repair notices."""
+    if cache_path.is_absolute():
+        try:
+            return cache_path.relative_to(Path.cwd()).as_posix()
+        except ValueError:
+            pass
+    return cache_path.as_posix()
+
+
 def _load_split(
     console: Console,
     *,
     name: str,
     noun: str,
-    cache_path: Path,
+    paths: tuple[Path, Path],
     load: Callable[..., Any],
-    cache_note: str,
-    partial_name: str,
     loader: Callable[..., Any] | None = None,
 ) -> Any:
+    cache_path, partial_path = paths
     items = (loader or _plugin_datasets.load_dataset_with_progress)(
         console,
         name=name,
         noun=noun,
         cache_path=cache_path,
         load=load,
-        cache_note=cache_note,
-        partial_path=Path("data") / partial_name,
+        cache_note=_cache_note(cache_path),
+        partial_path=partial_path,
     )
     if items is None:
         sys.exit(1)
@@ -245,7 +254,7 @@ def run_gsm8k_benchmark(
     load_dataset_fn: Callable[..., Any] | None = None,
 ) -> None:
     """Run the GSM8K grade-school math benchmark and display results."""
-    from tool_eval_bench.plugins.gsm8k.dataset import _find_cache_file, load_dataset
+    from tool_eval_bench.plugins.gsm8k.dataset import cache_paths, load_dataset
     from tool_eval_bench.plugins.gsm8k.plugin import GSM8KPlugin
 
     n_shots, limit, shuffle = args.gsm8k_shots, args.gsm8k_limit, args.gsm8k_shuffle
@@ -253,10 +262,8 @@ def run_gsm8k_benchmark(
         console,
         name="GSM8K",
         noun="questions",
-        cache_path=_find_cache_file(),
+        paths=cache_paths(),
         load=load_dataset,
-        cache_note="data/gsm8k/test.jsonl",
-        partial_name="gsm8k/test.partial.jsonl",
         loader=load_dataset_fn,
     )
     eval_total = min(limit, len(items)) if limit > 0 else len(items)
@@ -347,7 +354,7 @@ def run_mmlu_benchmark(
     run_context: RunContext | None = None,
 ) -> None:
     """Run the MMLU benchmark and display results."""
-    from tool_eval_bench.plugins.mmlu.dataset import _find_cache_file, load_dataset
+    from tool_eval_bench.plugins.mmlu.dataset import cache_paths, load_dataset
     from tool_eval_bench.plugins.mmlu.plugin import (
         SAMPLING,
         MMLUPlugin,
@@ -368,20 +375,16 @@ def run_mmlu_benchmark(
         console,
         name="MMLU",
         noun="questions",
-        cache_path=_find_cache_file("test"),
+        paths=cache_paths("test"),
         load=lambda **kw: load_dataset("test", **kw),
-        cache_note="data/mmlu/test.jsonl",
-        partial_name="mmlu/test.partial.jsonl",
     )
     dev_items: Any = (
         _load_split(
             console,
             name="MMLU dev split",
             noun="few-shot examples",
-            cache_path=_find_cache_file("dev"),
+            paths=cache_paths("dev"),
             load=lambda **kw: load_dataset("dev", **kw),
-            cache_note="data/mmlu/dev.jsonl",
-            partial_name="mmlu/dev.partial.jsonl",
         )
         if n_shots > 0
         else []
@@ -433,7 +436,7 @@ def run_mmlu_pro_benchmark(
 ) -> None:
     """Run the MMLU-Pro benchmark and display results."""
     from tool_eval_bench.plugins.mmlu_pro.dataset import (
-        _find_cache_file,
+        cache_paths,
         dataset_repo,
         load_dataset,
         validate_dataset,
@@ -464,20 +467,16 @@ def run_mmlu_pro_benchmark(
         console,
         name=f"MMLU-Pro ({variant})",
         noun="questions",
-        cache_path=_find_cache_file("test", dataset=variant),
+        paths=cache_paths("test", dataset=variant),
         load=lambda **kw: load_dataset("test", dataset=variant, **kw),
-        cache_note=f"data/mmlu_pro/{variant}/test.jsonl",
-        partial_name=f"mmlu_pro/{variant}/test.partial.jsonl",
     )
     val_items: Any = (
         _load_split(
             console,
             name=f"MMLU-Pro ({variant}) validation split",
             noun="few-shot examples",
-            cache_path=_find_cache_file("validation", dataset=variant),
+            paths=cache_paths("validation", dataset=variant),
             load=lambda **kw: load_dataset("validation", dataset=variant, **kw),
-            cache_note=f"data/mmlu_pro/{variant}/validation.jsonl",
-            partial_name=f"mmlu_pro/{variant}/validation.partial.jsonl",
         )
         if n_shots > 0
         else []
@@ -540,7 +539,7 @@ def run_ifeval_benchmark(
     run_context: RunContext | None = None,
 ) -> None:
     """Run the IFEval instruction-following benchmark and display results."""
-    from tool_eval_bench.plugins.ifeval.dataset import _find_cache_file, load_dataset
+    from tool_eval_bench.plugins.ifeval.dataset import cache_paths, load_dataset
     from tool_eval_bench.plugins.ifeval.plugin import IFEvalPlugin
 
     limit = args.ifeval_limit
@@ -548,10 +547,8 @@ def run_ifeval_benchmark(
         console,
         name="IFEval",
         noun="prompts",
-        cache_path=_find_cache_file(),
+        paths=cache_paths(),
         load=load_dataset,
-        cache_note="data/ifeval/prompts.jsonl",
-        partial_name="ifeval/prompts.partial.jsonl",
     )
     eval_total = min(limit, len(items)) if limit > 0 else len(items)
     instructions_passed = instructions_total = 0

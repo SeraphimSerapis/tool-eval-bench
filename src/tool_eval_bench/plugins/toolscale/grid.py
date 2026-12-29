@@ -72,6 +72,9 @@ AXES: tuple[tuple[str, tuple[str, ...]], ...] = (
 The first value of each is the baseline the paired effects compare against.
 """
 
+AXIS_BASELINES: dict[str, str] = {axis: values[0] for axis, values in AXES}
+"""Baseline (first) value of each condition axis."""
+
 NEIGHBOURS = 3
 DEFAULT_COUNTS: tuple[int, ...] = (1, 4, 8, 16, 32, 64)
 

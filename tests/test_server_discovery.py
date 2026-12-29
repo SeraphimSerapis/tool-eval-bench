@@ -12,6 +12,7 @@ from tool_eval_bench.cli import server
 class _FakeAsyncClient:
     def __init__(self, responses):
         self._responses = iter(responses)
+        self.headers_seen: list[dict[str, str] | None] = []
 
     async def __aenter__(self):
         return self
@@ -19,7 +20,8 @@ class _FakeAsyncClient:
     async def __aexit__(self, *exc_info):
         return None
 
-    async def get(self, url: str):
+    async def get(self, url: str, *, headers: dict[str, str] | None = None):
+        self.headers_seen.append(headers)
         result = next(self._responses)
         if isinstance(result, Exception):
             raise result
@@ -34,6 +36,8 @@ def _response(status: int, url: str, **kwargs) -> httpx.Response:
 async def test_discovery_skips_connection_errors_and_uses_models_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from tool_eval_bench.utils.headers import USER_AGENT
+
     connect_error = httpx.ConnectError(
         "refused",
         request=httpx.Request("GET", "http://localhost:8000/v1/models"),
@@ -48,14 +52,17 @@ async def test_discovery_skips_connection_errors_and_uses_models_fallback(
             json={"data": []},
         ),
     ]
+    client = _FakeAsyncClient(responses)
     monkeypatch.setattr(
         server, "DISCOVERY_PORTS", [(8000, "vllm", "vLLM"), (4000, "litellm", "LiteLLM")]
     )
-    monkeypatch.setattr(server.httpx, "AsyncClient", lambda **kwargs: _FakeAsyncClient(responses))
+    monkeypatch.setattr(server.httpx, "AsyncClient", lambda **kwargs: client)
 
     result = await server._discover_async()
 
     assert result == ("http://localhost:4000", "sglang", "SGLang", 4000)
+    assert client.headers_seen
+    assert all(h is not None and h.get("User-Agent") == USER_AGENT for h in client.headers_seen)
 
 
 def test_discover_server_renders_interactive_success(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -101,8 +108,16 @@ def _ports(monkeypatch: pytest.MonkeyPatch, responses: list) -> None:
         {"json": ["not", "an", "object"]},
         {"json": {"status": "ok"}},
         {"json": {"data": "not a list"}},
+        {"json": {"data": [1, 2, 3]}},
     ],
-    ids=["html", "empty", "json-array", "object-without-list", "data-not-a-list"],
+    ids=[
+        "html",
+        "empty",
+        "json-array",
+        "object-without-list",
+        "data-not-a-list",
+        "data-non-dict-items",
+    ],
 )
 async def test_a_200_that_is_not_a_model_listing_is_skipped(
     monkeypatch: pytest.MonkeyPatch, imposter: dict
@@ -471,7 +486,7 @@ async def test_discovery_probes_ports_concurrently_and_preserves_priority(
         async def __aexit__(self, *exc_info):
             return None
 
-        async def get(self, url: str):
+        async def get(self, url: str, *, headers: dict[str, str] | None = None):
             started.add(url)
             if len(started) >= 2:
                 both_started.set()

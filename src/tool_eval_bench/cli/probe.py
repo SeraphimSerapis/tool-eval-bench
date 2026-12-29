@@ -18,7 +18,7 @@ from rich.table import Table
 from tool_eval_bench.adapters.factory import build_adapter
 from tool_eval_bench.adapters.measurement import HTTPMeasurementClient
 from tool_eval_bench.adapters.requests import minimal_request
-from tool_eval_bench.cli.helpers import emit_headless_error
+from tool_eval_bench.cli.helpers import emit_event, emit_headless_error
 from tool_eval_bench.cli.helpers import redact_url as _redact_url
 from tool_eval_bench.domain.adapters import BackendAdapter
 from tool_eval_bench.domain.errors import CONNECTION_FAILED, INVALID_RESPONSE, MODEL_NOT_AVAILABLE
@@ -137,11 +137,6 @@ class CellPreflightResult:
             raise ValueError(
                 f"rejected={self.rejected!r} contradicts outcome={self.outcome.value!r}"
             )
-
-
-def _emit_probe_event(event: dict[str, Any]) -> None:
-    sys.stderr.write(json.dumps(event) + "\n")
-    sys.stderr.flush()
 
 
 def _emit_probe_summary(summary: dict[str, Any]) -> None:
@@ -487,7 +482,7 @@ def _render_tool_call_probe(
         )
     )
     if headless:
-        _emit_probe_event(_tool_probe_event(probe, advice))
+        emit_event(_tool_probe_event(probe, advice))
     elif ok:
         console.print(
             "  [bold green]✓[/] Tool-call wire parsing verified: structured tool_calls arrived with intact arguments"
@@ -633,9 +628,7 @@ def _render_template_probe(
     advice = _template_probe_advice(probe, backend=backend, engine_name=engine_name)
     redact = show_url != base_url
     if headless:
-        _emit_probe_event(
-            _template_probe_event(probe, tokenizer_source=tokenizer_source, advice=advice)
-        )
+        emit_event(_template_probe_event(probe, tokenizer_source=tokenizer_source, advice=advice))
         return
     if probe.passed:
         console.print(
@@ -1023,7 +1016,7 @@ def check_cache_and_latency(
         )
 
     if headless:
-        _emit_probe_event(
+        emit_event(
             {
                 "event": "cache_latency_probe",
                 "status": "ok" if report.passed else "failed",
@@ -1058,7 +1051,7 @@ def _fail_probe(
                 "arguments_intact": False,
                 "detail": detail,
             }
-            _emit_probe_event(tool_ev)
+            emit_event(tool_ev)
             checks["tools"] = {k: v for k, v in tool_ev.items() if k != "event"}
         if check_template:
             tpl_ev = {
@@ -1068,7 +1061,7 @@ def _fail_probe(
                 "diagnosis": "model_or_endpoint_failure",
                 "detail": detail,
             }
-            _emit_probe_event(tpl_ev)
+            emit_event(tpl_ev)
             checks["template"] = {k: v for k, v in tpl_ev.items() if k != "event"}
         if check_cache:
             cache_ev = {
@@ -1077,7 +1070,7 @@ def _fail_probe(
                 "passed": False,
                 "detail": detail,
             }
-            _emit_probe_event(cache_ev)
+            emit_event(cache_ev)
             checks["cache"] = {k: v for k, v in cache_ev.items() if k != "event"}
         _emit_probe_summary(
             {
@@ -1143,7 +1136,7 @@ def run_probe_mode(
             base_url=endpoint.base_url,
         )
 
-    extra_params = _arg_validation._build_extra_params(
+    extra_params = _arg_validation.build_cli_extra_params(
         args,
         parser if parser is not None else _make_parser(),
         wire_format=endpoint.wire_format,
@@ -1199,7 +1192,7 @@ def run_probe_mode(
         if getattr(endpoint, "wire_format", "openai") != "openai":
             detail = f"Skipped on {endpoint.wire_format} wire format (OpenAI SSE required)."
             if bool(args.json):
-                _emit_probe_event(
+                emit_event(
                     {
                         "event": "cache_latency_probe",
                         "status": "skipped",

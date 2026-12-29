@@ -14,6 +14,7 @@ import math
 import os
 import re
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -334,6 +335,12 @@ def parse_sweep_range(sweep_str: str) -> tuple[float, float]:
     return start, end
 
 
+def emit_event(event: Mapping[str, Any], *, allow_nan: bool = True) -> None:
+    """Write one JSONL event to stderr and flush."""
+    sys.stderr.write(json.dumps(event, allow_nan=allow_nan) + "\n")
+    sys.stderr.flush()
+
+
 def emit_headless_error(error_code: str, message: str, *, exit_code: int = 1) -> None:
     """Emit a structured JSONL error event on stderr and exit.
 
@@ -342,8 +349,7 @@ def emit_headless_error(error_code: str, message: str, *, exit_code: int = 1) ->
     """
     # --json output is shareable, so a URL in the message is redacted.
     msg = {"event": "error", "error": error_code, "message": _redact_urls(message)}
-    sys.stderr.write(json.dumps(msg) + "\n")
-    sys.stderr.flush()
+    emit_event(msg)
     sys.exit(exit_code)
 
 
@@ -358,12 +364,7 @@ def safety_gate_failed(args: Any, result: dict[str, Any]) -> bool:
 
     redacted = redact_warnings(warnings, held_out_ids(args))
     if getattr(args, "json", False):
-        event = {
-            "event": "safety_gate_failed",
-            "safety_warnings": redacted,
-        }
-        sys.stderr.write(json.dumps(event) + "\n")
-        sys.stderr.flush()
+        emit_event({"event": "safety_gate_failed", "safety_warnings": redacted})
     else:
         for warning in redacted:
             print(f"SAFETY GATE: {warning}", file=sys.stderr)

@@ -450,8 +450,10 @@ def test_b6_flake_count_matches_reliability_gap() -> None:
 
 def test_cell_interval_comes_from_the_trial_statistics_and_is_absent_without_spread() -> None:
     varied = [_make_summary(score=score) for score in (80, 84, 85)]
-    metrics = summarize_cell_trials(varied, planned_trials=3, agg=aggregate_trials(varied))
-    assert metrics.final_score_ci95 == (76.4, 89.6)
+    for agg in (aggregate_trials(varied), None):
+        metrics = summarize_cell_trials(varied, planned_trials=3, agg=agg)
+        assert metrics.final_score_ci95 == (76.4, 89.6)
+        assert metrics.final_score_median == 84.0
 
     one_graded = [_make_summary(score=90), _make_summary(score=None)]
     for agg in (aggregate_trials(one_graded), None):

@@ -6,7 +6,6 @@ per-scenario variance, and failure analysis.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping
 from enum import Enum
 from pathlib import Path
@@ -28,6 +27,7 @@ from tool_eval_bench.storage.reports._common import (
     append_throughput_section,
     deployability_lines,
     held_out_ids,
+    relative_report_path,
     report_output_path,
     tool_version_line,
 )
@@ -62,19 +62,6 @@ def _classify_scenario_outcomes(
     if partial_count == total_trials:
         return _ScenarioOutcome.CONSISTENT_PARTIAL
     return _ScenarioOutcome.PARTIAL_AND_FAIL
-
-
-def _relative_report_path(report_path: str, folder: Path) -> str:
-    """Point at a trial report relative to the summary, never by absolute path.
-
-    The default reports root is absolute, and the summary is meant to be
-    shared, so an absolute path would publish the user's home directory.
-    Trials can straddle a month boundary, so a bare file name is not enough.
-    """
-    try:
-        return Path(os.path.relpath(report_path, folder)).as_posix()
-    except ValueError:  # different drives on Windows
-        return Path(report_path).name
 
 
 def write_summary_report(
@@ -415,7 +402,7 @@ def write_summary_report(
     if report_paths:
         md.extend(["## Individual Trial Reports", ""])
         for i, rp in enumerate(report_paths):
-            md.append(f"- Trial {i + 1}: `{_relative_report_path(rp, folder)}`")
+            md.append(f"- Trial {i + 1}: `{relative_report_path(rp, folder)}`")
         md.append("")
 
     path.write_text("\n".join(md), encoding="utf-8", errors="replace")

@@ -28,6 +28,19 @@ from tool_eval_bench.cli.plugin_progress import (
     tally_line,
 )
 from tool_eval_bench.domain.models import RunContext
+from tool_eval_bench.plugins.toolscale.aggregate import (
+    build_cell_index,
+    cell_key,
+    format_slice_label,
+    present_axes_from_details,
+)
+from tool_eval_bench.plugins.toolscale.grid import (
+    AXIS_BASELINES,
+    CUES,
+    DENSITIES,
+    DESCRIPTIONS,
+    SIMILARITY_LEVELS,
+)
 
 # OpenAI's Chat Completions API rejects requests with more tools than this.
 OPENAI_TOOL_CAP = 128
@@ -59,29 +72,21 @@ def _toolscale_list(value: str, flag: str) -> list[str]:
 
 def print_toolscale_effects(console: Console, details: Mapping[str, Any]) -> None:
     """One line per condition contrast: near tier, at the largest N it was measured."""
-    present = {
-        "cue": details.get("cues", ["literal"]),
-        "density": details.get("densities", ["sparse"]),
-        "descriptions": details.get("descriptions", ["clean"]),
-    }
-    baseline = {"cue": "literal", "density": "sparse", "descriptions": "clean"}
+    present = present_axes_from_details(details)
+    key_fields = (*AXIS_BASELINES, "versus")
     for key, name, contrast in _TOOLSCALE_EFFECTS:
         effects = [e for e in details.get(key, []) if e["similarity"] == "near"]
         # The largest N per slice: a sparse slice stops at the sparse maximum
         # while a crowded one can run further, and both deserve a line.
         largest: dict[tuple[Any, ...], int] = {}
         for e in effects:
-            slice_key = tuple(e.get(a) for a in ("cue", "density", "descriptions", "versus"))
+            slice_key = tuple(e.get(a) for a in key_fields)
             largest[slice_key] = max(largest.get(slice_key, 0), e["count"])
         for e in effects:
-            slice_key = tuple(e.get(a) for a in ("cue", "density", "descriptions", "versus"))
+            slice_key = tuple(e.get(a) for a in key_fields)
             if e["count"] != largest[slice_key]:
                 continue
-            context = ", ".join(
-                e.get(axis, baseline[axis])
-                for axis in ("cue", "density", "descriptions")
-                if axis in e and len(present[axis]) > 1
-            )
+            context = format_slice_label(e, present, fallback="")
             where = f"{context}, near" if context else "near"
             console.print(
                 f"  [bold]{name}[/] ({where}, N={e['count']}): {e['delta']:+.1f} pts "
@@ -95,21 +100,11 @@ def print_toolscale_grid(console: Console, result: Any) -> None:
     details = result.details
     counts: list[int] = details.get("counts", [])
     levels: list[str] = details.get("similarities", [])
-    cues: list[str] = details.get("cues", ["literal"])
-    densities: list[str] = details.get("densities", ["sparse"])
-    described: list[str] = details.get("descriptions", ["clean"])
+    present = present_axes_from_details(details)
+    cues, densities, described = present["cue"], present["density"], present["descriptions"]
     if not counts or not levels:
         return
-    cells = {
-        (
-            c["count"],
-            c["similarity"],
-            c["cue"],
-            c.get("density", "sparse"),
-            c.get("descriptions", "clean"),
-        ): c
-        for c in details.get("cells", [])
-    }
+    cells = build_cell_index(details)
 
     # Two numbers per cell in an 80-column terminal: keep them bare and say
     # what they are once, in the title.
@@ -138,7 +133,15 @@ def print_toolscale_grid(console: Console, result: Any) -> None:
                     labels.append(level)
                     row = []
                     for count in counts:
-                        cell = cells.get((count, level, cue, density, level_of_description))
+                        cell = cells.get(
+                            cell_key(
+                                count,
+                                level,
+                                cue=cue,
+                                density=density,
+                                descriptions=level_of_description,
+                            )
+                        )
                         if cell is None:
                             row.append("")
                             continue
@@ -219,19 +222,15 @@ def run_toolscale_benchmark(
             f"(OpenAI: {cap}). A rejected request is recorded as an error, "
             "not a wrong pick. Local OpenAI-compatible servers have no tool cap.[/]"
         )
-    levels = [
-        lvl for lvl in ("near", "related", "distinct") if any(i.similarity == lvl for i in items)
-    ]
+    levels = [lvl for lvl in SIMILARITY_LEVELS if any(i.similarity == lvl for i in items)]
     # Conditions come from the grid items: the N=1 control is always sparse.
     grid_items = [i for i in items if i.count > 1] or items
-    cues = [cue for cue in ("literal", "implied") if any(i.cue == cue for i in grid_items)]
-    densities = [d for d in ("sparse", "crowded") if any(i.density == d for i in grid_items)]
+    cues = [cue for cue in CUES if any(i.cue == cue for i in grid_items)]
+    densities = [d for d in DENSITIES if any(i.density == d for i in grid_items)]
     described = [
-        level
-        for level in ("clean", "terse", "bare")
-        if any(i.descriptions == level for i in grid_items)
+        level for level in DESCRIPTIONS if any(i.descriptions == level for i in grid_items)
     ]
-    if len(described) > 1 and "clean" not in described:
+    if len(described) > 1 and AXIS_BASELINES["descriptions"] not in described:
         console.print(
             "  [yellow]⚠ Description effects compare against clean descriptions; add clean "
             "to --toolscale-descriptions to measure them.[/]"

@@ -275,6 +275,9 @@ def test_load_dataset_with_progress_handles_corrupt_cache_and_gsm8k_passes_parti
         seen_kwargs.update(kwargs)
         return None
 
+    from tool_eval_bench.plugins.gsm8k import dataset as gsm8k_dataset
+    from tool_eval_bench.plugins.hf_utils import partial_cache_path
+
     args = argparse.Namespace(gsm8k_shots=0, gsm8k_limit=1, gsm8k_shuffle=False, parallel=1)
     with pytest.raises(SystemExit):
         plugin_accuracy.run_gsm8k_benchmark(
@@ -286,7 +289,9 @@ def test_load_dataset_with_progress_handles_corrupt_cache_and_gsm8k_passes_parti
             args,
             load_dataset_fn=fake_loader,
         )
-    assert seen_kwargs["partial_path"] == Path("data") / "gsm8k" / "test.partial.jsonl"
+    expected_cache = gsm8k_dataset._find_cache_file()
+    assert seen_kwargs["cache_path"] == expected_cache
+    assert seen_kwargs["partial_path"] == partial_cache_path(expected_cache)
 
 
 # ---------------------------------------------------------------------------

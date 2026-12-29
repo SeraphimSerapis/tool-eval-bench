@@ -112,6 +112,14 @@ async def fetch_models_json(
     return result.response.json()
 
 
+def is_model_listing_payload(data: Any) -> bool:
+    """Return whether *data* is a JSON object with a list of model dicts under ``data`` or ``models``."""
+    return isinstance(data, dict) and any(
+        isinstance(data.get(key), list) and all(isinstance(item, dict) for item in data[key])
+        for key in ("data", "models")
+    )
+
+
 def extract_model_entries(data: Any) -> list[dict[str, Any]] | None:
     """Return raw model objects from an OpenAI (``data``) or Gemini (``models``) body.
 

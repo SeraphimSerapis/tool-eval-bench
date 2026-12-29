@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping, Sequence
 from enum import Enum
 from pathlib import Path
@@ -21,6 +20,7 @@ from tool_eval_bench.storage.reports._common import (
     _markdown_table_cell,
     _render_held_out_note,
     held_out_ids,
+    relative_report_path,
 )
 from tool_eval_bench.storage.reports.mode import ModeReport, write_mode_report
 
@@ -48,15 +48,6 @@ def _matrix_warning_key(note: str) -> tuple[str, str]:
     if code is not None:
         return ("code", code.value)
     return ("text", note)
-
-
-def _relative_path(target_path: str, folder: Path | None) -> str:
-    if folder is None:
-        return Path(target_path).name
-    try:
-        return Path(os.path.relpath(target_path, folder)).as_posix()
-    except ValueError:
-        return Path(target_path).name
 
 
 def _format_score(outcome: MatrixCellOutcome, *, multi_trial: bool) -> str:
@@ -400,7 +391,7 @@ def matrix_sweep_report(
             outcome.report_paths[0] if outcome.report_paths else None
         )
         report_cell = (
-            f"[report]({_relative_path(link_target, report_folder)})" if link_target else "—"
+            f"[report]({relative_report_path(link_target, report_folder)})" if link_target else "—"
         )
         deploy_txt = (
             f"{m.deployability_mean:.1f}"

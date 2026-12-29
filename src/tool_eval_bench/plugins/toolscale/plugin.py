@@ -16,7 +16,11 @@ from tool_eval_bench.domain.plugin import (
     raise_for_transport_error,
 )
 from tool_eval_bench.domain.redaction import redact_urls
-from tool_eval_bench.plugins._runner import rating_for_score_thresholds, run_concurrent_items
+from tool_eval_bench.plugins._runner import (
+    build_plugin_extra_params,
+    rating_for_score_thresholds,
+    run_concurrent_items,
+)
 from tool_eval_bench.plugins.toolscale.aggregate import similarity_check, summarize
 from tool_eval_bench.plugins.toolscale.catalog import Catalog
 from tool_eval_bench.plugins.toolscale.grid import (
@@ -124,11 +128,7 @@ class ToolscalePlugin(BenchmarkPlugin):
         if catalog is None:
             raise ValueError("catalog is required with items")
 
-        extra: dict[str, Any] = {}
-        if seed is not None:
-            extra["seed"] = seed
-        if extra_params:
-            extra.update(extra_params)
+        extra = build_plugin_extra_params(seed=seed, extra_params=extra_params)
         max_tokens = default_max_tokens(extra)
 
         total_tokens = 0

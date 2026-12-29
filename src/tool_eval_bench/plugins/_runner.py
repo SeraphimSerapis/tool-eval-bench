@@ -116,6 +116,33 @@ def wilson_interval(successes: float, total: float, z: float = 1.96) -> tuple[fl
     return (lo, max(lo, hi))
 
 
+def build_plugin_extra_params(
+    *,
+    seed: int | None = None,
+    extra_params: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Merge optional *seed* and *extra_params* into a fresh adapter params dict."""
+    extra: dict[str, Any] = {}
+    if seed is not None:
+        extra["seed"] = seed
+    if extra_params:
+        extra.update(extra_params)
+    return extra
+
+
+def completion_summary_fields(*, total: int, errors: int) -> dict[str, Any]:
+    """Build standard completion/error summary fields for plugin ``details``."""
+    answered = total - errors
+    return {
+        "total": total,
+        "answered": answered,
+        "errors": errors,
+        "completion_rate": round(answered / total * 100, 2) if total else 0.0,
+        "status": "incomplete" if errors else "completed",
+        "incomplete": errors > 0,
+    }
+
+
 def accuracy_result_details(
     *,
     correct: int,
@@ -134,16 +161,10 @@ def accuracy_result_details(
     ``total`` as the score, so errored and truncated items count as misses in
     both. Leave it off for repeated items, designed grids, and weighted scores.
     """
-    answered = total - errors
     accuracy = (correct / total * 100) if total else 0.0
     details: dict[str, Any] = {
         correct_key: correct,
-        "total": total,
-        "answered": answered,
-        "errors": errors,
-        "completion_rate": round(answered / total * 100, 2) if total else 0.0,
-        "status": "incomplete" if errors else "completed",
-        "incomplete": errors > 0,
+        **completion_summary_fields(total=total, errors=errors),
         "truncated": truncated,
         accuracy_key: round(accuracy, 2),
     }

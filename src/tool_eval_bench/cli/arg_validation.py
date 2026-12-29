@@ -27,11 +27,9 @@ from tool_eval_bench.cli.modes import sends_system_prompt as _sends_system_promp
 from tool_eval_bench.cli.reviewer import prepare_reviewer_args, reviewer_requested
 from tool_eval_bench.cli.scored_run import DECISION_JUDGE_BASE_URL_ENV, DECISION_JUDGE_MODEL_ENV
 from tool_eval_bench.domain.effort import (
-    deep_merge_extra_params,
-    effort_extra_params,
+    build_extra_params,
     normalize_effort,
     normalize_effort_target,
-    resolve_effort_override_conflicts,
 )
 from tool_eval_bench.domain.matrix import (
     DEFAULT_MAX_MATRIX_CELLS,
@@ -91,16 +89,20 @@ def _drop_unused_system_prompt(args: argparse.Namespace, console: Console) -> No
     args.system_prompt = None
 
 
-def _parse_backend_kwargs_dict(
+def parse_backend_kwargs_dict(
     args: argparse.Namespace, parser: argparse.ArgumentParser
 ) -> dict[str, Any]:
+    """Parse ``--backend-kwargs`` into a plain dict, or return ``{}`` when unset."""
     raw = getattr(args, "backend_kwargs", None)
     if not raw:
         return {}
     return parse_json_object_arg(raw, flag="--backend-kwargs", parser=parser) or {}
 
 
-def _build_extra_params(
+_parse_backend_kwargs_dict = parse_backend_kwargs_dict
+
+
+def build_cli_extra_params(
     args: argparse.Namespace,
     parser: argparse.ArgumentParser,
     *,
@@ -111,43 +113,33 @@ def _build_extra_params(
     include_effort: bool = True,
 ) -> dict[str, Any]:
     """Build extra_params from sampling, thinking, effort, and max-tokens flags."""
-    extra: dict[str, Any] = {}
-    if args.no_think:
-        extra["chat_template_kwargs"] = {"enable_thinking": False}
-    if include_effort and (raw_effort := getattr(args, "effort", None)) is not None:
-        try:
-            effort_overlay = effort_extra_params(
-                raw_effort,
-                wire_format=wire_format,
-                backend=backend,
-                base_url=base_url,
-                model=model,
-                effort_target=getattr(args, "effort_target", "auto"),
-            )
-        except ValueError as exc:
-            parser.error(str(exc))
-        extra = deep_merge_extra_params(extra, effort_overlay)
-    for attr, key in (
-        ("top_p", "top_p"),
-        ("top_k", "top_k"),
-        ("min_p", "min_p"),
-        ("repeat_penalty", "repetition_penalty"),
-    ):
-        if (val := getattr(args, attr)) is not None:
-            extra[key] = val
-    if (max_tokens := getattr(args, "max_tokens", None)) is not None:
-        extra["max_tokens"] = max_tokens
-    if bk := _parse_backend_kwargs_dict(args, parser):
-        try:
-            extra = resolve_effort_override_conflicts(extra, bk)
-        except ValueError as exc:
-            parser.error(str(exc))
-    return extra
+    bk = parse_backend_kwargs_dict(args, parser)
+    try:
+        return build_extra_params(
+            no_think=bool(args.no_think),
+            effort=getattr(args, "effort", None) if include_effort else None,
+            wire_format=wire_format,
+            backend=backend,
+            base_url=base_url,
+            model=model,
+            effort_target=getattr(args, "effort_target", "auto"),
+            top_p=getattr(args, "top_p", None),
+            top_k=getattr(args, "top_k", None),
+            min_p=getattr(args, "min_p", None),
+            repeat_penalty=getattr(args, "repeat_penalty", None),
+            max_tokens=getattr(args, "max_tokens", None),
+            backend_kwargs_layers=(bk,),
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
+
+_build_extra_params = build_cli_extra_params
 
 
 def _build_matrix_plan(args: argparse.Namespace, parser: argparse.ArgumentParser) -> MatrixPlan:
     """Parse and validate a matrix sweep specification before server contact."""
-    base_bk = _parse_backend_kwargs_dict(args, parser)
+    base_bk = parse_backend_kwargs_dict(args, parser)
     try:
         temperatures = (
             parse_float_list(args.matrix_temperatures)
@@ -349,7 +341,7 @@ def _prepare_args(
                 "A reviewer cannot be combined with --scenario-pack: it would receive the held-out scenarios"
             )
         if replaced := sorted(
-            CONVERSATION_KEYS & _build_extra_params(args, parser, include_effort=False).keys()
+            CONVERSATION_KEYS & build_cli_extra_params(args, parser, include_effort=False).keys()
         ):
             parser.error(
                 f"--backend-kwargs {', '.join(replaced)} replaces the conversation, "

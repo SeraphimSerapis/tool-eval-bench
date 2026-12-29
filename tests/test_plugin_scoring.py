@@ -2179,3 +2179,41 @@ def test_mcq_pro_option_i_declarative_predicates(
     response: str, expected: tuple[str | None, str]
 ) -> None:
     assert mmlu_pro_extract(response, num_options=10) == expected
+
+
+def test_plugin_runner_shared_extra_params_and_completion_summary_fields() -> None:
+    from types import MappingProxyType
+
+    from tool_eval_bench.plugins._runner import (
+        build_plugin_extra_params,
+        completion_summary_fields,
+    )
+
+    caller_params = MappingProxyType({"top_p": 0.9, "seed": 99})
+    merged = build_plugin_extra_params(seed=7, extra_params=caller_params)
+    assert type(merged) is dict
+    assert merged == {"seed": 99, "top_p": 0.9}
+    assert build_plugin_extra_params(seed=7, extra_params=None) == {"seed": 7}
+    assert build_plugin_extra_params() == {}
+
+    ok = completion_summary_fields(total=10, errors=0)
+    assert ok == {
+        "total": 10,
+        "answered": 10,
+        "errors": 0,
+        "completion_rate": 100.0,
+        "status": "completed",
+        "incomplete": False,
+    }
+    assert "truncated" not in ok
+
+    partial = completion_summary_fields(total=8, errors=3)
+    assert partial == {
+        "total": 8,
+        "answered": 5,
+        "errors": 3,
+        "completion_rate": 62.5,
+        "status": "incomplete",
+        "incomplete": True,
+    }
+    assert completion_summary_fields(total=0, errors=0)["completion_rate"] == 0.0

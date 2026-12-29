@@ -8,12 +8,11 @@ tight timeouts and are safe to call in environments without a running server.
 from __future__ import annotations
 
 import asyncio
-import json
-import sys
 from typing import Any
 
 import httpx
 
+from tool_eval_bench.cli.helpers import emit_event
 from tool_eval_bench.utils.server_discovery import (
     DISCOVERY_PORTS as DISCOVERY_PORTS,
 )
@@ -70,15 +69,15 @@ def discover_server(
     if result:
         base_url, backend, server_name, port = result
         if headless:
-            msg = {
-                "event": "server_discovered",
-                "base_url": base_url,
-                "backend": backend,
-                "server_type": server_name,
-                "port": port,
-            }
-            sys.stderr.write(json.dumps(msg) + "\n")
-            sys.stderr.flush()
+            emit_event(
+                {
+                    "event": "server_discovered",
+                    "base_url": base_url,
+                    "backend": backend,
+                    "server_type": server_name,
+                    "port": port,
+                }
+            )
         elif console:
             shown_url = redact_url(base_url) if redact else base_url
             console.print(

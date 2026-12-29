@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import sys
 from collections.abc import Mapping
 from typing import Any, NoReturn
@@ -11,6 +10,7 @@ from typing import Any, NoReturn
 from rich.console import Console
 from rich.markup import escape
 
+from tool_eval_bench.cli.helpers import emit_event
 from tool_eval_bench.cli.helpers import emit_headless_error as _headless_error
 from tool_eval_bench.domain.errors import (
     CONNECTION_FAILED,
@@ -29,11 +29,6 @@ from tool_eval_bench.utils.model_discovery import listed_model_ids as _listed_mo
 from tool_eval_bench.utils.model_discovery import models_request as _models_request  # noqa: F401
 from tool_eval_bench.utils.urls import redact_url as _redact_url
 from tool_eval_bench.utils.urls import redact_urls as _redact_urls
-
-
-def _emit_probe_event(payload: dict[str, Any]) -> None:
-    sys.stderr.write(json.dumps(payload) + "\n")
-    sys.stderr.flush()
 
 
 def _fail_detect(
@@ -179,7 +174,7 @@ def _detect_model(
                 exit_code=2,
             )
         api_id, display = models[0]
-        _emit_probe_event(
+        emit_event(
             {
                 "event": "model_auto_selected",
                 "model": api_id,
@@ -243,7 +238,7 @@ def probe_server_models(
         resp = asyncio.run(_check())
     except Exception as exc:
         if headless:
-            _emit_probe_event(
+            emit_event(
                 {
                     "event": "probe_result",
                     "status": "failed",
@@ -283,7 +278,7 @@ def probe_server_models(
         )
     model_ids = _listed_model_ids(data)
     if headless:
-        _emit_probe_event(
+        emit_event(
             {
                 "event": "probe_result",
                 "status": "ready",
@@ -326,7 +321,7 @@ def _report_invalid_probe_response(
 ) -> NoReturn:
     """Exit 2 with ``invalid_response`` for a model listing no wait will fix."""
     if headless:
-        _emit_probe_event(
+        emit_event(
             {
                 "event": "probe_result",
                 "status": "failed",

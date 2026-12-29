@@ -10,18 +10,18 @@ the message into a JSONL event when the console is headless.
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any, NoReturn
+from typing import NoReturn
 
 from rich.console import Console
 from rich.text import Text
 
 from tool_eval_bench.application.mode_runs import FinalizedRun, ModeRun
 from tool_eval_bench.application.run_queries import current_session_id
+from tool_eval_bench.cli.helpers import emit_event as emit_event
 from tool_eval_bench.domain.errors import INVALID_ARGUMENTS, RUN_FAILED
 from tool_eval_bench.utils.urls import redact_urls
 
@@ -31,12 +31,6 @@ class HeadlessConsole(Console):
 
     def __init__(self) -> None:
         super().__init__(quiet=True)
-
-
-def emit_event(event: dict[str, Any]) -> None:
-    """Write one JSONL event to stderr."""
-    sys.stderr.write(json.dumps(event) + "\n")
-    sys.stderr.flush()
 
 
 def report_run_failed(console: Console, markup: str) -> None:

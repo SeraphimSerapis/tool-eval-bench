@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import os
 import re
 import unicodedata
 from collections.abc import Mapping, Sequence
@@ -129,6 +130,23 @@ def report_output_path(
     folder = root / f"{stamp.year:04d}" / f"{stamp.month:02d}"
     folder.mkdir(parents=True, exist_ok=True)
     return folder / report_filename(run_id, label, suffix=suffix), stamp
+
+
+def relative_report_path(target_path: str, folder: Path | None) -> str:
+    """Point at *target_path* relative to *folder*, never by absolute path.
+
+    The default reports root is absolute and reports are meant to be shared, so
+    an absolute path would publish the user's home directory. Runs can straddle
+    a month boundary, so a bare file name is not enough when *folder* is known.
+    Falls back to the file name when *folder* is ``None`` or on different drives
+    on Windows.
+    """
+    if folder is None:
+        return Path(target_path).name
+    try:
+        return Path(os.path.relpath(target_path, folder)).as_posix()
+    except ValueError:  # different drives on Windows
+        return Path(target_path).name
 
 
 def _trace_block(raw_log: str) -> list[str]:

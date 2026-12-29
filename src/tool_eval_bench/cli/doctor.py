@@ -511,7 +511,7 @@ def run_doctor_command(
             )
         raise SystemExit(1)
 
-    extra_params = _arg_validation._build_extra_params(
+    extra_params = _arg_validation.build_cli_extra_params(
         args,
         parser if parser is not None else _make_parser(),
         wire_format=endpoint.wire_format,

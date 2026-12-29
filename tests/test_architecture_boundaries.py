@@ -166,6 +166,14 @@ def _is_private_cross_layer_import(relative_path: str, module: str, name: str) -
     if importing_layer != "cli" and len(parts) >= 2 and parts[1] == "cli":
         if any(segment.startswith("_") for segment in parts[2:]) or name.startswith("_"):
             return True
+    if importing_layer == "cli" and len(parts) >= 2 and parts[1] == "plugins":
+        if name.startswith("_"):
+            return True
+        if (
+            any(segment.startswith("_") for segment in parts[2:])
+            and module != "tool_eval_bench.plugins._runner"
+        ):
+            return True
     return False
 
 
@@ -220,12 +228,18 @@ def test_spec_detection_compatibility_exports_preserve_identity(name: str) -> No
 
 
 def test_shared_percentile_reexports_preserve_identity() -> None:
-    from tool_eval_bench.domain.stats import percentile as domain_percentile
+    from tool_eval_bench.cli import headless, helpers, run_io
+    from tool_eval_bench.domain import stats as domain_stats
     from tool_eval_bench.plugins.decision.metrics import percentile as decision_percentile
     from tool_eval_bench.runner.throughput import percentile as throughput_percentile
 
-    assert throughput_percentile is domain_percentile
-    assert decision_percentile is domain_percentile
+    assert throughput_percentile is domain_stats.percentile
+    assert decision_percentile is domain_stats.percentile
+    assert run_io._T_975 is domain_stats._T_975
+    assert run_io.median is domain_stats.median
+    assert run_io.trial_mean_ci95 is domain_stats.trial_mean_ci95
+    assert run_io.aggregate_trials is domain_stats.aggregate_trials
+    assert headless.emit_event is helpers.emit_event
 
 
 def test_first_party_dispatch_uses_application_service_directly() -> None:

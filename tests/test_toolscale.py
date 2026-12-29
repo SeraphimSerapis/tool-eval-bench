@@ -1319,12 +1319,30 @@ def test_toolscale_catalog_caches_tool_defs_and_indexes_lookups() -> None:
         for idx, item in enumerate(items)
     ]
     details = aggregate.summarize(rows, items, cat)
-    cell_index = report_mod._cell_index(details)
+    cell_index = aggregate.build_cell_index(details)
     for cell in details["cells"]:
         sl = {a: cell[a] for a, _ in report_mod.AXES}
-        assert report_mod._cell(
-            details, cell["count"], cell["similarity"], sl, cell_index=cell_index
-        ) == report_mod._cell(details, cell["count"], cell["similarity"], sl)
+        assert report_mod._cell(cell_index, cell["count"], cell["similarity"], sl) == cell
+    assert (
+        report_mod._cell(
+            cell_index,
+            999,
+            "near",
+            {"cue": "literal", "density": "sparse", "descriptions": "clean"},
+        )
+        is None
+    )
+    legacy_cell = {"count": 4, "similarity": "near", "cue": "literal", "accuracy": 100.0}
+    legacy_index = aggregate.build_cell_index({"cells": [legacy_cell]})
+    assert (
+        report_mod._cell(
+            legacy_index,
+            4,
+            "near",
+            {"cue": "literal", "density": "sparse", "descriptions": "clean"},
+        )
+        == legacy_cell
+    )
 
 
 @pytest.mark.parametrize(
