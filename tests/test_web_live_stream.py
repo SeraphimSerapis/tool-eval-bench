@@ -973,9 +973,9 @@ async def test_session_phase_transitions_and_stop_guards(
     sess.task = None
     assert sess.request_stop() is True
     assert sess.request_stop() is False
-    assert sess.stopping is True
-    with pytest.raises(ValueError, match="Cannot clear stopping"):
-        sess.stopping = False
+    assert sess.phase is SessionPhase.STOPPING
+    assert sess.status == "running"
+    assert not hasattr(sess, "stopping")
     with pytest.raises(ValueError, match="Invalid session phase transition"):
         sess.transition(SessionPhase.RUNNING)
     with pytest.raises(RunConflict, match="already stopping in this server") as stop_err:
@@ -984,11 +984,12 @@ async def test_session_phase_transitions_and_stop_guards(
 
     hub.mark_interrupted("stopping-no-task", "cancelled", persisted=False)
     assert sess.phase is SessionPhase.INTERRUPTED
-    assert sess.stopping is False
+    assert sess.status == "interrupted"
+    assert sess.request_stop() is False
     with pytest.raises(ValueError, match="Invalid session phase transition"):
         sess.transition(SessionPhase.COMPLETED)
-    with pytest.raises(ValueError, match="Unknown session status"):
-        sess.status = "paused"
+    with pytest.raises(AttributeError):
+        sess.status = "paused"  # type: ignore[misc]
 
     assert hub.claim_resume("resuming-run") is True
     with pytest.raises(RunConflict, match="resuming in this server") as res_err:

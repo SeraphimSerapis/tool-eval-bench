@@ -40,7 +40,7 @@ from tool_eval_bench.web.launcher import (
     resume_web_run,
     stop_web_run,
 )
-from tool_eval_bench.web.live import LiveRunHub, _tail_stored_run
+from tool_eval_bench.web.live import LiveRunHub, SessionPhase, _tail_stored_run
 from tool_eval_bench.web.probe import probe_endpoint_models
 
 _BASE_URL = "http://localhost:8000"
@@ -479,7 +479,7 @@ def test_launcher_static_js_wiring_guards() -> None:
             "Could not resume the run:",
         )
     )
-    assert "gone.has(state.liveRunId)" in rr_js and "resetLiveState()" in rr_js
+    assert "gone.has(state.live.runId)" in rr_js and "resetLiveState()" in rr_js
 
 
 @pytest.mark.asyncio
@@ -899,7 +899,7 @@ async def test_stop_web_run_races_and_idempotency(
 ) -> None:
     hub = LiveRunHub()
     taskless = hub.register("taskless-done", model="m", backend="vllm", total=1)
-    taskless.status = "completed"
+    taskless.transition(SessionPhase.COMPLETED)
     with pytest.raises(RunConflict, match="is completed, not running"):
         await stop_web_run(hub, "taskless-done")
 
@@ -911,7 +911,7 @@ async def test_stop_web_run_races_and_idempotency(
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
-            raced.status = "completed"
+            raced.transition(SessionPhase.COMPLETED)
 
     raced.task = asyncio.create_task(_finish_on_cancel())
     await started.wait()
@@ -921,7 +921,7 @@ async def test_stop_web_run_races_and_idempotency(
     clean_race = hub.register("race-done", model="qwen", backend="vllm", total=1)
 
     async def finish_cleanly() -> None:
-        clean_race.status = "completed"
+        clean_race.transition(SessionPhase.COMPLETED)
 
     clean_race.task = asyncio.create_task(finish_cleanly())
     await clean_race.task
@@ -980,7 +980,7 @@ async def test_stop_web_run_races_and_idempotency(
     await s2.wait()
     st1 = asyncio.create_task(stop_web_run(hub, "stop-twice"))
     await in_c.wait()
-    assert sess2.stopping is True
+    assert sess2.phase is SessionPhase.STOPPING
     st2 = asyncio.create_task(stop_web_run(hub, "stop-twice"))
     await asyncio.sleep(0)
     rel_c.set()
@@ -1484,7 +1484,7 @@ def test_live_js_state_machine_guards_via_node() -> None:
     const navApi = {{ switchView() {{}}, openRun() {{}}, resumeRun: launcher.resumeInterruptedRun, refreshRuns() {{ refreshCount++; }} }};
     live.initLive(navApi); launcher.initLauncher(navApi);
     await launcher.openLiveRun("run-fail-schema");
-    if (MockEventSource.instances.length !== 0 || state.liveRunId !== null) throw new Error("W4.1 failed");
+    if (MockEventSource.instances.length !== 0 || state.live.runId !== null) throw new Error("W4.1 failed");
     const deferred = [];
     fetchImpl = async (u, o) => u === "/api/schema" ? ({{ ok: true, status: 200, json: async () => schemaData }}) : new Promise((resolve) => deferred.push({{ url: u, opts: o, resolve }}));
     await launcher.openLiveRun("run-1");
@@ -1495,10 +1495,10 @@ def test_live_js_state_machine_guards_via_node() -> None:
     es1.emit("scenario_turn", {{ scenario_id: "TC-01", turn: 1, content: "t1-1" }});
     es1.emit("scenario_turn", {{ scenario_id: "TC-02", turn: 1, content: "t2-1" }});
     es1.emit("scenario_result", {{ scenario_id: "TC-01", result: {{ scenario_id: "TC-01", status: "pass", points: 2, summary: "initial" }} }});
-    if (!state.liveActiveScenarios.has("TC-02") || state.liveActiveScenarios.has("TC-01")) throw new Error("W4.6 active mismatch");
-    if (state.liveActiveScenario?.scenario_id !== "TC-02" || state.liveTurns.length !== 1) throw new Error("W4.6 drift");
+    if (!state.live.activeScenarios.has("TC-02") || state.live.activeScenarios.has("TC-01")) throw new Error("W4.6 active mismatch");
+    if (state.live.activeScenario?.scenario_id !== "TC-02" || state.live.turns.length !== 1) throw new Error("W4.6 drift");
     es1.emit("scenario_result", {{ scenario_id: "TC-01", result: {{ scenario_id: "TC-01", status: "pass", points: 2, summary: "audited" }} }});
-    if (state.liveResults.length !== 1 || state.liveResults[0].summary !== "audited") throw new Error("W2.2a failed");
+    if (state.live.results.length !== 1 || state.live.results[0].summary !== "audited") throw new Error("W2.2a failed");
     const stopBtn = findById(root, "live-stop-btn");
     es1.emit("scenario_turn", {{ scenario_id: "TC-02", turn: 2, content: "t2-2" }});
     if (findById(root, "live-stop-btn") !== stopBtn) throw new Error("live-stop-btn recreated on turn update");
@@ -1521,15 +1521,15 @@ def test_live_js_state_machine_guards_via_node() -> None:
     await launcher.openLiveRun("run-2");
     const es2 = MockEventSource.instances[1];
     es1.emit("run_complete", {{}});
-    if (state.liveRunId !== "run-2" || state.liveRunStatus !== "running") throw new Error("W4.7 failed");
+    if (state.live.runId !== "run-2" || state.live.runStatus !== "running") throw new Error("W4.7 failed");
     deferred.shift().resolve({{ ok: true, status: 200, json: async () => ({{ run_id: "run-1", status: "interrupted" }}) }});
     await Promise.resolve(); await Promise.resolve();
-    if (state.liveRunStatus !== "running" || state.liveRunId !== "run-2") throw new Error("W4.5 failed: clobbered");
+    if (state.live.runStatus !== "running" || state.live.runId !== "run-2") throw new Error("W4.5 failed: clobbered");
     es2.emit("stream_idle", {{ message: "idle" }});
-    if (state.liveRunStatus !== "disconnected" || !badge.hidden || findById(root, "live-stop-btn")) throw new Error("W4.4 failed");
+    if (state.live.runStatus !== "disconnected" || !badge.hidden || findById(root, "live-stop-btn")) throw new Error("W4.4 failed");
     await launcher.openLiveRun("run-3");
     MockEventSource.instances[2].emit("run_interrupted", {{ reason: "failed", persisted: false }});
-    if (state.liveRunStatus !== "interrupted" || findById(root, "live-resume-btn")) throw new Error("W1.5a failed");
+    if (state.live.runStatus !== "interrupted" || findById(root, "live-resume-btn")) throw new Error("W1.5a failed");
     await launcher.openLiveRun("run-4");
     MockEventSource.instances[3].emit("run_interrupted", {{ reason: "interrupted", persisted: true }});
     const r1 = launcher.resumeInterruptedRun("run-4"), r2 = launcher.resumeInterruptedRun("run-4");
@@ -1539,7 +1539,7 @@ def test_live_js_state_machine_guards_via_node() -> None:
     rc[0].resolve({{ ok: true, status: 202, json: async () => ({{ run_id: "run-4", model: "qwen", total_scenarios: 1 }}) }});
     await Promise.all([r1, r2]);
     const es5 = MockEventSource.instances[4]; es5.readyState = MockEventSource.CLOSED; es5.triggerError();
-    if (state.liveRunStatus !== "disconnected") throw new Error("W4.4 CLOSED failed");
+    if (state.live.runStatus !== "disconnected") throw new Error("W4.4 CLOSED failed");
     const probeBtn = findById(root, "probe-server-btn");
     const probeFb = findById(root, "probe-feedback");
     const p1 = probeBtn.listeners.click[0]();
@@ -1557,7 +1557,7 @@ def test_live_js_state_machine_guards_via_node() -> None:
     const pr = deferred.filter((d) => d.url === "/api/probe");
     pr[1].resolve({{ ok: true, status: 200, json: async () => ({{ reachable: true, server_name: "New", models: [{{ id: "new-m" }}] }}) }}); await p2;
     pr[0].resolve({{ ok: true, status: 200, json: async () => ({{ reachable: true, server_name: "Old", models: [{{ id: "old-m" }}] }}) }}); await p1;
-    if (state.probedModels[0]?.id !== "new-m") throw new Error("W4.3 stale probe overwrote");
+    if (state.serverProbe.models[0]?.id !== "new-m") throw new Error("W4.3 stale probe overwrote");
 
     // Invalidate server probe without starting a new one: button must not deadlock.
     const p3 = probeBtn.listeners.click[0]();
@@ -1566,7 +1566,7 @@ def test_live_js_state_machine_guards_via_node() -> None:
     if (probeBtn.attributes["aria-disabled"] !== undefined || probeFb.className.includes("is-busy")) throw new Error("Server probe deadlocked on URL edit");
     deferred.filter((d) => d.url === "/api/probe").at(-1).resolve({{ ok: true, status: 200, json: async () => ({{ reachable: true, server_name: "Stale", models: [{{ id: "stale-m" }}] }}) }});
     await p3;
-    if (probeBtn.attributes["aria-disabled"] !== undefined || state.probedModels[0]?.id !== "new-m") throw new Error("Stale invalidated probe broke state");
+    if (probeBtn.attributes["aria-disabled"] !== undefined || state.serverProbe.models[0]?.id !== "new-m") throw new Error("Stale invalidated probe broke state");
 
     // Reviewer probe invalidates on base URL edit when blank, and on reviewer URL edit when set.
     const revBtn = findById(root, "probe-reviewer-btn");
@@ -1603,44 +1603,44 @@ def test_live_js_state_machine_guards_via_node() -> None:
     await launchForm.listeners.submit[0]({{ preventDefault() {{}} }});
     if (deferred.filter((d) => d.url === "/api/runs").length !== beforeHiddenCount) throw new Error("hidden custom input should not submit");
 
-    // liveReconnecting preserves error notes; stopLiveRun closes EventSource and ignores stale /stop after resume of same runId.
+    // Reconnecting preserves error notes; stopLiveRun closes EventSource and ignores stale /stop after resume of same runId.
     await launcher.openLiveRun("run-same");
     const esA = MockEventSource.instances.at(-1);
     const stopFailP = findById(root, "live-stop-btn").listeners.click[0]();
     deferred.filter((d) => d.url === "/api/runs/run-same/stop").at(-1).resolve({{ ok: false, status: 500, json: async () => ({{ error: "stop failed" }}) }});
     await stopFailP;
-    if (!state.liveNote?.includes("stop failed")) throw new Error("Expected stop error note");
+    if (!state.live.errorMessage?.includes("stop failed")) throw new Error("Expected stop error note");
     esA.readyState = MockEventSource.OPEN; esA.triggerError();
     const paneText = collectText(findById(root, "live-observer-pane"));
-    if (!state.liveReconnecting || !state.liveNote?.includes("stop failed") || !paneText.includes("stop failed") || paneText.includes("Connection lost")) {{
-      throw new Error("liveReconnecting clobbered error note");
+    if (state.live.phase !== "reconnecting" || !state.live.errorMessage?.includes("stop failed") || !paneText.includes("stop failed") || paneText.includes("Connection lost")) {{
+      throw new Error("reconnecting clobbered error note");
     }}
     esA.triggerOpen();
-    if (state.liveReconnecting || !state.liveNote?.includes("stop failed")) throw new Error("onopen cleared error note");
+    if (state.live.phase === "reconnecting" || !state.live.errorMessage?.includes("stop failed")) throw new Error("onopen cleared error note");
 
     findById(root, "live-stop-btn").listeners.click[0]();
     const staleStopReq = deferred.filter((d) => d.url === "/api/runs/run-same/stop").at(-1);
     await launcher.openLiveRun("run-same");
     const esB = MockEventSource.instances.at(-1);
-    if (!esA.closed || state.eventSource !== esB) throw new Error("Expected new EventSource on resume");
+    if (!esA.closed || state.live.eventSource !== esB) throw new Error("Expected new EventSource on resume");
     staleStopReq.resolve({{ ok: true, status: 200, json: async () => ({{ run_id: "run-same", status: "interrupted" }}) }});
     for (let i = 0; i < 6; i++) await Promise.resolve();
     esA.emit("run_complete", {{}});
-    if (state.liveRunStatus !== "running" || state.eventSource !== esB || esB.closed) {{
+    if (state.live.runStatus !== "running" || state.live.eventSource !== esB || esB.closed) {{
       throw new Error("Stale /stop or SSE clobbered resumed stream of same runId");
     }}
     esB.readyState = MockEventSource.OPEN; esB.triggerError();
-    if (!state.liveReconnecting || !collectText(findById(root, "live-observer-pane")).includes("Connection lost, reconnecting")) {{
-      throw new Error("Expected reconnect banner when liveNote is null");
+    if (state.live.phase !== "reconnecting" || !collectText(findById(root, "live-observer-pane")).includes("Connection lost, reconnecting")) {{
+      throw new Error("Expected reconnect banner when errorMessage is null");
     }}
     const stopOkP = findById(root, "live-stop-btn").listeners.click[0]();
     deferred.filter((d) => d.url === "/api/runs/run-same/stop").at(-1).resolve({{ ok: true, status: 200, json: async () => ({{ run_id: "run-same", status: "interrupted" }}) }});
     await stopOkP;
-    if (!esB.closed || state.eventSource !== null || state.liveReconnecting || state.liveRunStatus !== "interrupted") {{
-      throw new Error("stopLiveRun failed to close EventSource and clear liveReconnecting");
+    if (!esB.closed || state.live.eventSource !== null || state.live.phase === "reconnecting" || state.live.runStatus !== "interrupted") {{
+      throw new Error("stopLiveRun failed to close EventSource and clear reconnecting phase");
     }}
     esB.readyState = MockEventSource.CLOSED; esB.triggerError();
-    if (state.liveRunStatus !== "interrupted") throw new Error("Trailing onerror overwrote interrupted status");
+    if (state.live.runStatus !== "interrupted") throw new Error("Trailing onerror overwrote interrupted status");
 
     // Finding #3: falsy sid events must never alias active scenarios, turns, or results.
     await launcher.openLiveRun("run-falsy");
@@ -1996,13 +1996,18 @@ def test_live_js_raf_batching_incremental_counts_and_launcher_legend_via_node() 
       throw new Error("Expected result row DOM node to be patched in place");
     }}
 
-    // state.liveResults setter keeps resultIndex and counts synchronized.
-    state.liveResults = [
-      {{ scenario_id: "TC-02", status: "partial", points: 1 }},
-      {{ scenario_id: "TC-03", status: "pass", points: 2 }},
-    ];
-    if (state.live.resultIndex.get("TC-02") !== 0 || state.live.resultIndex.get("TC-03") !== 1 || state.live.counts.partial !== 1 || state.live.counts.pass !== 1 || state.live.counts.fail !== 0) {{
-      throw new Error("state.liveResults setter failed to sync resultIndex/counts");
+    // Legacy flat compatibility aliases stay removed from state.
+    for (const removed of [
+      "liveStreamSeq", "liveRunId", "liveRunStatus", "liveModel", "liveReviewer", "liveTotal",
+      "liveActiveScenario", "liveActiveScenarios", "liveTurns", "liveResults", "liveManaged",
+      "livePersisted", "liveStoppingRunId", "liveReconnecting", "liveNote", "eventSource",
+      "probedModels", "probeAttempted", "probeServerSeq", "probeReviewerSeq", "liveViewReady",
+      "selectedRunId", "selectedRun", "selectRunSeq", "compareRuns", "compareLeftId",
+      "compareRightId", "lastComparison", "compareRequestSeq", "leaderboardData",
+      "leaderboardCohorts", "leaderboardCohort", "leaderboardQuery", "leaderboardRequestSeq",
+      "selecting", "confirmingDelete", "deletingRuns", "deleteSelection",
+    ]) {{
+      if (removed in state) throw new Error("Removed legacy alias still present on state: " + removed);
     }}
 
     // Terminal finish() cancels any pending rAF and renders synchronously.
@@ -2010,7 +2015,7 @@ def test_live_js_raf_batching_incremental_counts_and_launcher_legend_via_node() 
     if (rafQueue.size !== 1) throw new Error("Expected pending rAF before finish()");
     const pendingId = [...rafQueue.keys()][0];
     es.emit("run_complete", {{}});
-    if (!cancelledRafIds.includes(pendingId) || rafQueue.size !== 0 || state.liveRunStatus !== "completed") {{
+    if (!cancelledRafIds.includes(pendingId) || rafQueue.size !== 0 || state.live.runStatus !== "completed") {{
       throw new Error("finish() did not cancel pending rAF synchronously");
     }}
     if (!findById(root, "live-inspect-btn")) throw new Error("finish() did not render inspect button synchronously");
@@ -2021,7 +2026,7 @@ def test_live_js_raf_batching_incremental_counts_and_launcher_legend_via_node() 
     esStop.emit("scenario_start", {{ scenario_id: "TC-05", title: "Five", category: "A", total: 1 }});
     const stopRafId = [...rafQueue.keys()][0];
     await findById(root, "live-stop-btn").listeners.click[0]();
-    if (!cancelledRafIds.includes(stopRafId) || rafQueue.size !== 0 || state.liveRunStatus !== "interrupted") {{
+    if (!cancelledRafIds.includes(stopRafId) || rafQueue.size !== 0 || state.live.runStatus !== "interrupted") {{
       throw new Error("stopLiveRun() did not cancel pending rAF synchronously");
     }}
     """

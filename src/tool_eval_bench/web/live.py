@@ -238,38 +238,10 @@ class LiveRunSession:
 
     @property
     def status(self) -> str:
-        """Legacy status string derived from ``phase``."""
+        """Read-only run status string derived from ``phase``."""
         if self.phase in _ACTIVE_PHASES:
             return "running"
         return self.phase.value
-
-    @status.setter
-    def status(self, value: str) -> None:
-        if value == "running":
-            if self.phase is SessionPhase.PENDING:
-                self.transition(SessionPhase.RUNNING)
-            elif self.phase not in _ACTIVE_PHASES:
-                raise ValueError(f"Cannot set status 'running' from phase {self.phase}")
-        elif value == "completed":
-            if self.phase is not SessionPhase.COMPLETED:
-                self.transition(SessionPhase.COMPLETED)
-        elif value == "interrupted":
-            if self.phase is not SessionPhase.INTERRUPTED:
-                self.transition(SessionPhase.INTERRUPTED)
-        else:
-            raise ValueError(f"Unknown session status: {value!r}")
-
-    @property
-    def stopping(self) -> bool:
-        """Whether cancellation has been requested while the session is still active."""
-        return self.phase is SessionPhase.STOPPING
-
-    @stopping.setter
-    def stopping(self, value: bool) -> None:
-        if value:
-            self.request_stop()
-        elif self.phase is SessionPhase.STOPPING:
-            raise ValueError("Cannot clear stopping once stop has been requested")
 
     @property
     def is_live(self) -> bool:

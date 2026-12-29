@@ -835,8 +835,8 @@ def test_compare_and_leaderboard_js_state_guards_via_node() -> None:
 
     // W6.1 + W6.2: stale compare fetch ignored; fallback <option> added for ID outside 200-run window; empty clears stale state.
     state.launcherSchema = {{ categories: [{{ id: "A", label: "Cat A" }}] }};
-    state.compareLeftId = "outside-old-run";
-    state.compareRightId = "r-new";
+    state.compare.leftId = "outside-old-run";
+    state.compare.rightId = "r-new";
     const flush = async () => {{
       for (let i = 0; i < 8; i++) await Promise.resolve();
     }};
@@ -867,7 +867,7 @@ def test_compare_and_leaderboard_js_state_guards_via_node() -> None:
       json: async () => ({{ runs: [{{ run_id: "stale-run", model: "stale", status: "completed", scenario_count: 1 }}] }})
     }});
     await c1;
-    if (state.compareRuns[0]?.run_id !== "r-new") throw new Error("W6.1 failed: stale compare runs overwrote newer");
+    if (state.compare.runs[0]?.run_id !== "r-new") throw new Error("W6.1 failed: stale compare runs overwrote newer");
     const leftSel = findById(root, "cmp-left-select");
     if (!leftSel || !leftSel.children.some((o) => o.value === "outside-old-run")) {{
       throw new Error("W6.2 failed: missing fallback option for ID outside 200-run window");
@@ -876,7 +876,7 @@ def test_compare_and_leaderboard_js_state_guards_via_node() -> None:
     const c3 = cmp.loadCompareView();
     deferred.pop().resolve({{ ok: true, status: 200, json: async () => ({{ runs: [] }}) }});
     await c3;
-    if (state.compareLeftId !== "" || state.compareRightId !== "" || state.lastComparison !== null) {{
+    if (state.compare.leftId !== "" || state.compare.rightId !== "" || state.compare.payload !== null || state.compare.phase !== "idle") {{
       throw new Error("W6.2 failed: stale compare IDs/comparison not cleared on empty");
     }}
 
@@ -923,7 +923,9 @@ def test_compare_and_leaderboard_js_state_guards_via_node() -> None:
     }}
 
     // Client-side cohort filtering performs 0 extra /api/leaderboard requests.
-    state.leaderboardData = {{
+    state.leaderboard.phase = "ready";
+    state.leaderboard.error = null;
+    state.leaderboard.data = {{
       rows: [
         {{ run_id: "r1", model: "m1", display_model: "m1", cohort_rank: 1, cohort_fingerprint: "c1", cohort_label: "Cohort 1", passes: 1, partials: 0, fails: 0, cat_scores: {{ A: 100 }} }},
         {{ run_id: "r2", model: "m2", display_model: "m2", cohort_rank: 1, cohort_fingerprint: "c2", cohort_label: "Cohort 2", passes: 1, partials: 0, fails: 0, cat_scores: {{ A: 80 }} }},
@@ -943,13 +945,13 @@ def test_compare_and_leaderboard_js_state_guards_via_node() -> None:
       throw new Error("Expected 1 header row + 1 filtered row");
     }}
 
-    // Compare dropdown/swap reuses cached compareRuns without refetching /api/runs.
-    state.compareRuns = [
+    // Compare dropdown/swap reuses cached state.compare.runs without refetching /api/runs.
+    state.compare.runs = [
       {{ run_id: "cmp1", model: "m1", status: "completed", scenario_count: 1 }},
       {{ run_id: "cmp2", model: "m2", status: "completed", scenario_count: 1 }},
     ];
-    state.compareLeftId = "cmp1";
-    state.compareRightId = "cmp2";
+    state.compare.leftId = "cmp1";
+    state.compare.rightId = "cmp2";
     const beforeSwap = deferred.length;
     const swapLoad = cmp.loadCompareView({{ refreshRuns: false }});
     const newReqs = deferred.slice(beforeSwap);

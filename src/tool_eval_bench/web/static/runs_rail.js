@@ -344,9 +344,9 @@ export async function deleteRuns(runs) {
   state.leaderboard.data = null;
   state.leaderboard.cohorts = [];
   state.leaderboard.error = null;
-  const deletedLive = gone.has(state.liveRunId);
+  const deletedLive = gone.has(state.live.runId);
   if (deletedLive) resetLiveState();
-  const liveSeqAfterReset = state.liveStreamSeq;
+  const liveSeqAfterReset = state.live.streamSeq;
   const runCount = res.deleted.length;
   const reportCount = res.reports_removed;
   let message = `Deleted ${runCount} ${runCount === 1 ? "run" : "runs"} and ${reportCount} ${reportCount === 1 ? "report" : "reports"}.`;
@@ -359,5 +359,5 @@ export async function deleteRuns(runs) {
   if (typeof document !== "undefined" && (!document.activeElement || document.activeElement === document.body)) {
     restoreFocus(byId("runs-list-container")?.querySelector?.(".run-card"), focusFallback());
   }
-  if ((deletedLive && state.liveStreamSeq === liveSeqAfterReset) || !state.liveRunId) nav?.onRunsDeleted();
+  if ((deletedLive && state.live.streamSeq === liveSeqAfterReset) || !state.live.runId) nav?.onRunsDeleted();
 }

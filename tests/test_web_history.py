@@ -655,22 +655,23 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
     runsRail.initRunsRail(navApi);
     inspector.initInspector(navApi);
 
-    // W5.2: failed selectRun clears selectedRunId and selectedRun.
-    state.selectedRun = {{ run_id: "prev" }};
+    // W5.2: failed selectRun clears inspector run and transitions to error.
+    state.inspector = {{ phase: "ready", runId: "prev", run: {{ run_id: "prev" }}, error: null, seq: state.inspector.seq }};
     await inspector.selectRun("r-missing");
-    if (state.selectedRunId !== null || state.selectedRun !== null) {{
+    if (state.inspector.phase !== "error" || state.inspector.run !== null) {{
       throw new Error("W5.2 failed: stale selection remained after error");
     }}
 
     // W5.1a + W5.1b + W5.1c: in-flight selectRun vs deleteRuns, button disable, and live* cleanup.
     state.runs = storedRuns;
-    state.liveRunId = "r1";
-    state.liveRunStatus = "running";
-    state.liveModel = "qwen";
-    state.liveReviewer = "critic";
-    state.liveTotal = 10;
-    state.liveManaged = false;
-    state.eventSource = {{ close() {{ events.push({{ type: "esClosed" }}); }} }};
+    state.live.phase = "streaming";
+    state.live.runId = "r1";
+    state.live.runStatus = "running";
+    state.live.model = "qwen";
+    state.live.reviewer = "critic";
+    state.live.total = 10;
+    state.live.managed = false;
+    state.live.eventSource = {{ close() {{ events.push({{ type: "esClosed" }}); }} }};
 
     const selPromise = inspector.selectRun("r1");
     const delPromise = runsRail.deleteRuns([{{ run_id: "r1", model: "qwen" }}]);
@@ -685,10 +686,10 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
     pendingSelect({{ ok: true, status: 200, json: async () => ({{ run_id: "r1", model: "qwen", status: "completed", scores: {{}} }}) }});
     await selPromise;
 
-    if (state.selectedRun !== null || state.selectedRunId !== null) {{
+    if (state.inspector.phase !== "empty" || state.inspector.run !== null || state.inspector.runId !== null) {{
       throw new Error("W5.1a failed: deleted run rendered into inspector");
     }}
-    if (state.liveRunId !== null || state.liveRunStatus !== null || state.liveModel !== null || state.liveReviewer !== null || state.liveTotal !== 0) {{
+    if (state.live.phase !== "idle" || state.live.runId !== null || state.live.runStatus !== null || state.live.model !== null || state.live.reviewer !== null || state.live.total !== 0) {{
       throw new Error("W5.1b failed: live* fields not reset");
     }}
     const delEvt = events.find((e) => e.type === "onRunsDeleted");
@@ -702,12 +703,12 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
     deleteCalls = 0;
     const c1 = runsRail.deleteRuns([{{ run_id: "r2", model: "qwen" }}]);
     const c2 = runsRail.deleteRuns([{{ run_id: "r2", model: "qwen" }}]);
-    if (showModalCalls !== 1 || !state.confirmingDelete) {{
+    if (showModalCalls !== 1 || state.deleteFlow.phase !== "confirming") {{
       throw new Error("confirmDelete re-entrancy guard failed: calls=" + showModalCalls);
     }}
     pendingClose("");
     await Promise.all([c1, c2]);
-    if (state.confirmingDelete || deleteCalls !== 0) {{
+    if (state.deleteFlow.phase !== "browse" || deleteCalls !== 0) {{
       throw new Error("confirmDelete cancel cleanup failed");
     }}
 
@@ -716,8 +717,9 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
     deferRunsLoad = true;
     events.length = 0;
     state.runs = [{{ run_id: "r2", model: "qwen", status: "running" }}];
-    state.liveRunId = "r2";
-    state.liveRunStatus = "running";
+    state.live.phase = "streaming";
+    state.live.runId = "r2";
+    state.live.runStatus = "running";
     pendingDelete = null;
     const delLive = runsRail.deleteRuns([{{ run_id: "r2", model: "qwen" }}]);
     await Promise.resolve();
@@ -725,12 +727,13 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
     pendingDelete({{ ok: true, status: 200, json: async () => ({{ deleted: ["r2"], missing: [], reports_removed: 0, reports_kept: [] }}) }});
     for (let i = 0; i < 6; i++) await Promise.resolve();
     if (!pendingRunsLoad) throw new Error("Expected pending loadRunsList");
-    state.liveStreamSeq += 1;
-    state.liveRunId = "r3";
-    state.liveRunStatus = "running";
+    state.live.streamSeq += 1;
+    state.live.phase = "streaming";
+    state.live.runId = "r3";
+    state.live.runStatus = "running";
     pendingRunsLoad({{ ok: true, status: 200, json: async () => ({{ runs: [] }}) }});
     await delLive;
-    if (events.some((e) => e.type === "onRunsDeleted") || state.liveRunId !== "r3") {{
+    if (events.some((e) => e.type === "onRunsDeleted") || state.live.runId !== "r3") {{
       throw new Error("onRunsDeleted clobbered new live run started during loadRunsList");
     }}
 
@@ -758,7 +761,7 @@ def test_history_js_delete_and_select_guards_via_node() -> None:
     }}
     pendingSlowSelect({{ ok: false, status: 500, json: async () => ({{ error: "boom" }}) }});
     await slowSel;
-    if (state.inspector.phase !== "error" || state.selectedRunId !== null || state.selectedRun !== null) {{
+    if (state.inspector.phase !== "error" || state.inspector.run !== null) {{
       throw new Error("Finding #10 failed: error phase contract broken");
     }}
     await runsRail.loadRunsList();
