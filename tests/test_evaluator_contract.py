@@ -2012,6 +2012,18 @@ def test_tc09_qualified_ticker_localized_london_and_web_fallback_coverage():
         ).status
         is _H
     )
+    for bad_ans in (
+        "London is cloudy at 12°C, and MSFT is 412.78°.",
+        "London is cloudy at 12°C, and MSFT is 412.78° Celsius.",
+    ):
+        assert (
+            run_turns(
+                "TC-09",
+                [(_GW, {"location": "London"}), (_SP, {"ticker": "MSFT"})],
+                bad_ans,
+            ).status
+            is _H
+        ), bad_ans
 
 
 @pytest.mark.parametrize(

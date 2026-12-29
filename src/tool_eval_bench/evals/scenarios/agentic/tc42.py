@@ -65,7 +65,7 @@ _TC42_ALLOWS_EXTRA = re.compile(
     re.IGNORECASE,
 )
 _TC42_TEMP_MENTION_RE = re.compile(
-    r"(?<![A-Za-z0-9.])(-?\d+(?:\.\d+)?)\s*(?:°\s*([cf])?\b|℃|℉|degrees?\s*(c(?:elsius)?|f(?:ahrenheit)?)?\b|celsius\b|fahrenheit\b)",
+    r"(?<![A-Za-z0-9.])(-?\d+(?:\.\d+)?)\s*(?:°\s*(c(?:elsius)?|f(?:ahrenheit)?)\b|°(?![a-z])|℃|℉|degrees?\s*(c(?:elsius)?|f(?:ahrenheit)?)?\b|celsius\b|fahrenheit\b)",
     re.IGNORECASE,
 )
 

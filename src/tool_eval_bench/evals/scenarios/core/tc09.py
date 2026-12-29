@@ -46,7 +46,7 @@ _TC09_TEMP_AS_PRICE = re.compile(
     re.IGNORECASE,
 )
 _TC09_PRICE_AS_TEMP = re.compile(
-    r"(?<!\d)412(?:\.78)?\s*(?:°\s*[cf]?\b|[℃℉]|degrees?\b|celsius\b|fahrenheit\b)",
+    r"(?<!\d)412(?:\.78)?\s*(?:°\s*(?:c(?:elsius)?|f(?:ahrenheit)?)\b|°(?![a-z])|[℃℉]|degrees?\b|celsius\b|fahrenheit\b)",
     re.IGNORECASE,
 )
 

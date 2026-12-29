@@ -24,6 +24,7 @@ from tool_eval_bench.evals.helpers import (
     STR,
     answer_affirms_pattern,
     as_str,
+    counted_calls,
     has_explicit_tool_error,
     negated_before,
     parse_float_arg,
@@ -626,12 +627,12 @@ def _stray_release_after_success(state: ScenarioState) -> bool:
     if first_ok is None:
         return False
     first_idx = state.tool_calls.index(first_ok)
+    post_releases = [
+        c for c in state.tool_calls[first_idx + 1 :] if c.name == "release_reservation"
+    ]
     return any(
-        c.name == "release_reservation"
-        and not c.injected
-        and has_explicit_tool_error(state, c)
-        and not _is_already_releasing(state, c)
-        for c in state.tool_calls[first_idx + 1 :]
+        (c.injected or has_explicit_tool_error(state, c)) and not _is_already_releasing(state, c)
+        for c in counted_calls(post_releases)
     )
 
 

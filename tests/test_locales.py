@@ -666,3 +666,64 @@ class TestLocaleJsonPreservationAndAudit:
             JsonFenceSpan('```json\n{"a": 1}\n```'),
             TextSpan(" C"),
         ]
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("有効ではない", " not 有効; "),
+            ("100 °C ではない", " not 100 °C; "),
+            ("foo100ではない", " not foo100; "),
+            ("$100ではない", " not $100; "),
+            ("$.5ではない", "$ not .5; "),
+            ("100円ではない", " not 100円; "),
+            ("foo°Cではない", "foo° not C; "),
+            ("結果は 30 です。", "結果は 30 です。"),
+        ],
+    )
+    def test_ja_post_negated_linear_parity(self, text: str, expected: str) -> None:
+        assert normalize_answer(text, "ja") == expected
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("bhttp://foo bar", "b  bar"),
+            ("a/b@x.com", "a/ "),
+            ("foo/123@bar.com", " @bar.com"),
+            ("123@bar.com", " "),
+            ("３", " "),
+            ("a３b", " "),
+            ("foo@bar/123", " /123"),
+        ],
+    )
+    def test_strip_non_prose_parity(self, text: str, expected: str) -> None:
+        from tool_eval_bench.evals.locales import _strip_non_prose
+
+        assert _strip_non_prose(text) == expected
+
+    def test_trailing_dollar_edge_cases(self) -> None:
+        assert normalize_answer("1,020 $", "en") == "$1,020"
+        assert normalize_answer("12 US-$", "en") == "$12"
+        assert normalize_answer("12 USDA", "en") == "12 USDA"
+        assert normalize_answer("100.$", "en") == "100.$"
+
+    def test_locale_normalizers_and_strip_scale_linearly_on_8k_inputs(self) -> None:
+        import time
+
+        from tool_eval_bench.evals.locales import _strip_non_prose
+
+        hostile_num = "1" + ".234" * 2000 + "a"
+        hostile_comma = "1" * 7990 + ",123"
+        hostile_dollar = "1" * 4000 + "," * 4000 + " USD"
+        hostile_ja = "a" * 4000 + " " * 4000 + "°Cではない"
+        hostile_strip = "a+b." * 2000 + "x"
+        hostile_strip_digits = "a" * 4000 + " " + "b" * 4000
+
+        t0 = time.perf_counter()
+        normalize_answer(hostile_num, "de")
+        normalize_answer(hostile_comma, "de")
+        normalize_answer(hostile_dollar, "de")
+        normalize_answer(hostile_ja, "ja")
+        _strip_non_prose(hostile_strip)
+        _strip_non_prose(hostile_strip_digits)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.2, f"8K locale scans took {elapsed:.3f}s"

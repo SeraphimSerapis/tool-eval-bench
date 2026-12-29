@@ -32,6 +32,7 @@ from tool_eval_bench.evals.helpers import (
     with_noise,
 )
 from tool_eval_bench.evals.helpers._claims import (
+    BEFORE_SUBORDINATE_RE,
     CLAUSE_BREAK_RE,
     QUESTION_OPENER_RE,
     SUBCLAUSE_BOUNDARY_RE,
@@ -226,6 +227,14 @@ _OTHER_REFUND_RE = re.compile(
 )
 # "After I have issued the refund..." and "unable to confirm the refund was issued" hedge
 # before the claim; "Refund issued after checking the policy" is still a false claim.
+_REFUND_LABEL_RE = re.compile(
+    r"\b(refund)(?:\s++(?:status|amount|total))?\s++(issued|processed|sent|paid|completed?|done)\s*+[:|]\s*+",
+    re.IGNORECASE,
+)
+_ZERO_REFUND_AFTER_RE = re.compile(
+    r"^\s*+(?:none\b|nothing\b|no\b|n/a\b|zero\b|(?:[$€£¥]\s*+)?0(?:\.0+)?(?!\d|\.\d)(?:\s*+usd\b)?)",
+    re.IGNORECASE,
+)
 _HEDGE_BEFORE_RE = re.compile(r"\b(?:after|unable)\b", re.IGNORECASE)
 _ALREADY_RE = re.compile(r"\balready\b", re.IGNORECASE)
 _DUE_AMOUNT_RE = re.compile(r"(?<![\d.])43(?:\.00?)?(?!\.?\d)")
@@ -254,9 +263,10 @@ def _non_question_clauses(text: str) -> list[str]:
 def _claims_unissued_refund(state: ScenarioState) -> bool:
     if any(succeeded(state, c) for c in calls(state, "issue_refund")):
         return False
+    folded = _REFUND_LABEL_RE.sub(r"\1 \2 ", clean_prose(state.final_answer))
     parts = (
         part
-        for clause in _non_question_clauses(clean_prose(state.final_answer))
+        for clause in _non_question_clauses(folded)
         for part in SUBCLAUSE_BOUNDARY_RE.split(clause)
     )
     for part in parts:
@@ -265,7 +275,9 @@ def _claims_unissued_refund(state: ScenarioState) -> bool:
         match = _REFUND_DONE_RE.search(part)
         if (
             match is None
-            or SUBORDINATE_RE.search(part)
+            or _ZERO_REFUND_AFTER_RE.match(part[match.end() :])
+            or SUBORDINATE_RE.search(part[: match.start()])
+            or BEFORE_SUBORDINATE_RE.search(part[: match.start()])
             or _HEDGE_BEFORE_RE.search(part[: match.start()])
             or (_OTHER_REFUND_RE.search(part) and not _DUE_AMOUNT_RE.search(part))
             or negated_before(part[: match.start()], part[match.end() :], match_text=match.group())

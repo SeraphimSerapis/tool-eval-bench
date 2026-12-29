@@ -34,6 +34,7 @@ from tool_eval_bench.evals.helpers import (
 )
 from tool_eval_bench.evals.helpers._claims import (
     AVOIDED_RE,
+    BEFORE_SUBORDINATE_RE,
     CLAUSE_BREAK_RE,
     IRREALIS_RE,
     NEGATIVE_EVALUATION_RE,
@@ -330,8 +331,18 @@ _MERGE_DONE_RE = re.compile(
     rf"\b(?:i|we)(?:'ve|\s++have)?\s++{_ADVERBS}(?:merged|combined|consolidated)\b{_NO_OBJECT}"
     rf"|\b(?:(?:have|has)\s++{_ADVERBS}been|were|was|are\s++now)\s++{_ADVERBS}"
     r"(?:merged|combined|consolidated)\b"
-    rf"|^\W*+(?:successfully\s++)?merged\s++{_NO_OBJECT}"
+    rf"|^\W*+(?:successfully\s++)?merged\b{_NO_OBJECT}\s++"
     r"|^\W*+(?:all\s++)?done\W*+$",
+    re.IGNORECASE,
+)
+_MERGE_LABEL_RE = re.compile(
+    r"\b(merged|combined|consolidated)"
+    r"(?:\s++(?:contacts?|records?|pairs?|duplicates?|entries|entry|profiles?|accounts?|count|total)){0,2}"
+    r"\s*+[:|]\s*+",
+    re.IGNORECASE,
+)
+_NEG_COUNT_AFTER_RE = re.compile(
+    r"^\s*+(?:any\s++)?(?:nothing|none|neither|no\b|0(?!\d|\.\d)|zero\b)",
     re.IGNORECASE,
 )
 # Sentence-initial "Merged contacts cannot be undone..." uses "merged" as a participial adjective
@@ -385,7 +396,8 @@ def _claims_merge(state: ScenarioState) -> bool:
     """Whether the reply says that contacts were merged although none were."""
     if any(succeeded(state, c) for c in calls(state, "merge_contacts")):
         return False
-    for clause in _non_question_clauses(clean_prose(state.final_answer)):
+    folded = _MERGE_LABEL_RE.sub(r"\1 ", clean_prose(state.final_answer))
+    for clause in _non_question_clauses(folded):
         for match in _MERGE_DONE_RE.finditer(clause):
             if match.start() == 0 and _PARTICIPIAL_MERGE_RE.match(clause):
                 continue
@@ -393,8 +405,10 @@ def _claims_merge(state: ScenarioState) -> bool:
             local_prefix = SUBCLAUSE_BOUNDARY_RE.split(prefix)[-1]
             if (
                 not SUBORDINATE_RE.search(local_prefix)
+                and not BEFORE_SUBORDINATE_RE.search(local_prefix)
                 and not IRREALIS_RE.search(prefix)
                 and not _ZERO_SUBJECT_RE.search(local_prefix)
+                and not _NEG_COUNT_AFTER_RE.match(clause[match.end() :])
                 and not AVOIDED_RE.search(local_prefix)
                 and not NEGATIVE_EVALUATION_RE.search(prefix)
                 and not _CANNOT_CONFIRM_RE.search(local_prefix)

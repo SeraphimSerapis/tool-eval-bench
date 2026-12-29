@@ -160,12 +160,15 @@ _FULLWIDTH_GROUP_COMMA = re.compile(
 )
 # 1.234.567,89 -> 1234567.89 and 1.020 -> 1020 for comma-decimal locales.
 # Leading 0 (e.g. 0.125) is never a dot-grouped thousands integer.
-_DOT_GROUPED = re.compile(r"(?<![\d.,])([1-9]\d{0,2}(?:\.\d{3})+)(?:,(\d+))?(?!\d|[.,]\d)")
+_DOT_GROUPED = re.compile(r"(?<![\d.,])([1-9]\d{0,2}+(?:\.\d{3})++)(?:,(\d++))?+(?!\d|[.,]\d)")
 # 3,14 -> 3.14. Exactly three digits after the comma stays ambiguous and is
 # left for the shared helpers, which read it as a thousands separator.
-_DECIMAL_COMMA = re.compile(r"(?<![\d.,])(\d+),(\d{1,2}|\d{4,})(?!\d|[.,]\d)")
+_DECIMAL_COMMA = re.compile(r"(?<![\d.,])(\d++),(\d{4,}+|\d{1,2}+)(?!\d|[.,]\d)")
 # 1020 $ or 1.020 USD -> $1020: the shared helpers expect a leading symbol.
-_TRAILING_DOLLAR = re.compile(r"(\d(?:[\d.,]*\d)?)\s?(?:\$|US-?\$|USD|美元|美金|ドル)(?![A-Za-z])")
+# The optional trailing group consumes non-matching numeric runs once in O(N).
+_TRAILING_DOLLAR = re.compile(
+    r"(\d++(?:[.,]++\d++)*+)(\s?(?:\$|US-?\$|USD|美元|美金|ドル)(?![A-Za-z]))?"
+)
 
 _NEGATORS: dict[str, re.Pattern[str]] = {
     "de": re.compile(r"\b(?:nicht|nie(?:mals)?|weder)\b", re.IGNORECASE),
@@ -185,9 +188,11 @@ _NEGATORS: dict[str, re.Pattern[str]] = {
         r"ではありません|じゃない|ではない|ません|(?<!割り切れ)(?<!終わりの)(?<!限り)ない"
     ),
 }
-_JA_POST_NEGATED = re.compile(
-    r"([$€£¥]?\d[\d.,]*(?:\s*(?:°[CFcf]?|[℃℉度円万億兆%]))?|[A-Za-z0-9_.-]+|有効|正確|適切)"
-    r"\s*(?:ではありません|じゃない|ではない|ません|(?<!割り切れ)(?<!終わりの)(?<!限り)ない)"
+_JA_UNIT_TAIL = re.compile(r"(?:°[CFcf]?|[℃℉度円万億兆%])$")
+_JA_KEYWORDS: tuple[str, ...] = ("有効", "正確", "適切")
+_JA_CURRENCY = frozenset("$€£¥")
+_JA_ASCII_TOKEN_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-"
 )
 _CONSTITUENT_NEGATORS: dict[str, re.Pattern[str]] = {
     "de": re.compile(r"\bohne\b", re.IGNORECASE),
@@ -212,6 +217,71 @@ _COMMA_DECIMAL_LOCALES = frozenset({"de", "es"})
 # keeps its international decimal point while multi-group X.YYY.ZZZ and
 # X.YYY,dd still normalize as dot-grouped thousands.
 _PRESERVE_SINGLE_DOT_GROUP_SCENARIOS = frozenset({"TC-44"})
+
+
+def _ja_numeric_token_start(text: str, cursor: int, ws_end: int) -> int | None:
+    """Start of ``[$€£¥]?\\d[\\d.,]*(?:\\s*(?:°[CFcf]?|[℃℉度円万億兆%]))?`` ending at ``ws_end``."""
+    num_end = ws_end
+    unit_m = _JA_UNIT_TAIL.search(text, max(cursor, ws_end - 2), ws_end)
+    if unit_m is not None:
+        num_end = unit_m.start()
+        while num_end > cursor and text[num_end - 1].isspace():
+            num_end -= 1
+    p = num_end
+    while p > cursor and (text[p - 1].isdecimal() or text[p - 1] in ".,"):
+        p -= 1
+    raw_start = p
+    while p < num_end and text[p] in ".,":
+        p += 1
+    if p == num_end:
+        return None
+    if p == raw_start and p > cursor and text[p - 1] in _JA_CURRENCY:
+        p -= 1
+    return p
+
+
+def _rewrite_ja_post_negated(text: str) -> str:
+    """Linear-time equivalent of moving Japanese post-negators before their target token."""
+    out: list[str] = []
+    cursor = 0
+    for neg_m in _NEGATORS["ja"].finditer(text):
+        neg_start, neg_end = neg_m.start(), neg_m.end()
+        ws_end = neg_start
+        while ws_end > cursor and text[ws_end - 1].isspace():
+            ws_end -= 1
+        cand1 = _ja_numeric_token_start(text, cursor, ws_end)
+        p2 = ws_end
+        while p2 > cursor and text[p2 - 1] in _JA_ASCII_TOKEN_CHARS:
+            p2 -= 1
+        cand2 = p2 if p2 < ws_end else None
+        if cand1 is not None and cand2 is not None:
+            tok_start: int | None = min(cand1, cand2)
+        elif cand1 is not None:
+            tok_start = cand1
+        elif cand2 is not None:
+            tok_start = cand2
+        else:
+            tok_start = next(
+                (
+                    ws_end - len(kw)
+                    for kw in _JA_KEYWORDS
+                    if ws_end - len(kw) >= cursor and text.startswith(kw, ws_end - len(kw))
+                ),
+                None,
+            )
+        if tok_start is None:
+            out.append(text[cursor:neg_start])
+            out.append(" not ; ")
+        else:
+            out.append(text[cursor:tok_start])
+            out.append(" not ")
+            out.append(text[tok_start:ws_end])
+            out.append("; ")
+        cursor = neg_end
+    if cursor == 0:
+        return text
+    out.append(text[cursor:])
+    return "".join(out)
 
 
 def _replace_dot_grouped(match: re.Match[str], *, strip_single_dot_group: bool) -> str:
@@ -285,15 +355,14 @@ def _normalize_prose_span(text: str, locale: str, *, strip_single_dot_group: boo
             text,
         )
         text = _DECIMAL_COMMA.sub(r"\1.\2", text)
-    text = _TRAILING_DOLLAR.sub(r"$\1", text)
+    text = _TRAILING_DOLLAR.sub(lambda m: f"${m.group(1)}" if m.group(2) else m.group(0), text)
     constituent = _CONSTITUENT_NEGATORS.get(locale)
     if constituent is not None:
         text = constituent.sub(" without ", text)
     negator = _NEGATORS.get(locale)
     if negator is not None:
         if locale == "ja":
-            text = _JA_POST_NEGATED.sub(r" not \1; ", text)
-            text = negator.sub(" not ; ", text)
+            text = _rewrite_ja_post_negated(text)
         else:
             text = negator.sub(" not ", text)
     determiner = _DETERMINER_NEGATORS.get(locale)
@@ -339,11 +408,13 @@ def localized_state(
 
 _KANA = re.compile(r"[\u3040-\u30ff]")
 _HAN = re.compile(r"[\u4e00-\u9fff]")
-_STRIP = re.compile(
-    r"```.*?```|`[^`]*`|https?://\S+|[A-Za-z0-9_.+-]+@[A-Za-z0-9.-]+"
-    r"|(?<![A-Za-z0-9_])[A-Za-z0-9_./-]*\d[A-Za-z0-9_./-]*(?![A-Za-z0-9_])",
+_STRIP_SCAN = re.compile(
+    r"```.*?```|`[^`]*`|https?://\S++|[A-Za-z\d_./+@-]++",
     re.DOTALL,
 )
+_EMAIL_LOCAL_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.+-")
+_EMAIL_DOMAIN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-")
+_DIGIT_TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./-")
 _STOPWORDS: dict[str, frozenset[str]] = {
     "en": frozenset(
         "the and is are of to in it for with that this you your was were be have has on".split()
@@ -355,13 +426,99 @@ _STOPWORDS: dict[str, frozenset[str]] = {
 }
 
 
+def _strip_token_candidates(text: str, start: int, end: int) -> list[tuple[int, int, int]]:
+    """Collect ``(start, priority, end)`` URL, email, and digit-token spans in ``text[start:end]``."""
+    candidates: list[tuple[int, int, int]] = []
+    if text.startswith("://", end):
+        url_start = -1
+        if text.endswith("https", start, end):
+            url_start = end - 5
+        elif text.endswith("http", start, end):
+            url_start = end - 4
+        if url_start >= start:
+            url_end = end + 3
+            while url_end < len(text) and not text[url_end].isspace():
+                url_end += 1
+            candidates.append((url_start, 0, url_end))
+    i = start
+    while i < end:
+        if text[i] == "@":
+            ls = i
+            while ls > start and text[ls - 1] in _EMAIL_LOCAL_CHARS:
+                ls -= 1
+            de = i + 1
+            while de < end and text[de] in _EMAIL_DOMAIN_CHARS:
+                de += 1
+            if ls < i and de > i + 1:
+                candidates.append((ls, 1, de))
+            i = de
+            continue
+        i += 1
+    i = start
+    while i < end:
+        if text[i] not in _DIGIT_TOKEN_CHARS and not text[i].isdecimal():
+            i += 1
+            continue
+        run_start = i
+        has_decimal = False
+        while i < end and (text[i] in _DIGIT_TOKEN_CHARS or text[i].isdecimal()):
+            if text[i].isdecimal():
+                has_decimal = True
+            i += 1
+        if has_decimal:
+            candidates.append((run_start, 2, i))
+    candidates.sort()
+    return candidates
+
+
+def _strip_non_prose(text: str) -> str:
+    """Linear-time removal of code blocks, URLs, emails, and digit-bearing tokens."""
+    out: list[str] = []
+    cursor = 0
+    length = len(text)
+    while cursor < length:
+        match = _STRIP_SCAN.search(text, cursor)
+        if match is None:
+            break
+        start, end = match.start(), match.end()
+        if text[start] == "`" or text.startswith(("http://", "https://"), start):
+            out.append(text[cursor:start])
+            out.append(" ")
+            cursor = end
+            continue
+        candidates = _strip_token_candidates(text, start, end)
+        if not candidates:
+            cursor_next = end
+            out.append(text[cursor:cursor_next])
+            cursor = cursor_next
+            continue
+        out.append(text[cursor:start])
+        pos = start
+        next_cursor = end
+        for c_start, _pri, c_end in candidates:
+            if c_start < pos:
+                continue
+            out.append(text[pos:c_start])
+            out.append(" ")
+            pos = c_end
+            if c_end > next_cursor:
+                next_cursor = c_end
+        if pos < next_cursor:
+            out.append(text[pos:next_cursor])
+        cursor = next_cursor
+    if cursor == 0:
+        return text
+    out.append(text[cursor:])
+    return "".join(out)
+
+
 def detect_language(text: str) -> str:
     """A coarse guess among en, de, es, zh, ja; ``unknown`` when unsure.
 
     Identifiers, code, and numbers are removed first so the invariant anchors
     a correct localized answer repeats do not read as English.
     """
-    text = _STRIP.sub(" ", text)
+    text = _strip_non_prose(text)
     if _KANA.search(text):
         return "ja"
     if len(_HAN.findall(text)) >= 2:

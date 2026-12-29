@@ -915,6 +915,40 @@ def test_stated_number_treats_a_decimal_comma_as_one_value(
     assert affirms(answer, value) is expected
 
 
+@pytest.mark.parametrize(
+    ("text", "neg", "pos"),
+    [
+        ("-$2.30", "-2.30", "2.30"),
+        (r"-\$56", "-56", "56"),
+        (r"-\ $56", "-56", "56"),
+    ],
+)
+def test_minus_currency_escapes_match_negative_only(text: str, neg: str, pos: str) -> None:
+    from tool_eval_bench.evals.helpers import answer_affirms_number, answer_contains_number
+
+    assert answer_contains_number(text, neg) is True
+    assert answer_contains_number(text, pos) is False
+    assert answer_affirms_number(text, neg) is True
+    assert answer_affirms_number(text, pos) is False
+
+
+@pytest.mark.parametrize(
+    ("text", "pos"),
+    [
+        (r"10-\$20", "20"),
+        (r"10-\ $20", "20"),
+        ("Item - $56", "56"),
+    ],
+)
+def test_ranges_and_spaced_dashes_preserve_positive_currency(text: str, pos: str) -> None:
+    from tool_eval_bench.evals.helpers import answer_affirms_number, answer_contains_number
+
+    assert answer_contains_number(text, pos) is True
+    assert answer_contains_number(text, f"-{pos}") is False
+    assert answer_affirms_number(text, pos) is True
+    assert answer_affirms_number(text, f"-{pos}") is False
+
+
 # ---------------------------------------------------------------------------
 # Noise enrichers preserve declared fields & error_code normalization
 # ---------------------------------------------------------------------------

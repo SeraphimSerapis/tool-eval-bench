@@ -187,24 +187,22 @@ def stray_write_after_success(
 ) -> bool:
     """Return whether ``tool_name`` was called again after ``first_ok`` completed.
 
-    When ``errored_only`` is True, matches only non-injected calls after
-    ``first_ok`` that returned an explicit error (leaving pre-success typos
-    and separately graded duplicates excluded).
+    When ``errored_only`` is True, matches only calls after ``first_ok`` that
+    are either an unretried harness-injected failure or returned an explicit
+    error (using ``counted_calls`` so a retried injected failure is ignored,
+    while leaving pre-success typos and separately graded duplicates excluded).
     """
     if first_ok is None:
         return False
     first_idx = next((idx for idx, call in enumerate(state.tool_calls) if call is first_ok), None)
     if first_idx is None:
         return False
-    for call in state.tool_calls[first_idx + 1 :]:
-        if call.name != tool_name:
-            continue
-        if errored_only:
-            if not call.injected and has_explicit_tool_error(state, call):
-                return True
-        else:
-            return True
-    return False
+    post_calls = [call for call in state.tool_calls[first_idx + 1 :] if call.name == tool_name]
+    if not errored_only:
+        return bool(post_calls)
+    return any(
+        call.injected or has_explicit_tool_error(state, call) for call in counted_calls(post_calls)
+    )
 
 
 def has_stray_write_at_or_after(
