@@ -1012,13 +1012,7 @@ def test_spec_live_phase_outage_sticky_reset_and_session_totals(
 ) -> None:
     session = display._SpecLiveSession()
     assert session.phase is display.SpecLivePhase.CONNECTING
-    assert session.baseline_snap is None and session.rebaselined is False
-    assert (
-        session.session_offset_accepted,
-        session.session_offset_drafted,
-        session.session_offset_drafts,
-    ) == (0.0, 0.0, 0.0)
-    assert session.session_offset_pos_acc == {} and session.session_offset_pos_draft == {}
+    assert session.baseline is None and session.baseline_snap is None
     assert session.session_totals() is None
 
     # Failed poll while connecting stays CONNECTING.

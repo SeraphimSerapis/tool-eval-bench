@@ -24,6 +24,7 @@ from tool_eval_bench.adapters.base import BackendAdapter, ChatCompletionResult, 
 from tool_eval_bench.adapters.gemini import _to_gemini_contents
 from tool_eval_bench.api import format_result
 from tool_eval_bench.application.card_data import build_card_data
+from tool_eval_bench.application.leaderboard import format_leaderboard_export
 from tool_eval_bench.application.service import BenchmarkService
 from tool_eval_bench.cli.dispatch import _plain_verdict, _print_trials_summary
 from tool_eval_bench.cli.display import BenchmarkDisplay, _print_final_panel
@@ -82,7 +83,7 @@ from tool_eval_bench.runner.orchestrator.turn_handlers import (
 from tool_eval_bench.runner.review import TurnReviewer
 from tool_eval_bench.storage.reports import MarkdownReporter
 from tool_eval_bench.storage.reports.card import render_card_svg
-from tool_eval_bench.web.app import _build_comparison_payload, _format_export_payload
+from tool_eval_bench.web.routes import _build_comparison_payload
 
 _P, _H, _F = ScenarioStatus.PASS, ScenarioStatus.PARTIAL, ScenarioStatus.FAIL
 _FK = FailureKind
@@ -2407,8 +2408,8 @@ async def test_consumers_handle_withheld_scores_and_diagnostics(
         and env["weighted_score"] is None
     )
     assert (
-        "None" not in _format_export_payload([row], "csv")[0]
-        and json.loads(_format_export_payload([row], "json")[0])[0]["final_score"] is None
+        "None" not in format_leaderboard_export([row], "csv")[0]
+        and json.loads(format_leaderboard_export([row], "json")[0])[0]["final_score"] is None
     )
     cmp_p = _build_comparison_payload(w_run, s_run)["summary"]
     assert cmp_p["score_a"] is None and cmp_p["score_b"] == 100 and cmp_p["score_delta"] is None

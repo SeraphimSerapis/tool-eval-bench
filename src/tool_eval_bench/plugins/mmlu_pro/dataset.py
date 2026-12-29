@@ -84,18 +84,6 @@ class MMLUProItem:
     def answer_letter(self) -> str:
         return ANSWER_LETTERS[self.answer_index]
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "question_id": self.question_id,
-            "question": self.question,
-            "category": self.category,
-            "options": self.options,
-            "answer_index": self.answer_index,
-            "answer_letter": self.answer_letter,
-            "cot_content": self.cot_content,
-            "src": self.src,
-        }
-
 
 def _clean_options(raw_options: Sequence[str], answer_index: int) -> list[str]:
     """Convert raw options to strings, trim trailing ``"N/A"`` padding, and validate bounds."""

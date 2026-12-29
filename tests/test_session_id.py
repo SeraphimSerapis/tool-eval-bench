@@ -29,7 +29,7 @@ from tool_eval_bench.application.service import BenchmarkService
 from tool_eval_bench.cli import dispatch, helpers, perf, plugin_accuracy, resume_mode
 from tool_eval_bench.cli.plugin_lifecycle import finalize_plugin_run
 from tool_eval_bench.domain.models import RunContext
-from tool_eval_bench.storage.db import _SCHEMA_VERSION
+from tool_eval_bench.storage._migrations import SCHEMA_VERSION
 from tool_eval_bench.storage.reports._common import (
     _render_engine_context,
     _render_run_context,
@@ -98,7 +98,7 @@ def test_fresh_database_has_the_session_column_and_index(tmp_path: Path) -> None
     columns, indexes, version = _columns_and_indexes(db_path)
     assert "session_id" in columns
     assert "idx_scenario_runs_session_id" in indexes
-    assert version == _SCHEMA_VERSION == 8
+    assert version == SCHEMA_VERSION == 8
 
 
 def test_v4_database_migrates_and_keeps_old_rows_untagged(tmp_path: Path) -> None:

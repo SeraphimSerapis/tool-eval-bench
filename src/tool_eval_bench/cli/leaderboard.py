@@ -9,8 +9,7 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
-from tool_eval_bench.application.leaderboard import (  # noqa: F401
-    _sanitize_csv_cell,
+from tool_eval_bench.application.leaderboard import (
     extract_leaderboard_rows,
     format_leaderboard_export,
     shorten_model_name,

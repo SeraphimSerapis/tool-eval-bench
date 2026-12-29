@@ -1362,13 +1362,10 @@ def test_mmlu_extract_letter_evaluate_subjects_and_prompts():
         ("math", 2, "C", "Other"),
         ("abstract_algebra", 0, "A", "STEM"),
         ("unknown_subject", 0, "A", "Other"),
+        ("virology", 3, "D", "Other"),
     ]:
         it = MMLUItem(0, "Q?", subj, ["a", "b", "c", "d"], ans)
         assert (it.answer_letter, it.category) == (let, cat)
-    assert (
-        MMLUItem(5, "What is?", "virology", ["a", "b", "c", "d"], 3).to_dict()["answer_letter"]
-        == "D"
-    )
     assert {"STEM", "Humanities", "Social Sciences", "Other"}.issubset(CATEGORIES) and len(
         SUBJECT_CATEGORIES
     ) == 57

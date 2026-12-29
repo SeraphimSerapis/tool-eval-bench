@@ -195,30 +195,6 @@ class _SpecLiveSession:
     def baseline_snap(self) -> MetricsSnapshot | None:
         return self.baseline.base if self.baseline is not None else None
 
-    @property
-    def rebaselined(self) -> bool:
-        return self.baseline.rebaselined if self.baseline is not None else False
-
-    @property
-    def session_offset_accepted(self) -> float:
-        return self.baseline.accepted_offset if self.baseline is not None else 0.0
-
-    @property
-    def session_offset_drafted(self) -> float:
-        return self.baseline.drafted_offset if self.baseline is not None else 0.0
-
-    @property
-    def session_offset_drafts(self) -> float:
-        return self.baseline.drafts_offset if self.baseline is not None else 0.0
-
-    @property
-    def session_offset_pos_acc(self) -> dict[int, float]:
-        return self.baseline.pos_accepted_offsets if self.baseline is not None else {}
-
-    @property
-    def session_offset_pos_draft(self) -> dict[int, float]:
-        return self.baseline.pos_drafted_offsets if self.baseline is not None else {}
-
     def session_totals(
         self, snap: MetricsSnapshot | None = None
     ) -> tuple[float, float, float] | None:

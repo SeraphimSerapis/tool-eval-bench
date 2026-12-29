@@ -233,30 +233,6 @@ class BenchmarkDisplay:
         # Live footer (lazy init)
         self._live: Live | None = None
 
-    @property
-    def active_audit(self) -> str | None:
-        if not self.active_audits:
-            return None
-        return next(iter(self.active_audits.values()))
-
-    @active_audit.setter
-    def active_audit(self, value: str | None) -> None:
-        self.active_audits.clear()
-        if value is not None:
-            self.active_audits[value] = value
-
-    @property
-    def active_scenario(self) -> str | None:
-        if not self.active_scenarios:
-            return None
-        return next(iter(self.active_scenarios))
-
-    @active_scenario.setter
-    def active_scenario(self, value: str | None) -> None:
-        self.active_scenarios.clear()
-        if value is not None:
-            self.active_scenarios[value] = None
-
     def __enter__(self) -> BenchmarkDisplay:
         self.start()
         return self

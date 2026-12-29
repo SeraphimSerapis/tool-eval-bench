@@ -173,7 +173,9 @@ def test_ifeval_and_mmlu_cache_roundtrip_and_download_paths(
     if_path = tmp_path / "if.jsonl"
     if_items = [ifeval.IFEvalItem(1, "p", ["id"], [{"x": 1}])]
     ifeval._save_to_cache(if_path, if_items)
-    assert ifeval._load_from_cache(if_path)[0].to_dict()["key"] == 1
+    loaded_if = ifeval._load_from_cache(if_path)
+    assert loaded_if == if_items
+    assert ifeval._item_to_row(loaded_if[0])["key"] == 1
     assert (
         ifeval._rows_to_items(
             [{"key": "2", "prompt": "p2", "instruction_id_list": ["x"], "kwargs": [{}]}]
@@ -185,9 +187,10 @@ def test_ifeval_and_mmlu_cache_roundtrip_and_download_paths(
     mm_items = [mmlu.MMLUItem(0, "q", "anatomy", ["a", "b", "c", "d"], 1)]
     mmlu._save_to_cache(mm_path, mm_items)
     loaded = mmlu._load_from_cache(mm_path)[0]
+    assert loaded == mm_items[0]
     assert loaded.answer_letter == "B"
     assert loaded.category == "STEM"
-    assert loaded.to_dict()["answer_letter"] == "B"
+    assert mmlu._item_to_row(loaded)["answer"] == 1
     assert mmlu.MMLUItem(1, "q", "unknown", ["a", "b", "c", "d"], 0).category == "Other"
 
     rows = [
@@ -407,6 +410,7 @@ def test_gsm8k_ground_truth_cache_and_prompts(tmp_path: Path) -> None:
     from tool_eval_bench.plugins.gsm8k.dataset import (
         GSM8KItem,
         _extract_ground_truth,
+        _item_to_row,
         _load_from_cache,
         _save_to_cache,
     )
@@ -431,12 +435,17 @@ def test_gsm8k_ground_truth_cache_and_prompts(tmp_path: Path) -> None:
             index=2, question="Q3 with émojis 🎉?", raw_answer="A3\n#### 42", ground_truth=42.0
         ),
     ]
-    assert items[0].to_dict() == {"index": 0, "question": "Q1?", "ground_truth": 5.0}
+    assert _item_to_row(items[0]) == {
+        "index": 0,
+        "question": "Q1?",
+        "raw_answer": "A1\n#### 5",
+        "ground_truth": 5.0,
+    }
     cache_file = tmp_path / "test.jsonl"
     _save_to_cache(cache_file, items)
     assert len(cache_file.read_text(encoding="utf-8").strip().split("\n")) == 3
     loaded = _load_from_cache(cache_file)
-    assert len(loaded) == 3 and loaded[2].question == "Q3 with émojis 🎉?"
+    assert loaded == items and loaded[2].question == "Q3 with émojis 🎉?"
 
     sparse = tmp_path / "sparse.jsonl"
     sparse.write_text(
@@ -546,7 +555,7 @@ def test_mmlu_pro_variants_options_cache_and_downloads(
         src="mmlu",
     )
     assert item.answer_letter == "E"
-    assert item.to_dict()["answer_letter"] == "E"
+    assert mmlu_pro._item_to_row(item)["answer_index"] == 4
     mmlu_pro._save_to_cache(cache_file, [item])
     loaded = mmlu_pro._load_from_cache(cache_file)
     assert loaded == [item]

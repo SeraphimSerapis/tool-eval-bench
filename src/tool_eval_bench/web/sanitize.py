@@ -18,7 +18,6 @@ from tool_eval_bench.domain.redaction import (
     redact_urls,
     redact_value,
 )
-from tool_eval_bench.domain.redaction import is_sensitive_key as is_sensitive_key
 from tool_eval_bench.domain.scenarios import CATEGORY_LABELS, ScenarioDefinition
 
 

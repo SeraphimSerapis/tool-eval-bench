@@ -49,24 +49,22 @@ Checklist for publishing a new release.
 
    Record any notable module-level coverage gaps in the release notes.
 
-5. **Build and smoke-test the isolated wheel:**
+5. **Build both sdist and wheel, validate metadata, and smoke-test the isolated wheel:**
    ```bash
-   rm -rf /tmp/tool-eval-wheel-build /tmp/tool-eval-wheel-smoke
-   uv build --wheel --out-dir /tmp/tool-eval-wheel-build
+   rm -rf dist /tmp/tool-eval-wheel-smoke
+   uv build
+   uvx twine check --strict dist/*
    uv venv /tmp/tool-eval-wheel-smoke
-   uv pip install --python /tmp/tool-eval-wheel-smoke/bin/python /tmp/tool-eval-wheel-build/*.whl
+   uv pip install --python /tmp/tool-eval-wheel-smoke/bin/python dist/*.whl
    uv pip check --python /tmp/tool-eval-wheel-smoke/bin/python
-   /tmp/tool-eval-wheel-smoke/bin/tool-eval-bench --version
-   /tmp/tool-eval-wheel-smoke/bin/tool-eval-bench --help
-   for command in run probe doctor drift bench matrix spec-live decision-live plugin compare compare-report history leaderboard export resume delete serve card; do
-     /tmp/tool-eval-wheel-smoke/bin/tool-eval-bench "$command" --help >/dev/null
-   done
+   /tmp/tool-eval-wheel-smoke/bin/python scripts/smoke_test_wheel.py
    ```
 
-   Verify via `importlib.resources` in `/tmp/tool-eval-wheel-smoke` that
-   `weather.yaml` under `tool_eval_bench.evals.yaml_scenarios` loads and all bundled card fonts and
-   licenses (`Inter-OFL.txt`, `JetBrainsMono-OFL.txt`, `SOURCES.txt`, plus
-   `storage.reports.card._fonts.font_file_names()`) ship in the wheel.
+   `scripts/smoke_test_wheel.py` validates `--version`, `--help`, every command registered in
+   `COMMAND_REGISTRY`, scenario registries, bundled `weather.yaml` under
+   `tool_eval_bench.evals.yaml_scenarios`, and all bundled card fonts and licenses
+   (`Inter-OFL.txt`, `JetBrainsMono-OFL.txt`, `SOURCES.txt`, plus
+   `storage.reports.card._fonts.font_file_names()`).
 
 ## Tagging
 
@@ -82,10 +80,12 @@ rather than a `.dev` suffix.
 
 ## Release notes and publishing
 
-Pushing the tag triggers `.github/workflows/release.yml`, which rebuilds and smoke-tests the wheel,
-verifies packaged scenarios, and opens a **draft** GitHub release from `CHANGELOG.md` via
-`scripts/release_notes.py`. Review the draft, add upgrade notes or known issues if needed, and
-publish.
+Pushing the tag triggers `.github/workflows/release.yml`, which builds both the sdist (`.tar.gz`)
+and wheel (`.whl`), verifies that `dist/` contains exactly those two version-matched artifacts and
+passes `twine check --strict dist/*`, smoke-tests the wheel in a clean environment via
+`scripts/smoke_test_wheel.py`, and opens a **draft** GitHub release from `CHANGELOG.md` via
+`scripts/release_notes.py` (automatically passing `--prerelease` for `a`/`b`/`rc` tags). Review the
+draft, add upgrade notes or known issues if needed, and publish.
 
 To generate release notes manually:
 

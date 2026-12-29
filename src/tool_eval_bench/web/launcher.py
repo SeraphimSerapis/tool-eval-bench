@@ -50,7 +50,6 @@ from tool_eval_bench.utils.ids import build_run_id
 from tool_eval_bench.utils.system_prompt import normalize_system_prompt
 from tool_eval_bench.utils.urls import is_same_origin, validate_http_url
 from tool_eval_bench.web.live import LiveRunHub, LiveRunSession, SessionPhase
-from tool_eval_bench.web.probe import probe_endpoint_models as probe_endpoint_models
 from tool_eval_bench.web.probe import restore_env_base_url, sanitize_default_base_url
 from tool_eval_bench.web.sanitize import sanitize_result, stored_held_out_ids
 
