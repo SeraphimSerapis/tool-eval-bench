@@ -991,3 +991,51 @@ def test_chunks_consume_ignores_chunks_after_error() -> None:
     assert chunks.tool_calls == []
     assert chunks.raw_finish_reason is None
     assert chunks.usage == {}
+
+
+@pytest.mark.parametrize(
+    "raw_args",
+    [
+        '{"x": 1e309}',
+        '{"x": -1e309}',
+        '{"x": 1e309',
+        '{"x": [1e309]}',
+        '{"x": NaN}',
+        '{"x": Infinity}',
+        {"x": float("inf")},
+    ],
+)
+def test_gemini_rejects_non_finite_tool_arguments_and_tool_results(raw_args: Any) -> None:
+    from tool_eval_bench.adapters.gemini import _tool_result_response
+
+    if isinstance(raw_args, str):
+        assert _tool_result_response(raw_args, "calc") == {"result": raw_args}
+
+    messages: list[dict[str, Any]] = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "calc", "arguments": raw_args},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "name": "calc",
+            "content": raw_args if isinstance(raw_args, str) else '{"x": 1e309}',
+        },
+    ]
+    contents, _ = _to_gemini_contents(messages)  # type: ignore[arg-type]
+    assert contents[1]["parts"][0]["functionCall"]["args"] == {}
+    req = httpx.Request("POST", NATIVE_URL, json={"contents": contents})
+    reloaded = json.loads(req.content)
+    assert reloaded["contents"][1]["parts"][0]["functionCall"]["args"] == {}
+    assert isinstance(
+        reloaded["contents"][2]["parts"][0]["functionResponse"]["response"]["result"], str
+    )

@@ -11,7 +11,7 @@ import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import IntEnum, StrEnum
 from typing import Any
 
 
@@ -64,7 +64,22 @@ _GEMMA4_CALL_RE = re.compile(
     r"(?<![A-Za-z0-9_])call:[A-Za-z_][A-Za-z0-9_.-]*(?::[A-Za-z_][A-Za-z0-9_.-]*)?\{"
 )
 _FENCED_TOOL_CALL_RE = re.compile(r"```tool_calls?\b")
-_JSON_START_RE = re.compile(r"\{[ \t\r\n]*\"|\[[ \t\r\n]*\{")
+_JSON_OPEN_RE = re.compile(r"[\[{]")
+_JSON_WS_RE = re.compile(r"[ \t\r\n]*+")
+_JSON_STRING_RE = re.compile(r'"(?:[^"\\\x00-\x1f]++|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*+"')
+_JSON_PRIMITIVE_RE = re.compile(r"true|false|null|-?(?:0|[1-9]\d*+)(?:\.\d++)?(?:[eE][+-]?\d++)?")
+
+
+class _JsonExpect(IntEnum):
+    OBJ_KEY_OR_END = 0
+    OBJ_KEY = 1
+    OBJ_COLON = 2
+    OBJ_VALUE = 3
+    OBJ_COMMA_OR_END = 4
+    ARR_VALUE_OR_END = 5
+    ARR_VALUE = 6
+    ARR_COMMA_OR_END = 7
+
 
 _PIPE_CONTROL_TOKEN_RE = re.compile(
     r"^(?:<\|[^\s<>]{1,64}\|>|<\|[^\s<>]{2,64}>|<[^\s<>]{2,64}\|>|<｜[^\s<>]{1,64}｜>)$"
@@ -335,20 +350,149 @@ def _match_json_tool_call_value(data: Any, advertised_names: set[str]) -> str | 
     return None
 
 
+def _iter_json_spans(text: str) -> Iterable[tuple[int, int]]:
+    """Yield disjoint RFC-8259 JSON object/array ``(start, end)`` spans in O(N) time."""
+    n = len(text)
+    pos = 0
+    starts: list[int] = []
+    states: list[_JsonExpect] = []
+    pending_closed: list[tuple[int, int]] = []
+    after_str_start: int | None = None
+
+    while True:
+        if not states:
+            match = _JSON_OPEN_RE.search(text, pos)
+            if match is None:
+                break
+            pos = match.start()
+            after_str_start = None
+            starts.append(pos)
+            states.append(
+                _JsonExpect.OBJ_KEY_OR_END if text[pos] == "{" else _JsonExpect.ARR_VALUE_OR_END
+            )
+            pos += 1
+            continue
+
+        ws = _JSON_WS_RE.match(text, pos)
+        if ws is not None:
+            pos = ws.end()
+        if pos >= n:
+            break
+
+        state = states[-1]
+        ch = text[pos]
+        close_char = (
+            "}"
+            if state in (_JsonExpect.OBJ_KEY_OR_END, _JsonExpect.OBJ_COMMA_OR_END)
+            else "]"
+            if state in (_JsonExpect.ARR_VALUE_OR_END, _JsonExpect.ARR_COMMA_OR_END)
+            else ""
+        )
+        if ch == close_char:
+            after_str_start = None
+            pos += 1
+            span_start = starts.pop()
+            states.pop()
+            if not states:
+                pending_closed.clear()
+                yield (span_start, pos)
+            else:
+                while pending_closed and pending_closed[-1][0] >= span_start:
+                    pending_closed.pop()
+                pending_closed.append((span_start, pos))
+            continue
+
+        failed = False
+        if state in (_JsonExpect.OBJ_KEY_OR_END, _JsonExpect.OBJ_KEY):
+            if ch == '"':
+                str_m = _JSON_STRING_RE.match(text, pos)
+                if str_m is not None:
+                    after_str_start = pos + 1
+                    states[-1] = _JsonExpect.OBJ_COLON
+                    pos = str_m.end()
+                    continue
+                after_str_start = pos + 1
+            failed = True
+        elif state is _JsonExpect.OBJ_COLON:
+            if ch == ":":
+                after_str_start = None
+                states[-1] = _JsonExpect.OBJ_VALUE
+                pos += 1
+                continue
+            failed = True
+        elif state in (_JsonExpect.OBJ_COMMA_OR_END, _JsonExpect.ARR_COMMA_OR_END):
+            if ch == ",":
+                after_str_start = None
+                states[-1] = (
+                    _JsonExpect.OBJ_KEY
+                    if state is _JsonExpect.OBJ_COMMA_OR_END
+                    else _JsonExpect.ARR_VALUE
+                )
+                pos += 1
+                continue
+            failed = True
+        else:
+            next_parent = (
+                _JsonExpect.OBJ_COMMA_OR_END
+                if state is _JsonExpect.OBJ_VALUE
+                else _JsonExpect.ARR_COMMA_OR_END
+            )
+            if ch == "{":
+                after_str_start = None
+                states[-1] = next_parent
+                starts.append(pos)
+                states.append(_JsonExpect.OBJ_KEY_OR_END)
+                pos += 1
+                continue
+            if ch == "[":
+                after_str_start = None
+                states[-1] = next_parent
+                starts.append(pos)
+                states.append(_JsonExpect.ARR_VALUE_OR_END)
+                pos += 1
+                continue
+            if ch == '"':
+                str_m = _JSON_STRING_RE.match(text, pos)
+                if str_m is not None:
+                    after_str_start = pos + 1
+                    states[-1] = next_parent
+                    pos = str_m.end()
+                    continue
+                after_str_start = pos + 1
+                failed = True
+            else:
+                prim_m = _JSON_PRIMITIVE_RE.match(text, pos)
+                if prim_m is not None:
+                    after_str_start = None
+                    states[-1] = next_parent
+                    pos = prim_m.end()
+                    continue
+                failed = True
+
+        if failed:
+            if pending_closed:
+                yield from pending_closed
+                pending_closed.clear()
+            starts.clear()
+            states.clear()
+            if after_str_start is not None:
+                pos = after_str_start
+                after_str_start = None
+            elif ch not in "{[":
+                pos += 1
+
+    if pending_closed:
+        yield from pending_closed
+
+
 def _detect_raw_json_call(text: str, advertised_names: set[str]) -> str | None:
     if not advertised_names:
         return None
-    decoder = json.JSONDecoder()
-    resume_at = 0
-    for candidate in _JSON_START_RE.finditer(text):
-        start = candidate.start()
-        if start < resume_at:
-            continue
+    for start, end in _iter_json_spans(text):
         try:
-            parsed, end = decoder.raw_decode(text, start)
+            parsed = json.loads(text[start:end])
         except (json.JSONDecodeError, ValueError, RecursionError):
             continue
-        resume_at = end
         matched = _match_json_tool_call_value(parsed, advertised_names)
         if matched is not None:
             return matched
@@ -434,6 +578,8 @@ def is_control_special_token(token: str) -> bool:
 def detect_special_token_leak(
     content: str | None,
     special_tokens: Iterable[str],
+    *,
+    strip_think: bool = True,
 ) -> list[str]:
     """Return sorted unique control/special tokens leaked into assistant content.
 
@@ -443,7 +589,7 @@ def detect_special_token_leak(
     """
     if not content:
         return []
-    cleaned = strip_closed_think_blocks(content)
+    cleaned = strip_closed_think_blocks(content) if strip_think else content
     if not cleaned:
         return []
     eligible = sorted(
@@ -487,11 +633,7 @@ def _has_tool_tag(
     return False
 
 
-def detect_parser_marker(content: str | None) -> UnparsedToolCallMatch | None:
-    """Detect native tool-call or channel parser markers regardless of advertised tools."""
-    if not content:
-        return None
-    cleaned = strip_closed_think_blocks(content)
+def _detect_parser_marker_cleaned(cleaned: str) -> UnparsedToolCallMatch | None:
     if not cleaned.strip():
         return None
 
@@ -519,20 +661,34 @@ def detect_parser_marker(content: str | None) -> UnparsedToolCallMatch | None:
     return None
 
 
+def detect_parser_marker(
+    content: str | None,
+    *,
+    strip_think: bool = True,
+) -> UnparsedToolCallMatch | None:
+    """Detect native tool-call or channel parser markers regardless of advertised tools."""
+    if not content:
+        return None
+    cleaned = strip_closed_think_blocks(content) if strip_think else content
+    return _detect_parser_marker_cleaned(cleaned)
+
+
 def detect_unparsed_tool_call(
     content: str | None,
     tools: Sequence[Mapping[str, Any]] | None,
+    *,
+    strip_think: bool = True,
 ) -> UnparsedToolCallMatch | None:
     """Detect raw tool-call markup or JSON tool-call envelopes leaked into content."""
     if not content or not tools:
         return None
-    marker_match = detect_parser_marker(content)
-    if marker_match is not None:
-        return marker_match
-
-    cleaned = strip_closed_think_blocks(content)
+    cleaned = strip_closed_think_blocks(content) if strip_think else content
     if not cleaned.strip():
         return None
+
+    marker_match = _detect_parser_marker_cleaned(cleaned)
+    if marker_match is not None:
+        return marker_match
 
     advertised = advertised_tool_names(tools)
     matched_tool = _detect_raw_json_call(cleaned, advertised)

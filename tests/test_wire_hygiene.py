@@ -1153,3 +1153,68 @@ def test_parser_consensus_variants_and_invariants() -> None:
     ):
         with pytest.raises(ValueError):
             ParserConsensus(**bad_kwargs)
+
+
+def test_iter_json_spans_scaling_and_edge_cases() -> None:
+    from tool_eval_bench.domain.wire_hygiene import _iter_json_spans, detect_parser_marker
+
+    # 48 KB unclosed / hostile JSON inputs complete in linear time (< 1.0s even under coverage).
+    for payload in (
+        '{"a": ' * 8000,
+        '{"a": "' + "x" * 48_000,
+        '{"a": "{' + "a" * 48_000,
+        "[" * 24_000,
+        '{"a": [1, 2, ' * 4000,
+        '{"a": "' + ("x" * 500 + '", "b": [') * 80,
+    ):
+        t0 = time.perf_counter()
+        assert detect_unparsed_tool_call(payload, UNIVERSAL_TOOLS) is None
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 1.0, f"wire_hygiene scan took {elapsed:.3f}s on len={len(payload)}"
+
+    # Escaped quotes, nested valid spans inside failed outer container, and deep nesting.
+    escaped = r'{"msg": "a \" } \\", "ok": 1} ' + _GW
+    assert [escaped[s:e] for s, e in _iter_json_spans(escaped)] == [
+        r'{"msg": "a \" } \\", "ok": 1}',
+        _GW,
+    ]
+    unclosed_outer = f'{{"broken": "prefix", "call": {_GW}, "tail": '
+    assert [unclosed_outer[s:e] for s, e in _iter_json_spans(unclosed_outer)] == [_GW]
+    assert detect_unparsed_tool_call(unclosed_outer, UNIVERSAL_TOOLS) == UnparsedToolCallMatch(
+        marker='raw JSON call to "get_weather"',
+        parser_family="raw_json",
+        tool_name="get_weather",
+    )
+    unclosed_str_before_call = f'{{"a": "unclosed {_GW}'
+    assert detect_unparsed_tool_call(
+        unclosed_str_before_call, UNIVERSAL_TOOLS
+    ) == UnparsedToolCallMatch(
+        marker='raw JSON call to "get_weather"',
+        parser_family="raw_json",
+        tool_name="get_weather",
+    )
+    bad_ctrl_before_call = f'{{"a": "unclosed\n{_GW}'
+    assert detect_unparsed_tool_call(
+        bad_ctrl_before_call, UNIVERSAL_TOOLS
+    ) == UnparsedToolCallMatch(
+        marker='raw JSON call to "get_weather"',
+        parser_family="raw_json",
+        tool_name="get_weather",
+    )
+    deep_valid = "[" * 5000 + "]" * 5000
+    assert list(_iter_json_spans(deep_valid)) == [(0, len(deep_valid))]
+    assert detect_unparsed_tool_call(deep_valid, UNIVERSAL_TOOLS) is None
+
+    # Non-idempotent nested think markers are stripped once, not twice.
+    once_stripped = strip_closed_think_blocks("<th<think>x</think>ink><|tool_call|></think>ok")
+    assert once_stripped == "<think><|tool_call|></think>ok"
+    assert detect_parser_marker(once_stripped, strip_think=False) == UnparsedToolCallMatch(
+        marker="<|tool_call|>",
+        parser_family="hermes/qwen",
+    )
+    assert detect_unparsed_tool_call(
+        once_stripped, UNIVERSAL_TOOLS, strip_think=False
+    ) == UnparsedToolCallMatch(marker="<|tool_call|>", parser_family="hermes/qwen")
+    assert detect_special_token_leak(once_stripped, ["<|tool_call|>"], strip_think=False) == [
+        "<|tool_call|>"
+    ]

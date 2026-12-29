@@ -22,7 +22,8 @@ from tool_eval_bench.domain.plugin import strip_thinking
 # of the number.
 _CURRENCY = r"[$€£¥]"
 _SIGN_CURRENCY = rf"(?:[+-]?{_CURRENCY}?|{_CURRENCY}[+-])"
-_NONEMPTY_PREFIX_RE = re.compile(rf"^(?:[+-]{_CURRENCY}?|{_CURRENCY}[+-]?)\s+")
+_NONEMPTY_SIGN_CURRENCY = rf"(?:[+-]{_CURRENCY}?|{_CURRENCY}[+-]?)"
+_NONEMPTY_PREFIX_RE = re.compile(rf"^{_NONEMPTY_SIGN_CURRENCY}\s+")
 _SCI_EXP_PART = r"(?:[eE][+-]?\d+(?![A-Za-z]))"
 _NUMBER = (
     rf"{_SIGN_CURRENCY}"
@@ -46,15 +47,15 @@ _FRACTION = (
     rf"/(?=[\d.,]*[1-9]){_UNSIGNED}(?![\d.,]*\d|/)"
 )
 _LATEX_FRACTION = rf"\\[dt]?frac\{{\s*[+-]?{_UNSIGNED}\s*\}}\{{\s*[+-]?{_UNSIGNED}\s*\}}"
-_LATEX_QUANTITY = rf"{_SIGN_CURRENCY}(?:{_WHOLE}[ \t]*)?{_LATEX_FRACTION}"
+_LATEX_QUANTITY = rf"(?:{_NONEMPTY_SIGN_CURRENCY}[ \t]*+)?(?:{_WHOLE}[ \t]*)?{_LATEX_FRACTION}"
 _LATEX_LEAD = rf"{_LATEX_QUANTITY}(?!\s*(?:\\(?:times|cdot|div)\b|[+\-*/×÷^=]))"
 
 # Digit groups in LaTeX: "70{,}000", "70\,000" and "70,\!000" are all 70,000.
 _LATEX_GROUPS_RE = re.compile(r"(?<![\d.])\d{1,3}(?:(?:\{,\}|\\,|,\\!)\d{3})+(?!\d)")
 _LATEX_SEPARATOR_RE = re.compile(r"\{,\}|\\,|,\\!")
-# A unit in words after the number: "18 dollars", "18\,cm", "42 km/h".
-_UNIT_RE = re.compile(r"(?<=\d)(?:\s|~|\\[,;: ])*(?:[A-Za-z][A-Za-z\s./]*)?$")
-_MATH_OPEN = r"(?:\$|\\\(|\\\[)?"
+# A unit in words after the number: "18 dollars", "18\,cm", "42 km/h", "1.5 \times 10^{3} kg".
+_UNIT_RE = re.compile(r"(?<=[\d}])(?:\s|~|\\[,;: ])*(?:[A-Za-z][A-Za-z\s./]*)?$")
+_MATH_OPEN = r"(?:\$\$?[ \t]*+|(?:\\\(|\\\[)\s*+)?"
 
 _MARKER_RE = re.compile(r"####\s*([^\n]+)")
 _ARITH_OP_TAIL = (
@@ -86,7 +87,7 @@ _NUMBERED_LIST_STEP2_RE = re.compile(r"(?<!\d)2[.)][ \t]+\S")
 # Standalone numbers: not glued to a word, a decimal point, or a fraction slash.
 # LaTeX and plain fractions stay intact so their denominators never stand alone.
 _STANDALONE_RE = re.compile(
-    rf"(?:(?<![\w.,/]){_SIGN_CURRENCY}(?:{_WHOLE}[ \t]*)?)?{_LATEX_FRACTION}"
+    rf"(?:(?<![\w.,/])(?:{_NONEMPTY_SIGN_CURRENCY}[ \t]*+)?(?:{_WHOLE}[ \t]*)?)?{_LATEX_FRACTION}"
     rf"|(?<![\w.,/]){_LATEX_SCI_TOKEN}(?!/)"
     rf"|(?<![\w.,/]){_FRACTION}"
     rf"|(?<![\w./]){_NUMBER}(?!/)"
@@ -148,10 +149,54 @@ def _iter_boxed(text: str) -> list[str]:
     return results
 
 
+def _strip_outer_boxed(text: str) -> str:
+    """Peel balanced whole-string ``\\boxed{...}`` wrapper layers in one linear pass."""
+    cleaned = text.strip()
+    n = len(cleaned)
+    prefix_ends: list[int] = []
+    pos = 0
+    while cleaned.startswith(r"\boxed{", pos):
+        pos += 7
+        prefix_ends.append(pos)
+        while pos < n and cleaned[pos].isspace():
+            pos += 1
+    if not prefix_ends:
+        return cleaned
+
+    suffix_starts: list[int] = []
+    end = n
+    while end > pos:
+        probe = end
+        while probe > pos and cleaned[probe - 1].isspace():
+            probe -= 1
+        if probe <= pos or cleaned[probe - 1] != "}":
+            break
+        suffix_starts.append(probe - 1)
+        end = probe - 1
+    k = min(len(prefix_ends), len(suffix_starts))
+    if k == 0:
+        return cleaned
+
+    body_start = prefix_ends[k - 1]
+    body_end = suffix_starts[k - 1]
+    depth = k
+    min_depth = k
+    for ch in cleaned[body_start:body_end]:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < min_depth:
+                min_depth = depth
+    if depth != k or min_depth <= 0:
+        return cleaned
+    return cleaned[prefix_ends[min_depth - 1] : suffix_starts[min_depth - 1]].strip()
+
+
 def _unwrap_latex_wrappers(raw: str) -> str:
     prev = re.sub(_LATEX_FRACTION, _plain_fraction, raw)
     while True:
-        unwrapped = _LATEX_TEXT_RE.sub(r"\1", prev)
+        unwrapped = _strip_outer_boxed(_LATEX_TEXT_RE.sub(r"\1", prev))
         if unwrapped == prev:
             break
         prev = unwrapped
@@ -183,7 +228,7 @@ def _parse_boxed(raw: str) -> float | None:
     if num is not None:
         return num
     if "=" in unwrapped:
-        rhs = unwrapped.rsplit("=", 1)[1].strip()
+        rhs = _strip_outer_boxed(unwrapped.rsplit("=", 1)[1].strip())
         if rhs.endswith("%"):
             rhs = rhs[:-1].strip()
         num = _parse_number(rhs)
@@ -203,6 +248,7 @@ def _parse_quantity(raw: str) -> float | None:
     """Parse text that is exactly one number, scientific term, or fraction, optionally with a unit."""
     text = re.sub(_LATEX_FRACTION, _plain_fraction, raw)
     text = _strip_math_delimiters(text)
+    text = _NONEMPTY_PREFIX_RE.sub(lambda m: m.group().rstrip(), _UNIT_RE.sub("", text.rstrip(".")))
     if sci_match := _LATEX_SCI_RE.fullmatch(text):
         coeff = _parse_number(sci_match.group(1))
         exp_str = sci_match.group(2) or sci_match.group(3)
@@ -211,7 +257,6 @@ def _parse_quantity(raw: str) -> float | None:
         sign = -1.0 if "-" in pow_match.group(1) else 1.0
         exp_str = pow_match.group(2) or pow_match.group(3)
         return _eval_power10(sign, exp_str)
-    text = _NONEMPTY_PREFIX_RE.sub(lambda m: m.group().rstrip(), _UNIT_RE.sub("", text.rstrip(".")))
     if re.fullmatch(_NUMBER, text):
         return _parse_number(text)
     if not re.fullmatch(_FRACTION, text):

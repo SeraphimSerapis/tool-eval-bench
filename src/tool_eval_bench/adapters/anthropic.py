@@ -52,6 +52,11 @@ from tool_eval_bench.domain.effort import anthropic_effort_payload
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS, ChatMessage
 from tool_eval_bench.domain.wire_hygiene import unique_json_object
 from tool_eval_bench.utils.headers import ANTHROPIC_API_VERSION, wire_format_headers
+from tool_eval_bench.utils.json_repair import (
+    parse_finite_float,
+    parse_finite_json_object,
+    reject_non_finite_constant,
+)
 from tool_eval_bench.utils.openai_compat import sampling_retry_payload
 from tool_eval_bench.utils.urls import redact_url as _redact_url
 
@@ -127,14 +132,8 @@ def _finish_reason(value: Any) -> str | None:
 
 
 def _parse_arguments(raw: Any) -> dict[str, Any]:
-    """Return tool-call arguments as an object, degrading to empty on bad JSON."""
-    if isinstance(raw, dict):
-        return raw
-    try:
-        parsed = json.loads(raw or "{}")
-    except (json.JSONDecodeError, TypeError, RecursionError):
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
+    """Return tool-call arguments as a finite JSON object, degrading to empty on bad JSON."""
+    return parse_finite_json_object(raw)
 
 
 def _thinking_blocks(extra_content: Any) -> list[dict[str, Any]]:
@@ -473,8 +472,13 @@ _StreamBlock = _TextBlock | _ThinkingBlock | _RedactedThinkingBlock | _ToolUseBl
 def _parse_streamed_input_json(raw: str) -> _ParsedArgs | _RawArgs:
     """Parse streamed ``tool_use`` JSON into a validated object or raw fallback."""
     try:
-        parsed = json.loads(raw, object_pairs_hook=unique_json_object)
-    except (ValueError, RecursionError):  # malformed JSON, duplicate key, or excessive nesting
+        parsed = json.loads(
+            raw,
+            object_pairs_hook=unique_json_object,
+            parse_constant=reject_non_finite_constant,
+            parse_float=parse_finite_float,
+        )
+    except (ValueError, RecursionError):  # malformed, non-finite, duplicate key, or deep nesting
         return _RawArgs(raw=raw)
     if isinstance(parsed, dict):
         return _ParsedArgs(data=parsed)

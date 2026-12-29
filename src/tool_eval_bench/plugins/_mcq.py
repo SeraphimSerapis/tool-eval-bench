@@ -139,13 +139,23 @@ def build_cue_patterns(letter_class: str, valid_letters: str) -> MCQCuePatterns:
     )
 
 
+_AI_DECLARATIVE_PREDICATE = (
+    rf"{EMPH}(?i:[ \t]++(?:is[ \t]++(?:correct|right|true)|fits)\b(?![^.!?;\n]*+\?))"
+)
+
+
 def build_standalone_letter_re(valid_letters: str) -> re.Pattern[str]:
     """Compile a standalone-letter fallback regex guarding bare ``A`` and ``I`` prose."""
     ai_letters = "".join(ch for ch in ("A", "I") if ch in valid_letters)
     other_letters = "".join(ch for ch in valid_letters if ch not in ("A", "I"))
     parts: list[str] = []
     if ai_letters:
-        parts.append(rf"[{ai_letters}]\b(?![\'’][A-Za-z]|{EMPH}[ \t]+[A-Za-z]|[ \t]*=)")
+        parts.append(
+            rf"[{ai_letters}]\b(?:"
+            rf"(?={_AI_DECLARATIVE_PREDICATE})"
+            rf"|(?![\'’][A-Za-z]|{EMPH}[ \t]+[A-Za-z]|[ \t]*=)"
+            rf")"
+        )
     if other_letters:
         parts.append(rf"[{other_letters}]\b(?![ \t]*=)")
     return re.compile(rf"\b(?:{'|'.join(parts)})")
@@ -256,8 +266,8 @@ def build_opening_patterns(letter_class: str) -> OpeningOptionPatterns:
         conclusion_cue_re=re.compile(
             rf"(?i:\b(?:therefore|thus|hence|so|clearly|only|leaving)\b[,:]?[ \t]++)"
             rf"{EMPH}(?:\({EMPH}([{letter_class}]){EMPH}\)"
-            rf"|([{letter_class}])(?={EMPH}(?:[.!?]?[ \t]*+(?:\r?\n|$)"
-            rf"|(?i:[ \t]++(?:is[ \t]++(?:correct|right|true)|fits\b)))))"
+            rf"|([{letter_class}])(?={EMPH}[.!?]?[ \t]*+(?:\r?\n|$)"
+            rf"|{_AI_DECLARATIVE_PREDICATE}))"
         ),
         # Bare name initials at the start of prose ("B. F. Skinner ...").
         initial_pair_re=re.compile(rf"^{EMPH}[{letter_class}]\.[ \t]++[A-Z]\.(?:[ \t]|$)"),

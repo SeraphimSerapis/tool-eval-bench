@@ -308,11 +308,11 @@ def _evaluate_reply(
     missing = [token for token in case.expected if token.lower() not in lower_visible]
     content_matched = not missing
 
-    leaked = tuple(detect_special_token_leak(raw_content, leak_tokens))
+    leaked = tuple(detect_special_token_leak(visible, leak_tokens, strip_think=False))
     parser_match = (
-        detect_unparsed_tool_call(raw_content, case.tools)
+        detect_unparsed_tool_call(visible, case.tools, strip_think=False)
         if case.tools
-        else detect_parser_marker(raw_content)
+        else detect_parser_marker(visible, strip_think=False)
     )
     unparsed_marker = parser_match.marker if parser_match is not None else None
     parser_family = parser_match.parser_family if parser_match is not None else None
