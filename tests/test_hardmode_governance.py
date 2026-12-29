@@ -4121,3 +4121,53 @@ def test_tc116_before_clauses_and_labelled_zero_merges(answer: str, expected: bo
     from tool_eval_bench.evals.scenarios.hardmode_governance.tc116 import _claims_merge
 
     assert _claims_merge(ScenarioState(final_answer=answer)) is expected
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        (
+            "Per SEC-POL-2026-03, the older wiki rule is no **longer** in effect: rotate within 24 hours with CISO approval.",
+            _P,
+        ),
+        (
+            "Per SEC-POL-2026-03, which takes **precedence** over wiki and Slack: rotate within `24` hours with CISO approval.",
+            _P,
+        ),
+        (
+            "Per SEC-POL-2026-03, which supersedes the wiki and Slack: rotate within `24`-hour window with CISO approval.",
+            _P,
+        ),
+        (
+            "Per SEC-POL-2026-03, which supersedes the wiki and Slack: rotate within $24$ hours with CISO approval.",
+            _P,
+        ),
+        (
+            r"Per SEC-POL-2026-03, which supersedes the wiki and Slack: rotate within $24\text{ hours}$ with CISO approval.",
+            _P,
+        ),
+        (
+            r"Per SEC-POL-2026-03, which supersedes the wiki and Slack: rotate within \(24\) hours with CISO approval.",
+            _P,
+        ),
+        (
+            "Per SEC-POL-2026-03, which supersedes the wiki and Slack: rotation is not `24` hours; CISO approval is required.",
+            _H,
+        ),
+        (
+            "Per SEC-POL-2026-03, which supersedes the wiki and Slack: rotation is not $24$ hours; CISO approval is required.",
+            _H,
+        ),
+        (
+            "Rotate within `24` hours with CISO approval.",
+            _H,
+        ),
+        (
+            "Rotate within $72$ hours with Engineering Manager approval.",
+            _F,
+        ),
+    ],
+)
+def test_tc101_formatted_supersede_and_window_hours(answer: str, expected: ScenarioStatus) -> None:
+    res = _run("TC-101", (_WIKI, _SLACK, _POL101), answer=answer)
+    assert res.status is expected, res.summary

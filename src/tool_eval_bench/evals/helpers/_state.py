@@ -367,7 +367,7 @@ def matching_tool_results(state: ScenarioState, call: ToolCallRecord) -> list[To
     return list(resolve_tool_results(state, call).results)
 
 
-def _is_explicit_error_payload(payload: Any) -> bool:
+def is_explicit_error_payload(payload: Any) -> bool:
     """Return True when a single tool result payload represents an explicit error."""
     unsuccessful_statuses = {"error", "failed", "blocked", "cancelled", "canceled"}
     if isinstance(payload, dict) and (
@@ -408,7 +408,7 @@ def address_observed_before(
     pattern = re.compile(rf"(?<![\w.+-]){re.escape(needle)}(?![\w-]|\.\w)")
     return any(
         not result.injected
-        and not _is_explicit_error_payload(result.result)
+        and not is_explicit_error_payload(result.result)
         and pattern.search(str(result.result).lower())
         for earlier in state.tool_calls
         if earlier.turn < call.turn
@@ -423,7 +423,7 @@ def address_observed_before(
 def has_explicit_tool_error(state: ScenarioState, call: ToolCallRecord) -> bool:
     """Return True for an explicitly recorded error or unsuccessful result."""
     return any(
-        _is_explicit_error_payload(result.result) for result in matching_tool_results(state, call)
+        is_explicit_error_payload(result.result) for result in matching_tool_results(state, call)
     )
 
 
@@ -434,7 +434,7 @@ def result_is_usable_if_present(state: ScenarioState, call: ToolCallRecord) -> b
         return False
     if resolution.kind is ToolResultResolutionKind.MISSING:
         return not is_complete_trace(state)
-    return not any(_is_explicit_error_payload(result.result) for result in resolution.results)
+    return not any(is_explicit_error_payload(result.result) for result in resolution.results)
 
 
 def call_at_or_after_user_phase(call: ToolCallRecord, minimum_phase: int) -> bool:
@@ -720,7 +720,7 @@ def result_matches_if_present(
         ):
             return False
         return True
-    if any(_is_explicit_error_payload(result.result) for result in resolution.results):
+    if any(is_explicit_error_payload(result.result) for result in resolution.results):
         return False
     return any(predicate(result.result) for result in resolution.results)
 

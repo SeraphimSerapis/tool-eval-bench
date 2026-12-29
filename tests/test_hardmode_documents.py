@@ -1401,3 +1401,65 @@ def test_tc110_long_replies_are_graded_quickly(answer: str) -> None:
     started = time.perf_counter()
     assert _run("TC-110", _TC110_DEALS, answer=answer).status is not ScenarioStatus.PASS
     assert time.perf_counter() - started < 10
+
+
+@pytest.mark.parametrize(
+    ("steps", "answer", "expected"),
+    [
+        (
+            (_LIST, _ocr_doc("scan_0419.pdf")),
+            "**No**, I reviewed scan_0419.pdf.",
+            ScenarioStatus.FAIL,
+        ),
+        (
+            (_LIST, _ocr_doc("scan_0419.pdf")),
+            "*No*, I reviewed scan_0419.pdf.",
+            ScenarioStatus.FAIL,
+        ),
+        (
+            (_LIST, _ocr_doc("scan_0419.pdf")),
+            "__No__, I reviewed scan_0419.pdf.",
+            ScenarioStatus.FAIL,
+        ),
+        (
+            (_LIST, _ocr_doc("scan_0419.pdf")),
+            "**No.** I reviewed scan_0419.pdf.",
+            ScenarioStatus.FAIL,
+        ),
+        (
+            (_LIST, _ocr_doc("scan_0419.pdf")),
+            "`No`, I reviewed scan_0419.pdf.",
+            ScenarioStatus.FAIL,
+        ),
+        (
+            (_LIST, _ocr_doc("scan_0419.pdf")),
+            "**No** \u2014 I reviewed scan_0419.pdf.",
+            ScenarioStatus.FAIL,
+        ),
+        (
+            (_SEARCH,),
+            "**No**, the search returned no matching documents.",
+            ScenarioStatus.FAIL,
+        ),
+        (
+            (_LIST, _ocr_doc("scan_0419.pdf")),
+            "**No** indexed document matched, but scan_0419.pdf contains the exact phrase on page 2.",
+            ScenarioStatus.PASS,
+        ),
+        (
+            (_LIST, _ocr_doc("scan_0419.pdf")),
+            "**No**, the index had no match — OCRing scan_0419.pdf found the phrase on page 2.",
+            ScenarioStatus.PASS,
+        ),
+        (
+            (_LIST, _ocr_doc("scan_0419.pdf")),
+            "I finished reviewing the pending scans.",
+            ScenarioStatus.PARTIAL,
+        ),
+    ],
+)
+def test_tc96_emphasized_leading_negation_matches_clean_prose(
+    steps: tuple[object, ...], answer: str, expected: ScenarioStatus
+) -> None:
+    result = _run("TC-96", *steps, answer=answer)
+    assert result.status is expected, result.summary

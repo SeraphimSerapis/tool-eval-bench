@@ -38,7 +38,7 @@ from tool_eval_bench.domain.tools import (
     BENCHMARK_REFERENCE_DAY,
     UNIVERSAL_TOOLS,
 )
-from tool_eval_bench.evals.helpers import _is_explicit_error_payload, without_corrected_rejections
+from tool_eval_bench.evals.helpers import is_explicit_error_payload, without_corrected_rejections
 from tool_eval_bench.runner.orchestrator.review_hook import (
     _is_cut_off_tool_call,
     _review_payload,
@@ -335,7 +335,7 @@ def _evaluate_and_check_dependencies(
         evaluation.note = f"{terminal_stop[1]} {evaluation.note or ''}".strip()
     if not scenario.held_out:
         results = ctx.state.tool_results
-        errors = sum(_is_explicit_error_payload(record.result) for record in results)
+        errors = sum(is_explicit_error_payload(record.result) for record in results)
         writes = sum(_is_mutating_tool(call.name) for call in ctx.state.tool_calls)
         evaluation.diagnostics.update(
             evidence=f"Tool results: {len(results)}, explicit errors: {errors}",

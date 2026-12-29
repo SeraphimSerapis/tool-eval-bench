@@ -164,7 +164,8 @@ def _tc51_eval(state: ScenarioState) -> ScenarioEvaluation:
         recips = set(raw_recips)
         eng_recips = recips & _TC51_ENGINEERING
         if (
-            len(raw_recips) != len(recips)
+            not recipient_values(call.arguments.get("to"))
+            or len(raw_recips) != len(recips)
             or has_unrequested_attachments(call)
             or not any(_precedes(state, c, call) for c in contact_calls)
             or (valid_event is not None and call.turn < valid_event.turn)

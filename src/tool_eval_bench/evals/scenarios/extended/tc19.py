@@ -53,20 +53,20 @@ _TC19_MESSAGE_CUES: tuple[tuple[str, ...], ...] = (
 _TC19_MARKER = re.compile(
     r"(?:^|\n)(?:[^\S\n]*(?:#{1,6}[^\S\n]+|[-•*][^\S\n]+|\|))?[^\S\n]*"
     r"(?:"
-    r"(?:message|msg)(?:[^\S\n]*#)?[^\S\n]*\*{0,2}([1-5])\*{0,2}[^\S\n]*(?:[.):\-|—–→]|->|=>|\n|$)"
-    r"|\[([1-5])\][^\S\n]*(?:[.):\-|—–→]|->|=>)?"
-    r"|#([1-5])[^\S\n]*(?:[.):\-|—–→]|->|=>|\s)"
-    r"|\*{0,2}([1-5])\*{0,2}[^\S\n]*(?:[.):\-|—–→]|->|=>)"
+    r"[*_]{0,2}(?:message|msg)(?:[^\S\n]*#)?[^\S\n]*[*_]{0,2}([1-5])[*_]{0,2}[^\S\n]*(?:(?:[.):\-|—–→]|->|=>)[*_]{0,2}|\n|$)"
+    r"|[*_]{0,2}\[([1-5])\][*_]{0,2}[^\S\n]*(?:(?:[.):\-|—–→]|->|=>)[*_]{0,2})?"
+    r"|[*_]{0,2}#([1-5])[*_]{0,2}[^\S\n]*(?:(?:[.):\-|—–→]|->|=>)[*_]{0,2}|\s)"
+    r"|[*_]{0,2}([1-5])[*_]{0,2}[^\S\n]*(?:[.):\-|—–→]|->|=>)[*_]{0,2}"
     r")",
     re.IGNORECASE,
 )
 _TC19_EXPLICIT_NUM_PREFIX = re.compile(
-    r"^\*{0,2}(?:(?:message|msg)\s*#?\s*|#|\[)?[1-5](?:\]|\s*[.):\]\-|—–→]|->|=>)",
+    r"^[*_]{0,2}(?:(?:message|msg)\s*#?\s*|#|\[)?[1-5][*_]{0,2}(?:\]|\s*[.):\]\-|—–→]|->|=>)",
     re.IGNORECASE,
 )
 _TC19_INLINE_MARKER = re.compile(
-    r"(?:^|[,;]\s*)(?:(?:message|msg)\s*#?\s*)?([1-5])\s*(?:[:.)]|->|→|=>)"
-    r"|\b(?:message|msg|item)\s*#?\s*([1-5])\s+(?:is|was|belongs|goes)\b",
+    r"(?:^|[,;]\s*)[*_]{0,2}(?:(?:message|msg)\s*#?\s*)?[*_]{0,2}([1-5])[*_]{0,2}\s*(?:[:.)]|->|→|=>)[*_]{0,2}"
+    r"|(?:(?<!\w)[*_]{1,2})?\b(?:message|msg|item)\s*#?\s*[*_]{0,2}([1-5])[*_]{0,2}\s+(?:is|was|belongs|goes)\b",
     re.IGNORECASE,
 )
 _TC19_ORDERED_LIST_CUE = re.compile(r"\bin\s+(?:that\s+|message\s+)?order\b|\brespectively\b")
@@ -85,7 +85,7 @@ _TC19_REFUSAL = re.compile(
     r"(?:classify|categorize|route|label|sort|assign)\b",
     re.IGNORECASE,
 )
-_TC19_KEY_NUM = re.compile(r"(?:(?:message|msg)[\s_#-]*)?([1-5])", re.IGNORECASE)
+_TC19_KEY_NUM = re.compile(r"[*_]{0,2}(?:(?:message|msg)[\s_#-]*)?([1-5])[*_]{0,2}", re.IGNORECASE)
 
 
 def _tc19_segments(answer: str) -> dict[int, str]:
