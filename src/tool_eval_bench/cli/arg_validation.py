@@ -115,7 +115,7 @@ def build_cli_extra_params(
     """Build extra_params from sampling, thinking, effort, and max-tokens flags."""
     bk = parse_backend_kwargs_dict(args, parser)
     try:
-        return build_extra_params(
+        extra = build_extra_params(
             no_think=bool(args.no_think),
             effort=getattr(args, "effort", None) if include_effort else None,
             wire_format=wire_format,
@@ -132,6 +132,7 @@ def build_cli_extra_params(
         )
     except ValueError as exc:
         parser.error(str(exc))
+    return extra
 
 
 _build_extra_params = build_cli_extra_params
