@@ -543,7 +543,7 @@ async def test_service_rejects_a_blank_override(monkeypatch: pytest.MonkeyPatch)
 
 def test_custom_system_prompt_is_marked_in_report_without_exposing_text() -> None:
     from tool_eval_bench.domain.models import RunContext
-    from tool_eval_bench.storage.reports import _render_run_context
+    from tool_eval_bench.storage.reports._common import _render_run_context
 
     base_ctx = dict(
         tool_version="1.3.0",

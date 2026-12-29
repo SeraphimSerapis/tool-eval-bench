@@ -152,32 +152,34 @@ def _internal_import_symbols(path: Path) -> frozenset[tuple[str, str]]:
     return frozenset(imports)
 
 
+# Exact private cross-layer imports retained intentionally as compatibility shims
+# or internal CLI/plugin wiring. Any new private cross-layer import fails CI.
+PRIVATE_CROSS_LAYER_IMPORT_ALLOWLIST: frozenset[tuple[str, str, str]] = frozenset(
+    {
+        ("cli/plugin_accuracy.py", "tool_eval_bench.plugins._runner", "accuracy_interval_text"),
+        ("cli/plugin_progress.py", "tool_eval_bench.plugins._runner", "ItemOutcome"),
+        ("cli/plugin_progress.py", "tool_eval_bench.plugins._runner", "classify_item_outcome"),
+        ("cli/run_io.py", "tool_eval_bench.domain.stats", "_T_975"),
+        ("utils/prometheus.py", "tool_eval_bench.domain.prometheus", "_split_metric_line"),
+    }
+)
+
+
 def _is_private_cross_layer_import(relative_path: str, module: str, name: str) -> bool:
-    importing_layer = relative_path.split("/", 1)[0]
     parts = module.split(".")
-    if (
-        importing_layer != "storage"
-        and len(parts) >= 3
-        and parts[1] == "storage"
-        and parts[2] == "reports"
-    ):
-        if any(segment.startswith("_") for segment in parts[3:]) or name.startswith("_"):
-            return True
-    if importing_layer != "cli" and len(parts) >= 2 and parts[1] == "cli":
-        if any(segment.startswith("_") for segment in parts[2:]) or name.startswith("_"):
-            return True
-    if importing_layer == "cli" and len(parts) >= 2 and parts[1] == "plugins":
-        if name.startswith("_"):
-            return True
-        if (
-            any(segment.startswith("_") for segment in parts[2:])
-            and module != "tool_eval_bench.plugins._runner"
-        ):
-            return True
-    return False
+    if len(parts) < 2:
+        return False
+    importing_layer = relative_path.split("/", 1)[0]
+    imported_layer = parts[1]
+    if importing_layer == imported_layer:
+        return False
+    is_private = any(segment.startswith("_") for segment in parts[2:]) or name.startswith("_")
+    if not is_private:
+        return False
+    return (relative_path, module, name) not in PRIVATE_CROSS_LAYER_IMPORT_ALLOWLIST
 
 
-def test_no_cross_layer_imports_of_private_report_or_cli_internals() -> None:
+def test_no_cross_layer_imports_of_private_internals() -> None:
     violations: list[str] = []
     for path in sorted(PACKAGE_ROOT.rglob("*.py")):
         relative_path = path.relative_to(PACKAGE_ROOT).as_posix()
@@ -187,6 +189,34 @@ def test_no_cross_layer_imports_of_private_report_or_cli_internals() -> None:
                 violations.append(f"{relative_path}: {target}")
 
     assert violations == []
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "module", "name", "expected"),
+    [
+        ("cli/pressure.py", "tool_eval_bench.runner.context_pressure", "_MIN_FILL_TOKENS", True),
+        ("runner/spec_live.py", "tool_eval_bench.utils.engine_probe", "_probe_json", True),
+        ("cli/retest_diffs.py", "tool_eval_bench.application.comparison", "_helper", True),
+        ("application/leaderboard.py", "tool_eval_bench.storage._migrations", "fn", True),
+        ("runner/orchestrator/loop.py", "tool_eval_bench.evals.helpers", "_private", True),
+        ("web/routes.py", "tool_eval_bench.cli._events", "emit_event", True),
+        ("cli/plugin_accuracy.py", "tool_eval_bench.plugins._runner", "_private", True),
+        (
+            "cli/plugin_accuracy.py",
+            "tool_eval_bench.plugins._runner",
+            "accuracy_interval_text",
+            False,
+        ),
+        ("cli/run_io.py", "tool_eval_bench.domain.stats", "_T_975", False),
+        ("utils/prometheus.py", "tool_eval_bench.domain.prometheus", "_split_metric_line", False),
+        ("storage/db.py", "tool_eval_bench.storage._migrations", "init_db", False),
+        ("runner/spec_live.py", "tool_eval_bench.utils.engine_probe", "probe_json", False),
+    ],
+)
+def test_private_cross_layer_import_predicate(
+    relative_path: str, module: str, name: str, expected: bool
+) -> None:
+    assert _is_private_cross_layer_import(relative_path, module, name) is expected
 
 
 def test_legacy_adapter_contract_exports_preserve_identity() -> None:
@@ -359,14 +389,57 @@ def test_removed_unused_reexports_and_dead_bindings_stay_absent() -> None:
         ("tool_eval_bench.runner.throughput", "_FILLER_PARAGRAPH"),
         ("tool_eval_bench.runner.throughput", "_is_return_token_ids_rejection"),
         ("tool_eval_bench.runner.throughput", "_sse_payload"),
+        ("tool_eval_bench.runner.throughput", "CalibrationState"),
+        ("tool_eval_bench.runner.throughput", "_build_depth_system_text"),
+        ("tool_eval_bench.runner.throughput", "_build_exact_prompt"),
+        ("tool_eval_bench.runner.throughput", "_build_filler_heuristic"),
+        ("tool_eval_bench.runner.throughput", "_build_messages"),
+        ("tool_eval_bench.runner.throughput", "_tokenize_text"),
+        ("tool_eval_bench.runner.throughput", "_with_request_nonce"),
+        ("tool_eval_bench.runner.throughput", "calibrate"),
+        ("tool_eval_bench.runner.service", "RunSettings"),
+        ("tool_eval_bench.runner.service", "build_run_config"),
+        ("tool_eval_bench.runner.service", "_collect_metadata_safe"),
+        ("tool_eval_bench.runner.spec_detection", "_parse_labels"),
         ("tool_eval_bench.runner.spec_live", "_detect_spec_method"),
         ("tool_eval_bench.runner.spec_live", "_select_gauge_series"),
+        ("tool_eval_bench.runner.spec_live", "_parse_labels"),
+        ("tool_eval_bench.runner.spec_live", "_extract_model_names"),
+        ("tool_eval_bench.runner.spec_live", "_parse_prometheus_metrics"),
+        ("tool_eval_bench.runner.spec_live", "metrics_url_from_base"),
+        ("tool_eval_bench.runner.context_pressure", "_RESERVED_FOR_OUTPUT"),
+        ("tool_eval_bench.runner.context_pressure", "_RESERVED_FOR_SCENARIO"),
+        ("tool_eval_bench.runner.context_pressure", "_TOKENS_PER_FILLER_CHUNK"),
+        ("tool_eval_bench.runner.context_pressure", "_MIN_FILL_TOKENS"),
+        ("tool_eval_bench.utils.engine_probe", "_ProbeSession"),
+        ("tool_eval_bench.utils.engine_probe", "_probe_json"),
+        ("tool_eval_bench.utils.metadata", "_ProbeSession"),
+        ("tool_eval_bench.utils.metadata", "_declared"),
+        ("tool_eval_bench.utils.metadata", "backend_from_models"),
+        ("tool_eval_bench.utils.metadata", "backend_from_response"),
+        ("tool_eval_bench.utils.metadata", "detect_backend_from_metrics"),
+        ("tool_eval_bench.utils.metadata", "_LLAMACPP_FTYPES"),
+        ("tool_eval_bench.utils.metadata", "_guess_quantization"),
+        ("tool_eval_bench.utils.metadata", "_llamacpp_quantization"),
+        ("tool_eval_bench.utils.quantization", "_guess_quantization"),
+        ("tool_eval_bench.utils.quantization", "_llamacpp_quantization"),
+        ("tool_eval_bench.application.comparison", "_paired_bootstrap_ci95"),
+        ("tool_eval_bench.cli.arg_validation", "_parse_backend_kwargs_dict"),
+        ("tool_eval_bench.cli.arg_validation", "_build_extra_params"),
+        ("tool_eval_bench.cli.held_out", "redact_result"),
+        ("tool_eval_bench.cli.helpers", "with_config_fingerprint"),
+        ("tool_eval_bench.cli.pressure", "_run_pressure_level"),
         ("tool_eval_bench.cli.server", "_is_model_listing"),
         ("tool_eval_bench.cli.server", "_probe_port"),
+        ("tool_eval_bench.cli.server", "_headless_error"),
+        ("tool_eval_bench.cli.server", "detect_backend_from_response"),
         ("tool_eval_bench.storage.db", "_sanitize_for_json"),
         ("tool_eval_bench.storage.db", "_SCHEMA_VERSION"),
         ("tool_eval_bench.storage.db", "_add_column"),
         ("tool_eval_bench.storage.db", "_json_dumps"),
+        ("tool_eval_bench.storage.reports", "_render_run_context"),
+        ("tool_eval_bench.storage.reports", "markdown_label"),
+        ("tool_eval_bench.storage.reports", "report_filename"),
         ("tool_eval_bench.adapters.openai_compat", "RateLimitObserver"),
         ("tool_eval_bench.domain.review", "ReviewScope"),
         ("tool_eval_bench.web.app", "_sanitize_csv_cell"),

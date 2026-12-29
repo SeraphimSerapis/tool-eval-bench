@@ -7,7 +7,7 @@ from typing import Any
 import httpx
 import pytest
 
-from tool_eval_bench.utils import metadata
+from tool_eval_bench.utils import metadata, quantization
 
 # Trimmed from llama-server b11478-18b5f8b18 serving gemma-4-E4B-it-Q4_0.gguf
 # with two slots. chat_template, most sampling params, and the Ollama-style
@@ -145,14 +145,14 @@ NAME_PATH_DIFFERS = {"F16": "FP16", "all F32": "FP32"}
 
 
 def test_every_upstream_ftype_name_is_mapped():
-    assert set(metadata._LLAMACPP_FTYPES) == set(UPSTREAM_FTYPE_ENUMS)
+    assert set(quantization._LLAMACPP_FTYPES) == set(UPSTREAM_FTYPE_ENUMS)
 
 
 @pytest.mark.parametrize(("ftype", "enum"), UPSTREAM_FTYPE_ENUMS.items())
 def test_ftype_label_matches_the_name_heuristic(ftype, enum):
-    expected = NAME_PATH_DIFFERS.get(ftype) or metadata._guess_quantization(f"model-{enum}")
+    expected = NAME_PATH_DIFFERS.get(ftype) or quantization.guess_quantization(f"model-{enum}")
     assert expected
-    assert metadata._llamacpp_quantization(ftype) == expected
+    assert quantization.llamacpp_quantization(ftype) == expected
 
 
 @pytest.mark.parametrize(
@@ -174,7 +174,7 @@ def test_ftype_label_matches_the_name_heuristic(ftype, enum):
     ],
 )
 def test_unknown_llamacpp_ftypes_are_not_labels(ftype):
-    assert metadata._llamacpp_quantization(ftype) is None
+    assert quantization.llamacpp_quantization(ftype) is None
 
 
 @pytest.mark.parametrize(

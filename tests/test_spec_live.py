@@ -27,15 +27,17 @@ from tool_eval_bench.runner.spec_live import (
     MetricsSnapshot,
     ServerSpecInfo,
     SpecLiveDelta,
-    _extract_model_names,
-    _parse_labels,
-    _parse_prometheus_metrics,
     _parse_snapshot,
     compute_delta,
-    metrics_url_from_base,
     probe_server_spec_info,
     scrape_snapshot,
 )
+from tool_eval_bench.runner.spec_metrics import (
+    _extract_model_names,
+    _parse_prometheus_metrics,
+)
+from tool_eval_bench.utils.prometheus import parse_labels as _parse_labels
+from tool_eval_bench.utils.urls import metrics_url as metrics_url_from_base
 
 FULL_VLLM_METRICS = """\
 # HELP vllm:spec_decode_num_accepted_tokens_total Number of accepted tokens.

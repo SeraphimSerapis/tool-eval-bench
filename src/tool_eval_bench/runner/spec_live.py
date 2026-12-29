@@ -20,21 +20,16 @@ import httpx
 
 from tool_eval_bench.runner.spec_detection import (
     _canonical_spec_method,
-    _parse_labels,
 )
 from tool_eval_bench.runner.spec_metrics import (
     MetricsSnapshot,
-    _extract_model_names,
-    _parse_prometheus_metrics,
     _parse_snapshot,
     counter_delta,
     per_position_rates_from_counters,
 )
-from tool_eval_bench.utils.engine_probe import _probe_json
+from tool_eval_bench.utils.engine_probe import ProbeSession, probe_json
 from tool_eval_bench.utils.headers import bearer_auth_headers
-from tool_eval_bench.utils.metadata import _ProbeSession
 from tool_eval_bench.utils.model_discovery import listed_model_ids
-from tool_eval_bench.utils.urls import metrics_url as _metrics_url_from_base
 from tool_eval_bench.utils.urls import models_url as _models_url_from_base
 from tool_eval_bench.utils.urls import root_endpoint_url
 
@@ -46,14 +41,10 @@ __all__ = [
     "SpecLiveDelta",
     "SpecTelemetryMode",
     "_canonical_spec_method",
-    "_extract_model_names",
-    "_parse_labels",
-    "_parse_prometheus_metrics",
     "_parse_snapshot",
     "apply_rolling_rates",
     "compute_delta",
     "counter_delta",
-    "metrics_url_from_base",
     "per_position_rates_from_counters",
     "probe_server_spec_info",
     "scrape_snapshot",
@@ -470,11 +461,6 @@ def apply_rolling_rates(history: Sequence[SpecLiveDelta], window_s: float) -> No
         latest.rolling_draft_window = drafted / drafts
 
 
-def metrics_url_from_base(base_url: str) -> str:
-    """Build the /metrics URL from a base URL."""
-    return _metrics_url_from_base(base_url)
-
-
 async def scrape_snapshot(
     client: httpx.AsyncClient,
     url: str,
@@ -512,8 +498,8 @@ async def probe_server_spec_info(
     headers = bearer_auth_headers(api_key)
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(5.0)) as client:
-        session = _ProbeSession(client, "speculative config", timeout=5.0, log=logger)
-        models_body = await _probe_json(
+        session = ProbeSession(client, "speculative config", timeout=5.0, log=logger)
+        models_body = await probe_json(
             session, _models_url_from_base(base_url), headers=headers, what="/v1/models"
         )
         model_ids = listed_model_ids(models_body)
@@ -529,7 +515,7 @@ async def probe_server_spec_info(
                 model_ids[0],
             )
 
-        version_body = await _probe_json(
+        version_body = await probe_json(
             session, root_endpoint_url(base_url, "/version"), headers=headers, what="/version"
         )
         spec_cfg = version_body.get("speculative_config") if version_body else None

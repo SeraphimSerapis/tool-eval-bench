@@ -20,12 +20,9 @@ from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.domain.scenarios import ModelScoreSummary, ScenarioReportMetadata
 from tool_eval_bench.storage.reports._common import (
     PP_ESTIMATED_NOTE,
-    _render_run_context,
     benchy_row_label,
     benchy_tokens_label,
     held_out_ids,
-    markdown_label,
-    report_filename,
     safe_label_text,
     sample_pp_estimated,
     slugify_label,
@@ -45,15 +42,12 @@ from tool_eval_bench.storage.reports.summary import write_summary_report
 __all__ = [
     "MarkdownReporter",
     "PP_ESTIMATED_NOTE",
-    "_render_run_context",
     "benchy_row_label",
     "benchy_tokens_label",
     "code_cell",
     "default_reports_root",
     "held_out_ids",
-    "markdown_label",
     "markdown_table_cell",
-    "report_filename",
     "safe_label_text",
     "sample_pp_estimated",
     "slugify_label",

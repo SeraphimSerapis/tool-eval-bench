@@ -8,7 +8,7 @@ import pytest
 from tool_eval_bench.adapters.openai_compat import OpenAICompatibleAdapter
 from tool_eval_bench.application.service import BenchmarkService
 from tool_eval_bench.cli.legacy_parser import _make_parser
-from tool_eval_bench.utils import metadata
+from tool_eval_bench.utils import engine_probe, metadata, quantization
 
 MODELS = {"data": [{"id": "qwen3.8-flash-next-iq2_xs", "meta": {"n_ctx": 32768}}]}
 PROPS = {
@@ -175,11 +175,11 @@ async def test_invalid_capacity_is_not_inferred(monkeypatch, window):
     ],
 )
 def test_unrelated_responses_do_not_identify_strata(body):
-    assert metadata.backend_from_response(httpx.Response(200, json=body)) is None
+    assert engine_probe.backend_from_response(httpx.Response(200, json=body)) is None
 
 
 def test_non_json_response_does_not_identify_strata():
-    assert metadata.backend_from_response(httpx.Response(200, text="Strata")) is None
+    assert engine_probe.backend_from_response(httpx.Response(200, text="Strata")) is None
 
 
 def test_explicit_backend_uses_existing_adapter():
@@ -190,10 +190,10 @@ def test_explicit_backend_uses_existing_adapter():
 
 @pytest.mark.parametrize("quant", ["Q2_0", "Q8_0", "IQ2_XS", "IQ3_XXS", "TQ1_0", "TQ2_0"])
 def test_native_gguf_quantization_names(quant):
-    assert metadata._guess_quantization(f"model-{quant}-00001-of-00002.gguf") == quant
-    assert metadata._guess_quantization(f"model-{quant.lower()}") == quant
+    assert quantization.guess_quantization(f"model-{quant}-00001-of-00002.gguf") == quant
+    assert quantization.guess_quantization(f"model-{quant.lower()}") == quant
 
 
 @pytest.mark.parametrize("name", ["model-AQ8_0", "model-IQ2_XSextra"])
 def test_quantization_requires_token_boundaries(name):
-    assert metadata._guess_quantization(name) is None
+    assert quantization.guess_quantization(name) is None

@@ -99,9 +99,6 @@ def parse_backend_kwargs_dict(
     return parse_json_object_arg(raw, flag="--backend-kwargs", parser=parser) or {}
 
 
-_parse_backend_kwargs_dict = parse_backend_kwargs_dict
-
-
 def build_cli_extra_params(
     args: argparse.Namespace,
     parser: argparse.ArgumentParser,
@@ -133,9 +130,6 @@ def build_cli_extra_params(
     except ValueError as exc:
         parser.error(str(exc))
     return extra
-
-
-_build_extra_params = build_cli_extra_params
 
 
 def _build_matrix_plan(args: argparse.Namespace, parser: argparse.ArgumentParser) -> MatrixPlan:

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from typing import Any, Literal
@@ -964,6 +964,26 @@ def compute_deployability(
     resp = responsiveness_score(median_turn_ms)
     deploy = round(alpha * quality_score + (1 - alpha) * resp)
     return deploy, resp, median_turn_ms
+
+
+def has_response_format_fallback(scenario_results: Any) -> bool:
+    """Return whether any stored scenario result recorded a response_format fallback."""
+    if not isinstance(scenario_results, Sequence) or isinstance(scenario_results, (str, bytes)):
+        return False
+    for result in scenario_results:
+        if not isinstance(result, Mapping):
+            continue
+        diagnostics = result.get("diagnostics")
+        if not isinstance(diagnostics, Mapping):
+            continue
+        if diagnostics.get("response_format_fallback"):
+            return True
+        rf_note = diagnostics.get("response_format")
+        if isinstance(rf_note, str):
+            lowered = rf_note.lower()
+            if "fell back" in lowered or "fallback" in lowered or "downgrad" in lowered:
+                return True
+    return False
 
 
 # ---------------------------------------------------------------------------

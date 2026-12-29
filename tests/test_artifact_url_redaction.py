@@ -631,8 +631,8 @@ def test_redact_run_withholds_held_out_scenarios_inside_context_pressure_levels(
 @pytest.mark.asyncio
 async def test_persisted_metadata_and_url_redaction(monkeypatch: pytest.MonkeyPatch) -> None:
     import tool_eval_bench.utils.metadata as metadata_module
-    from tool_eval_bench.cli.helpers import with_config_fingerprint
     from tool_eval_bench.domain.models import BenchmarkConfig
+    from tool_eval_bench.utils.fingerprint import with_config_fingerprint
     from tool_eval_bench.utils.urls import endpoint_identity, redact_url
 
     async def no_probe(*_a: object, **_k: object) -> dict:

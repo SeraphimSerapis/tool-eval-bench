@@ -698,7 +698,7 @@ class TestDecisionRunner:
         assert "Traceback" not in output and backend.calls == 0
 
     def test_another_revision_gets_another_fingerprint(self) -> None:
-        from tool_eval_bench.cli.helpers import with_config_fingerprint
+        from tool_eval_bench.utils.fingerprint import with_config_fingerprint
 
         config = {"model": "m", "base_url": "http://h", "mode": "decision"}
         a = with_config_fingerprint({**config, "dataset_revision": "aaa"})

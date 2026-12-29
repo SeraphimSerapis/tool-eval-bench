@@ -78,18 +78,19 @@ def test_discover_server_renders_interactive_success(monkeypatch: pytest.MonkeyP
     assert "Auto-discovered llama.cpp" in console.export_text()
 
 
-def test_server_headless_error_delegates_structured_exit_code(
-    monkeypatch: pytest.MonkeyPatch,
+def test_headless_error_emits_structured_event_and_exit_code(
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    calls = []
-    monkeypatch.setattr(
-        "tool_eval_bench.cli.helpers.emit_headless_error",
-        lambda code, message, *, exit_code: calls.append((code, message, exit_code)),
-    )
+    import json
 
-    server._headless_error("no_server", "nothing listening", exit_code=3)
+    from tool_eval_bench.cli.helpers import emit_headless_error
 
-    assert calls == [("no_server", "nothing listening", 3)]
+    with pytest.raises(SystemExit) as exc:
+        emit_headless_error("no_server", "nothing listening", exit_code=3)
+
+    assert exc.value.code == 3
+    payload = json.loads(capsys.readouterr().err.strip())
+    assert payload == {"event": "error", "error": "no_server", "message": "nothing listening"}
 
 
 def _ports(monkeypatch: pytest.MonkeyPatch, responses: list) -> None:

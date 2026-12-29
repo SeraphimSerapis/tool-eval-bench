@@ -22,7 +22,6 @@ graph TD
     CLI --> Runner
     CLI --> Plugins
     Web --> Application
-    Web --> CLI
     Application --> Runner
     Application --> Storage
     Application --> Adapters
@@ -43,19 +42,22 @@ graph TD
 
 | Layer | Allowed Internal Imports | Must NOT Import |
 |---|---|---|
-| `domain/` | `domain` | `storage`, `adapters`, `application`, `runner`, `cli`, `evals`, `plugins`, `web`, `utils` |
-| `evals/` | `domain`, `evals` | `storage`, `adapters`, `application`, `runner`, `cli`, `plugins`, `web`, `utils` |
-| `plugins/` | `domain`, `plugins` | `storage`, `adapters`, `application`, `runner`, `cli`, `evals`, `web`, `utils` |
-| `storage/` | `domain`, `storage` | `adapters`, `application`, `runner`, `cli`, `evals`, `plugins`, `web`, `utils` |
-| `utils/` | `domain`, `utils` | `storage`, `adapters`, `application`, `runner`, `cli`, `evals`, `plugins`, `web` |
-| `adapters/` | `domain`, `utils`, `adapters` | `storage`, `application`, `runner`, `cli`, `evals`, `plugins`, `web` |
-| `runner/` | `domain`, `evals`, `utils`, `runner` | `storage`, `adapters`, `application` (except compat `runner/service.py`), `cli`, `plugins`, `web` |
-| `application/` | `adapters`, `application`, `domain`, `evals`, `runner`, `storage`, `utils` | `cli`, `web`, `plugins` |
-| `cli/`, `web/` | Delivery layers (all except barred DB module; `web/` may import `schema`) | `storage.db` |
+| `domain/` | `domain` | `storage`, `adapters`, `application`, `runner`, `cli`, `evals`, `plugins`, `web`, `utils`, `compare_reports` |
+| `evals/` | `domain`, `evals` | `storage`, `adapters`, `application`, `runner`, `cli`, `plugins`, `web`, `utils`, `compare_reports` |
+| `plugins/` | `domain`, `plugins` | `storage`, `adapters`, `application`, `runner`, `cli`, `evals`, `web`, `utils`, `compare_reports` |
+| `storage/` | `domain`, `storage` | `adapters`, `application`, `runner`, `cli`, `evals`, `plugins`, `web`, `utils`, `compare_reports` |
+| `utils/` | `domain`, `utils` | `storage`, `adapters`, `application`, `runner`, `cli`, `evals`, `plugins`, `web`, `compare_reports` |
+| `adapters/` | `domain`, `utils`, `adapters` | `storage`, `application`, `runner`, `cli`, `evals`, `plugins`, `web`, `compare_reports` |
+| `runner/` | `domain`, `evals`, `utils`, `runner` | `storage`, `adapters`, `application` (except compat `runner/service.py`), `cli`, `plugins`, `web`, `compare_reports` |
+| `application/` | `adapters`, `application`, `domain`, `evals`, `runner`, `storage`, `utils` | `cli`, `web`, `plugins`, `compare_reports` |
+| `compare_reports/` | `compare_reports` | All other internal layers (standalone leaf layer) |
+| `cli/` | `adapters`, `api`, `application`, `cli`, `compare_reports`, `domain`, `evals`, `plugins`, `runner`, `storage`, `utils`, `web` | `storage.db`, `schema` |
+| `web/` | `adapters`, `application`, `domain`, `evals`, `runner`, `schema`, `utils`, `web` | `cli`, `storage`, `plugins`, `compare_reports`, `api` |
 
-`cli/` and `web/` render reports via `storage.reports`, while all SQLite connections, query
-lifetimes, write-then-persist ordering, and deletions go through `application/run_queries.py` and
-`application/run_deletion.py`.
+`cli/` renders reports via `storage.reports`, whereas `web/` must not import `storage` or `cli`
+(calling card/report assembly through `application/`). For both delivery layers, all SQLite
+connections, query lifetimes, write-then-persist ordering, and deletions go through
+`application/run_queries.py` and `application/run_deletion.py`.
 
 Measurement runners (`throughput`, `speculative`, `context_pressure`) use
 `domain.measurement.MeasurementClient` so raw SSE arrival timing reaches runners without importing
@@ -145,12 +147,12 @@ multiple-choice execution and answer extraction in `_mcq.py`, HuggingFace loadin
 
 - `storage/db.py`, `storage/_migrations.py`, `storage/kl_pack.py`: WAL-mode SQLite persistence (schema v8 with `scores_json` placed last, externalized `scenario_traces`, persisted leaderboard summaries, indexed lookups), forward-only schema migrations, and `.kl.json.gz` pack I/O.
 - `storage/reports/`: `MarkdownReporter` facade over `scenario.py` and `summary.py`; single-purpose mode runs write via `mode.py` (`ModeReport`) with section renderers in `spec_decode.py`, `pressure.py`, and `throughput.py`; parameter matrix sweeps write via `matrix.py`; shared formatting lives in `_common.py`.
-- `storage/reports/card/`: SVG/PNG/terminal card renderer split across `_panels.py`, `_primitives.py`, `_score_panels.py`, `_perf_panels.py`, `_needle_panel.py`, `_compare.py`, `_compare_data.py`, `_terminal.py`, `_allocator.py`, `_header.py`, `_layout.py`, `_svg.py`, `_theme.py`, `_data.py`, `_format.py`, `_fonts.py` (`[card]` extra / `resvg-py`).
+- `storage/reports/card/`: SVG/PNG/terminal card renderer split across `_primitives.py`, `_score_panels.py`, `_perf_panels.py`, `_needle_panel.py`, `_compare.py`, `_compare_data.py`, `_terminal.py`, `_allocator.py`, `_header.py`, `_layout.py`, `_svg.py`, `_theme.py`, `_data.py`, `_format.py`, `_fonts.py` (`[card]` extra / `resvg-py`).
 - `compare_reports/`: `_common.py`, `_html.py`, `summary.py`, `tool_eval.py` for HTML comparison reports.
 
 ### `cli/`, `web/`, and `utils/`
 
-- **`cli/`:** `bench.py` (compat entrypoint), `dispatch.py`, `command_registry.py` (17 subcommands plus `compare-report` alias), `parser.py` (table-driven translation), `legacy_parser.py` (`ArgSpec` / `ARG_GROUPS` generating both `make_parser()` and `schema.py::ARGS_SCHEMA`), `arg_validation.py`, `session_setup.py`, `scored_run.py`, `scored_runners.py`, `probe.py`, `model_probe.py`, `doctor.py`, `drift.py`, `matrix.py`, `server.py`, `provider_env.py`, `reviewer.py`, `perf.py`, `perf_mode.py`, `spec_bench.py`, `pressure.py`, `resume_mode.py`, `retest_diffs.py`, `plugin_{runners,lifecycle,accuracy,needle,toolscale,decision,datasets,progress}.py`, `_live_tty.py`, `spec_live_{display,dashboard,rendering}.py`, `decision_live_display.py`, `display.py`, `headless.py`, `held_out.py`, `helpers.py` (stdlib `.env`), `commands.py`, `modes.py`, `run_io.py`, `local_commands.py`, `history.py`, `leaderboard.py`, `compare_report.py`, `delete.py`, `card.py`, `timeout_advice.py`.
+- **`cli/`:** `bench.py` (compat entrypoint), `dispatch.py`, `command_registry.py` (17 subcommands plus `compare-report` alias), `parser.py` (table-driven translation), `legacy_parser.py` (`ArgSpec` / `ARG_GROUPS` generating both `make_parser()` and `schema.py::ARGS_SCHEMA`), `arg_validation.py`, `session_setup.py`, `scored_run.py`, `scored_runners.py`, `probe.py`, `model_probe.py`, `doctor.py`, `drift.py`, `matrix.py`, `server.py`, `provider_env.py`, `reviewer.py`, `perf.py`, `perf_mode.py`, `spec_bench.py`, `pressure.py`, `resume_mode.py`, `retest_diffs.py`, `plugin_{runners,lifecycle,accuracy,needle,toolscale,decision,datasets,progress}.py`, `_events.py`, `_live_tty.py`, `spec_live_{display,dashboard,rendering}.py`, `decision_live_display.py`, `display.py`, `headless.py`, `held_out.py`, `helpers.py` (stdlib `.env`), `commands.py`, `modes.py`, `run_io.py`, `local_commands.py`, `history.py`, `leaderboard.py`, `compare_report.py`, `delete.py`, `card.py`, `timeout_advice.py`.
 - **`web/`:** `__init__.py`, `app.py` (Starlette ASGI + `_STATIC_MIME_TYPES`), `routes.py`, `launcher.py`, `probe.py`, `live.py` (SSE hub + SQLite checkpoint tailing), `sanitize.py`, `security.py`, and native ES modules in `web/static/` (`app.js`, `dom.js`, `state.js`, `components.js`, `runs_rail.js`, `inspector.js`, `leaderboard.js`, `compare.js`, `launcher.js`, `live.js`, `index.html`, `styles.css`).
 - **`utils/`:** `ids.py`, `fingerprint.py`, `headers.py`, `metadata.py`, `engine_probe.py`, `model_discovery.py`, `server_discovery.py`, `openai_compat.py`, `prometheus.py`, `quantization.py`, `json_repair.py`, `sse.py`, `system_prompt.py`, `tokenizers.py`, `urls.py`.
 
@@ -191,7 +193,7 @@ CLI / Python API
 
 - **Scenario:** `evals/scenarios/<group>/tcNN.py` exporting `SCENARIO`, `DISPLAY`, `difficulty` ([adding-a-scenario.md](adding-a-scenario.md)), plus `domain/rubric.py` update.
 - **Plugin:** `plugins/<name>/` implementing `BenchmarkPlugin`, registered in `plugins/registry.py`, flags in `cli/legacy_parser.py` / `cli/command_registry.py`, runner in `cli/plugin_runners.py`, and snapshot refresh ([adding-a-plugin.md](adding-a-plugin.md)).
-- **Backend / Adapter:** `EngineProfile` in `domain/engines.py` + port in `cli/server.py`, or native adapter via `adapters/wire_format.py` and `adapters/factory.py` ([adding-an-adapter.md](adding-an-adapter.md)).
+- **Backend / Adapter:** `EngineProfile` in `domain/engines.py` + port in `utils/server_discovery.py`, or native adapter via `adapters/wire_format.py` and `adapters/factory.py` ([adding-an-adapter.md](adding-an-adapter.md)).
 
 ## Test architecture
 

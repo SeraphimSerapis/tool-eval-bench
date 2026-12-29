@@ -16,12 +16,12 @@ from rich.panel import Panel
 from rich.table import Table
 
 from tool_eval_bench.application.comparison import (
-    _paired_bootstrap_ci95,
     build_run_comparison,
     compute_paired_comparison,
     exact_two_sided_sign_p_value,
     extract_result_maps,
     is_infrastructure_failure_dict,
+    paired_bootstrap_ci95,
 )
 from tool_eval_bench.application.run_queries import invocation_session, resolve_run
 from tool_eval_bench.application.service import open_benchmark_service
@@ -377,9 +377,7 @@ def run_retest_diffs_command(args: argparse.Namespace, console: Console) -> None
 
     _render_retest_summary(
         console,
-        id_a=id_a,
         run_a=run_a,
-        id_b=id_b,
         run_b=run_b,
         discordant_ids=discordant_ids,
         trial_runs_a=trial_runs_a,
@@ -397,9 +395,7 @@ def _format_side_cell(stats: Mapping[str, Any]) -> str:
 def _render_retest_summary(
     console: Console,
     *,
-    id_a: str,
     run_a: Mapping[str, Any],
-    id_b: str,
     run_b: Mapping[str, Any],
     discordant_ids: Sequence[str],
     trial_runs_a: Sequence[Mapping[str, Any]],
@@ -472,7 +468,7 @@ def _render_retest_summary(
 
     mean_pct_delta = (sum(scenario_mean_deltas) / (2.0 * len(scenario_mean_deltas))) * 100.0
     trial_pct_deltas = _trial_level_pct_deltas(trial_runs_a, trial_runs_b, discordant_ids)
-    ci_low, ci_high = _paired_bootstrap_ci95(
+    ci_low, ci_high = paired_bootstrap_ci95(
         trial_pct_deltas if len(trial_pct_deltas) >= 2 else (),
         mean_pct_delta=mean_pct_delta,
         bootstrap_samples=2000,

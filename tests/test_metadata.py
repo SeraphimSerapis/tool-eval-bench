@@ -215,9 +215,9 @@ async def test_individual_probes() -> None:
     ],
 )
 def test_guess_quantization(name: str | None, expected: str | None) -> None:
-    from tool_eval_bench.utils.metadata import _guess_quantization
+    from tool_eval_bench.utils.quantization import guess_quantization
 
-    assert _guess_quantization(name) == expected
+    assert guess_quantization(name) == expected
 
 
 @pytest.mark.parametrize(
@@ -235,10 +235,10 @@ def test_guess_quantization(name: str | None, expected: str | None) -> None:
     ],
 )
 def test_unlabelled_or_ik_gguf_types(name: str) -> None:
-    from tool_eval_bench.utils.metadata import _guess_quantization
+    from tool_eval_bench.utils.quantization import guess_quantization
 
-    assert _guess_quantization(name) is None
-    assert _guess_quantization(f"{name}-GGUF") == "GGUF"
+    assert guess_quantization(name) is None
+    assert guess_quantization(f"{name}-GGUF") == "GGUF"
 
 
 @pytest.mark.asyncio
@@ -383,7 +383,7 @@ async def test_probe_engine_variants() -> None:
     ],
 )
 def test_detect_backend_from_metrics(text: str, expected: tuple[str, str] | None) -> None:
-    from tool_eval_bench.utils.metadata import detect_backend_from_metrics
+    from tool_eval_bench.utils.engine_probe import detect_backend_from_metrics
 
     assert detect_backend_from_metrics(text) == expected
 
@@ -666,10 +666,10 @@ async def test_prometheus_quantization_and_engine_probe_adversarial_inputs() -> 
     import time
 
     from tool_eval_bench.utils.engine_probe import (
-        _probe_json,
+        ProbeSession,
         _probe_models,
-        _ProbeSession,
         backend_from_response,
+        probe_json,
     )
     from tool_eval_bench.utils.prometheus import parse_labels, parse_prometheus_metrics
     from tool_eval_bench.utils.quantization import guess_quantization
@@ -699,14 +699,12 @@ async def test_prometheus_quantization_and_engine_probe_adversarial_inputs() -> 
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        sess = _ProbeSession(client)
+        sess = ProbeSession(client)
         probed = await _probe_models("http://localhost:8000", None, session=sess)
         assert probed["server_model_id"] is None
         assert probed["server_model_root"] is None
         assert "max_model_len" not in probed
-        assert (
-            await _probe_json(sess, "http://localhost:8000/deep", headers={}, what="deep") is None
-        )
+        assert await probe_json(sess, "http://localhost:8000/deep", headers={}, what="deep") is None
 
 
 def test_parse_model_listing_rejects_malformed_and_strips_valid() -> None:

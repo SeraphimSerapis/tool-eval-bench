@@ -27,12 +27,12 @@ from tool_eval_bench.domain.scenarios import (
     ScenarioStatus,
 )
 from tool_eval_bench.runner.context_pressure import (
-    _RESERVED_FOR_OUTPUT,
-    _RESERVED_FOR_SCENARIO,
-    _TOKENS_PER_FILLER_CHUNK,
+    RESERVED_FOR_OUTPUT,
+    RESERVED_FOR_SCENARIO,
+    TOKENS_PER_FILLER_CHUNK,
 )
 
-RESERVE = _RESERVED_FOR_OUTPUT + _RESERVED_FOR_SCENARIO
+RESERVE = RESERVED_FOR_OUTPUT + RESERVED_FOR_SCENARIO
 
 
 def _scenario(sid: str) -> ScenarioDefinition:
@@ -234,9 +234,7 @@ def test_two_unscored_levels_stop_the_sweep(
 # -- H08-02: a window too small for real pressure is refused ------------------------
 
 
-@pytest.mark.parametrize(
-    "context_size", [4096, 8192, 16384, RESERVE + _TOKENS_PER_FILLER_CHUNK - 1]
-)
+@pytest.mark.parametrize("context_size", [4096, 8192, 16384, RESERVE + TOKENS_PER_FILLER_CHUNK - 1])
 def test_sweep_refuses_a_window_without_room_for_one_chunk(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, context_size: int
 ) -> None:
@@ -258,10 +256,10 @@ def test_sweep_accepts_the_smallest_window_with_one_chunk(
         ["TC-01"],
         _levels(passing, passing),
         sweep_steps=2,
-        context_size=RESERVE + _TOKENS_PER_FILLER_CHUNK,
+        context_size=RESERVE + TOKENS_PER_FILLER_CHUNK,
     )
 
-    assert persisted[0]["scores"]["level_results"][-1]["fill_tokens"] == _TOKENS_PER_FILLER_CHUNK
+    assert persisted[0]["scores"]["level_results"][-1]["fill_tokens"] == TOKENS_PER_FILLER_CHUNK
 
 
 def test_sweep_checks_the_top_of_the_range(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

@@ -60,9 +60,11 @@ from tool_eval_bench.runner.spec_detection import (
 from tool_eval_bench.runner.throughput import (
     ThroughputSample,
     TokenizerConfig,
+    _stream_one,
+)
+from tool_eval_bench.runner.throughput_prompt import (
     _build_depth_system_text,
     _build_messages,
-    _stream_one,
     calibrate,
 )
 

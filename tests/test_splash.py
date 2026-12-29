@@ -15,7 +15,6 @@ from tests.conftest import MeasurementTestClient
 from tool_eval_bench.adapters.openai_compat import OpenAICompatibleAdapter
 from tool_eval_bench.application.service import BenchmarkService
 from tool_eval_bench.cli import spec_bench as cli_spec_bench
-from tool_eval_bench.cli.server import detect_backend_from_response
 from tool_eval_bench.domain.engines import SPLASH, engine_profile
 from tool_eval_bench.runner import speculative
 from tool_eval_bench.runner.context_pressure import reported_context_window
@@ -33,7 +32,8 @@ from tool_eval_bench.runner.speculative import (
 )
 from tool_eval_bench.runner.throughput import ThroughputSample, TokenizerConfig, _stream_one
 from tool_eval_bench.storage.reports.spec_decode import spec_decode_report
-from tool_eval_bench.utils import metadata
+from tool_eval_bench.utils import engine_probe, metadata
+from tool_eval_bench.utils.server_discovery import detect_backend_from_response
 
 MODEL = "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M"
 SPLASH_MODELS: dict[str, Any] = {
@@ -248,12 +248,12 @@ async def test_splash_identity_probing_and_metadata(monkeypatch: pytest.MonkeyPa
     )
     assert await metadata.probe_backend_hint("http://splash.test:8000/v1") == ("splash", "Splash")
 
-    assert metadata.backend_from_models(SPLASH_MODELS) == ("splash", "Splash")
+    assert engine_probe.backend_from_models(SPLASH_MODELS) == ("splash", "Splash")
     assert detect_backend_from_response(httpx.Response(200, json=SPLASH_MODELS), 8000) == (
         "splash",
         "Splash",
     )
-    assert metadata.backend_from_response(
+    assert engine_probe.backend_from_response(
         httpx.Response(200, headers={"Server": "Splash"}, json={"data": [{"id": "m"}]})
     ) == ("splash", "Splash")
 

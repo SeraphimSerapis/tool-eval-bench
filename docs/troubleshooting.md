@@ -38,12 +38,13 @@ A scored run exits 2 for connection and HTTP errors and 3 when the server lists 
 
 ## The server is running but nothing is discovered
 
-Auto-discovery scans common localhost ports for a JSON model-list response on
+Auto-discovery scans 9 common localhost ports (`8000`, `8080`, `8081`, `8082`,
+`30000`, `4000`, `3000`, `11434`, and `5000`) for a JSON model-list response on
 `/v1/models`, falling back to `/models` on HTTP 404 (implemented in
-`cli/server.py`, covering llama.cpp builds that expose `/models`). It finds
-vLLM, llama.cpp, SGLang, LiteLLM, Ollama, and TGI on their defaults, and
-nothing else. Pass `--base-url` explicitly for a non-standard port, a remote
-host, or anything behind a proxy.
+`utils/server_discovery.py` and shared by the CLI and web UI). It is a neutral
+OpenAI-compatible scanner that identifies an engine only from response headers
+or model-card metadata rather than port number. Pass `--base-url` explicitly
+for a non-standard port, a remote host, or anything behind a proxy.
 
 ## Exit 3, or the wrong model gets benchmarked
 

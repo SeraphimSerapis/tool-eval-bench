@@ -16,9 +16,10 @@ from typing import Any
 
 from tool_eval_bench.application.run_config import CONFIG_FINGERPRINT_KEY, cohort_config
 from tool_eval_bench.domain.models import RUN_STATUS_COMPLETED
-from tool_eval_bench.domain.scenarios import INFRASTRUCTURE_FAILURE_KINDS, ScenarioStatus
-from tool_eval_bench.storage._migrations import (
-    has_response_format_fallback as _has_response_format_fallback,
+from tool_eval_bench.domain.scenarios import (
+    INFRASTRUCTURE_FAILURE_KINDS,
+    ScenarioStatus,
+    has_response_format_fallback,
 )
 from tool_eval_bench.utils.ids import build_config_fingerprint
 
@@ -216,7 +217,7 @@ def comparability_warnings(
     has_rf_fallback = (
         bool(sc["has_response_format_fallback"])
         if "has_response_format_fallback" in sc
-        else _has_response_format_fallback(sc.get("scenario_results"))
+        else has_response_format_fallback(sc.get("scenario_results"))
     )
     if has_rf_fallback:
         warnings.append("Structured output fell back from json_schema")

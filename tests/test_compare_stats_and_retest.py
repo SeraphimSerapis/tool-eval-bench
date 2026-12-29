@@ -18,12 +18,12 @@ from rich.console import Console
 
 from tests.web_support import TEST_TOKEN, web_client
 from tool_eval_bench.application.comparison import (
-    _paired_bootstrap_ci95,
     build_run_comparison,
     compute_paired_comparison,
     exact_two_sided_sign_p_value,
     extract_result_maps,
     is_infrastructure_failure_dict,
+    paired_bootstrap_ci95,
 )
 from tool_eval_bench.application.leaderboard import compute_mcnemar_stats, format_leaderboard_export
 from tool_eval_bench.cli.dispatch import main
@@ -830,9 +830,7 @@ class TestCompareRetestDiffsCli:
         opp_c = Console(file=StringIO(), width=140, no_color=True)
         _render_retest_summary(
             opp_c,
-            id_a="opp_a",
             run_a=ra_opp,
-            id_b="opp_b",
             run_b=rb_opp,
             discordant_ids=ids,
             trial_runs_a=[ra_opp],
@@ -1197,7 +1195,7 @@ def test_exact_two_sided_sign_p_value_properties(regressed: int, improved: int) 
 def test_paired_bootstrap_ci95_non_finite_returns_zero_pair(
     pct_deltas: list[float], mean_pct_delta: float
 ) -> None:
-    assert _paired_bootstrap_ci95(
+    assert paired_bootstrap_ci95(
         pct_deltas, mean_pct_delta=mean_pct_delta, bootstrap_samples=100, seed=0
     ) == (0.0, 0.0)
 
@@ -1214,10 +1212,10 @@ def test_paired_bootstrap_ci95_properties(
     pct_deltas: list[float], bootstrap_samples: int, seed: int
 ) -> None:
     mean_delta = sum(pct_deltas) / len(pct_deltas)
-    lo, hi = _paired_bootstrap_ci95(
+    lo, hi = paired_bootstrap_ci95(
         pct_deltas, mean_pct_delta=mean_delta, bootstrap_samples=bootstrap_samples, seed=seed
     )
-    assert (lo, hi) == _paired_bootstrap_ci95(
+    assert (lo, hi) == paired_bootstrap_ci95(
         pct_deltas, mean_pct_delta=mean_delta, bootstrap_samples=bootstrap_samples, seed=seed
     )
     assert math.isfinite(lo) and math.isfinite(hi)

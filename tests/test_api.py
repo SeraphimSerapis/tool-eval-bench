@@ -643,7 +643,7 @@ class TestServicePersistence:
 
 
 class TestBackendDetection:
-    """Test _detect_backend_from_response."""
+    """Test detect_backend_from_response."""
 
     @pytest.mark.parametrize(
         ("headers", "port", "expected"),
@@ -656,13 +656,11 @@ class TestBackendDetection:
         ],
     )
     def test_detects_backend_header(self, headers, port, expected):
-        from tool_eval_bench.cli.server import (
-            detect_backend_from_response as _detect_backend_from_response,
-        )
+        from tool_eval_bench.utils.server_discovery import detect_backend_from_response
 
         resp = MagicMock()
         resp.headers = headers
-        assert _detect_backend_from_response(resp, port) == expected
+        assert detect_backend_from_response(resp, port) == expected
 
 
 # ---------------------------------------------------------------------------

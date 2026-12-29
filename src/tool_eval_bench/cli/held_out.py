@@ -23,9 +23,6 @@ from tool_eval_bench.domain.redaction import (
     redact_held_out_warnings,
 )
 from tool_eval_bench.domain.redaction import (
-    redact_result as redact_result,
-)
-from tool_eval_bench.domain.redaction import (
     redact_run as redact_run,
 )
 

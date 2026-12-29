@@ -28,11 +28,10 @@ from tool_eval_bench.runner.speculative import SpecDecodeSample
 from tool_eval_bench.storage.db import _default_db_path
 from tool_eval_bench.storage.reports import (
     MarkdownReporter,
-    _render_run_context,
     default_reports_root,
     slugify_label,
 )
-from tool_eval_bench.storage.reports._common import PP_ESTIMATED_NOTE
+from tool_eval_bench.storage.reports._common import PP_ESTIMATED_NOTE, _render_run_context
 from tool_eval_bench.storage.reports.mode import write_mode_report
 from tool_eval_bench.storage.reports.pressure import pressure_sweep_report
 from tool_eval_bench.storage.reports.scenario import write_scenario_report

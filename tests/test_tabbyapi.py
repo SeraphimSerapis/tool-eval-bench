@@ -13,7 +13,7 @@ import pytest
 from tool_eval_bench.adapters.openai_compat import OpenAICompatibleAdapter
 from tool_eval_bench.application.service import BenchmarkService
 from tool_eval_bench.cli.legacy_parser import _make_parser
-from tool_eval_bench.utils import metadata
+from tool_eval_bench.utils import engine_probe, metadata
 
 KEY = "test-key"
 MODEL_ID = "Qwen3-8B-exl3-4.0bpw"
@@ -238,12 +238,12 @@ async def test_unusable_loaded_card_keeps_the_list_entry(monkeypatch, loaded):
 @pytest.mark.parametrize("owner", ["tabbyAPI", "TABBYAPI", "tabbyapi", " tabbyAPI "])
 def test_owned_by_matches_case_insensitively(owner):
     body = {"data": [{"id": "m", "owned_by": owner}]}
-    assert metadata.backend_from_models(body) == ("tabbyapi", "TabbyAPI")
+    assert engine_probe.backend_from_models(body) == ("tabbyapi", "TabbyAPI")
 
 
 @pytest.mark.parametrize("owner", ["tabby", "tabbyapi2", "tabbyapi-proxy", "", None, 7])
 def test_owned_by_requires_the_exact_name(owner):
-    assert metadata.backend_from_models({"data": [{"id": "m", "owned_by": owner}]}) is None
+    assert engine_probe.backend_from_models({"data": [{"id": "m", "owned_by": owner}]}) is None
 
 
 def _timeout() -> httpx.Response:

@@ -32,23 +32,7 @@ from tool_eval_bench.domain.rubric import (
     NOISE_VERSION,
 )
 from tool_eval_bench.utils import engine_probe as _engine_probe
-
-# Compatibility aliases for callers and tests that import these names from
-# here. They are plain aliases: patching one on this module does not change
-# what ``engine_probe`` or ``quantization`` call internally, so patch those
-# modules instead. Only ``httpx`` is shared state, being the module object.
-from tool_eval_bench.utils.engine_probe import (
-    ProbeOutcomeCache,
-    _declared,
-    backend_from_models,
-    backend_from_response,
-    detect_backend_from_metrics,
-)
-from tool_eval_bench.utils.quantization import (
-    _LLAMACPP_FTYPES,
-    _guess_quantization,
-    _llamacpp_quantization,
-)
+from tool_eval_bench.utils.engine_probe import ProbeOutcomeCache
 from tool_eval_bench.utils.urls import redact_url as _redact
 
 logger = logging.getLogger(__name__)
@@ -58,26 +42,18 @@ _PROBE_TIMEOUT = 5  # seconds — tight timeout for engine probes
 __all__ = [
     "ProbeOutcomeCache",
     "_GIT_REPOSITORY_ENV_VARS",
-    "_LLAMACPP_FTYPES",
     "_PROBE_TIMEOUT",
-    "_ProbeSession",
-    "_declared",
     "_git_env_without_repository",
     "_git_sha",
-    "_guess_quantization",
     "_is_project_checkout",
-    "_llamacpp_quantization",
     "_probe_engine",
     "_probe_get",
     "_probe_litellm",
     "_probe_models",
     "_probe_props",
     "_probe_vllm_version",
-    "backend_from_models",
-    "backend_from_response",
     "collect_run_context",
     "collect_run_metadata",
-    "detect_backend_from_metrics",
     "httpx",
     "probe_backend_hint",
 ]
@@ -168,29 +144,8 @@ def _tool_version() -> str:
     return __version__
 
 
-class _ProbeSession(_engine_probe._ProbeSession):
-    """Compat wrapper binding ``metadata._PROBE_TIMEOUT`` and ``metadata.logger``."""
-
-    def __init__(
-        self,
-        client: Any,
-        purpose: str = "metadata",
-        *,
-        timeout: float | None = None,
-        log: logging.Logger | None = None,
-        cache: ProbeOutcomeCache | None = None,
-    ) -> None:
-        super().__init__(
-            client,
-            purpose,
-            timeout=_PROBE_TIMEOUT if timeout is None else timeout,
-            log=logger if log is None else log,
-            cache=cache,
-        )
-
-
 async def _probe_get(
-    session: _engine_probe._ProbeSession, url: str, *, headers: dict[str, str], what: str
+    session: _engine_probe.ProbeSession, url: str, *, headers: dict[str, str], what: str
 ) -> httpx.Response | None:
     return await _engine_probe._probe_get(session, url, headers=headers, what=what)
 
@@ -200,7 +155,7 @@ async def _probe_models(
     api_key: str | None,
     *,
     model: str | None = None,
-    session: _engine_probe._ProbeSession | None = None,
+    session: _engine_probe.ProbeSession | None = None,
 ) -> dict[str, Any]:
     return await _engine_probe._probe_models(
         base_url,
@@ -216,7 +171,7 @@ async def _probe_vllm_version(
     base_url: str,
     api_key: str | None,
     *,
-    session: _engine_probe._ProbeSession | None = None,
+    session: _engine_probe.ProbeSession | None = None,
 ) -> dict[str, Any]:
     return await _engine_probe._probe_vllm_version(
         base_url, api_key, session=session, timeout=_PROBE_TIMEOUT, log=logger
@@ -227,7 +182,7 @@ async def _probe_props(
     base_url: str,
     api_key: str | None = None,
     *,
-    session: _engine_probe._ProbeSession | None = None,
+    session: _engine_probe.ProbeSession | None = None,
 ) -> dict[str, Any]:
     return await _engine_probe._probe_props(
         base_url, api_key, session=session, timeout=_PROBE_TIMEOUT, log=logger
@@ -238,7 +193,7 @@ async def _probe_litellm(
     base_url: str,
     api_key: str | None,
     *,
-    session: _engine_probe._ProbeSession | None = None,
+    session: _engine_probe.ProbeSession | None = None,
 ) -> dict[str, Any]:
     return await _engine_probe._probe_litellm(
         base_url, api_key, session=session, timeout=_PROBE_TIMEOUT, log=logger

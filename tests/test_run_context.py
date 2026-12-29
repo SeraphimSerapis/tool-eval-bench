@@ -29,10 +29,11 @@ from tool_eval_bench.domain.scenarios import (
     ScenarioStatus,
 )
 from tool_eval_bench.runner.orchestrator import _assistant_message, _repair_json_str
-from tool_eval_bench.storage.reports import _render_run_context
+from tool_eval_bench.storage.reports._common import _render_run_context
 from tool_eval_bench.storage.reports.scenario import write_scenario_report
 from tool_eval_bench.utils import metadata as metadata_module
-from tool_eval_bench.utils.metadata import _guess_quantization, collect_run_context
+from tool_eval_bench.utils.metadata import collect_run_context
+from tool_eval_bench.utils.quantization import guess_quantization
 from tool_eval_bench.utils.urls import redact_url
 
 
@@ -169,7 +170,7 @@ def test_redact_url_and_cli_delegation(raw_url: str, expected: str) -> None:
     ],
 )
 def test_guess_quantization(model_id: str | None, expected_sub: str | None) -> None:
-    got = _guess_quantization(model_id)
+    got = guess_quantization(model_id)
     if expected_sub is None:
         assert got is None
     else:
