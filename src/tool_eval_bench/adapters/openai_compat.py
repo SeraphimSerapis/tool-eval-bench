@@ -254,6 +254,14 @@ class _ToolCallSlot:
         return "".join(self._arg_parts)
 
 
+def _has_arg_fragment(func: dict[str, Any]) -> bool:
+    """Return whether a streamed tool-call delta carries a usable argument payload."""
+    arg_fragment = func.get("arguments")
+    if isinstance(arg_fragment, str):
+        return arg_fragment != ""
+    return arg_fragment is not None
+
+
 def _starts_new_call(
     slot: _ToolCallSlot,
     func: dict[str, Any],
@@ -272,7 +280,7 @@ def _starts_new_call(
     """
     if slot.id_origin is _IdOrigin.SYNTHETIC:
         return bool((slot.name or slot.has_arguments) and incoming_id and func.get("name"))
-    if not func.get("name") and not func.get("arguments"):
+    if not func.get("name") and not _has_arg_fragment(func):
         return False
     if func.get("name"):
         return True
@@ -288,7 +296,7 @@ def _starts_new_unindexed_call(slot: _ToolCallSlot, func: dict[str, Any]) -> boo
     or when a completed JSON object receives additional arguments.
     """
     has_name = bool(func.get("name"))
-    has_args = bool(func.get("arguments"))
+    has_args = _has_arg_fragment(func)
     if not has_name and not has_args:
         return False
     if not (slot.name or slot.has_arguments):
@@ -307,7 +315,7 @@ def _starts_new_reused_index_call(slot: _ToolCallSlot, func: dict[str, Any]) -> 
     already a complete JSON object.
     """
     incoming_name = str(func["name"]) if func.get("name") else ""
-    has_args = bool(func.get("arguments"))
+    has_args = _has_arg_fragment(func)
     if not incoming_name and not has_args:
         return False
     if not (slot.name or slot.has_arguments):
@@ -406,7 +414,7 @@ class _OpenAIStreamAccumulator:
                 return idx
 
             if call_id and call_id in self.tool_call_indices_by_id:
-                prior_idx = self.tool_call_indices_by_id[call_id]
+                prior_idx = self._latest_explicit_slot_for_id(call_id)
                 prior_slot = self.tool_calls_map[prior_idx]
                 # Parallel streamed calls at distinct indices can share one call_id;
                 # allocate a new slot unless this is an id-bearing continuation over
@@ -521,10 +529,11 @@ class _OpenAIStreamAccumulator:
             if func.get("name"):
                 slot.name = str(func["name"])
             arg_fragment = func.get("arguments")
-            if arg_fragment:
-                slot.append_arguments(
-                    arg_fragment if isinstance(arg_fragment, str) else json.dumps(arg_fragment)
-                )
+            if isinstance(arg_fragment, str):
+                if arg_fragment:
+                    slot.append_arguments(arg_fragment)
+            elif arg_fragment is not None:
+                slot.append_arguments(json.dumps(arg_fragment))
             if isinstance(tc_delta.get("extra_content"), dict):
                 slot.extra_content = tc_delta["extra_content"]
 

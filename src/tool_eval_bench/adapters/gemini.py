@@ -43,6 +43,11 @@ from tool_eval_bench.domain.adapters import (
 from tool_eval_bench.domain.effort import gemini_thinking_config_for_effort
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS, ChatMessage
 from tool_eval_bench.utils.headers import wire_format_headers
+from tool_eval_bench.utils.json_repair import (
+    parse_finite_float,
+    parse_finite_json_object,
+    reject_non_finite_constant,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -243,8 +248,12 @@ def _tool_result_response(content: Any, name: str) -> dict[str, Any]:
         return content
     if isinstance(content, str):
         try:
-            parsed = json.loads(content)
-        except (json.JSONDecodeError, TypeError, RecursionError):
+            parsed = json.loads(
+                content,
+                parse_constant=reject_non_finite_constant,
+                parse_float=parse_finite_float,
+            )
+        except (ValueError, TypeError, RecursionError):
             return {"result": content}
         if isinstance(parsed, dict):
             return parsed
@@ -305,15 +314,7 @@ def _to_gemini_contents(
                 call_id = call.get("id")
                 if call_id:
                     call_names[call_id] = name
-                raw_args = func.get("arguments")
-                if isinstance(raw_args, dict):
-                    args = raw_args
-                else:
-                    try:
-                        parsed = json.loads(raw_args or "{}")
-                    except (json.JSONDecodeError, TypeError, RecursionError):
-                        parsed = {}
-                    args = parsed if isinstance(parsed, dict) else {}
+                args = parse_finite_json_object(func.get("arguments"))
                 function_call: dict[str, Any] = {"name": name, "args": args}
                 if call_id:
                     function_call["id"] = call_id

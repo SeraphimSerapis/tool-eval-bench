@@ -2094,3 +2094,88 @@ def test_gsm8k_iter_boxed_linear_time_and_nesting() -> None:
     elapsed = time.perf_counter() - t0
     assert (val, method) == (42.0, "last_number")
     assert elapsed < 0.25, f"degenerate unclosed \\boxed{{ took {elapsed:.3f}s"
+
+
+def test_gsm8k_strip_outer_boxed_boundaries() -> None:
+    from tool_eval_bench.plugins.gsm8k.evaluator import _strip_outer_boxed
+
+    assert _strip_outer_boxed("42") == "42"
+    assert _strip_outer_boxed(r"\boxed{42") == r"\boxed{42"
+    assert _strip_outer_boxed(r"\boxed{1} + \boxed{2}") == r"\boxed{1} + \boxed{2}"
+    assert _strip_outer_boxed(r"\boxed{\boxed{1} + \boxed{2}}") == r"\boxed{1} + \boxed{2}"
+    assert _strip_outer_boxed(r"\boxed{\boxed{42}}") == "42"
+    assert _strip_outer_boxed(r"\boxed{42}}") == r"\boxed{42}}"
+    assert _strip_outer_boxed(r"\boxed{}") == ""
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (r"\boxed{\boxed{42}}", (42.0, "boxed")),
+        (r"\boxed{\boxed{ \boxed{42} }}", (42.0, "boxed")),
+        (r"\boxed{x = \boxed{42}}", (42.0, "boxed")),
+        (r"\boxed{\boxed{\text{42}}}", (42.0, "boxed")),
+        (r"\boxed{1.5 \times 10^{3} kg}", (1500.0, "boxed")),
+        (r"\boxed{1.5 \times 10^{3}\text{ kg}.}", (1500.0, "boxed")),
+        (r"\boxed{10^{4} m/s}", (10000.0, "boxed")),
+        ("The answer is $$ 42 $$", (42.0, "answer_pattern")),
+        ("The answer is $ 42$", (42.0, "answer_pattern")),
+        (r"The answer is \( 42 \)", (42.0, "answer_pattern")),
+        (r"The answer is - \frac{3}{4}.", (-0.75, "answer_pattern")),
+        (r"The answer is -$ \frac{3}{4}.", (-0.75, "answer_pattern")),
+        (r"Therefore, - \frac{3}{4}", (-0.75, "last_number")),
+        (r"\boxed{1} + \boxed{2}", (2.0, "boxed")),
+        # Markdown bullets must not become negative numbers.
+        ("Steps:\n- 18", (18.0, "last_number")),
+    ],
+)
+def test_gsm8k_nested_boxed_units_math_open_and_signed_fractions(
+    text: str, expected: tuple[float | None, str]
+) -> None:
+    import math
+
+    actual_val, actual_method = gsm8k_extract(text)
+    exp_val, exp_method = expected
+    assert actual_method == exp_method
+    if exp_val is None:
+        assert actual_val is None
+    else:
+        assert actual_val is not None and math.isclose(actual_val, exp_val, rel_tol=1e-9)
+
+
+@pytest.mark.parametrize(
+    ("response", "expected_mmlu", "expected_pro"),
+    [
+        ("Therefore, A is correct.", ("A", "first_letter"), ("A", "first_letter")),
+        ("Thus, **A** is right.", ("A", "first_letter"), ("A", "first_letter")),
+        ("Clearly A fits best.", ("A", "first_letter"), ("A", "first_letter")),
+        ("B. Wrong\nTherefore, A is correct.", ("A", "last_letter"), ("A", "first_letter")),
+        ("B. Wrong\nSo A is right.", ("A", "last_letter"), ("A", "first_letter")),
+        ("A. Keep\nSo B is right?", ("A", "first_letter"), ("A", "first_letter")),
+        ("So A is right? Wait, A cannot be.", (None, "none"), (None, "none")),
+        ("Therefore, A is rightly rejected.", (None, "none"), (None, "none")),
+        ("Therefore, A is right — is that true?", (None, "none"), (None, "none")),
+    ],
+)
+def test_mcq_ai_declarative_predicates_and_interrogative_guards(
+    response: str,
+    expected_mmlu: tuple[str | None, str],
+    expected_pro: tuple[str | None, str],
+) -> None:
+    assert mmlu_extract(response) == expected_mmlu
+    assert mmlu_pro_extract(response, num_options=10) == expected_pro
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        ("Therefore, I is correct.", ("I", "first_letter")),
+        ("Clearly I fits best.", ("I", "first_letter")),
+        ("B. Wrong\nTherefore, I is true.", ("I", "first_letter")),
+        ("So I is right? Wait, I cannot be.", (None, "none")),
+    ],
+)
+def test_mcq_pro_option_i_declarative_predicates(
+    response: str, expected: tuple[str | None, str]
+) -> None:
+    assert mmlu_pro_extract(response, num_options=10) == expected

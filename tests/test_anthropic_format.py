@@ -1726,3 +1726,42 @@ def test_anthropic_stream_accumulator_joins_list_backed_deltas() -> None:
             "thinking_blocks": [{"type": "thinking", "thinking": "t0:123", "signature": "s0:123"}]
         }
     }
+
+
+@pytest.mark.parametrize(
+    "raw_args",
+    [
+        '{"x": 1e309}',
+        '{"x": -1e309}',
+        '{"x": 1e309',
+        '{"x": [1e309]}',
+        '{"x": NaN}',
+        '{"x": Infinity}',
+        {"x": float("inf")},
+    ],
+)
+def test_anthropic_rejects_non_finite_tool_arguments_on_replay_and_stream(raw_args: Any) -> None:
+    from tool_eval_bench.adapters.anthropic import _parse_streamed_input_json, _RawArgs
+
+    if isinstance(raw_args, str):
+        assert isinstance(_parse_streamed_input_json(raw_args), _RawArgs)
+
+    messages: list[dict[str, Any]] = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "toolu_1",
+                    "type": "function",
+                    "function": {"name": "calc", "arguments": raw_args},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "toolu_1", "content": "ok"},
+    ]
+    converted, _ = _to_anthropic_messages(messages)  # type: ignore[arg-type]
+    assert converted[1]["content"][0]["input"] == {}
+    req = httpx.Request("POST", ANTHROPIC_URL, json={"messages": converted})
+    assert json.loads(req.content)["messages"][1]["content"][0]["input"] == {}

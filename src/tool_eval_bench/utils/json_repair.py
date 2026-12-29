@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from enum import Enum
 from typing import Any
@@ -44,8 +45,39 @@ class ScanState(Enum):
     ESCAPED = "escaped"
 
 
-def _reject_non_finite_constant(token: str) -> Any:
+def reject_non_finite_constant(token: str) -> Any:
+    """Reject ``NaN``, ``Infinity``, and ``-Infinity`` JSON constants."""
     raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+_reject_non_finite_constant = reject_non_finite_constant
+
+
+def parse_finite_float(token: str) -> float:
+    """Parse a JSON float literal and reject values overflowing to ``±inf``."""
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite JSON float not allowed: {token}")
+    return val
+
+
+def parse_finite_json_object(raw: Any) -> dict[str, Any]:
+    """Return *raw* as a finite JSON-serializable object, degrading to ``{}`` otherwise."""
+    if isinstance(raw, dict):
+        try:
+            json.dumps(raw, allow_nan=False)
+        except (ValueError, TypeError, RecursionError):
+            return {}
+        return raw
+    try:
+        parsed = json.loads(
+            raw or "{}",
+            parse_constant=reject_non_finite_constant,
+            parse_float=parse_finite_float,
+        )
+    except (ValueError, TypeError, RecursionError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def _strip_trailing_string(text: str) -> str | None:
@@ -112,11 +144,12 @@ def repair_json_object(
     if not s or not s.strip():
         return "{}"
 
-    parse_constant = _reject_non_finite_constant if reject_non_finite else None
+    parse_constant = reject_non_finite_constant if reject_non_finite else None
+    parse_float = parse_finite_float if reject_non_finite else None
     fail_return = s if fallback is None else fallback
 
     try:
-        parsed = json.loads(s, parse_constant=parse_constant)
+        parsed = json.loads(s, parse_constant=parse_constant, parse_float=parse_float)
     except (json.JSONDecodeError, ValueError, RecursionError):
         pass
     else:
@@ -178,7 +211,7 @@ def repair_json_object(
     closing = "".join(reversed(stack))
     candidate = repaired + closing
     try:
-        parsed = json.loads(candidate, parse_constant=parse_constant)
+        parsed = json.loads(candidate, parse_constant=parse_constant, parse_float=parse_float)
     except RecursionError:
         logger.warning("Could not repair truncated JSON object: %.80s", s)
         return fail_return
@@ -191,7 +224,7 @@ def repair_json_object(
             logger.warning("Could not repair truncated JSON object: %.80s", s)
             return fail_return
         try:
-            parsed = json.loads(candidate, parse_constant=parse_constant)
+            parsed = json.loads(candidate, parse_constant=parse_constant, parse_float=parse_float)
         except (json.JSONDecodeError, ValueError, RecursionError):
             logger.warning("Could not repair truncated JSON object: %.80s", s)
             return fail_return

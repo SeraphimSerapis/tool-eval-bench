@@ -1042,3 +1042,25 @@ def test_template_probe_check_outcome_and_diagnose_guards() -> None:
         tokenizer_tokens_checked=0,
     )
     assert renamed.diagnosis == "model_or_endpoint_failure"
+
+
+def test_evaluate_reply_strips_think_blocks_once() -> None:
+    from tool_eval_bench.runner.template_probe import _evaluate_reply, _ProbeCase
+
+    case = _ProbeCase(
+        name="tool_replay",
+        messages=({"role": "user", "content": "hi"},),
+        expected=("ALPHA-7942",),
+        tools=[{"type": "function", "function": {"name": "get_code", "parameters": {}}}],
+    )
+    # Single pass turns "<th<think>x</think>ink>" into "<think>", so a second
+    # strip would hide the leaked <|im_end|> and <|tool_call|> tokens.
+    reply = ChatCompletionResult(
+        content="<th<think>x</think>ink><|im_end|><|tool_call|></think>ALPHA-7942",
+        finish_reason="stop",
+    )
+    check = _evaluate_reply(case, reply, frozenset({"<|im_end|>"}))
+    assert check.passed is False
+    assert check.content_matched is True
+    assert check.leaked_tokens == ("<|im_end|>",)
+    assert check.unparsed_marker == "<|tool_call|>"

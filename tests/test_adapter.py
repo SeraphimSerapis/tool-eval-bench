@@ -4042,3 +4042,117 @@ def test_centralized_wire_format_headers_bearer_and_anthropic_version_identity()
         "authorization": "Custom override",
         "X-Test": "1",
     }
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ('{"x": 1e309}', "{}"),
+        ('{"x": -1e309}', "{}"),
+        ('{"x": 1e309', "{}"),
+        ('{"x": [1e309]}', "{}"),
+        ('{"x": NaN}', "{}"),
+        ('{"x": Infinity}', "{}"),
+        ('{"x": 1.5}', '{"x": 1.5}'),
+    ],
+)
+def test_repair_json_object_rejects_non_finite_floats_when_requested(
+    raw: str, expected: str
+) -> None:
+    from tool_eval_bench.utils.json_repair import parse_finite_json_object, repair_json_object
+
+    assert repair_json_object(raw, fallback="{}", reject_non_finite=True) == expected
+    parsed = parse_finite_json_object(raw)
+    assert parsed == ({} if expected == "{}" else {"x": 1.5})
+
+
+def test_parse_finite_json_object_handles_preparsed_dicts_and_invalid_types() -> None:
+    from tool_eval_bench.utils.json_repair import (
+        _reject_non_finite_constant,
+        parse_finite_json_object,
+        reject_non_finite_constant,
+    )
+
+    assert _reject_non_finite_constant is reject_non_finite_constant
+    assert parse_finite_json_object({"x": float("inf")}) == {}
+    assert parse_finite_json_object({"x": float("-inf")}) == {}
+    assert parse_finite_json_object({"x": float("nan")}) == {}
+    assert parse_finite_json_object({"x": [1, float("inf")]}) == {}
+    assert parse_finite_json_object({"x": object()}) == {}
+    assert parse_finite_json_object({"x": 42}) == {"x": 42}
+    assert parse_finite_json_object("[1, 2]") == {}
+    assert parse_finite_json_object(123) == {}
+    assert parse_finite_json_object(None) == {}
+
+
+def test_openai_stream_empty_dict_arguments_and_shifted_index_continuation() -> None:
+    from tool_eval_bench.adapters.openai_compat import _OpenAIStreamAccumulator
+
+    # 1. Reused index with dict {} arguments splits into two complete calls.
+    dict_split = _OpenAIStreamAccumulator()
+    dict_split.consume(
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 0, "id": "c1", "function": {"name": "ping", "arguments": {}}},
+                        ]
+                    }
+                }
+            ]
+        },
+        0.0,
+    )
+    dict_split.consume(
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 0, "id": "c2", "function": {"arguments": {}}},
+                        ]
+                    }
+                }
+            ]
+        },
+        0.0,
+    )
+    assert [
+        (c.id, c.name, c.arguments_str) for c in dict_split.finalize(1.0, saw_done=True).tool_calls
+    ] == [
+        ("c1", "ping", "{}"),
+        ("c2", "unknown_tool", "{}"),
+    ]
+
+    # 2. Truncated finish_reason="length" preserves dict {} instead of dropping to "".
+    trunc_dict = _OpenAIStreamAccumulator()
+    trunc_dict.consume(
+        {
+            "choices": [
+                {
+                    "finish_reason": "length",
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 0, "id": "c1", "function": {"name": "ping", "arguments": {}}},
+                        ]
+                    },
+                }
+            ]
+        },
+        0.0,
+    )
+    trunc_res = trunc_dict.finalize(1.0, saw_done=False)
+    assert [(c.id, c.name, c.arguments_str) for c in trunc_res.tool_calls] == [("c1", "ping", "{}")]
+
+    # 3. Shifted-index continuation with reused call_id attaches to latest explicit slot.
+    shifted = _OpenAIStreamAccumulator()
+    shifted.consume(_tc_event(index=0, call_id="dup", name="first", arguments='{"a": 1}'), 0.0)
+    shifted.consume(_tc_event(index=0, call_id="dup", name="second", arguments='{"b": '), 0.0)
+    shifted.consume(_tc_event(index=1, call_id="dup", arguments="2}"), 0.0)
+    assert [
+        (c.id, c.name, c.arguments) for c in shifted.finalize(1.0, saw_done=True).tool_calls
+    ] == [
+        ("dup", "first", {"a": 1}),
+        ("dup", "second", {"b": 2}),
+    ]
