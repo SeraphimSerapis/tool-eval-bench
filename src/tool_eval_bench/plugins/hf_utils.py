@@ -505,8 +505,8 @@ def _download_rows_paginated_body(
     start_offset = offset
     all_rows: list[dict[str, Any]] = []
 
-    def _record_page(page_rows: list[dict[str, Any]]) -> None:
-        nonlocal has_meta, offset
+    def _record_page(page_rows: list[dict[str, Any]], current_offset: int) -> int:
+        nonlocal has_meta
         all_rows.extend(page_rows)
         if partial_path is not None:
             _append_rows_to_file(partial_path, page_rows)
@@ -519,9 +519,10 @@ def _download_rows_paginated_body(
                     revision=revision,
                 )
                 has_meta = True
-        offset += len(page_rows)
+        new_offset = current_offset + len(page_rows)
         if on_progress:
-            on_progress(offset, total)
+            on_progress(new_offset, total)
+        return new_offset
 
     use_concurrent = (
         max_workers > 1
@@ -539,7 +540,7 @@ def _download_rows_paginated_body(
                         dataset, config, split, offset=offset, page_size=page_size
                     )
                     data = _fetch_with_retry(url, on_retry=on_retry)
-                    _record_page(
+                    offset = _record_page(
                         _extract_page_rows(
                             data,
                             dataset=dataset,
@@ -547,7 +548,8 @@ def _download_rows_paginated_body(
                             split=split,
                             offset=offset,
                             total=total,
-                        )
+                        ),
+                        offset,
                     )
                     continue
                 batch_offsets = [offset + i * page_size for i in range(batch_count)]
@@ -579,7 +581,7 @@ def _download_rows_paginated_body(
                         for remaining_future in futures[idx + 1 :]:
                             remaining_future.cancel()
                         raise
-                    _record_page(page_rows)
+                    offset = _record_page(page_rows, offset)
                     if len(page_rows) < page_size and offset < total:
                         # Short page shifts subsequent offsets; discard speculatively
                         # fetched pages past the gap and continue from the real offset.
@@ -590,7 +592,7 @@ def _download_rows_paginated_body(
         while offset < total:
             url = _build_rows_page_url(dataset, config, split, offset=offset, page_size=page_size)
             data = _fetch_with_retry(url, on_retry=on_retry)
-            _record_page(
+            offset = _record_page(
                 _extract_page_rows(
                     data,
                     dataset=dataset,
@@ -598,7 +600,8 @@ def _download_rows_paginated_body(
                     split=split,
                     offset=offset,
                     total=total,
-                )
+                ),
+                offset,
             )
 
     # Only re-read partial_path when resuming; fresh downloads already hold every row.

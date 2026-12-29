@@ -260,12 +260,8 @@ async def run_concurrent_items(
                                     plugin_name,
                                     redact_urls(str(exc)),
                                 )
-            except BaseException as exc:
-                if (
-                    on_crash is None
-                    or not isinstance(exc, Exception)
-                    or isinstance(exc, abort_exceptions)
-                ):
+            except Exception as exc:
+                if on_crash is None or isinstance(exc, abort_exceptions):
                     _abort(exc)
                     raise
                 logger.error("%s item %d crashed: %s", plugin_name, idx, exc)
@@ -275,6 +271,9 @@ async def run_concurrent_items(
                     except BaseException as crash_exc:
                         _abort(crash_exc)
                         raise
+            except BaseException as exc:
+                _abort(exc)
+                raise
 
     workers = [asyncio.create_task(_worker()) for _ in range(worker_count)]
     try:

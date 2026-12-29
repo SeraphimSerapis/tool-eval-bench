@@ -1333,3 +1333,59 @@ async def test_run_concurrent_items_crash_fallback_abort_and_cancellation() -> N
     with pytest.raises(asyncio.CancelledError):
         await outer
     assert cleaned_up == 2
+
+
+def test_raise_for_transport_error_outcomes() -> None:
+    from tool_eval_bench.domain.plugin import TransportRejectedError, raise_for_transport_error
+
+    ok = ChatCompletionResult(content="valid answer")
+    assert raise_for_transport_error(ok) is ok
+
+    long_error = "[server error 401] " + ("x" * 250)
+    rejected = ChatCompletionResult(content=long_error, transport_error_status=401)
+    with pytest.raises(TransportRejectedError) as exc_info:
+        raise_for_transport_error(rejected)
+    assert str(exc_info.value) == f"server rejected the request with HTTP 401: {long_error[:200]}"
+
+    malformed = ChatCompletionResult(content="[malformed response]", malformed=True)
+    with pytest.raises(TransportRejectedError, match="not valid JSON"):
+        raise_for_transport_error(malformed)
+
+
+@pytest.mark.asyncio
+async def test_run_concurrent_items_reraises_cancelled_error_and_aborts_siblings() -> None:
+    import asyncio
+
+    from tool_eval_bench.plugins._runner import run_concurrent_items
+
+    sibling_started = asyncio.Event()
+    sibling_cancelled = asyncio.Event()
+    on_crash_called = False
+
+    async def eval_item(idx: int, item: int) -> int:
+        if idx == 0:
+            await sibling_started.wait()
+            raise asyncio.CancelledError("worker cancelled")
+        sibling_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            sibling_cancelled.set()
+            raise
+        return item
+
+    def record_crash(item: int, exc: Exception) -> int:
+        nonlocal on_crash_called
+        on_crash_called = True
+        return -1
+
+    with pytest.raises(asyncio.CancelledError, match="worker cancelled"):
+        await run_concurrent_items(
+            [0, 1, 2],
+            concurrency=2,
+            plugin_name="test",
+            evaluate_item=eval_item,
+            on_crash=record_crash,
+        )
+    assert sibling_cancelled.is_set()
+    assert not on_crash_called
