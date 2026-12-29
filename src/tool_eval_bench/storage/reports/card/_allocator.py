@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from tool_eval_bench.storage.reports.card._panels import HINT_H, GhostKind, missing_panel
+from tool_eval_bench.storage.reports.card._primitives import HINT_H, GhostKind, missing_panel
 from tool_eval_bench.storage.reports.card._theme import DECODE, GAP, PASS, PREFILL, TOOL, Box
 
 

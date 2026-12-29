@@ -90,9 +90,10 @@ class TestDeleteRuns:
         assert kept_report.exists()
         with RunRepository() as repo:
             assert repo.get(PARTIAL) is None
-            assert repo.get_traces(PARTIAL) == {}
+            assert repo.get_scenario_trace(PARTIAL, "TC-01") is None
             assert repo.get_checkpoints(PARTIAL) == []
             assert repo.get(KEEP) is not None
+            assert repo.get_scenario_trace(KEEP, "TC-01") == "trace"
             assert repo.get_checkpoints(KEEP) != []
 
     def test_unknown_ids_are_reported_as_missing(self, workdir: Path) -> None:

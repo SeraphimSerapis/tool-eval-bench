@@ -19,14 +19,7 @@ from typing import Any
 import httpx
 
 from tool_eval_bench.adapters.http_retry import (
-    DEFAULT_MAX_RATE_LIMIT_RETRIES,
-    DEFAULT_MAX_RETRIES,
-    RateLimitCoordinator,
-    RateLimitStatus,
     RetryingHTTPAdapter,
-    _backoff_delay,
-    _rate_limit_delay,
-    _retry_after_seconds,
     stream_error_is_infrastructure,
 )
 from tool_eval_bench.domain.adapters import (
@@ -67,17 +60,8 @@ class _ParameterFallbackRetry(Exception):
         self.payload = payload
 
 
-# Re-exported for callers and tests that reach for the retry policy through the
-# adapter module it used to live in.
 __all__ = [
-    "DEFAULT_MAX_RATE_LIMIT_RETRIES",
-    "DEFAULT_MAX_RETRIES",
     "OpenAICompatibleAdapter",
-    "RateLimitCoordinator",
-    "RateLimitStatus",
-    "_backoff_delay",
-    "_rate_limit_delay",
-    "_retry_after_seconds",
 ]
 
 
