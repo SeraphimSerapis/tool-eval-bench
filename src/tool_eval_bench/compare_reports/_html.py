@@ -31,21 +31,16 @@ HTML_HEAD = """<!DOCTYPE html>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
   <style>
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=Space+Grotesk:wght@500;600&amp;display=swap');
-    :root{{--primary:#0f172a}}
     body{{font-family:'Inter',system-ui,sans-serif}}
     .font-display{{font-family:'Space Grotesk','Inter',system-ui,sans-serif;font-weight:600}}
-    .score-card{{transition:transform .2s cubic-bezier(.4,0,.2,1)}}
-    .metric-bar{{height:6px;background:linear-gradient(90deg,#64748b,#0ea47a);border-radius:9999px}}
     .comparison-table th{{font-weight:700;color:#1e2937}}
     .section-header{{font-size:1.05rem;letter-spacing:-.015em}}
-    .verdict-win{{background:linear-gradient(135deg,#0ea47a,#15803d);color:#fff}}
     .model-label{{font-size:.75rem;font-weight:700;letter-spacing:.5px}}
     .stat-value{{font-feature-settings:"tnum"}}
     .light-card{{background:#fff;border:1px solid #94a3b8;box-shadow:0 2px 4px rgb(15 23 42 / .08)}}
     .diff-positive{{color:#15803d;font-weight:600}}
     .diff-negative{{color:#b91c1c;font-weight:600}}
     table{{border-collapse:separate;border-spacing:0}}
-    .scenario-row:hover{{background-color:#f8fafc}}
     .winner-badge{{background:#15803d;color:#fff;font-size:.65rem;padding:1px 9px;border-radius:9999px;font-weight:700;letter-spacing:.5px}}
   </style>
 </head>"""
@@ -572,12 +567,6 @@ def write_comparison_document(
       Generated comparison \u2022 Light theme \u2022 {esc(footer_label)} {esc(pair.date_str)}
     </div>""",
         "  </div>",
-        """  <script>
-    function initializeTailwind() {
-      document.documentElement.style.setProperty('--accent', '#0ea47a');
-    }
-    initializeTailwind();
-  </script>""",
         HTML_FOOTER,
     ]
     Path(out).write_text("\n".join(lines), encoding="utf-8")

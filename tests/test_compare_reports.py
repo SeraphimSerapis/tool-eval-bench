@@ -1472,3 +1472,45 @@ def test_compare_reports_renders_fallback_for_held_out_safety_warnings(
     assert "<tag>" not in rendered
     for part in expected_parts:
         assert part in rendered
+
+
+@pytest.mark.parametrize("kind", ["tool_eval", "summary"])
+def test_html_comparison_omits_dead_css_and_noop_inline_script(tmp_path: Path, kind: str) -> None:
+    out = tmp_path / f"{kind}.html"
+    if kind == "tool_eval":
+        generate_tool_eval_html(
+            _te_run(model_name="alpha", model_api="alpha", final_score=90),
+            _te_run(model_name="beta", model_api="beta", final_score=70),
+            str(out),
+        )
+    else:
+        generate_summary_html(
+            _sum_run(model_name="alpha", model_api="alpha", mean_score=90.0),
+            _sum_run(model_name="beta", model_api="beta", mean_score=70.0),
+            str(out),
+        )
+    html = out.read_text(encoding="utf-8")
+    for dead_token in (
+        "--primary",
+        ".score-card",
+        ".metric-bar",
+        ".verdict-win",
+        ".scenario-row:hover",
+        "initializeTailwind",
+        "--accent",
+    ):
+        assert dead_token not in html
+    assert '<script src="https://cdn.tailwindcss.com"></script>' in html
+    assert "<script>" not in html
+    for active_rule in (
+        ".font-display",
+        ".comparison-table th",
+        ".section-header",
+        ".model-label",
+        ".stat-value",
+        ".light-card",
+        ".diff-positive",
+        ".diff-negative",
+        ".winner-badge",
+    ):
+        assert active_rule in html
