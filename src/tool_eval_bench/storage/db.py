@@ -84,6 +84,18 @@ def _json_array_len(column: str, key: str) -> str:
     return f"CASE WHEN json_type({guarded}, '$.{key}') = 'array' THEN json_array_length({guarded}, '$.{key}') ELSE 0 END"
 
 
+def _summary_or_scores(summary_sql: str, scores_sql: str) -> str:
+    """Read compact summary fields when non-null, falling back to ``scores_json`` only when NULL.
+
+    Uses ``CASE WHEN ... IS NOT NULL`` rather than ``COALESCE`` so withheld runs
+    with ``"final_score": null`` inside ``leaderboard_summary_json`` never fall
+    back to ``scores_json``.
+    """
+    return (
+        f"CASE WHEN leaderboard_summary_json IS NOT NULL THEN {summary_sql} ELSE {scores_sql} END"
+    )
+
+
 def _safe_json_loads(raw: Any) -> dict[str, Any] | None:
     """Decode *raw* into a dict, returning None on malformed or non-object JSON."""
     if not raw:
@@ -894,10 +906,22 @@ class RunRepository:
                 _json_field("config_json", "scenario_count"),
                 _json_field("metadata_json", "label"),
                 _json_field("metadata_json", "backend"),
-                _json_field("scores_json", "final_score"),
-                _json_field("scores_json", "rating"),
-                _json_array_len("scores_json", "safety_warnings"),
-                _json_array_len("scores_json", "scenario_results"),
+                _summary_or_scores(
+                    _json_field("leaderboard_summary_json", "final_score"),
+                    _json_field("scores_json", "final_score"),
+                ),
+                _summary_or_scores(
+                    _json_field("leaderboard_summary_json", "rating"),
+                    _json_field("scores_json", "rating"),
+                ),
+                _summary_or_scores(
+                    _json_field("leaderboard_summary_json", "safety_warnings_count"),
+                    _json_array_len("scores_json", "safety_warnings"),
+                ),
+                _summary_or_scores(
+                    _json_field("leaderboard_summary_json", "scenario_results_count"),
+                    _json_array_len("scores_json", "scenario_results"),
+                ),
                 "CASE WHEN COALESCE(run_type, 'tool_eval') != 'tool_eval' THEN scores_json ELSE NULL END",
                 "CASE WHEN COALESCE(run_type, 'tool_eval') != 'tool_eval' THEN config_json ELSE NULL END",
             )
@@ -1074,14 +1098,20 @@ class RunRepository:
         params: tuple[str, ...] = (
             (session_id, exclude_run_id) if exclude_run_id is not None else (session_id,)
         )
+        final_score_sql = _summary_or_scores(
+            _json_field("leaderboard_summary_json", "final_score"),
+            _json_field("scores_json", "final_score"),
+        )
+        rating_sql = _summary_or_scores(
+            _json_field("leaderboard_summary_json", "rating"),
+            _json_field("scores_json", "rating"),
+        )
         query = (
-            "SELECT run_id, run_type, status, created_at, "
-            "CASE WHEN COALESCE(run_type, 'tool_eval') = 'tool_eval' "
-            "THEN json_extract(CASE WHEN json_valid(scores_json) THEN scores_json END, '$.final_score') "
-            "ELSE NULL END, "
-            "CASE WHEN COALESCE(run_type, 'tool_eval') = 'tool_eval' "
-            "THEN json_extract(CASE WHEN json_valid(scores_json) THEN scores_json END, '$.rating') "
-            "ELSE NULL END, "
+            "SELECT run_id, run_type, status, created_at, "  # noqa: S608 — static column expressions
+            f"CASE WHEN COALESCE(run_type, 'tool_eval') = 'tool_eval' "
+            f"THEN {final_score_sql} ELSE NULL END, "
+            f"CASE WHEN COALESCE(run_type, 'tool_eval') = 'tool_eval' "
+            f"THEN {rating_sql} ELSE NULL END, "
             "CASE WHEN COALESCE(run_type, 'tool_eval') != 'tool_eval' THEN scores_json ELSE NULL END "
             "FROM scenario_runs"
         )

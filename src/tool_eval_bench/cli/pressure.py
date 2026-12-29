@@ -151,7 +151,7 @@ async def _run_pressure_level(adapter: Any, run_scenarios: Any, **kwargs: Any) -
             await aclose()
 
 
-def _execute_pressure_level(
+async def _execute_pressure_level(
     console: Console,
     *,
     level_idx: int,
@@ -165,6 +165,9 @@ def _execute_pressure_level(
     scenario_ids: list[str],
     args: argparse.Namespace,
     extra_params: dict[str, Any] | None,
+    measure_client: Any,
+    tokenize_available: list[bool],
+    get_adapter: Any,
 ) -> _PressureLevelOutcome:
     from tool_eval_bench.runner.context_pressure import (
         ContextPressureConfig,
@@ -185,22 +188,18 @@ def _execute_pressure_level(
     progress_printed = False
     estimated: list[bool] = []
     try:
-        cal_loop = asyncio.new_event_loop()
-        try:
-            msgs, actual_fill = cal_loop.run_until_complete(
-                calibrate_pressure_messages(
-                    msgs,
-                    fill_tokens,
-                    base_url,
-                    model,
-                    api_key,
-                    client_factory=HTTPMeasurementClient,
-                    seed=level_seed,
-                    on_estimated=functools.partial(estimated.append, True),
-                )
-            )
-        finally:
-            cal_loop.close()
+        msgs, actual_fill = await calibrate_pressure_messages(
+            msgs,
+            fill_tokens,
+            base_url,
+            model,
+            api_key,
+            client_factory=HTTPMeasurementClient,
+            seed=level_seed,
+            on_estimated=functools.partial(estimated.append, True),
+            client=measure_client,
+            tokenize_available=tokenize_available,
+        )
 
         logger.info(
             "Sweep %d/%d: ratio=%.4f fill_target=%d actual=%d delta=%+d msg_pairs=%d",
@@ -216,21 +215,18 @@ def _execute_pressure_level(
         console.print(prefix, end="")
         progress_printed = True
 
-        adapter = _factory.build_adapter(base_url, **adapter_options(args))
-        summary = asyncio.run(
-            _run_pressure_level(
-                adapter,
-                _orchestrator.run_all_scenarios,
-                model=model,
-                base_url=base_url,
-                api_key=api_key,
-                scenarios=scenarios,
-                temperature=0.0,
-                timeout_seconds=effective_timeout,
-                extra_params=extra_params,
-                context_pressure_messages=msgs,
-                system_prompt=getattr(args, "system_prompt", None),
-            )
+        adapter = get_adapter()
+        summary = await _orchestrator.run_all_scenarios(
+            adapter,
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            scenarios=scenarios,
+            temperature=0.0,
+            timeout_seconds=effective_timeout,
+            extra_params=extra_params,
+            context_pressure_messages=msgs,
+            system_prompt=getattr(args, "system_prompt", None),
         )
         results_map = {sr.scenario_id: sr.status.value for sr in summary.scenario_results}
         excluded = {
@@ -454,27 +450,51 @@ def run_pressure_sweep(
     stop_tracker = _SweepStopTracker()
     interrupted = False
     stop_reason: str | None = None
+
+    async def _run_sweep_loop() -> None:
+        nonlocal stop_reason
+        adapter: Any | None = None
+        tokenize_available = [True]
+
+        def _get_adapter() -> Any:
+            nonlocal adapter
+            if adapter is None:
+                adapter = _factory.build_adapter(base_url, **adapter_options(args))
+            return adapter
+
+        try:
+            async with HTTPMeasurementClient(
+                base_url=base_url, api_key=api_key, timeout=10.0
+            ) as measure_client:
+                for idx, ratio in enumerate(levels):
+                    level = await _execute_pressure_level(
+                        console,
+                        level_idx=idx,
+                        total_levels=len(levels),
+                        ratio=ratio,
+                        context_size=context_size,
+                        model=model,
+                        base_url=base_url,
+                        api_key=api_key,
+                        scenarios=scenarios,
+                        scenario_ids=scenario_ids,
+                        args=args,
+                        extra_params=extra_params,
+                        measure_client=measure_client,
+                        tokenize_available=tokenize_available,
+                        get_adapter=_get_adapter,
+                    )
+                    level_results.append(level)
+                    stop_reason = stop_tracker.record(level)
+                    if stop_reason is not None:
+                        console.print(f"  [dim]··· stopped ({stop_reason})[/]")
+                        break
+        finally:
+            if adapter is not None and callable(aclose := getattr(adapter, "aclose", None)):
+                await aclose()
+
     try:
-        for idx, ratio in enumerate(levels):
-            level = _execute_pressure_level(
-                console,
-                level_idx=idx,
-                total_levels=len(levels),
-                ratio=ratio,
-                context_size=context_size,
-                model=model,
-                base_url=base_url,
-                api_key=api_key,
-                scenarios=scenarios,
-                scenario_ids=scenario_ids,
-                args=args,
-                extra_params=extra_params,
-            )
-            level_results.append(level)
-            stop_reason = stop_tracker.record(level)
-            if stop_reason is not None:
-                console.print(f"  [dim]··· stopped ({stop_reason})[/]")
-                break
+        asyncio.run(_run_sweep_loop())
     except KeyboardInterrupt:
         interrupted = True
         if level_results:

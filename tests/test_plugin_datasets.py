@@ -891,3 +891,76 @@ def test_dataset_loaders_place_partial_next_to_resolved_cache_path(
         ifeval_ds.load_dataset(force_download=True)
 
     assert seen_partials == [cache.with_name(f"{cache.stem}.partial.jsonl")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("plugin_kind", "secondary_split"),
+    [("mmlu", "dev"), ("mmlu_pro", "validation")],
+)
+async def test_mcq_plugins_load_test_and_exemplar_splits_concurrently(
+    monkeypatch: pytest.MonkeyPatch, plugin_kind: str, secondary_split: str
+) -> None:
+    import threading
+    from unittest.mock import AsyncMock
+
+    if plugin_kind == "mmlu":
+        from tool_eval_bench.plugins.mmlu import plugin as mod
+        from tool_eval_bench.plugins.mmlu.dataset import MMLUItem
+
+        sample = MMLUItem(0, "Q?", "anatomy", ["a", "b", "c", "d"], 0)
+        plugin_inst: Any = mod.MMLUPlugin()
+        extra_kw: dict[str, Any] = {}
+    else:
+        from tool_eval_bench.plugins.mmlu_pro import plugin as mod  # type: ignore[no-redef]
+        from tool_eval_bench.plugins.mmlu_pro.dataset import MMLUProItem
+
+        sample = MMLUProItem(0, "Q?", ["a", "b", "c", "d"], "A", 0, "math")
+        plugin_inst = mod.MMLUProPlugin()
+        extra_kw = {"dataset": "original"}
+
+    barrier = threading.Barrier(2, timeout=5.0)
+    seen_splits: list[str] = []
+    lock = threading.Lock()
+
+    def fake_load(split: str, **_kw: Any) -> list[Any]:
+        with lock:
+            seen_splits.append(split)
+        if barrier is not None:
+            barrier.wait()
+        return [sample]
+
+    monkeypatch.setattr(mod, "load_dataset", fake_load)
+    monkeypatch.setattr(mod, "run_mcq_benchmark", AsyncMock(return_value="ok"))
+
+    result = await plugin_inst.run(
+        AsyncMock(),
+        model="m",
+        base_url="http://localhost:8000",
+        n_shots=1,
+        limit=1,
+        **extra_kw,
+    )
+    assert result == "ok"
+    assert set(seen_splits) == {"test", secondary_split}
+
+    # With n_shots=0, only the test split is loaded.
+    seen_splits.clear()
+    barrier = None  # type: ignore[assignment]
+    monkeypatch.setattr(
+        mod,
+        "load_dataset",
+        lambda split, **_kw: (seen_splits.append(split), [sample])[1],
+    )
+    assert (
+        await plugin_inst.run(
+            AsyncMock(),
+            model="m",
+            base_url="http://localhost:8000",
+            n_shots=0,
+            limit=1,
+            **extra_kw,
+        )
+        == "ok"
+    )
+    assert seen_splits == ["test"]

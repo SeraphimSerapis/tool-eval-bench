@@ -425,27 +425,32 @@ def detect_effective_context_size(
     if getattr(args, "context_size", None):
         return int(args.context_size)
 
-    context_size = asyncio.run(
-        _cp.detect_context_size(
-            base_url,
-            model,
-            api_key,
-            client_factory=HTTPMeasurementClient,
-            reported_context=_cp.reported_context_window(run_context),
-        )
-    )
+    async def _detect() -> tuple[int | None, Any]:
+        async with HTTPMeasurementClient(
+            base_url=base_url, api_key=api_key, timeout=10.0
+        ) as client:
+            return await asyncio.gather(
+                _cp.detect_context_size(
+                    base_url,
+                    model,
+                    api_key,
+                    client_factory=HTTPMeasurementClient,
+                    reported_context=_cp.reported_context_window(run_context),
+                    client=client,
+                ),
+                _cp.detect_kv_capacity(
+                    base_url,
+                    api_key,
+                    metrics_url=getattr(args, "metrics_url", None),
+                    client_factory=HTTPMeasurementClient,
+                    client=client,
+                ),
+            )
+
+    context_size, kv_info = asyncio.run(_detect())
     if context_size is None:
         report_run_failed(console, missing_error)
         return None
-
-    kv_info = asyncio.run(
-        _cp.detect_kv_capacity(
-            base_url,
-            api_key,
-            metrics_url=getattr(args, "metrics_url", None),
-            client_factory=HTTPMeasurementClient,
-        )
-    )
     if kv_info is not None and kv_info.is_hybrid:
         if report_hybrid:
             console.print(

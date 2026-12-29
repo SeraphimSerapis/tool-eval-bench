@@ -128,14 +128,18 @@ class MMLUProPlugin(BenchmarkPlugin):
             all_items = list(preloaded.get("test", []))
             val_items = list(preloaded.get("validation", []))
         else:
-            all_items = await asyncio.to_thread(
-                load_dataset, "test", dataset=variant, on_progress=on_download
-            )
-            val_items = (
-                await asyncio.to_thread(load_dataset, "validation", dataset=variant)
-                if n_shots > 0
-                else []
-            )
+            if n_shots > 0:
+                all_items, val_items = await asyncio.gather(
+                    asyncio.to_thread(
+                        load_dataset, "test", dataset=variant, on_progress=on_download
+                    ),
+                    asyncio.to_thread(load_dataset, "validation", dataset=variant),
+                )
+            else:
+                all_items = await asyncio.to_thread(
+                    load_dataset, "test", dataset=variant, on_progress=on_download
+                )
+                val_items = []
 
         dataset_size = len(all_items)
         logger.info("Loaded %d MMLU-Pro (%s) test questions", dataset_size, variant)
