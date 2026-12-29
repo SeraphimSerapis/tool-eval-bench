@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from tool_eval_bench.domain.plugin import BenchmarkResult
 from tool_eval_bench.plugins._runner import escape_md_cell
-from tool_eval_bench.plugins.toolscale.aggregate import _label, _slices
-from tool_eval_bench.plugins.toolscale.grid import AXES, ERROR, TRUNCATED
+from tool_eval_bench.plugins.toolscale.aggregate import (
+    build_cell_index,
+    cell_key,
+    format_slice_label,
+    present_axes_from_details,
+    slices,
+)
+from tool_eval_bench.plugins.toolscale.grid import AXES, AXIS_BASELINES, ERROR, TRUNCATED
 
 # Failures listed in the Markdown report. Every item is still counted; past
 # this the list stops being readable and the cell tables carry the signal.
@@ -39,42 +46,13 @@ _AXIS_EFFECT_TEXT = {
 }
 
 
-def _report_present(d: dict[str, Any]) -> dict[str, list[str]]:
-    """The values of each condition axis a stored run swept."""
-    return {
-        "cue": d.get("cues", ["literal"]),
-        "density": d.get("densities", ["sparse"]),
-        "descriptions": d.get("descriptions", ["clean"]),
-    }
-
-
-def _cell_index(details: dict[str, Any]) -> dict[tuple[Any, ...], dict[str, Any]]:
-    baseline = {axis: values[0] for axis, values in AXES}
-    return {
-        (cell["count"], cell["similarity"], *(cell.get(a, baseline[a]) for a, _ in AXES)): cell
-        for cell in details.get("cells", [])
-    }
-
-
 def _cell(
-    details: dict[str, Any],
+    cell_index: Mapping[tuple[Any, ...], dict[str, Any]],
     count: int,
     level: str,
-    slice_: dict[str, str],
-    *,
-    cell_index: dict[tuple[Any, ...], dict[str, Any]] | None = None,
+    slice_: Mapping[str, str],
 ) -> dict[str, Any] | None:
-    if cell_index is not None:
-        return cell_index.get((count, level, *(slice_[a] for a, _ in AXES)))
-    baseline = {axis: values[0] for axis, values in AXES}
-    for cell in details.get("cells", []):
-        if (
-            cell["count"] == count
-            and cell["similarity"] == level
-            and all(cell.get(a, baseline[a]) == v for a, v in slice_.items())
-        ):
-            return cell
-    return None
+    return cell_index.get(cell_key(count, level, **slice_))
 
 
 def _entry_label(
@@ -84,9 +62,8 @@ def _entry_label(
     fallback: str | None = None,
 ) -> str:
     """A stored cell or effect's values on the varied axes, for a table's Slice column."""
-    baseline = {axis: values[0] for axis, values in AXES}
-    slice_ = {axis: entry.get(axis, baseline[axis]) for axis, _ in AXES}
-    return _label(slice_, present, skip=skip, fallback=fallback)
+    slice_ = {axis: entry.get(axis, AXIS_BASELINES[axis]) for axis, _ in AXES}
+    return format_slice_label(slice_, present, skip=skip, fallback=fallback)
 
 
 def _slice_heading(slice_: dict[str, str], present: dict[str, list[str]]) -> str:
@@ -103,13 +80,11 @@ def _signed(value: float) -> str:
 
 
 def _grid_table(
-    d: dict[str, Any],
+    cell_index: Mapping[tuple[Any, ...], dict[str, Any]],
     counts: list[int],
     levels: list[str],
     slice_: dict[str, str],
     render: Any,
-    *,
-    cell_index: dict[tuple[Any, ...], dict[str, Any]] | None = None,
 ) -> list[str]:
     lines = [
         "| Similarity | " + " | ".join(f"N={n}" for n in counts) + " |",
@@ -118,7 +93,7 @@ def _grid_table(
     for level in levels:
         row = []
         for count in counts:
-            cell = _cell(d, count, level, slice_, cell_index=cell_index)
+            cell = _cell(cell_index, count, level, slice_)
             row.append("" if cell is None else render(cell))
         lines.append(f"| {level} | " + " | ".join(row) + " |")
     lines.append("")
@@ -206,7 +181,7 @@ def _render_grids(
     counts: list[int],
     levels: list[str],
     present: dict[str, list[str]],
-    slices: list[dict[str, str]],
+    grid_slices: list[dict[str, str]],
 ) -> list[str]:
     if not counts or not levels:
         return []
@@ -219,36 +194,34 @@ def _render_grids(
         return text
 
     lines: list[str] = []
-    cell_index = _cell_index(d)
-    for slice_ in slices:
+    cell_index = build_cell_index(d)
+    for slice_ in grid_slices:
         heading = _slice_heading(slice_, present)
         lines.extend(
             [f"### Accuracy When a Tool Was Called ({heading})", ""]
             + _grid_table(
-                d,
+                cell_index,
                 counts,
                 levels,
                 slice_,
                 lambda c: f"{c['accuracy_when_called']:.1f}% ({c['correct']}/{c['called']})",
-                cell_index=cell_index,
             )
         )
         lines.extend(
             [f"### Call Rate ({heading})", ""]
             + _grid_table(
-                d,
+                cell_index,
                 counts,
                 levels,
                 slice_,
                 lambda c: (
                     f"{c['call_rate']:.1f}% ({c['called']}/{c['items'] - c['outcomes'].get('error', 0)})"
                 ),
-                cell_index=cell_index,
             )
         )
         lines.extend(
             [f"### Combined Accuracy ({heading})", ""]
-            + _grid_table(d, counts, levels, slice_, combined, cell_index=cell_index)
+            + _grid_table(cell_index, counts, levels, slice_, combined)
         )
     if trials > 1:
         lines.extend(
@@ -515,12 +488,12 @@ def render_report(result: BenchmarkResult) -> list[str]:
     d = result.details
     counts: list[int] = d.get("counts", [])
     levels: list[str] = d.get("similarities", [])
-    present = _report_present(d)
-    slices = _slices(present)
+    present = present_axes_from_details(d)
+    grid_slices = slices(present)
 
     return [
         *_render_summary(result, d, present),
-        *_render_grids(d, counts, levels, present, slices),
+        *_render_grids(d, counts, levels, present, grid_slices),
         *_render_effects(d, present),
         *_render_error_mix(d, present),
         *_render_diagnostics(d, counts, levels),

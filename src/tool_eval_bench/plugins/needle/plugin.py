@@ -19,6 +19,7 @@ from tool_eval_bench.domain.plugin import (
 from tool_eval_bench.plugins._runner import (
     ItemOutcome,
     accuracy_result_details,
+    build_plugin_extra_params,
     classify_item_outcome,
     escape_md_cell,
     item_outcome_fields,
@@ -101,11 +102,7 @@ class NeedlePlugin(BenchmarkPlugin):
         total_tokens = 0
         t_start = time.monotonic()
 
-        extra: dict[str, Any] = {}
-        if seed is not None:
-            extra["seed"] = seed
-        if extra_params:
-            extra.update(extra_params)
+        extra = build_plugin_extra_params(seed=seed, extra_params=extra_params)
 
         async def eval_one(idx: int, case: NeedleCase) -> dict[str, Any]:
             nonlocal total_tokens

@@ -8,14 +8,50 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS, ChatMessage
 
 logger = logging.getLogger(__name__)
+
+
+def parse_retry_after_header(
+    raw: str | None,
+    *,
+    now: datetime | None = None,
+) -> float | None:
+    """Parse an HTTP ``Retry-After`` header (delta-seconds or RFC HTTP-date).
+
+    Numeric values are returned as-is (including negative numbers) so callers
+    can distinguish an explicit negative header from an absent or unparseable
+    one. Past HTTP-dates are clamped to ``0.0``; empty, unparseable,
+    overflowing, or non-finite values return ``None``.
+    """
+    if not raw:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        delay = float(text)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(text)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        reference = now if now is not None else datetime.now(timezone.utc)
+        delay = max(0.0, (retry_at - reference).total_seconds())
+    if not math.isfinite(delay):
+        return None
+    return delay
 
 
 def optional_token_count(value: Any) -> int | None:

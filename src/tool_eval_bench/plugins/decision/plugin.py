@@ -32,7 +32,7 @@ from tool_eval_bench.domain.plugin import (
     OnPluginProgress,
 )
 from tool_eval_bench.domain.redaction import redact_urls
-from tool_eval_bench.plugins._runner import run_concurrent_items
+from tool_eval_bench.plugins._runner import completion_summary_fields, run_concurrent_items
 from tool_eval_bench.plugins.decision.evaluator import score_against_gold
 from tool_eval_bench.plugins.decision.metrics import (
     HIGH_CONFIDENCE,
@@ -279,6 +279,7 @@ def _summarize(rows: list[dict[str, Any]], info: DatasetInfo) -> dict[str, Any]:
     bins = reliability_bins(confidences, [r["correct"] for r in answered])
     request_ms = list({r["case_id"]: r["request_ms"] for r in answered}.values())
     cases = len({r["case_id"] for r in rows})
+    completion = completion_summary_fields(total=overall["total"], errors=errors)
     return {
         "dataset": info.dataset,
         "dataset_revision": info.revision,
@@ -286,13 +287,9 @@ def _summarize(rows: list[dict[str, Any]], info: DatasetInfo) -> dict[str, Any]:
         "dataset_license": info.license,
         "attribution": info.attribution,
         "correct": overall["correct"],
-        "total": overall["total"],
+        "total": completion["total"],
         "cases": cases,
-        "answered": len(answered),
-        "errors": errors,
-        "completion_rate": round(len(answered) / len(rows) * 100, 2) if rows else 0.0,
-        "status": "incomplete" if errors else "completed",
-        "incomplete": errors > 0,
+        **completion,
         "accuracy": overall["accuracy"],
         "kl": overall["kl"],
         "brier": overall["brier"],

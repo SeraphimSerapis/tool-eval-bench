@@ -916,3 +916,25 @@ def test_decision_audit_section_aligns_status_and_disagreement_note(
     assert row.endswith(f"| {expected_prob} | {expected_outcome} |")
     assert f"Audit: {expected_detail_status};" in detail_section
     assert "Semantic disagreement" not in detail_section
+
+
+def test_relative_report_path_handles_none_cross_month_and_cross_drive_fallback(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from tool_eval_bench.storage.reports._common import relative_report_path
+
+    month_a = tmp_path / "2026" / "03"
+    month_b = tmp_path / "2026" / "04"
+    target = str(month_a / "run1.md")
+
+    assert relative_report_path(target, None) == "run1.md"
+    assert relative_report_path(target, month_a) == "run1.md"
+    assert relative_report_path(target, month_b) == "../03/run1.md"
+
+    def _raise_value_error(*_args: object, **_kwargs: object) -> str:
+        raise ValueError("path is on mount 'D:', start on mount 'C:'")
+
+    monkeypatch.setattr(os.path, "relpath", _raise_value_error)
+    assert relative_report_path(target, month_b) == "run1.md"

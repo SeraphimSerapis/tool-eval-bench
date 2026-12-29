@@ -22,6 +22,7 @@ from tool_eval_bench.plugins._runner import (
     ItemOutcome,
     accuracy_interval_text,
     accuracy_result_details,
+    build_plugin_extra_params,
     classify_item_outcome,
     escape_md_cell,
     item_outcome_fields,
@@ -122,11 +123,7 @@ class GSM8KPlugin(BenchmarkPlugin):
             raise ValueError("GSM8K selected no questions to evaluate")
         logger.info("Evaluating %d questions (n_shots=%d)", total, n_shots)
 
-        extra: dict[str, Any] = {}
-        if seed is not None:
-            extra["seed"] = seed
-        if extra_params:
-            extra.update(extra_params)
+        extra = build_plugin_extra_params(seed=seed, extra_params=extra_params)
 
         t0 = time.monotonic()
 

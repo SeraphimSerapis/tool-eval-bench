@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from tool_eval_bench.plugins.hf_utils import (
     HFDatasetSpec,
+    OnDownloadProgress,
     download_hf_dataset,
     load_hf_dataset,
     load_jsonl_items,
+    partial_cache_path,
     read_cache_revision,
     save_jsonl_items,
 )
@@ -24,8 +25,6 @@ _REVISION = "966cd89545d6b6acfd7638bc708b98261ca58e84"
 
 _CACHE_DIR = Path("data") / "ifeval"
 _CACHE_FILE = _CACHE_DIR / "prompts.jsonl"
-
-OnDownloadProgress = Callable[[int, int], None]
 
 
 @dataclass(slots=True)
@@ -47,6 +46,12 @@ class IFEvalItem:
 
 def _find_cache_file() -> Path:
     return _CACHE_FILE
+
+
+def cache_paths() -> tuple[Path, Path]:
+    """Return ``(cache_path, partial_path)`` for the IFEval prompts split."""
+    cache_path = _find_cache_file()
+    return cache_path, partial_cache_path(cache_path)
 
 
 def _item_to_row(item: IFEvalItem) -> dict[str, Any]:
@@ -101,10 +106,6 @@ def _load_from_cache(path: Path) -> list[IFEvalItem]:
     return load_jsonl_items(path, _row_to_item)
 
 
-def _partial_path(cache_path: Path) -> Path:
-    return cache_path.with_name(f"{cache_path.stem}.partial.jsonl")
-
-
 def _download_dataset(
     on_progress: OnDownloadProgress | None = None,
     *,
@@ -114,7 +115,7 @@ def _download_dataset(
     resolved_cache = cache_path if cache_path is not None else _find_cache_file()
     return download_hf_dataset(
         _SPEC,
-        partial_path=_partial_path(resolved_cache),
+        partial_path=partial_cache_path(resolved_cache),
         on_progress=on_progress,
         rows_converter=_rows_to_items,
     )
@@ -126,11 +127,11 @@ def load_dataset(
     on_progress: OnDownloadProgress | None = None,
 ) -> list[IFEvalItem]:
     """Load IFEval items, downloading and caching if needed."""
-    cache_path = _find_cache_file()
+    cache_path, partial_path = cache_paths()
     return load_hf_dataset(
         _SPEC,
         cache_path=cache_path,
-        partial_path=_partial_path(cache_path),
+        partial_path=partial_path,
         force_download=force_download,
         on_progress=on_progress,
         download_fn=lambda on_progress=None: _download_dataset(

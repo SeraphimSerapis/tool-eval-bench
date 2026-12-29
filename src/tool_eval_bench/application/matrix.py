@@ -7,12 +7,11 @@ JSON sidecar, and Markdown+JSON-before-SQLite persistence.
 
 from __future__ import annotations
 
-import copy
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from statistics import mean, stdev
+from statistics import mean
 from typing import Any
 
 import yaml
@@ -21,11 +20,9 @@ from tool_eval_bench.adapters.requests import minimal_request
 from tool_eval_bench.application import run_queries
 from tool_eval_bench.application.finalization import finalize_completed_run
 from tool_eval_bench.domain.effort import (
-    deep_merge_extra_params,
-    effort_extra_params,
+    build_extra_params,
     is_hosted_openai_endpoint,
     is_litellm_backend,
-    resolve_effort_override_conflicts,
 )
 from tool_eval_bench.domain.matrix import (
     MatrixCellMetrics,
@@ -42,6 +39,7 @@ from tool_eval_bench.domain.redaction import (
     redact_value,
 )
 from tool_eval_bench.domain.scenarios import ModelScoreSummary, ScenarioReportMetadata
+from tool_eval_bench.domain.stats import aggregate_trials
 from tool_eval_bench.storage.reports import MarkdownReporter
 from tool_eval_bench.storage.reports import held_out_ids as _report_held_out_ids
 from tool_eval_bench.storage.reports.matrix import (
@@ -107,38 +105,21 @@ def build_cell_extra_params(
        rejected by :func:`plan_matrix_sweep`)
     4. per-cell ``cell.backend_kwargs`` (from ``--matrix-file``), merged last.
     """
-    extra: dict[str, Any] = copy.deepcopy(dict(base_extra_params or {}))
-    if cell.effort is not None:
-        effort_overlay = effort_extra_params(
-            cell.effort,
-            wire_format=wire_format,
-            backend=backend,
-            base_url=base_url,
-            model=model,
-            effort_target=effort_target,
-        )
-        extra = deep_merge_extra_params(extra, effort_overlay)
-
-    for attr, key in (
-        ("top_p", "top_p"),
-        ("top_k", "top_k"),
-        ("min_p", "min_p"),
-        ("repeat_penalty", "repetition_penalty"),
-    ):
-        val = getattr(cell, attr)
-        if val is not None:
-            extra[key] = val
-
-    if cell.max_tokens is not None:
-        extra["max_tokens"] = cell.max_tokens
-
-    if base_backend_kwargs:
-        extra = resolve_effort_override_conflicts(extra, base_backend_kwargs)
-
-    if cell.backend_kwargs:
-        extra = resolve_effort_override_conflicts(extra, cell.backend_kwargs)
-
-    return extra
+    return build_extra_params(
+        base_extra_params=base_extra_params,
+        effort=cell.effort,
+        wire_format=wire_format,
+        backend=backend,
+        base_url=base_url,
+        model=model,
+        effort_target=effort_target,
+        top_p=cell.top_p,
+        top_k=cell.top_k,
+        min_p=cell.min_p,
+        repeat_penalty=cell.repeat_penalty,
+        max_tokens=cell.max_tokens,
+        backend_kwargs_layers=(base_backend_kwargs, cell.backend_kwargs),
+    )
 
 
 def resolve_matrix_wire_cells(
@@ -206,14 +187,6 @@ def _trial_completion_tokens(summary: ModelScoreSummary) -> int | None:
     if not vals:
         return None
     return sum(vals)
-
-
-def _median_float(values: Sequence[float]) -> float:
-    ordered = sorted(values)
-    n = len(ordered)
-    if n % 2 == 1:
-        return ordered[n // 2]
-    return (ordered[n // 2 - 1] + ordered[n // 2]) / 2.0
 
 
 def summarize_cell_trials(
@@ -301,63 +274,29 @@ def summarize_cell_trials(
         )
 
     # Multi-trial aggregation (exact B6 flake definition: pass_at_k and not pass_hat_k).
-    points_by_scenario: dict[str, list[int]] = {}
-    for summary in summaries:
-        for result in summary.scenario_results:
-            graded = points_by_scenario.setdefault(result.scenario_id, [])
-            if not result.is_infrastructure_failure:
-                graded.append(result.points)
-
-    gradable_scenarios = 0
-    pass_at_k_count = 0
-    pass_hat_k_count = 0
-    flaky_ids: list[str] = []
-    for sid, pts in points_by_scenario.items():
-        if not pts:
-            continue
-        gradable_scenarios += 1
-        passed_once = any(p == 2 for p in pts)
-        passed_always = all(p == 2 for p in pts)
-        pass_at_k_count += int(passed_once)
-        pass_hat_k_count += int(passed_always)
-        if passed_once and not passed_always:
-            flaky_ids.append(sid)
-
-    pass_at_k = (
-        round(100.0 * pass_at_k_count / gradable_scenarios, 1) if gradable_scenarios else 0.0
+    resolved_agg = (
+        agg
+        if agg and "final_score_mean" in agg and "per_scenario" in agg
+        else aggregate_trials(summaries)
     )
-    pass_hat_k = (
-        round(100.0 * pass_hat_k_count / gradable_scenarios, 1) if gradable_scenarios else 0.0
-    )
-    reliability_gap = round(pass_at_k - pass_hat_k, 1)
+    per_scenario = resolved_agg["per_scenario"]
+    gradable_scenarios = len(per_scenario)
+    flaky_ids = [
+        sid for sid, stats in per_scenario.items() if stats["pass_at_k"] and not stats["pass_hat_k"]
+    ]
+    pass_at_k = float(resolved_agg["pass_at_k"])
+    pass_hat_k = float(resolved_agg["pass_hat_k"])
+    reliability_gap = float(resolved_agg["reliability_gap"])
     flake_count = len(flaky_ids)
 
     scores = [float(s.final_score) for s in summaries if s.final_score is not None]
-    if agg and "final_score_mean" in agg:
-        final_mean = agg["final_score_mean"]
-        final_std = agg["final_score_stddev"] if len(scores) >= 2 else None
-        final_med = agg["final_score_median"]
-        raw_ci = agg.get("final_score_ci95")
-        final_ci = (float(raw_ci[0]), float(raw_ci[1])) if raw_ci is not None else None
-        pts_mean = agg.get("total_points_mean")
-        pts_std = agg.get("total_points_stddev")
-    else:
-        if len(scores) >= 2:
-            final_mean = round(mean(scores), 1)
-            final_std = round(stdev(scores), 1)
-            final_med = round(_median_float(scores), 1)
-            final_ci = None
-        elif len(scores) == 1:
-            final_mean = round(scores[0], 1)
-            final_std = None
-            final_med = final_mean
-            final_ci = None
-        else:
-            final_mean = final_std = final_med = None
-            final_ci = None
-        all_pts = [float(s.total_points) for s in summaries]
-        pts_mean = round(mean(all_pts), 1)
-        pts_std = round(stdev(all_pts), 1) if len(all_pts) >= 2 else 0.0
+    final_mean = resolved_agg["final_score_mean"]
+    final_std = resolved_agg["final_score_stddev"] if len(scores) >= 2 else None
+    final_med = resolved_agg["final_score_median"]
+    raw_ci = resolved_agg.get("final_score_ci95")
+    final_ci = (float(raw_ci[0]), float(raw_ci[1])) if raw_ci is not None else None
+    pts_mean = resolved_agg.get("total_points_mean")
+    pts_std = resolved_agg.get("total_points_stddev")
 
     full_coverage = (
         completed_trials == planned_trials

@@ -779,6 +779,49 @@ def test_retry_after_handles_floats_clamping_http_dates_and_bad_headers(retry_ur
     assert 5.0 <= slept[3] <= 15.0
 
 
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        ("Mon, 19 Oct 12345678901234567890 12:00:00 GMT", 7.5),  # OverflowError
+        ("-5", 7.5),
+        ("Sun, 01 Jan 2000 00:00:00 GMT", 0.0),
+        ("Sun, 01 Jan 2000 00:00:00", 0.0),  # naive past HTTP-date
+        ("NaN", 7.5),
+        ("inf", 7.5),
+        ("-inf", 7.5),
+        ("   ", 7.5),
+        (None, 7.5),
+    ],
+    ids=[
+        "overflow-year",
+        "negative",
+        "past-gmt",
+        "naive-past",
+        "nan",
+        "inf",
+        "neg-inf",
+        "whitespace",
+        "none",
+    ],
+)
+def test_parse_retry_after_edge_cases(header: str | None, expected: float) -> None:
+    from tool_eval_bench.plugins import hf_utils
+
+    assert hf_utils._parse_retry_after(header, 7.5) == expected
+
+
+def test_parse_retry_after_accepts_future_naive_http_date() -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from tool_eval_bench.plugins import hf_utils
+
+    future_naive = (datetime.now(timezone.utc) + timedelta(seconds=12)).strftime(
+        "%a, %d %b %Y %H:%M:%S"
+    )
+    wait = hf_utils._parse_retry_after(future_naive, 7.5)
+    assert 5.0 <= wait <= 15.0
+
+
 # -- Datasets load status, partial sidecar provenance, and atomic cache commit --
 
 

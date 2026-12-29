@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from tool_eval_bench.plugins.hf_utils import (
     HFDatasetSpec,
+    OnDownloadProgress,
     download_hf_dataset,
     load_hf_dataset,
     load_jsonl_items,
+    partial_cache_path,
     read_cache_revision,
     save_jsonl_items,
 )
@@ -50,8 +52,6 @@ CATEGORIES: tuple[str, ...] = (
 _CATEGORY_SET = frozenset(CATEGORIES)
 _PAGE_SIZE = 100
 _CACHE_DIR = Path("data") / "mmlu_pro"
-
-OnDownloadProgress = Callable[[int, int], None]
 
 
 def validate_dataset(dataset: str) -> str:
@@ -121,7 +121,13 @@ def _find_cache_file(split: str = "test", dataset: str = DEFAULT_DATASET) -> Pat
 
 
 def _partial_cache_file(split: str = "test", dataset: str = DEFAULT_DATASET) -> Path:
-    return _CACHE_DIR / validate_dataset(dataset) / f"{split}.partial.jsonl"
+    return partial_cache_path(_find_cache_file(split, dataset))
+
+
+def cache_paths(split: str = "test", dataset: str = DEFAULT_DATASET) -> tuple[Path, Path]:
+    """Return ``(cache_path, partial_path)`` for the requested MMLU-Pro split and variant."""
+    cache_path = _find_cache_file(split, dataset)
+    return cache_path, partial_cache_path(cache_path)
 
 
 def _item_to_row(item: MMLUProItem) -> dict[str, Any]:

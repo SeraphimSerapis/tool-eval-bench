@@ -1041,3 +1041,41 @@ def test_cli_helpers_and_arg_validation_handle_null_paths_deep_json_and_unclosed
     parsed = _parse_dotenv('A="unclosed\n' + "B=1\n" * 4000)
     assert parsed == {"B": "1"}
     assert time.perf_counter() - t0 < 1.0
+
+
+def test_build_extra_params_precedence_and_emit_event_strict_json(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+
+    from tool_eval_bench.cli.helpers import emit_event
+    from tool_eval_bench.domain.effort import build_extra_params
+
+    merged = build_extra_params(
+        base_extra_params={"chat_template_kwargs": {"add_generation_prompt": True}},
+        no_think=True,
+        effort="high",
+        wire_format="openai",
+        base_url="http://localhost:8000/v1",
+        top_p=0.95,
+        repeat_penalty=1.1,
+        max_tokens=2048,
+        backend_kwargs_layers=(
+            {"chat_template_kwargs": {"reasoning_effort": "low"}, "top_p": 0.8},
+            {"max_tokens": 4096},
+        ),
+    )
+    assert merged["top_p"] == 0.8
+    assert merged["repetition_penalty"] == 1.1
+    assert merged["max_tokens"] == 4096
+    assert "reasoning_effort" not in merged
+    assert merged["chat_template_kwargs"] == {
+        "add_generation_prompt": True,
+        "enable_thinking": False,
+        "reasoning_effort": "low",
+    }
+
+    emit_event({"event": "ping", "value": 1})
+    assert json.loads(capsys.readouterr().err.strip()) == {"event": "ping", "value": 1}
+    with pytest.raises(ValueError):
+        emit_event({"event": "bad", "score": float("nan")}, allow_nan=False)

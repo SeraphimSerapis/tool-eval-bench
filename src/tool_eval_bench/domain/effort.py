@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import copy
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import urlparse
 
@@ -315,6 +315,62 @@ def resolve_effort_override_conflicts(
     elif explicit_nested and "reasoning_effort" in merged:
         merged.pop("reasoning_effort", None)
     return merged
+
+
+def build_extra_params(
+    *,
+    base_extra_params: Mapping[str, Any] | None = None,
+    no_think: bool = False,
+    effort: str | None = None,
+    wire_format: str = "openai",
+    backend: str | None = None,
+    base_url: str = "",
+    model: str = "",
+    effort_target: str = "auto",
+    top_p: float | None = None,
+    top_k: int | None = None,
+    min_p: float | None = None,
+    repeat_penalty: float | None = None,
+    max_tokens: int | None = None,
+    backend_kwargs_layers: Sequence[Mapping[str, Any] | None] = (),
+) -> dict[str, Any]:
+    """Assemble ``extra_params`` from thinking, effort, sampling, and backend-kwargs layers.
+
+    Precedence:
+    1. ``base_extra_params``
+    2. ``no_think`` (``chat_template_kwargs.enable_thinking = False``)
+    3. ``effort`` resolved for the endpoint wire format and target
+    4. sampling & token-ceiling flags (``top_p``, ``top_k``, ``min_p``,
+       ``repeat_penalty`` -> ``repetition_penalty``, ``max_tokens``)
+    5. each mapping in ``backend_kwargs_layers`` in order, resolving
+       ``reasoning_effort`` placement conflicts so explicit kwargs win.
+    """
+    extra: dict[str, Any] = copy.deepcopy(dict(base_extra_params or {}))
+    if no_think:
+        extra = deep_merge_extra_params(extra, {"chat_template_kwargs": {"enable_thinking": False}})
+    if effort is not None:
+        effort_overlay = effort_extra_params(
+            effort,
+            wire_format=wire_format,
+            backend=backend,
+            base_url=base_url,
+            model=model,
+            effort_target=effort_target,
+        )
+        extra = deep_merge_extra_params(extra, effort_overlay)
+    for key, val in (
+        ("top_p", top_p),
+        ("top_k", top_k),
+        ("min_p", min_p),
+        ("repetition_penalty", repeat_penalty),
+        ("max_tokens", max_tokens),
+    ):
+        if val is not None:
+            extra[key] = val
+    for layer in backend_kwargs_layers:
+        if layer:
+            extra = resolve_effort_override_conflicts(extra, layer)
+    return extra
 
 
 def extract_effort_label(extra_params: Mapping[str, Any] | None) -> str | None:

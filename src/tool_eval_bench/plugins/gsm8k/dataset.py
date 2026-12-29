@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from tool_eval_bench.plugins.hf_utils import (
     HFDatasetSpec,
+    OnDownloadProgress,
     download_hf_dataset,
     load_hf_dataset,
     load_jsonl_items,
+    partial_cache_path,
     read_cache_revision,
     save_jsonl_items,
 )
@@ -28,8 +29,6 @@ _REVISION = "740312add88f781978c0658806c59bc2815b9866"
 
 _CACHE_DIR = Path("data") / "gsm8k"
 _CACHE_FILE = _CACHE_DIR / "test.jsonl"
-
-OnDownloadProgress = Callable[[int, int], None]
 
 
 @dataclass(slots=True)
@@ -67,6 +66,12 @@ def _find_cache_file() -> Path:
     if pkg_path.exists():
         return pkg_path
     return cwd_path
+
+
+def cache_paths() -> tuple[Path, Path]:
+    """Return ``(cache_path, partial_path)`` for the GSM8K test split."""
+    cache_path = _find_cache_file()
+    return cache_path, partial_cache_path(cache_path)
 
 
 def _rows_to_items(rows: list[dict[str, Any]]) -> list[GSM8KItem]:
@@ -129,10 +134,6 @@ def _save_to_cache(path: Path, items: list[GSM8KItem]) -> None:
     save_jsonl_items(path, items, _item_to_row)
 
 
-def _partial_path(cache_path: Path) -> Path:
-    return cache_path.with_name(f"{cache_path.stem}.partial.jsonl")
-
-
 def _download_dataset(
     *,
     cache_path: Path | None = None,
@@ -142,7 +143,7 @@ def _download_dataset(
     resolved_cache = cache_path if cache_path is not None else _find_cache_file()
     return download_hf_dataset(
         _SPEC,
-        partial_path=_partial_path(resolved_cache),
+        partial_path=partial_cache_path(resolved_cache),
         on_progress=on_progress,
         rows_converter=_rows_to_items,
     )
@@ -154,11 +155,11 @@ def load_dataset(
     on_progress: OnDownloadProgress | None = None,
 ) -> list[GSM8KItem]:
     """Load GSM8K test split, downloading from HuggingFace if not cached."""
-    cache_path = _find_cache_file()
+    cache_path, partial_path = cache_paths()
     return load_hf_dataset(
         _SPEC,
         cache_path=cache_path,
-        partial_path=_partial_path(cache_path),
+        partial_path=partial_path,
         force_download=force_download,
         on_progress=on_progress,
         download_fn=lambda on_progress=None: _download_dataset(

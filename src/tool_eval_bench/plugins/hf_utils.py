@@ -15,12 +15,10 @@ from __future__ import annotations
 
 import contextvars
 import dataclasses
-import email.utils
 import hashlib
 import http.client
 import json
 import logging
-import math
 import os
 import tempfile
 import threading
@@ -30,12 +28,13 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Generic, TypeVar
 
 import httpx
+
+from tool_eval_bench.domain.adapters import parse_retry_after_header
 
 ItemT = TypeVar("ItemT")
 
@@ -58,6 +57,11 @@ OnRetry = Callable[[int, int, float], None]  # (attempt, max_retries, wait_secon
 
 _PARTIAL_LOCKS: dict[Path, threading.Lock] = {}
 _PARTIAL_LOCKS_GUARD = threading.Lock()
+
+
+def partial_cache_path(cache_path: Path) -> Path:
+    """Return the companion ``*.partial.jsonl`` resume file beside *cache_path*."""
+    return cache_path.with_name(f"{cache_path.stem}.partial.jsonl")
 
 
 def _get_partial_lock(partial_path: Path) -> threading.Lock:
@@ -87,24 +91,10 @@ def atomic_write_text(path: Path, content: str) -> None:
 
 def _parse_retry_after(header_value: str | None, fallback: float) -> float:
     """Parse an HTTP ``Retry-After`` header (delta-seconds or HTTP-date)."""
-    if not header_value:
+    seconds = parse_retry_after_header(header_value)
+    if seconds is None or seconds < 0:
         return fallback
-    text = header_value.strip()
-    if not text:
-        return fallback
-    try:
-        seconds = float(text)
-    except ValueError:
-        try:
-            target = email.utils.parsedate_to_datetime(text)
-        except (TypeError, ValueError):
-            return fallback
-        if target.tzinfo is None:
-            target = target.replace(tzinfo=timezone.utc)
-        seconds = (target - datetime.now(timezone.utc)).total_seconds()
-    if not math.isfinite(seconds):
-        return fallback
-    return max(0.0, min(seconds, _MAX_BACKOFF_S))
+    return min(seconds, _MAX_BACKOFF_S)
 
 
 def _decode_json_object(raw: bytes, url: str) -> dict[str, Any]:

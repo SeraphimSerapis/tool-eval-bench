@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import json
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -34,8 +33,10 @@ from tool_eval_bench.cli import run_io as _run_io
 from tool_eval_bench.cli import scored_runners as _scored_runners
 from tool_eval_bench.cli.headless import emit_run_failed, exit_invalid_arguments
 from tool_eval_bench.cli.held_out import held_out_ids as _held_out_ids
+from tool_eval_bench.cli.helpers import emit_event
 from tool_eval_bench.cli.probe import PreflightOutcome
 from tool_eval_bench.cli.session_setup import _Target
+from tool_eval_bench.domain.effort import build_extra_params
 from tool_eval_bench.domain.matrix import (
     CellStatus,
     MatrixCellOutcome,
@@ -59,11 +60,6 @@ class _ActiveCell:
     cell_args: argparse.Namespace | None = None
 
 
-def _emit_event(event: dict[str, Any]) -> None:
-    sys.stderr.write(json.dumps(event) + "\n")
-    sys.stderr.flush()
-
-
 def _base_extra_for_matrix(
     args: argparse.Namespace, parser: argparse.ArgumentParser
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -74,10 +70,8 @@ def _base_extra_for_matrix(
     is applied AFTER non-swept base parameters so precedence matches ``run``
     mode (while swept keys in ``--backend-kwargs`` are rejected up front).
     """
-    extra: dict[str, Any] = {}
-    if getattr(args, "no_think", False):
-        extra["chat_template_kwargs"] = {"enable_thinking": False}
-    bk = _arg_validation._parse_backend_kwargs_dict(args, parser)
+    extra = build_extra_params(no_think=bool(getattr(args, "no_think", False)))
+    bk = _arg_validation.parse_backend_kwargs_dict(args, parser)
     return extra, bk
 
 
@@ -420,7 +414,7 @@ def run_matrix_sweep(
     scenario_selector = _arg_validation._scenario_selector_label(pristine_args)
 
     if args.json:
-        _emit_event(
+        emit_event(
             {
                 "event": "matrix_start",
                 "model": target.display_name,
@@ -457,7 +451,7 @@ def run_matrix_sweep(
         for idx, (cell, cell_extra) in enumerate(resolved_cells, start=1):
             active = _ActiveCell(cell=cell, collected=[], started=time.monotonic())
             if args.json:
-                _emit_event(
+                emit_event(
                     {
                         "event": "matrix_cell_start",
                         "cell_id": cell.cell_id,
@@ -507,7 +501,7 @@ def run_matrix_sweep(
                         outcomes.append(outcome)
                         active = None
                         if args.json:
-                            _emit_event(
+                            emit_event(
                                 {
                                     "event": f"matrix_cell_{status}",
                                     "cell_id": cell.cell_id,
@@ -588,7 +582,7 @@ def run_matrix_sweep(
                 outcomes.append(outcome)
                 active = None
                 if args.json:
-                    _emit_event(
+                    emit_event(
                         {
                             "event": "matrix_cell_error",
                             "cell_id": cell.cell_id,
@@ -627,7 +621,7 @@ def run_matrix_sweep(
             outcomes.append(outcome)
             active = None
             if args.json:
-                _emit_event(
+                emit_event(
                     {
                         "event": "matrix_cell_complete",
                         "cell_id": cell.cell_id,

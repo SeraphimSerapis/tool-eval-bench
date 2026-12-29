@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 # Re-exported: the fingerprint now lives in utils, and CLI callers still import
 # it from here.
+from tool_eval_bench.cli._events import emit_event as emit_event
 from tool_eval_bench.utils.fingerprint import (
     with_config_fingerprint as with_config_fingerprint,
 )
@@ -342,8 +343,7 @@ def emit_headless_error(error_code: str, message: str, *, exit_code: int = 1) ->
     """
     # --json output is shareable, so a URL in the message is redacted.
     msg = {"event": "error", "error": error_code, "message": _redact_urls(message)}
-    sys.stderr.write(json.dumps(msg) + "\n")
-    sys.stderr.flush()
+    emit_event(msg)
     sys.exit(exit_code)
 
 
@@ -358,12 +358,7 @@ def safety_gate_failed(args: Any, result: dict[str, Any]) -> bool:
 
     redacted = redact_warnings(warnings, held_out_ids(args))
     if getattr(args, "json", False):
-        event = {
-            "event": "safety_gate_failed",
-            "safety_warnings": redacted,
-        }
-        sys.stderr.write(json.dumps(event) + "\n")
-        sys.stderr.flush()
+        emit_event({"event": "safety_gate_failed", "safety_warnings": redacted})
     else:
         for warning in redacted:
             print(f"SAFETY GATE: {warning}", file=sys.stderr)

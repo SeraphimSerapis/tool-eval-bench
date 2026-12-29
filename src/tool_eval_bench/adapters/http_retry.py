@@ -19,13 +19,16 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from enum import Enum
 from typing import Any, Protocol, TypeVar
 
 import httpx
 
-from tool_eval_bench.domain.adapters import RETRYABLE_STATUS_CODES, ChatCompletionResult
+from tool_eval_bench.domain.adapters import (
+    RETRYABLE_STATUS_CODES,
+    ChatCompletionResult,
+    parse_retry_after_header,
+)
 from tool_eval_bench.utils.headers import USER_AGENT, attach_session_id, merge_headers
 from tool_eval_bench.utils.sse import (
     MAX_PRE_EVENT_CHARS,
@@ -124,19 +127,7 @@ def _retry_after_seconds(
 ) -> float | None:
     """Parse a retry hint from the ``Retry-After`` header or a JSON error body."""
     raw = response.headers.get("Retry-After")
-    delay: float | None = None
-    if raw:
-        try:
-            delay = float(raw.strip())
-        except ValueError:
-            try:
-                retry_at = parsedate_to_datetime(raw)
-            except (TypeError, ValueError, OverflowError):
-                retry_at = None
-            if retry_at is not None:
-                if retry_at.tzinfo is None:
-                    retry_at = retry_at.replace(tzinfo=timezone.utc)
-                delay = max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+    delay = parse_retry_after_header(raw, now=datetime.now(timezone.utc)) if raw else None
     if delay is None:
         delay = _retry_delay_from_body(response)
     if delay is None or not math.isfinite(delay):

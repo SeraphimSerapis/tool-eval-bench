@@ -35,8 +35,14 @@ from tool_eval_bench.cli import (
 from tool_eval_bench.cli import (
     server as _server,
 )
-from tool_eval_bench.cli.arg_validation import _build_extra_params, _validate_scenario_selection
+from tool_eval_bench.cli.arg_validation import (
+    _validate_scenario_selection,
+    build_cli_extra_params,
+)
 from tool_eval_bench.cli.headless import report_run_failed
+from tool_eval_bench.cli.helpers import (
+    emit_event,
+)
 from tool_eval_bench.cli.helpers import (
     emit_headless_error as _headless_error,
 )
@@ -284,8 +290,7 @@ def _resolve_endpoint(
     backend = detection.backend
     if detection.server_name:
         if args.json:
-            sys.stderr.write(json.dumps({"event": "backend_detected", "backend": backend}) + "\n")
-            sys.stderr.flush()
+            emit_event({"event": "backend_detected", "backend": backend})
         else:
             console.print(f"[dim]  Detected backend: {escape(detection.server_name)}[/]")
 
@@ -417,7 +422,7 @@ def _resolve_target(
             console.print()
 
     _detect_decision_judge_model(args, console)
-    extra_params = _build_extra_params(
+    extra_params = build_cli_extra_params(
         args,
         parser,
         wire_format=wire_format,
@@ -534,7 +539,7 @@ def _ready_target(target: _Target, probe_headers: Mapping[str, str]) -> _Target:
     args, console = target.args, target.console
     if not args.decision_bench_only:
         probe_extra = (
-            _build_extra_params(args, target.parser, include_effort=False)
+            build_cli_extra_params(args, target.parser, include_effort=False)
             if _matrix_requested(args) and getattr(args, "effort", None) is not None
             else target.extra_params
         )

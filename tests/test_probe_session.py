@@ -1387,7 +1387,7 @@ def test_check_cache_and_latency_and_run_probe_mode(
 
     def fake_cache(*a: object, **kw: object) -> LatencyProbeReport:
         seen_cache_kw.update(kw)
-        probe._emit_probe_event(  # noqa: SLF001
+        probe.emit_event(
             {"event": "cache_latency_probe", "status": "ok", **sample_report.to_dict()}
         )
         return sample_report

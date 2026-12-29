@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from tool_eval_bench.plugins.hf_utils import (
     HFDatasetSpec,
+    OnDownloadProgress,
     download_hf_dataset,
     load_hf_dataset,
     load_jsonl_items,
+    partial_cache_path,
     read_cache_revision,
     save_jsonl_items,
 )
@@ -24,8 +25,6 @@ _REVISION = "c30699e8356da336a370243923dbaf21066bb9fe"
 _CACHE_DIR = Path("data") / "mmlu"
 _CACHE_TEST = _CACHE_DIR / "test.jsonl"
 _CACHE_DEV = _CACHE_DIR / "dev.jsonl"
-
-OnDownloadProgress = Callable[[int, int], None]
 
 # 57 MMLU subjects -> 4 categories
 SUBJECT_CATEGORIES: dict[str, str] = {
@@ -124,6 +123,12 @@ def _find_cache_file(split: str = "test") -> Path:
     return _CACHE_TEST if split == "test" else _CACHE_DEV
 
 
+def cache_paths(split: str = "test") -> tuple[Path, Path]:
+    """Return ``(cache_path, partial_path)`` for the requested MMLU split."""
+    cache_path = _find_cache_file(split)
+    return cache_path, partial_cache_path(cache_path)
+
+
 def _item_to_row(item: MMLUItem) -> dict[str, Any]:
     return {
         "index": item.index,
@@ -179,10 +184,6 @@ def _load_from_cache(path: Path) -> list[MMLUItem]:
     return load_jsonl_items(path, _row_to_item)
 
 
-def _partial_path(cache_path: Path) -> Path:
-    return cache_path.with_name(f"{cache_path.stem}.partial.jsonl")
-
-
 def _download_dataset(
     split: str = "test",
     on_progress: OnDownloadProgress | None = None,
@@ -194,7 +195,7 @@ def _download_dataset(
     return download_hf_dataset(
         _SPEC,
         split=split,
-        partial_path=_partial_path(resolved_cache),
+        partial_path=partial_cache_path(resolved_cache),
         on_progress=on_progress,
         rows_converter=_rows_to_items,
     )
@@ -207,11 +208,11 @@ def load_dataset(
     on_progress: OnDownloadProgress | None = None,
 ) -> list[MMLUItem]:
     """Load MMLU items, downloading and caching if needed."""
-    cache_path = _find_cache_file(split)
+    cache_path, partial_path = cache_paths(split)
     return load_hf_dataset(
         _SPEC,
         cache_path=cache_path,
-        partial_path=_partial_path(cache_path),
+        partial_path=partial_path,
         split=split,
         force_download=force_download,
         on_progress=on_progress,

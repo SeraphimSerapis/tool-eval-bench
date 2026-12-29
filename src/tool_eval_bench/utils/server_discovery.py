@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 
 from tool_eval_bench.utils.metadata import backend_from_response
+from tool_eval_bench.utils.model_discovery import fetch_models_response, is_model_listing_payload
 
 # Ports to scan on localhost. Order matters: first match wins.
 DISCOVERY_PORTS: list[tuple[int, str, str]] = [
@@ -45,18 +46,14 @@ def _is_model_listing(resp: httpx.Response) -> bool:
         body = resp.json()
     except ValueError:
         return False
-    return isinstance(body, dict) and any(
-        isinstance(body.get(key), list) for key in ("data", "models")
-    )
+    return is_model_listing_payload(body)
 
 
 async def _probe_port(client: httpx.AsyncClient, port: int) -> tuple[str, str, str, int] | None:
     """Probe one localhost port for an OpenAI-compatible model listing."""
     url = f"http://localhost:{port}"
     try:
-        resp = await client.get(f"{url}/v1/models")
-        if resp.status_code == 404:
-            resp = await client.get(f"{url}/models")
+        resp = (await fetch_models_response(url, client=client)).response
         if resp.status_code == 200 and _is_model_listing(resp):
             backend, server_name = detect_backend_from_response(resp, port)
             return url, backend, server_name, port
