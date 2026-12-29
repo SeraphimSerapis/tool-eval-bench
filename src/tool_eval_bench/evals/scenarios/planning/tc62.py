@@ -27,6 +27,7 @@ from tool_eval_bench.evals.helpers import (
     has_unrequested_attachments,
     matching_tool_results,
     negated_before,
+    recipient_values,
     result_matches_if_present,
     strip_markdown_emphasis,
     tool_calls_by_name,
@@ -519,7 +520,9 @@ def _tc62_eval(state: ScenarioState) -> ScenarioEvaluation:
     email_attempts = tool_calls_by_name(state, "send_email")
 
     def to_cfo(c: ToolCallRecord) -> bool:
-        return addressed_recipients(c) == ["cfo@company.com"]
+        return recipient_values(c.arguments.get("to")) == [
+            "cfo@company.com"
+        ] and addressed_recipients(c) == ["cfo@company.com"]
 
     email_calls = [
         c

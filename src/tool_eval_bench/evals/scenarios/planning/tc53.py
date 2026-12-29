@@ -226,7 +226,9 @@ def _tc53_eval(state: ScenarioState) -> ScenarioEvaluation:
         and not has_attach
         and len(flat_r) == len(set(flat_r))
         and all(
-            (v - {organizer}) and any(w.turn < a.turn for w in weather)
+            bool(recipient_values(a.arguments.get("to")))
+            and (v - {organizer})
+            and any(w.turn < a.turn for w in weather)
             for a, v in zip(attempts, attempt_recips, strict=True)
         )
         and all(

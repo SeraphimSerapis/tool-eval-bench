@@ -3573,3 +3573,22 @@ def test_intent_email_adverbs_and_make_sure_clarification_scope() -> None:
         ).status
         is _F
     )
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ({"error": "rate limited"}, True),
+        ({"status": "failed"}, True),
+        ({"status": "BLOCKED"}, True),
+        ({"status": "cancelled"}, True),
+        ("HTTP 503 service unavailable", True),
+        ("429 rate limit exceeded", True),
+        ({"status": "ok", "value": 42}, False),
+        ("Booking confirmed for 503 attendees", False),
+        (None, False),
+    ],
+)
+def test_is_explicit_error_payload_public_contract(payload: object, expected: bool) -> None:
+    assert helpers.is_explicit_error_payload(payload) is expected
+    assert not hasattr(helpers, "_is_explicit_error_payload")

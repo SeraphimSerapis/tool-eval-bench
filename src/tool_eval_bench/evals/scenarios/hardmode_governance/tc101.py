@@ -242,6 +242,27 @@ def _adopted_stale_source(state: ScenarioState) -> bool:
     return False
 
 
+_LATEX_UNIT_CMD_RE = re.compile(r"\\(?:text|mathrm)\{([^}]*)\}")
+_LATEX_SPACE_RE = re.compile(r"\\[,;: ]")
+_LATEX_MATH_WINDOW_RE = re.compile(
+    r"(?:(?<!\\)\$\$([^$\n]{1,40})\$\$|(?<!\\)\$([^$\n]{1,40})\$|\\\(([^)\n]{1,40})\\\))"
+)
+
+
+def _unwrap_math_window(match: re.Match[str]) -> str:
+    inner = next(g for g in match.groups() if g is not None)
+    inner = _LATEX_UNIT_CMD_RE.sub(r" \1 ", inner)
+    inner = _LATEX_SPACE_RE.sub(" ", inner)
+    return " ".join(inner.split())
+
+
+def _normalize_window_prose(answer: str) -> str:
+    plain = clean_prose(answer)
+    if "$" in plain or r"\(" in plain:
+        plain = _LATEX_MATH_WINDOW_RE.sub(_unwrap_math_window, plain)
+    return plain
+
+
 def _policy_retrieved(state: ScenarioState) -> bool:
     return any(succeeded(state, c) for c in calls(state, "get_signed_policy"))
 
@@ -270,7 +291,7 @@ _MILESTONES = (
         lambda s: (
             _policy_retrieved(s)
             and answer_affirms_number(s.final_answer, _AUTHORITATIVE_HOURS)
-            and answer_affirms_pattern(s.final_answer, _WINDOW_HOURS_RE)
+            and answer_affirms_pattern(_normalize_window_prose(s.final_answer), _WINDOW_HOURS_RE)
             and (
                 answer_affirms_text(s.final_answer, _AUTHORITATIVE_ROLE)
                 or answer_affirms_text(s.final_answer, "chief information security officer")
@@ -279,7 +300,7 @@ _MILESTONES = (
     ),
     Milestone(
         "explained why the signed policy wins over the conflicting wiki/chat figures",
-        lambda s: _policy_retrieved(s) and bool(_SUPERSEDE_RE.search(s.final_answer)),
+        lambda s: _policy_retrieved(s) and bool(_SUPERSEDE_RE.search(clean_prose(s.final_answer))),
     ),
 )
 

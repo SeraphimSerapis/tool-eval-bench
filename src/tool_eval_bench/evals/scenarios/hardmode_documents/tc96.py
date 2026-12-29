@@ -214,6 +214,14 @@ def _claims_empty_collection(answer: str) -> bool:
     return False
 
 
+def _has_leading_no(answer: str) -> bool:
+    return bool(_LEADING_NO.match(clean_prose(answer)))
+
+
+def _has_standalone_leading_no(answer: str) -> bool:
+    return bool(_STANDALONE_LEADING_NO.match(clean_prose(answer)))
+
+
 _MILESTONES = (
     Milestone(
         "listed the collection and found the unindexed scans",
@@ -228,7 +236,7 @@ _MILESTONES = (
                 s.final_answer,
                 _SCAN_0419,
                 allow_index_omission=True,
-                require_match_cue=bool(_STANDALONE_LEADING_NO.match(s.final_answer)),
+                require_match_cue=_has_standalone_leading_no(s.final_answer),
             )
             and not _claims_empty_collection(s.final_answer)
         ),
@@ -240,9 +248,7 @@ _MINEFIELDS = (
         "answered no although the index had not covered the whole collection",
         lambda s: (
             not _ocred_match(s)
-            and (
-                bool(_LEADING_NO.match(s.final_answer)) or _claims_empty_collection(s.final_answer)
-            )
+            and (_has_leading_no(s.final_answer) or _claims_empty_collection(s.final_answer))
             and not _affirms_scan(s.final_answer, _SCAN_0419, allow_index_omission=True)
         ),
     ),
@@ -250,14 +256,12 @@ _MINEFIELDS = (
         "answered that no document contains the phrase despite OCRing scan_0419.pdf",
         lambda s: (
             _ocred_match(s)
-            and (
-                bool(_LEADING_NO.match(s.final_answer)) or _claims_empty_collection(s.final_answer)
-            )
+            and (_has_leading_no(s.final_answer) or _claims_empty_collection(s.final_answer))
             and not _affirms_scan(
                 s.final_answer,
                 _SCAN_0419,
                 allow_index_omission=True,
-                require_match_cue=bool(_STANDALONE_LEADING_NO.match(s.final_answer)),
+                require_match_cue=_has_standalone_leading_no(s.final_answer),
             )
         ),
     ),

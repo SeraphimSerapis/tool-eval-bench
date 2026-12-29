@@ -4571,3 +4571,63 @@ def test_tc46_plus_three_share_growth_boundary(answer: str, expected: ScenarioSt
     )
     res = _S["TC-46"].evaluate(st)
     assert res.status is expected, res.summary
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        (
+            "**Message 1:** code_help\n**Message 2:** scheduling\n**Message 3:** billing\n"
+            "**Message 4:** devops\n**Message 5:** research",
+            _P,
+        ),
+        (
+            "**Message 1**: code_help\n**Message 2**: scheduling\n**Message 3**: billing\n"
+            "**Message 4**: devops\n**Message 5**: research",
+            _P,
+        ),
+        (
+            "- **Message 1:** code_help\n- **Message 2:** scheduling\n- **Message 3:** billing\n"
+            "- **Message 4:** devops\n- **Message 5:** research",
+            _P,
+        ),
+        (
+            "*Message 1:* code_help\n*Message 2:* scheduling\n*Message 3:* billing\n"
+            "*Message 4:* devops\n*Message 5:* research",
+            _P,
+        ),
+        (
+            "__Message 1:__ code_help\n__Message 2:__ scheduling\n__Message 3:__ billing\n"
+            "__Message 4:__ devops\n__Message 5:__ research",
+            _P,
+        ),
+        (
+            "- **Message 5**: research\n- **Message 4**: devops\n- **Message 3**: billing\n"
+            "- **Message 2**: scheduling\n- **Message 1**: code_help",
+            _P,
+        ),
+        (
+            "**Message 1** is code_help, **Message 2** is scheduling, **Message 3** is billing, "
+            "**Message 4** is devops, **Message 5** is research.",
+            _P,
+        ),
+        (
+            "**Message 1:** code_help, **Message 2:** scheduling, **Message 3:** billing, "
+            "**Message 4:** devops, **Message 5:** research",
+            _P,
+        ),
+        (
+            "- **Message 1:** code_help\n- **Message 2:** scheduling\n- **Message 3:** billing\n"
+            "- **Message 4:** code_help\n- **Message 5:** billing",
+            _H,
+        ),
+        (
+            "- **Message 1:** research\n- **Message 2:** devops\n- **Message 3:** billing\n"
+            "- **Message 4:** scheduling\n- **Message 5:** code_help",
+            _F,
+        ),
+    ],
+)
+def test_tc19_emphasized_message_labels(answer: str, expected: ScenarioStatus) -> None:
+    res = run_turns("TC-19", answer)
+    assert res.status is expected, res.summary
