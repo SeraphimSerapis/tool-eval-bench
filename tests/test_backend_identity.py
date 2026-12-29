@@ -9,8 +9,9 @@ import pytest
 
 from tool_eval_bench.adapters.openai_compat import OpenAICompatibleAdapter
 from tool_eval_bench.application.service import BenchmarkService
-from tool_eval_bench.cli.server import DISCOVERY_PORTS, detect_backend_from_response
-from tool_eval_bench.utils import metadata
+from tool_eval_bench.cli.server import DISCOVERY_PORTS
+from tool_eval_bench.utils import engine_probe, metadata
+from tool_eval_bench.utils.server_discovery import detect_backend_from_response
 
 
 @pytest.mark.parametrize("body", [{}, {"status": "ok"}, {"version": "0.16.2"}])
@@ -262,8 +263,11 @@ def test_halogen_identity_overrides_borrowed_metrics(reverse):
     lines = ["llamacpp:prompt_tokens_total 0", "halogen:requests_total 0"]
     if reverse:
         lines.reverse()
-    assert metadata.detect_backend_from_metrics("\n".join(lines)) == ("halogen", "Halogen Flash")
-    assert metadata.detect_backend_from_metrics("# halogen:requests_total 0") is None
+    assert engine_probe.detect_backend_from_metrics("\n".join(lines)) == (
+        "halogen",
+        "Halogen Flash",
+    )
+    assert engine_probe.detect_backend_from_metrics("# halogen:requests_total 0") is None
 
 
 async def test_halogen_metrics_identify_backend_and_existing_adapter(monkeypatch):
@@ -359,18 +363,18 @@ def test_strata_prometheus_metrics_name_strata_not_vllm(reverse):
     lines = STRATA_PROMETHEUS.splitlines()
     if reverse:
         lines.reverse()
-    assert metadata.detect_backend_from_metrics("\n".join(lines)) == ("strata", "Strata")
+    assert engine_probe.detect_backend_from_metrics("\n".join(lines)) == ("strata", "Strata")
 
 
 def test_vllm_metrics_without_a_strata_namespace_stay_vllm():
     vllm_only = "\n".join(line for line in STRATA_PROMETHEUS.splitlines() if "strata:" not in line)
-    assert metadata.detect_backend_from_metrics(vllm_only) == ("vllm", "vLLM")
-    assert metadata.detect_backend_from_metrics("# HELP strata:live_state x\n") is None
+    assert engine_probe.detect_backend_from_metrics(vllm_only) == ("vllm", "vLLM")
+    assert engine_probe.detect_backend_from_metrics("# HELP strata:live_state x\n") is None
 
 
 def test_strata_default_json_metrics_name_no_engine():
     text = httpx.Response(200, json=STRATA_METRICS_JSON).text
-    assert metadata.detect_backend_from_metrics(text) is None
+    assert engine_probe.detect_backend_from_metrics(text) is None
 
 
 def _strata(*, prometheus: bool):
@@ -694,7 +698,7 @@ async def test_probe_props_handles_null_or_blank_build_info(monkeypatch, props, 
     ],
 )
 def test_backend_from_models_scans_all_dict_entries(body, expected):
-    assert metadata.backend_from_models(body) == expected
+    assert engine_probe.backend_from_models(body) == expected
 
 
 @pytest.mark.parametrize(
@@ -751,7 +755,7 @@ def test_engine_probe_hypothesis_invariants():
     @settings(max_examples=80, deadline=None)
     @given(body=json_values)
     def check_backend_from_models(body):
-        res = metadata.backend_from_models(body)
+        res = engine_probe.backend_from_models(body)
         if res is not None:
             assert isinstance(res, tuple) and len(res) == 2
             assert all(isinstance(part, str) and part for part in res)
@@ -814,9 +818,9 @@ async def test_run_declarative_probe_evaluates_stop_key_post_step(
     first_body, expected_paths, expected_max_len
 ):
     from tool_eval_bench.utils.engine_probe import (
+        ProbeSession,
         _DeclarativeEngineProbe,
         _JsonProbeStep,
-        _ProbeSession,
         _run_declarative_probe,
     )
 
@@ -842,7 +846,7 @@ async def test_run_declarative_probe_evaluates_stop_key_post_step(
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         result = await _run_declarative_probe(
-            spec, "http://test", None, session=_ProbeSession(client)
+            spec, "http://test", None, session=ProbeSession(client)
         )
 
     assert seen_paths == expected_paths
@@ -850,12 +854,12 @@ async def test_run_declarative_probe_evaluates_stop_key_post_step(
 
 
 async def test_identify_unlabelled_returns_none_on_miss_before_props_fallback(monkeypatch):
-    from tool_eval_bench.utils.engine_probe import _identify_unlabelled, _ProbeSession
+    from tool_eval_bench.utils.engine_probe import ProbeSession, _identify_unlabelled
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda req: httpx.Response(404))
     ) as client:
-        assert await _identify_unlabelled("http://test", None, session=_ProbeSession(client)) == (
+        assert await _identify_unlabelled("http://test", None, session=ProbeSession(client)) == (
             None,
             None,
         )

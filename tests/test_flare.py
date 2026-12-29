@@ -7,7 +7,6 @@ import pytest
 
 from tool_eval_bench.adapters.openai_compat import OpenAICompatibleAdapter
 from tool_eval_bench.application.service import BenchmarkService
-from tool_eval_bench.cli.server import detect_backend_from_response
 from tool_eval_bench.domain.engines import FLARE, engine_profile
 from tool_eval_bench.runner.context_pressure import reported_context_window
 from tool_eval_bench.runner.spec_detection import (
@@ -19,7 +18,8 @@ from tool_eval_bench.runner.spec_detection import (
     scrape_spec_metrics,
 )
 from tool_eval_bench.runner.spec_live import _parse_snapshot, compute_delta
-from tool_eval_bench.utils import metadata
+from tool_eval_bench.utils import engine_probe, metadata
+from tool_eval_bench.utils.server_discovery import detect_backend_from_response
 
 FLARE_MODEL_CARD = {
     "id": "nvidia/Nemotron-3-Nano-30B-A3B",
@@ -181,21 +181,21 @@ async def test_probe_backend_hint_falls_back_to_models_flare_object(
 
 
 def test_backend_from_models_and_server_discovery() -> None:
-    assert metadata.backend_from_models(FLARE_MODELS) == ("flare", "Flare")
+    assert engine_probe.backend_from_models(FLARE_MODELS) == ("flare", "Flare")
     resp = httpx.Response(200, json=FLARE_MODELS)
-    assert metadata.backend_from_response(resp) == ("flare", "Flare")
+    assert engine_probe.backend_from_response(resp) == ("flare", "Flare")
     assert detect_backend_from_response(resp, 8000) == ("flare", "Flare")
 
 
 @pytest.mark.parametrize("bad_flare", [None, "", "flare", True, False, 1, ["a"]])
 def test_backend_from_models_rejects_non_dict_flare_field(bad_flare: object) -> None:
     body = {"object": "list", "data": [{"id": "m", "owned_by": "local", "flare": bad_flare}]}
-    assert metadata.backend_from_models(body) is None
+    assert engine_probe.backend_from_models(body) is None
 
 
 def test_backend_from_models_rejects_generic_local_without_flare_key() -> None:
     body = {"object": "list", "data": [{"id": "m", "owned_by": "local"}]}
-    assert metadata.backend_from_models(body) is None
+    assert engine_probe.backend_from_models(body) is None
 
 
 # ---------------------------------------------------------------------------

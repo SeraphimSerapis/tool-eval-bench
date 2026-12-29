@@ -151,7 +151,7 @@ class ProbeOutcomeCache:
             return False, self._consecutive_timeouts
 
 
-class _ProbeSession:
+class ProbeSession:
     """One connection pool shared across an endpoint's probes.
 
     Memoizes probe outcomes by ``(url, Authorization)`` so a keyless refusal
@@ -196,24 +196,24 @@ class _ProbeSession:
 
 @asynccontextmanager
 async def _probe_session(
-    session: _ProbeSession | None,
+    session: ProbeSession | None,
     purpose: str = "metadata",
     *,
     timeout: float | None = None,
     log: logging.Logger | None = None,
     cache: ProbeOutcomeCache | None = None,
-) -> AsyncIterator[_ProbeSession]:
+) -> AsyncIterator[ProbeSession]:
     """Yield *session*, or open a short-lived one for a standalone probe."""
     if session is not None:
         yield session
         return
     effective_timeout = _PROBE_TIMEOUT if timeout is None else timeout
     async with httpx.AsyncClient(timeout=effective_timeout) as client:
-        yield _ProbeSession(client, purpose, timeout=effective_timeout, log=log, cache=cache)
+        yield ProbeSession(client, purpose, timeout=effective_timeout, log=log, cache=cache)
 
 
 async def _probe_get_outcome(
-    session: _ProbeSession, url: str, *, headers: dict[str, str], what: str
+    session: ProbeSession, url: str, *, headers: dict[str, str], what: str
 ) -> _ProbeOutcome:
     """GET *url*, classifying failures into an explicit ``_ProbeOutcome``."""
     key = (url, headers.get("Authorization"))
@@ -255,14 +255,14 @@ async def _probe_get_outcome(
 
 
 async def _probe_get(
-    session: _ProbeSession, url: str, *, headers: dict[str, str], what: str
+    session: ProbeSession, url: str, *, headers: dict[str, str], what: str
 ) -> httpx.Response | None:
     """GET *url*, returning ``None`` rather than raising on any failure."""
     return (await _probe_get_outcome(session, url, headers=headers, what=what)).response
 
 
-async def _probe_json(
-    session: _ProbeSession, url: str, *, headers: dict[str, str], what: str
+async def probe_json(
+    session: ProbeSession, url: str, *, headers: dict[str, str], what: str
 ) -> dict[str, Any] | None:
     """GET *url* and return its body only when it is a 200 JSON object."""
     resp = await _probe_get(session, url, headers=headers, what=what)
@@ -370,7 +370,7 @@ def _endpoint_identity(path: str, resp: Any) -> tuple[str, str] | None:
 
 
 async def _probe_declared_identity(
-    base_url: str, api_key: str | None, *, session: _ProbeSession
+    base_url: str, api_key: str | None, *, session: ProbeSession
 ) -> tuple[str, str] | None:
     """Ask each endpoint where a server may name itself, in a fixed order."""
     for path in ("/v1/models", *_DECLARED_FIELDS):
@@ -512,7 +512,7 @@ async def _run_declarative_probe(
     base_url: str,
     api_key: str | None,
     *,
-    session: _ProbeSession,
+    session: ProbeSession,
 ) -> dict[str, Any]:
     headers = _auth_headers(api_key)
     extracted: dict[str, Any] = {}
@@ -523,7 +523,7 @@ async def _run_declarative_probe(
             if step.use_models_url
             else _root_endpoint_url(base_url, step.path)
         )
-        body = await _probe_json(session, url, headers=headers, what=step.what)
+        body = await probe_json(session, url, headers=headers, what=step.what)
         if body is None:
             continue
         fields = step.extract(body)
@@ -542,7 +542,7 @@ async def _probe_models(
     api_key: str | None,
     *,
     model: str | None = None,
-    session: _ProbeSession | None = None,
+    session: ProbeSession | None = None,
     timeout: float | None = None,
     log: logging.Logger | None = None,
 ) -> dict[str, Any]:
@@ -588,7 +588,7 @@ async def _probe_vllm_version(
     base_url: str,
     api_key: str | None,
     *,
-    session: _ProbeSession | None = None,
+    session: ProbeSession | None = None,
     timeout: float | None = None,
     log: logging.Logger | None = None,
 ) -> dict[str, Any]:
@@ -603,7 +603,7 @@ async def _probe_props(
     base_url: str,
     api_key: str | None = None,
     *,
-    session: _ProbeSession | None = None,
+    session: ProbeSession | None = None,
     timeout: float | None = None,
     log: logging.Logger | None = None,
 ) -> dict[str, Any]:
@@ -657,7 +657,7 @@ async def _probe_litellm(
     base_url: str,
     api_key: str | None,
     *,
-    session: _ProbeSession | None = None,
+    session: ProbeSession | None = None,
     timeout: float | None = None,
     log: logging.Logger | None = None,
 ) -> dict[str, Any]:
@@ -691,11 +691,11 @@ async def _probe_flare(
     api_key: str | None,
     *,
     model: str | None = None,
-    session: _ProbeSession,
+    session: ProbeSession,
 ) -> dict[str, Any]:
     """Read Flare's concurrency limit from the memoized ``/v1/models`` card."""
     result: dict[str, Any] = {"engine_name": FLARE.display_name}
-    body = await _probe_json(
+    body = await probe_json(
         session,
         _models_url(base_url),
         headers=_auth_headers(api_key),
@@ -710,7 +710,7 @@ async def _probe_flare(
 
 
 async def _probe_rapid_mlx(
-    base_url: str, api_key: str | None, *, session: _ProbeSession
+    base_url: str, api_key: str | None, *, session: ProbeSession
 ) -> dict[str, Any]:
     """Read Rapid-MLX's version from the ``rapid_mlx_build_info`` metric."""
     result: dict[str, Any] = {"engine_name": RAPID_MLX.display_name}
@@ -724,7 +724,7 @@ async def _probe_rapid_mlx(
 
 
 async def _identify_unlabelled(
-    base_url: str, api_key: str | None, *, session: _ProbeSession
+    base_url: str, api_key: str | None, *, session: ProbeSession
 ) -> tuple[str | None, str | None]:
     """Choose the metadata probe for a server the caller did not label."""
     auth_headers = _auth_headers(api_key)

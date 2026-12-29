@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from tool_eval_bench.domain.models import RunStatus
+from tool_eval_bench.domain.scenarios import has_response_format_fallback
 
 SCHEMA_VERSION = 8
 _STATUS_CHECK_SQL = ", ".join(f"'{status.value}'" for status in RunStatus)
@@ -56,26 +57,6 @@ def json_dumps(value: Any) -> str:
         return json.dumps(value, allow_nan=False)
     except ValueError:
         return json.dumps(sanitize_for_json(value), allow_nan=False)
-
-
-def has_response_format_fallback(scenario_results: Any) -> bool:
-    """Return whether any stored scenario result recorded a response_format fallback."""
-    if not isinstance(scenario_results, Sequence) or isinstance(scenario_results, (str, bytes)):
-        return False
-    for result in scenario_results:
-        if not isinstance(result, Mapping):
-            continue
-        diagnostics = result.get("diagnostics")
-        if not isinstance(diagnostics, Mapping):
-            continue
-        if diagnostics.get("response_format_fallback"):
-            return True
-        rf_note = diagnostics.get("response_format")
-        if isinstance(rf_note, str):
-            lowered = rf_note.lower()
-            if "fell back" in lowered or "fallback" in lowered or "downgrad" in lowered:
-                return True
-    return False
 
 
 def build_leaderboard_summary(scores: Any) -> dict[str, Any] | None:

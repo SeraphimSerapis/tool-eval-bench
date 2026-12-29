@@ -142,15 +142,6 @@ def _emoji_row(scenario_ids: list[str], excluded: set[str], results_map: dict[st
     )
 
 
-async def _run_pressure_level(adapter: Any, run_scenarios: Any, **kwargs: Any) -> Any:
-    """Run one sweep level and always release its adapter."""
-    try:
-        return await run_scenarios(adapter, **kwargs)
-    finally:
-        if callable(aclose := getattr(adapter, "aclose", None)):
-            await aclose()
-
-
 async def _execute_pressure_level(
     console: Console,
     *,
@@ -389,12 +380,7 @@ def run_pressure_sweep(
     run_context: RunContext | None = None,
 ) -> None:
     """Run scenarios at increasing context pressure and report breaking point."""
-    from tool_eval_bench.runner.context_pressure import (
-        _RESERVED_FOR_OUTPUT,
-        _RESERVED_FOR_SCENARIO,
-        _TOKENS_PER_FILLER_CHUNK,
-        compute_fill_budget,
-    )
+    from tool_eval_bench.runner.context_pressure import validate_sweep_budget
 
     try:
         start, end = parse_sweep_range(args.context_pressure_sweep)
@@ -436,14 +422,10 @@ def run_pressure_sweep(
         report_run_failed(console, f"\n[bold red]Error:[/] {escape(detail)}")
         sys.exit(1)
 
-    if (top_fill := compute_fill_budget(context_size, end)) < _TOKENS_PER_FILLER_CHUNK:
-        report_run_failed(
-            console,
-            f"[bold red]Error:[/] Context window {context_size:,} tokens is too small for a pressure sweep: "
-            f"{_RESERVED_FOR_OUTPUT + _RESERVED_FOR_SCENARIO:,} tokens are reserved for output and the scenario, "
-            f"leaving {top_fill:,} filler tokens at {end:.0%}, less than one {_TOKENS_PER_FILLER_CHUNK:,}-token filler chunk. "
-            "Check --context-size; on llama.cpp the window is per slot (-c divided by --parallel).",
-        )
+    try:
+        validate_sweep_budget(context_size, end)
+    except ValueError as exc:
+        report_run_failed(console, f"[bold red]Error:[/] {escape(str(exc))}")
         sys.exit(1)
 
     level_results: list[_PressureLevelOutcome] = []

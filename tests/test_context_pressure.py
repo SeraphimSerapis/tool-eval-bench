@@ -24,8 +24,10 @@ from tool_eval_bench.domain.scenarios import (
     ScenarioStatus,
 )
 from tool_eval_bench.runner.context_pressure import (
-    _RESERVED_FOR_OUTPUT,
-    _RESERVED_FOR_SCENARIO,
+    MIN_FILL_TOKENS,
+    RESERVED_FOR_OUTPUT,
+    RESERVED_FOR_SCENARIO,
+    TOKENS_PER_FILLER_CHUNK,
     CalibrationResult,
     ContextPressureConfig,
     KvCapacityInfo,
@@ -38,6 +40,8 @@ from tool_eval_bench.runner.context_pressure import (
     detect_kv_capacity,
     prepare_context_pressure,
     reported_context_window,
+    validate_pressure_fill,
+    validate_sweep_budget,
 )
 
 
@@ -144,7 +148,7 @@ def _run_ctx(engine_name: str | None, window: int | None, **extra: Any) -> RunCo
 
 
 def test_compute_fill_budget_and_summary_contracts() -> None:
-    avail = 32768 - _RESERVED_FOR_OUTPUT - _RESERVED_FOR_SCENARIO
+    avail = 32768 - RESERVED_FOR_OUTPUT - RESERVED_FOR_SCENARIO
     chunk = 2048 + 20
     assert compute_fill_budget(32768, 0.75) == (int(avail * 0.75) // chunk) * chunk
     assert compute_fill_budget(32768, 0.0) == compute_fill_budget(32768, -0.5) == 0
@@ -170,10 +174,10 @@ def test_compute_fill_budget_and_summary_contracts() -> None:
     assert (b["fill_tokens"], b["tool_tokens"], b["output_tokens"]) == (
         16544,
         5000,
-        _RESERVED_FOR_OUTPUT,
+        RESERVED_FOR_OUTPUT,
     )
-    assert b["scenario_budget_tokens"] == 35000 - 16544 - _RESERVED_FOR_OUTPUT
-    assert b["remaining_headroom_tokens"] == 35000 - 16544 - _RESERVED_FOR_OUTPUT - 5000
+    assert b["scenario_budget_tokens"] == 35000 - 16544 - RESERVED_FOR_OUTPUT
+    assert b["remaining_headroom_tokens"] == 35000 - 16544 - RESERVED_FOR_OUTPUT - 5000
 
 
 def test_build_pressure_messages_contracts() -> None:
@@ -376,7 +380,7 @@ async def test_prepare_context_pressure_contracts() -> None:
         with pytest.raises(ValueError, match="auto-detect"):
             await prep(ratio=0.75)
 
-    avail = 262_144 - _RESERVED_FOR_OUTPUT - _RESERVED_FOR_SCENARIO
+    avail = 262_144 - RESERVED_FOR_OUTPUT - RESERVED_FOR_SCENARIO
     cfg_exact = await prep(ratio=0.0, context_size_override=262_144, fill_tokens=140_000)
     assert (
         cfg_exact.fill_tokens == cfg_exact.fill_tokens_requested == 140_000
@@ -384,7 +388,7 @@ async def test_prepare_context_pressure_contracts() -> None:
     )
     assert cfg_exact.summary().startswith("~137K tokens prefilled in 256K context")
 
-    avail_128 = 131_072 - _RESERVED_FOR_OUTPUT - _RESERVED_FOR_SCENARIO
+    avail_128 = 131_072 - RESERVED_FOR_OUTPUT - RESERVED_FOR_SCENARIO
     with pytest.raises(ValueError, match=f"at most {avail_128:,} can be filled"):
         await prep(ratio=0.0, context_size_override=131_072, fill_tokens=avail_128 + 1)
 
@@ -652,21 +656,97 @@ class TestPressureSweepIntegration:
             with_ctx[0]["config"]["config_fingerprint"] != no_sp[0]["config"]["config_fingerprint"]
         )
 
-    @pytest.mark.asyncio
-    async def test_pressure_level_adapter_lifecycle(self) -> None:
-        from tool_eval_bench.cli.pressure import _run_pressure_level
+    def test_sweep_adapter_lifecycle_closes_on_error_interrupt_and_non_closable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tool_eval_bench.adapters import factory
+        from tool_eval_bench.application import run_queries
+        from tool_eval_bench.cli import pressure
+        from tool_eval_bench.runner import context_pressure, orchestrator
 
-        adapter = AsyncMock()
-        runner = AsyncMock(return_value="summary")
-        assert await _run_pressure_level(adapter, runner, model="test-model") == "summary"
-        runner.assert_awaited_once_with(adapter, model="test-model")
-        adapter.aclose.assert_awaited_once_with()
+        monkeypatch.setattr(
+            context_pressure,
+            "calibrate_pressure_messages",
+            AsyncMock(side_effect=lambda msgs, *a, **k: (msgs, 0)),
+        )
+        monkeypatch.setattr(pressure, "resolve_scenarios", lambda _a: [_dummy_scenario()])
+        monkeypatch.setattr(run_queries, "persist_run", lambda _run: None)
 
-        adapter2 = AsyncMock()
-        with pytest.raises(RuntimeError, match="level failed"):
-            await _run_pressure_level(adapter2, AsyncMock(side_effect=RuntimeError("level failed")))
-        adapter2.aclose.assert_awaited_once_with()
-        assert await _run_pressure_level(object(), AsyncMock(return_value="summary")) == "summary"
+        # Case 1: level raises a runtime error -> recorded as level error, adapter closed once.
+        adapter_err = AsyncMock()
+        monkeypatch.setattr(factory, "build_adapter", lambda *a, **k: adapter_err)
+        monkeypatch.setattr(
+            orchestrator,
+            "run_all_scenarios",
+            AsyncMock(side_effect=[_dummy_summary("pass"), RuntimeError("level failed")]),
+        )
+        pressure.run_pressure_sweep(
+            Console(file=io.StringIO(), force_terminal=False),
+            "test-model",
+            "test-model",
+            "vllm",
+            "http://localhost:8080",
+            None,
+            _sweep_args(tmp_path / "err", steps=2),
+        )
+        adapter_err.aclose.assert_awaited_once_with()
+
+        # Case 2: KeyboardInterrupt mid-sweep -> finally block still closes adapter.
+        adapter_int = AsyncMock()
+        monkeypatch.setattr(factory, "build_adapter", lambda *a, **k: adapter_int)
+        monkeypatch.setattr(
+            orchestrator,
+            "run_all_scenarios",
+            AsyncMock(side_effect=[_dummy_summary("pass"), KeyboardInterrupt()]),
+        )
+        pressure.run_pressure_sweep(
+            Console(file=io.StringIO(), force_terminal=False),
+            "test-model",
+            "test-model",
+            "vllm",
+            "http://localhost:8080",
+            None,
+            _sweep_args(tmp_path / "int", steps=2),
+        )
+        adapter_int.aclose.assert_awaited_once_with()
+
+        # Case 3: adapter without aclose() completes without AttributeError.
+        monkeypatch.setattr(factory, "build_adapter", lambda *a, **k: object())
+        monkeypatch.setattr(
+            orchestrator, "run_all_scenarios", AsyncMock(return_value=_dummy_summary("pass"))
+        )
+        pressure.run_pressure_sweep(
+            Console(file=io.StringIO(), force_terminal=False),
+            "test-model",
+            "test-model",
+            "vllm",
+            "http://localhost:8080",
+            None,
+            _sweep_args(tmp_path / "obj", steps=2),
+        )
+
+    def test_public_budget_validation_helpers(self) -> None:
+        min_sweep_ctx = RESERVED_FOR_OUTPUT + RESERVED_FOR_SCENARIO + TOKENS_PER_FILLER_CHUNK
+        assert validate_sweep_budget(min_sweep_ctx, 1.0) == TOKENS_PER_FILLER_CHUNK
+        with pytest.raises(ValueError, match="less than one 2,048-token filler chunk"):
+            validate_sweep_budget(min_sweep_ctx - 1, 1.0)
+
+        # Zero fill on requested pressure -> reserved-context error.
+        zero_cfg = ContextPressureConfig(ratio=0.5, fill_tokens=0, detected_context=8192)
+        with pytest.raises(ValueError, match="--context-pressure 0.5 gives no filler"):
+            validate_pressure_fill(zero_cfg, ratio=0.5)
+
+        # Sub-minimum positive fill -> minimum chunk size error.
+        tiny_cfg = ContextPressureConfig(
+            ratio=0.01, fill_tokens=MIN_FILL_TOKENS - 1, detected_context=32768
+        )
+        with pytest.raises(ValueError, match=f"minimum chunk size \\({MIN_FILL_TOKENS} tokens\\)"):
+            validate_pressure_fill(tiny_cfg, ratio=0.01)
+
+        # Zero ratio with zero fill is valid.
+        validate_pressure_fill(
+            ContextPressureConfig(ratio=0.0, fill_tokens=0, detected_context=8192), ratio=0.0
+        )
 
     @patch("tool_eval_bench.cli.pressure.resolve_scenarios")
     def test_sweep_runs_all_and_early_stops(
@@ -799,7 +879,7 @@ class TestPressureSweepIntegration:
 async def test_context_pressure_zero_available_and_negative_fill_tokens() -> None:
     from tool_eval_bench.adapters.measurement import HTTPMeasurementClient
 
-    exact_reserved = _RESERVED_FOR_OUTPUT + _RESERVED_FOR_SCENARIO
+    exact_reserved = RESERVED_FOR_OUTPUT + RESERVED_FOR_SCENARIO
     cfg = await prepare_context_pressure(
         "http://localhost:8000",
         "m",
@@ -1418,18 +1498,13 @@ def test_llamacpp_reported_window_cli_and_sweep_wiring(
 
     seen: dict[str, Any] = {}
 
-    class Pressure:
-        ratio, fill_tokens, detected_context = (
-            0.1,
-            context_pressure.compute_fill_budget(81920, 0.1),
-            81920,
-        )
-        summary = staticmethod(lambda: "10%")
-        budget_breakdown = staticmethod(lambda **kw: {"remaining_headroom_tokens": 100})
-
-    async def fake_prepare(*_a: Any, **kw: Any) -> Pressure:
+    async def fake_prepare(*_a: Any, **kw: Any) -> ContextPressureConfig:
         seen.update(kw)
-        return Pressure()
+        return ContextPressureConfig(
+            ratio=0.1,
+            fill_tokens=context_pressure.compute_fill_budget(81920, 0.1),
+            detected_context=81920,
+        )
 
     monkeypatch.setattr(helpers, "load_dotenv_file", lambda: None)
     monkeypatch.setattr(probe, "preflight_model_check", lambda *a, **k: None)

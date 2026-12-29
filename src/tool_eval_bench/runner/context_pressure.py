@@ -68,16 +68,19 @@ _ASSISTANT_RESPONSES = [
 ]
 
 # Conservative defaults
-_RESERVED_FOR_OUTPUT = 4096  # max_tokens for generation
-_RESERVED_FOR_SCENARIO = 12000  # tool definitions + system prompt + user message +
+RESERVED_FOR_OUTPUT = 4096  # max_tokens for generation
+RESERVED_FOR_SCENARIO = 12000  # tool definitions + system prompt + user message +
 # multi-turn conversation growth + token estimation
 # margin.  The server counts tool schemas against
 # the context window — the 52-tool LARGE_TOOLSET
 # alone is ~6000 tokens.  The extra margin (~4K)
 # absorbs char→token estimation error so that
 # ratio=1.0 can still succeed.
-_TOKENS_PER_FILLER_CHUNK = 2048
-_MIN_FILL_TOKENS = 50
+TOKENS_PER_FILLER_CHUNK = 2048
+MIN_FILL_TOKENS = 50
+_RESERVED_CONTEXT_HINT = (
+    "Check --context-size; on llama.cpp the window is per slot (-c divided by --parallel)."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -149,12 +152,12 @@ class ContextPressureConfig:
                 "ContextPressureConfig is unprepared (detected_context must be positive); "
                 "call prepare_context_pressure() before budget_breakdown()."
             )
-        scenario_budget = self.detected_context - self.fill_tokens - _RESERVED_FOR_OUTPUT
+        scenario_budget = self.detected_context - self.fill_tokens - RESERVED_FOR_OUTPUT
         remaining_headroom = scenario_budget - tool_tokens
         return {
             "fill_tokens": self.fill_tokens,
             "tool_tokens": tool_tokens,
-            "output_tokens": _RESERVED_FOR_OUTPUT,
+            "output_tokens": RESERVED_FOR_OUTPUT,
             "scenario_budget_tokens": scenario_budget,
             "remaining_headroom_tokens": remaining_headroom,
         }
@@ -489,6 +492,15 @@ async def count_messages_tokens(
 # ---------------------------------------------------------------------------
 
 
+def _reserved_context_error(lead: str, detail: str) -> str:
+    """Format a consistent context-window budget error message."""
+    reserved = RESERVED_FOR_OUTPUT + RESERVED_FOR_SCENARIO
+    return (
+        f"{lead}: {reserved:,} tokens are reserved for output and the scenario, "
+        f"{detail}. {_RESERVED_CONTEXT_HINT}"
+    )
+
+
 def compute_fill_budget(
     context_size: int,
     ratio: float,
@@ -497,7 +509,7 @@ def compute_fill_budget(
 
     Reserves space for output generation and the actual scenario content.
 
-    The budget is quantised to multiples of `_TOKENS_PER_FILLER_CHUNK` so
+    The budget is quantised to multiples of ``TOKENS_PER_FILLER_CHUNK`` so
     that adjacent sweep levels whose raw token targets would straddle a
     chunk boundary produce the **same** number of filler message pairs.
     Without this, a sweep like 30% → 35% → 41% could alternate between N
@@ -505,24 +517,60 @@ def compute_fill_budget(
     pattern in the prompt that manifests as alternating pass/fail results —
     regardless of the model or server (see NVIDIA Forum Issue, May 2026).
     """
-    available = context_size - _RESERVED_FOR_OUTPUT - _RESERVED_FOR_SCENARIO
+    available = context_size - RESERVED_FOR_OUTPUT - RESERVED_FOR_SCENARIO
     if available <= 0:
         logger.warning(
             "Context size %d is too small for pressure testing "
             "(need at least %d for output + scenario overhead)",
             context_size,
-            _RESERVED_FOR_OUTPUT + _RESERVED_FOR_SCENARIO,
+            RESERVED_FOR_OUTPUT + RESERVED_FOR_SCENARIO,
         )
         return 0
     fill = int(available * max(0.0, min(1.0, ratio)))
     # Quantise to chunk boundaries so adjacent sweep levels cannot
     # straddle a chunk edge and produce different prompt structures.
-    chunk_with_overhead = _TOKENS_PER_FILLER_CHUNK + 20  # chunk + ack
+    chunk_with_overhead = TOKENS_PER_FILLER_CHUNK + 20  # chunk + ack
     if fill >= chunk_with_overhead:
         fill = (fill // chunk_with_overhead) * chunk_with_overhead
-    if fill < _MIN_FILL_TOKENS:
+    if fill < MIN_FILL_TOKENS:
         return 0
     return fill
+
+
+def validate_sweep_budget(context_size: int, max_ratio: float) -> int:
+    """Return the top sweep fill budget or raise ValueError if under one chunk."""
+    top_fill = compute_fill_budget(context_size, max_ratio)
+    if top_fill < TOKENS_PER_FILLER_CHUNK:
+        raise ValueError(
+            _reserved_context_error(
+                f"Context window {context_size:,} tokens is too small for a pressure sweep",
+                f"leaving {top_fill:,} filler tokens at {max_ratio:.0%}, "
+                f"less than one {TOKENS_PER_FILLER_CHUNK:,}-token filler chunk",
+            )
+        )
+    return top_fill
+
+
+def validate_pressure_fill(
+    config: ContextPressureConfig,
+    *,
+    ratio: float,
+    fill_requested: int | None = None,
+) -> None:
+    """Raise ValueError when requested pressure yields no usable filler."""
+    if (ratio > 0 or (fill_requested or 0) > 0) and config.fill_tokens < MIN_FILL_TOKENS:
+        if config.fill_tokens == 0:
+            raise ValueError(
+                _reserved_context_error(
+                    f"--context-pressure {ratio:g} gives no filler in a "
+                    f"{config.detected_context:,}-token context window",
+                    "so either the window is too small or the ratio too low",
+                )
+            )
+        raise ValueError(
+            f"Context fill of {config.fill_tokens:,} tokens is below the minimum "
+            f"chunk size ({MIN_FILL_TOKENS} tokens) and would inject no filler."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -594,9 +642,9 @@ def build_pressure_messages(
 
     while tokens_used < fill_tokens:
         remaining = fill_tokens - tokens_used
-        chunk_size = min(_TOKENS_PER_FILLER_CHUNK, remaining)
+        chunk_size = min(TOKENS_PER_FILLER_CHUNK, remaining)
 
-        if chunk_size < _MIN_FILL_TOKENS:
+        if chunk_size < MIN_FILL_TOKENS:
             # Too small for a meaningful chunk — stop
             break
 
@@ -972,19 +1020,19 @@ async def prepare_context_pressure(
     if fill_tokens is not None:
         if fill_tokens < 0:
             raise ValueError(f"--context-fill-tokens must be non-negative, got {fill_tokens:,}.")
-        if 0 < fill_tokens < _MIN_FILL_TOKENS:
+        if 0 < fill_tokens < MIN_FILL_TOKENS:
             raise ValueError(
-                f"--context-fill-tokens must be 0 or at least {_MIN_FILL_TOKENS}, "
+                f"--context-fill-tokens must be 0 or at least {MIN_FILL_TOKENS}, "
                 f"got {fill_tokens:,}."
             )
-        available = ctx_size - _RESERVED_FOR_OUTPUT - _RESERVED_FOR_SCENARIO
+        available = ctx_size - RESERVED_FOR_OUTPUT - RESERVED_FOR_SCENARIO
         if fill_tokens > available:
             raise ValueError(
-                f"--context-fill-tokens {fill_tokens:,} does not fit a {ctx_size:,}-token "
-                f"context window: {_RESERVED_FOR_OUTPUT + _RESERVED_FOR_SCENARIO:,} tokens are "
-                f"reserved for output and the scenario, so at most {max(0, available):,} can be "
-                "filled. Check --context-size; on llama.cpp the window is per slot (-c divided "
-                "by --parallel)."
+                _reserved_context_error(
+                    f"--context-fill-tokens {fill_tokens:,} does not fit a "
+                    f"{ctx_size:,}-token context window",
+                    f"so at most {max(0, available):,} can be filled",
+                )
             )
         return ContextPressureConfig(
             ratio=round(fill_tokens / available, 4) if available > 0 else 0.0,

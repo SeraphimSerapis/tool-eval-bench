@@ -1017,7 +1017,7 @@ def test_cli_helpers_and_arg_validation_handle_null_paths_deep_json_and_unclosed
     import argparse
     import time
 
-    from tool_eval_bench.cli.arg_validation import _parse_backend_kwargs_dict
+    from tool_eval_bench.cli.arg_validation import parse_backend_kwargs_dict
     from tool_eval_bench.cli.helpers import _parse_dotenv, read_prompt_option
 
     parser = argparse.ArgumentParser(prog="tool-eval-bench")
@@ -1032,7 +1032,7 @@ def test_cli_helpers_and_arg_validation_handle_null_paths_deep_json_and_unclosed
     assert null_exc.value.code == 2
 
     with pytest.raises(SystemExit) as deep_exc:
-        _parse_backend_kwargs_dict(
+        parse_backend_kwargs_dict(
             argparse.Namespace(backend_kwargs="[" * 10000 + "]" * 10000), parser
         )
     assert deep_exc.value.code == 2

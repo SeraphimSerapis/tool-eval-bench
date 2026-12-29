@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx
 
-from tool_eval_bench.utils.metadata import backend_from_response
+from tool_eval_bench.utils.engine_probe import backend_from_response
 from tool_eval_bench.utils.model_discovery import fetch_models_response, is_model_listing_payload
 
 # Ports to scan on localhost. Order matters: first match wins.

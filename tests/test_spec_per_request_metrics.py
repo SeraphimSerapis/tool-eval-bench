@@ -743,7 +743,7 @@ def test_spec_summary_cli_and_report_parity_for_waste_and_draft_only() -> None:
     def _render_cli(samples: list[object]) -> str:
         buf = io.StringIO()
         con = Console(file=buf, width=140, force_terminal=False, no_color=True)
-        _render_spec_results(con, samples, per_position_acceptance=None)
+        _render_spec_results(con, samples)
         return buf.getvalue()
 
     mixed = [

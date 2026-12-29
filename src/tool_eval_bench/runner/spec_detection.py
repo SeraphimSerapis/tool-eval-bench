@@ -20,12 +20,9 @@ from tool_eval_bench.domain.engines import (
 from tool_eval_bench.domain.measurement import MeasurementClient
 from tool_eval_bench.utils.prometheus import (
     PrometheusMetrics,
-    parse_labels,
     parse_prometheus_metrics,
     sum_metric_values,
 )
-
-_parse_labels = parse_labels
 
 logger = logging.getLogger(__name__)
 

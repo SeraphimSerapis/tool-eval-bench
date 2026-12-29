@@ -24,6 +24,7 @@ from tool_eval_bench.domain.scenarios import ScenarioResult, ScenarioStatus
 from tool_eval_bench.evals.scenarios import ALL_SCENARIOS
 from tool_eval_bench.runner.orchestrator import score_results
 from tool_eval_bench.utils import metadata
+from tool_eval_bench.utils.engine_probe import ProbeSession
 
 _REAL_CLIENT = httpx.AsyncClient
 
@@ -140,7 +141,7 @@ class _KeyedClient:
 @pytest.mark.asyncio
 async def test_a_keyless_refusal_does_not_answer_a_keyed_request() -> None:
     keyed = _KeyedClient()
-    session = metadata._ProbeSession(keyed)
+    session = ProbeSession(keyed)
     url = "http://test/props"
 
     refused = await metadata._probe_get(session, url, headers={}, what="t")
@@ -156,7 +157,7 @@ async def test_a_keyless_refusal_does_not_answer_a_keyed_request() -> None:
 @pytest.mark.asyncio
 async def test_an_answer_survives_a_later_connect_failure() -> None:
     keyed = _KeyedClient()
-    session = metadata._ProbeSession(keyed)
+    session = ProbeSession(keyed)
     headers = {"Authorization": "Bearer k"}
 
     first = await metadata._probe_get(session, "http://test/props", headers=headers, what="t")
@@ -290,7 +291,7 @@ async def test_an_answer_between_timeouts_resets_the_count() -> None:
         return httpx.Response(404)
 
     async with _REAL_CLIENT(transport=httpx.MockTransport(handler)) as client:
-        session = metadata._ProbeSession(client)
+        session = ProbeSession(client)
 
         async def get(path: str) -> httpx.Response | None:
             return await metadata._probe_get(session, f"http://test{path}", headers={}, what=path)
@@ -307,10 +308,10 @@ async def test_an_answer_between_timeouts_resets_the_count() -> None:
 
 async def test_probe_outcome_classification_and_circuit_state_transitions(caplog) -> None:
     from tool_eval_bench.utils.engine_probe import (
+        ProbeSession,
         _probe_get_outcome,
         _ProbeCircuitState,
         _ProbeOutcomeKind,
-        _ProbeSession,
     )
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -327,7 +328,7 @@ async def test_probe_outcome_classification_and_circuit_state_transitions(caplog
         raise AssertionError(f"unexpected path: {request.url.path}")
 
     async with _REAL_CLIENT(transport=httpx.MockTransport(handler)) as client:
-        session = _ProbeSession(client)
+        session = ProbeSession(client)
         assert session.circuit_state is _ProbeCircuitState.HEALTHY
 
         ok = await _probe_get_outcome(session, "http://test/ok", headers={}, what="/ok")
@@ -351,7 +352,7 @@ async def test_probe_outcome_classification_and_circuit_state_transitions(caplog
         assert session.circuit_state is _ProbeCircuitState.DEGRADED
 
         # Recovery on a real response resets DEGRADED -> HEALTHY.
-        session2 = _ProbeSession(client)
+        session2 = ProbeSession(client)
         assert (
             await _probe_get_outcome(session2, "http://test/slow1", headers={}, what="/slow1")
         ).kind is _ProbeOutcomeKind.TIMED_OUT
@@ -375,7 +376,7 @@ async def test_probe_outcome_classification_and_circuit_state_transitions(caplog
         assert session.outcome("http://test/slow2", headers={}) is slow2
         # Confirm ConnectError and non-timeout OSError each open a fresh session as UNREACHABLE.
         for path in ("/down", "/oserr"):
-            fresh = _ProbeSession(client)
+            fresh = ProbeSession(client)
             err = await _probe_get_outcome(fresh, f"http://test{path}", headers={}, what=path)
             assert err.kind is _ProbeOutcomeKind.UNREACHABLE
             assert fresh.circuit_state is _ProbeCircuitState.OPEN
@@ -383,10 +384,10 @@ async def test_probe_outcome_classification_and_circuit_state_transitions(caplog
 
 async def test_concurrent_probe_completion_after_open_keeps_latch_and_logs_once(caplog) -> None:
     from tool_eval_bench.utils.engine_probe import (
+        ProbeSession,
         _probe_get_outcome,
         _ProbeCircuitState,
         _ProbeOutcomeKind,
-        _ProbeSession,
     )
 
     gate = asyncio.Event()
@@ -400,7 +401,7 @@ async def test_concurrent_probe_completion_after_open_keeps_latch_and_logs_once(
                 return httpx.Response(200, request=httpx.Request("GET", url))
             raise httpx.ReadTimeout("timed out", request=httpx.Request("GET", url))
 
-    session = _ProbeSession(_ConcurrentClient())
+    session = ProbeSession(_ConcurrentClient())
     in_flight = asyncio.create_task(
         _probe_get_outcome(session, "http://test/slow-flight", headers={}, what="/slow-flight")
     )

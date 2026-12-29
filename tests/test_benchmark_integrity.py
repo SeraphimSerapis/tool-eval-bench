@@ -121,12 +121,9 @@ def test_scenario_result_roundtrip_preserves_hardmode_diagnostics() -> None:
 @pytest.mark.asyncio
 async def test_resume_rescores_and_reports_merged_results(monkeypatch: pytest.MonkeyPatch) -> None:
     from tool_eval_bench.application import service as service_module
+    from tool_eval_bench.application.run_config import RunSettings, build_run_config
     from tool_eval_bench.runner.orchestrator import score_results
-    from tool_eval_bench.runner.service import (
-        BenchmarkService,
-        RunSettings,
-        build_run_config,
-    )
+    from tool_eval_bench.runner.service import BenchmarkService
 
     prior = _scenario("PRIOR-A", Category.A)
     rerun = _scenario("RERUN-K", Category.K)

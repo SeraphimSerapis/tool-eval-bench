@@ -155,7 +155,3 @@ def guess_quantization(model_name: str | None) -> str | None:
 def llamacpp_quantization(ftype: Any) -> str | None:
     """Return the label for a llama.cpp ``model_ftype``, or None if it is not a known name."""
     return _LLAMACPP_FTYPES.get(ftype) if isinstance(ftype, str) else None
-
-
-_guess_quantization = guess_quantization
-_llamacpp_quantization = llamacpp_quantization

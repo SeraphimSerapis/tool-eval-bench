@@ -16,20 +16,22 @@ from tests.coverage_helpers import MagicAsyncClient
 from tool_eval_bench.adapters.measurement import HTTPMeasurementClient
 from tool_eval_bench.runner import throughput, throughput_prompt
 from tool_eval_bench.runner.throughput import (
-    CalibrationState,
     CapabilityProbeState,
     KnobSupport,
     StreamPhase,
     ThroughputSample,
     TokenizerConfig,
+    _count_chunk_tokens,
+    _stream_one,
+    warmup,
+)
+from tool_eval_bench.runner.throughput_prompt import (
+    CalibrationState,
     _build_exact_prompt,
     _build_filler_heuristic,
     _build_messages,
-    _count_chunk_tokens,
-    _stream_one,
     _with_request_nonce,
     calibrate,
-    warmup,
 )
 
 
@@ -1272,7 +1274,7 @@ def test_stream_accumulator_phases_guards_and_engine_fallback(
 )
 async def test_tokenize_text_parses_responses_strictly(body: object, expected: int | None) -> None:
     from tests.conftest import MeasurementTestClient
-    from tool_eval_bench.runner.throughput import _tokenize_text
+    from tool_eval_bench.runner.throughput_prompt import _tokenize_text
 
     transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=body))
     async with MeasurementTestClient(transport=transport) as client:

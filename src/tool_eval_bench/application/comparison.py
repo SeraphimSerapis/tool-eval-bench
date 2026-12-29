@@ -129,7 +129,7 @@ def extract_result_maps(
     return map_a, map_b, all_ids
 
 
-def _paired_bootstrap_ci95(
+def paired_bootstrap_ci95(
     pct_deltas: Sequence[float],
     *,
     mean_pct_delta: float,
@@ -218,7 +218,7 @@ def compute_paired_comparison(
 
     shared_count = len(non_infra_ids)
     mean_pct_delta = (total_point_delta / (2 * shared_count)) * 100.0 if shared_count > 0 else 0.0
-    ci95_low_pct, ci95_high_pct = _paired_bootstrap_ci95(
+    ci95_low_pct, ci95_high_pct = paired_bootstrap_ci95(
         pct_deltas,
         mean_pct_delta=mean_pct_delta,
         bootstrap_samples=bootstrap_samples,

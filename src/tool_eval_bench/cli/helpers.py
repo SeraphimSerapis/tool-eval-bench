@@ -20,12 +20,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from rich.console import Console
 
-# Re-exported: the fingerprint now lives in utils, and CLI callers still import
-# it from here.
 from tool_eval_bench.cli._events import emit_event as emit_event
-from tool_eval_bench.utils.fingerprint import (
-    with_config_fingerprint as with_config_fingerprint,
-)
 from tool_eval_bench.utils.system_prompt import MAX_SYSTEM_PROMPT_BYTES, normalize_system_prompt
 from tool_eval_bench.utils.urls import redact_url as _redact_url
 from tool_eval_bench.utils.urls import redact_urls as _redact_urls

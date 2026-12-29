@@ -13,11 +13,11 @@ from tests.conftest import MeasurementTestClient
 from tool_eval_bench.adapters.measurement import HTTPMeasurementClient
 from tool_eval_bench.adapters.openai_compat import OpenAICompatibleAdapter
 from tool_eval_bench.application.service import BenchmarkService
-from tool_eval_bench.cli.server import detect_backend_from_response
 from tool_eval_bench.runner import speculative, throughput
 from tool_eval_bench.runner.context_pressure import detect_context_size
 from tool_eval_bench.runner.spec_live import _parse_snapshot, compute_delta
-from tool_eval_bench.utils import metadata
+from tool_eval_bench.utils import engine_probe, metadata, quantization
+from tool_eval_bench.utils.server_discovery import detect_backend_from_response
 
 MODELS = {"data": [{"id": "local-model", "object": "model", "owned_by": "tensorfold"}]}
 METRICS = """\
@@ -85,8 +85,8 @@ def test_initial_discovery_and_false_positives(body):
 def test_backend_uses_existing_adapter_and_metrics_identity():
     service = BenchmarkService(repo=None, reporter=None)
     assert isinstance(service._adapter_for("tensorfold", "http://test"), OpenAICompatibleAdapter)
-    assert metadata.detect_backend_from_metrics(METRICS) == ("tensorfold", "TensorFold")
-    assert metadata.detect_backend_from_metrics("# tensorfold:requests_running 1\n") is None
+    assert engine_probe.detect_backend_from_metrics(METRICS) == ("tensorfold", "TensorFold")
+    assert engine_probe.detect_backend_from_metrics("# tensorfold:requests_running 1\n") is None
 
 
 @pytest.mark.parametrize("window", [32768, 0, -1, True, "32768", None])
@@ -339,7 +339,7 @@ async def test_models_context_field_does_not_depend_on_health():
 
 
 @pytest.mark.parametrize(
-    "model,quantization",
+    "model,quantization_expected",
     [
         ("Vontra/Qwen3.8-27B-MLX-4bit", "MLX-4bit"),
         ("turboderp/Qwen3.8-27B-exl3", "EXL3"),
@@ -347,8 +347,8 @@ async def test_models_context_field_does_not_depend_on_health():
         ("local-model", None),
     ],
 )
-def test_quantization_name_hints(model, quantization):
-    assert metadata._guess_quantization(model) == quantization
+def test_quantization_name_hints(model, quantization_expected):
+    assert quantization.guess_quantization(model) == quantization_expected
 
 
 async def test_failed_spec_stream_has_no_acceptance_metrics(monkeypatch):

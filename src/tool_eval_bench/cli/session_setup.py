@@ -579,13 +579,12 @@ def _prepare_context_pressure(target: _Target) -> _PressureFill | None:
     from rich.progress import BarColumn, Progress, TextColumn
 
     from tool_eval_bench.runner.context_pressure import (
-        _MIN_FILL_TOKENS,
-        _RESERVED_FOR_OUTPUT,
-        _RESERVED_FOR_SCENARIO,
+        MIN_FILL_TOKENS,
         build_pressure_messages,
         calibrate_pressure_messages,
         prepare_context_pressure,
         reported_context_window,
+        validate_pressure_fill,
     )
 
     ratio = max(0.0, min(1.0, args.context_pressure or 0.0))
@@ -608,22 +607,9 @@ def _prepare_context_pressure(target: _Target) -> _PressureFill | None:
                     fill_tokens=fill_requested,
                     client=client,
                 )
-                if (ratio > 0 or (fill_requested or 0) > 0) and cfg.fill_tokens < _MIN_FILL_TOKENS:
-                    if cfg.fill_tokens == 0:
-                        raise ValueError(
-                            f"--context-pressure {ratio:g} gives no filler in a "
-                            f"{cfg.detected_context:,}-token context window: "
-                            f"{_RESERVED_FOR_OUTPUT + _RESERVED_FOR_SCENARIO:,} tokens are reserved for "
-                            "output and the scenario, so either the window is too small or the ratio "
-                            "too low. Check --context-size; on llama.cpp the window is per slot (-c "
-                            "divided by --parallel)."
-                        )
-                    raise ValueError(
-                        f"Context fill of {cfg.fill_tokens:,} tokens is below the minimum "
-                        f"chunk size ({_MIN_FILL_TOKENS} tokens) and would inject no filler."
-                    )
+                validate_pressure_fill(cfg, ratio=ratio, fill_requested=fill_requested)
 
-                if not args.json and cfg.fill_tokens >= _MIN_FILL_TOKENS:
+                if not args.json and cfg.fill_tokens >= MIN_FILL_TOKENS:
                     with Progress(
                         TextColumn("  [bold cyan]⚡ Filling context[/]"),
                         BarColumn(bar_width=40),
@@ -680,14 +666,14 @@ def _prepare_context_pressure(target: _Target) -> _PressureFill | None:
             console.print(
                 f"  [dim]  Budget: [bold]{cfg.fill_tokens / 1024:.0f}K[/] fill │ "
                 f"~{tool_tokens_est / 1024:.0f}K tools ({len(max_toolset)} loaded) │ "
-                f"{_RESERVED_FOR_OUTPUT / 1024:.0f}K output │ "
+                f"{budget['output_tokens'] / 1024:.0f}K output │ "
                 f"{budget['remaining_headroom_tokens'] / 1024:.0f}K scenario headroom[/]"
             )
             console.print(
                 "  [dim]  An unscored warm-up request prefills the filler once so every "
                 "scenario starts from the server's prefix cache[/]\n"
             )
-        if cfg.fill_tokens >= _MIN_FILL_TOKENS:
+        if cfg.fill_tokens >= MIN_FILL_TOKENS:
             scaled = _scaled_timeout_for_tokens(args.timeout, cfg.fill_tokens)
             if scaled > args.timeout:
                 logger.info(

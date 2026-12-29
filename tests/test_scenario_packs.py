@@ -492,7 +492,8 @@ def test_include_held_out_trials_and_safety_gate(
     import json
 
     from tool_eval_bench.cli import scored_runners
-    from tool_eval_bench.cli.held_out import HELD_OUT, redact_result, redact_run, redact_warnings
+    from tool_eval_bench.cli.held_out import HELD_OUT, redact_run, redact_warnings
+    from tool_eval_bench.domain.redaction import redact_result
 
     out_inc, err_inc = _run_heldout_json(tmp_path, capsys, "--include-held-out")
     env_inc = json.loads(out_inc)

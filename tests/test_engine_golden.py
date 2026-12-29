@@ -20,7 +20,7 @@ from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.runner.context_pressure import reported_context_window
 from tool_eval_bench.runner.spec_detection import detect_spec_decoding
 from tool_eval_bench.runner.spec_live import _parse_snapshot, compute_delta
-from tool_eval_bench.utils import metadata
+from tool_eval_bench.utils import engine_probe, metadata
 
 ACCEPT = "text/plain; version=0.0.4, */*;q=0.1"
 
@@ -150,7 +150,7 @@ SPLASH_SPEC = "splash_drafted_tokens_total 10\nsplash_accepted_draft_tokens_tota
     ],
 )
 def test_metrics_namespace_identity(text: str, expected: tuple[str, str] | None) -> None:
-    assert metadata.detect_backend_from_metrics(text) == expected
+    assert engine_probe.detect_backend_from_metrics(text) == expected
 
 
 @pytest.mark.parametrize(
@@ -190,7 +190,7 @@ def test_metrics_namespace_identity(text: str, expected: tuple[str, str] | None)
 def test_declared_identity_tokens(
     source: Any, value: Any, expected: tuple[str, str] | None
 ) -> None:
-    assert metadata._declared(source, value) == expected
+    assert engine_probe._declared(source, value) == expected
 
 
 # ---------------------------------------------------------------------------

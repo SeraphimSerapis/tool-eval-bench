@@ -96,8 +96,6 @@ def _depth_label(d: int) -> str:
 def _render_spec_results(
     console: Console,
     ok_samples: list[Any],
-    *,
-    per_position_acceptance: Any,
 ) -> None:
     from rich.table import Table
 
@@ -245,7 +243,6 @@ def run_spec_bench(
     from rich.panel import Panel
 
     from tool_eval_bench.adapters.measurement import HTTPMeasurementClient
-    from tool_eval_bench.domain.spec_decode import per_position_acceptance
     from tool_eval_bench.runner.speculative import SpecDecodeSample, run_spec_bench
 
     prompt_types = prompt_types or ["filler", "code", "structured"]
@@ -384,7 +381,7 @@ def run_spec_bench(
         sys.exit(1)
 
     if ok_samples := [s for s in completed if not s.error]:
-        _render_spec_results(console, ok_samples, per_position_acceptance=per_position_acceptance)
+        _render_spec_results(console, ok_samples)
     if failed_count := _persist(stopped_early=False):
         report_run_failed(
             console,
