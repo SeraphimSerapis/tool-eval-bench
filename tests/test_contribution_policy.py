@@ -830,3 +830,64 @@ def test_live_canary_uses_uv_lock_and_exceeds_global_timeout() -> None:
         else timeout_marks[0].kwargs.get("timeout")
     )
     assert isinstance(timeout_val, (int, float)) and timeout_val > 60
+
+
+def test_workflows_pin_third_party_actions_and_contributor_policy_checkout() -> None:
+    workflows_dir = Path(__file__).parents[1] / ".github" / "workflows"
+    workflows = sorted(workflows_dir.glob("*.yml"))
+    assert workflows
+
+    first_party_prefixes = ("actions/", "github/", "./")
+    hex_chars = frozenset("0123456789abcdef")
+    checked_third_party: list[str] = []
+    violations: list[str] = []
+
+    def _check_uses(location: str, uses: object) -> None:
+        if not isinstance(uses, str) or uses.startswith(first_party_prefixes):
+            return
+        checked_third_party.append(f"{location}: {uses}")
+        if "@" not in uses:
+            violations.append(f"{location}: third-party action {uses!r} lacks @<sha>")
+            return
+        ref = uses.split("@", 1)[1]
+        if len(ref) != 40 or not all(ch in hex_chars for ch in ref):
+            violations.append(
+                f"{location}: third-party action {uses!r} is not pinned to a 40-char commit SHA"
+            )
+
+    for path in workflows:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert isinstance(data, dict), path.name
+        jobs = data.get("jobs", {})
+        assert isinstance(jobs, dict)
+        for job_name, job in jobs.items():
+            if not isinstance(job, dict):
+                continue
+            _check_uses(f"{path.name}:{job_name}", job.get("uses"))
+            steps = job.get("steps", [])
+            if not isinstance(steps, list):
+                continue
+            for step in _iter_workflow_steps(steps):
+                _check_uses(f"{path.name}:{job_name}", step.get("uses"))
+
+    assert checked_third_party, "expected at least one third-party GitHub Action across workflows"
+    assert violations == []
+
+    policy_wf = yaml.safe_load(
+        (workflows_dir / "contributor-policy.yml").read_text(encoding="utf-8")
+    )
+    policy_steps = _iter_workflow_steps(policy_wf["jobs"]["contributor-policy"]["steps"])
+    checkout_steps = [
+        step
+        for step in policy_steps
+        if isinstance(step.get("uses"), str) and step["uses"].startswith("actions/checkout@")
+    ]
+    assert len(checkout_steps) == 1
+    checkout_with = checkout_steps[0].get("with")
+    assert isinstance(checkout_with, dict)
+    assert checkout_with.get("fetch-depth") == 0
+    assert checkout_with.get("persist-credentials") is False
+    for step in policy_steps:
+        run_cmd = str(step.get("run", ""))
+        assert "refs/pull/" not in run_cmd
+        assert "git fetch" not in run_cmd

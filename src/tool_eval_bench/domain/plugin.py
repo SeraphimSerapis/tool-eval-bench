@@ -17,7 +17,6 @@ from typing import Any
 from tool_eval_bench.domain.adapters import (
     BackendAdapter,
     ChatCompletionResult,
-    CompletionSuccess,
     MalformedPayload,
     TransportRejection,
     classify_completion_result,
@@ -109,15 +108,14 @@ def raise_for_transport_error(result: ChatCompletionResult) -> ChatCompletionRes
     call this inside the ``try`` that already turns request exceptions into
     error rows.
     """
-    match classify_completion_result(result):
-        case TransportRejection(status=status, content=content):
-            raise TransportRejectedError(
-                f"server rejected the request with HTTP {status}: {content[:200]}"
-            )
-        case MalformedPayload():
-            raise TransportRejectedError("server returned a response body that is not valid JSON")
-        case CompletionSuccess():
-            return result
+    outcome = classify_completion_result(result)
+    if isinstance(outcome, TransportRejection):
+        raise TransportRejectedError(
+            f"server rejected the request with HTTP {outcome.status}: {outcome.content[:200]}"
+        )
+    if isinstance(outcome, MalformedPayload):
+        raise TransportRejectedError("server returned a response body that is not valid JSON")
+    return result
 
 
 @dataclass(frozen=True, slots=True)

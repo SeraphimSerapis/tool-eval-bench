@@ -1207,3 +1207,76 @@ def test_download_rows_paginated_concurrent_handles_short_page_without_skipping(
     assert rows == [{"i": 0}, {"i": 1}, {"i": 2}, {"i": 3}]
     persisted = [json.loads(line) for line in partial.read_text(encoding="utf-8").splitlines()]
     assert persisted == [{"i": 0}, {"i": 1}, {"i": 2}, {"i": 3}]
+
+
+def test_download_rows_paginated_concurrent_short_page_cancels_futures_and_stops_at_total(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from urllib.parse import parse_qs, urlsplit
+
+    import httpx
+
+    from tool_eval_bench.plugins import hf_utils
+
+    cancelled_urls: list[str] = []
+    orig_executor = ThreadPoolExecutor
+
+    class _TrackingExecutor(orig_executor):
+        def submit(self, fn, /, *args, **kwargs):
+            future: Future[object] = super().submit(fn, *args, **kwargs)
+            url = next((arg for arg in args if isinstance(arg, str) and "offset=" in arg), "")
+            orig_cancel = future.cancel
+
+            def tracked_cancel() -> bool:
+                cancelled_urls.append(url)
+                return orig_cancel()
+
+            future.cancel = tracked_cancel  # type: ignore[method-assign]
+            return future
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/info":
+            return httpx.Response(
+                200, json={"dataset_info": {"splits": {"test": {"num_examples": 6}}}}
+            )
+        offset = int(parse_qs(urlsplit(str(request.url)).query)["offset"][0])
+        if offset == 0:
+            # Mid-batch short page shifts all subsequent offsets and must cancel remaining futures.
+            return httpx.Response(200, json={"rows": [{"row": {"i": 0}}]})
+        if offset == 1:
+            return httpx.Response(200, json={"rows": [{"row": {"i": 1}}, {"row": {"i": 2}}]})
+        if offset == 3:
+            return httpx.Response(200, json={"rows": [{"row": {"i": 3}}, {"row": {"i": 4}}]})
+        if offset == 5:
+            # Final short page reaches total=6 and must terminate cleanly without cancellation.
+            return httpx.Response(200, json={"rows": [{"row": {"i": 5}}]})
+        return httpx.Response(200, json={"rows": [{"row": {"i": 99}}, {"row": {"i": 100}}]})
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(hf_utils, "ThreadPoolExecutor", _TrackingExecutor)
+    monkeypatch.setattr(
+        hf_utils.httpx,
+        "Client",
+        lambda *a, **kw: orig_client(*a, transport=httpx.MockTransport(handler), **kw),
+    )
+
+    progress: list[tuple[int, int]] = []
+    partial = tmp_path / "short-cancel.partial.jsonl"
+    rows = hf_utils.download_rows_paginated(
+        "ds",
+        "cfg",
+        "test",
+        page_size=2,
+        max_workers=3,
+        partial_path=partial,
+        on_progress=lambda done, total: progress.append((done, total)),
+    )
+
+    assert rows == [{"i": i} for i in range(6)]
+    assert progress == [(1, 6), (3, 6), (5, 6), (6, 6)]
+    assert len(cancelled_urls) == 2
+    assert any("offset=2&" in url for url in cancelled_urls)
+    assert any("offset=4&" in url for url in cancelled_urls)
+    persisted = [json.loads(line) for line in partial.read_text(encoding="utf-8").splitlines()]
+    assert persisted == [{"i": i} for i in range(6)]

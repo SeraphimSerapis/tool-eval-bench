@@ -17,15 +17,14 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout
+        # On `on: pull_request`, actions/checkout@v7 with fetch-depth: 0 fetches
+        # the full history of refs/pull/<N>/merge (whose parents are base.sha
+        # and head.sha), and scripts/check_contribution.py skips closed/merged
+        # PRs cleanly without a separate refs/pull/<N>/head fetch.
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Fetch pull-request head
-        # refs/pull/N/head survives branch deletion, so the head SHA stays
-        # fetchable even for runs that start after the PR was merged.
-        run: git fetch --no-tags --no-recurse-submodules origin "+refs/pull/${{ github.event.pull_request.number }}/head"
 
       - name: Check contribution requirements
         env:
