@@ -1508,6 +1508,42 @@ def test_styles_wcag_contrast_layout_and_index_semantics() -> None:
     assert "max-width: 100%;" in meta_item_block
     assert "overflow-wrap: anywhere;" in meta_item_block
 
+    # Non-color .check-chip selection indicator and forced-colors active states for chips & segmented controls.
+    check_chip_block = css.split(".check-chip {", 1)[1].split("\n}", 1)[0]
+    checked_chip_block = check_chip_block.split("& input:checked + span {", 1)[1]
+    assert "border-color: var(--accent-strong);" in checked_chip_block
+    assert "box-shadow: 0 0 0 1px var(--accent-strong);" in checked_chip_block
+    assert "background: color-mix(in oklab, var(--accent) 16%, transparent);" in checked_chip_block
+    assert "color: var(--text);" in checked_chip_block
+    assert "& .check-chip-box {" in checked_chip_block
+    assert "background: var(--accent-strong);" in checked_chip_block
+    assert "& .check-chip-box .icon { opacity: 1; }" in checked_chip_block
+
+    check_chip_box_block = css.split("\n.check-chip-box {", 1)[1].split("\n}", 1)[0]
+    assert "border: 1.5px solid var(--border-strong);" in check_chip_box_block
+    assert "background: var(--surface);" in check_chip_box_block
+    assert "color: var(--on-accent);" in check_chip_box_block
+    assert "opacity: 0;" in check_chip_box_block
+
+    segmented_block = css.split(".segmented {", 1)[1].split("\n}", 1)[0]
+    assert "border: 1px solid transparent;" in segmented_block
+    assert "border: 0;" not in segmented_block
+    segmented_pressed_block = segmented_block.split('&[aria-pressed="true"] {', 1)[1].split("}", 1)[
+        0
+    ]
+    assert "border-color: var(--border-strong);" in segmented_pressed_block
+
+    for expected_forced_rule in (
+        ".check-chip-box { border-color: CanvasText; background: Canvas; }",
+        ".check-chip input:checked + span { border: 2px solid Highlight; background: Highlight; color: HighlightText; forced-color-adjust: none; }",
+        ".check-chip input:checked + span .count { color: HighlightText; }",
+        ".check-chip input:checked + span .check-chip-box { border-color: HighlightText; background: Highlight; color: HighlightText; }",
+        ".check-chip input:checked + span .check-chip-box .icon { opacity: 1; }",
+        '.segmented button[aria-pressed="true"] { border: 2px solid Highlight; background: Highlight; color: HighlightText; forced-color-adjust: none; }',
+        '.segmented button[aria-pressed="true"] .count { color: HighlightText; }',
+    ):
+        assert expected_forced_rule in forced_block, expected_forced_rule
+
 
 def test_tabpanel_tabindex_and_switch_view_focus_management_via_node() -> None:
     import json

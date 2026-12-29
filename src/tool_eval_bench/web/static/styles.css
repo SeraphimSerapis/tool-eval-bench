@@ -348,7 +348,7 @@ h1, h2, h3 { margin: 0; letter-spacing: -0.015em; line-height: 1.25; }
     align-items: center;
     gap: 0.35rem;
     padding: 0.32rem 0.7rem;
-    border: 0;
+    border: 1px solid transparent;
     border-radius: 7px;
     background: transparent;
     color: var(--text-2);
@@ -359,6 +359,7 @@ h1, h2, h3 { margin: 0; letter-spacing: -0.015em; line-height: 1.25; }
 
     &:hover { color: var(--text); }
     &[aria-pressed="true"] {
+      border-color: var(--border-strong);
       background: var(--surface-3);
       color: var(--text);
       box-shadow: 0 1px 0 var(--highlight) inset, 0 0 0 1px var(--border-strong);
@@ -1323,11 +1324,39 @@ h1, h2, h3 { margin: 0; letter-spacing: -0.015em; line-height: 1.25; }
   }
   & .count { margin-left: 0.15rem; }
   & input:checked + span {
-    border-color: var(--accent);
+    border-color: var(--accent-strong);
+    box-shadow: 0 0 0 1px var(--accent-strong);
     background: color-mix(in oklab, var(--accent) 16%, transparent);
     color: var(--text);
+
+    & .check-chip-box {
+      border-color: var(--accent-strong);
+      background: var(--accent-strong);
+      color: var(--on-accent);
+    }
+    & .check-chip-box .icon { opacity: 1; }
   }
   & input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+}
+
+.check-chip-box {
+  width: 0.9rem;
+  height: 0.9rem;
+  border-radius: 3px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--on-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+
+  & .icon {
+    width: 0.68rem;
+    height: 0.68rem;
+    stroke-width: 3;
+    opacity: 0;
+  }
 }
 
 details.advanced {
@@ -1461,6 +1490,13 @@ details.advanced {
   .tile:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
   .live-dot { border: 2px solid CanvasText; }
   .tab[aria-selected="true"] .live-dot { border-color: Highlight; }
+  .check-chip-box { border-color: CanvasText; background: Canvas; }
+  .check-chip input:checked + span { border: 2px solid Highlight; background: Highlight; color: HighlightText; forced-color-adjust: none; }
+  .check-chip input:checked + span .count { color: HighlightText; }
+  .check-chip input:checked + span .check-chip-box { border-color: HighlightText; background: Highlight; color: HighlightText; }
+  .check-chip input:checked + span .check-chip-box .icon { opacity: 1; }
+  .segmented button[aria-pressed="true"] { border: 2px solid Highlight; background: Highlight; color: HighlightText; forced-color-adjust: none; }
+  .segmented button[aria-pressed="true"] .count { color: HighlightText; }
 }
 
 /* ---------------------------------------------------------------- Dialog */
