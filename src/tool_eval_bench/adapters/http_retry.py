@@ -31,7 +31,6 @@ from tool_eval_bench.domain.adapters import (
 )
 from tool_eval_bench.utils.headers import USER_AGENT, attach_session_id, merge_headers
 from tool_eval_bench.utils.sse import (
-    MAX_PRE_EVENT_CHARS,
     PreEventLines,
     SseDataBuffer,
     parse_sse_error_field,
@@ -192,7 +191,6 @@ __all__ = [
     "ClientLifecycleState",
     "DEFAULT_MAX_RATE_LIMIT_RETRIES",
     "DEFAULT_MAX_RETRIES",
-    "MAX_PRE_EVENT_CHARS",
     "PreEventLines",
     "RateLimitCoordinator",
     "RateLimitObserver",

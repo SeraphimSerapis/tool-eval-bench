@@ -16,17 +16,15 @@ import pytest
 
 from tool_eval_bench.adapters import http_retry
 from tool_eval_bench.adapters.http_retry import (
+    DEFAULT_MAX_RATE_LIMIT_RETRIES,
+    DEFAULT_MAX_RETRIES,
     AsyncClientLifecycle,
     ClientLifecycleState,
+    RateLimitCoordinator,
     RateLimitPermit,
     RetryingHTTPAdapter,
     ThrottlePhase,
     _daily_quota_exhaustion,
-)
-from tool_eval_bench.adapters.openai_compat import (
-    DEFAULT_MAX_RATE_LIMIT_RETRIES,
-    DEFAULT_MAX_RETRIES,
-    RateLimitCoordinator,
     _rate_limit_delay,
     _retry_after_seconds,
 )
@@ -597,7 +595,7 @@ class TestDisplayReporting:
         await adapter.aclose()
 
     def test_display_shows_throttling_in_footer_and_summary(self) -> None:
-        from tool_eval_bench.adapters.openai_compat import RateLimitStatus
+        from tool_eval_bench.adapters.http_retry import RateLimitStatus
         from tool_eval_bench.cli.display import BenchmarkDisplay
 
         display = BenchmarkDisplay("m", "vllm", "http://x", scenarios=[])

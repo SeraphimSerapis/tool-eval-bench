@@ -9,13 +9,7 @@ import re
 from tool_eval_bench.domain.card import CardData, CardLayout, ToolEvalSummary
 from tool_eval_bench.storage.reports.card import _format as fmt
 from tool_eval_bench.storage.reports.card._allocator import (
-    ACCURACY_HINT,
-    NEEDLE_HINT,
-    SPEED_HINT,
-    TOOL_HINT,
     Slot,
-    allocate,
-    hint_rows,
     row,
     stack,
 )
@@ -36,30 +30,26 @@ from tool_eval_bench.storage.reports.card._data import (
     suite_tag,
 )
 from tool_eval_bench.storage.reports.card._header import (
-    CHIP_GAP,
-    CHIP_PAD,
-    REPO,
     _brand_row,
     _chips,
     _footer,
     _model_lines,
     _model_name,
     _stamp,
-    chip_labels,
-    footer_receipt,
-    stamp_runs,
 )
-from tool_eval_bench.storage.reports.card._panels import (
-    MID,
+from tool_eval_bench.storage.reports.card._needle_panel import needle_panel
+from tool_eval_bench.storage.reports.card._perf_panels import (
+    concurrency_panel,
+    long_context_panel,
+)
+from tool_eval_bench.storage.reports.card._primitives import MID
+from tool_eval_bench.storage.reports.card._score_panels import (
     Hero,
     accuracy_height,
     accuracy_min_height,
     accuracy_panel,
-    concurrency_panel,
     hero_tile,
     hero_value_size,
-    long_context_panel,
-    needle_panel,
     score_block,
     smarts_height,
     smarts_panel,
@@ -81,23 +71,9 @@ from tool_eval_bench.storage.reports.card._theme import (
 SIZES: dict[str, tuple[int, int]] = {"portrait": (1080, 1350), "landscape": (1600, 900)}
 
 __all__ = [
-    "ACCURACY_HINT",
-    "CHIP_GAP",
-    "CHIP_PAD",
-    "NEEDLE_HINT",
-    "REPO",
     "SIZES",
-    "SPEED_HINT",
-    "TOOL_HINT",
-    "Slot",
-    "_model_lines",
-    "allocate",
-    "chip_labels",
-    "footer_receipt",
-    "hint_rows",
     "render",
     "scope_ids",
-    "stamp_runs",
 ]
 
 

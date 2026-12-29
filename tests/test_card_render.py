@@ -63,6 +63,15 @@ from tool_eval_bench.storage.reports.card import (
 from tool_eval_bench.storage.reports.card import (
     _format as fmt,
 )
+from tool_eval_bench.storage.reports.card._allocator import (
+    ACCURACY_HINT,
+    NEEDLE_HINT,
+    SPEED_HINT,
+    TOOL_HINT,
+    Slot,
+    allocate,
+    hint_rows,
+)
 from tool_eval_bench.storage.reports.card._data import (
     accuracy_note,
     cached_ttft_label,
@@ -83,36 +92,36 @@ from tool_eval_bench.storage.reports.card._fonts import (
     text_width,
     unsupported_characters,
 )
-from tool_eval_bench.storage.reports.card._layout import (
+from tool_eval_bench.storage.reports.card._header import (
     CHIP_GAP,
     CHIP_PAD,
-    NEEDLE_HINT,
     REPO,
-    SPEED_HINT,
-    TOOL_HINT,
-    Slot,
     _model_lines,
-    allocate,
     chip_labels,
     footer_receipt,
-    hint_rows,
-    scope_ids,
     stamp_runs,
 )
-from tool_eval_bench.storage.reports.card._panels import (
-    LABEL,
+from tool_eval_bench.storage.reports.card._layout import scope_ids
+from tool_eval_bench.storage.reports.card._needle_panel import _needle_heatmap
+from tool_eval_bench.storage.reports.card._perf_panels import (
     _decode_callout,
-    _needle_heatmap,
     _span_extent,
+)
+from tool_eval_bench.storage.reports.card._primitives import (
+    LABEL,
     bar_color,
-    chip_runs_for,
     log_decades,
     log_step,
     nice_ticks,
-    outcome_bar,
     spaced_labels,
 )
-from tool_eval_bench.storage.reports.card._score_panels import Hero, hero_tile
+from tool_eval_bench.storage.reports.card._score_panels import (
+    Hero,
+    accuracy_panel,
+    chip_runs_for,
+    hero_tile,
+    outcome_bar,
+)
 from tool_eval_bench.storage.reports.card._svg import (
     ELLIPSIS,
     Run,
@@ -507,8 +516,6 @@ def test_suite_markers_are_rendered(build: object, marker: str, layout: CardLayo
 def test_single_layout_svg_and_png_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError, match="unknown card layout"):
         render_card_svg(full_long(), layout="square")  # type: ignore[arg-type]
-
-    from tool_eval_bench.storage.reports.card._panels import accuracy_panel
 
     for ly in LAYOUTS:
         ring_svg = render_card_svg(accuracy_only(), layout=ly)
@@ -973,8 +980,6 @@ def test_layout_chips_scales_and_panel_primitives() -> None:
     ids=["tool_eval_only", "perf_short", "accuracy_only", "real_sparse"],
 )
 def test_focused_cards_render_zero_dashed_ghost_boxes(builder: object, layout: CardLayout) -> None:
-    from tool_eval_bench.storage.reports.card._layout import ACCURACY_HINT
-
     assert ACCURACY_HINT.title == "ACCURACY"
     data = builder()  # type: ignore[operator]
     svg = render_card_svg(data, layout=layout)
@@ -1504,3 +1509,51 @@ def test_terminal_single_card_shared_helper_parity() -> None:
     )
     assert "<4K effective" in failed_grid
     assert "0/2 found (0%)" in failed_grid
+
+
+def test_removed_card_panels_facade_and_layout_reexports_stay_absent() -> None:
+    import importlib
+    import importlib.util
+
+    from tool_eval_bench.storage.reports.card import _layout
+
+    assert importlib.util.find_spec("tool_eval_bench.storage.reports.card._panels") is None
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("tool_eval_bench.storage.reports.card._panels")
+
+    assert set(_layout.__all__) == {"SIZES", "render", "scope_ids"}
+    removed_layout_reexports = (
+        "ACCURACY_HINT",
+        "CHIP_GAP",
+        "CHIP_PAD",
+        "NEEDLE_HINT",
+        "REPO",
+        "SPEED_HINT",
+        "TOOL_HINT",
+        "Slot",
+        "_model_lines",
+        "allocate",
+        "chip_labels",
+        "footer_receipt",
+        "hint_rows",
+        "stamp_runs",
+    )
+    for name in removed_layout_reexports:
+        assert name not in _layout.__all__, f"_layout.__all__ should not re-export {name}"
+
+    removed_unused_bindings = (
+        "ACCURACY_HINT",
+        "CHIP_GAP",
+        "CHIP_PAD",
+        "NEEDLE_HINT",
+        "REPO",
+        "SPEED_HINT",
+        "TOOL_HINT",
+        "allocate",
+        "chip_labels",
+        "footer_receipt",
+        "hint_rows",
+        "stamp_runs",
+    )
+    for name in removed_unused_bindings:
+        assert not hasattr(_layout, name), f"_layout.{name} should stay removed"

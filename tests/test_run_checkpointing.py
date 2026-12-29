@@ -595,21 +595,32 @@ def test_trace_externalization_and_metadata_roundtrip(repo: RunRepository, tmp_p
         is None
     )  # type: ignore[index]
 
+    assert not hasattr(RunRepository, "get_traces")
+
     rerun = _trace_run()
     rerun["scores"]["scenario_results"][0]["raw_log"] = "USER: retried"
     repo.upsert_scenario_run(rerun)
-    assert repo.get_traces("run-1")["TC-01"] == "USER: retried"
+    assert repo.get_scenario_trace("run-1", "TC-01") == "USER: retried"
+    assert repo.get_scenario_trace("run-1", "TC-02") == _TRACE_B
+    rerun_stored = repo.get("run-1")
+    assert rerun_stored is not None
+    assert rerun_stored["scores"]["scenario_results"][0]["raw_log"] == "USER: retried"
 
     updated = _trace_run(traces=True)
     updated["scores"]["scenario_results"] = [
         {"scenario_id": "TC-01", "status": "pass", "points": 2, "raw_log": ""}
     ]
     repo.upsert_scenario_run(updated)
-    assert repo.get_traces("run-1") == {}
+    assert repo.get_scenario_trace("run-1", "TC-01") is None
+    assert repo.get_scenario_trace("run-1", "TC-02") is None
     assert [r["scenario_id"] for r in repo.get("run-1")["scores"]["scenario_results"]] == ["TC-01"]  # type: ignore[index]
 
     repo.upsert_scenario_run(_trace_run(run_id="empty-traces", traces=False))
-    assert repo.get_traces("empty-traces") == {}
+    assert repo.get_scenario_trace("empty-traces", "TC-01") is None
+    assert repo.get_scenario_trace("empty-traces", "TC-02") is None
+    empty_stored = repo.get("empty-traces")
+    assert empty_stored is not None
+    assert [r["raw_log"] for r in empty_stored["scores"]["scenario_results"]] == ["", ""]
     repo.upsert_scenario_run(
         {"run_id": "perf", "status": "completed", "config": {}, "scores": {"throughput": 12}}
     )
@@ -805,7 +816,8 @@ def test_upsert_clears_stale_traces_when_scores_lack_scenario_results(
     repo: RunRepository, replacement_scores: dict | None
 ) -> None:
     repo.upsert_scenario_run(_trace_run(run_id="trace-sync"))
-    assert repo.get_traces("trace-sync")["TC-01"] == _TRACE_A
+    assert repo.get_scenario_trace("trace-sync", "TC-01") == _TRACE_A
+    assert repo.get_scenario_trace("trace-sync", "TC-02") == _TRACE_B
 
     repo.upsert_scenario_run(
         {
@@ -815,7 +827,11 @@ def test_upsert_clears_stale_traces_when_scores_lack_scenario_results(
             "scores": replacement_scores,
         }
     )
-    assert repo.get_traces("trace-sync") == {}
+    assert repo.get_scenario_trace("trace-sync", "TC-01") is None
+    assert repo.get_scenario_trace("trace-sync", "TC-02") is None
+    stored = repo.get("trace-sync")
+    assert stored is not None
+    assert stored["scores"] == replacement_scores
 
 
 @pytest.mark.parametrize(

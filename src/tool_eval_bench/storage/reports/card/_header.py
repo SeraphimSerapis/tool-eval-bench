@@ -18,7 +18,7 @@ from tool_eval_bench.storage.reports.card._data import (
     window_capped,
 )
 from tool_eval_bench.storage.reports.card._fonts import FAMILIES, text_width
-from tool_eval_bench.storage.reports.card._panels import MID, pill
+from tool_eval_bench.storage.reports.card._primitives import MID, pill
 from tool_eval_bench.storage.reports.card._svg import (
     ELLIPSIS,
     Run,

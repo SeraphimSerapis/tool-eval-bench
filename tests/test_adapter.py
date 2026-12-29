@@ -16,7 +16,7 @@ import pytest
 
 from tool_eval_bench.adapters.anthropic import AnthropicAdapter
 from tool_eval_bench.adapters.gemini import GeminiAdapter
-from tool_eval_bench.adapters.http_retry import MAX_PRE_EVENT_CHARS, PreEventLines
+from tool_eval_bench.adapters.http_retry import PreEventLines
 from tool_eval_bench.adapters.openai_compat import (
     OpenAICompatibleAdapter,
     _normalize_tool_calls,
@@ -26,6 +26,7 @@ from tool_eval_bench.adapters.systemone import SystemOneAdapter
 from tool_eval_bench.domain.adapters import BackendAdapter, ChatCompletionResult
 from tool_eval_bench.domain.decision import YesNoQuestion
 from tool_eval_bench.runner.orchestrator import _assistant_message
+from tool_eval_bench.utils.sse import MAX_PRE_EVENT_CHARS
 
 # ---------------------------------------------------------------------------
 # _normalize_tool_calls — unit tests
@@ -1923,7 +1924,7 @@ async def test_gemini_json_array_chunks_merge_and_report_errors() -> None:
 
 
 def test_retry_after_and_backoff_bounds() -> None:
-    from tool_eval_bench.adapters.openai_compat import _backoff_delay, _retry_after_seconds
+    from tool_eval_bench.adapters.http_retry import _backoff_delay, _retry_after_seconds
 
     valid = httpx.Response(429, headers={"Retry-After": "1.5"})
     assert _retry_after_seconds(valid) == 1.5 and _backoff_delay(0, valid) == 1.5
@@ -4185,3 +4186,24 @@ def test_openai_stream_empty_dict_arguments_and_shifted_index_continuation() -> 
         ("dup", "first", {"a": 1}),
         ("dup", "second", {"b": 2}),
     ]
+
+
+def test_removed_adapter_compatibility_reexports_stay_absent() -> None:
+    import importlib
+
+    absent = (
+        ("tool_eval_bench.adapters.openai_compat", "DEFAULT_MAX_RATE_LIMIT_RETRIES"),
+        ("tool_eval_bench.adapters.openai_compat", "DEFAULT_MAX_RETRIES"),
+        ("tool_eval_bench.adapters.openai_compat", "RateLimitCoordinator"),
+        ("tool_eval_bench.adapters.openai_compat", "RateLimitStatus"),
+        ("tool_eval_bench.adapters.openai_compat", "_backoff_delay"),
+        ("tool_eval_bench.adapters.openai_compat", "_rate_limit_delay"),
+        ("tool_eval_bench.adapters.openai_compat", "_retry_after_seconds"),
+        ("tool_eval_bench.adapters.wire_format", "DEFAULT_GEMINI_API_VERSION"),
+        ("tool_eval_bench.adapters.wire_format", "anthropic_models_url"),
+        ("tool_eval_bench.adapters.wire_format", "gemini_models_url"),
+        ("tool_eval_bench.adapters.http_retry", "MAX_PRE_EVENT_CHARS"),
+    )
+    for module_name, attr in absent:
+        mod = importlib.import_module(module_name)
+        assert not hasattr(mod, attr), f"{module_name}.{attr} should stay removed"

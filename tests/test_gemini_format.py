@@ -25,11 +25,11 @@ from tool_eval_bench.adapters.requests import minimal_request
 from tool_eval_bench.adapters.wire_format import (
     detect_wire_format,
     gemini_generate_url,
-    gemini_models_url,
     resolve_wire_format,
 )
 from tool_eval_bench.application.service import BenchmarkService
 from tool_eval_bench.runner.orchestrator import _assistant_message
+from tool_eval_bench.utils.urls import gemini_models_url
 
 NATIVE_URL = "https://generativelanguage.googleapis.com"
 COMPAT_URL = "https://generativelanguage.googleapis.com/v1beta/openai/v1"

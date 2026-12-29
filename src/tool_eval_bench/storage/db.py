@@ -747,15 +747,6 @@ class RunRepository:
                     deleted.append(DeletedRunRow(run_id, report_path, shared))
         return deleted
 
-    def get_traces(self, run_id: str) -> dict[str, str]:
-        """Return externalized traces for a run, keyed by scenario ID."""
-        with self._read_snapshot() as conn:
-            rows = conn.execute(
-                "SELECT scenario_id, raw_log FROM scenario_traces WHERE run_id=?",
-                (run_id,),
-            ).fetchall()
-        return {scenario_id: raw_log for scenario_id, raw_log in rows}
-
     def get_scenario_trace(self, run_id: str, scenario_id: str) -> str | None:
         """Return the externalized raw trace for one scenario, or ``None`` if absent."""
         with self._read_snapshot() as conn:

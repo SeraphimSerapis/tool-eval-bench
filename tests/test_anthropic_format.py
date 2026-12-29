@@ -33,7 +33,6 @@ from tool_eval_bench.adapters.openai_compat import OpenAICompatibleAdapter
 from tool_eval_bench.adapters.requests import minimal_request
 from tool_eval_bench.adapters.wire_format import (
     anthropic_messages_url,
-    anthropic_models_url,
     detect_wire_format,
     resolve_wire_format,
 )
@@ -50,6 +49,7 @@ from tool_eval_bench.domain.scenarios import (
 from tool_eval_bench.runner.orchestrator import _assistant_message, run_scenario
 from tool_eval_bench.utils.headers import USER_AGENT
 from tool_eval_bench.utils.openai_compat import sampling_retry_payload
+from tool_eval_bench.utils.urls import anthropic_models_url
 
 ANTHROPIC_URL = "https://api.anthropic.com"
 ZEN_URL = "https://opencode.ai/zen/go/v1/messages"

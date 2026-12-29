@@ -25,14 +25,11 @@ from __future__ import annotations
 from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
-# The base URL helpers live in utils so utils.model_discovery shares them; the
-# names stay importable from here for the adapters and existing callers.
-from tool_eval_bench.utils.urls import DEFAULT_GEMINI_API_VERSION as DEFAULT_GEMINI_API_VERSION
-from tool_eval_bench.utils.urls import anthropic_base_url as anthropic_base_url
-from tool_eval_bench.utils.urls import anthropic_models_url as anthropic_models_url
-from tool_eval_bench.utils.urls import append_url_path
-from tool_eval_bench.utils.urls import gemini_base_url as gemini_base_url
-from tool_eval_bench.utils.urls import gemini_models_url as gemini_models_url
+from tool_eval_bench.utils.urls import (
+    anthropic_base_url,
+    append_url_path,
+    gemini_base_url,
+)
 
 WireFormat = Literal["openai", "gemini", "anthropic"]
 
