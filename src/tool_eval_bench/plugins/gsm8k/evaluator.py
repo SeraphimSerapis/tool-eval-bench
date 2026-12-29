@@ -23,12 +23,12 @@ from tool_eval_bench.domain.plugin import strip_thinking
 _CURRENCY = r"[$€£¥]"
 _SIGN_CURRENCY = rf"(?:[+-]?{_CURRENCY}?|{_CURRENCY}[+-])"
 _NONEMPTY_SIGN_CURRENCY = rf"(?:[+-]{_CURRENCY}?|{_CURRENCY}[+-]?)"
-_NONEMPTY_PREFIX_RE = re.compile(rf"^{_NONEMPTY_SIGN_CURRENCY}\s+")
+_NONEMPTY_PREFIX_RE = re.compile(rf"^({_NONEMPTY_SIGN_CURRENCY})\s+([+-])?")
 _SCI_EXP_PART = r"(?:[eE][+-]?\d+(?![A-Za-z]))"
 _NUMBER = (
     rf"{_SIGN_CURRENCY}"
     r"(?:(?:\d{1,3}(?:[ \t]++\d{3}(?!\d|/\d))++|\d[\d,]*+)(?:\.\d+)?|\.\d+)"
-    rf"{_SCI_EXP_PART}?(?![\d.,]*\d|[ \t]*\\[dt]?frac\{{)"
+    rf"{_SCI_EXP_PART}?(?![\d.,]*\d|[ \t]*\\[dt]?frac(?:\{{|[ \t]*\d))"
 )
 _SCI_OP = r"(?:\\(?:times|cdot)(?![A-Za-z])|×)"
 _SCI_POW10 = rf"{_SCI_OP}[ \t]*10\^(?:\{{\s*([+-]?\d+)\s*\}}|([+-]?\d+))"
@@ -46,15 +46,26 @@ _FRACTION = (
     rf"{_SIGN_CURRENCY}(?:{_WHOLE}[ \t]+)?{_UNSIGNED}"
     rf"/(?=[\d.,]*[1-9]){_UNSIGNED}(?![\d.,]*\d|/)"
 )
-_LATEX_FRACTION = rf"\\[dt]?frac\{{\s*[+-]?{_UNSIGNED}\s*\}}\{{\s*[+-]?{_UNSIGNED}\s*\}}"
+_LATEX_FRAC_ARG = rf"(?:\{{\s*[+-]?{_UNSIGNED}\s*\}}|[ \t]*\d)"
+_LATEX_FRAC_DEN = rf"(?:\{{\s*[+-]?{_UNSIGNED}\s*\}}|[ \t]*\d(?!\d|\.\d))"
+_LATEX_FRACTION = rf"\\[dt]?frac{_LATEX_FRAC_ARG}{_LATEX_FRAC_DEN}"
+_LATEX_FRACTION_SUB_RE = re.compile(
+    rf"\\[dt]?frac"
+    rf"(?:\{{\s*([+-]?{_UNSIGNED})\s*\}}|[ \t]*(\d))"
+    rf"(?:\{{\s*([+-]?{_UNSIGNED})\s*\}}|[ \t]*(\d)(?!\d|\.\d))"
+)
 _LATEX_QUANTITY = rf"(?:{_NONEMPTY_SIGN_CURRENCY}[ \t]*+)?(?:{_WHOLE}[ \t]*)?{_LATEX_FRACTION}"
 _LATEX_LEAD = rf"{_LATEX_QUANTITY}(?!\s*(?:\\(?:times|cdot|div)\b|[+\-*/×÷^=]))"
 
 # Digit groups in LaTeX: "70{,}000", "70\,000" and "70,\!000" are all 70,000.
 _LATEX_GROUPS_RE = re.compile(r"(?<![\d.])\d{1,3}(?:(?:\{,\}|\\,|,\\!)\d{3})+(?!\d)")
 _LATEX_SEPARATOR_RE = re.compile(r"\{,\}|\\,|,\\!")
-# A unit in words after the number: "18 dollars", "18\,cm", "42 km/h", "1.5 \times 10^{3} kg".
-_UNIT_RE = re.compile(r"(?<=[\d}])(?:\s|~|\\[,;: ])*(?:[A-Za-z][A-Za-z\s./]*)?$")
+# A unit in words after the number: "18 dollars", "18\,cm", "42 km/h", "42 m/s^2",
+# "42 ft^{2}", "1.5 \times 10^{3} kg".
+_UNIT_EXP = r"(?:\^[ \t]*+(?:\{[ \t]*+[+-]?\d++[ \t]*+\}|[+-]?\d++)|[²³])"
+_UNIT_RE = re.compile(
+    rf"(?<=[\d}}])(?:\s|~|\\[,;: ])*+(?:[A-Za-z](?:[A-Za-z\s./]|{_UNIT_EXP})*+)?$"
+)
 _MATH_OPEN = r"(?:\$\$?[ \t]*+|(?:\\\(|\\\[)\s*+)?"
 
 _MARKER_RE = re.compile(r"####\s*([^\n]+)")
@@ -77,11 +88,20 @@ _ANSWER_RE = re.compile(
     rf"){_EMPH}(\s*+)[*_`]*{_MATH_OPEN}({_LATEX_QUANTITY}|{_LATEX_SCI_TOKEN}|{_FRACTION}|{_NUMBER})",
     re.IGNORECASE,
 )
-# Rest-of-line calculation ending in "=" before any clause break (., ;, :, unattached "(").
+# Rest-of-line calculation ending in "=" before any clause break (., ;, :, dashes, unattached "(").
 # Disjoint first-char branches + possessive quantifier keep scanning strictly linear.
 _SAME_LINE_CALC_RE = re.compile(
-    r"^(?:[^=\n.,;:(+\-*/×÷^]|,(?=\d)|\.(?=\d)|[+\-*/×÷^](?:[ \t]*+\([^=\n)]*\))?)*+="
+    r"^(?:[^=\n.,;:(\u2013\u2014+\-*/×÷^]|,(?=\d)|\.(?=\d)|[+\-*/×÷^](?:[ \t]*+\([^=\n)]*\))?)*+="
 )
+_PROSE_CLAUSE_BREAK_RE = re.compile(
+    r"\b(?:because|since|as|where|when|while|given|if|so|thus|hence|therefore|meaning|which|that)\b",
+    re.IGNORECASE,
+)
+_CALC_OP_RE = re.compile(
+    r"(?:\\(?:times|cdot|div)\b|[+\-×÷^]|/(?![A-Za-z])|\*|\b(?:plus|minus|times|divided|multiplied|per|over)\b)",
+    re.IGNORECASE,
+)
+_BARE_DIGIT_RE = re.compile(r"(?<![A-Za-z])\d")
 _LIST_ITEM_TAIL_RE = re.compile(rf"^{_EMPH}[.):]{_EMPH}[ \t]++\S")
 _NUMBERED_LIST_STEP2_RE = re.compile(r"(?<!\d)2[.)][ \t]+\S")
 # Standalone numbers: not glued to a word, a decimal point, or a fraction slash.
@@ -194,7 +214,7 @@ def _strip_outer_boxed(text: str) -> str:
 
 
 def _unwrap_latex_wrappers(raw: str) -> str:
-    prev = re.sub(_LATEX_FRACTION, _plain_fraction, raw)
+    prev = _LATEX_FRACTION_SUB_RE.sub(_plain_fraction, raw)
     while True:
         unwrapped = _strip_outer_boxed(_LATEX_TEXT_RE.sub(r"\1", prev))
         if unwrapped == prev:
@@ -244,11 +264,21 @@ def _strip_math_delimiters(text: str) -> str:
     return cleaned.strip("$").strip()
 
 
+def _collapse_prefix(match: re.Match[str]) -> str:
+    """Collapse whitespace between a leading sign/currency prefix and a rewritten fraction."""
+    prefix, inner_sign = match.group(1), match.group(2)
+    if not inner_sign:
+        return prefix
+    currency = "".join(ch for ch in prefix if ch not in "+-")
+    neg = ("-" in prefix) ^ (inner_sign == "-")
+    return f"{'-' if neg else ''}{currency}"
+
+
 def _parse_quantity(raw: str) -> float | None:
     """Parse text that is exactly one number, scientific term, or fraction, optionally with a unit."""
-    text = re.sub(_LATEX_FRACTION, _plain_fraction, raw)
+    text = _LATEX_FRACTION_SUB_RE.sub(_plain_fraction, raw)
     text = _strip_math_delimiters(text)
-    text = _NONEMPTY_PREFIX_RE.sub(lambda m: m.group().rstrip(), _UNIT_RE.sub("", text.rstrip(".")))
+    text = _NONEMPTY_PREFIX_RE.sub(_collapse_prefix, _UNIT_RE.sub("", text.rstrip(".")))
     if sci_match := _LATEX_SCI_RE.fullmatch(text):
         coeff = _parse_number(sci_match.group(1))
         exp_str = sci_match.group(2) or sci_match.group(3)
@@ -275,12 +305,27 @@ def _parse_quantity(raw: str) -> float | None:
 
 
 def _plain_fraction(match: re.Match[str]) -> str:
-    r"""Rewrite ``\frac{1}{2}`` as `` 1/2``; the space keeps ``5\frac{1}{2}`` mixed."""
-    num, den = re.findall(rf"[+-]?{_UNSIGNED}", match.group())
-    if den.startswith("-"):
-        den = den[1:]
-        num = num[1:] if num.startswith("-") else f"-{num}"
-    return f" {num}/{den}"
+    r"""Rewrite ``\frac{1}{2}`` or ``\frac12`` as `` 1/2``; the space keeps ``5\frac{1}{2}`` mixed."""
+    raw_num: str = match.group(1) or match.group(2)
+    raw_den: str = match.group(3) or match.group(4)
+    neg = raw_num.startswith("-") ^ raw_den.startswith("-")
+    num = raw_num.lstrip("+-")
+    den = raw_den.lstrip("+-")
+    return f" {'-' if neg else ''}{num}/{den}"
+
+
+def _is_same_line_calc(rest_of_line: str) -> bool:
+    """Return True when *rest_of_line* continues an arithmetic expression into ``=``."""
+    calc = _SAME_LINE_CALC_RE.match(rest_of_line)
+    if calc is None:
+        return False
+    prefix = calc.group(0)
+    if _PROSE_CLAUSE_BREAK_RE.search(prefix):
+        return False
+    body = prefix[:-1].lstrip("*_`")
+    first_op = _CALC_OP_RE.search(body)
+    before_op = body[: first_op.start()] if first_op is not None else body
+    return _BARE_DIGIT_RE.search(before_op) is None
 
 
 _GSM8K_TRANS = str.maketrans(
@@ -334,7 +379,7 @@ def extract_answer(text: str) -> tuple[float | None, str]:
     for match in reversed(list(_ANSWER_RE.finditer(text))):
         sep, raw_num = match.group(1), match.group(2)
         rest_of_line = text[match.end() :].partition("\n")[0]
-        if not raw_num.endswith(",") and _SAME_LINE_CALC_RE.match(rest_of_line):
+        if not raw_num.endswith(",") and _is_same_line_calc(rest_of_line):
             continue
         if (
             raw_num == "1"

@@ -241,7 +241,7 @@ class SseDataBuffer:
         prev_container = self._stack[-1] if self._stack else ""
         self._scan_fragment(payload)
 
-        force_solo = False
+        force_solo = self._struct_broken
         if not self._stack and not self._in_string and not self._struct_broken:
             combined = "\n".join([*self._lines, payload])
             try:

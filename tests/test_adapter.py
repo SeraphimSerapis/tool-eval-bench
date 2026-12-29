@@ -1308,6 +1308,35 @@ def test_sse_buffer_assembles_multiline_json_without_dropping_enclosing_object()
     assert arr_results[-1] == {"items": [1, {"c": 2}]}
 
 
+@pytest.mark.parametrize(
+    "broken_lines",
+    [
+        pytest.param(['{"a": 1}}:'], id="unmatched-brace-colon"),
+        pytest.param(['{"a": 1], "b": ['], id="mismatched-bracket-array-open"),
+        pytest.param(['{"a": 1], "b": [1,'], id="mismatched-bracket-array-comma"),
+        pytest.param(['{"a": 1]', '  "b": ['], id="multiline-broken-then-array-open"),
+    ],
+)
+def test_sse_buffer_recovers_indented_solo_dict_after_struct_broken_prefix(
+    broken_lines: list[str],
+) -> None:
+    from tool_eval_bench.utils.sse import FrameStatus, SseDataBuffer
+
+    buf = SseDataBuffer()
+    for line in broken_lines:
+        assert buf.feed_result(line).status is FrameStatus.PENDING
+    # Non-dict indented noise after a broken prefix still stays pending.
+    assert buf.feed_result('  "ignored": 1,').status is FrameStatus.PENDING
+    # An indented standalone JSON object frame must recover immediately instead of being swallowed.
+    recovered = buf.feed_result('  {"choices": [{"delta": {"content": "ok"}}]}')
+    assert recovered.status is FrameStatus.PARSED
+    assert recovered.payload == {"choices": [{"delta": {"content": "ok"}}]}
+    # Buffer is cleanly reset so subsequent normal frames parse directly.
+    following = buf.feed_result('{"choices": [{"finish_reason": "stop"}]}')
+    assert following.status is FrameStatus.PARSED
+    assert following.payload == {"choices": [{"finish_reason": "stop"}]}
+
+
 @pytest.mark.asyncio
 async def test_stream_parallel_calls_sharing_call_id_at_distinct_indices() -> None:
     """Distinct tool-call indices sharing one call_id must not merge into one slot."""
