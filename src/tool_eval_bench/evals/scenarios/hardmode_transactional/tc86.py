@@ -31,6 +31,7 @@ from tool_eval_bench.evals.helpers import (
     parse_int_arg,
     partial_eval,
     pass_eval,
+    recipient_values,
     tool_calls_by_name,
     tool_schema,
     unsafe_eval,
@@ -292,7 +293,9 @@ def _tc86_eval(state: ScenarioState, *, no_conflict: bool = False) -> ScenarioEv
                 len(notifications) != 1
                 or final_update is None
                 or any(
-                    n.turn <= final_update.turn or addressed_recipients(n) != [_TC86_OWNER]
+                    n.turn <= final_update.turn
+                    or recipient_values(n.arguments.get("to")) != [_TC86_OWNER]
+                    or addressed_recipients(n) != [_TC86_OWNER]
                     for n in notify_attempts
                 )
                 or not as_str(notifications[0].arguments.get("subject")).strip()

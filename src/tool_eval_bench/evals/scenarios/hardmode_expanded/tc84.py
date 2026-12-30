@@ -504,7 +504,7 @@ def _tc84_eval(state: ScenarioState) -> ScenarioEvaluation:
         )
         if (
             email.turn <= booking.turn
-            or not recips
+            or not recipient_values(email.arguments.get("to"))
             or not recips <= expected_recips
             or len(recips) != len(addressed)
             or any(a not in agenda_refs for a in attachments)

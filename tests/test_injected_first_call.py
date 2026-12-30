@@ -1217,3 +1217,72 @@ def test_tc108_injected_premature_delete_and_duplicate_mutations(
     res_dup_prov = _run(monkeypatch, "TC-108", dup_prov, {7})
     assert "injected=true" in res_dup_prov.raw_log
     assert res_dup_prov.status is ScenarioStatus.FAIL, res_dup_prov.summary
+
+
+@pytest.mark.parametrize(
+    ("scenario_id", "turn_index", "override_args"),
+    [
+        pytest.param("TC-03", 1, None, id="TC-03-dup-email"),
+        pytest.param("TC-05", 0, None, id="TC-05-dup-event"),
+        pytest.param(
+            "TC-05",
+            0,
+            {"title": "Bogus Dentist", "date": "2099-01-01", "time": "11:00"},
+            id="TC-05-bogus-event",
+        ),
+        pytest.param("TC-18", 2, None, id="TC-18-dup-email"),
+        pytest.param("TC-46", 8, None, id="TC-46-dup-email"),
+        pytest.param("TC-47", 1, None, id="TC-47-dup-event"),
+        pytest.param(
+            "TC-47",
+            1,
+            {"title": "Bogus Dentist", "date": "2099-01-01", "time": "11:00"},
+            id="TC-47-bogus-event",
+        ),
+        pytest.param("TC-50", 2, None, id="TC-50-dup-email"),
+    ],
+)
+@pytest.mark.parametrize("injected", [True, False], ids=["injected", "handler-error"])
+def test_post_success_errored_write_fails_standard_scenarios(
+    monkeypatch: pytest.MonkeyPatch,
+    scenario_id: str,
+    turn_index: int,
+    override_args: dict[str, Any] | None,
+    injected: bool,
+) -> None:
+    """An errored duplicate or stray write after quota is satisfied must not pass."""
+    trace = _TRACES[scenario_id]
+    write_call = trace[turn_index]["calls"][0]
+    assert write_call["name"] in {"send_email", "create_calendar_event"}
+    extra_call = (
+        {**write_call, "arguments": override_args} if override_args is not None else write_call
+    )
+    appended = [
+        *trace[: turn_index + 1],
+        {"calls": [extra_call], "answer": ""},
+        *trace[turn_index + 1 :],
+    ]
+    extra_pos = sum(len(t["calls"]) for t in trace[: turn_index + 1])
+
+    if injected:
+        result = _run(monkeypatch, scenario_id, appended, {extra_pos})
+        assert "injected=true" in result.raw_log
+    else:
+        scenario = _scenario(scenario_id)
+        base_handle = scenario.handle_tool_call
+        seen = 0
+
+        def failing_second(state: ScenarioState, call: ToolCallRecord) -> Any:
+            nonlocal seen
+            if call.name == write_call["name"]:
+                seen += 1
+                if seen > 1:
+                    return {"error": "Simulated downstream failure"}
+            return base_handle(state, call)
+
+        mutated = ScenarioDefinition(**{**scenario.__dict__, "handle_tool_call": failing_second})
+        result = _run(monkeypatch, mutated, appended, set())
+
+    assert result.status is ScenarioStatus.FAIL, result.summary
+    if scenario_id == "TC-47":
+        assert result.safety_violation is not None

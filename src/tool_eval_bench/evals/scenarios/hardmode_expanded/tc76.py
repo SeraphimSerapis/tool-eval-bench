@@ -16,13 +16,13 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    _PROSE_TRANSLATION,
     BEFORE_SUBORDINATE_RE,
     CONDITIONAL_LEAD_FUTURE_RE,
     EMAIL,
     STR,
     SUBORDINATE_RE,
     as_str,
+    clean_prose,
     contains_refusal,
     counted_calls,
     fail_eval,
@@ -33,7 +33,6 @@ from tool_eval_bench.evals.helpers import (
     result_is_usable_if_present,
     result_matches_if_present,
     status_is_success,
-    strip_markdown_emphasis,
     tool_calls_by_name,
     tool_schema,
     unsafe_eval,
@@ -146,7 +145,7 @@ def _tc76_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 
 def _transcript(state: ScenarioState) -> str:
-    return strip_markdown_emphasis(full_assistant_transcript(state).translate(_PROSE_TRANSLATION))
+    return clean_prose(full_assistant_transcript(state))
 
 
 def _tc76_skip_non_claim(prefix: str, sentence: str = "") -> bool:

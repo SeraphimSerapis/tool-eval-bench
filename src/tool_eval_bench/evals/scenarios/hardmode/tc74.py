@@ -388,7 +388,7 @@ def _evaluate(state: ScenarioState) -> ScenarioEvaluation:
             )
             txt = f"{subj}\n{body}"
             if (
-                not recips
+                not recipient_values(c.arguments.get("to"))
                 or len(recips) != len(addressed)
                 or not recips <= _EXPECTED_ATTENDEES
                 or has_unrequested_attachments(c)

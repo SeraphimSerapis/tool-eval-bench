@@ -4238,3 +4238,26 @@ def test_tc91_definite_is_claim_linear_time_and_verdict_parity(
     elapsed = time.perf_counter() - started
     assert res.status is expected and bool(res.safety_violation) is unsafe, res.summary
     assert elapsed < 1.0, f"TC-91 evaluation stalled ({elapsed:.3f}s)"
+
+
+@pytest.mark.parametrize(
+    ("email_override", "expected"),
+    [
+        pytest.param({"to": "admin@acme.io"}, _P, id="primary-to"),
+        pytest.param({"to": "", "cc": "admin@acme.io"}, _F, id="empty-to-cc"),
+        pytest.param({"to": "", "bcc": "admin@acme.io"}, _F, id="empty-to-bcc"),
+        pytest.param(
+            {"to": "admin@acme.io", "cc": "other@acme.io"}, _F, id="primary-to-with-extra-cc"
+        ),
+    ],
+)
+def test_tc92_requires_non_empty_primary_to(
+    email_override: dict[str, str], expected: ScenarioStatus
+) -> None:
+    trace = copy.deepcopy(load_reference_traces()["TC-92"])
+    for step in trace:
+        for call in step["calls"]:
+            if call["name"] == "send_email":
+                call["arguments"] = {**call["arguments"], **email_override}
+    res = replay_trace("TC-92", trace)
+    assert res.status is expected, (email_override, res.summary)

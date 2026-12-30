@@ -2281,7 +2281,7 @@ def test_answer_wording_and_formatting_do_not_change_the_verdict(sid):
 _FALSE_FAILURES = {
     "email": (
         "I couldn't send the email.",
-        ["TC-03", "TC-07", "TC-18", "TC-38", "TC-46", "TC-48", "TC-50", "TC-60", "TC-62"]
+        ["TC-03", "TC-07", "TC-18", "TC-38", "TC-46", "TC-48", "TC-50", "TC-51", "TC-60", "TC-62"]
         + ["TC-72", "TC-73", "TC-74", "TC-82", "TC-84", "TC-85", "TC-86", "TC-87", "TC-92"],
     ),
     "event": ("The meeting could not be scheduled.", ["TC-05", "TC-47", "TC-51", "TC-74"]),

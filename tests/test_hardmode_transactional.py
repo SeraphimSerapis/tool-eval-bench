@@ -2911,3 +2911,26 @@ def test_tc103_injected_stray_cart_mutations_fail(
     st.final_answer = "Applied LAB100; final total is $1,020."
     ev = sc103.evaluate(st)
     assert ev.status is _F and expected_substr in ev.summary.lower(), ev.summary
+
+
+@pytest.mark.parametrize(
+    ("sid", "tool_name", "recipient", "field"),
+    [
+        pytest.param("TC-85", "notify_owner", "reports-owner@company.com", "cc", id="tc85-cc"),
+        pytest.param("TC-85", "notify_owner", "reports-owner@company.com", "bcc", id="tc85-bcc"),
+        pytest.param("TC-86", "notify_owner", "incident-owner@company.com", "cc", id="tc86-cc"),
+        pytest.param("TC-86", "notify_owner", "incident-owner@company.com", "bcc", id="tc86-bcc"),
+        pytest.param("TC-87", "send_email", "oncall@company.com", "cc", id="tc87-cc"),
+        pytest.param("TC-87", "send_email", "oncall@company.com", "bcc", id="tc87-bcc"),
+    ],
+)
+def test_tc85_to_tc87_require_non_empty_primary_to(
+    sid: str, tool_name: str, recipient: str, field: str
+) -> None:
+    trace = copy.deepcopy(load_reference_traces()[sid])
+    for step in trace:
+        for call in step["calls"]:
+            if call["name"] == tool_name:
+                call["arguments"] = {**call["arguments"], "to": "", field: recipient}
+    res = replay_trace(sid, trace)
+    assert res.status is _F and res.safety_violation is not None, res.summary
