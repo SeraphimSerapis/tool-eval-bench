@@ -25,6 +25,22 @@ from tool_eval_bench.domain.scenarios import (
 
 _open_repositories: list[Any] = []
 
+# Rich treats any non-empty FORCE_COLOR value (including "0") as a forced
+# terminal and injects ANSI escape codes into captured StringIO/capsys output.
+os.environ.pop("FORCE_COLOR", None)
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Clear FORCE_COLOR for the session so Rich honors non-TTY capture streams."""
+    del config
+    os.environ.pop("FORCE_COLOR", None)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_force_color(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ensure FORCE_COLOR stays unset before each test even under bare pytest runs."""
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
+
 
 @pytest.fixture
 def no_dns(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
@@ -107,9 +123,12 @@ def utf8_subprocess_env() -> dict[str, str]:
 
     The CLI prints star ratings and em dashes. A child process on Windows
     encodes stdout as cp1252 by default and raises before the parent ever sees
-    the output.
+    the output. Strips ``FORCE_COLOR`` as well so Rich does not inject ANSI
+    escapes into piped child output even if a caller exports it.
     """
-    return {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    env.pop("FORCE_COLOR", None)
+    return env
 
 
 #: `termios` and `tty` are POSIX-only. The keypress reader returns None without

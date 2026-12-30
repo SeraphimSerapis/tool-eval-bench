@@ -1103,3 +1103,74 @@ def test_build_extra_params_precedence_and_emit_event_strict_json(
     with pytest.raises(SystemExit) as exc_info:
         build_cli_extra_params(bad_ns, parser, base_url="http://localhost:8000/v1")
     assert exc_info.value.code == 2
+
+
+@pytest.mark.parametrize("force_color", ["1", "0"])
+def test_force_color_isolation_clears_pytest_and_subprocess_envs(
+    cli,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    force_color: str,
+) -> None:
+    import os
+    import subprocess
+    import sys
+
+    from tests.conftest import pytest_configure, utf8_subprocess_env
+
+    # Session startup and the autouse fixture keep FORCE_COLOR out of os.environ.
+    assert "FORCE_COLOR" not in os.environ
+
+    # Confirm Rich treats both FORCE_COLOR=1 and FORCE_COLOR=0 as a forced terminal
+    # while utf8_subprocess_env() strips it for child CLI processes.
+    monkeypatch.setenv("FORCE_COLOR", force_color)
+    assert Console(file=StringIO()).is_terminal is True
+
+    sub_env = utf8_subprocess_env()
+    assert sub_env["PYTHONIOENCODING"] == "utf-8"
+    assert "FORCE_COLOR" not in sub_env
+    assert os.environ.get("FORCE_COLOR") == force_color
+
+    proc = subprocess.run(  # noqa: S603 -- fixed Python executable and CLI module
+        [sys.executable, "-m", "tool_eval_bench.cli.bench", "--dry-run", "--perf-only"],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=sub_env,
+    )
+    assert proc.returncode == 0
+    assert "0 scenarios would execute" in proc.stdout
+    assert "\x1b[" not in proc.stdout
+
+    # pytest_configure clears FORCE_COLOR in-process so Rich and CLI captures emit plain text.
+    pytest_configure(request.config)
+    assert "FORCE_COLOR" not in os.environ
+    buf = StringIO()
+    con = Console(file=buf)
+    assert con.is_terminal is False
+    con.print("[bold red]plain[/bold red]")
+    assert buf.getvalue() == "plain\n"
+
+    out = cli.run("--dry-run", "--perf-only")
+    assert out.code == 0
+    assert "0 scenarios would execute" in out.flat_out
+    assert "\x1b[" not in out.out
+
+
+def test_pre_push_pytest_hook_unsets_force_color() -> None:
+    from pathlib import Path
+
+    import yaml
+
+    config_path = Path(__file__).parents[1] / ".pre-commit-config.yaml"
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    hooks = [
+        hook
+        for repo in config["repos"]
+        if repo.get("repo") == "local"
+        for hook in repo.get("hooks", [])
+        if hook.get("id") == "pytest-check"
+    ]
+    assert len(hooks) == 1
+    assert hooks[0]["entry"].startswith("env -u FORCE_COLOR .venv/bin/python -m pytest ")

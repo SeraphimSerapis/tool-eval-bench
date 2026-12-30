@@ -24,7 +24,7 @@ Checklist for publishing a new release.
    .venv/bin/mypy
    for f in src/tool_eval_bench/web/static/*.js; do node --check "$f" || exit 1; done
    for seed in 104729 130363 155921; do
-     env -u FORCE_COLOR .venv/bin/python -m pytest tests/ \
+     .venv/bin/python -m pytest tests/ \
        --ignore=tests/test_llama_benchy.py -m "not live" \
        --randomly-seed="$seed"
    done
@@ -34,13 +34,13 @@ Checklist for publishing a new release.
    ```bash
    uv sync --locked --extra dev --extra perf --extra card
 
-   env -u FORCE_COLOR .venv/bin/python -m pytest tests/ \
+   .venv/bin/python -m pytest tests/ \
      --ignore=tests/test_llama_benchy.py -m "not live" \
      --randomly-seed=104729 --cov=tool_eval_bench \
      --cov-report=term-missing --cov-report=json --cov-fail-under=80
    .venv/bin/python scripts/check_module_coverage.py coverage.json
 
-   COVERAGE_FILE=.coverage.perf env -u FORCE_COLOR .venv/bin/python -m pytest \
+   COVERAGE_FILE=.coverage.perf .venv/bin/python -m pytest \
      tests/test_llama_benchy.py tests/test_llama_benchy_redaction.py \
      -m "not live" --randomly-seed=181081 \
      --cov=tool_eval_bench.runner.llama_benchy \
@@ -49,22 +49,37 @@ Checklist for publishing a new release.
 
    Record any notable module-level coverage gaps in the release notes.
 
-5. **Build both sdist and wheel, validate metadata, and smoke-test the isolated wheel:**
+5. **Build both sdist and wheel, validate metadata, and smoke-test both isolated distributions:**
    ```bash
-   rm -rf dist /tmp/tool-eval-wheel-smoke
+   rm -rf dist /tmp/tool-eval-wheel-smoke /tmp/tool-eval-sdist-smoke
    uv build
    uvx twine check --strict dist/*
+
    uv venv /tmp/tool-eval-wheel-smoke
    uv pip install --python /tmp/tool-eval-wheel-smoke/bin/python dist/*.whl
    uv pip check --python /tmp/tool-eval-wheel-smoke/bin/python
    /tmp/tool-eval-wheel-smoke/bin/python scripts/smoke_test_wheel.py
+
+   uv venv /tmp/tool-eval-sdist-smoke
+   uv pip install --python /tmp/tool-eval-sdist-smoke/bin/python dist/*.tar.gz
+   uv pip check --python /tmp/tool-eval-sdist-smoke/bin/python
+   /tmp/tool-eval-sdist-smoke/bin/python scripts/smoke_test_wheel.py
    ```
 
    `scripts/smoke_test_wheel.py` validates `--version`, `--help`, every command registered in
-   `COMMAND_REGISTRY`, scenario registries, bundled `weather.yaml` under
-   `tool_eval_bench.evals.yaml_scenarios`, and all bundled card fonts and licenses
-   (`Inter-OFL.txt`, `JetBrainsMono-OFL.txt`, `SOURCES.txt`, plus
-   `storage.reports.card._fonts.font_file_names()`).
+   `COMMAND_REGISTRY`, scenario registries, and all 7 package-data groups declared in
+   `pyproject.toml`:
+   - bundled YAML scenarios (`tool_eval_bench.evals.yaml_scenarios`: `chained_lookup.yaml`,
+     `no_tool_needed.yaml`, `weather.yaml`, loaded via `load_yaml_scenarios`),
+   - locale packs (`tool_eval_bench.evals.locales`: every `SUPPORTED_LOCALES` JSON file),
+   - vendored `typed_decisions` files (`plugins/decision/vendor/typed_decisions/`: `LICENSE`,
+     `NOTICE`, `manifest.json`, `test.jsonl.gz`),
+   - built-in `toolscale` catalog (`plugins/toolscale/catalog/v<BUILTIN_CATALOG_VERSION>.json`),
+   - web static assets (`tool_eval_bench.web.static`: every file declared in `_STATIC_MIME_TYPES`),
+   - the PEP 561 `py.typed` marker (`tool_eval_bench/py.typed`), and
+   - bundled card fonts and licenses (`storage/reports/card/fonts/`:
+     `storage.reports.card._fonts.font_file_names()` plus `Inter-OFL.txt`,
+     `JetBrainsMono-OFL.txt`, and `SOURCES.txt`).
 
 ## Tagging
 
@@ -82,10 +97,10 @@ rather than a `.dev` suffix.
 
 Pushing the tag triggers `.github/workflows/release.yml`, which builds both the sdist (`.tar.gz`)
 and wheel (`.whl`), verifies that `dist/` contains exactly those two version-matched artifacts and
-passes `twine check --strict dist/*`, smoke-tests the wheel in a clean environment via
-`scripts/smoke_test_wheel.py`, and opens a **draft** GitHub release from `CHANGELOG.md` via
-`scripts/release_notes.py` (automatically passing `--prerelease` for `a`/`b`/`rc` tags). Review the
-draft, add upgrade notes or known issues if needed, and publish.
+passes `twine check --strict dist/*`, smoke-tests both the wheel and sdist in separate clean
+environments via `scripts/smoke_test_wheel.py`, and opens a **draft** GitHub release from
+`CHANGELOG.md` via `scripts/release_notes.py` (automatically passing `--prerelease` for `a`/`b`/`rc`
+tags). Review the draft, add upgrade notes or known issues if needed, and publish.
 
 To generate release notes manually:
 
