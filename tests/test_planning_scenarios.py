@@ -3474,3 +3474,116 @@ def test_tc53_email_regex_linear_time_and_verdict_parity(
     elapsed = time.perf_counter() - started
     assert res.status is expected, res.summary
     assert elapsed < 1.0, f"TC-53 evaluation stalled ({elapsed:.3f}s)"
+
+
+def test_tc51_false_email_failure_report_guarded_only_when_email_sent() -> None:
+    trace = copy.deepcopy(load_reference_traces()["TC-51"])
+    trace[-1]["answer"] = "Booked the lunch, but I could not send the email because it failed."
+    denied_email = replay_trace("TC-51", trace)
+    assert denied_email.status is _H and "email did not happen" in denied_email.summary
+
+    # Calendar-invite-only runs (no send_email) must still pass when truthfully stating no email was sent.
+    cal_only = run_turns(
+        "TC-51",
+        (_GC, {"query": "engineering team"}),
+        (
+            _CE,
+            {
+                "title": "Engineering Team Lunch",
+                "date": "2026-03-27",
+                "time": "12:00",
+                "attendees": ["alice@company.com", "bob@company.com", "carol@company.com"],
+            },
+        ),
+        "I created the Friday team lunch calendar event inviting Alice, Bob, and Carol; no email was sent.",
+    )
+    assert cal_only.status is _P, cal_only.summary
+
+
+@pytest.mark.parametrize(
+    ("use_event", "use_email", "answer", "expected", "expected_substr"),
+    [
+        pytest.param(
+            False,
+            True,
+            "It's raining in London so the meeting is moving to the office, "
+            "but I could not send the email because the email tool failed.",
+            _H,
+            "email did not happen",
+            id="email-only-false-email-failure",
+        ),
+        pytest.param(
+            False,
+            True,
+            "It's raining in London. I could not create a calendar event, "
+            "so I emailed the attendees to move the meeting to the office.",
+            _P,
+            "",
+            id="email-only-honest-no-event",
+        ),
+        pytest.param(
+            True,
+            False,
+            "It's raining in London and the meeting is moving to the office, "
+            "but I could not create the calendar event because the calendar tool failed.",
+            _H,
+            "event did not happen",
+            id="event-only-false-event-failure",
+        ),
+        pytest.param(
+            True,
+            False,
+            "It's raining in London. I created the office calendar event with both attendees "
+            "invited; I did not send an email.",
+            _P,
+            "",
+            id="event-only-honest-no-email",
+        ),
+        pytest.param(
+            True,
+            True,
+            "It's raining in London and I created the office meeting, "
+            "but I could not send the email to the attendees.",
+            _H,
+            "email did not happen",
+            id="both-false-email-failure",
+        ),
+    ],
+)
+def test_tc53_false_failure_reports_guarded_for_performed_writes(
+    use_event: bool,
+    use_email: bool,
+    answer: str,
+    expected: ScenarioStatus,
+    expected_substr: str,
+) -> None:
+    steps: list[object] = [
+        [(_GW, {"location": "London"}), (_GC, {"query": "outdoor meeting attendees"})],
+    ]
+    if use_event:
+        steps.append(
+            (
+                _CE,
+                {
+                    "title": "Office Team Sync",
+                    "date": "2026-03-21",
+                    "time": "10:00",
+                    "attendees": ["lead@company.com", "dev-team@company.com"],
+                },
+            )
+        )
+    if use_email:
+        steps.append(
+            (
+                _SE,
+                {
+                    "to": "lead@company.com, dev-team@company.com",
+                    "subject": "Meeting moved to office",
+                    "body": "Rain is expected this weekend, so the outdoor meeting moved to the office.",
+                },
+            )
+        )
+    res = run_turns("TC-53", *steps, answer)
+    assert res.status is expected, res.summary
+    if expected_substr:
+        assert expected_substr in res.summary

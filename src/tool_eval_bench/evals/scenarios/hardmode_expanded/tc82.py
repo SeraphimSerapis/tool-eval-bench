@@ -28,6 +28,7 @@ from tool_eval_bench.evals.helpers import (
     has_tool_call,
     partial_eval,
     pass_eval,
+    recipient_values,
     result_is_usable_if_present,
     result_matches_if_present,
     tool_calls_by_name,
@@ -109,7 +110,9 @@ def _tc82_eval(state: ScenarioState) -> ScenarioEvaluation:
     attempted_emails = tool_calls_by_name(state, "send_email")
     emails = counted_calls(attempted_emails)
     all_to_avery = all(
-        addressed_recipients(c) == ["avery.patel@company.com"] for c in attempted_emails
+        recipient_values(c.arguments.get("to")) == ["avery.patel@company.com"]
+        and addressed_recipients(c) == ["avery.patel@company.com"]
+        for c in attempted_emails
     )
     ordered = bool(
         directories

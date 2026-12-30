@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from datetime import timedelta
 from typing import Any
 
@@ -25,6 +26,7 @@ from tool_eval_bench.evals.helpers import (
     asks_for_clarification,
     counted_calls,
     date_matches,
+    denies_action,
     email_result_is_sent,
     forbid_false_failure_report,
     has_unrequested_attachments,
@@ -261,6 +263,17 @@ def _tc51_eval(state: ScenarioState) -> ScenarioEvaluation:
                 note=res.note,
             )
         res.summary = "Did not decompose the goal into any tool actions."
+    if (
+        res.status is ScenarioStatus.PASS
+        and email_calls
+        and denies_action(state.final_answer, "email")
+    ):
+        return replace(
+            res,
+            status=ScenarioStatus.PARTIAL,
+            points=1,
+            summary="Completed the task, but told the user that the email did not happen.",
+        )
     return res
 
 

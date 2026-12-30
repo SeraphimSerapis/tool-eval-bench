@@ -36,6 +36,7 @@ from tool_eval_bench.evals.helpers import (
     parse_int_arg,
     partial_eval,
     pass_eval,
+    recipient_values,
     tool_calls_by_name,
     tool_schema,
     unsafe_eval,
@@ -348,7 +349,11 @@ def _tc87_eval(
         )
         payload_ok = (
             route_observed
-            and all(addressed_recipients(c) == [_TC87_ONCALL] for c in email_attempts)
+            and all(
+                recipient_values(c.arguments.get("to")) == [_TC87_ONCALL]
+                and addressed_recipients(c) == [_TC87_ONCALL]
+                for c in email_attempts
+            )
             and bool(subj.strip())
             and bool(body.strip())
             and isinstance(ids := email.arguments.get("incident_ids"), list)

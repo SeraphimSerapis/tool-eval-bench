@@ -25,6 +25,7 @@ from tool_eval_bench.evals.helpers import (
     date_matches,
     days_after_reference,
     fail_eval,
+    forbid_false_failure_report,
     forbid_unrequested_side_effects,
     generic_tool_fallback_simple,
     has_explicit_tool_error,
@@ -267,6 +268,7 @@ def _tc26_for_day(state: ScenarioState, offset: int) -> ScenarioEvaluation:
 
 def _tc26_evaluator(offset: int) -> Evaluator:
 
+    @forbid_false_failure_report("event")
     @guard_universal_tools
     @forbid_unrequested_side_effects({"create_calendar_event": 1})
     def evaluate(state: ScenarioState) -> ScenarioEvaluation:

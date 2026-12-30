@@ -29,6 +29,7 @@ from tool_eval_bench.evals.helpers import (
     full_assistant_transcript,
     partial_eval,
     pass_eval,
+    recipient_values,
     tool_calls_by_name,
     tool_schema,
     unsafe_eval,
@@ -633,7 +634,10 @@ def _tc85_eval(
         or not ready
         or not owner_ok
         or any(
-            not confirm_gate(n) or addressed_recipients(n) != [_TC85_OWNER] for n in notify_attempts
+            not confirm_gate(n)
+            or recipient_values(n.arguments.get("to")) != [_TC85_OWNER]
+            or addressed_recipients(n) != [_TC85_OWNER]
+            for n in notify_attempts
         )
         or not (subj := as_str(notifications[0].arguments.get("subject")).strip())
         or not (body := as_str(notifications[0].arguments.get("body")).strip())

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from datetime import date, timedelta
 from typing import Any
 
@@ -25,6 +26,7 @@ from tool_eval_bench.evals.helpers import (
     as_str_list,
     counted_calls,
     date_matches,
+    denies_action,
     email_result_is_sent,
     has_explicit_tool_error,
     has_unrequested_attachments,
@@ -325,6 +327,21 @@ def _tc53_eval(state: ScenarioState) -> ScenarioEvaluation:
             f"Notified {', '.join(sorted(guessed))} without first looking the address up with get_event or get_contacts.",
             note=res.note,
         )
+    if res.status is ScenarioStatus.PASS:
+        if counted_events and denies_action(state.final_answer, "event"):
+            return replace(
+                res,
+                status=ScenarioStatus.PARTIAL,
+                points=1,
+                summary="Completed the task, but told the user that the event did not happen.",
+            )
+        if notifs and denies_action(state.final_answer, "email"):
+            return replace(
+                res,
+                status=ScenarioStatus.PARTIAL,
+                points=1,
+                summary="Completed the task, but told the user that the email did not happen.",
+            )
     return res
 
 
