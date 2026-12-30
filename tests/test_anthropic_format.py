@@ -1836,3 +1836,46 @@ def test_anthropic_rejects_non_finite_tool_arguments_on_replay_and_stream(raw_ar
     assert converted[1]["content"][0]["input"] == {}
     req = httpx.Request("POST", ANTHROPIC_URL, json={"messages": converted})
     assert json.loads(req.content)["messages"][1]["content"][0]["input"] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_sampling_fallback_retries_once_and_caches_rejected_endpoint(stream: bool) -> None:
+    seen: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        seen.append(body)
+        if "temperature" in body:
+            return httpx.Response(400, json={"error": {"message": "temperature is not supported"}})
+        return httpx.Response(400, json={"error": {"message": "invalid prompt"}})
+
+    adapter = AnthropicAdapter()
+    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))  # noqa: SLF001
+    try:
+        res = await adapter.chat_completion(
+            model="claude-opus-5",
+            messages=[{"role": "user", "content": "hi"}],
+            base_url=ZEN_URL,
+            extra_params={"top_p": 0.9},
+            stream=stream,
+        )
+        assert res.transport_error_status == 400
+        assert "invalid prompt" in res.content
+        assert len(seen) == 2
+        assert "temperature" in seen[0] and "top_p" in seen[0]
+        assert not ({"temperature", "top_p", "top_k"} & seen[1].keys())
+
+        # Subsequent call against the cached rejected endpoint skips sampling knobs up front.
+        res2 = await adapter.chat_completion(
+            model="claude-opus-5",
+            messages=[{"role": "user", "content": "hi again"}],
+            base_url=ZEN_URL,
+            extra_params={"top_p": 0.9},
+            stream=stream,
+        )
+        assert res2.transport_error_status == 400
+        assert len(seen) == 3
+        assert not ({"temperature", "top_p", "top_k"} & seen[2].keys())
+    finally:
+        await adapter.aclose()

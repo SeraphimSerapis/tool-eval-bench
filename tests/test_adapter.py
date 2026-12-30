@@ -4203,7 +4203,60 @@ def test_removed_adapter_compatibility_reexports_stay_absent() -> None:
         ("tool_eval_bench.adapters.wire_format", "anthropic_models_url"),
         ("tool_eval_bench.adapters.wire_format", "gemini_models_url"),
         ("tool_eval_bench.adapters.http_retry", "MAX_PRE_EVENT_CHARS"),
+        ("tool_eval_bench.adapters.http_retry", "_SseRetryRequired"),
+        ("tool_eval_bench.adapters.anthropic", "_SamplingRetry"),
+        ("tool_eval_bench.adapters.openai_compat", "_ParameterFallbackRetry"),
     )
     for module_name, attr in absent:
         mod = importlib.import_module(module_name)
         assert not hasattr(mod, attr), f"{module_name}.{attr} should stay removed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_openai_max_tokens_fallback_retries_once_on_repeated_4xx(stream: bool) -> None:
+    seen: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        seen.append(body)
+        if "max_tokens" in body:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Unsupported parameter: max_tokens. Use max_completion_tokens instead."
+                    }
+                },
+            )
+        return httpx.Response(400, json={"error": {"message": "prompt rejected"}})
+
+    adapter = OpenAICompatibleAdapter()
+    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))  # noqa: SLF001
+    try:
+        res = await adapter.chat_completion(
+            model="o-test",
+            messages=[{"role": "user", "content": "hi"}],
+            base_url="http://localhost:8000/v1",
+            max_tokens=33,
+            stream=stream,
+        )
+        assert res.transport_error_status == 400
+        assert "prompt rejected" in res.content
+        assert len(seen) == 2
+        assert seen[0]["max_tokens"] == 33 and "max_completion_tokens" not in seen[0]
+        assert seen[1]["max_completion_tokens"] == 33 and "max_tokens" not in seen[1]
+
+        # Cached endpoint sends max_completion_tokens directly without invoking fallback.
+        res2 = await adapter.chat_completion(
+            model="o-test",
+            messages=[{"role": "user", "content": "hi again"}],
+            base_url="http://localhost:8000/v1",
+            max_tokens=33,
+            stream=stream,
+        )
+        assert res2.transport_error_status == 400
+        assert len(seen) == 3
+        assert seen[2]["max_completion_tokens"] == 33 and "max_tokens" not in seen[2]
+    finally:
+        await adapter.aclose()

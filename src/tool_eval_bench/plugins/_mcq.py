@@ -75,48 +75,106 @@ class MCQCuePatterns:
     selection_re: re.Pattern[str]
 
 
+_LATEX_FONT_CMD = r"\\(?:text|mathrm|mathbf|textbf)"
+_SELECTION_NEGATION_LOOKBEHINDS = "".join(
+    f"(?<!(?i:\\b{neg} ))"
+    for neg in (
+        "not",
+        "never",
+        "cannot",
+        "not to",
+        "never to",
+        "rather than",
+        "can['’]t",
+        "don['’]t",
+        "doesn['’]t",
+        "didn['’]t",
+        "won['’]t",
+        "wouldn['’]t",
+        "shouldn['’]t",
+        "couldn['’]t",
+        "mustn['’]t",
+    )
+)
+_NEGATED_SELECTION_PREFIX_RE = re.compile(
+    rf"(?i:\b(?:not|never|cannot|rather\s++than|"
+    rf"(?:can|don|doesn|didn|won|wouldn|shouldn|couldn|mustn|shan|needn|mightn|oughtn)['’]t)"
+    rf"{EMPH}(?:\s++(?:to|ever|just|simply|only|even|actually|really|blindly|accidentally|mistakenly|necessarily))?)"
+    rf"{EMPH}$"
+)
+
+
+def _is_negated_selection(text: str, match_start: int) -> bool:
+    """Return True when a selection cue at *match_start* is immediately preceded by negation."""
+    end = match_start
+    while end > 0 and text[end - 1] in "*_`":
+        end -= 1
+    ws_end = end
+    while end > 0 and text[end - 1] in " \t\r\n":
+        end -= 1
+    if end == ws_end:
+        return False
+    window = text[max(0, end - 64) : end]
+    return _NEGATED_SELECTION_PREFIX_RE.search(window) is not None
+
+
 def _bare_letter_pattern(letter_class: str, valid_letters: str) -> str:
     """Build a cue-target pattern guarding bare ``A`` and ``I`` against prose continuation.
 
-    Allows parenthesized options such as ``(A)``, symmetrically emphasized
-    uppercase options such as ``**A**`` or ``**I**``, explicit comparisons
-    such as ``I choose A over B.`` / ``I choose I over B.``, and explanatory
-    continuations (``because``, ``since``, ``is``), while rejecting
-    indefinite-article and pronoun prose such as ``Answer: A ball rolls down``
-    or ``Answer: I cannot solve this``.
+    Allows parenthesized options such as ``(A)``, symmetrically emphasized or
+    LaTeX-formatted uppercase options such as ``**A**``, ``$\\mathbf{A}$``, or
+    ``\\textbf{I}``, cue-wrapped emphasis such as ``**Answer: A** ...``,
+    explicit comparisons such as ``I choose A over B.`` / ``I choose I over B.``,
+    and explanatory continuations (``because``, ``since``, ``is``), while
+    rejecting indefinite-article and pronoun prose such as ``Answer: A ball
+    rolls down`` or ``Answer: I cannot solve this``.
     """
     lc = letter_class.lower()
     ai_letters = "".join(ch for ch in ("A", "I") if ch in valid_letters)
     other_letters = "".join(ch for ch in valid_letters if ch not in ("A", "I"))
+    latex_font_letter = (
+        rf"{_LATEX_FONT_CMD}\{{[ \t]*+(?:\(?([{letter_class}])\)?|\(([{lc}])\))\.?[ \t]*+\}}"
+    )
+    latex_inner = rf"(?:\({latex_font_letter}\)|{latex_font_letter}|\(?([{letter_class}])\)?)"
+    latex_letter = (
+        rf"(?:\$\$[ \t]*+{latex_inner}[ \t]*+\$\$"
+        rf"|\$[ \t]*+{latex_inner}[ \t]*+\$"
+        rf"|\\\([ \t]*+{latex_inner}[ \t]*+\\\)"
+        rf"|\\\[[ \t]*+{latex_inner}[ \t]*+\\\]"
+        rf"|\({latex_font_letter}\)"
+        rf"|{latex_font_letter})"
+        r"(?!['’][A-Za-z])"
+    )
     emph_letter = (
         rf"(?:\*\*\*([{letter_class}])\*\*\*"
         rf"|\*\*([{letter_class}])\*\*"
         rf"|\*([{letter_class}])\*"
         rf"|__([{letter_class}])__"
         rf"|_([{letter_class}])_"
-        rf"|`([{letter_class}])`"
-        rf"|\$[ \t]*\(?([{letter_class}])\)?[ \t]*\$"
-        rf"|\\\([ \t]*\(?([{letter_class}])\)?[ \t]*\\\))"
+        rf"|`([{letter_class}])`)"
         r"(?!['’][A-Za-z])"
     )
     ai_allowed = rf"(?i:over)[ \t]+{EMPH}\(?[{letter_class}]\)?(?![A-Za-z])|(?i:because|since|is)\b"
+    letter_end = r"(?![A-Za-z0-9]|_++[A-Za-z0-9])"
     parts = [
         rf"\({EMPH}([{letter_class}{lc}]){EMPH}\)",
-        rf"([{ai_letters}])\b(?!['’][A-Za-z]|{EMPH}[ \t]+(?!{ai_allowed})[A-Za-z])",
-        rf"([{other_letters}])\b(?!['’][A-Za-z])",
+        latex_letter,
+        rf"([{ai_letters}]){letter_end}(?!{EMPH}['’][A-Za-z]|[ \t]++{EMPH}(?!{ai_allowed})[A-Za-z])",
+        rf"([{other_letters}]){letter_end}(?!{EMPH}['’][A-Za-z])",
         rf"([{lc}])(?={EMPH}\s*+[.)]?\s*+$)",
     ]
     return rf"(?:{emph_letter}|{EMPH}(?:{'|'.join(parts)}))"
 
 
 def _emphasized_qualified_letter_pattern(letter_class: str) -> str:
-    """Match Markdown-emphasized or parenthesized ``Option B`` / ``(Option B)`` / ``Option (B)``."""
+    """Match Markdown/LaTeX-emphasized or parenthesized ``Option B`` / ``(Option B)`` / ``Option (B)``."""
     lc = letter_class.lower()
     inner = (
         r"(?i:option|choice|letter)[ \t]++(?:#[ \t]*+)?"
         rf"(?:\(([{letter_class}{lc}])\)|([{letter_class}{lc}]))\.?"
     )
     paren_inner = rf"\({EMPH}{inner}{EMPH}\)"
+    latex_inner = rf"{_LATEX_FONT_CMD}\{{[ \t]*+(?:{inner}|{paren_inner})[ \t]*+\}}"
     return (
         rf"(?:\*\*\*(?:{inner}|{paren_inner})\*\*\*"
         rf"|\*\*(?:{inner}|{paren_inner})\*\*"
@@ -124,6 +182,9 @@ def _emphasized_qualified_letter_pattern(letter_class: str) -> str:
         rf"|__(?:{inner}|{paren_inner})__"
         rf"|_(?:{inner}|{paren_inner})_"
         rf"|`(?:{inner}|{paren_inner})`"
+        rf"|\$[ \t]*+{latex_inner}[ \t]*+\$"
+        rf"|\\\([ \t]*+{latex_inner}[ \t]*+\\\)"
+        rf"|{latex_inner}"
         rf"|{paren_inner})"
         r"(?!['’][A-Za-z])"
     )
@@ -157,7 +218,7 @@ def build_cue_patterns(letter_class: str, valid_letters: str) -> MCQCuePatterns:
         ),
         answer_colon_re=re.compile(rf"(?i:answer){EMPH}\s*+:{after_sep}{qualified_letter}"),
         selection_re=re.compile(
-            rf"(?:(?i:choose|select|pick)\s++{qualified_letter}"
+            rf"(?:{_SELECTION_NEGATION_LOOKBEHINDS}\b(?i:choose|select|pick)\s++{qualified_letter}"
             rf"|(?i:option|choice|letter){EMPH}\s*+(?:(?i:is){EMPH}\s*+:?|:){after_sep}{letter})"
         ),
     )
@@ -177,7 +238,7 @@ def build_standalone_letter_re(valid_letters: str) -> re.Pattern[str]:
         parts.append(
             rf"[{ai_letters}]\b(?:"
             rf"(?={_AI_DECLARATIVE_PREDICATE})"
-            rf"|(?![\'’][A-Za-z]|{EMPH}[ \t]+[A-Za-z]|[ \t]*=)"
+            rf"|(?!{EMPH}['’][A-Za-z]|{EMPH}[ \t]++{EMPH}[A-Za-z]|[ \t]*=)"
             rf")"
         )
     if other_letters:
@@ -189,9 +250,13 @@ def _last_valid_match(
     pattern: re.Pattern[str],
     text: str,
     valid_set: set[str],
+    *,
+    reject: Callable[[re.Match[str]], bool] | None = None,
 ) -> tuple[re.Match[str], str] | None:
     matches = [
-        (m, letter) for m in pattern.finditer(text) if (letter := cue_letter(m)) in valid_set
+        (m, letter)
+        for m in pattern.finditer(text)
+        if (letter := cue_letter(m)) in valid_set and (reject is None or not reject(m))
     ]
     return matches[-1] if matches else None
 
@@ -227,7 +292,12 @@ def extract_cue_answer(
     if best_final is not None:
         return best_final[2]
 
-    selected = _last_valid_match(patterns.selection_re, text, valid_set)
+    selected = _last_valid_match(
+        patterns.selection_re,
+        text,
+        valid_set,
+        reject=lambda m: _is_negated_selection(text, m.start()),
+    )
     return selected[1] if selected is not None else None
 
 

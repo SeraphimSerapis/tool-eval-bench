@@ -62,7 +62,6 @@ class SystemOneAdapter(OpenAICompatibleAdapter, DecisionBackend):
         req_timeout = httpx.Timeout(timeout_seconds)
 
         async def attempt() -> DecisionResult:
-            await self._rate_limits.acquire()
             client = self._get_client()
             started = time.perf_counter()
             response = await client.post(url, json=payload, headers=headers, timeout=req_timeout)
@@ -92,4 +91,4 @@ class SystemOneAdapter(OpenAICompatibleAdapter, DecisionBackend):
                 raw_response=body,
             )
 
-        return await self._with_retries(attempt, url=url)
+        return await self._with_retries(attempt, url=url, acquire_permit=True)

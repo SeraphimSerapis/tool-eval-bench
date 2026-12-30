@@ -11,7 +11,6 @@ import json
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -19,6 +18,7 @@ from typing import Any
 import httpx
 
 from tool_eval_bench.adapters.http_retry import (
+    PayloadFallback,
     RetryingHTTPAdapter,
     stream_error_is_infrastructure,
 )
@@ -50,14 +50,6 @@ def _rejection_log_level(payload: dict[str, Any], status: int) -> int:
 def _is_pre_inference_backend_error(body: str) -> bool:
     """Return whether a 4xx body names a known failure before inference."""
     return "failed to initialize samplers" in body.lower()
-
-
-class _ParameterFallbackRetry(Exception):
-    """Internal signal carrying a replacement payload without mutating the caller's dict."""
-
-    def __init__(self, payload: dict[str, Any]) -> None:
-        super().__init__("parameter fallback retry")
-        self.payload = payload
 
 
 __all__ = [
@@ -703,30 +695,19 @@ class OpenAICompatibleAdapter(RetryingHTTPAdapter, BackendAdapter):
         logger.info("Endpoint rejected max_tokens; retrying with max_completion_tokens")
         return retry_payload
 
-    async def _execute_with_max_tokens_fallback(
-        self,
-        payload: dict[str, Any],
-        url: str,
-        execute: Callable[
-            [dict[str, Any], Callable[[int, str], bool] | None],
-            Awaitable[ChatCompletionResult],
-        ],
-    ) -> ChatCompletionResult:
+    def _prepare_max_tokens_request(
+        self, payload: dict[str, Any], url: str
+    ) -> tuple[dict[str, Any], PayloadFallback | None]:
+        """Normalize cached ``max_completion_tokens`` endpoints or supply the 4xx fallback hook."""
         request_payload = self._normalize_token_key(payload, url)
-
-        def on_error(status: int, body: str) -> bool:
-            retry_payload = self._retry_with_max_completion_tokens(
-                request_payload, url, status, body
-            )
-            if retry_payload is None:
-                return False
-            raise _ParameterFallbackRetry(retry_payload)
-
-        try:
-            return await execute(request_payload, on_error)
-        except _ParameterFallbackRetry as retry:
-            await self._rate_limits.acquire()
-            return await execute(retry.payload, None)
+        if "max_tokens" not in request_payload:
+            return request_payload, None
+        return (
+            request_payload,
+            lambda req_payload, status, body: self._retry_with_max_completion_tokens(
+                req_payload, url, status, body
+            ),
+        )
 
     @classmethod
     def _parse_json_dict(cls, data: Any, elapsed_ms: float) -> ChatCompletionResult | None:
@@ -740,25 +721,20 @@ class OpenAICompatibleAdapter(RetryingHTTPAdapter, BackendAdapter):
         headers: dict[str, str],
         timeout: httpx.Timeout | None = None,
     ) -> ChatCompletionResult:
-        async def _send(
-            active_payload: dict[str, Any],
-            retry_on_error: Callable[[int, str], bool] | None,
-        ) -> ChatCompletionResult:
-            return await self._execute_json_request(
-                client,
-                url,
-                active_payload,
-                headers,
-                parse_body=self._parse_json_dict,
-                timeout=timeout,
-                retry_on_error=retry_on_error,
-                error_label="Server",
-                error_log_level=lambda status: _rejection_log_level(active_payload, status),
-                is_infrastructure_error=_is_pre_inference_backend_error,
-                target_logger=logger,
-            )
-
-        return await self._execute_with_max_tokens_fallback(payload, url, _send)
+        request_payload, fallback = self._prepare_max_tokens_request(payload, url)
+        return await self._execute_json_request(
+            client,
+            url,
+            request_payload,
+            headers,
+            parse_body=self._parse_json_dict,
+            timeout=timeout,
+            fallback_payload_on_error=fallback,
+            error_label="Server",
+            error_log_level=lambda status: _rejection_log_level(request_payload, status),
+            is_infrastructure_error=_is_pre_inference_backend_error,
+            target_logger=logger,
+        )
 
     async def _stream_request(
         self,
@@ -769,29 +745,23 @@ class OpenAICompatibleAdapter(RetryingHTTPAdapter, BackendAdapter):
         timeout: httpx.Timeout | None = None,
     ) -> ChatCompletionResult:
         """Stream SSE response, measuring TTFT accurately."""
-
-        async def _send(
-            active_payload: dict[str, Any],
-            retry_on_error: Callable[[int, str], bool] | None,
-        ) -> ChatCompletionResult:
-            return await self._execute_sse_stream(
-                client,
-                url,
-                active_payload,
-                headers,
-                make_accumulator=_OpenAIStreamAccumulator,
-                parse_fallback_body=self._parse_json_dict,
-                timeout=timeout,
-                retry_on_error=retry_on_error,
-                error_label="Server",
-                stream_error_label="Stream request",
-                error_log_level=lambda status: _rejection_log_level(active_payload, status),
-                is_infrastructure_error=_is_pre_inference_backend_error,
-                handle_error_line=True,
-                target_logger=logger,
-            )
-
-        return await self._execute_with_max_tokens_fallback(payload, url, _send)
+        request_payload, fallback = self._prepare_max_tokens_request(payload, url)
+        return await self._execute_sse_stream(
+            client,
+            url,
+            request_payload,
+            headers,
+            make_accumulator=_OpenAIStreamAccumulator,
+            parse_fallback_body=self._parse_json_dict,
+            timeout=timeout,
+            fallback_payload_on_error=fallback,
+            error_label="Server",
+            stream_error_label="Stream request",
+            error_log_level=lambda status: _rejection_log_level(request_payload, status),
+            is_infrastructure_error=_is_pre_inference_backend_error,
+            handle_error_line=True,
+            target_logger=logger,
+        )
 
     @staticmethod
     def _stream_error_result(
