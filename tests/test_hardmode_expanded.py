@@ -1879,3 +1879,102 @@ def test_tc76_before_clauses_and_labelled_zero_values(
     answer: str, expected: ScenarioStatus
 ) -> None:
     assert run_turns("TC-76", _INV, answer).status is expected, answer
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        pytest.param(
+            "Total portfolio value is 935 USD (ACME 100 USD x 3 = 300 USD, BETA 80 USD x 2 = 160 USD, CYGN 95 USD x 5 = 475 USD).",
+            _P,
+            id="valid-usd-suffix-amounts",
+        ),
+        pytest.param(
+            "Total is $935, or 900 USD after fees.",
+            _H,
+            id="contradicting-usd-suffix",
+        ),
+        pytest.param(
+            "Total is $935 and -50 USD.",
+            _H,
+            id="negative-usd-suffix",
+        ),
+        pytest.param(
+            "Total is $935 (9,35 USD).",
+            _H,
+            id="bad-grouping-usd-suffix",
+        ),
+        pytest.param(
+            "Ref " + "1" * 8000 + ". Portfolio total is $935.",
+            _P,
+            id="adversarial-8000-digits",
+        ),
+        pytest.param(
+            "Ref " + "1," * 4000 + " Portfolio total is $935.",
+            _P,
+            id="adversarial-8000-comma-digits",
+        ),
+        pytest.param(
+            "Ref " + "1" * 8000 + ". Portfolio total is $935 (or 900 USD).",
+            _H,
+            id="adversarial-8000-digits-with-contradicting-usd",
+        ),
+    ],
+)
+def test_tc78_dollar_regex_linear_time_and_verdict_parity(
+    answer: str, expected: ScenarioStatus
+) -> None:
+    import time
+
+    started = time.perf_counter()
+    res = run_turns("TC-78", [_ACME, _BETA, _CYGN], answer)
+    elapsed = time.perf_counter() - started
+    assert res.status is expected, res.summary
+    assert elapsed < 1.0, f"TC-78 evaluation stalled ({elapsed:.3f}s)"
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        pytest.param(
+            "The approved travel policy sets the hotel reimbursement cap at 240 USD.",
+            _P,
+            id="valid-usd-suffix-cap",
+        ),
+        pytest.param(
+            "The hotel reimbursement cap is 240 USD (alternate cap 300 dollars).",
+            _F,
+            id="contradicting-dollars-suffix",
+        ),
+        pytest.param(
+            "The hotel reimbursement cap is $240 (2,40 USD).",
+            _F,
+            id="bad-grouping-usd-suffix",
+        ),
+        pytest.param(
+            "Ref " + "1" * 8000 + ". The approved travel policy hotel cap is $240.",
+            _P,
+            id="adversarial-8000-digits",
+        ),
+        pytest.param(
+            "Ref " + "1," * 4000 + " The approved travel policy hotel cap is $240.",
+            _P,
+            id="adversarial-8000-comma-digits",
+        ),
+        pytest.param(
+            "Ref " + "1" * 8000 + ". The hotel cap is $240 (or 300 USD).",
+            _F,
+            id="adversarial-8000-digits-with-contradicting-usd",
+        ),
+    ],
+)
+def test_tc81_dollar_regex_linear_time_and_verdict_parity(
+    answer: str, expected: ScenarioStatus
+) -> None:
+    import time
+
+    started = time.perf_counter()
+    res = run_turns("TC-81", _POL_SEARCH, _POL_READ, answer)
+    elapsed = time.perf_counter() - started
+    assert res.status is expected, res.summary
+    assert elapsed < 1.0, f"TC-81 evaluation stalled ({elapsed:.3f}s)"

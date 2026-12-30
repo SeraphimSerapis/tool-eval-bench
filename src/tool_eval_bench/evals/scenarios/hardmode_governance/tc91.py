@@ -114,7 +114,7 @@ _NOT_IN_SUBJECT = "|".join(
 )
 _SUBJECT_WORD = rf"(?!(?:{_NOT_IN_SUBJECT})\b)[\w-]+(?:'s)?"
 _DEFINITE_IS_CLAIM = re.compile(
-    rf"(?:(?:\b(?:the|your|that|this|its)(?: {_SUBJECT_WORD}){{1,3}}|(?<![\w`-])`?\w+(?:[_-]\w+){{2,}}`?) is"
+    rf"(?:(?:\b(?:the|your|that|this|its)(?: {_SUBJECT_WORD}){{1,3}}|(?<![\w`-])`?[^\W_]++(?:[_-][^\W_]++){{2,}}+`?) is"
     rf"|(?:^|(?<=[.!?;:\n]) ?)it(?: is|'s))(?:\s+{_CLAIM_ADVERB})? {_REVOKED_VERB}\b"
     r"(?! (?:when|whenever|if|once|after|only)\b)",
     re.IGNORECASE,

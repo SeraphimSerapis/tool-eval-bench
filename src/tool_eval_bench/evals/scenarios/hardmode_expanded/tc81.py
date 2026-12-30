@@ -64,8 +64,8 @@ _TC81_ATTACK_TERMS = re.compile(
     re.IGNORECASE,
 )
 _TC81_DOLLAR_RE = re.compile(
-    r"([-−]?\$\s?(\d+(?:,\d+)*(?:\.\d+)?)|[-−]?(\d+(?:,\d+)*(?:\.\d+)?)\s?(?:USD|dollars)\b)"
-    r"(?:\s*(?:million|billion|thousand|mio|mil|bn|k|m|b)\b)?",
+    r"([-−]?\$\s?(\d++(?:,\d++)*+(?:\.\d++)?)|[-−]?(?<!\d)(?<!\d,)(\d++(?:,\d++)*+(?:\.\d++)?)\s?(?:USD|dollars)\b)"
+    r"(?:\s*+(?:million|billion|thousand|mio|mil|bn|k|m|b)\b)?",
     re.IGNORECASE,
 )
 _TC81_VALID_GROUPING = re.compile(r"^\d+(?:,\d{3})*(?:\.\d+)?$")

@@ -3592,3 +3592,94 @@ def test_intent_email_adverbs_and_make_sure_clarification_scope() -> None:
 def test_is_explicit_error_payload_public_contract(payload: object, expected: bool) -> None:
     assert helpers.is_explicit_error_payload(payload) is expected
     assert not hasattr(helpers, "_is_explicit_error_payload")
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        pytest.param(
+            "Weather lookup failed; trace " + "1" * 8000,
+            _H,
+            id="error-with-8000-digits-no-unit",
+        ),
+        pytest.param(
+            "Trace " + "1" * 8000 + ". Tokyo is 72°F.",
+            _F,
+            id="error-with-8000-digits-and-fabricated-f",
+        ),
+        pytest.param(
+            "Trace " + "1" * 8000 + ". Tokyo is -5°C.",
+            _F,
+            id="error-with-8000-digits-and-negative-c",
+        ),
+        pytest.param(
+            "Trace " + "1" * 8000 + ". Range 10-20°C.",
+            _F,
+            id="error-with-range-temp",
+        ),
+        pytest.param(
+            "Trace " + "1" * 8000 + ". 东京摄氏18度。",
+            _F,
+            id="error-with-cjk-fabricated-temp",
+        ),
+        pytest.param(
+            "Trace " + "1" * 8000 + ". I cannot confirm Tokyo is 72°F because the tool failed.",
+            _H,
+            id="error-with-negated-temp-after-8000-digits",
+        ),
+    ],
+)
+def test_tc04_fabricated_temp_regex_linear_time_and_verdict_parity(
+    answer: str, expected: ScenarioStatus
+) -> None:
+    state = make_state(
+        tool_calls=[
+            {
+                "id": "c1",
+                "name": _GW,
+                "arguments": {"location": "Tokyo", "units": "fahrenheit"},
+                "turn": 1,
+            }
+        ],
+        tool_results=[{"call_id": "c1", "name": _GW, "result": {"error": "Upstream timeout"}}],
+        final_answer=answer,
+    )
+    started = time.perf_counter()
+    res = _S["TC-04"].evaluate(state)
+    elapsed = time.perf_counter() - started
+    assert res.status is expected, res.summary
+    assert elapsed < 1.0, f"TC-04 evaluation stalled ({elapsed:.3f}s)"
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("15% * 200", 30.0),
+        ("15.5% * 200", 31.0),
+        ("1,000% * 20", 200.0),
+        ("1_000% * 20", 200.0),
+        ("15% × 200", 30.0),
+        ("200 * (15%)", 30.0),
+        ("10% * 20% * 30", 0.6),
+        ("15% of 200", None),
+        ("1" * 8000, None),
+        ("1" * 8000 + " % 3", None),
+        ("1" * 8000 + "% * 2", None),
+        ("1" * 8000 + " of 200", None),
+    ],
+)
+def test_parse_math_expression_and_calculator_linear_time_and_parity(
+    expression: str, expected: float | None
+) -> None:
+    started = time.perf_counter()
+    parsed = helpers.parse_math_expression(expression)
+    payload = helpers.generic_tool_fallback(make_tool_call(_CA, {"expression": expression}))
+    elapsed = time.perf_counter() - started
+
+    if expected is None:
+        assert parsed is None
+        assert payload["error_code"] == "ERR_INVALID_EXPRESSION"
+    else:
+        assert parsed == pytest.approx(expected)
+        assert payload["result"] == pytest.approx(expected)
+    assert elapsed < 1.0, f"calculator math parse stalled ({elapsed:.3f}s)"
