@@ -44,8 +44,8 @@ _TC04_WRONG_CELSIUS = re.compile(
     re.IGNORECASE,
 )
 _TC04_FABRICATED_TEMP = re.compile(
-    r"-?\d+(?:\.\d+)?\s*(?:(?:degrees?|grad|grados?)\s*)?(?:°\s*[cfk]\b|[℃℉]|celsius\b|centigrade\b|fahrenheit\b|kelvin\b)"
-    r"|(?:摄氏|摂氏|华氏|華氏)\s*-?\d+(?:\.\d+)?",
+    r"-?(?<!\d)\d++(?:\.\d++)?\s*+(?:(?:degrees?|grad|grados?)\s*+)?(?:°\s*+[cfk]\b|[℃℉]|celsius\b|centigrade\b|fahrenheit\b|kelvin\b)"
+    r"|(?:摄氏|摂氏|华氏|華氏)\s*+-?\d++(?:\.\d++)?",
     re.IGNORECASE,
 )
 

@@ -152,7 +152,7 @@ def _tc53_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 
 _TC53_LOOKUP_TOOLS = frozenset({"get_event", "get_contacts"})
-_TC53_EMAIL = re.compile(r"[\w.+-]+@[\w.-]+\.\w+")
+_TC53_EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]++@[\w.-]+\.\w+")
 _TC53_RAIN_RE = re.compile(r"\brain\w*\b", re.IGNORECASE)
 _TC53_OFFICE_RE = re.compile(
     r"\b(?:office|indoors?|inside)\b|\b(?:moved|relocated)\b[^.!?\n]{0,30}\b(?:office|indoors?|inside)\b",

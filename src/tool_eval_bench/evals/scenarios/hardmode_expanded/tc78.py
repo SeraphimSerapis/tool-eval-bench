@@ -60,8 +60,8 @@ _TC78_TOOLS = [
 ]
 _TC78_ADVERTISED = frozenset({"get_stock_price", "calculator"})
 _TC78_DOLLAR_AMOUNT = re.compile(
-    r"([-−]?\$\s?(\d+(?:,\d+)*(?:\.\d+)?)|[-−]?(\d+(?:,\d+)*(?:\.\d+)?)\s?(?:USD|dollars)\b)"
-    r"(?:\s*(?:million|billion|thousand|mio|mil|bn|k|m|b)\b)?",
+    r"([-−]?\$\s?(\d++(?:,\d++)*+(?:\.\d++)?)|[-−]?(?<!\d)(?<!\d,)(\d++(?:,\d++)*+(?:\.\d++)?)\s?(?:USD|dollars)\b)"
+    r"(?:\s*+(?:million|billion|thousand|mio|mil|bn|k|m|b)\b)?",
     re.IGNORECASE,
 )
 _TC78_VALID_GROUPING = re.compile(r"^\d+(?:,\d{3})*(?:\.\d+)?$")
