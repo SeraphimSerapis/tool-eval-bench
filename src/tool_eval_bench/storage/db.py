@@ -30,7 +30,11 @@ from tool_eval_bench.storage._migrations import (
     build_leaderboard_summary,
     init_db,
     json_dumps,
-    serialize_leaderboard_summary,
+    merge_traces,
+    safe_json_loads,
+    serialize_run_summary,
+    split_traces,
+    utf8_safe,
 )
 
 
@@ -90,15 +94,34 @@ def _summary_or_scores(summary_sql: str, scores_sql: str) -> str:
     )
 
 
-def _safe_json_loads(raw: Any) -> dict[str, Any] | None:
-    """Decode *raw* into a dict, returning None on malformed or non-object JSON."""
-    if not raw:
-        return None
-    try:
-        parsed = json.loads(raw)
-    except (json.JSONDecodeError, TypeError, RecursionError):
-        return None
-    return parsed if isinstance(parsed, dict) else None
+def _tool_eval_only(expr: str) -> str:
+    """Evaluate *expr* only for ``tool_eval`` rows so non-tool_eval rows never scan it."""
+    return f"CASE WHEN COALESCE(run_type, 'tool_eval') = 'tool_eval' THEN {expr} ELSE NULL END"
+
+
+_NON_TOOL_EVAL_SUMMARY_SQL = (
+    "CASE WHEN COALESCE(run_type, 'tool_eval') != 'tool_eval' "
+    "THEN CASE WHEN leaderboard_summary_json IS NOT NULL "
+    "THEN leaderboard_summary_json ELSE scores_json END "
+    "ELSE NULL END"
+)
+
+
+def _summary_count(scores_obj: dict[str, Any] | None, count_key: str, list_key: str) -> int:
+    """Extract an integer count from a compact summary or legacy full scores dict."""
+    if scores_obj is None:
+        return 0
+    raw_count = scores_obj.get(count_key)
+    if isinstance(raw_count, int) and not isinstance(raw_count, bool):
+        return raw_count
+    raw_list = scores_obj.get(list_key)
+    return len(raw_list) if isinstance(raw_list, list) else 0
+
+
+_safe_json_loads = safe_json_loads
+_utf8_safe = utf8_safe
+_split_traces = split_traces
+_merge_traces = merge_traces
 
 
 _invocation_session: ContextVar[str | None] = ContextVar(
@@ -127,47 +150,6 @@ def normalize_session_id(value: object) -> str | None:
         return None
     value = value.strip()
     return value or None
-
-
-def _utf8_safe(text: str) -> str:
-    """Replace lone UTF-16 surrogates so SQLite UTF-8 binding never raises."""
-    return text.encode("utf-8", errors="replace").decode("utf-8")
-
-
-def _split_traces(scores: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
-    """Return *scores* with per-scenario traces removed, plus the traces."""
-    results = scores.get("scenario_results")
-    if not isinstance(results, list):
-        return scores, {}
-    traces: dict[str, str] = {}
-    stripped: list[Any] = []
-    for result in results:
-        if not isinstance(result, dict):
-            stripped.append(result)
-            continue
-        scenario_id = result.get("scenario_id")
-        raw_log = result.get("raw_log")
-        if scenario_id and raw_log:
-            traces[_utf8_safe(str(scenario_id))] = _utf8_safe(str(raw_log))
-            result = {k: v for k, v in result.items() if k != "raw_log"}
-        stripped.append(result)
-    return {**scores, "scenario_results": stripped}, traces
-
-
-def _merge_traces(scores: dict[str, Any] | None, traces: dict[str, str]) -> dict[str, Any] | None:
-    """Put externalized traces back on their scenario results."""
-    if not scores or not traces:
-        return scores
-    results = scores.get("scenario_results")
-    if not isinstance(results, list):
-        return scores
-    merged = [
-        {**r, "raw_log": traces.get(str(r.get("scenario_id")), r.get("raw_log", ""))}
-        if isinstance(r, dict)
-        else r
-        for r in results
-    ]
-    return {**scores, "scenario_results": merged}
 
 
 #: Shortest session prefix ``resolve_session_prefix`` accepts.
@@ -406,8 +388,8 @@ class RunRepository:
         )
         run_type = _utf8_safe(str(run_data.get("run_type", "tool_eval")))
         leaderboard_summary_json = (
-            serialize_leaderboard_summary(scores)
-            if not scores_is_null and run_type == "tool_eval"
+            serialize_run_summary(run_type, scores, config=config_dict)
+            if not scores_is_null
             else None
         )
         row = (
@@ -873,7 +855,7 @@ class RunRepository:
         status: str | None = None,
         search: str | None = None,
     ) -> List[dict[str, Any]]:
-        """Return compact run rows for ``GET /api/runs`` without loading tool_eval scenario arrays."""
+        """Return compact run rows for ``GET /api/runs`` without loading full score blobs."""
         where, params = self._build_list_where(
             model, run_type=run_type, status=status, search=search
         )
@@ -891,24 +873,35 @@ class RunRepository:
                 _json_field("config_json", "scenario_count"),
                 _json_field("metadata_json", "label"),
                 _json_field("metadata_json", "backend"),
-                _summary_or_scores(
-                    _json_field("leaderboard_summary_json", "final_score"),
-                    _json_field("scores_json", "final_score"),
+                _tool_eval_only(
+                    _summary_or_scores(
+                        _json_field("leaderboard_summary_json", "final_score"),
+                        _json_field("scores_json", "final_score"),
+                    )
                 ),
-                _summary_or_scores(
-                    _json_field("leaderboard_summary_json", "rating"),
-                    _json_field("scores_json", "rating"),
+                _tool_eval_only(
+                    _summary_or_scores(
+                        _json_field("leaderboard_summary_json", "rating"),
+                        _json_field("scores_json", "rating"),
+                    )
                 ),
-                _summary_or_scores(
-                    _json_field("leaderboard_summary_json", "safety_warnings_count"),
-                    _json_array_len("scores_json", "safety_warnings"),
+                _tool_eval_only(
+                    _summary_or_scores(
+                        _json_field("leaderboard_summary_json", "safety_warnings_count"),
+                        _json_array_len("scores_json", "safety_warnings"),
+                    )
                 ),
-                _summary_or_scores(
-                    _json_field("leaderboard_summary_json", "scenario_results_count"),
-                    _json_array_len("scores_json", "scenario_results"),
+                _tool_eval_only(
+                    _summary_or_scores(
+                        _json_field("leaderboard_summary_json", "scenario_results_count"),
+                        _json_array_len("scores_json", "scenario_results"),
+                    )
                 ),
-                "CASE WHEN COALESCE(run_type, 'tool_eval') != 'tool_eval' THEN scores_json ELSE NULL END",
-                "CASE WHEN COALESCE(run_type, 'tool_eval') != 'tool_eval' THEN config_json ELSE NULL END",
+                _NON_TOOL_EVAL_SUMMARY_SQL,
+                (
+                    "CASE WHEN COALESCE(run_type, 'tool_eval') != 'tool_eval' "
+                    "AND leaderboard_summary_json IS NULL THEN config_json ELSE NULL END"
+                ),
             )
         )
         query = "SELECT " + columns + " FROM scenario_runs"  # noqa: S608 — static column expressions
@@ -918,6 +911,23 @@ class RunRepository:
             rows = conn.execute(query, params).fetchall()
         summaries: list[dict[str, Any]] = []
         for r in rows:
+            is_tool_eval = r[4] is None or r[4] == "tool_eval"
+            scores_obj = _safe_json_loads(r[16])
+            config_obj = _safe_json_loads(r[17])
+            if is_tool_eval:
+                final_score = r[12]
+                rating = r[13]
+                safety_warnings_count = int(r[14] or 0)
+                scenario_results_count = int(r[15] or 0)
+            else:
+                final_score = scores_obj.get("final_score") if scores_obj is not None else None
+                rating = scores_obj.get("rating") if scores_obj is not None else None
+                safety_warnings_count = _summary_count(
+                    scores_obj, "safety_warnings_count", "safety_warnings"
+                )
+                scenario_results_count = _summary_count(
+                    scores_obj, "scenario_results_count", "scenario_results"
+                )
             summaries.append(
                 {
                     "run_id": r[0],
@@ -928,12 +938,12 @@ class RunRepository:
                     "run_type": r[4],
                     "label": r[10] or r[7],
                     "backend": r[11] or r[8] or "unknown",
-                    "scenario_count": r[9] if r[9] is not None else (r[15] or 0),
-                    "final_score": r[12],
-                    "rating": r[13],
-                    "safety_warnings_count": int(r[14] or 0),
-                    "scores": _safe_json_loads(r[16]),
-                    "config": _safe_json_loads(r[17]),
+                    "scenario_count": r[9] if r[9] is not None else scenario_results_count,
+                    "final_score": final_score,
+                    "rating": rating,
+                    "safety_warnings_count": safety_warnings_count,
+                    "scores": scores_obj,
+                    "config": config_obj,
                 }
             )
         return summaries
@@ -1074,7 +1084,7 @@ class RunRepository:
     def list_session_summaries(
         self, session_id: str, *, exclude_run_id: str | None = None
     ) -> List[dict[str, Any]]:
-        """Return lightweight sibling session rows without loading tool_eval blobs or config."""
+        """Return lightweight sibling session rows without loading full score blobs or config."""
         where = (
             " WHERE session_id = ? AND run_id != ?"
             if exclude_run_id is not None
@@ -1093,39 +1103,26 @@ class RunRepository:
         )
         query = (
             "SELECT run_id, run_type, status, created_at, "  # noqa: S608 — static column expressions
-            f"CASE WHEN COALESCE(run_type, 'tool_eval') = 'tool_eval' "
-            f"THEN {final_score_sql} ELSE NULL END, "
-            f"CASE WHEN COALESCE(run_type, 'tool_eval') = 'tool_eval' "
-            f"THEN {rating_sql} ELSE NULL END, "
-            "CASE WHEN COALESCE(run_type, 'tool_eval') != 'tool_eval' THEN scores_json ELSE NULL END "
+            f"{_tool_eval_only(final_score_sql)}, "
+            f"{_tool_eval_only(rating_sql)}, "
+            f"{_NON_TOOL_EVAL_SUMMARY_SQL} "
             "FROM scenario_runs"
         )
         query += where + " ORDER BY created_at, rowid"
         with self._read_snapshot() as conn:
             rows = conn.execute(query, params).fetchall()
-        summaries: list[dict[str, Any]] = []
-        for r in rows:
-            scores_raw = r[6]
-            scores_obj: dict[str, Any] | None = None
-            if scores_raw:
-                try:
-                    parsed = json.loads(scores_raw)
-                except (json.JSONDecodeError, TypeError, RecursionError):
-                    parsed = None
-                if isinstance(parsed, dict):
-                    scores_obj = parsed
-            summaries.append(
-                {
-                    "run_id": r[0],
-                    "run_type": r[1],
-                    "status": r[2],
-                    "created_at": r[3],
-                    "final_score": r[4],
-                    "rating": r[5],
-                    "scores": scores_obj,
-                }
-            )
-        return summaries
+        return [
+            {
+                "run_id": r[0],
+                "run_type": r[1],
+                "status": r[2],
+                "created_at": r[3],
+                "final_score": r[4],
+                "rating": r[5],
+                "scores": _safe_json_loads(r[6]),
+            }
+            for r in rows
+        ]
 
     def latest_session_id(
         self,

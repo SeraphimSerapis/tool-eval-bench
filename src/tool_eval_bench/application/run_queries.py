@@ -75,7 +75,7 @@ def recent_run_summaries(
     status: str | None = None,
     search: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Return lightweight run rows without loading tool_eval scenario arrays."""
+    """Return lightweight run rows without loading full score blobs."""
     filters = {
         key: value
         for key, value in (
@@ -229,7 +229,7 @@ def session_runs(session_id: str) -> list[dict[str, Any]]:
 def session_run_summaries(
     session_id: str, *, exclude_run_id: str | None = None
 ) -> list[dict[str, Any]]:
-    """Return lightweight session sibling rows without tool_eval blobs or config."""
+    """Return lightweight session sibling rows without loading full score blobs or config."""
     with closing(_repository()) as repo:
         return repo.list_session_summaries(session_id, exclude_run_id=exclude_run_id)
 
