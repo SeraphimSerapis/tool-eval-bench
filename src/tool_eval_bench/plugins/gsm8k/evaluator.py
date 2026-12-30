@@ -61,22 +61,27 @@ _LATEX_LEAD = rf"{_LATEX_QUANTITY}(?!\s*(?:\\(?:times|cdot|div)\b|[+\-*/×÷^=])
 _LATEX_GROUPS_RE = re.compile(r"(?<![\d.])\d{1,3}(?:(?:\{,\}|\\,|,\\!)\d{3})+(?!\d)")
 _LATEX_SEPARATOR_RE = re.compile(r"\{,\}|\\,|,\\!")
 # A unit in words after the number: "18 dollars", "18\,cm", "42 km/h", "42 m/s^2",
-# "42 ft^{2}", "1.5 \times 10^{3} kg".
+# "42 ft^{2}", "1.5 \times 10^{3} kg", "72°F", "72^\circ\text{C}", "42 person-hours".
 _UNIT_EXP = r"(?:\^[ \t]*+(?:\{[ \t]*+[+-]?\d++[ \t]*+\}|[+-]?\d++)|[²³])"
+_DEGREE_UNIT = r"(?:[°℃℉]|\^[ \t]*+(?:\{[ \t]*+\\circ[ \t]*+\}|\\circ)|\\degree\b)"
+_UNIT_WORD = r"[A-Za-z]++(?:-[A-Za-z]++)*+"
 _UNIT_RE = re.compile(
-    rf"(?<=[\d}}])(?:\s|~|\\[,;: ])*+(?:[A-Za-z](?:[A-Za-z\s./]|{_UNIT_EXP})*+)?$"
+    rf"(?<=[\d}}])(?:\s|~|\\[,;: ])*+"
+    rf"(?:(?:{_DEGREE_UNIT}|{_UNIT_WORD})(?:{_UNIT_WORD}|[\s~./]++|\\[,;: ]|{_UNIT_EXP})*+)?$"
 )
 _MATH_OPEN = r"(?:\$\$?[ \t]*+|(?:\\\(|\\\[)\s*+)?"
+_LATEX_STYLE_PREFIX = r"(?:\\(?:displaystyle|textstyle)\b[ \t]*+)*+"
 
 _MARKER_RE = re.compile(r"####\s*([^\n]+)")
 _ARITH_OP_TAIL = (
-    r"(?![ \t]*(?:\\(?:times|cdot|div)\b|[+\-×÷^=]|\*(?!\*))|[ \t]+/|/(?![A-Za-z])[^=\n]*=)"
+    r"(?![ \t]*(?:\\(?:times|cdot|div)\b|[+\-×÷=]|\^(?!\{?[ \t]*\\circ)|\*(?!\*))"
+    r"|[ \t]+/|/(?![A-Za-z])[^=\n]*=)"
 )
 _MARKER_LEAD_RE = re.compile(
     rf"^\s*{_MATH_OPEN}({_LATEX_LEAD}|{_LATEX_SCI_TOKEN}|(?:{_FRACTION}|{_NUMBER}){_ARITH_OP_TAIL})"
 )
-_LATEX_TEXT_RE = re.compile(r"\\(?:text|mathrm|mathbf|textbf)\{([^{}]*)\}")
-_LATEX_SPACE_RE = re.compile(r"\\(?:left|right)\b|\\[,;:!]|~")
+_LATEX_FONT_TOKEN_RE = re.compile(r"\\(?:text|mathrm|mathbf|textbf|boldsymbol|bm)\{|\{|\}")
+_LATEX_SPACE_RE = re.compile(r"\\(?:left|right|displaystyle|textstyle|qquad|quad)\b|\\[,;:!]|~")
 # "The final answer is: 18", "Correct answer is 18", and "**Answer:** 18".
 # A same-line calculation ("9 * 2 = 18") or a newline-introduced numbered list
 # ("**Answer:**\n1. ...") is skipped so its first number is not read as the answer.
@@ -85,7 +90,8 @@ _ANSWER_RE = re.compile(
     rf"(?:"
     rf"\b(?:the\s+(?:(?:final|correct)\s+)?|(?:final|correct)\s+)answer\s+is{_EMPH}\s*+:?"
     rf"|\banswer{_EMPH}\s*+[:=]"
-    rf"){_EMPH}(\s*+)[*_`]*{_MATH_OPEN}({_LATEX_QUANTITY}|{_LATEX_SCI_TOKEN}|{_FRACTION}|{_NUMBER})",
+    rf"){_EMPH}(\s*+)[*_`]*{_MATH_OPEN}{_LATEX_STYLE_PREFIX}"
+    rf"({_LATEX_QUANTITY}|{_LATEX_SCI_TOKEN}|{_FRACTION}|{_NUMBER})",
     re.IGNORECASE,
 )
 # Rest-of-line calculation ending in "=" before any clause break (., ;, :, dashes, unattached "(").
@@ -213,18 +219,61 @@ def _strip_outer_boxed(text: str) -> str:
     return cleaned[prefix_ends[min_depth - 1] : suffix_starts[min_depth - 1]].strip()
 
 
+def _preceded_by_latex_command(text: str, pos: int) -> bool:
+    """Return True when ``text[:pos]`` ends with a LaTeX control word such as ``\\quad``."""
+    idx = pos
+    while idx > 0 and text[idx - 1].isascii() and text[idx - 1].isalpha():
+        idx -= 1
+    return idx < pos and idx > 0 and text[idx - 1] == "\\"
+
+
+def _unwrap_latex_font_commands(text: str) -> str:
+    """Peel balanced LaTeX font wrappers (``\\text``, ``\\mathrm``, ``\\mathbf``, ``\\textbf``) in linear time."""
+    if "\\" not in text or "{" not in text:
+        return text
+    stack: list[tuple[bool, int, int]] = []
+    edits: list[tuple[int, int, str]] = []
+    for match in _LATEX_FONT_TOKEN_RE.finditer(text):
+        tok = match.group(0)
+        if tok == "{":
+            if stack:
+                stack.append((False, match.start(), match.end()))
+        elif tok == "}":
+            if stack:
+                is_font, open_start, open_end = stack.pop()
+                if is_font:
+                    need_space = _preceded_by_latex_command(text, open_start)
+                    edits.append((open_start, open_end, " " if need_space else ""))
+                    edits.append((match.start(), match.end(), ""))
+        else:
+            stack.append((True, match.start(), match.end()))
+    if not edits:
+        return text
+    edits.sort(key=lambda item: item[0])
+    out: list[str] = []
+    cursor = 0
+    for start, end, replacement in edits:
+        out.append(text[cursor:start])
+        if replacement:
+            out.append(replacement)
+        cursor = end
+    out.append(text[cursor:])
+    return "".join(out)
+
+
 def _unwrap_latex_wrappers(raw: str) -> str:
-    prev = _LATEX_FRACTION_SUB_RE.sub(_plain_fraction, raw)
+    prev = _LATEX_SPACE_RE.sub(" ", raw)
+    prev = _LATEX_FRACTION_SUB_RE.sub(_plain_fraction, prev)
     while True:
-        unwrapped = _strip_outer_boxed(_LATEX_TEXT_RE.sub(r"\1", prev))
+        unwrapped = _strip_outer_boxed(_unwrap_latex_font_commands(prev))
         if unwrapped == prev:
             break
         prev = unwrapped
-    return _LATEX_SPACE_RE.sub(" ", unwrapped).replace(r"\%", "%").strip().strip("*_`")
+    return unwrapped.replace(r"\%", "%").strip().strip("*_`")
 
 
 def _parse_marker(raw: str) -> float | None:
-    cleaned = raw.strip().strip("*_`")
+    cleaned = _LATEX_SPACE_RE.sub(" ", raw).replace(r"\%", "%").strip().strip("*_`")
     num = _parse_number(cleaned)
     if num is None:
         num = _parse_quantity(cleaned)
@@ -361,6 +410,7 @@ def extract_answer(text: str) -> tuple[float | None, str]:
     text = text.replace("\r\n", "\n").replace("\r", "\n").translate(_GSM8K_TRANS)
     text = text.replace(r"\$", "$")
     text = _LATEX_GROUPS_RE.sub(lambda m: _LATEX_SEPARATOR_RE.sub(",", m.group()), text)
+    text = _unwrap_latex_font_commands(text)
 
     # Strategy 1: the first ``#### N`` marker that parses.  A markdown heading
     # such as "#### Step 1" is also a marker, but not a number, so it is skipped.

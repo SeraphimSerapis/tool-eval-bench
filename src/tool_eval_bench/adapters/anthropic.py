@@ -29,7 +29,6 @@ from __future__ import annotations
 import json
 import logging
 import time
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -37,6 +36,7 @@ from typing import Any
 import httpx
 
 from tool_eval_bench.adapters.http_retry import (
+    PayloadFallback,
     RetryingHTTPAdapter,
     stream_error_is_infrastructure,
 )
@@ -366,14 +366,6 @@ def _apply_extra_params(
             headers["anthropic-beta"] = ",".join(str(beta) for beta in value)
         else:
             logger.debug("Dropping option %r: no Messages API equivalent", key)
-
-
-class _SamplingRetry(Exception):
-    """Internal control-flow signal carrying a fresh payload without sampling knobs."""
-
-    def __init__(self, payload: dict[str, Any]) -> None:
-        super().__init__("retry without sampling parameters")
-        self.payload = payload
 
 
 class _BlockState(Enum):
@@ -876,34 +868,21 @@ class AnthropicAdapter(RetryingHTTPAdapter, BackendAdapter):
     def _parse_json_dict(cls, data: Any, elapsed_ms: float) -> ChatCompletionResult | None:
         return cls._parse_response(data, elapsed_ms) if isinstance(data, dict) else None
 
-    async def _run_with_sampling_fallback(
-        self,
-        payload: dict[str, Any],
-        url: str,
-        call: Callable[
-            [dict[str, Any], Callable[[int, str], bool] | None],
-            Awaitable[ChatCompletionResult],
-        ],
-    ) -> ChatCompletionResult:
-        """Run a request once, retrying with a fresh payload copy if sampling knobs are rejected."""
-        already_rejected = (url, str(payload.get("model", ""))) in self._sampling_rejected_endpoints
-        initial_payload = (
-            {k: v for k, v in payload.items() if k not in ("temperature", "top_p", "top_k")}
-            if already_rejected
-            else dict(payload)
+    def _prepare_sampling_request(
+        self, payload: dict[str, Any], url: str
+    ) -> tuple[dict[str, Any], PayloadFallback | None]:
+        """Strip cached rejected sampling knobs or supply the one-shot 4xx fallback hook."""
+        if (url, str(payload.get("model", ""))) in self._sampling_rejected_endpoints:
+            return (
+                {k: v for k, v in payload.items() if k not in ("temperature", "top_p", "top_k")},
+                None,
+            )
+        return (
+            dict(payload),
+            lambda req_payload, status, body: self._sampling_fallback_payload(
+                req_payload, url, status, body
+            ),
         )
-
-        def on_error(status: int, body: str) -> bool:
-            next_payload = self._sampling_fallback_payload(initial_payload, url, status, body)
-            if next_payload is None:
-                return False
-            raise _SamplingRetry(next_payload)
-
-        try:
-            return await call(initial_payload, None if already_rejected else on_error)
-        except _SamplingRetry as retry:
-            await self._rate_limits.acquire()
-            return await call(retry.payload, None)
 
     async def _non_stream_request(
         self,
@@ -913,20 +892,17 @@ class AnthropicAdapter(RetryingHTTPAdapter, BackendAdapter):
         headers: dict[str, str],
         timeout: httpx.Timeout | None = None,
     ) -> ChatCompletionResult:
-        return await self._run_with_sampling_fallback(
-            payload,
+        request_payload, fallback = self._prepare_sampling_request(payload, url)
+        return await self._execute_json_request(
+            client,
             url,
-            lambda req_payload, retry_on_error: self._execute_json_request(
-                client,
-                url,
-                req_payload,
-                headers,
-                parse_body=self._parse_json_dict,
-                timeout=timeout,
-                retry_on_error=retry_on_error,
-                error_label="Messages API",
-                target_logger=logger,
-            ),
+            request_payload,
+            headers,
+            parse_body=self._parse_json_dict,
+            timeout=timeout,
+            fallback_payload_on_error=fallback,
+            error_label="Messages API",
+            target_logger=logger,
         )
 
     async def _stream_request(
@@ -938,21 +914,18 @@ class AnthropicAdapter(RetryingHTTPAdapter, BackendAdapter):
         timeout: httpx.Timeout | None = None,
     ) -> ChatCompletionResult:
         """Stream SSE events, measuring TTFT on the first generated delta."""
-        return await self._run_with_sampling_fallback(
-            payload,
+        request_payload, fallback = self._prepare_sampling_request(payload, url)
+        return await self._execute_sse_stream(
+            client,
             url,
-            lambda req_payload, retry_on_error: self._execute_sse_stream(
-                client,
-                url,
-                req_payload,
-                headers,
-                make_accumulator=lambda: _AnthropicStreamAccumulator(url=url),
-                parse_fallback_body=self._parse_json_dict,
-                timeout=timeout,
-                retry_on_error=retry_on_error,
-                error_label="Messages API",
-                target_logger=logger,
-            ),
+            request_payload,
+            headers,
+            make_accumulator=lambda: _AnthropicStreamAccumulator(url=url),
+            parse_fallback_body=self._parse_json_dict,
+            timeout=timeout,
+            fallback_payload_on_error=fallback,
+            error_label="Messages API",
+            target_logger=logger,
         )
 
     def _sampling_fallback_payload(

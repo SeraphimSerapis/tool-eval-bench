@@ -8,6 +8,7 @@ hosted endpoint with per-minute quotas.
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -928,7 +929,11 @@ async def test_execute_chat_permit_flow_payload_isolation_and_429_guard(
 
 
 @pytest.mark.asyncio
-async def test_execute_json_request_does_not_bypass_429_tracking(no_sleep) -> None:
+@pytest.mark.parametrize("stream", [False, True])
+async def test_execute_request_fallback_hook_preserves_429_tracking_and_retries_once(
+    no_sleep, stream: bool
+) -> None:
+    # 1. HTTP 429 propagates to _run_with_retries without invoking fallback_payload_on_error.
     rl_calls = 0
 
     def rl_handler(_request: httpx.Request) -> httpx.Response:
@@ -936,24 +941,59 @@ async def test_execute_json_request_does_not_bypass_429_tracking(no_sleep) -> No
         rl_calls += 1
         if rl_calls == 1:
             return httpx.Response(429, text="slow down")
+        if stream:
+            return httpx.Response(
+                200,
+                content=b'data: {"ok": true}\n\ndata: [DONE]\n\n',
+                headers={"content-type": "text/event-stream"},
+            )
         return httpx.Response(200, json=_OK)
+
+    class _SimpleAcc:
+        def __init__(self) -> None:
+            self.saw_chunk = False
+
+        def consume(
+            self, _chunk: dict[str, object], _started: float
+        ) -> ChatCompletionResult | None:
+            self.saw_chunk = True
+            return None
+
+        def finalize(self, elapsed_ms: float, *, saw_done: bool) -> ChatCompletionResult:
+            return ChatCompletionResult(
+                content="ok" if self.saw_chunk and saw_done else "",
+                elapsed_ms=elapsed_ms,
+            )
 
     rl_adapter = _adapter(rl_handler)
     rl_adapter._rate_limits = RateLimitCoordinator(step_seconds=0.5, max_interval_seconds=4.0)  # noqa: SLF001
-    retry_predicate_calls = 0
+    fallback_calls = 0
 
-    def always_retry(_status: int, _body: str) -> bool:
-        nonlocal retry_predicate_calls
-        retry_predicate_calls += 1
-        return True
+    def always_fallback(
+        req_payload: dict[str, object], _status: int, _body: str
+    ) -> dict[str, object]:
+        nonlocal fallback_calls
+        fallback_calls += 1
+        return {**req_payload, "rewritten": True}
 
-    async def json_req(
+    async def send_req(
         client: httpx.AsyncClient,
         url: str,
         req_payload: dict[str, object],
         headers: dict[str, str],
         timeout: httpx.Timeout,
     ) -> ChatCompletionResult:
+        if stream:
+            return await rl_adapter._execute_sse_stream(  # noqa: SLF001
+                client,
+                url,
+                req_payload,
+                headers,
+                make_accumulator=_SimpleAcc,
+                parse_fallback_body=lambda _data, _elapsed: None,
+                timeout=timeout,
+                fallback_payload_on_error=always_fallback,
+            )
         return await rl_adapter._execute_json_request(  # noqa: SLF001
             client,
             url,
@@ -963,21 +1003,156 @@ async def test_execute_json_request_does_not_bypass_429_tracking(no_sleep) -> No
                 content="ok", elapsed_ms=elapsed
             ),
             timeout=timeout,
-            retry_on_error=always_retry,
+            fallback_payload_on_error=always_fallback,
         )
 
-    res2 = await rl_adapter._execute_chat(  # noqa: SLF001
+    res_429 = await rl_adapter._execute_chat(  # noqa: SLF001
         url="http://x/v1/chat/completions",
         payload={"model": "m"},
         headers={},
         timeout_seconds=5.0,
         conversation_id=None,
-        request_fn=json_req,
+        request_fn=send_req,
     )
-    assert res2.content == "ok"
-    assert retry_predicate_calls == 0
+    assert res_429.content == "ok"
+    assert fallback_calls == 0
     assert rl_adapter.rate_limit_status.retries == 1
     await rl_adapter.aclose()
+
+    # 2. Persistent 400 invokes fallback_payload_on_error once, rewrites the payload
+    #    without mutating caller's dict, and returns a graceful error on the second 400.
+    seen_bodies: list[dict[str, object]] = []
+
+    def always_400(request: httpx.Request) -> httpx.Response:
+        seen_bodies.append(json.loads(request.content))
+        return httpx.Response(400, text="bad request")
+
+    fb_adapter = _adapter(always_400)
+    fb_calls = 0
+
+    def rewrite_once(req_payload: dict[str, object], _status: int, _body: str) -> dict[str, object]:
+        nonlocal fb_calls
+        fb_calls += 1
+        return {**req_payload, "fallback": True}
+
+    caller_payload: dict[str, object] = {"model": "m"}
+    if stream:
+        res_400 = await fb_adapter._execute_sse_stream(  # noqa: SLF001
+            fb_adapter._get_client(),  # noqa: SLF001
+            "http://x/v1/chat/completions",
+            caller_payload,
+            {},
+            make_accumulator=_SimpleAcc,
+            parse_fallback_body=lambda _data, _elapsed: None,
+            fallback_payload_on_error=rewrite_once,
+        )
+    else:
+        res_400 = await fb_adapter._execute_json_request(  # noqa: SLF001
+            fb_adapter._get_client(),  # noqa: SLF001
+            "http://x/v1/chat/completions",
+            caller_payload,
+            {},
+            parse_body=lambda _data, elapsed: ChatCompletionResult(
+                content="ok", elapsed_ms=elapsed
+            ),
+            fallback_payload_on_error=rewrite_once,
+        )
+    assert res_400.transport_error_status == 400
+    assert fb_calls == 1
+    assert caller_payload == {"model": "m"}
+    assert seen_bodies == [{"model": "m"}, {"model": "m", "fallback": True}]
+    await fb_adapter.aclose()
+
+
+@pytest.mark.asyncio
+async def test_systemone_decide_preserves_fresh_permit_across_concurrent_429(
+    virtual_clock: _VirtualClock,
+) -> None:
+    from tool_eval_bench.adapters.systemone import SystemOneAdapter
+    from tool_eval_bench.domain.decision import YesNoAnswer, YesNoQuestion
+
+    question = {"ok": YesNoQuestion(instructions="Is it ok?")}
+
+    # 1. Queued decide() parked inside acquire() across a concurrent 429 receives a
+    #    fresh gen-2 permit so its completion relaxes min_interval from 1.0 to 0.5.
+    relax_calls = 0
+
+    def ok_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal relax_calls
+        relax_calls += 1
+        return httpx.Response(200, json={"answers": {"ok": {"noul": 0.9}}})
+
+    relax_adapter = SystemOneAdapter()
+    relax_adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(ok_handler))  # noqa: SLF001
+    relax_adapter._rate_limits = RateLimitCoordinator(step_seconds=0.5, max_interval_seconds=4.0)  # noqa: SLF001
+    await relax_adapter._rate_limits.on_rate_limited(1.0)  # noqa: SLF001
+    assert relax_adapter._rate_limits.generation == 1  # noqa: SLF001
+    assert relax_adapter._rate_limits.min_interval == pytest.approx(0.5)  # noqa: SLF001
+
+    virtual_clock.requested.clear()
+    virtual_clock.sleep_gate = asyncio.Event()
+    relax_task = asyncio.create_task(
+        relax_adapter.decide(
+            model="m",
+            state={"x": 1},
+            questions=question,
+            base_url="http://x/v1",
+        )
+    )
+    while not virtual_clock.requested:
+        await _REAL_SLEEP(0)
+    assert relax_calls == 0
+    await relax_adapter._rate_limits.on_rate_limited(2.0)  # noqa: SLF001
+    assert relax_adapter._rate_limits.generation == 2  # noqa: SLF001
+    assert relax_adapter._rate_limits.min_interval == pytest.approx(1.0)  # noqa: SLF001
+    relax_adapter._rate_limits._successes = 7  # noqa: SLF001
+    virtual_clock.sleep_gate.set()
+
+    relax_res = await relax_task
+    assert relax_res.answers == {"ok": YesNoAnswer(probability_yes=0.9)}
+    assert relax_calls == 1
+    assert relax_adapter._rate_limits.min_interval == pytest.approx(0.5)  # noqa: SLF001
+    await relax_adapter.aclose()
+
+    # 2. Queued decide() parked inside acquire() across a concurrent 429 receives a
+    #    fresh gen-2 permit so a subsequent fresh 429 widens min_interval from 1.0 to 2.0.
+    calls = 0
+
+    def rate_limit_then_ok(_req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, headers={"Retry-After": "0"}, text="slow down")
+        return httpx.Response(200, json={"answers": {"ok": {"noul": 0.1}}})
+
+    widen_adapter = SystemOneAdapter()
+    widen_adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(rate_limit_then_ok))  # noqa: SLF001
+    widen_adapter._rate_limits = RateLimitCoordinator(step_seconds=0.5, max_interval_seconds=4.0)  # noqa: SLF001
+    await widen_adapter._rate_limits.on_rate_limited(1.0)  # noqa: SLF001
+
+    virtual_clock.requested.clear()
+    virtual_clock.sleep_gate = asyncio.Event()
+    widen_task = asyncio.create_task(
+        widen_adapter.decide(
+            model="m",
+            state={"x": 1},
+            questions=question,
+            base_url="http://x/v1",
+        )
+    )
+    while not virtual_clock.requested:
+        await _REAL_SLEEP(0)
+    assert calls == 0
+    await widen_adapter._rate_limits.on_rate_limited(2.0)  # noqa: SLF001
+    assert widen_adapter._rate_limits.generation == 2  # noqa: SLF001
+    assert widen_adapter._rate_limits.min_interval == pytest.approx(1.0)  # noqa: SLF001
+    virtual_clock.sleep_gate.set()
+
+    widen_res = await widen_task
+    assert widen_res.answers == {"ok": YesNoAnswer(probability_yes=0.1)}
+    assert calls == 2
+    assert widen_adapter._rate_limits.min_interval == pytest.approx(2.0)  # noqa: SLF001
+    await widen_adapter.aclose()
 
 
 @pytest.mark.asyncio

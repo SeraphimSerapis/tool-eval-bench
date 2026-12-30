@@ -191,6 +191,7 @@ __all__ = [
     "ClientLifecycleState",
     "DEFAULT_MAX_RATE_LIMIT_RETRIES",
     "DEFAULT_MAX_RETRIES",
+    "PayloadFallback",
     "PreEventLines",
     "RateLimitCoordinator",
     "RateLimitObserver",
@@ -352,6 +353,7 @@ class RateLimitPermit:
 
 
 RateLimitObserver = Callable[[RateLimitStatus], None]
+PayloadFallback = Callable[[dict[str, Any], int, str], dict[str, Any] | None]
 
 
 class RateLimitCoordinator:
@@ -554,8 +556,10 @@ class _SsePhase(Enum):
 
 
 @dataclass(frozen=True, slots=True)
-class _SseRetryRequired:
-    """Outcome signaling one parameter-fallback retry after a 4xx rejection."""
+class _SseFallbackPayload:
+    """Outcome carrying a rewritten payload for one 4xx parameter-fallback retry."""
+
+    payload: dict[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -565,7 +569,7 @@ class _SseCompleted:
     result: ChatCompletionResult
 
 
-_SseAttemptOutcome = _SseRetryRequired | _SseCompleted
+_SseAttemptOutcome = _SseFallbackPayload | _SseCompleted
 
 
 class RetryingHTTPAdapter:
@@ -774,14 +778,15 @@ class RetryingHTTPAdapter:
         attempt: Callable[[], Awaitable[_T]],
         *,
         url: str,
+        acquire_permit: bool = False,
         max_retries: int | None = None,
         max_rate_limit_retries: int | None = None,
     ) -> _T:
-        """Compatibility wrapper for callers that manage acquisition inside ``attempt``."""
+        """Retry ``attempt`` under the shared policy, optionally acquiring a permit per attempt."""
         return await self._run_with_retries(
             lambda _permit: attempt(),
             url=url,
-            acquire_permit=False,
+            acquire_permit=acquire_permit,
             max_retries=max_retries,
             max_rate_limit_retries=max_rate_limit_retries,
         )
@@ -899,18 +904,19 @@ class RetryingHTTPAdapter:
         *,
         parse_body: Callable[[Any, float], ChatCompletionResult | None],
         timeout: httpx.Timeout | None = None,
-        retry_on_error: Callable[[int, str], bool] | None = None,
+        fallback_payload_on_error: PayloadFallback | None = None,
         error_label: str = "Server",
         error_log_level: Callable[[int], int] | None = None,
         is_infrastructure_error: Callable[[str], bool] | None = None,
         target_logger: logging.Logger | None = None,
     ) -> ChatCompletionResult:
-        """Execute a non-streaming JSON POST with optional parameter-fallback retry."""
-        max_attempts = 2 if retry_on_error is not None else 1
+        """Execute a non-streaming JSON POST with optional 4xx payload-fallback retry."""
+        active_payload = dict(payload)
+        active_fallback = fallback_payload_on_error
         active_logger = target_logger or logger
-        for attempt_idx in range(max_attempts):
+        while True:
             started = time.perf_counter()
-            response = await client.post(url, json=dict(payload), headers=headers, timeout=timeout)
+            response = await client.post(url, json=active_payload, headers=headers, timeout=timeout)
             elapsed_ms = (time.perf_counter() - started) * 1000
             try:
                 response.raise_for_status()
@@ -919,13 +925,13 @@ class RetryingHTTPAdapter:
                 if status >= 500 or status in RETRYABLE_STATUS_CODES:
                     raise
                 body_text = exc.response.text
-                if (
-                    attempt_idx == 0
-                    and retry_on_error is not None
-                    and retry_on_error(status, body_text)
-                ):
-                    await self._rate_limits.acquire()
-                    continue
+                if active_fallback is not None:
+                    replacement = active_fallback(active_payload, status, body_text)
+                    if replacement is not None:
+                        active_payload = dict(replacement)
+                        active_fallback = None
+                        await self._rate_limits.acquire()
+                        continue
                 graceful = self._graceful_error(
                     exc,
                     url,
@@ -956,7 +962,6 @@ class RetryingHTTPAdapter:
                 )
                 return self._malformed_result(elapsed_ms)
             return parsed
-        raise AssertionError("unreachable")  # pragma: no cover
 
     async def _consume_sse_response(
         self,
@@ -965,18 +970,17 @@ class RetryingHTTPAdapter:
         payload: dict[str, Any],
         headers: dict[str, str],
         *,
-        attempt_idx: int,
         make_accumulator: Callable[[], _StreamAccumulator],
         parse_fallback_body: Callable[[Any, float], ChatCompletionResult | None],
         timeout: httpx.Timeout | None,
-        retry_on_error: Callable[[int, str], bool] | None,
+        fallback_payload_on_error: PayloadFallback | None,
         label: str,
         error_log_level: Callable[[int], int] | None,
         is_infrastructure_error: Callable[[str], bool] | None,
         handle_error_line: bool,
         active_logger: logging.Logger,
     ) -> _SseAttemptOutcome:
-        """Consume one streaming POST response and return a tagged retry or completion outcome."""
+        """Consume one streaming POST response and return a tagged fallback or completion outcome."""
         started = time.perf_counter()
         accumulator = make_accumulator()
         phase = _SsePhase.PRE_EVENT
@@ -997,12 +1001,10 @@ class RetryingHTTPAdapter:
                     raise
                 body_bytes = await exc.response.aread()
                 full_body_text = body_bytes.decode("utf-8", errors="replace")
-                if (
-                    attempt_idx == 0
-                    and retry_on_error is not None
-                    and retry_on_error(status, full_body_text)
-                ):
-                    return _SseRetryRequired()
+                if fallback_payload_on_error is not None:
+                    replacement = fallback_payload_on_error(payload, status, full_body_text)
+                    if replacement is not None:
+                        return _SseFallbackPayload(payload=dict(replacement))
                 pending_graceful = (exc, full_body_text)
             else:
                 non_sse = await self._try_non_sse_json_fallback(
@@ -1098,7 +1100,7 @@ class RetryingHTTPAdapter:
         make_accumulator: Callable[[], _StreamAccumulator],
         parse_fallback_body: Callable[[Any, float], ChatCompletionResult | None],
         timeout: httpx.Timeout | None = None,
-        retry_on_error: Callable[[int, str], bool] | None = None,
+        fallback_payload_on_error: PayloadFallback | None = None,
         error_label: str = "Server",
         stream_error_label: str | None = None,
         error_log_level: Callable[[int], int] | None = None,
@@ -1107,28 +1109,29 @@ class RetryingHTTPAdapter:
         target_logger: logging.Logger | None = None,
     ) -> ChatCompletionResult:
         """Execute an SSE POST stream, handling 4xx fallback, non-SSE JSON, and chunk assembly."""
-        max_attempts = 2 if retry_on_error is not None else 1
+        active_payload = dict(payload)
+        active_fallback = fallback_payload_on_error
         active_logger = target_logger or logger
         label = stream_error_label or error_label
-        for attempt_idx in range(max_attempts):
+        while True:
             outcome = await self._consume_sse_response(
                 client,
                 url,
-                dict(payload),
+                active_payload,
                 headers,
-                attempt_idx=attempt_idx,
                 make_accumulator=make_accumulator,
                 parse_fallback_body=parse_fallback_body,
                 timeout=timeout,
-                retry_on_error=retry_on_error,
+                fallback_payload_on_error=active_fallback,
                 label=label,
                 error_log_level=error_log_level,
                 is_infrastructure_error=is_infrastructure_error,
                 handle_error_line=handle_error_line,
                 active_logger=active_logger,
             )
-            if isinstance(outcome, _SseRetryRequired):
+            if isinstance(outcome, _SseFallbackPayload):
+                active_payload = outcome.payload
+                active_fallback = None
                 await self._rate_limits.acquire()
                 continue
             return outcome.result
-        raise AssertionError("unreachable")  # pragma: no cover

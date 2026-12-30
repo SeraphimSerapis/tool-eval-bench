@@ -2333,3 +2333,172 @@ def test_mcq_pro_emphasized_option_i_and_hostile_parens_linear_time() -> None:
     assert mmlu_extract("The answer is (" + "*" * 5000 + "!") == (None, "none")
     assert mmlu_pro_extract("The answer is (" + "*" * 5000 + "!") == (None, "none")
     assert time.perf_counter() - t0 < 0.25
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Degree units in boxed answers and markers (with trailing distractor numbers).
+        (r"68 + 4 = 72. \boxed{72°F} instead of 68.", (72.0, "boxed")),
+        (r"100 - 28 = 72. \boxed{72^\circ\text{C}} instead of 28.", (72.0, "boxed")),
+        (r"\boxed{72^{\circ}\text{F}} across 3 rooms.", (72.0, "boxed")),
+        (r"\boxed{90^\circ} from 3 angles.", (90.0, "boxed")),
+        (r"\boxed{37.5° C} over 2 days.", (37.5, "boxed")),
+        (r"\boxed{-5\degree\text{C}} vs 10.", (-5.0, "boxed")),
+        (r"\boxed{18°C/min} over 2 mins.", (18.0, "boxed")),
+        (r"#### 72^\circ\text{C} over 3 days", (72.0, "marker")),
+        # Hyphenated compound units.
+        (r"\boxed{42 \text{ person-hours}} across 3 workers.", (42.0, "boxed")),
+        (r"\boxed{42 \text{ kilowatt-hours}} over 2 days.", (42.0, "boxed")),
+        (r"\boxed{15\,\text{kW-h}} in 3 cycles.", (15.0, "boxed")),
+        (r"\boxed{20 \text{ man-hour-days}} for 4 teams.", (20.0, "boxed")),
+        (r"\boxed{30 \text{ passenger-miles/hr}} for 2 trips.", (30.0, "boxed")),
+        (r"#### 42 \text{ person-hours}", (42.0, "marker")),
+        # LaTeX style and spacing commands in boxed answers, markers, and cues.
+        (r"\boxed{\displaystyle 42} checked 2 ways.", (42.0, "boxed")),
+        (r"\boxed{\textstyle \frac{3}{4}} of 8 pies.", (0.75, "boxed")),
+        (r"\boxed{42 \quad \text{dollars}} over 3 days.", (42.0, "boxed")),
+        (r"\boxed{42\qquad\text{km}} in 2 hours.", (42.0, "boxed")),
+        (r"\boxed{\displaystyle\mathbf{\textbf{42}}} checked 2 ways.", (42.0, "boxed")),
+        ("#### \\displaystyle 42\nChecked in 2 ways.", (42.0, "marker")),
+        (r"The answer is $\displaystyle 42$. Checked in 2 ways.", (42.0, "answer_pattern")),
+        # LaTeX font commands in #### markers and answer cues.
+        ("#### \\mathbf{42}\nChecked in 2 ways.", (42.0, "marker")),
+        ("#### \\textbf{42}\nChecked in 2 ways.", (42.0, "marker")),
+        ("#### \\text{\\$18} over 7 days.", (18.0, "marker")),
+        ("#### $\\mathrm{42}$ over 3 days.", (42.0, "marker")),
+        ("#### $\\mathbf{\\frac{3}{4}}$ over 7 days.", (0.75, "marker")),
+        (r"The answer is $\mathbf{42}$. Checked in 2 ways.", (42.0, "answer_pattern")),
+        (r"The answer is \textbf{42} dollars for 3 days.", (42.0, "answer_pattern")),
+        (r"The answer is \text{42} dollars for 3 days.", (42.0, "answer_pattern")),
+        (r"The answer is $\mathrm{42}$ over 3 days.", (42.0, "answer_pattern")),
+        (r"The answer is $-\mathbf{18}$ over 3 days.", (-18.0, "answer_pattern")),
+        (r"The answer is $\mathbf{\frac{3}{4}}$ of 8 pies.", (0.75, "answer_pattern")),
+        # Negative guards: arithmetic subtraction, exponents, calc lines, and unclosed font wrappers.
+        (r"\boxed{10 - 3}", (3.0, "last_number")),
+        (r"\boxed{10 a - b}", (10.0, "last_number")),
+        (r"\boxed{2^3}", (3.0, "last_number")),
+        (r"#### \mathbf{18} + 2 = 20", (20.0, "last_number")),
+        (r"The answer is $\mathbf{9}$ * 2 = 18", (18.0, "last_number")),
+        ("#### \\mathbf{1}. Find cost\n#### 42", (42.0, "marker")),
+        (r"The answer is \mathbf{42", (42.0, "last_number")),
+    ],
+)
+def test_gsm8k_degrees_hyphenated_units_and_latex_regressions(
+    text: str, expected: tuple[float | None, str]
+) -> None:
+    import math
+
+    actual_val, actual_method = gsm8k_extract(text)
+    exp_val, exp_method = expected
+    assert actual_method == exp_method
+    if exp_val is None:
+        assert actual_val is None
+    else:
+        assert actual_val is not None and math.isclose(actual_val, exp_val, rel_tol=1e-9)
+
+
+def test_gsm8k_font_unwrapper_linear_time() -> None:
+    import time
+
+    nested = r"\text{" * 2000 + "42" + "}" * 2000
+    t0 = time.perf_counter()
+    assert gsm8k_extract(f"The answer is {nested}.") == (42.0, "answer_pattern")
+    assert gsm8k_extract(r"\text{" * 2000 + "42") == (42.0, "last_number")
+    assert time.perf_counter() - t0 < 0.25
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        # Cue-wrapped emphasis on A before prose.
+        ("**Answer: A** refers to the first option, not B.", ("A", "answer_pattern")),
+        ("**The answer is A** matches the formula, unlike B.", ("A", "answer_pattern")),
+        ("**Final answer: A** rather than B.", ("A", "answer_pattern")),
+        ("*Answer: A* refers to the first option, not B.", ("A", "answer_pattern")),
+        ("__The answer is A__ corresponds to option 1, not B.", ("A", "answer_pattern")),
+        ("`Answer: A` describes the correct case, not B.", ("A", "answer_pattern")),
+        ("**Answer: Option A** refers to the first option, not B.", ("A", "answer_pattern")),
+        # Inline LaTeX font commands in answer cues.
+        (r"The answer is $\mathbf{A}$ followed by prose, not B.", ("A", "answer_pattern")),
+        (r"The answer is $\textbf{C}$ rather than B.", ("C", "answer_pattern")),
+        (r"The answer is $\text{A}$ followed by prose, not B.", ("A", "answer_pattern")),
+        (r"The answer is $\mathrm{D}$ rather than B.", ("D", "answer_pattern")),
+        (r"The answer is $\mathbf{(B)}$ rather than C.", ("B", "answer_pattern")),
+        (r"The answer is $(\mathbf{A})$ followed by prose, not B.", ("A", "answer_pattern")),
+        (r"The answer is \(\mathbf{A}\) followed by prose, not B.", ("A", "answer_pattern")),
+        (r"The answer is \[\text{B}\] rather than C.", ("B", "answer_pattern")),
+        (r"The answer is $$\mathbf{C}$$ rather than B.", ("C", "answer_pattern")),
+        (r"The answer is \mathbf{A} followed by prose, not B.", ("A", "answer_pattern")),
+        (r"The answer is \textbf{(b)} rather than C.", ("B", "answer_pattern")),
+        (r"The answer is **$\mathbf{A}$** followed by prose, not B.", ("A", "answer_pattern")),
+        (r"The answer is $\text{Option A}$ followed by prose, not B.", ("A", "answer_pattern")),
+        (r"The answer is \textbf{Option B} followed by prose, not C.", ("B", "answer_pattern")),
+        # Negated selection cues must not match stage 2 as high-confidence answers.
+        ("A. Correct statement.\nDo not choose B because it is false.", ("A", "first_letter")),
+        ("A. Correct statement.\nDon't select option B.", ("A", "first_letter")),
+        ("A. Correct statement.\nDon’t pick (B).", ("A", "first_letter")),
+        ("A. Correct statement.\nNever pick B.", ("A", "first_letter")),
+        ("A. Correct statement.\nI cannot choose B.", ("A", "first_letter")),
+        ("A. Correct statement.\nWe can't select B.", ("A", "first_letter")),
+        ("A. Correct statement.\nI wouldn't pick B.", ("A", "first_letter")),
+        ("A. Correct statement.\nYou shouldn't select B.", ("A", "first_letter")),
+        ("A. Correct statement.\nWe must **not** choose B.", ("A", "first_letter")),
+        ("A. Correct statement.\nDo not **choose** B.", ("A", "first_letter")),
+        ("A. Correct statement.\nDo not\nchoose B.", ("A", "first_letter")),
+        ("A. Correct statement.\nDon't ever select B.", ("A", "first_letter")),
+        ("A. Correct statement.\nWe decided not to pick B.", ("A", "first_letter")),
+        ("A. Correct statement.\nRather than choose B, verify carefully.", ("A", "first_letter")),
+        ("A. Correct statement.\nWe deselect B immediately.", ("A", "first_letter")),
+        ("A. Correct statement.\nThis is not option: B.", ("A", "first_letter")),
+        ("Do not choose B; choose C.", ("C", "answer_pattern")),
+        ("Never select B, pick D instead.", ("D", "answer_pattern")),
+        # Negative guards: prose articles, invalid math, and lowercase math variables stay rejected.
+        ("The answer is **A ball rolls down.**", (None, "none")),
+        ("**Answer: A ball rolls down.**", (None, "none")),
+        ("The answer is A **big** cat.", (None, "none")),
+        (r"The answer is $\text{A ball rolls down}$.", (None, "none")),
+        (r"The answer is $\text{C = 2}$.", (None, "none")),
+        (r"The answer is $\mathbf{a}$.", (None, "none")),
+        (r"The answer is $\text{Option A ball rolls down}$.", (None, "none")),
+        ("The answer is **A**'s value.", (None, "none")),
+        ("The answer is A_1.", (None, "none")),
+    ],
+)
+def test_mcq_cue_emphasis_latex_and_negated_selection_regressions(
+    response: str, expected: tuple[str | None, str]
+) -> None:
+    assert mmlu_extract(response) == expected
+    assert mmlu_pro_extract(response, num_options=4) == expected
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        ("**Answer: I** refers to the ninth option, not B.", ("I", "answer_pattern")),
+        ("**The answer is I** matches the formula, unlike B.", ("I", "answer_pattern")),
+        ("**Final answer: I** rather than B.", ("I", "answer_pattern")),
+        ("__Answer: I__ describes the right choice, not B.", ("I", "answer_pattern")),
+        (r"The answer is $\mathrm{I}$ followed by prose, not B.", ("I", "answer_pattern")),
+        (r"The answer is \textbf{I} followed by prose, not B.", ("I", "answer_pattern")),
+        (r"The answer is \textbf{Option I} followed by prose, not B.", ("I", "answer_pattern")),
+        ("We can't choose B, so clearly I fits.", ("I", "last_letter")),
+        ("Never pick (B). Only (I) works.", ("I", "last_letter")),
+        ("**Answer: I cannot solve this.**", (None, "none")),
+        (r"The answer is $\mathrm{i}$.", (None, "none")),
+    ],
+)
+def test_mcq_pro_option_i_emphasis_latex_and_negated_selection(
+    response: str, expected: tuple[str | None, str]
+) -> None:
+    assert mmlu_pro_extract(response) == expected
+
+
+def test_mcq_negated_selection_guard_linear_time() -> None:
+    import time
+
+    hostile = "do not" + " " * 5000 + "choose B. " + "choose Z " * 2000
+    t0 = time.perf_counter()
+    assert mmlu_extract(hostile) == ("B", "first_letter")
+    assert mmlu_pro_extract(hostile) == ("B", "first_letter")
+    assert time.perf_counter() - t0 < 0.25
