@@ -614,6 +614,7 @@ h1, h2, h3 { margin: 0; letter-spacing: -0.015em; line-height: 1.25; }
 /* ------------------------------------------------------------- Tables */
 
 .table-wrap {
+  position: relative;
   overflow: auto;
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -787,6 +788,7 @@ h1, h2, h3 { margin: 0; letter-spacing: -0.015em; line-height: 1.25; }
 }
 
 .rail-list {
+  position: relative;
   flex: 1;
   min-height: 0;
   overflow: auto;
@@ -820,7 +822,7 @@ h1, h2, h3 { margin: 0; letter-spacing: -0.015em; line-height: 1.25; }
   &.is-warn { color: var(--partial); }
 }
 
-.pane, .observer { min-width: 0; overflow: auto; padding: 1.6rem 2rem 3rem; }
+.pane, .observer { position: relative; min-width: 0; overflow: auto; padding: 1.6rem 2rem 3rem; }
 .observer { padding-top: 1.5rem; }
 .page { max-width: 92rem; margin: 0 auto; padding: 1.75rem 2rem 3rem; }
 
