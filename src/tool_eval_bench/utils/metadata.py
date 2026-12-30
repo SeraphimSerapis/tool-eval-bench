@@ -47,11 +47,7 @@ __all__ = [
     "_git_sha",
     "_is_project_checkout",
     "_probe_engine",
-    "_probe_get",
-    "_probe_litellm",
     "_probe_models",
-    "_probe_props",
-    "_probe_vllm_version",
     "collect_run_context",
     "collect_run_metadata",
     "httpx",
@@ -144,12 +140,6 @@ def _tool_version() -> str:
     return __version__
 
 
-async def _probe_get(
-    session: _engine_probe.ProbeSession, url: str, *, headers: dict[str, str], what: str
-) -> httpx.Response | None:
-    return await _engine_probe._probe_get(session, url, headers=headers, what=what)
-
-
 async def _probe_models(
     base_url: str,
     api_key: str | None,
@@ -164,39 +154,6 @@ async def _probe_models(
         session=session,
         timeout=_PROBE_TIMEOUT,
         log=logger,
-    )
-
-
-async def _probe_vllm_version(
-    base_url: str,
-    api_key: str | None,
-    *,
-    session: _engine_probe.ProbeSession | None = None,
-) -> dict[str, Any]:
-    return await _engine_probe._probe_vllm_version(
-        base_url, api_key, session=session, timeout=_PROBE_TIMEOUT, log=logger
-    )
-
-
-async def _probe_props(
-    base_url: str,
-    api_key: str | None = None,
-    *,
-    session: _engine_probe.ProbeSession | None = None,
-) -> dict[str, Any]:
-    return await _engine_probe._probe_props(
-        base_url, api_key, session=session, timeout=_PROBE_TIMEOUT, log=logger
-    )
-
-
-async def _probe_litellm(
-    base_url: str,
-    api_key: str | None,
-    *,
-    session: _engine_probe.ProbeSession | None = None,
-) -> dict[str, Any]:
-    return await _engine_probe._probe_litellm(
-        base_url, api_key, session=session, timeout=_PROBE_TIMEOUT, log=logger
     )
 
 

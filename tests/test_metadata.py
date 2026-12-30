@@ -44,12 +44,12 @@ def _routed_client(routes: dict[str, MagicMock]) -> MagicMock:
 
 @pytest.mark.asyncio
 async def test_individual_probes() -> None:
-    from tool_eval_bench.utils.metadata import (
+    from tool_eval_bench.utils.engine_probe import (
         _probe_litellm,
-        _probe_models,
         _probe_props,
         _probe_vllm_version,
     )
+    from tool_eval_bench.utils.metadata import _probe_models
 
     # _probe_models: info, 404, connect error, api_key
     r_ok = _mock_response(
@@ -390,7 +390,8 @@ def test_detect_backend_from_metrics(text: str, expected: tuple[str, str] | None
 
 @pytest.mark.asyncio
 async def test_probe_backend_hint_and_root_paths() -> None:
-    from tool_eval_bench.utils.metadata import _probe_props, _probe_vllm_version, probe_backend_hint
+    from tool_eval_bench.utils.engine_probe import _probe_props, _probe_vllm_version
+    from tool_eval_bench.utils.metadata import probe_backend_hint
 
     # Metrics hit short-circuits
     mc = _mock_async_client([_mock_response(200, text="llamacpp:prompt_tokens_total 5\n")])

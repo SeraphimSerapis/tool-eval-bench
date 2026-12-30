@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
 
 from tool_eval_bench.adapters.wire_format import resolve_wire_format
 from tool_eval_bench.application.reviewer import mask_credentials_in_adapter_logs, reviewer_origin
@@ -21,7 +20,7 @@ from tool_eval_bench.runner.review import (
 from tool_eval_bench.utils.headers import bearer_auth_headers
 from tool_eval_bench.utils.model_discovery import fetch_models_json, parse_model_listing
 from tool_eval_bench.utils.server_discovery import discover_local_server as _discover_async
-from tool_eval_bench.utils.urls import ALLOWED_URL_SCHEMES, validate_http_url
+from tool_eval_bench.utils.urls import strip_url_credentials, validate_http_url
 
 
 @dataclass(frozen=True)
@@ -54,18 +53,7 @@ def sanitize_default_base_url(raw_url: str | None, *, redact: bool = False) -> s
     raw = (raw_url or "").strip()
     if not raw or redact:
         return ""
-    try:
-        parsed = urlsplit(raw)
-        host = parsed.hostname
-        port = parsed.port
-    except ValueError:
-        return ""
-    if parsed.scheme.lower() not in ALLOWED_URL_SCHEMES or not host:
-        return ""
-    if ":" in host:
-        host = f"[{host}]"
-    netloc = host if port is None else f"{host}:{port}"
-    return urlunsplit((parsed.scheme.lower(), netloc, parsed.path, "", ""))
+    return strip_url_credentials(raw) or ""
 
 
 def restore_env_base_url(submitted: str) -> str:

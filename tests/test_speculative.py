@@ -29,7 +29,7 @@ from tool_eval_bench.runner.throughput import ThroughputSample, TokenizerConfig
 async def _detect_from_metrics(body: str, *, backend_hint: str = "auto") -> SpecDecodeInfo:
     transport = httpx.MockTransport(lambda r: httpx.Response(200, text=body))
     async with MeasurementTestClient(transport=transport) as client:
-        return await detect_spec_decoding(client, "http://host:8000/v1", backend_hint=backend_hint)
+        return await detect_spec_decoding(client, backend_hint=backend_hint)
 
 
 def _llamacpp_metrics(drafted: int, accepted: int, steps: int) -> str:
@@ -396,7 +396,7 @@ async def test_detect_spec_decoding_matrix(
 ) -> None:
     transport = httpx.MockTransport(lambda r: httpx.Response(status, text=body))
     async with MeasurementTestClient(transport=transport) as client:
-        info = await detect_spec_decoding(client, "http://host:8000/v1", backend_hint=hint)
+        info = await detect_spec_decoding(client, backend_hint=hint)
     assert (info.active, info.has_prometheus, info.has_per_request_timings, info.method) == (
         active,
         has_prom,
@@ -466,7 +466,7 @@ async def test_detect_spec_decoding_reads_explicit_method_label(labels: str, exp
 async def test_detect_spec_decoding_hints_and_unknown_failures(hint: str, expected: str) -> None:
     transport = httpx.MockTransport(lambda r: httpx.Response(404))
     async with MeasurementTestClient(transport=transport) as client:
-        info = await detect_spec_decoding(client, "http://host:8000/v1", backend_hint=hint)
+        info = await detect_spec_decoding(client, backend_hint=hint)
     assert (info.active, info.method) == (True, expected)
 
     for bad_transport in (
@@ -474,9 +474,7 @@ async def test_detect_spec_decoding_hints_and_unknown_failures(hint: str, expect
         httpx.MockTransport(lambda r: (_ for _ in ()).throw(ConnectionError("down"))),
     ):
         async with MeasurementTestClient(transport=bad_transport) as client:
-            bad = await detect_spec_decoding(
-                client, "http://host:8000/v1", backend_hint="unknown_method"
-            )
+            bad = await detect_spec_decoding(client, backend_hint="unknown_method")
         assert bad.active is False
 
 
@@ -493,7 +491,7 @@ async def test_scrape_metrics_states_and_override() -> None:
         async with MeasurementTestClient(
             transport=httpx.MockTransport(lambda r, b=body: httpx.Response(200, text=b))
         ) as client:
-            got = await scrape_spec_metrics(client, "http://host:8000/v1")
+            got = await scrape_spec_metrics(client)
         assert (got is None) is expect_none
 
     for bad_transport in (
@@ -501,7 +499,7 @@ async def test_scrape_metrics_states_and_override() -> None:
         httpx.MockTransport(lambda r: (_ for _ in ()).throw(ConnectionError("down"))),
     ):
         async with MeasurementTestClient(transport=bad_transport) as client:
-            assert await scrape_spec_metrics(client, "http://host:8000/v1") is None
+            assert await scrape_spec_metrics(client) is None
 
     mock_client = AsyncMock()
     resp = MagicMock(
@@ -509,15 +507,11 @@ async def test_scrape_metrics_states_and_override() -> None:
         text="spec_decode_num_accepted_tokens_total 100\nspec_decode_num_draft_tokens_total 200\n",
     )
     mock_client.metrics = AsyncMock(return_value=resp)
-    res = await scrape_spec_metrics(
-        mock_client, "http://litellm:4000", metrics_url="http://vllm:8080/metrics"
-    )
+    res = await scrape_spec_metrics(mock_client, metrics_url="http://vllm:8080/metrics")
     assert res is not None and res.accepted_tokens == 100.0
     mock_client.metrics.assert_awaited_once_with(metrics_url="http://vllm:8080/metrics")
 
-    det = await detect_spec_decoding(
-        mock_client, "http://litellm:4000", metrics_url="http://vllm:8080/metrics"
-    )
+    det = await detect_spec_decoding(mock_client, metrics_url="http://vllm:8080/metrics")
     assert (det.active, det.has_prometheus) == (True, True)
 
 
@@ -565,7 +559,7 @@ async def test_measure_spec_single_prometheus_timings_reset_and_depth(
     # 3. llama.cpp timings fallback & prompt construction
     seen_msgs: list[list[dict[str, object]]] = []
 
-    async def stream_timings(client, base_url, model, messages, *a, **k):
+    async def stream_timings(client, model, messages, *a, **k):
         seen_msgs.append(messages)
         return _cov_sample(draft_n=10, draft_n_accepted=6)
 

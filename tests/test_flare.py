@@ -342,13 +342,13 @@ def test_parse_prometheus_spec_metrics_does_not_double_count_mixed_prefixes() ->
 
 @pytest.mark.asyncio
 async def test_scrape_spec_metrics_flare_active_idle_and_load_only() -> None:
-    active = await scrape_spec_metrics(_MetricsClient(FLARE_METRICS_T2), "http://flare.test")  # type: ignore[arg-type]
+    active = await scrape_spec_metrics(_MetricsClient(FLARE_METRICS_T2))  # type: ignore[arg-type]
     assert active is not None
     assert active.accepted_tokens == 25.0
     assert active.draft_tokens == 40.0
     assert active.num_drafts == 10.0
 
-    idle = await scrape_spec_metrics(_MetricsClient(FLARE_METRICS_IDLE), "http://flare.test")  # type: ignore[arg-type]
+    idle = await scrape_spec_metrics(_MetricsClient(FLARE_METRICS_IDLE))  # type: ignore[arg-type]
     assert idle is not None
     assert idle.accepted_tokens == 0.0
     assert idle.draft_tokens == 0.0
@@ -356,21 +356,20 @@ async def test_scrape_spec_metrics_flare_active_idle_and_load_only() -> None:
 
     load_only = await scrape_spec_metrics(
         _MetricsClient("flare_active_requests 2\nflare_generated_tokens_total 99\n"),  # type: ignore[arg-type]
-        "http://flare.test",
     )
     assert load_only is None
 
 
 @pytest.mark.asyncio
 async def test_detect_spec_decoding_flare_zero_active_and_hint() -> None:
-    idle_info = await detect_spec_decoding(_MetricsClient(FLARE_METRICS_IDLE), "http://flare.test")  # type: ignore[arg-type]
+    idle_info = await detect_spec_decoding(_MetricsClient(FLARE_METRICS_IDLE))  # type: ignore[arg-type]
     assert idle_info.active is False
     assert idle_info.has_prometheus is True
     assert idle_info.has_per_request_timings is False
     assert idle_info.method == "unknown"
     assert idle_info.detail == "Flare speculative draft counters available"
 
-    active_info = await detect_spec_decoding(_MetricsClient(FLARE_METRICS_T2), "http://flare.test")  # type: ignore[arg-type]
+    active_info = await detect_spec_decoding(_MetricsClient(FLARE_METRICS_T2))  # type: ignore[arg-type]
     assert active_info.active is True
     assert active_info.has_prometheus is True
     assert active_info.has_per_request_timings is False
@@ -379,7 +378,6 @@ async def test_detect_spec_decoding_flare_zero_active_and_hint() -> None:
 
     hinted_info = await detect_spec_decoding(
         _MetricsClient(FLARE_METRICS_IDLE),  # type: ignore[arg-type]
-        "http://flare.test",
         backend_hint="mtp",
     )
     assert hinted_info.active is True
@@ -403,7 +401,7 @@ async def test_detect_spec_decoding_mixed_vllm_and_flare_prefers_vllm_counters(
         "vllm:spec_decode_num_accepted_tokens_total 0\n"
         "vllm:spec_decode_num_drafts_total 0\n" + flare_extra
     )
-    info = await detect_spec_decoding(_MetricsClient(mixed), "http://test")  # type: ignore[arg-type]
+    info = await detect_spec_decoding(_MetricsClient(mixed))  # type: ignore[arg-type]
     assert info.active is True
     assert info.has_prometheus is True
     assert info.detail == "Detected via Prometheus /metrics (spec_decode counters present)"
@@ -513,8 +511,8 @@ async def test_spec_decode_comments_and_labels_do_not_activate_detection(
     scrape_text: str,
 ) -> None:
     client = _MetricsClient(scrape_text)
-    assert await scrape_spec_metrics(client, "http://flare.test") is None  # type: ignore[arg-type]
-    info = await detect_spec_decoding(client, "http://flare.test")  # type: ignore[arg-type]
+    assert await scrape_spec_metrics(client) is None  # type: ignore[arg-type]
+    info = await detect_spec_decoding(client)  # type: ignore[arg-type]
     assert (info.active, info.has_prometheus, info.source_mode) == (
         False,
         False,
@@ -639,7 +637,6 @@ def test_spec_live_mixed_sglang_flare_zero_gauges_and_strata_fallback() -> None:
 async def test_detect_spec_decoding_preserves_llamacpp_detail_with_hint() -> None:
     info = await detect_spec_decoding(
         _MetricsClient("llamacpp:prompt_tokens_total 10\n"),  # type: ignore[arg-type]
-        "http://llama.test",
         backend_hint="mtp",
     )
     assert info.active is True

@@ -420,9 +420,7 @@ def _sample_stage4_point(
 
 async def _run_stage1_telemetry(
     client: MeasurementClient,
-    base_url: str,
     model: str,
-    api_key: str | None,
     tok_cfg: TokenizerConfig,
 ) -> ApiTelemetryCheck:
     messages: list[dict[str, Any]] = [
@@ -430,11 +428,9 @@ async def _run_stage1_telemetry(
     ]
     sample = await _stream_one(
         client,
-        base_url,
         model,
         messages,
         32,
-        api_key,
         tok_cfg,
         _include_token_ids=False,
         temperature=0.0,
@@ -464,9 +460,7 @@ async def _run_stage1_telemetry(
 
 async def _run_stage2_idle_baseline(
     client: MeasurementClient,
-    base_url: str,
     model: str,
-    api_key: str | None,
     tok_cfg: TokenizerConfig,
     *,
     count: int,
@@ -480,11 +474,9 @@ async def _run_stage2_idle_baseline(
         )
         sample = await _stream_one(
             client,
-            base_url,
             model,
             msgs,
             4,
-            api_key,
             tok_cfg,
             _include_token_ids=False,
             temperature=0.0,
@@ -514,9 +506,7 @@ async def _run_stage2_idle_baseline(
 
 async def _run_stage3_cache_restore(
     client: MeasurementClient,
-    base_url: str,
     model: str,
-    api_key: str | None,
     tok_cfg: TokenizerConfig,
     *,
     mode: ProbeMode,
@@ -531,11 +521,9 @@ async def _run_stage3_cache_restore(
 
     cold_sample = await _stream_one(
         client,
-        base_url,
         model,
         prime_messages,
         4,
-        api_key,
         tok_cfg,
         _include_token_ids=False,
         temperature=0.0,
@@ -567,11 +555,9 @@ async def _run_stage3_cache_restore(
     for _ in range(3):
         hit_sample = await _stream_one(
             client,
-            base_url,
             model,
             prime_messages,
             4,
-            api_key,
             tok_cfg,
             _include_token_ids=False,
             temperature=0.0,
@@ -633,11 +619,9 @@ async def _run_stage3_cache_restore(
             ]
             block_sample = await _stream_one(
                 client,
-                base_url,
                 model,
                 block_msgs,
                 4,
-                api_key,
                 tok_cfg,
                 _include_token_ids=False,
                 temperature=0.0,
@@ -682,9 +666,7 @@ async def _run_stage3_cache_restore(
 
 async def _run_stage4_full_grid(
     client: MeasurementClient,
-    base_url: str,
     model: str,
-    api_key: str | None,
     tok_cfg: TokenizerConfig,
     *,
     prefix_text: str,
@@ -700,11 +682,9 @@ async def _run_stage4_full_grid(
         ]
         sample = await _stream_one(
             client,
-            base_url,
             model,
             msgs,
             4,
-            api_key,
             tok_cfg,
             _include_token_ids=False,
             temperature=0.0,
@@ -726,11 +706,9 @@ async def _run_stage4_full_grid(
         ]
         sample = await _stream_one(
             client,
-            base_url,
             model,
             msgs,
             4,
-            api_key,
             tok_cfg,
             _include_token_ids=False,
             temperature=0.0,
@@ -771,22 +749,18 @@ async def run_latency_probe(
         factory_kwargs["completion_headers"] = completion_headers
 
     async with client_factory(**factory_kwargs) as client:
-        telemetry = await _run_stage1_telemetry(client, base_url, model, api_key, tok_cfg)
+        telemetry = await _run_stage1_telemetry(client, model, tok_cfg)
         idle_count = 4 if mode is ProbeMode.QUICK else 8
         idle_baseline = await _run_stage2_idle_baseline(
             client,
-            base_url,
             model,
-            api_key,
             tok_cfg,
             count=idle_count,
             stage4_points=stage4_points,
         )
         cache_restore, prefix_text = await _run_stage3_cache_restore(
             client,
-            base_url,
             model,
-            api_key,
             tok_cfg,
             mode=mode,
             stage4_points=stage4_points,
@@ -794,9 +768,7 @@ async def run_latency_probe(
         latency_model = (
             await _run_stage4_full_grid(
                 client,
-                base_url,
                 model,
-                api_key,
                 tok_cfg,
                 prefix_text=prefix_text,
                 stage4_points=stage4_points,

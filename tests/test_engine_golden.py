@@ -618,7 +618,7 @@ _SPEC_CASES: list[tuple[str, str | None, str, tuple[bool, str, bool, bool, str]]
 async def test_spec_detection_outcome(
     text: str | None, hint: str, expected: tuple[bool, str, bool, bool, str]
 ) -> None:
-    info = await detect_spec_decoding(_MetricsOnly(text), "http://test", backend_hint=hint)  # type: ignore[arg-type]
+    info = await detect_spec_decoding(_MetricsOnly(text), backend_hint=hint)  # type: ignore[arg-type]
 
     assert (
         info.active,
@@ -738,7 +738,7 @@ def test_spec_live_labels(text: str, expected: tuple[str, bool, str]) -> None:
     ],
 )
 async def test_detection_and_spec_live_agree_on_method(text: str, method: str) -> None:
-    info = await detect_spec_decoding(_MetricsOnly(text), "http://test")  # type: ignore[arg-type]
+    info = await detect_spec_decoding(_MetricsOnly(text))  # type: ignore[arg-type]
 
     assert info.method == _parse_snapshot(text).spec_method == method
 

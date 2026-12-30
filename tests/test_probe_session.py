@@ -23,7 +23,7 @@ from tool_eval_bench.application.service import BenchmarkService
 from tool_eval_bench.domain.scenarios import ScenarioResult, ScenarioStatus
 from tool_eval_bench.evals.scenarios import ALL_SCENARIOS
 from tool_eval_bench.runner.orchestrator import score_results
-from tool_eval_bench.utils import metadata
+from tool_eval_bench.utils import engine_probe, metadata
 from tool_eval_bench.utils.engine_probe import ProbeSession
 
 _REAL_CLIENT = httpx.AsyncClient
@@ -144,8 +144,8 @@ async def test_a_keyless_refusal_does_not_answer_a_keyed_request() -> None:
     session = ProbeSession(keyed)
     url = "http://test/props"
 
-    refused = await metadata._probe_get(session, url, headers={}, what="t")
-    accepted = await metadata._probe_get(
+    refused = await engine_probe._probe_get(session, url, headers={}, what="t")
+    accepted = await engine_probe._probe_get(
         session, url, headers={"Authorization": "Bearer k"}, what="t"
     )
 
@@ -160,14 +160,18 @@ async def test_an_answer_survives_a_later_connect_failure() -> None:
     session = ProbeSession(keyed)
     headers = {"Authorization": "Bearer k"}
 
-    first = await metadata._probe_get(session, "http://test/props", headers=headers, what="t")
-    assert await metadata._probe_get(session, "http://test/dead", headers=headers, what="t") is None
+    first = await engine_probe._probe_get(session, "http://test/props", headers=headers, what="t")
+    assert (
+        await engine_probe._probe_get(session, "http://test/dead", headers=headers, what="t")
+        is None
+    )
     assert session.unreachable
 
-    again = await metadata._probe_get(session, "http://test/props", headers=headers, what="t")
+    again = await engine_probe._probe_get(session, "http://test/props", headers=headers, what="t")
     assert again is first
     assert (
-        await metadata._probe_get(session, "http://test/other", headers=headers, what="t") is None
+        await engine_probe._probe_get(session, "http://test/other", headers=headers, what="t")
+        is None
     )
     assert [url for url, _ in keyed.calls] == ["http://test/props", "http://test/dead"]
 
@@ -294,7 +298,9 @@ async def test_an_answer_between_timeouts_resets_the_count() -> None:
         session = ProbeSession(client)
 
         async def get(path: str) -> httpx.Response | None:
-            return await metadata._probe_get(session, f"http://test{path}", headers={}, what=path)
+            return await engine_probe._probe_get(
+                session, f"http://test{path}", headers={}, what=path
+            )
 
         await get("/slow1")
         await get("/fine")
