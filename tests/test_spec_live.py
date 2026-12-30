@@ -32,11 +32,8 @@ from tool_eval_bench.runner.spec_live import (
     probe_server_spec_info,
     scrape_snapshot,
 )
-from tool_eval_bench.runner.spec_metrics import (
-    _extract_model_names,
-    _parse_prometheus_metrics,
-)
 from tool_eval_bench.utils.prometheus import parse_labels as _parse_labels
+from tool_eval_bench.utils.prometheus import parse_prometheus_metrics
 from tool_eval_bench.utils.urls import metrics_url as metrics_url_from_base
 
 FULL_VLLM_METRICS = """\
@@ -286,7 +283,7 @@ vllm:gpu_cache_usage_perc{engine="1",model_name="m"} 0.5
             'vllm:kv_cache_usage_perc{engine="0"} 1e400\nvllm:kv_cache_usage_perc{engine="0"} NaN\n'
             'custom_metric{a="x\\"y"} 3.5\nbad_value_line 100abc\n'
         )
-        parsed = _parse_prometheus_metrics(body)
+        parsed = parse_prometheus_metrics(body)
         assert parsed["vllm_gpu_cache_usage_perc"] == [({"engine": "0"}, 0.25)] and parsed[
             "vllm:gpu_cache_usage_perc"
         ] == [({"engine": "0"}, 0.75)]
@@ -778,10 +775,10 @@ class TestPerPositionAndModelNames:
 
     def test_extract_model_names(self):
         text = 'vllm:spec_decode_num_accepted_tokens_total{model_name="MainModel"} 100\nvllm:generation_tokens_total{model_name="DraftModel"} 200\n'
-        assert _extract_model_names(text) == {"MainModel", "DraftModel"} and _parse_snapshot(
-            text
-        ).model_names == {"MainModel", "DraftModel"}
-        assert _extract_model_names("vllm:spec_decode_num_accepted_tokens_total 100\n") == set()
+        assert _parse_snapshot(text).model_names == {"MainModel", "DraftModel"}
+        assert (
+            _parse_snapshot("vllm:spec_decode_num_accepted_tokens_total 100\n").model_names == set()
+        )
 
 
 class TestDashboardAndRenderingHelpers:

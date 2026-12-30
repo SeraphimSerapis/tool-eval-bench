@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
 from tool_eval_bench.domain.redaction import redact_url as redact_url
@@ -28,6 +28,39 @@ def validate_http_url(url: str, *, what: str = "URL") -> str:
     if not parsed.hostname:
         raise ValueError(f"{what} is missing a host: {redact_url(url)}")
     return url
+
+
+def strip_url_credentials(
+    url: str,
+    *,
+    allowed_schemes: Collection[str] | None = ALLOWED_URL_SCHEMES,
+    mask_hostless: bool = False,
+) -> str | None:
+    """Return *url* with userinfo, query, and fragment removed while keeping host and port.
+
+    Scheme, host, port, and path survive (unlike :func:`redact_url`, which masks the
+    authority for persisted records). Returns ``None`` when *url* cannot be parsed,
+    uses a scheme outside *allowed_schemes* (when given), or has no host unless
+    *mask_hostless* is True (in which case a schemed hostless URL returns
+    ``"{scheme}://***"``).
+    """
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if allowed_schemes is not None and scheme not in allowed_schemes:
+        return None
+    if not host:
+        return f"{scheme}://***" if mask_hostless and scheme else None
+    # urlsplit strips the brackets from an IPv6 literal; put them back or the
+    # rebuilt netloc runs the address and the port together.
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = host if port is None else f"{host}:{port}"
+    return urlunsplit((scheme, netloc, parsed.path, "", ""))
 
 
 def is_same_origin(a: str, b: str) -> bool:
@@ -178,15 +211,11 @@ def metrics_request_target(
     """
     accept = {"Accept": PROMETHEUS_TEXT_ACCEPT}
     if explicit_metrics_url is None:
-        return metrics_url(base_url), accept | _bearer(api_key)
+        return metrics_url(base_url), accept | bearer_auth_headers(api_key)
     validate_http_url(explicit_metrics_url, what="--metrics-url")
     if api_key and not is_same_origin(explicit_metrics_url, base_url):
         return explicit_metrics_url, accept
-    return explicit_metrics_url, accept | _bearer(api_key)
-
-
-def _bearer(api_key: str | None) -> dict[str, str]:
-    return bearer_auth_headers(api_key)
+    return explicit_metrics_url, accept | bearer_auth_headers(api_key)
 
 
 def canonical_endpoint_path(path: str, *, wire_format: str = "openai") -> str:

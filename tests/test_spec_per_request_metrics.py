@@ -59,9 +59,7 @@ def _sse_handler(final_extra: dict) -> httpx.MockTransport:
 
 async def _run_stream(final_extra: dict) -> ThroughputSample:
     async with MeasurementTestClient(transport=_sse_handler(final_extra)) as client:
-        return await _stream_one(
-            client, "http://localhost:8000/v1", "m", [{"role": "user", "content": "hi"}], 2, None
-        )
+        return await _stream_one(client, "m", [{"role": "user", "content": "hi"}], 2)
 
 
 def _patch_scrape_sequence(
@@ -352,7 +350,7 @@ async def test_measure_spec_single_source_precedence(monkeypatch: pytest.MonkeyP
         )
     )
     async with MeasurementTestClient(transport=transport) as client:
-        lbl_info = await speculative.detect_spec_decoding(client, "http://test", backend_hint="mtp")
+        lbl_info = await speculative.detect_spec_decoding(client, backend_hint="mtp")
     set_stream(ThroughputSample(tg_tokens=64, timings_present=True))
     sl = await speculative.measure_spec_single(
         None, "url", "m", prompt_type="code", spec_info=lbl_info

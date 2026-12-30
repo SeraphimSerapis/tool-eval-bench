@@ -676,7 +676,6 @@ async def measure_spec_single(
     pp: int = 2048,
     tg: int = 128,
     depth: int = 0,
-    api_key: str | None = None,
     tok_cfg: TokenizerConfig | None = None,
     spec_info: SpecDecodeInfo | None = None,
     baseline_tg_tps: float | None = None,
@@ -699,7 +698,7 @@ async def measure_spec_single(
     fixed_prompt = _get_prompt_for_type(prompt_type, custom_prompts)
     if fixed_prompt:
         system_text = (
-            await _build_depth_system_text(client, base_url, model, depth, api_key, tok_cfg)
+            await _build_depth_system_text(client, base_url, model, depth, tok_cfg)
             if depth > 0
             else "You are a helpful assistant."
         )
@@ -714,7 +713,6 @@ async def measure_spec_single(
             model,
             pp,
             depth,
-            api_key,
             tok_cfg,
         )
 
@@ -722,14 +720,10 @@ async def measure_spec_single(
     # that it reports exact per-request metrics in the response body.
     counters_before: SpecDecodeCounters | None = None
     if spec_info.has_prometheus and not spec_info.has_per_request_metrics:
-        counters_before = await scrape_spec_metrics(
-            client, base_url, api_key, metrics_url=metrics_url
-        )
+        counters_before = await scrape_spec_metrics(client, metrics_url=metrics_url)
 
     # Run the generation
-    sample = await _stream_one(
-        client, base_url, model, messages, tg, api_key, tok_cfg, temperature=temperature
-    )
+    sample = await _stream_one(client, model, messages, tg, tok_cfg, temperature=temperature)
     sample.depth = depth
     sample.concurrency = 1
     sample.requested_depth = depth
@@ -766,9 +760,7 @@ async def measure_spec_single(
     # Scrape counters AFTER generation and compute deltas
     prometheus_delta: tuple[int, int, int | None] | None = None
     if spec_info.has_prometheus and counters_before is not None:
-        counters_after = await scrape_spec_metrics(
-            client, base_url, api_key, metrics_url=metrics_url
-        )
+        counters_after = await scrape_spec_metrics(client, metrics_url=metrics_url)
         if (
             counters_after is not None
             and counters_after.draft_tokens >= counters_before.draft_tokens
@@ -899,13 +891,11 @@ async def run_spec_bench(
         max_keepalive_connections=5,
     ) as client:
         # Calibrate tokenizer
-        tok_cfg = await calibrate(client, base_url, model, api_key)
+        tok_cfg = await calibrate(client, model)
 
         # Detect spec decode configuration
         spec_info = await detect_spec_decoding(
             client,
-            base_url,
-            api_key,
             backend_hint=spec_method,
             metrics_url=metrics_url,
         )
@@ -935,7 +925,6 @@ async def run_spec_bench(
                         pp=pp,
                         tg=tg,
                         depth=depth,
-                        api_key=api_key,
                         tok_cfg=tok_cfg,
                         spec_info=spec_info,
                         baseline_tg_tps=baseline_tg_tps,

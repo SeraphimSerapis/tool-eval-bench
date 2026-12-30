@@ -140,7 +140,7 @@ async def test_generic_mtp_metric_does_not_identify_proposer(active):
     async with MeasurementTestClient(
         transport=httpx.MockTransport(lambda r: httpx.Response(200, text=metrics))
     ) as client:
-        info = await speculative.detect_spec_decoding(client, "http://test")
+        info = await speculative.detect_spec_decoding(client)
     assert info.has_prometheus
     assert info.active is active
     assert info.method == "unknown"
@@ -276,7 +276,7 @@ async def test_stream_errors_cannot_be_scored_as_model_answers(error, status, in
         )
     ) as client:
         sample = await throughput._stream_one(
-            client, "http://test", "local-model", [], 16, None, tok_cfg=throughput.TokenizerConfig()
+            client, "local-model", [], 16, tok_cfg=throughput.TokenizerConfig()
         )
     assert sample.error and "server error" in sample.error
     assert sample.tg_tokens == 0

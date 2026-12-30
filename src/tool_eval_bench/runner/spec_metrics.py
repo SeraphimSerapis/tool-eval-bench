@@ -306,11 +306,6 @@ def _parse_position_index(raw: str | None) -> int | None:
     return index if index >= 0 else None
 
 
-def _parse_prometheus_metrics(text: str) -> PrometheusMetrics:
-    """Parse Prometheus exposition text in one linear pass into ``name -> [(labels, value)]``."""
-    return parse_prometheus_metrics(text)
-
-
 def _is_rank_label(name: str) -> bool:
     """Identify labels that can distinguish replicated engine gauges."""
     return name == "rank" or name == "engine" or name.endswith("_rank")
@@ -360,11 +355,6 @@ def _extract_model_names_from_metrics(metrics: PrometheusMetrics) -> set[str]:
             if model_name:
                 names.add(model_name)
     return names
-
-
-def _extract_model_names(text: str) -> set[str]:
-    """Extract all unique model_name label values from Prometheus text."""
-    return _extract_model_names_from_metrics(parse_prometheus_metrics(text))
 
 
 def _collect_metric_sums(
@@ -609,7 +599,7 @@ def _resolve_spec_backend(
 def _parse_snapshot(text: str) -> MetricsSnapshot:
     """Parse Prometheus text into a MetricsSnapshot."""
     snap = MetricsSnapshot(timestamp=time.time())
-    metrics = _parse_prometheus_metrics(text)
+    metrics = parse_prometheus_metrics(text)
 
     vllm = _parse_vllm_metrics(metrics)
     tensorfold = _parse_tensorfold_metrics(metrics)

@@ -251,7 +251,7 @@ async def test_custom_prompt_is_sent_fixed_and_temperature_reaches_the_request(
     captured: dict[str, object] = {}
 
     async def stream(
-        client, base_url, model, messages, tg, api_key, tok_cfg=None, temperature=0.0
+        client, model, messages, tg, tok_cfg=None, temperature=0.0
     ) -> ThroughputSample:
         captured["messages"] = messages
         captured["temperature"] = temperature
@@ -761,11 +761,9 @@ def test_spec_method_aliases_and_detection(hint: str, canonical: str | None) -> 
             raise RuntimeError("no /metrics")
 
     assert (
-        asyncio.run(
-            detect_spec_decoding(NoMetrics(), "http://x/v1", backend_hint="standalone")
-        ).method
+        asyncio.run(detect_spec_decoding(NoMetrics(), backend_hint="standalone")).method  # type: ignore[arg-type]
         == "draft_model"
-    )  # type: ignore[arg-type]
+    )
 
 
 @pytest.mark.parametrize(

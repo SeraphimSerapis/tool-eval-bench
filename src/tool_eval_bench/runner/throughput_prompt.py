@@ -334,10 +334,8 @@ async def apply_rejection(
 
 async def _tokenize_text(
     client: MeasurementClient,
-    base_url: str,
     model: str,
     text: str,
-    api_key: str | None,
 ) -> int | None:
     """Count tokens via server's /tokenize endpoint. Returns None if unavailable."""
     try:
@@ -355,9 +353,7 @@ async def _build_exact_prompt(
     base_url: str,
     model: str,
     target_tokens: int,
-    api_key: str | None,
     tok_cfg: TokenizerConfig,
-    role: str = "user",
 ) -> str:
     """Build a text that tokenizes to approximately exact target_tokens via /tokenize."""
     if not tok_cfg.has_tokenize_endpoint:
@@ -382,7 +378,7 @@ async def _build_exact_prompt(
             break
         mid = (lo + hi) // 2
         candidate = pool[:mid]
-        count = await _tokenize_text(client, base_url, model, candidate, api_key)
+        count = await _tokenize_text(client, model, candidate)
         if count is None:
             tok_cfg.downgrade_to_heuristic()
             return _build_filler_heuristic(target_tokens, tok_cfg)
@@ -416,9 +412,7 @@ def _build_filler_heuristic(target_tokens: int, tok_cfg: TokenizerConfig | None 
 
 async def calibrate(
     client: MeasurementClient,
-    base_url: str,
     model: str,
-    api_key: str | None = None,
     tok_cfg: TokenizerConfig | None = None,
 ) -> TokenizerConfig:
     """Calibrate prompt building via /tokenize or a fallback probe completion."""
@@ -426,7 +420,7 @@ async def calibrate(
     cfg._exact_prompt_cache.clear()
 
     probe_text = _FILLER_PARAGRAPH * 3
-    token_count = await _tokenize_text(client, base_url, model, probe_text, api_key)
+    token_count = await _tokenize_text(client, model, probe_text)
     if token_count and token_count > 10:
         cfg.calibration_state = CalibrationState.TOKENIZE
         cfg.chars_per_token = len(probe_text) / token_count
@@ -502,14 +496,13 @@ async def _build_depth_system_text(
     base_url: str,
     model: str,
     depth: int,
-    api_key: str | None,
     tok_cfg: TokenizerConfig,
 ) -> str:
     """System message carrying ``depth`` tokens of context (or the plain default at 0)."""
     if depth <= 0:
         return "You are a helpful assistant. Continue the text provided by the user."
     if tok_cfg.has_tokenize_endpoint:
-        return await _build_exact_prompt(client, base_url, model, depth, api_key, tok_cfg, "system")
+        return await _build_exact_prompt(client, base_url, model, depth, tok_cfg)
     return _build_filler_heuristic(depth, tok_cfg)
 
 
@@ -519,21 +512,18 @@ async def _build_messages(
     model: str,
     pp: int,
     depth: int,
-    api_key: str | None,
     tok_cfg: TokenizerConfig,
 ) -> list[dict[str, Any]]:
     """Build the messages list with exact token counts where possible."""
     messages: list[dict[str, Any]] = [
         {
             "role": "system",
-            "content": await _build_depth_system_text(
-                client, base_url, model, depth, api_key, tok_cfg
-            ),
+            "content": await _build_depth_system_text(client, base_url, model, depth, tok_cfg),
         }
     ]
 
     if tok_cfg.has_tokenize_endpoint:
-        user_text = await _build_exact_prompt(client, base_url, model, pp, api_key, tok_cfg, "user")
+        user_text = await _build_exact_prompt(client, base_url, model, pp, tok_cfg)
     else:
         user_text = _build_filler_heuristic(pp, tok_cfg)
     messages.append({"role": "user", "content": user_text})

@@ -128,11 +128,9 @@ async def _stream_with(
         kw = {"temperature": temperature} if temperature is not None else {}
         return await _stream_one(
             client,
-            base_url,
             "test-model",
             [{"role": "user", "content": "hi"}],
             tg,
-            None,
             tok_cfg,
             **kw,
             **extra,
@@ -188,7 +186,7 @@ def test_effective_tg_tps_token_accounting(
     ],
 )
 def test_count_chunk_tokens(choices: list[dict], expected: int) -> None:
-    assert _count_chunk_tokens(choices, "hello") == expected
+    assert _count_chunk_tokens(choices) == expected
 
 
 @pytest.mark.parametrize(
@@ -308,20 +306,16 @@ async def test_stream_one_retries_and_errors(caplog: pytest.LogCaptureFixture) -
         async with MeasurementTestClient(transport=httpx.MockTransport(mtp_handler)) as client:
             a = await _stream_one(
                 client,
-                "http://localhost:8000/v1",
                 "test-model",
                 [{"role": "user", "content": "hi"}],
                 6,
-                None,
                 cfg_mtp,
             )
             b = await _stream_one(
                 client,
-                "http://localhost:8000/v1",
                 "test-model",
                 [{"role": "user", "content": "hi"}],
                 6,
-                None,
                 cfg_mtp,
             )
     assert a.mtp_chunks_detected and b.mtp_chunks_detected and cfg_mtp.mtp_warned is True
@@ -414,7 +408,7 @@ async def test_calibrate_modes() -> None:
         ("probe_retry", False, False, "probe"),
     ]:
         async with MeasurementTestClient(transport=httpx.MockTransport(handler(mode))) as client:
-            cfg = await calibrate(client, "http://localhost:8000", "test-model")
+            cfg = await calibrate(client, "test-model")
         assert cfg.has_tokenize_endpoint is has_tok and cfg.chars_per_token > 0
         if default_cpt:
             assert cfg.chars_per_token == TokenizerConfig().chars_per_token
@@ -439,9 +433,7 @@ async def test_build_exact_prompt_with_tokenize(monkeypatch: pytest.MonkeyPatch)
         "_tokenize_text",
         lambda *_a, **_kw: asyncio.sleep(0, result=next(counts)),
     )
-    assert await throughput_prompt._build_exact_prompt(
-        MagicAsyncClient(), "url", "model", 10, None, cfg
-    )
+    assert await throughput_prompt._build_exact_prompt(MagicAsyncClient(), "url", "model", 10, cfg)
 
 
 @pytest.mark.asyncio
@@ -478,9 +470,7 @@ async def test_streamed_nulls_cancellation_and_fallback_prompts() -> None:
         completion_headers={"x-tp-mode": "probe-null"},
         transport=httpx.MockTransport(handler),
     ) as c:
-        assert (
-            await calibrate(c, "http://localhost:8000", "m")
-        ).calibration_confidence == "heuristic"
+        assert (await calibrate(c, "m")).calibration_confidence == "heuristic"
     for mode, pp, tg in [("json-stream", 14, 2), ("sse-nulls", 10, 3)]:
         async with HTTPMeasurementClient(
             base_url="http://localhost:8000",
@@ -490,11 +480,9 @@ async def test_streamed_nulls_cancellation_and_fallback_prompts() -> None:
         ) as c:
             s = await _stream_one(
                 c,
-                "http://localhost:8000",
                 "m",
                 [{"role": "user", "content": "hi"}],
                 4,
-                None,
                 TokenizerConfig(supports_return_token_ids=False),
             )
             assert s.error is None and s.pp_tokens == pp and s.tg_tokens == tg
@@ -515,11 +503,9 @@ async def test_streamed_nulls_cancellation_and_fallback_prompts() -> None:
                 *(
                     _stream_one(
                         cc,
-                        "http://localhost:8000",
                         "m",
                         [{"role": "user", "content": f"hi {i}"}],
                         8,
-                        None,
                         TokenizerConfig(supports_return_token_ids=False),
                     )
                     for i in range(2)
@@ -534,7 +520,6 @@ async def test_streamed_nulls_cancellation_and_fallback_prompts() -> None:
                 "http://localhost:8000",
                 "m",
                 25,
-                None,
                 TokenizerConfig(has_tokenize_endpoint=False, chars_per_token=4.0),
             )
         )
@@ -551,7 +536,6 @@ async def test_streamed_nulls_cancellation_and_fallback_prompts() -> None:
             "m",
             pp=40,
             depth=20,
-            api_key=None,
             tok_cfg=TokenizerConfig(has_tokenize_endpoint=True, chars_per_token=3.0),
         )
     assert (
@@ -632,17 +616,15 @@ async def test_warmup_rewrites_probe_serialization_and_bounded_hi() -> None:
     reqs.clear()
     async with MeasurementTestClient(transport=httpx.MockTransport(conc_handler)) as c2:
         base_messages = await _build_messages(
-            c2, "http://localhost:8000/v1", "m", pp=16, depth=0, api_key=None, tok_cfg=cfg2
+            c2, "http://localhost:8000/v1", "m", pp=16, depth=0, tok_cfg=cfg2
         )
         samples = await asyncio.gather(
             *(
                 _stream_one(
                     c2,
-                    "http://localhost:8000/v1",
                     "m",
                     _with_request_nonce(base_messages),
                     2,
-                    None,
                     cfg2,
                 )
                 for _ in range(4)
@@ -690,7 +672,6 @@ async def test_warmup_rewrites_probe_serialization_and_bounded_hi() -> None:
                     "http://localhost:8000",
                     "m",
                     target_tokens=20,
-                    api_key=None,
                     tok_cfg=cfg_tok,
                 )
             )
@@ -1036,7 +1017,7 @@ async def test_recalibration_failure_modes() -> None:
     async with MeasurementTestClient(
         transport=httpx.MockTransport(fail_tokenize_handler("probe_fail"))
     ) as client:
-        await calibrate(client, "http://localhost:8000", "m", tok_cfg=cfg_fail)
+        await calibrate(client, "m", tok_cfg=cfg_fail)
     assert (
         cfg_fail.calibration_state is CalibrationState.HEURISTIC
         and cfg_fail.has_tokenize_endpoint is False
@@ -1047,7 +1028,7 @@ async def test_recalibration_failure_modes() -> None:
     async with MeasurementTestClient(
         transport=httpx.MockTransport(fail_tokenize_handler("probe_ok"))
     ) as client:
-        await calibrate(client, "http://localhost:8000", "m", tok_cfg=cfg_probe)
+        await calibrate(client, "m", tok_cfg=cfg_probe)
     assert (
         cfg_probe.calibration_state is CalibrationState.PROBE
         and cfg_probe.has_tokenize_endpoint is False
@@ -1278,7 +1259,7 @@ async def test_tokenize_text_parses_responses_strictly(body: object, expected: i
 
     transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=body))
     async with MeasurementTestClient(transport=transport) as client:
-        assert await _tokenize_text(client, "http://localhost:8000", "m", "hello", None) == expected
+        assert await _tokenize_text(client, "m", "hello") == expected
 
 
 @pytest.mark.asyncio
@@ -1294,31 +1275,31 @@ async def test_exact_prompt_memoizes_by_endpoint_model_and_clears_on_invalidatio
 
     cfg = TokenizerConfig(has_tokenize_endpoint=True, chars_per_token=4.0)
     async with MeasurementTestClient(transport=httpx.MockTransport(handler)) as client:
-        p1 = await _build_exact_prompt(client, "http://host-a:8000", "model-a", 32, None, cfg)
+        p1 = await _build_exact_prompt(client, "http://host-a:8000", "model-a", 32, cfg)
         first_calls = tokenize_calls
         assert first_calls >= 1
 
         # Same (base_url, model, target_tokens) hits cache with zero /tokenize POSTs.
-        p2 = await _build_exact_prompt(client, "http://host-a:8000", "model-a", 32, None, cfg)
+        p2 = await _build_exact_prompt(client, "http://host-a:8000", "model-a", 32, cfg)
         assert p2 == p1
         assert tokenize_calls == first_calls
 
         # Different model or base_url must not collide with cached entry.
-        await _build_exact_prompt(client, "http://host-a:8000", "model-b", 32, None, cfg)
+        await _build_exact_prompt(client, "http://host-a:8000", "model-b", 32, cfg)
         assert tokenize_calls > first_calls
         after_model_b = tokenize_calls
-        await _build_exact_prompt(client, "http://host-b:8000", "model-a", 32, None, cfg)
+        await _build_exact_prompt(client, "http://host-b:8000", "model-a", 32, cfg)
         assert tokenize_calls > after_model_b
 
         # calibrate() clears stale cached prompts on an existing TokenizerConfig.
-        await calibrate(client, "http://host-a:8000", "model-a", tok_cfg=cfg)
+        await calibrate(client, "model-a", tok_cfg=cfg)
         after_cal = tokenize_calls
-        await _build_exact_prompt(client, "http://host-a:8000", "model-a", 32, None, cfg)
+        await _build_exact_prompt(client, "http://host-a:8000", "model-a", 32, cfg)
         assert tokenize_calls > after_cal
 
         # downgrade_to_heuristic() clears cached prompts and switches to heuristic.
         cfg.downgrade_to_heuristic()
         assert cfg._exact_prompt_cache == {}  # noqa: SLF001
         before_heur = tokenize_calls
-        heur = await _build_exact_prompt(client, "http://host-a:8000", "model-a", 32, None, cfg)
+        heur = await _build_exact_prompt(client, "http://host-a:8000", "model-a", 32, cfg)
         assert len(heur) > 0 and tokenize_calls == before_heur

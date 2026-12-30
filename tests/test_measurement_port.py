@@ -97,11 +97,9 @@ async def test_runner_counts_ordinary_json_when_streaming_is_ignored() -> None:
     """A 200 JSON completion is a valid fallback, not a zero-token stream."""
     sample = await throughput._stream_one(
         _FakeMeasurementPort(),
-        "http://ignored",
         "model",
         [{"role": "user", "content": "respond"}],
         4,
-        None,
     )
 
     assert sample.error is None
@@ -397,8 +395,8 @@ async def test_strata_prometheus_spec_counters_live_snapshot_and_detection(
     async with HTTPMeasurementClient(
         base_url="http://strata.test:8080/v1", timeout=1.0, transport=httpx.MockTransport(handler)
     ) as cl:
-        counters = await scrape_spec_metrics(cl, "http://strata.test:8080/v1")
-        info = await detect_spec_decoding(cl, "http://strata.test:8080/v1")
+        counters = await scrape_spec_metrics(cl)
+        info = await detect_spec_decoding(cl)
     assert counters is not None and (counters.draft_tokens, counters.accepted_tokens) == (120, 90)
     assert (
         counters.acceptance_rate == pytest.approx(0.75)
@@ -411,8 +409,8 @@ async def test_strata_prometheus_spec_counters_live_snapshot_and_detection(
     async with HTTPMeasurementClient(
         base_url="http://strata.test:8080/v1", timeout=1.0, transport=httpx.MockTransport(h_zero)
     ) as cl0:
-        assert not (await detect_spec_decoding(cl0, "http://strata.test:8080/v1")).active
-        h_hint = await detect_spec_decoding(cl0, "http://strata.test:8080/v1", backend_hint="mtp")
+        assert not (await detect_spec_decoding(cl0)).active
+        h_hint = await detect_spec_decoding(cl0, backend_hint="mtp")
         assert h_hint.active and h_hint.method == "mtp"
 
     url, hdrs = metrics_request_target("http://strata.test:8080/v1", None, None)
@@ -495,7 +493,7 @@ async def test_strata_prometheus_spec_counters_live_snapshot_and_detection(
             timeout=1.0,
             transport=httpx.MockTransport(lambda _r, _t=txt: httpx.Response(200, text=_t)),
         ) as cl_ns:
-            ns_info = await detect_spec_decoding(cl_ns, "http://vllm.test:8000/v1")
+            ns_info = await detect_spec_decoding(cl_ns)
             assert (
                 ns_info.active
                 and ns_info.method == "unknown"

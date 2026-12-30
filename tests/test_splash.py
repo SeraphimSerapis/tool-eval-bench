@@ -197,9 +197,7 @@ async def _stream(chunks: list[dict[str, Any]]) -> ThroughputSample:
         )
 
     async with MeasurementTestClient(transport=httpx.MockTransport(handler)) as client:
-        return await _stream_one(
-            client, "http://localhost:8000", MODEL, [{"role": "user", "content": "hi"}], 75, None
-        )
+        return await _stream_one(client, MODEL, [{"role": "user", "content": "hi"}], 75)
 
 
 @pytest.mark.asyncio
@@ -364,16 +362,16 @@ async def test_splash_prometheus_detection_and_speculation_parsing() -> None:
         == 0.0
     )
 
-    active = await scrape_spec_metrics(_MetricsClient(SPLASH_METRICS_T1), "http://s")  # type: ignore[arg-type]
-    idle_s = await scrape_spec_metrics(_MetricsClient(SPLASH_METRICS_IDLE_ZERO), "http://s")  # type: ignore[arg-type]
+    active = await scrape_spec_metrics(_MetricsClient(SPLASH_METRICS_T1))  # type: ignore[arg-type]
+    idle_s = await scrape_spec_metrics(_MetricsClient(SPLASH_METRICS_IDLE_ZERO))  # type: ignore[arg-type]
     assert active is not None and (active.draft_tokens, active.accepted_tokens) == (
         583695.0,
         269850.0,
     )
     assert idle_s is not None and (idle_s.draft_tokens, idle_s.accepted_tokens) == (0.0, 0.0)
-    assert await scrape_spec_metrics(_MetricsClient(SPLASH_LOAD_ONLY), "http://s") is None  # type: ignore[arg-type]
+    assert await scrape_spec_metrics(_MetricsClient(SPLASH_LOAD_ONLY)) is None  # type: ignore[arg-type]
 
-    idle = await detect_spec_decoding(_MetricsClient(SPLASH_METRICS_IDLE_ZERO), "http://s")  # type: ignore[arg-type]
+    idle = await detect_spec_decoding(_MetricsClient(SPLASH_METRICS_IDLE_ZERO))  # type: ignore[arg-type]
     assert (
         idle.active,
         idle.has_prometheus,
@@ -382,14 +380,14 @@ async def test_splash_prometheus_detection_and_speculation_parsing() -> None:
         idle.engine_name,
         idle.detail,
     ) == (False, True, True, "unknown", "Splash", SPLASH.spec_counter_detail)
-    act = await detect_spec_decoding(_MetricsClient(SPLASH_METRICS_T1), "http://s")  # type: ignore[arg-type]
+    act = await detect_spec_decoding(_MetricsClient(SPLASH_METRICS_T1))  # type: ignore[arg-type]
     assert act.active is True and act.engine_name == "Splash"
-    lo = await detect_spec_decoding(_MetricsClient(SPLASH_LOAD_ONLY), "http://s")  # type: ignore[arg-type]
+    lo = await detect_spec_decoding(_MetricsClient(SPLASH_LOAD_ONLY))  # type: ignore[arg-type]
     assert (lo.active, lo.has_prometheus, lo.engine_name) == (False, False, None)
 
     flare_txt = "flare_verification_draft_tokens_total 1e309\n" + SPLASH_METRICS_T1
     assert parse_prometheus_spec_metrics(flare_txt).draft_tokens == 583695.0
-    fi = await detect_spec_decoding(_MetricsClient(flare_txt), "http://s")  # type: ignore[arg-type]
+    fi = await detect_spec_decoding(_MetricsClient(flare_txt))  # type: ignore[arg-type]
     assert (
         fi.engine_name == "Splash"
         and fi.detail == SPLASH.spec_counter_detail
@@ -436,7 +434,7 @@ async def test_splash_prometheus_detection_and_speculation_parsing() -> None:
 )
 async def test_a_load_only_namespace_does_not_claim_splash_counters(other_ns: str) -> None:
     text = other_ns + SPLASH_METRICS_T1
-    info = await detect_spec_decoding(_MetricsClient(text), "http://s")  # type: ignore[arg-type]
+    info = await detect_spec_decoding(_MetricsClient(text))  # type: ignore[arg-type]
     snap = _parse_snapshot(text)
     assert (info.engine_name, info.detail, info.has_per_request_timings, info.active) == (
         "Splash",

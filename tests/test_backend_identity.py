@@ -612,7 +612,7 @@ async def test_probe_vllm_version_rejects_malformed_and_strips_valid(monkeypatch
             httpx.Response(200, json=body) if req.url.path == "/version" else httpx.Response(404)
         ),
     )
-    assert await metadata._probe_vllm_version("http://test", None) == expected
+    assert await engine_probe._probe_vllm_version("http://test", None) == expected
 
 
 @pytest.mark.parametrize(
@@ -645,7 +645,7 @@ async def test_probe_litellm_strips_and_validates_versions(monkeypatch, headers,
             else httpx.Response(404)
         ),
     )
-    assert await metadata._probe_litellm("http://test", None) == expected
+    assert await engine_probe._probe_litellm("http://test", None) == expected
 
 
 @pytest.mark.parametrize(
@@ -672,7 +672,7 @@ async def test_probe_props_handles_null_or_blank_build_info(monkeypatch, props, 
             httpx.Response(200, json=props) if req.url.path == "/props" else httpx.Response(404)
         ),
     )
-    res = await metadata._probe_props("http://test")
+    res = await engine_probe._probe_props("http://test")
     assert res["engine_name"] == "llama.cpp"
     assert res.get("engine_version") == expected_version
 

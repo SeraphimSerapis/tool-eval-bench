@@ -33,10 +33,9 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
 
 from tool_eval_bench.runner.throughput import ThroughputSample
-from tool_eval_bench.utils.urls import redact_urls, versioned_base_url
+from tool_eval_bench.utils.urls import redact_urls, strip_url_credentials, versioned_base_url
 
 logger = logging.getLogger(__name__)
 
@@ -97,22 +96,9 @@ def _strip_url_credentials(url: str) -> str:
     with :func:`~tool_eval_bench.utils.urls.redact_url`, which masks the whole
     authority for URLs that get *persisted* into run records.
     """
-    try:
-        parsed = urlsplit(url)
-        host = parsed.hostname
-        port = parsed.port
-    except ValueError:
-        # A malformed authority (bad port, unbalanced brackets). Withhold the
-        # whole value rather than guess which part was the credential.
-        return "<unparsable-url>"
-    if not host:
-        return f"{parsed.scheme.lower()}://***" if parsed.scheme else "<unparsable-url>"
-    # urlsplit strips the brackets from an IPv6 literal; put them back or the
-    # rebuilt netloc runs the address and the port together.
-    if ":" in host:
-        host = f"[{host}]"
-    netloc = host if port is None else f"{host}:{port}"
-    return urlunsplit((parsed.scheme.lower(), netloc, parsed.path, "", ""))
+    return (
+        strip_url_credentials(url, allowed_schemes=None, mask_hostless=True) or "<unparsable-url>"
+    )
 
 
 def _redact_argument(arg: str) -> str:

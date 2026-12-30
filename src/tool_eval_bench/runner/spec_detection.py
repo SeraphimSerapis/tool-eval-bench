@@ -309,8 +309,6 @@ def _labelled_spec_method(metrics: PrometheusMetrics) -> str:
 
 async def scrape_spec_metrics(
     client: MeasurementClient,
-    base_url: str,
-    api_key: str | None = None,
     metrics_url: str | None = None,
 ) -> SpecDecodeCounters | None:
     """Scrape speculative decoding counters from /metrics endpoint.
@@ -319,8 +317,7 @@ async def scrape_spec_metrics(
     spec decode metrics.
     """
     try:
-        measurement = client
-        resp = await measurement.metrics(metrics_url=metrics_url)
+        resp = await client.metrics(metrics_url=metrics_url)
         if resp.status_code != 200:
             return None
         counters = parse_prometheus_spec_metrics(resp.text)
@@ -482,8 +479,6 @@ class SpecDecodeInfo:
 
 async def detect_spec_decoding(
     client: MeasurementClient,
-    base_url: str,
-    api_key: str | None = None,
     backend_hint: str = "auto",
     metrics_url: str | None = None,
 ) -> SpecDecodeInfo:
@@ -498,8 +493,7 @@ async def detect_spec_decoding(
 
     # Try Prometheus endpoint
     try:
-        measurement = client
-        resp = await measurement.metrics(metrics_url=metrics_url)
+        resp = await client.metrics(metrics_url=metrics_url)
         if resp.status_code == 200:
             text = resp.text
             parsed = parse_prometheus_metrics(text)

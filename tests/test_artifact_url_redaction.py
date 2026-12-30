@@ -244,9 +244,7 @@ async def test_throughput_sample_errors_do_not_quote_the_request_url() -> None:
     async with HTTPMeasurementClient(
         base_url=SECRET_URL, timeout=5.0, transport=transport
     ) as client:
-        sample = await _stream_one(
-            client, SECRET_URL, "m", [{"role": "user", "content": "hi"}], 8, None, None
-        )
+        sample = await _stream_one(client, "m", [{"role": "user", "content": "hi"}], 8, None)
 
     assert sample.error is not None
     assert REDACTED in sample.error
@@ -723,6 +721,39 @@ def test_metrics_credential_scoping_and_url_origin_guards() -> None:
     with pytest.raises(ValueError) as excinfo:
         validate_http_url("ftp://secret.internal/x", what="--metrics-url")
     assert "secret.internal" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "kwargs", "expected"),
+    [
+        (
+            "https://user:s3cret@api.example.com:8443/v1?api_key=sk-q#frag",
+            {},
+            "https://api.example.com:8443/v1",
+        ),
+        ("HTTP://token@[::1]:8000/v1?k=v", {}, "http://[::1]:8000/v1"),
+        ("https://[::1]/v1", {}, "https://[::1]/v1"),
+        ("ftp://user:pw@api.example.com/v1", {}, None),
+        (
+            "ftp://user:pw@api.example.com/v1",
+            {"allowed_schemes": None},
+            "ftp://api.example.com/v1",
+        ),
+        ("http://token@/v1", {}, None),
+        ("http://token@/v1", {"mask_hostless": True}, "http://***"),
+        ("/relative/path", {"allowed_schemes": None, "mask_hostless": True}, None),
+        ("http://user:pw@host:notaport/v1", {"allowed_schemes": None, "mask_hostless": True}, None),
+        ("http://secret@[::1", {}, None),
+    ],
+)
+def test_strip_url_credentials(raw_url: str, kwargs: dict[str, Any], expected: str | None) -> None:
+    from tool_eval_bench.utils.urls import strip_url_credentials
+
+    result = strip_url_credentials(raw_url, **kwargs)
+    assert result == expected
+    if result is not None:
+        for secret in ("s3cret", "sk-q", "token", "pw", "secret"):
+            assert secret not in result
 
 
 def test_redact_value_traverses_tuples_handles_cycles_and_enforces_mode() -> None:

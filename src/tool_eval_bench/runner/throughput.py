@@ -256,7 +256,7 @@ async def warmup(
     return (time.perf_counter() - t0) * 1000
 
 
-def _count_chunk_tokens(choices: list[dict[str, Any]], content: str) -> int:
+def _count_chunk_tokens(choices: list[dict[str, Any]]) -> int:
     """Count actual tokens in a single SSE chunk using ``token_ids`` when present."""
     if choices and isinstance(choices[0], dict):
         token_ids = choices[0].get("token_ids")
@@ -616,7 +616,7 @@ class _StreamMetricsAccumulator:
                 self.phase = StreamPhase.STREAMING
         self.last_content_time = now
 
-        chunk_tokens = _count_chunk_tokens(choices, visible_text)
+        chunk_tokens = _count_chunk_tokens(choices)
         self.stream_token_count += chunk_tokens
         if chunk_tokens > 1:
             self.mtp_detected = True
@@ -735,11 +735,9 @@ class _StreamMetricsAccumulator:
 
 async def _stream_one(
     client: MeasurementClient,
-    base_url: str,
     model: str,
     messages: list[dict[str, Any]],
     tg: int,
-    api_key: str | None,
     tok_cfg: TokenizerConfig | None = None,
     _include_token_ids: bool | None = None,
     temperature: float = 0.0,

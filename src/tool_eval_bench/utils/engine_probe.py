@@ -280,11 +280,6 @@ def _positive_int(value: Any) -> int | None:
     return value if type(value) is int and value > 0 else None
 
 
-def _auth_headers(api_key: str | None) -> dict[str, str]:
-    """Return probe headers, adding bearer auth only when a key is present."""
-    return bearer_auth_headers(api_key)
-
-
 def _props_capacity(props: dict[str, Any]) -> dict[str, Any]:
     """Read the context window and slot count from a llama-server-shaped /props."""
     result: dict[str, Any] = {}
@@ -377,7 +372,7 @@ async def _probe_declared_identity(
         resp = await _probe_get(
             session,
             _root_endpoint_url(base_url, path),
-            headers=_auth_headers(api_key),
+            headers=bearer_auth_headers(api_key),
             what=f"identity {path}",
         )
         identity = _endpoint_identity(path, resp)
@@ -514,7 +509,7 @@ async def _run_declarative_probe(
     *,
     session: ProbeSession,
 ) -> dict[str, Any]:
-    headers = _auth_headers(api_key)
+    headers = bearer_auth_headers(api_key)
     extracted: dict[str, Any] = {}
     matched = False
     for step in spec.steps:
@@ -550,7 +545,7 @@ async def _probe_models(
     probe: dict[str, Any] = {}
     async with _probe_session(session, timeout=timeout, log=log) as active:
         resp = await _probe_get(
-            active, _models_url(base_url), headers=_auth_headers(api_key), what="models"
+            active, _models_url(base_url), headers=bearer_auth_headers(api_key), what="models"
         )
     if resp is None or resp.status_code != 200:
         return probe
@@ -613,7 +608,7 @@ async def _probe_props(
             resp = await _probe_get(
                 active,
                 _root_endpoint_url(base_url, path),
-                headers=_auth_headers(api_key),
+                headers=bearer_auth_headers(api_key),
                 what=path,
             )
             if resp is None or resp.status_code != 200:
@@ -666,7 +661,7 @@ async def _probe_litellm(
         resp = await _probe_get(
             active,
             _root_endpoint_url(base_url, "/health"),
-            headers=_auth_headers(api_key),
+            headers=bearer_auth_headers(api_key),
             what="LiteLLM /health",
         )
     if resp is None:
@@ -698,7 +693,7 @@ async def _probe_flare(
     body = await probe_json(
         session,
         _models_url(base_url),
-        headers=_auth_headers(api_key),
+        headers=bearer_auth_headers(api_key),
         what="Flare /v1/models",
     )
     entry = select_model_entry(model_listing_data(body), model)
@@ -727,7 +722,7 @@ async def _identify_unlabelled(
     base_url: str, api_key: str | None, *, session: ProbeSession
 ) -> tuple[str | None, str | None]:
     """Choose the metadata probe for a server the caller did not label."""
-    auth_headers = _auth_headers(api_key)
+    auth_headers = bearer_auth_headers(api_key)
     vllm_url = _root_endpoint_url(base_url, _ENGINE_PROBE_SPECS[VLLM.key].steps[0].path)
     health_url = _root_endpoint_url(base_url, "/health")
     # Only fan out once reachability is established (e.g. /v1/models responded),
@@ -782,7 +777,7 @@ async def probe_backend_hint(
     async with _probe_session(
         None, "backend detection", timeout=timeout, log=log, cache=probe_cache
     ) as active:
-        auth_headers = _auth_headers(api_key)
+        auth_headers = bearer_auth_headers(api_key)
         metrics_url, metrics_headers = metrics_request_target(base_url, None, api_key)
         vllm_url = _root_endpoint_url(base_url, _ENGINE_PROBE_SPECS[VLLM.key].steps[0].path)
         models_url = _root_endpoint_url(base_url, "/v1/models")
@@ -884,7 +879,7 @@ async def _probe_engine(
             )
             if key == VLLM.key:
                 vllm_url = _root_endpoint_url(base_url, _ENGINE_PROBE_SPECS[VLLM.key].steps[0].path)
-                vllm_outcome = active.outcome(vllm_url, headers=_auth_headers(api_key))
+                vllm_outcome = active.outcome(vllm_url, headers=bearer_auth_headers(api_key))
                 if vllm_outcome is not None and vllm_outcome.kind is _ProbeOutcomeKind.RESPONSE:
                     result.setdefault("engine_name", VLLM.display_name)
         elif key == FLARE.key:
