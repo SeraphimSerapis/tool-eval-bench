@@ -626,6 +626,66 @@ def test_trace_externalization_and_metadata_roundtrip(repo: RunRepository, tmp_p
     )
     assert repo.get("perf")["scores"] == {"throughput": 12}  # type: ignore[index]
 
+    # Context-pressure nested level_results[].scenario_results[].raw_log traces externalize
+    # without mutating the caller's payload and rehydrate cleanly on get() / get_many().
+    pressure_run: dict = {
+        "run_id": "cp-traces",
+        "run_type": "context-pressure",
+        "status": "completed",
+        "config": {"model": "m"},
+        "scores": {
+            "breaking_point": 0.5,
+            "level_results": [
+                {
+                    "ratio": 0.5,
+                    "scenario_results": [
+                        {"scenario_id": "TC-01", "status": "pass", "raw_log": "CP-L0-TC01"},
+                        {"scenario_id": "TC-02", "status": "pass"},
+                    ],
+                },
+                {
+                    "ratio": 0.75,
+                    "scenario_results": [
+                        {"scenario_id": "TC-01", "status": "fail", "raw_log": "CP-L1-TC01"},
+                    ],
+                },
+            ],
+        },
+    }
+    repo.upsert_scenario_run(pressure_run)
+    assert (
+        pressure_run["scores"]["level_results"][0]["scenario_results"][0]["raw_log"] == "CP-L0-TC01"
+    )
+    with closing(sqlite3.connect(repo.db_path)) as conn:
+        cp_blob = str(
+            conn.execute(
+                "SELECT scores_json FROM scenario_runs WHERE run_id='cp-traces'"
+            ).fetchone()[0]
+        )
+        cp_trace_count = conn.execute(
+            "SELECT COUNT(*) FROM scenario_traces WHERE run_id='cp-traces'"
+        ).fetchone()[0]
+    assert "CP-L0-TC01" not in cp_blob and "CP-L1-TC01" not in cp_blob
+    assert cp_trace_count == 2
+    cp_full = repo.get("cp-traces")
+    assert cp_full is not None
+    assert cp_full["scores"]["level_results"][0]["scenario_results"][0]["raw_log"] == "CP-L0-TC01"
+    assert "raw_log" not in cp_full["scores"]["level_results"][0]["scenario_results"][1]
+    assert cp_full["scores"]["level_results"][1]["scenario_results"][0]["raw_log"] == "CP-L1-TC01"
+    cp_batch = repo.get_many(["cp-traces"], include_traces=True)["cp-traces"]
+    assert cp_batch["scores"]["level_results"][1]["scenario_results"][0]["raw_log"] == "CP-L1-TC01"
+    cp_no_traces = repo.get("cp-traces", include_traces=False)
+    assert cp_no_traces is not None
+    assert "raw_log" not in cp_no_traces["scores"]["level_results"][0]["scenario_results"][0]
+    repo.delete_runs(["cp-traces"])
+    with closing(sqlite3.connect(repo.db_path)) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM scenario_traces WHERE run_id='cp-traces'"
+            ).fetchone()[0]
+            == 0
+        )
+
     # Legacy inline traces, config replacement, null fields, and non-finite float JSON handling
     with closing(sqlite3.connect(repo.db_path)) as conn, conn:
         conn.execute(

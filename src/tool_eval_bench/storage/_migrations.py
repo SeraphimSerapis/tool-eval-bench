@@ -5,13 +5,15 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from statistics import fmean
 from typing import Any
 
 from tool_eval_bench.domain.models import RunStatus
 from tool_eval_bench.domain.scenarios import has_response_format_fallback
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 _STATUS_CHECK_SQL = ", ".join(f"'{status.value}'" for status in RunStatus)
 _SCENARIO_RUNS_V8_COLUMNS = (
     "run_id",
@@ -39,6 +41,149 @@ _LEADERBOARD_SCORE_FIELDS = (
     "deployability",
 )
 
+_ACCURACY_RUN_TYPES = frozenset({"gsm8k", "mmlu", "mmlu-pro", "ifeval"})
+_ACCURACY_SCORE_FIELDS = (
+    "correct",
+    "prompts_passed",
+    "total",
+    "errors",
+    "accuracy",
+    "n_shots",
+    "dataset_size",
+    "dataset",
+)
+_KL_OVERALL_SUMMARY_FIELDS = (
+    "top1_agreement_rate",
+    "mean_kl_lb_nats",
+    "mean_kl_lb_is_infinite",
+    "p95_kl_lb_nats",
+    "p95_kl_lb_is_infinite",
+)
+_LEVEL_TRACE_PREFIX = "level:"
+
+
+def utf8_safe(text: str) -> str:
+    """Replace lone UTF-16 surrogates so SQLite UTF-8 binding never raises."""
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _level_trace_key(level_idx: int, scenario_id: str) -> str:
+    return f"{_LEVEL_TRACE_PREFIX}{level_idx}:{scenario_id}"
+
+
+def split_traces(scores: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
+    """Return *scores* with top-level and context-pressure traces removed, plus the traces."""
+    traces: dict[str, str] = {}
+    updated: dict[str, Any] | None = None
+
+    results = scores.get("scenario_results")
+    if isinstance(results, list):
+        stripped: list[Any] = []
+        for result in results:
+            if not isinstance(result, dict):
+                stripped.append(result)
+                continue
+            scenario_id = result.get("scenario_id")
+            raw_log = result.get("raw_log")
+            if scenario_id and raw_log:
+                traces[utf8_safe(str(scenario_id))] = utf8_safe(str(raw_log))
+                result = {k: v for k, v in result.items() if k != "raw_log"}
+            stripped.append(result)
+        updated = {**scores, "scenario_results": stripped}
+
+    levels = scores.get("level_results")
+    if isinstance(levels, list):
+        stripped_levels: list[Any] = []
+        any_level_changed = False
+        for level_idx, level in enumerate(levels):
+            if not isinstance(level, dict):
+                stripped_levels.append(level)
+                continue
+            level_results = level.get("scenario_results")
+            if not isinstance(level_results, list):
+                stripped_levels.append(level)
+                continue
+            stripped_level_results: list[Any] = []
+            level_changed = False
+            for result in level_results:
+                if not isinstance(result, dict):
+                    stripped_level_results.append(result)
+                    continue
+                scenario_id = result.get("scenario_id")
+                raw_log = result.get("raw_log")
+                if scenario_id and raw_log:
+                    key = _level_trace_key(level_idx, utf8_safe(str(scenario_id)))
+                    if key not in traces:
+                        traces[key] = utf8_safe(str(raw_log))
+                        result = {k: v for k, v in result.items() if k != "raw_log"}
+                        level_changed = True
+                stripped_level_results.append(result)
+            if level_changed:
+                any_level_changed = True
+                stripped_levels.append({**level, "scenario_results": stripped_level_results})
+            else:
+                stripped_levels.append(level)
+        if any_level_changed:
+            updated = {
+                **(updated if updated is not None else scores),
+                "level_results": stripped_levels,
+            }
+
+    return (updated if updated is not None else scores), traces
+
+
+def merge_traces(scores: dict[str, Any] | None, traces: dict[str, str]) -> dict[str, Any] | None:
+    """Put externalized top-level and context-pressure traces back on their scenario results."""
+    if not scores or not traces:
+        return scores
+    updated: dict[str, Any] | None = None
+
+    results = scores.get("scenario_results")
+    if isinstance(results, list):
+        merged = [
+            {**r, "raw_log": traces.get(str(r.get("scenario_id")), r.get("raw_log", ""))}
+            if isinstance(r, dict)
+            else r
+            for r in results
+        ]
+        updated = {**scores, "scenario_results": merged}
+
+    levels = scores.get("level_results")
+    if isinstance(levels, list):
+        merged_levels: list[Any] = []
+        any_level_changed = False
+        for level_idx, level in enumerate(levels):
+            if not isinstance(level, dict):
+                merged_levels.append(level)
+                continue
+            level_results = level.get("scenario_results")
+            if not isinstance(level_results, list):
+                merged_levels.append(level)
+                continue
+            merged_level_results: list[Any] = []
+            level_changed = False
+            for r in level_results:
+                if isinstance(r, dict) and "raw_log" not in r:
+                    sid = r.get("scenario_id")
+                    key = _level_trace_key(level_idx, utf8_safe(str(sid))) if sid else ""
+                    if key and key in traces:
+                        merged_level_results.append({**r, "raw_log": traces[key]})
+                        level_changed = True
+                        continue
+                merged_level_results.append(r)
+            if level_changed:
+                any_level_changed = True
+                merged_levels.append({**level, "scenario_results": merged_level_results})
+            else:
+                merged_levels.append(level)
+        if any_level_changed:
+            updated = {
+                **(updated if updated is not None else scores),
+                "level_results": merged_levels,
+            }
+
+    return updated if updated is not None else scores
+
 
 def sanitize_for_json(value: Any) -> Any:
     """Replace non-finite floats with ``None`` so stored JSON stays RFC 8259 valid."""
@@ -57,6 +202,160 @@ def json_dumps(value: Any) -> str:
         return json.dumps(value, allow_nan=False)
     except ValueError:
         return json.dumps(sanitize_for_json(value), allow_nan=False)
+
+
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
+def _finite_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value) if math.isfinite(value) else None
+
+
+def _nonempty_str(value: Any) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _coerce_int(value: Any, default: int) -> int:
+    if value is None or value == "" or isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        return int(value) if math.isfinite(value) else default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _coerce_float(value: Any, default: float = 0.0) -> float:
+    if value is None or value == "" or isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(value) else default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if math.isfinite(parsed) else default
+
+
+def _mean_finite(rows: Sequence[Mapping[str, Any]], key: str) -> float | None:
+    values = [num for row in rows if (num := _finite_number(row.get(key))) is not None]
+    return fmean(values) if values else None
+
+
+def _summarize_perf(scores: Mapping[str, Any], summary: dict[str, Any]) -> None:
+    raw_results = scores.get("results")
+    if not isinstance(raw_results, list):
+        return
+    cells: dict[tuple[int, int], list[Mapping[str, Any]]] = defaultdict(list)
+    for row in raw_results:
+        if not isinstance(row, Mapping):
+            continue
+        concurrency = max(_coerce_int(row.get("concurrency") or 1, 1), 1)
+        depth = _coerce_int(row.get("requested_depth") or row.get("depth") or 0, 0)
+        cells[(depth, concurrency)].append(row)
+    if not cells:
+        return
+    keys = sorted(cells)
+    single_keys = [key for key in keys if key[1] == 1] or keys
+    best_depth, best_concurrency = min(single_keys, key=lambda key: key[0])
+    cell_rows = cells[(best_depth, best_concurrency)]
+    cold = [row for row in cell_rows if row.get("is_context_prefill")]
+    warm = [row for row in cell_rows if not row.get("is_context_prefill")]
+    decode_rows = warm or cold
+    tg_total = fmean(_coerce_float(row.get("tg_tps")) for row in decode_rows)
+    measured = all(_finite_number(row.get("tg_req_tps")) is not None for row in decode_rows)
+    tg_request = (
+        fmean(_coerce_float(row.get("tg_req_tps")) for row in decode_rows)
+        if measured
+        else tg_total / best_concurrency
+    )
+    summary["results"] = [
+        {
+            "depth": best_depth,
+            "concurrency": best_concurrency,
+            "tg_tps": tg_total,
+            "tg_req_tps": tg_request,
+        }
+    ]
+
+
+def _summarize_spec_bench(scores: Mapping[str, Any], summary: dict[str, Any]) -> None:
+    raw_results = scores.get("results")
+    if not isinstance(raw_results, list):
+        return
+    rows = [row for row in raw_results if isinstance(row, Mapping)]
+    effective = _mean_finite(rows, "effective_tg_tps") or _mean_finite(rows, "tg_tps")
+    if effective is None:
+        return
+    compact_row: dict[str, Any] = {"effective_tg_tps": effective, "tg_tps": effective}
+    acceptance = _mean_finite(rows, "acceptance_rate")
+    if acceptance is not None:
+        compact_row["acceptance_rate"] = acceptance
+    speedup = _mean_finite(rows, "speedup_ratio")
+    if speedup is not None:
+        compact_row["speedup_ratio"] = speedup
+    summary["results"] = [compact_row]
+
+
+def _summarize_needle(scores: Mapping[str, Any], summary: dict[str, Any]) -> None:
+    raw_cells = scores.get("cells")
+    cells = [c for c in raw_cells if isinstance(c, Mapping)] if isinstance(raw_cells, list) else []
+    if cells:
+        flagged = sum(bool(c.get("error")) for c in cells)
+        errors = max(flagged, _finite_int(scores.get("errors")) or 0)
+        total = len(cells)
+        found = sum(bool(c.get("found")) and not c.get("error") for c in cells)
+        if total - errors > 0:
+            summary["total"] = total
+            summary["retrieved"] = found
+            summary["errors"] = errors
+        else:
+            # Preserve non-empty cells semantics: card_data.needle_summary returns
+            # 0.0 (not NaN) when cells are present even if every cell errored.
+            summary["cells"] = [
+                {"context_tokens": 0, "depth_percent": 0.0, "found": False, "error": True}
+            ]
+            summary["errors"] = 1
+        if "effective_context" in scores:
+            summary["effective_context"] = scores["effective_context"]
+        return
+    for key in ("total", "retrieved", "errors", "accuracy", "effective_context"):
+        if key in scores:
+            summary[key] = scores[key]
+
+
+def _summarize_matrix(scores: Mapping[str, Any], summary: dict[str, Any]) -> None:
+    raw_cells = scores.get("cells")
+    cells = [c for c in raw_cells if isinstance(c, Mapping)] if isinstance(raw_cells, list) else []
+    if not cells:
+        return
+    highlights = scores.get("highlights")
+    best_id = highlights.get("best_grade_cell_id") if isinstance(highlights, Mapping) else None
+    best_cell = next((c for c in cells if c.get("cell_id") == best_id), None)
+    best_score: float | None = None
+    if best_cell is not None and isinstance(best_cell.get("metrics"), Mapping):
+        best_score = _finite_number(best_cell["metrics"].get("final_score_mean"))
+    if best_score is None:
+        candidate_scores = [
+            score
+            for c in cells
+            if isinstance(c.get("metrics"), Mapping)
+            and (score := _finite_number(c["metrics"].get("final_score_mean"))) is not None
+        ]
+        if not candidate_scores:
+            return
+        best_score = max(candidate_scores)
+    summary["cells"] = [{"cell_id": "best", "metrics": {"final_score_mean": best_score}}]
+    summary["highlights"] = {"best_grade_cell_id": "best"}
+    for key in ("completed_cells", "planned_cells"):
+        if key in scores:
+            summary[key] = scores[key]
 
 
 def build_leaderboard_summary(scores: Any) -> dict[str, Any] | None:
@@ -117,9 +416,85 @@ def build_leaderboard_summary(scores: Any) -> dict[str, Any] | None:
     return summary
 
 
+def _build_mode_summary(
+    run_type: str, scores: Mapping[str, Any], config: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    """Build compact summary fields for a non-``tool_eval`` scores mapping."""
+    summary: dict[str, Any] = {}
+    for key in ("final_score", "rating"):
+        if key in scores:
+            summary[key] = scores[key]
+    raw_warnings = scores.get("safety_warnings")
+    if isinstance(raw_warnings, list) and raw_warnings:
+        summary["safety_warnings_count"] = len(raw_warnings)
+    raw_scenarios = scores.get("scenario_results")
+    if isinstance(raw_scenarios, list) and raw_scenarios:
+        summary["scenario_results_count"] = len(raw_scenarios)
+
+    if run_type == "perf":
+        _summarize_perf(scores, summary)
+    elif run_type == "spec-bench":
+        _summarize_spec_bench(scores, summary)
+    elif run_type == "context-pressure":
+        for key in ("breaking_point", "first_degradation"):
+            if key in scores:
+                summary[key] = scores[key]
+    elif run_type == "needle":
+        _summarize_needle(scores, summary)
+    elif run_type == "kl-drift":
+        overall = scores.get("overall_weighted")
+        if isinstance(overall, Mapping):
+            summary["overall_weighted"] = {
+                key: overall[key] for key in _KL_OVERALL_SUMMARY_FIELDS if key in overall
+            }
+    elif run_type == "matrix":
+        _summarize_matrix(scores, summary)
+    elif run_type in _ACCURACY_RUN_TYPES:
+        for key in _ACCURACY_SCORE_FIELDS:
+            if key in scores:
+                summary[key] = scores[key]
+        if isinstance(config, Mapping):
+            if _finite_int(scores.get("n_shots")) is None:
+                cfg_shots = _finite_int(config.get("n_shots"))
+                if cfg_shots is not None:
+                    summary["n_shots"] = cfg_shots
+            if run_type == "mmlu-pro" and _nonempty_str(scores.get("dataset")) is None:
+                cfg_dataset = _nonempty_str(config.get("dataset"))
+                if cfg_dataset is not None:
+                    summary["dataset"] = cfg_dataset
+    elif "accuracy" in scores:
+        summary["accuracy"] = scores["accuracy"]
+    return summary
+
+
+def build_run_summary(
+    run_type: str, scores: Any, *, config: Mapping[str, Any] | None = None
+) -> dict[str, Any] | None:
+    """Project *scores* into compact summary fields for any run type.
+
+    ``tool_eval`` delegates to :func:`build_leaderboard_summary`. Non-``tool_eval``
+    modes keep only the tiny scalar/aggregated fields needed by web list and
+    session sibling summaries so summary queries never read full ``scores_json``
+    overflow blobs.
+    """
+    if not isinstance(scores, Mapping):
+        return None
+    if run_type == "tool_eval":
+        return build_leaderboard_summary(scores)
+    return _build_mode_summary(run_type, scores, config=config)
+
+
 def serialize_leaderboard_summary(scores: Any) -> str | None:
     """Serialize compact leaderboard summary JSON, or ``None`` if *scores* is not a mapping."""
     summary = build_leaderboard_summary(scores)
+    return json_dumps(summary) if summary is not None else None
+
+
+def serialize_run_summary(
+    run_type: str, scores: Any, *, config: Mapping[str, Any] | None = None
+) -> str | None:
+    """Serialize compact run summary JSON for *run_type*, or ``None`` if *scores* is not a mapping."""
+    summary = build_run_summary(run_type, scores, config=config)
     return json_dumps(summary) if summary is not None else None
 
 
@@ -176,6 +551,17 @@ def _ensure_scenario_runs_indexes(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_scenario_runs_report_path "
         "ON scenario_runs(report_path) WHERE report_path IS NOT NULL"
     )
+
+
+def safe_json_loads(raw: Any) -> dict[str, Any] | None:
+    """Decode *raw* into a dict, returning None on malformed or non-object JSON."""
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError, RecursionError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def init_db(conn: sqlite3.Connection) -> None:
@@ -292,5 +678,56 @@ def init_db(conn: sqlite3.Connection) -> None:
                 conn.execute("ALTER TABLE scenario_runs_v8 RENAME TO scenario_runs")
                 _ensure_scenario_runs_indexes(conn)
             version = 8
+        if version < 9:
+            # Backfill compact summaries for non-tool_eval rows and externalize
+            # nested context-pressure traces so summary queries never read
+            # scores_json overflow pages.
+            mode_rows = conn.execute(
+                "SELECT run_id, run_type, config_json, scores_json FROM scenario_runs "
+                "WHERE COALESCE(run_type, 'tool_eval') != 'tool_eval' "
+                "AND scores_json IS NOT NULL "
+                "AND leaderboard_summary_json IS NULL"
+            ).fetchall()
+            summary_only_updates: list[tuple[str, str]] = []
+            summary_and_scores_updates: list[tuple[str, str, str]] = []
+            trace_rows: list[tuple[str, str, str]] = []
+            for run_id, row_type, config_raw, scores_raw in mode_rows:
+                parsed_scores = safe_json_loads(scores_raw)
+                if parsed_scores is None:
+                    continue
+                parsed_config = safe_json_loads(config_raw)
+                summary_json = json_dumps(
+                    _build_mode_summary(str(row_type), parsed_scores, config=parsed_config)
+                )
+                stripped_scores, nested_traces = split_traces(parsed_scores)
+                if nested_traces:
+                    for scenario_key, raw_log in nested_traces.items():
+                        trace_rows.append((str(run_id), scenario_key, raw_log))
+                    summary_and_scores_updates.append(
+                        (summary_json, json_dumps(stripped_scores), str(run_id))
+                    )
+                else:
+                    summary_only_updates.append((summary_json, str(run_id)))
+            if trace_rows:
+                conn.executemany(
+                    """
+                    INSERT INTO scenario_traces(run_id, scenario_id, raw_log)
+                    VALUES(?,?,?)
+                    ON CONFLICT(run_id, scenario_id) DO UPDATE SET raw_log=excluded.raw_log
+                    """,
+                    trace_rows,
+                )
+            if summary_and_scores_updates:
+                conn.executemany(
+                    "UPDATE scenario_runs SET leaderboard_summary_json = ?, scores_json = ? "
+                    "WHERE run_id = ?",
+                    summary_and_scores_updates,
+                )
+            if summary_only_updates:
+                conn.executemany(
+                    "UPDATE scenario_runs SET leaderboard_summary_json = ? WHERE run_id = ?",
+                    summary_only_updates,
+                )
+            version = 9
         if version != int(conn.execute("PRAGMA user_version").fetchone()[0]):
             conn.execute(f"PRAGMA user_version = {version}")

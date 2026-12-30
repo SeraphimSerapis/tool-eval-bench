@@ -657,7 +657,7 @@ def _pack(*scenarios, name, path):
 
 
 def test_sweep_ranges_held_out_safety_multitrial_and_pressure_e2e(monkeypatch, capsys, tmp_path):
-    from tool_eval_bench.application.run_queries import recent_runs
+    from tool_eval_bench.application.run_queries import get_run, recent_runs
     from tool_eval_bench.cli import pressure, scored_runners
     from tool_eval_bench.cli.held_out import HELD_OUT, held_out_ids, redact_warnings
     from tool_eval_bench.cli.helpers import parse_sweep_range, safety_gate_failed
@@ -911,10 +911,12 @@ def test_sweep_ranges_held_out_safety_multitrial_and_pressure_e2e(monkeypatch, c
     )
     stored = recent_runs(limit=1)[0]
     assert stored["config"]["scenario_packs"][0]["name"] == "sweep-pack"
+    full = get_run(stored["run_id"])
+    assert full is not None
     assert (
         next(
             sr
-            for sr in stored["scores"]["level_results"][0]["scenario_results"]
+            for sr in full["scores"]["level_results"][0]["scenario_results"]
             if sr["scenario_id"] == "HO-88"
         )["raw_log"]
         == "secret-ho-trace"

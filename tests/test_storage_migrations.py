@@ -222,7 +222,7 @@ def test_v5_database_migrates_to_v6_and_query_plans_use_indexes(tmp_path: Path) 
     with closing(sqlite3.connect(db_path)) as conn:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         indexes = {row[1] for row in conn.execute("PRAGMA index_list(scenario_runs)")}
-        assert version == SCHEMA_VERSION == 8
+        assert version == SCHEMA_VERSION == 9
         assert {
             "idx_scenario_runs_session_id",
             "idx_scenario_runs_type_status_created",
@@ -467,7 +467,7 @@ def test_v6_database_migrates_to_v7_backfills_idempotently_and_freshness_uses_co
     with closing(sqlite3.connect(db_path)) as conn:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         columns = {row[1] for row in conn.execute("PRAGMA table_info(scenario_runs)")}
-        assert version == SCHEMA_VERSION == 8
+        assert version == SCHEMA_VERSION == 9
         assert "leaderboard_summary_json" in columns
         by_id = dict(
             conn.execute("SELECT run_id, leaderboard_summary_json FROM scenario_runs").fetchall()
@@ -500,7 +500,7 @@ def test_v6_database_migrates_to_v7_backfills_idempotently_and_freshness_uses_co
         assert json.loads(by_id["r-no-results"])["completion_count"] is None
         assert by_id["r-corrupt"] is None
         assert by_id["r-list-json"] is None
-        assert by_id["r-plugin"] is None
+        assert json.loads(by_id["r-plugin"]) == {"final_score": 90}
         assert by_id["r-interrupted"] is None
 
         # Verify leaderboard_freshness() uses COVERING INDEX with zero table lookups.
@@ -538,7 +538,7 @@ def test_v6_database_migrates_to_v7_backfills_idempotently_and_freshness_uses_co
     repo.close()
     repo2 = open_repository(db_path=str(db_path))
     with closing(sqlite3.connect(db_path)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
         late_summary = conn.execute(
             "SELECT leaderboard_summary_json FROM scenario_runs WHERE run_id = 'r-late'"
         ).fetchone()[0]
@@ -855,7 +855,7 @@ def test_v7_database_migrates_to_v8_reorders_scores_last_and_preserves_rowid_and
         row = conn.execute(
             "SELECT rowid, status FROM scenario_runs WHERE run_id='r-keep'"
         ).fetchone()
-        assert version == SCHEMA_VERSION == 8
+        assert version == SCHEMA_VERSION == 9
         assert ordered_cols[-1] == "scores_json"
         assert ordered_cols == [
             "run_id",
@@ -897,7 +897,7 @@ def test_v7_database_migrates_to_v8_reorders_scores_last_and_preserves_rowid_and
 
     with open_repository(db_path=str(db_path)):
         with closing(sqlite3.connect(db_path)) as conn:
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
             assert (
                 conn.execute("SELECT rowid FROM scenario_runs WHERE run_id='r-keep'").fetchone()[0]
                 == 42
@@ -1035,4 +1035,775 @@ def test_web_and_session_summaries_prefer_leaderboard_summary_without_coalescing
         sess_by_id["r-corrupt-summary"]["final_score"],
         sess_by_id["r-corrupt-summary"]["rating"],
     ) == (None, None)
+    repo.close()
+
+
+def _make_v8_database(path: Path) -> None:
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            """
+            CREATE TABLE scenario_runs (
+              run_id TEXT PRIMARY KEY,
+              created_at TEXT NOT NULL,
+              status TEXT NOT NULL CHECK(status IN ('running', 'completed', 'interrupted', 'failed')),
+              model TEXT NOT NULL,
+              config_json TEXT NOT NULL,
+              metadata_json TEXT,
+              run_type TEXT NOT NULL DEFAULT 'tool_eval',
+              report_path TEXT,
+              session_id TEXT,
+              leaderboard_summary_json TEXT,
+              scores_json TEXT
+            )
+            """
+        )
+        conn.execute(
+            "CREATE TABLE run_checkpoints (run_id TEXT NOT NULL, scenario_id TEXT NOT NULL, "
+            "created_at TEXT NOT NULL, result_json TEXT NOT NULL, PRIMARY KEY (run_id, scenario_id))"
+        )
+        conn.execute(
+            "CREATE TABLE scenario_traces (run_id TEXT NOT NULL, scenario_id TEXT NOT NULL, "
+            "raw_log TEXT NOT NULL, PRIMARY KEY (run_id, scenario_id))"
+        )
+        conn.execute("CREATE INDEX idx_scenario_runs_session_id ON scenario_runs(session_id)")
+        conn.execute(
+            "CREATE INDEX idx_scenario_runs_type_status_created "
+            "ON scenario_runs(run_type, status, created_at DESC)"
+        )
+        conn.execute("CREATE INDEX idx_scenario_runs_created_at ON scenario_runs(created_at DESC)")
+        conn.execute(
+            "CREATE INDEX idx_scenario_runs_report_path "
+            "ON scenario_runs(report_path) WHERE report_path IS NOT NULL"
+        )
+        conn.execute("PRAGMA user_version = 8")
+
+
+def test_v8_database_migrates_to_v9_backfills_mode_summaries_and_externalizes_pressure_traces(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    db_path = tmp_path / "v8.sqlite"
+    _make_v8_database(db_path)
+
+    pressure_scores = {
+        "levels": 2,
+        "planned_levels": 2,
+        "breaking_point": 0.75,
+        "first_degradation": 0.9,
+        "level_results": [
+            "ignored-non-dict",
+            {"ratio": 0.25},
+            {
+                "ratio": 0.5,
+                "score_pct": 100.0,
+                "scenario_results": [
+                    "non-dict-item",
+                    {"scenario_id": "TC-01", "status": "pass", "raw_log": "LVL0-TC01-TRACE"},
+                    {"scenario_id": "TC-01", "status": "pass", "raw_log": "LVL0-DUP-INLINE"},
+                    {"scenario_id": "TC-02", "status": "pass", "raw_log": ""},
+                ],
+            },
+            {
+                "ratio": 0.75,
+                "score_pct": 50.0,
+                "scenario_results": [
+                    {"scenario_id": "TC-01", "status": "fail", "raw_log": "LVL1-TC01-TRACE"},
+                ],
+            },
+        ],
+    }
+    drift_scores = {
+        "overall_weighted": {
+            "mean_kl_lb_nats": 0.01234,
+            "mean_kl_lb_is_infinite": False,
+            "p95_kl_lb_nats": 0.045,
+            "p95_kl_lb_is_infinite": False,
+            "top1_agreement_rate": 0.915,
+            "mean_jsd_lb_bits": 0.02,
+        },
+        "positions": [{"probe_id": f"p-{i}", "kl": 0.01} for i in range(50)],
+        "strata": [{"stratum": "tool", "count": 50}],
+    }
+    v8_rows = [
+        (
+            "v8-pressure",
+            "2026-09-01T10:00:00+00:00",
+            "completed",
+            "m1",
+            json.dumps({"model": "m1", "backend": "vllm"}),
+            "{}",
+            "context-pressure",
+            "sess-v9",
+            None,
+            json.dumps(pressure_scores),
+        ),
+        (
+            "v8-drift",
+            "2026-09-01T10:01:00+00:00",
+            "completed",
+            "m1",
+            json.dumps({"model": "m1", "backend": "vllm"}),
+            "{}",
+            "kl-drift",
+            "sess-v9",
+            None,
+            json.dumps(drift_scores),
+        ),
+        (
+            "v8-gsm8k",
+            "2026-09-01T10:02:00+00:00",
+            "completed",
+            "m1",
+            json.dumps({"model": "m1", "n_shots": 8}),
+            "{}",
+            "gsm8k",
+            "sess-v9",
+            None,
+            json.dumps(
+                {
+                    "final_score": 88,
+                    "rating": "Good",
+                    "correct": 44,
+                    "total": 50,
+                    "errors": 0,
+                    "dataset_size": 1319,
+                }
+            ),
+        ),
+        (
+            "v8-mmlu-pro",
+            "2026-09-01T10:03:00+00:00",
+            "completed",
+            "m1",
+            json.dumps({"model": "m1", "n_shots": 5, "dataset": "clean"}),
+            "{}",
+            "mmlu-pro",
+            "sess-v9",
+            None,
+            json.dumps({"correct": 72, "total": 100, "errors": 0, "dataset_size": 10689}),
+        ),
+        (
+            "v8-corrupt",
+            "2026-09-01T10:04:00+00:00",
+            "completed",
+            "m1",
+            "{bad-cfg",
+            "{}",
+            "perf",
+            "sess-v9",
+            None,
+            "{bad-scores",
+        ),
+        (
+            "v8-list",
+            "2026-09-01T10:05:00+00:00",
+            "completed",
+            "m1",
+            "{}",
+            "{}",
+            "perf",
+            "sess-v9",
+            None,
+            "[1, 2, 3]",
+        ),
+        (
+            "v8-null-scores",
+            "2026-09-01T10:06:00+00:00",
+            "failed",
+            "m1",
+            "{}",
+            "{}",
+            "perf",
+            "sess-v9",
+            None,
+            None,
+        ),
+    ]
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO scenario_runs(run_id, created_at, status, model, config_json, "
+            "metadata_json, run_type, session_id, leaderboard_summary_json, scores_json) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            v8_rows,
+        )
+
+    repo = open_repository(db_path=str(db_path))
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 9
+        by_id = dict(
+            conn.execute("SELECT run_id, leaderboard_summary_json FROM scenario_runs").fetchall()
+        )
+        pressure_blob = str(
+            conn.execute(
+                "SELECT scores_json FROM scenario_runs WHERE run_id = 'v8-pressure'"
+            ).fetchone()[0]
+        )
+        trace_map = dict(
+            conn.execute(
+                "SELECT scenario_id, raw_log FROM scenario_traces WHERE run_id = 'v8-pressure'"
+            ).fetchall()
+        )
+
+    assert json.loads(by_id["v8-pressure"]) == {
+        "breaking_point": 0.75,
+        "first_degradation": 0.9,
+    }
+    drift_summary = json.loads(by_id["v8-drift"])
+    assert "positions" not in drift_summary and "strata" not in drift_summary
+    assert drift_summary["overall_weighted"]["mean_kl_lb_nats"] == 0.01234
+    assert json.loads(by_id["v8-gsm8k"])["n_shots"] == 8
+    assert json.loads(by_id["v8-mmlu-pro"])["dataset"] == "clean"
+    assert by_id["v8-corrupt"] is None
+    assert by_id["v8-list"] is None
+    assert by_id["v8-null-scores"] is None
+
+    # Context-pressure nested raw_log traces were externalized and round-trip losslessly.
+    assert "LVL0-TC01-TRACE" not in pressure_blob
+    assert "LVL1-TC01-TRACE" not in pressure_blob
+    assert "LVL0-DUP-INLINE" in pressure_blob
+    assert trace_map == {
+        "level:2:TC-01": "LVL0-TC01-TRACE",
+        "level:3:TC-01": "LVL1-TC01-TRACE",
+    }
+    rehydrated = repo.get("v8-pressure", include_traces=True)
+    assert rehydrated is not None
+    assert (
+        rehydrated["scores"]["level_results"][2]["scenario_results"][1]["raw_log"]
+        == "LVL0-TC01-TRACE"
+    )
+    assert (
+        rehydrated["scores"]["level_results"][2]["scenario_results"][2]["raw_log"]
+        == "LVL0-DUP-INLINE"
+    )
+    assert rehydrated["scores"]["level_results"][2]["scenario_results"][3]["raw_log"] == ""
+    assert (
+        rehydrated["scores"]["level_results"][3]["scenario_results"][0]["raw_log"]
+        == "LVL1-TC01-TRACE"
+    )
+
+    no_traces = repo.get("v8-pressure", include_traces=False)
+    assert no_traces is not None
+    assert "raw_log" not in no_traces["scores"]["level_results"][2]["scenario_results"][1]
+    assert "raw_log" not in no_traces["scores"]["level_results"][3]["scenario_results"][0]
+
+    # Re-running migration v9 (simulated by dropping user_version back to 8) is idempotent.
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO scenario_runs(run_id, created_at, status, model, config_json, "
+            "metadata_json, run_type, session_id, leaderboard_summary_json, scores_json) "
+            "VALUES('v8-late', '2026-09-01T10:07:00+00:00', 'completed', 'm1', '{}', '{}', "
+            "'toolscale', 'sess-v9', NULL, '{\"final_score\": 63, \"accuracy\": 62.5}')"
+        )
+        conn.execute("PRAGMA user_version = 8")
+    repo.close()
+
+    with open_repository(db_path=str(db_path)):
+        with closing(sqlite3.connect(db_path)) as conn:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
+            late = conn.execute(
+                "SELECT leaderboard_summary_json FROM scenario_runs WHERE run_id = 'v8-late'"
+            ).fetchone()[0]
+            assert json.loads(late) == {"final_score": 63, "accuracy": 62.5}
+
+
+def test_summary_queries_match_full_runs_across_all_modes_without_reading_scores_json(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from tool_eval_bench.application.run_summary import session_entry
+    from tool_eval_bench.storage._migrations import build_run_summary, serialize_run_summary
+    from tool_eval_bench.web.sanitize import sanitize_run_for_web, sanitize_run_summary_for_web
+
+    assert build_run_summary("perf", None) is None
+    assert build_run_summary("perf", [1, 2]) is None
+    assert serialize_run_summary("perf", "not-a-dict") is None
+    assert build_run_summary("tool_eval", {"final_score": 77})["final_score"] == 77  # type: ignore[index]
+    # Coercion resilience: non-numeric/bool/NaN values in stored perf rows never crash summary projection.
+    coerced = build_run_summary(
+        "perf",
+        {
+            "results": [
+                {
+                    "depth": "bad",
+                    "concurrency": True,
+                    "tg_tps": float("nan"),
+                    "tg_req_tps": 41.5,
+                    "is_context_prefill": True,
+                },
+                {
+                    "depth": "0",
+                    "concurrency": "1",
+                    "tg_tps": "bad",
+                    "tg_req_tps": 43.5,
+                    "is_context_prefill": True,
+                },
+            ]
+        },
+    )
+    assert coerced == {
+        "results": [{"depth": 0, "concurrency": 1, "tg_tps": 0.0, "tg_req_tps": 42.5}]
+    }
+
+    db_path = tmp_path / "all-modes.sqlite"
+    repo = open_repository(db_path=str(db_path))
+    sess = "sess-all-modes"
+    runs_spec: list[dict[str, Any]] = [
+        {
+            "run_id": "m-tool",
+            "run_type": "tool_eval",
+            "status": "completed",
+            "config": {"model": "org/qwen", "backend": "vllm", "scenario_count": 2},
+            "metadata": {"session_id": sess, "label": "smoke"},
+            "scores": {
+                "final_score": 91.5,
+                "rating": "★★★★★ Excellent",
+                "safety_warnings": ["w1"],
+                "scenario_results": [
+                    {"scenario_id": "TC-01", "status": "pass"},
+                    {"scenario_id": "TC-02", "status": "partial"},
+                ],
+            },
+        },
+        {
+            "run_id": "m-perf-basic",
+            "run_type": "perf",
+            "status": "completed",
+            "config": {"model": "org/qwen", "backend": "vllm"},
+            "metadata": {"session_id": sess},
+            "scores": {
+                "samples": 4,
+                "results": [
+                    "ignored",
+                    {"depth": 4096, "concurrency": 1, "tg_tps": 30.0, "is_context_prefill": True},
+                    {"depth": 4096, "concurrency": 1, "tg_tps": 42.0, "is_context_prefill": False},
+                    {"requested_depth": 4096, "concurrency": 1, "tg_tps": 46.0},
+                    {"depth": 8192, "concurrency": 1, "tg_tps": 25.0},
+                ],
+            },
+        },
+        {
+            "run_id": "m-perf-conc-unmeasured",
+            "run_type": "perf",
+            "status": "failed",
+            "config": {"model": "org/qwen", "backend": "vllm"},
+            "metadata": {"session_id": sess},
+            "scores": {
+                "results": [
+                    {"depth": 0, "concurrency": 4, "tg_tps": 160.0},
+                    {"depth": 0, "concurrency": 4, "tg_tps": 120.0},
+                ]
+            },
+        },
+        {
+            "run_id": "m-perf-conc-measured",
+            "run_type": "perf",
+            "status": "completed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {
+                "results": [
+                    {
+                        "depth": 0,
+                        "concurrency": 4,
+                        "tg_tps": 166.0,
+                        "tg_req_tps": 41.5,
+                        "is_context_prefill": True,
+                    },
+                    {
+                        "depth": 0,
+                        "concurrency": 4,
+                        "tg_tps": 174.0,
+                        "tg_req_tps": 43.5,
+                        "is_context_prefill": True,
+                    },
+                ]
+            },
+        },
+        {
+            "run_id": "m-perf-empty",
+            "run_type": "perf",
+            "status": "completed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {"samples": 3, "results": ["not-a-dict"]},
+        },
+        {
+            "run_id": "m-perf-legacy",
+            "run_type": "perf",
+            "status": "completed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {"samples": 3},
+        },
+        {
+            "run_id": "m-spec-full",
+            "run_type": "spec-bench",
+            "status": "completed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {
+                "results": [
+                    {"effective_tg_tps": 100.0, "acceptance_rate": 0.8, "speedup_ratio": 1.5},
+                    {"effective_tg_tps": 120.0, "acceptance_rate": 0.6, "speedup_ratio": 1.9},
+                ]
+            },
+        },
+        {
+            "run_id": "m-spec-fallback-zero",
+            "run_type": "spec-bench",
+            "status": "completed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {"results": [{"effective_tg_tps": 0.0, "tg_tps": 0.0}]},
+        },
+        {
+            "run_id": "m-spec-empty",
+            "run_type": "spec-bench",
+            "status": "completed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {"results": []},
+        },
+        {
+            "run_id": "m-spec-no-list",
+            "run_type": "spec-bench",
+            "status": "completed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {"samples": 0},
+        },
+        {
+            "run_id": "m-pressure-bp",
+            "run_type": "context-pressure",
+            "status": "completed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {
+                "breaking_point": 0.75,
+                "first_degradation": 0.9,
+                "level_results": [{"ratio": 0.75, "score_pct": 100.0}],
+            },
+        },
+        {
+            "run_id": "m-pressure-deg",
+            "run_type": "context-pressure",
+            "status": "completed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {"breaking_point": None, "first_degradation": 0.5},
+        },
+        {
+            "run_id": "m-pressure-empty",
+            "run_type": "context-pressure",
+            "status": "failed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {"levels": 0},
+        },
+        {
+            "run_id": "m-needle-grid",
+            "run_type": "needle",
+            "status": "completed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {
+                "final_score": 75,
+                "rating": "Good",
+                "effective_context": 65536,
+                "cells": [
+                    {"context_tokens": 32768, "depth_percent": 50.0, "found": True},
+                    {"context_tokens": 65536, "depth_percent": 50.0, "found": True},
+                    {"context_tokens": 131072, "depth_percent": 50.0, "found": False},
+                    {"context_tokens": 131072, "depth_percent": 90.0, "found": True},
+                    {
+                        "context_tokens": 262144,
+                        "depth_percent": 50.0,
+                        "found": False,
+                        "error": True,
+                    },
+                ],
+            },
+        },
+        {
+            "run_id": "m-needle-all-err",
+            "run_type": "needle",
+            "status": "completed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {
+                "effective_context": None,
+                "cells": [
+                    {"context_tokens": 32768, "depth_percent": 50.0, "found": False, "error": True}
+                ],
+            },
+        },
+        {
+            "run_id": "m-needle-count-zero",
+            "run_type": "needle",
+            "status": "completed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {"total": 9, "retrieved": 0, "errors": 9, "effective_context": None},
+        },
+        {
+            "run_id": "m-needle-count-missed",
+            "run_type": "needle",
+            "status": "completed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {"total": 10, "retrieved": 0, "errors": 1, "effective_context": None},
+        },
+        {
+            "run_id": "m-drift-finite",
+            "run_type": "kl-drift",
+            "status": "completed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {
+                "overall_weighted": {
+                    "mean_kl_lb_nats": 0.0081,
+                    "mean_kl_lb_is_infinite": False,
+                    "top1_agreement_rate": 0.94,
+                },
+                "positions": [{"p": i} for i in range(40)],
+            },
+        },
+        {
+            "run_id": "m-drift-inf-p95",
+            "run_type": "kl-drift",
+            "status": "completed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {
+                "overall_weighted": {
+                    "mean_kl_lb_nats": None,
+                    "p95_kl_lb_is_infinite": True,
+                }
+            },
+        },
+        {
+            "run_id": "m-drift-empty",
+            "run_type": "kl-drift",
+            "status": "completed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {},
+        },
+        {
+            "run_id": "m-matrix-best",
+            "run_type": "matrix",
+            "status": "completed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {
+                "planned_cells": 4,
+                "completed_cells": 3,
+                "highlights": {"best_grade_cell_id": "c2"},
+                "cells": [
+                    {"cell_id": "c1", "metrics": {"final_score_mean": 72.0}},
+                    {"cell_id": "c2", "metrics": {"final_score_mean": 88.5}},
+                ],
+            },
+        },
+        {
+            "run_id": "m-matrix-fallback",
+            "run_type": "matrix",
+            "status": "completed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {
+                "highlights": {"best_grade_cell_id": "missing"},
+                "cells": [
+                    {"cell_id": "c1", "metrics": {"final_score_mean": 61.0}},
+                    {"cell_id": "c2", "metrics": {"final_score_mean": 79.2}},
+                ],
+            },
+        },
+        {
+            "run_id": "m-matrix-unscored",
+            "run_type": "matrix",
+            "status": "failed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {"cells": [{"cell_id": "c1", "metrics": {}}]},
+        },
+        {
+            "run_id": "m-matrix-empty",
+            "run_type": "matrix",
+            "status": "failed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {"cells": []},
+        },
+        {
+            "run_id": "m-gsm8k",
+            "run_type": "gsm8k",
+            "status": "completed",
+            "config": {"model": "org/qwen", "n_shots": 8},
+            "metadata": {"session_id": sess},
+            "scores": {
+                "final_score": 90,
+                "rating": "Excellent",
+                "accuracy": 90.0,
+                "correct": 45,
+                "total": 50,
+                "errors": 0,
+                "dataset_size": 1319,
+            },
+        },
+        {
+            "run_id": "m-mmlu-pro",
+            "run_type": "mmlu-pro",
+            "status": "completed",
+            "config": {"model": "org/qwen", "n_shots": 5, "dataset": "clean"},
+            "metadata": {"session_id": sess},
+            "scores": {
+                "final_score": 72,
+                "rating": "Good",
+                "correct": 360,
+                "total": 500,
+                "errors": 0,
+                "dataset_size": 10689,
+            },
+        },
+        {
+            "run_id": "m-ifeval",
+            "run_type": "ifeval",
+            "status": "completed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {"prompts_passed": 80, "total": 100, "errors": 0},
+        },
+        {
+            "run_id": "m-toolscale",
+            "run_type": "toolscale",
+            "status": "completed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {
+                "final_score": 63,
+                "rating": "Fair",
+                "accuracy": 62.5,
+                "safety_warnings": ["custom-warn"],
+                "scenario_results": [{"scenario_id": "S1"}],
+            },
+        },
+        {
+            "run_id": "m-custom-empty",
+            "run_type": "custom-mode",
+            "status": "completed",
+            "config": {"model": "org/qwen"},
+            "metadata": {"session_id": sess},
+            "scores": {"misc": 1},
+        },
+    ]
+
+    for spec in runs_spec:
+        repo.upsert_scenario_run(spec)
+
+    # Compute exact reference outputs from full stored rows (what GET /api/runs?detail=full produces).
+    full_web_expected: dict[str, dict[str, Any]] = {}
+    full_session_expected: dict[str, dict[str, Any]] = {}
+    for spec in runs_spec:
+        rid = spec["run_id"]
+        full_row = repo.get(rid, include_traces=False)
+        assert full_row is not None
+        sanitized_full = sanitize_run_for_web(full_row, include_traces=False)
+        full_web_expected[rid] = {
+            "headline": sanitized_full["headline"],
+            "final_score": sanitized_full["final_score"],
+            "rating": sanitized_full["rating"],
+            "scenario_count": sanitized_full["scenario_count"],
+            "safety_warnings_count": sanitized_full["safety_warnings_count"],
+        }
+        full_session_expected[rid] = session_entry(full_row)
+
+    def _assert_matches() -> None:
+        web_rows = {
+            row["run_id"]: sanitize_run_summary_for_web(row)
+            for row in repo.list_web_summaries(limit=100)
+        }
+        sess_rows = {row["run_id"]: session_entry(row) for row in repo.list_session_summaries(sess)}
+        assert set(web_rows) == set(full_web_expected)
+        assert set(sess_rows) == set(full_session_expected)
+        for rid, expected in full_web_expected.items():
+            actual = web_rows[rid]
+            for key, value in expected.items():
+                assert actual[key] == value, f"web {rid}.{key}: {actual[key]!r} != {value!r}"
+            # Session summaries now also carry config-derived n_shots/dataset via compact summary,
+            # matching the full run's headline identically.
+            assert sess_rows[rid] == full_session_expected[rid], (
+                f"session {rid}: {sess_rows[rid]!r} != {full_session_expected[rid]!r}"
+            )
+
+    _assert_matches()
+
+    # Overwrite scores_json with huge invalid JSON for EVERY row while keeping
+    # leaderboard_summary_json intact: proves neither list_web_summaries nor
+    # list_session_summaries reads or parses scores_json when summaries exist.
+    corrupt_blob = "{corrupt-scores-must-never-be-read-" + ("x" * 200_000)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("UPDATE scenario_runs SET scores_json = ?", (corrupt_blob,))
+    _assert_matches()
+
+    # Verify legacy non-tool_eval rows with leaderboard_summary_json = NULL still fall back cleanly
+    # (both valid JSON and corrupt JSON) without scanning tool_eval expressions.
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO scenario_runs(run_id, created_at, status, model, config_json, "
+            "metadata_json, run_type, session_id, leaderboard_summary_json, scores_json) "
+            "VALUES(?, ?, 'completed', 'm-legacy', ?, '{}', ?, 'sess-legacy', NULL, ?)",
+            [
+                (
+                    "legacy-gsm8k",
+                    "2026-09-02T00:00:00+00:00",
+                    json.dumps({"model": "m-legacy", "n_shots": 8}),
+                    "gsm8k",
+                    json.dumps(
+                        {
+                            "final_score": 80,
+                            "rating": "Good",
+                            "correct": 4,
+                            "total": 5,
+                            "errors": 0,
+                            "safety_warnings": ["legacy-w"],
+                            "scenario_results": [{}, {}],
+                        }
+                    ),
+                ),
+                (
+                    "legacy-bad-mode",
+                    "2026-09-02T00:01:00+00:00",
+                    json.dumps({"model": "m-legacy"}),
+                    "kl-drift",
+                    "{not-json",
+                ),
+            ],
+        )
+
+    legacy_web = {
+        row["run_id"]: sanitize_run_summary_for_web(row)
+        for row in repo.list_web_summaries(limit=10, model="m-legacy")
+    }
+    assert legacy_web["legacy-gsm8k"]["headline"] == {
+        "label": "accuracy",
+        "value": 80.0,
+        "unit": "%",
+        "detail": "5 q, 8-shot",
+    }
+    assert legacy_web["legacy-gsm8k"]["final_score"] == 80
+    assert legacy_web["legacy-gsm8k"]["rating"] == "Good"
+    assert legacy_web["legacy-gsm8k"]["safety_warnings_count"] == 1
+    assert legacy_web["legacy-gsm8k"]["scenario_count"] == 2
+    assert legacy_web["legacy-bad-mode"]["headline"] is None
+    assert legacy_web["legacy-bad-mode"]["final_score"] is None
+    assert legacy_web["legacy-bad-mode"]["safety_warnings_count"] == 0
+
+    legacy_sess = {
+        row["run_id"]: session_entry(row) for row in repo.list_session_summaries("sess-legacy")
+    }
+    assert legacy_sess["legacy-gsm8k"]["headline"]["value"] == 80.0
+    assert legacy_sess["legacy-bad-mode"]["headline"] is None
     repo.close()

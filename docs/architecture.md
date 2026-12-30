@@ -145,7 +145,7 @@ multiple-choice execution and answer extraction in `_mcq.py`, HuggingFace loadin
 
 ### `storage/` & `compare_reports/`
 
-- `storage/db.py`, `storage/_migrations.py`, `storage/kl_pack.py`: WAL-mode SQLite persistence (schema v8 with `scores_json` placed last, externalized `scenario_traces`, persisted leaderboard summaries, indexed lookups), forward-only schema migrations, and `.kl.json.gz` pack I/O.
+- `storage/db.py`, `storage/_migrations.py`, `storage/kl_pack.py`: WAL-mode SQLite persistence (schema v9 with `scores_json` placed last, externalized top-level and context-pressure `scenario_traces`, persisted compact summaries for all run types, indexed lookups), forward-only schema migrations, and `.kl.json.gz` pack I/O.
 - `storage/reports/`: `MarkdownReporter` facade over `scenario.py` and `summary.py`; single-purpose mode runs write via `mode.py` (`ModeReport`) with section renderers in `spec_decode.py`, `pressure.py`, and `throughput.py`; parameter matrix sweeps write via `matrix.py`; shared formatting lives in `_common.py`.
 - `storage/reports/card/`: SVG/PNG/terminal card renderer split across `_primitives.py`, `_score_panels.py`, `_perf_panels.py`, `_needle_panel.py`, `_compare.py`, `_compare_data.py`, `_terminal.py`, `_allocator.py`, `_header.py`, `_layout.py`, `_svg.py`, `_theme.py`, `_data.py`, `_format.py`, `_fonts.py` (`[card]` extra / `resvg-py`).
 - `compare_reports/`: `_common.py`, `_html.py`, `summary.py`, `tool_eval.py` for HTML comparison reports.
