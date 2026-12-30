@@ -1547,6 +1547,20 @@ def test_styles_wcag_contrast_layout_and_index_semantics() -> None:
     ):
         assert expected_forced_rule in forced_block, expected_forced_rule
 
+    # Scrollable containers with .visually-hidden (position: absolute) descendants establish
+    # a positioned containing block so clipped content cannot overflow the page (WCAG 2.2 SC 1.4.10).
+    visually_hidden_block = css.split("\n.visually-hidden {", 1)[1].split("\n}", 1)[0]
+    assert "position: absolute;" in visually_hidden_block
+    table_wrap_block = css.split("\n.table-wrap {", 1)[1].split("\n}", 1)[0]
+    assert "position: relative;" in table_wrap_block
+    assert "overflow: auto;" in table_wrap_block
+    rail_list_block = css.split("\n.rail-list {", 1)[1].split("\n}", 1)[0]
+    assert "position: relative;" in rail_list_block
+    assert "overflow: auto;" in rail_list_block
+    pane_observer_block = css.split("\n.pane, .observer {", 1)[1].split("}", 1)[0]
+    assert "position: relative;" in pane_observer_block
+    assert "overflow: auto;" in pane_observer_block
+
 
 def test_tabpanel_tabindex_and_switch_view_focus_management_via_node() -> None:
     import json
