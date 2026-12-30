@@ -42,14 +42,15 @@ uvx pre-commit run --all-files
 ### Required quality bar
 
 Always run Python checks with `.venv/bin/...` rather than system Python (system Python silently skips
-`pytest-asyncio` tests), and unset `FORCE_COLOR` for pytest so Rich output assertions stay clean:
+`pytest-asyncio` tests); `tests/conftest.py` clears `FORCE_COLOR` automatically so Rich output
+assertions stay clean:
 
 ```bash
 .venv/bin/ruff check .
 .venv/bin/ruff format --check .
 .venv/bin/mypy
 for f in src/tool_eval_bench/web/static/*.js; do node --check "$f" || exit 1; done
-env -u FORCE_COLOR .venv/bin/python -m pytest tests/ \
+.venv/bin/python -m pytest tests/ \
   -n auto --maxprocesses=4 \
   --ignore=tests/test_llama_benchy.py -m "not live" \
   --randomly-seed=104729 --cov=tool_eval_bench --cov-report=json --cov-fail-under=80
@@ -62,9 +63,9 @@ shared-state bugs, as the Python 3.11 extended job does. When
 editing `runner/llama_benchy.py`, also run the `.coveragerc.perf` gate (95% floor, seed `181081`;
 command in [`AGENTS.md`](AGENTS.md)).
 
-Pull requests run Python 3.13 on Linux (`seed=104729`) plus Docker/wheel packaging checks without a
-live endpoint; post-merge `test-extended` covers Python 3.11 and Windows. Run the live canary only
-against an authorized OpenAI-compatible server:
+Pull requests run Python 3.13 on Linux (`seed=104729`) plus Docker, wheel, and sdist packaging
+checks without a live endpoint; post-merge `test-extended` covers Python 3.11 and Windows. Run the
+live canary only against an authorized OpenAI-compatible server:
 
 ```bash
 TOOL_EVAL_CANARY_BASE_URL=http://host:port/v1 \

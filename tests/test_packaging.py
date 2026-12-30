@@ -468,3 +468,69 @@ def test_smoke_test_wheel_fails_when_any_package_data_group_is_missing(
 
     with pytest.raises(SystemExit, match=expected_error):
         smoke_mod._check_bundled_assets()
+
+
+def test_release_and_contributing_docs_match_sdist_and_bundled_asset_smoke_checks() -> None:
+    import scripts.smoke_test_wheel as smoke_mod
+
+    releasing = (ROOT / "RELEASING.md").read_text(encoding="utf-8")
+    contributing = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+
+    # Local smoke-test instructions cover both wheel and sdist in separate clean venvs.
+    wheel_match = re.search(
+        r"uv pip install --python (\S+)/bin/python dist/\*\.whl",
+        releasing,
+    )
+    sdist_match = re.search(
+        r"uv pip install --python (\S+)/bin/python dist/\*\.tar\.gz",
+        releasing,
+    )
+    assert wheel_match is not None, "RELEASING.md missing wheel smoke-test install"
+    assert sdist_match is not None, "RELEASING.md missing sdist smoke-test install"
+    wheel_venv = wheel_match.group(1)
+    sdist_venv = sdist_match.group(1)
+    assert wheel_venv != sdist_venv, "RELEASING.md must use distinct venvs for wheel and sdist"
+    for label, venv in (("wheel", wheel_venv), ("sdist", sdist_venv)):
+        assert re.search(rf"uv venv(?:\s+--python\s+\S+)?\s+{re.escape(venv)}\b", releasing), (
+            f"RELEASING.md missing {label} venv creation"
+        )
+        assert f"uv pip check --python {venv}/bin/python" in releasing, (
+            f"RELEASING.md missing {label} pip check"
+        )
+        assert f"{venv}/bin/python scripts/smoke_test_wheel.py" in releasing, (
+            f"RELEASING.md missing {label} smoke_test_wheel.py invocation"
+        )
+
+    # Workflow summary reflects both wheel and sdist smoke tests (not wheel-only).
+    assert "smoke-tests the wheel in a clean environment" not in releasing
+    assert re.search(
+        r"smoke-tests\s+both\s+the\s+wheel\s+and\s+sdist\s+in\s+separate\s+clean\s+environments",
+        releasing,
+    ), "RELEASING.md release.yml summary must mention both wheel and sdist smoke tests"
+
+    # RELEASING.md documents all 7 package-data groups validated by scripts/smoke_test_wheel.py.
+    assert "all 7 package-data groups" in releasing
+    required_asset_mentions = (
+        "tool_eval_bench.evals.yaml_scenarios",
+        *smoke_mod._BUNDLED_YAML_FILES,
+        "tool_eval_bench.evals.locales",
+        "SUPPORTED_LOCALES",
+        "typed_decisions",
+        *smoke_mod._DECISION_VENDOR_FILES,
+        "toolscale",
+        "BUILTIN_CATALOG_VERSION",
+        "tool_eval_bench.web.static",
+        "_STATIC_MIME_TYPES",
+        "py.typed",
+        "font_file_names()",
+        *smoke_mod._FONT_LICENCES,
+    )
+    missing_mentions = [token for token in required_asset_mentions if token not in releasing]
+    assert not missing_mentions, f"RELEASING.md omits bundled asset checks: {missing_mentions}"
+
+    # CONTRIBUTING.md describes PR packaging checks as covering Docker, wheel, and sdist.
+    assert "Docker/wheel packaging checks" not in contributing
+    assert re.search(
+        r"Docker,\s+wheel,\s+and\s+sdist\s+packaging\s+checks",
+        contributing,
+    ), "CONTRIBUTING.md must describe Docker, wheel, and sdist packaging checks"

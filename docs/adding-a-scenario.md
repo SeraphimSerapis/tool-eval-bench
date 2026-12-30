@@ -245,7 +245,7 @@ Cover pass, fail, and near-misses. Give every call a recorded result using
 Mode tests fail on missing results unless marked `@pytest.mark.allow_missing_results`):
 
 ```bash
-env -u FORCE_COLOR .venv/bin/python -m pytest tests/ -m "not live" -q
+.venv/bin/python -m pytest tests/ -m "not live" -q
 tool-eval-bench run --scenarios TC-118 --dry-run
 ```
 

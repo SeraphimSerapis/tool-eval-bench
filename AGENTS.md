@@ -113,7 +113,7 @@ Run every Python check with `.venv/bin/...` (system Python silently skips `pytes
 .venv/bin/ruff format --check .
 .venv/bin/mypy
 for f in src/tool_eval_bench/web/static/*.js; do node --check "$f" || exit 1; done
-env -u FORCE_COLOR .venv/bin/python -m pytest tests/ \
+.venv/bin/python -m pytest tests/ \
   -n auto --maxprocesses=4 \
   --ignore=tests/test_llama_benchy.py -m "not live" \
   --randomly-seed=104729 --cov=tool_eval_bench --cov-report=json --cov-fail-under=80
@@ -127,15 +127,16 @@ env -u FORCE_COLOR .venv/bin/python -m pytest tests/ \
 - When editing `runner/llama_benchy.py` (requires `[perf]`):
 
 ```bash
-env -u FORCE_COLOR .venv/bin/python -m pytest \
+.venv/bin/python -m pytest \
   tests/test_llama_benchy.py tests/test_llama_benchy_redaction.py \
   -m "not live" --randomly-seed=181081 \
   --cov=tool_eval_bench.runner.llama_benchy --cov-config=.coveragerc.perf --cov-fail-under=95
 ```
 
 - When changing dependencies in `pyproject.toml`, update `uv.lock` and verify with `uv lock --check`.
-- **Environment traps.** Unset `FORCE_COLOR` for `pytest` because `rich` treats even `FORCE_COLOR=0`
-  as a forced terminal and breaks `StringIO` assertions. Keep `[hf]` (`datasets`) uninstalled for
+- **Environment traps.** `tests/conftest.py` automatically clears `FORCE_COLOR` (both in-process
+  and in `utf8_subprocess_env()`) because `rich` treats even `FORCE_COLOR=0` as a forced terminal
+  and would otherwise break `StringIO` assertions. Keep `[hf]` (`datasets`) uninstalled for
   `mypy` because `datasets` triggers `import-untyped` errors against CI's
   `type: ignore[import-not-found]` annotations.
 
