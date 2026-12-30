@@ -529,7 +529,11 @@ def test_pressure_sweep_report_breaking_point_states(
 
 
 def test_pressure_sweep_report_rejects_lower_bound_without_breaking_point() -> None:
-    from tool_eval_bench.storage.reports.pressure import pressure_sweep_report
+    from tool_eval_bench.storage.reports.pressure import (
+        BreakingPointDisplay,
+        pressure_sweep_report,
+        resolve_breaking_point,
+    )
 
     with pytest.raises(ValueError, match="breaking_point_lower_bound"):
         pressure_sweep_report(
@@ -543,6 +547,68 @@ def test_pressure_sweep_report_rejects_lower_bound_without_breaking_point() -> N
             label=None,
             breaking_point_lower_bound=True,
         )
+
+    assert resolve_breaking_point(
+        executed_levels=1,
+        has_scored_level=True,
+        breaking_point=None,
+        interrupted=True,
+        planned_levels=None,
+    ) == (
+        resolve_breaking_point(
+            executed_levels=1,
+            has_scored_level=True,
+            breaking_point=0.5,
+            interrupted=True,
+            planned_levels=None,
+        )
+    )
+    interrupted = resolve_breaking_point(
+        executed_levels=1,
+        has_scored_level=True,
+        breaking_point=None,
+        interrupted=True,
+        planned_levels=3,
+    )
+    assert interrupted.state is BreakingPointDisplay.INTERRUPTED
+    assert interrupted.markdown_text == "withheld (interrupted after 1 of 3 levels)"
+    assert interrupted.console_text == interrupted.markdown_text
+
+    lb = resolve_breaking_point(
+        executed_levels=2,
+        has_scored_level=True,
+        breaking_point=0.5,
+        breaking_point_lower_bound=True,
+    )
+    assert lb.state is BreakingPointDisplay.LOWER_BOUND
+    assert lb.markdown_text == "at least 50% (no higher level was scored)"
+    assert lb.console_text == "at least 50% (all scenarios pass; no higher level was scored)"
+
+    exact = resolve_breaking_point(
+        executed_levels=2,
+        has_scored_level=True,
+        breaking_point=0.75,
+    )
+    assert exact.state is BreakingPointDisplay.EXACT
+    assert exact.markdown_text == "75%"
+    assert exact.console_text == "75% (all scenarios pass)"
+
+    unscored = resolve_breaking_point(
+        executed_levels=1,
+        has_scored_level=False,
+        breaking_point=None,
+    )
+    assert unscored.state is BreakingPointDisplay.UNSCORED
+    assert unscored.markdown_text == unscored.console_text == "n/a (no level was scored)"
+
+    none = resolve_breaking_point(
+        executed_levels=1,
+        has_scored_level=True,
+        breaking_point=None,
+    )
+    assert none.state is BreakingPointDisplay.NONE
+    assert none.markdown_text == "none"
+    assert none.console_text == "none (no level had all scenarios pass)"
 
 
 def test_spec_decode_report_draft_without_acceptance_rate_keeps_columns_and_source() -> None:

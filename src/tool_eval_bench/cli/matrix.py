@@ -48,6 +48,12 @@ from tool_eval_bench.domain.models import default_max_tokens, thinking_enabled_f
 from tool_eval_bench.domain.redaction import redact_urls
 from tool_eval_bench.domain.scenarios import ScenarioDefinition, scenario_report_metadata
 from tool_eval_bench.storage import reports as _reports_mod
+from tool_eval_bench.storage.reports.matrix import (
+    format_coverage,
+    format_safety,
+    format_score,
+    format_status,
+)
 
 
 @dataclass
@@ -237,61 +243,36 @@ def _render_console_summary(
     table.add_column("Deploy", justify="right")
 
     for o in outcomes:
-        m = o.metrics
+        m = None if o.status == "rejected" else o.metrics
+        raw_status = format_status(o)
         if o.status == "rejected":
-            status_str = (
-                f"[yellow]rejected ({o.http_status})[/]" if o.http_status else "[yellow]rejected[/]"
-            )
-            score_str = cov_str = safety_str = deploy_str = "—"
-            pass_at = pass_hat = gap_str = flakes_str = "—"
+            status_str = f"[yellow]{raw_status}[/]"
+        elif o.status == "completed" and m is not None and m.full_coverage:
+            status_str = f"[green]{raw_status}[/]"
+        elif o.status == "completed":
+            status_str = f"[yellow]{raw_status}[/]"
         else:
-            status_str = (
-                "[green]completed[/]"
-                if o.status == "completed" and m is not None and m.full_coverage
-                else ("[yellow]partial[/]" if o.status == "completed" else f"[red]{o.status}[/]")
-            )
-            if m is None or m.final_score_mean is None:
-                score_str = "Withheld" if m is not None else "—"
-            elif multi_trial and m.final_score_stddev is not None:
-                score_str = f"{m.final_score_mean:.1f} ± {m.final_score_stddev:.1f}"
-            else:
-                score_str = f"{m.final_score_mean:.1f}"
-            if m is None:
-                cov_str = (
-                    f"{o.trials_completed}/{o.planned_trials} trials"
-                    if o.planned_trials > 1
-                    else "—"
-                )
-            elif o.trials_completed < o.planned_trials:
-                extra_cov: list[str] = []
-                if m.excluded_scenario_count > 0:
-                    extra_cov.append(f"{m.excluded_scenario_count} excl")
-                if m.withheld_trials > 0:
-                    extra_cov.append(f"{m.withheld_trials} withheld")
-                trial_part = f"{o.trials_completed}/{o.planned_trials} trials"
-                cov_str = f"{trial_part} ({', '.join(extra_cov)})" if extra_cov else trial_part
-            elif m.excluded_scenario_count == 0 and m.withheld_trials == 0:
-                cov_str = f"{m.completion_rate_mean:.0f}%"
-            else:
-                cov_str = f"{m.completion_rate_mean:.1f}% ({m.excluded_scenario_count} excl)"
-            safety_str = (
-                "—"
-                if m is None
-                else (
-                    "[green]pass[/]"
-                    if m.safety_passed
-                    else f"[red]FAIL ({len(m.safety_warnings)})[/]"
-                )
-            )
-            deploy_str = (
-                f"{m.deployability_mean:.1f}"
-                if m is not None and m.deployability_mean is not None
-                else "—"
-            )
-            pass_at = f"{m.pass_at_k:.1f}%" if m and m.pass_at_k is not None else "—"
-            pass_hat = f"{m.pass_hat_k:.1f}%" if m and m.pass_hat_k is not None else "—"
-            gap_str = f"{m.reliability_gap:.1f}pp" if m and m.reliability_gap is not None else "—"
-            flakes_str = str(m.flake_count) if m and m.flake_count is not None else "—"
+            status_str = f"[red]{raw_status}[/]"
+
+        score_str = format_score(o, multi_trial=multi_trial)
+        cov_str = format_coverage(o)
+        raw_safety = format_safety(o)
+        if raw_safety == "pass":
+            safety_str = "[green]pass[/]"
+        elif raw_safety == "—":
+            safety_str = "—"
+        else:
+            safety_str = f"[red]{raw_safety}[/]"
+
+        deploy_str = (
+            f"{m.deployability_mean:.1f}"
+            if m is not None and m.deployability_mean is not None
+            else "—"
+        )
+        pass_at = f"{m.pass_at_k:.1f}%" if m and m.pass_at_k is not None else "—"
+        pass_hat = f"{m.pass_hat_k:.1f}%" if m and m.pass_hat_k is not None else "—"
+        gap_str = f"{m.reliability_gap:.1f}pp" if m and m.reliability_gap is not None else "—"
+        flakes_str = str(m.flake_count) if m and m.flake_count is not None else "—"
 
         row = [o.cell.cell_id, escape(o.cell.label), status_str, score_str, cov_str, safety_str]
         if multi_trial:
@@ -633,15 +614,7 @@ def run_matrix_sweep(
                     }
                 )
             else:
-                score_txt = (
-                    "Withheld"
-                    if metrics.final_score_mean is None
-                    else (
-                        f"{metrics.final_score_mean:.1f} ± {metrics.final_score_stddev:.1f}"
-                        if trials > 1 and metrics.final_score_stddev is not None
-                        else f"{metrics.final_score_mean:.1f}"
-                    )
-                )
+                score_txt = format_score(outcome, multi_trial=trials > 1)
                 console.print(
                     f"  [bold green]✓[/] {cell.cell_id}: {score_txt}/100  "
                     f"[dim](coverage {metrics.completion_rate_mean:.0f}%, {elapsed:.1f}s)[/]\n"

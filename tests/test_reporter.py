@@ -937,3 +937,22 @@ def test_relative_report_path_handles_none_cross_month_and_cross_drive_fallback(
 
     monkeypatch.setattr(os.path, "relpath", _raise_value_error)
     assert relative_report_path(target, month_b) == "run1.md"
+
+
+def test_shared_domain_markdown_exports_and_edge_cases() -> None:
+    import tool_eval_bench.domain.markdown as dom_md
+    import tool_eval_bench.storage.reports as reports_pkg
+
+    assert reports_pkg.safe_label_text is dom_md.safe_label_text
+    assert reports_pkg.markdown_table_cell is dom_md.markdown_table_cell
+    assert reports_pkg.code_cell is dom_md.code_cell
+
+    assert dom_md.safe_label_text("a\nb\rc\td\x1b\u202e") == r"a\nb\rc\td\u001b\u202e"
+    assert dom_md.code_cell("plain|pipe") == r"`plain\|pipe`"
+    assert dom_md.code_cell("mid`tick") == "``mid`tick``"
+    assert dom_md.code_cell("`edge`") == "`` `edge` ``"
+    assert dom_md.trace_block("") == ["```text", "(empty trace)", "```"]
+    assert dom_md.trace_block("```\ncode") == ["````text", "```\ncode", "````"]
+    assert dom_md.markdown_blockquote("a\nb") == ["> a", "> b"]
+    assert dom_md.markdown_blockquote("") == [">"]
+    assert dom_md.safe_multiline_text("a\r\nb\tc\x1b[0m\u202e") == "a\nb\tc\\u001b[0m\\u202e"

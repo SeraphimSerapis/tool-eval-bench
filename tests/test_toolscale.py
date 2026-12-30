@@ -1384,15 +1384,21 @@ def test_failure_table_renders_truncated_and_error_explicitly(
 
 def test_markdown_table_cell_escaping_shared_helper() -> None:
     from tool_eval_bench.domain.plugin import BenchmarkResult
-    from tool_eval_bench.plugins._runner import escape_md_cell
+    from tool_eval_bench.plugins._runner import escape_md_cell, render_prompt_response_sample
     from tool_eval_bench.plugins.decision.render import _cell as decision_cell
 
     assert escape_md_cell(None) == ""
     assert escape_md_cell(0) == "0"
     assert escape_md_cell("  a\r\nb\rc\n\nd  ") == "a b c d"
-    # Truncate before escaping so slicing never separates a backslash from its pipe.
-    assert escape_md_cell("a|b|c", 4) == r"a\|b…"
-    assert decision_cell("  x|y\r\nz  ", 4) == r"x\|y…"
+    # Truncate before escaping so slicing never splits HTML entities or control escapes.
+    assert escape_md_cell("a|b|c", 4) == "a&#124;b…"
+    assert decision_cell("  x|y\r\nz  ", 4) == "x&#124;y…"
+    # Neutralize HTML tags (e.g. closing collapsible <details>), ANSI escapes, and bidi overrides.
+    hostile_cell = "</details><script>alert(1)</script>\x1b[31m\u202ebad"
+    escaped = escape_md_cell(hostile_cell)
+    assert "</details>" not in escaped and "<script>" not in escaped
+    assert "&lt;/details&gt;&lt;script&gt;alert(1)&lt;/script&gt;" in escaped
+    assert "\\u001b[31m\\u202ebad" in escaped
 
     query = "a" * 97 + "|b|c\r\ntail"
     res = BenchmarkResult(
@@ -1408,12 +1414,48 @@ def test_markdown_table_cell_escaping_shared_helper() -> None:
                 "picked": "tool|one\rline",
                 "correct": False,
                 "outcome": "wrong_neighbour",
-            }
+            },
+            {
+                "item_id": "bt-1",
+                "query": "close </details> & <img src=x>\x1b[31m",
+                "picked": "`bad`tool|name\u202e`",
+                "correct": False,
+                "outcome": "wrong_neighbour",
+            },
         ],
     )
     report = "\n".join(ToolscalePlugin().render_report_section(res))
     row = next(ln for ln in report.splitlines() if ln.startswith("| `pipe-1` |"))
-    assert row == f"| `pipe-1` | {'a' * 97}\\|b… | `tool\\|one line` | wrong_neighbour |"
+    assert row == f"| `pipe-1` | {'a' * 97}&#124;b… | `tool\\|one line` | wrong_neighbour |"
+    bt_row = next(ln for ln in report.splitlines() if ln.startswith("| `bt-1` |"))
+    assert "&lt;/details&gt; &amp; &lt;img src=x&gt;\\u001b[31m" in bt_row
+    assert "`` `bad`tool\\|name\\u202e` ``" in bt_row
+
+    # Shared prompt/response renderer prefixes every blockquote line and uses dynamic fences.
+    sample_lines: list[str] = []
+    render_prompt_response_sample(
+        sample_lines,
+        label="Prompt",
+        text="Line 1\r\n\n# Forged\n</details><script>x</script>\x1b[31m",
+        response="before\n```\n</details>\n```\n\u202eafter\tkeep",
+    )
+    assert sample_lines[:8] == [
+        "**Prompt:**",
+        "",
+        "> Line 1",
+        ">",
+        "> # Forged",
+        "> &lt;/details&gt;&lt;script&gt;x&lt;/script&gt;\\u001b[31m",
+        "",
+        "**Model response:**",
+    ]
+    assert sample_lines[9] == "````"
+    assert sample_lines[10] == "before\n```\n</details>\n```\n\\u202eafter\tkeep"
+    assert sample_lines[11] == "````"
+
+    empty_lines: list[str] = []
+    render_prompt_response_sample(empty_lines, label="Prompt", text=None, response=None)
+    assert empty_lines == ["**Prompt:**", "", ">", "", "**Model response:** *(empty)*", ""]
 
 
 @pytest.mark.parametrize(

@@ -64,13 +64,8 @@ from tool_eval_bench.storage.reports.card import (
     _format as fmt,
 )
 from tool_eval_bench.storage.reports.card._allocator import (
-    ACCURACY_HINT,
-    NEEDLE_HINT,
-    SPEED_HINT,
-    TOOL_HINT,
     Slot,
     allocate,
-    hint_rows,
 )
 from tool_eval_bench.storage.reports.card._data import (
     accuracy_note,
@@ -243,11 +238,10 @@ def _slot(
     max_h: float,
     sink: bool = False,
     *,
-    hint: bool = False,
     rigid: bool = False,
     floor: float | None = None,
 ) -> Slot:
-    return Slot(lambda box: "", min_h, max_h, sink, hint=hint, rigid=rigid, floor=floor)
+    return Slot(lambda box: "", min_h, max_h, sink, rigid=rigid, floor=floor)
 
 
 def _chips_width(labels: list[str]) -> float:
@@ -898,7 +892,6 @@ def test_layout_chips_scales_and_panel_primitives() -> None:
         and spaced_labels([0, 50, 100], [10] * 3) == [True, True, True]
     )
 
-    hint = _slot(88, 88, hint=True, rigid=True)
     assert allocate(300, [_slot(50, 100), _slot(50, 100, sink=True)]) == [100, 200]
     assert allocate(150, [_slot(50, 200), _slot(50, 60)]) == [90, 60] and allocate(
         300, [_slot(50, 100)]
@@ -906,10 +899,12 @@ def test_layout_chips_scales_and_panel_primitives() -> None:
     assert allocate(50, [_slot(50, 60), _slot(50, 60)]) == [25, 25] and allocate(
         180, [_slot(100, 200, floor=60), _slot(100, 200)]
     ) == [80, 100]
-    assert allocate(400, [_slot(100, 150), hint]) == [312, 88] and allocate(
-        400, [_slot(100, 150, rigid=True), hint]
-    ) == [150, 250]
-    assert allocate(400, [_slot(100, 150), _slot(100, 150, sink=True), hint]) == [150, 162, 88]
+    assert allocate(400, [_slot(100, 150), _slot(88, 88, rigid=True)]) == [312, 88] and allocate(
+        400, [_slot(100, 150, rigid=True), _slot(88, 88, rigid=True)]
+    ) == [231, 169]
+    assert allocate(
+        400, [_slot(100, 150), _slot(100, 150, sink=True), _slot(88, 88, rigid=True)]
+    ) == [150, 162, 88]
 
     assert (
         first_fit(["much longer wording", "short"], text_width("short", 14) + 1, 14) == "short"
@@ -936,14 +931,6 @@ def test_layout_chips_scales_and_panel_primitives() -> None:
         "pp 2,048"
     ) and "incomplete \u00b7 3 cells failed" in "".join(r.content for r in stamp_runs(d_il, 2000))
     assert [r.content for r in stamp_runs(d_il, 300)] == ["incomplete \u00b7 3 cells failed"]
-
-    hints = [SPEED_HINT, NEEDLE_HINT, TOOL_HINT]
-    assert (
-        len(hint_rows(hints, 968)),
-        len(hint_rows(hints, 468)),
-        len(hint_rows(hints, 968, alone=True)),
-        hint_rows([], 968),
-    ) == (1, 3, 3, [])
 
     acc = compact_smarts().accuracy
     r_ch = ["".join(r.content for r in runs) for runs in chip_runs_for(acc, 2000, 13)]
@@ -980,7 +967,6 @@ def test_layout_chips_scales_and_panel_primitives() -> None:
     ids=["tool_eval_only", "perf_short", "accuracy_only", "real_sparse"],
 )
 def test_focused_cards_render_zero_dashed_ghost_boxes(builder: object, layout: CardLayout) -> None:
-    assert ACCURACY_HINT.title == "ACCURACY"
     data = builder()  # type: ignore[operator]
     svg = render_card_svg(data, layout=layout)
     text_all = _all_text(svg)
@@ -1557,3 +1543,21 @@ def test_removed_card_panels_facade_and_layout_reexports_stay_absent() -> None:
     )
     for name in removed_unused_bindings:
         assert not hasattr(_layout, name), f"_layout.{name} should stay removed"
+
+    from dataclasses import fields
+
+    from tool_eval_bench.storage.reports.card import _allocator
+
+    removed_allocator_hints = (
+        "ACCURACY_HINT",
+        "HINT_MIN_W",
+        "Hint",
+        "NEEDLE_HINT",
+        "SPEED_HINT",
+        "TOOL_HINT",
+        "_hint_slot",
+        "hint_rows",
+    )
+    for name in removed_allocator_hints:
+        assert not hasattr(_allocator, name), f"_allocator.{name} should stay removed"
+    assert "hint" not in {f.name for f in fields(_allocator.Slot)}

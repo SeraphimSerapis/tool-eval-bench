@@ -1444,3 +1444,39 @@ def test_card_domain_enums_invariants_and_perf_summary() -> None:
         failed_cells=0,
         incomplete=False,
     )
+
+
+def test_perf_points_defensively_coerces_malformed_rows() -> None:
+    from tool_eval_bench.application.card_data import perf_points
+
+    run = _perf_run()
+    run["scores"]["results"] = [
+        {
+            "concurrency": "oops",
+            "requested_depth": float("inf"),
+            "pp_tps": "bad",
+            "tg_tps": "50.0",
+            "tg_req_tps": float("nan"),
+            "ttft_ms": True,
+        },
+        {
+            "concurrency": 2,
+            "depth": 4096,
+            "pp_tps": 1000.0,
+            "tg_tps": 80.0,
+            "tg_req_tps": float("inf"),
+            "ttft_ms": 200.0,
+        },
+    ]
+    pts = perf_points(run)
+    assert len(pts) == 2
+    assert (pts[0].depth, pts[0].concurrency, pts[0].tg_tps, pts[0].pp_tps, pts[0].ttft_ms) == (
+        0,
+        1,
+        50.0,
+        0.0,
+        0.0,
+    )
+    # Non-finite tg_req_tps falls back to tg_tps_total / concurrency rather than propagating inf.
+    assert pts[1].tg_tps == pytest.approx(40.0)
+    assert pts[1].tg_estimated is True

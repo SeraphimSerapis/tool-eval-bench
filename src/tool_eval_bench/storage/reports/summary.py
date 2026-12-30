@@ -11,6 +11,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from tool_eval_bench.domain.markdown import markdown_table_cell
 from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.domain.scenarios import (
     ModelScoreSummary,
@@ -21,7 +22,6 @@ from tool_eval_bench.storage.reports._common import (
     HELD_OUT_CELL,
     STATUS_EMOJI,
     STATUS_SHORT,
-    _markdown_table_cell,
     _render_held_out_note,
     _render_run_context,
     append_throughput_section,
@@ -231,7 +231,7 @@ def write_summary_report(
         pass_hat_k = "✓" if stats.get("pass_hat_k") else "**✗**"
 
         md.append(
-            f"| {_markdown_table_cell(sid)} | "
+            f"| {markdown_table_cell(sid)} | "
             + " | ".join(row_cells)
             + f" | {pass_k} | {pass_hat_k} |"
         )
@@ -304,7 +304,7 @@ def write_summary_report(
                 variance = f"{stddev:.1f}pp"
 
             md.append(
-                f"| {_markdown_table_cell(stats.get('label', cat_key))} | "
+                f"| {markdown_table_cell(stats.get('label', cat_key))} | "
                 + " | ".join(percents)
                 + f" | {variance} |"
             )
@@ -325,9 +325,7 @@ def write_summary_report(
             ]
         )
         for sid, summary in never_pass:
-            md.append(
-                f"| **{_markdown_table_cell(sid)}** | {_issue_cell(sid, summary, held_out)} |"
-            )
+            md.append(f"| **{markdown_table_cell(sid)}** | {_issue_cell(sid, summary, held_out)} |")
         md.append("")
 
     if flaky:
@@ -341,7 +339,7 @@ def write_summary_report(
         )
         for sid, statuses_list in flaky:
             results_str = ", ".join(statuses_list)
-            md.append(f"| **{_markdown_table_cell(sid)}** | {results_str} |")
+            md.append(f"| **{markdown_table_cell(sid)}** | {results_str} |")
         md.append("")
 
     if consistent_partial:
@@ -354,7 +352,7 @@ def write_summary_report(
             ]
         )
         for sid, summary in consistent_partial:
-            md.append(f"| {_markdown_table_cell(sid)} | {_issue_cell(sid, summary, held_out)} |")
+            md.append(f"| {markdown_table_cell(sid)} | {_issue_cell(sid, summary, held_out)} |")
         md.append("")
 
     if partial_and_fail:
@@ -368,7 +366,7 @@ def write_summary_report(
         )
         for sid, statuses_list in partial_and_fail:
             results_str = ", ".join(statuses_list)
-            md.append(f"| **{_markdown_table_cell(sid)}** | {results_str} |")
+            md.append(f"| **{markdown_table_cell(sid)}** | {results_str} |")
         md.append("")
 
     if incomplete:
@@ -382,7 +380,7 @@ def write_summary_report(
         )
         for sid, statuses_list in incomplete:
             results_str = ", ".join(statuses_list)
-            md.append(f"| **{_markdown_table_cell(sid)}** | {results_str} |")
+            md.append(f"| **{markdown_table_cell(sid)}** | {results_str} |")
         md.append("")
 
     shown_held_out = sorted(held_out & set(scenario_ids))
@@ -413,4 +411,4 @@ def _issue_cell(scenario_id: str, summary: str, held_out: set[str]) -> str:
     """Render an evaluator summary, which for a pack scenario can name the answer."""
     if scenario_id in held_out:
         return HELD_OUT_CELL
-    return _markdown_table_cell(summary)
+    return markdown_table_cell(summary)

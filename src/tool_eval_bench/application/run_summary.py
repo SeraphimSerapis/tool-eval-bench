@@ -12,8 +12,7 @@ the results card uses, so the two never disagree.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
-from statistics import fmean
+from collections.abc import Mapping
 from typing import Any
 
 from tool_eval_bench.application.card_data import (
@@ -21,6 +20,14 @@ from tool_eval_bench.application.card_data import (
     needle_summary,
     normalize_run_status,
     perf_points,
+)
+from tool_eval_bench.domain.mode_summaries import (
+    ACCURACY_RUN_NAMES,
+    finite_number,
+    matrix_best_score,
+    mean_finite,
+    select_perf_headline_point,
+    summarize_spec_bench,
 )
 from tool_eval_bench.storage.kl_pack import parse_kl_scalar
 
@@ -42,7 +49,6 @@ RUN_TYPE_LABELS: dict[str, str] = {
     "matrix": "Matrix sweep",
 }
 
-_ACCURACY_NAMES = {"gsm8k": "GSM8K", "mmlu": "MMLU", "mmlu-pro": "MMLU-Pro", "ifeval": "IFEval"}
 # Generic stats skip these: they repeat the headline or hold the raw rows.
 _GENERIC_SKIP = frozenset({"final_score", "rating"})
 _GENERIC_LIMIT = 12
@@ -69,31 +75,28 @@ def headline(run: Mapping[str, Any]) -> dict[str, Any] | None:
     if kind == TOOL_EVAL:
         return None
     if kind == "perf":
-        points = perf_points(run)
-        if not points:
+        point = select_perf_headline_point(perf_points(run))
+        if point is None:
             return None
-        single = [point for point in points if point.concurrency == 1] or list(points)
-        point = min(single, key=lambda p: p.depth)
         where = f"depth {point.depth:,}" if point.depth else None
         return _figure("decode", point.tg_tps, "tok/s", detail=where)
     if kind == "spec-bench":
-        results = _rows(scores.get("results"))
-        effective = _mean_of(results, "effective_tg_tps") or _mean_of(results, "tg_tps")
-        if effective is None:
+        spec = summarize_spec_bench(scores)
+        if spec is None:
             return None
         notes = []
-        acceptance = _mean_of(results, "acceptance_rate")
-        if acceptance is not None:
-            notes.append(f"{acceptance * 100:.0f}% accepted")
-        speedup = _mean_of(results, "speedup_ratio")
-        if speedup is not None:
-            notes.append(f"{speedup:.2f}× speedup")
-        return _figure("effective decode", effective, "tok/s", detail=", ".join(notes) or None)
+        if spec.acceptance_rate is not None:
+            notes.append(f"{spec.acceptance_rate * 100:.0f}% accepted")
+        if spec.speedup_ratio is not None:
+            notes.append(f"{spec.speedup_ratio:.2f}× speedup")
+        return _figure(
+            "effective decode", spec.effective_tg_tps, "tok/s", detail=", ".join(notes) or None
+        )
     if kind == "context-pressure":
-        breaking = _number(scores.get("breaking_point"))
+        breaking = finite_number(scores.get("breaking_point"))
         if breaking is not None:
             return _figure("holds to", breaking * 100, "% fill")
-        degraded = _number(scores.get("first_degradation"))
+        degraded = finite_number(scores.get("first_degradation"))
         if degraded is not None:
             return _figure("degrades at", degraded * 100, "% fill")
         return None
@@ -112,12 +115,12 @@ def headline(run: Mapping[str, Any]) -> dict[str, Any] | None:
         return _kl_drift_headline(scores)
     if kind == "matrix":
         return _matrix_headline(scores)
-    if kind in _ACCURACY_NAMES:
-        result = accuracy_result(_ACCURACY_NAMES[kind], run)
+    if kind in ACCURACY_RUN_NAMES:
+        result = accuracy_result(ACCURACY_RUN_NAMES[kind], run)
         if result is None or math.isnan(result.accuracy):
             return None
         return _figure("accuracy", result.accuracy * 100, "%", detail=result.detail)
-    accuracy = _number(scores.get("accuracy"))
+    accuracy = finite_number(scores.get("accuracy"))
     return _figure("accuracy", accuracy, "%") if accuracy is not None else None
 
 
@@ -146,8 +149,8 @@ def detail(run: Mapping[str, Any]) -> dict[str, Any] | None:
         return _kl_drift_detail(scores)
     if kind == "matrix":
         return _matrix_detail(scores)
-    if kind in _ACCURACY_NAMES:
-        result = accuracy_result(_ACCURACY_NAMES[kind], run)
+    if kind in ACCURACY_RUN_NAMES:
+        result = accuracy_result(ACCURACY_RUN_NAMES[kind], run)
         if result is not None:
             accuracy = None if math.isnan(result.accuracy) else result.accuracy * 100
             stats = [
@@ -196,10 +199,10 @@ def _perf_detail(
     points = perf_points(run)
     stats = [
         _stat("Preset", config.get("perf_preset"), ""),
-        _stat("Prompt tokens", _number(config.get("pp")), ""),
-        _stat("Generated tokens", _number(config.get("tg")), ""),
+        _stat("Prompt tokens", finite_number(config.get("pp")), ""),
+        _stat("Generated tokens", finite_number(config.get("tg")), ""),
         _stat("Cells", len(points), ""),
-        _stat("Failed cells", _number(scores.get("failed")) or 0, ""),
+        _stat("Failed cells", finite_number(scores.get("failed")) or 0, ""),
     ]
     rows = [
         {
@@ -228,24 +231,24 @@ def _perf_detail(
 
 def _spec_detail(scores: Mapping[str, Any], config: Mapping[str, Any]) -> dict[str, Any]:
     results = _rows(scores.get("results"))
-    acceptance = _mean_of(results, "acceptance_rate")
+    acceptance = mean_finite(results, "acceptance_rate")
     stats = [
         _stat("Method", config.get("method"), ""),
         _stat("Cells", len(results), ""),
-        _stat("Failed cells", _number(scores.get("failed")) or 0, ""),
+        _stat("Failed cells", finite_number(scores.get("failed")) or 0, ""),
         _stat("Mean acceptance", acceptance * 100 if acceptance is not None else None, "%"),
-        _stat("Mean speedup", _mean_of(results, "speedup_ratio"), "×", digits=2),
+        _stat("Mean speedup", mean_finite(results, "speedup_ratio"), "×", digits=2),
     ]
     rows = [
         {
             "prompt_type": row.get("prompt_type"),
-            "depth": _number(row.get("depth")),
-            "tg_tps": _round(_number(row.get("tg_tps"))),
-            "effective_tg_tps": _round(_number(row.get("effective_tg_tps"))),
+            "depth": finite_number(row.get("depth")),
+            "tg_tps": _round(finite_number(row.get("tg_tps"))),
+            "effective_tg_tps": _round(finite_number(row.get("effective_tg_tps"))),
             "acceptance_rate": _round(_scaled(row.get("acceptance_rate"), 100)),
-            "acceptance_length": _round(_number(row.get("acceptance_length")), 2),
-            "speedup_ratio": _round(_number(row.get("speedup_ratio")), 2),
-            "ttft_ms": _round(_number(row.get("ttft_ms")), 0),
+            "acceptance_length": _round(finite_number(row.get("acceptance_length")), 2),
+            "speedup_ratio": _round(finite_number(row.get("speedup_ratio")), 2),
+            "ttft_ms": _round(finite_number(row.get("ttft_ms")), 0),
         }
         for row in results
     ]
@@ -267,8 +270,8 @@ def _spec_detail(scores: Mapping[str, Any], config: Mapping[str, Any]) -> dict[s
 def _pressure_detail(scores: Mapping[str, Any]) -> dict[str, Any]:
     levels = _rows(scores.get("level_results"))
     stats = [
-        _stat("Levels", _number(scores.get("levels")), ""),
-        _stat("Planned levels", _number(scores.get("planned_levels")), ""),
+        _stat("Levels", finite_number(scores.get("levels")), ""),
+        _stat("Planned levels", finite_number(scores.get("planned_levels")), ""),
         _stat("Holds to", _scaled(scores.get("breaking_point"), 100), "% fill"),
         _stat("Degrades at", _scaled(scores.get("first_degradation"), 100), "% fill"),
         _stat("Stopped", scores.get("stop_reason"), ""),
@@ -276,9 +279,9 @@ def _pressure_detail(scores: Mapping[str, Any]) -> dict[str, Any]:
     rows = [
         {
             "ratio": _round(_scaled(level.get("ratio"), 100)),
-            "fill_tokens": _number(level.get("fill_tokens")),
-            "score_pct": _round(_number(level.get("score_pct"))),
-            "pass_count": _number(level.get("pass_count")),
+            "fill_tokens": finite_number(level.get("fill_tokens")),
+            "score_pct": _round(finite_number(level.get("score_pct"))),
+            "pass_count": finite_number(level.get("pass_count")),
             # The error text can quote the server URL, so the table only flags it.
             "outcome": "error" if level.get("error") else "",
         }
@@ -331,7 +334,7 @@ def _kl_drift_headline(scores: Mapping[str, Any]) -> dict[str, Any] | None:
     overall = scores.get("overall_weighted")
     if not isinstance(overall, Mapping):
         return None
-    top1 = _number(overall.get("top1_agreement_rate"))
+    top1 = finite_number(overall.get("top1_agreement_rate"))
     detail = f"top1 {top1 * 100:.1f}%" if top1 is not None else None
     mean_val = _kl_display(overall.get("mean_kl_lb_nats"), overall.get("mean_kl_lb_is_infinite"))
     if mean_val is not None:
@@ -352,17 +355,17 @@ def _kl_drift_detail(scores: Mapping[str, Any]) -> dict[str, Any]:
     stats = [
         _stat("Mean KL LB", mean_kl, "nats", digits=4),
         _stat("p95 KL LB", p95_kl, "nats", digits=4),
-        _stat("Mean JSD LB", _number(ov.get("mean_jsd_lb_bits")), "bits", digits=4),
+        _stat("Mean JSD LB", finite_number(ov.get("mean_jsd_lb_bits")), "bits", digits=4),
         _stat("Top-1 agree", _scaled(ov.get("top1_agreement_rate"), 100), "%"),
-        _stat("Common K", _number(scores.get("common_k")), "", digits=0),
-        _stat("Positions", _number(scores.get("total_positions")), "", digits=0),
+        _stat("Common K", finite_number(scores.get("common_k")), "", digits=0),
+        _stat("Positions", finite_number(scores.get("total_positions")), "", digits=0),
     ]
     rows: list[dict[str, Any]] = []
     for st in _rows(scores.get("strata")):
         rows.append(
             {
                 "stratum": st.get("stratum"),
-                "count": _number(st.get("count")),
+                "count": finite_number(st.get("count")),
                 "mean_kl": _kl_display(st.get("mean_kl_lb_nats"), st.get("mean_kl_lb_is_infinite")),
                 "p95_kl": _kl_display(st.get("p95_kl_lb_nats"), st.get("p95_kl_lb_is_infinite")),
                 "top1_pct": _round(_scaled(st.get("top1_agreement_rate"), 100), 1),
@@ -379,27 +382,11 @@ def _kl_drift_detail(scores: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _matrix_headline(scores: Mapping[str, Any]) -> dict[str, Any] | None:
-    cells = _rows(scores.get("cells"))
-    if not cells:
-        return None
-    highlights = scores.get("highlights")
-    best_id = highlights.get("best_grade_cell_id") if isinstance(highlights, Mapping) else None
-    best_cell = next((c for c in cells if c.get("cell_id") == best_id), None)
-    best_score: float | None = None
-    if best_cell is not None and isinstance(best_cell.get("metrics"), Mapping):
-        best_score = _number(best_cell["metrics"].get("final_score_mean"))
+    best_score = matrix_best_score(scores)
     if best_score is None:
-        candidate_scores = [
-            score
-            for c in cells
-            if isinstance(c.get("metrics"), Mapping)
-            and (score := _number(c["metrics"].get("final_score_mean"))) is not None
-        ]
-        if not candidate_scores:
-            return None
-        best_score = max(candidate_scores)
-    completed = _number(scores.get("completed_cells"))
-    planned = _number(scores.get("planned_cells"))
+        return None
+    completed = finite_number(scores.get("completed_cells"))
+    planned = finite_number(scores.get("planned_cells"))
     detail = (
         f"{int(completed)}/{int(planned)} cells"
         if completed is not None and planned is not None
@@ -413,11 +400,11 @@ def _matrix_detail(scores: Mapping[str, Any]) -> dict[str, Any]:
     highlights = scores.get("highlights")
     hl = highlights if isinstance(highlights, Mapping) else {}
     stats = [
-        _stat("Planned cells", _number(scores.get("planned_cells")), "", digits=0),
-        _stat("Completed", _number(scores.get("completed_cells")), "", digits=0),
-        _stat("Rejected", _number(scores.get("rejected_cells")) or 0, "", digits=0),
-        _stat("Errored", _number(scores.get("errored_cells")) or 0, "", digits=0),
-        _stat("Trials/cell", _number(scores.get("trials")), "", digits=0),
+        _stat("Planned cells", finite_number(scores.get("planned_cells")), "", digits=0),
+        _stat("Completed", finite_number(scores.get("completed_cells")), "", digits=0),
+        _stat("Rejected", finite_number(scores.get("rejected_cells")) or 0, "", digits=0),
+        _stat("Errored", finite_number(scores.get("errored_cells")) or 0, "", digits=0),
+        _stat("Trials/cell", finite_number(scores.get("trials")), "", digits=0),
         _stat("Best grade", hl.get("best_grade_cell_id"), ""),
         _stat("Most consistent", hl.get("most_consistent_cell_id"), ""),
     ]
@@ -430,12 +417,12 @@ def _matrix_detail(scores: Mapping[str, Any]) -> dict[str, Any]:
                 "cell_id": cell.get("cell_id"),
                 "label": cell.get("label"),
                 "status": cell.get("status"),
-                "score": _round(_number(m.get("final_score_mean"))),
-                "coverage": _round(_number(m.get("completion_rate_mean"))),
-                "pass_hat_k": _round(_number(m.get("pass_hat_k"))),
-                "gap": _round(_number(m.get("reliability_gap"))),
-                "flakes": _number(m.get("flake_count")),
-                "deployability": _round(_number(m.get("deployability_mean"))),
+                "score": _round(finite_number(m.get("final_score_mean"))),
+                "coverage": _round(finite_number(m.get("completion_rate_mean"))),
+                "pass_hat_k": _round(finite_number(m.get("pass_hat_k"))),
+                "gap": _round(finite_number(m.get("reliability_gap"))),
+                "flakes": finite_number(m.get("flake_count")),
+                "deployability": _round(finite_number(m.get("deployability_mean"))),
             }
         )
     columns = [
@@ -463,7 +450,7 @@ def _generic_stats(scores: Mapping[str, Any]) -> list[dict[str, Any]]:
     stats = [
         _stat(key.replace("_", " ").capitalize(), _round(float(value), 2), "")
         for key, value in scores.items()
-        if key not in _GENERIC_SKIP and _number(value) is not None
+        if key not in _GENERIC_SKIP and finite_number(value) is not None
     ]
     return stats[:_GENERIC_LIMIT]
 
@@ -482,21 +469,9 @@ def _rows(value: Any) -> list[Mapping[str, Any]]:
     return [row for row in value if isinstance(row, Mapping)] if isinstance(value, list) else []
 
 
-def _number(value: Any) -> float | None:
-    """A finite number, or ``None`` for anything else, booleans included."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    return value if math.isfinite(value) else None
-
-
 def _scaled(value: Any, factor: float) -> float | None:
-    number = _number(value)
+    number = finite_number(value)
     return number * factor if number is not None else None
-
-
-def _mean_of(rows: Sequence[Mapping[str, Any]], key: str) -> float | None:
-    values = [number for row in rows if (number := _number(row.get(key))) is not None]
-    return fmean(values) if values else None
 
 
 def _round(value: float | None, digits: int = 1) -> float | None:

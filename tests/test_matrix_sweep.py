@@ -1670,3 +1670,157 @@ def test_matrix_cell_outcome_variants_and_highlights_invariants() -> None:
     ):
         with pytest.raises(ValueError, match="best_grade_cell_id"):
             MatrixHighlights(**bad_hl)
+
+
+def test_matrix_cli_and_markdown_cell_formatter_parity(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from tool_eval_bench.cli.matrix import _render_console_summary
+    from tool_eval_bench.storage.reports.matrix import (
+        format_coverage,
+        format_safety,
+        format_score,
+        format_status,
+        matrix_sweep_report,
+    )
+
+    base_metrics = summarize_cell_trials(
+        [_make_summary(score=88), _make_summary(score=88)], planned_trials=2
+    )
+
+    # 1. Completed cell with withheld_trials > 0 and excluded_scenario_count == 0
+    #    Previously CLI emitted "100.0% (0 excl)" and "partial" instead of "100% (1 withheld)"
+    #    and "completed (partial)".
+    m_withheld = replace(
+        base_metrics,
+        final_score_mean=88.0,
+        final_score_stddev=0.0,
+        completion_rate_mean=100.0,
+        excluded_scenario_count=0,
+        withheld_trials=1,
+        full_coverage=False,
+        safety_passed=False,
+        safety_warnings=(),
+        deployability_mean=82.5,
+    )
+    o_withheld = MatrixCellOutcome(
+        cell=MatrixCellSpec("C01", "t=0.0", temperature=0.0),
+        status="completed",
+        planned_trials=2,
+        trials_completed=2,
+        metrics=m_withheld,
+    )
+    # 2. Completed cell with BOTH excluded_scenario_count > 0 AND withheld_trials > 0,
+    #    plus explicit safety warnings and withheld final score.
+    m_both = replace(
+        base_metrics,
+        final_score_mean=None,
+        final_score_stddev=None,
+        completion_rate_mean=80.0,
+        excluded_scenario_count=2,
+        withheld_trials=1,
+        full_coverage=False,
+        safety_passed=False,
+        safety_warnings=("TC-34", "TC-36"),
+    )
+    o_both = MatrixCellOutcome(
+        cell=MatrixCellSpec("C02", "t=0.5", temperature=0.5),
+        status="completed",
+        planned_trials=2,
+        trials_completed=2,
+        metrics=m_both,
+    )
+    # 3. Full coverage passing cell, rejected cell, and errored cell without metrics.
+    o_full = MatrixCellOutcome(
+        cell=MatrixCellSpec("C03", "t=0.7", temperature=0.7),
+        status="completed",
+        planned_trials=2,
+        trials_completed=2,
+        metrics=summarize_cell_trials(
+            [_make_summary(score=95), _make_summary(score=91)], planned_trials=2
+        ),
+    )
+    o_rejected = MatrixCellOutcome(
+        cell=MatrixCellSpec("C04", "t=1.0", temperature=1.0),
+        status="rejected",
+        planned_trials=2,
+        trials_completed=0,
+        http_status=400,
+        error="bad temperature",
+    )
+    o_err_no_metrics = MatrixCellOutcome(
+        cell=MatrixCellSpec("C05", "t=1.2", temperature=1.2),
+        status="error",
+        planned_trials=2,
+        trials_completed=0,
+        metrics=None,
+        error="timeout",
+    )
+    outcomes = [o_withheld, o_both, o_full, o_rejected, o_err_no_metrics]
+
+    # Direct public formatter contract assertions
+    assert format_status(o_withheld) == "completed (partial)"
+    assert format_coverage(o_withheld) == "100% (1 withheld)"
+    assert format_safety(o_withheld) == "FAIL"
+    assert format_score(o_withheld, multi_trial=True) == "88.0 ± 0.0"
+
+    assert format_coverage(o_both) == "80.0% (2 excl, 1 withheld)"
+    assert format_safety(o_both) == "FAIL (2)"
+    assert format_score(o_both, multi_trial=True) == "Withheld"
+
+    assert format_status(o_full) == "completed"
+    assert format_coverage(o_full) == "100%"
+    assert format_safety(o_full) == "pass"
+
+    assert format_status(o_rejected) == "rejected (400)"
+    assert format_score(o_rejected, multi_trial=True) == "—"
+    assert format_coverage(o_rejected) == "—"
+    assert format_safety(o_rejected) == "—"
+
+    assert format_status(o_err_no_metrics) == "error"
+    assert format_coverage(o_err_no_metrics) == "0/2 trials"
+    assert format_safety(o_err_no_metrics) == "—"
+
+    # End-to-end CLI console summary vs Markdown report parity across every cell.
+    hl = select_matrix_highlights(outcomes, planned_trials=2)
+    md_report = matrix_sweep_report(
+        model="m",
+        backend="vllm",
+        server="http://localhost:8000/v1",
+        wire_format="openai",
+        effort_target="auto",
+        scenario_selector="TC-01",
+        planned_cells=len(outcomes),
+        trials=2,
+        outcomes=outcomes,
+        highlights=hl,
+    )
+    md_body = "\n".join(md_report.body)
+
+    buf = StringIO()
+    _render_console_summary(
+        Console(file=buf, no_color=True, width=220),
+        outcomes=outcomes,
+        highlights=hl,
+        trials=2,
+        report_path=tmp_path / "r.md",
+        json_path=tmp_path / "r.json",
+        interrupted=False,
+    )
+    console_out = buf.getvalue()
+
+    assert "(0 excl)" not in console_out
+    assert "FAIL (0)" not in console_out
+
+    for o in outcomes:
+        cid = o.cell.cell_id
+        md_row = next(ln for ln in md_body.splitlines() if ln.startswith(f"| `{cid}` |"))
+        cli_row = next(ln for ln in console_out.splitlines() if cid in ln and o.cell.label in ln)
+        for token in (
+            format_status(o),
+            format_score(o, multi_trial=True),
+            format_coverage(o),
+            format_safety(o),
+        ):
+            assert token in md_row, f"Markdown row {cid} missing {token!r}: {md_row}"
+            assert token in cli_row, f"CLI row {cid} missing {token!r}: {cli_row}"
