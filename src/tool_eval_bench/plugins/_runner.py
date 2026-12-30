@@ -5,12 +5,17 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-import re
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from enum import StrEnum
 from typing import Any, TypeVar
 
+from tool_eval_bench.domain.markdown import (
+    code_fence,
+    markdown_blockquote,
+    markdown_inline_cell,
+    safe_multiline_text,
+)
 from tool_eval_bench.domain.plugin import OnPluginProgress
 from tool_eval_bench.domain.redaction import redact_urls
 
@@ -290,14 +295,8 @@ async def run_concurrent_items(
 
 
 def escape_md_cell(text: Any, max_len: int | None = None) -> str:
-    """Normalize line breaks and pipes for Markdown table cells."""
-    if text is None:
-        return ""
-    cleaned = re.sub(r"[\r\n]+", " ", str(text)).strip()
-    if max_len is not None and len(cleaned) > max_len:
-        cleaned = cleaned[: max_len - 1] + "…"
-    # Escape after truncating so slicing never splits a backslash from its pipe.
-    return cleaned.replace("|", "\\|")
+    """Normalize line breaks, truncate, and escape untrusted text for Markdown table cells."""
+    return markdown_inline_cell(text, max_len)
 
 
 def wrap_collapsible_section(
@@ -454,11 +453,13 @@ def render_prompt_response_sample(
     text: str | None,
     response: str | None,
 ) -> None:
-    """Append a blockquote prompt/question and fenced response preview."""
-    lines.extend([f"**{label}:**", "", f"> {(text or '').strip()}", ""])
+    """Append a blockquote prompt/question and dynamically fenced response preview."""
+    lines.extend([f"**{label}:**", "", *markdown_blockquote(text), ""])
     cleaned_resp = (response or "").strip()
     if cleaned_resp:
-        lines.extend(["**Model response:**", "", "```", cleaned_resp[:500], "```"])
+        lines.extend(
+            ["**Model response:**", "", *code_fence(safe_multiline_text(cleaned_resp[:500]))]
+        )
     else:
         lines.append("**Model response:** *(empty)*")
     lines.append("")

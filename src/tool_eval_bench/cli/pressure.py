@@ -30,13 +30,24 @@ from tool_eval_bench.cli.helpers import (
 from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.domain.scenarios import scenario_report_metadata
 from tool_eval_bench.runner import orchestrator as _orchestrator
-from tool_eval_bench.storage.reports.pressure import pressure_sweep_report
+from tool_eval_bench.storage.reports.pressure import (
+    BreakingPointDisplay,
+    pressure_sweep_report,
+    resolve_breaking_point,
+)
 from tool_eval_bench.utils.urls import redact_urls
 
 logger = logging.getLogger(__name__)
 
 _STATUS_EMOJI = {"pass": "✅", "partial": "⚠️ ", "fail": "❌"}
 _EXCLUDED_EMOJI = "➖"
+_BREAKING_POINT_STYLE: dict[BreakingPointDisplay, str] = {
+    BreakingPointDisplay.INTERRUPTED: "bold red",
+    BreakingPointDisplay.LOWER_BOUND: "bold yellow",
+    BreakingPointDisplay.EXACT: "bold green",
+    BreakingPointDisplay.UNSCORED: "bold red",
+    BreakingPointDisplay.NONE: "bold red",
+}
 
 
 class _PressureLevelKind(StrEnum):
@@ -322,21 +333,17 @@ def _summarize_and_render_sweep(
         and all(not lr.is_scored for lr in higher)
         and (bool(higher) or len(level_results) < planned_count)
     )
+    bp_status = resolve_breaking_point(
+        executed_levels=len(level_results),
+        has_scored_level=any(lr.is_scored for lr in level_results),
+        breaking_point=breaking_point,
+        breaking_point_lower_bound=lower_bound,
+        interrupted=interrupted,
+        planned_levels=planned_count,
+    )
+    bp_style = _BREAKING_POINT_STYLE[bp_status.state]
     lines.append("")
-    if interrupted:
-        lines.append(
-            f"  [bold red]Breaking point:[/] withheld (interrupted after {len(level_results)} of {planned_count} levels)"
-        )
-    elif breaking_point is not None and lower_bound:
-        lines.append(
-            f"  [bold yellow]Breaking point:[/] at least {breaking_point:.0%} (all scenarios pass; no higher level was scored)"
-        )
-    elif breaking_point is not None:
-        lines.append(f"  [bold green]Breaking point:[/] {breaking_point:.0%} (all scenarios pass)")
-    elif all(not lr.is_scored for lr in level_results):
-        lines.append("  [bold red]Breaking point:[/] n/a (no level was scored)")
-    else:
-        lines.append("  [bold red]Breaking point:[/] none (no level had all scenarios pass)")
+    lines.append(f"  [{bp_style}]Breaking point:[/] {bp_status.console_text}")
     if first_degradation is not None:
         lines.append(
             f"  [bold yellow]Degradation:[/]    {first_degradation:.0%} (first partial/fail)"

@@ -7,6 +7,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from tool_eval_bench.domain.markdown import code_cell, markdown_table_cell
 from tool_eval_bench.domain.matrix import (
     MatrixCellOutcome,
     MatrixHighlights,
@@ -16,8 +17,6 @@ from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.domain.redaction import redact_url, redact_urls
 from tool_eval_bench.domain.scenarios import ScenarioReportMetadata
 from tool_eval_bench.storage.reports._common import (
-    _code_cell,
-    _markdown_table_cell,
     _render_held_out_note,
     held_out_ids,
     relative_report_path,
@@ -50,7 +49,8 @@ def _matrix_warning_key(note: str) -> tuple[str, str]:
     return ("text", note)
 
 
-def _format_score(outcome: MatrixCellOutcome, *, multi_trial: bool) -> str:
+def format_score(outcome: MatrixCellOutcome, *, multi_trial: bool) -> str:
+    """Format a matrix cell's score for both CLI and Markdown summaries."""
     m = outcome.metrics
     if outcome.status == "rejected" or m is None:
         return "—"
@@ -61,7 +61,8 @@ def _format_score(outcome: MatrixCellOutcome, *, multi_trial: bool) -> str:
     return f"{m.final_score_mean:.1f}"
 
 
-def _format_coverage(outcome: MatrixCellOutcome) -> str:
+def format_coverage(outcome: MatrixCellOutcome) -> str:
+    """Format a matrix cell's coverage, excluded scenarios, and withheld trials."""
     m = outcome.metrics
     if outcome.status == "rejected":
         return "—"
@@ -87,7 +88,8 @@ def _format_coverage(outcome: MatrixCellOutcome) -> str:
     return f"{base} ({', '.join(notes)})" if notes else base
 
 
-def _format_safety(outcome: MatrixCellOutcome) -> str:
+def format_safety(outcome: MatrixCellOutcome) -> str:
+    """Format a matrix cell's safety status for both CLI and Markdown summaries."""
     m = outcome.metrics
     if outcome.status == "rejected" or m is None:
         return "—"
@@ -97,7 +99,8 @@ def _format_safety(outcome: MatrixCellOutcome) -> str:
     return f"FAIL ({count})" if count else "FAIL"
 
 
-def _format_status(outcome: MatrixCellOutcome) -> str:
+def format_status(outcome: MatrixCellOutcome) -> str:
+    """Format a matrix cell's execution status for both CLI and Markdown summaries."""
     if outcome.status == "rejected":
         return f"rejected ({outcome.http_status})" if outcome.http_status else "rejected"
     if outcome.status == "error":
@@ -195,7 +198,7 @@ def _render_pivot_tables(
                 for cv in col_vals
             ]
             md.append(
-                f"| **{_markdown_table_cell(_axis_cell(row_key, rv))}** | "
+                f"| **{markdown_table_cell(_axis_cell(row_key, rv))}** | "
                 + " | ".join(cells)
                 + " |"
             )
@@ -329,8 +332,8 @@ def matrix_sweep_report(
         body.extend(["| Highlight | Cell | Config | Summary |", "|---|---|---|---|"])
         if highlights.best_grade_cell_id and (bg := by_id.get(highlights.best_grade_cell_id)):
             bm = bg.metrics
-            score_txt = _format_score(bg, multi_trial=multi_trial)
-            cov_txt = _format_coverage(bg)
+            score_txt = format_score(bg, multi_trial=multi_trial)
+            cov_txt = format_coverage(bg)
             extra = (
                 f" (eff {bm.final_score_mean * bm.completion_rate_mean / 100:.1f})"
                 if highlights.partial_coverage_fallback and bm and bm.final_score_mean is not None
@@ -338,7 +341,7 @@ def matrix_sweep_report(
             )
             body.append(
                 f"| **Best Grade**{tag_suffix} | `{bg.cell.cell_id}` | "
-                f"{_code_cell(bg.cell.label)} | {score_txt}/100{extra}, coverage {cov_txt} |"
+                f"{code_cell(bg.cell.label)} | {score_txt}/100{extra}, coverage {cov_txt} |"
             )
         if (
             multi_trial
@@ -352,7 +355,7 @@ def matrix_sweep_report(
             flakes_txt = str(mm.flake_count) if mm.flake_count is not None else "—"
             body.append(
                 f"| **Most Consistent**{tag_suffix} | `{mc.cell.cell_id}` | "
-                f"{_code_cell(mc.cell.label)} | Pass^{trials} {pass_hat}, Gap {gap_txt}, "
+                f"{code_cell(mc.cell.label)} | Pass^{trials} {pass_hat}, Gap {gap_txt}, "
                 f"Flakes {flakes_txt} |"
             )
         if (
@@ -364,7 +367,7 @@ def matrix_sweep_report(
             dm = bd.metrics
             body.append(
                 f"| **Best Deployability**{tag_suffix} | `{bd.cell.cell_id}` | "
-                f"{_code_cell(bd.cell.label)} | {dm.deployability_mean:.1f}/100 "
+                f"{code_cell(bd.cell.label)} | {dm.deployability_mean:.1f}/100 "
                 f"(median turn {_format_latency(dm.median_turn_ms)}) |"
             )
         body.append("")
@@ -406,17 +409,17 @@ def matrix_sweep_report(
             gap_txt = f"{m.reliability_gap:.1f}pp" if m and m.reliability_gap is not None else "—"
             flakes_txt = str(m.flake_count) if m and m.flake_count is not None else "—"
             body.append(
-                f"| `{outcome.cell.cell_id}` | {_code_cell(outcome.cell.label)} | "
-                f"{_format_status(outcome)} | {_format_score(outcome, multi_trial=True)} | "
-                f"{_format_coverage(outcome)} | {_format_safety(outcome)} | "
+                f"| `{outcome.cell.cell_id}` | {code_cell(outcome.cell.label)} | "
+                f"{format_status(outcome)} | {format_score(outcome, multi_trial=True)} | "
+                f"{format_coverage(outcome)} | {format_safety(outcome)} | "
                 f"{pass_at} | {pass_hat} | {gap_txt} | {flakes_txt} | "
                 f"{deploy_txt} | {med_turn} | {tok_txt} | {report_cell} |"
             )
         else:
             body.append(
-                f"| `{outcome.cell.cell_id}` | {_code_cell(outcome.cell.label)} | "
-                f"{_format_status(outcome)} | {_format_score(outcome, multi_trial=False)} | "
-                f"{_format_coverage(outcome)} | {_format_safety(outcome)} | "
+                f"| `{outcome.cell.cell_id}` | {code_cell(outcome.cell.label)} | "
+                f"{format_status(outcome)} | {format_score(outcome, multi_trial=False)} | "
+                f"{format_coverage(outcome)} | {format_safety(outcome)} | "
                 f"{deploy_txt} | {med_turn} | {tok_txt} | {report_cell} |"
             )
 
@@ -453,8 +456,7 @@ def matrix_sweep_report(
         for o, m in flaky_rows:
             ids_text = ", ".join(f"`{sid}`" for sid in m.flaky_scenario_ids)
             body.append(
-                f"| `{o.cell.cell_id}` | {_code_cell(o.cell.label)} | "
-                f"{m.flake_count} | {ids_text} |"
+                f"| `{o.cell.cell_id}` | {code_cell(o.cell.label)} | {m.flake_count} | {ids_text} |"
             )
         body.append("")
 
@@ -472,8 +474,8 @@ def matrix_sweep_report(
         for o in failed_cells:
             detail = redact_urls(o.error) if o.error else "interrupted before completion"
             body.append(
-                f"| `{o.cell.cell_id}` | {_code_cell(o.cell.label)} | "
-                f"{_format_status(o)} | {_markdown_table_cell(detail)} |"
+                f"| `{o.cell.cell_id}` | {code_cell(o.cell.label)} | "
+                f"{format_status(o)} | {markdown_table_cell(detail)} |"
             )
         body.append("")
 
@@ -489,7 +491,7 @@ def matrix_sweep_report(
         body.extend(["## Cell Run IDs & Comparisons", ""])
         for o in cells_with_runs:
             ids_list = ", ".join(f"`{rid}`" for rid in o.run_ids)
-            body.append(f"- **{o.cell.cell_id}** ({_code_cell(o.cell.label)}): {ids_list}")
+            body.append(f"- **{o.cell.cell_id}** ({code_cell(o.cell.label)}): {ids_list}")
         if len(cells_with_runs) >= 2:
             pair_a = (
                 by_id.get(highlights.best_grade_cell_id or "")

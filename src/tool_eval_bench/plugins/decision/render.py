@@ -10,6 +10,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from tool_eval_bench.domain.markdown import (
+    code_fence,
+    markdown_blockquote,
+    safe_inline_text,
+)
 from tool_eval_bench.domain.plugin import BenchmarkResult
 from tool_eval_bench.plugins._runner import escape_md_cell
 from tool_eval_bench.plugins.decision.metrics import HIGH_CONFIDENCE
@@ -52,7 +57,7 @@ def render_report(result: BenchmarkResult) -> list[str]:
     return [
         "## Decision Models — Typed Decisions",
         "",
-        f"> {attribution_line(d)}",
+        *markdown_blockquote(attribution_line(d)),
         "",
         f"**Accuracy:** {result.score:.1f}% ({d['correct']}/{d['total']} decisions)",
         f"**KL from gold:** {metric_text(d['kl'])} · **Brier:** {metric_text(d['brier'])} · "
@@ -95,7 +100,7 @@ def _table(title: str, label: str, groups: dict[str, dict[str, Any]]) -> list[st
     ]
     for name, g in groups.items():
         lines.append(
-            f"| {name} | {g['correct']} | {g['total']} | {g['accuracy']:.1f}% "
+            f"| {escape_md_cell(name)} | {g['correct']} | {g['total']} | {g['accuracy']:.1f}% "
             f"| {metric_text(g['kl'])} | {metric_text(g['brier'])} | `{bar(g['accuracy'] / 100)}` |"
         )
     return [*lines, ""]
@@ -152,8 +157,9 @@ def _mistakes(rows: list[dict[str, Any]]) -> list[str]:
     ]
     for r in wrong[:_MAX_MISTAKES]:
         lines.append(
-            f"| {r['id']} | {r['gold']} | {r['gold_distribution'].get(r['gold'], 0.0):.2f} "
-            f"| {r['predicted']} | {r['confidence']:.2f} |"
+            f"| {escape_md_cell(r['id'])} | {escape_md_cell(r['gold'])} "
+            f"| {r['gold_distribution'].get(r['gold'], 0.0):.2f} "
+            f"| {escape_md_cell(r['predicted'])} | {r['confidence']:.2f} |"
         )
     if len(wrong) > _MAX_MISTAKES:
         lines.append("")
@@ -164,32 +170,39 @@ def _mistakes(rows: list[dict[str, Any]]) -> list[str]:
 def _pairs(dist: dict[str, float], order: list[str] | None = None) -> str:
     keys = [k for k in order or [] if k in dist]
     keys += [k for k in dist if k not in keys]
-    return " ".join(f"{k}={dist[k]:.3f}" for k in keys)
+    return " ".join(f"{safe_inline_text(k)}={dist[k]:.3f}" for k in keys)
 
 
 def _trace(rows: list[dict[str, Any]]) -> list[str]:
-    lines = [
+    trace_lines: list[str] = []
+    case_id = None
+    for r in rows:
+        if r["case_id"] != case_id:
+            case_id = r["case_id"]
+            trace_lines.append(
+                f"{safe_inline_text(case_id)}  {safe_inline_text(r['state_preview'], 100)}"
+            )
+        q_label = safe_inline_text(r["question"])
+        q_type = safe_inline_text(r["question_type"])
+        if r["is_error"]:
+            err = safe_inline_text(r.get("error", ""))
+            trace_lines.append(f"  {q_label} ({q_type})  ERROR  {err}")
+            continue
+        mark = "✓" if r["correct"] else "✗"
+        trace_lines.append(
+            f"  {q_label} ({q_type})  {mark}  pred {safe_inline_text(r['predicted'])}  "
+            f"gold {safe_inline_text(r['gold'])}  KL {r['kl']:.3f}  Brier {r['brier']:.3f}"
+        )
+        trace_lines.append(f"      pred  {_pairs(r['distribution'])}")
+        trace_lines.append(f"      gold  {_pairs(r['gold_distribution'], list(r['distribution']))}")
+    return [
         "### Full Trace",
         "",
         "<details>",
         f"<summary>Predicted and gold distribution for all {len(rows)} decisions</summary>",
         "",
-        "```",
+        *code_fence("\n".join(trace_lines)),
+        "",
+        "</details>",
+        "",
     ]
-    case_id = None
-    for r in rows:
-        if r["case_id"] != case_id:
-            case_id = r["case_id"]
-            lines.append(f"{case_id}  {_cell(r['state_preview'], 100)}")
-        if r["is_error"]:
-            lines.append(f"  {r['question']} ({r['question_type']})  ERROR  {r.get('error', '')}")
-            continue
-        mark = "✓" if r["correct"] else "✗"
-        lines.append(
-            f"  {r['question']} ({r['question_type']})  {mark}  pred {r['predicted']}  "
-            f"gold {r['gold']}  KL {r['kl']:.3f}  Brier {r['brier']:.3f}"
-        )
-        lines.append(f"      pred  {_pairs(r['distribution'])}")
-        lines.append(f"      gold  {_pairs(r['gold_distribution'], list(r['distribution']))}")
-    lines.extend(["```", "", "</details>", ""])
-    return lines

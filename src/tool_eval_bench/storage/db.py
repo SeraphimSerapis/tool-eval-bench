@@ -118,12 +118,6 @@ def _summary_count(scores_obj: dict[str, Any] | None, count_key: str, list_key: 
     return len(raw_list) if isinstance(raw_list, list) else 0
 
 
-_safe_json_loads = safe_json_loads
-_utf8_safe = utf8_safe
-_split_traces = split_traces
-_merge_traces = merge_traces
-
-
 _invocation_session: ContextVar[str | None] = ContextVar(
     "tool_eval_bench_invocation_session", default=None
 )
@@ -367,7 +361,7 @@ class RunRepository:
         scores, traces = (
             ({}, {})
             if scores_is_null
-            else _split_traces(raw_scores if isinstance(raw_scores, dict) else {})
+            else split_traces(raw_scores if isinstance(raw_scores, dict) else {})
         )
         raw_metadata = run_data.get("metadata")
         metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
@@ -384,25 +378,25 @@ class RunRepository:
         status_value = raw_status.value if isinstance(raw_status, RunStatus) else raw_status
         raw_report_path = run_data.get("report_path")
         report_path = (
-            _utf8_safe(raw_report_path) if isinstance(raw_report_path, str) else raw_report_path
+            utf8_safe(raw_report_path) if isinstance(raw_report_path, str) else raw_report_path
         )
-        run_type = _utf8_safe(str(run_data.get("run_type", "tool_eval")))
+        run_type = utf8_safe(str(run_data.get("run_type", "tool_eval")))
         leaderboard_summary_json = (
             serialize_run_summary(run_type, scores, config=config_dict)
             if not scores_is_null
             else None
         )
         row = (
-            _utf8_safe(str(run_data["run_id"])),
+            utf8_safe(str(run_data["run_id"])),
             now,
-            _utf8_safe(str(status_value)),
-            _utf8_safe(str(model_name)),
+            utf8_safe(str(status_value)),
+            utf8_safe(str(model_name)),
             json_dumps(config_dict),
             scores_json,
             metadata_json,
             run_type,
             report_path,
-            _utf8_safe(session_id) if session_id is not None else None,
+            utf8_safe(session_id) if session_id is not None else None,
             leaderboard_summary_json,
         )
         return row, traces, status_value
@@ -751,7 +745,7 @@ class RunRepository:
                 (run_id,),
             ).fetchall()
             traces = {scenario_id: raw_log for scenario_id, raw_log in trace_rows}
-            run["scores"] = _merge_traces(run["scores"], traces)
+            run["scores"] = merge_traces(run["scores"], traces)
         return run
 
     def get(self, run_id: str, *, include_traces: bool = True) -> dict | None:
@@ -798,7 +792,7 @@ class RunRepository:
                 ):
                     traces_by_run.setdefault(str(rid), {})[str(scenario_id)] = str(raw_log)
                 for rid, traces in traces_by_run.items():
-                    runs[rid]["scores"] = _merge_traces(runs[rid]["scores"], traces)
+                    runs[rid]["scores"] = merge_traces(runs[rid]["scores"], traces)
         return runs
 
     @staticmethod
@@ -912,8 +906,8 @@ class RunRepository:
         summaries: list[dict[str, Any]] = []
         for r in rows:
             is_tool_eval = r[4] is None or r[4] == "tool_eval"
-            scores_obj = _safe_json_loads(r[16])
-            config_obj = _safe_json_loads(r[17])
+            scores_obj = safe_json_loads(r[16])
+            config_obj = safe_json_loads(r[17])
             if is_tool_eval:
                 final_score = r[12]
                 rating = r[13]
@@ -1119,7 +1113,7 @@ class RunRepository:
                 "created_at": r[3],
                 "final_score": r[4],
                 "rating": r[5],
-                "scores": _safe_json_loads(r[6]),
+                "scores": safe_json_loads(r[6]),
             }
             for r in rows
         ]

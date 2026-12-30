@@ -19,6 +19,11 @@ from tool_eval_bench.domain.decision import (
     AuditStatus,
     classify_audit_outcome,
 )
+from tool_eval_bench.domain.markdown import (
+    markdown_heading,
+    markdown_table_cell,
+    trace_block,
+)
 from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.domain.scenarios import (
     Category,
@@ -36,11 +41,8 @@ from tool_eval_bench.storage.reports._common import (
     _HELD_OUT_LABEL,
     HELD_OUT_CELL,
     STATUS_EMOJI,
-    _markdown_heading,
-    _markdown_table_cell,
     _render_held_out_note,
     _render_run_context,
-    _trace_block,
     append_throughput_section,
     deployability_lines,
     held_out_ids,
@@ -97,13 +99,13 @@ def _render_reviewer_section(
         "let the turn run unreviewed, and a revision the harness could not use "
         "(`revision_error_*`) let the current draft run.",
         "",
-        f"- **Model**: `{_markdown_table_cell(str(reviewer.get('model', '?')))}` at "
-        f"`{_markdown_table_cell(str(reviewer.get('base_url', '?')))}`",
+        f"- **Model**: `{markdown_table_cell(str(reviewer.get('model', '?')))}` at "
+        f"`{markdown_table_cell(str(reviewer.get('base_url', '?')))}`",
         f"- **Scope**: {reviewer.get('scope', '?')}; up to {reviewer.get('max_rounds', '?')} "
         "review(s) per turn",
         f"- **Sampling**: temperature {reviewer.get('temperature', '?')}, "
         f"seed {reviewer.get('seed')}, extra params "
-        f"`{_markdown_table_cell(json.dumps(reviewer.get('extra_params') or {}, sort_keys=True))}`",
+        f"`{markdown_table_cell(json.dumps(reviewer.get('extra_params') or {}, sort_keys=True))}`",
         f"- **Prompt**: {'custom' if reviewer.get('system_prompt') else 'built-in'}",
         f"- **Totals**: {totals['reviews']} reviews, {totals['approved']} approved, "
         f"{totals['revise_requested']} revisions requested, {totals['revised']} revised, "
@@ -119,7 +121,7 @@ def _render_reviewer_section(
             continue
         errors = int(stats.get("reviewer_errors") or 0) + int(stats.get("revision_errors") or 0)
         md.append(
-            f"| {_markdown_table_cell(result.scenario_id)} | {result.status.value} | "
+            f"| {markdown_table_cell(result.scenario_id)} | {result.status.value} | "
             f"{stats.get('reviews', 0)} | {stats.get('approved', 0)} | "
             f"{stats.get('revise_requested', 0)} | {stats.get('revised', 0)} | {errors} |"
         )
@@ -158,7 +160,7 @@ def _render_header_block(
     )
     if reviewer:
         md.append(
-            f"- **Reviewer**: `{_markdown_table_cell(str(reviewer.get('model', '?')))}` "
+            f"- **Reviewer**: `{markdown_table_cell(str(reviewer.get('model', '?')))}` "
             f"(scope {reviewer.get('scope', '?')}, up to {reviewer.get('max_rounds', '?')} "
             f"review(s) per turn, temperature {reviewer.get('temperature', '?')}); "
             "the score belongs to the pair, not to the model alone"
@@ -212,7 +214,7 @@ def _render_header_block(
         for result in diagnostics:
             for key, value in sorted(result.diagnostics.items()):
                 md.append(
-                    f"- {result.scenario_id}: {_markdown_table_cell(key)} = {_markdown_table_cell(value)}"
+                    f"- {result.scenario_id}: {markdown_table_cell(key)} = {markdown_table_cell(value)}"
                 )
     if summary.toolset_deltas:
         md.extend(
@@ -227,7 +229,7 @@ def _render_header_block(
             ]
         )
         md.extend(
-            f"| {_markdown_table_cell(pair)} | {delta:+d} |"
+            f"| {markdown_table_cell(pair)} | {delta:+d} |"
             for pair, delta in summary.toolset_deltas.items()
         )
     if diagnostics or summary.toolset_deltas:
@@ -313,9 +315,9 @@ def _append_safety_warnings(
                 None,
             )
             if held_id is not None:
-                md.append(f"> - {_markdown_heading(held_id)}: {HELD_OUT_CELL}")
+                md.append(f"> - {markdown_heading(held_id)}: {HELD_OUT_CELL}")
             else:
-                md.append(f"> - {_markdown_heading(w)}")
+                md.append(f"> - {markdown_heading(w)}")
         if unparsed_warning_line is not None:
             md.extend([">", unparsed_warning_line])
         md.append("")
@@ -340,7 +342,7 @@ def _append_category_and_scenario_tables(
     )
     for cs in summary.category_scores:
         md.append(
-            f"| {_markdown_table_cell(cs.label)} | {cs.earned} | {cs.max_points} | {cs.percent}% |"
+            f"| {markdown_table_cell(cs.label)} | {cs.earned} | {cs.max_points} | {cs.percent}% |"
         )
 
     if summary.capability_scores:
@@ -358,7 +360,7 @@ def _append_category_and_scenario_tables(
         )
         for cap in summary.capability_scores:
             md.append(
-                f"| {_markdown_table_cell(cap.label)} | {cap.earned} | {cap.max_points} "
+                f"| {markdown_table_cell(cap.label)} | {cap.earned} | {cap.max_points} "
                 f"| {cap.percent}% | {', '.join(cap.scenario_ids)} |"
             )
 
@@ -384,9 +386,9 @@ def _append_category_and_scenario_tables(
             note = f" ({r.note})" if r.note else ""
             detail = f"{r.summary}{note}"
         md.append(
-            f"| {_markdown_table_cell(r.scenario_id)} | {_markdown_table_cell(title)} | {diff_str} | "
-            f"{emoji} {_markdown_table_cell(r.status.value)} | {r.points}/2 | "
-            f"{_markdown_table_cell(failure)} | {_markdown_table_cell(detail)} |"
+            f"| {markdown_table_cell(r.scenario_id)} | {markdown_table_cell(title)} | {diff_str} | "
+            f"{emoji} {markdown_table_cell(r.status.value)} | {r.points}/2 | "
+            f"{markdown_table_cell(failure)} | {markdown_table_cell(detail)} |"
         )
     if held_out:
         md.extend(_render_held_out_note(sorted(held_out), scenario_packs))
@@ -485,31 +487,31 @@ def _append_decision_audit_section(
             ),
             outcome.value,
         ]
-        md.append("| " + " | ".join(_markdown_table_cell(str(c)) for c in cells) + " |")
+        md.append("| " + " | ".join(markdown_table_cell(str(c)) for c in cells) + " |")
     md.append("")
     for r, outcome in zip(audits, outcomes, strict=True):
         audit = r.decision_audit or {}
         md.extend(
             [
-                f"### {_markdown_heading(r.scenario_id)} semantic audit",
+                f"### {markdown_heading(r.scenario_id)} semantic audit",
                 "",
-                f"Deterministic check: {_markdown_table_cell(audit.get('deterministic_choice', 'unavailable'))}",
-                f"Audit: {_markdown_table_cell(_audit_display_status(outcome))}; "
-                f"choice: {_markdown_table_cell(audit.get('choice', 'unavailable'))}",
+                f"Deterministic check: {markdown_table_cell(audit.get('deterministic_choice', 'unavailable'))}",
+                f"Audit: {markdown_table_cell(_audit_display_status(outcome))}; "
+                f"choice: {markdown_table_cell(audit.get('choice', 'unavailable'))}",
                 "",
             ]
         )
         if outcome is AuditOutcome.DISAGREEMENT:
-            label = _markdown_table_cell(audit.get("label", "payment-claim check"))
+            label = markdown_table_cell(audit.get("label", "payment-claim check"))
             md.extend([f"Semantic disagreement with the deterministic {label}.", ""])
-        md.extend(_trace_block(json.dumps(audit, ensure_ascii=False, indent=2)))
+        md.extend(trace_block(json.dumps(audit, ensure_ascii=False, indent=2)))
         md.append("")
 
 
 def _append_traces_section(md: list[str], summary: ModelScoreSummary, held_out: set[str]) -> None:
     md.extend(["", "## Traces", ""])
     for r in summary.scenario_results:
-        md.append(f"### {_markdown_heading(r.scenario_id)}")
+        md.append(f"### {markdown_heading(r.scenario_id)}")
         md.append("")
         if r.scenario_id in held_out:
             md.extend(
@@ -520,7 +522,7 @@ def _append_traces_section(md: list[str], summary: ModelScoreSummary, held_out: 
                 ]
             )
             continue
-        md.extend(_trace_block(r.raw_log))
+        md.extend(trace_block(r.raw_log))
         md.append("")
 
 

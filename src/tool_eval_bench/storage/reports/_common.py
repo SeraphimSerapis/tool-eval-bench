@@ -7,7 +7,6 @@ than one report type renders.
 from __future__ import annotations
 
 import hashlib
-import html
 import os
 import re
 import unicodedata
@@ -17,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from tool_eval_bench.domain.effort import extract_effort_label
+from tool_eval_bench.domain.markdown import code_cell, markdown_label
 from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.domain.scenarios import (
     ModelScoreSummary,
@@ -80,31 +80,6 @@ def slugify_label(label: str | None, *, max_length: int = 80) -> str:
     return slug[:max_length]
 
 
-def safe_label_text(label: str) -> str:
-    """Make control characters visible without changing persisted metadata."""
-    visible: list[str] = []
-    for char in label:
-        if char == "\n":
-            visible.append(r"\n")
-        elif char == "\r":
-            visible.append(r"\r")
-        elif char == "\t":
-            visible.append(r"\t")
-        elif unicodedata.category(char).startswith("C"):
-            visible.append(f"\\u{ord(char):04x}")
-        else:
-            visible.append(char)
-    return "".join(visible)
-
-
-def markdown_label(label: str, *, table_cell: bool = False) -> str:
-    """Render a label as inert inline HTML for Markdown reports."""
-    visible = html.escape(safe_label_text(label), quote=False)
-    if table_cell:
-        visible = visible.replace("|", "&#124;")
-    return f"<code>{visible}</code>"
-
-
 def report_filename(run_id: str, label: str | None, suffix: str = "") -> str:
     """Report file name: ``{run_id}--{slug}{suffix}.md``, or plain without a label.
 
@@ -147,42 +122,6 @@ def relative_report_path(target_path: str, folder: Path | None) -> str:
         return Path(os.path.relpath(target_path, folder)).as_posix()
     except ValueError:  # different drives on Windows
         return Path(target_path).name
-
-
-def _trace_block(raw_log: str) -> list[str]:
-    """Return a Markdown fence long enough to preserve a complete raw trace."""
-    longest = max((len(match) for match in re.findall(r"`+", raw_log)), default=0)
-    fence = "`" * max(3, longest + 1)
-    return [f"{fence}text", raw_log or "(empty trace)", fence]
-
-
-def _markdown_table_cell(value: object) -> str:
-    """Render untrusted report text as one inert Markdown table cell."""
-    text = safe_label_text(str(value))
-    return html.escape(text, quote=False).replace("|", "&#124;").replace("\\n", "<br>")
-
-
-def _code_cell(value: object) -> str:
-    """Render an identifier as a code span inside a Markdown table cell.
-
-    GFM splits table cells on ``|`` even inside code spans, unless the pipe is
-    written ``\\|``. Entities would show literally inside the code span.
-    Values containing backticks use a longer backtick delimiter so an embedded
-    backtick cannot close the code span early.
-    """
-    text = safe_label_text(str(value)).replace("|", "\\|")
-    if "`" not in text:
-        return f"`{text}`"
-    longest = max(len(run) for run in re.findall(r"`+", text))
-    fence = "`" * (longest + 1)
-    if text.startswith("`") or text.endswith("`"):
-        return f"{fence} {text} {fence}"
-    return f"{fence}{text}{fence}"
-
-
-def _markdown_heading(value: object) -> str:
-    """Render an untrusted heading label without allowing extra Markdown lines."""
-    return html.escape(safe_label_text(str(value)), quote=False).replace("\\n", " ")
 
 
 def _render_held_out_note(
@@ -299,11 +238,11 @@ def _render_run_parameters(ctx: RunContext) -> list[str]:
         [
             f"| Backend | {ctx.backend} |",
             f"| Server | `{ctx.base_url}` |",
-            f"| Model (API) | {_code_cell(ctx.model)} |",
+            f"| Model (API) | {code_cell(ctx.model)} |",
         ]
     )
     if ctx.server_model_root and ctx.server_model_root != ctx.model:
-        md.append(f"| Model (Root) | {_code_cell(ctx.server_model_root)} |")
+        md.append(f"| Model (Root) | {code_cell(ctx.server_model_root)} |")
     md.extend(
         [
             f"| Temperature | {ctx.temperature} |",
@@ -317,7 +256,7 @@ def _render_run_parameters(ctx: RunContext) -> list[str]:
         ]
     )
     if effort_label := extract_effort_label(ctx.extra_params):
-        md.append(f"| Reasoning Effort | {_code_cell(effort_label)} |")
+        md.append(f"| Reasoning Effort | {code_cell(effort_label)} |")
     if ctx.max_tokens is not None:
         md.append(f"| Max Tokens | {ctx.max_tokens} |")
     if ctx.context_pressure is not None:
@@ -329,7 +268,7 @@ def _render_run_parameters(ctx: RunContext) -> list[str]:
     if ctx.extra_params:
         import json as _json
 
-        md.append(f"| Extra Params | {_code_cell(_json.dumps(ctx.extra_params))} |")
+        md.append(f"| Extra Params | {code_cell(_json.dumps(ctx.extra_params))} |")
     md.append("")
     return md
 

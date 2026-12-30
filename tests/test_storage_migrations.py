@@ -1807,3 +1807,92 @@ def test_summary_queries_match_full_runs_across_all_modes_without_reading_scores
     assert legacy_sess["legacy-gsm8k"]["headline"]["value"] == 80.0
     assert legacy_sess["legacy-bad-mode"]["headline"] is None
     repo.close()
+
+
+def test_removed_storage_db_private_aliases_stay_absent() -> None:
+    import tool_eval_bench.storage.db as db_mod
+
+    for alias in ("_safe_json_loads", "_utf8_safe", "_split_traces", "_merge_traces"):
+        assert not hasattr(db_mod, alias), f"storage.db.{alias} should stay removed"
+
+
+def test_shared_domain_mode_summaries_coercion_and_parity() -> None:
+    from tool_eval_bench.application.card_data import perf_points
+    from tool_eval_bench.application.run_summary import headline
+    from tool_eval_bench.domain.mode_summaries import (
+        aggregate_perf_points,
+        build_mode_summary,
+        coerce_float,
+        coerce_int,
+        finite_float,
+        finite_int,
+        finite_number,
+        matrix_best_score,
+        mean_finite,
+        nonempty_str,
+        select_perf_headline_point,
+        summarize_spec_bench,
+    )
+    from tool_eval_bench.storage._migrations import build_run_summary
+
+    assert finite_number(3) == 3 and type(finite_number(3)) is int
+    assert finite_number(True) is None and finite_number(float("nan")) is None
+    assert finite_float(3) == 3.0 and finite_float(False) is None
+    assert finite_int(3.9) == 3 and finite_int(float("inf")) is None
+    assert (
+        nonempty_str(" ok ") == " ok " and nonempty_str("   ") is None and nonempty_str(1) is None
+    )
+    assert coerce_int("12", 0) == 12 and coerce_int("bad", 7) == 7
+    assert coerce_int(True, 7) == 7 and coerce_int(float("nan"), 7) == 7
+    assert coerce_float("1.5", 0.0) == 1.5 and coerce_float("nan", 2.0) == 2.0
+    assert coerce_float("bad", 2.0) == 2.0 and coerce_float(False, 2.0) == 2.0
+    assert coerce_float(float("inf"), 2.0) == 2.0
+    assert mean_finite([{"x": True}, {"x": float("nan")}], "x") is None
+    assert select_perf_headline_point([]) is None
+    assert summarize_spec_bench({"results": "bad"}) is None
+    assert summarize_spec_bench({"results": [{"tg_tps": "bad"}]}) is None
+    assert matrix_best_score({"cells": []}) is None
+    assert matrix_best_score({"cells": [{"cell_id": "C01", "metrics": {}}]}) is None
+
+    # Malformed perf rows (non-mapping entries, bool/str/NaN concurrency, depth, tg_tps, tg_req_tps)
+    # must behave identically between compact SQLite projection and full application readers.
+    malformed_scores = {
+        "results": [
+            "not-a-row",
+            {
+                "concurrency": "bad",
+                "depth": float("nan"),
+                "tg_tps": "42.5",
+                "tg_req_tps": float("nan"),
+            },
+            {
+                "concurrency": 2,
+                "requested_depth": "1024",
+                "tg_tps": True,
+                "tg_req_tps": float("inf"),
+            },
+        ]
+    }
+    full_run = {"run_type": "perf", "scores": malformed_scores}
+    compact_scores = build_run_summary("perf", malformed_scores)
+    assert compact_scores == build_mode_summary("perf", malformed_scores)
+    assert compact_scores is not None
+    compact_run = {"run_type": "perf", "scores": compact_scores}
+
+    full_points = perf_points(full_run)
+    assert full_points == aggregate_perf_points(malformed_scores["results"])  # type: ignore[arg-type]
+    assert len(full_points) == 2
+    assert full_points[0].depth == 0 and full_points[0].concurrency == 1
+    assert full_points[0].tg_tps == pytest.approx(42.5)
+    assert full_points[1].depth == 1024 and full_points[1].concurrency == 2
+    assert full_points[1].tg_tps == 0.0 and full_points[1].tg_estimated is True
+    assert (
+        headline(full_run)
+        == headline(compact_run)
+        == {
+            "label": "decode",
+            "value": 42.5,
+            "unit": "tok/s",
+            "detail": None,
+        }
+    )

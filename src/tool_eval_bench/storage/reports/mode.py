@@ -17,10 +17,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from tool_eval_bench.domain.markdown import markdown_label
 from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.storage.reports._common import (
     _render_engine_context,
-    markdown_label,
     report_output_path,
     tool_version_line,
 )

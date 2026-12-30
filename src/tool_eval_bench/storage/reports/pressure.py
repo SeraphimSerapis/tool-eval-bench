@@ -5,21 +5,22 @@ One section per pressure level, with the full trace for every scenario run at it
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Mapping
 
+from tool_eval_bench.domain.markdown import trace_block
 from tool_eval_bench.domain.redaction import redact_url, redact_urls
 from tool_eval_bench.domain.scenarios import ScenarioReportMetadata
 from tool_eval_bench.storage.reports._common import (
     _render_held_out_note,
-    _trace_block,
     held_out_ids,
 )
 from tool_eval_bench.storage.reports.mode import ModeReport
 
 
-class _BreakingPointDisplay(Enum):
-    """Display states for the pressure-sweep breaking point header line."""
+class BreakingPointDisplay(Enum):
+    """Display states for the pressure-sweep breaking point summary."""
 
     INTERRUPTED = "interrupted"
     LOWER_BOUND = "lower_bound"
@@ -28,34 +29,63 @@ class _BreakingPointDisplay(Enum):
     NONE = "none"
 
 
-def _resolve_breaking_point(
-    level_results: list[dict[str, Any]],
+@dataclass(frozen=True)
+class BreakingPointStatus:
+    """Resolved breaking-point classification and canonical display wording."""
+
+    state: BreakingPointDisplay
+    markdown_text: str
+    console_text: str
+
+
+def resolve_breaking_point(
     *,
+    executed_levels: int,
+    has_scored_level: bool,
     breaking_point: float | None,
-    breaking_point_lower_bound: bool,
-    interrupted: bool,
-    planned_levels: int | None,
-) -> tuple[_BreakingPointDisplay, str]:
+    breaking_point_lower_bound: bool = False,
+    interrupted: bool = False,
+    planned_levels: int | None = None,
+) -> BreakingPointStatus:
+    """Classify a context-pressure sweep breaking point into one of five states."""
     if interrupted:
         planned = planned_levels if planned_levels is not None else "?"
         lb_note = "; lower bound only" if breaking_point_lower_bound else ""
-        return (
-            _BreakingPointDisplay.INTERRUPTED,
-            f"- **Breaking Point**: withheld (interrupted after {len(level_results)} "
-            f"of {planned} levels{lb_note})",
+        text = f"withheld (interrupted after {executed_levels} of {planned} levels{lb_note})"
+        return BreakingPointStatus(
+            state=BreakingPointDisplay.INTERRUPTED,
+            markdown_text=text,
+            console_text=text,
         )
     if breaking_point is not None:
         if breaking_point_lower_bound:
-            return (
-                _BreakingPointDisplay.LOWER_BOUND,
-                f"- **Breaking Point**: at least {breaking_point:.0%} (no higher level was scored)",
+            return BreakingPointStatus(
+                state=BreakingPointDisplay.LOWER_BOUND,
+                markdown_text=f"at least {breaking_point:.0%} (no higher level was scored)",
+                console_text=(
+                    f"at least {breaking_point:.0%} "
+                    "(all scenarios pass; no higher level was scored)"
+                ),
             )
-        return (_BreakingPointDisplay.EXACT, f"- **Breaking Point**: {breaking_point:.0%}")
+        return BreakingPointStatus(
+            state=BreakingPointDisplay.EXACT,
+            markdown_text=f"{breaking_point:.0%}",
+            console_text=f"{breaking_point:.0%} (all scenarios pass)",
+        )
     if breaking_point_lower_bound:
         raise ValueError("breaking_point_lower_bound requires a non-None breaking_point")
-    if not level_results or all(level["score_pct"] is None for level in level_results):
-        return (_BreakingPointDisplay.UNSCORED, "- **Breaking Point**: n/a (no level was scored)")
-    return (_BreakingPointDisplay.NONE, "- **Breaking Point**: none")
+    if not has_scored_level:
+        text = "n/a (no level was scored)"
+        return BreakingPointStatus(
+            state=BreakingPointDisplay.UNSCORED,
+            markdown_text=text,
+            console_text=text,
+        )
+    return BreakingPointStatus(
+        state=BreakingPointDisplay.NONE,
+        markdown_text="none",
+        console_text="none (no level had all scenarios pass)",
+    )
 
 
 def pressure_sweep_report(
@@ -81,13 +111,15 @@ def pressure_sweep_report(
     *breaking_point_lower_bound* marks a breaking point with no scored level
     above it, so a higher level might still pass.
     """
-    _, breaking_line = _resolve_breaking_point(
-        level_results,
+    bp_status = resolve_breaking_point(
+        executed_levels=len(level_results),
+        has_scored_level=any(level["score_pct"] is not None for level in level_results),
         breaking_point=breaking_point,
         breaking_point_lower_bound=breaking_point_lower_bound,
         interrupted=interrupted,
         planned_levels=planned_levels,
     )
+    breaking_line = f"- **Breaking Point**: {bp_status.markdown_text}"
     header = [
         f"- **Backend**: {backend}",
         f"- **Server**: {redact_url(server)}",
@@ -163,7 +195,7 @@ def pressure_sweep_report(
                         "",
                         "#### Full trace",
                         "",
-                        *_trace_block(scenario.get("raw_log", "")),
+                        *trace_block(scenario.get("raw_log", "")),
                         "",
                     ]
                 )

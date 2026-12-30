@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from tool_eval_bench.domain.markdown import code_cell, truncate_inline_text
 from tool_eval_bench.domain.plugin import BenchmarkResult
 from tool_eval_bench.plugins._runner import escape_md_cell
 from tool_eval_bench.plugins.toolscale.aggregate import (
@@ -467,12 +468,14 @@ def _render_failures(result: BenchmarkResult, d: dict[str, Any]) -> list[str]:
             reply = f.get("reply")
             picked = f"*(truncated)* {escape_md_cell(reply, 80)}" if reply else "*(truncated)*"
         elif f.get("picked"):
-            picked = f"`{escape_md_cell(f['picked'], 80)}`"
+            picked = code_cell(truncate_inline_text(f["picked"], 80))
         elif f.get("reply"):
             picked = f"*(no call)* {escape_md_cell(f['reply'], 80)}"
         else:
             picked = "*(none)*"
-        lines.append(f"| `{f['item_id']}` | {query} | {picked} | {f['outcome']} |")
+        lines.append(
+            f"| {code_cell(f['item_id'])} | {query} | {picked} | {escape_md_cell(f['outcome'])} |"
+        )
     if len(failures) > _MAX_LISTED_FAILURES:
         lines.append("")
         lines.append(

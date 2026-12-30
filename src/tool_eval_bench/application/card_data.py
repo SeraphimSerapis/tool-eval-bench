@@ -26,10 +26,18 @@ from tool_eval_bench.domain.card import (
     CardData,
     CategoryScore,
     DriftCardSummary,
-    NeedleCell,
     NeedleSummary,
     PerfPoint,
     ToolEvalSummary,
+)
+from tool_eval_bench.domain.mode_summaries import (
+    ACCURACY_RUN_NAMES,
+    aggregate_perf_points,
+    finite_float,
+    finite_int,
+    nonempty_str,
+    summarize_accuracy,
+    summarize_needle,
 )
 from tool_eval_bench.domain.scenarios import CATEGORY_LABELS, Category, rating_for_score
 from tool_eval_bench.storage.db import SESSION_PREFIX_MIN_LENGTH
@@ -38,11 +46,8 @@ from tool_eval_bench.storage.kl_pack import parse_kl_scalar
 _FINGERPRINT_CHARS = 10
 
 # Accuracy plugins in the order the card lists them, with display names.
-_ACCURACY_KINDS: tuple[tuple[str, str], ...] = (
-    ("gsm8k", "GSM8K"),
-    ("mmlu-pro", "MMLU-Pro"),
-    ("mmlu", "MMLU"),
-    ("ifeval", "IFEval"),
+_ACCURACY_KINDS: tuple[tuple[str, str], ...] = tuple(
+    (kind, ACCURACY_RUN_NAMES[kind]) for kind in ("gsm8k", "mmlu-pro", "mmlu", "ifeval")
 )
 _CARD_KINDS = frozenset({"tool_eval", "perf", "needle", *(kind for kind, _ in _ACCURACY_KINDS)})
 # ``failed`` because a failed perf run still stores its successful cells.
@@ -330,25 +335,9 @@ def _section(run: Mapping[str, Any], key: str) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
-def _str_or_none(value: Any) -> str | None:
-    return value if isinstance(value, str) and value.strip() else None
-
-
-def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
-
-
-def _int_or_none(value: Any) -> int | None:
-    # json.loads accepts NaN and Infinity, which int() rejects.
-    if not _is_number(value) or not math.isfinite(value):
-        return None
-    return int(value)
-
-
-def _float_or_none(value: Any) -> float | None:
-    if not _is_number(value) or not math.isfinite(value):
-        return None
-    return float(value)
+_str_or_none = nonempty_str
+_int_or_none = finite_int
+_float_or_none = finite_float
 
 
 def _first_str(runs: Iterable[Mapping[str, Any]], section: str, key: str) -> str | None:
@@ -501,73 +490,9 @@ def _predates_perf_cells(run: Mapping[str, Any]) -> bool:
     )
 
 
-def _row_depth(row: Mapping[str, Any]) -> int:
-    return int(row.get("requested_depth") or row.get("depth") or 0)
-
-
-def _mean(rows: Sequence[Mapping[str, Any]], key: str) -> float:
-    values = [float(row.get(key) or 0.0) for row in rows]
-    return fmean(values) if values else 0.0
-
-
 def _perf_points(rows: Sequence[Mapping[str, Any]]) -> tuple[PerfPoint, ...]:
-    """Average the stored rows of each (depth, concurrency) cell into one point.
-
-    Stored ``tg_tps`` is per request at concurrency 1 and the batch total
-    above it. Evidence: ``runner/llama_benchy.py`` ``_parse_benchmark_entry``
-    stores llama-benchy's ``tg_throughput`` (the batch total) when concurrency
-    is above 1 and ``tg_req_throughput`` otherwise ("Concurrent rows display
-    the batch total"), and the built-in ``runner/throughput.py``
-    ``measure_concurrent`` also stores total tokens over wall-clock time.
-    Newer rows also store the measured per-request rate as ``tg_req_tps``;
-    when every decode row in a cell has it, the card uses it. Older rows lack
-    it, so the per-request rate falls back to the total divided by the
-    concurrency. ``pp_tps`` keeps the stored meaning, which is also the batch
-    total above concurrency 1.
-
-    Under llama-benchy's ``--enable-prefix-caching`` a cell has a
-    context-load row (``is_context_prefill``) and an inference row that reuses
-    the cached prefix. When both exist, the context-load row gives the cold
-    ``ttft_ms`` and prefill rate, the inference row gives ``cached_ttft_ms``,
-    and decode speed comes from the inference row either way.
-
-    The two TTFTs measure different prompts. At depth above 0 the cold TTFT
-    is the context-load row, which prefills only the depth tokens. At depth 0
-    there is no context-load row, so the cold TTFT is the standard row, which
-    prefills the pp tokens. The cached TTFT is the time to prefill pp new
-    tokens on top of an already cached depth prefix. A sweep without prefix
-    caching has only standard rows, so its TTFT covers depth plus pp tokens.
-    """
-    cells: dict[tuple[int, int], list[Mapping[str, Any]]] = defaultdict(list)
-    for row in rows:
-        concurrency = max(int(row.get("concurrency") or 1), 1)
-        cells[(_row_depth(row), concurrency)].append(row)
-
-    points: list[PerfPoint] = []
-    for (depth, concurrency), cell_rows in sorted(cells.items()):
-        cold = [row for row in cell_rows if row.get("is_context_prefill")]
-        warm = [row for row in cell_rows if not row.get("is_context_prefill")]
-        decode_rows = warm or cold
-        prefill_rows = cold if cold and warm else decode_rows
-        tg_total = _mean(decode_rows, "tg_tps")
-        measured = all(_is_number(row.get("tg_req_tps")) for row in decode_rows)
-        tg_request = _mean(decode_rows, "tg_req_tps") if measured else tg_total / concurrency
-        points.append(
-            PerfPoint(
-                depth=depth,
-                concurrency=concurrency,
-                pp_tps=_mean(prefill_rows, "pp_tps"),
-                tg_tps=tg_request,
-                tg_tps_total=tg_total,
-                ttft_ms=_mean(prefill_rows, "ttft_ms"),
-                cached_ttft_ms=_mean(warm, "ttft_ms") if cold and warm else None,
-                pp_estimated=any(row.get("pp_estimated") for row in prefill_rows),
-                # At concurrency 1 the stored rate is already per request.
-                tg_estimated=not measured and concurrency > 1,
-                stream_buffered=any(bool(row.get("stream_buffered")) for row in cell_rows),
-            )
-        )
-    return tuple(points)
+    """Average the stored rows of each (depth, concurrency) cell into one point."""
+    return aggregate_perf_points(rows)
 
 
 def perf_points(run: Mapping[str, Any]) -> tuple[PerfPoint, ...]:
@@ -846,45 +771,7 @@ def needle_summary(run: Mapping[str, Any]) -> NeedleSummary:
     denominator. Runs stored before ``cells`` existed show accuracy from the
     stored counts without a grid. Effective context is the plugin's figure.
     """
-    scores = _section(run, "scores")
-    cells = tuple(
-        NeedleCell(
-            context_tokens=int(cell.get("context_tokens") or 0),
-            depth_percent=float(cell.get("depth_percent") or 0.0),
-            found=bool(cell.get("found")) and not cell.get("error"),
-            error=bool(cell.get("error")),
-        )
-        for cell in scores.get("cells") or []
-        if isinstance(cell, Mapping)
-    )
-    flagged = sum(cell.error for cell in cells)
-    errors = max(flagged, _int_or_none(scores.get("errors")) or 0)
-    total = len(cells) if cells else _int_or_none(scores.get("total"))
-    found = sum(cell.found for cell in cells) if cells else _int_or_none(scores.get("retrieved"))
-    if total is not None and found is not None:
-        answered = total - errors
-        if answered > 0:
-            accuracy = found / answered
-        else:
-            # Preserve 0.0 when cells carry explicit error flags; for count-only
-            # legacy runs use NaN so renderers can distinguish 0 answered from
-            # 0% retrieved across answered cells.
-            accuracy = 0.0 if cells else math.nan
-    else:
-        stored = scores.get("accuracy")
-        accuracy = (
-            float(stored) / 100
-            if isinstance(stored, (int, float))
-            and not isinstance(stored, bool)
-            and math.isfinite(stored)
-            else 0.0
-        )
-    return NeedleSummary(
-        cells=cells,
-        accuracy=accuracy,
-        effective_context=_int_or_none(scores.get("effective_context")),
-        errors=errors,
-    )
+    return summarize_needle(_section(run, "scores"))
 
 
 def accuracy_result(name: str, run: Mapping[str, Any]) -> AccuracyResult | None:
@@ -898,44 +785,7 @@ def accuracy_result(name: str, run: Mapping[str, Any]) -> AccuracyResult | None:
     size, the detail says so, so a three-question run never reads as the full
     benchmark.
     """
-    scores = _section(run, "scores")
-    correct = _int_or_none(scores.get("correct"))
-    if correct is None:
-        correct = _int_or_none(scores.get("prompts_passed"))
-    total = _int_or_none(scores.get("total"))
-    errors = max(_int_or_none(scores.get("errors")) or 0, 0)
-    stored = scores.get("accuracy")
-    if correct is not None and total is not None:
-        answered = total - errors
-        accuracy = correct / answered if answered > 0 else math.nan
-    elif (stored_num := _float_or_none(stored)) is not None:
-        accuracy = stored_num / 100
-    else:
-        return None
-
-    shots = _int_or_none(scores.get("n_shots"))
-    if shots is None:
-        shots = _int_or_none(_config(run).get("n_shots"))
-    dataset = _int_or_none(scores.get("dataset_size"))
-    unit = "prompts" if name == "IFEval" else "q"
-    parts: list[str] = []
-    if total and dataset and total < dataset:
-        parts.append(f"{total:,} of {dataset:,} {unit}")
-    elif total:
-        parts.append(f"{total:,} {unit}")
-    if shots is not None and name != "IFEval":
-        parts.append(f"{shots}-shot")
-    if name == "MMLU-Pro":
-        variant = _str_or_none(scores.get("dataset")) or _str_or_none(_config(run).get("dataset"))
-        if variant is not None:
-            parts.append(variant.strip())
-    return AccuracyResult(
-        name=name,
-        accuracy=accuracy,
-        detail=", ".join(parts) or None,
-        errors=errors,
-        items=total,
-    )
+    return summarize_accuracy(name, _section(run, "scores"), _config(run))
 
 
 def _drift_summary(runs: Sequence[Mapping[str, Any]]) -> DriftCardSummary | None:

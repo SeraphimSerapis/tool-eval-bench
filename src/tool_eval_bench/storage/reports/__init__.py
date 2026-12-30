@@ -16,6 +16,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Mapping
 
+from tool_eval_bench.domain.markdown import (
+    code_cell,
+    markdown_table_cell,
+    safe_label_text,
+)
 from tool_eval_bench.domain.models import RunContext
 from tool_eval_bench.domain.scenarios import ModelScoreSummary, ScenarioReportMetadata
 from tool_eval_bench.storage.reports._common import (
@@ -23,18 +28,11 @@ from tool_eval_bench.storage.reports._common import (
     benchy_row_label,
     benchy_tokens_label,
     held_out_ids,
-    safe_label_text,
     sample_pp_estimated,
     slugify_label,
 )
 from tool_eval_bench.storage.reports._common import (
-    _code_cell as code_cell,
-)
-from tool_eval_bench.storage.reports._common import (
     _default_reports_root as default_reports_root,
-)
-from tool_eval_bench.storage.reports._common import (
-    _markdown_table_cell as markdown_table_cell,
 )
 from tool_eval_bench.storage.reports.scenario import write_scenario_report
 from tool_eval_bench.storage.reports.summary import write_summary_report

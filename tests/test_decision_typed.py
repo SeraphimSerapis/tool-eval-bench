@@ -991,3 +991,124 @@ async def test_systemone_tolerates_malformed_usage_and_deep_json_and_kl_guards_i
     for bad_prob in (float("inf"), float("-inf"), float("nan")):
         kl = kl_divergence({"a": 0.8, "b": 0.2}, {"a": bad_prob, "b": 0.2})
         assert math.isfinite(kl)
+
+
+def test_decision_report_sanitizes_hostile_markdown_and_uses_dynamic_fence() -> None:
+    from tool_eval_bench.domain.plugin import BenchmarkResult
+    from tool_eval_bench.plugins.decision.render import render_report
+
+    hostile_res = BenchmarkResult(
+        plugin_name="decision",
+        score=50.0,
+        score_label="50.0%",
+        rating="★★",
+        duration_seconds=1.2,
+        total_tokens=100,
+        details={
+            "attribution": "Dataset A\n</details><script>alert(1)</script>\x1b[31m",
+            "correct": 1,
+            "total": 2,
+            "answered": 1,
+            "cases": 1,
+            "errors": 1,
+            "kl": 0.25,
+            "brier": 0.1,
+            "calibration": {
+                "ece": 0.05,
+                "mean_confidence": 0.8,
+                "high_confidence_errors": 1,
+                "bins": [],
+            },
+            "latency_ms": {"p50": 10.0, "p95": 20.0, "mean": 15.0},
+            "by_type": {
+                "choice|bad</details><script>": {
+                    "correct": 0,
+                    "total": 1,
+                    "accuracy": 0.0,
+                    "kl": 0.5,
+                    "brier": 0.2,
+                }
+            },
+            "by_workflow": {
+                "wf\x1b[31m|x": {
+                    "correct": 0,
+                    "total": 1,
+                    "accuracy": 0.0,
+                    "kl": 0.5,
+                    "brier": 0.2,
+                }
+            },
+            "by_question": {
+                "q\u202e|y": {
+                    "correct": 0,
+                    "total": 1,
+                    "accuracy": 0.0,
+                    "kl": 0.5,
+                    "brier": 0.2,
+                }
+            },
+        },
+        item_results=[
+            {
+                "id": "case|1/q<script>",
+                "case_id": "case|1",
+                "state_preview": "pipe|kept\n```\n</details>\x1b[31m",
+                "question": "pick",
+                "question_type": "choice",
+                "is_error": False,
+                "correct": False,
+                "gold": "a|b",
+                "predicted": "c</details>",
+                "confidence": 0.9,
+                "kl": 0.5,
+                "brier": 0.2,
+                "distribution": {"a|b": 0.1, "c</details>": 0.9},
+                "gold_distribution": {"a|b": 0.8, "c</details>": 0.2},
+            },
+            {
+                "id": "case|1/err",
+                "case_id": "case|1",
+                "state_preview": "ignored",
+                "question": "flag",
+                "question_type": "noul",
+                "is_error": True,
+                "error": "boom\n```\n</details>\u202e",
+            },
+        ],
+    )
+    lines = render_report(hostile_res)
+    rendered = "\n".join(lines)
+
+    # Multiline attribution stays inside blockquote and HTML/control chars are neutralized.
+    assert "> Data: Dataset A" in lines
+    assert any(
+        ln.startswith("> &lt;/details&gt;&lt;script&gt;alert(1)&lt;/script&gt;\\u001b[31m.")
+        for ln in lines
+    )
+    # Table and mistake labels escape pipes, HTML tags, and control/bidi characters.
+    assert "| choice&#124;bad&lt;/details&gt;&lt;script&gt; |" in rendered
+    assert "| wf\\u001b[31m&#124;x |" in rendered
+    assert "| q\\u202e&#124;y |" in rendered
+    assert (
+        "| case&#124;1/q&lt;script&gt; | a&#124;b | 0.80 | c&lt;/details&gt; | 0.90 |" in rendered
+    )
+    # Full Trace uses a dynamic 4-backtick fence and preserves literal pipes inside code blocks.
+    trace_section = rendered.split("### Full Trace", 1)[1]
+    assert "\n````\n" in trace_section and trace_section.rstrip().endswith("\n````\n\n</details>")
+    assert "case|1  pipe|kept ``` </details>\\u001b[31m" in trace_section
+    assert "pipe\\|kept" not in trace_section and "pipe&#124;kept" not in trace_section
+    assert "ERROR  boom ``` </details>\\u202e" in trace_section
+
+    # Empty trace list still renders a balanced empty fence cleanly.
+    empty_res = BenchmarkResult(
+        plugin_name="decision",
+        score=0.0,
+        score_label="0.0%",
+        rating="",
+        duration_seconds=0.1,
+        total_tokens=0,
+        details={**hostile_res.details, "attribution": "Clean"},
+        item_results=[],
+    )
+    empty_trace = "\n".join(render_report(empty_res)).split("### Full Trace", 1)[1]
+    assert "```\n```" in empty_trace
