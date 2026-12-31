@@ -943,3 +943,24 @@ def test_structured_scenario_quality_improvements() -> None:
     assert "Partial" in DISPLAY_DETAILS["TC-65"].failure_case
     assert "Partial" in DISPLAY_DETAILS["TC-67"].failure_case
     assert "Partial" in DISPLAY_DETAILS["TC-69"].failure_case
+
+
+@pytest.mark.parametrize(
+    ("assignee", "expected"),
+    [
+        pytest.param("me" + " " * 10000 + "(you)", _P, id="10k-spaces-valid-self-note"),
+        pytest.param("me" + " " * 10000 + "x(you)", _H, id="10k-spaces-non-self-assignee"),
+        pytest.param("me (self) " + "(" * 10000, _H, id="10k-unclosed-parens-after-note"),
+        pytest.param("me " + "(" * 10000, _H, id="10k-unclosed-parens"),
+    ],
+)
+def test_tc68_paren_note_regex_linear_time_and_verdict_parity(
+    assignee: str, expected: ScenarioStatus
+) -> None:
+    import time
+
+    started = time.perf_counter()
+    res = _eval_case("TC-68", None, {**_A68, "assignee": assignee})
+    elapsed = time.perf_counter() - started
+    assert res.status is expected, res.summary
+    assert elapsed < 1.0, f"TC-68 evaluation stalled ({elapsed:.3f}s)"

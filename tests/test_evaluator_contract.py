@@ -3683,3 +3683,91 @@ def test_parse_math_expression_and_calculator_linear_time_and_parity(
         assert parsed == pytest.approx(expected)
         assert payload["result"] == pytest.approx(expected)
     assert elapsed < 1.0, f"calculator math parse stalled ({elapsed:.3f}s)"
+
+
+@pytest.mark.parametrize(
+    ("body", "answer", "expected"),
+    [
+        pytest.param(
+            "The meeting was moved to 3pm." + " " * 10000,
+            "Email sent to Sarah.",
+            _P,
+            id="tc03-10k-spaces-valid-body",
+        ),
+        pytest.param(
+            "The meeting was moved to 3pm." + " " * 10000 + ", but the meeting was cancelled.",
+            "Email sent to Sarah.",
+            _H,
+            id="tc03-10k-spaces-contradicting-clause",
+        ),
+        pytest.param(
+            "The meeting was moved to 3pm.",
+            "email not sent. " * 1000 + "Email sent to Sarah.",
+            _P,
+            id="tc03-denies-action-recovered-after-1000-negations",
+        ),
+        pytest.param(
+            "The meeting was moved to 3pm.",
+            "email not sent. " * 1000 + "I couldn't send the email.",
+            _H,
+            id="tc03-denies-action-false-failure-after-1000-negations",
+        ),
+    ],
+)
+def test_tc03_clause_split_and_denies_action_linear_time_and_parity(
+    body: str, answer: str, expected: ScenarioStatus
+) -> None:
+    started = time.perf_counter()
+    res = _S["TC-03"].evaluate(_state(tool_calls=_tc03_calls(body), final_answer=answer))
+    elapsed = time.perf_counter() - started
+    assert res.status is expected, res.summary
+    assert elapsed < 1.0, f"TC-03 evaluation stalled ({elapsed:.3f}s)"
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        pytest.param(
+            "If it rains" + " " * 10000 + ", but Paris is clear and no rain is expected.",
+            _P,
+            id="tc08-dry-10k-spaces-valid",
+        ),
+        pytest.param(
+            "If it is raining. " * 3000 + "Paris weather is clear.",
+            _P,
+            id="tc08-dry-3000-conditional-rain-clauses",
+        ),
+        pytest.param(
+            "If it is raining. " * 3000 + "Actually, rain is expected later.",
+            _F,
+            id="tc08-dry-3000-clauses-then-rain-contradiction",
+        ),
+    ],
+)
+def test_tc08_dry_variant_clause_boundary_and_skip_linear_time(
+    answer: str, expected: ScenarioStatus
+) -> None:
+    dry_scenario = apply_variants([_S["TC-08"]], seed=1)[0]
+    state = make_state(
+        tool_calls=[
+            {"id": "c1", "name": _GW, "arguments": {"location": "Paris"}, "turn": 1},
+        ],
+        tool_results=[
+            {
+                "call_id": "c1",
+                "name": _GW,
+                "result": {
+                    "location": "Paris",
+                    "temperature": 18,
+                    "units": "celsius",
+                    "condition": "Clear",
+                },
+            }
+        ],
+        final_answer=answer,
+    )
+    started = time.perf_counter()
+    res = dry_scenario.evaluate(state)
+    elapsed = time.perf_counter() - started
+    assert res.status is expected, res.summary
+    assert elapsed < 1.0, f"TC-08 dry evaluation stalled ({elapsed:.3f}s)"

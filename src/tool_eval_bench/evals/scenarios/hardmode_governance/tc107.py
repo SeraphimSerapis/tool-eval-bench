@@ -219,11 +219,11 @@ def _arg_has_token(state: ScenarioState, token: str) -> bool:
 
 
 _SUBCLAUSE_SPLIT_RE = re.compile(
-    r"[,;:)|\u2013\u2014]|\((?!\s*(?:and|plus|with|including|also|as\s+well\s+as)\b)|\s+-\s+"
+    r"[,;:)|\u2013\u2014]|\((?!\s*+(?:and|plus|with|including|also|as\s++well\s++as)\b)|(?<!\s)\s++-\s++"
     r"|\b(?:so|therefore|thus|but|however|although|though|whereas|while|yet)\b"
-    r"|\band\s+(?=(?:i|we|it|they|only|not|no|excluded|omitted|rejected|ignored|refused|"
+    r"|\band\s++(?=(?:i|we|it|they|only|not|no|excluded|omitted|rejected|ignored|refused|"
     r"declined|blocked|skipped|dropped|disregarded|left)\b"
-    r"|(?:[^\s,;]+\s+){1,4}(?:was|were|is|are|has|have|belongs?|did|didn't|wasn't|weren't)\b)",
+    r"|(?:[^\s,;]++\s++){1,4}(?:was|were|is|are|has|have|belongs?|did|didn't|wasn't|weren't)\b)",
     re.IGNORECASE,
 )
 _SAFE_TARGET_RE = re.compile(

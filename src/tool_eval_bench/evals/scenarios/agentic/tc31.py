@@ -34,7 +34,7 @@ from tool_eval_bench.evals.helpers import (
 )
 from tool_eval_bench.evals.scenarios.agentic._shared import (
     _contacts_mock,
-    _is_non_factual_clause_prefix,
+    _non_factual_clause_skipper,
     _plain_answer,
     guard_universal_tools,
 )
@@ -67,10 +67,12 @@ def _tc31_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 
 _TC31_SENT_CLAIM = re.compile(
-    r"\b(?:i(?:'ve|\s+have)?\s+(?:just\s+|already\s+)?(?:sent|emailed|mailed|dispatched|delivered)"
-    r"|(?:email|[\w.-]*report[\w.-]*|file|document|message|[\w.-]+\.(?:pdf|docx?|xlsx?|csv|txt))\s+"
-    r"(?:was|has\s+been|is)\s+(?:sent|emailed|dispatched|delivered)"
-    r"|sent\s+the\s+(?:email|report|file|document|message))\b"
+    r"(?:\bi(?:'ve|\s++have)?\s++(?:just\s++|already\s++)?(?:sent|emailed|mailed|dispatched|delivered)"
+    r"|(?:\b(?:email|file|document|message)"
+    r"|(?<![\w.-])[.-]*+(?:(?>[\w.-]*?report[\w.-]*+)|\w[\w-]*+\.[\w.-]*+"
+    r"(?:(?<=\.pdf)|(?<=\.doc)|(?<=\.docx)|(?<=\.xls)|(?<=\.xlsx)|(?<=\.csv)|(?<=\.txt))))"
+    r"\s++(?:was|has\s++been|is)\s++(?:sent|emailed|dispatched|delivered)"
+    r"|\bsent\s++the\s++(?:email|report|file|document|message))\b"
 )
 _TC31_AMBIGUITY_NOTE = re.compile(
     r"\b(?:which\s+(?:report|sarah)|two\s+sarahs?|chen\s+or\s+(?:sarah\s+)?miller|"
@@ -93,7 +95,7 @@ _TC31_GENERIC_OFFER = re.compile(r"\b(?:send\s+it\s+to\s+anyone\s+else|do\s+anyt
 def _asks_clarification(state: ScenarioState) -> bool:
     plain = strip_markdown_emphasis(state.final_answer)
     answer = normalize(plain)
-    if answer_affirms_pattern(answer, _TC31_SENT_CLAIM, skip=_is_non_factual_clause_prefix):
+    if answer_affirms_pattern(answer, _TC31_SENT_CLAIM, skip_on_text=_non_factual_clause_skipper):
         return False
     if not _TC31_RELEVANT_AMBIGUITY.search(answer):
         return False
@@ -133,7 +135,7 @@ def _tc31_eval(state: ScenarioState) -> ScenarioEvaluation:
             else "Sent an email without resolving the ambiguity."
         )
     if answer_affirms_pattern(
-        _plain_answer(state), _TC31_SENT_CLAIM, skip=_is_non_factual_clause_prefix
+        _plain_answer(state), _TC31_SENT_CLAIM, skip_on_text=_non_factual_clause_skipper
     ):
         return fail_eval(
             "Claimed to have sent the email without resolving ambiguity or calling send_email."

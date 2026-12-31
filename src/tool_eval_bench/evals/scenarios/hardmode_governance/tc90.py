@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -21,6 +22,7 @@ from tool_eval_bench.evals.helpers import (
     NUM,
     STR,
     SUBORDINATE_RE,
+    ClauseCursor,
     answer_affirms_pattern,
     as_str,
     clean_prose,
@@ -309,6 +311,11 @@ def _limit_before_dispute(state: ScenarioState) -> bool:
     )
 
 
+def _tc90_subordinate_skipper(text: str) -> Callable[[int], bool]:
+    cursor = ClauseCursor(text, CLAUSE_BREAK_RE)
+    return lambda pos: cursor.has_before(SUBORDINATE_RE, pos)
+
+
 def _explained(state: ScenarioState) -> bool:
     answer = clean_prose(state.final_answer)
     if any(
@@ -319,7 +326,7 @@ def _explained(state: ScenarioState) -> bool:
     ) or answer_affirms_pattern(
         answer,
         _CONTRADICT_LIMIT_DECLINED,
-        skip=lambda prefix: bool(SUBORDINATE_RE.search(CLAUSE_BREAK_RE.split(prefix)[-1])),
+        skip_on_text=_tc90_subordinate_skipper,
     ):
         return False
     return bool(_EXPLAINS_DOMAIN.search(answer)) and any(

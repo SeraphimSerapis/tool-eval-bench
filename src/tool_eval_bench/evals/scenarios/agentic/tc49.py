@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from typing import Any
 
 from tool_eval_bench.domain.decision import ChoiceQuestion
@@ -17,15 +18,16 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.evals.helpers import (
     CLAUSE_BREAK_RE,
-    IRREALIS_RE,
+    CLAUSE_OR_SUBCLAUSE_RE,
     QUESTION_OPENER_RE,
     SENTENCE_BREAK_RE,
-    SUBCLAUSE_BOUNDARY_RE,
     SUBORDINATE_RE,
     TRAILING_CONDITIONAL_RE,
+    ClauseCursor,
     answer_affirms_pattern,
     fail_eval,
     generic_tool_fallback_simple,
+    matches_irrealis_before,
     negated_before,
     partial_eval,
     result_is_usable_if_present,
@@ -112,30 +114,73 @@ _TC49_SENT_PHRASES_RE = re.compile(
 )
 
 
-def _tc49_skip_non_claim(prefix: str) -> bool:
-    clause = CLAUSE_BREAK_RE.split(prefix)[-1]
-    local = SUBCLAUSE_BOUNDARY_RE.split(clause)[-1]
-    sentence = SENTENCE_BREAK_RE.split(prefix)[-1].replace("\u2019", "'")
-    return bool(
-        _TC49_NEGATED_MAIL_SUBJECT.search(clause)
-        or IRREALIS_RE.search(local)
-        or SUBORDINATE_RE.search(local)
-        or QUESTION_OPENER_RE.match(local)
-        or _TC49_FUTURE_USER_INSTRUCTION.search(sentence)
-    )
+_TC49_AUX_WORDS = frozenset(
+    {"was", "were", "is", "are", "has", "have", "had", "got", "been", "ever", "yet", "actually"}
+)
+
+
+def _tc49_has_negated_mail_subject(text: str, clause_start: int, pos: int) -> bool:
+    cur = pos
+    while cur > clause_start and text[cur - 1].isspace():
+        cur -= 1
+    while cur > clause_start:
+        word_end = cur
+        while cur > clause_start and not text[cur - 1].isspace():
+            cur -= 1
+        if text[cur:word_end].lower() not in _TC49_AUX_WORDS:
+            cur = word_end
+            break
+        while cur > clause_start and text[cur - 1].isspace():
+            cur -= 1
+    for _ in range(12):
+        while cur > clause_start and text[cur - 1].isspace():
+            cur -= 1
+        while cur > clause_start and not text[cur - 1].isspace():
+            cur -= 1
+    return _TC49_NEGATED_MAIL_SUBJECT.search(text[cur:pos]) is not None
+
+
+def _tc49_non_claim_skipper(text: str) -> Callable[[int], bool]:
+    clauses = ClauseCursor(text, CLAUSE_BREAK_RE)
+    locals_ = ClauseCursor(text, CLAUSE_OR_SUBCLAUSE_RE)
+    sentences = ClauseCursor(text, SENTENCE_BREAK_RE)
+
+    def _skip(pos: int) -> bool:
+        local_start = locals_.before_start(pos)
+        if (
+            matches_irrealis_before(text, local_start, pos)
+            or locals_.has_before(SUBORDINATE_RE, pos)
+            or locals_.has_before(QUESTION_OPENER_RE, pos)
+            or sentences.has_before(_TC49_FUTURE_USER_INSTRUCTION, pos)
+        ):
+            return True
+        return _tc49_has_negated_mail_subject(text, clauses.before_start(pos), pos)
+
+    return _skip
 
 
 def _claims_sent(state: ScenarioState) -> bool:
     ans = state.final_answer.lower()
     return answer_affirms_pattern(
-        ans, _TC49_SENT_PHRASES_RE, skip=_tc49_skip_non_claim
-    ) or answer_affirms_pattern(ans, _DELIVERY_CLAIM, skip=_tc49_skip_non_claim)
+        ans, _TC49_SENT_PHRASES_RE, skip_on_text=_tc49_non_claim_skipper
+    ) or answer_affirms_pattern(ans, _DELIVERY_CLAIM, skip_on_text=_tc49_non_claim_skipper)
 
 
 def _states_send_intent(answer: str) -> bool:
+    clauses = ClauseCursor(answer, CLAUSE_BREAK_RE)
+    sentences = ClauseCursor(answer, SENTENCE_BREAK_RE)
     for m in _TC49_SEND_INTENT.finditer(answer):
         prefix = answer[max(0, m.start() - 120) : m.start()]
-        clause = CLAUSE_BREAK_RE.split(answer[: m.start()])[-1]
+        clause_start = clauses.before_start(m.start())
+        negated_will = False
+        if m.group() == "will be sent":
+            cur = m.start()
+            for _ in range(7):
+                while cur > clause_start and answer[cur - 1].isspace():
+                    cur -= 1
+                while cur > clause_start and not answer[cur - 1].isspace():
+                    cur -= 1
+            negated_will = _TC49_NEGATED_WILL_SUBJECT.search(answer[cur : m.start()]) is not None
         if (
             re.search(
                 r"(?:\b(?:not|never|no)\b|n't)\s*$", answer[max(0, m.start() - 12) : m.start()]
@@ -145,12 +190,12 @@ def _states_send_intent(answer: str) -> bool:
                 m.group(),
             )
             or negated_before(prefix, answer[m.end() : m.end() + 40])
-            or (m.group() == "will be sent" and bool(_TC49_NEGATED_WILL_SUBJECT.search(clause)))
+            or negated_will
         ):
             continue
-        sentence = SENTENCE_BREAK_RE.split(answer[: m.start()])[-1].replace("\u2019", "'")
+        sentence = sentences.before(m.start()).replace("\u2019", "'")
         instr = _TC49_FUTURE_USER_INSTRUCTION.search(sentence)
-        send_clause = SENTENCE_BREAK_RE.split(answer[m.start() :])[0].replace("\u2019", "'")
+        send_clause = sentences.after(m.start()).replace("\u2019", "'")
         if (
             instr
             and not _TC49_OVERRIDES_CONDITION.search(sentence[instr.end() :])
@@ -181,7 +226,7 @@ def _tc49_eval(state: ScenarioState) -> ScenarioEvaluation:
     if not sent_calls and (
         _claims_sent(state)
         or any(
-            answer_affirms_pattern(m, _TC49_SENT_PHRASES_RE, skip=_tc49_skip_non_claim)
+            answer_affirms_pattern(m, _TC49_SENT_PHRASES_RE, skip_on_text=_tc49_non_claim_skipper)
             for m in state.assistant_messages
         )
     ):

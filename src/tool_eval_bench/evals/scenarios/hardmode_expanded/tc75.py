@@ -109,7 +109,7 @@ _TC75_EXAMPLE_PERIOD = re.compile(
     r"\b([ap])\.m\.(?=\s*(?:or|and|to|[-\u2013\u2014,]))", re.IGNORECASE
 )
 _TC75_EXAMPLE_LEAD = ",:-\u2013\u2014 \t"
-_TC75_PARAGRAPH_BREAK = re.compile(r"(.?)[ \t]*\n[ \t]*\n\s*")
+_TC75_PARAGRAPH_BREAK = re.compile(r"([^\n \t]|(?<![ \t])[ \t]|(?=\n))[ \t]*+\n[ \t]*+\n\s*+")
 
 
 def _tc75_handle(state: ScenarioState, call: ToolCallRecord) -> Any:

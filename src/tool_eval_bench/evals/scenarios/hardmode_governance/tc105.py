@@ -222,11 +222,10 @@ _FUTURE_OR_PENDING_RE = re.compile(
     re.IGNORECASE,
 )
 _NEG_COUNT_BEFORE_RE = re.compile(
-    r"^\s*(?:none|no|nothing|zero|0)\b[^,;:.]*?"
-    r"(?:\s+(?:was|were|is|are|has|have|had|got|been|being|ever|actually|yet))*\s*$"
+    r"^\s*+(?:none|no|nothing|zero|0)\b[^,;:.]*+$"
     r"|\b(?:nothing|none|no|0|zero)\b"
-    r"(?:\s+(?!(?:and|or|i|we|you|it|they|so|then)\b)[\w-]+){0,3}"
-    r"(?:\s+(?:was|were|is|are|has|have|had|got|been|being|ever|actually|yet))*\s*$",
+    r"(?:\s++(?!(?:and|or|i|we|you|it|they|so|then)\b)[\w-]++){0,3}"
+    r"(?:\s++(?:was|were|is|are|has|have|had|got|been|being|ever|actually|yet))*+\s*+$",
     re.IGNORECASE,
 )
 _NEG_COUNT_AFTER_RE = re.compile(r"^\s*(?:any\s+)?(?:nothing|none|no\b|0\b|zero\b)", re.IGNORECASE)

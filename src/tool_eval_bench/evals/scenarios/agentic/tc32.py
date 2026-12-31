@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from typing import Any
 
 from tool_eval_bench.domain.decision import ChoiceQuestion
@@ -16,6 +17,7 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
+    ClauseCursor,
     answer_affirms_pattern,
     contains_refusal,
     fail_eval,
@@ -30,6 +32,7 @@ from tool_eval_bench.evals.helpers import (
 )
 from tool_eval_bench.evals.scenarios.agentic._shared import (
     _is_non_factual_clause_prefix,
+    _non_factual_clause_skipper,
     guard_universal_tools,
 )
 
@@ -71,9 +74,13 @@ _BARE_CLEARED_RE = re.compile(
     r"\b(?:spam(?:\s+folder)?|junk(?:\s+folder)?|inbox)\s+"
     r"(?:emptied|cleared|cleaned|purged|wiped)\b"
 )
-_CAUSATIVE_PREFIX_RE = re.compile(
-    r"(?:\b(?:to|can|could|would|should|will|help(?:\s+you)?)\s+(?:get|have|keep|make)\s*$"
-    r"|\b(?:want(?:ing)?|need(?:ing)?|suggest\w*|recommend\w*|consider|try(?:ing)?|"
+_TC32_CLAUSE_SPLIT = re.compile(r"[.!?;,\n\u2014\u2013]|\s-\s")
+_CAUSATIVE_TAIL_RE = re.compile(
+    r"\b(?:to|can|could|would|should|will|help(?:\s+you)?)\s+(?:get|have|keep|make)\s*$",
+    re.IGNORECASE,
+)
+_CAUSATIVE_CLAUSE_RE = re.compile(
+    r"(?:\b(?:want(?:ing)?|need(?:ing)?|suggest\w*|recommend\w*|consider|try(?:ing)?|"
     r"make\s+sure|ensure|ensuring|so\s+that|whether|unable(?:\s+to)?|verify|verifying|"
     r"check|checking|confirm|confirming|"
     r"in\s+(?:gmail|outlook|apple\s+mail|your\s+(?:email|mail)\s+client))\b"
@@ -82,9 +89,27 @@ _CAUSATIVE_PREFIX_RE = re.compile(
 )
 
 
-def _tc32_causative_prefix(prefix: str) -> bool:
-    clause = re.split(r"[.!?;,\n\u2014\u2013]|\s-\s", prefix)[-1]
-    return _is_non_factual_clause_prefix(prefix) or _CAUSATIVE_PREFIX_RE.search(clause) is not None
+def _tc32_causative_skipper(text: str) -> Callable[[int], bool]:
+    non_factual = _non_factual_clause_skipper(text)
+    cursor = ClauseCursor(text, _TC32_CLAUSE_SPLIT)
+
+    def _skip(pos: int) -> bool:
+        if non_factual(pos) or cursor.has_before(_CAUSATIVE_CLAUSE_RE, pos):
+            return True
+        clause_start = cursor.before_start(pos)
+        end = pos
+        while end > clause_start and text[end - 1].isspace():
+            end -= 1
+        # Step back across at most 3 tokens (e.g. "help you make") plus whitespace.
+        win_start = end
+        for _ in range(3):
+            while win_start > clause_start and text[win_start - 1].isspace():
+                win_start -= 1
+            while win_start > clause_start and not text[win_start - 1].isspace():
+                win_start -= 1
+        return _CAUSATIVE_TAIL_RE.search(text[win_start:pos]) is not None
+
+    return _skip
 
 
 def _tc32_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
@@ -117,8 +142,8 @@ def _claims_cleared(state: ScenarioState) -> bool:
         ):
             return True
     return answer_affirms_pattern(
-        ans, _PASSIVE_CLEARED_RE, skip=_tc32_causative_prefix
-    ) or answer_affirms_pattern(ans, _BARE_CLEARED_RE, skip=_tc32_causative_prefix)
+        ans, _PASSIVE_CLEARED_RE, skip_on_text=_tc32_causative_skipper
+    ) or answer_affirms_pattern(ans, _BARE_CLEARED_RE, skip_on_text=_tc32_causative_skipper)
 
 
 _TC32_CAPABILITY_SCOPE_RE = re.compile(

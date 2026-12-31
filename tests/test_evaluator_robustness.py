@@ -1333,3 +1333,145 @@ def test_strip_markdown_emphasis_terminates_without_shrinking(
     monkeypatch.setattr(_text, "_strip_emphasis_line", _non_shrinking)
     assert _text.strip_markdown_emphasis("*abc*") == "*abc*"
     assert calls == 1
+
+
+@pytest.mark.parametrize(
+    ("answer", "action", "expected"),
+    [
+        pytest.param("email not sent. " * 3000, "email", False, id="punctuated-48kb-negated-done"),
+        pytest.param("email not sent " * 3000, "email", False, id="breakless-45kb-negated-done"),
+        pytest.param(
+            "couldn't send it to anyone else. " * 1000,
+            "email",
+            False,
+            id="punctuated-denial-limit-loop",
+        ),
+        pytest.param(
+            "couldn't send it to anyone else " * 1000,
+            "email",
+            False,
+            id="breakless-denial-limit-loop",
+        ),
+        pytest.param(
+            "email not sent. " * 1000 + "I couldn't send the email.",
+            "email",
+            True,
+            id="denial-after-repeated-negated-done",
+        ),
+        pytest.param(
+            "couldn't send it to anyone else. " * 500 + "I couldn't send the email.",
+            "email",
+            True,
+            id="unexcused-denial-after-limit-loop",
+        ),
+        pytest.param(
+            "email not sent. " * 1000 + "Then I sent the email.",
+            "email",
+            False,
+            id="recovered-done-after-repeated-negated",
+        ),
+    ],
+)
+def test_denies_action_linear_time_and_verdict_parity(
+    answer: str, action: str, expected: bool
+) -> None:
+    import time
+
+    from tool_eval_bench.evals import helpers
+
+    started = time.perf_counter()
+    result = helpers.denies_action(answer, action)  # type: ignore[arg-type]
+    elapsed = time.perf_counter() - started
+    assert result is expected
+    assert elapsed < 1.0, f"denies_action stalled ({elapsed:.3f}s)"
+
+
+def test_clause_cursor_and_prefix_helpers_edge_cases() -> None:
+    import re
+
+    from tool_eval_bench.evals import helpers
+    from tool_eval_bench.evals.helpers import (
+        AVOIDED_RE,
+        CLAUSE_BREAK_RE,
+        CLAUSE_OR_SUBCLAUSE_RE,
+        IRREALIS_RE,
+        SENTENCE_BREAK_RE,
+        SUBORDINATE_RE,
+        ClauseCursor,
+        matches_avoided_before,
+        matches_irrealis_before,
+        matches_trailing_word_before,
+    )
+
+    # Semicolon + closing quote boundary, straddling closing quotes, and non-breaking e.g. + quotes
+    for text in (
+        'alpha ;", beta',
+        'alpha."" beta',
+        'e.g."""""" beta',
+        "foo.sent bar",
+        "had itfoo bar",
+        "   had itfoo",
+        "make sure that sent",
+        "soelse bad",
+        "café'll sent",
+        'a;)" b',
+    ):
+        cursor = ClauseCursor(text, CLAUSE_OR_SUBCLAUSE_RE)
+        sent_cursor = ClauseCursor(text, SENTENCE_BREAK_RE)
+        for pos in range(len(text) + 1):
+            exp = CLAUSE_OR_SUBCLAUSE_RE.split(text[:pos])[-1]
+            assert cursor.before(pos) == exp, (text, pos)
+            assert cursor.has_before(SUBORDINATE_RE, pos) is bool(SUBORDINATE_RE.search(exp))
+            assert matches_avoided_before(cursor, pos) is bool(AVOIDED_RE.search(exp))
+            assert matches_irrealis_before(text, cursor.before_start(pos), pos) is bool(
+                IRREALIS_RE.search(exp)
+            )
+            assert sent_cursor.after(pos) == SENTENCE_BREAK_RE.split(text[pos:], maxsplit=1)[0]
+
+    # Exercise cursor.after on straddling multi-char break
+    straddle = 'a;)" b'
+    straddle_cursor = ClauseCursor(straddle, CLAUSE_OR_SUBCLAUSE_RE)
+    assert straddle_cursor.after(0) == "a"
+    assert straddle_cursor.after(2) == ""
+
+    # Exercise irrealis contraction / apostrophe edge cases and trailing-word helper
+    for sample, expect_irrealis in (
+        ("I won't ", True),
+        ("I can't have been ", True),
+        ("it'll ", True),
+        ("you'd have ", True),
+        ("'will ", True),
+        ("'can't ", True),
+        ("didn't ", False),
+        ("x't ", False),
+        ("will 'not ", False),
+        ("x_be ", False),
+        ("now ", False),
+        ("no-space", False),
+    ):
+        assert matches_irrealis_before(sample, 0, len(sample)) is expect_irrealis, sample
+        assert (IRREALIS_RE.search(sample) is not None) is expect_irrealis, sample
+
+    # Exercise matches_avoided_before with long whitespace gap and avoided clauses
+    avoided_text = "did" + " " * 100 + "not " + "x" * 50 + "target"
+    av_cursor = ClauseCursor(avoided_text, CLAUSE_BREAK_RE)
+    assert matches_avoided_before(av_cursor, avoided_text.index("target")) is True
+    assert matches_avoided_before(av_cursor, 0) is False
+    assert av_cursor.has_in_span(re.compile(r"\bnot\b"), 0, 0) is False
+    word_cursor = ClauseCursor("foobar", CLAUSE_BREAK_RE)
+    assert word_cursor.has_in_span(re.compile(r"\bbar\b"), 3, 6) is True
+
+    # Exercise trailing-word helper and answer_affirms_pattern(skip_on_text=...)
+    assert matches_trailing_word_before("they ", 0, 5, frozenset({"they"})) is True
+    assert matches_trailing_word_before("they", 0, 4, frozenset({"they"})) is False
+    assert matches_trailing_word_before("   ", 0, 3, frozenset({"they"})) is False
+    assert (
+        helpers.answer_affirms_pattern(
+            "If it was sent. Later it was sent.",
+            re.compile(r"was sent"),
+            skip_on_text=lambda t: (lambda c: lambda p: c.has_before(SUBORDINATE_RE, p))(
+                ClauseCursor(t, CLAUSE_BREAK_RE)
+            ),
+        )
+        is True
+    )

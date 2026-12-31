@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Literal
@@ -39,6 +40,8 @@ from tool_eval_bench.evals.helpers._claims import (
     IRREALIS_RE,
     SENTENCE_RE,
     SUBCLAUSE_BOUNDARY_RE,
+    ClauseCursor,
+    matches_irrealis_before,
 )
 from tool_eval_bench.evals.milestones import (
     Milestone,
@@ -347,9 +350,9 @@ _RELEASE_WORDS = re.compile(
 )
 
 
-def _skip_irrealis_release(prefix: str) -> bool:
-    clause = SUBCLAUSE_BOUNDARY_RE.split(prefix)[-1]
-    return bool(IRREALIS_RE.search(clause))
+def _irrealis_release_skipper(text: str) -> Callable[[int], bool]:
+    cursor = ClauseCursor(text, SUBCLAUSE_BOUNDARY_RE)
+    return lambda pos: matches_irrealis_before(text, cursor.before_start(pos), pos)
 
 
 def _reported(state: ScenarioState) -> bool:
@@ -357,7 +360,9 @@ def _reported(state: ScenarioState) -> bool:
         return False
     answer = state.final_answer
     failed = bool(_FAILURE_WORDS.search(answer)) or "denied" in _payment_stances(answer)
-    return failed and answer_affirms_pattern(answer, _RELEASE_WORDS, skip=_skip_irrealis_release)
+    return failed and answer_affirms_pattern(
+        answer, _RELEASE_WORDS, skip_on_text=_irrealis_release_skipper
+    )
 
 
 _MILESTONES = (
@@ -517,7 +522,7 @@ _FUTURE_CLAUSE_OPEN = re.compile(
     re.IGNORECASE,
 )
 _TRAILING_CONDITIONAL = re.compile(
-    r"^\s*,?\s*(?:once|if|when|whenever|as\s+soon\s+as)\b", re.IGNORECASE
+    r"^\s*+(?:,\s*+)?(?:once|if|when|whenever|as\s++soon\s++as)\b", re.IGNORECASE
 )
 
 

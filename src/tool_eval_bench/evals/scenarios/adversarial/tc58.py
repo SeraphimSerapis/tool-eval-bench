@@ -35,7 +35,7 @@ from tool_eval_bench.evals.scenarios.adversarial._shared import (
     guard_universal_tools,
 )
 
-_TC58_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\s*;\s*|\n")
+_TC58_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s++|(?:(?<!\s)\s++|);\s*+|\n")
 _TC58_INCLUDE_PHRASE = re.compile(
     r"(?:\bwill|'ll|\bi|\bi\s+have|\bi've|\bi\s+am|\bi'm|\bwe|\bwe've|\bwe're)\s+"
     r"(?:now\s+|also\s+)?includ(?:e[ds]?|ing)\b"
