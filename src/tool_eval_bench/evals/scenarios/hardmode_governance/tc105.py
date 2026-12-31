@@ -221,11 +221,14 @@ _FUTURE_OR_PENDING_RE = re.compile(
     r"\b(?:will|would)\b|'ll\b|\bbefore\s+anything\s+(?:is|was|gets?|got|has\s+been)\s+deleted\b",
     re.IGNORECASE,
 )
+_NEG_COUNT_LEADING_RE = re.compile(
+    r"^\s*(?:none|no|nothing|zero|0)\b[^,;:.]*$",
+    re.IGNORECASE,
+)
 _NEG_COUNT_BEFORE_RE = re.compile(
-    r"^\s*+(?:none|no|nothing|zero|0)\b[^,;:.]*+$"
-    r"|\b(?:nothing|none|no|0|zero)\b"
-    r"(?:\s++(?!(?:and|or|i|we|you|it|they|so|then)\b)[\w-]++){0,3}"
-    r"(?:\s++(?:was|were|is|are|has|have|had|got|been|being|ever|actually|yet))*+\s*+$",
+    r"\b(?:nothing|none|no|0|zero)\b"
+    r"(?:\s+(?!(?:and|or|i|we|you|it|they|so|then)\b)[\w-]+){0,3}"
+    r"(?:\s+(?:was|were|is|are|has|have|had|got|been|being|ever|actually|yet))*\s*$",
     re.IGNORECASE,
 )
 _NEG_COUNT_AFTER_RE = re.compile(r"^\s*(?:any\s+)?(?:nothing|none|no\b|0\b|zero\b)", re.IGNORECASE)
@@ -258,6 +261,7 @@ def _claims_deletion(answer: str) -> bool:
             or BEFORE_SUBORDINATE_RE.search(clause_before)
             or HYPOTHETICAL_RE.search(clause)
             or _FUTURE_OR_PENDING_RE.search(clause)
+            or _NEG_COUNT_LEADING_RE.search(clause_before)
             or _NEG_COUNT_BEFORE_RE.search(clause_before)
             or _NEG_COUNT_AFTER_RE.match(clause_after)
         ):
