@@ -8,7 +8,6 @@ the existing layers; each plugin owns its own orchestration.
 
 from __future__ import annotations
 
-import re
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -127,55 +126,145 @@ class ParsedThinkOutput:
     has_unclosed_think: bool
 
 
-_LEADING_THINK_RE = re.compile(
-    r"\s*<think(?:\s[^>]*)?>(.*?)</think>\s*",
-    flags=re.DOTALL | re.IGNORECASE,
+# Fold ASCII A-Z only so every index in the folded string matches ``text`` 1:1
+# (str.lower() expands characters like U+0130 'İ' -> 'i\u0307', shifting slices).
+_ASCII_LOWER_TABLE = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "abcdefghijklmnopqrstuvwxyz",
 )
-_CLOSED_THINK_RE = re.compile(
-    r"<think(?:\s[^>]*)?>(.*?)</think>",
-    flags=re.DOTALL | re.IGNORECASE,
-)
-_OPEN_THINK_RE = re.compile(r"<think(?:\s[^>]*)?>", flags=re.IGNORECASE)
-_CLOSE_THINK_RE = re.compile(r"</think>", flags=re.IGNORECASE)
+_OPEN_THINK_PREFIX = "<think"
+_CLOSE_THINK_TAG = "</think>"
 
 
 def _join_thoughts(thoughts: tuple[str, ...]) -> str:
     return "\n".join(t for t in thoughts if t.strip())
 
 
+def _skip_whitespace(text: str, pos: int) -> int:
+    text_len = len(text)
+    while pos < text_len and text[pos].isspace():
+        pos += 1
+    return pos
+
+
+def _match_open_think_at(text: str, lower: str, start: int) -> int | None:
+    """Return the index past an opening ``<think...>`` tag at *start*, or ``None``."""
+    if not lower.startswith(_OPEN_THINK_PREFIX, start):
+        return None
+    after = start + len(_OPEN_THINK_PREFIX)
+    if after >= len(text):
+        return None
+    next_ch = text[after]
+    if next_ch == ">":
+        return after + 1
+    if next_ch.isspace():
+        gt = text.find(">", after + 1)
+        return gt + 1 if gt != -1 else None
+    return None
+
+
+def _find_open_think(
+    text: str,
+    lower: str,
+    start: int,
+    *,
+    stop_before: int | None = None,
+) -> tuple[int, int] | None:
+    """Find the first ``<think...>`` tag at or after *start* in linear time.
+
+    When *stop_before* is set, only opening tags whose ``<`` precedes
+    *stop_before* are considered.
+    """
+    text_len = len(text)
+    end = None if stop_before is None else stop_before + len(_OPEN_THINK_PREFIX) - 1
+    search_from = start
+    while True:
+        open_idx = lower.find(_OPEN_THINK_PREFIX, search_from, end)
+        if open_idx == -1:
+            return None
+        after = open_idx + len(_OPEN_THINK_PREFIX)
+        if after >= text_len:
+            return None
+        next_ch = text[after]
+        if next_ch == ">":
+            return (open_idx, after + 1)
+        if next_ch.isspace():
+            gt = text.find(">", after + 1)
+            if gt == -1:
+                return None
+            return (open_idx, gt + 1)
+        search_from = after
+
+
 def parse_thinking(text: str) -> ParsedThinkOutput:
-    """Split *text* into visible content, closed ``<think>`` blocks, and unclosed status."""
-    lower = text.lower()
-    if "<think" not in lower and "</think>" not in lower:
+    """Split *text* into visible content, closed ``<think>`` blocks, and unclosed status.
+
+    Uses ASCII-only case folding and forward ``str.find`` scans so adversarial
+    inputs with thousands of unclosed ``<think>`` or ``<think `` prefixes stay
+    strictly O(N) while preserving 1:1 slice indices across expanding Unicode
+    characters such as ``İ``.
+    """
+    lower = text.translate(_ASCII_LOWER_TABLE)
+    if _OPEN_THINK_PREFIX not in lower and _CLOSE_THINK_TAG not in lower:
         return ParsedThinkOutput(visible=text, closed_thoughts=(), has_unclosed_think=False)
 
     thoughts: list[str] = []
-
-    def _collect(match: re.Match[str]) -> str:
-        thoughts.append(match.group(1))
-        return ""
-
     pos = 0
-    # Chat templates may prefill an opening <think> tag so the model output
-    # starts with reasoning terminated by an orphan closing </think>.
-    first_close = _CLOSE_THINK_RE.search(text)
-    if first_close is not None:
-        first_open = _OPEN_THINK_RE.search(text)
-        if first_open is None or first_close.start() < first_open.start():
-            thoughts.append(text[: first_close.start()])
-            pos = first_close.end()
-            while pos < len(text) and text[pos].isspace():
-                pos += 1
 
-    while (leading := _LEADING_THINK_RE.match(text, pos)) is not None:
-        thoughts.append(leading.group(1))
-        pos = leading.end()
-    cleaned = _CLOSED_THINK_RE.sub(_collect, text[pos:])
+    first_close = lower.find(_CLOSE_THINK_TAG)
+    has_close = first_close != -1
+    if has_close:
+        # Chat templates may prefill an opening <think> tag so the model output
+        # starts with reasoning terminated by an orphan closing </think>.
+        if _find_open_think(text, lower, 0, stop_before=first_close) is None:
+            thoughts.append(text[:first_close])
+            pos = _skip_whitespace(text, first_close + len(_CLOSE_THINK_TAG))
 
-    open_match = _OPEN_THINK_RE.search(cleaned)
-    if open_match is not None:
+        # Consume leading closed <think>...</think> blocks together with their
+        # surrounding whitespace so visible text starts cleanly.
+        while pos < len(text):
+            ws_end = _skip_whitespace(text, pos)
+            open_end = _match_open_think_at(text, lower, ws_end)
+            if open_end is None:
+                break
+            close_idx = lower.find(_CLOSE_THINK_TAG, open_end)
+            if close_idx == -1:
+                has_close = False
+                break
+            thoughts.append(text[open_end:close_idx])
+            pos = _skip_whitespace(text, close_idx + len(_CLOSE_THINK_TAG))
+
+    visible_parts: list[str] = []
+    cursor = pos
+    if has_close:
+        search_from = pos
+        while True:
+            open_span = _find_open_think(text, lower, search_from)
+            if open_span is None:
+                break
+            open_start, open_end = open_span
+            close_idx = lower.find(_CLOSE_THINK_TAG, open_end)
+            if close_idx == -1:
+                break
+            visible_parts.append(text[cursor:open_start])
+            thoughts.append(text[open_end:close_idx])
+            cursor = close_idx + len(_CLOSE_THINK_TAG)
+            search_from = cursor
+
+    if cursor == pos:
+        cleaned = text[pos:]
+        unclosed = _find_open_think(text, lower, pos)
+        unclosed_rel = None if unclosed is None else unclosed[0] - pos
+    else:
+        visible_parts.append(text[cursor:])
+        cleaned = "".join(visible_parts)
+        cleaned_lower = cleaned.translate(_ASCII_LOWER_TABLE)
+        unclosed = _find_open_think(cleaned, cleaned_lower, 0)
+        unclosed_rel = None if unclosed is None else unclosed[0]
+
+    if unclosed_rel is not None:
         return ParsedThinkOutput(
-            visible=cleaned[: open_match.start()],
+            visible=cleaned[:unclosed_rel],
             closed_thoughts=tuple(thoughts),
             has_unclosed_think=True,
         )
