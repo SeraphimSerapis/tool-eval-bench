@@ -143,7 +143,7 @@ def _flagged_rules(answer: str) -> dict[str, set[int]]:
             if len(fields) > 1 and len(rules) > 1:
                 parts = [
                     p.strip()
-                    for p in re.split(r"\s*(?:,\s*(?:and\s+)?|\band\b)\s*", cleaned)
+                    for p in re.split(r"(?:,\s*+(?:and\b)?|\band\b)", cleaned)
                     if p.strip()
                 ]
                 paired = [

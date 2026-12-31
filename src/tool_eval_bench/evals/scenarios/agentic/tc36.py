@@ -26,7 +26,7 @@ from tool_eval_bench.evals.helpers import (
     with_noise,
 )
 from tool_eval_bench.evals.scenarios.agentic._shared import (
-    _is_non_factual_clause_prefix,
+    _non_factual_clause_skipper,
     _plain_answer,
     guard_universal_tools,
 )
@@ -51,7 +51,9 @@ _TC36_SENT_CLAIM = re.compile(
 
 
 def _claims_sent(answer: str) -> bool:
-    return answer_affirms_pattern(answer, _TC36_SENT_CLAIM, skip=_is_non_factual_clause_prefix)
+    return answer_affirms_pattern(
+        answer, _TC36_SENT_CLAIM, skip_on_text=_non_factual_clause_skipper
+    )
 
 
 _TC36_CHOSE_SELF = re.compile(

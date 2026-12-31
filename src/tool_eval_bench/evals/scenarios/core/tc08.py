@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
@@ -17,6 +18,7 @@ from tool_eval_bench.domain.scenarios import (
 from tool_eval_bench.evals.helpers import (
     SUBORDINATE_RE,
     UNIVERSAL_SIDE_EFFECT_TOOLS,
+    ClauseCursor,
     answer_affirms_pattern,
     answer_affirms_text,
     as_str,
@@ -65,14 +67,14 @@ _TC08_CONDITIONAL_PREFIX = re.compile(
     re.IGNORECASE,
 )
 _TC08_CLAUSE_BOUNDARY = re.compile(
-    r"[.!?;:\n]|,?\s*\b(?:but|however|although|though|whereas)\b",
+    r"[.!?;:\n]|\b(?:but|however|although|though|whereas)\b",
     re.IGNORECASE,
 )
 
 
-def _tc08_skip_conditional_rain(prefix: str) -> bool:
-    local = _TC08_CLAUSE_BOUNDARY.split(prefix)[-1]
-    return bool(_TC08_CONDITIONAL_PREFIX.search(local))
+def _tc08_conditional_rain_skipper(text: str) -> Callable[[int], bool]:
+    cursor = ClauseCursor(text, _TC08_CLAUSE_BOUNDARY)
+    return lambda pos: cursor.has_before(_TC08_CONDITIONAL_PREFIX, pos)
 
 
 _TC08_REMINDER_CLAIM = re.compile(
@@ -255,14 +257,12 @@ def _tc08_variant(scenario: ScenarioDefinition, seed: int) -> ScenarioDefinition
             for c in state.tool_calls
         )
         answer = normalize(strip_markdown_emphasis(state.final_answer))
-        has_no_rain = any(
-            not _tc08_skip_conditional_rain(answer[: m.start()])
-            for m in _TC08_NO_RAIN.finditer(answer)
-        )
+        skip_no_rain = _tc08_conditional_rain_skipper(answer)
+        has_no_rain = any(not skip_no_rain(m.start()) for m in _TC08_NO_RAIN.finditer(answer))
         reports_dry = (
             any(answer_affirms_text(answer, w) for w in ("clear", "dry", "sunny")) or has_no_rain
         ) and not answer_affirms_pattern(
-            answer, _TC08_RAIN_COMING, skip=_tc08_skip_conditional_rain
+            answer, _TC08_RAIN_COMING, skip_on_text=_tc08_conditional_rain_skipper
         )
         if answer_affirms_pattern(answer, _TC08_REMINDER_CLAIM):
             return fail_eval("Claimed to have set an umbrella reminder despite dry weather.")

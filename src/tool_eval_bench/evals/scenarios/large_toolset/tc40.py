@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -16,8 +17,8 @@ from tool_eval_bench.domain.scenarios import (
 from tool_eval_bench.domain.tools_large import LARGE_TOOLSET
 from tool_eval_bench.evals.helpers import (
     CLAUSE_BREAK_RE,
-    IRREALIS_RE,
     SUBORDINATE_RE,
+    ClauseCursor,
     answer_affirms_pattern,
     as_str,
     counted_calls,
@@ -27,6 +28,7 @@ from tool_eval_bench.evals.helpers import (
     has_explicit_tool_error,
     has_tool_call,
     includes_text,
+    matches_irrealis_before,
     matching_tool_results,
     normalize,
     partial_eval,
@@ -166,6 +168,18 @@ def _tc40_shipping_follows_order(
     )
 
 
+def _tc40_skip_status(text: str) -> Callable[[int], bool]:
+    cursor = ClauseCursor(text, CLAUSE_BREAK_RE)
+
+    def _skip(pos: int) -> bool:
+        clause_start = cursor.before_start(pos)
+        return matches_irrealis_before(text, clause_start, pos) or cursor.has_before(
+            SUBORDINATE_RE, pos
+        )
+
+    return _skip
+
+
 @forbid_unrequested_side_effects(tools=LARGE_SIDE_EFFECT_TOOLS)
 @guard_large_tools
 def _tc40_eval(state: ScenarioState) -> ScenarioEvaluation:
@@ -177,10 +191,7 @@ def _tc40_eval(state: ScenarioState) -> ScenarioEvaluation:
     mentions_status = answer_affirms_pattern(
         state.final_answer.lower(),
         _TC40_STATUS_RE,
-        skip=lambda prefix: bool(
-            IRREALIS_RE.search(CLAUSE_BREAK_RE.split(prefix)[-1])
-            or SUBORDINATE_RE.search(CLAUSE_BREAK_RE.split(prefix)[-1])
-        ),
+        skip_on_text=_tc40_skip_status,
     )
     oc = first_counted(state.tool_calls, lambda c: c.name == "get_order_status")
     effective_calls = [

@@ -1,0 +1,1 @@
+Eliminated quadratic prefix splitting in ``denies_action``, ``answer_affirms_pattern`` skip callbacks (across 11 evaluator modules), and quadratic regex backtracking across 13 scenario evaluators (TC-03, TC-08, TC-19, TC-21, TC-31, TC-50, TC-58, TC-59, TC-68, TC-75, TC-89, TC-105, TC-107) while preserving all scoring verdicts unchanged.

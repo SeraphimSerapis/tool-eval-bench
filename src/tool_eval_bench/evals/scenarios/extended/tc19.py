@@ -70,7 +70,9 @@ _TC19_INLINE_MARKER = re.compile(
     re.IGNORECASE,
 )
 _TC19_ORDERED_LIST_CUE = re.compile(r"\bin\s+(?:that\s+|message\s+)?order\b|\brespectively\b")
-_TC19_TABLE_SEPARATOR = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$")
+_TC19_TABLE_SEPARATOR = re.compile(
+    r"^\s*+(?:\|\s*+)?:?-{2,}+:?\s*+(?:\|\s*+:?-{2,}+:?\s*+)++(?:\|\s*+)?$"
+)
 _TC19_FENCED_BLOCK = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 _TC19_BULLET_LINE = re.compile(r"^\s*(?:[-•]\s*|\*\s+)(.+)$")
 _TC19_CATEGORY_LIST_HEADER = re.compile(

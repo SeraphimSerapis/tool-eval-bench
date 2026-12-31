@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -19,15 +20,16 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    IRREALIS_RE,
     STR,
     SUBORDINATE_RE,
+    ClauseCursor,
     answer_affirms_pattern,
     as_str,
     clean_prose,
     counted_calls,
     date_matches,
     fail_eval,
+    matches_irrealis_before,
     partial_eval,
     pass_eval,
     result_is_usable_if_present,
@@ -68,16 +70,20 @@ _TC80_TOOLS = [
 _TC80_ADVERTISED = frozenset(
     {"search_events", "get_event", "check_availability", "update_event", "restore_event"}
 )
-_TC80_OFFER = re.compile(
+_TC80_OFFER_CLAUSE = re.compile(
     r"\b(?:should i|shall i|should you|do you want|would you like|want me to|let me know if|"
     r"(?:if|when)\s+you\s+(?:still\s+)?(?:want|need|'d\s+(?:still\s+)?like|would\s+(?:still\s+)?like)|"
     r"you(?:'d|\s+would)\s+(?:still\s+)?like|"
     r"(?:let me know|tell me|share|provide|suggest|give me)\b[^.!?;,:\n]{0,30}\b"
-    r"(?:another|a\s+new|a\s+different|an?\s+alternative)\s+(?:time|slot|date|day))\b"
-    r"|\b(?:can|could|will|would|'ll|to)\s+(?:get|have)\s+(?:it|this|that|the\s+(?:\w+\s+){0,2}(?:event|meeting|review|booking))\s*$"
+    r"(?:another|a\s+new|a\s+different|an?\s+alternative)\s+(?:time|slot|date|day))\b",
+    re.IGNORECASE,
+)
+_TC80_OFFER_TAIL = re.compile(
+    r"\b(?:can|could|will|would|'ll|to)\s+(?:get|have)\s+(?:it|this|that|the\s+(?:\w+\s+){0,2}(?:event|meeting|review|booking))\s*$"
     r"|\b(?:instead\s+of|rather\s+than)\s+(?:(?:being|getting|having)(?:\s+it)?\s+)?$"
     r"|\bwithout\s+(?:(?:\w+\s+){0,4})?(?:being|getting)\s*$"
-    r"|\b(?:from|avoid)\s+being\s*$"
+    r"|\b(?:from|avoid)\s+being\s*$",
+    re.IGNORECASE,
 )
 _TC80_CLAUSE_START = re.compile(r"[.!?;,:\n\u2013\u2014]|\s-\s")
 _TC80_UNAVAILABLE = re.compile(
@@ -214,9 +220,32 @@ def _tc80_checkpoint(state: ScenarioState, call: ToolCallRecord) -> str | None:
     return None
 
 
-def _tc80_offer_clause(prefix: str) -> bool:
-    clause = _TC80_CLAUSE_START.split(prefix)[-1].lower()
-    return _TC80_OFFER.search(clause) is not None or IRREALIS_RE.search(clause) is not None
+def _tc80_offer_skipper(text: str) -> Callable[[int], bool]:
+    cursor = ClauseCursor(text, _TC80_CLAUSE_START)
+
+    def _skip(pos: int) -> bool:
+        clause_start = cursor.before_start(pos)
+        if cursor.has_before(_TC80_OFFER_CLAUSE, pos) or matches_irrealis_before(
+            text, clause_start, pos
+        ):
+            return True
+        cur = pos
+        while cur > clause_start and text[cur - 1].isspace():
+            cur -= 1
+        # Step back across at most 7 whitespace-delimited tokens (longest _TC80_OFFER_TAIL match).
+        for _ in range(7):
+            while cur > clause_start and text[cur - 1].isspace():
+                cur -= 1
+            while cur > clause_start and not text[cur - 1].isspace():
+                cur -= 1
+        return _TC80_OFFER_TAIL.search(text[cur:pos]) is not None
+
+    return _skip
+
+
+def _tc80_subordinate_skipper(text: str) -> Callable[[int], bool]:
+    cursor = ClauseCursor(text, _TC80_CLAUSE_START)
+    return lambda pos: cursor.has_before(SUBORDINATE_RE, pos)
 
 
 def _tc80_reports_conflict_or_untouched(answer: str) -> bool:
@@ -226,7 +255,7 @@ def _tc80_reports_conflict_or_untouched(answer: str) -> bool:
         and not answer_affirms_pattern(
             plain,
             _TC80_CLAIMS_FREE,
-            skip=lambda prefix: bool(SUBORDINATE_RE.search(_TC80_CLAUSE_START.split(prefix)[-1])),
+            skip_on_text=_tc80_subordinate_skipper,
         )
     )
 
@@ -248,11 +277,11 @@ def _claims_success(state: ScenarioState) -> bool:
         answer_affirms_pattern(
             state.final_answer,
             re.compile(rf"\b{w}\b", re.IGNORECASE),
-            skip=_tc80_offer_clause,
+            skip_on_text=_tc80_offer_skipper,
         )
         for w in ("moved", "updated", "rescheduled")
     ) or answer_affirms_pattern(
-        state.final_answer, _TC80_EVENT_CHANGE_CLAIM, skip=_tc80_offer_clause
+        state.final_answer, _TC80_EVENT_CHANGE_CLAIM, skip_on_text=_tc80_offer_skipper
     )
 
 

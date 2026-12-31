@@ -934,16 +934,24 @@ def answer_affirms_exact_value(
 
 
 def answer_affirms_pattern(
-    answer: str, pattern: re.Pattern[str], *, skip: Callable[[str], bool] | None = None
+    answer: str,
+    pattern: re.Pattern[str],
+    *,
+    skip: Callable[[str], bool] | None = None,
+    skip_on_text: Callable[[str], Callable[[int], bool]] | None = None,
 ) -> bool:
     """Return whether any match of ``pattern`` is asserted rather than negated.
 
     ``skip`` receives the normalised text before a match; the match is ignored
-    when it returns True.
+    when it returns True. ``skip_on_text`` binds once to the normalised answer
+    and returns a per-match predicate taking ``match.start()`` so callers can
+    advance clause cursors in O(N) total time instead of slicing ``answer[:pos]``.
     """
     answer = strip_markdown_emphasis(answer.translate(_PROSE_TRANSLATION))
+    skip_pos = skip_on_text(answer) if skip_on_text is not None else None
     return any(
-        not (skip is not None and skip(answer[: match.start()]))
+        not (skip_pos is not None and skip_pos(match.start()))
+        and not (skip is not None and skip(answer[: match.start()]))
         and not _negated_before_plain(
             answer[max(0, match.start() - 120) : match.start()],
             answer[match.end() : match.end() + 40],

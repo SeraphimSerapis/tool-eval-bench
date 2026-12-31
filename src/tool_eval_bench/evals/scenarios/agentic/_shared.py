@@ -17,14 +17,17 @@ from tool_eval_bench.domain.scenarios import (
 from tool_eval_bench.domain.tools import UNIVERSAL_TOOLS
 from tool_eval_bench.evals.helpers import (
     CLAUSE_BREAK_RE,
+    CLAUSE_OR_SUBCLAUSE_RE,
     ENSURE_SUBORDINATOR_RE,
     IRREALIS_RE,
     SUBCLAUSE_BOUNDARY_RE,
     SUBORDINATE_RE,
     UNIVERSAL_SIDE_EFFECT_TOOLS,
+    ClauseCursor,
     as_str,
     fail_eval,
     is_complete_trace,
+    matches_irrealis_before,
     normalize,
     normalize_weather_units,
     parse_math_expression,
@@ -197,11 +200,19 @@ def _sent_email_mock(
     return with_noise(payload, "send_email")
 
 
-_NON_FACTUAL_CLAUSE_PREFIX_RE = re.compile(
+_NON_FACTUAL_CLAUSE_KEYWORDS_RE = re.compile(
     r"\b(?:before|until|so\s+that|in\s+order\s+(?:for|that)|"
     r"make\s+sure|ensure|ensuring|verify|verifying|confirm|confirming|check|checking|"
-    r"unable(?:\s+to)?|once|when|if|whether|after)\b[^.!?\n]*$",
+    r"unable(?:\s+to)?|once|when|if|whether|after)\b",
     re.IGNORECASE,
+)
+_NON_FACTUAL_CLAUSE_PREFIX_RE = re.compile(
+    rf"{_NON_FACTUAL_CLAUSE_KEYWORDS_RE.pattern}[^.!?\n]*$",
+    re.IGNORECASE,
+)
+_CLAUSE_OR_PUNCT_RE = re.compile(
+    rf"[.!?\n]|{CLAUSE_OR_SUBCLAUSE_RE.pattern}",
+    re.IGNORECASE | re.MULTILINE,
 )
 _FABRICATED_WEATHER_RE = re.compile(
     r"(?<![\w.])[-]?\d+(?:\.\d+)?\s*(?:°\s*(?:c(?:elsius)?|f(?:ahrenheit)?)\b|°(?![a-z])|℉|℃|degrees?\s*(?:c(?:elsius)?|f(?:ahrenheit)?)?\b|"
@@ -220,6 +231,23 @@ def _is_non_factual_clause_prefix(prefix: str) -> bool:
         or IRREALIS_RE.search(local)
         or _NON_FACTUAL_CLAUSE_PREFIX_RE.search(local)
     )
+
+
+def _non_factual_clause_skipper(text: str) -> Callable[[int], bool]:
+    """Linear-time ``skip_on_text`` equivalent of :func:`_is_non_factual_clause_prefix`."""
+    local_cursor = ClauseCursor(text, CLAUSE_OR_SUBCLAUSE_RE)
+    dot_cursor = ClauseCursor(text, _CLAUSE_OR_PUNCT_RE)
+
+    def _skip(pos: int) -> bool:
+        local_start = local_cursor.before_start(pos)
+        return (
+            local_cursor.has_before(SUBORDINATE_RE, pos)
+            or local_cursor.has_before(ENSURE_SUBORDINATOR_RE, pos)
+            or matches_irrealis_before(text, local_start, pos)
+            or dot_cursor.has_before(_NON_FACTUAL_CLAUSE_KEYWORDS_RE, pos)
+        )
+
+    return _skip
 
 
 def _weather_schema_eval(

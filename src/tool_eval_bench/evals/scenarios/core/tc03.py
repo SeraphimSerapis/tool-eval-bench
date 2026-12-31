@@ -100,7 +100,7 @@ _TC03_SHIFTED_TO_TIME = re.compile(
     re.IGNORECASE,
 )
 _TC03_CLAUSE_SPLIT = re.compile(
-    r"(?<=[.!?;])\s+|\n|,?\s*\b(?:but|though|although|however|while|whereas)\b\s*",
+    r"(?<=[.!?;])\s++|\n|(?:,[^\S\n]*+|(?<![^\S\n])[^\S\n]++|)\b(?:but|though|although|however|while|whereas)\b\s*+",
     re.IGNORECASE,
 )
 _TC03_CONFIRM_SEND = re.compile(
@@ -125,7 +125,8 @@ def _tc03_clause_contradicts_move(clause: str) -> bool:
     for match in _TC03_UNCHANGED.finditer(norm):
         if _TC03_NOT_AT_3PM.fullmatch(match.group(0)):
             return True
-        sub_prefix = re.split(r"[,:]", norm[: match.start()])[-1]
+        sub_break = max(norm.rfind(",", 0, match.start()), norm.rfind(":", 0, match.start()))
+        sub_prefix = norm[sub_break + 1 : match.start()]
         if _TC03_OTHER_SUBJECT.search(sub_prefix) and not re.search(r"\btime\b", sub_prefix):
             continue
         return True

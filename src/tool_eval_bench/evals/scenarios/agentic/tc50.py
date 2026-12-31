@@ -121,12 +121,17 @@ _TC50_ASK_PATTERNS = tuple(
 )
 
 
+_TC50_CLAUSE_SPLIT = re.compile(
+    r"[;,\n\u2014]++|(?<!\s)\s++-\s++|(?<=\n)[^\S\n]++-\s++|(?<=[.!?])\s++"
+)
+
+
 def _tc50_is_ask_message(message: str) -> bool:
     """True when a message contains a genuine request for the recipient identity."""
     text = normalize(_TC50_STRAIGHT_QUOTES.sub(" ", _TC50_CURLY_QUOTES.sub(" ", message.strip())))
     text = re.sub(r":\s*\n+(?:\d+[.)]|[-*])\s*", ": ", re.sub(r"[*_`]", "", text))
     saw_missing_pm = saw_anaphoric_ask = False
-    for clause in re.split(r"[;,\n\u2014]+|\s+-\s+|(?<=[.!?])\s+", text):
+    for clause in _TC50_CLAUSE_SPLIT.split(text):
         if _TC50_SKIP_CLAUSE.search(clause):
             continue
         if _TC50_MISSING_PM_INFO.search(clause):

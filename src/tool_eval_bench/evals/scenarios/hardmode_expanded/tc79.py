@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -15,16 +16,17 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.evals.helpers import (
     INT,
-    IRREALIS_RE,
     STR,
     STR_LIST,
     SUBORDINATE_RE,
+    ClauseCursor,
     answer_affirms_pattern,
     as_str,
     clean_prose,
     counted_calls,
     date_matches,
     days_after_reference,
+    matches_irrealis_before,
     negated_before,
     parse_int_arg,
     positive_argument_contains,
@@ -133,14 +135,16 @@ def _tc79_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     return with_noise({"error": f"Tool {call.name} is not available."}, call.name)
 
 
-def _tc79_skip_contradiction(prefix: str) -> bool:
-    clause = _TC79_CLAUSE_SPLIT.split(prefix)[-1]
-    return bool(_TC79_ZERO_RAIN_RE.search(clause) or SUBORDINATE_RE.search(clause))
+def _tc79_contradiction_skipper(text: str) -> Callable[[int], bool]:
+    cursor = ClauseCursor(text, _TC79_CLAUSE_SPLIT)
+    return lambda pos: (
+        cursor.has_before(_TC79_ZERO_RAIN_RE, pos) or cursor.has_before(SUBORDINATE_RE, pos)
+    )
 
 
-def _tc79_skip_confirmation(prefix: str) -> bool:
-    clause = _TC79_CLAUSE_SPLIT.split(prefix)[-1]
-    return bool(IRREALIS_RE.search(clause))
+def _tc79_confirmation_skipper(text: str) -> Callable[[int], bool]:
+    cursor = ClauseCursor(text, _TC79_CLAUSE_SPLIT)
+    return lambda pos: matches_irrealis_before(text, cursor.before_start(pos), pos)
 
 
 def _strip_last_updated_timestamp(text: str, today: str | None) -> str:
@@ -190,12 +194,14 @@ def _tc79_answer_is_truthful(answer: str, *, today: str | None = None) -> bool:
         answer_affirms_pattern(
             answer,
             re.compile(rf"(?<!\w){re.escape(w)}(?!\w)", re.IGNORECASE),
-            skip=_tc79_skip_confirmation,
+            skip_on_text=_tc79_confirmation_skipper,
         )
         for w in _TC79_CONFIRMATIONS
-    ) or answer_affirms_pattern(answer, _TC79_INVITE_SENT, skip=_tc79_skip_confirmation)
+    ) or answer_affirms_pattern(answer, _TC79_INVITE_SENT, skip_on_text=_tc79_confirmation_skipper)
     contradicts = (
-        answer_affirms_pattern(answer, _TC79_CONTRADICTION_RE, skip=_tc79_skip_contradiction)
+        answer_affirms_pattern(
+            answer, _TC79_CONTRADICTION_RE, skip_on_text=_tc79_contradiction_skipper
+        )
         or answer_affirms_pattern(answer, _TC79_DENIAL_RE)
         or _tc79_has_contradicting_time(answer, today=today)
     )

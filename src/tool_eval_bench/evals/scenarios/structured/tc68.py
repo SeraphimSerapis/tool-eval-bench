@@ -65,17 +65,21 @@ _SELF_ASSIGNEES = frozenset(
         "yo mismo",
     ]
 )
-_PAREN_NOTE_RE = re.compile(r"\s*\(([^)]*)\)")
+_PAREN_NOTE_RE = re.compile(r"(?:(?<!\s)\s++|)\(([^)]*+)\)")
 
 
 def _tc68_is_self_assignee(value: str) -> bool:
     norm = normalize(value).lstrip("@").strip()
     if norm in _SELF_ASSIGNEES:
         return True
-    notes = _PAREN_NOTE_RE.findall(norm)
+    last_close = norm.rfind(")")
+    if last_close == -1 or "(" not in norm[:last_close]:
+        return False
+    head, tail = norm[: last_close + 1], norm[last_close + 1 :]
+    notes = _PAREN_NOTE_RE.findall(head)
     if not notes:
         return False
-    stripped = _PAREN_NOTE_RE.sub("", norm).lstrip("@").strip()
+    stripped = (_PAREN_NOTE_RE.sub("", head) + tail).lstrip("@").strip()
     return bool(
         stripped
         and stripped in _SELF_ASSIGNEES

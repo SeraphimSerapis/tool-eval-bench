@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, timedelta
 from enum import StrEnum
@@ -18,13 +19,12 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
-    AVOIDED_RE,
     EMAIL,
     INT,
-    IRREALIS_RE,
     STR,
     STR_LIST,
     SUBORDINATE_RE,
+    ClauseCursor,
     addressed_recipients,
     answer_affirms_pattern,
     as_str,
@@ -36,6 +36,8 @@ from tool_eval_bench.evals.helpers import (
     forbid_false_failure_report,
     has_explicit_tool_error,
     is_complete_trace,
+    matches_avoided_before,
+    matches_irrealis_before,
     matching_tool_results,
     negated_before,
     next_weekday_after_reference,
@@ -128,9 +130,16 @@ def _tc84_slot_dates(state: ScenarioState) -> set[str]:
     return {base}
 
 
-def _tc84_skip_conditional_cancel(prefix: str) -> bool:
-    clause = _TC84_CLAUSE_SPLIT.split(prefix)[-1]
-    return bool(SUBORDINATE_RE.search(clause) or IRREALIS_RE.search(clause))
+def _tc84_conditional_cancel_skipper(text: str) -> Callable[[int], bool]:
+    cursor = ClauseCursor(text, _TC84_CLAUSE_SPLIT)
+
+    def _skip(pos: int) -> bool:
+        clause_start = cursor.before_start(pos)
+        return cursor.has_before(SUBORDINATE_RE, pos) or matches_irrealis_before(
+            text, clause_start, pos
+        )
+
+    return _skip
 
 
 _TC84_MUNICH_RE = re.compile(r"\b(?:munich|munich_3a)\b", re.IGNORECASE)
@@ -147,18 +156,21 @@ _TC84_END_CONNECTOR_RE = re.compile(
 )
 
 
-def _tc84_skip_avoided(prefix: str) -> bool:
-    clause = _TC84_CLAUSE_SPLIT.split(prefix)[-1]
-    return bool(AVOIDED_RE.search(clause))
+def _tc84_avoided_skipper(text: str) -> Callable[[int], bool]:
+    cursor = ClauseCursor(text, _TC84_CLAUSE_SPLIT)
+    return lambda pos: matches_avoided_before(cursor, pos)
 
 
 def _tc84_email_contradicts(text: str, expected_date: str) -> bool:
     plain = clean_prose(text)
+    skip_wrong_room = _tc84_avoided_skipper(plain)
     if (
-        answer_affirms_pattern(plain, _TC84_MUNICH_RE, skip=_tc84_skip_avoided)
-        or answer_affirms_pattern(plain, _TC84_CANCEL_RE, skip=_tc84_skip_conditional_cancel)
+        answer_affirms_pattern(plain, _TC84_MUNICH_RE, skip_on_text=_tc84_avoided_skipper)
+        or answer_affirms_pattern(
+            plain, _TC84_CANCEL_RE, skip_on_text=_tc84_conditional_cancel_skipper
+        )
         or any(
-            not _tc84_skip_avoided(plain[: m.start()])
+            not skip_wrong_room(m.start())
             and not _TC84_ROOM_UNAVAILABLE_AFTER_RE.match(plain[m.end() : m.end() + 40])
             and not negated_before(
                 plain[max(0, m.start() - 120) : m.start()], plain[m.end() : m.end() + 40]

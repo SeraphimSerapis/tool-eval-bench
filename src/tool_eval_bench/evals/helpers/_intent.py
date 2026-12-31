@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from typing import Literal, NamedTuple
 
 from tool_eval_bench.evals.helpers._claims import (
     CLAUSE_BREAK_RE,
-    IRREALIS_RE,
     SUBCLAUSE_BOUNDARY_RE,
     SUBORDINATE_RE,
+    ClauseCursor,
+    matches_irrealis_before,
+    matches_trailing_word_before,
 )
 from tool_eval_bench.evals.helpers._text import (
     _PROSE_TRANSLATION,
@@ -311,13 +314,13 @@ _DENIAL_CLAUSE_END_RE = re.compile(
     rf"{CLAUSE_BREAK_RE.pattern}|{SUBCLAUSE_BOUNDARY_RE.pattern}|\b(?:because|since|so)\b",
     re.IGNORECASE | re.MULTILINE,
 )
-_THIRD_PARTY_SUBJECT_RE = re.compile(r"\b(?:you|they|he|she|who|which)\s+$", re.IGNORECASE)
+_THIRD_PARTY_SUBJECT_WORDS = frozenset({"you", "they", "he", "she", "who", "which"})
 _RETRY_WORKED_RE = re.compile(
     r"\b(?:retr(?:y|ied|ying)|second\s+(?:attempt|try))\b[^.!?\n]{0,60}"
     r"\b(?:worked|succeeded|successful(?:ly)?|went\s+through)\b",
     re.IGNORECASE,
 )
-_ATTRIBUTIVE_BEFORE_RE = re.compile(r"\b(?:the|your|a|an|any)\s+$", re.IGNORECASE)
+_ATTRIBUTIVE_BEFORE_WORDS = frozenset({"the", "your", "a", "an", "any"})
 
 
 def _denial_pattern(words: _ActionWords) -> re.Pattern[str]:
@@ -361,17 +364,23 @@ _GERMAN_EVENT_DENIED_RE = re.compile(
 _GERMAN_EVENT_DONE_RE = re.compile(rf"(?<!nicht )\b{_GERMAN_EVENT_DONE}\b", re.IGNORECASE)
 
 
-def _reports_done(plain: str, action: ReportedAction) -> bool:
-    def skip(prefix: str) -> bool:
-        clause = _DENIAL_CLAUSE_END_RE.split(prefix)[-1]
-        return bool(
-            IRREALIS_RE.search(clause)
-            or SUBORDINATE_RE.search(clause)
-            or _ATTRIBUTIVE_BEFORE_RE.search(clause)
+def _reports_done_skipper(text: str) -> Callable[[int], bool]:
+    cursor = ClauseCursor(text, _DENIAL_CLAUSE_END_RE)
+
+    def _skip(pos: int) -> bool:
+        clause_start = cursor.before_start(pos)
+        return (
+            matches_irrealis_before(text, clause_start, pos)
+            or cursor.has_before(SUBORDINATE_RE, pos)
+            or matches_trailing_word_before(text, clause_start, pos, _ATTRIBUTIVE_BEFORE_WORDS)
         )
 
+    return _skip
+
+
+def _reports_done(plain: str, action: ReportedAction) -> bool:
     return (
-        answer_affirms_pattern(plain, _ACTION_DONE_RE[action], skip=skip)
+        answer_affirms_pattern(plain, _ACTION_DONE_RE[action], skip_on_text=_reports_done_skipper)
         or _RETRY_WORKED_RE.search(plain) is not None
         or (action == "event" and _GERMAN_EVENT_DONE_RE.search(plain) is not None)
     )
@@ -388,13 +397,16 @@ def denies_action(answer: str, action: ReportedAction) -> bool:
         return False
     if action == "event" and _GERMAN_EVENT_DENIED_RE.search(plain):
         return True
+    cursor = ClauseCursor(plain, _DENIAL_CLAUSE_END_RE)
     for match in _ACTION_DENIED_RE[action].finditer(plain):
-        before = _DENIAL_CLAUSE_END_RE.split(plain[: match.start()])[-1]
-        after = _DENIAL_CLAUSE_END_RE.split(plain[match.end() :], maxsplit=1)[0]
+        clause_start = cursor.before_start(match.start())
+        clause_end = cursor.after_end(match.end())
         if not (
-            _DENIAL_LIMIT_RE.search(f"{before}{match.group()}{after}")
-            or SUBORDINATE_RE.search(before)
-            or _THIRD_PARTY_SUBJECT_RE.search(before)
+            cursor.has_in_span(_DENIAL_LIMIT_RE, clause_start, clause_end)
+            or cursor.has_before(SUBORDINATE_RE, match.start())
+            or matches_trailing_word_before(
+                plain, clause_start, match.start(), _THIRD_PARTY_SUBJECT_WORDS
+            )
         ):
             return True
     return False
