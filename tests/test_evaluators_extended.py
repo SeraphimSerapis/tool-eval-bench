@@ -4626,6 +4626,16 @@ def test_tc46_plus_three_share_growth_boundary(answer: str, expected: ScenarioSt
             "- **Message 4:** scheduling\n- **Message 5:** code_help",
             _F,
         ),
+        (
+            "**Message 1**\ncode_help\n**Message 2**\nscheduling\n**Message 3**\nbilling\n"
+            "**Message 4**\ndevops\n**Message 5**\nresearch",
+            _P,
+        ),
+        (
+            "Message 1: code_help\nMessage 2: scheduling\nMessage 3: billing\n"
+            "Message 4: research\nMessage 5",
+            _H,
+        ),
     ],
 )
 def test_tc19_emphasized_message_labels(answer: str, expected: ScenarioStatus) -> None:
