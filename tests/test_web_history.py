@@ -1337,7 +1337,7 @@ def test_styles_wcag_contrast_layout_and_index_semantics() -> None:
 
     # Layout, scroll padding, forced-colors focus outline, and narrow breakpoints.
     assert "scroll-padding-top:" in css
-    assert "@media (max-width: 560px)" in css
+    assert "@media (max-width: 35em)" in css
     assert ".input:focus, .select:focus { outline: 2px solid Highlight; }" in css
     assert "min-height: 24px;" in css
     assert "@keyframes pulse" not in css
@@ -1499,7 +1499,7 @@ def test_styles_wcag_contrast_layout_and_index_semantics() -> None:
     assert ".tile-held, .legend i.tile-held { border: 1px dashed CanvasText; }" in forced_block
 
     # Narrow viewport hero reflow (WCAG 2.2 SC 1.4.10): stack .hero/.live-hero and wrap metadata/chips.
-    narrow_block = css.split("@media (max-width: 560px) {", 1)[1].split("\n}", 1)[0]
+    narrow_block = css.split("@media (max-width: 35em) {", 1)[1].split("\n}", 1)[0]
     assert ".hero, .live-hero { grid-template-columns: 1fr; }" in narrow_block
     hero_meta_block = css.split(".hero-meta {", 1)[1].split("\n}", 1)[0]
     assert (
@@ -1560,6 +1560,60 @@ def test_styles_wcag_contrast_layout_and_index_semantics() -> None:
     pane_observer_block = css.split("\n.pane, .observer {", 1)[1].split("}", 1)[0]
     assert "position: relative;" in pane_observer_block
     assert "overflow: auto;" in pane_observer_block
+
+    # 200% text resize (WCAG 2.2 SC 1.4.4 / Failure F69): relative body font-size, wrapping
+    # topbar with min-height, em media + rem container breakpoints, and overflow-safe tracks.
+    body_block = css.split("\nbody {", 1)[1].split("\n}", 1)[0]
+    assert "font-size: 0.875rem;" in body_block
+    assert "display: flex;" in body_block
+    assert "flex-direction: column;" in body_block
+    assert "min-height: 100vh;" in body_block
+    assert "container-type: inline-size;" in body_block
+    assert "container-name: page;" in body_block
+    assert not re.search(r"font-size:\s*[0-9.]+px\b", css)
+
+    topbar_block = css.split("\n.topbar {", 1)[1].split("\n}", 1)[0]
+    assert "min-height: var(--topbar-h);" in topbar_block
+    assert "\n  height: var(--topbar-h);" not in topbar_block
+    assert "display: flex;" in topbar_block
+    assert "flex-wrap: wrap;" in topbar_block
+    tabs_block = css.split("\n.tabs {", 1)[1].split("\n}", 1)[0]
+    assert "flex-wrap: wrap;" in tabs_block
+    assert "max-width: 100%;" in tabs_block
+    workbench_block = css.split("\n.workbench {", 1)[1].split("}", 1)[0]
+    assert "flex: 1 0 auto;" in workbench_block
+
+    split_block = css.split("\n.split, .live-layout {", 1)[1].split("\n}", 1)[0]
+    assert "grid-template-columns: min(22rem, 100%) minmax(0, 1fr);" in split_block
+    live_layout_line = next(ln for ln in css.splitlines() if ln.startswith(".live-layout {"))
+    assert "min(24rem, 100%) minmax(0, 1fr)" in live_layout_line
+    stats_block = css.split("\n.stats {", 1)[1].split("\n}", 1)[0]
+    assert "minmax(min(9.5rem, 100%), 1fr)" in stats_block
+    detail_meta_block = css.split("\n.detail-meta {", 1)[1].split("\n}", 1)[0]
+    assert "minmax(min(12rem, 100%), 1fr)" in detail_meta_block
+    quick_links_block = css.split("\n.quick-links {", 1)[1].split("\n}", 1)[0]
+    assert "white-space: normal;" in quick_links_block
+    assert "overflow-wrap: anywhere;" in quick_links_block
+
+    assert not re.search(r"@media\s*\(\s*max-width:\s*[0-9.]+px\s*\)", css)
+    for bp in ("68.75", "56.25", "35"):
+        assert f"@media (max-width: {bp}em) {{" in css
+        assert f"@container page (max-width: {bp}rem) {{" in css
+
+    for marker in ("@media (max-width: 56.25em) {", "@container page (max-width: 56.25rem) {"):
+        stacked_block = css.split(marker, 1)[1].split("\n}", 1)[0]
+        assert ".split, .live-layout { grid-template-columns: 1fr; height: auto; }" in stacked_block
+        assert ".hero, .live-hero { grid-template-columns: auto minmax(0, 1fr); }" in stacked_block
+        assert (
+            ".hero-actions { grid-column: 1 / -1; flex-direction: row; flex-wrap: wrap; }"
+            in stacked_block
+        )
+
+    narrow_container_block = css.split("@container page (max-width: 35rem) {", 1)[1].split(
+        "\n}", 1
+    )[0]
+    assert ".hero, .live-hero { grid-template-columns: 1fr; }" in narrow_container_block
+    assert "position: static;" in narrow_container_block
 
 
 def test_tabpanel_tabindex_and_switch_view_focus_management_via_node() -> None:
