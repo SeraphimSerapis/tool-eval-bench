@@ -534,3 +534,21 @@ def test_release_and_contributing_docs_match_sdist_and_bundled_asset_smoke_check
         r"Docker,\s+wheel,\s+and\s+sdist\s+packaging\s+checks",
         contributing,
     ), "CONTRIBUTING.md must describe Docker, wheel, and sdist packaging checks"
+
+
+def test_hf_optional_dependency_and_lockfile_pin_patched_pyarrow() -> None:
+    """Keep pyarrow >= 26.0.1 in [hf] and uv.lock (Brotli decoder CVE-2026-111497)."""
+    with (ROOT / "pyproject.toml").open("rb") as fh:
+        pyproject = tomllib.load(fh)
+    hf_deps = pyproject["project"]["optional-dependencies"]["hf"]
+    assert "pyarrow>=26.0.1" in hf_deps
+
+    with (ROOT / "uv.lock").open("rb") as fh:
+        lock = tomllib.load(fh)
+    pyarrow_versions = [
+        pkg["version"] for pkg in lock.get("package", []) if pkg.get("name") == "pyarrow"
+    ]
+    assert pyarrow_versions, "pyarrow missing from uv.lock"
+    for ver in pyarrow_versions:
+        parts = tuple(int(p) for p in ver.split(".")[:3])
+        assert parts >= (26, 0, 1), f"uv.lock resolves vulnerable pyarrow {ver}"
