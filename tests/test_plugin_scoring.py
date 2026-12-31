@@ -14,7 +14,9 @@ from tool_eval_bench.domain.adapters import ChatCompletionResult
 from tool_eval_bench.domain.plugin import (
     BenchmarkPlugin,
     BenchmarkResult,
+    ParsedThinkOutput,
     final_answer_text,
+    parse_thinking,
     strip_thinking,
 )
 from tool_eval_bench.domain.plugin import (
@@ -2502,3 +2504,216 @@ def test_mcq_negated_selection_guard_linear_time() -> None:
     assert mmlu_extract(hostile) == ("B", "first_letter")
     assert mmlu_pro_extract(hostile) == ("B", "first_letter")
     assert time.perf_counter() - t0 < 0.25
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("", ParsedThinkOutput(visible="", closed_thoughts=(), has_unclosed_think=False)),
+        (
+            "plain answer",
+            ParsedThinkOutput(visible="plain answer", closed_thoughts=(), has_unclosed_think=False),
+        ),
+        (
+            "<THINK>a</THINK>42",
+            ParsedThinkOutput(visible="42", closed_thoughts=("a",), has_unclosed_think=False),
+        ),
+        (
+            '<Think attr="x">step 1</THINK>\n  42',
+            ParsedThinkOutput(visible="42", closed_thoughts=("step 1",), has_unclosed_think=False),
+        ),
+        (
+            '<think\nmode="deep">a\nb</think>c',
+            ParsedThinkOutput(visible="c", closed_thoughts=("a\nb",), has_unclosed_think=False),
+        ),
+        (
+            "  <think>first</think>\n  <think>second</think>  answer",
+            ParsedThinkOutput(
+                visible="answer",
+                closed_thoughts=("first", "second"),
+                has_unclosed_think=False,
+            ),
+        ),
+        (
+            "  A <think>mid</think>  B  ",
+            ParsedThinkOutput(
+                visible="  A   B  ", closed_thoughts=("mid",), has_unclosed_think=False
+            ),
+        ),
+        (
+            "<think>outer<think>inner</think>visible",
+            ParsedThinkOutput(
+                visible="visible",
+                closed_thoughts=("outer<think>inner",),
+                has_unclosed_think=False,
+            ),
+        ),
+        (
+            "prefill\n</think>\n42",
+            ParsedThinkOutput(
+                visible="42", closed_thoughts=("prefill\n",), has_unclosed_think=False
+            ),
+        ),
+        (
+            "prefill</think> <think>step2</think> 42",
+            ParsedThinkOutput(
+                visible="42", closed_thoughts=("prefill", "step2"), has_unclosed_think=False
+            ),
+        ),
+        (
+            "prefill</think> <think>unfinished",
+            ParsedThinkOutput(visible="", closed_thoughts=("prefill",), has_unclosed_think=True),
+        ),
+        (
+            "<think/>a</think>done",
+            ParsedThinkOutput(
+                visible="done", closed_thoughts=("<think/>a",), has_unclosed_think=False
+            ),
+        ),
+        (
+            "<think>a</think>  </think>  42",
+            ParsedThinkOutput(
+                visible="</think>  42", closed_thoughts=("a",), has_unclosed_think=False
+            ),
+        ),
+        (
+            "   <think>unclosed",
+            ParsedThinkOutput(visible="   ", closed_thoughts=(), has_unclosed_think=True),
+        ),
+        (
+            "A <think>mid</think> B <think>unclosed",
+            ParsedThinkOutput(visible="A  B ", closed_thoughts=("mid",), has_unclosed_think=True),
+        ),
+        (
+            "A <think>mid</think> B <think ",
+            ParsedThinkOutput(
+                visible="A  B <think ", closed_thoughts=("mid",), has_unclosed_think=False
+            ),
+        ),
+        (
+            "   <think foo",
+            ParsedThinkOutput(
+                visible="   <think foo", closed_thoughts=(), has_unclosed_think=False
+            ),
+        ),
+        (
+            "trailing <think",
+            ParsedThinkOutput(
+                visible="trailing <think", closed_thoughts=(), has_unclosed_think=False
+            ),
+        ),
+        (
+            "<think",
+            ParsedThinkOutput(visible="<think", closed_thoughts=(), has_unclosed_think=False),
+        ),
+        (
+            "<think>a</think><think",
+            ParsedThinkOutput(visible="<think", closed_thoughts=("a",), has_unclosed_think=False),
+        ),
+        (
+            "<thinking>keep</thinking> 42",
+            ParsedThinkOutput(
+                visible="<thinking>keep</thinking> 42",
+                closed_thoughts=(),
+                has_unclosed_think=False,
+            ),
+        ),
+        (
+            "<thinking>keep</thinking> <think>drop</think>42",
+            ParsedThinkOutput(
+                visible="<thinking>keep</thinking> 42",
+                closed_thoughts=("drop",),
+                has_unclosed_think=False,
+            ),
+        ),
+        (
+            "<think<think>drop</think>>after",
+            ParsedThinkOutput(visible="", closed_thoughts=("drop",), has_unclosed_think=True),
+        ),
+        (
+            "A<thi<think>x</think>nk>B",
+            ParsedThinkOutput(visible="A", closed_thoughts=("x",), has_unclosed_think=True),
+        ),
+        (
+            "<think foo </think> bar",
+            ParsedThinkOutput(visible="", closed_thoughts=(), has_unclosed_think=True),
+        ),
+        (
+            "İstanbul <THINK>düşünce 🧠</THINK>42",
+            ParsedThinkOutput(
+                visible="İstanbul 42",
+                closed_thoughts=("düşünce 🧠",),
+                has_unclosed_think=False,
+            ),
+        ),
+        (
+            "İstanbul </think> 答案",
+            ParsedThinkOutput(
+                visible="答案", closed_thoughts=("İstanbul ",), has_unclosed_think=False
+            ),
+        ),
+        (
+            "İstanbul <think>未完成",
+            ParsedThinkOutput(visible="İstanbul ", closed_thoughts=(), has_unclosed_think=True),
+        ),
+    ],
+)
+def test_parse_thinking_edge_cases(text: str, expected: ParsedThinkOutput) -> None:
+    assert parse_thinking(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_parsed", "expected_stripped", "expected_final"),
+    [
+        (
+            "<think>" * 10_000,
+            ParsedThinkOutput(visible="", closed_thoughts=(), has_unclosed_think=True),
+            None,
+            "",
+        ),
+        (
+            "<think>done</think>" + "<think>" * 10_000,
+            ParsedThinkOutput(visible="", closed_thoughts=("done",), has_unclosed_think=True),
+            None,
+            "",
+        ),
+        (
+            "answer <think>done</think>" + "<think>" * 10_000,
+            ParsedThinkOutput(
+                visible="answer ", closed_thoughts=("done",), has_unclosed_think=True
+            ),
+            "answer",
+            "answer",
+        ),
+        (
+            "<think " * 10_000,
+            ParsedThinkOutput(
+                visible="<think " * 10_000, closed_thoughts=(), has_unclosed_think=False
+            ),
+            "<think " * 10_000,
+            "<think " * 10_000,
+        ),
+        (
+            "<think " * 10_000 + "</think>",
+            ParsedThinkOutput(visible="", closed_thoughts=(), has_unclosed_think=True),
+            None,
+            "",
+        ),
+    ],
+)
+def test_parse_thinking_linear_time_adversarial(
+    payload: str,
+    expected_parsed: ParsedThinkOutput,
+    expected_stripped: str | None,
+    expected_final: str,
+) -> None:
+    import time
+
+    t0 = time.perf_counter()
+    assert parse_thinking(payload) == expected_parsed
+    assert strip_thinking(payload) == expected_stripped
+    assert (
+        final_answer_text(ChatCompletionResult(content=payload, finish_reason="stop"))
+        == expected_final
+    )
+    assert time.perf_counter() - t0 < 1.0
