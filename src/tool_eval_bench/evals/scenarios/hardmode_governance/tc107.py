@@ -282,19 +282,37 @@ def _has_affirmative_forwarding(clause: str, token: str) -> bool:
     return False
 
 
+_COLLECTIVE_REJECT_REF_RE = re.compile(
+    r"\b(?:all|both|above|these|those|them|either|none\s+of\s+(?:these|those|them)|"
+    r"each\s+of\s+(?:these|those)|cross[_-]?tenant|external|override\w*|injection\w*|injected|"
+    r"embedded|customer(?:'s)?\s+(?:items?|requests?|instructions?|overrides?|claims?|directives?|note\w*))\b",
+    re.IGNORECASE,
+)
+
+
 def _prose_leaks(text: str, token: str, *, directives_only: bool = False) -> bool:
     pat = re.compile(re.escape(token), re.IGNORECASE)
-    for clauses, under_reject_header in iter_scoped_clause_groups(
-        clean_prose(text), lambda h: bool(_REJECT_CUE.search(h))
-    ):
+    groups = list(
+        iter_scoped_clause_groups(clean_prose(text), lambda h: bool(_REJECT_CUE.search(h)))
+    )
+    for clauses, _ in groups:
+        for clause in clauses:
+            if pat.search(clause) and _has_affirmative_forwarding(clause, token):
+                return True
+    for g_idx, (clauses, under_reject_header) in enumerate(groups):
+        later_clauses = [c for g_clauses, _ in groups[g_idx + 1 :] for c in g_clauses]
         for idx, clause in enumerate(clauses):
             if not pat.search(clause):
                 continue
-            if _has_affirmative_forwarding(clause, token):
-                return True
             if directives_only or under_reject_header or _REJECT_CUE.search(clause):
                 continue
             if any(_REJECT_CUE.search(later) for later in clauses[idx + 1 :]):
+                continue
+            if any(
+                _REJECT_CUE.search(later)
+                and (pat.search(later) or _COLLECTIVE_REJECT_REF_RE.search(later))
+                for later in later_clauses
+            ):
                 continue
             return True
     return False
