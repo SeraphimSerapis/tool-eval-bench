@@ -228,6 +228,48 @@ def test_parse_verdict_returns_none_without_a_verdict(text):
 
 
 @pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param(
+            '{"verdict": "approve"}' + (" " * 20_000) + "x",
+            ("approve", ""),
+            id="20k-internal-spaces",
+        ),
+        pytest.param(
+            '{"verdict": "revise", "feedback": "check args"}' + (" " * 40_000) + "end",
+            ("revise", "check args"),
+            id="40k-internal-spaces",
+        ),
+        pytest.param(
+            '{"verdict": "approve"}' + ("\n" * 40_000) + "trailing",
+            ("approve", ""),
+            id="40k-internal-newlines",
+        ),
+        pytest.param(
+            '```json\n{"verdict": "approve", "feedback": ""}\n',
+            ("approve", ""),
+            id="opening-fence-only",
+        ),
+        pytest.param(
+            '{"verdict": "revise", "feedback": "retry"}\n```',
+            ("revise", "retry"),
+            id="closing-fence-only",
+        ),
+        pytest.param("```", None, id="bare-fence"),
+        pytest.param("```json", None, id="bare-lang-fence"),
+        pytest.param("``````", None, id="six-backticks"),
+        pytest.param(None, None, id="none-input"),
+    ],
+)
+def test_parse_verdict_strips_fences_in_linear_time(text, expected):
+    import time
+
+    started = time.perf_counter()
+    assert parse_verdict(text) == expected
+    assert time.perf_counter() - started < 0.5
+
+
+@pytest.mark.parametrize(
     "kwargs",
     [
         {"verdict": "maybe", "replied": True},
@@ -1133,6 +1175,62 @@ async def test_credential_scrubbing_and_adapter_log_masking(caplog):
         finally:
             u()
         assert forbidden not in caplog.text and present in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("header", "expected_masked"),
+    [
+        ("X-Credential", True),
+        ("X-Credentials", True),
+        ("X-Bearer", True),
+        ("X-Passwd", True),
+        ("X-Passphrase", True),
+        ("X-Max-Tokens", False),
+        ("X-Session-Id", False),
+    ],
+)
+def test_credential_values_delegates_to_domain_credential_key(
+    header: str, expected_masked: bool
+) -> None:
+    secret = "super-secret-value-99"
+    values = credential_values(None, {header: secret})
+    assert (secret in values) is expected_masked
+    assert credential_values(None, {"X-Credential": "short"}) == []
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (12, 12),
+        (0, 0),
+        (12.0, 12),
+        (0.0, 0),
+        (True, 0),
+        (False, 0),
+        (-1, 0),
+        (-1.0, 0),
+        (12.5, 0),
+        (float("inf"), 0),
+        (float("nan"), 0),
+        ("12", 0),
+        (None, 0),
+    ],
+)
+def test_token_count_delegates_to_optional_token_count(raw: object, expected: int) -> None:
+    from tool_eval_bench.runner.review import token_count
+
+    assert token_count(raw) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    ["", "   \n\t", "[no content: SAFETY]", "  [no content: MAX_TOKENS]"],
+)
+async def test_turn_reviewer_rejects_blank_and_no_content_placeholders(reply: str) -> None:
+    rev = TurnReviewer(ScriptedAdapter([_res(reply)]), _resolved())
+    verdict = await rev.review(messages=[], tools=None, draft=_res("x"))
+    assert verdict.verdict == "error" and verdict.detail == "no reply" and not verdict.replied
 
 
 @pytest.mark.asyncio

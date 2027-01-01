@@ -552,3 +552,82 @@ def test_hf_optional_dependency_and_lockfile_pin_patched_pyarrow() -> None:
     for ver in pyarrow_versions:
         parts = tuple(int(p) for p in ver.split(".")[:3])
         assert parts >= (26, 0, 1), f"uv.lock resolves vulnerable pyarrow {ver}"
+
+
+def test_smoke_test_wheel_handles_cp1252_and_strips_force_color(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import sys
+
+    import scripts.smoke_test_wheel as smoke_mod
+
+    monkeypatch.setenv("PYTHONIOENCODING", "cp1252")
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    proc = smoke_mod._run_cli(
+        Path(sys.executable),
+        "-c",
+        (
+            "import os, sys; "
+            "assert os.environ.get('PYTHONIOENCODING') == 'utf-8'; "
+            "assert 'FORCE_COLOR' not in os.environ; "
+            "print('help — detail ↳ ok')"
+        ),
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "help — detail ↳ ok" in proc.stdout
+
+    env = {**os.environ, "PYTHONIOENCODING": "cp1252", "FORCE_COLOR": "1"}
+    smoke_proc = run(  # noqa: S603 -- fixed Python interpreter and repo script path
+        [sys.executable, str(ROOT / "scripts" / "smoke_test_wheel.py")],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        check=False,
+    )
+    assert smoke_proc.returncode == 0, smoke_proc.stderr
+    assert "package smoke test passed:" in smoke_proc.stdout
+
+
+def test_release_notes_writes_utf8_under_cp1252_and_text_streams(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import os
+    import sys
+
+    import scripts.release_notes as release_notes_mod
+
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text(
+        "# Changelog\n\n## [9.9.9] — 2026-05-01\n\n- Fixed `↳` audit arrow & em dash — ok ✅\n",
+        encoding="utf-8",
+    )
+    env = {**os.environ, "PYTHONIOENCODING": "cp1252"}
+    proc = run(  # noqa: S603 -- fixed Python interpreter and repo script path
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "release_notes.py"),
+            "9.9.9",
+            "--changelog",
+            str(changelog),
+        ],
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+    assert proc.stdout.decode("utf-8").strip() == "- Fixed `↳` audit arrow & em dash — ok ✅"
+
+    buf = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(buf, encoding="cp1252"))
+    monkeypatch.setattr(sys, "argv", ["release_notes.py", "9.9.9", "--changelog", str(changelog)])
+    assert release_notes_mod.main() == 0
+    assert buf.getvalue().decode("utf-8").strip() == "- Fixed `↳` audit arrow & em dash — ok ✅"
+
+    text_out = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", text_out)
+    monkeypatch.setattr(sys, "argv", ["release_notes.py", "9.9.9", "--changelog", str(changelog)])
+    assert release_notes_mod.main() == 0
+    assert text_out.getvalue().strip() == "- Fixed `↳` audit arrow & em dash — ok ✅"

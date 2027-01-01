@@ -592,6 +592,51 @@ def test_runners_summaries_handle_closing_selector_filtering_and_redaction(
                 for n, sid in enumerate(order, start=1)
             ]
 
+        class _InfraSvc:
+            async def run_benchmark(
+                self,
+                model,
+                backend,
+                base_url,
+                api_key,
+                scenarios,
+                on_scenario_start=None,
+                on_scenario_result=None,
+                **kw,
+            ):
+                sc = scenarios[0]
+                if on_scenario_start:
+                    await on_scenario_start(sc, 0, 1)
+                await on_scenario_result(
+                    sc,
+                    ScenarioResult(
+                        sc.id,
+                        ScenarioStatus.FAIL,
+                        0,
+                        "",
+                        failure_kind="timeout",
+                    ),
+                    0,
+                    1,
+                )
+                return {"scores": {"final_score": None, "rating": "Withheld"}}
+
+        mp.setattr(commands, "resolve_scenarios", lambda _a: [scs[0]])
+        scored_runners._run_plain(
+            _InfraSvc(),
+            Console(),
+            "m",
+            "Display",
+            "vllm",
+            "url",
+            None,
+            _runner_args(parallel=1),
+        )  # type: ignore[arg-type]
+        infra_out = re.sub(r"\x1b\[[0-9;]*m", "", capsys.readouterr().out)
+        assert "TIMEOUT" in infra_out and "(–/2)" in infra_out
+        assert "excluded from scoring (request timed out)" in infra_out
+        assert "FAIL" not in infra_out and "(0/2)" not in infra_out
+
     agg = {
         "trials": 3,
         "final_score_mean": 80,

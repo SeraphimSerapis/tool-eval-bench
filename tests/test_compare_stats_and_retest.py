@@ -354,6 +354,8 @@ class TestCompareRunsCli:
         compare_runs(con, "run_alpha", "run_beta")
         out = con.file.getvalue()
         for needle in (
+            "⚠ infra",
+            "⚠ 1 excluded",
             "Paired quality delta: +50.00 pts, 95% CI [",
             "3-tier exact sign test: p=1.0000",
             "Excluded infrastructure failures: 1 pair skipped: TC-03",
@@ -364,6 +366,8 @@ class TestCompareRunsCli:
             "McNemar's test:",
         ):
             assert needle in out
+        tc03_line = next(ln for ln in out.splitlines() if "TC-03" in ln and "skip" in ln)
+        assert "⚠ infra" in tc03_line and "❌ 0" not in tc03_line
 
         pack_meta = [
             {

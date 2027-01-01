@@ -14,6 +14,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
 from enum import Enum
 from types import TracebackType
 from typing import Any
@@ -69,6 +70,42 @@ INFRA_LABELS: dict[str, tuple[str, str]] = {
     FailureKind.SERVER_ERROR: ("🛑 SERVER", "yellow"),
 }
 INFRA_FALLBACK_LABEL = ("⚠  INFRA", "yellow")
+
+
+@dataclass(frozen=True, slots=True)
+class FormattedVerdict:
+    """Resolved presentation fields for one scenario result."""
+
+    label: str
+    color: str
+    points: str
+    note: str
+    is_infrastructure: bool
+
+
+def format_result_verdict(
+    result: ScenarioResult, *, redact_held_out: bool = False
+) -> FormattedVerdict:
+    """Resolve verdict label, color, points token, and note for Rich and plain renderers."""
+    infrastructure = result.is_infrastructure_failure
+    if infrastructure:
+        label, color = INFRA_LABELS.get(result.failure_kind or "", INFRA_FALLBACK_LABEL)
+        points = "–"
+    else:
+        label, color = STATUS_LABELS.get(result.status, ("?", "white"))
+        points = str(result.points)
+    if redact_held_out:
+        note = HELD_OUT
+    else:
+        note = infrastructure_note(result) if infrastructure else result.summary
+    return FormattedVerdict(
+        label=label,
+        color=color,
+        points=points,
+        note=note,
+        is_infrastructure=infrastructure,
+    )
+
 
 CATEGORY_COLORS = {
     Category.A: "cyan",
@@ -366,13 +403,7 @@ class BenchmarkDisplay:
 
     def _format_result_line(self, scenario: ScenarioDefinition, result: ScenarioResult) -> str:
         cat_color = CATEGORY_COLORS.get(scenario.category, "white")
-        infrastructure = result.is_infrastructure_failure
-        if infrastructure:
-            label, status_color = INFRA_LABELS.get(result.failure_kind or "", INFRA_FALLBACK_LABEL)
-            points = "–"
-        else:
-            label, status_color = STATUS_LABELS.get(result.status, ("?", "white"))
-            points = str(result.points)
+        verdict = format_result_verdict(result, redact_held_out=self._hides(scenario))
 
         latency_parts: list[str] = []
         if result.ttft_ms is not None:
@@ -385,18 +416,16 @@ class BenchmarkDisplay:
         elif capped:
             latency_parts.append("(turn cap)")
         latency_str = f"  [dim]{' '.join(latency_parts)}[/]" if latency_parts else ""
-        if self._hides(scenario):
-            note_text = HELD_OUT
-        else:
-            note_text = infrastructure_note(result) if infrastructure else result.summary
         note_style = (
-            status_color if (infrastructure or result.status != ScenarioStatus.PASS) else "dim"
+            verdict.color
+            if (verdict.is_infrastructure or result.status != ScenarioStatus.PASS)
+            else "dim"
         )
         return (
             f"  [{cat_color}]●[/] {escape(scenario.id)}  {escape(f'{self._title(scenario):<30s}')}"
-            f"  [{status_color}]{label}[/]  [bold]{points}[/]/2"
+            f"  [{verdict.color}]{verdict.label}[/]  [bold]{verdict.points}[/]/2"
             f"  [dim]{f'{result.duration_seconds:.1f}s':>5s}[/]{latency_str}"
-            f"  [{note_style}]{escape(note_text)}[/]"
+            f"  [{note_style}]{escape(verdict.note)}[/]"
         )
 
     def _build_footer(self) -> Text:

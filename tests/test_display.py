@@ -745,6 +745,93 @@ def test_infrastructure_result_line_formatting() -> None:
     assert "PASS" in pass_txt and "2/2" in pass_txt
 
 
+@pytest.mark.parametrize(
+    ("result", "redact_held_out", "expected_tokens", "forbidden_tokens"),
+    [
+        pytest.param(
+            _timeout_res(kind="timeout"),
+            False,
+            ("TIMEOUT", "(–/2)", "excluded from scoring (request timed out)"),
+            ("FAIL", "(0/2)"),
+            id="timeout",
+        ),
+        pytest.param(
+            _timeout_res(kind="connection_error"),
+            False,
+            ("NO CONN", "(–/2)", "excluded from scoring (connection failed)"),
+            ("FAIL", "(0/2)"),
+            id="connection-error",
+        ),
+        pytest.param(
+            _timeout_res(kind="server_error"),
+            False,
+            ("SERVER", "(–/2)", "excluded from scoring (server error)"),
+            ("FAIL", "(0/2)"),
+            id="server-error",
+        ),
+        pytest.param(
+            _timeout_res(kind="timeout", summary="SECRET_HELD_OUT_INFRA"),
+            True,
+            ("TIMEOUT", "(–/2)", "held out"),
+            ("FAIL", "(0/2)", "SECRET_HELD_OUT_INFRA"),
+            id="held-out-infra",
+        ),
+        pytest.param(
+            _timeout_res(kind=None, status=ScenarioStatus.PASS, points=2, summary="ok"),
+            False,
+            ("PASS", "(2/2)", "ok"),
+            ("(–/2)",),
+            id="normal-pass",
+        ),
+        pytest.param(
+            _timeout_res(kind="missing_step", status=ScenarioStatus.FAIL, points=0, summary="bad"),
+            False,
+            ("FAIL", "(0/2)", "bad"),
+            ("(–/2)",),
+            id="normal-fail",
+        ),
+    ],
+)
+def test_plain_verdict_formats_infrastructure_failures_and_edge_cases(
+    result: ScenarioResult,
+    redact_held_out: bool,
+    expected_tokens: tuple[str, ...],
+    forbidden_tokens: tuple[str, ...],
+) -> None:
+    from types import SimpleNamespace
+
+    from tool_eval_bench.cli.scored_runners import _plain_verdict
+
+    rendered = _plain_verdict(result, redact_held_out=redact_held_out)
+    for token in expected_tokens:
+        assert token in rendered
+    for token in forbidden_tokens:
+        assert token not in rendered
+
+    fallback_infra = SimpleNamespace(
+        status=ScenarioStatus.FAIL,
+        points=0,
+        summary="",
+        failure_kind="unknown_infra_kind",
+        is_infrastructure_failure=True,
+        turn_budget_exceeded=False,
+    )
+    fallback_out = _plain_verdict(fallback_infra)  # type: ignore[arg-type]
+    assert "INFRA" in fallback_out and "(–/2)" in fallback_out
+    assert "excluded from scoring (infrastructure failure)" in fallback_out
+
+    unknown_status = SimpleNamespace(
+        status="mystery",
+        points=0,
+        summary="odd",
+        failure_kind=None,
+        is_infrastructure_failure=False,
+        turn_budget_exceeded=False,
+    )
+    unknown_out = _plain_verdict(unknown_status)  # type: ignore[arg-type]
+    assert unknown_out.startswith("?  (0/2)") and "odd" in unknown_out
+
+
 def test_infrastructure_note_and_timeout_advice() -> None:
     from tool_eval_bench.cli.timeout_advice import (
         infrastructure_note,

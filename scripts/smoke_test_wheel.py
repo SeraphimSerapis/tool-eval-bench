@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import os
 import shutil
 import subprocess
 import sys
@@ -52,11 +53,14 @@ def _resolve_cli(explicit: Path | None) -> Path:
 
 
 def _run_cli(cli: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    env.pop("FORCE_COLOR", None)
     return subprocess.run(  # noqa: S603 -- installed CLI executable path
         [str(cli), *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
+        env=env,
         check=False,
     )
 

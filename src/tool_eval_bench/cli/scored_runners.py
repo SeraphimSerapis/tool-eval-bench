@@ -22,7 +22,7 @@ from tool_eval_bench.cli import display as _display_mod
 from tool_eval_bench.cli import history as _history
 from tool_eval_bench.cli import resume_mode as _resume_mode
 from tool_eval_bench.cli import run_io as _run_io
-from tool_eval_bench.cli.display import decision_audit_line
+from tool_eval_bench.cli.display import decision_audit_line, format_result_verdict
 from tool_eval_bench.cli.headless import emit_run_failed
 from tool_eval_bench.cli.held_out import HELD_OUT
 from tool_eval_bench.cli.held_out import held_out_ids as _held_out_ids
@@ -63,22 +63,23 @@ GREEN, YELLOW, RED, BOLD, DIM, RESET = (
     "\033[2m",
     "\033[0m",
 )
-STATUS_STYLE = {
-    ScenarioStatus.PASS: f"{GREEN}✅ PASS{RESET}",
-    ScenarioStatus.PARTIAL: f"{YELLOW}⚠️  PARTIAL{RESET}",
-    ScenarioStatus.FAIL: f"{RED}❌ FAIL{RESET}",
+_ANSI_COLORS: dict[str, str] = {
+    "green": GREEN,
+    "yellow": YELLOW,
+    "red": RED,
 }
 
 
 def _plain_verdict(result: ScenarioResult, *, redact_held_out: bool = False) -> str:
-    style = STATUS_STYLE.get(result.status, "?")
+    verdict = format_result_verdict(result, redact_held_out=redact_held_out)
+    ansi = _ANSI_COLORS.get(verdict.color)
+    style = f"{ansi}{verdict.label}{RESET}" if ansi else verdict.label
     cap = (
         " [turn cap]"
         if result.turn_budget_exceeded and result.status != ScenarioStatus.PASS
         else ""
     )
-    summary = HELD_OUT if redact_held_out else result.summary
-    return f"{style}  ({result.points}/2){cap} {DIM}{summary}{RESET}"
+    return f"{style}  ({verdict.points}/2){cap} {DIM}{verdict.note}{RESET}"
 
 
 def _is_held_out(scenario: ScenarioDefinition) -> bool:
