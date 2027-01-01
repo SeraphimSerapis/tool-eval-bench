@@ -569,11 +569,14 @@ def test_subcommand_positionals_dash_ids_per_plugin_and_compare_validation(capsy
         ["--top-p", "0"],
         ["--top-p", "1.2"],
         ["--top-p", "nan"],
+        ["--top-p", "inf"],
         ["--min-p", "-0.1"],
         ["--min-p", "1.1"],
         ["--min-p", "nan"],
+        ["--min-p", "inf"],
         ["--repeat-penalty", "0"],
         ["--repeat-penalty", "nan"],
+        ["--repeat-penalty", "inf"],
         ["--baseline-tgs", "0"],
         ["--baseline-tgs", "nan"],
         ["--spec-live-interval", "0"],
@@ -598,6 +601,8 @@ def test_subcommand_positionals_dash_ids_per_plugin_and_compare_validation(capsy
         ["--ifeval-limit", "-1"],
         ["--toolscale-limit", "-1"],
         ["--reference-date", "2026-3-5"],
+        ["--reference-date", "0001-01-01"],
+        ["--reference-date", "9999-12-31"],
     ],
 )
 def test_cli_validate_run_ranges_rejects_invalid_values(monkeypatch, capsys, bad_argv):

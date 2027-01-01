@@ -19,7 +19,6 @@ the published API and is unchanged; nothing here appears in it.
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -35,6 +34,10 @@ from tool_eval_bench.application.reviewer import (
     reviewer_fingerprint_view,
     reviewer_mismatch,
     validate_reviewer,
+)
+from tool_eval_bench.application.validation import (
+    validate_finite_non_negative,
+    validate_finite_positive,
 )
 from tool_eval_bench.domain.engines import ACCEPTED_BACKEND_LABELS, BACKEND_LABELS
 from tool_eval_bench.domain.review import ReviewerSettings
@@ -603,12 +606,8 @@ def validate_run_inputs(
     validate_run_parameters(max_turns=max_turns, error_rate=error_rate, alpha=alpha)
     if concurrency < 1:
         raise ValueError(f"concurrency must be at least 1, got {concurrency!r}")
-    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
-        raise ValueError(
-            f"timeout_seconds must be a finite number greater than 0, got {timeout_seconds!r}"
-        )
-    if not math.isfinite(temperature) or temperature < 0:
-        raise ValueError(f"temperature must be a finite number >= 0, got {temperature!r}")
+    validate_finite_positive(timeout_seconds, "timeout_seconds")
+    validate_finite_non_negative(temperature, "temperature")
 
     parse_reference_date(reference_date, strict=True)
     decision_judge_config(

@@ -13,14 +13,14 @@ plugins (`decision`, `gsm8k`, `ifeval`, `mmlu`, `mmlu-pro`, `needle`, `toolscale
 
 | Layer | Allowed internal imports | Verified modules and notes |
 |---|---|---|
-| `domain` | `domain` | Core types, `domain/engines.py`, `domain/rubric.py`, `domain/redaction.py`, `domain/wire_hygiene.py`, `domain/loop_detection.py`, `domain/stats.py`, `domain/prometheus.py`. |
+| `domain` | `domain` | Core types, `domain/engines.py`, `domain/rubric.py`, `domain/redaction.py`, `domain/wire_hygiene.py`, `domain/loop_detection.py`, `domain/markdown.py`, `domain/mode_summaries.py`, `domain/stats.py`, `domain/prometheus.py`. |
 | `evals` | `domain`, `evals` | `evals/helpers/{_text,_intent,_state,_dates,_mocks,_schemas,_claims}.py`, `evals/milestones.py`, `evals/scenarios/`. |
 | `plugins` | `domain`, `plugins` | `plugins/_runner.py`, `plugins/_mcq.py`, `plugins/hf_utils.py`, `plugins/toolscale/{plugin,aggregate,report}.py`. |
 | `storage` | `domain`, `storage` | `storage/_migrations.py`, `storage/db.py`, `storage/reports/{_common,mode,scenario,summary}.py`, `storage/reports/card/`. |
 | `utils` | `domain`, `utils` | `utils/{sse,json_repair,prometheus,model_discovery,engine_probe,quantization,fingerprint,metadata,urls,tokenizers}.py` (`utils/prometheus.py` re-exports `domain/prometheus.py`). |
 | `adapters` | `domain`, `utils`, `adapters` | `adapters/{openai_compat,gemini,anthropic,systemone,factory,wire_format,http_retry,measurement,requests}.py`. |
 | `runner` | `domain`, `evals`, `utils`, `runner` | `runner/orchestrator/{scenario_runner,loop,turn_handlers,batch,probes,review_hook,scoring,wire}.py`, `runner/{throughput,throughput_prompt,spec_live,spec_metrics,spec_detection,speculative}.py`; `spec_detection.py` imports no other `runner` module; `throughput.py` stays decoupled from `speculative.py`; `runner/service.py` is the sole allowlisted compatibility re-export of `application.service`. |
-| `application` | `adapters`, `application`, `domain`, `evals`, `runner`, `storage`, `utils` | `application/{service,finalization,mode_runs,comparison,decision_audit,run_queries,run_deletion,leaderboard,card_data,run_config,run_context}.py`. |
+| `application` | `adapters`, `application`, `domain`, `evals`, `runner`, `storage`, `utils` | `application/{service,finalization,mode_runs,comparison,decision_audit,run_queries,run_deletion,leaderboard,card_data,run_config,run_context,validation}.py`. |
 | `compare_reports` | `compare_reports` | Standalone leaf layer: `compare_reports/{_common,_html,summary,tool_eval}.py`. |
 | `cli` | `adapters`, `api`, `application`, `cli`, `compare_reports`, `domain`, `evals`, `plugins`, `runner`, `storage`, `utils`, `web` (`FORBIDDEN_MODULES` bars `storage.db`) | `cli/{dispatch,legacy_parser,parser,scored_runners,_events,_live_tty}.py`. DB reads and deletes go through `application/run_queries.py` and `application/run_deletion.py`; `storage.reports` rendering is allowed. |
 | `web` | `adapters`, `application`, `domain`, `evals`, `runner`, `schema`, `utils`, `web` | `web/{app,routes,launcher,probe,live,sanitize,security}.py`, `web/static/`. Must not import `cli`, `storage`, `plugins`, `compare_reports`, or `api`; DB reads and deletes go through `application/run_queries.py` and `application/run_deletion.py`. |
@@ -61,8 +61,10 @@ Read the matching pointer before editing:
   `web/app.py`, use native ES module imports, and build DOM nodes programmatically without HTML
   sinks (`tests/test_web_history.py`, `tests/test_web_security.py`).
 - **Documented counts.** `tests/test_documented_counts.py` asserts exact scenario and category
-  counts in `README.md`, `AGENTS.md`, `docs/cli-reference.md`, `docs/methodology.md`, and
-  `docs/hard-mode.md`.
+  counts in `README.md`, `AGENTS.md`, `docs/cli-reference.md`, `docs/methodology.md`,
+  `docs/hard-mode.md`, `docs/api.md`, `skills/tool-eval-bench/SKILL.md`, and `pyproject.toml`,
+  as well as module maps and schema/rubric versions in `docs/architecture.md`, `docs/api.md`, and
+  `docs/locales.md`.
 
 ## Rubric AST gate (`src/tool_eval_bench/domain/rubric.py`)
 

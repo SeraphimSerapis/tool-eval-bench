@@ -20,13 +20,13 @@ from __future__ import annotations
 import argparse
 import copy
 import logging
-import math
 import os
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from tool_eval_bench.adapters.wire_format import resolve_wire_format
+from tool_eval_bench.application.validation import validate_sampling_ranges
 from tool_eval_bench.cli.command_registry import REVIEWER
 from tool_eval_bench.cli.helpers import parse_json_object_arg, read_prompt_option
 from tool_eval_bench.cli.provider_env import ProviderSettings, resolve_provider
@@ -272,22 +272,21 @@ def _validate_ranges(args: argparse.Namespace, parser: argparse.ArgumentParser) 
     rounds = getattr(args, "reviewer_max_rounds", None)
     if rounds is not None and rounds < 1:
         parser.error(f"--reviewer-max-rounds must be at least 1, got {rounds}")
-    temperature = getattr(args, "reviewer_temperature", None)
-    if temperature is not None and (not math.isfinite(temperature) or temperature < 0):
-        parser.error(f"--reviewer-temperature must be a finite number >= 0, got {temperature}")
-    top_p = getattr(args, "reviewer_top_p", None)
-    if top_p is not None and not (0.0 < top_p <= 1.0):
-        parser.error(f"--reviewer-top-p must be in (0, 1], got {top_p}")
-    min_p = getattr(args, "reviewer_min_p", None)
-    if min_p is not None and not (0.0 <= min_p <= 1.0):
-        parser.error(f"--reviewer-min-p must be between 0 and 1, got {min_p}")
-    for flag, attr in (
-        ("--reviewer-timeout", "reviewer_timeout"),
-        ("--reviewer-repeat-penalty", "reviewer_repeat_penalty"),
-    ):
-        value = getattr(args, attr, None)
-        if value is not None and (not math.isfinite(value) or value <= 0):
-            parser.error(f"{flag} must be a finite number greater than 0, got {value}")
+    try:
+        validate_sampling_ranges(
+            temperature=getattr(args, "reviewer_temperature", None),
+            top_p=getattr(args, "reviewer_top_p", None),
+            min_p=getattr(args, "reviewer_min_p", None),
+            timeout=getattr(args, "reviewer_timeout", None),
+            repeat_penalty=getattr(args, "reviewer_repeat_penalty", None),
+            temperature_label="--reviewer-temperature",
+            top_p_label="--reviewer-top-p",
+            min_p_label="--reviewer-min-p",
+            timeout_label="--reviewer-timeout",
+            repeat_penalty_label="--reviewer-repeat-penalty",
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
 
 def _parse_backend_kwargs(

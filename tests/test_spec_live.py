@@ -1138,9 +1138,11 @@ class TestScrapeAndProbe:
         )
 
         seen_auth: list[str | None] = []
+        seen_ua: list[str | None] = []
 
         def vllm_handler(request: httpx.Request) -> httpx.Response:
             seen_auth.append(request.headers.get("authorization"))
+            seen_ua.append(request.headers.get("user-agent"))
             if request.url.path.endswith("/models"):
                 return httpx.Response(200, json={"data": [{"id": "Qwen/Qwen3-32B"}]})
             if request.url.path.endswith("/version"):
@@ -1164,6 +1166,8 @@ class TestScrapeAndProbe:
                 *a, **{**kw, "transport": httpx.MockTransport(vllm_handler)}
             ),
         )
+        from tool_eval_bench.utils.headers import USER_AGENT
+
         info = await probe_server_spec_info(
             "http://localhost:8000/v1", api_key="secret-token", primary_model="Qwen3-32B"
         )
@@ -1174,6 +1178,60 @@ class TestScrapeAndProbe:
             info.num_speculative_tokens,
         ) == ("Qwen/Qwen3-32B", "eagle3", "Qwen/Qwen3-0.6B-Eagle3", 5)
         assert seen_auth == ["Bearer secret-token", "Bearer secret-token"]
+        assert seen_ua == [USER_AGENT, USER_AGENT]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("models_payload", "primary_model", "expected_target"),
+        [
+            # Draft/prefix model listed first: exact match picks target, never draft.
+            (
+                {"data": [{"id": "Qwen/Qwen3-0.6B"}, {"id": "Qwen/Qwen3-35B"}]},
+                "Qwen/Qwen3-35B",
+                "Qwen/Qwen3-35B",
+            ),
+            # Unmatched multi-model listing stays None instead of falling back to entry 0.
+            (
+                {"data": [{"id": "Qwen/Qwen3-0.6B"}, {"id": "Qwen/Qwen3-35B"}]},
+                "unknown",
+                None,
+            ),
+            # Prefix substring alone must not match across a multi-model listing.
+            (
+                {"data": [{"id": "Qwen/Qwen3-0.6B"}, {"id": "Qwen/Qwen3-35B"}]},
+                "Qwen3-35B",
+                None,
+            ),
+            # Sole entry with empty id leaves target_model_name as None.
+            ({"data": [{"id": ""}]}, "unknown", None),
+        ],
+    )
+    async def test_probe_multi_model_selection_avoids_draft_fallback(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        models_payload: dict[str, object],
+        primary_model: str,
+        expected_target: str | None,
+    ) -> None:
+        from tool_eval_bench.utils.headers import USER_AGENT
+
+        real_client = httpx.AsyncClient
+        seen_ua: list[str | None] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen_ua.append(request.headers.get("user-agent"))
+            if request.url.path.endswith("/models"):
+                return httpx.Response(200, json=models_payload)
+            return httpx.Response(404)
+
+        monkeypatch.setattr(
+            spec_live.httpx,
+            "AsyncClient",
+            lambda *a, **kw: real_client(*a, **{**kw, "transport": httpx.MockTransport(handler)}),
+        )
+        info = await probe_server_spec_info("http://localhost:8000/v1", primary_model=primary_model)
+        assert info.target_model_name == expected_target
+        assert seen_ua == [USER_AGENT, USER_AGENT]
 
     @pytest.mark.asyncio
     async def test_probe_handles_connection_failure(self):
@@ -1343,3 +1401,37 @@ def test_spec_detection_and_spec_metrics_table_parity(
         )
         == "eagle"
     )
+
+
+@pytest.mark.parametrize(
+    ("scrape", "expected_backend"),
+    [
+        ("flare_active_requests 2\n", "flare"),
+        ("splash_requests_running 1\n", "splash"),
+        ("strata:requests_running 1\n", "strata"),
+    ],
+)
+def test_parse_snapshot_fallback_backends_and_llamacpp_per_position(
+    scrape: str, expected_backend: str
+) -> None:
+    snap = spec_live._parse_snapshot(scrape)
+    assert snap.spec_backend == expected_backend
+    for removed in (
+        "llamacpp_per_position_counters",
+        "flare_metrics_present",
+        "splash_metrics_present",
+        "strata_metrics_present",
+    ):
+        assert not hasattr(snap, removed)
+
+    lc_scrape = (
+        "llamacpp:spec_decode_num_draft_tokens_total 10\n"
+        "llamacpp:spec_decode_num_accepted_tokens_total 6\n"
+        'llamacpp:spec_decode_num_accepted_tokens_per_pos{position="0"} 4\n'
+        'llamacpp:spec_decode_num_accepted_tokens_per_pos{position="1"} 2\n'
+    )
+    lc_snap = spec_live._parse_snapshot(lc_scrape)
+    assert lc_snap.spec_backend == "llamacpp"
+    assert lc_snap.per_position_counters == {0: 4.0, 1: 2.0}
+    assert lc_snap.llamacpp_accepted_tokens == 6.0
+    assert lc_snap.llamacpp_draft_tokens == 10.0

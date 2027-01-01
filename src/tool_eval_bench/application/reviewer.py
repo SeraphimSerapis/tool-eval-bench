@@ -9,13 +9,16 @@ the persisted run config.
 from __future__ import annotations
 
 import logging
-import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from tool_eval_bench.adapters.wire_format import WIRE_FORMATS, resolve_wire_format
+from tool_eval_bench.application.validation import (
+    validate_finite_non_negative,
+    validate_finite_positive,
+)
 from tool_eval_bench.domain.adapters import ChatCompletionResult
 from tool_eval_bench.domain.review import (
     CONVERSATION_KEYS,
@@ -156,24 +159,10 @@ def validate_reviewer(reviewer: ReviewerSettings) -> None:
     rounds = reviewer.max_rounds
     if isinstance(rounds, bool) or not isinstance(rounds, int) or rounds < 1:
         raise ValueError(f"reviewer max_rounds must be an integer >= 1, got {rounds!r}")
-    temperature = reviewer.temperature
-    if temperature is not None and (
-        isinstance(temperature, bool)
-        or not isinstance(temperature, int | float)
-        or not math.isfinite(temperature)
-        or temperature < 0
-    ):
-        raise ValueError(f"reviewer temperature must be a finite number >= 0, got {temperature!r}")
-    timeout = reviewer.timeout_seconds
-    if timeout is not None and (
-        isinstance(timeout, bool)
-        or not isinstance(timeout, int | float)
-        or not math.isfinite(timeout)
-        or timeout <= 0
-    ):
-        raise ValueError(
-            f"reviewer timeout_seconds must be a finite number greater than 0, got {timeout!r}"
-        )
+    if reviewer.temperature is not None:
+        validate_finite_non_negative(reviewer.temperature, "reviewer temperature")
+    if reviewer.timeout_seconds is not None:
+        validate_finite_positive(reviewer.timeout_seconds, "reviewer timeout_seconds")
     seed = reviewer.seed
     if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
         raise ValueError(f"reviewer seed must be an integer, got {seed!r}")

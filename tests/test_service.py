@@ -679,15 +679,15 @@ def test_claim_run_fallback_repository_enforces_completed_and_running_guards() -
 
     with pytest.raises(ValueError, match="already completed"):
         BenchmarkService(repo=_FallbackRepo({"status": "completed"}), reporter=None)._claim_run(  # type: ignore[arg-type]
-            "r1", "m", {}, {}
+            "r1", {}, {}
         )
     with pytest.raises(ValueError, match="already running"):
         BenchmarkService(repo=_FallbackRepo({"status": "running"}), reporter=None)._claim_run(  # type: ignore[arg-type]
-            "r1", "m", {}, {}
+            "r1", {}, {}
         )
     ok_repo = _FallbackRepo({"status": "running"})
     BenchmarkService(repo=ok_repo, reporter=None)._claim_run(  # type: ignore[arg-type]
-        "r1", "m", {}, {}, allow_running=True
+        "r1", {}, {}, allow_running=True
     )
     assert len(ok_repo.upserted) == 1
 

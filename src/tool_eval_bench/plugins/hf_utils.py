@@ -119,6 +119,79 @@ def _wait_for_retry(
     time.sleep(wait)
 
 
+def _http_error_status_and_retry_after(
+    exc: httpx.HTTPStatusError | urllib.error.HTTPError,
+) -> tuple[int, str | None]:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code, exc.response.headers.get("Retry-After")
+    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+    return exc.code, retry_after
+
+
+def _run_retry_loop(
+    url: str,
+    fetch_bytes: Callable[[], bytes],
+    *,
+    max_retries: int,
+    on_retry: OnRetry | None,
+) -> dict[str, Any]:
+    backoff = _INITIAL_BACKOFF_S
+    for attempt in range(1, max_retries + 1):
+        try:
+            return _decode_json_object(fetch_bytes(), url)
+        except (httpx.HTTPStatusError, urllib.error.HTTPError) as exc:
+            status_code, retry_after = _http_error_status_and_retry_after(exc)
+            if status_code == 429:
+                wait = _parse_retry_after(retry_after, backoff)
+                if attempt < max_retries:
+                    _wait_for_retry(
+                        attempt=attempt,
+                        max_retries=max_retries,
+                        wait=wait,
+                        on_retry=on_retry,
+                        log_fmt=(
+                            "HTTP 429 (rate limited) on attempt %d/%d — waiting %.1fs before retry"
+                        ),
+                        log_args=(attempt, max_retries, wait),
+                    )
+                    backoff = min(backoff * 2, _MAX_BACKOFF_S)
+                    continue
+                raise
+            if status_code >= 500 and attempt < max_retries:
+                _wait_for_retry(
+                    attempt=attempt,
+                    max_retries=max_retries,
+                    wait=backoff,
+                    on_retry=on_retry,
+                    log_fmt="HTTP %d on attempt %d/%d — waiting %.1fs",
+                    log_args=(status_code, attempt, max_retries, backoff),
+                )
+                backoff = min(backoff * 2, _MAX_BACKOFF_S)
+                continue
+            raise
+        except (
+            httpx.TransportError,
+            TimeoutError,
+            OSError,
+            http.client.IncompleteRead,
+            json.JSONDecodeError,
+            UnicodeDecodeError,
+        ) as exc:
+            if attempt < max_retries:
+                _wait_for_retry(
+                    attempt=attempt,
+                    max_retries=max_retries,
+                    wait=backoff,
+                    on_retry=on_retry,
+                    log_fmt="Network error on attempt %d/%d (%s) — waiting %.1fs",
+                    log_args=(attempt, max_retries, exc, backoff),
+                )
+                backoff = min(backoff * 2, _MAX_BACKOFF_S)
+                continue
+            raise
+    raise RuntimeError(f"Failed to fetch {url} after {max_retries} attempts")
+
+
 def _fetch_with_httpx(
     url: str,
     *,
@@ -126,61 +199,12 @@ def _fetch_with_httpx(
     on_retry: OnRetry | None,
 ) -> dict[str, Any]:
     def _run(client: httpx.Client) -> dict[str, Any]:
-        backoff = _INITIAL_BACKOFF_S
-        for attempt in range(1, max_retries + 1):
-            try:
-                resp = client.get(url)
-                if resp.status_code == 429:
-                    wait = _parse_retry_after(resp.headers.get("Retry-After"), backoff)
-                    if attempt < max_retries:
-                        _wait_for_retry(
-                            attempt=attempt,
-                            max_retries=max_retries,
-                            wait=wait,
-                            on_retry=on_retry,
-                            log_fmt=(
-                                "HTTP 429 (rate limited) on attempt %d/%d — "
-                                "waiting %.1fs before retry"
-                            ),
-                            log_args=(attempt, max_retries, wait),
-                        )
-                        backoff = min(backoff * 2, _MAX_BACKOFF_S)
-                        continue
-                    resp.raise_for_status()
-                if resp.status_code >= 500 and attempt < max_retries:
-                    _wait_for_retry(
-                        attempt=attempt,
-                        max_retries=max_retries,
-                        wait=backoff,
-                        on_retry=on_retry,
-                        log_fmt="HTTP %d on attempt %d/%d — waiting %.1fs",
-                        log_args=(resp.status_code, attempt, max_retries, backoff),
-                    )
-                    backoff = min(backoff * 2, _MAX_BACKOFF_S)
-                    continue
-                resp.raise_for_status()
-                return _decode_json_object(resp.content, url)
-            except (
-                httpx.TransportError,
-                TimeoutError,
-                OSError,
-                http.client.IncompleteRead,
-                json.JSONDecodeError,
-                UnicodeDecodeError,
-            ) as exc:
-                if attempt < max_retries:
-                    _wait_for_retry(
-                        attempt=attempt,
-                        max_retries=max_retries,
-                        wait=backoff,
-                        on_retry=on_retry,
-                        log_fmt="Network error on attempt %d/%d (%s) — waiting %.1fs",
-                        log_args=(attempt, max_retries, exc, backoff),
-                    )
-                    backoff = min(backoff * 2, _MAX_BACKOFF_S)
-                    continue
-                raise
-        raise RuntimeError(f"Failed to fetch {url} after {max_retries} attempts")
+        def _attempt() -> bytes:
+            resp = client.get(url)
+            resp.raise_for_status()
+            return resp.content
+
+        return _run_retry_loop(url, _attempt, max_retries=max_retries, on_retry=on_retry)
 
     active_client = _ACTIVE_HTTP_CLIENT.get()
     if active_client is not None:
@@ -202,64 +226,12 @@ def _fetch_with_retry(
     if urllib.request.urlopen is _DEFAULT_URLOPEN:
         return _fetch_with_httpx(url, max_retries=max_retries, on_retry=on_retry)
 
-    backoff = _INITIAL_BACKOFF_S
-    for attempt in range(1, max_retries + 1):
-        try:
-            with urllib.request.urlopen(url, timeout=30) as resp:
-                return _decode_json_object(resp.read(), url)
-        except urllib.error.HTTPError as exc:
-            if exc.code == 429:
-                # Rate limited — check Retry-After header
-                retry_after = exc.headers.get("Retry-After") if exc.headers else None
-                wait = _parse_retry_after(retry_after, backoff)
+    def _attempt() -> bytes:
+        with urllib.request.urlopen(url, timeout=30) as resp:
+            raw: bytes = resp.read()
+            return raw
 
-                if attempt < max_retries:
-                    _wait_for_retry(
-                        attempt=attempt,
-                        max_retries=max_retries,
-                        wait=wait,
-                        on_retry=on_retry,
-                        log_fmt=(
-                            "HTTP 429 (rate limited) on attempt %d/%d — waiting %.1fs before retry"
-                        ),
-                        log_args=(attempt, max_retries, wait),
-                    )
-                    backoff = min(backoff * 2, _MAX_BACKOFF_S)
-                    continue
-                raise
-            if exc.code >= 500 and attempt < max_retries:
-                # Transient server error — retry
-                _wait_for_retry(
-                    attempt=attempt,
-                    max_retries=max_retries,
-                    wait=backoff,
-                    on_retry=on_retry,
-                    log_fmt="HTTP %d on attempt %d/%d — waiting %.1fs",
-                    log_args=(exc.code, attempt, max_retries, backoff),
-                )
-                backoff = min(backoff * 2, _MAX_BACKOFF_S)
-                continue
-            raise
-        except (
-            TimeoutError,
-            OSError,
-            http.client.IncompleteRead,
-            json.JSONDecodeError,
-            UnicodeDecodeError,
-        ) as exc:
-            if attempt < max_retries:
-                _wait_for_retry(
-                    attempt=attempt,
-                    max_retries=max_retries,
-                    wait=backoff,
-                    on_retry=on_retry,
-                    log_fmt="Network error on attempt %d/%d (%s) — waiting %.1fs",
-                    log_args=(attempt, max_retries, exc, backoff),
-                )
-                backoff = min(backoff * 2, _MAX_BACKOFF_S)
-                continue
-            raise
-    raise RuntimeError(f"Failed to fetch {url} after {max_retries} attempts")
+    return _run_retry_loop(url, _attempt, max_retries=max_retries, on_retry=on_retry)
 
 
 _DEFAULT_FETCH_WITH_RETRY = _fetch_with_retry

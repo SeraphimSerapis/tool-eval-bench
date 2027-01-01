@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
-import math
 import os
-from datetime import datetime
 from typing import Any
 
 from rich.console import Console
@@ -17,6 +15,11 @@ from tool_eval_bench.application.decision_audit import (
     decision_judge_config,
 )
 from tool_eval_bench.application.matrix import load_matrix_spec_file
+from tool_eval_bench.application.run_config import parse_reference_date
+from tool_eval_bench.application.validation import (
+    validate_finite_positive,
+    validate_sampling_ranges,
+)
 from tool_eval_bench.cli import commands as _commands
 from tool_eval_bench.cli.helpers import parse_json_object_arg, read_prompt_option
 from tool_eval_bench.cli.modes import _drift_requested
@@ -217,26 +220,27 @@ def _validate_run_ranges(args: argparse.Namespace, parser: argparse.ArgumentPars
         ("--error-rate", "error_rate", 0.0, 1.0),
         ("--alpha", "alpha", 0.0, 1.0),
         ("--context-pressure", "context_pressure", 0.0, 1.0),
-        ("--min-p", "min_p", 0.0, 1.0),
     ):
         if (val := getattr(args, attr, None)) is not None and not (lo <= val <= hi):
             parser.error(f"{flag} must be between {lo:g} and {hi:g}, got {val}")
 
-    if (top_p := getattr(args, "top_p", None)) is not None and not (0.0 < top_p <= 1.0):
-        parser.error(f"--top-p must be in (0, 1], got {top_p}")
-    if (temp := getattr(args, "temperature", None)) is not None and (
-        not math.isfinite(temp) or temp < 0
-    ):
-        parser.error(f"--temperature must be a finite number >= 0, got {temp}")
-    for flag, attr in (
-        ("--timeout", "timeout"),
-        ("--repeat-penalty", "repeat_penalty"),
-        ("--baseline-tgs", "baseline_tgs"),
-        ("--spec-live-interval", "spec_live_interval"),
-        ("--decision-live-interval", "decision_live_interval"),
-    ):
-        if (pos := getattr(args, attr, None)) is not None and (not math.isfinite(pos) or pos <= 0):
-            parser.error(f"{flag} must be a finite number greater than 0, got {pos}")
+    try:
+        validate_sampling_ranges(
+            temperature=getattr(args, "temperature", None),
+            top_p=getattr(args, "top_p", None),
+            min_p=getattr(args, "min_p", None),
+            timeout=getattr(args, "timeout", None),
+            repeat_penalty=getattr(args, "repeat_penalty", None),
+        )
+        for flag, attr in (
+            ("--baseline-tgs", "baseline_tgs"),
+            ("--spec-live-interval", "spec_live_interval"),
+            ("--decision-live-interval", "decision_live_interval"),
+        ):
+            if (pos := getattr(args, attr, None)) is not None:
+                validate_finite_positive(pos, flag)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     if (fill := getattr(args, "context_fill_tokens", None)) is not None:
         if fill < 1:
@@ -388,15 +392,9 @@ def _prepare_args(
             parser.error(f"{flag} requires --retest-diffs")
     if args.reference_date:
         try:
-            if len(args.reference_date) != 10:
-                raise ValueError("not YYYY-MM-DD")
-            parsed_ref = datetime.strptime(args.reference_date, "%Y-%m-%d").date()
-            if parsed_ref.year < 2 or parsed_ref.year > 9998:
-                raise ValueError("reference date year out of supported range (0002-9998)")
-        except ValueError:
-            parser.error(
-                f"Invalid --reference-date '{args.reference_date}'. Expected format: YYYY-MM-DD (e.g. 2026-03-20)"
-            )
+            parse_reference_date(args.reference_date, strict=True)
+        except ValueError as exc:
+            parser.error(str(exc))
 
 
 def _reject_unknown_categories(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:

@@ -1009,7 +1009,7 @@ def test_gemini_rejects_non_finite_tool_arguments_and_tool_results(raw_args: Any
     from tool_eval_bench.adapters.gemini import _tool_result_response
 
     if isinstance(raw_args, str):
-        assert _tool_result_response(raw_args, "calc") == {"result": raw_args}
+        assert _tool_result_response(raw_args) == {"result": raw_args}
 
     messages: list[dict[str, Any]] = [
         {"role": "user", "content": "hi"},

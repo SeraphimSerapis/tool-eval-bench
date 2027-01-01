@@ -30,7 +30,7 @@ from tool_eval_bench.cli.plugin_progress import (
     truncate,
 )
 from tool_eval_bench.domain.models import RunContext
-from tool_eval_bench.plugins._runner import accuracy_interval_text
+from tool_eval_bench.plugins import accuracy_interval_text
 
 
 def dataset_identity(details: Mapping[str, Any]) -> dict[str, Any]:

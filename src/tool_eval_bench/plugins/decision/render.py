@@ -34,10 +34,6 @@ def bar(fraction: float, width: int = _BAR_WIDTH) -> str:
     return "█" * filled + "░" * (width - filled)
 
 
-def _cell(text: str, limit: int = 90) -> str:
-    return escape_md_cell(text, limit)
-
-
 def attribution_line(d: dict[str, Any]) -> str:
     """Credit the third-party dataset a typed-decisions result was scored on."""
     return (

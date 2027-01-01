@@ -30,7 +30,7 @@ from rich.progress import (
     TimeRemainingColumn,
 )
 
-from tool_eval_bench.plugins._runner import ItemOutcome, classify_item_outcome
+from tool_eval_bench.plugins import ItemOutcome, classify_item_outcome
 
 
 class DisplayLifecycle(Enum):

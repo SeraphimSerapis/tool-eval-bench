@@ -71,6 +71,11 @@ def _default_db_path() -> str:
     return str(Path.cwd() / "data" / "benchmarks.sqlite")
 
 
+def default_db_path() -> str:
+    """Return the default SQLite database path resolved at call time."""
+    return _default_db_path()
+
+
 def _json_field(column: str, key: str) -> str:
     """SQL reading one top-level JSON key, NULL when the stored text is not valid JSON."""
     return f"json_extract(CASE WHEN json_valid({column}) THEN {column} END, '$.{key}')"

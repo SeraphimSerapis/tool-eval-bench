@@ -196,3 +196,135 @@ def test_sqlite_schema_version_matches_docs() -> None:
     api_doc = (ROOT / "docs" / "api.md").read_text(encoding="utf-8")
     assert "| `status` |" in api_doc
     assert "| `safety_gate` |" in api_doc
+
+
+def _expand_braces(token: str) -> list[str]:
+    match = re.search(r"\{([^{}]+)\}", token)
+    if not match:
+        return [token]
+    prefix, suffix = token[: match.start()], token[match.end() :]
+    expanded: list[str] = []
+    for part in match.group(1).split(","):
+        expanded.extend(_expand_braces(prefix + part.strip() + suffix))
+    return expanded
+
+
+def _section_text_for_layer(architecture_doc: str, layer: str) -> str:
+    headings = list(re.finditer(r"^### (.+)$", architecture_doc, re.MULTILINE))
+    sections = {
+        h.group(1): architecture_doc[
+            h.end() : headings[i + 1].start() if i + 1 < len(headings) else len(architecture_doc)
+        ]
+        for i, h in enumerate(headings)
+    }
+    for title, body in sections.items():
+        if title.startswith(f"`{layer}/`") and "&" not in title and "," not in title:
+            return body
+    if layer == "storage":
+        body = sections["`storage/` & `compare_reports/`"]
+        return "\n".join(line for line in body.splitlines() if line.startswith("- `storage/"))
+    if layer == "compare_reports":
+        body = sections["`storage/` & `compare_reports/`"]
+        return "\n".join(
+            line for line in body.splitlines() if line.startswith("- `compare_reports/`")
+        )
+    body = sections["`cli/`, `web/`, and `utils/`"]
+    return "\n".join(line for line in body.splitlines() if line.startswith(f"- **`{layer}/`:**"))
+
+
+@pytest.mark.parametrize(
+    "layer",
+    [
+        "domain",
+        "evals",
+        "runner",
+        "adapters",
+        "plugins",
+        "application",
+        "storage",
+        "compare_reports",
+        "cli",
+        "web",
+        "utils",
+    ],
+)
+def test_architecture_doc_lists_every_top_level_layer_module(layer: str) -> None:
+    """Every top-level module in src/tool_eval_bench/<layer>/*.py appears in docs/architecture.md."""
+    architecture = (ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
+    section = _section_text_for_layer(architecture, layer)
+    assert section.strip(), f"Section for {layer}/ not found in docs/architecture.md"
+
+    documented: set[str] = set()
+    for match in re.finditer(r"`([^`\s]+\.py)`", section):
+        for expanded in _expand_braces(match.group(1)):
+            if "/" not in expanded:
+                documented.add(expanded)
+            elif expanded.startswith(f"{layer}/") and expanded.count("/") == 1:
+                documented.add(expanded.split("/", 1)[1])
+
+    actual = sorted(
+        p.name
+        for p in (ROOT / "src" / "tool_eval_bench" / layer).glob("*.py")
+        if p.name != "__init__.py"
+    )
+    missing = [name for name in actual if name not in documented]
+    assert not missing, f"Modules missing from {layer}/ in docs/architecture.md: {missing}"
+
+
+def test_args_schema_version_matches_docs() -> None:
+    """tool_eval_bench.schema.SCHEMA_VERSION stays synchronized with docs/architecture.md and docs/api.md."""
+    from tool_eval_bench.schema import SCHEMA_VERSION
+
+    architecture = (ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
+    arch_matches = re.findall(r"`SCHEMA_VERSION`\s*\(currently\s+`\"(\d+)\"`\)", architecture)
+    assert arch_matches == [SCHEMA_VERSION]
+
+    api_doc = (ROOT / "docs" / "api.md").read_text(encoding="utf-8")
+    api_matches = re.findall(r'"schema_version":\s*"(\d+)"', api_doc)
+    assert api_matches == [SCHEMA_VERSION]
+
+
+def test_locales_doc_matches_locale_version() -> None:
+    """Quoted LOCALE_VERSION values in docs/locales.md match domain/rubric.py."""
+    from tool_eval_bench.domain.rubric import LOCALE_VERSION
+
+    locales_doc = (ROOT / "docs" / "locales.md").read_text(encoding="utf-8")
+    quoted_str = re.findall(r"currently\s+`\"(\d+)\"`", locales_doc)
+    quoted_int = re.findall(r"re-exported as integer `(\d+)`", locales_doc)
+    assert len(quoted_str) >= 2
+    assert all(val == LOCALE_VERSION for val in quoted_str)
+    assert quoted_int == [LOCALE_VERSION]
+
+
+def test_extra_files_scenario_counts_match_registry() -> None:
+    """Scenario counts in SKILL.md, docs/api.md, and pyproject.toml match the live registries."""
+    skill_text = (ROOT / "skills" / "tool-eval-bench" / "SKILL.md").read_text(encoding="utf-8")
+    skill_match = re.search(
+        r"across\s+(\d+)\s+deterministic scenarios\s+\((\d+)\s+standard.*?plus\s+(\d+)\s+Hard Mode",
+        skill_text,
+    )
+    assert skill_match is not None
+    assert (int(skill_match.group(1)), int(skill_match.group(2)), int(skill_match.group(3))) == (
+        TOTAL_COUNT,
+        STANDARD_COUNT,
+        HARDMODE_COUNT,
+    )
+
+    api_text = (ROOT / "docs" / "api.md").read_text(encoding="utf-8")
+    api_match = re.search(
+        r"`ALL_SCENARIOS`\s+holds the\s+(\d+)\s+standard scenarios,\s*"
+        r"`HARDMODE_SCENARIOS`\s+holds the\s+(\d+)\s+Hard Mode scenarios,\s*"
+        r"and `ALL_SCENARIOS_WITH_HARDMODE` holds all\s+(\d+):",
+        api_text,
+    )
+    assert api_match is not None
+    assert (int(api_match.group(1)), int(api_match.group(2)), int(api_match.group(3))) == (
+        STANDARD_COUNT,
+        HARDMODE_COUNT,
+        TOTAL_COUNT,
+    )
+
+    pyproject_text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    pyproject_match = re.search(r'description\s*=\s*"[^"]*:\s*(\d+)\s+scenarios,', pyproject_text)
+    assert pyproject_match is not None
+    assert int(pyproject_match.group(1)) == TOTAL_COUNT

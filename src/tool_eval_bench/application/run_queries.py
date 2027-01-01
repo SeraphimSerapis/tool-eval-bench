@@ -37,7 +37,7 @@ def database_exists() -> bool:
     empty.  The path resolves as it does for the repository, from the current
     working directory at call time.
     """
-    return Path(db._default_db_path()).is_file()
+    return Path(db.default_db_path()).is_file()
 
 
 def recent_runs(

@@ -28,8 +28,8 @@ from tool_eval_bench.runner.spec_metrics import (
     per_position_rates_from_counters,
 )
 from tool_eval_bench.utils.engine_probe import ProbeSession, probe_json
-from tool_eval_bench.utils.headers import bearer_auth_headers
-from tool_eval_bench.utils.model_discovery import listed_model_ids
+from tool_eval_bench.utils.headers import USER_AGENT, bearer_auth_headers, merge_headers
+from tool_eval_bench.utils.model_discovery import model_listing_data, select_model_entry
 from tool_eval_bench.utils.urls import models_url as _models_url_from_base
 from tool_eval_bench.utils.urls import root_endpoint_url
 
@@ -495,25 +495,18 @@ async def probe_server_spec_info(
 ) -> ServerSpecInfo:
     """Probe the inference server for speculative decoding configuration."""
     info = ServerSpecInfo()
-    headers = bearer_auth_headers(api_key)
+    headers = merge_headers({"User-Agent": USER_AGENT}, bearer_auth_headers(api_key))
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(5.0)) as client:
         session = ProbeSession(client, "speculative config", timeout=5.0, log=logger)
         models_body = await probe_json(
             session, _models_url_from_base(base_url), headers=headers, what="/v1/models"
         )
-        model_ids = listed_model_ids(models_body)
-        if model_ids:
-            primary_norm = primary_model.lower().replace("/", "").replace("-", "")
-            info.target_model_name = next(
-                (
-                    model_id
-                    for model_id in model_ids
-                    if primary_norm in model_id.lower().replace("/", "").replace("-", "")
-                    or model_id.lower().replace("/", "").replace("-", "") in primary_norm
-                ),
-                model_ids[0],
-            )
+        entry = select_model_entry(model_listing_data(models_body), primary_model)
+        if entry is not None:
+            model_id = entry.get("id")
+            if isinstance(model_id, str) and model_id:
+                info.target_model_name = model_id
 
         version_body = await probe_json(
             session, root_endpoint_url(base_url, "/version"), headers=headers, what="/version"

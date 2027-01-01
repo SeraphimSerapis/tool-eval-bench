@@ -238,7 +238,6 @@ class MetricsSnapshot:
     llamacpp_accepted_tokens: float = 0.0
     llamacpp_draft_tokens: float = 0.0
     llamacpp_num_drafts: float = 0.0
-    llamacpp_per_position_counters: dict[int, float] = field(default_factory=dict)
 
     # Presence flags distinguish a legitimate zero gauge/counter from absence.
     vllm_spec_metrics_present: bool = False
@@ -247,10 +246,7 @@ class MetricsSnapshot:
     llamacpp_spec_metrics_present: bool = False
     llamacpp_metrics_present: bool = False
     flare_spec_metrics_present: bool = False
-    flare_metrics_present: bool = False
     splash_spec_metrics_present: bool = False
-    splash_metrics_present: bool = False
-    strata_metrics_present: bool = False
 
     spec_backend: str = "unknown"
 
@@ -618,10 +614,7 @@ def _parse_snapshot(text: str) -> MetricsSnapshot:
     snap.llamacpp_spec_metrics_present = llamacpp.spec_present
     snap.llamacpp_metrics_present = llamacpp.metrics_present
     snap.flare_spec_metrics_present = flare.spec_present
-    snap.flare_metrics_present = flare.metrics_present
     snap.splash_spec_metrics_present = splash.spec_present
-    snap.splash_metrics_present = splash.metrics_present
-    snap.strata_metrics_present = strata.metrics_present
 
     # Populate shared engine gauges in deterministic precedence order using
     # explicit field presence so legitimate 0.0 readings are never overwritten.
@@ -648,7 +641,6 @@ def _parse_snapshot(text: str) -> MetricsSnapshot:
         snap.llamacpp_draft_tokens = llamacpp.spec_counters["draft_tokens"]
     if "num_drafts" in llamacpp.spec_counters:
         snap.llamacpp_num_drafts = llamacpp.spec_counters["num_drafts"]
-    snap.llamacpp_per_position_counters = dict(llamacpp.per_position_accepted)
 
     snap.spec_backend, winner = _resolve_spec_backend(engines)
     if winner is not None and winner.key != "sglang":
