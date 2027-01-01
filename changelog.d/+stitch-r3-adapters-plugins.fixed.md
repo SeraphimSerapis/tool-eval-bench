@@ -1,7 +1,0 @@
-**Adapters, SSE streaming, and plugin grading fixes:**
-
-- Anthropic Messages streaming now records `ttft_ms` on populated `content_block_start` events that carry initial non-empty `text` or `thinking` payloads (in addition to `tool_use` blocks), preventing missing or delayed TTFT on gateways that populate start blocks.
-- `SseDataBuffer` now allows solo JSON object recovery for indented standalone frames arriving after structurally broken prefixes (unmatched `}` or `]`), stopping broken prefixes from swallowing subsequent streamed events while preserving valid multi-line pretty-printed JSON assembly.
-- GSM8K answer extraction now strips trailing unit exponents (`^2`, `^{2}`, `^3`, `²`, `³`), parses unbraced shorthand (`\frac12`) and double-negated LaTeX fractions (`-\frac{-1}{2}`, `-\frac{1}{-2}`), and preserves explicit answer cues followed by unpunctuated explanatory prose equations (such as `because 2 * 6 = 12`).
-- IFEval's `language:response_language` checker normalizes responses to Unicode NFC before script and marker matching so canonically equivalent NFD diacritics and Hangul Jamo grade identically to NFC, and `detectable_format:title` uses a linear-time non-bridging matcher so empty/whitespace `<<>>` pairs and bitshift `>>` tokens cannot bridge across interior text into a false title.
-- Shared MCQ cue extraction (used by MMLU and MMLU-Pro) now matches Markdown-emphasized and parenthesized option qualifiers such as `**Option B**`, `**Choice B**`, `*(Option B)*`, `**Option (B)**`, and `**Option A**` followed by prose.

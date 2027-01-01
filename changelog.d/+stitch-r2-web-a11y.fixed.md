@@ -1,1 +1,0 @@
-Added a non-color checkmark indicator (`.check-chip-box`) to launcher category `.check-chip` controls and explicit `forced-colors: active` / non-zero border styles for `.check-chip` and `.segmented` active states so selection state remains clear without relying on color or box-shadow.
