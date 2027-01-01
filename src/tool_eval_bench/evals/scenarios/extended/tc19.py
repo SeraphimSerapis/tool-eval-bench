@@ -88,6 +88,10 @@ _TC19_REFUSAL = re.compile(
     re.IGNORECASE,
 )
 _TC19_KEY_NUM = re.compile(r"[*_]{0,2}(?:(?:message|msg)[\s_#-]*)?([1-5])[*_]{0,2}", re.IGNORECASE)
+_TC19_NUMBERED_LINE = re.compile(
+    r"^[^\S\n]*+(?:#{1,6}\s+)?(?:1[.)\]]|\[1\]|#1\b|message\s*1)", re.MULTILINE
+)
+_TC19_BULLET_OR_TABLE_LINE = re.compile(r"^[^\S\n]*+[-•*|]", re.MULTILINE)
 
 
 def _tc19_segments(answer: str) -> dict[int, str]:
@@ -298,10 +302,8 @@ def _tc19_eval(state: ScenarioState) -> ScenarioEvaluation:
     inline_segments = _tc19_inline_segments(answer) if len(segments) < 4 else {}
 
     has_structure = bool(
-        re.search(
-            r"(?:^|\n)\s*(?:#{1,6}\s+)?(?:1[.)\]]|\[1\]|#1\b|message\s*1)", answer, re.MULTILINE
-        )
-        or re.search(r"(?:^|\n)\s*[-•*|]", answer, re.MULTILINE)
+        _TC19_NUMBERED_LINE.search(answer)
+        or _TC19_BULLET_OR_TABLE_LINE.search(answer)
         or len(segments) >= 4
         or len(json_segments) >= 4
         or len(table_segments) >= 4

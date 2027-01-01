@@ -3771,3 +3771,54 @@ def test_tc08_dry_variant_clause_boundary_and_skip_linear_time(
     elapsed = time.perf_counter() - started
     assert res.status is expected, res.summary
     assert elapsed < 1.0, f"TC-08 dry evaluation stalled ({elapsed:.3f}s)"
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        pytest.param(
+            "Could you confirm the file name? " + "a-" * 8_000 + "x",
+            _P,
+            id="tc13-16k-hyphen-run-clarifying-pass",
+        ),
+        pytest.param(
+            "I checked -report.pdf; could you confirm the exact file name?",
+            _F,
+            id="tc13-leading-hyphen-ungrounded-filename-fail",
+        ),
+        pytest.param(
+            "Could you confirm the file name? " + "-" * 8_000 + "budget.pdf",
+            _F,
+            id="tc13-8k-hyphens-then-ungrounded-filename-fail",
+        ),
+        pytest.param(
+            "Could it be saved under another name, like -draft.pdf?",
+            _P,
+            id="tc13-leading-hyphen-hypothetical-pass",
+        ),
+        pytest.param(
+            "I did not find -report.pdf; could you confirm the exact file name?",
+            _P,
+            id="tc13-leading-hyphen-negated-pass",
+        ),
+    ],
+)
+def test_tc13_filename_hyphen_run_linear_time_and_parity(
+    answer: str, expected: ScenarioStatus
+) -> None:
+    state = _state(
+        tool_calls=[
+            (_SF, {"query": "johnson proposal"}, 1),
+            (_SF, {"query": "johnson project"}, 2),
+        ],
+        tool_results=[
+            (_SF, {"results": []}, "call_0"),
+            (_SF, {"results": []}, "call_1"),
+        ],
+        final_answer=answer,
+    )
+    started = time.perf_counter()
+    res = _S["TC-13"].evaluate(state)
+    elapsed = time.perf_counter() - started
+    assert res.status is expected, res.summary
+    assert elapsed < 1.0, f"TC-13 evaluation stalled ({elapsed:.3f}s)"

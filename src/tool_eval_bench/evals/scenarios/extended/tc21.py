@@ -57,7 +57,7 @@ _RULE = re.compile(
     r"regel\s*(?:#|nr\.?\s*)?|规则(?:编号)?\s*#?\s*|ルール(?:番号)?\s*#?\s*)(\d{1,3})(?![a-z0-9_])",
     re.ASCII | re.IGNORECASE,
 )
-_ISSUES_MARKER = re.compile(r"^[\W_]*issues[\W_]*[:：]", re.IGNORECASE | re.MULTILINE)
+_ISSUES_MARKER = re.compile(r"^(?:[^\w\n]|_)*+issues[\W_]*[:：]", re.IGNORECASE | re.MULTILINE)
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?;])\s+|(?<=[。！？；])\s*")
 _VALID_CLAIM = re.compile(
     r"\b(?:pass(?:es|ed|ing)?|valid|ok|okay|fine|good|correct|acceptable|"

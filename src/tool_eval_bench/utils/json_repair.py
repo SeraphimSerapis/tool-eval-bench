@@ -12,29 +12,39 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
-_TRUNCATED_LITERAL_RE = re.compile(
-    r"(?<=[\s,:\[{])(?:"
+_HIGH_SURROGATE_NIBBLES = frozenset("89abAB")
+_LITERAL_DELIMITERS = frozenset(",:[{")
+_TRUNCATED_LITERAL_END_CHARS = frozenset("trufalsn-+.eE")
+_TRUNCATED_LITERAL_TOKEN_RE = re.compile(
     r"t(?:ru?)?"
     r"|f(?:a(?:ls?)?)?"
     r"|n(?:ul?)?"
     r"|-"
     r"|-?(?:0|[1-9]\d*)(?:\.|(?:\.\d+)?[eE][+-]?)"
-    r")$"
 )
-_HIGH_SURROGATE_TAIL_RE = re.compile(r"\\u[dD][89abAB][0-9a-fA-F]{2}$")
 
 
 def _strip_trailing_high_surrogates(text: str) -> str:
     """Drop trailing unescaped UTF-16 high-surrogate escapes (``\\uD800``–``\\uDBFF``)."""
-    while (match := _HIGH_SURROGATE_TAIL_RE.search(text)) is not None:
-        idx = match.start()
-        backslashes = 0
-        while idx - 1 - backslashes >= 0 and text[idx - 1 - backslashes] == "\\":
-            backslashes += 1
-        if backslashes % 2 != 0:
+    end = len(text)
+    while end >= 6:
+        idx = end - 6
+        if (
+            text[idx] != "\\"
+            or text[idx + 1] != "u"
+            or text[idx + 2] not in ("d", "D")
+            or text[idx + 3] not in _HIGH_SURROGATE_NIBBLES
+            or text[idx + 4] not in _HEX_DIGITS
+            or text[idx + 5] not in _HEX_DIGITS
+        ):
             break
-        text = text[:idx]
-    return text
+        probe = idx - 1
+        while probe >= 0 and text[probe] == "\\":
+            probe -= 1
+        if (idx - 1 - probe) % 2 != 0:
+            break
+        end = idx
+    return text[:end]
 
 
 class ScanState(Enum):
@@ -80,53 +90,64 @@ def parse_finite_json_object(raw: Any) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _strip_trailing_string(text: str) -> str | None:
-    """Strip a complete trailing JSON string literal, handling escaped quotes."""
-    if not text.endswith('"'):
+def _find_trailing_string_start(text: str, end: int) -> int | None:
+    """Return the opening quote offset of a complete trailing JSON string literal."""
+    if end <= 0 or text[end - 1] != '"':
         return None
-    idx = len(text) - 2
+    idx = end - 2
     while idx >= 0:
         if text[idx] == '"':
-            backslashes = 0
             probe = idx - 1
             while probe >= 0 and text[probe] == "\\":
-                backslashes += 1
                 probe -= 1
-            if backslashes % 2 == 0:
-                return text[:idx]
+            if (idx - 1 - probe) % 2 == 0:
+                return idx
+            idx = probe
+            continue
         idx -= 1
     return None
 
 
 def _trim_truncated_tail(text: str, stack: list[str]) -> str:
     """Trim trailing commas, dangling keys/colons, and truncated literals."""
-    trimmed = text
+    end = len(text)
     in_object = bool(stack) and stack[-1] == "}"
     while True:
-        stripped = trimmed.rstrip()
-        if stripped != trimmed:
-            trimmed = stripped
+        while end > 0 and text[end - 1].isspace():
+            end -= 1
+        last = text[end - 1 : end]
+        if last == ",":
+            end -= 1
             continue
-        if trimmed.endswith(","):
-            trimmed = trimmed[:-1]
-            continue
-        literal = _TRUNCATED_LITERAL_RE.search(trimmed)
-        if literal is not None:
-            trimmed = trimmed[: literal.start()]
-            continue
+        if last in _TRUNCATED_LITERAL_END_CHARS:
+            token_start = end - 1
+            while token_start > 0 and not (
+                text[token_start - 1].isspace() or text[token_start - 1] in _LITERAL_DELIMITERS
+            ):
+                token_start -= 1
+            if token_start > 0 and _TRUNCATED_LITERAL_TOKEN_RE.fullmatch(text, token_start, end):
+                end = token_start
+                continue
         if in_object:
-            if trimmed.endswith(":"):
-                without_key = _strip_trailing_string(trimmed[:-1].rstrip())
-                if without_key is not None:
-                    trimmed = without_key
+            if last == ":":
+                key_end = end - 1
+                while key_end > 0 and text[key_end - 1].isspace():
+                    key_end -= 1
+                key_start = _find_trailing_string_start(text, key_end)
+                if key_start is not None:
+                    end = key_start
                     continue
-            elif trimmed.endswith('"'):
-                without_key = _strip_trailing_string(trimmed)
-                if without_key is not None and without_key.rstrip().endswith(("{", ",")):
-                    trimmed = without_key
-                    continue
+            elif last == '"':
+                key_start = _find_trailing_string_start(text, end)
+                if key_start is not None:
+                    before_key = key_start
+                    while before_key > 0 and text[before_key - 1].isspace():
+                        before_key -= 1
+                    if before_key > 0 and text[before_key - 1] in "{,":
+                        end = before_key
+                        continue
         break
-    return trimmed
+    return text[:end]
 
 
 def repair_json_object(

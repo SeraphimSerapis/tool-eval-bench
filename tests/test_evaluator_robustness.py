@@ -393,6 +393,42 @@ class TestAsksForClarification:
     def test_no_false_positives(self, phrase):
         assert not asks_for_clarification(phrase), f"False positive on: {phrase!r}"
 
+    @pytest.mark.parametrize(
+        ("phrase", "expected"),
+        [
+            ("Done.\n\n  Would you like me to do anything else?", False),
+            ("Done.\n\tLet me know if you need anything else.", False),
+            ("Done.\r\n  Anything else?", False),
+            ("Multiple files match.\n\n  Which one do you mean?", True),
+            ("Okay.\n\n  So which report should I open?", True),
+            ("Found Jordan Lee, which was the only match.", False),
+        ],
+    )
+    def test_multiline_offer_and_which_parity(self, phrase: str, expected: bool) -> None:
+        assert asks_for_clarification(phrase) is expected
+
+    @pytest.mark.parametrize(
+        ("phrase", "expected"),
+        [
+            pytest.param("\n" * 16_000 + "!", False, id="16k-newlines"),
+            pytest.param("." + " " * 16_000 + "!", False, id="16k-spaces-after-period"),
+            pytest.param("\n   " * 4_000 + "!", False, id="mixed-newline-spaces"),
+            pytest.param("\n" * 16_000 + "Which report?", True, id="16k-newlines-then-which"),
+            pytest.param(
+                "Done." + "\n" * 16_000 + "Would you like me to do anything else?",
+                False,
+                id="16k-newlines-then-closing-offer",
+            ),
+        ],
+    )
+    def test_linear_time_on_whitespace_runs(self, phrase: str, expected: bool) -> None:
+        import time
+
+        started = time.perf_counter()
+        assert asks_for_clarification(phrase) is expected
+        elapsed = time.perf_counter() - started
+        assert elapsed < 1.0, f"asks_for_clarification stalled ({elapsed:.3f}s)"
+
 
 # ---------------------------------------------------------------------------
 # Verify every evaluator returns valid summary text

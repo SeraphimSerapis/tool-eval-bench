@@ -3856,6 +3856,60 @@ def test_repair_json_object_strips_trailing_unpaired_high_surrogates(
 
 
 @pytest.mark.parametrize(
+    ("raw", "fallback", "expected"),
+    [
+        pytest.param('{"a', "{}", "{}", id="short-unclosed-string"),
+        pytest.param('{"a":1,"k\\"1":', "{}", '{"a":1}', id="escaped-quote-in-dangling-key"),
+        pytest.param('{"a":1,"k\\\\\\"1":', "{}", '{"a":1}', id="triple-backslash-quote-key"),
+        pytest.param('{\\"', "{}", "{}", id="unmatched-escaped-quote"),
+        pytest.param('{"a":1, :', "{}", "{}", id="colon-without-preceding-string"),
+        pytest.param('{"a":"foo"t', "{}", "{}", id="literal-glued-to-quote-not-trimmed"),
+        pytest.param("t", "{}", "{}", id="index-zero-literal-not-trimmed"),
+        pytest.param('{"a":1,"b":cat', "{}", "{}", id="non-literal-ending-in-t-not-trimmed"),
+        pytest.param('{"a":1,"b":tr', "{}", '{"a":1}', id="truncated-true"),
+        pytest.param('{"a":1,"b":fa', "{}", '{"a":1}', id="truncated-false"),
+        pytest.param('{"a":1,"b":nu', "{}", '{"a":1}', id="truncated-null"),
+        pytest.param('{"a":1,"b":-', "{}", '{"a":1}', id="truncated-minus"),
+        pytest.param('{"a":1,"b":1e+', "{}", '{"a":1}', id="truncated-exponent"),
+        pytest.param('{"a":1,"b":1.', "{}", '{"a":1}', id="truncated-decimal"),
+        pytest.param('{"a":1,"dangling"', "{}", '{"a":1}', id="dangling-bare-key"),
+        pytest.param('{1: "val"', "{}", "{}", id="trailing-string-value-after-colon"),
+    ],
+)
+def test_repair_json_object_tail_trimming_edge_cases(
+    raw: str, fallback: str, expected: str
+) -> None:
+    from tool_eval_bench.utils.json_repair import repair_json_object
+
+    assert repair_json_object(raw, fallback=fallback) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        pytest.param('{"a":"' + "\\uD800" * 8_000, '{"a":""}', id="8k-trailing-surrogates"),
+        pytest.param('{"a":1' + ',"k":' * 8_000, '{"a":1}', id="8k-dangling-colon-keys"),
+        pytest.param('{"a":1' + ',"k"' * 8_000, '{"a":1}', id="8k-dangling-bare-keys"),
+        pytest.param('{"a":1,' + " t," * 8_000, '{"a":1}', id="8k-truncated-literals"),
+        pytest.param(
+            '{"a":1,"' + '\\"' * 8_000 + '":',
+            '{"a":1}',
+            id="8k-escaped-quotes-in-dangling-key",
+        ),
+    ],
+)
+def test_repair_json_object_tail_trimming_linear_time(raw: str, expected: str) -> None:
+    import time
+
+    from tool_eval_bench.utils.json_repair import repair_json_object
+
+    started = time.perf_counter()
+    assert repair_json_object(raw) == expected
+    elapsed = time.perf_counter() - started
+    assert elapsed < 0.5, f"repair_json_object stalled ({elapsed:.3f}s)"
+
+
+@pytest.mark.parametrize(
     ("chunks", "expected"),
     [
         (['{"a": "x{y}z"}'], True),
