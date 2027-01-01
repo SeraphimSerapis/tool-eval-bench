@@ -1318,3 +1318,122 @@ async def test_sse_non_terminal_error_line_continues_to_done() -> None:
     assert result.content == "ok"
     assert chunks == [{"error": {"message": "warn"}}]
     await adapter.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_execute_request_multi_step_fallback_and_noop_stop(no_sleep, stream: bool) -> None:
+    class _SimpleAcc:
+        def consume(
+            self, _chunk: dict[str, object], _started: float
+        ) -> ChatCompletionResult | None:
+            return None
+
+        def finalize(self, elapsed_ms: float, *, saw_done: bool) -> ChatCompletionResult:
+            return ChatCompletionResult(content="ok" if saw_done else "", elapsed_ms=elapsed_ms)
+
+    async def _dispatch(
+        adapter: RetryingHTTPAdapter,
+        payload: dict[str, object],
+        fallback: object,
+        *,
+        max_fallback_steps: int,
+    ) -> ChatCompletionResult:
+        if stream:
+            return await adapter._execute_sse_stream(  # noqa: SLF001
+                adapter._get_client(),  # noqa: SLF001
+                "http://x/v1/chat/completions",
+                payload,
+                {},
+                make_accumulator=_SimpleAcc,
+                parse_fallback_body=lambda _data, _elapsed: None,
+                fallback_payload_on_error=fallback,  # type: ignore[arg-type]
+                max_fallback_steps=max_fallback_steps,
+            )
+        return await adapter._execute_json_request(  # noqa: SLF001
+            adapter._get_client(),  # noqa: SLF001
+            "http://x/v1/chat/completions",
+            payload,
+            {},
+            parse_body=lambda _data, elapsed: ChatCompletionResult(
+                content="ok", elapsed_ms=elapsed
+            ),
+            fallback_payload_on_error=fallback,  # type: ignore[arg-type]
+            max_fallback_steps=max_fallback_steps,
+        )
+
+    # 1. Two sequential rewrites succeed on attempt 3 when max_fallback_steps=2.
+    seen: list[dict[str, object]] = []
+
+    def two_step_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append(body)
+        if "step1" in body:
+            return httpx.Response(400, text="drop step1")
+        if "step2" in body:
+            return httpx.Response(400, text="drop step2")
+        if stream:
+            return httpx.Response(
+                200,
+                content=b'data: {"ok": true}\n\ndata: [DONE]\n\n',
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(200, json=_OK)
+
+    def drop_step(
+        req_payload: dict[str, object], _status: int, body: str
+    ) -> dict[str, object] | None:
+        if "step1" in body and "step1" in req_payload:
+            return {k: v for k, v in req_payload.items() if k != "step1"}
+        if "step2" in body and "step2" in req_payload:
+            return {k: v for k, v in req_payload.items() if k != "step2"}
+        return None
+
+    ad_ok = _adapter(two_step_handler)
+    res_ok = await _dispatch(
+        ad_ok,
+        {"model": "m", "step1": 1, "step2": 2},
+        drop_step,
+        max_fallback_steps=2,
+    )
+    assert res_ok.content == "ok"
+    assert len(seen) == 3
+    await ad_ok.aclose()
+
+    # 2. Stops at max_fallback_steps=2 cap even when callback keeps mutating.
+    cap_calls = 0
+
+    def always_400(_request: httpx.Request) -> httpx.Response:
+        nonlocal cap_calls
+        cap_calls += 1
+        return httpx.Response(400, text="still bad")
+
+    ad_cap = _adapter(always_400)
+    res_cap = await _dispatch(
+        ad_cap,
+        {"model": "m", "n": 0},
+        lambda p, _s, _b: {**p, "n": int(p["n"]) + 1},
+        max_fallback_steps=2,
+    )
+    assert res_cap.transport_error_status == 400
+    assert cap_calls == 3
+    await ad_cap.aclose()
+
+    # 3. Stops immediately without retrying when callback returns an unchanged payload.
+    noop_calls = 0
+
+    def noop_400(_request: httpx.Request) -> httpx.Response:
+        nonlocal noop_calls
+        noop_calls += 1
+        return httpx.Response(400, text="unchanged")
+
+    ad_noop = _adapter(noop_400)
+    res_noop = await _dispatch(
+        ad_noop,
+        {"model": "m"},
+        lambda p, _s, _b: dict(p),
+        max_fallback_steps=2,
+    )
+    assert res_noop.transport_error_status == 400
+    assert noop_calls == 1
+    await ad_noop.aclose()

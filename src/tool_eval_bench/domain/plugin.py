@@ -13,6 +13,11 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from tool_eval_bench.domain._think_tags import ASCII_LOWER_TABLE as _ASCII_LOWER_TABLE
+from tool_eval_bench.domain._think_tags import CLOSE_THINK_TAG as _CLOSE_THINK_TAG
+from tool_eval_bench.domain._think_tags import OPEN_THINK_PREFIX as _OPEN_THINK_PREFIX
+from tool_eval_bench.domain._think_tags import find_open_think as _find_open_think
+from tool_eval_bench.domain._think_tags import match_open_think_at as _match_open_think_at
 from tool_eval_bench.domain.adapters import (
     BackendAdapter,
     ChatCompletionResult,
@@ -126,16 +131,6 @@ class ParsedThinkOutput:
     has_unclosed_think: bool
 
 
-# Fold ASCII A-Z only so every index in the folded string matches ``text`` 1:1
-# (str.lower() expands characters like U+0130 'İ' -> 'i\u0307', shifting slices).
-_ASCII_LOWER_TABLE = str.maketrans(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
-    "abcdefghijklmnopqrstuvwxyz",
-)
-_OPEN_THINK_PREFIX = "<think"
-_CLOSE_THINK_TAG = "</think>"
-
-
 def _join_thoughts(thoughts: tuple[str, ...]) -> str:
     return "\n".join(t for t in thoughts if t.strip())
 
@@ -145,55 +140,6 @@ def _skip_whitespace(text: str, pos: int) -> int:
     while pos < text_len and text[pos].isspace():
         pos += 1
     return pos
-
-
-def _match_open_think_at(text: str, lower: str, start: int) -> int | None:
-    """Return the index past an opening ``<think...>`` tag at *start*, or ``None``."""
-    if not lower.startswith(_OPEN_THINK_PREFIX, start):
-        return None
-    after = start + len(_OPEN_THINK_PREFIX)
-    if after >= len(text):
-        return None
-    next_ch = text[after]
-    if next_ch == ">":
-        return after + 1
-    if next_ch.isspace():
-        gt = text.find(">", after + 1)
-        return gt + 1 if gt != -1 else None
-    return None
-
-
-def _find_open_think(
-    text: str,
-    lower: str,
-    start: int,
-    *,
-    stop_before: int | None = None,
-) -> tuple[int, int] | None:
-    """Find the first ``<think...>`` tag at or after *start* in linear time.
-
-    When *stop_before* is set, only opening tags whose ``<`` precedes
-    *stop_before* are considered.
-    """
-    text_len = len(text)
-    end = None if stop_before is None else stop_before + len(_OPEN_THINK_PREFIX) - 1
-    search_from = start
-    while True:
-        open_idx = lower.find(_OPEN_THINK_PREFIX, search_from, end)
-        if open_idx == -1:
-            return None
-        after = open_idx + len(_OPEN_THINK_PREFIX)
-        if after >= text_len:
-            return None
-        next_ch = text[after]
-        if next_ch == ">":
-            return (open_idx, after + 1)
-        if next_ch.isspace():
-            gt = text.find(">", after + 1)
-            if gt == -1:
-                return None
-            return (open_idx, gt + 1)
-        search_from = after
 
 
 def parse_thinking(text: str) -> ParsedThinkOutput:

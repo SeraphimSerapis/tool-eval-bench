@@ -20,6 +20,7 @@ from typing import Any, Protocol, cast
 import httpx
 
 from tool_eval_bench.adapters.http_retry import AsyncClientLifecycle
+from tool_eval_bench.adapters.tokenize import TokenizeSchemaProber
 from tool_eval_bench.domain.measurement import MeasurementResponse
 from tool_eval_bench.utils.headers import bearer_auth_headers
 from tool_eval_bench.utils.urls import (
@@ -79,6 +80,7 @@ class _ConfiguredMeasurementClient:
             if completion_headers is None
             else dict(completion_headers)
         )
+        self._tokenize_prober = TokenizeSchemaProber()
 
     @staticmethod
     def _json_headers(api_key: str | None) -> dict[str, str]:
@@ -97,12 +99,15 @@ class _ConfiguredMeasurementClient:
         ``/tokenize`` sits at the server root rather than under ``/v1``, so a
         base URL ending in ``/v1`` has it stripped.
         """
+        url = root_endpoint_url(self._base_url, "/tokenize")
+        headers = self._json_headers(self._api_key)
+        client = self._get_http_client()
+
+        async def _post(payload: dict[str, Any]) -> httpx.Response:
+            return await client.post(url, json=payload, headers=headers)
+
         return _StatusErrorRedactingResponse(
-            await self._get_http_client().post(
-                root_endpoint_url(self._base_url, "/tokenize"),
-                json={"model": model, "prompt": text},
-                headers=self._json_headers(self._api_key),
-            )
+            await self._tokenize_prober.probe(_post, model=model, text=text)
         )
 
     async def models(self) -> MeasurementResponse:

@@ -842,7 +842,7 @@ async def test_openai_sse_streaming_parsing_nulls_repair_and_errors(caplog) -> N
     r_err2 = await _stream(
         'error: {"code":400,"message":"request exceeds the context size","type":"exceed_context_size_error"}\n\n'
     )
-    assert r_err2.transport_error_status == 500 and r_err2.transport_error_is_infrastructure
+    assert r_err2.transport_error_status == 400 and r_err2.transport_error_is_infrastructure
     r_err3 = await _stream("error: backend crashed\n\n")
     assert r_err3.transport_error_status == 500 and "backend crashed" in r_err3.content
 
@@ -993,7 +993,7 @@ def test_openai_normalize_tool_calls_and_parse_response_null_safety() -> None:
         {"error": {"message": "Backend overloaded", "code": 503}},
         2.0,
     )
-    assert err_parsed.transport_error_status == 500
+    assert err_parsed.transport_error_status == 503
     assert err_parsed.transport_error_is_infrastructure is True
 
 
@@ -4260,3 +4260,190 @@ async def test_openai_max_tokens_fallback_retries_once_on_repeated_4xx(stream: b
         assert seen[2]["max_completion_tokens"] == 33 and "max_tokens" not in seen[2]
     finally:
         await adapter.aclose()
+
+
+@pytest.mark.parametrize(
+    ("chunk", "expected"),
+    [
+        ({"error": None}, None),
+        ({"choices": []}, None),
+        ({"error": "plain failure"}, (500, "plain failure")),
+        ({"error": {"code": 400, "message": "bad req"}}, (400, "bad req")),
+        ({"error": {"code": 401, "message": "unauthorized"}}, (401, "unauthorized")),
+        ({"error": {"code": 422, "message": "unprocessable"}}, (422, "unprocessable")),
+        ({"error": {"code": 429, "message": "rate limit"}}, (429, "rate limit")),
+        ({"error": {"code": 503, "message": "unavailable"}}, (503, "unavailable")),
+        (
+            {"error": {"code": "context_length_exceeded", "message": "too long"}},
+            (500, "too long"),
+        ),
+        (
+            {
+                "error": {
+                    "code": "context_length_exceeded",
+                    "type": "invalid_request_error",
+                    "message": "too long",
+                }
+            },
+            (400, "too long"),
+        ),
+        ({"error": {"code": True, "message": "bool true"}}, (500, "bool true")),
+        ({"error": {"code": False, "message": "bool false"}}, (500, "bool false")),
+        ({"error": {"code": 0, "message": "zero"}}, (500, "zero")),
+        ({"error": {"code": 200, "message": "ok code"}}, (500, "ok code")),
+        ({"error": {"code": 999, "message": "out of range"}}, (500, "out of range")),
+        (
+            {"error": {"code": 200, "type": "invalid_request_error", "message": "fallback 400"}},
+            (400, "fallback 400"),
+        ),
+    ],
+)
+def test_completion_stream_error_preserves_http_status_codes(
+    chunk: dict[str, object], expected: tuple[int, str] | None
+) -> None:
+    from tool_eval_bench.utils.openai_compat import completion_stream_error
+
+    assert completion_stream_error(chunk) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "expected_infra"),
+    [
+        (400, False),
+        (429, True),
+    ],
+)
+async def test_openai_stream_http200_sse_error_preserves_status_and_infra_flag(
+    code: int, expected_infra: bool
+) -> None:
+    payload = json.dumps({"error": {"code": code, "message": f"stream err {code}"}})
+    sse_body = f"data: {payload}\n\n".encode()
+    adapter = OpenAICompatibleAdapter()
+    adapter._client = httpx.AsyncClient(  # noqa: SLF001
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200, content=sse_body, headers={"content-type": "text/event-stream"}
+            )
+        )
+    )
+    try:
+        res = await adapter.chat_completion(
+            model="m",
+            messages=[{"role": "user", "content": "hi"}],
+            base_url="http://localhost:8000/v1",
+            stream=True,
+        )
+        assert res.transport_error_status == code
+        assert res.transport_error_is_infrastructure is expected_infra
+        assert f"[server error {code}]" in res.content
+    finally:
+        await adapter.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_openai_adapter_sampling_and_chained_max_tokens_fallback_caching(
+    stream: bool,
+) -> None:
+    def _ok_response(text: str) -> httpx.Response:
+        if stream:
+            return httpx.Response(
+                200,
+                content=_sse_lines(json.dumps({"choices": [{"delta": {"content": text}}]})),
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
+
+    # 1. Standalone temperature 400 recovers in 2 attempts and caches the endpoint.
+    standalone_seen: list[dict[str, object]] = []
+
+    def standalone_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        standalone_seen.append(body)
+        if any(k in body for k in ("temperature", "top_p", "top_k")):
+            return httpx.Response(
+                400,
+                json={"error": {"message": "temperature only the default (1) is supported"}},
+            )
+        return _ok_response("ok-standalone")
+
+    ad1 = OpenAICompatibleAdapter()
+    ad1._client = httpx.AsyncClient(transport=httpx.MockTransport(standalone_handler))  # noqa: SLF001
+    try:
+        r1 = await ad1.chat_completion(
+            model="proxy-temp",
+            messages=[{"role": "user", "content": "t1"}],
+            base_url="http://localhost:8000/v1",
+            extra_params={"top_p": 0.9, "top_k": 40},
+            stream=stream,
+        )
+        assert r1.content == "ok-standalone"
+        assert len(standalone_seen) == 2
+        assert "temperature" in standalone_seen[0]
+        assert not any(k in standalone_seen[1] for k in ("temperature", "top_p", "top_k"))
+
+        r2 = await ad1.chat_completion(
+            model="proxy-temp",
+            messages=[{"role": "user", "content": "t2"}],
+            base_url="http://localhost:8000/v1",
+            extra_params={"top_p": 0.9},
+            stream=stream,
+        )
+        assert r2.content == "ok-standalone"
+        assert len(standalone_seen) == 3
+        assert not any(k in standalone_seen[2] for k in ("temperature", "top_p", "top_k"))
+    finally:
+        await ad1.aclose()
+
+    # 2. Chained max_tokens -> temperature 400 recovers in 3 attempts and caches both.
+    chained_seen: list[dict[str, object]] = []
+
+    def chained_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        chained_seen.append(body)
+        if "max_tokens" in body:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Unsupported parameter: max_tokens. Use max_completion_tokens."
+                    }
+                },
+            )
+        if "temperature" in body:
+            return httpx.Response(
+                400,
+                json={"error": {"message": "temperature must be default (1)"}},
+            )
+        return _ok_response("ok-chained")
+
+    ad2 = OpenAICompatibleAdapter()
+    ad2._client = httpx.AsyncClient(transport=httpx.MockTransport(chained_handler))  # noqa: SLF001
+    try:
+        rc1 = await ad2.chat_completion(
+            model="o3-test",
+            messages=[{"role": "user", "content": "c1"}],
+            base_url="http://localhost:8000/v1",
+            max_tokens=77,
+            stream=stream,
+        )
+        assert rc1.content == "ok-chained"
+        assert len(chained_seen) == 3
+        assert "max_tokens" in chained_seen[0] and "temperature" in chained_seen[0]
+        assert "max_completion_tokens" in chained_seen[1] and "temperature" in chained_seen[1]
+        assert "max_completion_tokens" in chained_seen[2] and "temperature" not in chained_seen[2]
+
+        # Subsequent turn sends max_completion_tokens without temperature on the first try.
+        rc2 = await ad2.chat_completion(
+            model="o3-test",
+            messages=[{"role": "user", "content": "c2"}],
+            base_url="http://localhost:8000/v1",
+            max_tokens=77,
+            stream=stream,
+        )
+        assert rc2.content == "ok-chained"
+        assert len(chained_seen) == 4
+        assert "max_completion_tokens" in chained_seen[3] and "temperature" not in chained_seen[3]
+    finally:
+        await ad2.aclose()

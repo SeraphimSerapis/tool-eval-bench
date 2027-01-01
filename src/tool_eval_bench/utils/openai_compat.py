@@ -51,7 +51,11 @@ def completion_stream_error(chunk: dict[str, Any]) -> tuple[int, str] | None:
     if error is None:
         return None
     if isinstance(error, dict):
-        status = 400 if error.get("type") == "invalid_request_error" else 500
+        code = error.get("code")
+        if isinstance(code, int) and not isinstance(code, bool) and 400 <= code <= 599:
+            status = code
+        else:
+            status = 400 if error.get("type") == "invalid_request_error" else 500
         message = str(error.get("message") or error)
     else:
         status, message = 500, str(error)

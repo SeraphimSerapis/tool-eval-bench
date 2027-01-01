@@ -2636,7 +2636,57 @@ def test_mcq_negated_selection_guard_linear_time() -> None:
         ),
         (
             "<think foo </think> bar",
-            ParsedThinkOutput(visible="", closed_thoughts=(), has_unclosed_think=True),
+            ParsedThinkOutput(
+                visible="bar", closed_thoughts=("<think foo ",), has_unclosed_think=False
+            ),
+        ),
+        (
+            "Let me <think about this\n</think>42",
+            ParsedThinkOutput(
+                visible="42",
+                closed_thoughts=("Let me <think about this\n",),
+                has_unclosed_think=False,
+            ),
+        ),
+        (
+            "Consider <think as a word.\n<think>real thought</think>42",
+            ParsedThinkOutput(
+                visible="Consider <think as a word.\n42",
+                closed_thoughts=("real thought",),
+                has_unclosed_think=False,
+            ),
+        ),
+        (
+            "thought</think><think",
+            ParsedThinkOutput(
+                visible="<think", closed_thoughts=("thought",), has_unclosed_think=False
+            ),
+        ),
+        (
+            "thought</think><think attr='x'>inner</think>42",
+            ParsedThinkOutput(
+                visible="42", closed_thoughts=("thought", "inner"), has_unclosed_think=False
+            ),
+        ),
+        (
+            "thought</think><think foo</think>42",
+            ParsedThinkOutput(
+                visible="<think foo</think>42",
+                closed_thoughts=("thought",),
+                has_unclosed_think=False,
+            ),
+        ),
+        (
+            "thought</think><thinking>keep</thinking>",
+            ParsedThinkOutput(
+                visible="<thinking>keep</thinking>",
+                closed_thoughts=("thought",),
+                has_unclosed_think=False,
+            ),
+        ),
+        (
+            "<think</think>42",
+            ParsedThinkOutput(visible="42", closed_thoughts=("<think",), has_unclosed_think=False),
         ),
         (
             "İstanbul <THINK>düşünce 🧠</THINK>42",
@@ -2695,9 +2745,19 @@ def test_parse_thinking_edge_cases(text: str, expected: ParsedThinkOutput) -> No
         ),
         (
             "<think " * 10_000 + "</think>",
-            ParsedThinkOutput(visible="", closed_thoughts=(), has_unclosed_think=True),
+            ParsedThinkOutput(
+                visible="", closed_thoughts=("<think " * 10_000,), has_unclosed_think=False
+            ),
             None,
-            "",
+            "<think " * 10_000,
+        ),
+        (
+            "<think " * 10_000 + ">",
+            ParsedThinkOutput(
+                visible="<think " * 9_999, closed_thoughts=(), has_unclosed_think=True
+            ),
+            ("<think " * 9_999).rstrip(),
+            ("<think " * 9_999).rstrip(),
         ),
     ],
 )
@@ -2717,3 +2777,159 @@ def test_parse_thinking_linear_time_adversarial(
         == expected_final
     )
     assert time.perf_counter() - t0 < 1.0
+
+
+def test_strip_thinking_preserves_visible_after_unclosed_think_prefix_and_orphan_close() -> None:
+    assert strip_thinking("Let me <think about this\n</think>42", fallback_to_thought=True) == "42"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Percentage and fraction "of" same-line calculations before "=".
+        ("The answer is 25% of 80 = 20", (20.0, "last_number")),
+        (r"The answer is 25\% of 80 = 20", (20.0, "last_number")),
+        ("The answer is 25 percent of 80 = 20", (20.0, "last_number")),
+        ("The answer is 1/4 of 80 = 20", (20.0, "last_number")),
+        # Boxed answers after #### markers (including math delimiters and equations).
+        (r"#### \boxed{42}" + "\nLater \\boxed{99}", (42.0, "marker")),
+        (r"#### $\boxed{42}$" + "\nLater \\boxed{99}", (42.0, "marker")),
+        (r"#### \boxed{x = 42}" + "\nLater \\boxed{99}", (42.0, "marker")),
+        # Approximations and percent-unit tails inside \boxed{...}.
+        (r"\boxed{x \approx 42}. Checked in 2 steps.", (42.0, "boxed")),
+        (r"\boxed{x ≈ 42}. Checked in 2 steps.", (42.0, "boxed")),
+        (r"\boxed{42\% \text{ of the total}} out of 100.", (42.0, "boxed")),
+        # Escaped-space digit groups, ASCII * 10^N, and spaced fractions.
+        (r"The answer is 70\ 000", (70000.0, "answer_pattern")),
+        ("The answer is 1.5 * 10^3", (1500.0, "answer_pattern")),
+        ("The answer is 1.5 * 10^{3}", (1500.0, "answer_pattern")),
+        ("The answer is 3 / 4", (0.75, "answer_pattern")),
+        ("The answer is 5 1 / 2", (5.5, "answer_pattern")),
+        ("Total is 3 / 4", (0.75, "last_number")),
+        ("Total is 5 1 / 2", (5.5, "last_number")),
+        # Negative guards: prose "% of", chained slashes, zero denominator, markdown bold, arithmetic.
+        ("Answer: 42% of the total.", (42.0, "answer_pattern")),
+        ("Date: 12 / 25 / 2020", (None, "none")),
+        ("Total: 42. Date: 12 / 25 / 2020", (42.0, "last_number")),
+        ("10 / 0", (None, "none")),
+        ("Choice A / 42", (42.0, "last_number")),
+        ("The rate is 42 / hour", (42.0, "last_number")),
+        ("The answer is **42**", (42.0, "answer_pattern")),
+        ("The answer is 2 ** 10^3", (2.0, "answer_pattern")),
+        (r"\boxed{25% of 80}", (80.0, "last_number")),
+        (r"#### \boxed{10 - 3}", (3.0, "last_number")),
+    ],
+)
+def test_gsm8k_of_equations_boxed_markers_and_notation_regressions(
+    text: str, expected: tuple[float | None, str]
+) -> None:
+    import math
+
+    actual_val, actual_method = gsm8k_extract(text)
+    exp_val, exp_method = expected
+    assert actual_method == exp_method
+    if exp_val is None:
+        assert actual_val is None
+    else:
+        assert actual_val is not None and math.isclose(actual_val, exp_val, rel_tol=1e-9)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Answer: 1. First step 2. Second step -> 42", (42.0, "last_number")),
+        ("Answer:\n1. First step\nTotal is 42", (42.0, "last_number")),
+        ("Step 2. Earlier note. Answer: 1. Final item.", (1.0, "answer_pattern")),
+        ("Answer: 1. Only item without step two.", (1.0, "answer_pattern")),
+        ("Answer: 2 + 3 = 5\nAnswer: 4 + 6 = 10", (10.0, "last_number")),
+    ],
+)
+def test_gsm8k_strategy3_numbered_list_and_calc_parity(
+    text: str, expected: tuple[float | None, str]
+) -> None:
+    assert gsm8k_extract(text) == expected
+
+
+def test_gsm8k_strategy3_linear_time_adversarial() -> None:
+    import time
+
+    inline_list = "Answer: 1. a " * 4000 + "2. b"
+    same_line_calcs = "Answer: 1 + 2 = 3\n" * 4000 + "42"
+    t0 = time.perf_counter()
+    assert gsm8k_extract(inline_list) == (2.0, "last_number")
+    assert gsm8k_extract(same_line_calcs) == (42.0, "last_number")
+    assert time.perf_counter() - t0 < 0.5
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        # Rhetorical questions rejected on both final_answer_re and selection_re.
+        ("Should I choose A? No, B is correct.", ("B", "last_letter")),
+        ("Could I select C? Actually, D is the right option.", ("D", "last_letter")),
+        ("Would I pick A? No, the answer is C.", ("C", "answer_pattern")),
+        ("Should I choose A, or is B better.", ("B", "last_letter")),
+        ("A. Correct statement.\nShould we choose B?", ("A", "first_letter")),
+        ("A. Correct statement.\nShould we choose B.", ("A", "first_letter")),
+        ("Should **I choose A**? No, B is correct.", ("B", "last_letter")),
+        ("Should **I choose A**, or is B better.", ("B", "last_letter")),
+        ("Option: A? Actually B is right.", ("B", "last_letter")),
+        ("Final answer: A? No, B is right.", ("B", "last_letter")),
+        ("Answer: A? No, B is right.", ("B", "last_letter")),
+        ("The answer is A? No, B is right.", ("B", "last_letter")),
+        # Declarative positive guards stay intact.
+        ("I choose A.", ("A", "answer_pattern")),
+        ("I should choose A.", ("A", "answer_pattern")),
+        ("I choose A. Should I check B?", ("A", "answer_pattern")),
+        ("Can I finalize? Final answer: A.", ("A", "answer_pattern")),
+        # Lowercase cues with trailing punctuation or prose.
+        ("Answer: b (the second one).", ("B", "answer_pattern")),
+        ("Final answer: c, which matches.", ("C", "answer_pattern")),
+        ("The correct answer is d. Here is why it works.", ("D", "answer_pattern")),
+        ("Answer: a, which is correct.", ("A", "answer_pattern")),
+        ("Answer: a because it fits.", ("A", "answer_pattern")),
+        ("I choose a over b.", ("A", "answer_pattern")),
+        # Fullwidth option letters.
+        ("Answer: \uff22", ("B", "answer_pattern")),
+        ("Answer: \uff43 (the third option).", ("C", "answer_pattern")),
+        ("\uff08\uff21\uff09", ("A", "exact")),
+        # Negative guards: articles, hyphenated tokens, possessives, slash abbreviations.
+        ("Answer: a ball rolls down", (None, "none")),
+        ("Answer: b-tree", (None, "none")),
+        ("Answer: c's value", (None, "none")),
+        ("Answer: b/c it works", (None, "none")),
+        ("Answer: a-frame", (None, "none")),
+    ],
+)
+def test_mcq_rhetorical_lowercase_and_fullwidth_regressions(
+    response: str, expected: tuple[str | None, str]
+) -> None:
+    assert mmlu_extract(response) == expected
+    assert mmlu_pro_extract(response, num_options=4) == expected
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        ("Answer: i cannot solve this", (None, "none")),
+        ("I choose i over b.", ("I", "answer_pattern")),
+        ("Answer: \uff2a", ("J", "answer_pattern")),
+        ("\uff08\uff4a\uff09", ("J", "exact")),
+    ],
+)
+def test_mcq_pro_lowercase_and_fullwidth_regressions(
+    response: str, expected: tuple[str | None, str]
+) -> None:
+    assert mmlu_pro_extract(response) == expected
+
+
+def test_mcq_interrogative_guard_linear_time() -> None:
+    import time
+
+    hostile_q = "choose A " * 2000 + "?"
+    hostile_modal = "Should I choose A " * 2000 + "No, B is correct."
+    t0 = time.perf_counter()
+    assert mmlu_extract(hostile_q) == ("A", "first_letter")
+    assert mmlu_extract(hostile_modal) == ("B", "first_letter")
+    assert mmlu_pro_extract(hostile_q, num_options=4) == ("A", "first_letter")
+    assert time.perf_counter() - t0 < 0.5
