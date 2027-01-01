@@ -117,8 +117,8 @@ jobs:
           retention-days: 30
 
   # Each index has its own environment because PyPI and TestPyPI each bind their
-  # trusted publisher to one environment name. Protect `pypi` with required
-  # reviewers so a dispatch or release still waits for an approval click.
+  # trusted publisher to one environment name. Restrict `pypi` to `main` and `v*`
+  # tags via deployment branch/tag rules (and optionally required reviewers).
   publish-pypi:
     needs: build
     if: github.event_name == 'release' || inputs.target == 'pypi'
