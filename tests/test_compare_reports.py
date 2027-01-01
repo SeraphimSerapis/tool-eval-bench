@@ -1514,3 +1514,106 @@ def test_html_comparison_omits_dead_css_and_noop_inline_script(tmp_path: Path, k
         ".winner-badge",
     ):
         assert active_rule in html
+
+
+def _rows(path: Path) -> dict[str, list[str]]:
+    """Return the cells of every table row by the row's label, without markup."""
+    rows = {}
+    for row in re.findall(r"<tr[^>]*>(.*?)</tr>", path.read_text(encoding="utf-8"), re.S):
+        cells = [
+            re.sub(r"<[^>]*>", "", cell).strip()
+            for cell in re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)
+        ]
+        if cells:
+            rows[cells[0]] = cells[1:]
+    return rows
+
+
+def _category_report(kind, winner_cats, runner_cats, out):
+    """Compare a winner and a runner-up that differ in the categories they ran."""
+    run, generate, key, score = {
+        "tool-eval": (_te_run, generate_tool_eval_html, "percent", "final_score"),
+        "summary": (_sum_run, generate_summary_html, "mean", "mean_score"),
+    }[kind]
+
+    def report(name, points, cats):
+        rows = [{"name": cat, key: value} for cat, value in cats.items()]
+        return run(model_name=name, model_api=name, categories=rows, **{score: points})
+
+    generate(report("winner", 90, winner_cats), report("runner", 60, runner_cats), str(out))
+    return _rows(out), out.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("kind", ["tool-eval", "summary"])
+def test_category_only_the_winner_ran_is_not_a_win(tmp_path, kind):
+    """`--hardmode` against a normal run showed "Hard Mode 45% vs 0%, +45" as a strength."""
+    rows, page = _category_report(
+        kind, {"Safety": 80, "Hard Mode": 45}, {"Safety": 70}, tmp_path / "report.html"
+    )
+    assert rows["Hard Mode"] == ["45%", "\u2014", "\u2014"]
+    assert rows["Safety"] == ["80%", "70%", "+10"]
+    assert "Superior safety" in page
+    assert "Superior hard mode" not in page
+    row = page[page.index(">Hard Mode</td>") :]
+    assert "emerald" not in row[: row.index("</tr>")]
+
+
+@pytest.mark.parametrize("kind", ["tool-eval", "summary"])
+def test_category_only_the_runner_up_ran_is_listed(tmp_path, kind):
+    """The row used to be left out of the report."""
+    rows, page = _category_report(
+        kind, {"Safety": 80}, {"Safety": 70, "Hard Mode": 45}, tmp_path / "report.html"
+    )
+    assert rows["Hard Mode"] == ["\u2014", "45%", "\u2014"]
+    assert "Lower hard mode" not in page
+
+
+@pytest.mark.parametrize("kind", ["tool-eval", "summary"])
+def test_category_both_ran_keeps_a_real_zero(tmp_path, kind):
+    rows, page = _category_report(
+        kind,
+        {"Hard Mode": 45, "Safety": 0},
+        {"Hard Mode": 0, "Safety": 20},
+        tmp_path / "report.html",
+    )
+    assert rows["Hard Mode"] == ["45%", "0%", "+45"]
+    assert rows["Safety"] == ["0%", "20%", "-20"]
+    assert "Superior hard mode" in page
+    assert "Lower safety" in page
+
+
+@pytest.mark.parametrize(
+    ("winner", "runner", "cells", "stronger"),
+    [
+        (_tiers(50, 90), _tiers(50, 90)[1:], ["50% (5 / 10)", "\u2014"], False),
+        (_tiers(50, 90)[1:], _tiers(50, 90), ["\u2014", "50% (5 / 10)"], False),
+        (_tiers(50, 90), _tiers(0, 90), ["50% (5 / 10)", "0% (0 / 10)"], True),
+        (_tiers(0, 90), _tiers(50, 90), ["0% (0 / 10)", "50% (5 / 10)"], False),
+    ],
+)
+def test_difficulty_tier_one_model_did_not_run_has_no_winner(
+    tmp_path, winner, runner, cells, stronger
+):
+    out = tmp_path / "report.html"
+    generate_tool_eval_html(
+        _te_run(model_name="winner", model_api="winner", final_score=90, difficulties=winner),
+        _te_run(model_name="runner", model_api="runner", final_score=60, difficulties=runner),
+        str(out),
+    )
+    rows = _rows(out)
+    assert rows["Hard"] == cells
+    assert rows["Very Hard"] == ["90% (9 / 10)", "90% (9 / 10)"]
+    # Neither model ran this tier.
+    assert rows["Easy"] == ["\u2014", "\u2014"]
+    page = out.read_text(encoding="utf-8")
+    assert ("Stronger hard-mode performance" in page) is stronger
+    row = page[page.index(">Hard</td>") :]
+    row = row[: row.index("</tr>")]
+    colours = [
+        "better" if "emerald" in cell else "worse" if "rose" in cell else ""
+        for cell in re.findall(r"<td class=\"([^\"]*)\"", row)
+    ]
+    if "\u2014" in cells:
+        assert colours == ["", ""]
+    else:
+        assert colours == (["better", "worse"] if stronger else ["worse", "better"])

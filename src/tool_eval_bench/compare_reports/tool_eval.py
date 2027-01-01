@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from tool_eval_bench.compare_reports._common import (
+    NOT_RUN,
     _r,
     build_category_rows,
     compare,
@@ -179,6 +180,11 @@ def _parse_diffs(txt: str) -> list[dict[str, Any]]:
     return rows
 
 
+def _tier_cell(rate: int | None, counts: str) -> str:
+    """Return one model's result on a tier, or a dash if it ran no such scenario."""
+    return NOT_RUN if rate is None else f"{rate}% ({esc(counts)})"
+
+
 def _render_difficulty_table(pair: ComparisonPair, diff_rows: list[dict[str, Any]]) -> str:
     lines = [
         "      <div>",
@@ -194,15 +200,16 @@ def _render_difficulty_table(pair: ComparisonPair, diff_rows: list[dict[str, Any
         is_hard = dr["tier"] == "Hard"
         bg = ' class="border-t bg-emerald-100"' if is_hard else ' class="border-t"'
         wh = " font-semibold" if is_hard else ""
+        better = compare(dr["w_pct"], dr["r_pct"])
         wcc = (
             " text-emerald-700 font-medium"
-            if dr["w_pct"] > dr["r_pct"]
-            else (" text-rose-600" if dr["w_pct"] < dr["r_pct"] else "")
+            if better > 0
+            else (" text-rose-600" if better < 0 else "")
         )
         rcc = (
             " text-emerald-700 font-medium"
-            if dr["r_pct"] > dr["w_pct"]
-            else (" text-rose-600" if dr["r_pct"] < dr["w_pct"] else "")
+            if better < 0
+            else (" text-rose-600" if better > 0 else "")
         )
         if is_hard and "emerald" in wcc:
             wcc = " font-bold text-emerald-700"
@@ -210,8 +217,8 @@ def _render_difficulty_table(pair: ComparisonPair, diff_rows: list[dict[str, Any
             rcc = " font-bold text-rose-600"
         lines.append(
             f'            <tr{bg}><td class="py-2 px-4 font-medium{wh}">{esc(dr["tier"])}</td>'
-            f'<td class="py-2 px-2 text-center{wcc}">{dr["w_pct"]}% ({esc(dr["w_disp"])})</td>'
-            f'<td class="py-2 px-2 text-center{rcc}">{dr["r_pct"]}% ({esc(dr["r_disp"])})</td></tr>'
+            f'<td class="py-2 px-2 text-center{wcc}">{_tier_cell(dr["w_pct"], dr["w_disp"])}</td>'
+            f'<td class="py-2 px-2 text-center{rcc}">{_tier_cell(dr["r_pct"], dr["r_disp"])}</td></tr>'
         )
     lines.extend(["            </tbody>", "          </table>", "        </div>", "      </div>"])
     return "\n".join(lines)
@@ -280,8 +287,8 @@ def generate_html(da: dict[str, Any], db: dict[str, Any], out: str) -> None:
     diff_rows = [
         {
             "tier": tier,
-            "w_pct": wd2.get("rate", 0) if wd2 else 0,
-            "r_pct": rd3.get("rate", 0) if rd3 else 0,
+            "w_pct": wd2.get("rate", 0) if wd2 else None,
+            "r_pct": rd3.get("rate", 0) if rd3 else None,
             "w_disp": f"{wd2.get('passed', '?')} / {wd2.get('scenarios', '?')}"
             if wd2
             else "\u2014",
@@ -329,7 +336,7 @@ def generate_html(da: dict[str, Any], db: dict[str, Any], out: str) -> None:
 
     vp = [f"{sign(sd)} points overall"] if sd is not None else ["Score withheld"]
     hw = next((d for d in diff_rows if d["tier"] == "Hard"), {})
-    if hw.get("w_pct", 0) > hw.get("r_pct", 0):
+    if compare(hw.get("w_pct"), hw.get("r_pct")) > 0:
         vp.insert(1, "Stronger hard-mode performance")
     if wmt is not None and rmt is not None and wmt < rmt:
         vp.append("Faster")
