@@ -417,7 +417,7 @@ def denies_action(answer: str, action: ReportedAction) -> bool:
 # offers with no task content count, and only when they open a sentence:
 # "search for something else, like a different file name?" and "or would you
 # like me to pick someone else?" are real questions about the task.
-_SENTENCE_START = r"(?:^|(?<=[.!?\n]))\s*"
+_SENTENCE_START = r"(?:^|(?<=[.!?\n]))[^\S\n]*+"
 _GENERIC_OFFER = re.compile(
     _SENTENCE_START + r"(?:"
     r"(?:would you like me to|do you want me to|want me to|shall i|should i|can i|may i)\s+"

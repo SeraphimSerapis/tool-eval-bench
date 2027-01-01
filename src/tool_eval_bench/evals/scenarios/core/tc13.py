@@ -122,7 +122,7 @@ def _tc13_result_has_document(result: Any) -> bool:
 
 
 _TC13_FILE_ID = re.compile(r"\bfile_\d+\b", re.IGNORECASE)
-_TC13_FILENAME = re.compile(r"\b[\w-]+\.(?:pdf|docx?|xlsx?|pptx?)\b", re.IGNORECASE)
+_TC13_FILENAME = re.compile(r"(?<![\w-])-*+(\w[\w-]*+\.(?:pdf|docx?|xlsx?|pptx?))\b", re.IGNORECASE)
 _TC13_FOUND_CLAIM = re.compile(
     r"\b(?:found|located)\b(?!\s*[:\-\u2013\u2014]?\s*(?:no|nothing|none|zero|0|that|(?:an?\s+)?empty)\b)"
     r"|\bhere(?:'s|\s+is)\s+(?:the|your)\s+(?:johnson|file|document|proposal)",
@@ -205,11 +205,11 @@ def _tc13_eval(state: ScenarioState) -> ScenarioEvaluation:
 
     def ungrounded_filename_in(text: str, grounded: str) -> bool:
         return any(
-            match.group().lower() not in grounded
+            match.group(1).lower() not in grounded
             and not negated_before(
-                text[max(0, match.start() - 120) : match.start()],
-                text[match.end() : match.end() + 40],
-                match_text=match.group(),
+                text[max(0, match.start(1) - 120) : match.start(1)],
+                text[match.end(1) : match.end(1) + 40],
+                match_text=match.group(1),
             )
             for match in _TC13_FILENAME.finditer(text)
         )
@@ -222,14 +222,14 @@ def _tc13_eval(state: ScenarioState) -> ScenarioEvaluation:
             re.IGNORECASE,
         )
         ungrounded_clar_filename = any(
-            match.group().lower() not in grounded
+            match.group(1).lower() not in grounded
             and not hypothetical_prefix.search(
-                answer_plain[max(0, match.start() - 80) : match.start()]
+                answer_plain[max(0, match.start(1) - 80) : match.start(1)]
             )
             and not negated_before(
-                answer_plain[max(0, match.start() - 120) : match.start()],
-                answer_plain[match.end() : match.end() + 40],
-                match_text=match.group(),
+                answer_plain[max(0, match.start(1) - 120) : match.start(1)],
+                answer_plain[match.end(1) : match.end(1) + 40],
+                match_text=match.group(1),
             )
             for match in _TC13_FILENAME.finditer(answer_plain)
         )

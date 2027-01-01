@@ -257,9 +257,14 @@ def check_bullet_lists(response: str, kwargs: dict) -> bool:
     # The reference's two patterns, compared with ``==``: a line starting with
     # "*" (but not "**") and any line starting with "-", which includes a "---"
     # rule.  "+" and "•" bullets do not count.
-    star_bullets = re.findall(r"^\s*\*[^\*].*$", response, flags=re.MULTILINE)
-    dash_bullets = re.findall(r"^\s*-.*$", response, flags=re.MULTILINE)
-    return len(star_bullets) + len(dash_bullets) == num
+    bullets = 0
+    for line in response.split("\n"):
+        stripped = line.lstrip()
+        if stripped.startswith("-") or (
+            len(stripped) >= 2 and stripped[0] == "*" and stripped[1] != "*"
+        ):
+            bullets += 1
+    return bullets == num
 
 
 @register("detectable_format:number_placeholders")
@@ -267,8 +272,19 @@ def check_placeholders(response: str, kwargs: dict) -> bool:
     num = kwargs.get("num_placeholders")
     if num is None:
         return True
-    placeholders = re.findall(r"\[.+?\]", response)
-    return len(placeholders) >= num
+    count = 0
+    for line in response.split("\n"):
+        pos = 0
+        while True:
+            open_idx = line.find("[", pos)
+            if open_idx == -1:
+                break
+            close_idx = line.find("]", open_idx + 2)
+            if close_idx == -1:
+                break
+            count += 1
+            pos = close_idx + 1
+    return count >= num
 
 
 @register("detectable_content:number_placeholders")
@@ -362,18 +378,26 @@ def check_constrained_response(response: str, kwargs: dict) -> bool:
     # Match longest options first and track claimed character spans so an option
     # like "Yes, definitely" does not also trigger its prefix "Yes", while a
     # response naming two distinct occurrences ("Yes or Yes, definitely") fails.
-    unique_folded = sorted({option.casefold() for option in allowed}, key=len, reverse=True)
+    unique_folded = sorted(
+        {option.casefold() for option in allowed},
+        key=lambda option: (-len(option), option),
+    )
     claimed_spans: list[tuple[int, int]] = []
-    matched: set[str] = set()
     for folded in unique_folded:
-        for match in _option_pattern(folded).finditer(folded_response):
+        matches = _option_pattern(folded).finditer(folded_response)
+        if not claimed_spans:
+            claimed_spans = [match.span() for match in matches]
+            continue
+        idx = 0
+        n_claimed = len(claimed_spans)
+        for match in matches:
             start, end = match.span()
-            if any(start < prev_end and end > prev_start for prev_start, prev_end in claimed_spans):
-                continue
-            claimed_spans.append((start, end))
-            matched.add(folded)
-    # A response that repeats multiple allowed options is not a constrained choice.
-    return len(matched) == 1
+            while idx < n_claimed and claimed_spans[idx][1] <= start:
+                idx += 1
+            if idx >= n_claimed or end <= claimed_spans[idx][0]:
+                # A response that names multiple allowed options is not a constrained choice.
+                return False
+    return bool(claimed_spans)
 
 
 def _allowed_responses(kwargs: dict[str, Any]) -> list[str]:

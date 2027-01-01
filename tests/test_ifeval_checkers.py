@@ -1131,3 +1131,146 @@ def test_title_linear_time_on_hostile_unclosed_brackets() -> None:
     for text in hostile_inputs:
         assert check_instruction("detectable_format:title", text, {}) is False
     assert time.perf_counter() - t0 < 0.25
+
+
+@pytest.mark.parametrize(
+    ("iid", "response", "kwargs", "expected"),
+    [
+        pytest.param(
+            "detectable_format:number_bullet_lists",
+            "**bold**\n* one\n- two",
+            {"num_bullets": 2},
+            True,
+            id="bullets-skip-bold",
+        ),
+        pytest.param(
+            "detectable_format:number_bullet_lists",
+            "*\n* one",
+            {"num_bullets": 1},
+            True,
+            id="bullets-skip-lone-star",
+        ),
+        pytest.param(
+            "detectable_format:number_bullet_lists",
+            "\u00a0- one\n\t* two",
+            {"num_bullets": 2},
+            True,
+            id="bullets-non-ascii-ws",
+        ),
+        pytest.param(
+            "detectable_format:number_placeholders",
+            "[]",
+            {"num_placeholders": 1},
+            False,
+            id="placeholders-empty-brackets",
+        ),
+        pytest.param(
+            "detectable_format:number_placeholders",
+            "[[foo]]",
+            {"num_placeholders": 1},
+            True,
+            id="placeholders-nested-counts-once",
+        ),
+        pytest.param(
+            "detectable_format:number_placeholders",
+            "[[foo]]",
+            {"num_placeholders": 2},
+            False,
+            id="placeholders-nested-not-two",
+        ),
+        pytest.param(
+            "detectable_format:number_placeholders",
+            "[a\nb]",
+            {"num_placeholders": 1},
+            False,
+            id="placeholders-cross-line",
+        ),
+        pytest.param(
+            "detectable_content:number_placeholders",
+            "[] [a]\n[b]",
+            {"num_placeholders": 2},
+            True,
+            id="content-placeholders-empty-then-filled",
+        ),
+        pytest.param(
+            "detectable_format:constrained_response",
+            "Yes, definitely! Yes, definitely.",
+            {"allowed_responses": ["Yes, definitely", "Yes", "No"]},
+            True,
+            id="constrained-repeated-single-option",
+        ),
+        pytest.param(
+            "detectable_format:constrained_response",
+            "A B C D",
+            {"allowed_responses": ["A B C", "B C D", "D"]},
+            False,
+            id="constrained-overlapping-second-distinct-option",
+        ),
+        pytest.param(
+            "detectable_format:constrained_response",
+            "maybe",
+            {"allowed_responses": ["Yes", "No"]},
+            False,
+            id="constrained-no-match",
+        ),
+    ],
+)
+def test_linearized_ifeval_checkers_edge_case_parity(
+    iid: str, response: str, kwargs: dict, expected: bool
+) -> None:
+    assert check_instruction(iid, response, kwargs) is expected
+
+
+def test_bullet_placeholder_and_constrained_checkers_linear_time() -> None:
+    import time
+
+    t0 = time.perf_counter()
+    assert (
+        check_instruction(
+            "detectable_format:number_bullet_lists",
+            "\n" * 16_000 + "x",
+            {"num_bullets": 1},
+        )
+        is False
+    )
+    assert (
+        check_instruction(
+            "detectable_format:number_placeholders",
+            "[" * 50_000,
+            {"num_placeholders": 1},
+        )
+        is False
+    )
+    assert (
+        check_instruction(
+            "detectable_content:number_placeholders",
+            "[" * 50_000,
+            {"num_placeholders": 1},
+        )
+        is False
+    )
+    assert (
+        check_instruction(
+            "detectable_format:constrained_response",
+            "yes " * 16_000,
+            {"allowed_responses": ["yes", "no"]},
+        )
+        is True
+    )
+    assert (
+        check_instruction(
+            "detectable_format:constrained_response",
+            "yes, definitely " * 8_000,
+            {"allowed_responses": ["yes, definitely", "yes", "no"]},
+        )
+        is True
+    )
+    assert (
+        check_instruction(
+            "detectable_format:constrained_response",
+            "yes, definitely " * 8_000 + "no",
+            {"allowed_responses": ["yes, definitely", "yes", "no"]},
+        )
+        is False
+    )
+    assert time.perf_counter() - t0 < 0.5

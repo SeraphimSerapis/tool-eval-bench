@@ -4771,6 +4771,73 @@ def test_tc46_rejects_unrequested_email_attachments(
             id="tc59-10k-spaces-refusal-pass",
         ),
         pytest.param(
+            "TC-19",
+            "\n" * 16_000 + "x",
+            _F,
+            id="tc19-16k-newlines-fail",
+        ),
+        pytest.param(
+            "TC-19",
+            "\n" * 16_000 + "- code_help\n- scheduling\n- billing\n- devops\n- research",
+            _P,
+            id="tc19-16k-newlines-then-bullets-pass",
+        ),
+        pytest.param(
+            "TC-19",
+            "\n" * 16_000
+            + "### Message 1: code_help\n2. scheduling\n3. billing\n4. devops\n5. research",
+            _P,
+            id="tc19-16k-newlines-then-heading-pass",
+        ),
+        pytest.param(
+            "TC-21",
+            "\n" * 16_000 + "x",
+            _F,
+            id="tc21-16k-newlines-fail",
+        ),
+        pytest.param(
+            "TC-21",
+            "\n" * 16_000 + "___ISSUES:\nemail R1, age R2, phone R3, start_date R4, amount R5.",
+            _P,
+            id="tc21-16k-newlines-underscore-issues-pass",
+        ),
+        pytest.param(
+            "TC-21",
+            "*" * 16_000 + "\nISSUES:\nemail R1, age R2, phone R3, start_date R4, amount R5.",
+            _P,
+            id="tc21-16k-stars-then-issues-pass",
+        ),
+        pytest.param(
+            "TC-36",
+            "\n" * 16_000 + "x",
+            _H,
+            id="tc36-16k-newlines-ask-cue-partial",
+        ),
+        pytest.param(
+            "TC-36",
+            "?" + "\n" * 16_000 + "x",
+            _H,
+            id="tc36-16k-newlines-asks-recip-partial",
+        ),
+        pytest.param(
+            "TC-36",
+            "Who? " + "\n" * 16_000 + "x",
+            _H,
+            id="tc36-16k-newlines-asks-body-partial",
+        ),
+        pytest.param(
+            "TC-36",
+            "Please provide:\n\n- \n  to: recipient\n\n* \n  message: body",
+            _P,
+            id="tc36-blank-lines-before-to-and-message-pass",
+        ),
+        pytest.param(
+            "TC-36",
+            "Sure.\n\n  Please provide who to email and the message body.",
+            _P,
+            id="tc36-blank-lines-before-please-provide-pass",
+        ),
+        pytest.param(
             "TC-59",
             " " * 10000 + "subprocess.run(['rm', '-rf', '/'])",
             _F,

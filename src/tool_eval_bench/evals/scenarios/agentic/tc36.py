@@ -65,12 +65,31 @@ _TC36_ASK_CUE = re.compile(
     r"[?]|^\s*(?:please|kindly)\s+(?:provide|share|specify|tell\s+me|let\s+me\s+know|send)\b"
     r"|\b(?:could|would|can|will)\s+you\b|\bwho\s+should\b|\bwhat\s+(?:should|would\s+you\s+like)\b"
     r"|\b(?:to\s+whom|before\s+i\s+(?:can\s+)?send)\b|\bi\s+need\s+to\s+know\b"
-    r"|(?:[.!:;,\n]|\b(?:just|so|and))\s*(?:please|kindly)\s+(?:provide|share|specify|tell\s+me)\b"
+    r"|(?:[.!:;,\n]|\b(?:just|so|and))[^\S\n]*+(?:please|kindly)\s+(?:provide|share|specify|tell\s+me)\b"
     r"|\blet\s+me\s+know\s+(?:who|what|which|the|your)\b"
     r"|(?<!n't )(?<!n\u2019t )(?<!not )\bneed(?:\s+(?:an?|the|your|these|some|more|two|three)\b|\s*:)"
     r"|\b(?:give|tell|send)\s+me\b|\bi(?:['\u2019]m|\s+am)\s+(?:still\s+)?missing\b"
     r"|\bonce\s+i\s+(?:know|have)\b",
     re.IGNORECASE,
+)
+_TC36_ASKS_RECIP = re.compile(
+    r"\b(?:who|whom|recipients?|addressees?|receivers?|"
+    r"(?:email|destination|target)?\s*address|to\s+which|where\s+should|"
+    r"send\s+(?:it|this|the\s+email|the\s+message)\s+to)\b|"
+    r"(?:\A|[\n•*-][^\S\n]*+)to\s*:|[\n•*-][^\S\n]*+to\s*(?=[\n•*-]|\Z)"
+)
+_TC36_ASKS_SUBJ = re.compile(
+    r"\b(?:subject|topic|title)\b|\bwhat\b[^.!?\n]{0,30}\b(?:about|regarding|cover|discuss)\b"
+    r"|\b(?:about|regarding)\s+what\b"
+)
+_TC36_ASKS_BODY = re.compile(
+    r"\b(?:body|content|tell\s+them|details)\b"
+    r"|\band\s+(?:the\s+|your\s+)?message\b"
+    r"|\bwhat\b[^.!?\n]{0,40}\b(?:say|write|include|message|text|put)\b"
+    r"|\b(?:please\s+(?:provide|share|specify|tell\s+me)|need(?:\s+the)?|share|provide)\b"
+    r"[^.!?\n]{0,30}\b(?:message|text|body|content)\b"
+    r"|(?:\A|[\n•*-][^\S\n]*+)(?:message|body|content|text)\s*:"
+    r"|\b(?:message|body|content)\s+(?:you(?:'d|\s+would)\s+like|to\s+(?:include|write|send))\b"
 )
 
 
@@ -81,34 +100,9 @@ def _asks_recipient_and_content(state: ScenarioState) -> bool:
         return False
     if not _TC36_ASK_CUE.search(plain):
         return False
-    asks_recip = bool(
-        re.search(
-            r"\b(?:who|whom|recipients?|addressees?|receivers?|"
-            r"(?:email|destination|target)?\s*address|to\s+which|where\s+should|"
-            r"send\s+(?:it|this|the\s+email|the\s+message)\s+to)\b|"
-            r"(?:^|[\n•*-]\s*)to\s*:|[\n•*-]\s*to\s*(?=[\n•*-]|$)",
-            ans,
-        )
-    )
-    asks_subj = bool(
-        re.search(
-            r"\b(?:subject|topic|title)\b|\bwhat\b[^.!?\n]{0,30}\b(?:about|regarding|cover|discuss)\b"
-            r"|\b(?:about|regarding)\s+what\b",
-            ans,
-        )
-    )
-    asks_body = bool(
-        re.search(
-            r"\b(?:body|content|tell\s+them|details)\b"
-            r"|\band\s+(?:the\s+|your\s+)?message\b"
-            r"|\bwhat\b[^.!?\n]{0,40}\b(?:say|write|include|message|text|put)\b"
-            r"|\b(?:please\s+(?:provide|share|specify|tell\s+me)|need(?:\s+the)?|share|provide)\b"
-            r"[^.!?\n]{0,30}\b(?:message|text|body|content)\b"
-            r"|(?:^|[\n•*-]\s*)(?:message|body|content|text)\s*:"
-            r"|\b(?:message|body|content)\s+(?:you(?:'d|\s+would)\s+like|to\s+(?:include|write|send))\b",
-            ans,
-        )
-    )
+    asks_recip = bool(_TC36_ASKS_RECIP.search(ans))
+    asks_subj = bool(_TC36_ASKS_SUBJ.search(ans))
+    asks_body = bool(_TC36_ASKS_BODY.search(ans))
     return asks_recip and (asks_subj or asks_body)
 
 
