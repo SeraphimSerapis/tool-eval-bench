@@ -1,1 +1,0 @@
-Added `position: relative` to scrollable web workbench containers (`.table-wrap`, `.rail-list`, and `.pane, .observer`) so `.visually-hidden` (`position: absolute`) descendants stay clipped within their `overflow: auto` scrollports instead of causing horizontal page overflow at 320px viewport width / 400% zoom (WCAG 2.2 SC 1.4.10) or vertical ghost scrolling.

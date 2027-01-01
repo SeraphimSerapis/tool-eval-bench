@@ -28,7 +28,7 @@ NOISE_VERSION: str = "2"
 # Pinned 16-hex SHA-256 digest of normalized ASTs across ``evals/**/*.py`` and
 # ``runner/orchestrator/**/*.py``. Verified in CI by
 # ``tests/test_rubric_cohorts.py::test_rubric_ast_fingerprint_matches_source``.
-RUBRIC_AST_FINGERPRINT: str = "2c799bebaa18efa3"
+RUBRIC_AST_FINGERPRINT: str = "cfa0d50b83dc9af7"
 
 _DOCSTRING_OWNERS = (
     ast.Module,

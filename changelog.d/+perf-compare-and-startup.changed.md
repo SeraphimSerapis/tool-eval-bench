@@ -1,1 +1,0 @@
-- Stopped ``compare_reports.tool_eval.parse_md`` before top-level (non-fenced) ``## Traces`` headings, streamed ``cli.compare_report.detect_report_kind`` over the first 10 lines, and deferred ``evals.scenarios`` imports across ``api``, ``cli.retest_diffs``, ``web.sanitize``, ``web.launcher``, ``application.resume``, and ``application.service`` until scenario registry access.

@@ -1,1 +1,0 @@
-Shared mode summary projections, hardened Markdown sanitization/fencing helpers, canonical matrix cell formatters, and pressure breaking-point classification across `domain`, `storage`, `application`, `plugins`, and `cli`; removed dead card allocator hint subsystem and unused `storage.db` private aliases.

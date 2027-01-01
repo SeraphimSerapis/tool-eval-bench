@@ -1,1 +1,0 @@
-Replace implicit state machines across CLI routing, live displays, plugins, HuggingFace caching, and HTML comparison helpers with explicit enums, tagged records, and invariant-checked dataclasses (resolving all 17 Section 5 findings while preserving documented R4.6 spec-live anchoring and context-pressure unscored streak contracts).

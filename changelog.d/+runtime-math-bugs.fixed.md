@@ -1,5 +1,0 @@
-- Fixed CLI and Markdown spec-decode summaries diverging on `waste_ratio` denominators (dividing by non-null samples instead of all windowed samples) and draft-only runs by sharing `summarize_spec_samples()` from `domain/spec_decode.py`.
-- Guarded all SQL JSON extractions/array checks and Python `json.loads()` calls in `RunRepository.list_web_summaries()` so malformed JSON rows no longer crash `GET /api/runs`.
-- Unified single-card model-org splitting (`rfind("/")`), decode delta callouts, and needle error/callout helpers across SVG and terminal card renderers, fixing summary-only all-errored needle labels and missing `<4K` callouts in terminal cards.
-- Unified strict `/tokenize` response parsing in `domain/measurement.py::parse_tokenize_count()`, supporting `{"tokens": [...]}` in context-pressure detection while rejecting booleans, negative counts, string `tokens`, and non-object JSON bodies.
-- Fixed `repair_json_object()` leaving trailing unpaired UTF-16 high surrogates (`\uD800`–`\uDBFF`) in truncated JSON strings.

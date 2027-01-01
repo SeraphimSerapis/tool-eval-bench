@@ -152,8 +152,9 @@ jobs:
       - name: Open a draft release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          flags=(--draft --title "$RELEASE_TAG" --notes-file notes/notes.md)
+          flags=(--repo "$GH_REPO" --draft --title "$RELEASE_TAG" --notes-file notes/notes.md)
           if [ "$IS_PRERELEASE" = "true" ]; then
             flags+=(--prerelease)
           fi
