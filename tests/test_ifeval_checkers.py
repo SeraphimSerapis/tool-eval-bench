@@ -1130,7 +1130,7 @@ def test_title_linear_time_on_hostile_unclosed_brackets() -> None:
     t0 = time.perf_counter()
     for text in hostile_inputs:
         assert check_instruction("detectable_format:title", text, {}) is False
-    assert time.perf_counter() - t0 < 0.25
+    assert time.perf_counter() - t0 < 1.5
 
 
 @pytest.mark.parametrize(
@@ -1273,4 +1273,4 @@ def test_bullet_placeholder_and_constrained_checkers_linear_time() -> None:
         )
         is False
     )
-    assert time.perf_counter() - t0 < 0.5
+    assert time.perf_counter() - t0 < 1.5

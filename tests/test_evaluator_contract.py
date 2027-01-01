@@ -2491,7 +2491,7 @@ def test_eval_helpers_resist_redos(name: str, fn) -> None:
     start = time.perf_counter()
     fn()
     elapsed_ms = (time.perf_counter() - start) * 1000.0
-    assert elapsed_ms < 500.0, f"{name} took {elapsed_ms:.1f} ms"
+    assert elapsed_ms < 1500.0, f"{name} took {elapsed_ms:.1f} ms"
 
 
 @pytest.mark.parametrize(

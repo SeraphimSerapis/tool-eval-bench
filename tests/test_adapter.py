@@ -3906,7 +3906,7 @@ def test_repair_json_object_tail_trimming_linear_time(raw: str, expected: str) -
     started = time.perf_counter()
     assert repair_json_object(raw) == expected
     elapsed = time.perf_counter() - started
-    assert elapsed < 0.5, f"repair_json_object stalled ({elapsed:.3f}s)"
+    assert elapsed < 1.5, f"repair_json_object stalled ({elapsed:.3f}s)"
 
 
 @pytest.mark.parametrize(

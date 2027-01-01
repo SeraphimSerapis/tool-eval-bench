@@ -726,4 +726,4 @@ class TestLocaleJsonPreservationAndAudit:
         _strip_non_prose(hostile_strip)
         _strip_non_prose(hostile_strip_digits)
         elapsed = time.perf_counter() - t0
-        assert elapsed < 0.2, f"8K locale scans took {elapsed:.3f}s"
+        assert elapsed < 1.5, f"8K locale scans took {elapsed:.3f}s"

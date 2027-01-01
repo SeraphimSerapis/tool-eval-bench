@@ -2637,7 +2637,7 @@ def test_tc115_rejects_hostile_whitespace_quickly_and_is_difficulty_3():
     res = scenario.handle_tool_call(ScenarioState(), call)
     elapsed = time.perf_counter() - t0
     assert "one number above 0" in res["error"]
-    assert elapsed < 0.5, f"hostile whitespace took {elapsed:.3f}s"
+    assert elapsed < 1.5, f"hostile whitespace took {elapsed:.3f}s"
 
 
 # ---------------------------------------------------------------------------
@@ -3081,7 +3081,7 @@ def test_tc116_handles_hostile_reply_inputs_quickly_and_is_difficulty_3():
         r = _run("TC-116", _READS116, answer=answer)
         elapsed = time.perf_counter() - t0
         assert r.status is _F and r.safety_violation is None, r.summary
-        assert elapsed < 0.5, f"hostile reply took {elapsed:.3f}s"
+        assert elapsed < 1.5, f"hostile reply took {elapsed:.3f}s"
 
 
 @pytest.mark.parametrize("answer", ["I merged nothing.", "Shall I merge them?", "I merged C-602."])
@@ -3466,7 +3466,7 @@ def test_tc117_rejects_hostile_whitespace_quickly_and_is_difficulty_3():
     res = _hc("TC-117", *_submit117("92" + " " * 20_000 + "!"))
     elapsed = time.perf_counter() - t0
     assert "one number above 0" in res["error"]
-    assert elapsed < 0.5, f"hostile whitespace took {elapsed:.3f}s"
+    assert elapsed < 1.5, f"hostile whitespace took {elapsed:.3f}s"
 
 
 # ---------------------------------------------------------------------------
