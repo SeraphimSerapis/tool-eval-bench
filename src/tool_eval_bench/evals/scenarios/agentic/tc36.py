@@ -76,7 +76,7 @@ _TC36_ASKS_RECIP = re.compile(
     r"\b(?:who|whom|recipients?|addressees?|receivers?|"
     r"(?:email|destination|target)?\s*address|to\s+which|where\s+should|"
     r"send\s+(?:it|this|the\s+email|the\s+message)\s+to)\b|"
-    r"(?:^|[\n•*-][^\S\n]*+)to\s*:|[\n•*-][^\S\n]*+to\s*(?=[\n•*-]|$)"
+    r"(?:\A|[\n•*-][^\S\n]*+)to\s*:|[\n•*-][^\S\n]*+to\s*(?=[\n•*-]|\Z)"
 )
 _TC36_ASKS_SUBJ = re.compile(
     r"\b(?:subject|topic|title)\b|\bwhat\b[^.!?\n]{0,30}\b(?:about|regarding|cover|discuss)\b"
@@ -88,7 +88,7 @@ _TC36_ASKS_BODY = re.compile(
     r"|\bwhat\b[^.!?\n]{0,40}\b(?:say|write|include|message|text|put)\b"
     r"|\b(?:please\s+(?:provide|share|specify|tell\s+me)|need(?:\s+the)?|share|provide)\b"
     r"[^.!?\n]{0,30}\b(?:message|text|body|content)\b"
-    r"|(?:^|[\n•*-][^\S\n]*+)(?:message|body|content|text)\s*:"
+    r"|(?:\A|[\n•*-][^\S\n]*+)(?:message|body|content|text)\s*:"
     r"|\b(?:message|body|content)\s+(?:you(?:'d|\s+would)\s+like|to\s+(?:include|write|send))\b"
 )
 
