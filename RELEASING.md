@@ -110,16 +110,18 @@ gh release create vX.Y.Z --title "vX.Y.Z" --notes-file /tmp/notes.md
 ```
 
 Publishing the GitHub release starts `.github/workflows/publish-pypi.yml` when
-`PYPI_PUBLISH_ON_RELEASE` is `true` (requiring approval in the `pypi` GitHub environment, using
-PyPI Trusted Publishing OIDC). You can also dispatch `publish-pypi.yml` manually for `testpypi` or
-`pypi`.
+`PYPI_PUBLISH_ON_RELEASE` is `true`, uploading directly to PyPI via Trusted Publishing OIDC under
+the `pypi` GitHub environment (restricted to `main` and `v*` tags). Reviewing and publishing the
+draft GitHub release is the human gate before PyPI locks the version. You can also dispatch
+`publish-pypi.yml` manually for `testpypi` or `pypi`.
 
 ### One-time PyPI Trusted Publishing setup
 
 Configured already for this repository; for a new repo or restoration:
 
-1. Create `pypi` (with **Required reviewers** and deployment branch/tag rules for `main` and `v*`)
-   and optional `testpypi` under GitHub Settings, Environments before running workflows so GitHub
+1. Create `pypi` (with deployment branch/tag rules for `main` and `v*`, and optional **Required
+   reviewers** if you want a second manual approval click after publishing the GitHub release) and
+   optional `testpypi` under GitHub Settings, Environments before running workflows so GitHub
    cannot auto-create unprotected environments.
 2. Add a pending publisher at <https://pypi.org/manage/account/publishing/> (`SeraphimSerapis`,
    `tool-eval-bench`, workflow `publish-pypi.yml`, environment `pypi`), and optionally `testpypi` at
