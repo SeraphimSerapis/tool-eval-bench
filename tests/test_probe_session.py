@@ -1669,3 +1669,103 @@ def test_run_functional_probes_concurrent_shared_adapter_order_and_isolation(
     assert iso.template_probe is not None and iso.template_probe.passed is True
     assert iso.template_error is None
     assert len(built) == 2 and closed == 2
+
+
+def test_preflight_probes_apply_two_step_compatibility_rewrites(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both preflight entry points chain max_tokens -> max_completion_tokens and drop temperature."""
+    import json
+
+    from rich.console import Console
+
+    from tool_eval_bench.cli import probe
+
+    def _run_sequence(
+        responses: list[httpx.Response],
+    ) -> list[dict[str, object]]:
+        sent: list[dict[str, object]] = []
+        queue = list(responses)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(json.loads(request.content.decode("utf-8")))
+            return queue.pop(0)
+
+        monkeypatch.setattr(
+            httpx,
+            "AsyncClient",
+            lambda **kw: _REAL_CLIENT(transport=httpx.MockTransport(handler), **kw),
+        )
+        return sent
+
+    two_step_responses = [
+        httpx.Response(
+            400,
+            text="Unsupported parameter: 'max_tokens' is not supported, use 'max_completion_tokens'.",
+        ),
+        httpx.Response(
+            400,
+            text="Unsupported value: 'temperature' is not supported for this model.",
+        ),
+        httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]}),
+    ]
+
+    # 1. preflight_model_check chains both rewrites and succeeds on the 3rd POST.
+    sent_main = _run_sequence(two_step_responses)
+    probe.preflight_model_check(
+        Console(quiet=True),
+        "http://test/v1",
+        "reasoning-model",
+        None,
+        extra_params={"max_tokens": 4096, "top_p": 0.9},
+    )
+    assert len(sent_main) == 3
+    assert sent_main[0]["max_tokens"] == 1 and sent_main[0]["temperature"] == 0.0
+    assert (
+        "max_tokens" not in sent_main[1]
+        and sent_main[1]["max_completion_tokens"] == 1
+        and sent_main[1]["temperature"] == 0.0
+    )
+    assert (
+        sent_main[2]["max_completion_tokens"] == 1
+        and "temperature" not in sent_main[2]
+        and "top_p" not in sent_main[2]
+    )
+
+    # 2. check_cell_preflight shares the exact same 2-step rewrite path.
+    sent_cell = _run_sequence(two_step_responses)
+    cell_ok = probe.check_cell_preflight(
+        "http://test/v1",
+        "reasoning-model",
+        None,
+        extra_params={"max_completion_tokens": 8192, "top_p": 0.9},
+    )
+    assert cell_ok.ok is True and cell_ok.outcome is probe.PreflightOutcome.OK
+    assert sent_cell == sent_main
+
+    # 3. Output-token exhaustion on the first 400 returns immediately without retrying.
+    sent_exhaust = _run_sequence(
+        [
+            httpx.Response(
+                400,
+                text="Could not finish the message because max_tokens or model output limit was reached.",
+            )
+        ]
+    )
+    cell_exhaust = probe.check_cell_preflight("http://test/v1", "reasoning-model", None)
+    assert cell_exhaust.ok is True and len(sent_exhaust) == 1
+
+    # 4. Persistent 400 after 2 rewrites stops cleanly and reports REJECTED.
+    sent_rejected = _run_sequence(
+        [
+            two_step_responses[0],
+            two_step_responses[1],
+            httpx.Response(400, text="still rejected"),
+        ]
+    )
+    cell_rej = probe.check_cell_preflight("http://test/v1", "reasoning-model", None)
+    assert (
+        cell_rej.outcome is probe.PreflightOutcome.REJECTED
+        and cell_rej.status_code == 400
+        and len(sent_rejected) == 3
+    )

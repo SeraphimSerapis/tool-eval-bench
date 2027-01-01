@@ -91,8 +91,6 @@ _PER_POSITION_DRAFTED_METRIC_NAMES = _counter_names(
 _SGLANG_SPEC_METRICS = {
     "acceptance_length": "sglang:spec_accept_length",
     "acceptance_rate": "sglang:spec_accept_rate",
-    "cap_length": "sglang:spec_cap_length",
-    "block_accept_length": "sglang:spec_block_accept_length",
     "num_steps": "sglang:spec_num_steps",
     "num_draft_tokens": "sglang:spec_num_draft_tokens",
 }
@@ -202,8 +200,6 @@ class MetricsSnapshot:
     # Direct SGLang gauges (instantaneous scheduler values, separate from cumulative totals).
     sglang_acceptance_rate: float | None = None
     sglang_acceptance_length: float | None = None
-    sglang_cap_length: float | None = None
-    sglang_block_accept_length: float | None = None
     sglang_num_steps: float | None = None
     sglang_num_draft_tokens: float | None = None
 
@@ -225,7 +221,6 @@ class MetricsSnapshot:
     per_position_drafted_counters: dict[int, float] = field(default_factory=dict)
 
     spec_method: str = "unknown"
-    model_names: set[str] = field(default_factory=set)
 
     # -- llama.cpp metrics --
     llamacpp_prompt_tokens_total: float = 0.0
@@ -341,16 +336,6 @@ def per_position_rates_from_counters(
         if denominator > 0:
             rates[position_index] = accepted_count / denominator
     return rates
-
-
-def _extract_model_names_from_metrics(metrics: PrometheusMetrics) -> set[str]:
-    names: set[str] = set()
-    for samples in metrics.values():
-        for labels, _ in samples:
-            model_name = labels.get("model_name")
-            if model_name:
-                names.add(model_name)
-    return names
 
 
 def _collect_metric_sums(
@@ -663,5 +648,4 @@ def _parse_snapshot(text: str) -> MetricsSnapshot:
         )
 
     snap.spec_method = _detect_spec_method(text, engine_profile(snap.spec_backend), parsed=metrics)
-    snap.model_names = _extract_model_names_from_metrics(metrics)
     return snap

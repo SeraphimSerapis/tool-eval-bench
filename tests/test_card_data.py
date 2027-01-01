@@ -1122,9 +1122,7 @@ def test_stream_buffered_and_drift_summary_mapping() -> None:
         mean_kl_nats=0.0234,
         p95_kl_nats=0.0812,
         jsd_bits=0.0115,
-        tool_kl_nats=0.0412,
         same_top1_pct=94.5,
-        baseline_label="Qwen/Qwen3-32B-FP16",
         verdict="moderate drift",
         note="vs Qwen/Qwen3-32B-FP16",
     )
@@ -1181,7 +1179,7 @@ def test_stream_buffered_and_drift_summary_mapping() -> None:
     }
     standalone = build_card_data([drift_local_path])
     assert standalone.drift is not None
-    assert standalone.drift.baseline_label == "qwen3-bf16.gguf"
+    assert standalone.drift.note == "vs qwen3-bf16.gguf"
     assert "/home/alice" not in (standalone.drift.note or "")
     assert standalone.drift.same_top1_pct is None
 
@@ -1350,9 +1348,8 @@ def test_kl_scalar_precedence_across_card_and_run_summary() -> None:
     c_card = build_card_data([contradictory])
     assert c_card.drift is not None and (
         c_card.drift.mean_kl_nats,
-        c_card.drift.tool_kl_nats,
         c_card.drift.verdict,
-    ) == (math.inf, math.inf, "high drift")
+    ) == (math.inf, "high drift")
 
     # Infinite flag on mean with null mean must not fall through to finite p95.
     inf_mean_only = _drift(

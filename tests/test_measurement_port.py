@@ -431,7 +431,9 @@ async def test_strata_prometheus_spec_counters_live_snapshot_and_detection(
     curr = _parse_snapshot(_strata_prometheus(drafted=120, accepted=85))
     delta = compute_delta(prev, curr)
     assert (curr.spec_backend, curr.spec_method, delta.spec_method) == ("strata", "mtp", "mtp")
-    assert delta.acceptance_rate == pytest.approx(0.75) and delta.counter_metrics_available
+    assert (delta.delta_accepted, delta.delta_drafted) == (15.0, 20.0)
+    assert delta.cumulative_acceptance_rate == pytest.approx(85 / 120)
+    assert delta.counter_metrics_available
 
     lbl = _parse_snapshot(
         'vllm:spec_decode_num_draft_tokens_total{model_name="acme/strata:7b"} 120\n'

@@ -60,7 +60,6 @@ class ComparisonOutcome(StrEnum):
 class ComparisonPair:
     w: dict[str, Any]
     r: dict[str, Any]
-    wl_raw: str
     rl_raw: str
     wl: str
     rl: str
@@ -134,7 +133,6 @@ def prepare_comparison_pair(
     return ComparisonPair(
         w=w,
         r=r,
-        wl_raw=wl_raw,
         rl_raw=rl_raw,
         wl=esc(wl_raw),
         rl=esc(rl_raw),

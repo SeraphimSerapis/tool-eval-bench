@@ -266,7 +266,7 @@ def test_perf_helper_prefers_explicit_and_skips_probe(
 
     from tool_eval_bench.cli import perf
 
-    def _boom(_: str) -> str | None:
+    def _boom(*_a: object, **_kw: object) -> str | None:
         raise AssertionError("/props must not be probed when --tokenizer is given")
 
     monkeypatch.setattr(perf, "_probe_llamacpp_model_path", _boom)
@@ -286,7 +286,7 @@ def test_perf_helper_finds_cached_tokenizer(
     from tool_eval_bench.cli import perf
 
     _make_repo(hf_cache, "Qwen/Qwen3.6-35B-A3B-FP8")
-    monkeypatch.setattr(perf, "_probe_llamacpp_model_path", lambda _: None)
+    monkeypatch.setattr(perf, "_probe_llamacpp_model_path", lambda *_a, **_kw: None)
     console = Console(record=True, width=100)
 
     result = perf._resolve_benchy_tokenizer(
@@ -305,17 +305,37 @@ def test_perf_helper_falls_back_to_llamacpp_props(
     from rich.console import Console
 
     from tool_eval_bench.cli import perf
+    from tool_eval_bench.utils.engine_probe import ProbeOutcomeCache
 
     (tmp_path / "tokenizer.json").write_text("{}", encoding="utf-8")
     gguf = tmp_path / "model.gguf"
     gguf.write_bytes(b"GGUF")
-    monkeypatch.setattr(perf, "_probe_llamacpp_model_path", lambda _: str(gguf))
+    seen: list[tuple[str, str | None, ProbeOutcomeCache | None]] = []
+    cache = ProbeOutcomeCache()
+
+    def _fake_probe(
+        base_url: str,
+        api_key: str | None = None,
+        *,
+        probe_cache: ProbeOutcomeCache | None = None,
+    ) -> str | None:
+        seen.append((base_url, api_key, probe_cache))
+        return str(gguf)
+
+    monkeypatch.setattr(perf, "_probe_llamacpp_model_path", _fake_probe)
 
     result = perf._resolve_benchy_tokenizer(
-        Console(), "alias", "alias", "http://localhost:8080/v1", None
+        Console(),
+        "alias",
+        "alias",
+        "http://localhost:8080/v1",
+        None,
+        api_key="sk-secret",
+        probe_cache=cache,
     )
 
     assert result == str(tmp_path / "tokenizer.json")
+    assert seen == [("http://localhost:8080/v1", "sk-secret", cache)]
 
 
 def test_perf_helper_returns_none_when_unresolved(
@@ -325,7 +345,7 @@ def test_perf_helper_returns_none_when_unresolved(
 
     from tool_eval_bench.cli import perf
 
-    monkeypatch.setattr(perf, "_probe_llamacpp_model_path", lambda _: None)
+    monkeypatch.setattr(perf, "_probe_llamacpp_model_path", lambda *_a, **_kw: None)
 
     assert (
         perf._resolve_benchy_tokenizer(Console(), "m", "m", "http://localhost:8000/v1", None)
@@ -333,54 +353,104 @@ def test_perf_helper_returns_none_when_unresolved(
     )
 
 
-class _FakeResponse:
-    def __init__(self, status_code: int, payload: object) -> None:
-        self.status_code = status_code
-        self._payload = payload
-
-    def json(self) -> object:
-        return self._payload
-
-
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("payload", "expected"),
+    ("status_code", "payload", "api_key", "expected"),
     [
-        ({"model_path": "/models/m.gguf"}, "/models/m.gguf"),
-        ({"default_generation_settings": {"model": "/models/m.gguf"}}, "/models/m.gguf"),
-        ({}, None),
-        ([], None),
+        (200, {"model_path": "/models/m.gguf"}, "sk-test", "/models/m.gguf"),
+        (
+            200,
+            {"default_generation_settings": {"model": "/models/m.gguf"}},
+            None,
+            "/models/m.gguf",
+        ),
+        (200, {}, None, None),
+        (200, [], None, None),
+        (401, {"error": "unauthorized"}, None, None),
     ],
 )
-def test_probe_llamacpp_model_path(
-    payload: object, expected: str | None, monkeypatch: pytest.MonkeyPatch
+async def test_probe_llamacpp_model_path(
+    status_code: int,
+    payload: object,
+    api_key: str | None,
+    expected: str | None,
 ) -> None:
     import httpx
 
-    from tool_eval_bench.cli import perf
+    from tool_eval_bench.utils.engine_probe import (
+        ProbeOutcomeCache,
+        ProbeSession,
+        probe_llamacpp_model_path,
+    )
 
-    seen: list[str] = []
+    seen: list[tuple[str, str | None]] = []
 
-    def fake_get(url: str, **kwargs: object) -> _FakeResponse:
-        seen.append(url)
-        return _FakeResponse(200, payload)
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url), request.headers.get("Authorization")))
+        return httpx.Response(status_code, json=payload)
 
-    monkeypatch.setattr(httpx, "get", fake_get)
+    cache = ProbeOutcomeCache()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        session = ProbeSession(client, "metadata", timeout=3.0, cache=cache)
+        first = await probe_llamacpp_model_path(
+            "http://localhost:8080/v1", api_key, session=session
+        )
+        # Second call with the same cache must reuse the cached outcome without another HTTP hit.
+        second = await probe_llamacpp_model_path(
+            "http://localhost:8080/v1", api_key, probe_cache=cache
+        )
 
-    assert perf._probe_llamacpp_model_path("http://localhost:8080/v1") == expected
-    assert seen == ["http://localhost:8080/props"]
+    assert first == expected
+    assert second == expected
+    expected_auth = f"Bearer {api_key}" if api_key else None
+    assert seen == [("http://localhost:8080/props", expected_auth)]
 
 
-def test_probe_llamacpp_model_path_swallows_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.asyncio
+async def test_probe_llamacpp_model_path_swallows_errors_and_deep_json() -> None:
     import httpx
 
-    from tool_eval_bench.cli import perf
+    from tool_eval_bench.utils.engine_probe import ProbeSession, probe_llamacpp_model_path
 
-    def fake_get(url: str, **kwargs: object) -> _FakeResponse:
+    def fail_handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("refused")
 
-    monkeypatch.setattr(httpx, "get", fake_get)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail_handler)) as client:
+        session = ProbeSession(client, "metadata", timeout=3.0)
+        assert await probe_llamacpp_model_path("http://localhost:8080/v1", session=session) is None
 
-    assert perf._probe_llamacpp_model_path("http://localhost:8080/v1") is None
+    deep_json = "[" * 2000 + "]" * 2000
+
+    def deep_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=deep_json)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(deep_handler)) as client:
+        session = ProbeSession(client, "metadata", timeout=3.0)
+        assert await probe_llamacpp_model_path("http://localhost:8080/v1", session=session) is None
+
+
+def test_cli_probe_llamacpp_model_path_delegates(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tool_eval_bench.cli import perf
+    from tool_eval_bench.utils.engine_probe import ProbeOutcomeCache
+
+    captured: list[tuple[str, str | None, ProbeOutcomeCache | None]] = []
+
+    async def fake_probe(
+        base_url: str,
+        api_key: str | None = None,
+        *,
+        probe_cache: ProbeOutcomeCache | None = None,
+    ) -> str | None:
+        captured.append((base_url, api_key, probe_cache))
+        return "/models/auth.gguf"
+
+    monkeypatch.setattr(perf, "probe_llamacpp_model_path", fake_probe)
+    cache = ProbeOutcomeCache()
+    assert (
+        perf._probe_llamacpp_model_path("http://localhost:8080/v1", "sk-1", probe_cache=cache)
+        == "/models/auth.gguf"
+    )
+    assert captured == [("http://localhost:8080/v1", "sk-1", cache)]
 
 
 def test_tokenizer_helpers_handle_unknown_tilde_corrupt_ref_and_deep_json(tmp_path: Path) -> None:

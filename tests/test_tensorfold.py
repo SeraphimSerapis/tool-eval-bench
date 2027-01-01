@@ -128,10 +128,10 @@ def test_spec_metrics_aliases_are_not_double_counted():
     assert current.kv_cache_usage == 0.25
     delta = compute_delta(replace(previous, timestamp=1), replace(current, timestamp=2))
     assert delta.counter_metrics_available is True
-    assert delta.acceptance_rate == 0.8
+    assert (delta.delta_accepted, delta.delta_drafted, delta.delta_drafts) == (80.0, 100.0, 0.0)
     assert delta.cumulative_acceptance_rate == 0.8
-    assert delta.acceptance_length is None
-    assert delta.draft_window is None
+    assert delta.cumulative_acceptance_length is None
+    assert delta.cumulative_draft_window is None
 
 
 @pytest.mark.parametrize("active", [True, False])

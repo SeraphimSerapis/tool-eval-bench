@@ -20,7 +20,7 @@ from tool_eval_bench.storage.reports import (
     benchy_tokens_label,
     sample_pp_estimated,
 )
-from tool_eval_bench.utils.urls import root_endpoint_url
+from tool_eval_bench.utils.engine_probe import ProbeOutcomeCache, probe_llamacpp_model_path
 
 
 class PerfPassFailed(Exception):
@@ -121,26 +121,14 @@ class _BenchyProgressTracker:
             self._completed_keys.add(matched_run)
 
 
-def _probe_llamacpp_model_path(base_url: str) -> str | None:
+def _probe_llamacpp_model_path(
+    base_url: str,
+    api_key: str | None = None,
+    *,
+    probe_cache: ProbeOutcomeCache | None = None,
+) -> str | None:
     """Best-effort read of llama.cpp ``/props.model_path`` (the loaded GGUF)."""
-    import httpx
-
-    url = root_endpoint_url(base_url, "/props")
-    try:
-        resp = httpx.get(url, timeout=3.0)
-        if resp.status_code != 200:
-            return None
-        body = resp.json()
-    except (httpx.HTTPError, OSError, ValueError):
-        return None
-    if not isinstance(body, dict):
-        return None
-    path = body.get("model_path")
-    if not path:
-        settings = body.get("default_generation_settings")
-        if isinstance(settings, dict):
-            path = settings.get("model")
-    return path if isinstance(path, str) and path else None
+    return asyncio.run(probe_llamacpp_model_path(base_url, api_key, probe_cache=probe_cache))
 
 
 def _resolve_benchy_tokenizer(
@@ -149,6 +137,9 @@ def _resolve_benchy_tokenizer(
     display_name: str,
     base_url: str,
     explicit: str | None,
+    *,
+    api_key: str | None = None,
+    probe_cache: ProbeOutcomeCache | None = None,
 ) -> str | None:
     """Find a local tokenizer for llama-benchy, reporting what was used.
 
@@ -163,7 +154,7 @@ def _resolve_benchy_tokenizer(
 
     resolution = resolve_tokenizer(model, model_root=display_name)
     if not resolution:
-        model_path = _probe_llamacpp_model_path(base_url)
+        model_path = _probe_llamacpp_model_path(base_url, api_key, probe_cache=probe_cache)
         if model_path:
             resolution = resolve_tokenizer(model, model_root=display_name, model_path=model_path)
 
@@ -195,6 +186,7 @@ def run_llama_benchy(
     backend: str | None = None,
     enable_prefix_caching: bool = False,
     title: str | None = None,
+    probe_cache: ProbeOutcomeCache | None = None,
 ) -> list:
     """Run llama-benchy externally and display results.
 
@@ -221,7 +213,15 @@ def run_llama_benchy(
         )
         sys.exit(1)
 
-    tokenizer = _resolve_benchy_tokenizer(console, model, display_name, base_url, tokenizer)
+    tokenizer = _resolve_benchy_tokenizer(
+        console,
+        model,
+        display_name,
+        base_url,
+        tokenizer,
+        api_key=api_key,
+        probe_cache=probe_cache,
+    )
 
     caching = "  prefix-caching=on" if enable_prefix_caching else ""
     header = "⚡ llama-benchy Throughput Benchmark" + (f" · {title}" if title else "")

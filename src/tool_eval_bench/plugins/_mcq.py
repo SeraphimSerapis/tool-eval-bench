@@ -506,7 +506,6 @@ class MCQEvalResult:
     correct: bool
     extracted_answer: str | None
     ground_truth_letter: str
-    ground_truth_index: int
     extraction_method: str
 
 
@@ -567,7 +566,6 @@ def evaluate_mcq_answer(
         correct=extracted == gt_letter,
         extracted_answer=extracted,
         ground_truth_letter=gt_letter,
-        ground_truth_index=ground_truth,
         extraction_method=method,
     )
 

@@ -636,7 +636,6 @@ def test_rolling_window_pools_only_recent_intervals() -> None:
     latest = history[-1]
     assert latest.rolling_acceptance_rate == pytest.approx(0.1)
     assert latest.rolling_acceptance_length == pytest.approx(1.0 + 30 / 75)
-    assert latest.rolling_draft_window == pytest.approx(4.0)
     assert history[0].rolling_acceptance_rate is None
 
 

@@ -182,7 +182,13 @@ def _run_perf_plan(target: _Target, plan: PerfPlan) -> _PerfSweep:
     tokenizer = getattr(args, "tokenizer", None)
     if len(plan.passes) > 1:
         tokenizer = _perf._resolve_benchy_tokenizer(
-            console, target.model, target.display_name, target.base_url, tokenizer
+            console,
+            target.model,
+            target.display_name,
+            target.base_url,
+            tokenizer,
+            api_key=target.api_key,
+            probe_cache=target.probe_cache,
         )
     samples: list[ThroughputSample] = []
     for index, perf_pass in enumerate(plan.passes):
@@ -215,6 +221,7 @@ def _run_perf_plan(target: _Target, plan: PerfPlan) -> _PerfSweep:
                     backend=target.backend,
                     enable_prefix_caching=perf_pass.prefix_caching,
                     title=f"pass {index + 1}/{len(plan.passes)}" if len(plan.passes) > 1 else None,
+                    probe_cache=target.probe_cache,
                 )
             )
         except PerfPassFailed as failure:

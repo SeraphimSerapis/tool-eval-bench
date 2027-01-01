@@ -117,10 +117,6 @@ def _delta(**kw) -> SpecLiveDelta:
         cumulative_acceptance_rate=0.22,
         cumulative_acceptance_length=2.75,
         cumulative_draft_window=8.0,
-        acceptance_rate=0.22,
-        acceptance_length=2.75,
-        draft_window=8.0,
-        waste_ratio=0.78,
         accepted_tps=8.4,
         drafted_tps=14.0,
         prompt_tps=2500.0,
@@ -132,7 +128,6 @@ def _delta(**kw) -> SpecLiveDelta:
         per_position_rates={0: 0.65, 1: 0.45, 2: 0.26},
         total_accepted=1500,
         total_drafted=5000,
-        total_drafts=300,
     )
     defaults.update(kw)
     return SpecLiveDelta(**defaults)
@@ -369,11 +364,10 @@ class TestComputeDelta:
         d = compute_delta(prev, curr)
         assert d.had_activity is True and (
             d.elapsed_s,
-            d.acceptance_rate,
-            d.waste_ratio,
-            d.acceptance_length,
-            d.draft_window,
-        ) == pytest.approx((10.0, 0.25, 0.75, 3.0, 8.0))
+            d.delta_accepted,
+            d.delta_drafted,
+            d.delta_drafts,
+        ) == pytest.approx((10.0, 100.0, 400.0, 50.0))
         assert (
             d.accepted_tps,
             d.drafted_tps,
@@ -400,11 +394,10 @@ class TestComputeDelta:
             _snap(timestamp=101.0, accepted_tokens=500, draft_tokens=2000, num_drafts=250),
         )
         assert idle.had_activity is False and (
-            idle.acceptance_rate,
-            idle.waste_ratio,
-            idle.acceptance_length,
-            idle.draft_window,
-        ) == (None, None, None, None)
+            idle.delta_accepted,
+            idle.delta_drafted,
+            idle.delta_drafts,
+        ) == (0.0, 0.0, 0.0)
         assert (
             idle.accepted_tps,
             idle.drafted_tps,
@@ -461,12 +454,14 @@ class TestComputeDelta:
         )
         d = compute_delta(prev, curr)
         assert d.had_activity is True and (
-            d.acceptance_rate,
+            d.cumulative_acceptance_rate,
+            d.delta_accepted,
+            d.delta_drafted,
             d.accepted_tps,
             d.drafted_tps,
             d.generation_tps,
             d.prompt_tps,
-        ) == pytest.approx((0.5, 2.0, 4.0, 10.0, 20.0))
+        ) == pytest.approx((0.5, 20.0, 40.0, 2.0, 4.0, 10.0, 20.0))
 
     @pytest.mark.parametrize(
         ("kv_cache", "gpu_cache", "expected_pct"),
@@ -601,9 +596,13 @@ class TestLlamaCppAndSGLang:
         )
         prev.timestamp, curr.timestamp = 100.0, 101.0
         rd = compute_delta(prev, curr)
-        assert (rd.acceptance_rate, rd.accepted_tps, rd.drafted_tps) == pytest.approx(
-            (0.4, 8.0, 20.0)
-        )
+        assert (
+            rd.cumulative_acceptance_rate,
+            rd.delta_accepted,
+            rd.delta_drafted,
+            rd.accepted_tps,
+            rd.drafted_tps,
+        ) == pytest.approx((0.4, 8.0, 20.0, 8.0, 20.0))
 
     def test_sglang_gauges_and_root_window(self):
         snap = _parse_snapshot(SGLANG_METRICS)
@@ -616,6 +615,8 @@ class TestLlamaCppAndSGLang:
             snap.running_reqs,
             snap.waiting_reqs,
         ) == pytest.approx((0.40, 1.40, 42.0, 0.25, 1.0, 2.0))
+        assert not hasattr(snap, "sglang_cap_length")
+        assert not hasattr(snap, "sglang_block_accept_length")
 
         d = compute_delta(
             MetricsSnapshot(timestamp=100.0),
@@ -623,17 +624,16 @@ class TestLlamaCppAndSGLang:
         )
         assert d.counter_metrics_available is False and (
             d.num_spec_tokens,
-            d.spec_num_steps,
             d.total_accepted,
             d.total_drafted,
-        ) == (6, 2, 0, 0)
+        ) == (6, 0, 0)
         assert (
             d.cumulative_acceptance_rate,
             d.cumulative_acceptance_length,
             d.cumulative_draft_window,
-            d.spec_cap_length,
-            d.spec_block_accept_length,
-        ) == pytest.approx((0.40, 1.40, 5.0, 4.0, 3.2))
+        ) == pytest.approx((0.40, 1.40, 5.0))
+        for removed in ("spec_num_steps", "spec_cap_length", "spec_block_accept_length"):
+            assert not hasattr(d, removed)
 
         wd = compute_delta(
             MetricsSnapshot(timestamp=100.0),
@@ -658,6 +658,11 @@ class TestLlamaCppAndSGLang:
             zeros.sglang_acceptance_length,
         ) == pytest.approx((0.0, 0.0))
 
+        num_steps_only = _parse_snapshot('sglang:spec_num_steps{tp_rank="0"} 3\n')
+        assert num_steps_only.sglang_num_steps == 3
+        assert num_steps_only.sglang_spec_metrics_present is True
+        assert num_steps_only.has_spec_decode is True
+
     @pytest.mark.parametrize("num_draft_tokens", [0, 1])
     def test_sglang_root_only_window_is_unknown(self, num_draft_tokens: int):
         d = compute_delta(
@@ -671,7 +676,7 @@ class TestLlamaCppAndSGLang:
                 spec_backend="sglang",
             ),
         )
-        assert d.cumulative_draft_window is None and d.draft_window is None
+        assert d.cumulative_draft_window is None
 
 
 @pytest.mark.parametrize(
@@ -773,12 +778,12 @@ class TestPerPositionAndModelNames:
         )
         assert us.per_position_rates == pytest.approx({0: 0.5, 1: 0.4})
 
-    def test_extract_model_names(self):
-        text = 'vllm:spec_decode_num_accepted_tokens_total{model_name="MainModel"} 100\nvllm:generation_tokens_total{model_name="DraftModel"} 200\n'
-        assert _parse_snapshot(text).model_names == {"MainModel", "DraftModel"}
-        assert (
-            _parse_snapshot("vllm:spec_decode_num_accepted_tokens_total 100\n").model_names == set()
+    def test_model_names_field_removed(self):
+        snap = _parse_snapshot(
+            'vllm:spec_decode_num_accepted_tokens_total{model_name="MainModel"} 100\n'
         )
+        assert not hasattr(snap, "model_names")
+        assert not hasattr(SpecLiveDelta(), "model_names")
 
 
 class TestDashboardAndRenderingHelpers:
@@ -1010,14 +1015,6 @@ class TestDashboardAndRenderingHelpers:
                 ("Qwen/Qwen3-0.6B",),
                 (),
             ),
-            (
-                True,
-                {"model_names": {"Qwen/Qwen3-35B", "prom-draft-model"}},
-                5,
-                {"server_spec_info": ServerSpecInfo(draft_model_name="real-draft-model")},
-                ("real-draft-model",),
-                ("prom-draft-model",),
-            ),
             (True, {}, 5, {"reset_flash": True}, ("Session reset",), ()),
             (
                 True,
@@ -1104,47 +1101,40 @@ class TestScrapeAndProbe:
             assert ok is not None and ok.accepted_tokens == pytest.approx(42.0)
 
     @pytest.mark.asyncio
-    async def test_probe_models_do_not_claim_draft_and_reads_speculative_config(self, monkeypatch):
-        real_client = httpx.AsyncClient
+    async def test_probe_reads_version_speculative_config_without_models_probe(self, monkeypatch):
+        from tool_eval_bench.utils.headers import USER_AGENT
 
-        def models_only_handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path.endswith("/models"):
-                return httpx.Response(
-                    200,
-                    json={
-                        "object": "list",
-                        "data": [
-                            {"id": "Qwen/Qwen3-35B", "object": "model"},
-                            {"id": "Qwen/Qwen3-0.6B", "object": "model"},
-                        ],
-                    },
-                )
+        real_client = httpx.AsyncClient
+        seen_paths: list[str] = []
+
+        def missing_version_handler(request: httpx.Request) -> httpx.Response:
+            seen_paths.append(request.url.path)
             return httpx.Response(404)
 
         monkeypatch.setattr(
             spec_live.httpx,
             "AsyncClient",
             lambda *a, **kw: real_client(
-                *a, **{**kw, "transport": httpx.MockTransport(models_only_handler)}
+                *a, **{**kw, "transport": httpx.MockTransport(missing_version_handler)}
             ),
         )
-        info_no_ver = await probe_server_spec_info(
-            "http://localhost:8000/v1", primary_model="Qwen/Qwen3-35B"
-        )
+        info_no_ver = await probe_server_spec_info("http://localhost:8000/v1")
+        assert seen_paths == ["/version"]
         assert (
             info_no_ver.draft_model_name is None
-            and info_no_ver.target_model_name == "Qwen/Qwen3-35B"
             and info_no_ver.spec_method is None
+            and info_no_ver.num_speculative_tokens is None
+            and not hasattr(info_no_ver, "target_model_name")
         )
 
+        seen_paths.clear()
         seen_auth: list[str | None] = []
         seen_ua: list[str | None] = []
 
         def vllm_handler(request: httpx.Request) -> httpx.Response:
+            seen_paths.append(request.url.path)
             seen_auth.append(request.headers.get("authorization"))
             seen_ua.append(request.headers.get("user-agent"))
-            if request.url.path.endswith("/models"):
-                return httpx.Response(200, json={"data": [{"id": "Qwen/Qwen3-32B"}]})
             if request.url.path.endswith("/version"):
                 return httpx.Response(
                     200,
@@ -1166,76 +1156,19 @@ class TestScrapeAndProbe:
                 *a, **{**kw, "transport": httpx.MockTransport(vllm_handler)}
             ),
         )
-        from tool_eval_bench.utils.headers import USER_AGENT
-
-        info = await probe_server_spec_info(
-            "http://localhost:8000/v1", api_key="secret-token", primary_model="Qwen3-32B"
-        )
+        info = await probe_server_spec_info("http://localhost:8000/v1", api_key="secret-token")
         assert (
-            info.target_model_name,
             info.spec_method,
             info.draft_model_name,
             info.num_speculative_tokens,
-        ) == ("Qwen/Qwen3-32B", "eagle3", "Qwen/Qwen3-0.6B-Eagle3", 5)
-        assert seen_auth == ["Bearer secret-token", "Bearer secret-token"]
-        assert seen_ua == [USER_AGENT, USER_AGENT]
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("models_payload", "primary_model", "expected_target"),
-        [
-            # Draft/prefix model listed first: exact match picks target, never draft.
-            (
-                {"data": [{"id": "Qwen/Qwen3-0.6B"}, {"id": "Qwen/Qwen3-35B"}]},
-                "Qwen/Qwen3-35B",
-                "Qwen/Qwen3-35B",
-            ),
-            # Unmatched multi-model listing stays None instead of falling back to entry 0.
-            (
-                {"data": [{"id": "Qwen/Qwen3-0.6B"}, {"id": "Qwen/Qwen3-35B"}]},
-                "unknown",
-                None,
-            ),
-            # Prefix substring alone must not match across a multi-model listing.
-            (
-                {"data": [{"id": "Qwen/Qwen3-0.6B"}, {"id": "Qwen/Qwen3-35B"}]},
-                "Qwen3-35B",
-                None,
-            ),
-            # Sole entry with empty id leaves target_model_name as None.
-            ({"data": [{"id": ""}]}, "unknown", None),
-        ],
-    )
-    async def test_probe_multi_model_selection_avoids_draft_fallback(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        models_payload: dict[str, object],
-        primary_model: str,
-        expected_target: str | None,
-    ) -> None:
-        from tool_eval_bench.utils.headers import USER_AGENT
-
-        real_client = httpx.AsyncClient
-        seen_ua: list[str | None] = []
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            seen_ua.append(request.headers.get("user-agent"))
-            if request.url.path.endswith("/models"):
-                return httpx.Response(200, json=models_payload)
-            return httpx.Response(404)
-
-        monkeypatch.setattr(
-            spec_live.httpx,
-            "AsyncClient",
-            lambda *a, **kw: real_client(*a, **{**kw, "transport": httpx.MockTransport(handler)}),
-        )
-        info = await probe_server_spec_info("http://localhost:8000/v1", primary_model=primary_model)
-        assert info.target_model_name == expected_target
-        assert seen_ua == [USER_AGENT, USER_AGENT]
+        ) == ("eagle3", "Qwen/Qwen3-0.6B-Eagle3", 5)
+        assert seen_paths == ["/version"]
+        assert seen_auth == ["Bearer secret-token"]
+        assert seen_ua == [USER_AGENT]
 
     @pytest.mark.asyncio
     async def test_probe_handles_connection_failure(self):
-        info = await probe_server_spec_info("http://localhost:1", primary_model="test")
+        info = await probe_server_spec_info("http://localhost:1")
         assert info.spec_method is None and info.draft_model_name is None
 
 

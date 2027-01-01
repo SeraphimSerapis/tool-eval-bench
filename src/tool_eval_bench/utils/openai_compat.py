@@ -2,7 +2,33 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
+
+_OUTPUT_TOKEN_CEILING_KEYS: frozenset[str] = frozenset(
+    {"max_tokens", "max_completion_tokens", "maxOutputTokens"}
+)
+
+
+def strip_output_token_ceilings(extra_params: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Return a copy of *extra_params* without output-token ceilings.
+
+    Keeps compact preflight, warm-up, and template probes bounded even when
+    ``--max-tokens`` or ``--backend-kwargs`` sets a large per-turn ceiling.
+    """
+    if not extra_params:
+        return None
+    cleaned: dict[str, Any] = {}
+    for key, value in extra_params.items():
+        if key in _OUTPUT_TOKEN_CEILING_KEYS:
+            continue
+        if key == "generationConfig" and isinstance(value, Mapping):
+            nested = {k: v for k, v in value.items() if k not in _OUTPUT_TOKEN_CEILING_KEYS}
+            if nested:
+                cleaned[key] = nested
+            continue
+        cleaned[key] = value
+    return cleaned or None
 
 
 def output_token_limit_reached(status_code: int, response_text: str) -> bool:

@@ -434,10 +434,7 @@ def test_spec_live_flare_snapshot_and_delta() -> None:
     assert delta.cumulative_acceptance_length == pytest.approx(1.0 + 25 / 10)
     assert delta.cumulative_draft_window == pytest.approx(4.0)
     assert delta.num_spec_tokens == 4
-    assert delta.acceptance_rate == pytest.approx(15 / 20)
-    assert delta.waste_ratio == pytest.approx(0.25)
-    assert delta.acceptance_length == pytest.approx(1.0 + 15 / 5)
-    assert delta.draft_window == pytest.approx(20 / 5)
+    assert (delta.delta_accepted, delta.delta_drafted, delta.delta_drafts) == (15.0, 20.0, 5.0)
     assert delta.accepted_tps == pytest.approx(7.5)
     assert delta.drafted_tps == pytest.approx(10.0)
     assert delta.prompt_tps == pytest.approx(200.0)
@@ -451,7 +448,6 @@ def test_spec_live_flare_snapshot_and_delta() -> None:
     assert delta.per_position_rates == pytest.approx({0: 0.8, 1: 0.4})
     assert delta.total_accepted == 25
     assert delta.total_drafted == 40
-    assert delta.total_drafts == 10
     assert delta.spec_method == "unknown"
 
 
@@ -470,7 +466,7 @@ def test_spec_live_flare_idle_zero_counters_and_boundary_pages() -> None:
     assert delta.had_activity is False
     assert delta.cumulative_acceptance_rate is None
     assert delta.cumulative_acceptance_length is None
-    assert delta.acceptance_rate is None
+    assert (delta.delta_accepted, delta.delta_drafted, delta.delta_drafts) == (0.0, 0.0, 0.0)
     assert delta.gpu_cache_pct == pytest.approx(0.0)
     assert delta.prefix_cache_hit_pct == pytest.approx(0.0)
 
