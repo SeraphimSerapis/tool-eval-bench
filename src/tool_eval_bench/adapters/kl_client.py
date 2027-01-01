@@ -19,6 +19,7 @@ from typing import Any, Literal
 import httpx
 
 from tool_eval_bench.adapters.http_retry import AsyncClientLifecycle
+from tool_eval_bench.adapters.tokenize import TokenizeSchemaProber
 from tool_eval_bench.domain.engines import LLAMACPP, engine_profile
 from tool_eval_bench.domain.kl_drift import (
     IDENTITY_MODE_RANK,
@@ -669,7 +670,7 @@ class HTTPDriftClient:
         )
         self._token_id_state: _TokenIdState = _TokenIdState.ENABLED
         self._chat_preflight_state: _ChatPreflightState = _ChatNotRun()
-        self._tokenize_schema_idx: int | None = None
+        self._tokenize_prober = TokenizeSchemaProber()
 
     def _build_client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -1262,45 +1263,42 @@ class HTTPDriftClient:
     async def tokenize(self, text: str) -> tuple[int, ...] | None:
         """Tokenize *text* via ``/tokenize`` if available, returning integer IDs or None."""
         url = root_endpoint_url(self._base_url, "/tokenize")
-        schemas: tuple[dict[str, Any], dict[str, Any]] = (
-            {"content": text, "add_special": True},
-            {"model": self._model, "prompt": text},
+        profile = engine_profile(self._backend)
+        state = self._probe_state
+        prefer_llamacpp = profile is LLAMACPP or (
+            isinstance(state, _ActiveRoute) and state.route == "llamacpp_native"
         )
-        if self._tokenize_schema_idx is not None:
-            primary_idx = self._tokenize_schema_idx
-        else:
-            profile = engine_profile(self._backend)
-            state = self._probe_state
-            prefer_llamacpp = profile is LLAMACPP or (
-                isinstance(state, _ActiveRoute) and state.route == "llamacpp_native"
-            )
-            primary_idx = 0 if prefer_llamacpp else 1
-        attempt_order = (primary_idx, 1 - primary_idx)
-        for attempt_pos, schema_idx in enumerate(attempt_order):
-            try:
-                resp, _ = await self._post_json(url, schemas[schema_idx])
-            except DriftClientError:
-                return None
-            if _is_endpoint_absent_status(resp.status_code):
-                return None
-            if resp.status_code in (400, 422) and attempt_pos == 0:
-                continue
-            if resp.status_code != 200:
-                if resp.status_code in (400, 422) and self._tokenize_schema_idx is not None:
-                    self._tokenize_schema_idx = None
-                return None
+        parsed_tokens: tuple[int, ...] | None = None
+
+        async def _post(payload: dict[str, Any]) -> httpx.Response:
+            resp, _ = await self._post_json(url, payload)
+            return resp
+
+        def _accept(resp: httpx.Response) -> bool:
+            nonlocal parsed_tokens
             try:
                 data = resp.json()
             except ValueError:
-                return None
+                return False
             if not isinstance(data, Mapping):
-                return None
+                return False
             tokens = data.get("tokens")
             if isinstance(tokens, list) and all(type(t) is int and t >= 0 for t in tokens):
-                self._tokenize_schema_idx = schema_idx
-                return tuple(tokens)
+                parsed_tokens = tuple(tokens)
+                return True
+            return False
+
+        try:
+            await self._tokenize_prober.probe(
+                _post,
+                model=self._model,
+                text=text,
+                prefer_llamacpp=prefer_llamacpp,
+                accept_response=_accept,
+            )
+        except DriftClientError:
             return None
-        return None
+        return parsed_tokens
 
 
 class _EndpointAbsentError(Exception):

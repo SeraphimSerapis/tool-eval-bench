@@ -905,6 +905,7 @@ class RetryingHTTPAdapter:
         parse_body: Callable[[Any, float], ChatCompletionResult | None],
         timeout: httpx.Timeout | None = None,
         fallback_payload_on_error: PayloadFallback | None = None,
+        max_fallback_steps: int = 1,
         error_label: str = "Server",
         error_log_level: Callable[[int], int] | None = None,
         is_infrastructure_error: Callable[[str], bool] | None = None,
@@ -912,7 +913,7 @@ class RetryingHTTPAdapter:
     ) -> ChatCompletionResult:
         """Execute a non-streaming JSON POST with optional 4xx payload-fallback retry."""
         active_payload = dict(payload)
-        active_fallback = fallback_payload_on_error
+        fallback_steps = 0
         active_logger = target_logger or logger
         while True:
             started = time.perf_counter()
@@ -925,11 +926,11 @@ class RetryingHTTPAdapter:
                 if status >= 500 or status in RETRYABLE_STATUS_CODES:
                     raise
                 body_text = exc.response.text
-                if active_fallback is not None:
-                    replacement = active_fallback(active_payload, status, body_text)
-                    if replacement is not None:
+                if fallback_payload_on_error is not None and fallback_steps < max_fallback_steps:
+                    replacement = fallback_payload_on_error(active_payload, status, body_text)
+                    if replacement is not None and replacement != active_payload:
                         active_payload = dict(replacement)
-                        active_fallback = None
+                        fallback_steps += 1
                         await self._rate_limits.acquire()
                         continue
                 graceful = self._graceful_error(
@@ -1003,7 +1004,7 @@ class RetryingHTTPAdapter:
                 full_body_text = body_bytes.decode("utf-8", errors="replace")
                 if fallback_payload_on_error is not None:
                     replacement = fallback_payload_on_error(payload, status, full_body_text)
-                    if replacement is not None:
+                    if replacement is not None and replacement != payload:
                         return _SseFallbackPayload(payload=dict(replacement))
                 pending_graceful = (exc, full_body_text)
             else:
@@ -1101,6 +1102,7 @@ class RetryingHTTPAdapter:
         parse_fallback_body: Callable[[Any, float], ChatCompletionResult | None],
         timeout: httpx.Timeout | None = None,
         fallback_payload_on_error: PayloadFallback | None = None,
+        max_fallback_steps: int = 1,
         error_label: str = "Server",
         stream_error_label: str | None = None,
         error_log_level: Callable[[int], int] | None = None,
@@ -1110,10 +1112,13 @@ class RetryingHTTPAdapter:
     ) -> ChatCompletionResult:
         """Execute an SSE POST stream, handling 4xx fallback, non-SSE JSON, and chunk assembly."""
         active_payload = dict(payload)
-        active_fallback = fallback_payload_on_error
+        fallback_steps = 0
         active_logger = target_logger or logger
         label = stream_error_label or error_label
         while True:
+            active_fallback = (
+                fallback_payload_on_error if fallback_steps < max_fallback_steps else None
+            )
             outcome = await self._consume_sse_response(
                 client,
                 url,
@@ -1131,7 +1136,7 @@ class RetryingHTTPAdapter:
             )
             if isinstance(outcome, _SseFallbackPayload):
                 active_payload = outcome.payload
-                active_fallback = None
+                fallback_steps += 1
                 await self._rate_limits.acquire()
                 continue
             return outcome.result

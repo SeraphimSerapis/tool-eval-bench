@@ -27,10 +27,10 @@ _NONEMPTY_PREFIX_RE = re.compile(rf"^({_NONEMPTY_SIGN_CURRENCY})\s+([+-])?")
 _SCI_EXP_PART = r"(?:[eE][+-]?\d+(?![A-Za-z]))"
 _NUMBER = (
     rf"{_SIGN_CURRENCY}"
-    r"(?:(?:\d{1,3}(?:[ \t]++\d{3}(?!\d|/\d))++|\d[\d,]*+)(?:\.\d+)?|\.\d+)"
+    r"(?:(?:\d{1,3}(?:[ \t]++\d{3}(?!\d|[ \t]*+/[ \t]*+\d))++|\d[\d,]*+)(?:\.\d+)?|\.\d+)"
     rf"{_SCI_EXP_PART}?(?![\d.,]*\d|[ \t]*\\[dt]?frac(?:\{{|[ \t]*\d))"
 )
-_SCI_OP = r"(?:\\(?:times|cdot)(?![A-Za-z])|×)"
+_SCI_OP = r"(?:\\(?:times|cdot)(?![A-Za-z])|×|\*(?!\*))"
 _SCI_POW10 = rf"{_SCI_OP}[ \t]*10\^(?:\{{\s*([+-]?\d+)\s*\}}|([+-]?\d+))"
 _LATEX_SCI_TOKEN = rf"(?:{_NUMBER}[ \t]*{_SCI_OP}[ \t]*10\^(?:\{{\s*[+-]?\d+\s*\}}|[+-]?\d+)|{_SIGN_CURRENCY}10\^(?:\{{\s*[+-]?\d+\s*\}}|[+-]?\d+))"
 _LATEX_SCI_RE = re.compile(rf"^\s*({_NUMBER})[ \t]*{_SCI_POW10}\s*$")
@@ -38,13 +38,13 @@ _LATEX_POW10_RE = re.compile(
     rf"^\s*({_SIGN_CURRENCY})10\^(?:\{{\s*([+-]?\d+)\s*\}}|([+-]?\d+))\s*$"
 )
 
-# "1/2" or the mixed "5 1/2".  A zero denominator is not a fraction, and neither
-# is a date such as 12/25/2020.
+# "1/2", "3 / 4", or the mixed "5 1/2" / "5 1 / 2".  A zero denominator is not
+# a fraction, and neither is a date such as 12/25/2020 or 12 / 25 / 2020.
 _UNSIGNED = r"(?:\d[\d,]*(?:\.\d+)?|\.\d+)"
 _WHOLE = r"\d+(?:,\d{3})*"
 _FRACTION = (
     rf"{_SIGN_CURRENCY}(?:{_WHOLE}[ \t]+)?{_UNSIGNED}"
-    rf"/(?=[\d.,]*[1-9]){_UNSIGNED}(?![\d.,]*\d|/)"
+    rf"[ \t]*+/[ \t]*+(?=[\d.,]*[1-9]){_UNSIGNED}(?![\d.,]*\d|[ \t]*+/)"
 )
 _LATEX_FRAC_ARG = rf"(?:\{{\s*[+-]?{_UNSIGNED}\s*\}}|[ \t]*\d)"
 _LATEX_FRAC_DEN = rf"(?:\{{\s*[+-]?{_UNSIGNED}\s*\}}|[ \t]*\d(?!\d|\.\d))"
@@ -57,9 +57,9 @@ _LATEX_FRACTION_SUB_RE = re.compile(
 _LATEX_QUANTITY = rf"(?:{_NONEMPTY_SIGN_CURRENCY}[ \t]*+)?(?:{_WHOLE}[ \t]*)?{_LATEX_FRACTION}"
 _LATEX_LEAD = rf"{_LATEX_QUANTITY}(?!\s*(?:\\(?:times|cdot|div)\b|[+\-*/×÷^=]))"
 
-# Digit groups in LaTeX: "70{,}000", "70\,000" and "70,\!000" are all 70,000.
-_LATEX_GROUPS_RE = re.compile(r"(?<![\d.])\d{1,3}(?:(?:\{,\}|\\,|,\\!)\d{3})+(?!\d)")
-_LATEX_SEPARATOR_RE = re.compile(r"\{,\}|\\,|,\\!")
+# Digit groups in LaTeX: "70{,}000", "70\,000", "70\ 000" and "70,\!000" are all 70,000.
+_LATEX_GROUPS_RE = re.compile(r"(?<![\d.])\d{1,3}(?:(?:\{,\}|\\[, ]|,\\!)\d{3})+(?!\d)")
+_LATEX_SEPARATOR_RE = re.compile(r"\{,\}|\\[, ]|,\\!")
 # A unit in words after the number: "18 dollars", "18\,cm", "42 km/h", "42 m/s^2",
 # "42 ft^{2}", "1.5 \times 10^{3} kg", "72°F", "72^\circ\text{C}", "42 person-hours".
 _UNIT_EXP = r"(?:\^[ \t]*+(?:\{[ \t]*+[+-]?\d++[ \t]*+\}|[+-]?\d++)|[²³])"
@@ -81,7 +81,9 @@ _MARKER_LEAD_RE = re.compile(
     rf"^\s*{_MATH_OPEN}({_LATEX_LEAD}|{_LATEX_SCI_TOKEN}|(?:{_FRACTION}|{_NUMBER}){_ARITH_OP_TAIL})"
 )
 _LATEX_FONT_TOKEN_RE = re.compile(r"\\(?:text|mathrm|mathbf|textbf|boldsymbol|bm)\{|\{|\}")
-_LATEX_SPACE_RE = re.compile(r"\\(?:left|right|displaystyle|textstyle|qquad|quad)\b|\\[,;:!]|~")
+_LATEX_SPACE_RE = re.compile(r"\\(?:left|right|displaystyle|textstyle|qquad|quad)\b|\\[,;:! ]|~")
+_BOXED_ASSIGN_RE = re.compile(r"(?:=|\\approx\b|≈)")
+_BOXED_PERCENT_RE = re.compile(r"(?<=[\d}])[ \t]*%(?=\s|\.?$)")
 # "The final answer is: 18", "Correct answer is 18", and "**Answer:** 18".
 # A same-line calculation ("9 * 2 = 18") or a newline-introduced numbered list
 # ("**Answer:**\n1. ...") is skipped so its first number is not read as the answer.
@@ -97,18 +99,20 @@ _ANSWER_RE = re.compile(
 # Rest-of-line calculation ending in "=" before any clause break (., ;, :, dashes, unattached "(").
 # Disjoint first-char branches + possessive quantifier keep scanning strictly linear.
 _SAME_LINE_CALC_RE = re.compile(
-    r"^(?:[^=\n.,;:(\u2013\u2014+\-*/×÷^]|,(?=\d)|\.(?=\d)|[+\-*/×÷^](?:[ \t]*+\([^=\n)]*\))?)*+="
+    r"(?:[^=\n.,;:(\u2013\u2014+\-*/×÷^]|,(?=\d)|\.(?=\d)|[+\-*/×÷^](?:[ \t]*+\([^=\n)]*\))?)*+="
 )
 _PROSE_CLAUSE_BREAK_RE = re.compile(
     r"\b(?:because|since|as|where|when|while|given|if|so|thus|hence|therefore|meaning|which|that)\b",
     re.IGNORECASE,
 )
 _CALC_OP_RE = re.compile(
-    r"(?:\\(?:times|cdot|div)\b|[+\-×÷^]|/(?![A-Za-z])|\*|\b(?:plus|minus|times|divided|multiplied|per|over)\b)",
+    r"(?:\\(?:times|cdot|div)\b|[+\-×÷^]|/(?![A-Za-z])|\*"
+    r"|(?:\\?%[ \t]++|\b(?:percent[ \t]++)?)of\b"
+    r"|\b(?:plus|minus|times|divided|multiplied|per|over)\b)",
     re.IGNORECASE,
 )
 _BARE_DIGIT_RE = re.compile(r"(?<![A-Za-z])\d")
-_LIST_ITEM_TAIL_RE = re.compile(rf"^{_EMPH}[.):]{_EMPH}[ \t]++\S")
+_LIST_ITEM_TAIL_RE = re.compile(rf"{_EMPH}[.):]{_EMPH}[ \t]++\S")
 _NUMBERED_LIST_STEP2_RE = re.compile(r"(?<!\d)2[.)][ \t]+\S")
 # Standalone numbers: not glued to a word, a decimal point, or a fraction slash.
 # LaTeX and plain fractions stay intact so their denominators never stand alone.
@@ -116,7 +120,7 @@ _STANDALONE_RE = re.compile(
     rf"(?:(?<![\w.,/])(?:{_NONEMPTY_SIGN_CURRENCY}[ \t]*+)?(?:{_WHOLE}[ \t]*)?)?{_LATEX_FRACTION}"
     rf"|(?<![\w.,/]){_LATEX_SCI_TOKEN}(?!/)"
     rf"|(?<![\w.,/]){_FRACTION}"
-    rf"|(?<![\w./]){_NUMBER}(?!/)"
+    rf"|(?<![\w./]){_NUMBER}(?!/|[ \t]*+/[ \t]*+[\d.])"
 )
 _THOUSANDS_SPACE_RE = re.compile(r"^\d{1,3}(?:[ \t]+\d{3})+(?:\.\d+)?$")
 _NUMBER_PREFIX_RE = re.compile(rf"^(?:[+-]?{_CURRENCY}?|{_CURRENCY}[+-]?)\s*")
@@ -272,8 +276,24 @@ def _unwrap_latex_wrappers(raw: str) -> str:
     return unwrapped.replace(r"\%", "%").strip().strip("*_`")
 
 
+def _strip_matching_math_delimiters(text: str) -> str:
+    cleaned = text.strip()
+    for opener, closer in ((r"\(", r"\)"), (r"\[", r"\]"), ("$$", "$$"), ("$", "$")):
+        if (
+            len(cleaned) >= len(opener) + len(closer)
+            and cleaned.startswith(opener)
+            and cleaned.endswith(closer)
+        ):
+            return cleaned[len(opener) : -len(closer)].strip()
+    return cleaned
+
+
 def _parse_marker(raw: str) -> float | None:
     cleaned = _LATEX_SPACE_RE.sub(" ", raw).replace(r"\%", "%").strip().strip("*_`")
+    inner = _strip_matching_math_delimiters(cleaned)
+    unboxed = _strip_outer_boxed(inner)
+    if unboxed != inner:
+        return _parse_boxed(unboxed)
     num = _parse_number(cleaned)
     if num is None:
         num = _parse_quantity(cleaned)
@@ -281,27 +301,28 @@ def _parse_marker(raw: str) -> float | None:
         return num
     lead = _MARKER_LEAD_RE.match(cleaned)
     if lead is not None:
-        if _LIST_ITEM_TAIL_RE.match(cleaned[lead.end() :]):
+        if _LIST_ITEM_TAIL_RE.match(cleaned, lead.end()):
             return None
         return _parse_quantity(lead.group(1))
     return None
 
 
+def _parse_boxed_value(value: str) -> float | None:
+    cleaned = _strip_math_delimiters(value)
+    cleaned = _BOXED_PERCENT_RE.sub("", cleaned, count=1).strip()
+    num = _parse_number(cleaned)
+    return num if num is not None else _parse_quantity(cleaned)
+
+
 def _parse_boxed(raw: str) -> float | None:
     unwrapped = _unwrap_latex_wrappers(raw)
-    if unwrapped.endswith("%"):
-        unwrapped = unwrapped[:-1].strip()
-    num = _parse_number(unwrapped)
-    if num is None:
-        num = _parse_quantity(unwrapped)
+    num = _parse_boxed_value(unwrapped)
     if num is not None:
         return num
-    if "=" in unwrapped:
-        rhs = _strip_outer_boxed(unwrapped.rsplit("=", 1)[1].strip())
-        if rhs.endswith("%"):
-            rhs = rhs[:-1].strip()
-        num = _parse_number(rhs)
-        return num if num is not None else _parse_quantity(rhs)
+    assigns = list(_BOXED_ASSIGN_RE.finditer(unwrapped))
+    if assigns:
+        rhs = _strip_outer_boxed(unwrapped[assigns[-1].end() :].strip())
+        return _parse_boxed_value(rhs)
     return None
 
 
@@ -363,9 +384,9 @@ def _plain_fraction(match: re.Match[str]) -> str:
     return f" {'-' if neg else ''}{num}/{den}"
 
 
-def _is_same_line_calc(rest_of_line: str) -> bool:
-    """Return True when *rest_of_line* continues an arithmetic expression into ``=``."""
-    calc = _SAME_LINE_CALC_RE.match(rest_of_line)
+def _is_same_line_calc(text: str, pos: int) -> bool:
+    """Return True when *text* from *pos* continues an arithmetic expression into ``=``."""
+    calc = _SAME_LINE_CALC_RE.match(text, pos)
     if calc is None:
         return False
     prefix = calc.group(0)
@@ -375,6 +396,19 @@ def _is_same_line_calc(rest_of_line: str) -> bool:
     first_op = _CALC_OP_RE.search(body)
     before_op = body[: first_op.start()] if first_op is not None else body
     return _BARE_DIGIT_RE.search(before_op) is None
+
+
+def _preceded_by_numeric_slash(text: str, pos: int) -> bool:
+    """Return True when *pos* follows ``<digit> /`` across horizontal whitespace."""
+    idx = pos
+    while idx > 0 and text[idx - 1] in " \t":
+        idx -= 1
+    if idx == 0 or text[idx - 1] != "/":
+        return False
+    idx -= 1
+    while idx > 0 and text[idx - 1] in " \t":
+        idx -= 1
+    return idx > 0 and text[idx - 1].isdigit()
 
 
 _GSM8K_TRANS = str.maketrans(
@@ -426,28 +460,34 @@ def extract_answer(text: str) -> tuple[float | None, str]:
             return num, "boxed"
 
     # Strategy 3: the last "the answer is N" phrase
+    last_step2_start: int | None = None
     for match in reversed(list(_ANSWER_RE.finditer(text))):
         sep, raw_num = match.group(1), match.group(2)
-        rest_of_line = text[match.end() :].partition("\n")[0]
-        if not raw_num.endswith(",") and _is_same_line_calc(rest_of_line):
+        end_pos = match.end()
+        if not raw_num.endswith(",") and _is_same_line_calc(text, end_pos):
             continue
-        if (
-            raw_num == "1"
-            and _LIST_ITEM_TAIL_RE.match(rest_of_line)
-            and ("\n" in sep or _NUMBERED_LIST_STEP2_RE.search(text[match.end() :]))
-        ):
-            continue
+        if raw_num == "1" and _LIST_ITEM_TAIL_RE.match(text, end_pos):
+            if "\n" in sep:
+                continue
+            if last_step2_start is None:
+                last_step2_start = -1
+                for step2 in _NUMBERED_LIST_STEP2_RE.finditer(text):
+                    last_step2_start = step2.start()
+            if last_step2_start >= end_pos:
+                continue
         num = _parse_quantity(raw_num)
         if num is not None:
             return num, "answer_pattern"
 
     # Strategy 4: the last standalone number in the text.  If that one cannot be
     # read, an earlier number is not the answer either.
-    numbers = list(_STANDALONE_RE.finditer(text))
-    if numbers:
-        num = _parse_quantity(numbers[-1].group())
+    for match in reversed(list(_STANDALONE_RE.finditer(text))):
+        if _preceded_by_numeric_slash(text, match.start()):
+            continue
+        num = _parse_quantity(match.group())
         if num is not None:
             return num, "last_number"
+        break
 
     return None, "none"
 

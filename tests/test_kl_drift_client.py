@@ -1314,10 +1314,12 @@ class TestReviewRegressionsClient:
             assert len(seen_bodies) == 7  # cached prompt (200)
             assert "prompt" in seen_bodies[-1]
 
-        # 3. Absent (404) or malformed responses still return None on the first POST without retrying.
+        # 3. Absent (404), malformed JSON, non-mapping JSON, or invalid tokens return None on 1 POST.
         for resp in (
             httpx.Response(404, text="not found"),
             httpx.Response(200, json={"tokens": ["bad"]}),
+            httpx.Response(200, text="not-json"),
+            httpx.Response(200, json=[1, 2, 3]),
         ):
             posts = 0
 
@@ -1333,3 +1335,14 @@ class TestReviewRegressionsClient:
             ) as absent_client:
                 assert await absent_client.tokenize("hello") is None
                 assert posts == 1
+
+        # 4. Transport error (DriftClientError) returns None cleanly.
+        def failing_handler(req: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("connection refused", request=req)
+
+        async with HTTPDriftClient(
+            base_url="http://localhost:8000",
+            model="m",
+            transport=httpx.MockTransport(failing_handler),
+        ) as err_client:
+            assert await err_client.tokenize("hello") is None

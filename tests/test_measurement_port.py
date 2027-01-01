@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -520,3 +521,84 @@ async def test_strata_prometheus_spec_counters_live_snapshot_and_detection(
         bad.per_position_counters,
         bad.per_position_drafted_counters,
     ) == (12.0, 0.0, None, {0: 0.9}, {}, {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reject_status", [400, 422])
+async def test_measurement_tokenize_dual_schema_fallback_caching_and_switch(
+    reject_status: int,
+) -> None:
+    from tool_eval_bench.domain.measurement import parse_tokenize_count
+
+    seen_bodies: list[dict[str, object]] = []
+    accept_key = "content"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        if accept_key in body:
+            if accept_key == "content":
+                return httpx.Response(200, json={"tokens": [10, 20, 30]})
+            return httpx.Response(200, json={"count": 4})
+        return httpx.Response(reject_status, text=f"require {accept_key}")
+
+    async with HTTPMeasurementClient(
+        base_url="http://user:secret@api.example:8080/v1",
+        timeout=1.0,
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        r1 = await client.tokenize(model="m", text="hello")
+        assert r1.status_code == 200
+        assert parse_tokenize_count(r1.json()) == 3
+        assert len(seen_bodies) == 2
+        assert seen_bodies[0] == {"model": "m", "prompt": "hello"}
+        assert seen_bodies[1] == {"content": "hello", "add_special": True}
+
+        # Cached schema uses a single POST on subsequent calls.
+        r2 = await client.tokenize(model="m", text="again")
+        assert r2.status_code == 200
+        assert len(seen_bodies) == 3
+        assert seen_bodies[2] == {"content": "again", "add_special": True}
+
+        # Mid-session schema switch falls back and updates the cache.
+        accept_key = "prompt"
+        r3 = await client.tokenize(model="m", text="switched")
+        assert r3.status_code == 200
+        assert parse_tokenize_count(r3.json()) == 4
+        assert len(seen_bodies) == 5
+        assert seen_bodies[3] == {"content": "switched", "add_special": True}
+        assert seen_bodies[4] == {"model": "m", "prompt": "switched"}
+
+        r4 = await client.tokenize(model="m", text="cached-vllm")
+        assert r4.status_code == 200
+        assert len(seen_bodies) == 6
+        assert seen_bodies[5] == {"model": "m", "prompt": "cached-vllm"}
+
+        # Double 400/422 clears stale cache and preserves URL redaction on raise_for_status().
+        accept_key = "neither"
+        r5 = await client.tokenize(model="m", text="fail-both")
+        assert r5.status_code == reject_status
+        assert len(seen_bodies) == 8
+        with pytest.raises(httpx.HTTPStatusError) as exc_info:
+            r5.raise_for_status()
+        assert "secret" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [404, 405, 501])
+async def test_measurement_tokenize_absent_status_does_not_retry(status_code: int) -> None:
+    posts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal posts
+        posts += 1
+        return httpx.Response(status_code, text="unsupported")
+
+    async with HTTPMeasurementClient(
+        base_url="http://api.example:8080/v1",
+        timeout=1.0,
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        resp = await client.tokenize(model="m", text="hello")
+        assert resp.status_code == status_code
+        assert posts == 1

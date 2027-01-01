@@ -53,6 +53,8 @@ _MCQ_TRANS = str.maketrans(
         "\uff09": ")",
         "\uff1a": ":",
         "\uff0e": ".",
+        **{chr(0xFF21 + i): chr(ord("A") + i) for i in range(10)},
+        **{chr(0xFF41 + i): chr(ord("a") + i) for i in range(10)},
     }
 )
 
@@ -102,6 +104,13 @@ _NEGATED_SELECTION_PREFIX_RE = re.compile(
     rf"{EMPH}(?:\s++(?:to|ever|just|simply|only|even|actually|really|blindly|accidentally|mistakenly|necessarily))?)"
     rf"{EMPH}$"
 )
+_INTERROGATIVE_MODAL_RE = re.compile(
+    rf"(?i:\b(?:should|could|would|can|do|did|shall|might|will)){EMPH}$"
+)
+_INTERROGATIVE_MODAL_SUBJECT_RE = re.compile(
+    rf"(?i:\b(?:should|could|would|can|do|did|shall|might|will)"
+    rf"{EMPH}[ \t]++{EMPH}(?:i|we|you|one|they)){EMPH}$"
+)
 
 
 def _is_negated_selection(text: str, match_start: int) -> bool:
@@ -118,6 +127,52 @@ def _is_negated_selection(text: str, match_start: int) -> bool:
     return _NEGATED_SELECTION_PREFIX_RE.search(window) is not None
 
 
+def _has_interrogative_prefix(text: str, match_start: int, *, require_subject: bool) -> bool:
+    """Return True when a selection cue at *match_start* is preceded by an interrogative modal."""
+    end = match_start
+    while end > 0 and text[end - 1] in "*_`":
+        end -= 1
+    ws_end = end
+    while end > 0 and text[end - 1] in " \t":
+        end -= 1
+    if end == ws_end:
+        return False
+    window = text[max(0, end - 48) : end]
+    pattern = _INTERROGATIVE_MODAL_SUBJECT_RE if require_subject else _INTERROGATIVE_MODAL_RE
+    return pattern.search(window) is not None
+
+
+class _QuestionTailScanner:
+    """Linear-time right-to-left check for a ``?`` before the next sentence boundary."""
+
+    __slots__ = ("_text", "_has_question", "_scanned_from", "_in_question")
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self._has_question = "?" in text
+        self._scanned_from = len(text)
+        self._in_question = False
+
+    def has_question_before_boundary(self, pos: int) -> bool:
+        """Return True if ``?`` occurs at or after *pos* before ``.``, ``!``, ``;``, or ``\\n``.
+
+        Callers must pass non-increasing *pos* values so each character is visited at most once.
+        """
+        if not self._has_question:
+            return False
+        text = self._text
+        in_question = self._in_question
+        for idx in range(self._scanned_from - 1, pos - 1, -1):
+            ch = text[idx]
+            if ch == "?":
+                in_question = True
+            elif ch in ".!;\n":
+                in_question = False
+        self._scanned_from = pos
+        self._in_question = in_question
+        return in_question
+
+
 def _bare_letter_pattern(letter_class: str, valid_letters: str) -> str:
     """Build a cue-target pattern guarding bare ``A`` and ``I`` against prose continuation.
 
@@ -125,13 +180,17 @@ def _bare_letter_pattern(letter_class: str, valid_letters: str) -> str:
     LaTeX-formatted uppercase options such as ``**A**``, ``$\\mathbf{A}$``, or
     ``\\textbf{I}``, cue-wrapped emphasis such as ``**Answer: A** ...``,
     explicit comparisons such as ``I choose A over B.`` / ``I choose I over B.``,
-    and explanatory continuations (``because``, ``since``, ``is``), while
-    rejecting indefinite-article and pronoun prose such as ``Answer: A ball
-    rolls down`` or ``Answer: I cannot solve this``.
+    explanatory continuations (``because``, ``since``, ``is``), and lowercase
+    bare option letters before punctuation or prose, while rejecting
+    indefinite-article/pronoun prose (``Answer: a ball rolls down``,
+    ``Answer: i cannot solve this``) and hyphenated or possessive tokens
+    (``b-tree``, ``c's``).
     """
     lc = letter_class.lower()
     ai_letters = "".join(ch for ch in ("A", "I") if ch in valid_letters)
     other_letters = "".join(ch for ch in valid_letters if ch not in ("A", "I"))
+    ai_lower = ai_letters.lower()
+    other_lower = other_letters.lower()
     latex_font_letter = (
         rf"{_LATEX_FONT_CMD}\{{[ \t]*+(?:\(?([{letter_class}])\)?|\(([{lc}])\))\.?[ \t]*+\}}"
     )
@@ -154,14 +213,17 @@ def _bare_letter_pattern(letter_class: str, valid_letters: str) -> str:
         rf"|`([{letter_class}])`)"
         r"(?!['’][A-Za-z])"
     )
-    ai_allowed = rf"(?i:over)[ \t]+{EMPH}\(?[{letter_class}]\)?(?![A-Za-z])|(?i:because|since|is)\b"
+    ai_allowed = (
+        rf"(?i:over)[ \t]+{EMPH}\(?[{letter_class}{lc}]\)?(?![A-Za-z])|(?i:because|since|is)\b"
+    )
     letter_end = r"(?![A-Za-z0-9]|_++[A-Za-z0-9])"
     parts = [
         rf"\({EMPH}([{letter_class}{lc}]){EMPH}\)",
         latex_letter,
         rf"([{ai_letters}]){letter_end}(?!{EMPH}['’][A-Za-z]|[ \t]++{EMPH}(?!{ai_allowed})[A-Za-z])",
         rf"([{other_letters}]){letter_end}(?!{EMPH}['’][A-Za-z])",
-        rf"([{lc}])(?={EMPH}\s*+[.)]?\s*+$)",
+        rf"([{ai_lower}]){letter_end}(?!{EMPH}['’\-/][A-Za-z]|[ \t]++{EMPH}(?!{ai_allowed})[A-Za-z])",
+        rf"([{other_lower}]){letter_end}(?!{EMPH}['’\-/][A-Za-z])",
     ]
     return rf"(?:{emph_letter}|{EMPH}(?:{'|'.join(parts)}))"
 
@@ -253,12 +315,10 @@ def _last_valid_match(
     *,
     reject: Callable[[re.Match[str]], bool] | None = None,
 ) -> tuple[re.Match[str], str] | None:
-    matches = [
-        (m, letter)
-        for m in pattern.finditer(text)
-        if (letter := cue_letter(m)) in valid_set and (reject is None or not reject(m))
-    ]
-    return matches[-1] if matches else None
+    for m in reversed(list(pattern.finditer(text))):
+        if (letter := cue_letter(m)) in valid_set and (reject is None or not reject(m)):
+            return m, letter
+    return None
 
 
 def extract_cue_answer(
@@ -279,11 +339,29 @@ def extract_cue_answer(
     if boxed is not None:
         return boxed[1]
 
+    colon_q_scanner = _QuestionTailScanner(text)
+    is_q_scanner = _QuestionTailScanner(text)
+    final_q_scanner = _QuestionTailScanner(text)
+
+    def _reject_final_answer(m: re.Match[str]) -> bool:
+        if final_q_scanner.has_question_before_boundary(m.end()):
+            return True
+        return m.group(0)[:1].lower() == "i" and _has_interrogative_prefix(
+            text, m.start(), require_subject=False
+        )
+
     best_final: tuple[int, int, str] | None = None
-    for tiebreak, pattern in enumerate(
-        (patterns.answer_colon_re, patterns.answer_is_re, patterns.final_answer_re)
+    for tiebreak, (pattern, reject_fn) in enumerate(
+        (
+            (
+                patterns.answer_colon_re,
+                lambda m: colon_q_scanner.has_question_before_boundary(m.end()),
+            ),
+            (patterns.answer_is_re, lambda m: is_q_scanner.has_question_before_boundary(m.end())),
+            (patterns.final_answer_re, _reject_final_answer),
+        )
     ):
-        found = _last_valid_match(pattern, text, valid_set)
+        found = _last_valid_match(pattern, text, valid_set, reject=reject_fn)
         if found is None:
             continue
         candidate = (found[0].end(), tiebreak, found[1])
@@ -292,11 +370,20 @@ def extract_cue_answer(
     if best_final is not None:
         return best_final[2]
 
+    selection_q_scanner = _QuestionTailScanner(text)
+
+    def _reject_selection(m: re.Match[str]) -> bool:
+        return (
+            _is_negated_selection(text, m.start())
+            or selection_q_scanner.has_question_before_boundary(m.end())
+            or _has_interrogative_prefix(text, m.start(), require_subject=True)
+        )
+
     selected = _last_valid_match(
         patterns.selection_re,
         text,
         valid_set,
-        reject=lambda m: _is_negated_selection(text, m.start()),
+        reject=_reject_selection,
     )
     return selected[1] if selected is not None else None
 

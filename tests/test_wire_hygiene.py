@@ -1218,3 +1218,18 @@ def test_iter_json_spans_scaling_and_edge_cases() -> None:
     assert detect_special_token_leak(once_stripped, ["<|tool_call|>"], strip_think=False) == [
         "<|tool_call|>"
     ]
+
+    # Unclosed "<think " prefix must not scan across intervening "<" into real or orphan tags.
+    assert (
+        strip_closed_think_blocks("Consider <think as a word.\n<think>real thought</think>42")
+        == "Consider <think as a word.\n42"
+    )
+    assert (
+        strip_closed_think_blocks("Let me <think about this\n</think>42")
+        == "Let me <think about this\n</think>42"
+    )
+    assert strip_closed_think_blocks("<think>done</think> <think>unclosed") == " <think>unclosed"
+    for hostile in ("<think " * 10_000 + "</think>", "<think " * 10_000 + ">"):
+        t0 = time.perf_counter()
+        assert strip_closed_think_blocks(hostile) == hostile
+        assert time.perf_counter() - t0 < 1.0

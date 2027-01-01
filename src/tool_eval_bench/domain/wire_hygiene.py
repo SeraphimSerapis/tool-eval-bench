@@ -14,6 +14,10 @@ from dataclasses import dataclass
 from enum import IntEnum, StrEnum
 from typing import Any
 
+from tool_eval_bench.domain._think_tags import ASCII_LOWER_TABLE as _ASCII_LOWER_TABLE
+from tool_eval_bench.domain._think_tags import CLOSE_THINK_TAG as _CLOSE_THINK_TAG
+from tool_eval_bench.domain._think_tags import find_open_think as _find_open_think
+
 
 class ParserFamily(StrEnum):
     """Canonical tool-call parser family identifiers."""
@@ -499,14 +503,6 @@ def _detect_raw_json_call(text: str, advertised_names: set[str]) -> str | None:
     return None
 
 
-# Fold ASCII A-Z only so every index in the folded string matches ``text`` 1:1
-# (str.lower() expands characters like U+0130 'İ' -> 'i\u0307', shifting slices).
-_ASCII_LOWER_TABLE = str.maketrans(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
-    "abcdefghijklmnopqrstuvwxyz",
-)
-
-
 def strip_closed_think_blocks(text: str) -> str:
     """Remove closed <think>...</think> blocks in one linear pass.
 
@@ -516,35 +512,21 @@ def strip_closed_think_blocks(text: str) -> str:
     Unicode characters such as ``İ``.
     """
     lower = text.translate(_ASCII_LOWER_TABLE)
-    if "</think>" not in lower:
+    if _CLOSE_THINK_TAG not in lower:
         return text
     out: list[str] = []
     cursor = 0
     search_from = 0
-    text_len = len(text)
-    while search_from < text_len:
-        open_idx = lower.find("<think", search_from)
-        if open_idx == -1:
+    while True:
+        open_span = _find_open_think(text, lower, search_from)
+        if open_span is None:
             break
-        after = open_idx + 6
-        if after >= text_len:
-            break
-        next_ch = text[after]
-        if next_ch == ">":
-            tag_end = after + 1
-        elif next_ch.isspace():
-            gt = text.find(">", after + 1)
-            if gt == -1:
-                break
-            tag_end = gt + 1
-        else:
-            search_from = after
-            continue
-        close_idx = lower.find("</think>", tag_end)
+        open_start, tag_end = open_span
+        close_idx = lower.find(_CLOSE_THINK_TAG, tag_end)
         if close_idx == -1:
             break
-        out.append(text[cursor:open_idx])
-        cursor = close_idx + 8
+        out.append(text[cursor:open_start])
+        cursor = close_idx + len(_CLOSE_THINK_TAG)
         search_from = cursor
     if cursor == 0:
         return text

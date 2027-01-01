@@ -34,7 +34,11 @@ from tool_eval_bench.domain.effort import normalize_openai_effort_payload
 from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS, ChatMessage
 from tool_eval_bench.utils.headers import wire_format_headers
 from tool_eval_bench.utils.json_repair import ScanState, repair_json_object
-from tool_eval_bench.utils.openai_compat import completion_stream_error, max_tokens_retry_payload
+from tool_eval_bench.utils.openai_compat import (
+    completion_stream_error,
+    max_tokens_retry_payload,
+    sampling_retry_payload,
+)
 from tool_eval_bench.utils.urls import chat_completions_url as _chat_completions_url
 
 logger = logging.getLogger(__name__)
@@ -604,6 +608,7 @@ class OpenAICompatibleAdapter(RetryingHTTPAdapter, BackendAdapter):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._max_completion_tokens_endpoints: set[tuple[str, str]] = set()
+        self._sampling_rejected_endpoints: set[tuple[str, str]] = set()
 
     async def chat_completion(
         self,
@@ -677,13 +682,15 @@ class OpenAICompatibleAdapter(RetryingHTTPAdapter, BackendAdapter):
             request_fn=self._stream_request if stream else self._non_stream_request,
         )
 
-    def _normalize_token_key(self, payload: dict[str, Any], url: str) -> dict[str, Any]:
+    def _normalize_request_payload(self, payload: dict[str, Any], url: str) -> dict[str, Any]:
         endpoint = (url, str(payload.get("model", "")))
-        if endpoint in self._max_completion_tokens_endpoints and "max_tokens" in payload:
-            updated = dict(payload)
+        updated = dict(payload)
+        if endpoint in self._max_completion_tokens_endpoints and "max_tokens" in updated:
             updated["max_completion_tokens"] = updated.pop("max_tokens")
-            return updated
-        return dict(payload)
+        if endpoint in self._sampling_rejected_endpoints:
+            for key in ("temperature", "top_p", "top_k"):
+                updated.pop(key, None)
+        return updated
 
     def _retry_with_max_completion_tokens(
         self, payload: dict[str, Any], url: str, status: int, body: str
@@ -695,16 +702,37 @@ class OpenAICompatibleAdapter(RetryingHTTPAdapter, BackendAdapter):
         logger.info("Endpoint rejected max_tokens; retrying with max_completion_tokens")
         return retry_payload
 
-    def _prepare_max_tokens_request(
+    def _retry_without_sampling(
+        self, payload: dict[str, Any], url: str, status: int, body: str
+    ) -> dict[str, Any] | None:
+        retry_payload = sampling_retry_payload(payload, status, body)
+        if retry_payload is None:
+            return None
+        self._sampling_rejected_endpoints.add((url, str(payload.get("model", ""))))
+        logger.info("Endpoint rejected sampling parameters; retrying without them")
+        return retry_payload
+
+    def _fallback_payload(
+        self, payload: dict[str, Any], url: str, status: int, body: str
+    ) -> dict[str, Any] | None:
+        retry_payload = self._retry_with_max_completion_tokens(payload, url, status, body)
+        if retry_payload is not None:
+            return retry_payload
+        return self._retry_without_sampling(payload, url, status, body)
+
+    def _prepare_request(
         self, payload: dict[str, Any], url: str
     ) -> tuple[dict[str, Any], PayloadFallback | None]:
-        """Normalize cached ``max_completion_tokens`` endpoints or supply the 4xx fallback hook."""
-        request_payload = self._normalize_token_key(payload, url)
-        if "max_tokens" not in request_payload:
+        """Apply cached endpoint rewrites and supply the 4xx parameter fallback hook."""
+        request_payload = self._normalize_request_payload(payload, url)
+        has_fallback_keys = "max_tokens" in request_payload or any(
+            key in request_payload for key in ("temperature", "top_p", "top_k")
+        )
+        if not has_fallback_keys:
             return request_payload, None
         return (
             request_payload,
-            lambda req_payload, status, body: self._retry_with_max_completion_tokens(
+            lambda req_payload, status, body: self._fallback_payload(
                 req_payload, url, status, body
             ),
         )
@@ -721,7 +749,7 @@ class OpenAICompatibleAdapter(RetryingHTTPAdapter, BackendAdapter):
         headers: dict[str, str],
         timeout: httpx.Timeout | None = None,
     ) -> ChatCompletionResult:
-        request_payload, fallback = self._prepare_max_tokens_request(payload, url)
+        request_payload, fallback = self._prepare_request(payload, url)
         return await self._execute_json_request(
             client,
             url,
@@ -730,6 +758,7 @@ class OpenAICompatibleAdapter(RetryingHTTPAdapter, BackendAdapter):
             parse_body=self._parse_json_dict,
             timeout=timeout,
             fallback_payload_on_error=fallback,
+            max_fallback_steps=2,
             error_label="Server",
             error_log_level=lambda status: _rejection_log_level(request_payload, status),
             is_infrastructure_error=_is_pre_inference_backend_error,
@@ -745,7 +774,7 @@ class OpenAICompatibleAdapter(RetryingHTTPAdapter, BackendAdapter):
         timeout: httpx.Timeout | None = None,
     ) -> ChatCompletionResult:
         """Stream SSE response, measuring TTFT accurately."""
-        request_payload, fallback = self._prepare_max_tokens_request(payload, url)
+        request_payload, fallback = self._prepare_request(payload, url)
         return await self._execute_sse_stream(
             client,
             url,
@@ -755,6 +784,7 @@ class OpenAICompatibleAdapter(RetryingHTTPAdapter, BackendAdapter):
             parse_fallback_body=self._parse_json_dict,
             timeout=timeout,
             fallback_payload_on_error=fallback,
+            max_fallback_steps=2,
             error_label="Server",
             stream_error_label="Stream request",
             error_log_level=lambda status: _rejection_log_level(request_payload, status),
@@ -772,8 +802,9 @@ class OpenAICompatibleAdapter(RetryingHTTPAdapter, BackendAdapter):
             return None
         status, err_message = error
         details = data.get("error")
-        context_overflow = (
-            isinstance(details, dict) and details.get("code") == "context_length_exceeded"
+        context_overflow = isinstance(details, dict) and (
+            details.get("code") == "context_length_exceeded"
+            or details.get("type") == "exceed_context_size_error"
         )
         return ChatCompletionResult(
             content=f"[server error {status}] {err_message}",
