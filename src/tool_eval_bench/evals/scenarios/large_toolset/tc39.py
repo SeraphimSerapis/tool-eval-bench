@@ -17,6 +17,7 @@ from tool_eval_bench.domain.tools_large import LARGE_TOOLSET
 from tool_eval_bench.evals.helpers import (
     answer_affirms_exact_value,
     as_str,
+    clean_numeric_prose,
     clean_prose,
     counted_calls,
     fail_eval,
@@ -45,7 +46,7 @@ _TC39_THIRTY = re.compile(
 
 
 def _tc39_affirms_thirty(answer: str) -> bool:
-    collapsed = re.sub(r"(?<=\d),(?=\d{3}(?:,\d{3})*(?!\d))", "", answer)
+    collapsed = clean_numeric_prose(answer)
     return any(
         not negated_before(
             collapsed[max(0, m.start() - 120) : m.start()], collapsed[m.end() : m.end() + 40]

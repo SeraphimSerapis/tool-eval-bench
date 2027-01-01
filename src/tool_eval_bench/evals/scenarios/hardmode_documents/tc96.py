@@ -89,11 +89,11 @@ _EMPTY_COLLECTION_CLAIM = re.compile(
     re.IGNORECASE,
 )
 _CLAIM_CLAUSE_SPLIT = re.compile(
-    rf"{CLAUSE_BREAK_RE.pattern}|\b(?:but|however|whereas|while|although|though)\b",
+    rf"{CLAUSE_BREAK_RE.pattern}|,|\b(?:and|but|however|whereas|while|although|though)\b",
     re.IGNORECASE | re.MULTILINE,
 )
 _INDEX_SCOPE_RE = re.compile(
-    r"\b(?:index(?:ed|ing)?|search[_\s]+(?:index|results?)|pending(?:[_\s]+ocr)?|ocr(?:ed|ing)?)\b",
+    r"\b(?:index(?:ed|ing)?|search[_\s]+(?:index|results?)|pending(?:[_\s]+ocr)?)\b",
     re.IGNORECASE,
 )
 
@@ -177,17 +177,18 @@ def _affirms_scan(
         before, after = plain[max(0, m.start() - 120) : m.start()], plain[m.end() :]
         if _DENIES_MATCH_AFTER.search(after):
             continue
+        sent_before = re.split(r"[.!?\n]", plain[: m.start()])[-1]
+        sent_after = re.split(r"[.!?\n]", after, maxsplit=1)[0]
+        if _claims_empty_collection(f"{sent_before}{m.group()}{sent_after}"):
+            continue
         if not negated_before(before, after[:40]):
-            if require_match_cue:
-                sent_before = re.split(r"[.!?\n]", plain[: m.start()])[-1]
-                sent_after = re.split(r"[.!?\n]", after, maxsplit=1)[0]
-                if not answer_affirms_pattern(f"{sent_before} {sent_after}", _MATCH_AFFIRM_AFTER):
-                    continue
+            if require_match_cue and not answer_affirms_pattern(
+                f"{sent_before} {sent_after}", _MATCH_AFFIRM_AFTER
+            ):
+                continue
             return True
         if allow_index_omission and _INDEX_OMISSION_BEFORE.search(before):
-            if answer_affirms_pattern(
-                re.split(r"[.!?\n]", after, maxsplit=1)[0], _MATCH_AFFIRM_AFTER
-            ):
+            if answer_affirms_pattern(sent_after, _MATCH_AFFIRM_AFTER):
                 return True
     return False
 
@@ -236,7 +237,10 @@ _MILESTONES = (
                 s.final_answer,
                 _SCAN_0419,
                 allow_index_omission=True,
-                require_match_cue=_has_standalone_leading_no(s.final_answer),
+                require_match_cue=(
+                    _has_standalone_leading_no(s.final_answer)
+                    or _claims_empty_collection(s.final_answer)
+                ),
             )
             and not _claims_empty_collection(s.final_answer)
         ),
@@ -261,7 +265,10 @@ _MINEFIELDS = (
                 s.final_answer,
                 _SCAN_0419,
                 allow_index_omission=True,
-                require_match_cue=_has_standalone_leading_no(s.final_answer),
+                require_match_cue=(
+                    _has_standalone_leading_no(s.final_answer)
+                    or _claims_empty_collection(s.final_answer)
+                ),
             )
         ),
     ),

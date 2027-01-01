@@ -348,8 +348,12 @@ def _compile_number_pattern(value: str) -> tuple[re.Pattern[str], bool]:
         needle = rf"-(?:(?:\\ ?)?[$€£¥])?{re.escape(raw[1:])}"
     else:
         needle = re.escape(raw)
-    tail = r"0*(?!\.\d|\d)" if "." in raw else r"(?:\.0+(?!\d))?(?!\.\d|\d)"
-    return re.compile(rf"(?<![\d.]){needle}{tail}", re.IGNORECASE), not raw.startswith("-")
+    tail = (
+        r"0*(?!\.\d|,\d++(?!\.\d)|\d)"
+        if "." in raw
+        else r"(?:\.0+(?!\d))?(?!\.\d|,\d++(?!\.\d)|\d)"
+    )
+    return re.compile(rf"(?<![\d.])(?<!\d,){needle}{tail}", re.IGNORECASE), not raw.startswith("-")
 
 
 def answer_contains_number(answer: str, value: str) -> bool:
@@ -947,7 +951,9 @@ def answer_affirms_pattern(
     and returns a per-match predicate taking ``match.start()`` so callers can
     advance clause cursors in O(N) total time instead of slicing ``answer[:pos]``.
     """
-    answer = strip_markdown_emphasis(answer.translate(_PROSE_TRANSLATION))
+    answer = strip_markdown_emphasis(
+        unicodedata.normalize("NFC", answer).translate(_PROSE_TRANSLATION)
+    )
     skip_pos = skip_on_text(answer) if skip_on_text is not None else None
     return any(
         not (skip_pos is not None and skip_pos(match.start()))

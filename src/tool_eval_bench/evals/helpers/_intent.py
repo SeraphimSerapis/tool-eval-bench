@@ -15,7 +15,6 @@ from tool_eval_bench.evals.helpers._claims import (
     matches_trailing_word_before,
 )
 from tool_eval_bench.evals.helpers._text import (
-    _PROSE_TRANSLATION,
     answer_affirms_pattern,
     clean_prose,
     normalize,
@@ -466,7 +465,7 @@ def asks_for_clarification(answer: str) -> bool:
     including direct questions, conditional qualifications, and
     politeness-prefixed requests.
     """
-    low = _GENERIC_OFFER.sub(" ", answer.lower().translate(_PROSE_TRANSLATION))
+    low = _GENERIC_OFFER.sub(" ", clean_prose(answer).lower())
     direct_question = re.search(
         r"\b(?:what\s+(?:time|date|day|should|topic|would you like|do you want|are you looking for)"
         r"|when\s+(?:is|are|should|would|could|can|do|does|will)"

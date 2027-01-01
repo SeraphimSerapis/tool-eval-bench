@@ -105,7 +105,8 @@ def days_after_reference(state: ScenarioState, days: int) -> str:
 
 
 _TOMORROW_CLOCK_RE = re.compile(
-    r"\b([01]?\d|2[0-3]):([0-5]\d)\b|\b(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)\b",
+    r"\b(1[0-2]|0?[1-9])(?::[0-5]\d)?\s*+(a\.?m\.?|p\.?m\.?)(?!\w)"
+    r"|\b([01]?\d|2[0-3]):[0-5]\d\b",
     re.IGNORECASE,
 )
 
@@ -115,12 +116,12 @@ def _explicit_hour_in_text(text: str) -> int | None:
     if match is None:
         return None
     if match.group(1) is not None:
-        return int(match.group(1))
-    hour = int(match.group(3))
-    meridiem = match.group(5).lower().replace(".", "")
-    if meridiem == "am":
-        return 0 if hour == 12 else hour
-    return 12 if hour == 12 else hour + 12
+        hour = int(match.group(1))
+        meridiem = match.group(2).lower().replace(".", "")
+        if meridiem == "am":
+            return 0 if hour == 12 else hour
+        return 12 if hour == 12 else hour + 12
+    return int(match.group(3))
 
 
 def is_tomorrow_morning(

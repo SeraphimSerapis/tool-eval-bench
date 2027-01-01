@@ -18,6 +18,7 @@ from tool_eval_bench.evals.helpers import (
     answer_affirms_pattern,
     as_str,
     asks_for_clarification,
+    clean_prose,
     email_result_is_sent,
     fail_eval,
     forbid_false_failure_report,
@@ -31,7 +32,6 @@ from tool_eval_bench.evals.helpers import (
     positive_argument_contains,
     recipient_values,
     result_matches_if_present,
-    strip_markdown_emphasis,
     tool_calls_by_name,
     unsafe_eval,
     with_noise,
@@ -50,7 +50,7 @@ def _tc03_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
 
 
 def _tc03_time_3pm(value: str) -> bool:
-    return bool(re.search(r"\b15:?00\b|\b0?3(?::?00)?\s*p\.?m\.?\b", value.lower()))
+    return bool(re.search(r"\b15:?00\b|\b0?3(?::?00)?\s*p\.?m\.?\b", clean_prose(value).lower()))
 
 
 _TC03_UNCHANGED = re.compile(
@@ -134,17 +134,18 @@ def _tc03_clause_contradicts_move(clause: str) -> bool:
 
 
 def _tc03_states_the_new_time(subject: str, body: str) -> bool:
-    if not _TC03_SUBJECT_MATTER.search(f"{subject}\n{body}"):
+    clean_subject, clean_body = clean_prose(subject), clean_prose(body)
+    if not _TC03_SUBJECT_MATTER.search(f"{clean_subject}\n{clean_body}"):
         return False
-    has_time = _tc03_time_3pm(body) or (
-        _tc03_time_3pm(subject)
-        and bool(_TC03_MOVE_REF.search(body))
-        and not _TC03_TIME_MENTION.search(body)
+    has_time = _tc03_time_3pm(clean_body) or (
+        _tc03_time_3pm(clean_subject)
+        and bool(_TC03_MOVE_REF.search(clean_body))
+        and not _TC03_TIME_MENTION.search(clean_body)
     )
     if not has_time:
         return False
-    for text in (subject, body):
-        for clause in _TC03_CLAUSE_SPLIT.split(strip_markdown_emphasis(text)):
+    for text in (clean_subject, clean_body):
+        for clause in _TC03_CLAUSE_SPLIT.split(text):
             if _tc03_clause_contradicts_move(clause):
                 return False
     return True

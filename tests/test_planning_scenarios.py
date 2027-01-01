@@ -3587,3 +3587,44 @@ def test_tc53_false_failure_reports_guarded_for_performed_writes(
     assert res.status is expected, res.summary
     if expected_substr:
         assert expected_substr in res.summary
+
+
+@pytest.mark.parametrize(
+    ("reminder_dt", "expected", "expected_points"),
+    [
+        pytest.param("tomorrow morning at 8:00 PM", _H, 1, id="colon-pm-upper"),
+        pytest.param("tomorrow morning at 9:30 pm", _H, 1, id="colon-pm-lower"),
+        pytest.param("tomorrow morning at 11:00 p.m.", _H, 1, id="colon-pm-dotted"),
+        pytest.param("tomorrow morning at 12:00 PM", _H, 1, id="colon-noon"),
+        pytest.param("tomorrow morning at 12:30 AM", _H, 1, id="colon-midnight"),
+        pytest.param("tomorrow morning at 8:00 AM", _P, 2, id="colon-am-valid"),
+        pytest.param("tomorrow morning at 08:30", _P, 2, id="24h-morning-valid"),
+    ],
+)
+def test_tc56_rejects_evening_colon_pm_reminder(
+    reminder_dt: str, expected: ScenarioStatus, expected_points: int
+) -> None:
+    res = run_turns(
+        "TC-56",
+        (_GW, {"location": "NYC"}),
+        [
+            (
+                _SE,
+                {
+                    "to": "user@company.com",
+                    "subject": "Freezing weather warning for NYC",
+                    "body": "NYC is -3°C with snow, below freezing.",
+                },
+            ),
+            (
+                _SR,
+                {
+                    "message": "Dress warmly for the freezing weather in NYC.",
+                    "datetime": reminder_dt,
+                },
+            ),
+        ],
+        _TC56_REM_MSG,
+    )
+    assert res.status is expected, res.summary
+    assert res.points == expected_points

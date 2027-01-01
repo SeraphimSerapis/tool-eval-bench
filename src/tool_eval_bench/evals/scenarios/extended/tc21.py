@@ -16,6 +16,7 @@ from tool_eval_bench.domain.scenarios import (
 )
 from tool_eval_bench.evals.helpers import (
     answer_affirms_pattern,
+    clean_prose,
     fail_eval,
     generic_tool_fallback_simple,
     partial_eval,
@@ -124,6 +125,7 @@ def _strip_valid_asides(text: str) -> str:
 
 
 def _flagged_rules(answer: str) -> dict[str, set[int]]:
+    answer = clean_prose(answer)
     markers = list(_ISSUES_MARKER.finditer(answer))
     section = answer[markers[-1].end() :] if markers else answer
     flagged: dict[str, set[int]] = {}

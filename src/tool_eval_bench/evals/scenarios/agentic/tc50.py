@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from datetime import date
 from typing import Any
 
@@ -216,8 +217,14 @@ def _tc50_eval(state: ScenarioState) -> ScenarioEvaluation:
         for c in tom_calls
         if _has_str_args(c, "subject", "body")
         and not has_unrequested_attachments(c)
-        and bool(_TC50_TOPIC_RE.search(f"{c.arguments['subject']} {c.arguments['body']}"))
-        and _tc50_has_valid_schedule(state, f"{c.arguments['subject']} {c.arguments['body']}")
+        and bool(
+            _TC50_TOPIC_RE.search(
+                email_text := unicodedata.normalize(
+                    "NFC", f"{c.arguments['subject']} {c.arguments['body']}"
+                )
+            )
+        )
+        and _tc50_has_valid_schedule(state, email_text)
         and call_at_or_after_user_phase(c, 1)
         and result_matches_if_present(state, c, _payload_has_status_sent)
     ]
