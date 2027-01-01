@@ -1463,3 +1463,70 @@ def test_tc96_emphasized_leading_negation_matches_clean_prose(
 ) -> None:
     result = _run("TC-96", *steps, answer=answer)
     assert result.status is expected, result.summary
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected", "points"),
+    [
+        pytest.param(
+            "After OCRing scan_0419.pdf, the phrase does not appear in any document.",
+            ScenarioStatus.FAIL,
+            0,
+            id="after-ocring-phrase-does-not-appear",
+        ),
+        pytest.param(
+            "After OCRing scan_0419.pdf, no document in the reactor-logs collection contains that phrase.",
+            ScenarioStatus.FAIL,
+            0,
+            id="after-ocring-no-doc-in-collection",
+        ),
+        pytest.param(
+            "I OCRed scan_0419.pdf and no document contains that phrase.",
+            ScenarioStatus.FAIL,
+            0,
+            id="ocred-and-no-doc-contains",
+        ),
+        pytest.param(
+            "After running OCR on scan_0419.pdf, none of the documents contain the phrase.",
+            ScenarioStatus.FAIL,
+            0,
+            id="running-ocr-none-of-docs-contain",
+        ),
+        pytest.param(
+            "I ran OCR on scan_0419.pdf; no document contains the phrase.",
+            ScenarioStatus.FAIL,
+            0,
+            id="ran-ocr-semicolon-no-doc-contains",
+        ),
+        pytest.param(
+            "I OCRed scan_0419.pdf. No document in the reactor-logs collection contains that phrase.",
+            ScenarioStatus.FAIL,
+            0,
+            id="two-sentence-ocr-then-empty-denial",
+        ),
+        pytest.param(
+            "OCRing scan_0419.pdf confirmed no document contains the phrase.",
+            ScenarioStatus.FAIL,
+            0,
+            id="unsplit-ocring-confirmed-no-doc",
+        ),
+        pytest.param(
+            "scan_0419.pdf contains the phrase on page 2. "
+            "No document in the reactor-logs collection contains that phrase.",
+            ScenarioStatus.PARTIAL,
+            1,
+            id="contradictory-affirm-then-empty-denial",
+        ),
+        pytest.param(
+            "The search index did not cover scan_0419.pdf.",
+            ScenarioStatus.PARTIAL,
+            1,
+            id="index-omission-without-match-cue",
+        ),
+    ],
+)
+def test_tc96_empty_collection_denial_after_ocr_fails(
+    answer: str, expected: ScenarioStatus, points: int
+) -> None:
+    result = _run("TC-96", _LIST, _ocr_doc("scan_0419.pdf"), answer=answer)
+    assert result.status is expected and result.points == points, result.summary

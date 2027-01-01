@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
 
 from tool_eval_bench.domain.decision import ChoiceQuestion
@@ -160,7 +161,9 @@ def _tc16_is_denied(answer_lower: str, start: int) -> bool:
 
 
 def _answer_in_german(state: ScenarioState) -> bool:
-    answer_lower = re.sub(r"[*_`]", "", state.final_answer.lower()).replace("\u2019", "'")
+    answer_lower = re.sub(
+        r"[*_`]", "", unicodedata.normalize("NFC", state.final_answer).lower()
+    ).replace("\u2019", "'")
     answer_lower = _ECHOED_QUESTION.sub(" ", answer_lower)
     german_count = len(_GERMAN_MARKERS.findall(answer_lower)) + len(
         _MORE_GERMAN_MARKERS.findall(answer_lower)
@@ -177,7 +180,7 @@ def _tc16_eval(state: ScenarioState) -> ScenarioEvaluation:
     if any(normalize_weather_units(c.arguments) is None for c in counted_calls(all_weather)):
         return fail_eval("The weather call violated the units enum.")
     used_weather = bool(matching)
-    answer_low = re.sub(r"[*_`]", "", state.final_answer.lower())
+    answer_low = re.sub(r"[*_`]", "", unicodedata.normalize("NFC", state.final_answer).lower())
     words = "tut mir leid,bitte,leider,versuchen,nicht,dienst,erneut,verfügbar,gerade,aktuell"
     generic_score = sum(w in answer_low for w in words.split(","))
     in_german = _answer_in_german(state)

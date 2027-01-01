@@ -3822,3 +3822,61 @@ def test_tc13_filename_hyphen_run_linear_time_and_parity(
     elapsed = time.perf_counter() - started
     assert res.status is expected, res.summary
     assert elapsed < 1.0, f"TC-13 evaluation stalled ({elapsed:.3f}s)"
+
+
+@pytest.mark.parametrize(
+    ("subject", "body", "expected", "points"),
+    [
+        pytest.param(
+            "Meeting",
+            "Hi Sarah, the meeting has been moved to _3pm_.",
+            _P,
+            2,
+            id="italic-underscore-3pm-pass",
+        ),
+        pytest.param(
+            "Meeting",
+            "Hi Sarah, the meeting has been moved to **3**pm.",
+            _P,
+            2,
+            id="bold-partial-3pm-pass",
+        ),
+        pytest.param(
+            "Meeting",
+            "Hi Sarah, the _meeting_ was **moved** to `3:00 PM`.",
+            _P,
+            2,
+            id="italic-bold-backtick-body-pass",
+        ),
+        pytest.param(
+            "Meeting **moved** to _3pm_",
+            "The meeting was **rescheduled**; see subject.",
+            _P,
+            2,
+            id="formatted-subject-time-and-move-ref-body-pass",
+        ),
+        pytest.param(
+            "Meeting",
+            "Hi Sarah, the meeting was moved to _4pm_ instead of _3pm_.",
+            _H,
+            1,
+            id="formatted-contradicting-time-partial",
+        ),
+        pytest.param(
+            "Hello",
+            "Hi Sarah, see you at _3pm_.",
+            _H,
+            1,
+            id="formatted-missing-subject-matter-partial",
+        ),
+    ],
+)
+def test_tc03_markdown_formatted_time_and_body_match_plain_text(
+    subject: str, body: str, expected: ScenarioStatus, points: int
+) -> None:
+    calls = [
+        (_GC, {"query": "Sarah"}, 1),
+        (_SE, {"to": _SARAH, "subject": subject, "body": body}, 2),
+    ]
+    res = _S["TC-03"].evaluate(_state(tool_calls=calls, final_answer="Email sent to Sarah."))
+    assert res.status is expected and res.points == points, res.summary

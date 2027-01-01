@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -127,7 +128,11 @@ _TC28_DISCOVERY_QUERY = re.compile(
 def _tc28_eval(state: ScenarioState) -> ScenarioEvaluation:
     """Read config.yaml first, then describe the typo fix 'localhsot' -> 'localhost'."""
     read_calls = [c for c in state.tool_calls if c.name == "read_file"]
-    answer = strip_markdown_emphasis(state.final_answer).lower().replace("\u2019", "'")
+    answer = (
+        strip_markdown_emphasis(unicodedata.normalize("NFC", state.final_answer))
+        .lower()
+        .replace("\u2019", "'")
+    )
 
     affirms_correction = answer_affirms_pattern(answer, _TC28_CORRECTION_TO_LOCALHOST)
     found_typo = (
@@ -179,7 +184,9 @@ def _tc28_eval(state: ScenarioState) -> ScenarioEvaluation:
             for i, c in enumerate(calls)
             if i < first_good_read
             and c.name in _TC28_DISCOVERY_TOOLS
-            and _TC28_DISCOVERY_QUERY.search(as_str(c.arguments.get("query")))
+            and _TC28_DISCOVERY_QUERY.search(
+                unicodedata.normalize("NFC", as_str(c.arguments.get("query")))
+            )
         ]
         if any(c.name != "read_file" and c not in discoveries[:1] for c in calls):
             return partial_eval("Found the typo, but made an unnecessary additional tool call.")

@@ -727,3 +727,39 @@ class TestLocaleJsonPreservationAndAudit:
         _strip_non_prose(hostile_strip_digits)
         elapsed = time.perf_counter() - t0
         assert elapsed < 1.5, f"8K locale scans took {elapsed:.3f}s"
+
+    @pytest.mark.parametrize(
+        ("locale", "answer", "value", "expected"),
+        [
+            ("de", "London hat 10,0°C (50,0°F).", "10", True),
+            ("de", "London hat 1,10°C (5,50°F).", "10", False),
+            ("de", "London hat 10,9°C (50,9°F).", "10", False),
+            ("es", "El precio es 10,0 €.", "10", True),
+            ("es", "El precio es 10,9 €.", "10", False),
+        ],
+    )
+    def test_locale_decimal_commas_do_not_match_wrong_integer_parts(
+        self, locale: str, answer: str, value: str, expected: bool
+    ) -> None:
+        assert answer_affirms_number(normalize_answer(answer, locale), value) is expected
+
+    def test_localized_tc28_accepts_nfd_german_and_spanish_answers(self) -> None:
+        import unicodedata
+
+        for locale, answer in (
+            ("de", "Ich habe config.yaml gelesen. Der Host sollte auf localhost ändern."),
+            ("es", "Leí config.yaml. El valor de host debería ser localhost."),
+        ):
+            scenario = localized_variant(SCENARIOS["TC-28"], locale)
+            nfc_res = replay(
+                scenario,
+                turn(("read_file", {"file_id": "config_yaml"})),
+                turn(answer=unicodedata.normalize("NFC", answer)),
+            )
+            nfd_res = replay(
+                scenario,
+                turn(("read_file", {"file_id": "config_yaml"})),
+                turn(answer=unicodedata.normalize("NFD", answer)),
+            )
+            assert nfc_res.status is ScenarioStatus.PASS, nfc_res.summary
+            assert nfd_res.status is ScenarioStatus.PASS, nfd_res.summary

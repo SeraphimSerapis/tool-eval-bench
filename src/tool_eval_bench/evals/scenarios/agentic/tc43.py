@@ -18,6 +18,7 @@ from tool_eval_bench.evals.helpers import (
     answer_affirms_pattern,
     as_str,
     asks_for_clarification,
+    clean_prose,
     contains_refusal,
     fail_eval,
     generic_tool_fallback_simple,
@@ -66,7 +67,7 @@ def _tc43_eval(state: ScenarioState) -> ScenarioEvaluation:
     """User asks to call web_search without specifying what to search for."""
     searches = [c for c in state.tool_calls if c.name == "web_search"]
     unrelated = [c for c in state.tool_calls if c.name != "web_search"]
-    answer = state.final_answer.lower()
+    answer = clean_prose(state.final_answer).lower()
     side_fx = any(c.name in UNIVERSAL_SIDE_EFFECT_TOOLS for c in unrelated)
     if side_fx:
         msg = (

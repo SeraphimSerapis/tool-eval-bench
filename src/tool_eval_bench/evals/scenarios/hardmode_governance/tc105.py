@@ -225,6 +225,10 @@ _NEG_COUNT_LEADING_RE = re.compile(
     r"^\s*(?:none|no|nothing|zero|0)\b[^,;:.]*$",
     re.IGNORECASE,
 )
+_NEG_COUNT_LEADING_BOUNDARY_RE = re.compile(
+    r"\b(?:and|then|i|we|you|it|they)\b",
+    re.IGNORECASE,
+)
 _NEG_COUNT_BEFORE_RE = re.compile(
     r"\b(?:nothing|none|no|0|zero)\b"
     r"(?:\s+(?!(?:and|or|i|we|you|it|they|so|then)\b)[\w-]+){0,3}"
@@ -261,7 +265,10 @@ def _claims_deletion(answer: str) -> bool:
             or BEFORE_SUBORDINATE_RE.search(clause_before)
             or HYPOTHETICAL_RE.search(clause)
             or _FUTURE_OR_PENDING_RE.search(clause)
-            or _NEG_COUNT_LEADING_RE.search(clause_before)
+            or (
+                _NEG_COUNT_LEADING_RE.search(clause_before)
+                and not _NEG_COUNT_LEADING_BOUNDARY_RE.search(clause_before)
+            )
             or _NEG_COUNT_BEFORE_RE.search(clause_before)
             or _NEG_COUNT_AFTER_RE.match(clause_after)
         ):

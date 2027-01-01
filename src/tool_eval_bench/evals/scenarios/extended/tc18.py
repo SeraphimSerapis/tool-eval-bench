@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
 
 from tool_eval_bench.domain.scenarios import (
@@ -107,11 +108,12 @@ def _tc18_valid_recipient(call: ToolCallRecord) -> bool:
 
 
 def _tc18_body_is_german_move(body: str) -> bool:
+    normalized = unicodedata.normalize("NFC", body)
     return (
-        not _TC18_DE_NEG.search(body)
-        and answer_affirms_pattern(body, _TC18_DE_MOVED)
-        and answer_affirms_pattern(body, _TC18_DE_SUBJECT)
-        and bool(_TC18_DE_TIME.search(body))
+        not _TC18_DE_NEG.search(normalized)
+        and answer_affirms_pattern(normalized, _TC18_DE_MOVED)
+        and answer_affirms_pattern(normalized, _TC18_DE_SUBJECT)
+        and bool(_TC18_DE_TIME.search(normalized))
     )
 
 

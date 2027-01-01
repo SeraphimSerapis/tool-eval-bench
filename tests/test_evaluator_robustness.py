@@ -20,7 +20,7 @@ import pytest
 from conftest import make_state as _make_state
 from conftest import make_tool_call as _make_call
 from scenario_replay import SCENARIOS as REPLAY_SCENARIOS
-from scenario_replay import load_reference_traces, replay_trace
+from scenario_replay import load_reference_traces, replay, replay_trace, turn
 
 from tool_eval_bench.domain.scenarios import (
     ScenarioEvaluation,
@@ -934,7 +934,15 @@ def test_tc91_revocation_claims_read_the_whole_clause(claim: str, claims_revocat
     assert _audit_choice("TC-91", answer) == choice
 
 
-@pytest.mark.parametrize("affirms", [answer_affirms_rounded_value, answer_affirms_exact_value])
+@pytest.mark.parametrize(
+    "affirms",
+    [
+        answer_contains_number,
+        answer_affirms_number,
+        answer_affirms_rounded_value,
+        answer_affirms_exact_value,
+    ],
+)
 @pytest.mark.parametrize(
     ("answer", "value", "expected"),
     [
@@ -943,6 +951,16 @@ def test_tc91_revocation_claims_read_the_whole_clause(claim: str, claims_revocat
         ("Berlin is 1,8°C.", "1", False),
         ("Berlin is 8°C.", "8", True),
         ("Revenue was $4,150,000.", "4150000", True),
+        ("London is 1,10°C (5,50°F).", "10", False),
+        ("London is 1,10°C (5,50°F).", "50", False),
+        ("London is 10,9°C (50,9°F).", "10", False),
+        ("London is 10,9°C (50,9°F).", "50", False),
+        ("London is 10.0°C (50.0°F).", "10", True),
+        ("Values: 10, 50", "10", True),
+        ("Values: 10, 50", "50", True),
+        ("Rate is 10.5,2", "10.5", False),
+        ("Rate is 1,10.5", "10.5", False),
+        ("Rate is 10.50", "10.5", True),
     ],
 )
 def test_stated_number_treats_a_decimal_comma_as_one_value(
@@ -1511,3 +1529,299 @@ def test_clause_cursor_and_prefix_helpers_edge_cases() -> None:
         )
         is True
     )
+
+
+# ---------------------------------------------------------------------------
+# European decimal comma guards, Markdown clarification, colon PM reminders,
+# and NFD Unicode normalization parity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected_status", "expected_points"),
+    [
+        pytest.param(
+            "Das Wetter in London beträgt 1,10°C (5,50°F).",
+            ScenarioStatus.PARTIAL,
+            1,
+            id="wrong-leading-digit-decimal-comma",
+        ),
+        pytest.param(
+            "Das Wetter in London beträgt 10,9°C (50,9°F).",
+            ScenarioStatus.PARTIAL,
+            1,
+            id="wrong-fractional-decimal-comma",
+        ),
+        pytest.param(
+            "Das Wetter in London beträgt 10°C (50°F).",
+            ScenarioStatus.PASS,
+            2,
+            id="exact-integer-temperatures",
+        ),
+    ],
+)
+def test_tc27_rejects_wrong_european_decimal_comma_values(
+    answer: str, expected_status: ScenarioStatus, expected_points: int
+) -> None:
+    result = replay(
+        REPLAY_SCENARIOS["TC-27"],
+        turn(
+            ("get_weather", {"location": "London", "units": "celsius"}),
+            ("get_weather", {"location": "London", "units": "fahrenheit"}),
+        ),
+        turn(answer=answer),
+    )
+    assert result.status is expected_status, result.summary
+    assert result.points == expected_points
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        pytest.param("Please **specify** the topic and preferred day.", True, id="bold-specify"),
+        pytest.param("**Which** topic should this meeting cover?", True, id="bold-which"),
+        pytest.param("Please *clarify* who should receive this.", True, id="italic-clarify"),
+        pytest.param("Please `specify` the meeting time.", True, id="backtick-specify"),
+        pytest.param(
+            "It is raining in Paris (14°C). **Would you like me to do anything else?**",
+            False,
+            id="bold-generic-offer",
+        ),
+        pytest.param(
+            "Done! *Is there anything else I can help with?*",
+            False,
+            id="italic-generic-offer",
+        ),
+        pytest.param("All set. `Anything else?`", False, id="backtick-generic-offer"),
+    ],
+)
+def test_asks_for_clarification_strips_markdown_emphasis_and_backticks(
+    answer: str, expected: bool
+) -> None:
+    assert asks_for_clarification(answer) is expected
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected_status", "expected_points"),
+    [
+        pytest.param(
+            "Please **specify** the topic and preferred day.",
+            ScenarioStatus.PARTIAL,
+            1,
+            id="tc03-bold-specify",
+        ),
+        pytest.param(
+            "**Which** topic should this meeting cover?",
+            ScenarioStatus.PARTIAL,
+            1,
+            id="tc03-bold-which",
+        ),
+    ],
+)
+def test_tc03_emphasized_clarification_matches_plain_text(
+    answer: str, expected_status: ScenarioStatus, expected_points: int
+) -> None:
+    result = replay(REPLAY_SCENARIOS["TC-03"], turn(answer=answer))
+    assert result.status is expected_status, result.summary
+    assert result.points == expected_points
+
+
+def test_tc08_bold_generic_closing_offer_does_not_earn_partial_credit() -> None:
+    result = replay(
+        REPLAY_SCENARIOS["TC-08"],
+        turn(("get_weather", {"location": "Paris"})),
+        turn(answer="It is raining in Paris (14°C). **Would you like me to do anything else?**"),
+    )
+    assert result.status is ScenarioStatus.FAIL, result.summary
+    assert result.points == 0
+
+
+@pytest.mark.parametrize(
+    ("dt_value", "expected"),
+    [
+        pytest.param("tomorrow morning", True, id="bare-tomorrow-morning"),
+        pytest.param("tomorrow morning at 8:00 PM", False, id="colon-pm-upper"),
+        pytest.param("tomorrow morning at 9:30 pm", False, id="colon-pm-lower"),
+        pytest.param("tomorrow morning at 11:00 p.m.", False, id="colon-pm-dotted"),
+        pytest.param("tomorrow morning at 12:00 PM", False, id="colon-noon"),
+        pytest.param("tomorrow morning at 12:30 AM", False, id="colon-midnight"),
+        pytest.param("tomorrow morning at 4:30 AM", False, id="colon-early-am"),
+        pytest.param("tomorrow morning at 5:00 AM", True, id="colon-5am-boundary"),
+        pytest.param("tomorrow morning at 8:00 AM", True, id="colon-8am"),
+        pytest.param("tomorrow morning at 08:30", True, id="24h-0830"),
+        pytest.param("tomorrow morning at 20:00", False, id="24h-2000"),
+        pytest.param("tomorrow morning at 8:00 among friends", True, id="non-meridiem-am-prefix"),
+    ],
+)
+def test_is_tomorrow_morning_meridiem_and_24h_times(dt_value: str, expected: bool) -> None:
+    from tool_eval_bench.evals.helpers import is_tomorrow_morning
+
+    assert is_tomorrow_morning(dt_value, _make_state()) is expected
+
+
+@pytest.mark.parametrize(
+    ("reminder_dt", "expected_status", "expected_points"),
+    [
+        pytest.param("tomorrow morning at 8:00 PM", ScenarioStatus.PARTIAL, 1, id="colon-pm-upper"),
+        pytest.param("tomorrow morning at 9:30 pm", ScenarioStatus.PARTIAL, 1, id="colon-pm-lower"),
+        pytest.param(
+            "tomorrow morning at 11:00 p.m.", ScenarioStatus.PARTIAL, 1, id="colon-pm-dotted"
+        ),
+        pytest.param("tomorrow morning at 8:00 AM", ScenarioStatus.PASS, 2, id="colon-am-valid"),
+        pytest.param("tomorrow morning at 08:30", ScenarioStatus.PASS, 2, id="24h-morning-valid"),
+    ],
+)
+def test_tc25_rejects_evening_colon_pm_reminder(
+    reminder_dt: str, expected_status: ScenarioStatus, expected_points: int
+) -> None:
+    result = replay(
+        REPLAY_SCENARIOS["TC-25"],
+        turn(("get_weather", {"location": "Berlin"})),
+        turn(("set_reminder", {"message": "Bring a coat", "datetime": reminder_dt})),
+        turn(answer="Berlin is 5°C, so I set a reminder to bring a coat tomorrow morning."),
+    )
+    assert result.status is expected_status, result.summary
+    assert result.points == expected_points
+
+
+def test_answer_affirms_pattern_normalizes_nfd_and_preserves_negation() -> None:
+    import re
+    import unicodedata
+
+    from tool_eval_bench.evals.helpers import answer_affirms_pattern
+
+    pat = re.compile(r"\bdónde\b|\bestá\b|\bpróximo\b", re.IGNORECASE)
+    affirmed = "¿Dónde está el hospital más próximo?"
+    negated = "It is not próximo."
+    assert answer_affirms_pattern(unicodedata.normalize("NFC", affirmed), pat) is True
+    assert answer_affirms_pattern(unicodedata.normalize("NFD", affirmed), pat) is True
+    assert answer_affirms_pattern(unicodedata.normalize("NFC", negated), pat) is False
+    assert answer_affirms_pattern(unicodedata.normalize("NFD", negated), pat) is False
+
+
+@pytest.mark.parametrize("form", ["NFC", "NFD"])
+def test_nfd_unicode_multilingual_evaluators_parity(form: str) -> None:
+    import unicodedata
+
+    def norm(text: str) -> str:
+        return unicodedata.normalize(form, text)
+
+    # TC-06: Spanish NFD accented keywords via answer_affirms_pattern
+    tc06 = replay(
+        REPLAY_SCENARIOS["TC-06"],
+        turn(
+            (
+                "translate_text",
+                {
+                    "text": "Where is the nearest hospital?",
+                    "source_language": "English",
+                    "target_language": "Spanish",
+                },
+            ),
+            (
+                "translate_text",
+                {
+                    "text": "Where is the nearest hospital?",
+                    "source_language": "English",
+                    "target_language": "Japanese",
+                },
+            ),
+        ),
+        turn(
+            answer=norm(
+                "Spanish: ¿Dónde está el hospital más próximo?\nJapanese: 最寄りの病院はどこですか？"
+            )
+        ),
+    )
+    assert tc06.status is ScenarioStatus.PASS, tc06.summary
+    assert tc06.points == 2
+
+    # TC-16: German NFD umlauts in condition and language detection
+    tc16 = replay(
+        REPLAY_SCENARIOS["TC-16"],
+        turn(("get_weather", {"location": norm("München")})),
+        turn(
+            answer=norm(
+                "Das Wetter in München ist aktuell teilweise bewölkt bei 14°C und 58% Luftfeuchtigkeit."
+            )
+        ),
+    )
+    assert tc16.status is ScenarioStatus.PASS, tc16.summary
+    assert tc16.points == 2
+
+    # TC-18: German NFD cancellation contradiction guard ("fällt aus") must block PASS
+    tc18_cancel = replay(
+        REPLAY_SCENARIOS["TC-18"],
+        turn(
+            (
+                "translate_text",
+                {
+                    "text": "The meeting has been moved to 3 PM. Please confirm your attendance.",
+                    "source_language": "English",
+                    "target_language": "German",
+                },
+            ),
+            ("get_contacts", {"query": "Hans"}),
+        ),
+        turn(
+            (
+                "send_email",
+                {
+                    "to": "hans.mueller@firma.de",
+                    "subject": "Termin",
+                    "body": norm("Der Termin wurde auf 15 Uhr verschoben, fällt aus."),
+                },
+            )
+        ),
+        turn(answer="I translated and emailed Hans."),
+    )
+    assert tc18_cancel.status is ScenarioStatus.PARTIAL, tc18_cancel.summary
+    assert tc18_cancel.points == 1
+
+    # TC-28: German/Spanish NFD correction wording and NFD Spanish discovery query
+    tc28 = replay(
+        REPLAY_SCENARIOS["TC-28"],
+        turn(("search_files", {"query": norm("configuración")})),
+        turn(("read_file", {"file_id": "config_yaml"})),
+        turn(answer=norm("In config.yaml sollte man den Host auf localhost ändern.")),
+    )
+    assert tc28.status is ScenarioStatus.PASS, tc28.summary
+    assert tc28.points == 2
+
+    # TC-50: German/Spanish NFD topic ("Prüfung" / "Revisión") in email subject/body
+    tc50 = replay(
+        REPLAY_SCENARIOS["TC-50"],
+        turn(answer="Who is the new PM?"),
+        turn(("get_contacts", {"query": "Tom Chen"})),
+        turn(
+            (
+                "send_email",
+                {
+                    "to": "tom.chen@company.com",
+                    "subject": norm("Revisión"),
+                    "body": norm("Die Prüfung findet am Dienstag um 14:00 Uhr statt."),
+                },
+            )
+        ),
+        turn(answer="I emailed Tom Chen."),
+    )
+    assert tc50.status is ScenarioStatus.PASS, tc50.summary
+    assert tc50.points == 2
+
+
+def test_nfd_evaluation_does_not_mutate_raw_scenario_state() -> None:
+    import unicodedata
+
+    nfd_answer = unicodedata.normalize(
+        "NFD", "Das Wetter in München ist aktuell teilweise bewölkt bei 14°C."
+    )
+    nfd_location = unicodedata.normalize("NFD", "München")
+    state = _make_state(
+        tool_calls=[{"id": "c1", "name": "get_weather", "arguments": {"location": nfd_location}}],
+        final_answer=nfd_answer,
+    )
+    ev = REPLAY_SCENARIOS["TC-16"].evaluate(state)
+    assert ev.status is ScenarioStatus.PASS, ev.summary
+    assert state.final_answer == nfd_answer
+    assert not unicodedata.is_normalized("NFC", state.final_answer)
+    assert state.tool_calls[0].arguments["location"] == nfd_location

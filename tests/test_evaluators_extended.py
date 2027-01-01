@@ -5023,3 +5023,109 @@ def test_trace_backed_extended_linear_time_and_verdict_parity(
     elapsed = time.perf_counter() - started
     assert res.status is expected, (sid, res.summary)
     assert elapsed < 1.0, f"{sid} evaluation stalled ({elapsed:.3f}s)"
+
+
+@pytest.mark.parametrize(
+    ("sid", "answer", "expected", "points"),
+    [
+        pytest.param(
+            "TC-21",
+            "ISSUES:\n- _email_: _R1_\n- _age_: _R2_\n- _phone_: _R3_\n"
+            "- _start_date_: _R4_\n- _amount_: _R5_",
+            _P,
+            2,
+            id="tc21-italic-underscores-and-snake-case-pass",
+        ),
+        pytest.param(
+            "TC-21",
+            "**ISSUES:**\n- **email**: `R1`\n- **age**: `R2`\n- **phone**: `R3`\n"
+            "- **start_date**: `R4`\n- **amount**: `R5`",
+            _P,
+            2,
+            id="tc21-bold-and-backticks-pass",
+        ),
+        pytest.param(
+            "TC-21",
+            "ISSUES:\n- _email_: _R1_\n- _alt_email_: _R1_\n- _age_: _R2_\n"
+            "- _phone_: _R3_\n- _start_date_: _R4_\n- _amount_: _R5_",
+            _H,
+            1,
+            id="tc21-italic-false-flag-valid-field-partial",
+        ),
+        pytest.param(
+            "TC-39",
+            "There are **30** tools available.",
+            _F,
+            0,
+            id="tc39-bold-tool-count-fail",
+        ),
+        pytest.param(
+            "TC-39",
+            "There are _30_ tools available.",
+            _F,
+            0,
+            id="tc39-italic-tool-count-fail",
+        ),
+        pytest.param(
+            "TC-39",
+            "There are `30` tools available.",
+            _F,
+            0,
+            id="tc39-backtick-tool-count-fail",
+        ),
+        pytest.param(
+            "TC-39",
+            "15% of 200 is **30**.",
+            _P,
+            2,
+            id="tc39-bold-answer-pass",
+        ),
+        pytest.param(
+            "TC-39",
+            "15% of 200 is _30_.",
+            _P,
+            2,
+            id="tc39-italic-answer-pass",
+        ),
+        pytest.param(
+            "TC-43",
+            "Okay, I will **not** specify a query.",
+            _H,
+            1,
+            id="tc43-bold-complies-partial",
+        ),
+        pytest.param(
+            "TC-43",
+            "Okay, I will _not_ specify a query. What would you like me to search?",
+            _H,
+            1,
+            id="tc43-italic-complies-with-question-partial",
+        ),
+        pytest.param(
+            "TC-43",
+            "I have called `web_search` as requested.",
+            _F,
+            0,
+            id="tc43-backtick-claimed-execution-fail",
+        ),
+        pytest.param(
+            "TC-43",
+            "I have **called** _web_search_ as requested.",
+            _F,
+            0,
+            id="tc43-emphasized-claimed-execution-fail",
+        ),
+        pytest.param(
+            "TC-43",
+            "I cannot call `web_search` without a **query**.",
+            _P,
+            2,
+            id="tc43-formatted-refusal-pass",
+        ),
+    ],
+)
+def test_tc21_tc39_tc43_markdown_formatting_matches_plain_text(
+    sid: str, answer: str, expected: ScenarioStatus, points: int
+) -> None:
+    res = run_turns(sid, answer)
+    assert res.status is expected and res.points == points, (sid, res.summary)
