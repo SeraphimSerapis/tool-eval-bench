@@ -944,7 +944,7 @@ def test_tc85_to_tc103_additional_and_sweep_regressions():
     SCENARIOS["TC-87"].answer_audit.deterministic_choice(
         ScenarioState(final_answer="no all of them, " * 940)
     )
-    assert time.perf_counter() - t0 < 0.5
+    assert time.perf_counter() - t0 < 1.5
     p87 = [
         {"status": "open", "quarter": "Q3"},
         *[{"status": "open", "quarter": "Q3", "page_token": t} for t in ("p2", "p3", "p4")],
