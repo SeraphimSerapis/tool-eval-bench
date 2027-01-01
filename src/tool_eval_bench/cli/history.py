@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import shlex
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from typing import Any
 
@@ -14,6 +14,7 @@ from rich.markup import escape
 from tool_eval_bench.application.comparison import (
     build_run_comparison,
     compute_paired_comparison,
+    is_infrastructure_failure_dict,
 )
 from tool_eval_bench.cli.held_out import HELD_OUT
 from tool_eval_bench.storage.reports import safe_label_text
@@ -166,6 +167,148 @@ def print_history(console: Console) -> None:
     console.print()
 
 
+def _scenario_result_dict(cr: Any) -> dict[str, Any]:
+    """Convert an in-memory ``ScenarioResult`` into the dict shape ``build_run_comparison`` expects."""
+    return {
+        "scenario_id": cr.scenario_id,
+        "status": cr.status.value,
+        "points": cr.points,
+        "duration_seconds": cr.duration_seconds,
+        "failure_kind": cr.failure_kind,
+        "summary": cr.summary,
+        "held_out": bool(getattr(cr, "held_out", False)),
+    }
+
+
+def _format_status_cell(
+    result: Mapping[str, Any],
+    *,
+    dim: bool = False,
+    show_denominator: bool = False,
+) -> str:
+    """Format one side of a scenario comparison row, flagging infrastructure failures."""
+    if is_infrastructure_failure_dict(result):
+        return "[yellow]⚠ infra[/]"
+    pts = int(result.get("points") or 0)
+    if show_denominator:
+        return f"[dim]{pts}/2[/]" if dim else f"[bold]{pts}[/]/2"
+    symbol = STATUS_SYMBOLS.get(str(result.get("status") or "fail"), "?")
+    return f"[dim]{symbol} {pts}[/]" if dim else f"{symbol} [bold]{pts}[/]"
+
+
+def _render_comparison_table(
+    deltas: Sequence[Mapping[str, Any]],
+    *,
+    left_header: str,
+    right_header: str,
+    added_note: str,
+    title: str | None = None,
+    show_summary: bool = False,
+    held_out_ids: AbstractSet[str] = frozenset(),
+) -> Any:
+    """Build the Rich scenario-delta table shared by ``print_diff`` and ``compare_runs``."""
+    from rich.table import Table
+
+    table = Table(
+        title=title,
+        show_header=True,
+        header_style="bold",
+        border_style="bright_cyan",
+        expand=True,
+    )
+    columns: list[tuple[str, dict[str, Any]]] = [("ID", {"width": 6, "no_wrap": True})]
+    if show_summary:
+        columns.append(("Scenario", {"min_width": 20, "no_wrap": True}))
+    columns.extend(
+        [
+            (left_header, {"justify": "center", "width": 8}),
+            ("→", {"justify": "center", "width": 3}),
+            (right_header, {"justify": "center", "width": 8}),
+            ("Δ", {"justify": "center", "width": 6}),
+            ("Time Δ", {"justify": "right", "width": 8}),
+            ("Note", {"ratio": 1}),
+        ]
+    )
+    for col, kw in columns:
+        table.add_column(col, **kw)
+
+    for entry in deltas:
+        sc_id = entry["scenario_id"]
+        outcome = entry["outcome"]
+        ra = entry["a"]
+        rb = entry["b"]
+
+        if outcome == "removed":
+            col_a = _format_status_cell(ra, dim=True, show_denominator=True)
+            col_b = "[dim]—[/]"
+            delta_str, dur_str, note = "", "", "[dim]removed in B[/]"
+        elif outcome == "added":
+            col_a = "[dim]—[/]"
+            col_b = _format_status_cell(rb, show_denominator=True)
+            delta_str, dur_str, note = "[dim]new[/]", "", f"[dim]{added_note}[/]"
+        else:
+            col_a = _format_status_cell(ra, dim=True)
+            col_b = _format_status_cell(rb)
+            dur_a = float(ra.get("duration_seconds") or 0.0)
+            dur_b = float(rb.get("duration_seconds") or 0.0)
+            dur_delta = dur_b - dur_a
+            dur_str = (
+                f"[dim]{'+' if dur_delta >= 0 else ''}{dur_delta:.1f}s[/]" if dur_a > 0 else ""
+            )
+            if outcome == "improved":
+                delta_str, note = f"[bold green]+{entry['points_delta']}[/]", "[green]improved[/]"
+            elif outcome == "regressed":
+                delta_str, note = f"[bold red]{entry['points_delta']}[/]", "[red]regressed[/]"
+            elif outcome == "excluded":
+                delta_str, note = "[yellow]skip[/]", "[yellow]infrastructure failure excluded[/]"
+            else:
+                delta_str, note = "[dim]=[/]", ""
+
+        row: list[str] = [escape(sc_id)]
+        if show_summary:
+            is_held_out = (
+                sc_id in held_out_ids
+                or bool(rb and rb.get("held_out"))
+                or bool(ra and ra.get("held_out"))
+            )
+            raw_summary = str((rb or {}).get("summary") or "")[:30]
+            summary_cell = HELD_OUT if is_held_out else escape(raw_summary)
+            row.append(f"[dim]{summary_cell}[/]" if outcome == "unchanged" else summary_cell)
+        row.extend([col_a, "→", col_b, delta_str, dur_str, note])
+        table.add_row(*row)
+    return table
+
+
+def _render_comparison_summary(
+    summary_data: Mapping[str, Any],
+    *,
+    added_count: int = 0,
+    score_line: str | None = None,
+) -> Any:
+    """Build the Rich comparison summary panel shared by ``print_diff`` and ``compare_runs``."""
+    from rich.panel import Panel
+
+    total_delta = summary_data["total_delta"]
+    delta_color = "green" if total_delta > 0 else ("red" if total_delta < 0 else "dim")
+    counts = (
+        f"  [green]↑ {summary_data['improved']} improved[/]  "
+        f"[red]↓ {summary_data['regressed']} regressed[/]  "
+        f"[dim]= {summary_data['unchanged']} unchanged[/]"
+    )
+    if excluded := summary_data.get("excluded", 0):
+        counts += f"  [yellow]⚠ {excluded} excluded[/]"
+    if added_count:
+        counts += f"  [cyan]+ {added_count} new[/]"
+    lines = [
+        counts,
+        f"  [bold]Points: {summary_data['total_points_a']} → {summary_data['total_points_b']} "
+        f"([{delta_color}]{'+' if total_delta > 0 else ''}{total_delta}[/])[/]",
+    ]
+    if score_line:
+        lines.append(score_line)
+    return Panel("\n".join(lines), border_style="bright_cyan", padding=(0, 2))
+
+
 def print_diff(
     console: Console,
     current_results: list,
@@ -174,9 +317,6 @@ def print_diff(
     held_out_ids: AbstractSet[str] = frozenset(),
 ) -> None:
     """Compare current results against a previous run and print a diff table."""
-    from rich.panel import Panel
-    from rich.table import Table
-
     from tool_eval_bench.application.run_queries import resolve_run, scenario_results
 
     resolved = resolve_run(diff_run_id)
@@ -191,100 +331,36 @@ def print_diff(
         console.print(f"\n  [yellow]Run '{escape(diff_run_id)}' not found in database.[/]\n")
         return
 
-    prev_map = {r["scenario_id"]: r for r in prev_results}
-    improved = regressed = unchanged = new_scenarios = 0
-
-    table = Table(
-        title=f"[bold]Diff vs {escape(diff_run_id[:30])}…[/]",
-        show_header=True,
-        header_style="bold",
-        border_style="bright_cyan",
-        expand=True,
+    comparison = build_run_comparison(
+        {"scores": {"scenario_results": prev_results}},
+        {"scores": {"scenario_results": [_scenario_result_dict(cr) for cr in current_results]}},
+        bootstrap_samples=0,
+        round_stats=False,
     )
-    for col, kw in (
-        ("ID", {"width": 6, "no_wrap": True}),
-        ("Scenario", {"min_width": 20, "no_wrap": True}),
-        ("Prev", {"justify": "center", "width": 6}),
-        ("→", {"justify": "center", "width": 3}),
-        ("Now", {"justify": "center", "width": 6}),
-        ("Δ", {"justify": "center", "width": 6}),
-        ("Time Δ", {"justify": "right", "width": 8}),
-        ("Note", {"ratio": 1}),
-    ):
-        table.add_column(col, **kw)
-
-    for cr in current_results:
-        sc_id = cr.scenario_id
-        prev = prev_map.get(sc_id)
-        cur_pts, cur_status, cur_dur = cr.points, cr.status.value, cr.duration_seconds
-        is_held_out = (
-            sc_id in held_out_ids
-            or bool(getattr(cr, "held_out", False))
-            or bool(prev and prev.get("held_out"))
-        )
-        summary_cell = HELD_OUT if is_held_out else escape(cr.summary[:30])
-        if prev is None:
-            new_scenarios += 1
-            table.add_row(
-                escape(sc_id),
-                summary_cell,
-                "[dim]—[/]",
-                "→",
-                f"[bold]{cur_pts}[/]/2",
-                "[dim]new[/]",
-                "",
-                "[dim]new scenario[/]",
-            )
-            continue
-
-        prev_pts = int(prev.get("points") or 0)
-        prev_status = prev.get("status") or "fail"
-        prev_dur = float(prev.get("duration_seconds") or 0.0)
-        delta = cur_pts - prev_pts
-        if delta > 0:
-            improved += 1
-            delta_str, note = f"[bold green]+{delta}[/]", "[green]✅ improved[/]"
-        elif delta < 0:
-            regressed += 1
-            delta_str, note = f"[bold red]{delta}[/]", "[red]❌ regressed[/]"
-        else:
-            unchanged += 1
-            delta_str, note = "[dim]=[/]", ""
-
-        dur_delta = cur_dur - prev_dur
-        dur_str = f"[dim]{'+' if dur_delta >= 0 else ''}{dur_delta:.1f}s[/]" if prev_dur > 0 else ""
-        table.add_row(
-            escape(sc_id),
-            summary_cell if delta != 0 else f"[dim]{summary_cell}[/]",
-            f"[dim]{STATUS_SYMBOLS.get(prev_status, '?')} {prev_pts}[/]",
-            "→",
-            f"{STATUS_SYMBOLS.get(cur_status, '?')} [bold]{cur_pts}[/]",
-            delta_str,
-            dur_str,
-            note,
-        )
+    deltas_by_id = {entry["scenario_id"]: entry for entry in comparison["deltas"]}
+    cur_ids = list(dict.fromkeys(cr.scenario_id for cr in current_results))
+    deltas = [deltas_by_id[sc_id] for sc_id in cur_ids]
+    added_count = sum(1 for entry in deltas if entry["outcome"] == "added")
 
     console.print()
-    console.print(table)
-
-    cur_ids = {cr.scenario_id for cr in current_results}
-    cur_total = sum(r.points for r in current_results if r.scenario_id in prev_map)
-    prev_total = sum(int(r.get("points") or 0) for r in prev_results if r["scenario_id"] in cur_ids)
-    total_delta = cur_total - prev_total
-    delta_color = "green" if total_delta > 0 else ("red" if total_delta < 0 else "dim")
-    summary = (
-        f"  [green]↑ {improved} improved[/]  [red]↓ {regressed} regressed[/]  [dim]= {unchanged} unchanged[/]"
-        + (f"  [cyan]+ {new_scenarios} new[/]" if new_scenarios else "")
-        + f"\n  [bold]Points: {prev_total} → {cur_total} ([{delta_color}]{'+' if total_delta > 0 else ''}{total_delta}[/])[/]"
+    console.print(
+        _render_comparison_table(
+            deltas,
+            left_header="Prev",
+            right_header="Now",
+            added_note="new scenario",
+            title=f"[bold]Diff vs {escape(diff_run_id[:30])}…[/]",
+            show_summary=True,
+            held_out_ids=held_out_ids,
+        )
     )
-    console.print(Panel(summary, border_style="bright_cyan", padding=(0, 2)))
+    console.print(_render_comparison_summary(comparison["summary"], added_count=added_count))
     console.print()
 
 
 def compare_runs(console: Console, run_id_a: str, run_id_b: str) -> None:
     """Compare two stored runs from SQLite and print a diff table."""
     from rich.panel import Panel
-    from rich.table import Table
 
     from tool_eval_bench.application.run_queries import resolve_run
 
@@ -338,84 +414,20 @@ def compare_runs(console: Console, run_id_a: str, run_id_b: str) -> None:
         )
     )
 
-    table = Table(show_header=True, header_style="bold", border_style="bright_cyan", expand=True)
-    for col, kw in (
-        ("ID", {"width": 6, "no_wrap": True}),
-        ("A", {"justify": "center", "width": 8}),
-        ("→", {"justify": "center", "width": 3}),
-        ("B", {"justify": "center", "width": 8}),
-        ("Δ", {"justify": "center", "width": 6}),
-        ("Time Δ", {"justify": "right", "width": 8}),
-        ("Note", {"ratio": 1}),
-    ):
-        table.add_column(col, **kw)
-
-    _outcome_cells = {
-        "excluded": ("[yellow]skip[/]", "[yellow]infrastructure failure excluded[/]"),
-        "unchanged": ("[dim]=[/]", ""),
-    }
-    for entry in comparison["deltas"]:
-        sc_id, outcome, ra, rb = entry["scenario_id"], entry["outcome"], entry["a"], entry["b"]
-        if outcome == "removed" and ra:
-            table.add_row(
-                escape(sc_id),
-                f"[dim]{int(ra.get('points') or 0)}/2[/]",
-                "→",
-                "[dim]—[/]",
-                "",
-                "",
-                "[dim]removed in B[/]",
-            )
-            continue
-        if outcome == "added" and rb:
-            table.add_row(
-                escape(sc_id),
-                "[dim]—[/]",
-                "→",
-                f"[bold]{int(rb.get('points') or 0)}/2[/]",
-                "[dim]new[/]",
-                "",
-                "[dim]new in B[/]",
-            )
-            continue
-        if ra is None or rb is None:
-            continue
-        pts_a, pts_b = int(ra.get("points") or 0), int(rb.get("points") or 0)
-        dur_a, dur_b = (
-            float(ra.get("duration_seconds") or 0.0),
-            float(rb.get("duration_seconds") or 0.0),
-        )
-        p_delta = entry["points_delta"]
-        if outcome == "improved":
-            delta_str, note = f"[bold green]+{p_delta}[/]", "[green]improved[/]"
-        elif outcome == "regressed":
-            delta_str, note = f"[bold red]{p_delta}[/]", "[red]regressed[/]"
-        else:
-            delta_str, note = _outcome_cells[outcome]
-        dur_delta = dur_b - dur_a
-        dur_str = f"[dim]{'+' if dur_delta >= 0 else ''}{dur_delta:.1f}s[/]" if dur_a > 0 else ""
-        table.add_row(
-            escape(sc_id),
-            f"[dim]{STATUS_SYMBOLS.get(ra.get('status') or 'fail', '?')} {pts_a}[/]",
-            "→",
-            f"{STATUS_SYMBOLS.get(rb.get('status') or 'fail', '?')} [bold]{pts_b}[/]",
-            delta_str,
-            dur_str,
-            note,
-        )
-
     console.print()
-    console.print(table)
-
-    sd = comparison["summary"]
-    total_delta = sd["total_delta"]
-    delta_color = "green" if total_delta > 0 else ("red" if total_delta < 0 else "dim")
-    summary_text = (
-        f"  [green]↑ {sd['improved']} improved[/]  [red]↓ {sd['regressed']} regressed[/]  [dim]= {sd['unchanged']} unchanged[/]\n"
-        f"  [bold]Points: {sd['total_points_a']} → {sd['total_points_b']} ([{delta_color}]{'+' if total_delta > 0 else ''}{total_delta}[/])[/]\n"
-        f"  [bold]Score:  {_format_stored_score(run_a.get('scores') or {})} → {_format_stored_score(run_b.get('scores') or {})}[/]"
+    console.print(
+        _render_comparison_table(
+            comparison["deltas"],
+            left_header="A",
+            right_header="B",
+            added_note="new in B",
+        )
     )
-    console.print(Panel(summary_text, border_style="bright_cyan", padding=(0, 2)))
+    score_line = (
+        f"  [bold]Score:  {_format_stored_score(run_a.get('scores') or {})} → "
+        f"{_format_stored_score(run_b.get('scores') or {})}[/]"
+    )
+    console.print(_render_comparison_summary(comparison["summary"], score_line=score_line))
     _print_paired_stats(console, id_a, id_b, {}, {}, [], paired=comparison["paired_stats"])
     _print_mcnemar(console, {}, {}, [], stats=comparison["mcnemar"])
     console.print()

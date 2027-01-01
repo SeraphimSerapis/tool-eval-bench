@@ -19,9 +19,14 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-from tool_eval_bench.domain.adapters import BackendAdapter, ChatCompletionResult
+from tool_eval_bench.domain.adapters import (
+    BackendAdapter,
+    ChatCompletionResult,
+    is_visible_no_content_placeholder,
+    optional_token_count,
+)
 from tool_eval_bench.domain.models import ChatMessage, default_max_tokens
-from tool_eval_bench.domain.review import ReviewerSettings, review_applies
+from tool_eval_bench.domain.review import ReviewerSettings, is_credential_key, review_applies
 
 VerdictKind = Literal["approve", "revise", "error"]
 _VALID_VERDICTS: frozenset[str] = frozenset({"approve", "revise", "error"})
@@ -58,7 +63,7 @@ _KEYWORD_RE = re.compile(
     r"^\W*(approve|approved|revise|reject|rejected)\b[*_`]*?(?:\s*[:.!\-\n]\s*|\s*$)",
     re.I,
 )
-_FENCE_RE = re.compile(r"^```[a-zA-Z]*\s*|\s*```$")
+_OPEN_FENCE_RE = re.compile(r"^```[a-zA-Z]*\s*")
 _MAX_JSON_CANDIDATES = 64
 
 
@@ -155,7 +160,11 @@ def parse_verdict(text: str) -> tuple[VerdictKind, str] | None:
     it, or a bare leading APPROVE / REVISE keyword are accepted too, because a
     reviewer that says "REVISE: use Celsius" has given a usable verdict.
     """
-    stripped = _FENCE_RE.sub("", (text or "").strip()).strip()
+    stripped = (text or "").strip()
+    if open_fence := _OPEN_FENCE_RE.match(stripped):
+        stripped = stripped[open_fence.end() :]
+    if stripped.endswith("```"):
+        stripped = stripped[:-3].strip()
     if not stripped:
         return None
     decoder = json.JSONDecoder()
@@ -306,8 +315,6 @@ def revision_request(draft: ChatCompletionResult, feedback: str) -> ChatMessage:
     }
 
 
-#: Header names whose values are treated as credentials.
-_SECRET_HEADER_RE = re.compile(r"auth|key|token|secret|cookie|session|password", re.I)
 #: Shorter header values are too likely to be ordinary words to mask everywhere.
 _MIN_HEADER_SECRET_LENGTH = 6
 #: An API key is masked from this length; a shorter string is no credential.
@@ -320,7 +327,7 @@ def credential_values(api_key: str | None, headers: Mapping[str, str] | None) ->
     """The key and the credential-like header values worth masking in text."""
     values = {api_key} if api_key and len(api_key) >= _MIN_KEY_LENGTH else set()
     for name, value in (headers or {}).items():
-        if _SECRET_HEADER_RE.search(name):
+        if is_credential_key(name):
             # "Bearer abc" may be echoed as just "abc".
             for part in (value, *value.split()[1:]):
                 if len(part) >= _MIN_HEADER_SECRET_LENGTH:
@@ -437,9 +444,7 @@ def token_count(value: object) -> int:
     Usage comes straight from the server's JSON. A string or a negative
     number there must not crash the scenario that the counts only describe.
     """
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return 0
-    return value
+    return optional_token_count(value) or 0
 
 
 def _is_model_text(content: str | None) -> bool:
@@ -449,8 +454,7 @@ def _is_model_text(content: str | None) -> bool:
     with a ``[no content: REASON]`` placeholder (Gemini) for an empty
     candidate; neither is a reply.
     """
-    text = (content or "").strip()
-    return bool(text) and not text.startswith("[no content:")
+    return bool((content or "").strip()) and not is_visible_no_content_placeholder(content)
 
 
 class TurnReviewer:

@@ -47,6 +47,15 @@ def extract(text: str, version: str) -> str:
     return "\n".join(lines[start + 1 : end]).strip()
 
 
+def _write_utf8_stdout(text: str) -> None:
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is not None:
+        buffer.write(f"{text}\n".encode("utf-8"))
+        buffer.flush()
+    else:
+        print(text)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version", help="version to extract, without a leading v (e.g. 2.6.0)")
@@ -58,7 +67,7 @@ def main() -> int:
     if not body:
         raise SystemExit(f"section for {version} is empty")
 
-    print(body)
+    _write_utf8_stdout(body)
     return 0
 
 

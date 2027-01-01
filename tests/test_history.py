@@ -216,6 +216,59 @@ def test_print_diff_latest_missing_deltas_markup_and_redaction() -> None:
     )
 
 
+@pytest.mark.parametrize("failure_kind", ["timeout", "connection_error", "server_error"])
+@pytest.mark.parametrize("side", ["prev", "current", "both"])
+def test_print_diff_excludes_infrastructure_failures(failure_kind: str, side: str) -> None:
+    prev_tc01: dict = {
+        "scenario_id": "TC-01",
+        "status": "pass",
+        "points": 2,
+        "duration_seconds": 1.0,
+    }
+    cur_tc01 = _sr("TC-01", _P, 2, "ok", duration_seconds=1.2)
+    if side in ("prev", "both"):
+        prev_tc01 = {
+            "scenario_id": "TC-01",
+            "status": "fail",
+            "points": 0,
+            "duration_seconds": 1.0,
+            "failure_kind": failure_kind,
+        }
+    if side in ("current", "both"):
+        cur_tc01 = _sr("TC-01", _F, 0, "", duration_seconds=1.2, failure_kind=failure_kind)
+
+    prev_rows = [
+        prev_tc01,
+        {"scenario_id": "TC-02", "status": "pass", "points": 2, "duration_seconds": 0.5},
+        {"scenario_id": "TC-REMOVED", "status": "pass", "points": 2, "duration_seconds": 0.5},
+        {"scenario_id": "HO-01", "status": "pass", "points": 2, "held_out": True},
+    ]
+    repo = _repo_mock([_sc_run("r-infra", [])])
+    repo.get_scenario_results.return_value = prev_rows
+    c, b = _con()
+    with patch("tool_eval_bench.storage.db.RunRepository", return_value=repo):
+        print_diff(
+            c,
+            [
+                cur_tc01,
+                _sr("TC-02", _P, 2, "unchanged", duration_seconds=0.6),
+                _sr("HO-01", _F, 0, "SECRET_HO_DETAIL", failure_kind=failure_kind),
+            ],
+            "r-infra",
+            held_out_ids=frozenset({"HO-01"}),
+        )
+    out = b.getvalue()
+    assert "⚠ infra" in out
+    assert "❌ 0" not in out
+    assert "skip" in out
+    assert "infrastructure failure excluded" in out
+    assert "⚠ 2 excluded" in out
+    assert "↑ 0 improved" in out and "↓ 0 regressed" in out and "= 1 unchanged" in out
+    assert "Points: 2 → 2 (0)" in out
+    assert "TC-REMOVED" not in out
+    assert "HO-01" in out and "held out" in out and "SECRET_HO_DETAIL" not in out
+
+
 def test_compare_runs_resolution_deltas_missing_and_warnings() -> None:
     ra = _sc_run(
         "run_a_id", [("TC-01", "pass", 2), ("TC-02", "fail", 0)], model="model-a", score=70
