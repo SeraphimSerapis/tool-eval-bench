@@ -675,15 +675,12 @@ def test_spec_live_splash_counters_precedence_and_edge_cases() -> None:
         and d.counter_metrics_available is True
         and (d.delta_drafted, d.delta_accepted, d.delta_drafts) == (232, 98, 0)
     )
-    assert (d.acceptance_rate, d.waste_ratio, d.cumulative_acceptance_rate) == pytest.approx(
-        (98 / 232, 1 - 98 / 232, 269948 / 583927)
-    )
+    assert d.cumulative_acceptance_rate == pytest.approx(269948 / 583927)
     assert (
-        d.acceptance_length,
         d.cumulative_acceptance_length,
-        d.draft_window,
+        d.cumulative_draft_window,
         d.num_spec_tokens,
-    ) == (None, None, None, None)
+    ) == (None, None, None)
     assert (d.accepted_tps, d.drafted_tps, d.prompt_tps, d.generation_tps) == pytest.approx(
         (49.0, 116.0, 16.5, 60.0)
     )

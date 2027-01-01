@@ -1070,3 +1070,41 @@ def test_evaluate_reply_strips_think_blocks_once() -> None:
     assert payload["leaked_tokens"] == ["<|im_end|>"]
     assert payload["unparsed_marker"] == "<|tool_call|>"
     assert "response_preview" not in payload
+
+
+def test_strip_output_token_ceilings_handles_nested_and_readonly_mappings() -> None:
+    from types import MappingProxyType
+
+    from tool_eval_bench.runner.template_probe import _strip_probe_max_tokens
+    from tool_eval_bench.utils.openai_compat import strip_output_token_ceilings
+
+    assert strip_output_token_ceilings(None) is None
+    assert strip_output_token_ceilings({}) is None
+    assert (
+        strip_output_token_ceilings(
+            {"max_tokens": 100, "max_completion_tokens": 200, "maxOutputTokens": 300}
+        )
+        is None
+    )
+    assert strip_output_token_ceilings({"generationConfig": {"maxOutputTokens": 64}}) is None
+    assert _strip_probe_max_tokens({"generationConfig": {"maxOutputTokens": 64}}) == {}
+
+    readonly = MappingProxyType(
+        {
+            "max_tokens": 512,
+            "generationConfig": MappingProxyType({"maxOutputTokens": 512, "topK": 4}),
+            "seed": 7,
+        }
+    )
+    assert strip_output_token_ceilings(readonly) == {
+        "generationConfig": {"topK": 4},
+        "seed": 7,
+    }
+    assert _strip_probe_max_tokens(readonly) == {
+        "generationConfig": {"topK": 4},
+        "seed": 7,
+    }
+    # Non-mapping generationConfig values pass through untouched.
+    assert strip_output_token_ceilings({"generationConfig": "custom"}) == {
+        "generationConfig": "custom"
+    }

@@ -29,8 +29,6 @@ from tool_eval_bench.runner.spec_metrics import (
 )
 from tool_eval_bench.utils.engine_probe import ProbeSession, probe_json
 from tool_eval_bench.utils.headers import USER_AGENT, bearer_auth_headers, merge_headers
-from tool_eval_bench.utils.model_discovery import model_listing_data, select_model_entry
-from tool_eval_bench.utils.urls import models_url as _models_url_from_base
 from tool_eval_bench.utils.urls import root_endpoint_url
 
 logger = logging.getLogger(__name__)
@@ -64,7 +62,7 @@ class SpecLiveDelta:
 
     Fields are split into three categories:
     - **Cumulative rates**: computed from total counters, always meaningful
-    - **Interval rates**: computed from the *last interval that had activity*
+    - **Rolling-window rates**: pooled across recent counter deltas
     - **Instantaneous gauges**: read directly from the current snapshot
     """
 
@@ -75,12 +73,6 @@ class SpecLiveDelta:
     cumulative_acceptance_length: float | None = None  # total_accepted / total_drafts
     cumulative_draft_window: float | None = None  # total_drafted / total_drafts
 
-    # --- Interval rates (from the last interval with counter changes) ---
-    acceptance_rate: float | None = None  # 0.0-1.0
-    acceptance_length: float | None = None  # avg tokens per draft step
-    draft_window: float | None = None  # avg drafted per step
-    waste_ratio: float | None = None  # 1 - acceptance_rate
-
     # Raw counter deltas for this interval, kept so a rolling window can pool them.
     delta_accepted: float = 0.0
     delta_drafted: float = 0.0
@@ -89,7 +81,6 @@ class SpecLiveDelta:
     # --- Rolling-window rates (pooled over the recent intervals) ---
     rolling_acceptance_rate: float | None = None
     rolling_acceptance_length: float | None = None
-    rolling_draft_window: float | None = None
 
     # Throughput from deltas
     accepted_tps: float = 0.0
@@ -111,17 +102,11 @@ class SpecLiveDelta:
 
     total_accepted: int = 0
     total_drafted: int = 0
-    total_drafts: int = 0
 
     spec_method: str = "unknown"
-    model_names: set[str] = field(default_factory=set)
     num_spec_tokens: int | None = None
     spec_backend: str = "unknown"
     telemetry_mode: SpecTelemetryMode = SpecTelemetryMode.COUNTERS
-
-    spec_cap_length: float | None = None
-    spec_block_accept_length: float | None = None
-    spec_num_steps: int | None = None
 
     def __init__(
         self,
@@ -129,16 +114,11 @@ class SpecLiveDelta:
         cumulative_acceptance_rate: float | None = None,
         cumulative_acceptance_length: float | None = None,
         cumulative_draft_window: float | None = None,
-        acceptance_rate: float | None = None,
-        acceptance_length: float | None = None,
-        draft_window: float | None = None,
-        waste_ratio: float | None = None,
         delta_accepted: float = 0.0,
         delta_drafted: float = 0.0,
         delta_drafts: float = 0.0,
         rolling_acceptance_rate: float | None = None,
         rolling_acceptance_length: float | None = None,
-        rolling_draft_window: float | None = None,
         accepted_tps: float = 0.0,
         drafted_tps: float = 0.0,
         had_activity: bool = False,
@@ -153,15 +133,10 @@ class SpecLiveDelta:
         per_position_rates: dict[int, float] | None = None,
         total_accepted: int = 0,
         total_drafted: int = 0,
-        total_drafts: int = 0,
         spec_method: str = "unknown",
-        model_names: set[str] | None = None,
         num_spec_tokens: int | None = None,
         spec_backend: str = "unknown",
         telemetry_mode: SpecTelemetryMode | None = None,
-        spec_cap_length: float | None = None,
-        spec_block_accept_length: float | None = None,
-        spec_num_steps: int | None = None,
         *,
         counter_metrics_available: bool | None = None,
     ) -> None:
@@ -181,16 +156,11 @@ class SpecLiveDelta:
         self.cumulative_acceptance_rate = cumulative_acceptance_rate
         self.cumulative_acceptance_length = cumulative_acceptance_length
         self.cumulative_draft_window = cumulative_draft_window
-        self.acceptance_rate = acceptance_rate
-        self.acceptance_length = acceptance_length
-        self.draft_window = draft_window
-        self.waste_ratio = waste_ratio
         self.delta_accepted = delta_accepted
         self.delta_drafted = delta_drafted
         self.delta_drafts = delta_drafts
         self.rolling_acceptance_rate = rolling_acceptance_rate
         self.rolling_acceptance_length = rolling_acceptance_length
-        self.rolling_draft_window = rolling_draft_window
         self.accepted_tps = accepted_tps
         self.drafted_tps = drafted_tps
         self.had_activity = had_activity
@@ -205,15 +175,10 @@ class SpecLiveDelta:
         self.per_position_rates = dict(per_position_rates) if per_position_rates is not None else {}
         self.total_accepted = total_accepted
         self.total_drafted = total_drafted
-        self.total_drafts = total_drafts
         self.spec_method = spec_method
-        self.model_names = set(model_names) if model_names is not None else set()
         self.num_spec_tokens = num_spec_tokens
         self.spec_backend = spec_backend
         self.telemetry_mode = resolved_mode
-        self.spec_cap_length = spec_cap_length
-        self.spec_block_accept_length = spec_block_accept_length
-        self.spec_num_steps = spec_num_steps
 
     @property
     def counter_metrics_available(self) -> bool:
@@ -287,28 +252,16 @@ def _compute_spec_rates(
     curr_accepted: float,
     curr_drafted: float,
     curr_drafts: float,
-    d_accepted: float,
-    d_drafted: float,
-    d_drafts: float,
     is_sglang: bool,
 ) -> None:
-    """Populate cumulative and interval speculative rates on *delta*."""
+    """Populate cumulative speculative rates on *delta*."""
     if is_sglang:
         delta.cumulative_acceptance_rate = curr.sglang_acceptance_rate
-        delta.acceptance_rate = curr.sglang_acceptance_rate
-        if curr.sglang_acceptance_rate is not None:
-            delta.waste_ratio = 1.0 - curr.sglang_acceptance_rate
         delta.cumulative_acceptance_length = curr.sglang_acceptance_length
-        delta.acceptance_length = curr.sglang_acceptance_length
-        delta.spec_cap_length = curr.sglang_cap_length
-        delta.spec_block_accept_length = curr.sglang_block_accept_length
         if curr.sglang_num_draft_tokens is not None:
             window = curr.sglang_num_draft_tokens - 1
             delta.cumulative_draft_window = window if window > 0 else None
-            delta.draft_window = delta.cumulative_draft_window
             delta.num_spec_tokens = round(curr.sglang_num_draft_tokens)
-        if curr.sglang_num_steps is not None:
-            delta.spec_num_steps = round(curr.sglang_num_steps)
         return
 
     if curr_drafted > 0:
@@ -317,12 +270,6 @@ def _compute_spec_rates(
         delta.cumulative_acceptance_length = 1.0 + curr_accepted / curr_drafts
         delta.cumulative_draft_window = curr_drafted / curr_drafts
         delta.num_spec_tokens = round(curr_drafted / curr_drafts)
-    if d_drafted > 0:
-        delta.acceptance_rate = d_accepted / d_drafted
-        delta.waste_ratio = 1.0 - delta.acceptance_rate
-    if d_drafts > 0:
-        delta.acceptance_length = 1.0 + d_accepted / d_drafts
-        delta.draft_window = d_drafted / d_drafts
 
 
 def compute_delta(prev: MetricsSnapshot, curr: MetricsSnapshot) -> SpecLiveDelta:
@@ -409,9 +356,7 @@ def compute_delta(prev: MetricsSnapshot, curr: MetricsSnapshot) -> SpecLiveDelta
         per_position_rates=dict(curr.per_position_rates),
         total_accepted=int(curr_accepted),
         total_drafted=int(curr_drafted),
-        total_drafts=int(curr_drafts),
         spec_method=curr.spec_method,
-        model_names=set(curr.model_names),
         spec_backend=curr.spec_backend,
         telemetry_mode=(
             SpecTelemetryMode.SGLANG_GAUGES if is_sglang else SpecTelemetryMode.COUNTERS
@@ -423,9 +368,6 @@ def compute_delta(prev: MetricsSnapshot, curr: MetricsSnapshot) -> SpecLiveDelta
         curr_accepted,
         curr_drafted,
         curr_drafts,
-        d_accepted,
-        d_drafted,
-        d_drafts,
         is_sglang,
     )
     delta.accepted_tps = d_accepted / dt if dt > 0 else 0.0
@@ -458,7 +400,6 @@ def apply_rolling_rates(history: Sequence[SpecLiveDelta], window_s: float) -> No
         latest.rolling_acceptance_rate = accepted / drafted
     if drafts > 0:
         latest.rolling_acceptance_length = 1.0 + accepted / drafts
-        latest.rolling_draft_window = drafted / drafts
 
 
 async def scrape_snapshot(
@@ -483,7 +424,6 @@ class ServerSpecInfo:
 
     spec_method: str | None = None
     draft_model_name: str | None = None
-    target_model_name: str | None = None
     num_speculative_tokens: int | None = None
 
 
@@ -491,7 +431,6 @@ async def probe_server_spec_info(
     base_url: str,
     *,
     api_key: str | None = None,
-    primary_model: str = "unknown",
 ) -> ServerSpecInfo:
     """Probe the inference server for speculative decoding configuration."""
     info = ServerSpecInfo()
@@ -499,15 +438,6 @@ async def probe_server_spec_info(
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(5.0)) as client:
         session = ProbeSession(client, "speculative config", timeout=5.0, log=logger)
-        models_body = await probe_json(
-            session, _models_url_from_base(base_url), headers=headers, what="/v1/models"
-        )
-        entry = select_model_entry(model_listing_data(models_body), primary_model)
-        if entry is not None:
-            model_id = entry.get("id")
-            if isinstance(model_id, str) and model_id:
-                info.target_model_name = model_id
-
         version_body = await probe_json(
             session, root_endpoint_url(base_url, "/version"), headers=headers, what="/version"
         )

@@ -38,36 +38,43 @@ from tool_eval_bench.utils.openai_compat import (
     max_tokens_retry_payload,
     output_token_limit_reached,
     sampling_retry_payload,
+    strip_output_token_ceilings,
 )
 from tool_eval_bench.utils.tokenizers import extract_special_tokens, resolve_tokenizer
 from tool_eval_bench.utils.urls import redact_urls
 
 _T = TypeVar("_T")
 
-_OUTPUT_TOKEN_CEILING_KEYS: frozenset[str] = frozenset(
-    {"max_tokens", "max_completion_tokens", "maxOutputTokens"}
-)
+_strip_output_token_ceilings = strip_output_token_ceilings
 
 
-def _strip_output_token_ceilings(extra_params: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    """Return a copy of *extra_params* without output-token ceilings.
+async def _post_preflight_with_fallbacks(
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    *,
+    timeout_seconds: float,
+    max_fallback_steps: int = 2,
+) -> Any:
+    """POST a 1-token preflight payload with up to two compatibility rewrites."""
+    import httpx
 
-    Keeps the 1-token preflight and 4-token warm-up probes bounded even when
-    ``--max-tokens`` or ``--backend-kwargs`` sets a large per-turn ceiling.
-    """
-    if not extra_params:
-        return None
-    cleaned: dict[str, Any] = {}
-    for key, value in extra_params.items():
-        if key in _OUTPUT_TOKEN_CEILING_KEYS:
-            continue
-        if key == "generationConfig" and isinstance(value, Mapping):
-            nested = {k: v for k, v in value.items() if k not in _OUTPUT_TOKEN_CEILING_KEYS}
-            if nested:
-                cleaned[key] = nested
-            continue
-        cleaned[key] = value
-    return cleaned or None
+    current = payload
+    async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+        response = await client.post(url, json=current, headers=headers)
+        for _ in range(max_fallback_steps):
+            if response.status_code < 400 or output_token_limit_reached(
+                response.status_code, response.text
+            ):
+                break
+            retry = max_tokens_retry_payload(
+                current, response.status_code, response.text
+            ) or sampling_retry_payload(current, response.status_code, response.text)
+            if retry is None or retry == current:
+                break
+            current = retry
+            response = await client.post(url, json=current, headers=headers)
+        return response
 
 
 class PreflightOutcome(StrEnum):
@@ -202,20 +209,12 @@ def preflight_model_check(
         headers=headers,
     )
 
-    async def check() -> httpx.Response:
-        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-            resp = await client.post(url, json=payload, headers=req_headers)
-            retry = max_tokens_retry_payload(
-                payload, resp.status_code, resp.text
-            ) or sampling_retry_payload(payload, resp.status_code, resp.text)
-            return (
-                await client.post(url, json=retry, headers=req_headers)
-                if retry is not None
-                else resp
-            )
-
     try:
-        response = asyncio.run(check())
+        response = asyncio.run(
+            _post_preflight_with_fallbacks(
+                url, payload, req_headers, timeout_seconds=timeout_seconds
+            )
+        )
         if response.status_code >= 400 and not output_token_limit_reached(
             response.status_code, response.text
         ):
@@ -303,8 +302,6 @@ def check_cell_preflight(
     stripping output-token ceilings so rejected 4xx configs are recorded as
     ``rejected`` instead of scored 0% across every scenario.
     """
-    import httpx
-
     url, payload, req_headers = minimal_request(
         base_url,
         model,
@@ -317,20 +314,12 @@ def check_cell_preflight(
         preserve_thinking=True,
     )
 
-    async def check() -> httpx.Response:
-        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-            resp = await client.post(url, json=payload, headers=req_headers)
-            retry = max_tokens_retry_payload(
-                payload, resp.status_code, resp.text
-            ) or sampling_retry_payload(payload, resp.status_code, resp.text)
-            return (
-                await client.post(url, json=retry, headers=req_headers)
-                if retry is not None
-                else resp
-            )
-
     try:
-        response = asyncio.run(check())
+        response = asyncio.run(
+            _post_preflight_with_fallbacks(
+                url, payload, req_headers, timeout_seconds=timeout_seconds
+            )
+        )
     except Exception as exc:
         detail = str(exc).strip() or type(exc).__name__
         return CellPreflightResult(outcome=PreflightOutcome.ERROR, error=redact_urls(detail))

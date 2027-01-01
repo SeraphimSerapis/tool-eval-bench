@@ -810,18 +810,6 @@ def _drift_summary(runs: Sequence[Mapping[str, Any]]) -> DriftCardSummary | None
     top1 = _float_or_none(overall.get("top1_agreement_rate"))
     if mean_kl is None and jsd_bits is None:
         return None
-    tool_vals = [
-        val
-        for stratum in (scores.get("strata") or ())
-        if isinstance(stratum, Mapping)
-        and str(stratum.get("stratum") or "").startswith("tool")
-        and (
-            val := parse_kl_scalar(
-                stratum.get("mean_kl_lb_nats"), stratum.get("mean_kl_lb_is_infinite")
-            )
-        )
-        is not None
-    ]
     ref_dep = scores.get("ref_deployment")
     raw_ref = _str_or_none(ref_dep.get("model")) if isinstance(ref_dep, Mapping) else None
     baseline_label = (
@@ -841,9 +829,7 @@ def _drift_summary(runs: Sequence[Mapping[str, Any]]) -> DriftCardSummary | None
         mean_kl_nats=mean_kl,
         p95_kl_nats=p95_kl,
         jsd_bits=jsd_bits,
-        tool_kl_nats=fmean(tool_vals) if tool_vals else None,
         same_top1_pct=top1 * 100.0 if top1 is not None else None,
-        baseline_label=baseline_label,
         verdict=verdict,
         note=f"vs {baseline_label}" if baseline_label else None,
     )

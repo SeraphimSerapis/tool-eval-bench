@@ -228,11 +228,7 @@ class _SpecLiveSession:
             return
         s_acc, s_drf, s_cnt = self.baseline.session_totals(snap)
         if self.baseline.rebaselined:
-            delta.total_accepted, delta.total_drafted, delta.total_drafts = (
-                int(s_acc),
-                int(s_drf),
-                int(s_cnt),
-            )
+            delta.total_accepted, delta.total_drafted = int(s_acc), int(s_drf)
         delta.cumulative_acceptance_rate = (s_acc / s_drf) if s_drf > 0 else None
         if s_cnt > 0:
             delta.cumulative_acceptance_length = 1.0 + s_acc / s_cnt
@@ -434,9 +430,7 @@ async def run_spec_live(
     shown_endpoint = redact_url(url) if redact_endpoint else url
     server_spec_info: ServerSpecInfo | None = None
     try:
-        server_spec_info = await probe_server_spec_info(
-            base_url, api_key=api_key, primary_model=model_name
-        )
+        server_spec_info = await probe_server_spec_info(base_url, api_key=api_key)
     except Exception:
         logger.debug("Server spec info probe failed — using Prometheus heuristics")
 

@@ -88,7 +88,6 @@ from tool_eval_bench.utils.headers import (
 )
 
 if TYPE_CHECKING:
-    from tool_eval_bench.evals.packs import ScenarioPack
     from tool_eval_bench.runner.throughput import ThroughputSample
 
 logger = logging.getLogger("tool_eval_bench.cli.dispatch")
@@ -197,7 +196,6 @@ class _Target:
     session_id: str | None = None
     reviewer: ReviewerSettings | None = None
     resume_plan: ResumePlan | None = None
-    resolved_packs: tuple[ScenarioPack, ...] | None = None
     probe_cache: _run_context_mod.ProbeOutcomeCache | None = None
 
 
@@ -432,7 +430,6 @@ def _resolve_target(
     )
     reviewer = _resolve_reviewer(args, console, endpoint, extra_params)
     _validate_scenario_selection(args, parser, console)
-    resolved_packs = tuple(_commands.resolve_packs(args))
 
     return _Target(
         args=args,
@@ -451,7 +448,6 @@ def _resolve_target(
         session_header=endpoint.session_header,
         session_id=getattr(args, "_session_id", None),
         reviewer=reviewer,
-        resolved_packs=resolved_packs,
         probe_cache=endpoint.probe_cache,
     )
 

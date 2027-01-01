@@ -508,6 +508,7 @@ def test_perf_samples_and_trials_per_mode(cli, mode_flags):
             "backend": "vllm",
             "enable_prefix_caching": False,
             "title": None,
+            "probe_cache": None,
         }
     ]
 

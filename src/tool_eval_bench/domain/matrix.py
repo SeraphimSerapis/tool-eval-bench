@@ -316,7 +316,6 @@ class MatrixCellSpec:
     repeat_penalty: float | None = None
     seed: int | None = None
     backend_kwargs: dict[str, Any] = field(default_factory=dict)
-    swept_values: dict[str, Any] = field(default_factory=dict)
 
     def dimension_value(self, key: str) -> Any:
         if key == "timeout":
@@ -897,7 +896,6 @@ def plan_matrix_sweep(
             crossed_axis_keys=crossed_axis_keys,
             unique_names=unique_names,
         )
-        swept_values = {key: row[key] for key in varying}
         cell = MatrixCellSpec(
             cell_id=cell_id,
             label=label,
@@ -912,7 +910,6 @@ def plan_matrix_sweep(
             repeat_penalty=row["repeat_penalty"],
             seed=row["seed"],
             backend_kwargs=dict(row["backend_kwargs"]),
-            swept_values=swept_values,
         )
         cells.append(cell)
         if (

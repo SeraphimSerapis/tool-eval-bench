@@ -240,7 +240,7 @@ def test_estimate_benchy_commands_and_failures(
         assert om.tg_req_tps is None and "tg_req_tps" not in om.to_result()
 
     monkeypatch.setattr(llama_benchy, "is_available", lambda: True)
-    monkeypatch.setattr(perf, "_resolve_benchy_tokenizer", lambda *_a: None)
+    monkeypatch.setattr(perf, "_resolve_benchy_tokenizer", lambda *_a, **_kw: None)
     for err, intr, txt in [
         (RuntimeError("HTTP 400"), False, "llama-benchy error"),
         (KeyboardInterrupt(), True, "Interrupted."),
@@ -356,7 +356,9 @@ class _Benchy:
 def tokenizer_lookups(monkeypatch: pytest.MonkeyPatch) -> list[str | None]:
     lookups: list[str | None] = []
     monkeypatch.setattr(
-        perf, "_resolve_benchy_tokenizer", lambda *a: (lookups.append(a[-1]), "/tokenizers/m")[1]
+        perf,
+        "_resolve_benchy_tokenizer",
+        lambda *a, **_kw: (lookups.append(a[-1]), "/tokenizers/m")[1],
     )
     return lookups
 
@@ -1232,3 +1234,30 @@ def test_run_perf_plan_first_pass_failure_uses_has_downstream_after_perf(
         with pytest.raises(SystemExit) as ex:
             perf_mode._run_perf_plan(target, perf_mode._perf_plan(target))
         assert ex.value.code == 1
+
+
+def test_run_perf_plan_forwards_api_key_and_probe_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from tool_eval_bench.utils.engine_probe import ProbeOutcomeCache
+
+    cache = ProbeOutcomeCache()
+    seen_tok: list[dict[str, Any]] = []
+
+    def fake_resolve(*_a: Any, **kw: Any) -> str:
+        seen_tok.append(kw)
+        return "/tokenizers/m"
+
+    benchy = _Benchy()
+    monkeypatch.setattr(perf, "_resolve_benchy_tokenizer", fake_resolve)
+    monkeypatch.setattr(perf, "run_llama_benchy", benchy)
+
+    target = _target(["--perf", "--perf-preset", "long", "--depth", "16384"], tmp_path)
+    target = session_setup._Target(
+        **{**target.__dict__, "api_key": "secret-k", "probe_cache": cache}
+    )
+    perf_mode._run_perf_plan(target, perf_mode._perf_plan(target))
+
+    assert seen_tok == [{"api_key": "secret-k", "probe_cache": cache}]
+    assert len(benchy.calls) == 2
+    assert all(call["probe_cache"] is cache for call in benchy.calls)

@@ -22,7 +22,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -37,6 +37,7 @@ from tool_eval_bench.domain.wire_hygiene import (
     is_control_special_token,
     strip_closed_think_blocks,
 )
+from tool_eval_bench.utils.openai_compat import strip_output_token_ceilings
 from tool_eval_bench.utils.urls import redact_urls
 
 logger = logging.getLogger(__name__)
@@ -254,17 +255,9 @@ class ChatTemplateProbe:
         return payload
 
 
-def _strip_probe_max_tokens(extra_params: dict[str, Any] | None) -> dict[str, Any]:
+def _strip_probe_max_tokens(extra_params: Mapping[str, Any] | None) -> dict[str, Any]:
     """Remove caller token ceilings so the probe owns its compact token budget."""
-    probe_extra = dict(extra_params or {})
-    for key in ("max_tokens", "max_completion_tokens", "maxOutputTokens"):
-        probe_extra.pop(key, None)
-    generation_config = probe_extra.get("generationConfig")
-    if isinstance(generation_config, dict) and "maxOutputTokens" in generation_config:
-        probe_extra["generationConfig"] = {
-            k: v for k, v in generation_config.items() if k != "maxOutputTokens"
-        }
-    return probe_extra
+    return strip_output_token_ceilings(extra_params) or {}
 
 
 def _evaluate_reply(

@@ -648,6 +648,32 @@ async def _probe_props(
     return {}
 
 
+async def probe_llamacpp_model_path(
+    base_url: str,
+    api_key: str | None = None,
+    *,
+    probe_cache: ProbeOutcomeCache | None = None,
+    session: ProbeSession | None = None,
+    timeout: float = 3.0,
+) -> str | None:
+    """Best-effort read of llama.cpp ``/props.model_path`` (the loaded GGUF)."""
+    async with _probe_session(session, timeout=timeout, cache=probe_cache) as active:
+        body = await probe_json(
+            active,
+            _root_endpoint_url(base_url, "/props"),
+            headers=bearer_auth_headers(api_key),
+            what="/props",
+        )
+    if body is None:
+        return None
+    path = body.get("model_path")
+    if not path:
+        settings = body.get("default_generation_settings")
+        if isinstance(settings, dict):
+            path = settings.get("model")
+    return path if isinstance(path, str) and path else None
+
+
 async def _probe_litellm(
     base_url: str,
     api_key: str | None,

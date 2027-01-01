@@ -210,9 +210,7 @@ class DriftCardSummary:
     mean_kl_nats: float | None
     p95_kl_nats: float | None
     jsd_bits: float | None = None
-    tool_kl_nats: float | None = None
     same_top1_pct: float | None = None
-    baseline_label: str | None = None
     verdict: str | None = None
     note: str | None = None
 
