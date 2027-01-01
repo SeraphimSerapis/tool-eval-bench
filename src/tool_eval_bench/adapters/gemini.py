@@ -242,7 +242,7 @@ def _to_tool_config(tool_choice: str | dict[str, Any] | None) -> dict[str, Any] 
     return {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": [name]}}
 
 
-def _tool_result_response(content: Any, name: str) -> dict[str, Any]:
+def _tool_result_response(content: Any) -> dict[str, Any]:
     """Wrap a tool result in the object ``functionResponse.response`` requires."""
     if isinstance(content, dict):
         return content
@@ -333,7 +333,7 @@ def _to_gemini_contents(
             name = message.get("name") or call_names.get(call_id or "", "unknown_tool")
             response: dict[str, Any] = {
                 "name": name,
-                "response": _tool_result_response(raw_content, name),
+                "response": _tool_result_response(raw_content),
             }
             if call_id:
                 response["id"] = call_id

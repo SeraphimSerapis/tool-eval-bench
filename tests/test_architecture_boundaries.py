@@ -152,17 +152,82 @@ def _internal_import_symbols(path: Path) -> frozenset[tuple[str, str]]:
     return frozenset(imports)
 
 
-# Exact private cross-layer imports retained intentionally as compatibility shims
-# or internal CLI/plugin wiring. Any new private cross-layer import fails CI.
+# Exact private cross-layer imports retained intentionally as compatibility shims.
+# Any new private cross-layer import or attribute access fails CI.
 PRIVATE_CROSS_LAYER_IMPORT_ALLOWLIST: frozenset[tuple[str, str, str]] = frozenset(
     {
-        ("cli/plugin_accuracy.py", "tool_eval_bench.plugins._runner", "accuracy_interval_text"),
-        ("cli/plugin_progress.py", "tool_eval_bench.plugins._runner", "ItemOutcome"),
-        ("cli/plugin_progress.py", "tool_eval_bench.plugins._runner", "classify_item_outcome"),
         ("cli/run_io.py", "tool_eval_bench.domain.stats", "_T_975"),
         ("utils/prometheus.py", "tool_eval_bench.domain.prometheus", "_split_metric_line"),
     }
 )
+
+
+def _is_private_name(name: str) -> bool:
+    return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
+
+
+def _is_internal_module_path(dotted: str) -> bool:
+    parts = dotted.split(".")
+    if parts[0] != "tool_eval_bench":
+        return False
+    target = PACKAGE_ROOT.joinpath(*parts[1:])
+    return target.is_dir() or target.with_suffix(".py").is_file()
+
+
+def _internal_private_attribute_accesses(
+    source: str, filename: str = "<string>"
+) -> frozenset[tuple[str, str]]:
+    """Return ``(module, attr)`` pairs for private attribute reads on imported internal modules."""
+    tree = ast.parse(source, filename=filename)
+    mod_bindings: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("tool_eval_bench"):
+                    local = alias.asname or alias.name.split(".")[0]
+                    mod_bindings[local] = alias.name if alias.asname else "tool_eval_bench"
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.module
+            and node.module.startswith("tool_eval_bench")
+        ):
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                candidate = f"{node.module}.{alias.name}"
+                if _is_internal_module_path(candidate):
+                    mod_bindings[alias.asname or alias.name] = candidate
+
+    def _resolve_module(expr: ast.expr) -> str | None:
+        parts: list[str] = []
+        cur: ast.expr = expr
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        if isinstance(cur, ast.Name) and cur.id in mod_bindings:
+            base = mod_bindings[cur.id]
+            return ".".join([base, *reversed(parts)]) if parts else base
+        return None
+
+    accesses: set[tuple[str, str]] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and _is_private_name(node.attr):
+            resolved = _resolve_module(node.value)
+            if resolved is not None:
+                accesses.add((resolved, node.attr))
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and _is_private_name(node.args[1].value)
+        ):
+            resolved = _resolve_module(node.args[0])
+            if resolved is not None:
+                accesses.add((resolved, node.args[1].value))
+    return frozenset(accesses)
 
 
 def _is_private_cross_layer_import(relative_path: str, module: str, name: str) -> bool:
@@ -173,7 +238,7 @@ def _is_private_cross_layer_import(relative_path: str, module: str, name: str) -
     imported_layer = parts[1]
     if importing_layer == imported_layer:
         return False
-    is_private = any(segment.startswith("_") for segment in parts[2:]) or name.startswith("_")
+    is_private = any(_is_private_name(segment) for segment in parts[2:]) or _is_private_name(name)
     if not is_private:
         return False
     return (relative_path, module, name) not in PRIVATE_CROSS_LAYER_IMPORT_ALLOWLIST
@@ -187,6 +252,20 @@ def test_no_cross_layer_imports_of_private_internals() -> None:
             if _is_private_cross_layer_import(relative_path, module, name):
                 target = f"{module}.{name}" if name else module
                 violations.append(f"{relative_path}: {target}")
+
+    assert violations == []
+
+
+def test_no_cross_layer_private_attribute_accesses() -> None:
+    violations: list[str] = []
+    for path in sorted(PACKAGE_ROOT.rglob("*.py")):
+        relative_path = path.relative_to(PACKAGE_ROOT).as_posix()
+        source = path.read_text(encoding="utf-8")
+        for module, attr in sorted(
+            _internal_private_attribute_accesses(source, filename=str(path))
+        ):
+            if _is_private_cross_layer_import(relative_path, module, attr):
+                violations.append(f"{relative_path}: {module}.{attr}")
 
     assert violations == []
 
@@ -205,18 +284,86 @@ def test_no_cross_layer_imports_of_private_internals() -> None:
             "cli/plugin_accuracy.py",
             "tool_eval_bench.plugins._runner",
             "accuracy_interval_text",
-            False,
+            True,
         ),
+        ("application/run_queries.py", "tool_eval_bench.storage.db", "_default_db_path", True),
         ("cli/run_io.py", "tool_eval_bench.domain.stats", "_T_975", False),
         ("utils/prometheus.py", "tool_eval_bench.domain.prometheus", "_split_metric_line", False),
         ("storage/db.py", "tool_eval_bench.storage._migrations", "init_db", False),
         ("runner/spec_live.py", "tool_eval_bench.utils.engine_probe", "probe_json", False),
+        ("application/run_queries.py", "tool_eval_bench.storage.db", "__name__", False),
     ],
 )
 def test_private_cross_layer_import_predicate(
     relative_path: str, module: str, name: str, expected: bool
 ) -> None:
     assert _is_private_cross_layer_import(relative_path, module, name) is expected
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "source", "expected_violations"),
+    [
+        (
+            "application/run_queries.py",
+            "from tool_eval_bench.storage import db\nx = db._default_db_path()\n",
+            ["application/run_queries.py: tool_eval_bench.storage.db._default_db_path"],
+        ),
+        (
+            "application/run_queries.py",
+            "import tool_eval_bench.storage.db as db_mod\nx = db_mod._default_db_path()\n",
+            ["application/run_queries.py: tool_eval_bench.storage.db._default_db_path"],
+        ),
+        (
+            "application/run_queries.py",
+            "import tool_eval_bench.storage.db\nx = tool_eval_bench.storage.db._default_db_path()\n",
+            ["application/run_queries.py: tool_eval_bench.storage.db._default_db_path"],
+        ),
+        (
+            "application/run_queries.py",
+            "from tool_eval_bench.storage import db\nx = getattr(db, '_default_db_path')()\n",
+            ["application/run_queries.py: tool_eval_bench.storage.db._default_db_path"],
+        ),
+        (
+            "application/run_queries.py",
+            "from tool_eval_bench.storage import db\nx = db.default_db_path(); y = db.__name__\n",
+            [],
+        ),
+        (
+            "storage/other.py",
+            "from tool_eval_bench.storage import db\nx = db._default_db_path()\n",
+            [],
+        ),
+    ],
+)
+def test_private_cross_layer_attribute_guard_detects_accesses(
+    relative_path: str, source: str, expected_violations: list[str]
+) -> None:
+    violations = [
+        f"{relative_path}: {module}.{attr}"
+        for module, attr in sorted(_internal_private_attribute_accesses(source))
+        if _is_private_cross_layer_import(relative_path, module, attr)
+    ]
+    assert violations == expected_violations
+
+
+def test_default_db_path_delegates_at_call_time_and_plugin_facade_reexports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tool_eval_bench import plugins
+    from tool_eval_bench.application import run_queries
+    from tool_eval_bench.plugins import _runner
+    from tool_eval_bench.storage import db
+
+    target = tmp_path / "custom.sqlite"
+    monkeypatch.setattr(db, "_default_db_path", lambda: str(target))
+    assert db.default_db_path() == str(target)
+    assert run_queries.database_exists() is False
+    target.write_bytes(b"")
+    assert run_queries.database_exists() is True
+
+    assert plugins.ItemOutcome is _runner.ItemOutcome
+    assert plugins.accuracy_interval_text is _runner.accuracy_interval_text
+    assert plugins.classify_item_outcome is _runner.classify_item_outcome
 
 
 def test_legacy_adapter_contract_exports_preserve_identity() -> None:

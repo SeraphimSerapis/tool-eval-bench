@@ -1,7 +1,7 @@
 """Shared helpers for the Markdown report writers.
 
-Path resolution, label sanitising, and the table and trace fragments that more
-than one report type renders.
+Path resolution and the table and trace fragments that more than one report
+type renders; Markdown sanitization lives in ``tool_eval_bench.domain.markdown``.
 """
 
 from __future__ import annotations

@@ -2993,7 +2993,7 @@ def test_sse_and_adapter_helpers_survive_deep_json_and_bad_ipv6_url() -> None:
     assert _parse_arguments(deep) == {}
     assert _parse_streamed_input_json(deep) == _RawArgs(raw=deep)
     assert _resolve_tool_args(_StreamingArgs(fragments=[deep])) == _RawArgs(raw=deep)
-    assert _tool_result_response(deep, "fn") == {"result": deep}
+    assert _tool_result_response(deep) == {"result": deep}
     contents, _ = _to_gemini_contents(
         [
             {

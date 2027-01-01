@@ -322,10 +322,29 @@ def test_credentials_reach_the_reviewer_only_where_they_belong(
 
 def test_the_reviewer_format_flag_is_kept() -> None:
     settings = _settings(
-        "--reviewer-base-url", "http://critic.test", "--reviewer-format", "anthropic"
+        "--reviewer-base-url",
+        "http://critic.test",
+        "--reviewer-format",
+        "anthropic",
+        "--reviewer-temperature",
+        "0.2",
+        "--reviewer-top-p",
+        "0.9",
+        "--reviewer-min-p",
+        "0.05",
+        "--reviewer-timeout",
+        "30",
+        "--reviewer-repeat-penalty",
+        "1.1",
     )
 
     assert settings.wire_format == "anthropic"
+    assert settings.temperature == 0.2
+    assert settings.timeout_seconds == 30.0
+    assert settings.extra_params is not None
+    assert settings.extra_params["top_p"] == 0.9
+    assert settings.extra_params["min_p"] == 0.05
+    assert settings.extra_params["repetition_penalty"] == 1.1
 
 
 # ---------------------------------------------------------------------------
@@ -342,8 +361,26 @@ def test_the_reviewer_format_flag_is_kept() -> None:
             "--reviewer-max-rounds must be at least 1",
         ),
         (["--reviewer-model", "c", "--reviewer-temperature", "-1"], "--reviewer-temperature"),
+        (["--reviewer-model", "c", "--reviewer-temperature", "nan"], "--reviewer-temperature"),
+        (["--reviewer-model", "c", "--reviewer-temperature", "inf"], "--reviewer-temperature"),
         (["--reviewer-model", "c", "--reviewer-top-p", "0"], "--reviewer-top-p"),
+        (["--reviewer-model", "c", "--reviewer-top-p", "nan"], "--reviewer-top-p"),
+        (["--reviewer-model", "c", "--reviewer-top-p", "inf"], "--reviewer-top-p"),
+        (["--reviewer-model", "c", "--reviewer-min-p", "-0.1"], "--reviewer-min-p"),
+        (["--reviewer-model", "c", "--reviewer-min-p", "1.1"], "--reviewer-min-p"),
+        (["--reviewer-model", "c", "--reviewer-min-p", "nan"], "--reviewer-min-p"),
         (["--reviewer-model", "c", "--reviewer-timeout", "0"], "--reviewer-timeout"),
+        (["--reviewer-model", "c", "--reviewer-timeout", "nan"], "--reviewer-timeout"),
+        (["--reviewer-model", "c", "--reviewer-timeout", "inf"], "--reviewer-timeout"),
+        (["--reviewer-model", "c", "--reviewer-repeat-penalty", "0"], "--reviewer-repeat-penalty"),
+        (
+            ["--reviewer-model", "c", "--reviewer-repeat-penalty", "nan"],
+            "--reviewer-repeat-penalty",
+        ),
+        (
+            ["--reviewer-model", "c", "--reviewer-repeat-penalty", "inf"],
+            "--reviewer-repeat-penalty",
+        ),
         (["--reviewer-model", "c", "--reviewer-backend-kwargs", "{bad"], "not valid JSON"),
         (["--reviewer-model", "c", "--reviewer-backend-kwargs", "[1]"], "must be a JSON object"),
         (

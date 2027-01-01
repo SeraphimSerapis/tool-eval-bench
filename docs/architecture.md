@@ -76,7 +76,7 @@ Prometheus `/metrics` directly.
 
 - `adapters.py`, `measurement.py`, `decision.py`, `plugin.py`: Ports and contract dataclasses (`BackendAdapter`, `MeasurementClient`, `DecisionBackend`, `BenchmarkPlugin`, inline `<think>` helpers).
 - `scenarios.py`, `models.py`, `errors.py`: `ScenarioDefinition`, `ScenarioResult`, `ModelScoreSummary`, `Category` (A to P), `CAPABILITY_LABELS` (19 tags including `resource-budget`), `FailureKind`, `BenchmarkConfig`, headless error codes.
-- `engines.py`, `rubric.py`, `redaction.py`, `wire_hygiene.py`, `loop_detection.py`: Engine identity/probe profiles (`EngineProfile`), `EVAL_RUBRIC_VERSION` (`"28"`), `LOCALE_VERSION` (`"5"`), `NOISE_VERSION` (`"2"`), `RUBRIC_AST_FINGERPRINT`, URL redaction, unparsed tool/special-token leak detection, and deterministic repetition-loop detection.
+- `engines.py`, `rubric.py`, `redaction.py`, `wire_hygiene.py`, `loop_detection.py`, `markdown.py`, `mode_summaries.py`: Engine identity/probe profiles (`EngineProfile`), `EVAL_RUBRIC_VERSION` (`"28"`), `LOCALE_VERSION` (`"5"`), `NOISE_VERSION` (`"2"`), `RUBRIC_AST_FINGERPRINT`, URL redaction, unparsed tool/special-token leak detection, deterministic repetition-loop detection, canonical Markdown cell/blockquote sanitization, and compact mode-run summary extraction.
 - `review.py`, `card.py`, `effort.py`, `kl_drift.py`, `matrix.py`, `spec_decode.py`, `stats.py`, `prometheus.py`, `filler.py`, `tools.py`, `tools_large.py`: Reviewer settings/scopes, `CardData` contract, effort-level mapping, KL-drift types, matrix-sweep planning, spec-decode arithmetic, shared percentile helpers, canonical Prometheus text parser (re-exported by `utils/prometheus.py`), shared filler corpus, and 12 universal / 52 Category L tool schemas.
 
 ### `evals/` (scenarios and evaluators)
@@ -140,13 +140,13 @@ multiple-choice execution and answer extraction in `_mcq.py`, HuggingFace loadin
 ### `application/` (composition)
 
 - `service.py`, `finalization.py`, `mode_runs.py`: `BenchmarkService`, write-before-commit finalization for scored and mode runs (`perf`, `spec-bench`, `context-pressure`, plugins).
-- `run_config.py`, `run_context.py`, `reviewer.py`, `decision_audit.py`: Single declaration `RUN_CONFIG_FIELDS`, backend detection + `RunContext`, reviewer validation/inheritance, isolated `/v1/systemone` answer audits.
+- `run_config.py`, `run_context.py`, `reviewer.py`, `validation.py`, `decision_audit.py`: Single declaration `RUN_CONFIG_FIELDS`, backend detection + `RunContext`, reviewer validation/inheritance, shared numeric range validators, isolated `/v1/systemone` answer audits.
 - `leaderboard.py`, `comparison.py`, `resume.py`, `card_data.py`, `kl_drift.py`, `matrix.py`, `scenarios.py`, `run_queries.py`, `run_summary.py`, `run_deletion.py`: Rubric-versioned cohort fingerprints, CSV/JSON export, paired 3-tier bootstrap CI + sign/McNemar comparison, resume planning, card assembly, KL-drift capture/diff orchestration, matrix sweeps, scenario selection, and transaction-safe SQLite queries/deletion.
 
 ### `storage/` & `compare_reports/`
 
 - `storage/db.py`, `storage/_migrations.py`, `storage/kl_pack.py`: WAL-mode SQLite persistence (schema v9 with `scores_json` placed last, externalized top-level and context-pressure `scenario_traces`, persisted compact summaries for all run types, indexed lookups), forward-only schema migrations, and `.kl.json.gz` pack I/O.
-- `storage/reports/`: `MarkdownReporter` facade over `scenario.py` and `summary.py`; single-purpose mode runs write via `mode.py` (`ModeReport`) with section renderers in `spec_decode.py`, `pressure.py`, and `throughput.py`; parameter matrix sweeps write via `matrix.py`; shared formatting lives in `_common.py`.
+- `storage/reports/`: `MarkdownReporter` facade over `scenario.py` and `summary.py`; single-purpose mode runs write via `mode.py` (`ModeReport`) with section renderers in `spec_decode.py`, `pressure.py`, and `throughput.py`; parameter matrix sweeps write via `matrix.py`; `_common.py` owns shared report formatting while `domain/markdown.py` owns Markdown sanitization.
 - `storage/reports/card/`: SVG/PNG/terminal card renderer split across `_primitives.py`, `_score_panels.py`, `_perf_panels.py`, `_needle_panel.py`, `_compare.py`, `_compare_data.py`, `_terminal.py`, `_allocator.py`, `_header.py`, `_layout.py`, `_svg.py`, `_theme.py`, `_data.py`, `_format.py`, `_fonts.py` (`[card]` extra / `resvg-py`).
 - `compare_reports/`: `_common.py`, `_html.py`, `summary.py`, `tool_eval.py` for HTML comparison reports.
 

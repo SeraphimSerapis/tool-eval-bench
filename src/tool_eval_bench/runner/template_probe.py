@@ -180,7 +180,6 @@ class TemplateProbeCheck:
     leaked_tokens: tuple[str, ...] = ()
     unparsed_marker: str | None = None
     parser_family: str | None = None
-    response_preview: str = ""
     error: str | None = None
     truncated: bool = False
 
@@ -268,13 +267,6 @@ def _strip_probe_max_tokens(extra_params: dict[str, Any] | None) -> dict[str, An
     return probe_extra
 
 
-def _preview(text: str, limit: int = 120) -> str:
-    compact = " ".join(text.split())
-    if len(compact) <= limit:
-        return compact
-    return compact[: limit - 1] + "…"
-
-
 def _evaluate_reply(
     case: _ProbeCase,
     result: ChatCompletionResult,
@@ -350,7 +342,6 @@ def _evaluate_reply(
         leaked_tokens=leaked,
         unparsed_marker=unparsed_marker,
         parser_family=parser_family,
-        response_preview=_preview(visible or raw_content),
         truncated=truncated,
     )
 

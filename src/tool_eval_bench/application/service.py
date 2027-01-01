@@ -370,7 +370,6 @@ class BenchmarkService:
             asyncio.to_thread(
                 self._claim_run,
                 run_id,
-                model,
                 run_config,
                 metadata,
                 allow_running=allow_running_claim,
@@ -553,7 +552,6 @@ class BenchmarkService:
     def _claim_run(
         self,
         run_id: str,
-        model: str,
         run_config: dict[str, Any],
         metadata: dict[str, Any],
         *,

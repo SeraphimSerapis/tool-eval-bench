@@ -1064,3 +1064,9 @@ def test_evaluate_reply_strips_think_blocks_once() -> None:
     assert check.content_matched is True
     assert check.leaked_tokens == ("<|im_end|>",)
     assert check.unparsed_marker == "<|tool_call|>"
+    assert not hasattr(check, "response_preview")
+    payload = check.to_dict()
+    assert payload["name"] == "tool_replay"
+    assert payload["leaked_tokens"] == ["<|im_end|>"]
+    assert payload["unparsed_marker"] == "<|tool_call|>"
+    assert "response_preview" not in payload

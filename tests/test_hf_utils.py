@@ -1055,11 +1055,29 @@ def test_fetch_with_httpx_handles_retries_utf8_and_errors(
             with pytest.raises(httpx.HTTPStatusError):
                 hf_utils._fetch_with_retry(_RETRY_URL, max_retries=2)
 
+            outcomes.append(httpx.Response(503, text="down"))
+            outcomes.append(httpx.Response(503, text="down"))
+            with pytest.raises(httpx.HTTPStatusError) as exc_5xx:
+                hf_utils._fetch_with_retry(_RETRY_URL, max_retries=2)
+            assert exc_5xx.value.response.status_code == 503
+
+            with pytest.raises(RuntimeError, match="after 0 attempts"):
+                hf_utils._fetch_with_retry(_RETRY_URL, max_retries=0)
+
             outcomes.append(httpx.Response(200, json=[1, 2, 3]))
             with pytest.raises(ValueError, match="Expected JSON object"):
                 hf_utils._fetch_with_retry(_RETRY_URL, max_retries=2)
         finally:
             hf_utils._ACTIVE_HTTP_CLIENT.reset(token)
+
+    real_client = httpx.Client
+    outcomes.append(httpx.Response(200, json={"standalone": True}))
+    monkeypatch.setattr(
+        hf_utils.httpx,
+        "Client",
+        lambda *a, **kw: real_client(*a, **{**kw, "transport": httpx.MockTransport(handler)}),
+    )
+    assert hf_utils._fetch_with_retry(_RETRY_URL, max_retries=2) == {"standalone": True}
 
     with pytest.raises(ValueError, match="max_workers"):
         hf_utils.download_rows_paginated("ds", "cfg", "test", max_workers=0)

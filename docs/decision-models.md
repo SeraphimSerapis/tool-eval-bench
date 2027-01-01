@@ -300,10 +300,11 @@ refuses a file that was edited by hand. To update the data, change the pinned
 revision and hash in the script and run it:
 
 ```bash
-uv run --no-project --with pyarrow python scripts/vendor_typed_decisions.py
+uv run --no-project --with "pyarrow>=26.0.1" python scripts/vendor_typed_decisions.py
 ```
 
-pyarrow is needed only for that script and is not a project dependency. A missing,
+`pyarrow>=26.0.1` is an optional `[hf]` extra dependency in `pyproject.toml` and is not
+a core runtime dependency; the vendoring script runs standalone with `--with`. A missing,
 truncated, or edited data file stops the benchmark and the live monitor with a
 `DatasetIntegrityError` message.
 

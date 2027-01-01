@@ -813,6 +813,8 @@ class TestReferenceDateValidation:
         ({"temperature": float("nan")}, "temperature must be a finite number >= 0"),
         ({"temperature": float("inf")}, "temperature must be a finite number >= 0"),
         ({"reference_date": "2026-3-5"}, "Invalid --reference-date"),
+        ({"reference_date": "0001-01-01"}, "Invalid --reference-date"),
+        ({"reference_date": "9999-12-31"}, "Invalid --reference-date"),
         ({"decision_judge_model": "judge-m"}, "requires a base URL"),
         ({"decision_judge": "recommended"}, "requires a base URL"),
         (

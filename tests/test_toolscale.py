@@ -1385,14 +1385,13 @@ def test_failure_table_renders_truncated_and_error_explicitly(
 def test_markdown_table_cell_escaping_shared_helper() -> None:
     from tool_eval_bench.domain.plugin import BenchmarkResult
     from tool_eval_bench.plugins._runner import escape_md_cell, render_prompt_response_sample
-    from tool_eval_bench.plugins.decision.render import _cell as decision_cell
 
     assert escape_md_cell(None) == ""
     assert escape_md_cell(0) == "0"
     assert escape_md_cell("  a\r\nb\rc\n\nd  ") == "a b c d"
     # Truncate before escaping so slicing never splits HTML entities or control escapes.
     assert escape_md_cell("a|b|c", 4) == "a&#124;b…"
-    assert decision_cell("  x|y\r\nz  ", 4) == "x&#124;y…"
+    assert escape_md_cell("  x|y\r\nz  ", 4) == "x&#124;y…"
     # Neutralize HTML tags (e.g. closing collapsible <details>), ANSI escapes, and bidi overrides.
     hostile_cell = "</details><script>alert(1)</script>\x1b[31m\u202ebad"
     escaped = escape_md_cell(hostile_cell)
