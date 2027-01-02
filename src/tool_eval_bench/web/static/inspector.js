@@ -17,6 +17,7 @@ import {
   prefersReducedMotion,
   preserveFocus,
   relTime,
+  restoreFocus,
   setChildren,
   splitModel,
   tierFor,
@@ -50,7 +51,10 @@ export function initInspector(navApi) {
   nav = navApi;
 }
 
-export async function selectRun(runId) {
+export async function selectRun(runId, { focusInspector = false } = {}) {
+  const pane = byId("run-inspector");
+  const activeBefore = typeof document !== "undefined" ? document.activeElement : null;
+  const startedInPane = Boolean(activeBefore && pane?.contains?.(activeBefore));
   const seq = state.inspector.seq + 1;
   state.inspector = {
     phase: "loading",
@@ -64,8 +68,13 @@ export async function selectRun(runId) {
   const pendingDeleteBtn = byId("inspect-delete-btn");
   if (pendingDeleteBtn) pendingDeleteBtn.disabled = true;
   nav?.onRunsChanged?.();
-  const pane = byId("run-inspector");
   if (!pane) return;
+  const shouldFocusResult = () => {
+    if (!focusInspector && !startedInPane) return false;
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    if (!active || active === document.body) return true;
+    return Boolean(pane.contains?.(active));
+  };
   try {
     const run = await fetchJson(`/api/runs/${encodeURIComponent(runId)}?include_traces=0`);
     if (seq !== state.inspector.seq) return;
@@ -77,7 +86,7 @@ export async function selectRun(runId) {
       seq,
     };
     pane.scrollTop = 0;
-    renderInspector({ animate: true });
+    renderInspector({ animate: true, focusHeading: shouldFocusResult() });
   } catch (err) {
     if (seq !== state.inspector.seq) return;
     state.inspector = {
@@ -88,7 +97,7 @@ export async function selectRun(runId) {
       seq,
     };
     nav?.onRunsChanged?.();
-    setChildren(pane, emptyState("alert", `Could not load run ${runId}`, err.message));
+    renderInspector({ focusHeading: shouldFocusResult() });
   }
 }
 
@@ -320,7 +329,12 @@ function sessionCard(entries) {
           {},
           h(
             "button",
-            { type: "button", class: "session-item", dataset: { runId: entry.run_id }, onclick: () => selectRun(entry.run_id) },
+            {
+              type: "button",
+              class: "session-item",
+              dataset: { runId: entry.run_id },
+              onclick: () => selectRun(entry.run_id, { focusInspector: true }),
+            },
             typeChip(entry),
             h("span", { class: "session-figure", text: figure(entry) }),
             hasFigure(entry.headline) && entry.headline.detail ? h("span", { class: "muted", text: entry.headline.detail }) : null,
@@ -367,18 +381,26 @@ function modeBody(detail) {
   return out;
 }
 
+function replaceInspector(pane, focusTarget, focusDirectly, ...children) {
+  if (focusDirectly) {
+    setChildren(pane, ...children);
+    restoreFocus(focusTarget);
+    return;
+  }
+  preserveFocus(pane, () => setChildren(pane, ...children), { fallback: focusTarget });
+}
+
 export function renderInspector(opts = {}) {
   const pane = byId("run-inspector");
   if (!pane) return;
   if (state.inspector.phase === "error") {
-    setChildren(
-      pane,
-      emptyState(
-        "alert",
-        `Could not load run ${state.inspector.runId || ""}`.trim(),
-        state.inspector.error || ""
-      )
+    const alert = emptyState(
+      "alert",
+      `Could not load run ${state.inspector.runId || ""}`.trim(),
+      state.inspector.error || ""
     );
+    alert.setAttribute("tabindex", "-1");
+    replaceInspector(pane, alert, Boolean(opts.focusHeading), alert);
     return;
   }
   const run = state.inspector.phase === "ready" ? state.inspector.run : null;
@@ -454,6 +476,7 @@ export function renderInspector(opts = {}) {
     ),
   ];
 
+  const heading = h("h1", { class: "hero-name", tabindex: "-1", text: name, title: run.model });
   const hero = h(
     "div",
     { class: "card hero" },
@@ -473,7 +496,7 @@ export function renderInspector(opts = {}) {
       "div",
       { class: "hero-title" },
       org ? h("span", { class: "hero-org", text: org }) : null,
-      h("h1", { class: "hero-name", text: name, title: run.model }),
+      heading,
       h(
         "div",
         { class: "hero-meta" },
@@ -500,7 +523,7 @@ export function renderInspector(opts = {}) {
 
   const session = sessionCard(run.session);
   if (!toolEval) {
-    setChildren(pane, hero, session, ...modeBody(run.detail));
+    replaceInspector(pane, heading, Boolean(opts.focusHeading), hero, session, ...modeBody(run.detail));
     return;
   }
 
@@ -623,16 +646,16 @@ export function renderInspector(opts = {}) {
       ]
     : [spacedBanner("info", "info", "This run has no per-scenario results to show.")];
 
-  preserveFocus(pane, () =>
-    setChildren(
-      pane,
-      hero,
-      session,
-      safety,
-      stats,
-      catCard || mapCard ? h("div", { class: "two-col" }, catCard, mapCard) : null,
-      ...traces
-    )
+  replaceInspector(
+    pane,
+    heading,
+    Boolean(opts.focusHeading),
+    hero,
+    session,
+    safety,
+    stats,
+    catCard || mapCard ? h("div", { class: "two-col" }, catCard, mapCard) : null,
+    ...traces
   );
   for (const r of filtered) {
     if (state.expandedScenarios.has(r.scenario_id)) ensureInspectorTrace(run.run_id, r);

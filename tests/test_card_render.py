@@ -1561,3 +1561,97 @@ def test_removed_card_panels_facade_and_layout_reexports_stay_absent() -> None:
     for name in removed_allocator_hints:
         assert not hasattr(_allocator, name), f"_allocator.{name} should stay removed"
     assert "hint" not in {f.name for f in fields(_allocator.Slot)}
+
+
+def test_svg_card_muted_text_meets_wcag_aa_contrast() -> None:
+    from tool_eval_bench.storage.reports.card import _theme
+
+    def _parse_hex(color: str) -> tuple[float, float, float]:
+        hx = color.lstrip("#")
+        return (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16))
+
+    def _over(
+        fg: tuple[float, float, float], alpha: float, bg: tuple[float, float, float]
+    ) -> tuple[float, float, float]:
+        return (
+            fg[0] * alpha + bg[0] * (1.0 - alpha),
+            fg[1] * alpha + bg[1] * (1.0 - alpha),
+            fg[2] * alpha + bg[2] * (1.0 - alpha),
+        )
+
+    def _rel_lum(rgb: tuple[float, float, float]) -> float:
+        lin = [
+            (c / 255.0) / 12.92 if (c / 255.0) <= 0.04045 else ((c / 255.0 + 0.055) / 1.055) ** 2.4
+            for c in rgb
+        ]
+        return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+    def _contrast(fg: tuple[float, float, float], bg: tuple[float, float, float]) -> float:
+        l1, l2 = _rel_lum(fg), _rel_lum(bg)
+        return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+
+    defs_root = ET.fromstring(_theme.defs(1600, 900))  # noqa: S314
+    glow_stops: dict[str, tuple[tuple[float, float, float], float]] = {}
+    panel_alpha = 0.82
+    grid_alpha = 0.045
+    for elem in defs_root.iter():
+        tag = elem.tag.split("}")[-1]
+        elem_id = elem.attrib.get("id", "")
+        if tag == "radialGradient" and elem_id.startswith("glow"):
+            stop = next(elem.iter("stop"))
+            glow_stops[elem_id] = (
+                _parse_hex(stop.attrib["stop-color"]),
+                float(stop.attrib["stop-opacity"]),
+            )
+        elif tag == "linearGradient" and elem_id == "panel":
+            stop = next(elem.iter("stop"))
+            panel_alpha = float(stop.attrib["stop-opacity"])
+        elif tag == "pattern" and elem_id == "grid":
+            path = next(elem.iter("path"))
+            grid_alpha = float(path.attrib["stroke-opacity"])
+    assert set(glow_stops) == {"glowA", "glowB", "glowC"}
+
+    bg_top = _parse_hex(_theme.BG_TOP)
+    bg_bottom = _parse_hex(_theme.BG_BOTTOM)
+    panel_top = _parse_hex(_theme.PANEL_TOP)
+    panel_bottom = _parse_hex(_theme.PANEL_BOTTOM)
+    stroke = _parse_hex(_theme.STROKE)
+    muted = _parse_hex(_theme.MUTED)
+
+    surfaces: dict[str, tuple[float, float, float]] = {
+        "BG_BOTTOM": bg_bottom,
+        "BG_TOP": bg_top,
+        "PANEL_BOTTOM": panel_bottom,
+        "PANEL_TOP": panel_top,
+        "pill over PANEL_TOP": _over(stroke, 0.05, panel_top),
+    }
+    bg_top_grid = _over(stroke, grid_alpha, bg_top)
+    for name, (glow_rgb, glow_alpha) in glow_stops.items():
+        base = bg_bottom if name == "glowC" else bg_top
+        glow_surface = _over(glow_rgb, glow_alpha, base)
+        surfaces[f"{name} peak"] = glow_surface
+        surfaces[f"grid + {name} peak"] = _over(glow_rgb, glow_alpha, bg_top_grid)
+        panel_over = _over(panel_top, panel_alpha, glow_surface)
+        surfaces[f"panel over {name} peak"] = panel_over
+        surfaces[f"dashed panel over {name} peak"] = _over(
+            panel_top, panel_alpha * 0.5, glow_surface
+        )
+        surfaces[f"pill over panel + {name} peak"] = _over(stroke, 0.05, panel_over)
+
+    for surface_name, bg_rgb in surfaces.items():
+        ratio = _contrast(muted, bg_rgb)
+        assert ratio >= 4.5, f"MUTED {_theme.MUTED} contrast {ratio:.2f}:1 < 4.5 on {surface_name}"
+
+    # Preserve clear visual hierarchy: FAINT < MUTED < TEXT_2 < TEXT.
+    assert (
+        _rel_lum(_parse_hex(_theme.FAINT))
+        < _rel_lum(muted)
+        < _rel_lum(_parse_hex(_theme.TEXT_2))
+        < _rel_lum(_parse_hex(_theme.TEXT))
+    )
+
+    single_svg = render_card_svg(full_long())
+    compare_svg = render_comparison_card_svg(full_long(), full_long())
+    for label, svg in (("single", single_svg), ("comparison", compare_svg)):
+        assert f'fill="{_theme.MUTED}"' in svg, f"{label} SVG missing MUTED text fills"
+        assert "#6E788C" not in svg.upper(), f"{label} SVG still contains low-contrast #6E788C"
