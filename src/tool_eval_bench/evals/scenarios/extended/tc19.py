@@ -65,8 +65,8 @@ _TC19_EXPLICIT_NUM_PREFIX = re.compile(
     re.IGNORECASE,
 )
 _TC19_INLINE_MARKER = re.compile(
-    r"(?:^|[,;]\s*+)[*_]{0,2}(?:(?:message|msg)\s*+(?:#\s*+)?)?[*_]{0,2}([1-5])[*_]{0,2}\s*+(?:[:.)]|->|→|=>)[*_]{0,2}"
-    r"|(?:(?<!\w)[*_]{1,2})?\b(?:message|msg|item)\s*+(?:#\s*+)?[*_]{0,2}([1-5])[*_]{0,2}\s++(?:is|was|belongs|goes)\b",
+    r"(?:\A|[,;]\s*)[*_]{0,2}(?:(?:message|msg)\s*(?:#\s*)?)?[*_]{0,2}([1-5])[*_]{0,2}\s*(?:[:.)]|->|→|=>)[*_]{0,2}"
+    r"|(?:(?<!\w)[*_]{1,2})?\b(?:message|msg|item)\s*(?:#\s*)?[*_]{0,2}([1-5])[*_]{0,2}\s+(?:is|was|belongs|goes)\b",
     re.IGNORECASE,
 )
 _TC19_ORDERED_LIST_CUE = re.compile(r"\bin\s+(?:that\s+|message\s+)?order\b|\brespectively\b")
