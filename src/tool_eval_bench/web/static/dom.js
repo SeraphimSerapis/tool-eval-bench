@@ -260,7 +260,7 @@ function captureFocusKey(container) {
 }
 
 function restoreFocusKey(container, key) {
-  if (!key || !container) return;
+  if (!key || !container) return null;
   let target = null;
   if (key.kind === "id") target = byId(key.value);
   else if (key.kind === "focusKey") target = container.querySelector?.(`[data-focus-key="${cssEscape(key.value)}"]`);
@@ -282,13 +282,19 @@ function restoreFocusKey(container, key) {
       if (target) break;
     }
   }
-  target?.focus?.({ preventScroll: true });
+  return restoreFocus(target);
 }
 
-export function preserveFocus(container, renderFn) {
-  const key = captureFocusKey(container);
+export function preserveFocus(container, renderFn, { fallback = null } = {}) {
+  const active = typeof document !== "undefined" ? document.activeElement : null;
+  const hadFocus = Boolean(active && container && container.contains?.(active));
+  const key = hadFocus ? captureFocusKey(container) : null;
   renderFn();
-  restoreFocusKey(container, key);
+  if (!hadFocus) return null;
+  const restored = restoreFocusKey(container, key);
+  if (restored) return restored;
+  const fallbackTarget = typeof fallback === "function" ? fallback() : fallback;
+  return restoreFocus(fallbackTarget);
 }
 
 // ------------------------------------------------------------ Formatting

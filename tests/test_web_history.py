@@ -1949,3 +1949,293 @@ def test_filter_status_announcer_dom_runs_rail_and_inspector_via_node() -> None:
         encoding="utf-8",
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_inspector_session_switch_focus_accessibility_via_node() -> None:
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+
+    static_dir = Path(__file__).resolve().parents[1] / "src" / "tool_eval_bench" / "web" / "static"
+    dom_url = (static_dir / "dom.js").as_uri()
+    state_url = (static_dir / "state.js").as_uri()
+    inspector_url = (static_dir / "inspector.js").as_uri()
+
+    script = f"""
+    function makeEl(tag, id = "") {{
+      let _text = "";
+      const el = {{
+        tagName: tag.toUpperCase(),
+        id,
+        className: "",
+        value: "",
+        hidden: false,
+        disabled: false,
+        scrollTop: 0,
+        parentNode: null,
+        dataset: {{}},
+        attributes: {{}},
+        children: [],
+        listeners: {{}},
+        style: {{ setProperty(k, v) {{ this[k] = v; }} }},
+        get textContent() {{
+          return this.children.length ? this.children.map((c) => c.textContent || "").join("") : _text;
+        }},
+        set textContent(v) {{
+          _text = String(v);
+          this.children = [];
+        }},
+        get isConnected() {{
+          let cur = this;
+          while (cur) {{
+            if (cur === root) return true;
+            cur = cur.parentNode;
+          }}
+          return false;
+        }},
+        setAttribute(k, v) {{ this.attributes[k] = String(v); if (k === "id") this.id = String(v); }},
+        removeAttribute(k) {{ delete this.attributes[k]; }},
+        getAttribute(k) {{ return this.attributes[k] ?? null; }},
+        addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }},
+        appendChild(c) {{ c.parentNode = this; this.children.push(c); return c; }},
+        replaceChildren(...nodes) {{
+          if (document.activeElement && this.contains(document.activeElement) && document.activeElement !== this) {{
+            document.activeElement = bodyEl;
+          }}
+          for (const old of this.children) old.parentNode = null;
+          this.children = [];
+          for (const n of nodes) if (n) this.appendChild(n);
+        }},
+        contains(target) {{
+          if (target === this) return true;
+          return this.children.some((c) => c.contains?.(target));
+        }},
+        closest(sel) {{
+          let cur = this;
+          while (cur) {{
+            if (matchesSel(cur, sel)) return cur;
+            cur = cur.parentNode;
+          }}
+          return null;
+        }},
+        querySelector(sel) {{ return queryAll(this, sel)[0] || null; }},
+        querySelectorAll(sel) {{ return queryAll(this, sel); }},
+        focus() {{ document.activeElement = this; }},
+      }};
+      return el;
+    }}
+    function matchesSel(el, sel) {{
+      if (sel.startsWith(".")) return String(el.className || "").split(/\\s+/).includes(sel.slice(1));
+      const m = sel.match(/^\\[data-([a-z-]+)="([^"]+)"\\]$/);
+      if (m) {{
+        const key = m[1].replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        return el.dataset?.[key] === m[2];
+      }}
+      return el.tagName === sel.toUpperCase();
+    }}
+    function queryAll(node, sel, acc = []) {{
+      for (const c of node.children || []) {{
+        if (matchesSel(c, sel)) acc.push(c);
+        queryAll(c, sel, acc);
+      }}
+      return acc;
+    }}
+    const root = makeEl("div", "root");
+    const bodyEl = makeEl("body", "body");
+    root.appendChild(bodyEl);
+    const pane = makeEl("section", "run-inspector");
+    const railCard = makeEl("button", "rail-btn");
+    const searchInput = makeEl("input", "history-search");
+    const srStatus = makeEl("div", "sr-status");
+    bodyEl.appendChild(railCard);
+    bodyEl.appendChild(searchInput);
+    bodyEl.appendChild(pane);
+    bodyEl.appendChild(srStatus);
+    const findById = (n, id) => (n.id === id ? n : (n.children || []).reduce((a, c) => a || findById(c, id), null));
+
+    globalThis.Node = Object;
+    globalThis.HTMLElement = Object;
+    globalThis.CSS = {{ escape: (s) => s }};
+    globalThis.window = {{ matchMedia: () => ({{ matches: false }}) }};
+    globalThis.requestAnimationFrame = () => {{}};
+    globalThis.document = {{
+      body: bodyEl,
+      activeElement: bodyEl,
+      getElementById: (id) => findById(root, id),
+      createElement: (tag) => makeEl(tag),
+      createElementNS: (_ns, tag) => makeEl(tag),
+      createTextNode: (t) => ({{ textContent: String(t), children: [] }}),
+      querySelectorAll: () => [],
+    }};
+
+    const runs = {{
+      "sess-tool-1": {{
+        run_id: "sess-tool-1",
+        run_type: "tool_eval",
+        model: "Qwen/Qwen3-8B",
+        status: "completed",
+        final_score: 92,
+        scores: {{
+          scenario_results: [
+            {{ scenario_id: "TC-01", title: "One", category: "A", status: "pass", points: 2, summary: "ok" }},
+            {{ scenario_id: "TC-02", title: "Two", category: "A", status: "fail", points: 0, summary: "bad" }},
+          ],
+        }},
+        session: [
+          {{ run_id: "sess-tool-2", run_type: "tool_eval", type_label: "Tool eval", status: "completed", final_score: 84 }},
+          {{ run_id: "sess-spec-1", run_type: "spec-bench", type_label: "Spec decode", status: "completed", headline: {{ label: "effective decode", value: 120.5, unit: "tok/s" }} }},
+          {{ run_id: "sess-broken", run_type: "perf", type_label: "Throughput", status: "completed" }},
+        ],
+      }},
+      "sess-tool-2": {{
+        run_id: "sess-tool-2",
+        run_type: "tool_eval",
+        model: "Qwen/Qwen3-8B",
+        status: "completed",
+        final_score: 84,
+        scores: {{ scenario_results: [] }},
+        session: [
+          {{ run_id: "sess-tool-1", run_type: "tool_eval", type_label: "Tool eval", status: "completed", final_score: 92 }},
+          {{ run_id: "sess-spec-1", run_type: "spec-bench", type_label: "Spec decode", status: "completed" }},
+        ],
+      }},
+      "sess-spec-1": {{
+        run_id: "sess-spec-1",
+        run_type: "spec-bench",
+        type_label: "Spec decode",
+        model: "Qwen/Qwen3-8B",
+        status: "completed",
+        headline: {{ label: "effective decode", value: 120.5, unit: "tok/s" }},
+        detail: {{ stats: [{{ label: "Effective decode", value: 120.5, unit: "tok/s" }}] }},
+        session: [
+          {{ run_id: "sess-tool-1", run_type: "tool_eval", type_label: "Tool eval", status: "completed", final_score: 92 }},
+          {{ run_id: "sess-tool-2", run_type: "tool_eval", type_label: "Tool eval", status: "completed", final_score: 84 }},
+        ],
+      }},
+    }};
+
+    let deferResolve = null;
+    let deferRunId = null;
+    globalThis.fetch = async (url) => {{
+      const match = String(url).match(/^\\/api\\/runs\\/([^?]+)\\?include_traces=0$/);
+      if (!match) throw new Error("Unexpected url: " + url);
+      const id = decodeURIComponent(match[1]);
+      if (id === "sess-broken") {{
+        return {{ ok: false, status: 500, json: async () => ({{ error: "corrupt row" }}) }};
+      }}
+      if (id === deferRunId) {{
+        return new Promise((resolve) => {{
+          deferResolve = () => resolve({{ ok: true, status: 200, json: async () => runs[id] }});
+        }});
+      }}
+      if (!runs[id]) return {{ ok: false, status: 404, json: async () => ({{ error: "not found" }}) }};
+      return {{ ok: true, status: 200, json: async () => runs[id] }};
+    }};
+
+    const {{ preserveFocus }} = await import({json.dumps(dom_url)});
+    const inspector = await import({json.dumps(inspector_url)});
+    await import({json.dumps(state_url)});
+
+    // 1. Initial programmatic selectRun must NOT steal focus from document.body.
+    await inspector.selectRun("sess-tool-1");
+    if (document.activeElement !== bodyEl) {{
+      throw new Error("Initial selectRun stole focus from body: " + document.activeElement?.tagName);
+    }}
+
+    // 2. Same session switch (tool_eval -> non-tool-eval spec-bench) moves focus to hero heading.
+    const toSpecBtn = pane.querySelector('[data-run-id="sess-spec-1"]');
+    toSpecBtn.focus();
+    pane.scrollTop = 180;
+    await toSpecBtn.listeners.click[0]();
+    if (
+      !pane.contains(document.activeElement) ||
+      document.activeElement.tagName !== "H1" ||
+      document.activeElement.attributes.tabindex !== "-1" ||
+      pane.scrollTop !== 0
+    ) {{
+      throw new Error("tool_eval -> spec-bench dropped focus or scroll: " + document.activeElement?.tagName);
+    }}
+
+    // 3. Switching back (spec-bench -> tool_eval) moves focus to hero heading.
+    const backTool1Btn = pane.querySelector('[data-run-id="sess-tool-1"]');
+    backTool1Btn.focus();
+    await backTool1Btn.listeners.click[0]();
+    if (document.activeElement.tagName !== "H1" || !pane.contains(document.activeElement)) {{
+      throw new Error("spec-bench -> tool_eval dropped focus: " + document.activeElement?.tagName);
+    }}
+
+    // 4. Switching between two tool_eval runs in the same session moves focus to hero heading.
+    const toTool2Btn = pane.querySelector('[data-run-id="sess-tool-2"]');
+    toTool2Btn.focus();
+    await toTool2Btn.listeners.click[0]();
+    if (document.activeElement.tagName !== "H1" || !pane.contains(document.activeElement)) {{
+      throw new Error("tool_eval -> tool_eval dropped focus: " + document.activeElement?.tagName);
+    }}
+
+    // 5. Same session load error moves focus to role="alert" container inside #run-inspector.
+    await inspector.selectRun("sess-tool-1");
+    const brokenBtn = pane.querySelector('[data-run-id="sess-broken"]');
+    brokenBtn.focus();
+    await brokenBtn.listeners.click[0]();
+    if (
+      !pane.contains(document.activeElement) ||
+      document.activeElement.attributes.role !== "alert" ||
+      document.activeElement.attributes.tabindex !== "-1"
+    ) {{
+      throw new Error("Same session load error dropped focus: " + document.activeElement?.tagName);
+    }}
+
+    // 6. Selecting from outside #run-inspector (runs rail) keeps focus on the rail button.
+    railCard.focus();
+    await inspector.selectRun("sess-tool-1");
+    if (document.activeElement !== railCard) {{
+      throw new Error("selectRun from runs rail stole focus into inspector");
+    }}
+
+    // 7. Scenario filter click inside #run-inspector keeps focus on the matching filter button.
+    const failBtn = queryAll(pane, "button").find((b) => b.children.some((c) => c.textContent === "Fail"));
+    failBtn.focus();
+    failBtn.listeners.click[0]();
+    if (!pane.contains(document.activeElement) || document.activeElement.tagName !== "BUTTON") {{
+      throw new Error("Scenario filter re-render lost button focus: " + document.activeElement?.tagName);
+    }}
+
+    // 8. Moving focus outside #run-inspector while a slow session switch is in flight is respected.
+    deferRunId = "sess-tool-2";
+    const slowBtn = pane.querySelector('[data-run-id="sess-tool-2"]');
+    slowBtn.focus();
+    const pendingSwitch = slowBtn.listeners.click[0]();
+    searchInput.focus();
+    deferResolve();
+    await pendingSwitch;
+    if (document.activeElement !== searchInput) {{
+      throw new Error("Slow session switch stole focus after user moved to #history-search");
+    }}
+    deferRunId = null;
+
+    // 9. preserveFocus falls back cleanly when the previously focused child disappears on re-render.
+    const box = makeEl("div", "box");
+    const gone = makeEl("button");
+    gone.dataset.runId = "vanished";
+    const fallbackHeading = makeEl("h2");
+    fallbackHeading.setAttribute("tabindex", "-1");
+    bodyEl.appendChild(box);
+    box.appendChild(gone);
+    gone.focus();
+    preserveFocus(box, () => box.replaceChildren(fallbackHeading), {{ fallback: fallbackHeading }});
+    if (document.activeElement !== fallbackHeading) {{
+      throw new Error("preserveFocus did not use fallback when focused button disappeared");
+    }}
+    """
+    proc = subprocess.run(  # noqa: S603
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 0, proc.stderr
