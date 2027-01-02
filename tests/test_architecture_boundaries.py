@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import functools
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
@@ -90,66 +91,151 @@ COMPATIBILITY_IMPORT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
 )
 
 
-@functools.lru_cache(maxsize=None)
-def _internal_imports(path: Path) -> frozenset[str]:
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+def _is_internal_dotted(name: str) -> bool:
+    return name == "tool_eval_bench" or name.startswith("tool_eval_bench.")
+
+
+def _package_parts_for_relative_path(relative_path: str) -> tuple[str, ...]:
+    rel = Path(relative_path)
+    parent_parts = tuple(p for p in rel.parent.parts if p and p != ".")
+    return ("tool_eval_bench", *parent_parts)
+
+
+def _is_internal_module_path(dotted: str) -> bool:
+    parts = dotted.split(".")
+    if parts[0] != "tool_eval_bench":
+        return False
+    target = PACKAGE_ROOT.joinpath(*parts[1:])
+    return target.is_dir() or target.with_suffix(".py").is_file()
+
+
+def _resolve_import_from_base(node: ast.ImportFrom, relative_path: str | None) -> str | None:
+    if node.level == 0:
+        if node.module and _is_internal_dotted(node.module):
+            return node.module
+        return None
+    if relative_path is None:
+        return None
+    pkg_parts = _package_parts_for_relative_path(relative_path)
+    drop = node.level - 1
+    if drop >= len(pkg_parts):
+        return None
+    base_parts = pkg_parts[: len(pkg_parts) - drop]
+    if node.module:
+        return ".".join([*base_parts, node.module])
+    return ".".join(base_parts)
+
+
+def _internal_imports_from_source(
+    source: str,
+    *,
+    relative_path: str | None = None,
+    filename: str = "<string>",
+) -> frozenset[str]:
+    tree = ast.parse(source, filename=filename)
     imports: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module:
-            if node.module.startswith("tool_eval_bench"):
-                imports.add(node.module)
+        if isinstance(node, ast.ImportFrom):
+            base = _resolve_import_from_base(node, relative_path)
+            if base is not None:
+                imports.add(base)
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    candidate = f"{base}.{alias.name}"
+                    if _is_internal_module_path(candidate):
+                        imports.add(candidate)
         elif isinstance(node, ast.Import):
-            imports.update(
-                alias.name for alias in node.names if alias.name.startswith("tool_eval_bench")
-            )
+            imports.update(alias.name for alias in node.names if _is_internal_dotted(alias.name))
     return frozenset(imports)
+
+
+@functools.lru_cache(maxsize=None)
+def _internal_imports(path: Path) -> frozenset[str]:
+    relative_path = path.relative_to(PACKAGE_ROOT).as_posix()
+    return _internal_imports_from_source(
+        path.read_text(encoding="utf-8"),
+        relative_path=relative_path,
+        filename=str(path),
+    )
+
+
+def _layer_import_violations(relative_path: str, layer: str, imports: Iterable[str]) -> list[str]:
+    allowed_layers = LAYER_IMPORT_RULES[layer]
+    violations: list[str] = []
+    for imported in sorted(imports):
+        parts = imported.split(".")
+        imported_layer = parts[1] if len(parts) > 1 else ""
+        if not imported_layer:
+            continue
+        if imported_layer in allowed_layers:
+            continue
+        if (relative_path, imported_layer) in COMPATIBILITY_IMPORT_ALLOWLIST:
+            continue
+        violations.append(f"{relative_path}: {imported}")
+    return violations
+
+
+def _forbidden_module_violations(
+    relative_path: str, layer: str, imports: Iterable[str]
+) -> list[str]:
+    barred = FORBIDDEN_MODULES[layer]
+    return [
+        f"{relative_path}: {imported}"
+        for imported in sorted(imports)
+        if any(imported == mod or imported.startswith(f"{mod}.") for mod in barred)
+    ]
 
 
 @pytest.mark.parametrize("layer", sorted(LAYER_IMPORT_RULES))
 def test_layer_import_boundaries_are_recursive_and_table_driven(layer: str) -> None:
-    allowed_layers = LAYER_IMPORT_RULES[layer]
     violations: list[str] = []
     for path in sorted((PACKAGE_ROOT / layer).rglob("*.py")):
         relative_path = path.relative_to(PACKAGE_ROOT).as_posix()
-        for imported in _internal_imports(path):
-            parts = imported.split(".")
-            imported_layer = parts[1] if len(parts) > 1 else ""
-            if not imported_layer:
-                continue
-            if imported_layer in allowed_layers:
-                continue
-            if (relative_path, imported_layer) in COMPATIBILITY_IMPORT_ALLOWLIST:
-                continue
-            violations.append(f"{relative_path}: {imported}")
+        violations.extend(_layer_import_violations(relative_path, layer, _internal_imports(path)))
 
     assert violations == []
 
 
 @pytest.mark.parametrize("layer", sorted(FORBIDDEN_MODULES))
 def test_a_layer_cannot_reach_a_module_barred_to_it(layer: str) -> None:
-    barred = FORBIDDEN_MODULES[layer]
-    violations = [
-        f"{path.relative_to(PACKAGE_ROOT).as_posix()}: {imported}"
-        for path in sorted((PACKAGE_ROOT / layer).rglob("*.py"))
-        for imported in _internal_imports(path)
-        if imported in barred
-    ]
+    violations: list[str] = []
+    for path in sorted((PACKAGE_ROOT / layer).rglob("*.py")):
+        relative_path = path.relative_to(PACKAGE_ROOT).as_posix()
+        violations.extend(
+            _forbidden_module_violations(relative_path, layer, _internal_imports(path))
+        )
 
     assert violations == []
 
 
-def _internal_import_symbols(path: Path) -> frozenset[tuple[str, str]]:
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+def _internal_import_symbols_from_source(
+    source: str,
+    *,
+    relative_path: str | None = None,
+    filename: str = "<string>",
+) -> frozenset[tuple[str, str]]:
+    tree = ast.parse(source, filename=filename)
     imports: set[tuple[str, str]] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module:
-            if node.module.startswith("tool_eval_bench"):
-                imports.update((node.module, alias.name) for alias in node.names)
+        if isinstance(node, ast.ImportFrom):
+            base = _resolve_import_from_base(node, relative_path)
+            if base is not None:
+                imports.update((base, alias.name) for alias in node.names)
         elif isinstance(node, ast.Import):
             imports.update(
-                (alias.name, "") for alias in node.names if alias.name.startswith("tool_eval_bench")
+                (alias.name, "") for alias in node.names if _is_internal_dotted(alias.name)
             )
     return frozenset(imports)
+
+
+def _internal_import_symbols(path: Path) -> frozenset[tuple[str, str]]:
+    relative_path = path.relative_to(PACKAGE_ROOT).as_posix()
+    return _internal_import_symbols_from_source(
+        path.read_text(encoding="utf-8"),
+        relative_path=relative_path,
+        filename=str(path),
+    )
 
 
 # Exact private cross-layer imports retained intentionally as compatibility shims.
@@ -166,16 +252,11 @@ def _is_private_name(name: str) -> bool:
     return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
 
 
-def _is_internal_module_path(dotted: str) -> bool:
-    parts = dotted.split(".")
-    if parts[0] != "tool_eval_bench":
-        return False
-    target = PACKAGE_ROOT.joinpath(*parts[1:])
-    return target.is_dir() or target.with_suffix(".py").is_file()
-
-
 def _internal_private_attribute_accesses(
-    source: str, filename: str = "<string>"
+    source: str,
+    filename: str = "<string>",
+    *,
+    relative_path: str | None = None,
 ) -> frozenset[tuple[str, str]]:
     """Return ``(module, attr)`` pairs for private attribute reads on imported internal modules."""
     tree = ast.parse(source, filename=filename)
@@ -183,20 +264,18 @@ def _internal_private_attribute_accesses(
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name.startswith("tool_eval_bench"):
+                if _is_internal_dotted(alias.name):
                     local = alias.asname or alias.name.split(".")[0]
                     mod_bindings[local] = alias.name if alias.asname else "tool_eval_bench"
-        elif (
-            isinstance(node, ast.ImportFrom)
-            and node.module
-            and node.module.startswith("tool_eval_bench")
-        ):
-            for alias in node.names:
-                if alias.name == "*":
-                    continue
-                candidate = f"{node.module}.{alias.name}"
-                if _is_internal_module_path(candidate):
-                    mod_bindings[alias.asname or alias.name] = candidate
+        elif isinstance(node, ast.ImportFrom):
+            base = _resolve_import_from_base(node, relative_path)
+            if base is not None:
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    candidate = f"{base}.{alias.name}"
+                    if _is_internal_module_path(candidate):
+                        mod_bindings[alias.asname or alias.name] = candidate
 
     def _resolve_module(expr: ast.expr) -> str | None:
         parts: list[str] = []
@@ -232,8 +311,12 @@ def _internal_private_attribute_accesses(
 
 def _is_private_cross_layer_import(relative_path: str, module: str, name: str) -> bool:
     parts = module.split(".")
-    if len(parts) < 2:
+    if parts[0] != "tool_eval_bench":
         return False
+    if len(parts) < 2:
+        if "/" not in relative_path or not _is_private_name(name):
+            return False
+        return (relative_path, module, name) not in PRIVATE_CROSS_LAYER_IMPORT_ALLOWLIST
     importing_layer = relative_path.split("/", 1)[0]
     imported_layer = parts[1]
     if importing_layer == imported_layer:
@@ -244,14 +327,24 @@ def _is_private_cross_layer_import(relative_path: str, module: str, name: str) -
     return (relative_path, module, name) not in PRIVATE_CROSS_LAYER_IMPORT_ALLOWLIST
 
 
+def _private_cross_layer_symbol_violations(
+    relative_path: str, symbols: Iterable[tuple[str, str]]
+) -> list[str]:
+    violations: list[str] = []
+    for module, name in sorted(symbols):
+        if _is_private_cross_layer_import(relative_path, module, name):
+            target = f"{module}.{name}" if name else module
+            violations.append(f"{relative_path}: {target}")
+    return violations
+
+
 def test_no_cross_layer_imports_of_private_internals() -> None:
     violations: list[str] = []
     for path in sorted(PACKAGE_ROOT.rglob("*.py")):
         relative_path = path.relative_to(PACKAGE_ROOT).as_posix()
-        for module, name in sorted(_internal_import_symbols(path)):
-            if _is_private_cross_layer_import(relative_path, module, name):
-                target = f"{module}.{name}" if name else module
-                violations.append(f"{relative_path}: {target}")
+        violations.extend(
+            _private_cross_layer_symbol_violations(relative_path, _internal_import_symbols(path))
+        )
 
     assert violations == []
 
@@ -262,12 +355,253 @@ def test_no_cross_layer_private_attribute_accesses() -> None:
         relative_path = path.relative_to(PACKAGE_ROOT).as_posix()
         source = path.read_text(encoding="utf-8")
         for module, attr in sorted(
-            _internal_private_attribute_accesses(source, filename=str(path))
+            _internal_private_attribute_accesses(
+                source, filename=str(path), relative_path=relative_path
+            )
         ):
             if _is_private_cross_layer_import(relative_path, module, attr):
                 violations.append(f"{relative_path}: {module}.{attr}")
 
     assert violations == []
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "layer", "source", "expected_violations"),
+    [
+        pytest.param(
+            "web/routes.py",
+            "web",
+            "from tool_eval_bench.storage import db\n",
+            [
+                "web/routes.py: tool_eval_bench.storage",
+                "web/routes.py: tool_eval_bench.storage.db",
+            ],
+            id="submodule-import",
+        ),
+        pytest.param(
+            "web/routes.py",
+            "web",
+            "from tool_eval_bench.storage import db as storage_db\n",
+            [
+                "web/routes.py: tool_eval_bench.storage",
+                "web/routes.py: tool_eval_bench.storage.db",
+            ],
+            id="submodule-alias-import",
+        ),
+        pytest.param(
+            "web/routes.py",
+            "web",
+            "from tool_eval_bench import storage\n",
+            ["web/routes.py: tool_eval_bench.storage"],
+            id="root-package-layer-import",
+        ),
+        pytest.param(
+            "domain/models.py",
+            "domain",
+            "from tool_eval_bench import storage as s\n",
+            ["domain/models.py: tool_eval_bench.storage"],
+            id="root-package-layer-alias-import",
+        ),
+        pytest.param(
+            "web/routes.py",
+            "web",
+            "from tool_eval_bench import __version__\n",
+            [],
+            id="root-package-non-module-symbol-allowed",
+        ),
+        pytest.param(
+            "web/routes.py",
+            "web",
+            "from ..storage import db\n",
+            [
+                "web/routes.py: tool_eval_bench.storage",
+                "web/routes.py: tool_eval_bench.storage.db",
+            ],
+            id="relative-parent-submodule-import",
+        ),
+        pytest.param(
+            "web/routes.py",
+            "web",
+            "from .. import storage\n",
+            ["web/routes.py: tool_eval_bench.storage"],
+            id="relative-root-layer-import",
+        ),
+        pytest.param(
+            "runner/orchestrator/loop.py",
+            "runner",
+            "from ...storage import db\n",
+            [
+                "runner/orchestrator/loop.py: tool_eval_bench.storage",
+                "runner/orchestrator/loop.py: tool_eval_bench.storage.db",
+            ],
+            id="relative-nested-submodule-import",
+        ),
+        pytest.param(
+            "cli/dispatch.py",
+            "cli",
+            "from . import _events\n",
+            [],
+            id="same-layer-relative-import-allowed",
+        ),
+        pytest.param(
+            "storage/__init__.py",
+            "storage",
+            "from . import db\n",
+            [],
+            id="package-init-relative-import-allowed",
+        ),
+    ],
+)
+def test_ast_layer_boundary_catches_submodule_root_and_relative_imports(
+    relative_path: str,
+    layer: str,
+    source: str,
+    expected_violations: list[str],
+) -> None:
+    imports = _internal_imports_from_source(source, relative_path=relative_path)
+    assert _layer_import_violations(relative_path, layer, imports) == expected_violations
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "source", "expected_violations"),
+    [
+        pytest.param(
+            "cli/history.py",
+            "from tool_eval_bench.storage import db\n",
+            ["cli/history.py: tool_eval_bench.storage.db"],
+            id="submodule-import",
+        ),
+        pytest.param(
+            "cli/history.py",
+            "from tool_eval_bench.storage import db as storage_db\n",
+            ["cli/history.py: tool_eval_bench.storage.db"],
+            id="submodule-alias-import",
+        ),
+        pytest.param(
+            "cli/history.py",
+            "from ..storage import db\n",
+            ["cli/history.py: tool_eval_bench.storage.db"],
+            id="relative-submodule-import",
+        ),
+        pytest.param(
+            "cli/history.py",
+            "from ..storage import db as storage_db\n",
+            ["cli/history.py: tool_eval_bench.storage.db"],
+            id="relative-submodule-alias-import",
+        ),
+        pytest.param(
+            "cli/history.py",
+            "from ..storage.db import open_db\n",
+            ["cli/history.py: tool_eval_bench.storage.db"],
+            id="relative-direct-symbol-import",
+        ),
+        pytest.param(
+            "cli/history.py",
+            "from tool_eval_bench.storage import reports\n",
+            [],
+            id="allowed-sibling-submodule",
+        ),
+        pytest.param(
+            "cli/history.py",
+            "from ..storage import reports\n",
+            [],
+            id="allowed-relative-sibling-submodule",
+        ),
+    ],
+)
+def test_ast_forbidden_module_guard_catches_submodule_and_relative_imports(
+    relative_path: str,
+    source: str,
+    expected_violations: list[str],
+) -> None:
+    imports = _internal_imports_from_source(source, relative_path=relative_path)
+    assert _forbidden_module_violations(relative_path, "cli", imports) == expected_violations
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "source", "expected_violations"),
+    [
+        pytest.param(
+            "application/leaderboard.py",
+            "from tool_eval_bench.storage import _migrations as mig\n",
+            ["application/leaderboard.py: tool_eval_bench.storage._migrations"],
+            id="submodule-alias-private-module",
+        ),
+        pytest.param(
+            "application/leaderboard.py",
+            "from ..storage import _migrations\n",
+            ["application/leaderboard.py: tool_eval_bench.storage._migrations"],
+            id="relative-private-submodule",
+        ),
+        pytest.param(
+            "application/leaderboard.py",
+            "from ..storage import _migrations as mig\n",
+            ["application/leaderboard.py: tool_eval_bench.storage._migrations"],
+            id="relative-private-submodule-alias",
+        ),
+        pytest.param(
+            "application/leaderboard.py",
+            "from ..storage._migrations import init_db\n",
+            ["application/leaderboard.py: tool_eval_bench.storage._migrations.init_db"],
+            id="relative-symbol-from-private-submodule",
+        ),
+        pytest.param(
+            "runner/orchestrator/loop.py",
+            "from ...evals.helpers import _text\n",
+            ["runner/orchestrator/loop.py: tool_eval_bench.evals.helpers._text"],
+            id="nested-relative-private-submodule",
+        ),
+        pytest.param(
+            "cli/dispatch.py",
+            "from tool_eval_bench import _resolve_version\n",
+            ["cli/dispatch.py: tool_eval_bench._resolve_version"],
+            id="root-package-private-symbol",
+        ),
+        pytest.param(
+            "cli/dispatch.py",
+            "from .. import _resolve_version\n",
+            ["cli/dispatch.py: tool_eval_bench._resolve_version"],
+            id="relative-root-package-private-symbol",
+        ),
+        pytest.param(
+            "cli/dispatch.py",
+            "from . import _internal\n",
+            [],
+            id="same-layer-relative-private-allowed",
+        ),
+        pytest.param(
+            "__init__.py",
+            "from . import _version\n",
+            [],
+            id="root-init-relative-private-allowed",
+        ),
+        pytest.param(
+            "cli/run_io.py",
+            "from ..domain.stats import _T_975\n",
+            [],
+            id="allowlisted-relative-private-symbol",
+        ),
+    ],
+)
+def test_ast_private_cross_layer_symbol_guard_catches_relative_and_root_imports(
+    relative_path: str,
+    source: str,
+    expected_violations: list[str],
+) -> None:
+    symbols = _internal_import_symbols_from_source(source, relative_path=relative_path)
+    assert _private_cross_layer_symbol_violations(relative_path, symbols) == expected_violations
+
+
+def test_ast_single_dot_relative_imports_resolve_module_and_symbol() -> None:
+    assert "tool_eval_bench.runner.speculative" in _internal_imports_from_source(
+        "from . import speculative\n", relative_path="runner/throughput.py"
+    )
+    assert "tool_eval_bench.runner" in _internal_imports_from_source(
+        "from . import _internal\n", relative_path="runner/spec_detection.py"
+    )
+    assert ("tool_eval_bench.cli", "_internal") in _internal_import_symbols_from_source(
+        "from . import _internal\n", relative_path="cli/dispatch.py"
+    )
 
 
 @pytest.mark.parametrize(
@@ -310,6 +644,21 @@ def test_private_cross_layer_import_predicate(
         ),
         (
             "application/run_queries.py",
+            "from tool_eval_bench import storage\nx = storage.db._default_db_path()\n",
+            ["application/run_queries.py: tool_eval_bench.storage.db._default_db_path"],
+        ),
+        (
+            "application/run_queries.py",
+            "from ..storage import db\nx = db._default_db_path()\n",
+            ["application/run_queries.py: tool_eval_bench.storage.db._default_db_path"],
+        ),
+        (
+            "application/run_queries.py",
+            "from .. import storage\nx = storage.db._default_db_path()\n",
+            ["application/run_queries.py: tool_eval_bench.storage.db._default_db_path"],
+        ),
+        (
+            "application/run_queries.py",
             "import tool_eval_bench.storage.db as db_mod\nx = db_mod._default_db_path()\n",
             ["application/run_queries.py: tool_eval_bench.storage.db._default_db_path"],
         ),
@@ -333,6 +682,11 @@ def test_private_cross_layer_import_predicate(
             "from tool_eval_bench.storage import db\nx = db._default_db_path()\n",
             [],
         ),
+        (
+            "storage/other.py",
+            "from . import db\nx = db._default_db_path()\n",
+            [],
+        ),
     ],
 )
 def test_private_cross_layer_attribute_guard_detects_accesses(
@@ -340,7 +694,9 @@ def test_private_cross_layer_attribute_guard_detects_accesses(
 ) -> None:
     violations = [
         f"{relative_path}: {module}.{attr}"
-        for module, attr in sorted(_internal_private_attribute_accesses(source))
+        for module, attr in sorted(
+            _internal_private_attribute_accesses(source, relative_path=relative_path)
+        )
         if _is_private_cross_layer_import(relative_path, module, attr)
     ]
     assert violations == expected_violations

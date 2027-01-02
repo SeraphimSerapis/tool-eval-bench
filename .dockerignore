@@ -13,3 +13,8 @@ docs/
 *.md
 !README.md
 .env
+dist/
+build/
+*.egg-info
+**/*.egg-info
+src/tool_eval_bench/_version.py

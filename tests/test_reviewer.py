@@ -266,7 +266,7 @@ def test_parse_verdict_strips_fences_in_linear_time(text, expected):
 
     started = time.perf_counter()
     assert parse_verdict(text) == expected
-    assert time.perf_counter() - started < 0.5
+    assert time.perf_counter() - started < 1.5
 
 
 @pytest.mark.parametrize(

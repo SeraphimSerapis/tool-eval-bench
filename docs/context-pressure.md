@@ -166,11 +166,13 @@ definitions ahead of the messages, so a scenario with its own toolset still
 prefills the filler cold.
 
 Filler is sized at about 4 characters per token, then calibrated against the
-server's `/tokenize` endpoint (vLLM). On a server without a compatible
-`/tokenize`, the fill stays at that estimate, which runs above the real count on
-common tokenizers. A scored run then stores `fill_tokens_estimated: true` in its
-`context_pressure` config, a sweep stores it on each affected level, and the
-reports label the fill as estimated.
+server's `/tokenize` endpoint. The client supports both vLLM's `prompt` payload
+and llama.cpp's `content` payload (such as llama.cpp and Splash), falling back
+automatically on HTTP 400 or 422 and caching the winning schema per client. On a
+server without a compatible `/tokenize`, the fill stays at that estimate, which
+runs above the real count on common tokenizers. A scored run then stores
+`fill_tokens_estimated: true` in its `context_pressure` config, a sweep stores
+it on each affected level, and the reports label the fill as estimated.
 
 Unseeded filler uses nonces to reduce prefix-cache reuse. When `--seed` is set,
 filler generation is deterministic per pressure level. The same seed, context

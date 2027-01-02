@@ -203,6 +203,32 @@ jobs:
           # The uv cache is saved by the `test` job; see the comment there.
           save-cache: false
 
+      # Run packaging checks sequentially so `uv build` (which writes
+      # `src/tool_eval_bench/_version.py`, `src/*.egg-info/`, `build/`, and
+      # `dist/`) never mutates the working tree while `docker build` streams
+      # the build context.
+      - name: Verify the committed dependency lock
+        run: uv lock --check
+
+      - name: Build and smoke-test isolated sdist and wheel
+        run: |
+          uv build
+          built=(dist/*)
+          test "${#built[@]}" -eq 2 || { echo "::error::expected 1 wheel and 1 sdist in dist/"; ls dist; exit 1; }
+          test -f dist/tool_eval_bench-*.whl || { echo "::error::missing wheel in dist/"; ls dist; exit 1; }
+          test -f dist/tool_eval_bench-*.tar.gz || { echo "::error::missing sdist in dist/"; ls dist; exit 1; }
+          uv run --no-project --with twine python -m twine check --strict dist/*
+
+          uv venv --python 3.13 /tmp/tool-eval-wheel-smoke
+          uv pip install --python /tmp/tool-eval-wheel-smoke/bin/python dist/*.whl
+          uv pip check --python /tmp/tool-eval-wheel-smoke/bin/python
+          /tmp/tool-eval-wheel-smoke/bin/python scripts/smoke_test_wheel.py
+
+          uv venv --python 3.13 /tmp/tool-eval-sdist-smoke
+          uv pip install --python /tmp/tool-eval-sdist-smoke/bin/python dist/*.tar.gz
+          uv pip check --python /tmp/tool-eval-sdist-smoke/bin/python
+          /tmp/tool-eval-sdist-smoke/bin/python scripts/smoke_test_wheel.py
+
       # Anonymous Docker Hub pulls share a rate limit with every other job on the
       # runner's IP, which failed this job with 429s and auth-endpoint timeouts.
       # Google's pull-through cache serves the same digests, and the daemon falls
@@ -219,56 +245,32 @@ jobs:
           sudo systemctl restart docker
           docker info --format '{{json .RegistryConfig.Mirrors}}' | grep -F mirror.gcr.io
 
-      # Smoke-test each artifact and verify the lockfile concurrently.
-      - parallel:
-          - name: Build and smoke-test image
-            run: |
-              docker build -t tool-eval-bench:ci .
-              cp .env.example .env
-              trap 'rm -f .env' EXIT
-              version="$(docker run --rm tool-eval-bench:ci --version)"
-              echo "$version"
-              test "${version#*unknown}" = "$version"
-              docker run --rm tool-eval-bench:ci --help
-              docker run --rm --entrypoint sh tool-eval-bench:ci -c \
-                'test "$(id -u)" != 0 && test ! -e /build/.git && test ! -e /app/.git && touch /app/data/image-write && touch /app/runs/image-write'
-              mount_root="$(mktemp -d)"
-              mkdir -p "$mount_root/data" "$mount_root/runs"
-              docker run --rm \
-                --user "$(id -u):$(id -g)" \
-                -v "$mount_root/data:/app/data" \
-                -v "$mount_root/runs:/app/runs" \
-                --entrypoint sh tool-eval-bench:ci -c \
-                'touch /app/data/mount-write && touch /app/runs/mount-write'
-              test -f "$mount_root/data/mount-write"
-              test -f "$mount_root/runs/mount-write"
-              LOCAL_UID="$(id -u)" LOCAL_GID="$(id -g)" docker compose config --quiet
-              worktree="$(mktemp -d)"
-              rmdir "$worktree"
-              git worktree add --detach "$worktree" HEAD
-              docker build \
-                --build-arg BUILD_VERSION="0.0.0+g$(git -C "$worktree" rev-parse --short HEAD)" \
-                -t tool-eval-bench:worktree "$worktree"
-              docker run --rm tool-eval-bench:worktree --version | grep -F '+g'
-
-          - name: Build and smoke-test isolated sdist and wheel
-            run: |
-              uv build
-              built=(dist/*)
-              test "${#built[@]}" -eq 2 || { echo "::error::expected 1 wheel and 1 sdist in dist/"; ls dist; exit 1; }
-              test -f dist/tool_eval_bench-*.whl || { echo "::error::missing wheel in dist/"; ls dist; exit 1; }
-              test -f dist/tool_eval_bench-*.tar.gz || { echo "::error::missing sdist in dist/"; ls dist; exit 1; }
-              uv run --no-project --with twine python -m twine check --strict dist/*
-
-              uv venv --python 3.13 /tmp/tool-eval-wheel-smoke
-              uv pip install --python /tmp/tool-eval-wheel-smoke/bin/python dist/*.whl
-              uv pip check --python /tmp/tool-eval-wheel-smoke/bin/python
-              /tmp/tool-eval-wheel-smoke/bin/python scripts/smoke_test_wheel.py
-
-              uv venv --python 3.13 /tmp/tool-eval-sdist-smoke
-              uv pip install --python /tmp/tool-eval-sdist-smoke/bin/python dist/*.tar.gz
-              uv pip check --python /tmp/tool-eval-sdist-smoke/bin/python
-              /tmp/tool-eval-sdist-smoke/bin/python scripts/smoke_test_wheel.py
-
-          - name: Verify the committed dependency lock
-            run: uv lock --check
+      - name: Build and smoke-test image
+        run: |
+          docker build -t tool-eval-bench:ci .
+          cp .env.example .env
+          trap 'rm -f .env' EXIT
+          version="$(docker run --rm tool-eval-bench:ci --version)"
+          echo "$version"
+          test "${version#*unknown}" = "$version"
+          docker run --rm tool-eval-bench:ci --help
+          docker run --rm --entrypoint sh tool-eval-bench:ci -c \
+            'test "$(id -u)" != 0 && test ! -e /build/.git && test ! -e /app/.git && touch /app/data/image-write && touch /app/runs/image-write'
+          mount_root="$(mktemp -d)"
+          mkdir -p "$mount_root/data" "$mount_root/runs"
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -v "$mount_root/data:/app/data" \
+            -v "$mount_root/runs:/app/runs" \
+            --entrypoint sh tool-eval-bench:ci -c \
+            'touch /app/data/mount-write && touch /app/runs/mount-write'
+          test -f "$mount_root/data/mount-write"
+          test -f "$mount_root/runs/mount-write"
+          LOCAL_UID="$(id -u)" LOCAL_GID="$(id -g)" docker compose config --quiet
+          worktree="$(mktemp -d)"
+          rmdir "$worktree"
+          git worktree add --detach "$worktree" HEAD
+          docker build \
+            --build-arg BUILD_VERSION="0.0.0+g$(git -C "$worktree" rev-parse --short HEAD)" \
+            -t tool-eval-bench:worktree "$worktree"
+          docker run --rm tool-eval-bench:worktree --version | grep -F '+g'

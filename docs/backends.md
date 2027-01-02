@@ -435,9 +435,12 @@ Practical serving notes:
   repeated request reports them in `usage.prompt_tokens_details.cached_tokens`. A
   request shares cached prompts only with requests that send the same
   `cache_salt`. Verify cold prefill in throughput sweeps through `cached_tokens`.
-- **Token calibration.** Splash's `/tokenize` reads llama.cpp's `content` field
-  and answers HTTP 400 to the `prompt` field the benchmark sends, so throughput
-  and spec-bench calibrate the characters-per-token ratio with probe requests.
+- **Token calibration.** Splash's `/tokenize` uses llama.cpp's `content` payload
+  rather than vLLM's `prompt` payload. On HTTP 400 or 422, the benchmark
+  automatically retries with `{"content": ..., "add_special": true}` and caches
+  the working schema per client, so throughput, spec-bench, and context pressure
+  calibrate directly against Splash's `/tokenize` endpoint instead of falling
+  back to probe requests.
 
 ## Rapid-MLX
 
