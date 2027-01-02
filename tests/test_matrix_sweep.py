@@ -263,6 +263,45 @@ cells:
         )
 
 
+def test_plan_matrix_sweep_rejects_oversized_grid_fast_and_deduplicates_before_capping() -> None:
+    import time
+
+    oversized_doc = {
+        "axes": {
+            "temperature": [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
+            "top_p": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0],
+            "top_k": list(range(10)),
+            "max_tokens": [100 * (i + 1) for i in range(10)],
+            "timeout": [10.0 * (i + 1) for i in range(10)],
+        }
+    }
+    started = time.perf_counter()
+    with pytest.raises(ValueError) as exc_info:
+        plan_matrix_sweep(matrix_file_doc=oversized_doc, max_cells=24, trials=2)
+    elapsed = time.perf_counter() - started
+    assert elapsed < 1.5
+    msg = str(exc_info.value)
+    assert "Matrix sweep expands to 100000 cells (100000 cells x 2 trial(s))" in msg
+    assert "exceeding --max-cells 24" in msg
+    assert "--max-cells 100000" in msg
+
+    # Duplicate axis entries and duplicate explicit profiles collapse BEFORE enforcing max_cells:
+    # raw Cartesian product is 4 * 3 = 12 (> max_cells=4), but deduplicated count is 2 * 2 = 4.
+    dedup_doc = {
+        "defaults": {"backend_kwargs": {"a": 1}},
+        "axes": {"temperature": [0.0, 0.0, 0.7, 0.7]},
+        "cells": [
+            {"name": "first", "effort": "off", "backend_kwargs": {"b": 1}},
+            {"name": "dup_alias", "effort": "none", "backend_kwargs": {"a": 1, "b": 1}},
+            {"name": "second", "effort": "high"},
+        ],
+    }
+    plan = plan_matrix_sweep(matrix_file_doc=dedup_doc, max_cells=4)
+    assert len(plan.cells) == 4
+    assert [c.name for c in plan.cells] == ["first", "second", "first", "second"]
+    assert any("Deduplicated 8 identical cell(s)" in adv for adv in plan.advisories)
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [

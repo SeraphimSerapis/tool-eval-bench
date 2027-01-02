@@ -1671,6 +1671,89 @@ def test_run_functional_probes_concurrent_shared_adapter_order_and_isolation(
     assert len(built) == 2 and closed == 2
 
 
+def test_run_functional_probes_offloads_tokenizer_parse_off_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocking tokenizer lookup/parse runs via asyncio.to_thread and never stalls sibling tool probe."""
+    import asyncio
+    import threading
+    from io import StringIO
+    from types import SimpleNamespace
+
+    from rich.console import Console
+
+    from tool_eval_bench.cli import probe
+    from tool_eval_bench.runner.orchestrator import ToolCallWireProbe
+    from tool_eval_bench.runner.template_probe import ChatTemplateProbe, TemplateProbeCheck
+
+    class _FakeAdapter:
+        async def aclose(self) -> None:
+            return None
+
+    main_thread = threading.current_thread()
+    tokenizer_started = threading.Event()
+    tools_finished = threading.Event()
+    tokenizer_threads: list[threading.Thread] = []
+    seen_special_tokens: list[frozenset[str]] = []
+
+    def blocking_resolve(*_a: object, **_kw: object) -> object:
+        tokenizer_threads.append(threading.current_thread())
+        return SimpleNamespace(path="/fake/tokenizer.json", source="explicit")
+
+    def blocking_extract(_path: object) -> frozenset[str]:
+        tokenizer_threads.append(threading.current_thread())
+        tokenizer_started.set()
+        assert tools_finished.wait(timeout=5.0), (
+            "sibling tool probe was blocked by synchronous tokenizer extraction on event loop"
+        )
+        return frozenset({"<|im_end|>"})
+
+    async def fake_tool_probe(active: object, **kwargs: object) -> ToolCallWireProbe:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 5.0
+        while not tokenizer_started.is_set():
+            assert loop.time() < deadline, "tokenizer worker thread did not start in time"
+            await asyncio.sleep(0)
+        tools_finished.set()
+        return ToolCallWireProbe(parsed=True, arguments_intact=True, detail="ok")
+
+    async def fake_tpl_probe(active: object, **kwargs: object) -> ChatTemplateProbe:
+        tokens = kwargs["special_tokens"]
+        assert isinstance(tokens, frozenset)
+        seen_special_tokens.append(tokens)
+        return ChatTemplateProbe(
+            passed=True,
+            diagnosis="ok",
+            detail="all passed",
+            tokenizer_tokens_checked=len(tokens),
+            checks=(TemplateProbeCheck("tool_replay", True, True, ("A",), "ok"),),
+        )
+
+    monkeypatch.setattr(probe, "build_adapter", lambda *a, **kw: _FakeAdapter())
+    monkeypatch.setattr(probe, "resolve_tokenizer", blocking_resolve)
+    monkeypatch.setattr(probe, "extract_special_tokens", blocking_extract)
+    monkeypatch.setattr(probe, "probe_tool_call_parsing", fake_tool_probe)
+    monkeypatch.setattr(probe, "probe_chat_template_fidelity", fake_tpl_probe)
+
+    buf = StringIO()
+    res = probe.run_functional_probes(
+        Console(file=buf, width=160, no_color=True),
+        "http://localhost:8000/v1",
+        "m",
+        None,
+        check_tools=True,
+        check_template=True,
+        tokenizer="/fake/tokenizer.json",
+    )
+
+    assert res.tool_probe is not None and res.tool_probe.parsed is True
+    assert res.template_probe is not None and res.template_probe.passed is True
+    assert seen_special_tokens == [frozenset({"<|im_end|>"})]
+    assert len(tokenizer_threads) == 2
+    assert all(thread is not main_thread for thread in tokenizer_threads)
+    assert "Checked 1 tokenizer control token(s) (explicit)" in buf.getvalue()
+
+
 def test_preflight_probes_apply_two_step_compatibility_rewrites(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

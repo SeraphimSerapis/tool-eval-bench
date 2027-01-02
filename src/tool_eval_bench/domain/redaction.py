@@ -157,14 +157,25 @@ _OPENER = {")": "(", "]": "[", "}": "{"}
 def _redact_match(match: re.Match[str]) -> str:
     # Prose punctuation and an unbalanced closing bracket belong to the
     # sentence, not the URL: "(see http://h/v1)." keeps its ")." outside.
-    url, tail = match.group(), ""
-    while url:
-        last = url[-1]
-        unbalanced = last in _OPENER and url.count(last) > url.count(_OPENER[last])
-        if last not in _TRAILING_PUNCTUATION and not unbalanced:
+    raw = match.group()
+    end = len(raw)
+    excess: dict[str, int] = {}
+    while end:
+        last = raw[end - 1]
+        if last in _TRAILING_PUNCTUATION:
+            end -= 1
+            continue
+        opener = _OPENER.get(last)
+        if opener is None:
             break
-        url, tail = url[:-1], last + tail
-    return redact_url(url) + tail
+        remaining = excess.get(last)
+        if remaining is None:
+            remaining = raw.count(last, 0, end) - raw.count(opener, 0, end)
+        if remaining <= 0:
+            break
+        excess[last] = remaining - 1
+        end -= 1
+    return redact_url(raw[:end]) + raw[end:]
 
 
 def redact_urls(text: str) -> str:
