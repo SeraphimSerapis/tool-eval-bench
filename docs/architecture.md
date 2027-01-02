@@ -128,9 +128,10 @@ matching and `answer_contains` for [held-out packs](scenario-packs.md).
 
 ### `plugins/` (pluggable benchmarks)
 
-Shared execution, concurrency, ratings, and Markdown helpers live in `_runner.py`, shared
-multiple-choice execution and answer extraction in `_mcq.py`, HuggingFace loading
-(`load_hf_dataset` + REST fallback) in `hf_utils.py`, and registry lookup in `registry.py`:
+Shared execution, concurrency, ratings, and Markdown helpers live in `_runner.py`, shared LaTeX
+`\boxed{...}` and wrapper unwrapping in `_latex.py`, shared multiple-choice execution and answer
+extraction in `_mcq.py`, HuggingFace loading (`load_hf_dataset` + REST fallback) in `hf_utils.py`,
+and registry lookup in `registry.py`:
 
 - `gsm8k/` (`openai/gsm8k`), `mmlu_pro/` (`TIGER-Lab/MMLU-Pro` and `adamallcock/mmlu-pro-clean`), `ifeval/` (`google/IFEval`), `mmlu/` (legacy `cais/mmlu`)
 - `needle/` (`domain/filler.py` long-context retrieval grid)

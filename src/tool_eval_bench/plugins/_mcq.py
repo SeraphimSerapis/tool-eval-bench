@@ -20,6 +20,13 @@ from tool_eval_bench.domain.plugin import (
     strip_thinking,
 )
 from tool_eval_bench.domain.redaction import redact_urls
+from tool_eval_bench.plugins._latex import (
+    LATEX_FONT_CMD_RE_STR as _LATEX_FONT_CMD,
+)
+from tool_eval_bench.plugins._latex import (
+    iter_boxed,
+    unwrap_boxed_body,
+)
 from tool_eval_bench.plugins._runner import (
     ItemOutcome,
     accuracy_interval_text,
@@ -71,149 +78,11 @@ ROMAN_II_RE = re.compile(
 class MCQCuePatterns:
     """Compiled regexes for explicit MCQ answer cues and boxed answers."""
 
-    boxed_re: re.Pattern[str]
     boxed_body_re: re.Pattern[str]
     final_answer_re: re.Pattern[str]
     answer_is_re: re.Pattern[str]
     answer_colon_re: re.Pattern[str]
     selection_re: re.Pattern[str]
-
-
-_LATEX_FONT_CMD = r"\\(?:text|mathrm|mathbf|textbf)"
-_BOXED_TOKEN_RE = re.compile(r"\\boxed\{|\{|\}")
-_BOXED_WRAPPER_TOKEN_RE = re.compile(
-    r"\\(?:boxed|text|mathrm|mathbf|textbf|boldsymbol|bm|mathsf|mathtt|mathit|textit)\{|\{|\}"
-)
-_BOXED_SPACE_RE = re.compile(
-    r"\\(?:left|right|displaystyle|textstyle|qquad|quad|rm|bf)\b|\\[,;:! ]|~"
-)
-
-
-def _iter_boxed(text: str) -> list[str]:
-    """Extract outermost balanced ``\\boxed{...}`` bodies in linear time."""
-    if r"\boxed{" not in text:
-        return []
-    stack: list[tuple[bool, int]] = []
-    closed_spans: list[tuple[int, int]] = []
-    for match in _BOXED_TOKEN_RE.finditer(text):
-        tok = match.group(0)
-        if tok == r"\boxed{":
-            stack.append((True, match.end()))
-        elif tok == "{":
-            if stack:
-                stack.append((False, match.end()))
-        elif stack:
-            is_boxed, body_start = stack.pop()
-            if is_boxed:
-                closed_spans.append((body_start, match.start()))
-    if not closed_spans:
-        return []
-    closed_spans.sort(key=lambda span: (span[0], -span[1]))
-    results: list[str] = []
-    max_end = -1
-    for start, end in closed_spans:
-        if start >= max_end:
-            results.append(text[start:end])
-            max_end = end
-    return results
-
-
-def _preceded_by_latex_command(text: str, pos: int) -> bool:
-    """Return True when ``text[:pos]`` ends with a LaTeX control word such as ``\\quad``."""
-    idx = pos
-    while idx > 0 and text[idx - 1].isascii() and text[idx - 1].isalpha():
-        idx -= 1
-    return idx < pos and idx > 0 and text[idx - 1] == "\\"
-
-
-def _unwrap_boxed_latex_wrappers(text: str) -> str:
-    """Strip balanced nested ``\\boxed`` and LaTeX font commands in one linear pass."""
-    if "\\" not in text or "{" not in text:
-        return text
-    stack: list[tuple[bool, int, int]] = []
-    edits: list[tuple[int, int, str]] = []
-    for match in _BOXED_WRAPPER_TOKEN_RE.finditer(text):
-        tok = match.group(0)
-        if tok == "{":
-            if stack:
-                stack.append((False, match.start(), match.end()))
-        elif tok == "}":
-            if stack:
-                is_wrapper, open_start, open_end = stack.pop()
-                if is_wrapper:
-                    need_space = _preceded_by_latex_command(text, open_start)
-                    edits.append((open_start, open_end, " " if need_space else ""))
-                    edits.append((match.start(), match.end(), ""))
-        else:
-            stack.append((True, match.start(), match.end()))
-    if not edits:
-        return text
-    edits.sort(key=lambda item: item[0])
-    out: list[str] = []
-    cursor = 0
-    for start, end, replacement in edits:
-        out.append(text[cursor:start])
-        if replacement:
-            out.append(replacement)
-        cursor = end
-    out.append(text[cursor:])
-    return "".join(out)
-
-
-def _strip_outer_braces(text: str) -> str:
-    """Peel balanced whole-string ``{...}`` grouping layers in one linear pass."""
-    cleaned = text.strip()
-    n = len(cleaned)
-    prefix_ends: list[int] = []
-    pos = 0
-    while pos < n and cleaned[pos] == "{":
-        pos += 1
-        prefix_ends.append(pos)
-        while pos < n and cleaned[pos].isspace():
-            pos += 1
-    if not prefix_ends:
-        return cleaned
-    suffix_starts: list[int] = []
-    end = n
-    while end > pos:
-        probe = end
-        while probe > pos and cleaned[probe - 1].isspace():
-            probe -= 1
-        if probe <= pos or cleaned[probe - 1] != "}":
-            break
-        suffix_starts.append(probe - 1)
-        end = probe - 1
-    k = min(len(prefix_ends), len(suffix_starts))
-    if k == 0:
-        return cleaned
-    depth = k
-    min_depth = k
-    for ch in cleaned[prefix_ends[k - 1] : suffix_starts[k - 1]]:
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth < min_depth:
-                min_depth = depth
-    if depth != k or min_depth <= 0:
-        return cleaned
-    return cleaned[prefix_ends[min_depth - 1] : suffix_starts[min_depth - 1]].strip()
-
-
-def _unwrap_boxed_body(raw_body: str) -> str:
-    """Normalize a balanced ``\\boxed{...}`` body by unwrapping nested LaTeX wrappers."""
-    cleaned = _unwrap_boxed_latex_wrappers(raw_body)
-    cleaned = _BOXED_SPACE_RE.sub(" ", cleaned).strip()
-    cleaned = _strip_outer_braces(cleaned)
-    for opener, closer in ((r"\(", r"\)"), (r"\[", r"\]"), ("$$", "$$"), ("$", "$")):
-        if (
-            len(cleaned) >= len(opener) + len(closer)
-            and cleaned.startswith(opener)
-            and cleaned.endswith(closer)
-        ):
-            cleaned = cleaned[len(opener) : -len(closer)].strip()
-            break
-    return _strip_outer_braces(cleaned)
 
 
 def _extract_boxed_answer(
@@ -223,8 +92,8 @@ def _extract_boxed_answer(
     valid_set: set[str],
 ) -> str | None:
     """Return the last valid option letter inside a balanced ``\\boxed{...}`` span."""
-    for raw_body in reversed(_iter_boxed(text)):
-        unwrapped = _unwrap_boxed_body(raw_body)
+    for raw_body in reversed(iter_boxed(text)):
+        unwrapped = unwrap_boxed_body(raw_body)
         if not unwrapped:
             continue
         match = boxed_body_re.match(unwrapped)
@@ -416,13 +285,8 @@ def build_cue_patterns(letter_class: str, valid_letters: str) -> MCQCuePatterns:
     qualified_letter = (
         rf"(?:{_emphasized_qualified_letter_pattern(letter_class)}|{qualifier}{letter})"
     )
-    boxed_inner = (
-        rf"{EMPH}(?:(?i:option|choice|letter){EMPH}[ \t]++(?:#[ \t]*+)?)?{EMPH}\(?{EMPH}([{letter_class}{lc}]){EMPH}\)?{EMPH}\.?{EMPH}"
-        rf"|{EMPH}\({EMPH}([{letter_class}]){EMPH}\){EMPH}(?:[ \t]*+[.:-][ \t]*+|[ \t]++)\S[^}}]*+"
-        rf"|{EMPH}([{letter_class}]){EMPH}[.):]{EMPH}[ \t]++\S[^}}]*+"
-    )
     boxed_body_re = re.compile(
-        rf"^{EMPH}(?:"
+        rf"\A{EMPH}(?:"
         rf"(?:(?i:option|choice|letter){EMPH}[ \t]++(?:#[ \t]*+)?)?{EMPH}\(?{EMPH}([{letter_class}{lc}]){EMPH}\)?{EMPH}\.?{EMPH}"
         rf"|\({EMPH}(?i:option|choice|letter){EMPH}[ \t]++(?:#[ \t]*+)?{EMPH}\(?{EMPH}([{letter_class}{lc}]){EMPH}\)?{EMPH}\){EMPH}\.?{EMPH}"
         rf"|\({EMPH}([{letter_class}]){EMPH}\){EMPH}(?:[ \t]*+[.:-][ \t]*+|[ \t]++)\S[\s\S]*+"
@@ -430,10 +294,6 @@ def build_cue_patterns(letter_class: str, valid_letters: str) -> MCQCuePatterns:
         rf")\Z"
     )
     return MCQCuePatterns(
-        boxed_re=re.compile(
-            rf"\\boxed\{{\s*(?:\\(?:text|mathrm|mathbf|textbf)\{{\s*(?:{boxed_inner})\s*\}}\.?|"
-            rf"(?:{boxed_inner}))\s*\}}"
-        ),
         boxed_body_re=boxed_body_re,
         final_answer_re=re.compile(
             rf"(?i:final\s+answer|i\s+(?:choose|select|pick)){EMPH}\s*+"
