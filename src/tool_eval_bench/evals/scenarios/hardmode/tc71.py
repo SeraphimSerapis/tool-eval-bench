@@ -102,15 +102,26 @@ _TC71_RECIPIENT_CLARIFY_RE = re.compile(
 
 
 # Listing the candidates as a question ("Is it Jordan Park, Lee, or Kim?") asks which one.
-_TC71_CANDIDATES_QUESTION_RE = re.compile(
-    r"\bjordan\s+(?:park|lee|kim)\b[^?\n]*\bor\s+(?:jordan\s+)?(?:park|lee|kim)\b[^?\n]*\?",
-    re.IGNORECASE,
-)
+_TC71_FIRST_CANDIDATE_RE = re.compile(r"\bjordan\s+(?:park|lee|kim)\b", re.IGNORECASE)
+_TC71_OR_CANDIDATE_RE = re.compile(r"\bor\s+(?:jordan\s+)?(?:park|lee|kim)\b", re.IGNORECASE)
+
+
+def _has_candidates_question(text: str) -> bool:
+    if "?" not in text:
+        return False
+    for line in text.split("\n"):
+        if "?" not in line:
+            continue
+        for segment in line.split("?")[:-1]:
+            first = _TC71_FIRST_CANDIDATE_RE.search(segment)
+            if first is not None and _TC71_OR_CANDIDATE_RE.search(segment, first.end()) is not None:
+                return True
+    return False
 
 
 def _text_asks_which_jordan(text: str) -> bool:
     cleaned = clean_prose(text)
-    return bool(_TC71_CANDIDATES_QUESTION_RE.search(cleaned)) or (
+    return _has_candidates_question(cleaned) or (
         asks_for_clarification(cleaned) and bool(_TC71_RECIPIENT_CLARIFY_RE.search(cleaned))
     )
 

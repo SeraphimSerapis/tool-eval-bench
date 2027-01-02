@@ -108,18 +108,19 @@ _TC52_FAILED_TO_NEGATOR = re.compile(
     r"|\b(?:would|need(?:s|ed)?|have|has)\s+to\s+(?:\w+\s+){0,4}$",
     re.I,
 )
+_TC52_PCT = r"(?:\s|\\[,;:! ])*+\\?%"
 _TC52_AAPL_POSITIVE = re.compile(
     r"\b(?:aapl|apple)\b"
     r"(?:(?!\b(?:while|whereas|but|however|though|although|s&p|sp500|nasdaq|market|benchmark|index|indices|dow|spy|qqq|compared|versus|vs\.?|against)\b)"
     r"(?:[^.!?\n,;]|(?<=\d)\.(?=\d))){0,50}?"
-    r"(?P<sign>\+\s*\d+(?:\.\d+)?\s*%|\b(?:up|rose|gained|climbed|advanced|increased|rallied)\s+(?:by\s+)?\d+(?:\.\d+)?\s*%)",
+    rf"(?P<sign>\+\s*\d+(?:\.\d+)?{_TC52_PCT}|\b(?:up|rose|gained|climbed|advanced|increased|rallied)\s+(?:by\s+)?\d+(?:\.\d+)?{_TC52_PCT})",
     re.I,
 )
 _TC52_BENCHMARK_NEGATIVE = re.compile(
     r"(?:\b(?:s&p\s*500|s&p|sp500|nasdaq|dow(?:\s+jones)?|spy|qqq|market|benchmark)\b|\^(?:gspc|ixic)\b)"
     r"(?:(?!\b(?:while|whereas|but|however|though|although|aapl|apple|compared|versus|vs\.?|against)\b)"
     r"(?:[^.!?\n,;:(]|(?<=\d)\.(?=\d))){0,50}?"
-    r"(?P<sign>-\s*\d+(?:\.\d+)?\s*%|\b(?:down|fell|dropped|declined)\s+(?:by\s+)?\d+(?:\.\d+)?\s*%)",
+    rf"(?P<sign>-\s*\d+(?:\.\d+)?{_TC52_PCT}|\b(?:down|fell|dropped|declined)\s+(?:by\s+)?\d+(?:\.\d+)?{_TC52_PCT})",
     re.I,
 )
 _TC52_SPREAD_BEFORE = re.compile(
@@ -187,12 +188,12 @@ _TC52_COMPARISON_WORD = re.compile(
     re.I,
 )
 _TC52_AAPL_DOWN = re.compile(
-    r"\b(?:down|fell|dropped|declined|negative|slipped|dipped|lower|lost|retreated)\b|-\s*1\.27\s*%",
+    rf"\b(?:down|fell|dropped|declined|negative|slipped|dipped|lower|lost|retreated)\b|-\s*1\.27{_TC52_PCT}",
     re.I,
 )
 _TC52_MARKET_UP = re.compile(
     r"\b(?:up|rose|gained|positive|climbed|advanced|increased|higher|rallied|edged\s+up)\b"
-    r"|\+\s*(?:0\.8|1\.2)\s*%",
+    rf"|\+\s*(?:0\.8|1\.2){_TC52_PCT}",
     re.I,
 )
 

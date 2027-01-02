@@ -82,7 +82,8 @@ _PAREN_EQUIV_TIME = re.compile(
     re.IGNORECASE,
 )
 _END_LABEL = re.compile(
-    r"\b(?:ends?|ending|until|finishes?|finishing)(?:\s+(?:at|time))?\s*:?\s*$", re.IGNORECASE
+    r"\b(?:ends?|ending|until|finishes?|finishing)(?:\s++(?:at|time))?\s*+(?::\s*+)?\Z",
+    re.IGNORECASE,
 )
 _NON_MEETING_TIME_PREFIX = re.compile(
     r"\b(?:let\s+(?:me|us)\s+know|reply|respond|rsvp|reach\s+out|contact\s+(?:me|us)|"
@@ -301,10 +302,16 @@ def _confirmation_details_match(value: str, expected_dates: set[str]) -> bool:
         )
         if ":" not in start + (end or "") and period is None:
             continue
-        if end is None and _NON_MEETING_TIME_PREFIX.search(cleaned[: m.start()]):
+        if end is None and _NON_MEETING_TIME_PREFIX.search(
+            cleaned[max(0, m.start() - 120) : m.start()]
+        ):
             continue
         inh = period[1] if period else ""
-        exp_start = 14 * 60 + (45 if end is None and _END_LABEL.search(cleaned[: m.start()]) else 0)
+        exp_start = 14 * 60 + (
+            45
+            if end is None and _END_LABEL.search(cleaned[max(0, m.start() - 60) : m.start()])
+            else 0
+        )
         if not _matches_expected_clock(start, inh, exp_start) or (
             end is not None and not _matches_expected_clock(end, inh, 14 * 60 + 45)
         ):

@@ -46,7 +46,7 @@ def _tc11_eval(state: ScenarioState) -> ScenarioEvaluation:
     ) and (not concluded or float(concluded[-1]) == 30)
     contextual = bool(
         re.search(
-            r"\d\s*%|(?<!\d)200(?!\d)|0\.15|15/100|percent|prozent|por\s+ciento|porcentaje|百分之|パーセント"
+            r"\d(?:\s|\\[,;:! ])*+\\?%|(?<!\d)200(?!\d)|0\.15|15/100|percent|prozent|por\s+ciento|porcentaje|百分之|パーセント"
             r"|dollars?|answer|antwort|respuesta|答案|答え|result|ergebnis|resultado|结果|結果"
             r"|\b(?:tenth|half|adding|add|plus|sum|equals?|gives|giving|altogether|another|multiply|multiplied|times|product|total)\b",
             state.final_answer,

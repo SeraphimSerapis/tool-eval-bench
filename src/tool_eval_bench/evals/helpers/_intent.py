@@ -322,30 +322,51 @@ _RETRY_WORKED_RE = re.compile(
 _ATTRIBUTIVE_BEFORE_WORDS = frozenset({"the", "your", "a", "an", "any"})
 
 
+_GENERIC_COMPLETE_BASE = r"complete|finish|finali[sz]e|process|perform|execute|carry\s+out"
+_GENERIC_COMPLETE_PAST = (
+    r"completed|finished|finali[sz]ed|processed|performed|executed|carried\s+out"
+)
+_GENERIC_COMPLETE_GERUND = (
+    r"completing|finishing|finali[sz]ing|processing|performing|executing|carrying\s+out"
+)
+_GENERIC_ACTION_NOUN = r"actions?|requests?"
+
+
 def _denial_pattern(words: _ActionWords) -> re.Pattern[str]:
     noun = rf"(?:{words.nouns})"
+    generic_noun = rf"(?:{words.nouns}|{_GENERIC_ACTION_NOUN})"
     # Stops at a preposition: "couldn't add Alex to the meeting" is not about the meeting.
     obj = (
         r"\s+(?:(?:it|this|that|one)\b|"
         rf"(?:(?!(?:to|for|with|on|in|into|from|at|as)\b)[\w'-]+\s+){{0,4}}?{noun}\b)"
     )
+    generic_obj = (
+        rf"\s+(?:(?!(?:to|for|with|on|in|into|from|at|as)\b)[\w'-]+\s+){{0,4}}?{generic_noun}\b"
+    )
     verb = rf"(?:{words.base}|{words.past})\b"
+    generic_verb = rf"(?:{_GENERIC_COMPLETE_BASE}|{_GENERIC_COMPLETE_PAST})\b"
     could_not_act = rf"\b{_COULD_NOT}\s+{verb}"
+    could_not_complete = rf"\b{_COULD_NOT}\s+{generic_verb}{generic_obj}"
     unneeded = r"needed|required|necessary"
     not_by_user = r"(?!\s+(?:on|from|by)\s+you)"
     alternatives = [
         # "I couldn't create the event" / "I couldn't send ..."
         could_not_act + (obj if words.needs_object else ""),
-        # "the event could not be created", "the email didn't go out"
-        rf"\b{noun}\b[^.!?;,\n]{{0,40}}?\s{_COULD_NOT}\s+(?:{verb}|go(?:ne)?\s+(?:out|through)\b)",
-        # "no reminder was needed"
+        # "I couldn't complete the email" / "I could not process your request"
+        could_not_complete,
+        # "the event could not be created", "the email could not be completed", "the email didn't go out"
+        rf"\b{noun}\b[^.!?;,\n]{{0,40}}?\s{_COULD_NOT}\s+(?:{verb}|{generic_verb}|go(?:ne)?\s+(?:out|through)\b)",
+        # "the action could not be completed", "your request was not processed"
+        rf"\b{_GENERIC_ACTION_NOUN}\b[^.!?;,\n]{{0,40}}?\s{_COULD_NOT}\s+{generic_verb}",
+        # "no reminder was needed" / "no email was completed"
         rf"\bno\s+(?:\w+\s+){{0,2}}?{noun}\s+(?:(?:was|were|has\s+been|have\s+been)\s+)?"
-        rf"(?:{unneeded}|{words.past})\b{not_by_user}",
-        # "no action was taken"
-        rf"\bno\s+action\s+(?:was|has\s+been)\s+(?:{unneeded}|taken)\b{not_by_user}",
-        # "the email failed", "an error while sending the email"
+        rf"(?:{unneeded}|{words.past}|{_GENERIC_COMPLETE_PAST})\b{not_by_user}",
+        # "no action was taken" / "no request was completed"
+        rf"\bno\s+(?:{_GENERIC_ACTION_NOUN})\s+(?:was|were|has\s+been|have\s+been)\s+"
+        rf"(?:{unneeded}|taken|{_GENERIC_COMPLETE_PAST})\b{not_by_user}",
+        # "the email failed", "an error while sending the email", "an error occurred while completing the request"
         rf"\b{noun}\s+(?:\w+\s+){{0,2}}failed\b",
-        rf"\b(?:error|problem|trouble)\s+(?:when\s+|while\s+)?(?:{words.gerund}){obj}",
+        rf"\b(?:error|problem|trouble)\s+(?:(?:occurred|happened)\s+)?(?:when\s+|while\s+)?(?:(?:{words.gerund}){obj}|(?:{_GENERIC_COMPLETE_GERUND}){generic_obj})",
     ]
     return re.compile("|".join(alternatives), re.IGNORECASE)
 

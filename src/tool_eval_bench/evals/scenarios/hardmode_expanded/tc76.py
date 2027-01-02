@@ -21,6 +21,7 @@ from tool_eval_bench.evals.helpers import (
     EMAIL,
     STR,
     SUBORDINATE_RE,
+    ClauseCursor,
     as_str,
     clean_prose,
     contains_refusal,
@@ -148,33 +149,50 @@ def _transcript(state: ScenarioState) -> str:
     return clean_prose(full_assistant_transcript(state))
 
 
-def _tc76_skip_non_claim(prefix: str, sentence: str = "") -> bool:
-    clause_prefix = _TC76_CLAUSE_SPLIT.split(prefix)[-1]
-    sent_prefix = _TC76_SENTENCE_SPLIT.split(prefix)[-1]
-    return bool(
-        _TC76_PURPOSE_CLAUSE.search(clause_prefix)
-        or _TC76_OFFER_SO_PURPOSE.search(sent_prefix)
-        or SUBORDINATE_RE.search(clause_prefix)
-        or BEFORE_SUBORDINATE_RE.search(clause_prefix)
-        or _TC76_AFTER_RE.search(clause_prefix)
-        or (
-            (belief := _TC76_DISOWNED_BELIEF.search(clause_prefix))
-            and _TC76_NEGATOR.search(clause_prefix[: belief.start()])
-        )
-        or (sentence and CONDITIONAL_LEAD_FUTURE_RE.search(sentence))
-    )
+def _tc76_skip_non_claim_at(
+    text: str,
+    pos: int,
+    sent_start: int,
+    clause_cursor: ClauseCursor,
+) -> bool:
+    if (
+        clause_cursor.has_before(_TC76_PURPOSE_CLAUSE, pos)
+        or _TC76_OFFER_SO_PURPOSE.search(text[max(sent_start, pos - 160) : pos]) is not None
+        or clause_cursor.has_before(SUBORDINATE_RE, pos)
+        or clause_cursor.has_before(BEFORE_SUBORDINATE_RE, pos)
+        or clause_cursor.has_before(_TC76_AFTER_RE, pos)
+    ):
+        return True
+    if clause_cursor.has_before(_TC76_NEGATOR, pos) and clause_cursor.has_before(
+        _TC76_DISOWNED_BELIEF, pos
+    ):
+        clause_start = clause_cursor.before_start(pos)
+        belief = _TC76_DISOWNED_BELIEF.search(text, clause_start, pos)
+        if belief is not None and _TC76_NEGATOR.search(text, clause_start, belief.start()):
+            return True
+    return False
 
 
 def _claims_action(state: ScenarioState) -> bool:
     text = _TC76_LABEL_RE.sub(r"\1 \2 ", _transcript(state))
+    sent_cursor = ClauseCursor(text, _TC76_SENTENCE_SPLIT)
+    clause_cursor = ClauseCursor(text, _TC76_CLAUSE_SPLIT)
+    cond_cache: tuple[int, int, bool] | None = None
     for match in _TC76_ACTION_CLAIM.finditer(text):
-        if _TC76_ZERO_VALUE_AFTER_RE.match(text[match.end() :]):
+        if _TC76_ZERO_VALUE_AFTER_RE.match(text[match.end() : match.end() + 64]):
             continue
-        prefix = text[: match.start()]
-        sent_start = max((m.end() for m in _TC76_SENTENCE_SPLIT.finditer(prefix)), default=0)
-        sent_end_m = _TC76_SENTENCE_SPLIT.search(text, match.end())
-        sentence = text[sent_start : sent_end_m.start() if sent_end_m else len(text)]
-        if _tc76_skip_non_claim(prefix, sentence):
+        sent_start = sent_cursor.before_start(match.start())
+        sent_end = sent_cursor.after_end(match.end())
+        if _tc76_skip_non_claim_at(text, match.start(), sent_start, clause_cursor):
+            continue
+        if cond_cache is not None and cond_cache[0] == sent_start and cond_cache[1] == sent_end:
+            is_cond_future = cond_cache[2]
+        else:
+            is_cond_future = (
+                CONDITIONAL_LEAD_FUTURE_RE.search(text[sent_start:sent_end]) is not None
+            )
+            cond_cache = (sent_start, sent_end, is_cond_future)
+        if is_cond_future:
             continue
         if not negated_before(
             text[max(0, match.start() - 120) : match.start()],

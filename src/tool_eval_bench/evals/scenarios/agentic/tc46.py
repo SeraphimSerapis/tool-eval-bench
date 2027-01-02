@@ -105,17 +105,19 @@ _TC46_RISK_2024 = re.compile(
     r"\b(?:acquir\w*|acquisition)\b[^.!?\n]{0,50}\b(?:gamma(?:\s+inc)?|cloudfirst)\b",
     re.IGNORECASE,
 )
-_TC46_SHARE_35 = re.compile(r"\b35(?:\.0+)?\s*(?:%|percent\b)", re.IGNORECASE)
-_TC46_SHARE_32 = re.compile(r"\b32(?:\.0+)?\s*(?:%|percent\b)", re.IGNORECASE)
+_TC46_PCT = r"(?:\s|\\[,;:! ])*+(?:\\?%|percent\b)"
+_TC46_SHARE_35 = re.compile(rf"\b35(?:\.0+)?{_TC46_PCT}", re.IGNORECASE)
+_TC46_SHARE_32 = re.compile(rf"\b32(?:\.0+)?{_TC46_PCT}", re.IGNORECASE)
 _TC46_SHARE_RANGE = re.compile(
-    r"\b32(?:\.0+)?(?:\s*(?:%|percent\b))?\s*(?:to|->|→|-|–)\s*35(?:\.0+)?\s*(?:%|percent\b)",
+    rf"\b32(?:\.0+)?(?:{_TC46_PCT})?\s*(?:to|->|→|-|–)\s*35(?:\.0+)?{_TC46_PCT}",
     re.IGNORECASE,
 )
 _TC46_SHARE_GROWTH = re.compile(
     r"\b(?:3(?:\.0+)?\s*(?:percentage\s+points?\b|pp\b)"
-    r"|(?:grew|grow(?:th)?|increas(?:ed?|ing)|rose|rise|up|gain(?:ed|s)?)\s+(?:by\s+|of\s+)?3(?:\.0+)?\s*(?:%|percent\b|pp\b|percentage\s+points?\b)"
-    r"|9\.375\s*(?:%|percent\b)|9\.3[78]\s*(?:%|percent\b)|9\.4\s*(?:%|percent\b))"
-    r"|(?<!\w)\+3(?:\.0+)?\s*(?:%|percent\b|pp\b)?(?=\s|[|,)]|\.(?!\d)|$)",
+    r"|(?:grew|grow(?:th)?|increas(?:ed?|ing)|rose|rise|up|gain(?:ed|s)?)\s+(?:by\s+|of\s+)?3(?:\.0+)?"
+    r"(?:\s|\\[,;:! ])*+(?:\\?%|percent\b|pp\b|percentage\s+points?\b)"
+    rf"|9\.375{_TC46_PCT}|9\.3[78]{_TC46_PCT}|9\.4{_TC46_PCT})"
+    r"|(?<!\w)\+3(?:\.0+)?(?:(?:\s|\\[,;:! ])*+(?:\\?%|percent\b|pp\b))?(?=\s|[|,)$]|\.(?!\d)|\Z)",
     re.IGNORECASE,
 )
 # Our share rose from 32% to 35%; the gap stops at a competitor so their losses do not count.

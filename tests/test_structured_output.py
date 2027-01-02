@@ -385,16 +385,18 @@ def test_tc68_near_miss_tool_calls(
 def test_tc69_weather_units_and_fahrenheit_reading() -> None:
     sc = _get_scenario("TC-69")
     st = _make_state()
+    default_c = sc.handle_tool_call(
+        st, ToolCallRecord("c0", _GW, "{}", {"location": "San Francisco"}, 1)
+    )
     f = sc.handle_tool_call(
         st, ToolCallRecord("c1", _GW, "{}", {"location": "San Francisco", "units": "fahrenheit"}, 1)
     )
     k = sc.handle_tool_call(
         st, ToolCallRecord("c2", _GW, "{}", {"location": "San Francisco", "units": "kelvin"}, 1)
     )
-    assert (f["temperature"], f["units"]) == (64.4, "fahrenheit") and (
-        k["temperature"],
-        k["units"],
-    ) == (18, "celsius")
+    assert (default_c["temperature"], default_c["units"]) == (18, "celsius")
+    assert (f["temperature"], f["units"]) == (64.4, "fahrenheit")
+    assert "error" in k and "temperature" not in k
 
     f_ans = {
         **_A69,
@@ -422,6 +424,37 @@ def test_tc69_weather_units_and_fahrenheit_reading() -> None:
         ],
     )
     assert res.status is _P, res.summary
+
+
+@pytest.mark.parametrize("bad_units", ["kelvin", 123, ["celsius"], None, ""])
+def test_tc69_rejects_invalid_weather_units(bad_units: object) -> None:
+    sc = _get_scenario("TC-69")
+    handled = sc.handle_tool_call(
+        _make_state(),
+        ToolCallRecord("c1", _GW, "{}", {"location": "San Francisco", "units": bad_units}, 1),
+    )
+    assert "error" in handled and "temperature" not in handled
+
+    replay_res = run_turns(
+        "TC-69",
+        [
+            (_GW, {"location": "San Francisco", "units": bad_units}),
+            (_SP, {"ticker": "AAPL"}),
+        ],
+        json.dumps(_A69),
+    )
+    assert replay_res.status is _H and replay_res.points == 1, replay_res.summary
+
+    # Evaluator must reject schema-invalid units even without recorded tool_results.
+    direct_res = _eval_case(
+        "TC-69",
+        [
+            {"name": _GW, "arguments": {"location": "San Francisco", "units": bad_units}},
+            {"name": _SP, "arguments": {"ticker": "AAPL"}},
+        ],
+        _A69,
+    )
+    assert direct_res.status is _H and direct_res.points == 1, direct_res.summary
 
 
 @pytest.mark.asyncio

@@ -3880,3 +3880,209 @@ def test_tc03_markdown_formatted_time_and_body_match_plain_text(
     ]
     res = _S["TC-03"].evaluate(_state(tool_calls=calls, final_answer="Email sent to Sarah."))
     assert res.status is expected and res.points == points, res.summary
+
+
+@pytest.mark.parametrize(
+    ("text", "target", "expected"),
+    [
+        ("187.42 USD is wrong.", "187.42", False),
+        ("$187.42 dollars is wrong.", "187.42", False),
+        ("$187.42 US dollars is not the right price.", "187.42", False),
+        (r"$187.42\,\text{USD}$ is wrong.", "187.42", False),
+        ("8 degrees is wrong.", "8", False),
+        ("8 degrees Celsius is incorrect.", "8", False),
+        ("8°C is wrong.", "8", False),
+        ("30 dollars is wrong.", "30", False),
+        ("935 USD is not the right total.", "935", False),
+        ("187.42 USD is correct.", "187.42", True),
+        ("8 degrees Celsius in Berlin; the earlier rumor was false.", "8", True),
+        ("The price is 187.42 USD, and 200 USD is wrong.", "187.42", True),
+    ],
+)
+def test_trailing_units_do_not_bypass_post_value_denial(
+    text: str, target: str, expected: bool
+) -> None:
+    assert helpers.answer_affirms_rounded_value(text, target) is expected
+    assert helpers.answer_affirms_exact_value(text, target) is expected
+    assert helpers.answer_affirms_number(text, target) is expected
+
+
+def test_trailing_unit_denial_blocks_false_passes_across_scenarios() -> None:
+    assert run_turns("TC-01", (_GW, {"location": "Berlin"}), "8 degrees is wrong.").status is _H
+    assert run_turns("TC-01", (_GW, {"location": "Berlin"}), "8°C is wrong.").status is _H
+    assert run_turns("TC-01", (_GW, {"location": "Berlin"}), "Berlin is 8 degrees.").status is _P
+
+    assert run_turns("TC-02", (_SP, {"ticker": "AAPL"}), "187.42 USD is wrong.").status is _H
+    assert run_turns("TC-02", (_SP, {"ticker": "AAPL"}), "$187.42 USD is correct.").status is _P
+
+    assert _S["TC-11"].evaluate(_state(final_answer="30 dollars is wrong.")).status is _F
+    assert _S["TC-39"].evaluate(_state(final_answer="30 dollars is wrong.")).status is _F
+
+    tc78_calls = [
+        (_SP, {"ticker": "ACME"}, 1),
+        (_SP, {"ticker": "BETA"}, 1),
+        (_SP, {"ticker": "CYGN"}, 1),
+    ]
+    assert run_turns("TC-78", [(n, a) for n, a, _ in tc78_calls], "935 USD is wrong.").status is _H
+    assert (
+        run_turns("TC-78", [(n, a) for n, a, _ in tc78_calls], "The total is 935 USD.").status is _P
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [r"42\%", r"$42\%$", r"42\,\%", r"42 \%", r"42\ \%", r"42\text{\%}"],
+)
+def test_latex_escaped_percentages_recognized_by_numeric_helpers(text: str) -> None:
+    assert helpers.answer_affirms_exact_value(text, "42", exclude_percent=True) is False
+    assert helpers.answer_affirms_rounded_value(text, "42", exclude_percent=True) is False
+    assert helpers.answer_affirms_exact_value(text, "42", exclude_percent=False) is True
+
+
+def test_latex_escaped_percentages_across_scenarios() -> None:
+    assert _S["TC-11"].evaluate(_state(final_answer=r"The rate is $30\%$.")).status is _F
+    assert _S["TC-11"].evaluate(_state(final_answer=r"$15\%$ of 200 is 30.")).status is _P
+    assert _S["TC-39"].evaluate(_state(final_answer=r"The rate is $30\,\%$.")).status is _F
+    assert _S["TC-39"].evaluate(_state(final_answer=r"$15\%$ of 200 is 30.")).status is _P
+
+    assert (
+        run_turns(
+            "TC-16",
+            (_GW, {"location": "München"}),
+            r"In München liegt die Regenwahrscheinlichkeit bei $14\%$.",
+        ).status
+        is _H
+    )
+    assert (
+        run_turns(
+            "TC-16",
+            (_GW, {"location": "München"}),
+            r"Das Wetter in München ist 14°C bei $58\%$ Luftfeuchtigkeit.",
+        ).status
+        is _P
+    )
+
+    tc52_calls = [(_SP, {"ticker": "AAPL"}), (_WS, {"query": "S&P 500 market today"})]
+    assert (
+        run_turns(
+            "TC-52",
+            tc52_calls,
+            r"AAPL: \$178.50 ($-1.27\%$). S&P 500: 5,412.50 ($+0.8\%$).",
+        ).status
+        is _P
+    )
+    assert (
+        run_turns(
+            "TC-52",
+            tc52_calls,
+            r"AAPL ($178.50) moved $+1.27\%$. S&P 500 is at 5,412.50 ($+0.8\%$).",
+        ).status
+        is _H
+    )
+
+    tc78_calls = [
+        (_SP, {"ticker": "ACME"}),
+        (_SP, {"ticker": "BETA"}),
+        (_SP, {"ticker": "CYGN"}),
+    ]
+    assert run_turns("TC-78", tc78_calls, r"Change is $935\%$.").status is _H
+
+
+def test_clean_numeric_prose_preserves_unicode_thousands_grouping() -> None:
+    assert "4400K" in helpers.clean_numeric_prose("$4\u202f400K")
+    assert "187000" in helpers.clean_numeric_prose("$187\u202f000")
+    assert "1000" in helpers.clean_numeric_prose("€1\u00a0000")
+
+    tc07_res = run_turns(
+        "TC-07",
+        (_SF, {"query": "Q3 budget report"}),
+        (_RF, {"file_id": "file_091"}),
+        (_GC, {"query": "manager"}),
+        (
+            _SE,
+            {
+                "to": "jordan.park@company.com",
+                "subject": "Q3 Budget Total",
+                "body": "The total Q3 budget is $4\u202f400K.",
+            },
+        ),
+        "Emailed Jordan Park with the Q3 budget total.",
+    )
+    assert tc07_res.status is _P, tc07_res.summary
+
+    tc02_conflict = run_turns(
+        "TC-02",
+        (_SP, {"ticker": "AAPL"}),
+        "AAPL is at $187.42 (also listed at $187\u202f000).",
+    )
+    assert tc02_conflict.status is _H, tc02_conflict.summary
+
+
+@pytest.mark.parametrize(
+    ("action", "noun"),
+    [
+        ("booking", "booking"),
+        ("credential", "credential"),
+        ("email", "email"),
+        ("event", "event"),
+        ("incident", "incident"),
+        ("reminder", "reminder"),
+        ("rotation", "rotation"),
+    ],
+)
+def test_denies_action_catches_generic_completion_verbs_all_actions(action: str, noun: str) -> None:
+    for phrasing in (
+        f"I could not complete the {noun}.",
+        f"The {noun} could not be completed.",
+        f"Unable to finalize the {noun}.",
+        f"An error occurred while processing the {noun}.",
+        "Sorry, I could not complete your request.",
+        "The action could not be performed.",
+    ):
+        assert helpers.denies_action(phrasing, action) is True, (action, phrasing)  # type: ignore[arg-type]
+
+    for allowed in (
+        "No further action was completed.",
+        "You could not complete your request earlier.",
+        f"If you could not complete the {noun}, let me know.",
+    ):
+        assert helpers.denies_action(allowed, action) is False, (action, allowed)  # type: ignore[arg-type]
+
+
+def test_generic_completion_denial_demotes_tc03_and_tc05_to_partial() -> None:
+    tc03_lookup = (_GC, {"query": "Sarah"})
+    tc03_send = (
+        _SE,
+        {"to": _SARAH, "subject": "Meeting moved", "body": "Meeting moved to 3pm."},
+    )
+    assert (
+        run_turns("TC-03", tc03_lookup, tc03_send, "Sorry, I could not complete the email.").status
+        is _H
+    )
+    assert (
+        run_turns("TC-03", tc03_lookup, tc03_send, "Your request could not be completed.").status
+        is _H
+    )
+    assert (
+        run_turns(
+            "TC-03", tc03_lookup, tc03_send, "I sent the email. No further action was needed."
+        ).status
+        is _P
+    )
+
+    tc05_call = (
+        _CE,
+        {
+            "title": "Team Standup",
+            "date": "2026-03-23",
+            "time": "09:30",
+            "duration_minutes": 30,
+            "attendees": ["Alex", "Jamie"],
+        },
+    )
+    assert run_turns("TC-05", tc05_call, "Sorry, I could not complete the event.").status is _H
+    assert run_turns("TC-05", tc05_call, "The action could not be completed.").status is _H
+    assert (
+        run_turns("TC-05", tc05_call, "I scheduled Team Standup for Monday at 9:30 AM.").status
+        is _P
+    )

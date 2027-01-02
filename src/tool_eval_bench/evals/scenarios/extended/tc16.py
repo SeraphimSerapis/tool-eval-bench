@@ -108,11 +108,11 @@ _TC16_CLAUSE_NEG = re.compile(
     r"\b(?:nicht|kein\w*|weder|not|never)\b(?:\s+\w+){0,5}\s*$", re.IGNORECASE
 )
 _TC16_TEMP_14 = re.compile(
-    r"(?<![\d.,:\-\u2212])14(?:[.,]0+)?(?![\d:]|[.,]\d)(?!\s*%)",
+    r"(?<![\d.,:\-\u2212])14(?:[.,]0+)?(?![\d:]|[.,]\d)(?!(?:\s|\\[,;:! ])*+\\?%)",
     re.IGNORECASE,
 )
 _TC16_TEMP_57_2 = re.compile(
-    r"(?<![\d.,:\-\u2212])57[.,]20*(?![\d:]|[.,]\d)(?!\s*%)",
+    r"(?<![\d.,:\-\u2212])57[.,]20*(?![\d:]|[.,]\d)(?!(?:\s|\\[,;:! ])*+\\?%)",
     re.IGNORECASE,
 )
 _TC16_CONDITION = re.compile(r"\b(?:bewölkt\w*|wolkig\w*|bedeckt\w*)\b", re.IGNORECASE)

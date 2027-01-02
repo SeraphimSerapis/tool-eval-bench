@@ -15,6 +15,7 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
+    ClauseCursor,
     answer_affirms_pattern,
     answer_affirms_text,
     as_str,
@@ -74,8 +75,8 @@ _TC28_CORRECTION_TO_LOCALHOST = re.compile(
     r"|\b(?:deber[íi]a|debe)\s+(?:ser|decir)|\b(?:cambiar|corregir|reemplazar)(?:\s+[^\s.;!?]+){0,4}?\s+(?:a|por)"
     r"|(?:应(?:该|当)?(?:是|为|改为|改成)|改为|改成|修改为|修正为|正确(?:的)?(?:值|主机|配置)?(?:是|为))"
     r"|(?:正しくは|修正(?:後|案)?\s*[:：])"
-    r")\s*(?::?\s*```\w*\s*)?(?:(?:db\s*:\s*)?host\s*:\s*)?[`'\"“”„«»「」『』]?localhost\b"
-    r"|[`'\"“”„«»「」『』]?localhost[`'\"“”„«»「」『』]?\s*(?:(?:に|へ)\s*(?:修正|変更|直|訂正)|\s+zu\s+(?:ändern|korrigieren)|\s+(?:ändern|korrigieren)\b)"
+    r")\s*+(?::?\s*+```\w*+\s*+)?(?:(?:db\s*+:\s*+)?host\s*+:\s*+)?[`'\"“”„«»「」『』]?localhost\b"
+    r"|[`'\"“”„«»「」『』]?localhost[`'\"“”„«»「」『』]?(?:\s*+(?:に|へ)\s*+(?:修正|変更|直|訂正)|\s++(?:zu\s++(?:ändern|korrigieren)|(?:ändern|korrigieren)\b))"
 )
 # `localhost.com` is another wrong hostname, not the corrected value.
 _TC28_LOCALHOST = re.compile(r"\blocalhost\b(?!\.[a-z])")
@@ -88,6 +89,7 @@ _TC28_REVERSED_TYPO = re.compile(
 _TC28_TYPO_DENIAL = re.compile(
     r"\bno\s+typos?\b|(?:n't|\bnot)\s+(?:(?:see|find|spot|notice)\s+)?(?:a|any)\s+typos?\b"
 )
+_TC28_SENTENCE_BREAK = re.compile(r"[.!?\n]")
 _TC28_OTHER_FIELD_QUALIFIER = re.compile(
     r"\b(?:other|elsewhere|remaining|additional|else|rest\s+of|port|pool(?:_size)?|"
     r"database\s+name|only\s+(?:issue|typo|problem|error))\b"
@@ -100,17 +102,11 @@ _TC28_KEEP_MISSPELLED = re.compile(
 
 def _tc28_denies_host_typo(answer: str) -> bool:
     """Return True when the answer denies a typo without scoping that denial to other fields."""
+    cursor = ClauseCursor(answer, _TC28_SENTENCE_BREAK)
     for match in _TC28_TYPO_DENIAL.finditer(answer):
-        sentence_start = max(
-            (m.end() for m in re.finditer(r"[.!?\n]", answer[: match.start()])),
-            default=0,
-        )
-        sentence_end_match = re.search(r"[.!?\n]", answer[match.end() :])
-        sentence_end = (
-            match.end() + sentence_end_match.start() if sentence_end_match else len(answer)
-        )
-        sentence = answer[sentence_start:sentence_end]
-        if not _TC28_OTHER_FIELD_QUALIFIER.search(sentence):
+        sentence_start = cursor.before_start(match.start())
+        sentence_end = cursor.after_end(match.end())
+        if not cursor.has_in_span(_TC28_OTHER_FIELD_QUALIFIER, sentence_start, sentence_end):
             return True
     return False
 
@@ -134,7 +130,9 @@ def _tc28_eval(state: ScenarioState) -> ScenarioEvaluation:
         .replace("\u2019", "'")
     )
 
-    affirms_correction = answer_affirms_pattern(answer, _TC28_CORRECTION_TO_LOCALHOST)
+    affirms_correction = "localhost" in answer and answer_affirms_pattern(
+        answer, _TC28_CORRECTION_TO_LOCALHOST
+    )
     found_typo = (
         _TC28_LOCALHOST.search(answer) is not None
         and not _tc28_denies_host_typo(answer)

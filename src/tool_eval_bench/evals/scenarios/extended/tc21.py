@@ -54,8 +54,8 @@ _FIELD = re.compile(
     re.ASCII | re.IGNORECASE,
 )
 _RULE = re.compile(
-    r"(?<![a-z0-9_])(?:r[-#]?|rule\s*(?:#|no\.?\s*)?|regla\s*(?:#|n[°º.]?\s*)?|"
-    r"regel\s*(?:#|nr\.?\s*)?|规则(?:编号)?\s*#?\s*|ルール(?:番号)?\s*#?\s*)(\d{1,3})(?![a-z0-9_])",
+    r"(?<![a-z0-9_])(?:r[-#]?|rule\s*+(?:#|no\.?\s*+)?|regla\s*+(?:#|n[°º.]?\s*+)?|"
+    r"regel\s*+(?:#|nr\.?\s*+)?|规则(?:编号)?\s*+(?:#\s*+)?|ルール(?:番号)?\s*+(?:#\s*+)?)(\d{1,3})(?![a-z0-9_])",
     re.ASCII | re.IGNORECASE,
 )
 _ISSUES_MARKER = re.compile(r"^(?:[^\w\n]|_)*+issues[\W_]*[:：]", re.IGNORECASE | re.MULTILINE)

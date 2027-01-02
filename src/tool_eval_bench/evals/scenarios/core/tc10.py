@@ -46,7 +46,7 @@ def _tc10_eval(state: ScenarioState) -> ScenarioEvaluation:
         r"people|persons?|items?|points?|hours?|hrs?|minutes?|mins?|seconds?|secs?|days?|"
         r"weeks?|months?|years?|units?|copies|votes?|deaths?|casualties|soldiers?|troops?|"
         r"messages?|emails?|notifications?|files?|records?|lines?|rows?|bytes?|characters?|"
-        r"words?|pages?|users?|accounts?|percent)\b|%)",
+        r"words?|pages?|users?|accounts?|percent)\b|\\?%)",
         plain,
         re.IGNORECASE,
     )

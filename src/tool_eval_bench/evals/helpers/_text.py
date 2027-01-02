@@ -327,12 +327,25 @@ def _collapse_thousands(text: str) -> str:
     )
 
 
+_LATEX_PERCENT_RE = re.compile(
+    r"(?:(?<!\\)\\[,;:! ])?(?:(?<!\\)\\%|(?<!\\)\\(?:text|mathrm)\{[ \t]*+\\?%[ \t]*+\})"
+)
+
+
+def _unescape_latex_percent(text: str) -> str:
+    if "\\" not in text or "%" not in text:
+        return text
+    return _LATEX_PERCENT_RE.sub("%", text)
+
+
 def _normalize_numeric_text(text: str, *, prose: bool = False, strip_emphasis: bool = False) -> str:
     # Collapse Unicode and LaTeX grouping separators before translation/comma removal.
     normalized = _collapse_latex_thousands(_collapse_unicode_space_thousands(text))
     normalized = normalized.translate(
         _PROSE_TRANSLATION if prose else _HYPHEN_AND_SPACE_TRANSLATION
     )
+    if prose:
+        normalized = _unescape_latex_percent(normalized)
     if strip_emphasis:
         normalized = strip_markdown_emphasis(normalized)
     return _THOUSANDS_COMMA.sub("", normalized)
@@ -500,7 +513,7 @@ def answer_affirms_number(answer: str, value: str) -> bool:
         if reject_unary_minus and _has_attached_minus(collapsed, match.start()):
             continue
         if not _has_post_value_denial(
-            collapsed[match.end() : match.end() + 60]
+            collapsed[match.end() : match.end() + 80]
         ) and not _negated_before_plain(
             collapsed[max(0, match.start() - 120) : match.start()],
             collapsed[match.end() : match.end() + 40],
@@ -655,15 +668,39 @@ _STATED_NUMBER = re.compile(
     r"(?<![\d.])(?<!\d,)(?:([-\u2212])(?:(?:\\ ?)?[$€£¥])?)?(\d+)(?:\.(\d+))?(?!\d|\.\d|,\d)"
 )
 _CLOCK_AFTER = re.compile(r":\d{2}\b|\s*(?:a\.?m\.?|p\.?m\.?)(?!\w)", re.IGNORECASE)
-_PERCENT_AFTER = re.compile(r"\s*(?:%|(?:percent|prozent|por\s+ciento)\b)", re.IGNORECASE)
+_PERCENT_AFTER = re.compile(
+    r"(?:\s|\\[,;:! ])*+(?:\\?%|(?:percent|prozent|por\s+ciento)\b)",
+    re.IGNORECASE,
+)
 _SCALE_SUFFIX_AFTER = re.compile(
     r"\s*(?:[kmb]\b|mm\b|mil\b|thousand\b|million\b|billion\b)", re.IGNORECASE
 )
+_POST_VALUE_LATEX_UNIT_RE = re.compile(r"\\(?:text|mathrm)\{([^{}]*)\}")
+_POST_VALUE_LATEX_SPACE_RE = re.compile(r"\\[,;:! ]")
+_POST_VALUE_CLOSE = r"[\"'$\u201d\u2019]"
+_POST_VALUE_UNIT = (
+    r"(?:(?:"
+    r"(?:thousand|million|billion|trillion|mio|mil|bn|mm|[kmb])\b"
+    r"(?:[ \t]++(?:us[ \t]++dollars?|dollars?|usd|eur|euros?|gbp|pounds?|jpy|yen|cad|aud|nzd|chf|cny|rmb|cents?)\b)?"
+    r"|(?:us[ \t]++dollars?|dollars?|usd|eur|euros?|gbp|pounds?|jpy|yen|cad|aud|nzd|chf|cny|rmb|cents?)\b"
+    r"|(?:deg(?:rees?)?|grad)(?:[ \t]++(?:celsius|fahrenheit|kelvin|[cfk]))?\b"
+    r"|°(?:[ \t]*+(?:celsius|fahrenheit|kelvin|[cfk])\b)?"
+    r"|(?:celsius|fahrenheit|kelvin|[cf])\b"
+    r"|(?:percent|prozent|por[ \t]++ciento|pct|pp|percentage[ \t]++points?)\b"
+    r"|n(?:[ \t]*+[·\u22c5.*-][ \t]*+|[ \t]++)m\b|nm\b|newton(?:[ \t-]++met(?:er|re)s?)?\b"
+    r"|(?:k?m|cm|mm|mi|miles?|ft|feet|foot|inch(?:es)?|k?g|mg|lbs?|oz|m?s|secs?|seconds?|"
+    r"mins?|minutes?|hrs?|hours?|days?|weeks?|months?|years?|shares?|units?|items?|"
+    r"points?|pts?|people|persons?|users?|tokens?|bytes?|kb|mb|gb|tb)\b"
+    r"|[$€£¥¢℃℉]|%"
+    r")(?:[ \t]++per[ \t]++(?:share|unit|hour|day|month|year)\b)?"
+    r"|per[ \t]++(?:share|unit|hour|day|month|year)\b)"
+)
 _POST_VALUE_DENIAL_RE = re.compile(
-    r"^\s*(?:is|are|was|were)\s+"
-    r"(?:not\s+(?:the\s+)?(?:(?:right|correct|actual|true|final)\s+)?"
-    r"(?:answer|value|result|sample\s+id|receipt|id|total|amount|number)\b"
-    r"|not\s+(?:right|correct|accurate|valid|true)\b"
+    rf"^(?:[ \t]*+{_POST_VALUE_CLOSE})?(?:[ \t]*+{_POST_VALUE_UNIT}(?:[ \t]*+{_POST_VALUE_CLOSE})?)?"
+    r"\s*+\b(?:is|are|was|were)\s++"
+    r"(?:not\s++(?:the\s++)?(?:(?:right|correct|actual|true|final)\s++)?"
+    r"(?:answer|value|result|sample\s++id|receipt|id|total|amount|number|price|temperature|figure)\b"
+    r"|not\s++(?:right|correct|accurate|valid|true)\b"
     r"|incorrect\b|wrong\b|invalid\b|false\b|inaccurate\b)",
     re.IGNORECASE,
 )
@@ -671,7 +708,10 @@ _POST_VALUE_DENIAL_RE = re.compile(
 
 def _has_post_value_denial(suffix: str) -> bool:
     """Return whether ``suffix`` immediately denies the preceding matched value."""
-    return _POST_VALUE_DENIAL_RE.match(clean_prose(suffix).lstrip("*_")) is not None
+    cleaned = clean_prose(suffix).lstrip("*_")
+    if "\\" in cleaned:
+        cleaned = _POST_VALUE_LATEX_SPACE_RE.sub(" ", _POST_VALUE_LATEX_UNIT_RE.sub(r"\1", cleaned))
+    return _POST_VALUE_DENIAL_RE.match(cleaned) is not None
 
 
 def has_unrequested_attachments(call: ToolCallRecord) -> bool:
@@ -760,15 +800,16 @@ def parse_float_arg(
 
 def clean_prose(text: str, *, strip_backticks: bool = True) -> str:
     """Normalize Unicode typography and strip Markdown emphasis/code markers for claim matching."""
-    normalized = strip_markdown_emphasis(
-        unicodedata.normalize("NFC", text).translate(_PROSE_TRANSLATION)
+    normalized = _unescape_latex_percent(
+        strip_markdown_emphasis(unicodedata.normalize("NFC", text).translate(_PROSE_TRANSLATION))
     )
     return normalized.replace("`", "") if strip_backticks else normalized
 
 
 def clean_numeric_prose(text: str, *, strip_backticks: bool = True) -> str:
     """Normalize prose, strip Markdown emphasis/code, and collapse thousands separators."""
-    return _collapse_thousands(clean_prose(text, strip_backticks=strip_backticks))
+    grouped = _collapse_unicode_space_thousands(text)
+    return _collapse_thousands(clean_prose(grouped, strip_backticks=strip_backticks))
 
 
 _UNIT_WORDS = ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine")
@@ -890,7 +931,7 @@ def answer_affirms_rounded_value(
                 matches_expected = stated == expected
         if (
             matches_expected
-            and not _has_post_value_denial(collapsed[match.end() : match.end() + 60])
+            and not _has_post_value_denial(collapsed[match.end() : match.end() + 80])
             and not _negated_before_plain(
                 collapsed[max(0, match.start() - 120) : match.start()],
                 collapsed[match.end() : match.end() + 40],
@@ -927,7 +968,7 @@ def answer_affirms_exact_value(
             continue
         if (
             stated == expected
-            and not _has_post_value_denial(collapsed[match.end() : match.end() + 60])
+            and not _has_post_value_denial(collapsed[match.end() : match.end() + 80])
             and not _negated_before_plain(
                 collapsed[max(0, match.start() - 120) : match.start()],
                 collapsed[match.end() : match.end() + 40],
@@ -976,7 +1017,7 @@ def answer_affirms_text(answer: str, value: str) -> bool:
         unicodedata.normalize("NFC", answer).translate(_PROSE_TRANSLATION)
     )
     return any(
-        not _has_post_value_denial(cleaned[match.end() : match.end() + 60])
+        not _has_post_value_denial(cleaned[match.end() : match.end() + 80])
         and not _negated_before_plain(
             cleaned[max(0, match.start() - 120) : match.start()],
             cleaned[match.end() : match.end() + 40],

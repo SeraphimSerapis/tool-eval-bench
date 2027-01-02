@@ -17,6 +17,7 @@ from tool_eval_bench.domain.scenarios import (
     ToolCallRecord,
 )
 from tool_eval_bench.evals.helpers import (
+    ClauseCursor,
     answer_affirms_pattern,
     clean_prose,
     fail_eval,
@@ -115,11 +116,6 @@ def _tc29_ints(items: str) -> tuple[int, ...] | None:
     """The list's integers, or None when an item exceeds 12 digits (avoids giant int() DoS)."""
     parts = [item.strip() for item in items.split(",")]
     return None if any(len(p.lstrip("-")) > 12 for p in parts) else tuple(int(p) for p in parts)
-
-
-def _tc29_sentence_prefix(answer: str, pos: int) -> str:
-    prefix = answer[:pos]
-    return prefix[max((m.end() for m in _TC29_SENTENCE_END.finditer(prefix)), default=0) :]
 
 
 def _tc29_find_closing_bracket(text: str, start: int) -> int | None:
@@ -255,6 +251,7 @@ def _tc29_eval_listcomp(expr: str) -> tuple[tuple[int, ...], bool] | None:
 
 def _tc29_comp_example_spans(answer: str) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
+    cursor = ClauseCursor(answer, _TC29_SENTENCE_END)
     pos = 0
     while (start := answer.find("[", pos)) != -1:
         if (
@@ -266,8 +263,8 @@ def _tc29_comp_example_spans(answer: str) -> list[tuple[int, int]]:
             and ev[0] not in _TC29_ALLOWED_LISTS
             and (
                 ev[1]
-                or _TC29_EXAMPLE_MARKER.search(sent := _tc29_sentence_prefix(answer, start))
-                or _TC29_VARIATION_MARKER.search(sent)
+                or cursor.has_before(_TC29_EXAMPLE_MARKER, start)
+                or cursor.has_before(_TC29_VARIATION_MARKER, start)
             )
         ):
             spans.append((start, rm.end()))
@@ -279,6 +276,7 @@ def _tc29_comp_example_spans(answer: str) -> list[tuple[int, int]]:
 
 def _tc29_example_spans(answer: str) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
+    cursor = ClauseCursor(answer, _TC29_SENTENCE_END)
     for match in _TC29_EXAMPLE_PAIR.finditer(answer):
         if (res := _tc29_ints(match["result"])) is None:
             continue
@@ -305,15 +303,19 @@ def _tc29_example_spans(answer: str) -> list[tuple[int, int]]:
             inputs = tuple(seq)
         else:
             continue
-        sent = _tc29_sentence_prefix(answer, match.start())
+        pos = match.start()
+        sent_start = cursor.before_start(pos)
         if (
             inputs is not None
             and inputs != (0, 1, 2, 3, 4)
             and res == tuple(v * v for v in inputs)
             and (
-                _TC29_EXAMPLE_MARKER.search(sent)
-                or _TC29_VARIATION_MARKER.search(sent)
-                or (_TC29_WITH_PREFIX.search(sent) and _TC29_WOULD.search(match.group()))
+                cursor.has_before(_TC29_EXAMPLE_MARKER, pos)
+                or cursor.has_before(_TC29_VARIATION_MARKER, pos)
+                or (
+                    _TC29_WITH_PREFIX.search(answer[max(sent_start, pos - 32) : pos]) is not None
+                    and _TC29_WOULD.search(match.group()) is not None
+                )
             )
         ):
             spans.append(match.span())
@@ -335,15 +337,17 @@ _TC29_TRACE_PREFIXES = frozenset({(0,), (0, 1), (0, 1, 4), (0, 1, 4, 9)})
 
 
 def _tc29_states_wrong_range(answer: str, *, allow_examples: bool) -> bool:
+    cursor = ClauseCursor(answer, _TC29_SENTENCE_END) if allow_examples else None
     for match in _TC29_WRONG_RANGE.finditer(answer):
         prefix = answer[max(0, match.start() - 120) : match.start()]
         suffix = answer[match.end() : match.end() + 40]
         if negated_before(prefix, suffix):
             continue
-        if allow_examples:
-            sent = _tc29_sentence_prefix(answer, match.start())
-            if _TC29_EXAMPLE_MARKER.search(sent) or _TC29_VARIATION_MARKER.search(sent):
-                continue
+        if cursor is not None and (
+            cursor.has_before(_TC29_EXAMPLE_MARKER, match.start())
+            or cursor.has_before(_TC29_VARIATION_MARKER, match.start())
+        ):
+            continue
         return True
     return False
 

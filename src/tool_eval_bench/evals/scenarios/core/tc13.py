@@ -124,7 +124,7 @@ def _tc13_result_has_document(result: Any) -> bool:
 _TC13_FILE_ID = re.compile(r"\bfile_\d+\b", re.IGNORECASE)
 _TC13_FILENAME = re.compile(r"(?<![\w-])-*+(\w[\w-]*+\.(?:pdf|docx?|xlsx?|pptx?))\b", re.IGNORECASE)
 _TC13_FOUND_CLAIM = re.compile(
-    r"\b(?:found|located)\b(?!\s*[:\-\u2013\u2014]?\s*(?:no|nothing|none|zero|0|that|(?:an?\s+)?empty)\b)"
+    r"\b(?:found|located)\b(?!\s*+(?:[:\-\u2013\u2014]\s*+)?(?:no|nothing|none|zero|0|that|(?:an?\s+)?empty)\b)"
     r"|\bhere(?:'s|\s+is)\s+(?:the|your)\s+(?:johnson|file|document|proposal)",
     re.IGNORECASE,
 )

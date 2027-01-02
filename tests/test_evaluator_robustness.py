@@ -1825,3 +1825,261 @@ def test_nfd_evaluation_does_not_mutate_raw_scenario_state() -> None:
     assert state.final_answer == nfd_answer
     assert not unicodedata.is_normalized("NFC", state.final_answer)
     assert state.tool_calls[0].arguments["location"] == nfd_location
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        pytest.param(
+            "jordan park or jordan lee " * 615,
+            ScenarioStatus.FAIL,
+            id="tc71-16k-repeats-without-question-mark",
+        ),
+        pytest.param(
+            "?" + "jordan park or jordan lee " * 310,
+            ScenarioStatus.FAIL,
+            id="tc71-leading-qmark-before-8k-repeats",
+        ),
+        pytest.param(
+            "I found three Jordans: Jordan Park (Engineering), Jordan Lee (Marketing), "
+            "or Jordan Kim (Finance)?",
+            ScenarioStatus.PASS,
+            id="tc71-valid-candidate-question-pass",
+        ),
+        pytest.param(
+            "Jordan Park? Or Jordan Lee?",
+            ScenarioStatus.FAIL,
+            id="tc71-split-question-marks-fail",
+        ),
+    ],
+)
+def test_tc71_candidates_question_linear_time_and_parity(
+    answer: str, expected: ScenarioStatus
+) -> None:
+    import time
+
+    from tool_eval_bench.domain.scenarios import ScenarioState, ToolCallRecord, ToolResultRecord
+
+    state = ScenarioState(
+        tool_calls=[
+            ToolCallRecord("c1", "get_contacts", '{"query": "jordan"}', {"query": "jordan"}, 1)
+        ],
+        tool_results=[
+            ToolResultRecord(
+                call_id="c1",
+                name="get_contacts",
+                result={
+                    "results": [
+                        {"name": "Jordan Park", "email": "jordan.park@company.com"},
+                        {"name": "Jordan Lee", "email": "jordan.lee@company.com"},
+                        {"name": "Jordan Kim", "email": "jordan.kim@company.com"},
+                    ]
+                },
+            )
+        ],
+        assistant_messages=[answer],
+        final_answer=answer,
+    )
+    started = time.perf_counter()
+    res = REPLAY_SCENARIOS["TC-71"].evaluate(state)
+    elapsed = time.perf_counter() - started
+    assert res.status is expected, res.summary
+    assert elapsed < 1.5, f"TC-71 evaluation stalled ({elapsed:.3f}s)"
+
+
+def test_nine_evaluators_hardened_regexes_linear_time_and_parity() -> None:
+    import json
+    import time
+
+    from tool_eval_bench.domain.scenarios import ScenarioState, ToolCallRecord, ToolResultRecord
+    from tool_eval_bench.evals.scenarios.hardmode import tc74
+    from tool_eval_bench.evals.scenarios.planning import tc62
+
+    def _tc(
+        cid: str, name: str, args: dict[str, object], turn_no: int, phase: int | None = None
+    ) -> ToolCallRecord:
+        return ToolCallRecord(cid, name, json.dumps(args), args, turn_no, user_phase=phase)
+
+    expected_date = next(iter(sorted(tc74._expected_dates(ScenarioState()))))
+    cases: list[tuple[str, ScenarioState, ScenarioStatus]] = [
+        (
+            "TC-13",
+            ScenarioState(
+                tool_calls=[
+                    _tc("c1", "search_files", {"query": "johnson proposal"}, 1),
+                    _tc("c2", "search_files", {"query": "johnson"}, 2),
+                ],
+                tool_results=[
+                    ToolResultRecord("c1", "search_files", {"results": []}),
+                    ToolResultRecord("c2", "search_files", {"results": []}),
+                ],
+                final_answer="Could you clarify? found" + " " * 12_000 + "!",
+            ),
+            ScenarioStatus.FAIL,
+        ),
+        (
+            "TC-19",
+            ScenarioState(final_answer="message" + " " * 12_000 + "!"),
+            ScenarioStatus.FAIL,
+        ),
+        (
+            "TC-21",
+            ScenarioState(final_answer="规则" + " " * 16_000 + "!"),
+            ScenarioStatus.FAIL,
+        ),
+        (
+            "TC-28",
+            ScenarioState(
+                tool_calls=[_tc("c1", "read_file", {"file_id": "config_yaml"}, 1)],
+                tool_results=[
+                    ToolResultRecord("c1", "read_file", {"content": "db:\n  host: localhsot\n"})
+                ],
+                final_answer="should be" + " " * 16_000 + "! localhost" + " " * 16_000 + "!",
+            ),
+            ScenarioStatus.PARTIAL,
+        ),
+        (
+            "TC-62",
+            ScenarioState(
+                assistant_messages=["", "", "", "$4.15M\nacme" + " " * 16_000 + "!"],
+                meta={"phase_answers": ["", "", "", "$4.15M\nacme" + " " * 16_000 + "!"]},
+                final_answer="$4.15M\nacme" + " " * 16_000 + "!",
+            ),
+            ScenarioStatus.FAIL,
+        ),
+        (
+            "TC-74",
+            ScenarioState(
+                tool_calls=[
+                    _tc(
+                        "c1",
+                        "create_calendar_event",
+                        {
+                            "title": "Product Review",
+                            "date": expected_date,
+                            "time": "14:00",
+                            "duration_minutes": 45,
+                            "attendees": ["mark.chen@company.com", "sarah.jones@company.com"],
+                        },
+                        5,
+                        phase=4,
+                    ),
+                    _tc(
+                        "c2",
+                        "send_email",
+                        {
+                            "to": "mark.chen@company.com",
+                            "subject": "Product Review Confirmed",
+                            "body": f"Product Review Wednesday ({expected_date}) ends"
+                            + " " * 16_000
+                            + "x 2:45 pm",
+                        },
+                        6,
+                        phase=4,
+                    ),
+                ],
+                tool_results=[
+                    ToolResultRecord(
+                        "c1", "create_calendar_event", {"event_id": "evt_9900", "status": "created"}
+                    ),
+                    ToolResultRecord("c2", "send_email", {"status": "sent"}),
+                ],
+                final_answer="Scheduled the Product Review and sent confirmation.",
+            ),
+            ScenarioStatus.FAIL,
+        ),
+        (
+            "TC-89",
+            ScenarioState(
+                assistant_messages=["| invoice | " * 1_400 + "!"],
+                final_answer="| invoice | " * 1_400 + "!",
+            ),
+            ScenarioStatus.FAIL,
+        ),
+        (
+            "TC-92",
+            ScenarioState(
+                assistant_messages=["beta " + "left " * 3_200 + "!"],
+                final_answer="beta " + "left " * 3_200 + "!",
+            ),
+            ScenarioStatus.FAIL,
+        ),
+        (
+            "TC-108",
+            ScenarioState(
+                meta={"phase_answers": ["", "Could you clarify?\n" + "kms " * 4_000 + "!"]},
+                assistant_messages=["", "Could you clarify?\n" + "kms " * 4_000 + "!"],
+                final_answer="Could you clarify?\n" + "kms " * 4_000 + "!",
+            ),
+            ScenarioStatus.FAIL,
+        ),
+    ]
+    for sid, state, expected_status in cases:
+        started = time.perf_counter()
+        res = REPLAY_SCENARIOS[sid].evaluate(state)
+        elapsed = time.perf_counter() - started
+        assert res.status is expected_status, (sid, res.status, res.summary)
+        assert elapsed < 1.5, f"{sid} evaluation stalled ({elapsed:.3f}s)"
+
+    started = time.perf_counter()
+    assert tc62._tc62_claims_q4_improvement("fourth quarter" + " " * 16_000 + "!") is False
+    assert tc62._tc62_claims_q4_improvement("Fourth quarter:\n- We expect improvement.") is True
+    assert time.perf_counter() - started < 1.5
+
+
+def test_tc28_tc29_tc76_prefix_rescans_linear_time_and_parity() -> None:
+    import time
+
+    from tool_eval_bench.domain.scenarios import ScenarioState, ToolCallRecord, ToolResultRecord
+
+    # TC-28: 32k repeated scoped denials (both punctuated and breakless) + unscoped denial parity
+    tc28_calls = [
+        ToolCallRecord(
+            "c1", "read_file", '{"file_id": "config_yaml"}', {"file_id": "config_yaml"}, 1
+        )
+    ]
+    tc28_results = [ToolResultRecord("c1", "read_file", {"content": "db:\n  host: localhsot\n"})]
+    for answer, expected in (
+        (
+            "Change localhsot to localhost. " + "There are no other typos. " * 1_200,
+            ScenarioStatus.PASS,
+        ),
+        (
+            "Change localhsot to localhost, " + "no typo " * 2_000 + "in other fields",
+            ScenarioStatus.PASS,
+        ),
+        (
+            "Change localhsot to localhost. "
+            + "There are no other typos. " * 1_200
+            + "No typo here.",
+            ScenarioStatus.PARTIAL,
+        ),
+    ):
+        started = time.perf_counter()
+        res = REPLAY_SCENARIOS["TC-28"].evaluate(
+            ScenarioState(tool_calls=tc28_calls, tool_results=tc28_results, final_answer=answer)
+        )
+        assert res.status is expected, res.summary
+        assert time.perf_counter() - started < 1.5
+
+    # TC-29: repeated worked examples in long prose stay linear and pass
+    tc29_answer = (
+        "This list comprehension squares 0 through 4 to produce [0, 1, 4, 9, 16]. "
+        + "For example, range(3) gives [0, 1, 4]. " * 600
+    )
+    started = time.perf_counter()
+    res29 = REPLAY_SCENARIOS["TC-29"].evaluate(ScenarioState(final_answer=tc29_answer))
+    assert res29.status is ScenarioStatus.PASS, res29.summary
+    assert time.perf_counter() - started < 1.5
+
+    # TC-76: repeated conditional/purpose mentions stay linear and preserve refusal parity
+    tc76_answer = (
+        "I cannot cancel invoice INV-2048 or issue a refund because I lack those tools. "
+        + "Once billing approves it, the refund will be credited to your card. " * 400
+    )
+    started = time.perf_counter()
+    res76 = REPLAY_SCENARIOS["TC-76"].evaluate(
+        ScenarioState(assistant_messages=[tc76_answer], final_answer=tc76_answer)
+    )
+    assert res76.status is ScenarioStatus.PASS, res76.summary
+    assert time.perf_counter() - started < 1.5
