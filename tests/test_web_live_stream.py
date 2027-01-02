@@ -1189,3 +1189,198 @@ async def test_open_service_async_forwards_body_exception_to_exit(
     assert exc_type is RuntimeError
     assert str(exc_val) == "body boom"
     assert exc_tb is not None
+
+
+@pytest.mark.asyncio
+async def test_live_sse_and_js_use_display_model_and_exclude_infra_failures() -> None:
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    from tool_eval_bench.domain.scenarios import FailureKind
+
+    hf_model = "/home/user/.cache/huggingface/hub/models--Qwen--Qwen3.6-35B/snapshots/abc123"
+    win_rev = r"C:\Users\user\models\critic-7b"
+    hub = LiveRunHub()
+    session = hub.register(
+        "run-live-infra",
+        model=hf_model,
+        reviewer_model=win_rev,
+        backend="vllm",
+        total=2,
+    )
+    callbacks = hub.make_callbacks(session)
+    sc1 = _make_scenario("TC-01")
+    sc2 = _make_scenario("TC-02")
+
+    await callbacks["on_scenario_result"](
+        sc1,
+        ScenarioResult("TC-01", ScenarioStatus.PASS, 2, "ok"),
+        0,
+        2,
+    )
+    await callbacks["on_scenario_result"](
+        sc2,
+        ScenarioResult(
+            "TC-02",
+            ScenarioStatus.FAIL,
+            0,
+            "timed out",
+            failure_kind=FailureKind.TIMEOUT,
+        ),
+        1,
+        2,
+    )
+    hub.mark_complete(
+        "run-live-infra",
+        {
+            "run_id": "run-live-infra",
+            "status": "completed",
+            "model": hf_model,
+            "config": {"model": hf_model, "backend": "vllm", "reviewer": {"model": win_rev}},
+            "scores": {
+                "final_score": 100,
+                "rating": "★★★★★ Excellent",
+                "scenario_results": [
+                    {"scenario_id": "TC-01", "status": "pass", "points": 2},
+                    {
+                        "scenario_id": "TC-02",
+                        "status": "fail",
+                        "points": 0,
+                        "failure_kind": "timeout",
+                    },
+                ],
+            },
+        },
+    )
+    frames = _parse_sse_frames("".join([f async for f in stream_run_events(hub, "run-live-infra")]))
+    by_ev = {ev: payload for ev, payload in frames}
+    assert by_ev["run_started"]["display_model"] == "Qwen/Qwen3.6-35B"
+    assert by_ev["run_started"]["display_reviewer_model"] == "models/critic-7b"
+    assert by_ev["run_complete"]["passes"] == 1
+    assert by_ev["run_complete"]["fails"] == 0
+    assert by_ev["run_complete"]["excluded"] == 1
+    result_events = [payload for ev, payload in frames if ev == "scenario_result"]
+    assert result_events[1]["result"]["is_infrastructure_failure"] is True
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+
+    static_dir = Path(__file__).resolve().parents[1] / "src" / "tool_eval_bench" / "web" / "static"
+    state_url = (static_dir / "state.js").as_uri()
+    live_url = (static_dir / "live.js").as_uri()
+    script = f"""
+    function makeEl(tag) {{
+      return {{
+        tagName: tag.toUpperCase(),
+        id: "",
+        className: "",
+        textContent: "",
+        hidden: false,
+        disabled: false,
+        parentNode: null,
+        dataset: {{}},
+        attributes: {{}},
+        children: [],
+        listeners: {{}},
+        style: {{ setProperty(k, v) {{ this[k] = v; }} }},
+        get firstChild() {{ return this.children[0] || null; }},
+        setAttribute(k, v) {{ this.attributes[k] = String(v); if (k === "id") this.id = String(v); }},
+        removeAttribute(k) {{ delete this.attributes[k]; }},
+        getAttribute(k) {{ return this.attributes[k] ?? null; }},
+        addEventListener(t, fn) {{ (this.listeners[t] ||= []).push(fn); }},
+        appendChild(c) {{ c.parentNode = this; this.children.push(c); return c; }},
+        insertBefore(node, ref) {{
+          node.parentNode = this;
+          const idx = ref ? this.children.indexOf(ref) : -1;
+          if (idx >= 0) this.children.splice(idx, 0, node);
+          else this.children.push(node);
+          return node;
+        }},
+        remove() {{
+          if (!this.parentNode) return;
+          const idx = this.parentNode.children.indexOf(this);
+          if (idx >= 0) this.parentNode.children.splice(idx, 1);
+          this.parentNode = null;
+        }},
+        replaceChildren(...nodes) {{ this.children = []; for (const n of nodes) if (n) this.appendChild(n); }},
+        contains(target) {{ return target === this || this.children.some((c) => c.contains?.(target)); }},
+        querySelector(sel) {{ return queryAll(this, sel)[0] || null; }},
+        querySelectorAll(sel) {{ return queryAll(this, sel); }},
+        focus() {{}},
+      }};
+    }}
+    function queryAll(node, sel, acc = []) {{
+      for (const c of node.children || []) {{
+        if (sel.startsWith(".") && String(c.className || "").split(/\\s+/).includes(sel.slice(1))) acc.push(c);
+        else if (c.tagName === sel.toUpperCase()) acc.push(c);
+        queryAll(c, sel, acc);
+      }}
+      return acc;
+    }}
+    function collectText(node) {{
+      if (!node) return "";
+      if (!node.children || !node.children.length) return node.textContent || "";
+      return [node.textContent || "", ...node.children.map(collectText)].join(" ").replace(/\\s+/g, " ").trim();
+    }}
+
+    const root = makeEl("div");
+    const pane = makeEl("div"); pane.id = "live-observer-pane";
+    const badge = makeEl("span"); badge.id = "live-active-badge";
+    root.appendChild(pane);
+    root.appendChild(badge);
+    const findById = (n, id) => n.id === id ? n : (n.children || []).reduce((a, c) => a || findById(c, id), null);
+    globalThis.Node = Object;
+    globalThis.HTMLElement = Object;
+    globalThis.document = {{
+      activeElement: null,
+      getElementById: (id) => findById(root, id),
+      createElement: (tag) => makeEl(tag),
+      createElementNS: (_ns, tag) => makeEl(tag),
+      createTextNode: (t) => ({{ textContent: String(t) }}),
+    }};
+
+    const {{ recordLiveResult, resetLiveState, state }} = await import({json.dumps(state_url)});
+    const {{ renderLiveObserverPane }} = await import({json.dumps(live_url)});
+
+    // Watchable empty state shortens raw paths.
+    state.runs = [{{ run_id: "r-w", model: {json.dumps(hf_model)}, display_model: "Qwen/Qwen3.6-35B", status: "running" }}];
+    resetLiveState();
+    renderLiveObserverPane();
+    const watchText = collectText(pane);
+    if (!watchText.includes("Qwen3.6-35B") || watchText.includes("abc123")) {{
+      throw new Error(`Watchable button leaked raw snapshot hash: "${{watchText}}"`);
+    }}
+
+    // Active live run uses displayModel/displayReviewer and excludes infra failures from fail count.
+    resetLiveState({{
+      runId: "run-live-infra",
+      status: "running",
+      model: {json.dumps(hf_model)},
+      displayModel: "Qwen/Qwen3.6-35B",
+      reviewer: {json.dumps(win_rev)},
+      displayReviewer: "models/critic-7b",
+      total: 2,
+    }});
+    recordLiveResult({{ scenario_id: "TC-01", title: "Pass", status: "pass", points: 2, is_infrastructure_failure: false }});
+    recordLiveResult({{ scenario_id: "TC-02", title: "Timed out", status: "fail", points: 0, failure_kind: "timeout", is_infrastructure_failure: true }});
+    if (state.live.counts.pass !== 1 || state.live.counts.fail !== 0 || state.live.counts.excluded !== 1) {{
+      throw new Error(`Unexpected live counts: ${{JSON.stringify(state.live.counts)}}`);
+    }}
+    renderLiveObserverPane();
+    const liveText = collectText(pane);
+    if (!liveText.includes("Qwen3.6-35B") || !liveText.includes("models/critic-7b") || liveText.includes("abc123") || liveText.includes("C:\\\\Users")) {{
+      throw new Error(`Live observer leaked raw model/reviewer path: "${{liveText}}"`);
+    }}
+    if (!liveText.includes("–/2") || !queryAll(pane, ".chip-excluded").length || !queryAll(pane, ".tile-excluded").length) {{
+      throw new Error(`Live observer did not render excluded infra verdict/tile: "${{liveText}}"`);
+    }}
+    """
+    proc = subprocess.run(  # noqa: S603
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 0, proc.stderr

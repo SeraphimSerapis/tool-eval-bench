@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from types import TracebackType
 
 from tool_eval_bench.adapters.wire_format import resolve_wire_format
+from tool_eval_bench.application.leaderboard import shorten_model_name
 from tool_eval_bench.application.resume import plan_stored_resume
 from tool_eval_bench.application.reviewer import (
     reject_held_out,
@@ -508,7 +509,9 @@ def _start_run_session(
         "run_id": run_id,
         "status": "running",
         "model": settings.model,
+        "display_model": shorten_model_name(settings.model),
         "reviewer_model": reviewer_model,
+        "display_reviewer_model": (shorten_model_name(reviewer_model) if reviewer_model else None),
         "backend": settings.backend,
         "total_scenarios": total,
     }

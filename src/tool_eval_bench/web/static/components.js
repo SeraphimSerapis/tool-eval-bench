@@ -7,6 +7,7 @@ export const STATUS_ICONS = {
   completed: "check",
   partial: "minus",
   interrupted: "pause",
+  excluded: "alert",
   fail: "x",
   failed: "x",
   running: "activity",
@@ -163,16 +164,18 @@ export function tile(status, title, opts = {}) {
   });
 }
 
-export function legend() {
+export function legend(opts = {}) {
+  const items = [
+    ["pass", "Pass"],
+    ["partial", "Partial"],
+    ["fail", "Fail"],
+    ...(opts.showExcluded ? [["excluded", "Excluded"]] : []),
+    ["held", "Held out"],
+  ];
   return h(
     "div",
     { class: "legend" },
-    [
-      ["pass", "Pass"],
-      ["partial", "Partial"],
-      ["fail", "Fail"],
-      ["held", "Held out"],
-    ].map(([cls, text]) => h("span", {}, h("i", { class: `tile-${cls}` }), text))
+    items.map(([cls, text]) => h("span", {}, h("i", { class: `tile-${cls}` }), text))
   );
 }
 
@@ -187,8 +190,8 @@ export function categoryLegend(items) {
   );
 }
 
-export function modelBlock(model, cls) {
-  const { org, name } = splitModel(model);
+export function modelBlock(model, cls, displayModel = null) {
+  const { org, name } = splitModel(model, displayModel);
   return h(
     "div",
     { class: cls, title: model },

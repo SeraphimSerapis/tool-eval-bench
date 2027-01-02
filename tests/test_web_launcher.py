@@ -512,6 +512,7 @@ async def test_launch_run_executes_and_persists_results(
         started = lr.json()
         run_id = started["run_id"]
         assert started["total_scenarios"] == 2
+        assert started["display_model"] == started["model"]
         await _await_session(app, run_id)
         rd = (await client.get(f"/api/runs/{run_id}")).json()
         assert (

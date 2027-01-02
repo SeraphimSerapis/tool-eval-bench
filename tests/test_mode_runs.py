@@ -753,3 +753,83 @@ def test_summary_report_classifies_outcomes_exhaustively_using_summary_count(
     assert "**TC-07**" in incomplete_section and "fail, fail, missing" in incomplete_section
     assert "**TC-08**" in incomplete_section and "missing, fail, fail" in incomplete_section
     assert "TC-01" not in text.split("## Failure Analysis", 1)[1]
+
+
+def test_write_summary_report_excludes_infrastructure_failures_from_model_failure_buckets(
+    tmp_path: Path,
+) -> None:
+    from tool_eval_bench.domain.scenarios import (
+        Category,
+        CategoryScore,
+        FailureKind,
+        ModelScoreSummary,
+        ScenarioResult,
+        ScenarioStatus,
+    )
+    from tool_eval_bench.domain.stats import aggregate_trials
+    from tool_eval_bench.storage.reports.summary import write_summary_report
+
+    p, f = ScenarioStatus.PASS, ScenarioStatus.FAIL
+    t1 = [
+        ScenarioResult("TC-01", p, 2, "ok"),
+        ScenarioResult("TC-02", f, 0, "timed out", failure_kind=FailureKind.TIMEOUT),
+        ScenarioResult("TC-03", p, 2, "ok"),
+        ScenarioResult("TC-04", f, 0, "502", failure_kind=FailureKind.SERVER_ERROR),
+        ScenarioResult("TC-05", f, 0, "conn", failure_kind=FailureKind.CONNECTION_ERROR),
+    ]
+    t2 = [
+        ScenarioResult("TC-01", f, 0, "timed out", failure_kind=FailureKind.TIMEOUT),
+        ScenarioResult("TC-02", f, 0, "timed out", failure_kind=FailureKind.TIMEOUT),
+        ScenarioResult("TC-03", f, 0, "timed out", failure_kind=FailureKind.TIMEOUT),
+        ScenarioResult("TC-04", f, 0, "wrong tool on t2", failure_kind=FailureKind.WRONG_TOOL),
+        ScenarioResult("TC-05", f, 0, "wrong args", failure_kind=FailureKind.WRONG_ARGS),
+    ]
+    t3 = [
+        ScenarioResult("TC-01", p, 2, "ok"),
+        ScenarioResult("TC-02", f, 0, "503", failure_kind=FailureKind.SERVER_ERROR),
+        ScenarioResult("TC-03", f, 0, "model failed", failure_kind=FailureKind.WRONG_TOOL),
+        ScenarioResult("TC-04", f, 0, "wrong tool on t3", failure_kind=FailureKind.WRONG_TOOL),
+        # TC-05 intentionally missing in T3 -> incomplete with excluded label in T1.
+    ]
+
+    def _mk(results: list[ScenarioResult]) -> ModelScoreSummary:
+        return ModelScoreSummary(
+            scenario_results=results,
+            category_scores=[CategoryScore(Category.A, "Cat A", 2, 4, 50.0)],
+            final_score=50,
+            total_points=2,
+            max_points=4,
+            rating="Good",
+        )
+
+    trials = [_mk(t1), _mk(t2), _mk(t3)]
+    agg = aggregate_trials(trials)
+    text = write_summary_report(tmp_path, "sum-infra", "m", trials, agg).read_text(encoding="utf-8")
+
+    # Per-scenario table uses ➖ for infra failures and — for Pass@k/Pass^k when all trials excluded.
+    assert "| TC-01 | ✅ | ➖ | ✅ | ✓ | ✓ |" in text
+    assert "| TC-02 | ➖ | ➖ | ➖ | — | — |" in text
+
+    sections: dict[str, str] = {}
+    current = ""
+    for line in text.splitlines():
+        if line.startswith("### "):
+            current = line
+            sections[current] = ""
+        elif current:
+            sections[current] += line + "\n"
+
+    # TC-01 passed every gradable trial -> not in Failure Analysis.
+    assert "TC-01" not in text.split("## Failure Analysis", 1)[1]
+    # TC-02 was infra-excluded in all 3 trials -> Excluded section, NOT Never Passes.
+    excluded_sec = sections["### ➖ Excluded (infrastructure failure in all 3 trials)"]
+    assert "**TC-02**" in excluded_sec
+    never_sec = sections["### ❌ Never Passes (0/3 trials)"]
+    assert "TC-02" not in never_sec
+    assert "**TC-04**" in never_sec and "wrong tool on t2" in never_sec
+    # TC-03 is flaky on graded trials and prints 'excluded' rather than 'fail' for T2.
+    flaky_sec = sections["### 🔀 Flaky (passes in some trials, not all)"]
+    assert "**TC-03**" in flaky_sec and "pass, excluded, fail" in flaky_sec
+    # TC-05 is incomplete and prints 'excluded' for T1.
+    inc_sec = sections["### ➖ Incomplete (missing from some of 3 trials)"]
+    assert "**TC-05**" in inc_sec and "excluded, fail, missing" in inc_sec

@@ -38,6 +38,7 @@ from tool_eval_bench.domain.scenarios import (
     ScenarioDefinition,
     ScenarioResult,
     ScenarioStatus,
+    count_graded_outcomes,
 )
 from tool_eval_bench.domain.wire_hygiene import (
     dominant_parser_family,
@@ -698,9 +699,8 @@ def _print_final_panel(
     """Print the final score panel; ``reviewer_model`` names a paired run's reviewer."""
     score, rating = summary.final_score, summary.rating
     rating_color = RATING_COLORS.get(rating, "bold white")
-    counts = {
-        st: sum(1 for r in summary.scenario_results if r.status == st) for st in ScenarioStatus
-    }
+    outcomes = count_graded_outcomes(summary.scenario_results)
+    excluded_segment = f"   [yellow]⚠  {outcomes.excluded} excluded[/]" if outcomes.excluded else ""
     try:
         from tool_eval_bench import __version__
 
@@ -714,9 +714,9 @@ def _print_final_panel(
         f"  [bold]Score:[/]  [{rating_color}]{score_display}[/]\n"
         f"  [bold]Rating:[/] [{rating_color}]{escape(rating)}[/]"
         f"{benchmark_line}{_panel_model_info(run_context, model)}\n\n"
-        f"  [green]✅ {counts[ScenarioStatus.PASS]} passed[/]   "
-        f"[yellow]⚠️  {counts[ScenarioStatus.PARTIAL]} partial[/]   "
-        f"[red]❌ {counts[ScenarioStatus.FAIL]} failed[/]\n"
+        f"  [green]✅ {outcomes.passed} passed[/]   "
+        f"[yellow]⚠️  {outcomes.partial} partial[/]   "
+        f"[red]❌ {outcomes.failed} failed[/]{excluded_segment}\n"
         f"  [bold]Points:[/] {summary.total_points}/{summary.max_points}"
         f"{_panel_diagnostics(summary, run_context)}"
     )

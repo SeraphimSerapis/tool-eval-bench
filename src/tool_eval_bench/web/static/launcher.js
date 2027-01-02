@@ -693,7 +693,13 @@ async function submitLaunch(ev) {
   try {
     const started = await postJson("/api/runs", payload);
     if (state.liveNavSeq !== navSeq) return;
-    connectLiveStream(started.run_id, { model: started.model, reviewer: started.reviewer_model, total: started.total_scenarios });
+    connectLiveStream(started.run_id, {
+      model: started.model,
+      displayModel: started.display_model,
+      reviewer: started.reviewer_model,
+      displayReviewer: started.display_reviewer_model,
+      total: started.total_scenarios,
+    });
     nav?.refreshRuns();
   } catch (err) {
     if (state.liveNavSeq !== navSeq) return;
@@ -744,7 +750,13 @@ export async function resumeInterruptedRun(runId) {
     });
     if (state.liveNavSeq !== navSeq) return;
     state.resumingRunId = null;
-    connectLiveStream(res.run_id, { model: res.model, reviewer: res.reviewer_model, total: res.total_scenarios });
+    connectLiveStream(res.run_id, {
+      model: res.model,
+      displayModel: res.display_model,
+      reviewer: res.reviewer_model,
+      displayReviewer: res.display_reviewer_model,
+      total: res.total_scenarios,
+    });
   } catch (err) {
     if (state.liveNavSeq !== navSeq) return;
     state.resumingRunId = null;

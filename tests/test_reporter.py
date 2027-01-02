@@ -956,3 +956,68 @@ def test_shared_domain_markdown_exports_and_edge_cases() -> None:
     assert dom_md.markdown_blockquote("a\nb") == ["> a", "> b"]
     assert dom_md.markdown_blockquote("") == [">"]
     assert dom_md.safe_multiline_text("a\r\nb\tc\x1b[0m\u202e") == "a\nb\tc\\u001b[0m\\u202e"
+
+
+def test_scenario_report_separates_excluded_infrastructure_failures(tmp_path) -> None:
+    from tool_eval_bench.domain.scenarios import FailureKind
+
+    results = [
+        ScenarioResult("TC-01", _P, 2, "Passed."),
+        ScenarioResult("TC-02", _F, 0, "Wrong args.", failure_kind=FailureKind.WRONG_ARGS),
+        ScenarioResult(
+            "TC-03",
+            _F,
+            0,
+            "Request timed out",
+            failure_kind=FailureKind.TIMEOUT,
+            review={
+                "reviews": 1,
+                "approved": 0,
+                "revise_requested": 0,
+                "revised": 0,
+                "reviewer_errors": 1,
+                "revision_errors": 0,
+            },
+        ),
+        ScenarioResult(
+            "TC-04",
+            _F,
+            0,
+            "503 unavailable",
+            failure_kind=FailureKind.SERVER_ERROR,
+        ),
+    ]
+    summary = ModelScoreSummary(
+        scenario_results=results,
+        category_scores=[CategoryScore(Category.A, "Tool Selection", 2, 4, 50.0)],
+        final_score=50,
+        total_points=2,
+        max_points=4,
+        rating="★★ Weak",
+        excluded_scenarios=["TC-03", "TC-04"],
+        completion_rate=50.0,
+    )
+    metadata = {
+        "TC-01": ScenarioReportMetadata("Pass One", Category.A, 2),
+        "TC-02": ScenarioReportMetadata("Fail One", Category.A, 3),
+        "TC-03": ScenarioReportMetadata("Timed Out Easy", Category.A, 2),
+        "TC-04": ScenarioReportMetadata("Only Infra Hard", Category.A, 4),
+    }
+    report = write_scenario_report(
+        tmp_path,
+        "run-infra",
+        "test-model",
+        summary,
+        scenario_metadata=metadata,
+        reviewer={"model": "critic", "base_url": "http://***:8000", "scope": "turns"},
+    ).read_text(encoding="utf-8")
+
+    assert "- **Outcomes**: 1 passed, 0 partial, 1 failed, 2 excluded" in report
+    assert "| TC-03 | Timed Out Easy | ★★ | ➖ excluded | –/2 | timeout |" in report
+    assert "| TC-02 | Fail One | ★★★ | ❌ fail | 0/2 | wrong_args |" in report
+    # Difficulty tier 2 had 1 pass + 1 excluded timeout -> 1 graded, 1 passed, 100%.
+    assert "| Easy (2) | 1 | 1 | 100% |" in report
+    assert "| Moderate (3) | 1 | 0 | 0% |" in report
+    # Difficulty tier 4 had only an excluded infra failure -> omitted from graded rates.
+    assert "| Hard (4) |" not in report
+    assert "| TC-03 | excluded | 1 |" in report

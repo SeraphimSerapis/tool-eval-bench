@@ -1027,3 +1027,94 @@ def test_audit_verdict_requires_completed_bool_disagreement(
     from tool_eval_bench.cli.display import _audit_verdict
 
     assert _audit_verdict(audit) == expected
+
+
+def test_graded_outcome_counts_and_final_panel_separate_excluded_infra_failures() -> None:
+    from tool_eval_bench.domain.scenarios import (
+        FailureKind,
+        GradedOutcomeCounts,
+        count_graded_outcomes,
+    )
+
+    results = [
+        ScenarioResult("TC-01", ScenarioStatus.PASS, 2, "ok"),
+        ScenarioResult(
+            "TC-02",
+            ScenarioStatus.PARTIAL,
+            1,
+            "partial before timeout",
+            failure_kind=FailureKind.TIMEOUT,
+        ),
+        ScenarioResult(
+            "TC-03",
+            ScenarioStatus.FAIL,
+            0,
+            "wrong tool",
+            failure_kind=FailureKind.WRONG_TOOL,
+        ),
+        ScenarioResult(
+            "TC-04",
+            ScenarioStatus.FAIL,
+            0,
+            "timed out",
+            failure_kind=FailureKind.TIMEOUT,
+        ),
+        ScenarioResult(
+            "TC-05",
+            ScenarioStatus.FAIL,
+            0,
+            "502 bad gateway",
+            failure_kind=FailureKind.SERVER_ERROR,
+        ),
+    ]
+    assert count_graded_outcomes(results) == GradedOutcomeCounts(
+        passed=1, partial=1, failed=1, excluded=2
+    )
+    assert count_graded_outcomes(results).graded == 3
+    assert count_graded_outcomes(results).total == 5
+    # Dict-level counting matches ScenarioResult counting and ignores non-mapping items.
+    dict_items = [*(r.to_dict() for r in results), "bad-entry", {"status": "unknown"}]
+    assert count_graded_outcomes(dict_items) == GradedOutcomeCounts(
+        passed=1, partial=1, failed=1, excluded=2
+    )
+
+    summary = ModelScoreSummary(
+        scenario_results=results,
+        category_scores=[CategoryScore(Category.A, "A Tool Selection", 3, 6, 50.0)],
+        final_score=50,
+        total_points=3,
+        max_points=6,
+        rating="★★ Weak",
+        excluded_scenarios=["TC-04", "TC-05"],
+        completion_rate=60.0,
+    )
+    out = _render_cli(_print_final_panel, "test-model", summary, elapsed=12.0)
+    assert "1 passed" in out
+    assert "1 partial" in out
+    assert "1 failed" in out
+    assert "3 failed" not in out
+    assert "2 excluded" in out
+
+    # All-infrastructure-failure run reports 0 failed and N excluded, not N failed.
+    all_infra = ModelScoreSummary(
+        scenario_results=[
+            ScenarioResult(
+                "TC-01",
+                ScenarioStatus.FAIL,
+                0,
+                "connection refused",
+                failure_kind=FailureKind.CONNECTION_ERROR,
+            ),
+        ],
+        category_scores=[],
+        final_score=None,
+        total_points=0,
+        max_points=0,
+        rating="Withheld",
+        excluded_scenarios=["TC-01"],
+        completion_rate=0.0,
+    )
+    withheld_out = _render_cli(_print_final_panel, "test-model", all_infra, elapsed=5.0)
+    assert "0 failed" in withheld_out
+    assert "1 excluded" in withheld_out
+    assert "1 failed" not in withheld_out

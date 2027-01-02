@@ -1,6 +1,6 @@
 // Cohort leaderboard view.
 
-import { announceFilterResult, byId, fmtTokens, h, heatClass, icon, preserveFocus, setChildren, splitModel, tierFor } from "./dom.js";
+import { announceFilterResult, byId, fmtTokens, formatDisplayModel, h, heatClass, icon, preserveFocus, setChildren, splitModel, tierFor } from "./dom.js";
 import { ensureSchema, fetchJson, state } from "./state.js";
 import { bar, categoryLegend, emptyState, ppfBar, renderTable } from "./components.js";
 
@@ -77,10 +77,13 @@ function rerenderFilteredLeaderboard({ announceResult = false, announceDelay = 0
 function leaderboardRow(row, categories) {
   const total = (row.passes || 0) + (row.partials || 0) + (row.fails || 0);
   const open = () => nav?.openRun(row.run_id);
-  const { org, name } = splitModel(row.model);
+  const { org, name } = splitModel(row.model, row.display_model);
+  const reviewerLabel = row.reviewer_model
+    ? formatDisplayModel(row.reviewer_model, row.display_reviewer_model)
+    : null;
   const visibleLabel = org ? `${org} ${name}` : name;
-  const ariaLabel = row.reviewer_model
-    ? `${visibleLabel}, open run with reviewer ${row.reviewer_model}`
+  const ariaLabel = reviewerLabel
+    ? `${visibleLabel}, open run with reviewer ${reviewerLabel}`
     : `${visibleLabel}, open run`;
   return h(
     "tr",
@@ -108,7 +111,7 @@ function leaderboardRow(row, categories) {
         h("span", { class: "name", text: name })
       ),
       // A paired score belongs to the model and its reviewer together.
-      row.reviewer_model ? h("div", { class: "run-meta muted", text: `+ reviewer ${row.reviewer_model}` }) : null
+      row.reviewer_model ? h("div", { class: "run-meta muted", title: row.reviewer_model, text: `+ reviewer ${reviewerLabel}` }) : null
     ),
     h(
       "td",

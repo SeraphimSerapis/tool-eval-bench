@@ -1,9 +1,20 @@
 // Shared application state and JSON API client helpers.
 
+import { isInfraFailure } from "./dom.js";
+
 // Sentinel option in the model picker for "type an id the probe did not list".
 export const MODEL_CUSTOM = "__custom__";
 export const AUTH_RELOGIN_HINT =
   "Session expired or server restarted. Open the current link printed by tool-eval-bench serve in your terminal.";
+
+function liveOutcomeBucket(item) {
+  if (!item) return null;
+  if (isInfraFailure(item)) return "excluded";
+  if (item.status === "pass" || item.status === "partial" || item.status === "fail") {
+    return item.status;
+  }
+  return null;
+}
 
 export function recordLiveResult(item) {
   const live = state.live;
@@ -12,18 +23,18 @@ export function recordLiveResult(item) {
   const existingIdx = live.resultIndex.get(sid);
   const isUpdate = existingIdx !== undefined && live.results[existingIdx]?.scenario_id === sid;
   if (isUpdate) {
-    const prevStatus = live.results[existingIdx]?.status;
-    if (prevStatus === "pass" || prevStatus === "partial" || prevStatus === "fail") {
-      live.counts[prevStatus] = Math.max(0, live.counts[prevStatus] - 1);
+    const prevBucket = liveOutcomeBucket(live.results[existingIdx]);
+    if (prevBucket) {
+      live.counts[prevBucket] = Math.max(0, (live.counts[prevBucket] || 0) - 1);
     }
     live.results[existingIdx] = item;
   } else {
     live.resultIndex.set(sid, live.results.length);
     live.results.push(item);
   }
-  const nextStatus = item.status;
-  if (nextStatus === "pass" || nextStatus === "partial" || nextStatus === "fail") {
-    live.counts[nextStatus] += 1;
+  const nextBucket = liveOutcomeBucket(item);
+  if (nextBucket) {
+    live.counts[nextBucket] = (live.counts[nextBucket] || 0) + 1;
   }
   return isUpdate;
 }
@@ -50,14 +61,16 @@ export const state = {
     runId: null,
     runStatus: null,
     model: null,
+    displayModel: null,
     reviewer: null,
+    displayReviewer: null,
     total: 0,
     activeScenario: null,
     activeScenarios: new Map(),
     turns: [],
     results: [],
     resultIndex: new Map(),
-    counts: { pass: 0, partial: 0, fail: 0 },
+    counts: { pass: 0, partial: 0, fail: 0, excluded: 0 },
     managed: true,
     persisted: true,
     stoppingRunId: null,
@@ -127,7 +140,9 @@ export function resetLiveState({
   runId = null,
   status = null,
   model = null,
+  displayModel = null,
   reviewer = null,
+  displayReviewer = null,
   total = 0,
 } = {}) {
   const prevEs = state.live.eventSource;
@@ -140,14 +155,16 @@ export function resetLiveState({
   state.live.runId = runId;
   state.live.runStatus = status;
   state.live.model = model;
+  state.live.displayModel = displayModel;
   state.live.reviewer = reviewer;
+  state.live.displayReviewer = displayReviewer;
   state.live.total = total;
   state.live.activeScenarios.clear();
   state.live.activeScenario = null;
   state.live.turns = [];
   state.live.results = [];
   state.live.resultIndex = new Map();
-  state.live.counts = { pass: 0, partial: 0, fail: 0 };
+  state.live.counts = { pass: 0, partial: 0, fail: 0, excluded: 0 };
   state.live.managed = true;
   state.live.persisted = true;
   state.live.stoppingRunId = null;

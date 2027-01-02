@@ -2239,3 +2239,319 @@ def test_inspector_session_switch_focus_accessibility_via_node() -> None:
         encoding="utf-8",
     )
     assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.asyncio
+async def test_web_runs_api_supports_kl_drift_matrix_display_model_and_graded_infra_counts(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = str(tmp_path / "benchmarks.sqlite")
+    hf_model = "/home/user/.cache/huggingface/hub/models--Qwen--Qwen3.6-35B/snapshots/abc123"
+    win_model = r"C:\Users\user\models\my-model"
+    hf_reviewer = r"C:\Users\user\.cache\huggingface\hub\models--Org--Critic\snapshots\deadbeef"
+    with RunRepository(db_path=db_path) as repo:
+        repo.upsert_scenario_run(
+            {
+                "run_id": "20261014T120000Z_infra",
+                "created_at": "2026-10-14T12:00:00+00:00",
+                "status": "completed",
+                "run_type": "tool_eval",
+                "model": hf_model,
+                "config": {
+                    "model": hf_model,
+                    "backend": "vllm",
+                    "scenario_count": 4,
+                    "reviewer": {"model": hf_reviewer},
+                },
+                "metadata": {"model": hf_model, "backend": "vllm"},
+                "scores": {
+                    "final_score": 67,
+                    "rating": "★★★ Adequate",
+                    "total_points": 4,
+                    "max_points": 6,
+                    "excluded_scenarios": ["TC-03", "PACK-01"],
+                    "scenario_results": [
+                        {"scenario_id": "TC-01", "status": "pass", "points": 2},
+                        {
+                            "scenario_id": "TC-02",
+                            "status": "partial",
+                            "points": 1,
+                            "failure_kind": "timeout",
+                        },
+                        {
+                            "scenario_id": "TC-03",
+                            "status": "fail",
+                            "points": 0,
+                            "failure_kind": "timeout",
+                        },
+                        {
+                            "scenario_id": "TC-04",
+                            "status": "fail",
+                            "points": 0,
+                            "failure_kind": "wrong_tool",
+                        },
+                        {
+                            "scenario_id": "PACK-01",
+                            "status": "fail",
+                            "points": 0,
+                            "failure_kind": "server_error",
+                        },
+                    ],
+                },
+            }
+        )
+        repo.upsert_scenario_run(
+            {
+                "run_id": "20261014T120100Z_kl",
+                "created_at": "2026-10-14T12:01:00+00:00",
+                "status": "completed",
+                "run_type": "kl-drift",
+                "model": win_model,
+                "config": {"model": win_model, "backend": "vllm"},
+                "metadata": {"model": win_model},
+                "scores": {"mean_kl": 0.012, "rating": "Good"},
+            }
+        )
+        repo.upsert_scenario_run(
+            {
+                "run_id": "20261014T120200Z_mat",
+                "created_at": "2026-10-14T12:02:00+00:00",
+                "status": "completed",
+                "run_type": "matrix",
+                "model": hf_model,
+                "config": {"model": hf_model, "backend": "vllm"},
+                "metadata": {"model": hf_model},
+                "scores": {"completed_cells": 2, "total_cells": 2},
+            }
+        )
+
+    monkeypatch.setattr(
+        "tool_eval_bench.application.run_queries._repository",
+        lambda: RunRepository(db_path=db_path),
+    )
+
+    app = create_app(token=TEST_TOKEN)
+    async with web_client(app) as client:
+        kl_runs = (await client.get("/api/runs", params={"run_type": "kl-drift"})).json()["runs"]
+        assert [(r["run_id"], r["type_label"], r["display_model"]) for r in kl_runs] == [
+            ("20261014T120100Z_kl", "KL drift", "models/my-model")
+        ]
+
+        mat_runs = (await client.get("/api/runs", params={"run_type": "matrix"})).json()["runs"]
+        assert [(r["run_id"], r["type_label"], r["display_model"]) for r in mat_runs] == [
+            ("20261014T120200Z_mat", "Matrix sweep", "Qwen/Qwen3.6-35B")
+        ]
+
+        summary_list = {r["run_id"]: r for r in (await client.get("/api/runs")).json()["runs"]}
+        assert summary_list["20261014T120000Z_infra"]["display_model"] == "Qwen/Qwen3.6-35B"
+        assert summary_list["20261014T120000Z_infra"]["display_reviewer_model"] == "Org/Critic"
+
+        detail = (await client.get("/api/runs/20261014T120000Z_infra")).json()
+        assert detail["display_model"] == "Qwen/Qwen3.6-35B"
+        assert detail["display_reviewer_model"] == "Org/Critic"
+        assert (detail["passes"], detail["partials"], detail["fails"], detail["excluded"]) == (
+            1,
+            1,
+            1,
+            2,
+        )
+        by_id = {sr["scenario_id"]: sr for sr in detail["scores"]["scenario_results"]}
+        assert by_id["TC-01"]["is_infrastructure_failure"] is False
+        assert by_id["TC-02"]["is_infrastructure_failure"] is False
+        assert by_id["TC-03"]["is_infrastructure_failure"] is True
+        assert by_id["TC-04"]["is_infrastructure_failure"] is False
+        assert by_id["PACK-01"]["held_out"] is True
+        assert by_id["PACK-01"]["is_infrastructure_failure"] is True
+
+        progress = (await client.get("/api/runs/20261014T120000Z_infra/progress")).json()
+        assert progress["run"]["display_model"] == "Qwen/Qwen3.6-35B"
+        assert progress["run"]["excluded"] == 2
+
+
+def test_dom_model_shortening_and_rail_inspector_display_and_infra_exclusion_via_node() -> None:
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    from tool_eval_bench.application.leaderboard import shorten_model_name
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+
+    parity_samples = [
+        "Qwen/Qwen3.6-35B-A3B-FP8",
+        "gemma4",
+        "/home/user/.cache/huggingface/hub/models--Qwen--Qwen3.6-35B/snapshots/abc123",
+        "/tmp/models--Meta--Llama-3-70B/main",
+        "/data/models/Qwen/Qwen3.6-35B-A3B-FP8",
+        "/models/my-model",
+        "  Qwen/Qwen3  ",
+        "/cache/models--OrgOnly/snapshot",
+        r"C:\Users\user\.cache\huggingface\hub\models--Org--Model\snapshots\abc",
+        "local/model-name",
+        r"C:\Users\user\models\my-model",
+        r"\\server\share\models\Qwen-35B",
+    ]
+    expected_map = {raw: shorten_model_name(raw) for raw in parity_samples}
+
+    static_dir = Path(__file__).resolve().parents[1] / "src" / "tool_eval_bench" / "web" / "static"
+    dom_url = (static_dir / "dom.js").as_uri()
+    state_url = (static_dir / "state.js").as_uri()
+    rail_url = (static_dir / "runs_rail.js").as_uri()
+    inspector_url = (static_dir / "inspector.js").as_uri()
+
+    script = f"""
+    function makeEl(tag) {{
+      return {{
+        tagName: tag.toUpperCase(),
+        id: "",
+        className: "",
+        textContent: "",
+        value: "",
+        hidden: false,
+        disabled: false,
+        scrollTop: 0,
+        parentNode: null,
+        dataset: {{}},
+        attributes: {{}},
+        children: [],
+        listeners: {{}},
+        style: {{ setProperty(k, v) {{ this[k] = v; }} }},
+        setAttribute(k, v) {{ this.attributes[k] = String(v); if (k === "id") this.id = String(v); }},
+        removeAttribute(k) {{ delete this.attributes[k]; }},
+        getAttribute(k) {{ return this.attributes[k] ?? null; }},
+        addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }},
+        appendChild(c) {{ c.parentNode = this; this.children.push(c); return c; }},
+        replaceChildren(...nodes) {{ this.children = []; for (const n of nodes) if (n) this.appendChild(n); }},
+        contains(target) {{ return target === this || this.children.some((c) => c.contains?.(target)); }},
+        querySelector(sel) {{ return queryAll(this, sel)[0] || null; }},
+        querySelectorAll(sel) {{ return queryAll(this, sel); }},
+        closest() {{ return null; }},
+        focus() {{}},
+      }};
+    }}
+    function queryAll(node, sel, acc = []) {{
+      for (const c of node.children || []) {{
+        if (sel.startsWith(".") && String(c.className || "").split(/\\s+/).includes(sel.slice(1))) acc.push(c);
+        else if (c.tagName === sel.toUpperCase()) acc.push(c);
+        queryAll(c, sel, acc);
+      }}
+      return acc;
+    }}
+    function collectText(node) {{
+      if (!node) return "";
+      if (!node.children || !node.children.length) return node.textContent || "";
+      return [node.textContent || "", ...node.children.map(collectText)].join(" ").replace(/\\s+/g, " ").trim();
+    }}
+
+    const root = makeEl("div");
+    const runsContainer = makeEl("div"); runsContainer.id = "runs-list-container";
+    const runsCount = makeEl("span"); runsCount.id = "runs-count";
+    const pane = makeEl("div"); pane.id = "run-inspector";
+    const srStatus = makeEl("div"); srStatus.id = "sr-status";
+    const srAlert = makeEl("div"); srAlert.id = "sr-alert";
+    for (const el of [runsContainer, runsCount, pane, srStatus, srAlert]) root.appendChild(el);
+    const findById = (n, id) => n.id === id ? n : (n.children || []).reduce((a, c) => a || findById(c, id), null);
+    globalThis.Node = Object;
+    globalThis.HTMLElement = Object;
+    globalThis.CSS = {{ escape: (s) => s }};
+    globalThis.window = {{ matchMedia: () => ({{ matches: false }}) }};
+    globalThis.requestAnimationFrame = () => {{}};
+    globalThis.document = {{
+      activeElement: null,
+      getElementById: (id) => findById(root, id),
+      createElement: (tag) => makeEl(tag),
+      createElementNS: (_ns, tag) => makeEl(tag),
+      createTextNode: (t) => ({{ textContent: String(t) }}),
+    }};
+
+    const {{ shortenModelName, splitModel }} = await import({json.dumps(dom_url)});
+    const {{ state }} = await import({json.dumps(state_url)});
+    const {{ renderRunsList }} = await import({json.dumps(rail_url)});
+    const {{ renderInspector }} = await import({json.dumps(inspector_url)});
+
+    const expectedMap = {json.dumps(expected_map)};
+    for (const [raw, expected] of Object.entries(expectedMap)) {{
+      const got = shortenModelName(raw);
+      if (got !== expected) throw new Error(`shortenModelName(${{raw}}): got "${{got}}", want "${{expected}}"`);
+    }}
+    // Backend display_model takes precedence over raw model string.
+    const override = splitModel("/weird/snapshot/deadbeef", "Acme/NiceName");
+    if (override.org !== "Acme" || override.name !== "NiceName") {{
+      throw new Error(`display_model override failed: ${{JSON.stringify(override)}}`);
+    }}
+
+    const hfRaw = "/home/user/.cache/huggingface/hub/models--Qwen--Qwen3.6-35B/snapshots/abc123";
+    const winRaw = "C:\\\\Users\\\\user\\\\models\\\\my-model";
+    state.runs = [
+      {{ run_id: "r-hf", model: hfRaw, display_model: "Qwen/Qwen3.6-35B", status: "completed", run_type: "tool_eval", final_score: 90, created_at: "2026-01-01T00:00:00Z" }},
+      {{ run_id: "r-win", model: winRaw, display_model: "models/my-model", status: "completed", run_type: "kl-drift", type_label: "KL drift", created_at: "2026-01-01T00:00:00Z" }},
+    ];
+    renderRunsList();
+    const cards = queryAll(runsContainer, ".run-card");
+    const hfCardText = collectText(cards[0]);
+    if (!hfCardText.includes("Qwen") || !hfCardText.includes("Qwen3.6-35B") || hfCardText.includes("abc123") || hfCardText.includes("snapshots")) {{
+      throw new Error(`HF cache path leaked in runs rail card: "${{hfCardText}}"`);
+    }}
+    const winCardText = collectText(cards[1]);
+    if (!winCardText.includes("my-model") || winCardText.includes("C:\\\\Users")) {{
+      throw new Error(`Raw Windows path leaked in runs rail card: "${{winCardText}}"`);
+    }}
+    const hfModelEl = cards[0].querySelector(".run-model");
+    if (hfModelEl.attributes.title !== hfRaw) throw new Error("Full raw model missing from tooltip");
+
+    state.inspector = {{
+      phase: "ready",
+      runId: "r-hf",
+      run: {{
+        run_id: "r-hf",
+        model: hfRaw,
+        display_model: "Qwen/Qwen3.6-35B",
+        status: "completed",
+        run_type: "tool_eval",
+        final_score: 50,
+        total_points: 2,
+        max_points: 4,
+        passes: 1,
+        partials: 0,
+        fails: 1,
+        excluded: 1,
+        scores: {{
+          scenario_results: [
+            {{ scenario_id: "TC-01", title: "Pass one", category: "A", status: "pass", points: 2, is_infrastructure_failure: false }},
+            {{ scenario_id: "TC-02", title: "Model fail", category: "A", status: "fail", points: 0, failure_kind: "wrong_tool", is_infrastructure_failure: false }},
+            {{ scenario_id: "TC-03", title: "Timed out", category: "A", status: "fail", points: 0, failure_kind: "timeout", is_infrastructure_failure: true }},
+          ],
+        }},
+      }},
+    }};
+    state.scenarioFilter = "all";
+    renderInspector();
+    const heroHeading = pane.querySelector(".hero-name");
+    if (heroHeading.textContent !== "Qwen3.6-35B" || heroHeading.attributes.title !== hfRaw) {{
+      throw new Error(`Inspector hero heading wrong: text="${{heroHeading.textContent}}", title="${{heroHeading.attributes.title}}"`);
+    }}
+    const paneText = collectText(pane);
+    if (!paneText.includes("1 / 0 / 1")) throw new Error(`Expected graded 1 / 0 / 1 in inspector stats: "${{paneText}}"`);
+    if (!paneText.includes("Excluded (infra)")) throw new Error(`Missing Excluded (infra) stat card: "${{paneText}}"`);
+    if (!paneText.includes("–/2")) throw new Error(`Expected –/2 for excluded infra row: "${{paneText}}"`);
+
+    const segButtons = queryAll(pane.querySelector(".segmented"), "button");
+    const pillCounts = Object.fromEntries(segButtons.map((b) => [b.children[0].textContent, b.children[1].textContent]));
+    if (pillCounts.Fail !== "1" || pillCounts.Excluded !== "1") {{
+      throw new Error(`Unexpected scenario filter pill counts: ${{JSON.stringify(pillCounts)}}`);
+    }}
+    const excludedTiles = queryAll(pane.querySelector(".tile-grid"), ".tile-excluded");
+    if (excludedTiles.length !== 1) throw new Error(`Expected 1 .tile-excluded in .tile-grid, got ${{excludedTiles.length}}`);
+    const excludedLegend = queryAll(pane.querySelector(".legend"), ".tile-excluded");
+    if (excludedLegend.length !== 1) throw new Error(`Expected 1 .tile-excluded in .legend, got ${{excludedLegend.length}}`);
+    """
+    proc = subprocess.run(  # noqa: S603
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 0, proc.stderr

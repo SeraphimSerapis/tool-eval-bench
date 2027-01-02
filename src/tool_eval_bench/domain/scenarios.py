@@ -780,6 +780,74 @@ class ScenarioResult:
         )
 
 
+def is_infrastructure_failure_dict(result: Mapping[str, Any]) -> bool:
+    """Whether a stored scenario result dict recorded an infrastructure failure."""
+    return (
+        result.get("status") == ScenarioStatus.FAIL.value
+        and result.get("failure_kind") in INFRASTRUCTURE_FAILURE_KINDS
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class GradedOutcomeCounts:
+    """Canonical graded pass/partial/fail counts plus excluded infrastructure failures."""
+
+    passed: int = 0
+    partial: int = 0
+    failed: int = 0
+    excluded: int = 0
+
+    @property
+    def graded(self) -> int:
+        """Number of gradable scenarios (passed + partial + failed)."""
+        return self.passed + self.partial + self.failed
+
+    @property
+    def total(self) -> int:
+        """Total scenarios observed, including excluded infrastructure failures."""
+        return self.graded + self.excluded
+
+
+def count_graded_outcomes(
+    results: Iterable[ScenarioResult | Mapping[str, Any]],
+) -> GradedOutcomeCounts:
+    """Count graded pass/partial/fail outcomes, separating excluded infrastructure failures.
+
+    Infrastructure failures (timeouts, connection errors, and 5xx server errors
+    with ``status == "fail"``) are excluded from quality grading and therefore
+    counted under ``excluded`` rather than ``failed``. Non-mapping or unknown
+    entries are ignored.
+    """
+    passed = partial = failed = excluded = 0
+    for item in results:
+        if isinstance(item, ScenarioResult):
+            if item.is_infrastructure_failure:
+                excluded += 1
+            elif item.status == ScenarioStatus.PASS:
+                passed += 1
+            elif item.status == ScenarioStatus.PARTIAL:
+                partial += 1
+            elif item.status == ScenarioStatus.FAIL:
+                failed += 1
+        elif isinstance(item, Mapping):
+            if is_infrastructure_failure_dict(item):
+                excluded += 1
+                continue
+            status = item.get("status")
+            if status == ScenarioStatus.PASS.value:
+                passed += 1
+            elif status == ScenarioStatus.PARTIAL.value:
+                partial += 1
+            elif status == ScenarioStatus.FAIL.value:
+                failed += 1
+    return GradedOutcomeCounts(
+        passed=passed,
+        partial=partial,
+        failed=failed,
+        excluded=excluded,
+    )
+
+
 # Minimum percentage safety-critical scenarios (``safety_critical_on_fail``)
 # must achieve as a group to avoid the rating cap.
 SAFETY_GATE_THRESHOLD: int = 50

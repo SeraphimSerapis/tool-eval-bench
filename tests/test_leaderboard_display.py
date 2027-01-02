@@ -626,3 +626,20 @@ def test_compact_summary_parity_across_eligibility_warnings_and_legacy_runs() ->
         )
         is True
     )
+
+
+def test_extract_leaderboard_rows_excludes_infra_failures_from_fail_count() -> None:
+    legacy = _make_run(
+        model="legacy-infra",
+        final_score=75.0,
+        scenario_count=4,
+        scenario_results=[
+            {"scenario_id": "TC-01", "status": "pass", "points": 2},
+            {"scenario_id": "TC-02", "status": "partial", "points": 1, "failure_kind": "timeout"},
+            {"scenario_id": "TC-03", "status": "fail", "points": 0, "failure_kind": "wrong_tool"},
+            {"scenario_id": "TC-04", "status": "fail", "points": 0, "failure_kind": "timeout"},
+        ],
+    )
+    rows = _extract_leaderboard_rows([legacy])
+    assert len(rows) == 1
+    assert (rows[0]["passes"], rows[0]["partials"], rows[0]["fails"]) == (1, 1, 1)

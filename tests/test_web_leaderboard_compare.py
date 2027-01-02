@@ -1692,3 +1692,177 @@ def test_compare_and_leaderboard_filter_status_announcements_via_node() -> None:
         encoding="utf-8",
     )
     assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.asyncio
+async def test_leaderboard_and_compare_emit_and_render_display_model_without_raw_paths(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    hf_a = "/home/user/.cache/huggingface/hub/models--Qwen--Qwen3.6-35B/snapshots/abc123"
+    win_b = r"C:\Users\user\models\my-model"
+    hf_rev = "/home/user/.cache/huggingface/hub/models--Org--Critic/snapshots/deadbeef"
+    db_path = str(tmp_path / "benchmarks.sqlite")
+    with RunRepository(db_path=db_path) as repo:
+        run_a = _make_completed_run(
+            "20261014T130000Z_hf", model=hf_a, final_score=90, fingerprint="fp-disp"
+        )
+        run_a["config"]["reviewer"] = {"model": hf_rev}
+        run_b = _make_completed_run(
+            "20261014T130100Z_win", model=win_b, final_score=70, fingerprint="fp-disp"
+        )
+        repo.upsert_scenario_run(run_a)
+        repo.upsert_scenario_run(run_b)
+
+    monkeypatch.setattr(
+        "tool_eval_bench.application.run_queries._repository",
+        lambda: RunRepository(db_path=db_path),
+    )
+
+    app = create_app(token=TEST_TOKEN)
+    async with web_client(app) as client:
+        lb_payload = (await client.get("/api/leaderboard")).json()
+        lb_by_id = {r["run_id"]: r for r in lb_payload["rows"]}
+        assert lb_by_id["20261014T130000Z_hf"]["display_model"] == "Qwen/Qwen3.6-35B"
+        assert lb_by_id["20261014T130000Z_hf"]["display_reviewer_model"] == "Org/Critic"
+        assert lb_by_id["20261014T130100Z_win"]["display_model"] == "models/my-model"
+
+        cmp_payload = (
+            await client.get(
+                "/api/compare",
+                params={"left": "20261014T130000Z_hf", "right": "20261014T130100Z_win"},
+            )
+        ).json()
+        assert cmp_payload["run_a"]["display_model"] == "Qwen/Qwen3.6-35B"
+        assert cmp_payload["run_a"]["display_reviewer_model"] == "Org/Critic"
+        assert cmp_payload["run_b"]["display_model"] == "models/my-model"
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+
+    static_dir = Path(__file__).resolve().parents[1] / "src" / "tool_eval_bench" / "web" / "static"
+    state_url = (static_dir / "state.js").as_uri()
+    lb_url = (static_dir / "leaderboard.js").as_uri()
+    cmp_url = (static_dir / "compare.js").as_uri()
+
+    script = f"""
+    function makeEl(tag) {{
+      return {{
+        tagName: tag.toUpperCase(),
+        id: "",
+        className: "",
+        textContent: "",
+        value: "",
+        hidden: false,
+        disabled: false,
+        parentNode: null,
+        dataset: {{}},
+        attributes: {{}},
+        children: [],
+        listeners: {{}},
+        style: {{ setProperty(k, v) {{ this[k] = v; }} }},
+        setAttribute(k, v) {{ this.attributes[k] = String(v); if (k === "id") this.id = String(v); }},
+        removeAttribute(k) {{ delete this.attributes[k]; }},
+        getAttribute(k) {{ return this.attributes[k] ?? null; }},
+        addEventListener(t, fn) {{ (this.listeners[t] ||= []).push(fn); }},
+        appendChild(c) {{ c.parentNode = this; this.children.push(c); return c; }},
+        replaceChildren(...nodes) {{ this.children = []; for (const n of nodes) if (n) this.appendChild(n); }},
+        contains(target) {{ return target === this || this.children.some((c) => c.contains?.(target)); }},
+        querySelector(sel) {{ return queryAll(this, sel)[0] || null; }},
+        querySelectorAll(sel) {{ return queryAll(this, sel); }},
+        closest() {{ return null; }},
+        focus() {{}},
+      }};
+    }}
+    function queryAll(node, sel, acc = []) {{
+      for (const c of node.children || []) {{
+        if (sel.startsWith(".") && String(c.className || "").split(/\\s+/).includes(sel.slice(1))) acc.push(c);
+        else if (c.tagName === sel.toUpperCase()) acc.push(c);
+        queryAll(c, sel, acc);
+      }}
+      return acc;
+    }}
+    function collectText(node) {{
+      if (!node) return "";
+      if (!node.children || !node.children.length) return node.textContent || "";
+      return [node.textContent || "", ...node.children.map(collectText)].join(" ").replace(/\\s+/g, " ").trim();
+    }}
+
+    const root = makeEl("div");
+    const lbWs = makeEl("div"); lbWs.id = "leaderboard-workspace";
+    const cmpWs = makeEl("div"); cmpWs.id = "compare-workspace";
+    root.appendChild(lbWs);
+    root.appendChild(cmpWs);
+    const findById = (n, id) => n.id === id ? n : (n.children || []).reduce((a, c) => a || findById(c, id), null);
+    globalThis.Node = Object;
+    globalThis.HTMLElement = Object;
+    globalThis.CSS = {{ escape: (s) => s }};
+    globalThis.document = {{
+      activeElement: null,
+      scrollingElement: {{ scrollTop: 0 }},
+      getElementById: (id) => findById(root, id),
+      createElement: (tag) => makeEl(tag),
+      createElementNS: (_ns, tag) => makeEl(tag),
+      createTextNode: (t) => ({{ textContent: String(t) }}),
+    }};
+
+    const {{ state }} = await import({json.dumps(state_url)});
+    const {{ renderLeaderboardView }} = await import({json.dumps(lb_url)});
+    const {{ renderCompareView }} = await import({json.dumps(cmp_url)});
+
+    const lbPayload = {json.dumps(lb_payload)};
+    renderLeaderboardView(lbPayload, null);
+    const lbText = collectText(lbWs);
+    if (!lbText.includes("Qwen3.6-35B") || !lbText.includes("Org/Critic") || !lbText.includes("my-model")) {{
+      throw new Error(`Leaderboard missing readable display_model text: "${{lbText}}"`);
+    }}
+    if (lbText.includes("abc123") || lbText.includes("deadbeef") || lbText.includes("C:\\\\Users")) {{
+      throw new Error(`Leaderboard leaked raw snapshot/Windows path: "${{lbText}}"`);
+    }}
+    const hfBtn = queryAll(lbWs, ".lb-model-btn").find((b) => b.dataset.runId === "20261014T130000Z_hf");
+    if (hfBtn.attributes.title !== {json.dumps(hf_a)}) throw new Error("Leaderboard tooltip lost raw model");
+
+    const cmpPayload = {json.dumps(cmp_payload)};
+    cmpPayload.deltas.push({{
+      scenario_id: "TC-99",
+      title: "Timed out scenario",
+      outcome: "excluded",
+      points_delta: null,
+      duration_delta: null,
+      a: {{ scenario_id: "TC-99", status: "fail", points: 0, failure_kind: "timeout", is_infrastructure_failure: true }},
+      b: {{ scenario_id: "TC-99", status: "pass", points: 2, is_infrastructure_failure: false }},
+    }});
+    state.compare.phase = "ready";
+    state.compare.leftId = "20261014T130000Z_hf";
+    state.compare.rightId = "20261014T130100Z_win";
+    state.compare.payload = cmpPayload;
+    state.expandedCompareScenarios.add("TC-01");
+    renderCompareView([cmpPayload.run_a, cmpPayload.run_b]);
+    function collectUiText(node) {{
+      if (!node || String(node.className || "").split(/\\s+/).includes("trace")) return "";
+      if (!node.children || !node.children.length) return node.textContent || "";
+      return [node.textContent || "", ...node.children.map(collectUiText)].join(" ").replace(/\\s+/g, " ").trim();
+    }}
+    const cmpText = collectUiText(cmpWs);
+    if (!cmpText.includes("Qwen3.6-35B") || !cmpText.includes("my-model") || !cmpText.includes("Org/Critic")) {{
+      throw new Error(`Compare missing readable display_model text: "${{cmpText}}"`);
+    }}
+    if (cmpText.includes("abc123") || cmpText.includes("deadbeef") || cmpText.includes("C:\\\\Users")) {{
+      throw new Error(`Compare leaked raw snapshot/Windows path: "${{cmpText}}"`);
+    }}
+    if (!cmpText.includes("–/2") || !queryAll(cmpWs, ".chip-excluded").length) {{
+      throw new Error(`Compare did not render excluded infra side with –/2 and chip-excluded: "${{cmpText}}"`);
+    }}
+    """
+    proc = subprocess.run(  # noqa: S603
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 0, proc.stderr

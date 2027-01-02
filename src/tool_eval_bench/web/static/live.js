@@ -1,6 +1,6 @@
 // SSE live observer pane: run progress, active turn cards, and finished scenario table.
 
-import { announce, byId, fmtSeconds, h, icon, setButtonBusy, setChildren, splitModel } from "./dom.js";
+import { announce, byId, fmtSeconds, formatDisplayModel, h, icon, isInfraFailure, setButtonBusy, setChildren, splitModel } from "./dom.js";
 import { AUTH_RELOGIN_HINT, postJson, recordLiveResult, resetLiveState, state } from "./state.js";
 import { chip, emptyState, legend, spacedBanner, tile } from "./components.js";
 
@@ -135,12 +135,15 @@ function syncActiveCard(rec, entry, done, total) {
 }
 
 function makeResultRow(r) {
+  const infra = isInfraFailure(r);
+  const verdictKey = infra ? `excluded:${r.failure_kind || "excluded"}` : String(r.status || "");
   const sidEl = h("td", { class: "mono muted", text: r.scenario_id });
   const titleText = h("span", { class: "cell-title", text: r.title || r.scenario_id });
   const keptChip = h("span", { class: "chip chip-plain", text: "kept" });
   const titleTd = h("td", {}, titleText, r.preserved ? [" ", keptChip] : null);
-  const verdictTd = h("td", {}, chip(r.status));
-  const ptsTd = h("td", { class: "num", text: `${r.points ?? 0}/2` });
+  const verdictTd = h("td", {}, chip(infra ? "excluded" : r.status, infra ? r.failure_kind || "excluded" : undefined));
+  const ptsText = infra ? "–/2" : `${r.points ?? 0}/2`;
+  const ptsTd = h("td", { class: "num", text: ptsText });
   const durTd = h("td", { class: "num", text: fmtSeconds(r.duration_seconds) });
   const summaryTd = h("td", { class: "cell-summary", text: r.summary || "" });
   const tr = h("tr", { dataset: { resultScenario: r.scenario_id } }, sidEl, titleTd, verdictTd, ptsTd, durTd, summaryTd);
@@ -155,14 +158,15 @@ function makeResultRow(r) {
     summaryTd,
     title: r.title || r.scenario_id,
     preserved: Boolean(r.preserved),
-    status: r.status,
-    points: r.points ?? 0,
+    verdictKey,
+    ptsText,
     duration: fmtSeconds(r.duration_seconds),
     summary: r.summary || "",
   };
 }
 
 function syncResultRow(rec, r) {
+  const infra = isInfraFailure(r);
   const nextTitle = r.title || r.scenario_id;
   const nextPreserved = Boolean(r.preserved);
   if (rec.title !== nextTitle || rec.preserved !== nextPreserved) {
@@ -171,14 +175,15 @@ function syncResultRow(rec, r) {
     rec.titleText.textContent = nextTitle;
     setChildren(rec.titleTd, rec.titleText, nextPreserved ? [" ", rec.keptChip] : null);
   }
-  if (rec.status !== r.status) {
-    rec.status = r.status;
-    setChildren(rec.verdictTd, chip(r.status));
+  const nextVerdictKey = infra ? `excluded:${r.failure_kind || "excluded"}` : String(r.status || "");
+  if (rec.verdictKey !== nextVerdictKey) {
+    rec.verdictKey = nextVerdictKey;
+    setChildren(rec.verdictTd, chip(infra ? "excluded" : r.status, infra ? r.failure_kind || "excluded" : undefined));
   }
-  const nextPts = r.points ?? 0;
-  if (rec.points !== nextPts) {
-    rec.points = nextPts;
-    rec.ptsTd.textContent = `${nextPts}/2`;
+  const nextPtsText = infra ? "–/2" : `${r.points ?? 0}/2`;
+  if (rec.ptsText !== nextPtsText) {
+    rec.ptsText = nextPtsText;
+    rec.ptsTd.textContent = nextPtsText;
   }
   const nextDur = fmtSeconds(r.duration_seconds);
   if (rec.duration !== nextDur) {
@@ -197,7 +202,8 @@ function ensureLiveShell(pane) {
   if (liveShell && liveShell.pane === pane && liveShell.runId === runId && pane.children[0] === liveShell.hero) {
     return liveShell;
   }
-  const { org, name } = splitModel(state.live.model || runId);
+  const rawModel = state.live.model || runId;
+  const { org, name } = splitModel(rawModel, state.live.displayModel);
   const ringLabelEl = h("span", { class: "ring-label", text: "0%" });
   const ringEl = h(
     "div",
@@ -206,7 +212,7 @@ function ensureLiveShell(pane) {
   );
   const ringSlot = h("div", { class: "live-ring-slot" }, ringEl);
   const orgEl = h("span", { class: "hero-org", text: org || "", hidden: !org });
-  const titleEl = h("h2", { class: "hero-name", tabindex: "-1", text: name });
+  const titleEl = h("h2", { class: "hero-name", tabindex: "-1", text: name, title: rawModel });
   const liveDotEl = h("span", { class: "live-dot", "aria-hidden": "true" });
   const reviewerEl = h("span", { class: "meta-item", title: "Reviewed by a second model", text: "" });
   const runIdEl = h("span", { class: "meta-item mono", text: runId });
@@ -356,9 +362,15 @@ export function renderLiveObserverPane() {
         ...watchable.map((r) =>
           h(
             "button",
-            { type: "button", class: "btn watch-existing-btn", dataset: { runId: r.run_id }, onclick: () => connectLiveStream(r.run_id) },
+            {
+              type: "button",
+              class: "btn watch-existing-btn",
+              title: r.model,
+              dataset: { runId: r.run_id },
+              onclick: () => connectLiveStream(r.run_id),
+            },
             r.status === "running" ? icon("eye") : icon("pause"),
-            `${splitModel(r.model).name} · ${r.status}`
+            `${splitModel(r.model, r.display_model).name} · ${r.status}`
           )
         )
       )
@@ -377,13 +389,16 @@ export function renderLiveObserverPane() {
   const done = results.length;
   const total = live.total || done || 1;
   const pct = Math.min(100, Math.round((done / Math.max(total, 1)) * 100));
-  const counts = live.counts || { pass: 0, partial: 0, fail: 0 };
+  const counts = live.counts || { pass: 0, partial: 0, fail: 0, excluded: 0 };
   const running = live.runStatus === "running";
-  const { org, name } = splitModel(live.model || live.runId);
+  const rawModel = live.model || live.runId;
+  const { org, name } = splitModel(rawModel, live.displayModel);
+  const reviewerLabel = live.reviewer ? formatDisplayModel(live.reviewer, live.displayReviewer) : "";
 
   shell.orgEl.textContent = org || "";
   shell.orgEl.hidden = !org;
   shell.titleEl.textContent = name;
+  shell.titleEl.setAttribute?.("title", rawModel || "");
   shell.progressEl.setAttribute("value", done);
   shell.progressEl.setAttribute("max", total);
 
@@ -392,17 +407,23 @@ export function renderLiveObserverPane() {
   shell.ringLabelEl.textContent = `${pct}%`;
 
   shell.progressTextEl.textContent = `${done}/${total} (${pct}%)`;
-  const metaKey = `${running ? 1 : 0}|${live.runStatus}|${live.reviewer || ""}|${live.managed ? 1 : 0}`;
+  const metaKey = `${running ? 1 : 0}|${live.runStatus}|${reviewerLabel}|${live.managed ? 1 : 0}`;
   if (metaKey !== shell.metaKey) {
     shell.metaKey = metaKey;
     shell.statusChipEl = chip(live.runStatus);
-    shell.reviewerEl.textContent = live.reviewer ? `+ reviewer ${live.reviewer}` : "";
+    shell.reviewerEl.textContent = reviewerLabel ? `+ reviewer ${reviewerLabel}` : "";
+    shell.reviewerEl.setAttribute?.(
+      "title",
+      live.reviewer && reviewerLabel !== live.reviewer
+        ? `${live.reviewer} — reviewed by a second model`
+        : "Reviewed by a second model"
+    );
     setChildren(
       shell.metaEl,
       running ? shell.liveDotEl : null,
       shell.statusChipEl,
       // The score belongs to the pair; the heading stays the benchmarked model.
-      live.reviewer ? shell.reviewerEl : null,
+      reviewerLabel ? shell.reviewerEl : null,
       shell.runIdEl,
       shell.progressTextEl,
       live.managed ? null : shell.unmanagedChipEl
@@ -485,8 +506,9 @@ export function renderLiveObserverPane() {
   let tilesDirty = false;
   for (const r of results) {
     const sid = r.scenario_id;
-    const status = r.held_out ? "held" : r.status;
-    const title = `${sid} · ${r.title || ""} · ${r.status}`;
+    const infra = isInfraFailure(r);
+    const status = r.held_out ? "held" : infra ? "excluded" : r.status;
+    const title = `${sid} · ${r.title || ""} · ${infra ? `excluded (${r.failure_kind || "infra"})` : r.status}`;
     let rec = shell.resultTilesById.get(sid);
     if (!rec) {
       const el = tile(status, title, { dataset: { tileScenario: sid } });
@@ -644,7 +666,9 @@ export function connectLiveStream(runId, initialMeta) {
     runId,
     status: "running",
     model: initialMeta?.model || runId,
+    displayModel: initialMeta?.displayModel || null,
     reviewer: initialMeta?.reviewer || null,
+    displayReviewer: initialMeta?.displayReviewer || null,
     total: initialMeta?.total || 0,
   });
   const streamSeq = state.live.streamSeq;
@@ -684,8 +708,11 @@ export function connectLiveStream(runId, initialMeta) {
   es.addEventListener("run_started", (ev) => {
     if (!isCurrent()) return;
     const data = JSON.parse(ev.data);
-    state.live.model = data.model || state.live.model;
-    state.live.reviewer = data.reviewer_model || state.live.reviewer;
+    if (data.model) state.live.model = data.model;
+    state.live.displayModel = data.display_model || (data.model ? null : state.live.displayModel);
+    if (data.reviewer_model) state.live.reviewer = data.reviewer_model;
+    state.live.displayReviewer =
+      data.display_reviewer_model || (data.reviewer_model ? null : state.live.displayReviewer);
     state.live.total = data.total || state.live.total;
     state.live.runStatus = data.status || "running";
     state.live.managed = data.managed !== false;

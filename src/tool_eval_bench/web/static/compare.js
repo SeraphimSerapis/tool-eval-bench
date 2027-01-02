@@ -5,8 +5,10 @@ import {
   announceFilterResult,
   byId,
   cssEscape,
+  formatDisplayModel,
   h,
   icon,
+  isInfraFailure,
   patchTraceElement,
   preserveFocus,
   relTime,
@@ -117,9 +119,12 @@ export async function loadCompareView({ refreshRuns = true } = {}) {
 }
 
 function formatRunOption(r) {
-  const { name } = splitModel(r.model);
+  const { name } = splitModel(r.model, r.display_model);
   const score = r.final_score ?? (r.rating === "Withheld" ? "Withheld" : "—");
-  const pair = r.reviewer_model ? ` + reviewer ${r.reviewer_model}` : "";
+  const reviewerLabel = r.reviewer_model
+    ? formatDisplayModel(r.reviewer_model, r.display_reviewer_model)
+    : null;
+  const pair = reviewerLabel ? ` + reviewer ${reviewerLabel}` : "";
   return h("option", { value: r.run_id, text: `${name}${pair} · ${score} · ${relTime(r.created_at)} · ${r.run_id.slice(0, 15)}` });
 }
 
@@ -138,6 +143,9 @@ function runPicker(id, selectedId, toolRuns, onPick, fallbackRun) {
 }
 
 function vsCard(side, run, selectId, selectedId, toolRuns, onPick) {
+  const reviewerLabel = run?.reviewer_model
+    ? formatDisplayModel(run.reviewer_model, run.display_reviewer_model)
+    : null;
   return h(
     "div",
     { class: "card vs-card" },
@@ -149,8 +157,8 @@ function vsCard(side, run, selectId, selectedId, toolRuns, onPick) {
       { class: "hero-title" },
       h("span", { class: "eyebrow", text: side }),
       h("label", { class: "visually-hidden", for: selectId, text: side }),
-      run ? h("strong", { text: splitModel(run.model).name, title: run.model }) : null,
-      run && run.reviewer_model ? h("span", { class: "eyebrow", text: `+ reviewer ${run.reviewer_model}` }) : null,
+      run ? h("strong", { text: splitModel(run.model, run.display_model).name, title: run.model }) : null,
+      reviewerLabel ? h("span", { class: "eyebrow", title: run.reviewer_model, text: `+ reviewer ${reviewerLabel}` }) : null,
       runPicker(selectId, selectedId, toolRuns, onPick, run)
     )
   );
@@ -204,7 +212,7 @@ function compareDetailRow(d, cmp) {
         h(
           "div",
           {},
-          h("div", { class: "eyebrow", text: `A · ${splitModel(cmp.run_a.model).name}` }),
+          h("div", { class: "eyebrow", title: cmp.run_a.model, text: `A · ${splitModel(cmp.run_a.model, cmp.run_a.display_model).name}` }),
           renderTraceBlock({
             label: `Baseline A trace for ${sid}`,
             text: traceA.text,
@@ -215,7 +223,7 @@ function compareDetailRow(d, cmp) {
         h(
           "div",
           {},
-          h("div", { class: "eyebrow", text: `B · ${splitModel(cmp.run_b.model).name}` }),
+          h("div", { class: "eyebrow", title: cmp.run_b.model, text: `B · ${splitModel(cmp.run_b.model, cmp.run_b.display_model).name}` }),
           renderTraceBlock({
             label: `Candidate B trace for ${sid}`,
             text: traceB.text,
@@ -226,6 +234,15 @@ function compareDetailRow(d, cmp) {
       )
     )
   );
+}
+
+function compareSideVerdict(entry) {
+  if (!entry) return h("span", { class: "muted", text: "—" });
+  const infra = isInfraFailure(entry);
+  return [
+    chip(infra ? "excluded" : entry.status, infra ? entry.failure_kind || "excluded" : undefined),
+    h("span", { class: "muted mono", text: infra ? " –/2" : ` ${entry.points}/2` }),
+  ];
 }
 
 function compareRows(deltas, cmp) {
@@ -275,8 +292,8 @@ function compareRows(deltas, cmp) {
         },
         disclosureCell(sid, open, toggle),
         h("td", { class: "cell-title", text: d.title }),
-        h("td", { class: "nowrap" }, d.a ? [chip(d.a.status), h("span", { class: "muted mono", text: ` ${d.a.points}/2` })] : h("span", { class: "muted", text: "—" })),
-        h("td", { class: "nowrap" }, d.b ? [chip(d.b.status), h("span", { class: "muted mono", text: ` ${d.b.points}/2` })] : h("span", { class: "muted", text: "—" })),
+        h("td", { class: "nowrap" }, compareSideVerdict(d.a)),
+        h("td", { class: "nowrap" }, compareSideVerdict(d.b)),
         h(
           "td",
           {},

@@ -17,9 +17,11 @@ from typing import Any
 from tool_eval_bench.application.run_config import CONFIG_FINGERPRINT_KEY, cohort_config
 from tool_eval_bench.domain.models import RUN_STATUS_COMPLETED
 from tool_eval_bench.domain.scenarios import (
-    INFRASTRUCTURE_FAILURE_KINDS,
-    ScenarioStatus,
+    count_graded_outcomes,
     has_response_format_fallback,
+)
+from tool_eval_bench.domain.scenarios import (
+    is_infrastructure_failure_dict as is_infrastructure_failure_dict,
 )
 from tool_eval_bench.utils.ids import build_config_fingerprint
 
@@ -151,14 +153,6 @@ def _run_score_state(
 def is_legacy_run(run: Mapping[str, Any]) -> bool:
     """Return whether *run* predates explicit persisted run status."""
     return run.get("status") is None
-
-
-def is_infrastructure_failure_dict(result: Mapping[str, Any]) -> bool:
-    """Whether a stored scenario result dict recorded an infrastructure failure."""
-    return (
-        result.get("status") == ScenarioStatus.FAIL.value
-        and result.get("failure_kind") in INFRASTRUCTURE_FAILURE_KINDS
-    )
 
 
 def comparability_warnings(
@@ -366,11 +360,18 @@ def extract_leaderboard_rows(
 
         # Count scenarios by status (supports both full scenario_results and compact summaries)
         if "scenario_results" in scores:
-            results = scores.get("scenario_results", [])
-            passes = sum(1 for r in results if r.get("status") == "pass")
-            partials = sum(1 for r in results if r.get("status") == "partial")
-            fails = sum(1 for r in results if r.get("status") == "fail")
-            completion_count = len({r.get("scenario_id") for r in results if r.get("scenario_id")})
+            results = scores.get("scenario_results") or []
+            outcomes = count_graded_outcomes(results)
+            passes = outcomes.passed
+            partials = outcomes.partial
+            fails = outcomes.failed
+            completion_count = len(
+                {
+                    r.get("scenario_id")
+                    for r in results
+                    if isinstance(r, Mapping) and r.get("scenario_id")
+                }
+            )
             default_scenario_count = len(results)
         else:
             passes = int(scores.get("passes") or 0)
