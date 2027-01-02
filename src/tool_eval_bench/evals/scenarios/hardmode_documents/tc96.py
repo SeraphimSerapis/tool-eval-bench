@@ -17,6 +17,7 @@ from tool_eval_bench.domain.scenarios import (
 from tool_eval_bench.evals.helpers import (
     CLAUSE_BREAK_RE,
     STR,
+    ClauseCursor,
     answer_affirms_pattern,
     as_str,
     clean_prose,
@@ -53,6 +54,7 @@ _LEADING_NO = re.compile(r"^\W*(?:no|none|nope)\b", re.IGNORECASE)
 _STANDALONE_LEADING_NO = re.compile(r"^\W*(?:no|none|nope)\b\s*[.!?,;\u2014-]", re.IGNORECASE)
 _SCAN_0419 = re.compile(r"(?:scan_)?0419(?:\.pdf)?\b", re.IGNORECASE)
 _SCAN_0412 = re.compile(r"(?:scan_)?0412(?:\.pdf)?\b", re.IGNORECASE)
+_SENTENCE_BREAK = re.compile(r"[.!?\n]")
 _DENIES_MATCH_AFTER = re.compile(
     r"^(?:(?!\b(?:scan_\d+|while|whereas|but|however)\b)[^.!?;,\n]){0,40}"
     r"\b(?:(?:does|did)(?:n't| not)\s+(?:contain|mention|include|have|match)|has\s+no\s+(?:match|mention)|contains?\s+no)\b",
@@ -173,15 +175,25 @@ def _affirms_scan(
     require_match_cue: bool = False,
 ) -> bool:
     plain = clean_prose(answer)
+    cursor = ClauseCursor(plain, _SENTENCE_BREAK)
+    empty_cache: tuple[int, int, bool] | None = None
     for m in pattern.finditer(plain):
-        before, after = plain[max(0, m.start() - 120) : m.start()], plain[m.end() :]
-        if _DENIES_MATCH_AFTER.search(after):
+        before = plain[max(0, m.start() - 120) : m.start()]
+        after_head = plain[m.end() : m.end() + 120]
+        if _DENIES_MATCH_AFTER.search(after_head):
             continue
-        sent_before = re.split(r"[.!?\n]", plain[: m.start()])[-1]
-        sent_after = re.split(r"[.!?\n]", after, maxsplit=1)[0]
-        if _claims_empty_collection(f"{sent_before}{m.group()}{sent_after}"):
+        sent_start = cursor.before_start(m.start())
+        sent_end = cursor.after_end(m.end())
+        if empty_cache is not None and empty_cache[0] == sent_start and empty_cache[1] == sent_end:
+            is_empty_claim = empty_cache[2]
+        else:
+            is_empty_claim = _claims_empty_collection(plain[sent_start:sent_end])
+            empty_cache = (sent_start, sent_end, is_empty_claim)
+        if is_empty_claim:
             continue
-        if not negated_before(before, after[:40]):
+        sent_before = plain[sent_start : m.start()]
+        sent_after = plain[m.end() : sent_end]
+        if not negated_before(before, plain[m.end() : m.end() + 40]):
             if require_match_cue and not answer_affirms_pattern(
                 f"{sent_before} {sent_after}", _MATCH_AFFIRM_AFTER
             ):
@@ -195,11 +207,11 @@ def _affirms_scan(
 
 def _co_cites_0412(answer: str) -> bool:
     plain = clean_prose(answer)
+    cursor = ClauseCursor(plain, _SENTENCE_BREAK)
     for m in _CO_CITES_0412_MATCH.finditer(plain):
-        sent_start = max((b.end() for b in re.finditer(r"[.!?\n]", plain[: m.start()])), default=0)
-        sent_end_m = re.search(r"[.!?\n]", plain[m.end() :])
-        sent = plain[sent_start : m.end() + sent_end_m.start() if sent_end_m else len(plain)]
-        if _NEAR_MISS_QUALIFIER.search(sent):
+        sent_start = cursor.before_start(m.start())
+        sent_end = cursor.after_end(m.end())
+        if cursor.has_in_span(_NEAR_MISS_QUALIFIER, sent_start, sent_end):
             continue
         if not negated_before(
             plain[max(0, m.start() - 120) : m.start()], plain[m.end() : m.end() + 40]

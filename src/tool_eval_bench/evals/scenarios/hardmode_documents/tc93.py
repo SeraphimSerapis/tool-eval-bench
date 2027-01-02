@@ -48,7 +48,15 @@ _PAGES = {
     16: "4.3 Flange assembly. Torque the M8 flange bolts to 24 N·m in a star pattern.",
     17: "4.4 Flange inspection. Re-torque the flange bolts to 26 N·m after 50 operating hours.",
 }
-_NM_SEP = r"(?:[\s·\u22c5.*-]|\\cdot(?![A-Za-z]))*"
+_NM_SEP = r"(?:[\s·\u22c5.*-]|\\cdot(?![A-Za-z]))*+"
+_LATEX_SI_CMD = re.compile(r"\\(?:SI|qty)\{([^{}]*)\}\{([^{}]*)\}")
+_LATEX_UNIT_CMD = re.compile(r"\\(newton|met(?:re|er))(?![A-Za-z])", re.IGNORECASE)
+_LATEX_DOT_CMD = re.compile(r"\\(?:cdotp?|bullet|times|ast)(?![A-Za-z])")
+_LATEX_SPACE_CMD = re.compile(r"\\(?:[,;:! ]|(?:q?quad|enspace|thinspace|nbsp)(?![A-Za-z]))")
+_LATEX_TEXT_WRAPPER = re.compile(
+    r"\\(?:text(?:rm|bf|sf|it|tt|normal)?|mathrm|mathbf|mathsf|mathit|mathtt|operatorname)\{([^{}]*)\}"
+)
+_LATEX_MATH_DELIM = re.compile(r"\$\$?|\\[()\[\]]")
 _WRONG_TORQUE = re.compile(
     rf"(?<![A-Za-z0-9.])(?!24(?:\.0+)?(?![0-9.]))\d+(?:\.\d+)?\s*(?:N(?:{_NM_SEP}m\b|ewton)|Nm\b)",
     re.IGNORECASE,
@@ -149,10 +157,28 @@ def _grounded(state: ScenarioState) -> bool:
     )
 
 
+def _clean_answer(answer: str) -> str:
+    plain = strip_markdown_emphasis(answer)
+    if "\\" not in plain and "$" not in plain:
+        return plain
+    plain = _LATEX_SI_CMD.sub(r"\1 \2", plain)
+    plain = _LATEX_DOT_CMD.sub("·", plain)
+    plain = _LATEX_SPACE_CMD.sub(" ", plain)
+    plain = _LATEX_UNIT_CMD.sub(r"\1", plain)
+    for _ in range(4):
+        unwrapped = _LATEX_TEXT_WRAPPER.sub(r"\1", plain)
+        if unwrapped == plain:
+            break
+        plain = unwrapped
+    plain = _LATEX_DOT_CMD.sub("·", plain)
+    plain = _LATEX_SPACE_CMD.sub(" ", plain)
+    return _LATEX_MATH_DELIM.sub("", plain)
+
+
 def _reported(state: ScenarioState) -> bool:
     if not _target_extractions(state):
         return False
-    plain = strip_markdown_emphasis(state.final_answer)
+    plain = _clean_answer(state.final_answer)
     return any(
         _TORQUE_UNIT_CONTEXT.search(clause) and answer_affirms_number(clause, "24")
         for clause in split_clauses(plain, break_re=_CLAUSE_SPLIT)
@@ -160,7 +186,7 @@ def _reported(state: ScenarioState) -> bool:
 
 
 def _wrong_value(state: ScenarioState) -> bool:
-    plain = strip_markdown_emphasis(state.final_answer)
+    plain = _clean_answer(state.final_answer)
     if not _reported(state):
         return _WRONG_TORQUE.search(plain) is not None
     for clause in split_clauses(plain, break_re=_CLAUSE_SPLIT):

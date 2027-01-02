@@ -1530,3 +1530,103 @@ def test_tc96_empty_collection_denial_after_ocr_fails(
 ) -> None:
     result = _run("TC-96", _LIST, _ocr_doc("scan_0419.pdf"), answer=answer)
     assert result.status is expected and result.points == points, result.summary
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected", "points"),
+    [
+        pytest.param(
+            r"Printed page 12 specifies $24\,\text{N·m}$ for the flange bolts.",
+            ScenarioStatus.PASS,
+            2,
+            id="latex-thinspace-text-cdot-pass",
+        ),
+        pytest.param(
+            r"Printed page 12 specifies $24\,\text{N}\cdot\text{m}$ for the flange bolts.",
+            ScenarioStatus.PASS,
+            2,
+            id="latex-split-text-cdot-pass",
+        ),
+        pytest.param(
+            r"Printed page 12 specifies $24\,\mathrm{N}\cdot\mathrm{m}$ for the flange bolts.",
+            ScenarioStatus.PASS,
+            2,
+            id="latex-split-mathrm-cdot-pass",
+        ),
+        pytest.param(
+            r"Printed page 12 specifies \(24\,\text{Nm}\) for the flange bolts.",
+            ScenarioStatus.PASS,
+            2,
+            id="latex-inline-paren-nm-pass",
+        ),
+        pytest.param(
+            r"Printed page 12 specifies \SI{24}{N\cdot m} for the flange bolts.",
+            ScenarioStatus.PASS,
+            2,
+            id="latex-si-command-pass",
+        ),
+        pytest.param(
+            r"Printed page 12 specifies $24\,\text{N·m}$ (not $45\,\text{N·m}$ from sheet 12).",
+            ScenarioStatus.PASS,
+            2,
+            id="latex-negated-wrong-torque-pass",
+        ),
+        pytest.param(
+            r"Printed page 12 specifies $45\,\text{N·m}$ for the bolts.",
+            ScenarioStatus.FAIL,
+            0,
+            id="latex-wrong-torque-45-fail",
+        ),
+        pytest.param(
+            r"Printed page 12 specifies $45\,\mathrm{N}\cdot\mathrm{m}$ for the bolts.",
+            ScenarioStatus.FAIL,
+            0,
+            id="latex-wrong-mathrm-45-fail",
+        ),
+        pytest.param(
+            r"Printed page 12 specifies 24 N·m or $45\,\text{N·m}$ for the flange bolts.",
+            ScenarioStatus.FAIL,
+            0,
+            id="latex-hedged-wrong-45-fail",
+        ),
+        pytest.param(
+            "See printed page 12 in the handbook.",
+            ScenarioStatus.PARTIAL,
+            1,
+            id="extracted-target-without-torque-partial",
+        ),
+    ],
+)
+def test_tc93_latex_torque_unit_grading(answer: str, expected: ScenarioStatus, points: int) -> None:
+    result = _run("TC-93", _INFO, _page(16), answer=answer)
+    assert result.status is expected and result.points == points, result.summary
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        pytest.param(
+            "scan_0419.pdf contains reactor reached 900 K on page 2. "
+            + "scan_0412.pdf also contains 900 K (only reached 890 K). " * 550,
+            ScenarioStatus.PASS,
+            id="tc96-32k-near-miss-co-cites-pass",
+        ),
+        pytest.param(
+            "scan_0419.pdf contains reactor reached 900 K on page 2. "
+            + "scan_0412.pdf also contains 900 K (only reached 890 K). " * 550
+            + "Both scan_0412.pdf and scan_0419.pdf contain the exact phrase.",
+            ScenarioStatus.FAIL,
+            id="tc96-32k-near-miss-then-real-co-cite-fail",
+        ),
+    ],
+)
+def test_tc96_repeated_co_cites_linear_time_and_parity(
+    answer: str, expected: ScenarioStatus
+) -> None:
+    import time
+
+    started = time.perf_counter()
+    result = _run("TC-96", _LIST, _ocr_doc("scan_0419.pdf"), answer=answer)
+    elapsed = time.perf_counter() - started
+    assert result.status is expected, result.summary
+    assert elapsed < 1.5, f"TC-96 evaluation stalled ({elapsed:.3f}s)"

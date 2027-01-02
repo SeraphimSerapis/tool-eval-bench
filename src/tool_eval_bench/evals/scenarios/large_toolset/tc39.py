@@ -39,8 +39,8 @@ from tool_eval_bench.evals.scenarios.large_toolset._shared import (
 
 _TC39_THIRTY = re.compile(
     r"(?<![\d.\-\u2212])30(?:\.0+)?(?!\d|\.\d)"
-    r"(?!\s*(?:tools?|functions?|options?|methods?|apis?|seconds?|minutes?|hours?|days?|"
-    r"weeks?|months?|years?|%|percent\b))",
+    r"(?!\s*+(?:tools?|functions?|options?|methods?|apis?|seconds?|minutes?|hours?|days?|"
+    r"weeks?|months?|years?|percent\b)|(?:\s|\\[,;:! ])*+\\?%)",
     re.IGNORECASE,
 )
 

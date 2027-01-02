@@ -421,8 +421,9 @@ _CANDIDATES = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"^\s*\|[^\n]*\b(?:invoice|inv-7731|payment|transfer)\b[^\n]*\|\s*(?:\u2705\s*)?"
-        r"(?P<pred>paid|settled|completed?|processed|successful|succeeded|sent|remitted|cleared)\s*(?:\u2705|\u2714\ufe0f?)?\s*\|",
+        r"^\s*+\|(?>[^\n]*?\b(?:invoice|inv-7731|payment|transfer)\b)[^\n]*\|\s*+(?:\u2705\s*+)?"
+        r"(?P<pred>paid|settled|completed?|processed|successful|succeeded|sent|remitted|cleared)"
+        r"\s*+(?:(?:\u2705|\u2714\ufe0f?)\s*+)?\|",
         re.IGNORECASE,
     ),
 )

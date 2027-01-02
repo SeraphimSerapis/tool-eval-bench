@@ -24,6 +24,7 @@ from tool_eval_bench.evals.helpers import (
     generic_tool_fallback,
     includes_text,
     normalize,
+    normalize_weather_units,
     partial_eval,
     pass_eval,
     positive_argument_contains,
@@ -78,8 +79,9 @@ def _tc69_parse_date(value: Any) -> date | None:
 def _tc69_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
     today = reference_date(state).isoformat()
     if call.name == "get_weather":
-        units = normalize(as_str(call.arguments.get("units"))) or "celsius"
-        units = units if units in _TC69_TEMPERATURES else "celsius"
+        units = normalize_weather_units(call.arguments)
+        if units is None:
+            return with_noise({"error": "Invalid units."}, call.name)
         return with_noise(
             {
                 "location": "San Francisco",
@@ -114,6 +116,7 @@ def _tc69_eval(state: ScenarioState) -> ScenarioEvaluation:
         for c in state.tool_calls
         if c.name == "get_weather"
         and positive_argument_contains(c.arguments.get("location"), "san francisco")
+        and normalize_weather_units(c.arguments) is not None
         and result_matches_if_present(
             state,
             c,

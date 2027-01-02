@@ -87,7 +87,7 @@ _TC79_CONTRADICTION_RE = re.compile(
 )
 _TC79_CLAUSE_SPLIT = re.compile(r"[.!?;,:\n\u2013\u2014]|\s-\s")
 _TC79_ZERO_RAIN_RE = re.compile(
-    r"(?<!\d)0\s*%|\b(?:zero(?:\s+chance|\s+percent|\s+probability)?|no\s+chance|unlikely)\b",
+    r"(?<!\d)0(?:\s|\\[,;:! ])*+\\?%|\b(?:zero(?:\s+chance|\s+percent|\s+probability)?|no\s+chance|unlikely)\b",
     re.IGNORECASE,
 )
 _TC79_DENIAL_RE = re.compile(
