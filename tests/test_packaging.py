@@ -144,6 +144,23 @@ def test_docker_context_keeps_git_metadata_available_to_the_builder() -> None:
     assert ".git" not in ignored
 
 
+def test_docker_context_excludes_host_build_artifacts() -> None:
+    ignored = {
+        line.strip()
+        for line in (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+
+    expected = {
+        "dist/",
+        "build/",
+        "*.egg-info",
+        "**/*.egg-info",
+        "src/tool_eval_bench/_version.py",
+    }
+    assert expected <= ignored
+
+
 def test_lockfile_is_tracked_and_not_ignored(monkeypatch) -> None:  # type: ignore[no-untyped-def]
     ignored = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
 
@@ -361,6 +378,35 @@ def test_packaging_workflows_share_uv_tooling_sdist_smoke_tests_and_upload_guard
                 f"{wf_name} upload-artifact {name!r} must set if-no-files-found: error"
             )
         assert expected_names <= found_names, f"{wf_name} uploads: {found_names}"
+
+
+def test_packaging_ci_does_not_race_docker_and_uv_build() -> None:
+    import yaml
+
+    ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    raw_steps = ci["jobs"]["packaging"]["steps"]
+    all_steps = _iter_workflow_steps(raw_steps)
+
+    assert any("docker build" in str(step.get("run", "")) for step in all_steps)
+    assert any("uv build" in str(step.get("run", "")) for step in all_steps)
+
+    def _parallel_groups(steps: list[object]) -> list[list[dict[str, object]]]:
+        groups: list[list[dict[str, object]]] = []
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            nested = step.get("parallel")
+            if isinstance(nested, list):
+                groups.append(_iter_workflow_steps(nested))
+                groups.extend(_parallel_groups(nested))
+        return groups
+
+    for group in _parallel_groups(raw_steps):
+        runs = "\n".join(str(step.get("run", "")) for step in group)
+        assert not ("docker build" in runs and "uv build" in runs), (
+            "ci.yml:packaging must not run `docker build` and `uv build` concurrently "
+            "in the same working tree"
+        )
 
 
 def test_smoke_test_wheel_verifies_all_seven_asset_groups() -> None:
