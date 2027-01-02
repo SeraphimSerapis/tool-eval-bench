@@ -1,8 +1,10 @@
 """Assemble a shareable results card from stored runs.
 
-:func:`build_card_data` is pure: it maps stored run rows onto
-:class:`~tool_eval_bench.domain.card.CardData`. :func:`load_card_data` picks
-the rows, by session or by run id, through ``application.run_queries``.
+:func:`build_card_data` and :func:`build_resolved_card_data` are pure: they map
+stored run rows onto :class:`~tool_eval_bench.domain.card.CardData` (and, for
+comparison cards, keep the exact single-trial ``tool_eval`` row summarized on
+the card). :func:`load_card_data` and :func:`load_resolved_card_data` pick the
+rows, by session or by run id, through ``application.run_queries``.
 
 A card is meant to be posted publicly, so the mapping copies named fields
 only. It never forwards a whole config or metadata blob, which is what keeps
@@ -16,11 +18,13 @@ import math
 import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from enum import Enum
 from statistics import fmean
 from typing import Any, NamedTuple
 
 from tool_eval_bench.application import run_queries
+from tool_eval_bench.application.comparison import build_run_comparison
 from tool_eval_bench.domain.card import (
     AccuracyResult,
     CardData,
@@ -58,8 +62,23 @@ class CardDataUnavailable(LookupError):
     """No stored run matches the request, or none of the matches has anything to show."""
 
 
-def build_card_data(runs: Sequence[Mapping[str, Any]], *, hardware: str | None = None) -> CardData:
-    """Map stored runs onto a card, using the most recent usable run of each kind.
+@dataclass(frozen=True)
+class ResolvedCardData:
+    """Assembled card data paired with the single ``tool_eval`` run it summarizes.
+
+    ``tool_eval_run`` is the exact completed ``tool_eval`` row summarized in
+    ``card.tool_eval``, or ``None`` when the card has no ``tool_eval`` section
+    or aggregates multiple trials (so single-run paired statistics do not apply).
+    """
+
+    card: CardData
+    tool_eval_run: Mapping[str, Any] | None = None
+
+
+def build_resolved_card_data(
+    runs: Sequence[Mapping[str, Any]], *, hardware: str | None = None
+) -> ResolvedCardData:
+    """Map stored runs onto a card alongside its resolved single-trial ``tool_eval`` run.
 
     ``runs`` are rows shaped like ``RunRepository.get()``, in any order.
     ``hardware`` is free text from the user; nothing here detects it.
@@ -114,7 +133,7 @@ def build_card_data(runs: Sequence[Mapping[str, Any]], *, hardware: str | None =
     fingerprint_source = tool_eval_run or perf_run or used[0]
     fingerprint = _config(fingerprint_source).get("config_fingerprint")
 
-    return CardData(
+    card = CardData(
         model=_model_name(used),
         tool_version=_first_str(used, "metadata", "tool_version") or "unknown",
         created_at=str(used[0].get("created_at") or ""),
@@ -140,17 +159,29 @@ def build_card_data(runs: Sequence[Mapping[str, Any]], *, hardware: str | None =
         perf_incomplete=incomplete,
         drift=drift,
     )
+    single_tool_eval_run = tool_eval_run if len(tool_eval_trials) == 1 else None
+    return ResolvedCardData(card=card, tool_eval_run=single_tool_eval_run)
 
 
-def load_card_data(
+def build_card_data(runs: Sequence[Mapping[str, Any]], *, hardware: str | None = None) -> CardData:
+    """Map stored runs onto a card, using the most recent usable run of each kind.
+
+    ``runs`` are rows shaped like ``RunRepository.get()``, in any order.
+    ``hardware`` is free text from the user; nothing here detects it.
+    Raises :class:`CardDataUnavailable` when no run has a section to show.
+    """
+    return build_resolved_card_data(runs, hardware=hardware).card
+
+
+def load_resolved_card_data(
     *,
     session: str | None = "latest",
     run_ids: Sequence[str] = (),
     model: str | None = None,
     hardware: str | None = None,
     warn: Callable[[str], None] | None = None,
-) -> CardData:
-    """Load the runs for one card and build it.
+) -> ResolvedCardData:
+    """Load the runs for one card and return both the card and its resolved ``tool_eval`` run.
 
     Explicit ``run_ids`` win over ``session``, which is how a card is made
     from runs stored before sessions existed. A repeated id counts once.
@@ -190,7 +221,7 @@ def load_card_data(
         if warn is not None:
             for note in _version_mismatches(runs):
                 warn(note)
-        return build_card_data(runs, hardware=hardware)
+        return build_resolved_card_data(runs, hardware=hardware)
 
     latest = session is None or session.strip().lower() == "latest"
     session_id = _latest_session(model) if latest or session is None else _resolve_session(session)
@@ -198,7 +229,7 @@ def load_card_data(
     if not runs:
         raise CardDataUnavailable(f"No runs found for session {session_id}")
     try:
-        return build_card_data(runs, hardware=hardware)
+        return build_resolved_card_data(runs, hardware=hardware)
     except CardDataUnavailable as exc:
         if not latest:
             raise
@@ -208,6 +239,64 @@ def load_card_data(
             f"The newest session, {session_id[:8]}, has no run a card can show: {exc}. "
             "Pass an older session id or --run RUN_ID"
         ) from None
+
+
+def load_card_data(
+    *,
+    session: str | None = "latest",
+    run_ids: Sequence[str] = (),
+    model: str | None = None,
+    hardware: str | None = None,
+    warn: Callable[[str], None] | None = None,
+) -> CardData:
+    """Load the runs for one card and build it.
+
+    Explicit ``run_ids`` win over ``session``, which is how a card is made
+    from runs stored before sessions existed. A repeated id counts once.
+    Otherwise ``session`` names a session id or a unique prefix of one, and
+    ``latest`` or ``None`` picks the newest session holding a run of a kind the
+    card shows, narrowed to ``model`` when given. ``warn`` receives notes about
+    the selection that do not stop the card, such as runs from different tool
+    versions. Raises :class:`CardDataUnavailable` when nothing matches.
+    """
+    return load_resolved_card_data(
+        session=session,
+        run_ids=run_ids,
+        model=model,
+        hardware=hardware,
+        warn=warn,
+    ).card
+
+
+def _has_scenario_results(run: Mapping[str, Any]) -> bool:
+    """Whether a stored run carries at least one per-scenario result entry."""
+    results = _section(run, "scores").get("scenario_results")
+    return isinstance(results, (list, tuple)) and any(
+        isinstance(row, Mapping) and "scenario_id" in row for row in results
+    )
+
+
+def build_card_comparison(
+    left: ResolvedCardData,
+    right: ResolvedCardData,
+) -> dict[str, Any] | None:
+    """Compute paired tool-eval statistics from the exact runs shown on two cards.
+
+    Returns ``None`` when either side is multi-trial, lacks a resolved
+    ``tool_eval`` run, or its resolved ``tool_eval`` run has no stored
+    per-scenario results — never falling back to an older run.
+    """
+    if (left.card.tool_eval is not None and left.card.tool_eval.trials > 1) or (
+        right.card.tool_eval is not None and right.card.tool_eval.trials > 1
+    ):
+        return None
+    if left.tool_eval_run is None or right.tool_eval_run is None:
+        return None
+    if not (
+        _has_scenario_results(left.tool_eval_run) and _has_scenario_results(right.tool_eval_run)
+    ):
+        return None
+    return build_run_comparison(left.tool_eval_run, right.tool_eval_run, round_stats=False)
 
 
 def _version_mismatches(runs: Sequence[Mapping[str, Any]]) -> list[str]:

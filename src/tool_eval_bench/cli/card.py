@@ -6,7 +6,6 @@ import argparse
 import importlib
 import re
 import sys
-from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from types import ModuleType
@@ -16,9 +15,11 @@ from rich.console import Console
 from rich.markup import escape
 from rich.text import Text
 
-from tool_eval_bench.application import run_queries
-from tool_eval_bench.application.card_data import CardDataUnavailable, load_card_data
-from tool_eval_bench.application.comparison import build_run_comparison
+from tool_eval_bench.application.card_data import (
+    CardDataUnavailable,
+    build_card_comparison,
+    load_resolved_card_data,
+)
 from tool_eval_bench.domain.card import CardData
 from tool_eval_bench.storage.reports import default_reports_root, slugify_label
 
@@ -36,8 +37,6 @@ _OTHER_FILE_SUFFIXES = frozenset(
 # a session, so the filename is as safe to share as the card.
 _FILENAME_FINGERPRINT_CHARS = 8
 _ACCURACY_FLAGS = (("GSM8K", "--gsm8k"), ("MMLU-Pro", "--mmlu-pro"), ("IFEval", "--ifeval"))
-_CARD_RUN_TYPES = ("tool_eval", "perf", "needle", "gsm8k", "mmlu-pro", "mmlu", "ifeval")
-_CARD_STATUSES = ("completed", "failed")
 
 
 def _renderer() -> ModuleType:
@@ -196,56 +195,6 @@ def _resolve_layout(args: argparse.Namespace, *, comparison: bool) -> str:
     return str(raw_layout)
 
 
-def _resolve_tool_eval_run(
-    *,
-    session: str | None,
-    run_ids: Sequence[str],
-    model: str | None,
-) -> dict[str, Any] | None:
-    if run_ids:
-        unique_ids = list(dict.fromkeys(run_ids))
-        fetched = run_queries.get_runs(unique_ids, include_traces=False)
-        runs = [fetched[rid] for rid in unique_ids if rid in fetched]
-    else:
-        if session is None or session.strip().lower() == "latest":
-            sid = run_queries.latest_session_id(
-                model=model, run_types=list(_CARD_RUN_TYPES), statuses=_CARD_STATUSES
-            )
-        else:
-            sid = run_queries.resolve_session_prefix(session.strip().lower())
-        if sid is None:
-            return None
-        runs = run_queries.session_runs(sid)
-    candidates = [
-        run
-        for run in runs
-        if (run.get("run_type") or "tool_eval") == "tool_eval"
-        and (run.get("status") or "completed") == "completed"
-        and isinstance(run.get("scores"), Mapping)
-        and run["scores"].get("scenario_results")
-    ]
-    if not candidates:
-        return None
-    return max(candidates, key=lambda run: str(run.get("created_at") or ""))
-
-
-def _load_paired_comparison(
-    *,
-    left_session: str | None,
-    left_runs: Sequence[str],
-    left_model: str | None,
-    right_session: str | None,
-    right_runs: Sequence[str],
-) -> dict[str, Any] | None:
-    if not run_queries.database_exists():
-        return None
-    run_a = _resolve_tool_eval_run(session=left_session, run_ids=left_runs, model=left_model)
-    run_b = _resolve_tool_eval_run(session=right_session, run_ids=right_runs, model=None)
-    if run_a is None or run_b is None:
-        return None
-    return build_run_comparison(run_a, run_b, round_stats=False)
-
-
 def _write_svg_and_png(
     *,
     svg: str,
@@ -325,15 +274,15 @@ def run_card_command(args: argparse.Namespace, console: Console) -> None:
     png_requested = bool(getattr(args, "card_png", False))
 
     try:
-        card = load_card_data(
+        left_resolved = load_resolved_card_data(
             session=session or "latest",
             run_ids=run_ids,
             model=args.model,
             hardware=args.card_hardware,
             warn=lambda message: _warn(console, message),
         )
-        right_card = (
-            load_card_data(
+        right_resolved = (
+            load_resolved_card_data(
                 session=vs_session or "latest",
                 run_ids=vs_run_ids,
                 model=None,
@@ -346,22 +295,11 @@ def run_card_command(args: argparse.Namespace, console: Console) -> None:
     except CardDataUnavailable as exc:
         raise _error(console, str(exc), 1) from None
 
+    card = left_resolved.card
     renderer = _renderer()
-    if is_comparison and right_card is not None:
-        multi_trial = (card.tool_eval is not None and card.tool_eval.trials > 1) or (
-            right_card.tool_eval is not None and right_card.tool_eval.trials > 1
-        )
-        comparison = (
-            None
-            if multi_trial
-            else _load_paired_comparison(
-                left_session=session,
-                left_runs=run_ids,
-                left_model=args.model if session is None and not run_ids else None,
-                right_session=vs_session,
-                right_runs=vs_run_ids,
-            )
-        )
+    if is_comparison and right_resolved is not None:
+        right_card = right_resolved.card
+        comparison = build_card_comparison(left_resolved, right_resolved)
         if terminal:
             term = renderer.render_comparison_terminal_card(
                 card, right_card, comparison=comparison, width=term_width, ansi=True

@@ -1477,3 +1477,139 @@ def test_perf_points_defensively_coerces_malformed_rows() -> None:
     # Non-finite tg_req_tps falls back to tg_tps_total / concurrency rather than propagating inf.
     assert pts[1].tg_tps == pytest.approx(40.0)
     assert pts[1].tg_estimated is True
+
+
+def test_resolved_card_data_and_build_card_comparison_edge_cases(monkeypatch) -> None:
+    from tool_eval_bench.application.card_data import (
+        ResolvedCardData,
+        build_card_comparison,
+        build_resolved_card_data,
+        load_resolved_card_data,
+    )
+
+    scen_pass = [
+        {"scenario_id": "TC-01", "title": "S1", "category": "A", "status": "pass", "points": 2}
+    ]
+    scen_fail = [
+        {"scenario_id": "TC-01", "title": "S1", "category": "A", "status": "fail", "points": 0}
+    ]
+
+    old_valid = {
+        **_tool_eval_run(
+            created_at="2026-10-10T10:00:00+00:00",
+            final_score=20.0,
+            scenario_results=scen_fail,
+        ),
+        "run_id": "r-old",
+    }
+    new_empty = {
+        **_tool_eval_run(
+            created_at="2026-10-10T12:00:00+00:00",
+            final_score=90.0,
+            scenario_results=[],
+        ),
+        "run_id": "r-new-empty",
+    }
+    new_malformed = {
+        **_tool_eval_run(
+            created_at="2026-10-10T12:00:00+00:00",
+            final_score=90.0,
+            scenario_results=["not-a-mapping", {"missing_id": True}],
+        ),
+        "run_id": "r-new-malformed",
+    }
+    rhs_valid = {
+        **_tool_eval_run(
+            created_at="2026-10-10T12:05:00+00:00",
+            final_score=100.0,
+            scenario_results=scen_pass,
+        ),
+        "run_id": "r-rhs",
+    }
+
+    rhs_resolved = build_resolved_card_data([rhs_valid])
+    assert rhs_resolved.tool_eval_run is rhs_valid
+
+    # Newest tool_eval with empty or malformed scenario_results must not fall back to older run.
+    for newest in (new_empty, new_malformed):
+        lhs_resolved = build_resolved_card_data([old_valid, newest])
+        assert lhs_resolved.card.tool_eval is not None
+        assert lhs_resolved.card.tool_eval.score == 90.0
+        assert lhs_resolved.tool_eval_run is newest
+        assert build_card_comparison(lhs_resolved, rhs_resolved) is None
+        assert build_card_comparison(rhs_resolved, lhs_resolved) is None
+
+    # Blank status is excluded consistently from both card summary and tool_eval_run.
+    blank_status = {
+        **_tool_eval_run(
+            created_at="2026-10-10T13:00:00+00:00",
+            final_score=5.0,
+            scenario_results=scen_pass,
+        ),
+        "run_id": "r-blank",
+        "status": "   ",
+    }
+    resolved_skip_blank = build_resolved_card_data([old_valid, blank_status])
+    assert resolved_skip_blank.tool_eval_run is old_valid
+    assert resolved_skip_blank.card.tool_eval is not None
+    assert resolved_skip_blank.card.tool_eval.score == 20.0
+    cmp_ok = build_card_comparison(resolved_skip_blank, rhs_resolved)
+    assert cmp_ok is not None
+    assert cmp_ok["run_a"]["run_id"] == "r-old"
+    assert cmp_ok["run_b"]["run_id"] == "r-rhs"
+    assert cmp_ok["summary"]["improved"] == 1
+
+    # Tie-breaking on identical created_at picks the exact same run for card and paired stats.
+    tie_a = {
+        **_tool_eval_run(
+            created_at="2026-10-10T12:00:00+00:00",
+            final_score=30.0,
+            scenario_results=scen_fail,
+        ),
+        "run_id": "r-tie-a",
+    }
+    tie_b = {
+        **_tool_eval_run(
+            created_at="2026-10-10T12:00:00+00:00",
+            final_score=70.0,
+            scenario_results=scen_pass,
+        ),
+        "run_id": "r-tie-b",
+    }
+    resolved_tie = build_resolved_card_data([tie_a, tie_b])
+    assert resolved_tie.card.tool_eval is not None
+    assert resolved_tie.tool_eval_run is tie_b
+    assert resolved_tie.card.tool_eval.score == 70.0
+
+    # Multi-trial sessions set tool_eval_run=None and suppress paired comparison.
+    t1 = {**_trial(80.0, 1, trials=2), "run_id": "mt-1"}
+    t1["scores"]["scenario_results"] = scen_pass
+    t2 = {**_trial(90.0, 2, trials=2), "run_id": "mt-2"}
+    t2["scores"]["scenario_results"] = scen_fail
+    resolved_mt = build_resolved_card_data([t1, t2])
+    assert resolved_mt.card.tool_eval is not None and resolved_mt.card.tool_eval.trials == 2
+    assert resolved_mt.tool_eval_run is None
+    assert build_card_comparison(resolved_mt, rhs_resolved) is None
+    assert build_card_comparison(rhs_resolved, resolved_mt) is None
+    # Defense in depth when a caller constructs a multi-trial ResolvedCardData with a run attached.
+    mt_with_run = ResolvedCardData(card=resolved_mt.card, tool_eval_run=t2)
+    assert build_card_comparison(mt_with_run, rhs_resolved) is None
+    assert build_card_comparison(rhs_resolved, mt_with_run) is None
+
+    # Non-tool_eval cards have tool_eval_run=None and produce no paired comparison.
+    needle_only = build_resolved_card_data([_needle_run()])
+    assert needle_only.tool_eval_run is None
+    assert build_card_comparison(needle_only, rhs_resolved) is None
+    assert build_card_comparison(rhs_resolved, needle_only) is None
+
+    # load_resolved_card_data delegates consistently with load_card_data.
+    with monkeypatch.context() as mp:
+        mp.setattr(card_data.run_queries, "database_exists", lambda: True)
+        mp.setattr(
+            card_data.run_queries,
+            "get_runs",
+            lambda rids, **_: {rid: rhs_valid for rid in rids},
+        )
+        loaded = load_resolved_card_data(run_ids=["r-rhs"])
+        assert loaded.tool_eval_run is rhs_valid
+        assert loaded.card == load_card_data(run_ids=["r-rhs"])
