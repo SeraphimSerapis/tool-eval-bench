@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from rich.console import Console
 
-from tool_eval_bench.application.card_data import CardDataUnavailable
+from tool_eval_bench.application.card_data import CardDataUnavailable, ResolvedCardData
 from tool_eval_bench.cli import card as card_cli
 from tool_eval_bench.cli.legacy_parser import make_parser
 from tool_eval_bench.cli.local_commands import handle_local_command
@@ -109,11 +109,11 @@ def _run(
     renderer = renderer or _Renderer()
     loaded: dict[str, Any] = {}
 
-    def load(**kwargs: Any) -> CardData:
+    def load(**kwargs: Any) -> ResolvedCardData:
         loaded.update(kwargs)
-        return card
+        return ResolvedCardData(card)
 
-    monkeypatch.setattr(card_cli, "load_card_data", load)
+    monkeypatch.setattr(card_cli, "load_resolved_card_data", load)
     monkeypatch.setattr(card_cli, "_renderer", lambda: renderer)
     console = Console(record=True, width=300)
     card_cli.run_card_command(_args(argv), console)
@@ -335,11 +335,11 @@ class TestPaths:
     def test_loader_warnings_are_printed(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        def load(*, warn: Any, **_: Any) -> CardData:
+        def load(*, warn: Any, **_: Any) -> ResolvedCardData:
             warn("The runs come from different engine versions [a, b]")
-            return FULL_CARD
+            return ResolvedCardData(FULL_CARD)
 
-        monkeypatch.setattr(card_cli, "load_card_data", load)
+        monkeypatch.setattr(card_cli, "load_resolved_card_data", load)
         monkeypatch.setattr(card_cli, "_renderer", _Renderer)
         console = Console(record=True, width=300)
         card_cli.run_card_command(_args(["card", "-o", str(tmp_path / "c")]), console)
@@ -350,10 +350,10 @@ class TestPaths:
     def test_session_and_run_together_are_a_usage_error(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        def load(**_: Any) -> CardData:
+        def load(**_: Any) -> ResolvedCardData:
             raise AssertionError("a conflicting selection must fail before any read")
 
-        monkeypatch.setattr(card_cli, "load_card_data", load)
+        monkeypatch.setattr(card_cli, "load_resolved_card_data", load)
         console = Console(record=True, width=300)
         with pytest.raises(SystemExit) as exc_info:
             card_cli.run_card_command(_args(["card", "abcdef", "--run", "r1"]), console)
@@ -367,7 +367,9 @@ class TestFallbacksAndErrors:
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, png_flag: list[str]
     ) -> None:
         out = tmp_path / ("card.svg" if png_flag else "card.png")
-        monkeypatch.setattr(card_cli, "load_card_data", lambda **_: EMPTY_CARD)
+        monkeypatch.setattr(
+            card_cli, "load_resolved_card_data", lambda **_: ResolvedCardData(EMPTY_CARD)
+        )
         monkeypatch.setattr(card_cli, "_renderer", lambda: _Renderer(png=False))
         console = Console(record=True, width=300)
         with pytest.raises(SystemExit) as exc_info:
@@ -382,10 +384,10 @@ class TestFallbacksAndErrors:
         assert "Tip:" in text
 
     def test_no_runs_exits_1(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-        def load(**_: Any) -> CardData:
+        def load(**_: Any) -> ResolvedCardData:
             raise CardDataUnavailable("No benchmark session found [here]")
 
-        monkeypatch.setattr(card_cli, "load_card_data", load)
+        monkeypatch.setattr(card_cli, "load_resolved_card_data", load)
         console = Console(record=True, width=300)
         with pytest.raises(SystemExit) as exc_info:
             card_cli.run_card_command(_args(["card", "--output-dir", str(tmp_path)]), console)
@@ -419,7 +421,9 @@ class TestFallbacksAndErrors:
     ) -> None:
         blocker = tmp_path / "file"
         blocker.write_text("x", encoding="utf-8")
-        monkeypatch.setattr(card_cli, "load_card_data", lambda **_: FULL_CARD)
+        monkeypatch.setattr(
+            card_cli, "load_resolved_card_data", lambda **_: ResolvedCardData(FULL_CARD)
+        )
         monkeypatch.setattr(card_cli, "_renderer", _Renderer)
         console = Console(record=True, width=300)
         with pytest.raises(SystemExit) as exc_info:
@@ -447,10 +451,10 @@ class TestFallbacksAndErrors:
 
     @pytest.mark.parametrize("scale", ["0", "-1", "nan", "0.2", "8.5", "inf"])
     def test_bad_scale_is_a_usage_error(self, monkeypatch: pytest.MonkeyPatch, scale: str) -> None:
-        def load(**_: Any) -> CardData:
+        def load(**_: Any) -> ResolvedCardData:
             raise AssertionError("a bad scale must fail before any read")
 
-        monkeypatch.setattr(card_cli, "load_card_data", load)
+        monkeypatch.setattr(card_cli, "load_resolved_card_data", load)
         with pytest.raises(SystemExit) as exc_info:
             card_cli.run_card_command(_args(["card", "--scale", scale]), Console(record=True))
         assert exc_info.value.code == 2
@@ -629,7 +633,9 @@ class TestTerminalAndComparisonModes:
     ) -> None:
         monkeypatch.chdir(tmp_path)
         renderer = _Renderer(png=False)
-        monkeypatch.setattr(card_cli, "load_card_data", lambda **_: FULL_CARD)
+        monkeypatch.setattr(
+            card_cli, "load_resolved_card_data", lambda **_: ResolvedCardData(FULL_CARD)
+        )
         monkeypatch.setattr(card_cli, "_renderer", lambda: renderer)
         args = _args(["card", "--output-dir", str(tmp_path)])
         args.card_terminal = True
@@ -646,7 +652,9 @@ class TestTerminalAndComparisonModes:
     ) -> None:
         out = tmp_path / "out.svg"
         renderer = _Renderer()
-        monkeypatch.setattr(card_cli, "load_card_data", lambda **_: FULL_CARD)
+        monkeypatch.setattr(
+            card_cli, "load_resolved_card_data", lambda **_: ResolvedCardData(FULL_CARD)
+        )
         monkeypatch.setattr(card_cli, "_renderer", lambda: renderer)
         args = _args(["card", "-o", str(out)])
         args.card_terminal = True
@@ -662,14 +670,13 @@ class TestTerminalAndComparisonModes:
         card_b = dataclasses.replace(FULL_CARD, model="Candidate-B", fingerprint="bbbb2222")
         calls: list[dict[str, Any]] = []
 
-        def fake_load(**kwargs: Any) -> CardData:
+        def fake_load(**kwargs: Any) -> ResolvedCardData:
             calls.append(kwargs)
-            return card_a if len(calls) == 1 else card_b
+            return ResolvedCardData(card_a if len(calls) == 1 else card_b)
 
         renderer = _Renderer()
-        monkeypatch.setattr(card_cli, "load_card_data", fake_load)
+        monkeypatch.setattr(card_cli, "load_resolved_card_data", fake_load)
         monkeypatch.setattr(card_cli, "_renderer", lambda: renderer)
-        monkeypatch.setattr(card_cli.run_queries, "database_exists", lambda: False)
         monkeypatch.setattr(sys, "argv", ["tool-eval-bench", "card"])
 
         args = _args(["card", "sess-a", "--output-dir", str(tmp_path)])
@@ -703,11 +710,10 @@ class TestTerminalAndComparisonModes:
     ) -> None:
         card_a = dataclasses.replace(FULL_CARD, model="Model-A")
         card_b = dataclasses.replace(FULL_CARD, model="Model-B")
-        seq = iter([card_a, card_b, card_a, card_b, card_a, card_b])
+        seq = iter(ResolvedCardData(c) for c in (card_a, card_b, card_a, card_b, card_a, card_b))
         renderer = _Renderer(png=False)
-        monkeypatch.setattr(card_cli, "load_card_data", lambda **_: next(seq))
+        monkeypatch.setattr(card_cli, "load_resolved_card_data", lambda **_: next(seq))
         monkeypatch.setattr(card_cli, "_renderer", lambda: renderer)
-        monkeypatch.setattr(card_cli.run_queries, "database_exists", lambda: False)
 
         # Terminal comparison without -o
         args_t = _args(["card"])
@@ -841,8 +847,13 @@ class TestTerminalAndComparisonModes:
             model="MT-B",
             tool_eval=dataclasses.replace(FULL_CARD.tool_eval, trials=3),  # type: ignore[arg-type]
         )
-        mt_seq = iter([left_mt, right_mt])
-        monkeypatch.setattr(card_cli, "load_card_data", lambda **_: next(mt_seq))
+        mt_seq = iter(
+            [
+                ResolvedCardData(left_mt, tool_eval_run={"scores": {"scenario_results": scens_a}}),
+                ResolvedCardData(right_mt, tool_eval_run={"scores": {"scenario_results": scens_b}}),
+            ]
+        )
+        monkeypatch.setattr(card_cli, "load_resolved_card_data", lambda **_: next(mt_seq))
         monkeypatch.setattr(
             card_cli,
             "_renderer",
@@ -863,3 +874,273 @@ class TestTerminalAndComparisonModes:
             drift=DriftCardSummary(mean_kl_nats=0.01, p95_kl_nats=0.03),
         )
         assert card_cli._card_has_data(drift_only_card) is True
+
+    @pytest.mark.parametrize("mode", ["session", "run_ids", "latest"])
+    def test_comparison_queries_once_per_side_and_keeps_summary_stats_parity(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str
+    ) -> None:
+        import sqlite3
+        from contextlib import closing
+
+        from tests.conftest import open_repository
+        from tool_eval_bench.application import run_queries
+
+        monkeypatch.chdir(tmp_path)
+
+        def _make_scenarios(pass_count: int) -> list[dict[str, Any]]:
+            return [
+                {
+                    "scenario_id": f"TC-0{i}",
+                    "title": f"Scenario {i}",
+                    "category": "A",
+                    "status": "pass" if i <= pass_count else "fail",
+                    "points": 2 if i <= pass_count else 0,
+                    "duration_seconds": 1.0,
+                }
+                for i in range(1, 8)
+            ]
+
+        def _make_run(
+            run_id: str,
+            model: str,
+            session_id: str,
+            pass_count: int,
+            *,
+            fp: str,
+        ) -> dict[str, Any]:
+            pct = round(pass_count * 100.0 / 7, 1)
+            return {
+                "run_id": run_id,
+                "run_type": "tool_eval",
+                "status": "completed",
+                "config": {"model": model, "config_fingerprint": fp},
+                "scores": {
+                    "final_score": pct,
+                    "rating": "★★★★ Good" if pct >= 80 else "★ Poor",
+                    "category_scores": [
+                        {
+                            "category": "A",
+                            "label": "Tool Selection",
+                            "percent": pct,
+                            "pass_count": pass_count,
+                            "partial_count": 0,
+                            "fail_count": 7 - pass_count,
+                        }
+                    ],
+                    "scenario_results": _make_scenarios(pass_count),
+                },
+                "metadata": {"session_id": session_id},
+            }
+
+        with open_repository() as repo:
+            repo.upsert_scenario_run(_make_run("run-a-old", "Model-A", "sess-aaaa11", 1, fp="fa1"))
+            repo.upsert_scenario_run(_make_run("run-a-new", "Model-A", "sess-aaaa11", 6, fp="fa2"))
+            repo.upsert_scenario_run(_make_run("run-b-old", "Model-B", "sess-bbbb22", 2, fp="fb1"))
+            repo.upsert_scenario_run(_make_run("run-b-new", "Model-B", "sess-bbbb22", 7, fp="fb2"))
+
+        with closing(sqlite3.connect(tmp_path / "data" / "benchmarks.sqlite")) as conn, conn:
+            for rid, ts in (
+                ("run-a-old", "2026-10-10T10:00:00+00:00"),
+                ("run-a-new", "2026-10-10T12:00:00+00:00"),
+                ("run-b-old", "2026-10-10T10:05:00+00:00"),
+                ("run-b-new", "2026-10-10T12:05:00+00:00"),
+            ):
+                conn.execute("UPDATE scenario_runs SET created_at=? WHERE run_id=?", (ts, rid))
+
+        query_counts: dict[str, int] = {
+            "get_runs": 0,
+            "session_runs": 0,
+            "resolve_session_prefix": 0,
+            "latest_session_id": 0,
+        }
+        for name in tuple(query_counts):
+            orig = getattr(run_queries, name)
+
+            def _wrap(fn: Any, key: str) -> Any:
+                def _inner(*a: Any, **kw: Any) -> Any:
+                    query_counts[key] += 1
+                    return fn(*a, **kw)
+
+                return _inner
+
+            monkeypatch.setattr(run_queries, name, _wrap(orig, name))
+
+        captured: list[tuple[CardData, CardData, Any]] = []
+
+        class _SpyRenderer(_Renderer):
+            def render_comparison_card_svg(
+                self,
+                left: CardData,
+                right: CardData,
+                *,
+                comparison: Any = None,
+                layout: str = "landscape",
+            ) -> str:
+                captured.append((left, right, comparison))
+                return super().render_comparison_card_svg(
+                    left, right, comparison=comparison, layout=layout
+                )
+
+        renderer = _SpyRenderer()
+        monkeypatch.setattr(card_cli, "_renderer", lambda: renderer)
+        monkeypatch.setattr(sys, "argv", ["tool-eval-bench", "card"])
+
+        out = tmp_path / f"cmp-{mode}.svg"
+        if mode == "session":
+            args = _args(["card", "sess-aaaa11", "-o", str(out)])
+            args.card_vs = "sess-bbbb22"
+        elif mode == "run_ids":
+            args = _args(["card", "--run", "run-a-old", "--run", "run-a-new", "-o", str(out)])
+            args.card_vs_run = ["run-b-old", "run-b-new"]
+        else:
+            args = _args(["card", "--model", "Model-A", "-o", str(out)])
+            args.card_vs = "latest"
+
+        card_cli.run_card_command(args, Console(record=True, width=200))
+
+        assert len(captured) == 1
+        left_card, right_card, comparison = captured[0]
+        assert left_card.tool_eval is not None and left_card.tool_eval.score == pytest.approx(85.7)
+        assert right_card.tool_eval is not None and right_card.tool_eval.score == pytest.approx(
+            100.0
+        )
+        assert comparison is not None
+        assert comparison["run_a"]["run_id"] == "run-a-new"
+        assert comparison["run_b"]["run_id"] == "run-b-new"
+        assert comparison["summary"]["improved"] == 1
+        assert comparison["summary"]["regressed"] == 0
+        assert comparison["summary"]["unchanged"] == 6
+
+        if mode == "run_ids":
+            assert query_counts == {
+                "get_runs": 2,
+                "session_runs": 0,
+                "resolve_session_prefix": 0,
+                "latest_session_id": 0,
+            }
+        elif mode == "session":
+            assert query_counts == {
+                "get_runs": 0,
+                "session_runs": 2,
+                "resolve_session_prefix": 2,
+                "latest_session_id": 0,
+            }
+        else:
+            assert query_counts == {
+                "get_runs": 0,
+                "session_runs": 2,
+                "resolve_session_prefix": 0,
+                "latest_session_id": 2,
+            }
+
+    @pytest.mark.parametrize("empty_side", ["left", "right"])
+    def test_comparison_does_not_fallback_when_newest_tool_eval_has_empty_scenario_results(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, empty_side: str
+    ) -> None:
+        import sqlite3
+        from contextlib import closing
+
+        from tests.conftest import open_repository
+
+        monkeypatch.chdir(tmp_path)
+        scens_poor = [
+            {
+                "scenario_id": f"TC-0{i}",
+                "title": f"Scenario {i}",
+                "category": "A",
+                "status": "fail" if i <= 6 else "pass",
+                "points": 0 if i <= 6 else 2,
+                "duration_seconds": 1.0,
+            }
+            for i in range(1, 8)
+        ]
+        scens_perfect = [
+            {
+                "scenario_id": f"TC-0{i}",
+                "title": f"Scenario {i}",
+                "category": "A",
+                "status": "pass",
+                "points": 2,
+                "duration_seconds": 0.9,
+            }
+            for i in range(1, 8)
+        ]
+
+        def _row(
+            run_id: str,
+            model: str,
+            session_id: str,
+            score: float,
+            pass_count: int,
+            scenario_results: list[dict[str, Any]],
+            fp: str,
+        ) -> dict[str, Any]:
+            return {
+                "run_id": run_id,
+                "run_type": "tool_eval",
+                "status": "completed",
+                "config": {"model": model, "config_fingerprint": fp},
+                "scores": {
+                    "final_score": score,
+                    "rating": "★★★★ Good" if score >= 80 else "★ Poor",
+                    "category_scores": [
+                        {
+                            "category": "A",
+                            "label": "Tool Selection",
+                            "percent": score,
+                            "pass_count": pass_count,
+                            "partial_count": 0,
+                            "fail_count": 7 - pass_count,
+                        }
+                    ],
+                    "scenario_results": scenario_results,
+                },
+                "metadata": {"session_id": session_id},
+            }
+
+        with open_repository() as repo:
+            if empty_side == "left":
+                repo.upsert_scenario_run(
+                    _row("run-a-old", "Model-A", "sess-aaaa11", 14.3, 1, scens_poor, "fa1")
+                )
+                repo.upsert_scenario_run(
+                    _row("run-a-new", "Model-A", "sess-aaaa11", 85.7, 6, [], "fa2")
+                )
+                repo.upsert_scenario_run(
+                    _row("run-b-new", "Model-B", "sess-bbbb22", 100.0, 7, scens_perfect, "fb2")
+                )
+            else:
+                repo.upsert_scenario_run(
+                    _row("run-a-new", "Model-A", "sess-aaaa11", 14.3, 1, scens_poor, "fa2")
+                )
+                repo.upsert_scenario_run(
+                    _row("run-b-old", "Model-B", "sess-bbbb22", 100.0, 7, scens_perfect, "fb1")
+                )
+                repo.upsert_scenario_run(
+                    _row("run-b-new", "Model-B", "sess-bbbb22", 85.7, 6, [], "fb2")
+                )
+
+        with closing(sqlite3.connect(tmp_path / "data" / "benchmarks.sqlite")) as conn, conn:
+            for rid, ts in (
+                ("run-a-old", "2026-10-10T10:00:00+00:00"),
+                ("run-a-new", "2026-10-10T12:00:00+00:00"),
+                ("run-b-old", "2026-10-10T10:05:00+00:00"),
+                ("run-b-new", "2026-10-10T12:05:00+00:00"),
+            ):
+                conn.execute("UPDATE scenario_runs SET created_at=? WHERE run_id=?", (ts, rid))
+
+        out = tmp_path / f"empty-{empty_side}.svg"
+        args = _args(["card", "sess-aaaa11", "-o", str(out)])
+        args.card_vs = "sess-bbbb22"
+        monkeypatch.setattr(sys, "argv", ["tool-eval-bench", "card"])
+        card_cli.run_card_command(args, Console(record=True, width=200))
+        svg = out.read_text(encoding="utf-8")
+
+        if empty_side == "left":
+            assert "86 → 100" in svg
+            assert "6/7 → 7/7 passed" in svg
+        else:
+            assert "14 → 86" in svg
+            assert "1/7 → 6/7 passed" in svg
+        assert "sign p=" not in svg
+        assert "0 improved" not in svg
