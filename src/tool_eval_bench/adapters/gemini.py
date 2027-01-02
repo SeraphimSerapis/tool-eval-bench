@@ -132,6 +132,8 @@ _GENERATION_CONFIG_ALIASES: dict[str, str] = {
     "topK": "topK",
     "seed": "seed",
     "stop": "stopSequences",
+    "stop_sequences": "stopSequences",
+    "stopSequences": "stopSequences",
     "presence_penalty": "presencePenalty",
     "frequency_penalty": "frequencyPenalty",
 }
@@ -169,6 +171,18 @@ def _thought_signature(extra_content: Any) -> str | None:
     return None
 
 
+_SCHEMA_CONTENT_KEYS: frozenset[str] = frozenset({"type", "anyOf", "enum", "properties", "items"})
+
+
+def _is_null_schema(schema: Any) -> bool:
+    """Return whether a converted Gemini schema node represents only JSON null."""
+    return (
+        isinstance(schema, dict)
+        and schema.get("nullable") is True
+        and not (_SCHEMA_CONTENT_KEYS & schema.keys())
+    )
+
+
 def _to_gemini_schema(schema: Any) -> Any:
     """Narrow a JSON Schema to the subset accepted by a function declaration."""
     if isinstance(schema, list):
@@ -182,9 +196,13 @@ def _to_gemini_schema(schema: Any) -> Any:
             continue
         if key == "type":
             if isinstance(value, str):
-                converted[key] = value.upper()
+                normalized = value.strip().lower()
+                if normalized == "null":
+                    converted["nullable"] = True
+                elif normalized:
+                    converted[key] = normalized.upper()
             elif isinstance(value, list):
-                raw_types = [t.lower() for t in value if isinstance(t, str) and t.strip()]
+                raw_types = [t.strip().lower() for t in value if isinstance(t, str) and t.strip()]
                 has_null = "null" in raw_types
                 non_null = list(dict.fromkeys(t for t in raw_types if t != "null"))
                 if len(non_null) == 1:
@@ -193,10 +211,25 @@ def _to_gemini_schema(schema: Any) -> Any:
                     converted.setdefault("anyOf", [{"type": t.upper()} for t in non_null])
                 if has_null:
                     converted["nullable"] = True
-        elif key == "properties" and isinstance(value, dict):
-            converted[key] = {name: _to_gemini_schema(sub) for name, sub in value.items()}
-        elif key in ("items", "anyOf"):
+        elif key == "properties":
+            if isinstance(value, dict) and value:
+                converted[key] = {name: _to_gemini_schema(sub) for name, sub in value.items()}
+        elif key == "items":
             converted[key] = _to_gemini_schema(value)
+        elif key == "anyOf":
+            if not isinstance(value, list):
+                continue
+            branches = [_to_gemini_schema(branch) for branch in value]
+            has_null = any(_is_null_schema(branch) for branch in branches)
+            non_null_branches = [branch for branch in branches if not _is_null_schema(branch)]
+            if has_null:
+                converted["nullable"] = True
+            if has_null and len(non_null_branches) == 1 and isinstance(non_null_branches[0], dict):
+                for sub_key, sub_val in non_null_branches[0].items():
+                    if sub_key != "nullable":
+                        converted.setdefault(sub_key, sub_val)
+            elif non_null_branches:
+                converted[key] = non_null_branches
         elif key == "nullable":
             converted[key] = True if converted.get("nullable") is True else value
         else:

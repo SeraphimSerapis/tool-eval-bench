@@ -90,13 +90,13 @@ def _minimal_request(
         if preserve_thinking:
             probe_params = dict(extra_params or {})
         else:
-            # The warm-up's ``enable_thinking=False`` hint (or off/none effort)
-            # would become disabled thinking, which some models reject outright;
-            # a generic probe must not fail on a knob it does not need.
+            # Generic availability and warm-up probes must not fail on thinking
+            # knobs they do not need: disabled thinking is rejected by some
+            # models, and extended thinking budgets require max_tokens > budget_tokens.
             probe_params = {
                 k: v
                 for k, v in (extra_params or {}).items()
-                if k != "chat_template_kwargs"
+                if k not in ("chat_template_kwargs", "thinking")
                 and not (
                     k == "reasoning_effort"
                     and isinstance(v, str)
@@ -104,6 +104,21 @@ def _minimal_request(
                 )
             }
         _apply_extra_params(payload, headers, probe_params)
+        thinking = payload.get("thinking")
+        if isinstance(thinking, Mapping):
+            thinking_type = str(thinking.get("type") or "").strip().lower()
+            budget = thinking.get("budget_tokens")
+            current_max = payload.get("max_tokens")
+            if (
+                thinking_type == "enabled"
+                and isinstance(budget, int)
+                and not isinstance(budget, bool)
+                and budget > 0
+                and isinstance(current_max, int)
+                and not isinstance(current_max, bool)
+                and current_max <= budget
+            ):
+                payload["max_tokens"] = budget + 1
         return anthropic_messages_url(base_url), payload, headers
 
     payload = {

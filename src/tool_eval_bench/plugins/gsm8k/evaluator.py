@@ -28,7 +28,7 @@ _SCI_EXP_PART = r"(?:[eE][+-]?\d+(?![A-Za-z]))"
 _NUMBER = (
     rf"{_SIGN_CURRENCY}"
     r"(?:(?:\d{1,3}(?:[ \t]++\d{3}(?!\d|[ \t]*+/[ \t]*+\d))++|\d[\d,]*+)(?:\.\d+)?|\.\d+)"
-    rf"{_SCI_EXP_PART}?(?![\d.,]*\d|[ \t]*\\[dt]?frac(?:\{{|[ \t]*\d))"
+    rf"{_SCI_EXP_PART}?(?![\d.,]*\d|[ \t]*\\[cdt]?frac(?:\{{|[ \t]*\d))"
 )
 _SCI_OP = r"(?:\\(?:times|cdot)(?![A-Za-z])|×|\*(?!\*))"
 _SCI_POW10 = rf"{_SCI_OP}[ \t]*10\^(?:\{{\s*([+-]?\d+)\s*\}}|([+-]?\d+))"
@@ -44,13 +44,13 @@ _UNSIGNED = r"(?:\d[\d,]*(?:\.\d+)?|\.\d+)"
 _WHOLE = r"\d+(?:,\d{3})*"
 _FRACTION = (
     rf"{_SIGN_CURRENCY}(?:{_WHOLE}[ \t]+)?{_UNSIGNED}"
-    rf"[ \t]*+/[ \t]*+(?=[\d.,]*[1-9]){_UNSIGNED}(?![\d.,]*\d|[ \t]*+/)"
+    rf"[ \t]*+/[ \t]*+(?=[\d.,]*[1-9]){_UNSIGNED}(?![\d.,]*\d|[ \t]*+/(?![ \t]*+[A-Za-z]))"
 )
 _LATEX_FRAC_ARG = rf"(?:\{{\s*[+-]?{_UNSIGNED}\s*\}}|[ \t]*\d)"
 _LATEX_FRAC_DEN = rf"(?:\{{\s*[+-]?{_UNSIGNED}\s*\}}|[ \t]*\d(?!\d|\.\d))"
-_LATEX_FRACTION = rf"\\[dt]?frac{_LATEX_FRAC_ARG}{_LATEX_FRAC_DEN}"
+_LATEX_FRACTION = rf"\\[cdt]?frac{_LATEX_FRAC_ARG}{_LATEX_FRAC_DEN}"
 _LATEX_FRACTION_SUB_RE = re.compile(
-    rf"\\[dt]?frac"
+    rf"\\[cdt]?frac"
     rf"(?:\{{\s*([+-]?{_UNSIGNED})\s*\}}|[ \t]*(\d))"
     rf"(?:\{{\s*([+-]?{_UNSIGNED})\s*\}}|[ \t]*(\d)(?!\d|\.\d))"
 )
@@ -61,13 +61,14 @@ _LATEX_LEAD = rf"{_LATEX_QUANTITY}(?!\s*(?:\\(?:times|cdot|div)\b|[+\-*/×÷^=])
 _LATEX_GROUPS_RE = re.compile(r"(?<![\d.])\d{1,3}(?:(?:\{,\}|\\[, ]|,\\!)\d{3})+(?!\d)")
 _LATEX_SEPARATOR_RE = re.compile(r"\{,\}|\\[, ]|,\\!")
 # A unit in words after the number: "18 dollars", "18\,cm", "42 km/h", "42 m/s^2",
-# "42 ft^{2}", "1.5 \times 10^{3} kg", "72°F", "72^\circ\text{C}", "42 person-hours".
+# "42 ft^{2}", "1.5 \times 10^{3} kg", "72°F", "72^\circ\text{C}", "42 person-hours",
+# "$42/hour", "18/day".
 _UNIT_EXP = r"(?:\^[ \t]*+(?:\{[ \t]*+[+-]?\d++[ \t]*+\}|[+-]?\d++)|[²³])"
 _DEGREE_UNIT = r"(?:[°℃℉]|\^[ \t]*+(?:\{[ \t]*+\\circ[ \t]*+\}|\\circ)|\\degree\b)"
 _UNIT_WORD = r"[A-Za-z]++(?:-[A-Za-z]++)*+"
 _UNIT_RE = re.compile(
     rf"(?<=[\d}}])(?:\s|~|\\[,;: ])*+"
-    rf"(?:(?:{_DEGREE_UNIT}|{_UNIT_WORD})(?:{_UNIT_WORD}|[\s~./]++|\\[,;: ]|{_UNIT_EXP})*+)?$"
+    rf"(?:(?:{_DEGREE_UNIT}|(?:/[ \t]*+)?{_UNIT_WORD})(?:{_UNIT_WORD}|[\s~./]++|\\[,;: ]|{_UNIT_EXP})*+)?\Z"
 )
 _MATH_OPEN = r"(?:\$\$?[ \t]*+|(?:\\\(|\\\[)\s*+)?"
 _LATEX_STYLE_PREFIX = r"(?:\\(?:displaystyle|textstyle)\b[ \t]*+)*+"
@@ -75,7 +76,7 @@ _LATEX_STYLE_PREFIX = r"(?:\\(?:displaystyle|textstyle)\b[ \t]*+)*+"
 _MARKER_RE = re.compile(r"####\s*([^\n]+)")
 _ARITH_OP_TAIL = (
     r"(?![ \t]*(?:\\(?:times|cdot|div)\b|[+\-×÷=]|\^(?!\{?[ \t]*\\circ)|\*(?!\*))"
-    r"|[ \t]+/|/(?![A-Za-z])[^=\n]*=)"
+    r"|[ \t]+/(?![ \t]*+[A-Za-z])|/(?![A-Za-z])[^=\n]*=)"
 )
 _MARKER_LEAD_RE = re.compile(
     rf"^\s*{_MATH_OPEN}({_LATEX_LEAD}|{_LATEX_SCI_TOKEN}|(?:{_FRACTION}|{_NUMBER}){_ARITH_OP_TAIL})"
@@ -118,9 +119,9 @@ _NUMBERED_LIST_STEP2_RE = re.compile(r"(?<!\d)2[.)][ \t]+\S")
 # LaTeX and plain fractions stay intact so their denominators never stand alone.
 _STANDALONE_RE = re.compile(
     rf"(?:(?<![\w.,/])(?:{_NONEMPTY_SIGN_CURRENCY}[ \t]*+)?(?:{_WHOLE}[ \t]*)?)?{_LATEX_FRACTION}"
-    rf"|(?<![\w.,/]){_LATEX_SCI_TOKEN}(?!/)"
+    rf"|(?<![\w.,/]){_LATEX_SCI_TOKEN}(?![ \t]*+/(?![ \t]*+[A-Za-z]))"
     rf"|(?<![\w.,/]){_FRACTION}"
-    rf"|(?<![\w./]){_NUMBER}(?!/|[ \t]*+/[ \t]*+[\d.])"
+    rf"|(?<![\w./]){_NUMBER}(?![ \t]*+/(?![ \t]*+[A-Za-z]))"
 )
 _THOUSANDS_SPACE_RE = re.compile(r"^\d{1,3}(?:[ \t]+\d{3})+(?:\.\d+)?$")
 _NUMBER_PREFIX_RE = re.compile(rf"^(?:[+-]?{_CURRENCY}?|{_CURRENCY}[+-]?)\s*")

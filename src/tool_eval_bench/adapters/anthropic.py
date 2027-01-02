@@ -131,6 +131,22 @@ def _finish_reason(value: Any) -> str | None:
     return _STOP_REASONS.get(reason, reason)
 
 
+def _prompt_tokens(usage: dict[str, Any]) -> int | None:
+    """Total prompt tokens, cache writes and cache reads included, or None if absent.
+
+    Anthropic's ``input_tokens`` counts only uncached tokens after the last
+    cache breakpoint, whereas OpenAI and Gemini report total prompt tokens
+    including cached input.  Summing all three fields keeps prompt token totals
+    and cache-hit ratios consistent across adapters.
+    """
+    base = optional_token_count(usage.get("input_tokens"))
+    cache_creation = optional_token_count(usage.get("cache_creation_input_tokens"))
+    cache_read = optional_token_count(usage.get("cache_read_input_tokens"))
+    if base is None and cache_creation is None and cache_read is None:
+        return None
+    return (base or 0) + (cache_creation or 0) + (cache_read or 0)
+
+
 def _parse_arguments(raw: Any) -> dict[str, Any]:
     """Return tool-call arguments as a finite JSON object, degrading to empty on bad JSON."""
     return parse_finite_json_object(raw)
@@ -706,7 +722,12 @@ class _AnthropicStreamAccumulator:
                     if value is None:
                         continue
                     if (
-                        key in ("input_tokens", "cache_read_input_tokens")
+                        key
+                        in (
+                            "input_tokens",
+                            "cache_creation_input_tokens",
+                            "cache_read_input_tokens",
+                        )
                         and value == 0
                         and (optional_token_count(self.usage.get(key)) or 0) > 0
                     ):
@@ -788,7 +809,7 @@ class _AnthropicStreamAccumulator:
             ttft_ms=self.ttft_ms,
             reasoning="".join(thoughts) or None,
             message_extra_content=_message_extra_content(thinking_blocks),
-            prompt_tokens=optional_token_count(self.usage.get("input_tokens")),
+            prompt_tokens=_prompt_tokens(self.usage),
             completion_tokens=optional_token_count(self.usage.get("output_tokens")),
             finish_reason=self.finish_reason,
             cached_tokens=optional_token_count(self.usage.get("cache_read_input_tokens")),
@@ -981,7 +1002,7 @@ class AnthropicAdapter(RetryingHTTPAdapter, BackendAdapter):
             elapsed_ms=elapsed_ms,
             reasoning="".join(thoughts) or None,
             message_extra_content=_message_extra_content(thinking_blocks),
-            prompt_tokens=optional_token_count(usage.get("input_tokens")),
+            prompt_tokens=_prompt_tokens(usage),
             completion_tokens=optional_token_count(usage.get("output_tokens")),
             finish_reason=_finish_reason(stop_reason),
             cached_tokens=optional_token_count(usage.get("cache_read_input_tokens")),
