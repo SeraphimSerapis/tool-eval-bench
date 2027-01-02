@@ -176,19 +176,41 @@ def parse_turn_times(
     return wmt, rmt, mt_g, mt_r, mt_d, mt_cls
 
 
+NOT_RUN = "\u2014"
+
+
 def build_category_rows(
     w_cats: list[dict[str, Any]], r_cats: list[dict[str, Any]], value_key: str
 ) -> list[dict[str, Any]]:
-    """Build normalized category comparison rows keyed on ``value_key``."""
+    """Build normalized category comparison rows keyed on ``value_key``.
+
+    A category that only one report contains was not run by the other model. It is
+    shown as not run, and neither side is better: a missing result is not a 0%.
+    """
+    w_by_name = {c["name"]: c for c in w_cats}
     r_by_name = {c["name"]: c for c in r_cats}
     rows: list[dict[str, Any]] = []
-    for wc in w_cats:
-        wp = safe_float(wc.get(value_key), 0.0) or 0.0
-        rp = safe_float(r_by_name.get(wc["name"], {}).get(value_key, 0), 0.0) or 0.0
+    for name in dict.fromkeys([*w_by_name, *r_by_name]):
+        wc, rc = w_by_name.get(name), r_by_name.get(name)
+        wp = (safe_float(wc.get(value_key), 0.0) or 0.0) if wc is not None else None
+        rp = (safe_float(rc.get(value_key), 0.0) or 0.0) if rc is not None else None
+        if wp is None or rp is None:
+            rows.append(
+                {
+                    "name": name,
+                    "w": NOT_RUN if wp is None else f"{int(wp)}%",
+                    "r": NOT_RUN if rp is None else f"{int(rp)}%",
+                    "w_b": False,
+                    "r_b": False,
+                    "diff": NOT_RUN,
+                    "dc": "text-slate-500",
+                }
+            )
+            continue
         dv, dc = diff_display(wp, rp)
         rows.append(
             {
-                "name": wc["name"],
+                "name": name,
                 "w": f"{int(wp)}%",
                 "r": f"{int(rp)}%",
                 "w_b": wp > rp,

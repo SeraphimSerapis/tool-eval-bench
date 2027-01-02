@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from tool_eval_bench.compare_reports._common import (
+    NOT_RUN,
     card_labels,
     config_note,
     date_range_and_version,
@@ -327,8 +328,10 @@ def render_category_scores_table(
         '          <tbody class="divide-y divide-slate-200 text-[13.5px]">',
     ]
     for row in cat_rows:
-        wc = pct_cls(int(row["w"].rstrip("%")), int(row["r"].rstrip("%")))
-        rc = pct_cls(int(row["r"].rstrip("%")), int(row["w"].rstrip("%")))
+        wc = rc = ""
+        if NOT_RUN not in (row["w"], row["r"]):
+            wc = pct_cls(int(row["w"].rstrip("%")), int(row["r"].rstrip("%")))
+            rc = pct_cls(int(row["r"].rstrip("%")), int(row["w"].rstrip("%")))
         extra = ' class="bg-emerald-100"' if row["name"] == "Hard Mode" else ""
         hd_extra = (
             " font-extrabold text-base"
