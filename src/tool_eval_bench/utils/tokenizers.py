@@ -33,9 +33,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TextIO
 
 from tool_eval_bench.domain.wire_hygiene import is_control_special_token
 
@@ -338,6 +339,196 @@ def format_candidates(candidates: list[str], limit: int = 10) -> str:
 # ---------------------------------------------------------------------------
 
 
+_JSON_CHUNK_SIZE = 65_536
+_JSON_NON_WS_RE = re.compile(r"[^ \t\r\n]")
+_JSON_PRIMITIVE_DELIM_RE = re.compile(r"[ \t\r\n,}]")
+_JSON_STR_STOP_RE = re.compile(r'["\\]')
+_JSON_CONTAINER_SKIP_RE = re.compile(
+    r'(?:"[^"\\]*+(?:\\.[^"\\]*+)*+"|[^"{}\[\]]++)++',
+    re.DOTALL,
+)
+
+
+def _append_slice(collect: list[str] | None, buf: str, start: int, end: int) -> None:
+    if collect is not None:
+        collect.append(buf[start:end])
+
+
+class _JsonPrefixScanner:
+    """Streaming scanner that extracts one top-level JSON array without parsing the whole file."""
+
+    __slots__ = ("_fh", "_chunk_size", "_buf", "_pos")
+
+    def __init__(self, fh: TextIO, chunk_size: int = _JSON_CHUNK_SIZE) -> None:
+        self._fh = fh
+        self._chunk_size = chunk_size
+        self._buf = ""
+        self._pos = 0
+
+    def _refill(self) -> bool:
+        chunk = self._fh.read(self._chunk_size)
+        if not chunk:
+            self._buf = ""
+            self._pos = 0
+            return False
+        self._buf = chunk
+        self._pos = 0
+        return True
+
+    def peek_non_ws(self) -> str | None:
+        while True:
+            match = _JSON_NON_WS_RE.search(self._buf, self._pos)
+            if match is not None:
+                self._pos = match.start()
+                return match.group(0)
+            if not self._refill():
+                return None
+
+    def scan_string(self, collect: list[str] | None = None) -> bool:
+        """Advance past a JSON string starting at ``self._buf[self._pos] == '"'``."""
+        _append_slice(collect, self._buf, self._pos, self._pos + 1)
+        self._pos += 1
+        while True:
+            match = _JSON_STR_STOP_RE.search(self._buf, self._pos)
+            if match is None:
+                _append_slice(collect, self._buf, self._pos, len(self._buf))
+                if not self._refill():
+                    return False
+                continue
+            stop = match.start()
+            if match.group(0) == '"':
+                _append_slice(collect, self._buf, self._pos, stop + 1)
+                self._pos = stop + 1
+                return True
+            if stop + 1 < len(self._buf):
+                _append_slice(collect, self._buf, self._pos, stop + 2)
+                self._pos = stop + 2
+                continue
+            _append_slice(collect, self._buf, self._pos, stop + 1)
+            if not self._refill():
+                return False
+            _append_slice(collect, self._buf, 0, 1)
+            self._pos = 1
+
+    def scan_container(self, collect: list[str] | None = None) -> bool:
+        """Advance past a balanced ``{...}`` or ``[...]`` container."""
+        opening = self._buf[self._pos]
+        stack = ["}" if opening == "{" else "]"]
+        _append_slice(collect, self._buf, self._pos, self._pos + 1)
+        self._pos += 1
+        while stack:
+            if self._pos >= len(self._buf) and not self._refill():
+                return False
+            match = _JSON_CONTAINER_SKIP_RE.match(self._buf, self._pos)
+            if match is not None:
+                end = match.end()
+                _append_slice(collect, self._buf, self._pos, end)
+                self._pos = end
+                if self._pos >= len(self._buf):
+                    continue
+            ch = self._buf[self._pos]
+            if ch == '"':
+                if not self.scan_string(collect):
+                    return False
+            elif ch in "{[":
+                stack.append("}" if ch == "{" else "]")
+                _append_slice(collect, self._buf, self._pos, self._pos + 1)
+                self._pos += 1
+            elif ch == stack[-1]:
+                stack.pop()
+                _append_slice(collect, self._buf, self._pos, self._pos + 1)
+                self._pos += 1
+            else:
+                return False
+        return True
+
+    def skip_value(self) -> bool:
+        """Advance past one top-level JSON value without retaining it in memory."""
+        ch = self.peek_non_ws()
+        if ch is None:
+            return False
+        if ch == '"':
+            return self.scan_string()
+        if ch in "{[":
+            return self.scan_container()
+        parts: list[str] = []
+        while True:
+            match = _JSON_PRIMITIVE_DELIM_RE.search(self._buf, self._pos)
+            if match is not None:
+                parts.append(self._buf[self._pos : match.start()])
+                self._pos = match.start()
+                break
+            parts.append(self._buf[self._pos :])
+            if not self._refill():
+                return False
+        try:
+            json.loads("".join(parts))
+        except ValueError:
+            return False
+        return True
+
+    def read_top_level_array(self, target_key: str) -> list[Any] | None:
+        """Extract and decode a top-level JSON array field, stopping as soon as it ends."""
+        if self.peek_non_ws() != "{":
+            return None
+        self._pos += 1
+        while True:
+            if self.peek_non_ws() != '"':
+                return None
+            key_parts: list[str] = []
+            if not self.scan_string(key_parts):
+                return None
+            try:
+                key = json.loads("".join(key_parts))
+            except ValueError:
+                return None
+            if self.peek_non_ws() != ":":
+                return None
+            self._pos += 1
+            if key == target_key:
+                if self.peek_non_ws() != "[":
+                    return None
+                array_parts: list[str] = []
+                if not self.scan_container(array_parts):
+                    return None
+                sep = self.peek_non_ws()
+                if sep == "}":
+                    self._pos += 1
+                    if self.peek_non_ws() is not None:
+                        return None
+                elif sep != ",":
+                    return None
+                try:
+                    parsed: Any = json.loads("".join(array_parts))
+                except (ValueError, RecursionError):
+                    return None
+                return parsed
+            if not self.skip_value():
+                return None
+            if self.peek_non_ws() != ",":
+                return None
+            self._pos += 1
+
+
+def _load_added_tokens(path: Path, *, chunk_size: int = _JSON_CHUNK_SIZE) -> list[Any] | None:
+    """Read only the top-level ``added_tokens`` array from a ``tokenizer.json`` file.
+
+    HuggingFace ``tokenizer.json`` files are often 10+ MB because of
+    ``model.vocab`` and ``model.merges``, whereas ``added_tokens`` is a small
+    top-level list near the start of the file. Streaming top-level entries
+    avoids loading and deserializing the rest of the file.
+    """
+    try:
+        if not path.is_file():
+            return None
+        with path.open("r", encoding="utf-8") as fh:
+            return _JsonPrefixScanner(fh, chunk_size=chunk_size).read_top_level_array(
+                "added_tokens"
+            )
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
+
+
 def _load_json_dict(path: Path) -> dict[str, Any] | None:
     """Read a JSON object from *path*, returning None if missing or corrupt."""
     try:
@@ -401,16 +592,14 @@ def extract_special_tokens(tokenizer_path: str | Path) -> frozenset[str]:
 
     tokens: set[str] = set()
 
-    tok_data = _load_json_dict(tok_file)
-    if tok_data is not None:
-        added_tokens = tok_data.get("added_tokens")
-        if isinstance(added_tokens, list):
-            for entry in added_tokens:
-                if not isinstance(entry, dict) or entry.get("special") is not True:
-                    continue
-                content = entry.get("content")
-                if isinstance(content, str) and is_control_special_token(content):
-                    tokens.add(content)
+    added_tokens = _load_added_tokens(tok_file)
+    if added_tokens is not None:
+        for entry in added_tokens:
+            if not isinstance(entry, dict) or entry.get("special") is not True:
+                continue
+            content = entry.get("content")
+            if isinstance(content, str) and is_control_special_token(content):
+                tokens.add(content)
 
     map_data = _load_json_dict(special_map_file)
     if map_data is not None:

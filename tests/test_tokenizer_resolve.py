@@ -524,3 +524,139 @@ def test_resolved_tokenizer_omits_candidates(tmp_path: Path, hf_cache: Path) -> 
     assert resolve_tokenizer("Qwen/Qwen3.6-35B-A3B-FP8").candidates == []
     assert resolve_tokenizer("qwen3.6-35b-a3b-fp8").candidates == []
     assert resolve_tokenizer("unknown", model_path=str(local_dir)).candidates == []
+
+
+# -- streaming added_tokens extraction --------------------------------------
+
+
+def test_extract_special_tokens_streams_multi_mb_tokenizer_without_full_parse(
+    tmp_path: Path,
+) -> None:
+    import json
+    import time
+
+    from tool_eval_bench.utils.tokenizers import extract_special_tokens
+
+    vocab = {f"tok_{i}": i for i in range(60_000)}
+    vocab["added_tokens"] = 60_000
+    vocab['"added_tokens": [{"id": 9, "content": "<|decoy|>", "special": true}]'] = 60_001
+    vocab["{"] = 60_002
+    vocab["}"] = 60_003
+    vocab["\\"] = 60_004
+    vocab['"'] = 60_005
+    merges = [f"tok_{i} tok_{i + 1}" for i in range(60_000)]
+    added = [
+        {"id": 1, "content": "<|im_start|>", "special": True},
+        {"id": 2, "content": "<|im_end|>", "special": True},
+        {"id": 3, "content": '<|"|>', "special": True},
+        {"id": 4, "content": "[TOOL_CALLS]", "special": True},
+        {"id": 5, "content": "<|ignored_non_special|>", "special": False},
+    ]
+    expected = frozenset({"<|im_start|>", "<|im_end|>", '<|"|>', "[TOOL_CALLS]"})
+
+    # Standard HuggingFace layout: added_tokens near prefix before multi-MB model.
+    early_file = tmp_path / "early_tokenizer.json"
+    early_file.write_text(
+        json.dumps(
+            {
+                "version": "1.0",
+                "truncation": None,
+                "padding": None,
+                "added_tokens": added,
+                "normalizer": {"type": "Sequence", "normalizers": []},
+                "model": {"type": "BPE", "vocab": vocab, "merges": merges},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert early_file.stat().st_size > 2_000_000
+
+    started = time.perf_counter()
+    assert extract_special_tokens(early_file) == expected
+    assert time.perf_counter() - started < 1.5
+
+    # Reordered layout: multi-MB model containing decoy keys/strings comes BEFORE added_tokens.
+    late_file = tmp_path / "late_tokenizer.json"
+    late_file.write_text(
+        json.dumps(
+            {
+                "version": "1.0",
+                "model": {"type": "BPE", "vocab": vocab, "merges": merges},
+                "added_tokens": added,
+            }
+        ),
+        encoding="utf-8",
+    )
+    started = time.perf_counter()
+    assert extract_special_tokens(late_file) == expected
+    assert time.perf_counter() - started < 1.5
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 13, 65_536])
+def test_load_added_tokens_handles_chunk_boundaries_escapes_and_nested_decoys(
+    tmp_path: Path, chunk_size: int
+) -> None:
+    from tool_eval_bench.utils.tokenizers import _load_added_tokens
+
+    payload = (
+        '{\n\t"version": "1.0", '
+        '"flag": true, '
+        '"count": 12.5, '
+        '"skip_str": "quote \\" and slash \\\\ and \\"added_tokens\\": []", '
+        '"model": {"vocab": {"added_tokens": [{"content": "<|decoy|>", "special": true}], '
+        '"braces": "{[}]", "esc": "a\\"b\\\\"}, "merges": ["a b", "c\\"d"]}, '
+        '"\\u0061dded_tokens": ['
+        '{"id": 1, "content": "<|\\"|>", "special": true}, '
+        '{"id": 2, "content": "[TOOL_CALLS]", "special": true}'
+        "]}"
+    )
+    tok = tmp_path / "tokenizer.json"
+    tok.write_text(payload, encoding="utf-8")
+
+    parsed = _load_added_tokens(tok, chunk_size=chunk_size)
+    assert parsed == [
+        {"id": 1, "content": '<|"|>', "special": True},
+        {"id": 2, "content": "[TOOL_CALLS]", "special": True},
+    ]
+
+
+@pytest.mark.parametrize(
+    "raw_bytes",
+    [
+        b"",
+        b"   \n\t ",
+        b"{}",
+        b'{"version": "1.0"}',
+        b'{"added_tokens": null}',
+        b'{"added_tokens": {}}',
+        b'{"added_tokens": [{"content": "<|im_end|>", "special": true}]} trailing',
+        b'{"added_tokens": [{"content": "<|im_end|>", "special": true}]',
+        b'{"added_tokens": [{"content": "<|im_end|>", "special": true}',
+        b'{"added_tokens": ["unterminated',
+        b'{"added_tokens": ["dangling\\',
+        b'{"added_tokens": [bad]}',
+        b'{"added_tokens": ' + b"[" * 10_000 + b"]" * 10_000 + b"}",
+        b'{"unterminated_key',
+        b'{"bad\\xescape": 1, "added_tokens": []}',
+        b'{"version" "1.0", "added_tokens": []}',
+        b'{"version":',
+        b'{"version": "unterminated',
+        b'{"version": "dangling\\',
+        b'{"model": [1, 2}, "added_tokens": []}',
+        b'{"model": [1, 2',
+        b'{"model": ["unterminated',
+        b'{"version": garbage, "added_tokens": []}',
+        b'{"version": , "added_tokens": []}',
+        b'{"version": 123',
+        b'{"version": "1.0" "added_tokens": []}',
+        b"\xff\xfe\x00\x80",
+    ],
+)
+def test_load_added_tokens_rejects_malformed_or_missing_payloads_safely(
+    tmp_path: Path, raw_bytes: bytes
+) -> None:
+    from tool_eval_bench.utils.tokenizers import _load_added_tokens
+
+    tok = tmp_path / "bad_tokenizer.json"
+    tok.write_bytes(raw_bytes)
+    assert _load_added_tokens(tok, chunk_size=11) is None

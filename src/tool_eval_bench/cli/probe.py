@@ -756,13 +756,17 @@ def run_functional_probes(
                     extra_params=extra_params,
                 )
 
-            async def _run_template() -> tuple[ChatTemplateProbe, str]:
+            def _load_template_tokenizer() -> tuple[frozenset[str], str]:
                 resolution = resolve_tokenizer(model, explicit=tokenizer)
                 special_tokens = (
                     extract_special_tokens(resolution.path)
                     if resolution.path is not None
                     else frozenset()
                 )
+                return special_tokens, resolution.source
+
+            async def _run_template() -> tuple[ChatTemplateProbe, str]:
+                special_tokens, tokenizer_source = await asyncio.to_thread(_load_template_tokenizer)
                 probe = await probe_chat_template_fidelity(
                     active,
                     model=model,
@@ -772,7 +776,7 @@ def run_functional_probes(
                     extra_params=extra_params,
                     special_tokens=special_tokens,
                 )
-                return probe, resolution.source
+                return probe, tokenizer_source
 
             tool_res, tpl_res = await asyncio.gather(
                 _run_tools(), _run_template(), return_exceptions=True

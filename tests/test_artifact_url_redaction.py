@@ -128,6 +128,9 @@ def test_redact_urls_leaves_text_without_urls_alone() -> None:
         # A balanced bracket belongs to the URL, an unbalanced one to the prose.
         ("(http://u:p@[::1]:8000/v1)", "(http://***:8000/v1)"),
         ("http://h/wiki/A_(b)", "http://***/wiki/A_(b)"),
+        ("http://u:p@h/wiki/A_(b)))", "http://***/wiki/A_(b)))"),
+        ("http://u:p@h/x(a))[b]]).;)]", "http://***/x(a))[b]]).;)]"),
+        ("{http://u:p@h/a{b}c}}.;!?", "{http://***/a{b}c}}.;!?"),
     ],
     ids=[
         "uppercase-scheme",
@@ -137,10 +140,27 @@ def test_redact_urls_leaves_text_without_urls_alone() -> None:
         "backticks",
         "ipv6",
         "parens",
+        "trailing-extra-parens",
+        "interleaved-brackets",
+        "braces-and-punctuation",
     ],
 )
 def test_redact_urls_finds_the_url_boundary(text: str, expected: str) -> None:
     assert redact_urls(text) == expected
+
+
+@pytest.mark.parametrize("suffix_char", [")", "]", "}", "."])
+def test_redact_urls_strips_long_trailing_runs_in_linear_time(suffix_char: str) -> None:
+    import time
+
+    suffix = suffix_char * 50_000
+    text = f"HTTP error for http://user:secret@example.com/path{suffix}"
+    started = time.perf_counter()
+    redacted = redact_urls(text)
+    elapsed = time.perf_counter() - started
+
+    assert redacted == f"HTTP error for http://***/path{suffix}"
+    assert elapsed < 1.5
 
 
 @pytest.mark.parametrize(

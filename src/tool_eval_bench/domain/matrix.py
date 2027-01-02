@@ -785,90 +785,101 @@ def plan_matrix_sweep(
             "or put per-cell overrides in a --matrix-file."
         )
 
-    # Expand Cartesian product of axes crossed with explicit_cells (if any).
+    # Deduplicate each axis and explicit cell profile independently before expanding
+    # the Cartesian product. Because axis keys and explicit cell keys are disjoint,
+    # logical-key deduplication factors exactly across axes and profiles, letting
+    # oversized specs fail fast without materializing all combinations.
+    base_row: dict[str, Any] = {
+        "name": None,
+        "temperature": base_temperature,
+        "effort": canonical_base_effort,
+        "max_tokens": base_max_tokens,
+        "timeout": base_timeout,
+        "top_p": base_top_p,
+        "top_k": base_top_k,
+        "min_p": base_min_p,
+        "repeat_penalty": base_repeat_penalty,
+        "seed": base_seed,
+        "backend_kwargs": {},
+    }
+    for key, value in defaults.items():
+        if key == "backend_kwargs":
+            base_row["backend_kwargs"] = dict(value)
+        else:
+            base_row[key] = value
+
     axis_keys = [key for key in DIMENSION_ORDER if key in axes]
-    axis_combos: list[dict[str, Any]]
-    if axis_keys:
-        axis_combos = [
-            dict(zip(axis_keys, combo, strict=True))
-            for combo in itertools.product(*(axes[key] for key in axis_keys))
-        ]
-    else:
-        axis_combos = [{}]
+    unique_axes: list[list[Any]] = []
+    for axis_key in axis_keys:
+        seen_vals: set[str] = set()
+        deduped_vals: list[Any] = []
+        for value in axes[axis_key]:
+            sig = _value_signature(value)
+            if sig not in seen_vals:
+                seen_vals.add(sig)
+                deduped_vals.append(value)
+        unique_axes.append(deduped_vals)
 
     cell_profiles = explicit_cells if explicit_cells else [{}]
-    raw_rows: list[dict[str, Any]] = []
-    for axis_vals in axis_combos:
-        for profile in cell_profiles:
-            merged: dict[str, Any] = {
-                "name": None,
-                "temperature": base_temperature,
-                "effort": canonical_base_effort,
-                "max_tokens": base_max_tokens,
-                "timeout": base_timeout,
-                "top_p": base_top_p,
-                "top_k": base_top_k,
-                "min_p": base_min_p,
-                "repeat_penalty": base_repeat_penalty,
-                "seed": base_seed,
-                "backend_kwargs": {},
-            }
-            for key, value in defaults.items():
-                if key == "backend_kwargs":
-                    merged["backend_kwargs"] = dict(value)
-                else:
-                    merged[key] = value
-            for key, value in axis_vals.items():
+    unique_profiles: list[dict[str, Any]] = []
+    seen_profiles: set[str] = set()
+    for profile in cell_profiles:
+        merged = dict(base_row)
+        merged["backend_kwargs"] = dict(base_row["backend_kwargs"])
+        for key, value in profile.items():
+            if key == "backend_kwargs":
+                merged["backend_kwargs"] = {**merged["backend_kwargs"], **value}
+            else:
                 merged[key] = value
-            for key, value in profile.items():
-                if key == "backend_kwargs":
-                    merged["backend_kwargs"] = {**merged["backend_kwargs"], **value}
-                else:
-                    merged[key] = value
-            raw_rows.append(merged)
-
-    # Deduplicate on logical parameter identity preserving first order.
-    advisories: list[str] = []
-    deduped_rows: list[dict[str, Any]] = []
-    seen_logical: set[str] = set()
-    dup_count = 0
-    for row in raw_rows:
         probe = MatrixCellSpec(
             cell_id="C00",
             label="",
-            name=row["name"],
-            temperature=row["temperature"],
-            effort=row["effort"],
-            max_tokens=row["max_tokens"],
-            timeout_seconds=row["timeout"],
-            top_p=row["top_p"],
-            top_k=row["top_k"],
-            min_p=row["min_p"],
-            repeat_penalty=row["repeat_penalty"],
-            seed=row["seed"],
-            backend_kwargs=dict(row["backend_kwargs"]),
+            name=merged["name"],
+            temperature=merged["temperature"],
+            effort=merged["effort"],
+            max_tokens=merged["max_tokens"],
+            timeout_seconds=merged["timeout"],
+            top_p=merged["top_p"],
+            top_k=merged["top_k"],
+            min_p=merged["min_p"],
+            repeat_penalty=merged["repeat_penalty"],
+            seed=merged["seed"],
+            backend_kwargs=merged["backend_kwargs"],
         )
-        key = probe.logical_key()
-        if key in seen_logical:
-            dup_count += 1
-            continue
-        seen_logical.add(key)
-        deduped_rows.append(row)
+        profile_key = probe.logical_key()
+        if profile_key not in seen_profiles:
+            seen_profiles.add(profile_key)
+            unique_profiles.append(merged)
+
+    total_raw_cells = math.prod(len(axes[key]) for key in axis_keys) * len(cell_profiles)
+    total_unique_cells = math.prod(len(vals) for vals in unique_axes) * len(unique_profiles)
+    dup_count = total_raw_cells - total_unique_cells
+
+    if total_unique_cells > max_cells:
+        math_str = f"{total_unique_cells} cells x {trials} trial(s)"
+        if scenario_count is not None:
+            total_runs = total_unique_cells * trials * scenario_count
+            math_str += f" x {scenario_count} scenarios = {total_runs:,} scenario runs"
+        raise ValueError(
+            f"Matrix sweep expands to {total_unique_cells} cells ({math_str}), "
+            f"exceeding --max-cells {max_cells}. Reduce axes, use linked --cell profiles, "
+            f"or pass --max-cells {total_unique_cells} to opt in."
+        )
+
+    advisories: list[str] = []
     if dup_count:
         advisories.append(
             f"Deduplicated {dup_count} identical cell(s) after normalizing effort aliases."
         )
 
-    if len(deduped_rows) > max_cells:
-        math_str = f"{len(deduped_rows)} cells x {trials} trial(s)"
-        if scenario_count is not None:
-            total_runs = len(deduped_rows) * trials * scenario_count
-            math_str += f" x {scenario_count} scenarios = {total_runs:,} scenario runs"
-        raise ValueError(
-            f"Matrix sweep expands to {len(deduped_rows)} cells ({math_str}), "
-            f"exceeding --max-cells {max_cells}. Reduce axes, use linked --cell profiles, "
-            f"or pass --max-cells {len(deduped_rows)} to opt in."
-        )
+    deduped_rows: list[dict[str, Any]] = []
+    for combo in itertools.product(*unique_axes):
+        for profile_row in unique_profiles:
+            row = dict(profile_row)
+            row["backend_kwargs"] = dict(profile_row["backend_kwargs"])
+            for axis_key, axis_val in zip(axis_keys, combo, strict=True):
+                row[axis_key] = axis_val
+            deduped_rows.append(row)
 
     # Determine which dimensions vary across cells (for concise auto-labels and pivots).
     varying: list[str] = []
