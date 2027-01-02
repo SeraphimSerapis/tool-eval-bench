@@ -1039,3 +1039,95 @@ def test_gemini_rejects_non_finite_tool_arguments_and_tool_results(raw_args: Any
     assert isinstance(
         reloaded["contents"][2]["parts"][0]["functionResponse"]["response"]["result"], str
     )
+
+
+@pytest.mark.parametrize(
+    ("raw_schema", "expected"),
+    [
+        pytest.param({"type": "null"}, {"nullable": True}, id="string-null-type"),
+        pytest.param({"type": " NULL "}, {"nullable": True}, id="padded-null-type"),
+        pytest.param({"type": "   "}, {}, id="blank-string-type-dropped"),
+        pytest.param(
+            {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            {"type": "STRING", "nullable": True},
+            id="anyof-single-nullable-collapses",
+        ),
+        pytest.param(
+            {
+                "anyOf": [{"type": "null"}, {"type": "integer", "minimum": 0}],
+                "description": "age",
+            },
+            {"type": "INTEGER", "minimum": 0, "nullable": True, "description": "age"},
+            id="anyof-nullable-preserves-parent-description",
+        ),
+        pytest.param(
+            {"anyOf": [{"type": "string", "nullable": False}, {"type": "null"}], "nullable": False},
+            {"type": "STRING", "nullable": True},
+            id="anyof-null-branch-overrides-false-nullable",
+        ),
+        pytest.param(
+            {"anyOf": [{"type": "string"}, {"type": "integer"}, {"type": "null"}]},
+            {"anyOf": [{"type": "STRING"}, {"type": "INTEGER"}], "nullable": True},
+            id="anyof-multi-branch-nullable",
+        ),
+        pytest.param({"anyOf": [{"type": "null"}]}, {"nullable": True}, id="anyof-only-null"),
+        pytest.param(
+            {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+            {"anyOf": [{"type": "STRING"}, {"type": "INTEGER"}]},
+            id="anyof-non-null-preserved",
+        ),
+        pytest.param({"anyOf": "not-a-list"}, {}, id="anyof-non-list-dropped"),
+        pytest.param(
+            {"type": "object", "properties": {}},
+            {"type": "OBJECT"},
+            id="empty-object-properties-omitted",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {
+                    "meta": {"type": "object", "properties": {}},
+                    "tag": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "empty_nested_opt": {
+                        "anyOf": [{"type": "object", "properties": {}}, {"type": "null"}]
+                    },
+                },
+            },
+            {
+                "type": "OBJECT",
+                "properties": {
+                    "meta": {"type": "OBJECT"},
+                    "tag": {"type": "STRING", "nullable": True},
+                    "empty_nested_opt": {"type": "OBJECT", "nullable": True},
+                },
+            },
+            id="nested-empty-properties-and-anyof-null",
+        ),
+    ],
+)
+def test_to_gemini_schema_null_anyof_and_empty_nested_properties(
+    raw_schema: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    assert _to_gemini_schema(raw_schema) == expected
+
+
+@pytest.mark.parametrize(
+    ("extra_params", "expected_stops"),
+    [
+        pytest.param({"stopSequences": ["END", "HALT"]}, ["END", "HALT"], id="native-list"),
+        pytest.param({"stopSequences": "END"}, ["END"], id="native-str"),
+        pytest.param({"stop_sequences": ["STOP"]}, ["STOP"], id="snake-list"),
+        pytest.param({"stop_sequences": "STOP"}, ["STOP"], id="snake-str"),
+        pytest.param({"stop": ["DONE"]}, ["DONE"], id="openai-list"),
+    ],
+)
+def test_generation_config_preserves_stop_sequence_keys(
+    extra_params: dict[str, Any], expected_stops: list[str]
+) -> None:
+    cfg = _generation_config(
+        temperature=0.0,
+        max_tokens=128,
+        response_format=None,
+        extra_params=extra_params,
+    )
+    assert cfg["stopSequences"] == expected_stops

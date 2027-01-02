@@ -1274,3 +1274,154 @@ def test_bullet_placeholder_and_constrained_checkers_linear_time() -> None:
         is False
     )
     assert time.perf_counter() - t0 < 1.5
+
+
+@pytest.mark.parametrize(
+    ("iid", "response", "kwargs", "expected"),
+    [
+        # Bold bullet items must count once per bold span, not double-count '* ' before '**'.
+        pytest.param(
+            "detectable_format:number_highlighted_sections",
+            "* **Alpha**",
+            {"num_highlights": 1},
+            True,
+            id="bold-bullet-counts-once",
+        ),
+        pytest.param(
+            "detectable_format:number_highlighted_sections",
+            "* **Alpha**",
+            {"num_highlights": 2},
+            False,
+            id="bold-bullet-not-double-counted",
+        ),
+        pytest.param(
+            "detectable_format:number_highlighted_sections",
+            "* **Alpha**: details\n* **Beta**: details",
+            {"num_highlights": 3},
+            False,
+            id="two-bold-bullets-not-four",
+        ),
+        pytest.param(
+            "detectable_format:number_highlighted_sections",
+            "* **Alpha** and *Beta*",
+            {"num_highlights": 2},
+            True,
+            id="bold-bullet-plus-italic",
+        ),
+        pytest.param(
+            "detectable_format:number_highlighted_sections",
+            "2 * 3 + 4 * 5",
+            {"num_highlights": 1},
+            False,
+            id="arithmetic-stars-not-highlights",
+        ),
+        # Empty '[]' pairs must not bridge across text or subsequent brackets.
+        pytest.param(
+            "detectable_format:number_placeholders",
+            "[] hello []",
+            {"num_placeholders": 1},
+            False,
+            id="empty-brackets-do-not-bridge-text",
+        ),
+        pytest.param(
+            "detectable_format:number_placeholders",
+            "[] []",
+            {"num_placeholders": 1},
+            False,
+            id="adjacent-empty-brackets-do-not-bridge",
+        ),
+        pytest.param(
+            "detectable_format:number_placeholders",
+            "[a] [] []",
+            {"num_placeholders": 2},
+            False,
+            id="one-valid-plus-empty-brackets-is-one",
+        ),
+        pytest.param(
+            "detectable_content:number_placeholders",
+            "[] text ]",
+            {"num_placeholders": 1},
+            False,
+            id="empty-bracket-does-not-bridge-stray-close",
+        ),
+        # Single-line fenced JSON primitives must not be stripped as language tags.
+        pytest.param("detectable_format:json_format", "```true```", {}, True, id="fenced-true"),
+        pytest.param("detectable_format:json_format", "```false```", {}, True, id="fenced-false"),
+        pytest.param("detectable_format:json_format", "```null```", {}, True, id="fenced-null"),
+        pytest.param("detectable_format:json_format", "```42```", {}, True, id="fenced-int"),
+        pytest.param("detectable_format:json_format", "```-3.14```", {}, True, id="fenced-float"),
+        pytest.param("detectable_format:json_format", "```json true```", {}, True, id="json-true"),
+        pytest.param(
+            "detectable_format:json_format", '```json{"a": 1}```', {}, True, id="json-compact-obj"
+        ),
+        pytest.param(
+            "detectable_format:json_format", "``` true ```", {}, True, id="fenced-spaced-true"
+        ),
+        pytest.param("detectable_format:json_format", "```json```", {}, False, id="empty-json-tag"),
+        pytest.param(
+            "detectable_format:json_format", "```42 43```", {}, False, id="two-numbers-rejected"
+        ),
+        pytest.param(
+            "detectable_format:json_format", "```true false```", {}, False, id="two-bools-rejected"
+        ),
+        pytest.param(
+            "detectable_format:json_format", "```NaN```", {}, False, id="fenced-nan-rejected"
+        ),
+        # Partially overlapping distinct options must fail without needing a disjoint third option.
+        pytest.param(
+            "detectable_format:constrained_response",
+            "A B C D",
+            {"allowed_responses": ["A B C", "B C D"]},
+            False,
+            id="partial-overlap-right-extending",
+        ),
+        pytest.param(
+            "detectable_format:constrained_response",
+            "A B C D E",
+            {"allowed_responses": ["B C D E", "A B C"]},
+            False,
+            id="partial-overlap-left-extending",
+        ),
+        pytest.param(
+            "detectable_format:constrained_response",
+            "A B C D",
+            {"allowed_responses": ["A B", "C D", "B C"]},
+            False,
+            id="partial-overlap-bridging-spans",
+        ),
+        pytest.param(
+            "detectable_format:constrained_response",
+            "Yes and Yes",
+            {"allowed_responses": ["Yes and Yes", "Yes"]},
+            True,
+            id="contained-submatches-inside-single-claimed-span",
+        ),
+    ],
+)
+def test_ifeval_markdown_format_checker_regressions(
+    iid: str, response: str, kwargs: dict, expected: bool
+) -> None:
+    assert check_instruction(iid, response, kwargs) is expected
+
+
+def test_ifeval_highlight_and_placeholder_linear_time() -> None:
+    import time
+
+    t0 = time.perf_counter()
+    assert (
+        check_instruction(
+            "detectable_format:number_highlighted_sections",
+            "*a " * 25_000 + "*" * 25_000,
+            {"num_highlights": 1},
+        )
+        is False
+    )
+    assert (
+        check_instruction(
+            "detectable_format:number_placeholders",
+            "[]" * 25_000,
+            {"num_placeholders": 1},
+        )
+        is False
+    )
+    assert time.perf_counter() - t0 < 1.5

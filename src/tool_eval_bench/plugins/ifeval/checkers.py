@@ -239,13 +239,17 @@ def check_letter_frequency(response: str, kwargs: dict) -> bool:
 # ---------------------------------------------------------------------------
 
 
+_HIGHLIGHT_RE = re.compile(r"\*\*(?!\s)[^*\n]++(?<!\s)\*\*|\*(?!\s)[^*\n]++(?<!\s)\*")
+
+
 @register("detectable_format:number_highlighted_sections")
 def check_highlighted_sections(response: str, kwargs: dict) -> bool:
     num = kwargs.get("num_highlights")
     if num is None:
         return True
-    # Match **bold** before *italic* so consecutive bold sections do not bridge across spaces.
-    matches = re.findall(r"\*\*[^*\n]+\*\*|\*[^*\n]+\*", response)
+    # Match **bold** before *italic* and require non-whitespace edges so bullet
+    # markers ("* **Alpha**") or arithmetic stars do not pair as italic spans.
+    matches = _HIGHLIGHT_RE.findall(response)
     return len(matches) >= num
 
 
@@ -279,10 +283,11 @@ def check_placeholders(response: str, kwargs: dict) -> bool:
             open_idx = line.find("[", pos)
             if open_idx == -1:
                 break
-            close_idx = line.find("]", open_idx + 2)
+            close_idx = line.find("]", open_idx + 1)
             if close_idx == -1:
                 break
-            count += 1
+            if close_idx > open_idx + 1:
+                count += 1
             pos = close_idx + 1
     return count >= num
 
@@ -297,16 +302,24 @@ def _reject_non_finite_constant(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant not allowed: {token}")
 
 
+_SINGLE_LINE_JSON_TAG_RE = re.compile(r"(?i:json)(?:[ \t]+|(?=[{\[\"]))")
+
+
 @register("detectable_format:json_format")
 def check_json_format(response: str, kwargs: dict) -> bool:
     text = response.strip()
     # Strip markdown code fences if present (both multi-line and single-line).
     if text.startswith("```"):
         if "\n" not in text:
-            inner = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", text)
+            inner = text[3:]
             if inner.endswith("```"):
                 inner = inner[:-3]
-            text = inner.strip()
+            stripped_inner = inner.strip()
+            if inner and not inner[0].isspace():
+                tag_match = _SINGLE_LINE_JSON_TAG_RE.match(stripped_inner)
+                if tag_match is not None:
+                    stripped_inner = stripped_inner[tag_match.end() :]
+            text = stripped_inner
         else:
             lines = text.split("\n")
             if lines[-1].strip() == "```":
@@ -394,7 +407,7 @@ def check_constrained_response(response: str, kwargs: dict) -> bool:
             start, end = match.span()
             while idx < n_claimed and claimed_spans[idx][1] <= start:
                 idx += 1
-            if idx >= n_claimed or end <= claimed_spans[idx][0]:
+            if idx >= n_claimed or start < claimed_spans[idx][0] or end > claimed_spans[idx][1]:
                 # A response that names multiple allowed options is not a constrained choice.
                 return False
     return bool(claimed_spans)

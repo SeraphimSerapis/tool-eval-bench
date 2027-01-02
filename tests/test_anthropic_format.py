@@ -1879,3 +1879,218 @@ async def test_sampling_fallback_retries_once_and_caches_rejected_endpoint(strea
         assert not ({"temperature", "top_p", "top_k"} & seen[2].keys())
     finally:
         await adapter.aclose()
+
+
+@pytest.mark.parametrize(
+    ("extra_params", "max_tokens", "preserve_thinking", "expected_thinking", "expected_max_tokens"),
+    [
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 2048}, "top_k": 1},
+            1,
+            False,
+            None,
+            1,
+            id="generic-probe-strips-enabled-thinking",
+        ),
+        pytest.param(
+            {"thinking": {"type": "adaptive"}},
+            1,
+            False,
+            None,
+            1,
+            id="generic-probe-strips-adaptive-thinking",
+        ),
+        pytest.param(
+            {"thinking": {"type": "disabled"}},
+            4,
+            False,
+            None,
+            4,
+            id="generic-probe-strips-disabled-thinking",
+        ),
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 2048}},
+            1,
+            True,
+            {"type": "enabled", "budget_tokens": 2048},
+            2049,
+            id="cell-probe-raises-max-tokens-above-budget",
+        ),
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 2048}},
+            2048,
+            True,
+            {"type": "enabled", "budget_tokens": 2048},
+            2049,
+            id="cell-probe-raises-when-max-tokens-equals-budget",
+        ),
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 2048}},
+            4096,
+            True,
+            {"type": "enabled", "budget_tokens": 2048},
+            4096,
+            id="cell-probe-keeps-larger-max-tokens",
+        ),
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 2048}, "max_tokens": 512},
+            1,
+            True,
+            {"type": "enabled", "budget_tokens": 2048},
+            2049,
+            id="cell-probe-raises-small-extra-max-tokens",
+        ),
+        pytest.param(
+            {"thinking": {"type": "adaptive"}},
+            1,
+            True,
+            {"type": "adaptive"},
+            1,
+            id="cell-probe-keeps-adaptive-with-min-tokens",
+        ),
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": True}},
+            1,
+            True,
+            {"type": "enabled", "budget_tokens": True},
+            1,
+            id="cell-probe-ignores-bool-budget",
+        ),
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 0}},
+            1,
+            True,
+            {"type": "enabled", "budget_tokens": 0},
+            1,
+            id="cell-probe-ignores-nonpositive-budget",
+        ),
+    ],
+)
+def test_anthropic_minimal_request_thinking_budget_and_adaptive(
+    extra_params: dict[str, Any],
+    max_tokens: int,
+    preserve_thinking: bool,
+    expected_thinking: dict[str, Any] | None,
+    expected_max_tokens: int,
+) -> None:
+    _, payload, _ = minimal_request(
+        ANTHROPIC_URL,
+        "claude-sonnet-4-6",
+        "key",
+        wire_format="anthropic",
+        max_tokens=max_tokens,
+        extra_params=extra_params,
+        preserve_thinking=preserve_thinking,
+    )
+    assert payload.get("thinking") == expected_thinking
+    assert payload["max_tokens"] == expected_max_tokens
+    if "top_k" in extra_params:
+        assert payload["top_k"] == extra_params["top_k"]
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected_prompt", "expected_cached"),
+    [
+        pytest.param(
+            {
+                "input_tokens": 25,
+                "cache_creation_input_tokens": 100,
+                "cache_read_input_tokens": 2000,
+                "output_tokens": 40,
+            },
+            2125,
+            2000,
+            id="all-input-buckets",
+        ),
+        pytest.param(
+            {"cache_creation_input_tokens": 120, "output_tokens": 5},
+            120,
+            None,
+            id="cache-creation-only",
+        ),
+        pytest.param(
+            {"cache_read_input_tokens": 200, "output_tokens": 5},
+            200,
+            200,
+            id="cache-read-only",
+        ),
+        pytest.param(
+            {
+                "input_tokens": 0,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 1,
+            },
+            0,
+            0,
+            id="explicit-zeros",
+        ),
+        pytest.param({}, None, None, id="absent-usage"),
+    ],
+)
+def test_anthropic_prompt_tokens_include_cached_input_non_streaming(
+    usage: dict[str, Any],
+    expected_prompt: int | None,
+    expected_cached: int | None,
+) -> None:
+    res = AnthropicAdapter._parse_response(  # noqa: SLF001
+        {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "usage": usage},
+        1.0,
+    )
+    assert res.prompt_tokens == expected_prompt
+    assert res.cached_tokens == expected_cached
+
+
+def test_anthropic_stream_preserves_cache_creation_tokens_and_sums_prompt_tokens() -> None:
+    acc = _AnthropicStreamAccumulator(url="http://x")
+    acc.consume(
+        {
+            "type": "message_start",
+            "message": {
+                "usage": {
+                    "input_tokens": 25,
+                    "cache_creation_input_tokens": 100,
+                    "cache_read_input_tokens": 2000,
+                }
+            },
+        },
+        0.0,
+    )
+    acc.consume(_cbs(0, {"type": "text", "text": "hi"}), 0.0)
+    acc.consume(
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {
+                "input_tokens": 0,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 12,
+            },
+        },
+        0.0,
+    )
+    assert acc.usage["cache_creation_input_tokens"] == 100
+    res = acc.finalize(1.0, saw_done=True)
+    assert (res.prompt_tokens, res.cached_tokens, res.completion_tokens) == (2125, 2000, 12)
+
+    # A positive cache_creation_input_tokens delta still updates the running total.
+    updated = _stream(
+        _events(
+            {
+                "type": "message_start",
+                "message": {"usage": {"input_tokens": 25, "cache_creation_input_tokens": 100}},
+            },
+            _cbs(0, {"type": "text", "text": "ok"}),
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"cache_creation_input_tokens": 150, "output_tokens": 5},
+            },
+        )
+    )
+    assert (updated.prompt_tokens, updated.cached_tokens, updated.completion_tokens) == (
+        175,
+        None,
+        5,
+    )

@@ -2933,3 +2933,130 @@ def test_mcq_interrogative_guard_linear_time() -> None:
     assert mmlu_extract(hostile_modal) == ("B", "first_letter")
     assert mmlu_pro_extract(hostile_q, num_options=4) == ("A", "first_letter")
     assert time.perf_counter() - t0 < 1.5
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        # Nested LaTeX wrappers inside \boxed{...} with distractor D.
+        (r"Reasoning... \boxed{\textbf{\text{B}}}, not D.", ("B", "answer_pattern")),
+        (r"\boxed{\text{\mathbf{(B)}}}, not D.", ("B", "answer_pattern")),
+        (r"\boxed{\mathbf{\text{Option B}}}, not D.", ("B", "answer_pattern")),
+        (r"\boxed{\text{Option } \textbf{B}}, not D.", ("B", "answer_pattern")),
+        (r"\boxed{\boxed{B}}, not D.", ("B", "answer_pattern")),
+        (r"\boxed{{\bf B}}, not D.", ("B", "answer_pattern")),
+        (r"\boxed{\displaystyle \boldsymbol{(b)}}, not D.", ("B", "answer_pattern")),
+        (r"\boxed{(B)\ 2^{10}}, not D.", ("B", "answer_pattern")),
+        (r"\boxed{B.\ \frac{1}{2}}, not D.", ("B", "answer_pattern")),
+        (r"\boxed{\text{(Option B)}}, not D.", ("B", "answer_pattern")),
+        (r"\boxed{$B$}, not D.", ("B", "answer_pattern")),
+        (r"\boxed{\quad\text{B}}, not D.", ("B", "answer_pattern")),
+        # Markdown bold and emphasis inside \boxed{...}.
+        (r"\boxed{**B**}, not D.", ("B", "answer_pattern")),
+        (r"\boxed{**(B)**}, not D.", ("B", "answer_pattern")),
+        (r"\boxed{**Option B**}, not D.", ("B", "answer_pattern")),
+        (r"\boxed{\text{**B**}}, not D.", ("B", "answer_pattern")),
+        (r"\boxed{**B.** The right choice}, not D.", ("B", "answer_pattern")),
+        (r"\boxed{**(B)** The right choice}, not D.", ("B", "answer_pattern")),
+        (r"\boxed{*(B)*}, not D.", ("B", "answer_pattern")),
+        # Equals answer cue separators.
+        ("Answer = B, not D.", ("B", "answer_pattern")),
+        ("Answer = (B), not D.", ("B", "answer_pattern")),
+        ("Answer = **B**, not D.", ("B", "answer_pattern")),
+        ("Answer = Option B, not D.", ("B", "answer_pattern")),
+        ("Answer=B, not D.", ("B", "answer_pattern")),
+        ("Final answer = B, not D.", ("B", "answer_pattern")),
+        ("Final answer = (B), not D.", ("B", "answer_pattern")),
+        ("**Final answer** = **B**, not D.", ("B", "answer_pattern")),
+        ("**Answer = A** refers to the first option, not D.", ("A", "answer_pattern")),
+        ("Option = B, not D.", ("B", "answer_pattern")),
+        ("Answer \uff1d B, not D.", ("B", "answer_pattern")),
+        # Negative guards: invalid boxed content, double-equals, articles, questions, unclosed braces.
+        ("A. Correct statement.\nCheck if Answer == B.", ("A", "first_letter")),
+        ("Answer = a ball rolls down.", (None, "none")),
+        ("Answer = A? No, B is right.", ("B", "last_letter")),
+        (r"\boxed{\text{A ball rolls down}}", (None, "none")),
+        (r"\boxed{\text{C = 2}}", (None, "none")),
+        (r"\boxed{\text{B}^{2}}. The answer is D.", ("D", "answer_pattern")),
+        (r"\boxed{{A} + {B}}. The answer is D.", ("D", "answer_pattern")),
+        (r"\boxed{**A** and **B**}. The answer is D.", ("D", "answer_pattern")),
+        (r"\boxed{   }", (None, "none")),
+        (r"\boxed{\text{B. The answer is D.", ("D", "answer_pattern")),
+        (r"\boxed{", (None, "none")),
+        (r"\boxed{B} \boxed{   }", ("B", "answer_pattern")),
+        (r"\boxed{{B. The answer is D.", ("D", "answer_pattern")),
+    ],
+)
+def test_mcq_nested_boxed_bold_and_equals_regressions(
+    response: str, expected: tuple[str | None, str]
+) -> None:
+    assert mmlu_extract(response) == expected
+    assert mmlu_pro_extract(response, num_options=4) == expected
+
+
+def test_mcq_pro_nested_boxed_equals_and_linear_time() -> None:
+    import time
+
+    assert mmlu_pro_extract(r"\boxed{\textbf{\text{I}}}, not D.") == ("I", "answer_pattern")
+    assert mmlu_pro_extract(r"\boxed{**J**}, not D.") == ("J", "answer_pattern")
+    assert mmlu_pro_extract("Final answer = I, not D.") == ("I", "answer_pattern")
+    assert mmlu_pro_extract(r"\boxed{H}", num_options=4) == (None, "none")
+
+    t0 = time.perf_counter()
+    assert mmlu_extract(r"\boxed{\text{" * 2000 + "B" + "}}" * 2000) == ("B", "answer_pattern")
+    assert mmlu_extract(r"\boxed{" + "{" * 3000 + "B" + "}" * 3001) == ("B", "answer_pattern")
+    assert mmlu_extract(r"\boxed{" + "*" * 10000 + "!}") == (None, "none")
+    assert mmlu_pro_extract(r"\boxed{" * 3000 + "B") == ("B", "first_letter")
+    assert time.perf_counter() - t0 < 1.5
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Leading-slash rate units in boxed, prose, answer cues, and markers.
+        (r"\boxed{$42/hour}", (42.0, "boxed")),
+        (r"Worked 8 hours at $22/hour, raise to \boxed{$42/hour}.", (42.0, "boxed")),
+        (r"\boxed{42/day}", (42.0, "boxed")),
+        (r"\boxed{42/min}", (42.0, "boxed")),
+        (r"\boxed{42 / hour}", (42.0, "boxed")),
+        (r"\boxed{42\,\text{/hour}}", (42.0, "boxed")),
+        (r"\boxed{42/person-hour}", (42.0, "boxed")),
+        (r"\boxed{1.5 \times 10^{3}/day}", (1500.0, "boxed")),
+        (r"\boxed{\frac{3}{4}/hour}", (0.75, "boxed")),
+        ("She earns $42/hour.", (42.0, "last_number")),
+        ("Worked 8 hours at $22/hour, now earns $42/hour.", (42.0, "last_number")),
+        ("Rate is 18/day.", (18.0, "last_number")),
+        (r"Rate is 1.5 \times 10^{3}/min.", (1500.0, "last_number")),
+        ("Rate is 3/4/hour.", (0.75, "last_number")),
+        ("The answer is $42/hour, not 22.", (42.0, "answer_pattern")),
+        ("#### $42/hour", (42.0, "marker")),
+        ("#### $42 / hour for 3 days", (42.0, "marker")),
+        # Continued LaTeX fractions (\cfrac) across all four extraction paths.
+        (r"\boxed{\cfrac{3}{4}}", (0.75, "boxed")),
+        (r"\boxed{5\cfrac{1}{2}}", (5.5, "boxed")),
+        (r"\boxed{-\cfrac{3}{4}}", (-0.75, "boxed")),
+        (r"\boxed{\cfrac34}", (0.75, "boxed")),
+        (r"#### \cfrac{3}{4}", (0.75, "marker")),
+        (r"The answer is \cfrac{3}{4}.", (0.75, "answer_pattern")),
+        (r"Total is \cfrac{3}{4}", (0.75, "last_number")),
+        (r"Total is 5\cfrac{1}{2}", (5.5, "last_number")),
+        # Negative guards: dates, zero denominators, and bare trailing slashes stay rejected.
+        ("Date: 12/25/2020", (None, "none")),
+        ("10/0", (None, "none")),
+        ("42/", (None, "none")),
+        (r"\boxed{42/}", (None, "none")),
+        (r"Of 9 pies, \boxed{\cfrac{5}{0}}", (None, "none")),
+    ],
+)
+def test_gsm8k_rate_units_and_cfrac_regressions(
+    text: str, expected: tuple[float | None, str]
+) -> None:
+    import math
+
+    actual_val, actual_method = gsm8k_extract(text)
+    exp_val, exp_method = expected
+    assert actual_method == exp_method
+    if exp_val is None:
+        assert actual_val is None
+    else:
+        assert actual_val is not None and math.isclose(actual_val, exp_val, rel_tol=1e-9)

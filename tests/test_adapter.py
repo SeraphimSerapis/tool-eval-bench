@@ -2519,6 +2519,7 @@ async def test_gemini_and_anthropic_cached_and_reasoning_tokens() -> None:
         },
         1.0,
     )
+    assert ant_ns.prompt_tokens == 82
     assert ant_ns.cached_tokens == 32 and ant_ns.reasoning_tokens is None
 
     ant_stream = await _raw_chat(
@@ -2533,7 +2534,7 @@ async def test_gemini_and_anthropic_cached_and_reasoning_tokens() -> None:
         headers={"content-type": "text/event-stream"},
         stream=True,
     )
-    assert ant_stream.prompt_tokens == 50 and ant_stream.completion_tokens == 3
+    assert ant_stream.prompt_tokens == 90 and ant_stream.completion_tokens == 3
     assert ant_stream.cached_tokens == 40 and ant_stream.reasoning_tokens is None
 
     ant_bad = AnthropicAdapter._parse_response(  # noqa: SLF001
@@ -2544,7 +2545,7 @@ async def test_gemini_and_anthropic_cached_and_reasoning_tokens() -> None:
         },
         1.0,
     )
-    assert ant_bad.cached_tokens is None
+    assert ant_bad.prompt_tokens == 5 and ant_bad.cached_tokens is None
 
 
 @pytest.mark.parametrize(
