@@ -14,6 +14,27 @@ import re
 from dataclasses import dataclass
 
 from tool_eval_bench.domain.plugin import strip_thinking
+from tool_eval_bench.plugins._latex import (
+    LATEX_SPACE_RE as _LATEX_SPACE_RE,
+)
+from tool_eval_bench.plugins._latex import (
+    iter_boxed as _iter_boxed,
+)
+from tool_eval_bench.plugins._latex import (
+    strip_matching_math_delimiters as _strip_matching_math_delimiters,
+)
+from tool_eval_bench.plugins._latex import (
+    strip_outer_boxed as _strip_outer_boxed,
+)
+from tool_eval_bench.plugins._latex import (
+    strip_outer_braces as _strip_outer_braces,
+)
+from tool_eval_bench.plugins._latex import (
+    unwrap_boxed_body as _unwrap_boxed_body,
+)
+from tool_eval_bench.plugins._latex import (
+    unwrap_latex_wrappers as _unwrap_latex_font_commands,
+)
 
 # One whole number.  The trailing lookahead stops a backtrack from shortening
 # "25" to "2" when a later rule rejects what follows, and the minus sign must
@@ -81,10 +102,8 @@ _ARITH_OP_TAIL = (
 _MARKER_LEAD_RE = re.compile(
     rf"^\s*{_MATH_OPEN}({_LATEX_LEAD}|{_LATEX_SCI_TOKEN}|(?:{_FRACTION}|{_NUMBER}){_ARITH_OP_TAIL})"
 )
-_LATEX_FONT_TOKEN_RE = re.compile(r"\\(?:text|mathrm|mathbf|textbf|boldsymbol|bm)\{|\{|\}")
-_LATEX_SPACE_RE = re.compile(r"\\(?:left|right|displaystyle|textstyle|qquad|quad)\b|\\[,;:! ]|~")
 _BOXED_ASSIGN_RE = re.compile(r"(?:=|\\approx\b|≈)")
-_BOXED_PERCENT_RE = re.compile(r"(?<=[\d}])[ \t]*%(?=\s|\.?$)")
+_BOXED_PERCENT_RE = re.compile(r"(?<=[\d}])[ \t]*%(?=\s|\.?\Z)")
 # "The final answer is: 18", "Correct answer is 18", and "**Answer:** 18".
 # A same-line calculation ("9 * 2 = 18") or a newline-introduced numbered list
 # ("**Answer:**\n1. ...") is skipped so its first number is not read as the answer.
@@ -145,164 +164,29 @@ def _eval_power10(coeff: float, exp_str: str) -> float | None:
     return val if math.isfinite(val) else None
 
 
-_BOXED_TOKEN_RE = re.compile(r"\\boxed\{|\{|\}")
-
-
-def _iter_boxed(text: str) -> list[str]:
-    """Extract outermost balanced ``\\boxed{...}`` bodies in linear time, skipping unclosed braces."""
-    if r"\boxed{" not in text:
-        return []
-    stack: list[tuple[bool, int]] = []
-    closed_spans: list[tuple[int, int]] = []
-    for match in _BOXED_TOKEN_RE.finditer(text):
-        tok = match.group(0)
-        if tok == r"\boxed{":
-            stack.append((True, match.end()))
-        elif tok == "{":
-            if stack:
-                stack.append((False, match.end()))
-        elif stack:
-            is_boxed, body_start = stack.pop()
-            if is_boxed:
-                closed_spans.append((body_start, match.start()))
-    if not closed_spans:
-        return []
-    # Keep only outermost closed \boxed{...} spans in left-to-right order so
-    # nested \boxed{\boxed{42}} yields the outer body (matching recursive brace
-    # matching) while an unclosed outer \boxed{... \boxed{42} still yields "42".
-    closed_spans.sort(key=lambda span: (span[0], -span[1]))
-    results: list[str] = []
-    max_end = -1
-    for start, end in closed_spans:
-        if start >= max_end:
-            results.append(text[start:end])
-            max_end = end
-    return results
-
-
-def _strip_outer_boxed(text: str) -> str:
-    """Peel balanced whole-string ``\\boxed{...}`` wrapper layers in one linear pass."""
-    cleaned = text.strip()
-    n = len(cleaned)
-    prefix_ends: list[int] = []
-    pos = 0
-    while cleaned.startswith(r"\boxed{", pos):
-        pos += 7
-        prefix_ends.append(pos)
-        while pos < n and cleaned[pos].isspace():
-            pos += 1
-    if not prefix_ends:
-        return cleaned
-
-    suffix_starts: list[int] = []
-    end = n
-    while end > pos:
-        probe = end
-        while probe > pos and cleaned[probe - 1].isspace():
-            probe -= 1
-        if probe <= pos or cleaned[probe - 1] != "}":
-            break
-        suffix_starts.append(probe - 1)
-        end = probe - 1
-    k = min(len(prefix_ends), len(suffix_starts))
-    if k == 0:
-        return cleaned
-
-    body_start = prefix_ends[k - 1]
-    body_end = suffix_starts[k - 1]
-    depth = k
-    min_depth = k
-    for ch in cleaned[body_start:body_end]:
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth < min_depth:
-                min_depth = depth
-    if depth != k or min_depth <= 0:
-        return cleaned
-    return cleaned[prefix_ends[min_depth - 1] : suffix_starts[min_depth - 1]].strip()
-
-
-def _preceded_by_latex_command(text: str, pos: int) -> bool:
-    """Return True when ``text[:pos]`` ends with a LaTeX control word such as ``\\quad``."""
-    idx = pos
-    while idx > 0 and text[idx - 1].isascii() and text[idx - 1].isalpha():
-        idx -= 1
-    return idx < pos and idx > 0 and text[idx - 1] == "\\"
-
-
-def _unwrap_latex_font_commands(text: str) -> str:
-    """Peel balanced LaTeX font wrappers (``\\text``, ``\\mathrm``, ``\\mathbf``, ``\\textbf``) in linear time."""
-    if "\\" not in text or "{" not in text:
-        return text
-    stack: list[tuple[bool, int, int]] = []
-    edits: list[tuple[int, int, str]] = []
-    for match in _LATEX_FONT_TOKEN_RE.finditer(text):
-        tok = match.group(0)
-        if tok == "{":
-            if stack:
-                stack.append((False, match.start(), match.end()))
-        elif tok == "}":
-            if stack:
-                is_font, open_start, open_end = stack.pop()
-                if is_font:
-                    need_space = _preceded_by_latex_command(text, open_start)
-                    edits.append((open_start, open_end, " " if need_space else ""))
-                    edits.append((match.start(), match.end(), ""))
-        else:
-            stack.append((True, match.start(), match.end()))
-    if not edits:
-        return text
-    edits.sort(key=lambda item: item[0])
-    out: list[str] = []
-    cursor = 0
-    for start, end, replacement in edits:
-        out.append(text[cursor:start])
-        if replacement:
-            out.append(replacement)
-        cursor = end
-    out.append(text[cursor:])
-    return "".join(out)
-
-
-def _unwrap_latex_wrappers(raw: str) -> str:
-    prev = _LATEX_SPACE_RE.sub(" ", raw)
-    prev = _LATEX_FRACTION_SUB_RE.sub(_plain_fraction, prev)
-    while True:
-        unwrapped = _strip_outer_boxed(_unwrap_latex_font_commands(prev))
-        if unwrapped == prev:
-            break
-        prev = unwrapped
-    return unwrapped.replace(r"\%", "%").strip().strip("*_`")
-
-
-def _strip_matching_math_delimiters(text: str) -> str:
-    cleaned = text.strip()
-    for opener, closer in ((r"\(", r"\)"), (r"\[", r"\]"), ("$$", "$$"), ("$", "$")):
-        if (
-            len(cleaned) >= len(opener) + len(closer)
-            and cleaned.startswith(opener)
-            and cleaned.endswith(closer)
-        ):
-            return cleaned[len(opener) : -len(closer)].strip()
+def _normalize_gsm8k_boxed_body(raw: str) -> str:
+    """Unwrap a GSM8K ``\\boxed{...}`` body, handling escaped percents and Markdown emphasis."""
+    unwrapped = _unwrap_boxed_body(raw)
+    cleaned = unwrapped.replace(r"\%", "%").strip().strip("*_`").strip()
+    if cleaned != unwrapped:
+        cleaned = _unwrap_boxed_body(cleaned)
     return cleaned
 
 
 def _parse_marker(raw: str) -> float | None:
     cleaned = _LATEX_SPACE_RE.sub(" ", raw).replace(r"\%", "%").strip().strip("*_`")
-    inner = _strip_matching_math_delimiters(cleaned)
+    inner = _strip_outer_braces(_strip_matching_math_delimiters(cleaned))
     unboxed = _strip_outer_boxed(inner)
     if unboxed != inner:
         return _parse_boxed(unboxed)
-    num = _parse_number(cleaned)
+    num = _parse_number(inner)
     if num is None:
-        num = _parse_quantity(cleaned)
+        num = _parse_quantity(inner)
     if num is not None:
         return num
-    lead = _MARKER_LEAD_RE.match(cleaned)
+    lead = _MARKER_LEAD_RE.match(inner)
     if lead is not None:
-        if _LIST_ITEM_TAIL_RE.match(cleaned, lead.end()):
+        if _LIST_ITEM_TAIL_RE.match(inner, lead.end()):
             return None
         return _parse_quantity(lead.group(1))
     return None
@@ -316,23 +200,19 @@ def _parse_boxed_value(value: str) -> float | None:
 
 
 def _parse_boxed(raw: str) -> float | None:
-    unwrapped = _unwrap_latex_wrappers(raw)
+    unwrapped = _normalize_gsm8k_boxed_body(raw)
     num = _parse_boxed_value(unwrapped)
     if num is not None:
         return num
     assigns = list(_BOXED_ASSIGN_RE.finditer(unwrapped))
     if assigns:
-        rhs = _strip_outer_boxed(unwrapped[assigns[-1].end() :].strip())
+        rhs = _normalize_gsm8k_boxed_body(unwrapped[assigns[-1].end() :])
         return _parse_boxed_value(rhs)
     return None
 
 
 def _strip_math_delimiters(text: str) -> str:
-    cleaned = text.strip()
-    for opener, closer in ((r"\(", r"\)"), (r"\[", r"\]")):
-        if cleaned.startswith(opener) and cleaned.endswith(closer):
-            cleaned = cleaned[len(opener) : -len(closer)].strip()
-    return cleaned.strip("$").strip()
+    return _strip_matching_math_delimiters(text).strip("$").strip()
 
 
 def _collapse_prefix(match: re.Match[str]) -> str:

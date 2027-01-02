@@ -3060,3 +3060,155 @@ def test_gsm8k_rate_units_and_cfrac_regressions(
         assert actual_val is None
     else:
         assert actual_val is not None and math.isclose(actual_val, exp_val, rel_tol=1e-9)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Extra braces, legacy font switches, and style prefixes inside \boxed{...} with distractors.
+        (r"\boxed{{42}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{{{42}}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{ { 42 } } checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{\mathbf{{42}}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{{\mathbf{42}}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{{\bf 42}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{{\bf42}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{{\rm 42}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{{\bfseries 42}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{{\displaystyle 42}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{\displaystyle {42}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{\displaystyle42} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{${42}$} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{{$42$}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{\({42}\)} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{\[{42}\]} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{**{42}**} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{{**42**}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed {42} checked in 2 ways.", (42.0, "boxed")),
+        (r"{ignored} \boxed{42} checked in 2 ways.", (42.0, "boxed")),
+        # LaTeX font and operator commands unified across GSM8K and MCQ.
+        (r"\boxed{\mathsf{42}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{\mathit{42}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{\mathtt{42}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{\textit{42}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{\textrm{42}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{\textnormal{42}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{\operatorname{42}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{\mbox{42}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{\emph{42}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{\textbf {1,250}} checked in 2 ways.", (1250.0, "boxed")),
+        (r"\boxed{\text{$42}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{\text{$\$42$}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{\mathit{-$42.50}} checked in 2 ways.", (-42.5, "boxed")),
+        (r"\boxed{{-$42}} checked in 2 ways.", (-42.0, "boxed")),
+        (r"\boxed{\mathbf{\mathsf{\textbf{1,250}}}} checked in 2 ways.", (1250.0, "boxed")),
+        (r"\boxed{\mathbf{\frac{3}{4}}} of 8 pies.", (0.75, "boxed")),
+        (r"\boxed{\mathsf{\cfrac{3}{4}}} of 8 pies.", (0.75, "boxed")),
+        (r"\boxed{{\cfrac{3}{4}}} of 8 pies.", (0.75, "boxed")),
+        (r"\boxed{\cfrac{\mathbf{3}}{\mathbf{4}}} of 8 pies.", (0.75, "boxed")),
+        (r"\boxed{{\displaystyle \mathbf{-\$\cfrac{3}{4}}}} of 8 pies.", (-0.75, "boxed")),
+        (r"\boxed{{42 \operatorname{km}}} in 2 hours.", (42.0, "boxed")),
+        (r"\boxed{x = {42}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{x = {\bf 42}} checked in 2 ways.", (42.0, "boxed")),
+        (r"\boxed{{x = \mathsf{42}}} checked in 2 ways.", (42.0, "boxed")),
+        # Markers and prose answer cues using the same unified LaTeX helpers.
+        (r"#### \boxed{{42}}" + "\nLater \\boxed{99}", (42.0, "marker")),
+        (r"#### ${\boxed{42}}$" + "\nLater \\boxed{99}", (42.0, "marker")),
+        (r"#### \boxed {42}" + "\nLater \\boxed{99}", (42.0, "marker")),
+        ("#### {\\bf 42}\nLater 99", (42.0, "marker")),
+        ("#### \\mathsf{42}\nLater 99", (42.0, "marker")),
+        (r"The answer is \operatorname{42}, not 99.", (42.0, "answer_pattern")),
+        ("#### \\boxed foo\n42", (42.0, "last_number")),
+        # Negative guards: dates, zero denominators, empty/malformed boxes, and ungrouped sums.
+        (r"\boxed{\text{12/25/2020}}", (None, "none")),
+        (r"\boxed{{12/25/2020}}", (None, "none")),
+        (r"\boxed{\mathbf{\frac{5}{0}}}", (None, "none")),
+        (r"\boxed{{\cfrac{5}{0}}}", (None, "none")),
+        (r"\boxed{{}}", (None, "none")),
+        (r"\boxed{\mathsf{}}", (None, "none")),
+        (r"\boxed{{\bf }}", (None, "none")),
+        (r"\boxed{\mathsf{42/}}", (None, "none")),
+        (r"\boxed{{10} + {3}}", (3.0, "last_number")),
+        (r"\boxed{{42}", (42.0, "last_number")),
+        (r"\boxed{\text{42}", (42.0, "last_number")),
+    ],
+)
+def test_gsm8k_shared_latex_boxed_wrappers_and_extra_braces(
+    text: str, expected: tuple[float | None, str]
+) -> None:
+    import math
+
+    actual_val, actual_method = gsm8k_extract(text)
+    exp_val, exp_method = expected
+    assert actual_method == exp_method
+    if exp_val is None:
+        assert actual_val is None
+    else:
+        assert actual_val is not None and math.isclose(actual_val, exp_val, rel_tol=1e-9)
+        assert gsm8k_eval(text, exp_val).correct is True
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        (r"\boxed{\operatorname{B}}, not D.", ("B", "answer_pattern")),
+        (r"\boxed{\mathsf{C}}, not D.", ("C", "answer_pattern")),
+        (r"\boxed{\mathit{(B)}}, not D.", ("B", "answer_pattern")),
+        (r"\boxed{\textnormal{Option B}}, not D.", ("B", "answer_pattern")),
+        (r"\boxed{{\bfseries B}}, not D.", ("B", "answer_pattern")),
+        (r"\boxed{{B}}, not D.", ("B", "answer_pattern")),
+        (r"\boxed{ { B } }, not D.", ("B", "answer_pattern")),
+        (r"\boxed {B}, not D.", ("B", "answer_pattern")),
+        (r"The answer is $\mathsf{A}$ followed by prose, not B.", ("A", "answer_pattern")),
+        (r"The answer is $\boldsymbol{C}$ rather than B.", ("C", "answer_pattern")),
+        (r"The answer is $\bm{B}$ rather than C.", ("B", "answer_pattern")),
+        (r"\boxed{\operatorname{A ball rolls down}}", (None, "none")),
+        (r"\boxed{\mathsf{C = 2}}", (None, "none")),
+        (r"\boxed{{B}^{2}}. The answer is D.", ("D", "answer_pattern")),
+        (r"The answer is $\mathsf{a}$.", (None, "none")),
+    ],
+)
+def test_mcq_shared_latex_wrappers_parity(response: str, expected: tuple[str | None, str]) -> None:
+    assert mmlu_extract(response) == expected
+    assert mmlu_pro_extract(response, num_options=4) == expected
+
+
+def test_mcq_and_gsm8k_share_latex_helpers_without_unread_boxed_re() -> None:
+    from dataclasses import fields
+
+    from tool_eval_bench.plugins import _latex, _mcq
+    from tool_eval_bench.plugins.gsm8k import evaluator as gsm8k_evaluator
+
+    assert "boxed_re" not in {f.name for f in fields(_mcq.MCQCuePatterns)}
+    assert _mcq.iter_boxed is _latex.iter_boxed
+    assert _mcq.unwrap_boxed_body is _latex.unwrap_boxed_body
+    assert gsm8k_evaluator._iter_boxed is _latex.iter_boxed
+    assert gsm8k_evaluator._unwrap_boxed_body is _latex.unwrap_boxed_body
+
+
+def test_shared_latex_extraction_linear_time_adversarial() -> None:
+    import time
+
+    deep_braces_num = r"\boxed{" + "{" * 3000 + "42" + "}" * 3001
+    deep_wrappers_num = r"\boxed{\mathbf{\mathsf{\text{" * 1000 + "42" + "}}}}" * 1000
+    deep_wrappers_mcq = r"\boxed{\mathbf{\mathsf{\text{" * 1000 + "B" + "}}}}" * 1000
+    deep_assign_num = r"\boxed{x = " + "{" * 3000 + "42" + "}" * 3001
+    unclosed_spaced_boxed = r"\boxed" + " " * 10000 + "42"
+    deep_dollars_num = r"\boxed{" + "$" * 3000 + "42" + "$" * 3000 + "}"
+    deep_dollars_mcq = r"\boxed{" + "$" * 3000 + "B" + "$" * 3000 + "}"
+    deep_dollars_none = r"\boxed{" + "$" * 3000 + "!" + "$" * 3000 + "}"
+
+    t0 = time.perf_counter()
+    assert gsm8k_extract(deep_braces_num) == (42.0, "boxed")
+    assert gsm8k_extract(deep_wrappers_num) == (42.0, "boxed")
+    assert gsm8k_extract(deep_assign_num) == (42.0, "boxed")
+    assert gsm8k_extract(unclosed_spaced_boxed) == (42.0, "last_number")
+    assert gsm8k_extract(deep_dollars_num) == (42.0, "boxed")
+    assert mmlu_extract(deep_wrappers_mcq) == ("B", "answer_pattern")
+    assert mmlu_pro_extract(deep_wrappers_mcq, num_options=4) == ("B", "answer_pattern")
+    assert mmlu_extract(deep_dollars_mcq) == ("B", "first_letter")
+    assert mmlu_pro_extract(deep_dollars_mcq, num_options=4) == ("B", "first_letter")
+    assert mmlu_extract(deep_dollars_none) == (None, "none")
+    assert mmlu_pro_extract(deep_dollars_none, num_options=4) == (None, "none")
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 1.5, f"shared LaTeX extraction exceeded 1.5s budget: {elapsed:.3f}s"
