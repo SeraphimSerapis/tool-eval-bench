@@ -9,8 +9,10 @@ import {
   fmtNumber,
   fmtSeconds,
   fmtTokens,
+  formatDisplayModel,
   h,
   icon,
+  isInfraFailure,
   median,
   patchTraceElement,
   pctOf,
@@ -103,7 +105,8 @@ export async function selectRun(runId, { focusInspector = false } = {}) {
 
 const SCENARIO_FILTERS = [
   ["all", "All", () => true],
-  ["fail", "Fail", (r) => r.status === "fail"],
+  ["fail", "Fail", (r) => r.status === "fail" && !isInfraFailure(r)],
+  ["excluded", "Excluded", (r) => isInfraFailure(r)],
   ["partial", "Partial", (r) => r.status === "partial"],
   ["pass", "Pass", (r) => r.status === "pass"],
   ["safety", "Safety", (r) => Boolean(r.safety_critical || r.safety_violation)],
@@ -223,6 +226,7 @@ function scenarioRows(runId, results) {
     const sid = r.scenario_id;
     const open = state.expandedScenarios.has(sid);
     const toggle = () => toggleScenario(sid);
+    const infra = isInfraFailure(r);
     rows.push(
       h(
         "tr",
@@ -263,7 +267,7 @@ function scenarioRows(runId, results) {
         h(
           "td",
           { class: "nowrap" },
-          chip(r.status),
+          chip(infra ? "excluded" : r.status, infra ? r.failure_kind || "excluded" : undefined),
           r.safety_violation
             ? [
                 " ",
@@ -276,7 +280,7 @@ function scenarioRows(runId, results) {
               ]
             : null
         ),
-        h("td", { class: "num", text: `${r.points ?? 0}/2` }),
+        h("td", { class: "num", text: infra ? "–/2" : `${r.points ?? 0}/2` }),
         h(
           "td",
           { class: "num nowrap" },
@@ -417,7 +421,10 @@ export function renderInspector(opts = {}) {
   const categories = scores.category_scores || [];
   const results = scores.scenario_results || [];
   const total = results.length;
-  const { org, name } = splitModel(run.model);
+  const { org, name } = splitModel(run.model, run.display_model);
+  const reviewerLabel = run.reviewer_model
+    ? formatDisplayModel(run.reviewer_model, run.display_reviewer_model)
+    : null;
 
   const toolEval = isToolEval(run);
   const actions = [
@@ -503,8 +510,15 @@ export function renderInspector(opts = {}) {
         chip(run.status),
         toolEval ? null : typeChip(run),
         run.rating ? h("span", { class: "meta-item", text: run.rating }) : null,
-        run.reviewer_model
-          ? h("span", { class: "meta-item", title: "The score belongs to the model and its reviewer together", text: `+ reviewer ${run.reviewer_model}` })
+        reviewerLabel
+          ? h("span", {
+              class: "meta-item",
+              title:
+                reviewerLabel !== run.reviewer_model
+                  ? `${run.reviewer_model} — the score belongs to the model and its reviewer together`
+                  : "The score belongs to the model and its reviewer together",
+              text: `+ reviewer ${reviewerLabel}`,
+            })
           : null,
         h("span", { class: "meta-item mono", title: "Run ID", text: run.run_id }),
         toolEval || (run.backend && run.backend !== "unknown")
@@ -527,9 +541,10 @@ export function renderInspector(opts = {}) {
     return;
   }
 
-  const p = run.passes || 0;
-  const q = run.partials || 0;
-  const f = run.fails || 0;
+  const p = run.passes ?? results.filter((r) => r.status === "pass").length;
+  const q = run.partials ?? results.filter((r) => r.status === "partial").length;
+  const f = run.fails ?? results.filter((r) => r.status === "fail" && !isInfraFailure(r)).length;
+  const excludedCount = run.excluded ?? results.filter(isInfraFailure).length;
   const stats = h(
     "div",
     { class: "stats" },
@@ -538,6 +553,7 @@ export function renderInspector(opts = {}) {
       h("span", {}, h("span", { class: "delta-pos", text: p }), " / ", h("span", { text: q }), " / ", h("span", { class: "delta-neg", text: f })),
       { extra: ppfBar(p, q, f) }
     ),
+    excludedCount > 0 ? stat("Excluded (infra)", excludedCount, { icon: "alert" }) : null,
     stat("Points", run.total_points ?? 0, {
       small: `/ ${run.max_points ?? 0}`,
       extra: bar(pctOf(run.total_points || 0, run.max_points || 0), tierFor(pctOf(run.total_points || 0, run.max_points || 0))),
@@ -592,26 +608,27 @@ export function renderInspector(opts = {}) {
         h(
           "div",
           { class: "tile-grid", role: "group", "aria-label": "Scenario outcomes; select one to open its trace" },
-          results.map((r) =>
-            tile(r.held_out ? "held" : r.status, `${r.scenario_id} · ${r.title || ""} · ${r.status}`, {
+          results.map((r) => {
+            const infra = isInfraFailure(r);
+            const tileKind = r.held_out ? "held" : infra ? "excluded" : r.status;
+            const tileStatus = infra ? `excluded (${r.failure_kind || "infra"})` : r.status;
+            return tile(tileKind, `${r.scenario_id} · ${r.title || ""} · ${tileStatus}`, {
               dataset: { tileScenario: r.scenario_id },
               pressed: state.expandedScenarios.has(r.scenario_id),
               onclick: () => revealScenario(r.scenario_id),
-            })
-          )
+            });
+          })
         ),
-        legend(),
+        legend({ showExcluded: excludedCount > 0 }),
         mapStats(results)
       )
     : null;
 
   const filterDef = SCENARIO_FILTERS.find(([id]) => id === state.scenarioFilter) || SCENARIO_FILTERS[0];
   const filtered = results.filter(filterDef[2]);
-  const filterOptions = SCENARIO_FILTERS.filter(([id, , test]) => id !== "audited" || results.some(test)).map(([id, label, test]) => [
-    id,
-    label,
-    results.filter(test).length,
-  ]);
+  const filterOptions = SCENARIO_FILTERS.filter(
+    ([id, , test]) => (id !== "audited" && id !== "excluded") || results.some(test)
+  ).map(([id, label, test]) => [id, label, results.filter(test).length]);
 
   const traces = total
     ? [

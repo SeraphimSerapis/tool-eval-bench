@@ -8,7 +8,6 @@ titles, summaries, and traces.
 from __future__ import annotations
 
 import json
-from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,7 +30,7 @@ from tool_eval_bench.domain.scenarios import (
     ModelScoreSummary,
     ScenarioReportMetadata,
     ScenarioResult,
-    ScenarioStatus,
+    count_graded_outcomes,
 )
 from tool_eval_bench.domain.wire_hygiene import (
     dominant_parser_family,
@@ -120,8 +119,9 @@ def _render_reviewer_section(
         if not stats:
             continue
         errors = int(stats.get("reviewer_errors") or 0) + int(stats.get("revision_errors") or 0)
+        status_label = "excluded" if result.is_infrastructure_failure else result.status.value
         md.append(
-            f"| {markdown_table_cell(result.scenario_id)} | {result.status.value} | "
+            f"| {markdown_table_cell(result.scenario_id)} | {status_label} | "
             f"{stats.get('reviews', 0)} | {stats.get('approved', 0)} | "
             f"{stats.get('revise_requested', 0)} | {stats.get('revised', 0)} | {errors} |"
         )
@@ -158,6 +158,13 @@ def _render_header_block(
             f"- **Rating**: {summary.rating}",
         ]
     )
+    if summary.scenario_results:
+        outcomes = count_graded_outcomes(summary.scenario_results)
+        excluded_suffix = f", {outcomes.excluded} excluded" if outcomes.excluded else ""
+        md.append(
+            f"- **Outcomes**: {outcomes.passed} passed, {outcomes.partial} partial, "
+            f"{outcomes.failed} failed{excluded_suffix}"
+        )
     if reviewer:
         md.append(
             f"- **Reviewer**: `{markdown_table_cell(str(reviewer.get('model', '?')))}` "
@@ -374,11 +381,17 @@ def _append_category_and_scenario_tables(
         ]
     )
     for r in summary.scenario_results:
-        emoji = STATUS_EMOJI.get(r.status, "?")
         metadata = scenario_metadata.get(r.scenario_id)
         diff = metadata.difficulty if metadata else None
         diff_str = _DIFF_LABELS.get(diff, "?") if diff else "?"
         failure = r.failure_kind or "—"
+        if r.is_infrastructure_failure:
+            status_cell = "➖ excluded"
+            points_cell = "–/2"
+        else:
+            emoji = STATUS_EMOJI.get(r.status, "?")
+            status_cell = f"{emoji} {markdown_table_cell(r.status.value)}"
+            points_cell = f"{r.points}/2"
         if r.scenario_id in held_out:
             title, detail = HELD_OUT_CELL, HELD_OUT_CELL
         else:
@@ -387,7 +400,7 @@ def _append_category_and_scenario_tables(
             detail = f"{r.summary}{note}"
         md.append(
             f"| {markdown_table_cell(r.scenario_id)} | {markdown_table_cell(title)} | {diff_str} | "
-            f"{emoji} {markdown_table_cell(r.status.value)} | {r.points}/2 | "
+            f"{status_cell} | {points_cell} | "
             f"{markdown_table_cell(failure)} | {markdown_table_cell(detail)} |"
         )
     if held_out:
@@ -401,21 +414,22 @@ def _append_difficulty_and_diagnostics(
     throughput_samples: list[Any] | None,
     held_out: set[str],
 ) -> None:
-    diff_pass: Counter[int] = Counter()
-    diff_total: Counter[int] = Counter()
+    by_difficulty: dict[int, list[ScenarioResult]] = {}
     for r in summary.scenario_results:
         metadata = scenario_metadata.get(r.scenario_id)
         if metadata and metadata.difficulty:
-            diff_total[metadata.difficulty] += 1
-            if r.status == ScenarioStatus.PASS:
-                diff_pass[metadata.difficulty] += 1
-    if diff_total:
+            by_difficulty.setdefault(metadata.difficulty, []).append(r)
+    diff_rows: list[tuple[int, int, int]] = []
+    for d in sorted(by_difficulty):
+        outcomes = count_graded_outcomes(by_difficulty[d])
+        if outcomes.graded > 0:
+            diff_rows.append((d, outcomes.graded, outcomes.passed))
+    if diff_rows:
         md.extend(["", "## Performance by Difficulty", ""])
         md.append("| Tier | Scenarios | Passed | Rate |")
         md.append("|---|:---:|:---:|:---:|")
-        for d in sorted(diff_total):
-            total, passed = diff_total[d], diff_pass[d]
-            pct = round(passed / total * 100) if total else 0
+        for d, total, passed in diff_rows:
+            pct = round(passed / total * 100)
             md.append(f"| {_TIER_NAMES.get(d, '?')} ({d}) | {total} | {passed} | {pct}% |")
 
     append_throughput_section(md, throughput_samples, trailing_blank=False)

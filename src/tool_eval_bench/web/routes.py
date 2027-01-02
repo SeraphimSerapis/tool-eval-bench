@@ -248,21 +248,28 @@ def get_scenario_trace_endpoint(request: Request) -> JSONResponse:
     )
 
 
+def _attach_leaderboard_display_models(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    for row in rows:
+        row["display_model"] = shorten_model_name(str(row["model"]))
+        reviewer = row.get("reviewer_model")
+        row["display_reviewer_model"] = shorten_model_name(str(reviewer)) if reviewer else None
+    return rows
+
+
 def _leaderboard_rows(request: Request) -> list[dict[str, Any]]:
     window = getattr(request.app.state, "leaderboard_window", _LEADERBOARD_WINDOW)
     cache = getattr(request.app.state, "leaderboard_cache", None)
     if cache is None:
-        rows = extract_leaderboard_rows(recent_leaderboard_runs(limit=window))
-        for row in rows:
-            row["display_model"] = shorten_model_name(str(row["model"]))
-        return rows
+        return _attach_leaderboard_display_models(
+            extract_leaderboard_rows(recent_leaderboard_runs(limit=window))
+        )
     freshness_key = (window, leaderboard_freshness(limit=window))
     with cache["lock"]:
         if cache["key"] == freshness_key and cache["rows"] is not None:
             return [dict(row) for row in cache["rows"]]
-        rows = extract_leaderboard_rows(recent_leaderboard_runs(limit=window))
-        for row in rows:
-            row["display_model"] = shorten_model_name(str(row["model"]))
+        rows = _attach_leaderboard_display_models(
+            extract_leaderboard_rows(recent_leaderboard_runs(limit=window))
+        )
         cache["key"] = freshness_key
         cache["rows"] = rows
         return [dict(row) for row in rows]
@@ -282,6 +289,10 @@ def leaderboard_endpoint(request: Request) -> JSONResponse:
     cohorts_map: dict[str, dict[str, Any]] = {}
     for row in all_rows:
         row.setdefault("display_model", shorten_model_name(str(row["model"])))
+        reviewer = row.get("reviewer_model")
+        row.setdefault(
+            "display_reviewer_model", shorten_model_name(str(reviewer)) if reviewer else None
+        )
         fp = row["cohort_fingerprint"]
         if fp not in cohorts_map:
             cohorts_map[fp] = {

@@ -299,8 +299,49 @@ export function preserveFocus(container, renderFn, { fallback = null } = {}) {
 
 // ------------------------------------------------------------ Formatting
 
-export function splitModel(model) {
-  const parts = String(model || "unknown").split("/").filter(Boolean);
+const INFRA_FAILURE_KINDS = new Set(["timeout", "connection_error", "server_error"]);
+
+export function isInfraFailure(result) {
+  if (!result) return false;
+  if (typeof result.is_infrastructure_failure === "boolean") {
+    return result.is_infrastructure_failure;
+  }
+  return result.status === "fail" && INFRA_FAILURE_KINDS.has(result.failure_kind);
+}
+
+export function shortenModelName(model) {
+  const trimmed = String(model || "").trim();
+  if (!trimmed) return "unknown";
+  const normalized = trimmed.replaceAll("\\", "/");
+  if (normalized.includes("models--")) {
+    for (const segment of normalized.split("/")) {
+      if (segment.startsWith("models--")) {
+        const rest = segment.slice("models--".length);
+        const sep = rest.indexOf("--");
+        if (sep !== -1) return `${rest.slice(0, sep)}/${rest.slice(sep + 2)}`;
+        if (rest) return rest;
+        break;
+      }
+    }
+  }
+  if (normalized.startsWith("/") || /^[A-Za-z]:\//.test(normalized)) {
+    const parts = normalized.split("/").filter(Boolean);
+    if (parts.length >= 2) return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+    if (parts.length === 1) return parts[0];
+  }
+  return trimmed;
+}
+
+export function formatDisplayModel(model, displayModel = null) {
+  if (typeof displayModel === "string" && displayModel.trim()) {
+    return displayModel.trim();
+  }
+  return shortenModelName(model);
+}
+
+export function splitModel(model, displayModel = null) {
+  const source = formatDisplayModel(model, displayModel);
+  const parts = source.replaceAll("\\", "/").split("/").filter(Boolean);
   const name = parts.pop() || "unknown";
   return { org: parts.length ? parts[parts.length - 1] : "", name };
 }

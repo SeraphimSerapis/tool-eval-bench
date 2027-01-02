@@ -10,6 +10,7 @@ import functools
 from collections.abc import Mapping
 from typing import Any
 
+from tool_eval_bench.application.leaderboard import shorten_model_name
 from tool_eval_bench.application.run_summary import headline, run_type, type_label
 from tool_eval_bench.domain.redaction import (
     HELD_OUT,
@@ -18,7 +19,13 @@ from tool_eval_bench.domain.redaction import (
     redact_urls,
     redact_value,
 )
-from tool_eval_bench.domain.scenarios import CATEGORY_LABELS, ScenarioDefinition
+from tool_eval_bench.domain.scenarios import (
+    CATEGORY_LABELS,
+    GradedOutcomeCounts,
+    ScenarioDefinition,
+    count_graded_outcomes,
+    is_infrastructure_failure_dict,
+)
 
 
 @functools.lru_cache(maxsize=1)
@@ -149,22 +156,29 @@ def sanitize_result(
         )
     else:
         enriched = enrich_scenario_result(raw, held_out)
+    enriched["is_infrastructure_failure"] = is_infrastructure_failure_dict(raw)
     if not include_traces:
         enriched.pop("raw_log", None)
     return enriched
 
 
 def sanitize_run_summary_for_web(summary: Mapping[str, Any]) -> dict[str, Any]:
-    """Build the 14-field summary record for ``GET /api/runs`` without blobs."""
+    """Build the compact summary record for ``GET /api/runs`` without blobs."""
     kind = run_type(summary)
     raw_label = summary.get("label")
     label = redact_urls(raw_label) if isinstance(raw_label, str) and raw_label else raw_label
+    model = str(summary.get("model") or "unknown")
+    reviewer_model = summary.get("reviewer_model")
     return {
         "run_id": summary.get("run_id"),
         "created_at": summary.get("created_at"),
         "status": summary.get("status", "completed"),
-        "model": summary.get("model") or "unknown",
-        "reviewer_model": summary.get("reviewer_model"),
+        "model": model,
+        "display_model": shorten_model_name(model),
+        "reviewer_model": reviewer_model,
+        "display_reviewer_model": (
+            shorten_model_name(str(reviewer_model)) if reviewer_model else None
+        ),
         "run_type": kind,
         "type_label": type_label(kind),
         "headline": None if kind == "tool_eval" else headline(summary),
@@ -187,21 +201,15 @@ def sanitize_run_for_web(run: Mapping[str, Any], *, include_traces: bool = True)
     scores_raw = redacted.get("scores")
     scores: dict[str, Any] = dict(scores_raw) if isinstance(scores_raw, Mapping) else {}
     results_raw = scores.get("scenario_results")
-    passes = partials = fails = 0
     if isinstance(results_raw, list):
-        enriched_results: list[dict[str, Any]] = []
-        for item in results_raw:
-            if not isinstance(item, Mapping):
-                continue
-            status = item.get("status")
-            if status == "pass":
-                passes += 1
-            elif status == "partial":
-                partials += 1
-            elif status == "fail":
-                fails += 1
-            enriched_results.append(sanitize_result(item, held_out, include_traces=include_traces))
-        scores["scenario_results"] = enriched_results
+        outcomes = count_graded_outcomes(results_raw)
+        scores["scenario_results"] = [
+            sanitize_result(item, held_out, include_traces=include_traces)
+            for item in results_raw
+            if isinstance(item, Mapping)
+        ]
+    else:
+        outcomes = GradedOutcomeCounts()
 
     level_results_raw = scores.get("level_results")
     if isinstance(level_results_raw, list):
@@ -232,14 +240,20 @@ def sanitize_run_for_web(run: Mapping[str, Any], *, include_traces: bool = True)
     )
 
     kind = run_type(redacted)
+    model = str(redacted.get("model") or config.get("model", "unknown"))
+    reviewer_model = (
+        config["reviewer"].get("model") if isinstance(config.get("reviewer"), Mapping) else None
+    )
     out: dict[str, Any] = {
         "run_id": redacted.get("run_id"),
         "created_at": redacted.get("created_at"),
         "status": redacted.get("status", "completed"),
-        "model": redacted.get("model") or config.get("model", "unknown"),
+        "model": model,
+        "display_model": shorten_model_name(model),
         # A paired run's score belongs to the model and its reviewer together.
-        "reviewer_model": (
-            config["reviewer"].get("model") if isinstance(config.get("reviewer"), Mapping) else None
+        "reviewer_model": reviewer_model,
+        "display_reviewer_model": (
+            shorten_model_name(str(reviewer_model)) if reviewer_model else None
         ),
         "run_type": kind,
         "type_label": type_label(kind),
@@ -254,9 +268,10 @@ def sanitize_run_for_web(run: Mapping[str, Any], *, include_traces: bool = True)
         "responsiveness": scores.get("responsiveness"),
         "total_points": scores.get("total_points"),
         "max_points": scores.get("max_points"),
-        "passes": passes,
-        "partials": partials,
-        "fails": fails,
+        "passes": outcomes.passed,
+        "partials": outcomes.partial,
+        "fails": outcomes.failed,
+        "excluded": outcomes.excluded,
         "scenario_count": scenario_count,
         "safety_warnings_count": len(warning_list),
         "held_out_count": len(held_out),

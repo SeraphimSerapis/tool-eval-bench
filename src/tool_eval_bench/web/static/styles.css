@@ -458,7 +458,7 @@ h1, h2, h3 { margin: 0; letter-spacing: -0.015em; line-height: 1.25; }
 }
 
 .chip-pass, .chip-completed { --chip: var(--pass); }
-.chip-partial, .chip-interrupted { --chip: var(--partial); }
+.chip-partial, .chip-interrupted, .chip-excluded { --chip: var(--partial); }
 .chip-fail, .chip-failed { --chip: var(--fail); }
 .chip-running, .chip-info { --chip: var(--info); }
 .chip-accent { --chip: var(--accent); }
@@ -603,6 +603,16 @@ h1, h2, h3 { margin: 0; letter-spacing: -0.015em; line-height: 1.25; }
     transparent 6px
   );
   box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+.tile-excluded {
+  --tile: repeating-linear-gradient(
+    90deg,
+    color-mix(in oklab, var(--partial) 65%, transparent),
+    color-mix(in oklab, var(--partial) 65%, transparent) 2px,
+    transparent 2px,
+    transparent 5px
+  );
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--partial) 80%, transparent);
 }
 .tile-active { --tile: var(--accent); box-shadow: inset 0 0 0 2px var(--text); }
 .tile-pending { cursor: default; box-shadow: inset 0 0 0 1px var(--border-strong); }
@@ -1572,6 +1582,7 @@ details.advanced {
   .ring::before { background: Canvas; }
   .tile { border: 1px solid CanvasText; }
   .tile-held, .legend i.tile-held { border: 1px dashed CanvasText; }
+  .tile-excluded, .legend i.tile-excluded { border: 1px dotted CanvasText; }
   .tile:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
   .live-dot { border: 2px solid CanvasText; }
   .tab[aria-selected="true"] .live-dot { border-color: Highlight; }

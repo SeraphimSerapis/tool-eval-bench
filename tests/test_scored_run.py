@@ -765,8 +765,15 @@ async def test_run_summaries_headlines_details_and_sessions(
 
     html = files("tool_eval_bench.web.static").joinpath("index.html").read_text(encoding="utf-8")
     sel = html[html.index('id="history-type-filter"') :]
-    vals = {v for v in re.findall(r'<option value="([^"]*)"', sel[: sel.index("</select>")]) if v}
-    assert vals <= set(RUN_TYPE_LABELS) and {"spec-bench", "context-pressure"} <= vals
+    option_pairs = [
+        (val, label.strip())
+        for val, label in re.findall(
+            r'<option value="([^"]*)">([^<]+)</option>', sel[: sel.index("</select>")]
+        )
+        if val
+    ]
+    assert len(option_pairs) == len(dict(option_pairs)), "duplicate run_type options in index.html"
+    assert dict(option_pairs) == RUN_TYPE_LABELS
 
     monkeypatch.chdir(tmp_path)
     with RunRepository() as repo:

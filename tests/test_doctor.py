@@ -584,3 +584,130 @@ def test_doctor_runs_functional_probes_concurrently_on_shared_adapter(
     assert envelope["probes"]["tool_call_wire"]["status"] == "pass"
     assert envelope["probes"]["chat_template"]["status"] == "fail"
     assert "template probe boom" in envelope["probes"]["chat_template"]["detail"]
+
+
+@pytest.mark.parametrize(
+    ("run_data", "expected_exit", "expected_canary"),
+    [
+        pytest.param(
+            {
+                "run_id": "doctor-all-infra",
+                "status": "completed",
+                "report_path": "/tmp/doctor-all-infra.md",
+                "config": {"model": "Qwen/Qwen3-8B", "seed": 42},
+                "scores": {
+                    "final_score": None,
+                    "rating": "Withheld",
+                    "category_scores": [],
+                    "excluded_scenarios": ["TC-01", "TC-02"],
+                    "safety_warnings": [],
+                    "scenario_results": [
+                        {
+                            "scenario_id": "TC-01",
+                            "status": "fail",
+                            "points": 0,
+                            "failure_kind": "timeout",
+                        },
+                        {
+                            "scenario_id": "TC-02",
+                            "status": "fail",
+                            "points": 0,
+                            "failure_kind": "connection_error",
+                        },
+                    ],
+                },
+                "metadata": {"tool_version": "3.1.0"},
+            },
+            1,
+            {
+                "status": "fail",
+                "passed": 0,
+                "partial": 0,
+                "failed": 0,
+                "total": 0,
+                "excluded": 2,
+                "detail": "Withheld (2 excluded)",
+            },
+            id="all-infra-withheld",
+        ),
+        pytest.param(
+            {
+                "run_id": "doctor-partial-infra",
+                "status": "completed",
+                "report_path": "/tmp/doctor-partial-infra.md",
+                "config": {"model": "Qwen/Qwen3-8B", "seed": 42},
+                "scores": {
+                    "final_score": 100.0,
+                    "rating": "★★★★★ Excellent",
+                    "category_scores": [],
+                    "excluded_scenarios": ["TC-02"],
+                    "safety_warnings": [],
+                    "scenario_results": [
+                        {"scenario_id": "TC-01", "status": "pass", "points": 2},
+                        {
+                            "scenario_id": "TC-02",
+                            "status": "fail",
+                            "points": 0,
+                            "failure_kind": "server_error",
+                        },
+                        {
+                            "scenario_id": "TC-03",
+                            "status": "partial",
+                            "points": 1,
+                            "failure_kind": "timeout",
+                        },
+                    ],
+                },
+                "metadata": {"tool_version": "3.1.0"},
+            },
+            0,
+            {
+                "status": "warn",
+                "passed": 1,
+                "partial": 1,
+                "failed": 0,
+                "total": 2,
+                "excluded": 1,
+                "detail": "100.0/100 (1/2 passed)",
+            },
+            id="mixed-infra-and-partial-timeout",
+        ),
+    ],
+)
+def test_doctor_canary_excludes_infrastructure_failures_from_model_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    run_data: dict[str, Any],
+    expected_exit: int,
+    expected_canary: dict[str, Any],
+) -> None:
+    _patch_probes(monkeypatch)
+
+    class _RunDataService:
+        async def run_benchmark(self, **kwargs: Any) -> dict[str, Any]:
+            return run_data
+
+    @contextmanager
+    def _open_custom_service(output_dir: str | None = None):
+        yield _RunDataService()
+
+    monkeypatch.setattr(doctor_cli, "open_benchmark_service", _open_custom_service)
+    if expected_exit:
+        with pytest.raises(SystemExit) as exc_info:
+            doctor_cli.run_doctor_command(
+                _args(json=True),
+                Console(quiet=True),
+                _endpoint(),
+                latency_probe_fn=lambda *a, **kw: {"stream_buffered": False},
+            )
+        assert exc_info.value.code == expected_exit
+    else:
+        doctor_cli.run_doctor_command(
+            _args(json=True),
+            Console(quiet=True),
+            _endpoint(),
+            latency_probe_fn=lambda *a, **kw: {"stream_buffered": False},
+        )
+    envelope = json.loads(capsys.readouterr().out)
+    for key, value in expected_canary.items():
+        assert envelope["canary"][key] == value

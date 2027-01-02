@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+from tool_eval_bench.application.leaderboard import shorten_model_name
 from tool_eval_bench.application.run_queries import run_progress
 from tool_eval_bench.domain.models import VALID_RUN_STATUSES
 from tool_eval_bench.domain.redaction import HELD_OUT, redact_urls
@@ -160,7 +161,9 @@ def _run_started_event(
         "event": "run_started",
         "run_id": run_id,
         "model": model,
+        "display_model": shorten_model_name(model),
         "reviewer_model": reviewer_model,
+        "display_reviewer_model": (shorten_model_name(reviewer_model) if reviewer_model else None),
         "backend": backend,
         "total": total,
         "status": status,
@@ -199,6 +202,7 @@ def _run_complete_event(run_id: str, sanitized: Mapping[str, Any]) -> dict[str, 
         "passes": sanitized.get("passes"),
         "partials": sanitized.get("partials"),
         "fails": sanitized.get("fails"),
+        "excluded": sanitized.get("excluded"),
     }
 
 

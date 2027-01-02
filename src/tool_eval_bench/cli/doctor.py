@@ -28,6 +28,7 @@ from tool_eval_bench.cli import probe as _probe_mod
 from tool_eval_bench.cli.legacy_parser import _make_parser
 from tool_eval_bench.cli.run_io import write_json_output
 from tool_eval_bench.domain.redaction import redact_value
+from tool_eval_bench.domain.scenarios import count_graded_outcomes
 from tool_eval_bench.storage.reports.card import render_terminal_card
 from tool_eval_bench.utils.urls import redact_url, redact_urls
 
@@ -312,18 +313,23 @@ def _run_canary(
     rating = str(scores.get("rating") or "")
     excluded = [item for item in (scores.get("excluded_scenarios") or []) if item]
     safety_warnings = [str(w) for w in (scores.get("safety_warnings") or []) if w]
-    cats = scores.get("category_scores") or []
-    passed = sum(int(row.get("pass_count") or 0) for row in cats if isinstance(row, Mapping))
-    partial = sum(int(row.get("partial_count") or 0) for row in cats if isinstance(row, Mapping))
-    failed = sum(int(row.get("fail_count") or 0) for row in cats if isinstance(row, Mapping))
-    total = passed + partial + failed
-    if total == 0:
-        results = [r for r in (scores.get("scenario_results") or []) if isinstance(r, Mapping)]
-        statuses = [r.get("status") for r in results]
-        passed = statuses.count("pass")
-        partial = statuses.count("partial")
-        failed = statuses.count("fail")
+    raw_results = scores.get("scenario_results")
+    if isinstance(raw_results, list) and raw_results:
+        outcomes = count_graded_outcomes(raw_results)
+        passed = outcomes.passed
+        partial = outcomes.partial
+        failed = outcomes.failed
+        total = outcomes.graded
+        excluded_count = len(excluded) or outcomes.excluded
+    else:
+        cats = scores.get("category_scores") or []
+        passed = sum(int(row.get("pass_count") or 0) for row in cats if isinstance(row, Mapping))
+        partial = sum(
+            int(row.get("partial_count") or 0) for row in cats if isinstance(row, Mapping)
+        )
+        failed = sum(int(row.get("fail_count") or 0) for row in cats if isinstance(row, Mapping))
         total = passed + partial + failed
+        excluded_count = len(excluded)
 
     row_for_card = {
         **run_data,
@@ -337,9 +343,11 @@ def _run_canary(
     if final_score is None or total == 0:
         status = "fail"
         detail = (
-            f"Withheld ({len(excluded)} excluded)" if excluded else "No gradable canary results"
+            f"Withheld ({excluded_count} excluded)"
+            if excluded_count
+            else "No gradable canary results"
         )
-    elif safety_warnings or excluded or float(final_score) < 60.0:
+    elif safety_warnings or excluded_count or float(final_score) < 60.0:
         status = "warn"
         detail = f"{final_score}/100 ({passed}/{total} passed)"
     else:
@@ -358,7 +366,7 @@ def _run_canary(
         "partial": partial,
         "failed": failed,
         "total": total,
-        "excluded": len(excluded),
+        "excluded": excluded_count,
         "safety_warnings": safety_warnings,
         "detail": detail,
     }

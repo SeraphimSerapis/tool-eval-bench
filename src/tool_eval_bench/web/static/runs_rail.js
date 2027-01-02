@@ -1,6 +1,6 @@
 // Stored runs rail and multi-select deletion.
 
-import { absTime, announce, announceFilterResult, byId, cssEscape, h, icon, preserveFocus, relTime, restoreFocus, setButtonBusy, setChildren, splitModel } from "./dom.js";
+import { absTime, announce, announceFilterResult, byId, cssEscape, formatDisplayModel, h, icon, preserveFocus, relTime, restoreFocus, setButtonBusy, setChildren, splitModel } from "./dom.js";
 import { fetchJson, postJson, resetLiveState, state } from "./state.js";
 import { chip, emptyState, isToolEval, metric, modelBlock, ring, typeChip } from "./components.js";
 import { renderInspector, selectRun } from "./inspector.js";
@@ -69,6 +69,9 @@ function runCard(run) {
   const selecting = state.deleteFlow.phase === "selecting";
   const picked = selecting && state.deleteFlow.selected.has(run.run_id);
   const score = run.final_score;
+  const reviewerLabel = run.reviewer_model
+    ? formatDisplayModel(run.reviewer_model, run.display_reviewer_model)
+    : null;
   return h(
     "button",
     {
@@ -80,8 +83,10 @@ function runCard(run) {
       onclick: () => (selecting ? toggleDeleteSelection(run.run_id) : selectRun(run.run_id)),
     },
     selecting ? h("span", { class: "run-check", "aria-hidden": "true" }, picked ? icon("check") : null) : null,
-    modelBlock(run.model, "run-model"),
-    run.reviewer_model ? h("span", { class: "run-meta muted", text: `+ reviewer ${run.reviewer_model}` }) : null,
+    modelBlock(run.model, "run-model", run.display_model),
+    reviewerLabel
+      ? h("span", { class: "run-meta muted", title: run.reviewer_model, text: `+ reviewer ${reviewerLabel}` })
+      : null,
     isToolEval(run)
       ? ring(score, {
           label: score === null || score === undefined ? null : Math.round(score),
@@ -230,7 +235,14 @@ function confirmDelete(runs) {
     h(
       "ul",
       { class: "dialog-list" },
-      shown.map((r) => h("li", {}, h("span", { text: splitModel(r.model).name }), h("span", { class: "mono muted", text: r.run_id })))
+      shown.map((r) =>
+        h(
+          "li",
+          {},
+          h("span", { text: splitModel(r.model, r.display_model).name, title: r.model }),
+          h("span", { class: "mono muted", text: r.run_id })
+        )
+      )
     ),
     count > shown.length ? h("p", { class: "muted", text: `and ${count - shown.length} more` }) : null,
     runs.some((r) => r.status === "running")
